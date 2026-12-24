@@ -43,6 +43,12 @@ class FixtureAuthority:
         return keys.public_key_from_seed(self.root_seed)
 
     @property
+    def root_pks(self) -> tuple[bytes, ...]:
+        """The root keys a client trusts. The trust tests also run with two (see there)."""
+
+        return (self.root_pk,)
+
+    @property
     def dev_pk(self) -> bytes:
         return keys.public_key_from_seed(self.dev_seed)
 
@@ -66,7 +72,7 @@ class FixtureAuthority:
         self, *, min_krl_epoch: int = 1, min_floor_serial: int = 1, min_generation: int = 2
     ) -> trust.TrustAnchor:
         return trust.TrustAnchor(
-            root_pk=self.root_pk,
+            root_pks=self.root_pks,
             min_krl_epoch=min_krl_epoch,
             min_floor_serial=min_floor_serial,
             min_generation=min_generation,

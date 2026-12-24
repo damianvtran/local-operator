@@ -311,8 +311,9 @@ async def test_max_edge_default_and_clamping_bounds(context: ToolContext, tmp_pa
     images = _image_blocks(result)
     assert len(images) == 4
     dims = [_decoded_dimensions(block) for block in images]
-    assert max(dims[0]) == eval_tool.EVAL_IMAGE_DEFAULT_EDGE  # 1024 for landscape crop
-    assert max(dims[1]) == eval_tool.EVAL_IMAGE_TALL_DOC_EDGE  # 1280 for tall portrait doc
+    # Multi-image batch (>=2): landscape scales to 768px, tall portrait to 1024px.
+    assert max(dims[0]) == eval_tool.EVAL_IMAGE_BATCH_DEFAULT_EDGE  # 768 for landscape in batch
+    assert max(dims[1]) == eval_tool.EVAL_IMAGE_TALL_DOC_BATCH_EDGE  # 1024 for tall doc in batch
     assert max(dims[2]) == 256  # clamped up from 64
     assert max(dims[3]) == IMAGE_MAX_EDGE  # clamped down from 4096 to 1568
     # Pre-compression SHA-256 matches original source bytes even after JPEG wire compression.
@@ -320,6 +321,16 @@ async def test_max_edge_default_and_clamping_bounds(context: ToolContext, tmp_pa
     assert images[1].source_sha256 == expected_tall_sha
     for block in images[2:]:
         assert block.source_sha256 == expected_big_sha
+
+    # Single-image calls keep 896px landscape / 1280px tall portrait defaults.
+    single_crop = await _call(context, f"show_image({str(crop_path)!r}, 'single_crop')")
+    assert max(_decoded_dimensions(_image_blocks(single_crop)[0])) == (
+        eval_tool.EVAL_IMAGE_DEFAULT_EDGE
+    )
+    single_tall = await _call(context, f"show_image({str(tall_path)!r}, 'single_tall')")
+    assert max(_decoded_dimensions(_image_blocks(single_tall)[0])) == (
+        eval_tool.EVAL_IMAGE_TALL_DOC_EDGE
+    )
 
 
 @pytest.mark.asyncio

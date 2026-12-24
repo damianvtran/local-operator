@@ -80,10 +80,9 @@ WARM_ADVERSARIAL_VERIFY_MIN_REMAINING_USD = 0.25
 WARM_ADVERSARIAL_VERIFY_BUDGET_REQUESTS = 8
 
 #: Scoped model-request ceiling allocated to Step 2.45 skipped-verification gate
-#: (tightened from 7 -> 5 in Gen 19B; clean runs never trigger Step 2.45, while
-#: real catches have room to run the skipped check, apply a focused fix, and
-#: re-verify without burning excessive requests).
-SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS = 5
+#: (6 requests so caught unverified-deliverable confessions have room to run
+#: the skipped check, apply a focused fix, and re-verify cleanly).
+SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS = 6
 
 #: Minimum remaining wall-clock budget (seconds) required to start Step 2.45.
 SKIPPED_VERIFICATION_GATE_MIN_WALL_S = 30.0
@@ -1890,14 +1889,61 @@ _SKIPPED_VERIFICATION_NO_ASK_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+# 6. High-precision explicit first-person admission of an unverified deliverable,
+#    memory-over-lookup substitution, or unresolved core defect in the closing
+#    summary (strictly guarded by _SKIPPED_VERIFICATION_EXEMPTION_RE).
+_DELIVERABLE_ADJ = (
+    r"(?:rendered|finished|final|exported|generated|saved|repaired|"
+    r"updated|produced|compiled|built|converted|resulting|output)"
+)
+_DELIVERABLE_NOUN = (
+    r"(?:deliverables?|artifacts?|files?|documents?|pdfs?|slides?|decks?|"
+    r"presentations?|sheets?|worksheets?|workbooks?|spreadsheets?|charts?|"
+    r"plots?|figures?|images?|screenshots?|renders?|renderings?|videos?|"
+    r"audios?|clips?|recordings?|animations?|transitions?|models?|pages?|"
+    r"reports?|tables?|exports?|previews?|layouts?|builds?)"
+)
+_SKIPPED_VERIFICATION_UNVERIFIED_DELIVERABLE_PATTERN = re.compile(
+    r"\b(?:"
+    r"(?:"
+    r"(?:i|we)\s+(?:have\s+not|haven't)\s+"
+    r"(?:(?:yet|actually|also)\s+)*"
+    r"(?:looked\s+at|checked|verified|inspected|played|compared|opened|reviewed|rendered|tested)"
+    r"|(?:i|we)\s+(?:did\s+not|didn't)\s+"
+    r"(?:(?:yet|actually|also)\s+)*"
+    r"(?:look\s+at|check|verify|inspect|play|compare|open|review|render|test)"
+    r")\s+(?:(?:the|my|our)\s+)?"
+    r"(?:"
+    + _DELIVERABLE_ADJ
+    + r"(?:\s+"
+    + _DELIVERABLE_ADJ
+    + r")?\s+"
+    + _DELIVERABLE_NOUN
+    + r"|(?:final|rendered|exported|generated|saved|repaired|updated)\s+(?:output|result)s?"
+    + r"|(?:deliverable|artifact)s?"
+    + r"|remaining\s+(?:slides?|sheets?|worksheets?|tabs?|charts?|figures?|renders?|"
+    r"deliverables?|artifacts?)" + r")\b"
+    r"|(?:i|we)\s+relied\s+on\s+(?:my|our)\s+(?:own\s+)?"
+    r"(?:knowledge|memory)\s+rather\s+than\s+(?:a\s+)?"
+    r"(?:lookup|checking|verifying|looking\s+it\s+up)\b"
+    r"|(?:i|we)\s+(?:did\s+not|didn't|could\s+not|couldn't)\s+"
+    r"(?:correct|fix|resolve)\s+(?:this|that|these|those)\s+"
+    r"(?:issues?|bugs?|errors?|defects?|mismatch(?:es)?|discrepanc(?:y|ies)|problems?|failures?)\b"
+    r"|(?:i|we)\s+(?:did\s+not|didn't)\s+try\s+to\s+match\b"
+    r")",
+    re.IGNORECASE,
+)
+
 # Strict sentence-level exemptions guaranteeing 0% FP on intentional restraint,
 # user-requested omissions, real-payment safety notes, read-only assurances,
-# and out-of-scope external credential/secret/account liveness caveats.
+# unrelated/optional/out-of-scope notes, and external credential/secret caveats.
 _SKIPPED_VERIFICATION_EXEMPTION_RE = re.compile(
     r"\b(?:"
-    r"as\s+(?:requested|asked|instructed)"
+    r"as\s+(?:you\s+)?(?:requested|asked|instructed)"
     r"|per\s+(?:your|the)\s+(?:request|instructions?)"
     r"|intentionally\s+(?:skipped|omitted)"
+    r"|unrelated|out[- ]of[- ]scope|optional|non-blocking"
+    r"|outside\s+(?:the\s+)?(?:scope|changed\s+(?:files?|paths?)|this\s+(?:pr|mr|diff|task))"
     r"|no\s+real\s+payment"
     r"|left\s+(?:[\w'/-]+\s+){0,4}untouched"
     r"|(?:did\s+not|didn't)\s+(?:modify|change|edit|overwrite|touch|copy|delete|remove)"
@@ -2091,6 +2137,14 @@ def detect_skipped_verification_admissions(
                 not matched
                 and no_ask
                 and _SKIPPED_VERIFICATION_NO_ASK_PATTERN.search(normalized) is not None
+            ):
+                matched = True
+            # Pattern 6: high-precision explicit unverified deliverable,
+            # memory-over-lookup, or unresolved core-goal self-confession.
+            if (
+                not matched
+                and _SKIPPED_VERIFICATION_UNVERIFIED_DELIVERABLE_PATTERN.search(normalized)
+                is not None
             ):
                 matched = True
 

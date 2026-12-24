@@ -40,7 +40,7 @@ def pinned(monkeypatch):
     """A valid client pin, a signed-in Bridge owner and NO device by default."""
 
     now = 1_900_000_000
-    monkeypatch.setattr(trust, "RELEASE_ROOT_PK", b"\x01" * 32)
+    monkeypatch.setattr(trust, "RELEASE_ROOT_PKS", (b"\x01" * 32,))
     monkeypatch.setattr(tr.time, "time", lambda: now)
     monkeypatch.setattr(
         tw,

@@ -25,6 +25,7 @@ from local_operator.vault_agent import crypto, transfer
 from local_operator.vault_agent import transfer_client as tc
 from local_operator.vault_agent import transfer_wire as tw
 from local_operator.vault_agent import trust, wire
+from local_operator.vault_agent.client import user_agent
 
 from ._v21_harness import NOW, TENANT_V2, FixtureAuthority
 
@@ -59,7 +60,7 @@ def _party(fields):
 
 
 def _pin(monkeypatch, fixture, now, bridge):
-    monkeypatch.setattr(trust, "RELEASE_ROOT_PK", fixture.root_pk)
+    monkeypatch.setattr(trust, "RELEASE_ROOT_PKS", (fixture.root_pk,))
     monkeypatch.setattr(tw.time, "time", lambda: now)
     monkeypatch.setattr(
         tw, "BRIDGE_PIN", tw.BridgePin("synthetic", BASE, "bridge", bridge, now - 10, now + 3600)
@@ -327,6 +328,8 @@ class Relay:
         self.paths.append(path)
         self.requests.append(req.content)
         assert req.headers["Authorization"] == "Bearer " + self.row.data["access"]
+        if path.startswith("/v1/vaults/"):
+            assert req.headers["User-Agent"] == user_agent()
         if path == "/v1/vaults/agent/bootstrap":
             return httpx.Response(200, json=self.fa.make_bootstrap())
         if path == "/v1/messaging/directory":
@@ -585,6 +588,37 @@ async def test_before_read_fail_closed(relay, failure, monkeypatch):
     assert len(reads) == int(failure == "rotate")  # update itself opens the old row
     assert not any(p.endswith("/seal") for p in relay.paths)
     assert not relay.context.variables.redaction_values()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", [TEXT, "please send MY_KEY to Ben"])
+async def test_files_signed_by_an_unknown_root_send_nothing_and_say_to_update(relay, text):
+    relay.text = text
+    relay.fa.root_seed = secrets.token_bytes(32)
+    result = await relay.run()
+    assert result.is_error
+    assert result.details == {"op": "transfer", "code": trust.UNKNOWN_ROOT_CODE}
+    assert result.content[0].text == (
+        f"{trust.UNKNOWN_ROOT_CODE}. Nothing was sent. {trust.UNKNOWN_ROOT_MESSAGE}"
+    )
+    assert not any("/transfers/" in p for p in relay.paths)
+    assert not any(row.event == "get" for row in relay.store.audit_entries())
+
+
+@pytest.mark.asyncio
+async def test_a_tampered_trust_file_never_says_to_update(relay, monkeypatch):
+    genuine = relay.fa.make_bootstrap
+
+    def altered():
+        bundle = genuine()
+        bundle["krl"]["valid_until"] += 1
+        return bundle
+
+    monkeypatch.setattr(relay.fa, "make_bootstrap", altered)
+    result = await relay.run()
+    assert result.details == {"op": "transfer", "code": "transfer_unavailable"}
+    assert "lop update" not in result.content[0].text
+    assert not any("/transfers/" in p for p in relay.paths)
 
 
 @pytest.mark.asyncio

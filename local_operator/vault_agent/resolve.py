@@ -436,6 +436,8 @@ def is_ambiguous_transport_error(exc: BaseException) -> bool:
     """True when an in-flight submit may have reached the Authority without a clear response."""
 
     status, code, _ = _code(exc)
+    if isinstance(exc, trust.TrustError):
+        return False  # A local trust refusal, not an answer that may have landed.
     return status is None or status in (502, 504) or code == "outcome_unknown"
 
 

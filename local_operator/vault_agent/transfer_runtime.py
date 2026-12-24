@@ -52,7 +52,7 @@ from local_operator.vault_agent import (
     trust,
     wire,
 )
-from local_operator.vault_agent.client import unique_object
+from local_operator.vault_agent.client import unique_object, user_agent
 from local_operator.vault_agent.transfer_client import Device
 from local_operator.vault_agent.transfer_screen import Witness
 from local_operator.vault_agent.transfer_signin import (
@@ -155,7 +155,7 @@ def _signin_pin_valid() -> BridgePin | None:
     # The same conditions ``build_transfer_signin`` requires: without them a
     # fresh sign-in creates no device, so prompting for one would dead-end.
     pin = transfer_wire.BRIDGE_PIN
-    if pin is None or trust.RELEASE_ROOT_PK is None:
+    if pin is None or not trust.RELEASE_ROOT_PKS:
         return None
     if not (pin.not_before <= time.time() < pin.valid_until):
         return None
@@ -577,7 +577,7 @@ def _parse_positive_epoch(value: Any, *, default: int = 1) -> int:
 
 
 def _check_active_pin(pin: BridgePin | None) -> BridgePin:
-    if pin is None or trust.RELEASE_ROOT_PK is None:
+    if pin is None or not trust.RELEASE_ROOT_PKS:
         raise TransferError("transfer_unavailable")
     require(transfer_wire.BRIDGE_PIN == pin)
     require(pin.api_base.startswith("https://"))
@@ -947,7 +947,7 @@ class HttpTransferBackchannel:
             return await client.request(
                 method,
                 url,
-                headers=dict(headers),
+                headers={**headers, "User-Agent": user_agent()},
                 json=dict(json_body) if json_body is not None else None,
                 timeout=_HTTP_TIMEOUT_S,
                 follow_redirects=False,
@@ -2056,7 +2056,7 @@ def build_transfer_signin(
 ) -> TransferSignIn | None:
     """Build a ``TransferSignIn`` backed by ``HttpTransferBackchannel``, or ``None`` if unpinned."""
     pin = transfer_wire.BRIDGE_PIN
-    if pin is None or trust.RELEASE_ROOT_PK is None:
+    if pin is None or not trust.RELEASE_ROOT_PKS:
         return None
     if not (pin.not_before <= time.time() < pin.valid_until):
         return None

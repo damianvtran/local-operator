@@ -713,7 +713,7 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
     # crosses the wire.
     (
         "local_operator/network/mobility.py",
-        "_source_commit",
+        "_source_commit_claimed",
         "reason",
     ): (1, "this device's own handoff cause, printed in its own refusal"),
     # The refusing device's code and sentence, handed to ``refusal_from_pairing``, whose

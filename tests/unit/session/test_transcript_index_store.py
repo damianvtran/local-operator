@@ -1056,18 +1056,110 @@ def test_what_is_over_the_resting_budget_is_released_once_idle(
         assert ti._PARSED_TRIM is None, "nothing is left to release"
 
 
-def test_a_process_with_one_session_never_drops_it_for_being_quiet(
+def test_one_session_over_the_resting_budget_is_released_once_idle(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A session runtime: its next message after a break must not pay a whole decode."""
+    """The cap binds for the last entry too: being alone no longer keeps a huge index.
+
+    It stays while in use (the timer is armed for the idle deadline), then the
+    companion answers the next open with no whole decode.
+    """
+    with _held_indexes(monkeypatch, tmp_path, sessions=1) as (names, weight):
+        monkeypatch.setattr(ti, "_PARSED_MAX_BYTES", weight // 2)
+        monkeypatch.setattr(ti, "_PARSED_IN_USE_MAX_BYTES", weight * 4)
+        ti.refresh_index(tmp_path, names[0])
+        assert _held(tmp_path, names) == names
+        timer = ti._PARSED_TRIM
+        assert timer is not None and timer.daemon
+        assert 0 < timer.interval <= ti._PARSED_IDLE_S
+        timer.cancel()
+        _let_time_pass(ti._PARSED_IDLE_S * 100)
+        ti._trim_parsed_when_idle()
+        assert _held(tmp_path, names) == []
+        assert ti._PARSED_TRIM is None
+
+
+def test_the_ceiling_binds_for_a_single_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Over the ceiling even the only entry goes at once; nothing arms a timer."""
     with _held_indexes(monkeypatch, tmp_path, sessions=1) as (names, weight):
         monkeypatch.setattr(ti, "_PARSED_MAX_BYTES", weight // 2)
         monkeypatch.setattr(ti, "_PARSED_IN_USE_MAX_BYTES", weight // 2)
         ti.refresh_index(tmp_path, names[0])
+        assert _held(tmp_path, names) == []
+        assert ti._PARSED_BYTES == 0
         assert ti._PARSED_TRIM is None
-        _let_time_pass(ti._PARSED_IDLE_S * 100)
-        ti._trim_parsed_when_idle()
-        assert _held(tmp_path, names) == names
+
+
+def test_the_resident_cap_binds_for_a_single_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``_RESIDENT`` follows the same policy: kept in use, released on idle or ceiling."""
+    _append(tmp_path, _rows(0, 5))
+    index = ti._scan_full(_journal(tmp_path), None)
+    key = ti._key(tmp_path, SID)
+    monkeypatch.setattr(ti, "_RESIDENT_MAX_BYTES", 100)
+    monkeypatch.setattr(ti, "_RESIDENT_IN_USE_MAX_BYTES", 10**9)
+    ti._remember(key, index, None)
+    assert key in ti._RESIDENT
+    timer = ti._PARSED_TRIM
+    assert timer is not None
+    timer.cancel()
+    ti._RESIDENT_USED[key] -= ti._RESIDENT_IDLE_S * 10
+    ti._trim_parsed_when_idle()
+    assert key not in ti._RESIDENT
+    monkeypatch.setattr(ti, "_RESIDENT_IN_USE_MAX_BYTES", 100)
+    ti._remember(key, index, None)
+    assert key not in ti._RESIDENT
+
+
+def test_the_resident_cache_is_consistent_under_concurrent_trimming(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Worker threads touch the resident cache while the trimmer runs on its own thread.
+
+    Every ``_RESIDENT*`` access takes the same lock as the trimmer: without it the
+    trimmer iterated an OrderedDict being mutated (``RuntimeError``), byte counters
+    drifted, and ``move_to_end`` could raise after a concurrent drop.
+    """
+    _append(tmp_path, _rows(0, 5))
+    index = ti._scan_full(_journal(tmp_path), None)
+    key = ti._key(tmp_path, SID)
+    ti._reset_for_tests()
+    monkeypatch.setattr(ti, "_RESIDENT_MAX_BYTES", 100)
+    monkeypatch.setattr(ti, "_RESIDENT_IN_USE_MAX_BYTES", 100)
+    errors: list[BaseException] = []
+    stop = threading.Event()
+
+    def worker() -> None:
+        try:
+            for _ in range(300):
+                ti._remember(key, index, 1.0)
+                ti._touch_resident(key)
+                ti.resident(tmp_path, SID)
+        except BaseException as exc:  # surfaced by the assertion below
+            errors.append(exc)
+
+    def trimmer() -> None:
+        try:
+            while not stop.is_set():
+                with ti._PARSED_LOCK:
+                    ti._trim_parsed_locked()
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=trimmer)
+    thread.start()
+    try:
+        worker()
+    finally:
+        stop.set()
+        thread.join(timeout=10)
+    assert not errors, errors
+    assert ti._RESIDENT_BYTES == sum(ti._RESIDENT_SIZES.values())
+    assert set(ti._RESIDENT) == set(ti._RESIDENT_SIZES) == set(ti._RESIDENT_USED)
+    ti._reset_for_tests()
 
 
 def test_no_single_json_call_holds_the_gil_for_the_whole_snapshot(tmp_path, monkeypatch):

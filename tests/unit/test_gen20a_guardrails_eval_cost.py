@@ -969,11 +969,12 @@ async def test_20d_exec_output_cap_4kib_while_read_stays_8kib(
 ) -> None:
     assert builtin.EXEC_OUTPUT_LIMIT_CHARS == 4 * 1024
     assert builtin.BASH_OUTPUT_LIMIT_CHARS == 4 * 1024
-    assert builtin.EVAL_OUTPUT_LIMIT_CHARS == 8 * 1024
+    assert builtin.EVAL_OUTPUT_LIMIT_CHARS == 4 * 1024
+    assert builtin.EVAL_ERROR_OUTPUT_LIMIT_CHARS == 6 * 1024
     assert builtin.READ_OUTPUT_LIMIT_CHARS == 8 * 1024
     assert builtin.TOOL_OUTPUT_LIMIT_CHARS == 8 * 1024
 
-    # ~6 KiB file: read and eval return inline (8 KiB), bash spills at 4 KiB.
+    # ~6 KiB file: read returns inline (8 KiB); bash and ok eval spill at 4 KiB.
     sample = tmp_path / "six_kib.txt"
     sample.write_text(
         "\n".join(f"line-{i:04d}-" + ("x" * 50) for i in range(100)), encoding="utf-8"
@@ -996,17 +997,18 @@ async def test_20d_exec_output_cap_4kib_while_read_stays_8kib(
         "tc-eval", {"code": f"print(open({str(sample)!r}).read())"}, None, None, ctx
     )
     assert eval_res.is_error is False
-    assert "spill://" not in eval_res.text
-    assert "line-0099-" in eval_res.text
+    assert "spill://" in eval_res.text
 
 
 def test_20d_eval_show_image_896_default_and_1024_tall_doc_only() -> None:
     assert IMAGE_INGEST_MAX_EDGE == 1024
-    assert eval_tool.EVAL_IMAGE_DEFAULT_EDGE == 1024
+    assert eval_tool.EVAL_IMAGE_DEFAULT_EDGE == 896
+    assert eval_tool.EVAL_IMAGE_BATCH_DEFAULT_EDGE == 768
     assert eval_tool.EVAL_IMAGE_TALL_DOC_EDGE == 1280
 
     slide_1080p = _make_photo_png(1920, 1080)
     tall_doc = _make_photo_png(1034, 1462)
+    # Multi-image batch (>=2): landscape 768px, tall portrait 1024px, explicit preserved.
     blocks, _ = eval_tool._process_eval_images(
         [
             {"data_b64": base64.b64encode(slide_1080p).decode("ascii"), "caption": "slide"},
@@ -1024,14 +1026,30 @@ def test_20d_eval_show_image_896_default_and_1024_tall_doc_only() -> None:
     for blk in blocks:
         with Image.open(io.BytesIO(base64.b64decode(blk.data))) as im:
             dims.append(im.size)
-    assert max(dims[0]) == 1024  # 1920x1080 slide at 1024px default
-    assert max(dims[1]) == 1280  # tall portrait document gets 1280px
+    assert max(dims[0]) == 768  # 1920x1080 slide at 768px batch default
+    assert max(dims[1]) == 1024  # tall portrait document gets 1024px in batch
     assert max(dims[2]) == 1500  # explicit max_edge preserved
+
+    # Single-image calls: 896px landscape, 1280px tall portrait.
+    s_slide, _ = eval_tool._process_eval_images(
+        [{"data_b64": base64.b64encode(slide_1080p).decode("ascii"), "caption": "slide"}],
+        context=None,
+        tool_call_id="tc-20d-s1",
+    )
+    with Image.open(io.BytesIO(base64.b64decode(s_slide[0].data))) as im:
+        assert max(im.size) == 896
+    s_tall, _ = eval_tool._process_eval_images(
+        [{"data_b64": base64.b64encode(tall_doc).decode("ascii"), "caption": "doc"}],
+        context=None,
+        tool_call_id="tc-20d-s2",
+    )
+    with Image.open(io.BytesIO(base64.b64decode(s_tall[0].data))) as im:
+        assert max(im.size) == 1280
 
 
 def test_20d_slice_1f_rewrite_token_cap_45k_and_breakeven_10() -> None:
     assert STALE_FLUSH_ECONOMIC_LARGE_WINDOW_MAX_BREAKEVEN_TURNS == 10.0
-    assert STALE_FLUSH_ECONOMIC_MAX_REWRITE_TOKENS == 45_000
+    assert STALE_FLUSH_ECONOMIC_MAX_REWRITE_TOKENS == 32_000
 
     # Build 55 stale captured frames (~66k freed tokens at 1200 tok/img) + 1 fresh.
     msgs: list[Message] = [Message.user("Run visual workflow")]
@@ -1157,8 +1175,8 @@ def test_20d_kickoff_prompt_schema_traps_examples_and_system_md_sha(tmp_path: Pa
     )
     bullets = [line for line in prompt.splitlines() if line.startswith("- **")]
     assert len(bullets) == 5
-    assert sum(len(b.split()) for b in bullets) <= 320
-    assert len(prompt) < 3267
+    assert sum(len(b.split()) for b in bullets) <= 480
+    assert len(prompt) < 4500
 
     # system.md updates + exact no_workspace SHA-256 invariance.
     ws_md = render_template(

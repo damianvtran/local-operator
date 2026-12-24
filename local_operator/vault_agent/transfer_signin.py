@@ -359,7 +359,7 @@ class TransferSignIn:
         port: ActivationPort,
     ) -> Callable[[int, str], None] | None:
         pin = transfer_wire.BRIDGE_PIN
-        if pin is None or trust.RELEASE_ROOT_PK is None:
+        if pin is None or not trust.RELEASE_ROOT_PKS:
             return None
         require(pin.deployment == self.deployment and pin.api_base == DEFAULT_RADIENT_API_BASE_URL)
         require(re.fullmatch(rb"[A-Za-z0-9._~-]{43,128}", pkce) is not None)
@@ -479,7 +479,7 @@ class TransferSignIn:
 
 
 def _check_pin(pin: transfer_wire.BridgePin) -> None:
-    require(trust.RELEASE_ROOT_PK is not None and transfer_wire.BRIDGE_PIN == pin)
+    require(bool(trust.RELEASE_ROOT_PKS) and transfer_wire.BRIDGE_PIN == pin)
     require(pin.not_before <= time.time() < pin.valid_until)
 
 

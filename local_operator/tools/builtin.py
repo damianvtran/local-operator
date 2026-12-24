@@ -330,10 +330,15 @@ EXEC_OUTPUT_LIMIT_CHARS = 4 * 1024
 #: Back-compat name for the bash-specific budget.
 BASH_OUTPUT_LIMIT_CHARS = EXEC_OUTPUT_LIMIT_CHARS
 
-#: Inline output budget for the Python ``eval`` tool. Restored to 8 KiB
-#: (:data:`TOOL_OUTPUT_LIMIT_CHARS`) so structured verification outputs and
-#: tracebacks stay inline without spill round-trips while ``bash`` stays at 4 KiB.
-EVAL_OUTPUT_LIMIT_CHARS = TOOL_OUTPUT_LIMIT_CHARS
+#: Inline output budget for the Python ``eval`` tool on successful execution.
+#: Aligned with ``bash`` (4 KiB) to curb multi-turn stdout replay bloat while
+#: staying 100% lossless via ``spill://`` handles (``read`` keeps 8 KiB /
+#: 16 KiB ranged).
+EVAL_OUTPUT_LIMIT_CHARS = EXEC_OUTPUT_LIMIT_CHARS
+
+#: Inline output budget for ``eval`` error/traceback results (6 KiB) so Python
+#: stack traces and assertion diffs remain generous without cutting mid-trace.
+EVAL_ERROR_OUTPUT_LIMIT_CHARS = 6 * 1024
 
 #: Maximum number of matches returned by grep.
 GREP_MATCH_LIMIT = 200

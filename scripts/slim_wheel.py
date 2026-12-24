@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Strip ``#`` comments from every module of a built pure wheel, in place, verified,
-and drop the phone UI's web build inputs when the wheel already carries the built bundle.
+"""Strip ``#`` comments from every module and ``/* */`` comments from every Textual
+stylesheet of a built pure wheel, in place, verified, and drop the phone UI's web build
+inputs when the wheel already carries the built bundle.
 
 WHY THIS EXISTS. PyPI caps a project's storage (10 GB then; 30 GiB since 2026-11-04,
 pypi/support#12882), and local-operator ships several
@@ -38,8 +39,8 @@ non-zero exit naming the file and leaves the wheel untouched: a half-slimmed or
 unverified wheel must never reach PyPI, where an upload is irreversible.
 
 THE WHEEL STAYS A VALID WHEEL. Non-``.py`` members keep their bytes, except the i18n
-message catalogues below; every entry keeps its ``date_time`` and ``external_attr`` (an
-executable bit lost here is a helper that
+message catalogues and the ``.tcss`` stylesheets below; every entry keeps its
+``date_time`` and ``external_attr`` (an executable bit lost here is a helper that
 cannot run); ``.dist-info/RECORD`` is rebuilt from the bytes actually written, exactly
 as ``packaging/macos/make_macos_wheel.py`` does, so its sha256/size rows agree with the
 contents and RECORD's own row stays empty. The new wheel is written to a temporary file
@@ -80,8 +81,20 @@ verified (the parsed value before and after must be equal, and a duplicate key �
 which ``json.loads`` would silently collapse — aborts) or the run raises
 :class:`SlimError` with the wheel untouched. No other ``.json`` is touched.
 
-IDEMPOTENT: a second run finds only kept comments, already-minified catalogues and
-rewrites identical bytes, and finds no web inputs left to drop.
+THE TUI STYLESHEET'S CSS COMMENTS ARE STRIPPED. ``local_operator/tui/local_operator.tcss``
+is ~179 KB uncompressed and ~150 KB of that is ``/* ... */`` CSS comments, which
+Textual's CSS tokenizer skips (``textual.css.tokenize``: it jumps from ``/*`` to the
+first ``*/``), so they change no rule — yet they still cost ~50 KB of the compressed
+wheel. Every ``.tcss`` entry is rewritten with each ``/* ... */`` replaced by as many
+``\n`` as the comment contained: the stylesheet keeps its line count and the text left
+on a comment's line only moves left, so a Textual parse error still names the same
+line of the repository source. A ``.tcss`` with an unbalanced ``/*`` or ``*/`` fails
+the run (:class:`SlimError`) with the wheel untouched, rather than risk dropping live
+CSS as if it were a comment.
+
+IDEMPOTENT: a second run finds only kept comments, already-minified catalogues,
+comment-free stylesheets and rewrites identical bytes, and finds no web inputs left to
+drop.
 
 Usage::
 
@@ -126,6 +139,9 @@ _DIST_PREFIX = _WEB_PREFIX + "dist/"
 
 #: The i18n message catalogues: the only ``.json`` the slimmer rewrites (by minifying).
 _CATALOGUE_PREFIX = "local_operator/i18n/catalogues/"
+
+#: Textual stylesheets whose ``/* ... */`` comments the slimmer strips.
+_TCSS_SUFFIX = ".tcss"
 
 
 class SlimError(Exception):
@@ -185,6 +201,60 @@ def slim_module(name: str, data: bytes) -> bytes:
     # the newline in every encoding tokenize accepts.
     if data.count(b"\n") != out.count(b"\n"):
         raise SlimError(f"{name}: the stripped module's line count differs")
+    return out
+
+
+def strip_tcss_comments(text: str) -> str:
+    """``text`` with every ``/* ... */`` comment removed and every line preserved.
+
+    Textual's CSS tokenizer skips from ``/*`` to the first ``*/``, so the text of a
+    comment is never read as CSS. Each comment is replaced by one ``\\n`` per newline
+    it contained: the stylesheet keeps its line count and whatever shares the
+    comment's line only moves left, so a parse error still names the same line.
+
+    Raises :class:`SlimError` when a ``/*`` has no ``*/`` or a ``*/`` has no ``/*``:
+    the input is malformed, and guessing where a comment ended could drop live CSS.
+    """
+    parts: list[str] = []
+    pos = 0
+    while True:
+        opening = text.find("/*", pos)
+        stray_close = text.find("*/", pos)
+        if stray_close != -1 and (opening == -1 or stray_close < opening):
+            raise SlimError("unbalanced '*/' with no opening '/*'")
+        if opening == -1:
+            parts.append(text[pos:])
+            break
+        closing = text.find("*/", opening + 2)
+        if closing == -1:
+            raise SlimError("unbalanced '/*' with no closing '*/'")
+        parts.append(text[pos:opening])
+        # Same newlines as the comment, nothing else: line numbers are preserved.
+        parts.append("\n" * text.count("\n", opening, closing + 2))
+        pos = closing + 2
+    return "".join(parts)
+
+
+def is_stylesheet(name: str) -> bool:
+    """Whether ``name`` is a Textual stylesheet the slimmer may strip comments from."""
+    return name.endswith(_TCSS_SUFFIX)
+
+
+def slim_tcss(name: str, data: bytes) -> bytes:
+    """The comment-stripped bytes of one stylesheet, verified against the original or raising."""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeError as exc:
+        raise SlimError(f"{name}: cannot be decoded as UTF-8: {exc}") from exc
+    try:
+        stripped = strip_tcss_comments(text)
+    except SlimError as exc:
+        raise SlimError(f"{name}: {exc}") from exc
+    out = stripped.encode("utf-8")
+    # The replacement above is exact for ASCII newlines; verify rather than assume, as
+    # for modules, so a stylesheet whose line count moved can never be written.
+    if data.count(b"\n") != out.count(b"\n"):
+        raise SlimError(f"{name}: the comment-stripped stylesheet's line count differs")
     return out
 
 
@@ -289,6 +359,8 @@ def slim_wheel(wheel: Path) -> tuple[int, int]:
                 data = slim_module(info.filename, data)
             elif is_catalogue(info.filename):
                 data = minify_catalogue(info.filename, data)
+            elif is_stylesheet(info.filename):
+                data = slim_tcss(info.filename, data)
             written.append((info, data))
 
     if dropped:
@@ -328,9 +400,9 @@ def slim_wheel(wheel: Path) -> tuple[int, int]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
-            "Strip comments from a built py3-none-any wheel, minify its i18n catalogues "
-            "losslessly and drop the phone UI's web build inputs when its built bundle is "
-            "present, in place, verified"
+            "Strip comments from a built py3-none-any wheel's modules and Textual "
+            "stylesheets, minify its i18n catalogues losslessly and drop the phone UI's "
+            "web build inputs when its built bundle is present, in place, verified"
         )
     )
     parser.add_argument("wheels", nargs="+", type=Path, help="py3-none-any wheel(s)")

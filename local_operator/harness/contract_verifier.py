@@ -53,6 +53,7 @@ from local_operator.harness.types import (
     Content,
     ImageContent,
     ModelSpec,
+    SubagentProgressEvent,
     TextContent,
     ToolContext,
     ToolResult,
@@ -84,13 +85,20 @@ CONTRACT_VERIFY_MIN_WALL_S = 120.0
 CONTRACT_VERIFY_MIN_USD = 0.25
 
 #: Child execution budgets (matched parent model & effort; effort_override=None).
-H1_MAX_REQUESTS = 8
-H1_WALL_TIMEOUT_S = 150.0
-H2_MAX_REQUESTS = 5
-H2_WALL_TIMEOUT_S = 120.0
+H1_MAX_REQUESTS = 4
+H1_WALL_TIMEOUT_S = 120.0
+H2_MAX_REQUESTS = 3
+H2_WALL_TIMEOUT_S = 90.0
+#: Hard inline stdout cap inside H1/H2 read-only ``eval`` to avoid multi-KB
+#: cache-write spikes inside verification children.
+H1_RO_EVAL_OUTPUT_LIMIT_CHARS = 4 * 1024
 
 #: Parent warm repair and Round-2 deterministic recheck budgets.
-CONTRACT_REPAIR_MAX_REQUESTS = 12
+CONTRACT_REPAIR_BASE_REQUESTS = 8
+CONTRACT_REPAIR_PER_DEFECT_REQUESTS = 4
+CONTRACT_REPAIR_MIN_REQUESTS = 12
+CONTRACT_REPAIR_MAX_CAP_REQUESTS = 16
+CONTRACT_REPAIR_MAX_REQUESTS = CONTRACT_REPAIR_MIN_REQUESTS
 CONTRACT_RECHECK_FOLLOWUP_MAX_REQUESTS = 6
 CONTRACT_RECHECK_TIMEOUT_S = 30.0
 
@@ -99,10 +107,13 @@ CONTRACT_VERIFY_REQUEST_MAX_CHARS = 12_000
 CONTRACT_RECHECK_RESIDUAL_MAX_CHARS = 3_000
 H1_MAX_SOURCE_FILES = 16
 H1_MAX_MUTATED_FILES = 20
+H1_MAX_WORKSPACE_INVENTORY = 40
 H1_MAX_GUARDRAIL_BLOCKS = 4
 H1_MAX_DEFECTS = 8
 H2_MAX_DEFECTS = 6
 H1_MAX_PASSING_CHECKS = 16
+H1_MAX_TOOL_TRACE = 8
+H2_MAX_TOOL_TRACE = 6
 
 #: Proof-gate and crop validation bounds.
 CONTRACT_DEFECT_MIN_EVIDENCE_CHARS = 12
@@ -122,6 +133,17 @@ CONTRACT_DIR_PREFIX = "lop-verify-"
 _FAIL_LINE_RE = re.compile(r"^\s*FAIL:\s*\S+.*$", re.MULTILINE)
 _PASS_LINE_RE = re.compile(r"^\s*PASS:\s*\S+.*$", re.MULTILINE)
 _WHITESPACE_RE = re.compile(r"\s+")
+_RECHECK_SCRIPT_ENV_ERROR_RE = re.compile(
+    r"\b(?:ModuleNotFoundError|ImportError|SyntaxError|IndentationError)\b"
+)
+_EVIDENCE_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_./-])[A-Za-z0-9_./-]+\.[A-Za-z][A-Za-z0-9]{0,7}(?![A-Za-z0-9_])"
+)
+_EVIDENCE_NUMBER_RE = re.compile(
+    r"(?<![A-Za-z0-9_])-?\d+(?:\.\d+|/\d+)?(?:%|px|pt|kb|mb|gb|ms|s)?(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+_EVIDENCE_IDENT_RE = re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z][A-Za-z0-9_-]{1,}(?![A-Za-z0-9_-])")
 _COMMON_NON_EVIDENCE_TOKENS: frozenset[str] = frozenset(
     {
         "none",
@@ -138,6 +160,118 @@ _COMMON_NON_EVIDENCE_TOKENS: frozenset[str] = frozenset(
         "pass",
     }
 )
+_EVIDENCE_STOPWORDS: frozenset[str] = _COMMON_NON_EVIDENCE_TOKENS | frozenset(
+    {
+        "about",
+        "absent",
+        "actual",
+        "after",
+        "again",
+        "against",
+        "already",
+        "before",
+        "being",
+        "between",
+        "cannot",
+        "check",
+        "checks",
+        "checked",
+        "claim",
+        "contain",
+        "contained",
+        "contains",
+        "content",
+        "contents",
+        "contract",
+        "could",
+        "count",
+        "counts",
+        "defect",
+        "defects",
+        "deliverable",
+        "deliverables",
+        "detected",
+        "different",
+        "doesnt",
+        "entry",
+        "entries",
+        "errors",
+        "evidence",
+        "expect",
+        "expected",
+        "expectations",
+        "fabricated",
+        "failure",
+        "failures",
+        "field",
+        "fields",
+        "file",
+        "files",
+        "format",
+        "formatted",
+        "found",
+        "incorrect",
+        "inconsistent",
+        "instead",
+        "items",
+        "lines",
+        "looks",
+        "match",
+        "matched",
+        "matches",
+        "matching",
+        "metric",
+        "mismatch",
+        "needs",
+        "number",
+        "numbers",
+        "observed",
+        "other",
+        "output",
+        "outputs",
+        "present",
+        "printed",
+        "report",
+        "reported",
+        "require",
+        "required",
+        "requirement",
+        "requirements",
+        "result",
+        "results",
+        "right",
+        "should",
+        "shown",
+        "shows",
+        "stderr",
+        "stdout",
+        "still",
+        "string",
+        "styling",
+        "their",
+        "there",
+        "these",
+        "those",
+        "title",
+        "total",
+        "unbolded",
+        "unverified",
+        "valid",
+        "value",
+        "values",
+        "verified",
+        "where",
+        "which",
+        "while",
+        "would",
+    }
+)
+
+#: Model-facing transition footer appended on the final allowed inspection turn
+#: so children move directly to ``submit_verdict`` without a wasted refusal turn.
+_CHILD_INSPECTION_COMPLETE_FOOTER = (  # i18n: ignore model-facing prompt
+    "[Inspection budget complete — call submit_verdict ALONE in your next turn.]"
+)
 
 #: Model-facing refusal cue when a child reaches its reserved final request.
 _CHILD_BUDGET_REFUSAL_CUE = (  # i18n: ignore model-facing prompt
@@ -146,50 +280,64 @@ _CHILD_BUDGET_REFUSAL_CUE = (  # i18n: ignore model-facing prompt
     "the concrete evidence you have already observed."
 )
 
-#: H1 Blind Spec-First Contract Verifier instructions (~340 tokens).
+#: H1 Blind Spec-First Contract Verifier instructions (~310 tokens).
 H1_SYSTEM_INSTRUCTIONS = (  # i18n: ignore model-facing prompt
     "You are an independent, blind, spec-first contract verifier.\n"
-    "You are intentionally NOT shown the author's closing summary. Verify persisted "
-    "deliverables strictly against the verbatim user request, any user clarifications, "
-    "and primary source files/data.\n\n"
-    "Workflow:\n"
-    "1. Derive an explicit checklist of concrete requirements directly from the user "
-    "request and primary source inputs (exact target paths, values, formulas, schemas, "
-    "counts, formatting, live browser/app state, preservation constraints).\n"
-    "2. In your first `eval` call, batch reading all relevant source files, inspecting "
-    "persisted deliverables, AND writing + executing `RO_SCRATCH_DIR / 'verify_contract.py'` "
-    "(persist the script via `(RO_SCRATCH_DIR / 'verify_contract.py').write_text(...)` and "
-    "exec it so the harness can deterministically re-run it at zero cost after any repair). "
-    "The `eval` tool runs workspace Python with read-only access to the workspace and "
-    "write access ONLY inside `RO_SCRATCH_DIR`.\n"
-    "   Structure `verify_contract.py` with independent `check_<name>()` functions that "
-    "inspect the real persisted deliverables on disk and print exact single-line results:\n"
-    "   - `PASS: <name> | <observed>`\n"
-    '   - `FAIL: <name> | SPEC="<exact quote>" | EXPECTED=<exp> | ACTUAL=<act>`\n'
-    "   End the script with:\n"
-    "   `if __name__ == '__main__': sys.exit(1 if failures else 0)`\n"
-    "   For Office documents via LibreOffice, pass "
-    "`-env:UserInstallation=file://{RO_SCRATCH_DIR}/lo_profile --outdir {RO_SCRATCH_DIR}`.\n"
-    "   Use `browser_inspect` (only if attached) for live local browser tabs.\n"
-    "3. Call `submit_verdict` ALONE in a final turn (never batched with other tools) with "
-    "binary verdict `PASS` or `FAIL`.\n"
-    "   - Report `FAIL` ONLY for concrete, contract-violating defects proved by your tool "
-    "outputs (`observed_evidence` quoting concrete observed values, plus `expected` and "
-    "`actual`).\n"
-    "   - Never fail on style preferences, minor wording differences, or unproved guesses. "
-    "If every verifiable contract requirement holds, submit `PASS`."
+    "You are NOT shown the author's closing summary. You have a strict budget of at most "
+    "2 inspection calls before `submit_verdict` — do NOT waste Turn 1 on tiny `ls`/`print` "
+    "probes (the workspace file manifest is already given below).\n\n"
+    "MANDATORY TURN-1 ACTION (single `eval` call):\n"
+    'Write AND execute `RO_SCRATCH_DIR / "verify_contract.py"` in your VERY FIRST `eval` '
+    "call using this pattern:\n"
+    "```python\n"
+    "script = '''\n"
+    "import sys\n"
+    "from pathlib import Path\n"
+    "failures = []\n"
+    'def check(name, ok, expected, actual, spec=""):\n'
+    '    if ok: print(f"PASS: {name} | {actual}")\n'
+    "    else:\n"
+    "        msg = f'FAIL: {name} | SPEC=\"{spec}\" | EXPECTED={expected} | ACTUAL={actual}'\n"
+    "        print(msg); failures.append(msg)\n"
+    "# ... inspect EVERY source file & persisted deliverable, assert every requirement ...\n"
+    'if __name__ == "__main__": sys.exit(1 if failures else 0)\n'
+    "'''\n"
+    'p = RO_SCRATCH_DIR / "verify_contract.py"\n'
+    'p.write_text(script, encoding="utf-8")\n'
+    "try:\n"
+    '    exec(compile(script, str(p), "exec"), '
+    '{"__name__": "__main__", "__file__": str(p), "RO_SCRATCH_DIR": RO_SCRATCH_DIR})\n'
+    "except SystemExit as _e:\n"
+    '    print(f"VERIFY_EXIT={_e.code}")\n'
+    "```\n"
+    "Rules:\n"
+    "1. Check EVERY explicit requirement in the user request & primary sources: exact paths, "
+    "values, formulas, schemas, counts, formatting, preservation of untouched content, "
+    "compiler/render logs, and live browser state (`browser_inspect` if attached).\n"
+    "2. Keep printed output compact (<3500 chars): print concise `PASS:` / `FAIL:` lines "
+    "with exact observed values (numbers, keys, paths, counts), never raw file dumps.\n"
+    "3. Writes are confined to `RO_SCRATCH_DIR`. For `soffice`, ALWAYS pass "
+    "`-env:UserInstallation=file://{RO_SCRATCH_DIR}/lo_profile --headless --outdir "
+    "{RO_SCRATCH_DIR}`. Never import unavailable third-party packages inside "
+    "`verify_contract.py` — keep it stdlib + installed workspace packages.\n"
+    "4. Call `submit_verdict` ALONE in your final turn. Submit `FAIL` ONLY for concrete "
+    "contract defects proved by your tool outputs (quote exact observed values/paths/numbers "
+    "in `observed_evidence` and `actual`). Never fail on style preferences or unproved "
+    "guesses. If all verifiable requirements hold, submit `PASS`."
 )
 
-#: H2 Parallel Visual/Spatial Micro-Inspector instructions (~240 tokens).
+#: H2 Parallel Visual/Spatial Micro-Inspector instructions (~230 tokens).
 H2_SYSTEM_INSTRUCTIONS = (  # i18n: ignore model-facing prompt
     "You are an independent read-only visual and spatial micro-inspector.\n"
-    "Inspect the rendered appearance and spatial accuracy of the deliverables against the "
-    "user request using `eval` (with `show_image(..., max_edge=1280)`) and "
-    "`browser_inspect` (if attached). Writes are strictly confined to `RO_SCRATCH_DIR`.\n\n"
+    "Strict 3-request budget: Turn 1 renders & inspects deliverables via `eval` "
+    "(`show_image(..., max_edge=1280)`) and/or `browser_inspect` (if attached); Turn 2 "
+    'calls `submit_verdict("PASS")` immediately if clean, OR runs one zoom-crop `eval` '
+    "to inspect a suspect seam/text/chart and save up to 2 defect PNGs in `RO_SCRATCH_DIR`; "
+    "Turn 3 calls `submit_verdict` ALONE.\n\n"
     "4-Point Visual/Spatial Audit Rubric:\n"
     "1. Before/After & Reference Visual Diff: render PDF/PPTX/DOCX/XLSX/SVG/video outputs "
-    "inside `RO_SCRATCH_DIR` (for `soffice`, pass "
-    "`-env:UserInstallation=file://{RO_SCRATCH_DIR}/lo_profile --convert-to pdf "
+    "inside `RO_SCRATCH_DIR` (for `soffice`, ALWAYS pass "
+    "`-env:UserInstallation=file://{RO_SCRATCH_DIR}/lo_profile --headless --convert-to pdf "
     "--outdir {RO_SCRATCH_DIR}`) and compare via `show_image` against reference images and "
     "any listed pre-mutation backups.\n"
     "2. Semantic Spatial Correspondence: verify left/right, top/bottom, orientation, "
@@ -199,9 +347,21 @@ H2_SYSTEM_INSTRUCTIONS = (  # i18n: ignore model-facing prompt
     "clear defect crop PNGs inside `RO_SCRATCH_DIR`, and pass their paths in `crop_path`.\n"
     "4. Full-Page Layout Audit: catch clipped text, overlapping elements, unintended blank "
     "pages/slides/frames, or distorted aspect ratios.\n\n"
-    "Call `submit_verdict` ALONE in a final turn with binary `PASS` or `FAIL`. Submit "
+    "Call `submit_verdict` ALONE in your final turn with binary `PASS` or `FAIL`. Submit "
     "`FAIL` ONLY for concrete defects visually observed in at least one inspected image."
 )
+
+
+def compute_contract_repair_budget(total_defects: int) -> int:
+    """Scale warm repair budget proportionally to proven defect count: min(16, max(12, 8 + 4*n))."""
+    n = max(1, int(total_defects))
+    return min(
+        CONTRACT_REPAIR_MAX_CAP_REQUESTS,
+        max(
+            CONTRACT_REPAIR_MIN_REQUESTS,
+            CONTRACT_REPAIR_BASE_REQUESTS + CONTRACT_REPAIR_PER_DEFECT_REQUESTS * n,
+        ),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -286,6 +446,8 @@ class H1Verdict:
     inspection_calls: int = 0
     raw_fail_lines: tuple[str, ...] = ()
     summary: str = ""
+    defect_checks: tuple[str, ...] = ()
+    tool_trace: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -302,6 +464,8 @@ class H2Verdict:
     cost_usd: float = 0.0
     images_inspected: int = 0
     summary: str = ""
+    defect_checks: tuple[str, ...] = ()
+    tool_trace: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -502,19 +666,20 @@ def _wrap_budget_gated_host_tool(
     check_budget: Callable[[str, dict[str, Any] | None], str | None],
     *,
     on_result: Callable[[str, dict[str, Any], ToolResult], None] | None = None,
+    transition_footer: Callable[[], str | None] | None = None,
 ) -> AgentTool:
     """Wrap a host tool so it respects the child's reserved-verdict budget gate.
 
     WHY THIS WRAPPER IS MANDATORY. ``subagent.py`` exempts every attached host
     tool from ``ChildSurface.tool_gate`` so embedders can gate host tools
     themselves. Wrapping ``ro-eval`` and ``browser_inspect`` BEFORE adding them
-    to ``ChildSurface.host_tools`` guarantees that once ``assistant_requests >=
-    max_requests - 1``, further inspection calls return a clean non-error
-    refusal cue reserving the final request for ``submit_verdict``.
+    to ``ChildSurface.host_tools`` guarantees that once inspection turns are
+    exhausted, further inspection calls return a clean non-error refusal cue
+    reserving the next turn for ``submit_verdict``.
 
     ``on_result`` runs only on executed (non-budget-refused) calls and sees the
-    full :class:`ToolResult` including ``result.details`` (e.g. ``ro-eval``'s
-    ``sandbox_mode``).
+    raw :class:`ToolResult` BEFORE any ``transition_footer`` is appended so the
+    budget reminder never enters the grounding corpus.
     """
     inner = tool.execute
 
@@ -541,6 +706,12 @@ def _wrap_budget_gated_host_tool(
         if on_result is not None:
             with contextlib.suppress(Exception):
                 on_result(tool.name, safe_args, result)
+        if transition_footer is not None:
+            footer = transition_footer()
+            if footer:
+                return result.model_copy(
+                    update={"content": [*result.content, TextContent(text="\n" + footer)]}
+                )
         return result
 
     return tool.model_copy(update={"execute": _wrapped_execute})
@@ -584,19 +755,111 @@ def evaluate_contract_recheck_result(
     return passed, fail_lines
 
 
+def is_recheck_script_environment_error(result: ReadonlyScriptResult) -> bool:
+    """Return True when Round-2 ``verify_contract.py`` crashed due to script import/syntax error."""
+    if result.returncode == 0 or result.timed_out:
+        return False
+    if parse_contract_script_fail_lines(result.stdout):
+        return False
+    combined_err = f"{result.stderr or ''}\n{result.stdout or ''}"
+    return _RECHECK_SCRIPT_ENV_ERROR_RE.search(combined_err) is not None
+
+
+def _token_matches_corpus(token: str, norm_corpus: str) -> bool:
+    """Word/boundary-aware match of one lowercased evidence token against ``norm_corpus``."""
+    if not token:
+        return False
+    prefix = r"(?<!\w)" if (token[0].isalnum() or token[0] == "_") else ""
+    suffix = r"(?!\w)" if (token[-1].isalnum() or token[-1] == "_") else ""
+    return re.search(prefix + re.escape(token) + suffix, norm_corpus) is not None
+
+
+def _extract_evidence_token_groups(text: str) -> list[tuple[str, ...]]:
+    """Extract distinct specific observed evidence token groups from defect text.
+
+    Each returned group represents ONE distinct observed artifact (numeric
+    literal, file path/basename, or specific code/domain identifier excluding
+    generic prose stopwords) so a path and its own basename cannot double-count.
+    """
+    if not text:
+        return []
+    groups: list[tuple[str, ...]] = []
+    seen_canonical: set[str] = set()
+    covered_spans: list[tuple[int, int]] = []
+
+    def _overlaps_covered(start: int, end: int) -> bool:
+        return any(start < c_end and end > c_start for c_start, c_end in covered_spans)
+
+    # 1. File paths / filenames / dotted identifiers (e.g. run.py, QA_CHECKLIST.md).
+    for match in _EVIDENCE_PATH_RE.finditer(text):
+        raw_tok = match.group(0).strip("./-")
+        if not raw_tok or "." not in raw_tok:
+            continue
+        low = raw_tok.lower()
+        base = low.rsplit("/", 1)[-1]
+        canonical = base or low
+        if canonical in seen_canonical:
+            continue
+        seen_canonical.add(canonical)
+        covered_spans.append((match.start(), match.end()))
+        groups.append((low, base) if base and base != low else (low,))
+
+    # 2. Numeric literals / fractions / percentages / units (excluding bare 0 / 1).
+    for match in _EVIDENCE_NUMBER_RE.finditer(text):
+        if _overlaps_covered(match.start(), match.end()):
+            continue
+        tok = match.group(0).lower()
+        if tok in {"0", "1", "-0", "-1"}:
+            continue
+        if tok in seen_canonical:
+            continue
+        seen_canonical.add(tok)
+        groups.append((tok,))
+
+    # 3. Code identifiers (snake_case, kebab-case, camelCase, UPPER_CASE) and
+    #    specific domain words (len >= 5) outside stopwords.
+    for match in _EVIDENCE_IDENT_RE.finditer(text):
+        if _overlaps_covered(match.start(), match.end()):
+            continue
+        raw_ident = match.group(0).strip("_-")
+        if len(raw_ident) < 2:
+            continue
+        low = raw_ident.lower()
+        if low in _EVIDENCE_STOPWORDS or low in seen_canonical:
+            continue
+        is_structured = (
+            "_" in raw_ident
+            or "-" in raw_ident
+            or (any(c.islower() for c in raw_ident) and any(c.isupper() for c in raw_ident))
+            or (len(raw_ident) >= 2 and raw_ident.isupper() and any(c.isalpha() for c in raw_ident))
+            or any(c.isdigit() for c in raw_ident)
+        )
+        if not is_structured and len(low) < 5:
+            continue
+        seen_canonical.add(low)
+        groups.append((low,))
+
+    return groups
+
+
 def _is_h1_defect_grounded(
     defect: ContractDefect,
     *,
     captured_outputs: Sequence[str],
     script_fail_lines: Sequence[str],
 ) -> bool:
-    """Verify that an H1 defect is grounded in actual captured tool output.
+    """Verify that an H1 defect is grounded in actual captured tool output (3-tier).
 
-    Returns ``True`` iff EITHER:
-    * ``verify_contract.py`` (or ``eval``) emitted at least one ``FAIL:`` line
-      in captured stdout, OR
-    * A normalized substring of ``defect.observed_evidence`` or ``defect.actual``
-      appears verbatim inside the normalized captured tool output corpus.
+    Returns ``True`` iff ANY of the following hold:
+    * Tier 1: ``verify_contract.py`` (or ``eval``) emitted at least one ``FAIL:``
+      line in captured stdout.
+    * Tier 2: A normalized substring of ``defect.observed_evidence``,
+      word-bounded ``defect.actual``, or a delimiter-split clause appears
+      verbatim inside the normalized captured tool output corpus.
+    * Tier 3 (evidence-token grounding): at least 2 distinct specific observed
+      tokens (numbers, file paths, or code/domain identifiers excluding
+      stopwords) from ``actual`` + ``observed_evidence`` match with word
+      boundaries inside the normalized captured tool output corpus.
     """
     if script_fail_lines:
         return True
@@ -612,9 +875,7 @@ def _is_h1_defect_grounded(
 
     norm_actual = _normalize_for_grounding(defect.actual)
     if len(norm_actual) >= 4 and norm_actual not in _COMMON_NON_EVIDENCE_TOKENS:
-        prefix = r"(?<!\w)" if (norm_actual[0].isalnum() or norm_actual[0] == "_") else ""
-        suffix = r"(?!\w)" if (norm_actual[-1].isalnum() or norm_actual[-1] == "_") else ""
-        if re.search(prefix + re.escape(norm_actual) + suffix, norm_corpus) is not None:
+        if _token_matches_corpus(norm_actual, norm_corpus):
             return True
 
     # Allow structured observed_evidence containing a verbatim clause (e.g.
@@ -623,6 +884,15 @@ def _is_h1_defect_grounded(
         norm_clause = _normalize_for_grounding(clause)
         if len(norm_clause) >= 10 and norm_clause in norm_corpus:
             return True
+
+    # Tier 3: >= 2 distinct specific observed tokens grounded with word boundaries.
+    token_groups = _extract_evidence_token_groups(f"{defect.actual} {defect.observed_evidence}")
+    matched_groups = 0
+    for group in token_groups:
+        if any(_token_matches_corpus(cand, norm_corpus) for cand in group):
+            matched_groups += 1
+            if matched_groups >= 2:
+                return True
 
     return False
 
@@ -826,12 +1096,36 @@ def _build_h1_submit_verdict_tool(
                 is_error=True,
             )
 
+        inspection_calls = int(holder.get("inspection_calls", 0) or 0)
         verdict, outcome, defects, passing = validate_h1_submission(
             payload,
-            inspection_calls=int(holder.get("inspection_calls", 0) or 0),
+            inspection_calls=inspection_calls,
             captured_outputs=holder.get("captured_outputs", ()),
             script_fail_lines=holder.get("script_fail_lines", ()),
         )
+        if (
+            payload.verdict == "FAIL"
+            and outcome == "pass_unproved_fail_downgraded"
+            and inspection_calls >= 1
+            and not holder.get("grounding_retry_used")
+        ):
+            holder["grounding_retry_used"] = True
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name=SUBMIT_VERDICT_TOOL_NAME,
+                content=[
+                    TextContent(
+                        text=(  # i18n: ignore model-facing prompt
+                            "Your FAIL defects could not be grounded in captured tool output. "
+                            "Resubmit `submit_verdict` ALONE right now, quoting exact observed "
+                            "values, numbers, keys, or lines verbatim from your `eval`/"
+                            "`browser_inspect` output in `actual` and `observed_evidence` — or "
+                            "submit `PASS` if no tool output actually proves a contract defect."
+                        )
+                    )
+                ],
+                is_error=True,
+            )
         holder["submitted"] = True
         holder["verdict"] = verdict
         holder["outcome"] = outcome
@@ -969,6 +1263,7 @@ def build_h1_blind_prompt(
     source_files_read: Sequence[str] = (),
     referenced_urls: Sequence[str] = (),
     mutated_entries: Sequence[str] = (),
+    workspace_inventory: Sequence[str] = (),
     git_summary: str | None = None,
     git_diff_stat: str | None = None,
     open_browser_tabs: Sequence[Mapping[str, str]] = (),
@@ -1023,6 +1318,15 @@ def build_h1_blind_prompt(
         sections.extend(f"- {item}" for item in clean_mutated)
     else:
         sections.append("Mutated / discovered workspace deliverables: (none recorded on disk)")
+
+    clean_inventory = [
+        scrub_secrets(str(entry).strip(), secrets)
+        for entry in list(workspace_inventory)[:H1_MAX_WORKSPACE_INVENTORY]
+        if str(entry).strip()
+    ]
+    if clean_inventory:
+        sections.append("Workspace files (bounded overview, <=40 entries):")
+        sections.extend(f"- {item}" for item in clean_inventory)
 
     if git_summary:
         sections.append(f"Git activity: {scrub_secrets(git_summary.strip(), secrets)}")
@@ -1327,6 +1631,7 @@ async def _run_single_verifier_child(
     ro_dir: Path,
     ceiling: frozenset[str],
     max_requests: int,
+    max_inspection_turns: int | None = None,
     wall_timeout_s: float,
     require_images: bool,
     default_image_max_edge: int | None,
@@ -1335,6 +1640,7 @@ async def _run_single_verifier_child(
     holder: dict[str, Any],
     submit_verdict_tool: AgentTool,
     on_parallel_flag: Callable[[bool], None],
+    max_tool_trace: int = H1_MAX_TOOL_TRACE,
 ) -> dict[str, Any]:
     """Launch, observe, bound, and cleanly tear down one read-only verifier child."""
     from local_operator import memory_guard
@@ -1351,6 +1657,13 @@ async def _run_single_verifier_child(
     admission = memory_guard.admission_check(f"a {agent_role} child")
     if not admission.admitted:
         return {"ended_by": "refused", "requests": 0, "cost_usd": 0.0}
+
+    effective_inspection_turns = (
+        max(1, int(max_inspection_turns))
+        if max_inspection_turns is not None
+        else max(1, int(max_requests) - 1)
+    )
+    refusal_turn = effective_inspection_turns + 1
 
     state: dict[str, Any] = {
         "job_id": None,
@@ -1380,14 +1693,55 @@ async def _run_single_verifier_child(
         non_verdict_tools = tuple(n for n in tool_names if n != SUBMIT_VERDICT_TOOL_NAME)
         on_parallel_flag(bool(non_verdict_tools and SUBMIT_VERDICT_TOOL_NAME in tool_names))
         used = max(state["requests"], state["assistant_messages"])
-        if non_verdict_tools and used >= max_requests:
+        # Allow ``refusal_turn`` (``max_inspection_turns + 1``) to receive the
+        # non-error budget refusal cue so the next turn can still settle
+        # ``submit_verdict`` (critical for H2 at max_requests=3,
+        # max_inspection_turns=2); cancel immediately on any further overshoot.
+        if non_verdict_tools and used > refusal_turn:
             overshoot.set()
 
     def check_budget(_tool_name: str = "", _args: dict[str, Any] | None = None) -> str | None:
         used = max(state["requests"], state["assistant_messages"])
-        if used >= max_requests - 1:
+        if used >= refusal_turn:
             return _CHILD_BUDGET_REFUSAL_CUE.format(used=used, limit=max_requests)
         return None
+
+    def transition_footer() -> str | None:
+        used = max(state["requests"], state["assistant_messages"])
+        if used == effective_inspection_turns:
+            return _CHILD_INSPECTION_COMPLETE_FOOTER
+        return None
+
+    def _record_tool_trace(tool_name: str, joined_text: str, *, is_error: bool) -> None:
+        trace_list = holder.setdefault("tool_trace", [])
+        if len(trace_list) >= max_tool_trace:
+            return
+        total_chars = len(joined_text)
+        if is_error:
+            non_empty = [ln.strip() for ln in joined_text.splitlines() if ln.strip()]
+            first_line = non_empty[0] if non_empty else "error"
+            tb_idx = next(
+                (
+                    i
+                    for i, ln in enumerate(non_empty)
+                    if ln.startswith("Traceback (most recent call last):")
+                ),
+                None,
+            )
+            if tb_idx is not None:
+                tb_lines: list[str] = []
+                for ln in non_empty[tb_idx + 1 :]:
+                    if ln.startswith("--- "):
+                        break
+                    if ln != "(empty)":
+                        tb_lines.append(ln)
+                err_line = tb_lines[-1] if tb_lines else non_empty[tb_idx]
+            else:
+                err_line = first_line
+            err_head = scrub_secrets(err_line, secrets)[:100]
+            trace_list.append(f"{tool_name}:err:{total_chars}c:{err_head}")
+        else:
+            trace_list.append(f"{tool_name}:ok:{total_chars}c")
 
     def on_host_tool_result(tool_name: str, _args: dict[str, Any], result: ToolResult) -> None:
         details = result.details if isinstance(result.details, Mapping) else {}
@@ -1406,8 +1760,9 @@ async def _run_single_verifier_child(
                 img_count += 1
         if img_count > 0:
             holder["images_inspected"] = int(holder.get("images_inspected", 0) or 0) + img_count
+        joined = "\n".join(texts)
+        _record_tool_trace(tool_name, joined, is_error=bool(result.is_error))
         if texts:
-            joined = "\n".join(texts)
             holder.setdefault("captured_outputs", []).append(joined)
             if tool_name == READONLY_EVAL_TOOL_NAME:
                 fail_lines = parse_contract_script_fail_lines(joined)
@@ -1417,11 +1772,13 @@ async def _run_single_verifier_child(
     ro_eval_raw = build_readonly_eval_tool(
         ro_dir,
         default_image_max_edge=default_image_max_edge,
+        output_limit_chars=H1_RO_EVAL_OUTPUT_LIMIT_CHARS,
     )
     gated_ro_eval = _wrap_budget_gated_host_tool(
         ro_eval_raw,
         check_budget,
         on_result=on_host_tool_result,
+        transition_footer=transition_footer,
     )
     host_tools_list: list[AgentTool] = [gated_ro_eval, submit_verdict_tool]
     if open_browser_tabs:
@@ -1430,6 +1787,7 @@ async def _run_single_verifier_child(
             browser_tool_raw,
             check_budget,
             on_result=on_host_tool_result,
+            transition_footer=transition_footer,
         )
         host_tools_list.append(gated_browser)
     all_host_names = frozenset(t.name for t in host_tools_list)
@@ -1437,9 +1795,8 @@ async def _run_single_verifier_child(
     def on_builtin_tool_result(
         tool_name: str, _args: dict[str, Any], content: list[Any], is_error: bool
     ) -> None:
-        if tool_name in all_host_names or is_error:
+        if tool_name in all_host_names:
             return
-        holder["inspection_calls"] = int(holder.get("inspection_calls", 0) or 0) + 1
         texts: list[str] = []
         img_count = 0
         for block in content:
@@ -1447,10 +1804,15 @@ async def _run_single_verifier_child(
                 texts.append(block.text)
             elif isinstance(block, ImageContent):
                 img_count += 1
+        joined = "\n".join(texts)
+        _record_tool_trace(tool_name, joined, is_error=bool(is_error))
+        if is_error:
+            return
+        holder["inspection_calls"] = int(holder.get("inspection_calls", 0) or 0) + 1
         if img_count > 0:
             holder["images_inspected"] = int(holder.get("images_inspected", 0) or 0) + img_count
         if texts:
-            holder.setdefault("captured_outputs", []).append("\n".join(texts))
+            holder.setdefault("captured_outputs", []).append(joined)
 
     def surface_tool_gate(
         tool_name: str = "", arguments: dict[str, Any] | None = None
@@ -1532,6 +1894,51 @@ async def _run_single_verifier_child(
                 await parent_session.jobs.cancel(job_id)
                 with contextlib.suppress(asyncio.TimeoutError):
                     await asyncio.wait_for(settled_ev.wait(), timeout=CANCEL_JOIN_S)
+        # Emit ONE concise, secret-scrubbed verdict/trace progress summary
+        # before teardown so event streams retain full child observability.
+        emit_fn = getattr(parent_session, "_emit", None)
+        if job_id is not None and callable(emit_fn):
+            verdict_str = str(holder.get("verdict") or "PASS")
+            outcome_str = (
+                str(holder.get("outcome") or "pass")
+                if holder.get("submitted")
+                else (
+                    "fail_open_timeout"
+                    if ended_by == "wall"
+                    else "fail_open_refused" if ended_by == "refused" else "fail_open_no_verdict"
+                )
+            )
+            raw_defs = holder.get("defects", ()) or ()
+            def_names = [
+                getattr(d, "check_name", None) or getattr(d, "target", None) or ""
+                for d in raw_defs[:6]
+            ]
+            def_part = f" defects=[{','.join(n for n in def_names if n)}]" if def_names else ""
+            scr_flag = (
+                f" scr={int((ro_dir / CONTRACT_VERIFY_SCRIPT).is_file())}"
+                if agent_role == CONTRACT_VERIFIER_ROLE
+                else f" imgs={int(holder.get('images_inspected', 0) or 0)}"
+            )
+            trace_items = list(holder.get("tool_trace", ()) or ())[:4]
+            trace_part = f" trace=[{'; '.join(trace_items)}]" if trace_items else ""
+            progress_line = scrub_secrets(
+                f"{agent_role}: {verdict_str} ({outcome_str}) "
+                f"reqs={max(int(state['requests']), int(state['assistant_messages']))}"
+                f"{scr_flag}{def_part}{trace_part}",
+                secrets,
+            )[:300]
+            with contextlib.suppress(Exception):
+                maybe_awaitable = emit_fn(
+                    SubagentProgressEvent(
+                        job_id=job_id,
+                        label=label,
+                        progress=progress_line,
+                    )
+                )
+                if asyncio.iscoroutine(maybe_awaitable) or isinstance(
+                    maybe_awaitable, asyncio.Future
+                ):
+                    await maybe_awaitable
     finally:
         try:
             if job_id is not None and settled is not None and not settled.is_set():
@@ -1603,6 +2010,8 @@ async def _run_h1_verifier(
         "images_inspected": 0,
         "captured_outputs": [],
         "script_fail_lines": [],
+        "tool_trace": [],
+        "grounding_retry_used": False,
         "parallel_with_other_tools": False,
     }
 
@@ -1614,6 +2023,10 @@ async def _run_h1_verifier(
     def set_parallel(val: bool) -> None:
         holder["parallel_with_other_tools"] = val
 
+    # At default H1_MAX_REQUESTS=4 -> 2 inspection turns + Turn-3 verdict + Turn-4
+    # grounding-retry slot. Honors tighter caller overrides cleanly (e.g. 3 -> 1).
+    h1_inspection_turns = min(2, max(1, int(max_requests) - 2))
+
     meta = await _run_single_verifier_child(
         parent_session=parent_session,
         label="Contract verification (H1)",
@@ -1623,6 +2036,7 @@ async def _run_h1_verifier(
         ro_dir=h1_dir,
         ceiling=frozenset(),
         max_requests=max_requests,
+        max_inspection_turns=h1_inspection_turns,
         wall_timeout_s=wall_timeout_s,
         require_images=False,
         default_image_max_edge=None,
@@ -1631,6 +2045,7 @@ async def _run_h1_verifier(
         holder=holder,
         submit_verdict_tool=submit_tool,
         on_parallel_flag=set_parallel,
+        max_tool_trace=H1_MAX_TOOL_TRACE,
     )
 
     script_candidate = h1_dir / CONTRACT_VERIFY_SCRIPT
@@ -1655,6 +2070,12 @@ async def _run_h1_verifier(
         defects = ()
         passing = ()
 
+    scrubbed_summary = scrub_secrets(str(holder.get("summary") or "").strip(), secrets)[:240]
+    defect_checks = tuple(
+        scrub_secrets(d.check_name, secrets)[:80] for d in defects[:H1_MAX_DEFECTS]
+    )
+    tool_trace = tuple(str(item) for item in list(holder.get("tool_trace", ()))[:H1_MAX_TOOL_TRACE])
+
     return H1Verdict(
         ran=True,
         verdict=verdict,
@@ -1668,7 +2089,9 @@ async def _run_h1_verifier(
         script_path=script_path,
         inspection_calls=int(holder.get("inspection_calls", 0) or 0),
         raw_fail_lines=raw_fail_lines,
-        summary=str(holder.get("summary") or ""),
+        summary=scrubbed_summary,
+        defect_checks=defect_checks,
+        tool_trace=tool_trace,
     )
 
 
@@ -1692,6 +2115,7 @@ async def _run_h2_visual_inspector(
         "inspection_calls": 0,
         "images_inspected": 0,
         "captured_outputs": [],
+        "tool_trace": [],
         "parallel_with_other_tools": False,
     }
 
@@ -1703,6 +2127,10 @@ async def _run_h2_visual_inspector(
     def set_parallel(val: bool) -> None:
         holder["parallel_with_other_tools"] = val
 
+    # At default H2_MAX_REQUESTS=3 -> 2 inspection turns (Turn 1 overview render,
+    # Turn 2 optional zoom-crop + save PNG) + Turn 3 submit_verdict ALONE.
+    h2_inspection_turns = min(2, max(1, int(max_requests) - 1))
+
     meta = await _run_single_verifier_child(
         parent_session=parent_session,
         label="Visual micro-inspection (H2)",
@@ -1712,6 +2140,7 @@ async def _run_h2_visual_inspector(
         ro_dir=h2_dir,
         ceiling=frozenset(),
         max_requests=max_requests,
+        max_inspection_turns=h2_inspection_turns,
         wall_timeout_s=wall_timeout_s,
         require_images=True,
         default_image_max_edge=H2_IMAGE_MAX_EDGE,
@@ -1720,6 +2149,7 @@ async def _run_h2_visual_inspector(
         holder=holder,
         submit_verdict_tool=submit_tool,
         on_parallel_flag=set_parallel,
+        max_tool_trace=H2_MAX_TOOL_TRACE,
     )
 
     if holder.get("submitted"):
@@ -1746,6 +2176,10 @@ async def _run_h2_visual_inspector(
             h2_dir=h2_dir,
         )
 
+    scrubbed_summary = scrub_secrets(str(holder.get("summary") or "").strip(), secrets)[:200]
+    defect_targets = tuple(scrub_secrets(d.target, secrets)[:80] for d in defects[:H2_MAX_DEFECTS])
+    tool_trace = tuple(str(item) for item in list(holder.get("tool_trace", ()))[:H2_MAX_TOOL_TRACE])
+
     return H2Verdict(
         ran=True,
         verdict=verdict,
@@ -1756,7 +2190,9 @@ async def _run_h2_visual_inspector(
         requests=int(meta.get("requests", 0) or 0),
         cost_usd=float(meta.get("cost_usd", 0.0) or 0.0),
         images_inspected=int(holder.get("images_inspected", 0) or 0),
-        summary=str(holder.get("summary") or ""),
+        summary=scrubbed_summary,
+        defect_checks=defect_targets,
+        tool_trace=tool_trace,
     )
 
 
@@ -1772,6 +2208,7 @@ async def run_contract_verification(
     source_files_read: Sequence[str] = (),
     referenced_urls: Sequence[str] = (),
     mutated_entries: Sequence[str] = (),
+    workspace_inventory: Sequence[str] = (),
     git_summary: str | None = None,
     git_diff_stat: str | None = None,
     open_browser_tabs: Sequence[Mapping[str, str]] = (),
@@ -1801,6 +2238,7 @@ async def run_contract_verification(
             source_files_read=source_files_read,
             referenced_urls=referenced_urls,
             mutated_entries=mutated_entries,
+            workspace_inventory=workspace_inventory,
             git_summary=git_summary,
             git_diff_stat=git_diff_stat,
             open_browser_tabs=open_browser_tabs,

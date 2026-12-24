@@ -74,7 +74,7 @@ GATES = [
     Gate("contract-verify-repair", 12, (("write", "notes.txt"), *_READS)),
     Gate(
         "skipped-verification-gate",
-        5,
+        6,
         (("write", "notes.txt"),),
         draft="No tickets were booked, and no payment was submitted.",
     ),

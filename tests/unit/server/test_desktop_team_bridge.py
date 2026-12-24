@@ -1040,7 +1040,7 @@ async def test_status_reports_transfer_signin_readiness_from_the_fresh_receipt(a
     client, _root, discipline = api
     base = "https://api.radienthq.com/v1"
     owner = OwnerSnapshot(7, "acc_1", "tnt_1", "bep_1", base, 1)
-    monkeypatch.setattr(trust, "RELEASE_ROOT_PK", b"\x01" * 32)
+    monkeypatch.setattr(trust, "RELEASE_ROOT_PKS", (b"\x01" * 32,))
     monkeypatch.setattr(
         tw, "BRIDGE_PIN", tw.BridgePin("synthetic", base, "bridge", b"\x02" * 32, 0, 2**40)
     )
