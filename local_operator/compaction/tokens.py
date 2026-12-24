@@ -1189,6 +1189,11 @@ def _compute_message_wire_bytes(message: Message, *, utf8_text: bool) -> int:
 def _message_wire_bytes(message: Message, *, utf8_text: bool) -> int:
     """Cached :func:`_compute_message_wire_bytes` for the exact message object."""
     cacheable = message.role != "assistant" or _is_settled(message)
+    if not cacheable:
+        # Same rule as estimate_tokens: a provisional assistant neither reads
+        # nor writes the cache, so a settled->provisional transition cannot
+        # serve its old final size.
+        return _compute_message_wire_bytes(message, utf8_text=utf8_text)
     key = (message.id, utf8_text)
     with _CACHE_LOCK:
         generation = _WIRE_BYTES_GENERATION
@@ -1199,13 +1204,12 @@ def _message_wire_bytes(message: Message, *, utf8_text: bool) -> int:
                 _WIRE_BYTES_CACHE.move_to_end(key)
                 return cached
     total = _compute_message_wire_bytes(message, utf8_text=utf8_text)
-    if cacheable:
-        with _CACHE_LOCK:
-            if generation == _WIRE_BYTES_GENERATION:
-                _WIRE_BYTES_CACHE[key] = (weakref.ref(message), total)
-                _WIRE_BYTES_CACHE.move_to_end(key)
-                while len(_WIRE_BYTES_CACHE) > _WIRE_BYTES_CACHE_MAX:
-                    _WIRE_BYTES_CACHE.popitem(last=False)
+    with _CACHE_LOCK:
+        if generation == _WIRE_BYTES_GENERATION:
+            _WIRE_BYTES_CACHE[key] = (weakref.ref(message), total)
+            _WIRE_BYTES_CACHE.move_to_end(key)
+            while len(_WIRE_BYTES_CACHE) > _WIRE_BYTES_CACHE_MAX:
+                _WIRE_BYTES_CACHE.popitem(last=False)
     return total
 
 

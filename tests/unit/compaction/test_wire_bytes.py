@@ -1302,3 +1302,29 @@ def test_wire_bytes_memo_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
         assert len(tokens_module._WIRE_BYTES_CACHE) == 4
     finally:
         tokens_module.clear_estimate_cache()
+
+
+def test_wire_bytes_memo_skips_the_lookup_for_a_provisional_assistant(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A settled->provisional transition must not serve the old final size."""
+    from local_operator.compaction import tokens as tokens_module
+    from local_operator.harness.types import Usage
+
+    tokens_module.clear_estimate_cache()
+    assistant = Message(
+        role="assistant",
+        content=[TextContent(text="x" * 11)],
+        id="wire-memo-settled-to-streaming",
+        stop_reason="stop",
+        usage=Usage(input_tokens=1, output_tokens=1),
+    )
+    try:
+        assert estimate_wire_bytes([assistant]) == 11
+
+        assistant.usage = None
+        assistant.stop_reason = None
+        assistant.content = [TextContent(text="y" * 870)]
+        assert estimate_wire_bytes([assistant]) == 870
+    finally:
+        tokens_module.clear_estimate_cache()

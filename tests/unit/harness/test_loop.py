@@ -7420,6 +7420,37 @@ async def test_one_producers_work_does_not_hide_anothers_runaway() -> None:
 # --- final-response output contract -----------------------------------------
 
 
+@pytest.mark.asyncio
+async def test_attaching_cited_photos_invalidates_the_wire_byte_memo(monkeypatch) -> None:
+    """A photo appended after an await must not leave the pre-photo size cached."""
+    from local_operator.compaction import tokens as tokens_module
+    from local_operator.compaction.tokens import estimate_wire_bytes
+    from local_operator.harness import source_photos
+
+    tokens_module.clear_estimate_cache()
+    assistant = Message(
+        role="assistant",
+        content=[TextContent(text="see the note")],
+        id="wire-memo-photo-attach",
+        stop_reason="stop",
+        usage=Usage(input_tokens=1, output_tokens=1),
+    )
+    before = estimate_wire_bytes([assistant])
+    monkeypatch.setattr(
+        source_photos, "cited_photos", lambda text, candidates: [TextContent(text="p" * 700)]
+    )
+    try:
+        verdict = await loop_module._attach_cited_photos(
+            assistant, assistant, {"photo": object()}, None
+        )
+        assert verdict is None
+        after = estimate_wire_bytes([assistant])
+        assert after > before
+        assert after == tokens_module._compute_message_wire_bytes(assistant, utf8_text=False)
+    finally:
+        tokens_module.clear_estimate_cache()
+
+
 def _good_reply(text: str = '{"ok": true}') -> list[StreamEvent]:
     return [StreamTextDelta(delta=text), StreamEndEvent(stop_reason="stop")]
 
