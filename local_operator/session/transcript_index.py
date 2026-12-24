@@ -132,6 +132,7 @@ import time
 import zlib
 from bisect import bisect_left, bisect_right
 from collections import OrderedDict
+from collections.abc import Mapping
 from contextlib import contextmanager
 from copy import copy as _shallow_copy
 from dataclasses import dataclass, field, replace
@@ -158,6 +159,16 @@ from local_operator.session.condensed_projection import (
     paints_something,
     project_run,
     tool_op,
+)
+from local_operator.session.row_table import (
+    CODE_COMPACTION,
+    CODE_PRUNE,
+    FLAG_GLOBAL_UNKNOWN,
+    FLAG_OPAQUE_CAUSAL,
+    FactsById,
+    FactTable,
+    JournalRanges,
+    RowTable,
 )
 from local_operator.session.runtime.engagement import TRANSCRIPT_FILENAME
 
@@ -715,36 +726,82 @@ class ScanState:
             return None
 
 
-@dataclass
 class SourceProjectionViews:
-    """Body-free inverse views, rebuilt ONCE with this same index, never per read."""
+    """Body-free inverse views, built ONCE with this index, never per read.
 
-    by_id: dict[str, dict[str, Any]] = field(default_factory=dict)
-    duplicates: set[str] = field(default_factory=set)
-    prunes: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
-    owners: dict[str, list[str]] = field(default_factory=dict)
-    results: dict[str, list[str]] = field(default_factory=dict)
-    compactions: list[dict[str, Any]] = field(default_factory=list)
-    compaction_seqs: list[int] = field(default_factory=list)
-    prune_seqs: dict[str, list[int]] = field(default_factory=dict)
-    preserved_sets: dict[int, frozenset[str]] = field(default_factory=dict)
-    opaque_causal_seqs: list[int] = field(default_factory=list)
-    global_unknown_seqs: list[int] = field(default_factory=list)
-    unknown_identity_seqs: list[int] = field(default_factory=list)
-    origins_complete: bool = False
+    Sits on the index's :class:`RowTable`: ``by_id`` maps an id to its last
+    ordinal and builds the fact dict on demand, and ``owners`` / ``results`` are
+    derived from the table's sparse call maps the first time a reader asks for
+    them. The old fields stored one dict per row (the whole facts table) plus two
+    dict-of-lists built for every append even when no reader needed them; this
+    keeps only the ordinals and the few prune/compaction facts.
+    """
+
+    def __init__(self, rows: Any = None) -> None:
+        if rows is None:
+            rows = RowTable.empty()
+        self._rows = rows
+        self._ordinals: dict[str, int] = {}
+        self.by_id = FactsById(rows, self._ordinals)
+        self.duplicates: set[str] = set()
+        self.prunes: dict[str, list[dict[str, Any]]] = {}
+        self.prune_seqs: dict[str, list[int]] = {}
+        self.compactions: list[dict[str, Any]] = []
+        self.compaction_seqs: list[int] = []
+        self.preserved_sets: dict[int, frozenset[str]] = {}
+        self.opaque_causal_seqs: list[int] = []
+        self.global_unknown_seqs: list[int] = []
+        self.unknown_identity_seqs: list[int] = []
+        self.origins_complete = False
+        self._owners: dict[str, list[str]] | None = None
+        self._results: dict[str, list[str]] | None = None
 
     @classmethod
-    def build(cls, facts: list[dict[str, Any]]) -> "SourceProjectionViews":
-        out = cls()
-        for fact in facts:
-            out._add_fact(fact, cow_lists=None)
+    def build(cls, facts: Any) -> "SourceProjectionViews":
+        rows = facts.rows if isinstance(facts, FactTable) else facts
+        out = cls(rows)
+        out._fill_from(0)
         return out
+
+    def _fill_from(self, start: int) -> None:
+        """Fold every row from ``start`` into the inverse maps (columns first)."""
+        rows = self._rows
+        ordinals = self._ordinals
+        extra = rows.extra
+        for seq in range(start, rows.n):
+            if seq in extra:
+                self._add_fact(rows.fact(seq), None)
+                continue
+            id_ = rows.ids[seq]
+            if id_ in ordinals:
+                self.duplicates.add(id_)
+            ordinals[id_] = seq
+            if not id_:
+                self.unknown_identity_seqs.append(seq)
+            mask = rows.flags[seq]
+            if mask & FLAG_GLOBAL_UNKNOWN:
+                self.global_unknown_seqs.append(seq)
+            if mask & FLAG_OPAQUE_CAUSAL:
+                self.opaque_causal_seqs.append(seq)
+            target = rows.prunes.get(seq)
+            # Same rule as ``_add_fact``: a prune_target counts only on a row the
+            # validator classifies as ``prune``. A validator-accepted document may
+            # carry the key on another class; cold build and incremental append
+            # must agree on it.
+            if target is not None and rows.classes[seq] == CODE_PRUNE:
+                self.prunes.setdefault(target, []).append(rows.fact(seq))
+                self.prune_seqs.setdefault(target, []).append(seq)
+            if rows.classes[seq] == CODE_COMPACTION:
+                fact = rows.fact(seq)
+                self.compactions.append(fact)
+                self.compaction_seqs.append(seq)
+                self.preserved_sets[seq] = frozenset(fact.get("preserved_candidate_ids", []))
 
     def _add_fact(self, fact: dict[str, Any], cow_lists: set[tuple[str, str]] | None) -> None:
         id_, seq = fact["id"], fact["seq"]
-        if id_ in self.by_id:
+        if id_ in self._ordinals:
             self.duplicates.add(id_)
-        self.by_id[id_] = fact
+        self._ordinals[id_] = seq
         if not id_:
             self.unknown_identity_seqs.append(seq)
         flags = fact.get("flags", [])
@@ -752,21 +809,6 @@ class SourceProjectionViews:
             self.global_unknown_seqs.append(seq)
         if "opaque_causal" in flags:
             self.opaque_causal_seqs.append(seq)
-        for call in fact.get("call_ids", []):
-            if cow_lists is not None and ("owners", call) not in cow_lists and call in self.owners:
-                self.owners[call] = list(self.owners[call])
-                cow_lists.add(("owners", call))
-            self.owners.setdefault(call, []).append(id_)
-        result_call = fact.get("result_call_id")
-        if result_call:
-            if (
-                cow_lists is not None
-                and ("results", result_call) not in cow_lists
-                and result_call in self.results
-            ):
-                self.results[result_call] = list(self.results[result_call])
-                cow_lists.add(("results", result_call))
-            self.results.setdefault(result_call, []).append(id_)
         if fact["source_class"] == "prune" and fact.get("prune_target"):
             target = fact["prune_target"]
             if (
@@ -784,56 +826,120 @@ class SourceProjectionViews:
             self.compaction_seqs.append(seq)
             self.preserved_sets[seq] = frozenset(fact.get("preserved_candidate_ids", []))
 
-    def extend_append_only(
-        self, new_facts: list[dict[str, Any]], *, origins_complete: bool
-    ) -> "SourceProjectionViews":
-        """Copy-on-write O(len(new_facts)) extension over an append-only suffix.
+    @property
+    def owners(self) -> dict[str, list[str]]:
+        """``call_id -> owning row ids``; derived from the table on first use."""
+        if self._owners is None:
+            rows = self._rows
+            out: dict[str, list[str]] = {}
+            if rows.extra:
+                for seq in range(rows.n):
+                    fact = rows.fact(seq)
+                    for call in fact.get("call_ids", []):
+                        out.setdefault(call, []).append(fact["id"])
+            else:
+                for seq, calls in rows.call_ids.items():
+                    row_id = rows.ids[seq]
+                    for call in calls:
+                        out.setdefault(call, []).append(row_id)
+            self._owners = out
+        return self._owners
 
-        Avoids re-walking 191k+ fact dicts during incremental refreshes while
-        keeping ``self`` untouched for concurrent readers and keeping
-        ``source_views`` eagerly populated before any read request runs.
+    @property
+    def results(self) -> dict[str, list[str]]:
+        """``call_id -> result row ids``; derived from the table on first use."""
+        if self._results is None:
+            rows = self._rows
+            out: dict[str, list[str]] = {}
+            if rows.extra:
+                for seq in range(rows.n):
+                    fact = rows.fact(seq)
+                    call = fact.get("result_call_id")
+                    if call:
+                        out.setdefault(call, []).append(fact["id"])
+            else:
+                for seq, call in rows.results.items():
+                    out.setdefault(call, []).append(rows.ids[seq])
+            self._results = out
+        return self._results
+
+    def extend_append_only(
+        self, new_table: Any, *, origins_complete: bool
+    ) -> "SourceProjectionViews":
+        """Copy-on-write O(len(new rows)) extension over an append-only suffix.
+
+        Avoids re-walking the whole table during incremental refreshes while
+        keeping ``self`` untouched for concurrent readers. Only the appended rows
+        are folded in (through :meth:`_add_fact`, one fact per new row), and the
+        lazy call maps are dropped so the next reader derives them from the new
+        table.
         """
-        out = SourceProjectionViews(
-            by_id=dict(self.by_id),
-            duplicates=set(self.duplicates),
-            prunes=dict(self.prunes),
-            owners=dict(self.owners),
-            results=dict(self.results),
-            compactions=list(self.compactions),
-            compaction_seqs=list(self.compaction_seqs),
-            prune_seqs=dict(self.prune_seqs),
-            preserved_sets=dict(self.preserved_sets),
-            opaque_causal_seqs=list(self.opaque_causal_seqs),
-            global_unknown_seqs=list(self.global_unknown_seqs),
-            unknown_identity_seqs=list(self.unknown_identity_seqs),
-            origins_complete=origins_complete,
-        )
+        old_n = self._rows.n
+        out = SourceProjectionViews.__new__(SourceProjectionViews)
+        out._rows = new_table
+        out._ordinals = dict(self._ordinals)
+        out.by_id = FactsById(new_table, out._ordinals)
+        out.duplicates = set(self.duplicates)
+        out.prunes = dict(self.prunes)
+        out.prune_seqs = dict(self.prune_seqs)
+        out.compactions = list(self.compactions)
+        out.compaction_seqs = list(self.compaction_seqs)
+        out.preserved_sets = dict(self.preserved_sets)
+        out.opaque_causal_seqs = list(self.opaque_causal_seqs)
+        out.global_unknown_seqs = list(self.global_unknown_seqs)
+        out.unknown_identity_seqs = list(self.unknown_identity_seqs)
+        out.origins_complete = origins_complete
+        out._owners = None
+        out._results = None
         cow_lists: set[tuple[str, str]] = set()
-        for fact in new_facts:
-            out._add_fact(fact, cow_lists=cow_lists)
+        for seq in range(old_n, new_table.n):
+            out._add_fact(new_table.fact(seq), cow_lists)
         return out
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, SourceProjectionViews):
+            return NotImplemented
+        return (
+            self._rows == other._rows
+            and self._ordinals == other._ordinals
+            and self.duplicates == other.duplicates
+            and self.prunes == other.prunes
+            and self.prune_seqs == other.prune_seqs
+            and self.compactions == other.compactions
+            and self.compaction_seqs == other.compaction_seqs
+            and self.preserved_sets == other.preserved_sets
+            and self.opaque_causal_seqs == other.opaque_causal_seqs
+            and self.global_unknown_seqs == other.global_unknown_seqs
+            and self.unknown_identity_seqs == other.unknown_identity_seqs
+            and self.origins_complete == other.origins_complete
+        )
+
+    def __ne__(self, other: object) -> bool:
+        result = self.__eq__(other)
+        return result if result is NotImplemented else not result
 
 
 def _views_after_append(
-    previous: "TranscriptIndex", facts: list[dict[str, Any]], cut: int
+    previous: "TranscriptIndex", new_table: Any, cut: int
 ) -> SourceProjectionViews | None:
-    """``previous``'s views extended to ``facts``, or ``None`` when it is no append.
+    """``previous``'s views extended to ``new_table``, or ``None`` when it is no append.
 
-    ``facts`` keeps ``previous``'s first ``cut`` entries and holds freshly derived
+    ``new_table`` keeps ``previous``'s first ``cut`` rows and holds freshly derived
     ones after that. An incremental refresh always RE-READS its open window, so
     ``cut`` is normally short of the old table's end while every re-read fact is
     equal to the one it replaces. Rebuilding the views for that walked every row of
     the session in Python on every append (~65 ms of GIL per 90k rows, in the
     server and in each session's runtime). Comparing the window costs the window.
-
-    The old, equal facts are put back into ``facts`` so the table and the views keep
-    naming the same objects.
     """
     old = previous.source_projection_facts
-    if not previous._origins_complete or facts[cut : len(old)] != old[cut:]:
+    if not previous._origins_complete or not isinstance(old, FactTable):
         return None
-    facts[cut : len(old)] = old[cut:]
-    return previous.source_views.extend_append_only(facts[len(old) :], origins_complete=True)
+    old_rows = old.rows
+    if not 0 <= cut <= old_rows.n or new_table.n < old_rows.n:
+        return None
+    if not old_rows.facts_equal_range(new_table, cut, old_rows.n):
+        return None
+    return previous.source_views.extend_append_only(new_table, origins_complete=True)
 
 
 def source_projection_fact(entry: Any, seq: int) -> dict[str, Any]:
@@ -1131,16 +1237,16 @@ class TranscriptIndex:
     journal_rows: dict[str, int] = field(default_factory=dict)
     # PROTOTYPE: offsets come from the same scanner/witness as ordinals. They
     # retain no payload and do not certify settled replay projection semantics.
-    journal_ranges: dict[str, tuple[int, int]] = field(default_factory=dict)
-    source_projection_facts: list[dict[str, Any]] = field(default_factory=list)
+    journal_ranges: Mapping[str, tuple[int, int]] = field(default_factory=dict)
+    source_projection_facts: FactTable | list[dict[str, Any]] = field(default_factory=list)
     source_views: SourceProjectionViews = field(
         default_factory=SourceProjectionViews, init=False, repr=False, compare=False
     )
     _precomputed_views: (
-        tuple[list[dict[str, Any]], dict[str, int], SourceProjectionViews] | None
+        tuple[FactTable | list[dict[str, Any]], dict[str, int], SourceProjectionViews] | None
     ) = field(default=None, repr=False, compare=False)
-    _origins_complete_hint: tuple[list[dict[str, Any]], dict[str, int], bool] | None = field(
-        default=None, repr=False, compare=False
+    _origins_complete_hint: tuple[FactTable | list[dict[str, Any]], dict[str, int], bool] | None = (
+        field(default=None, repr=False, compare=False)
     )
     _tail_state: Any = field(default=None, repr=False, compare=False)
     _incremental_base: tuple[tuple[int, int, int] | None, dict[str, int]] | None = field(
@@ -1158,7 +1264,35 @@ class TranscriptIndex:
         default=None, repr=False, compare=False
     )
 
+    @property
+    def _row_table(self) -> RowTable:
+        """The packed table behind ``source_projection_facts`` (FactTable after init)."""
+        facts = self.source_projection_facts
+        if isinstance(facts, FactTable):
+            return facts.rows
+        return RowTable.from_facts(facts, {}, self.journal_rows)
+
     def __post_init__(self) -> None:
+        # Packed row storage is the one home for row facts and byte spans: builders
+        # may hand over a RowTable, a FactTable, or the old list/dict pair (tests and
+        # ``dataclasses.replace``), and every one lands in a RowTable-backed view so
+        # no path keeps the old per-row dicts alive.
+        facts = self.source_projection_facts
+        ranges = self.journal_ranges
+        if isinstance(facts, FactTable):
+            table = facts.rows
+        elif isinstance(facts, RowTable):
+            table = facts
+            self.source_projection_facts = FactTable(table)
+        else:
+            table = RowTable.from_facts(
+                list(facts) if facts is not None else [],
+                ranges if isinstance(ranges, Mapping) else {},
+                self.journal_rows,
+            )
+            self.source_projection_facts = FactTable(table)
+        if not isinstance(ranges, JournalRanges) or ranges.rows is not table:
+            self.journal_ranges = JournalRanges(table, self.journal_rows)
         # Match by container identity so ``dataclasses.replace(idx, source_projection_facts=...)``
         # always recomputes views and ``origins_complete`` cleanly rather than inheriting stale
         # hints from the pre-replace instance.
@@ -1180,7 +1314,7 @@ class TranscriptIndex:
             views.origins_complete = hint[2]
         else:
             views.origins_complete = {
-                id_: fact["seq"] for id_, fact in views.by_id.items() if id_
+                id_: seq for id_, seq in views._ordinals.items() if id_
             } == self.journal_rows
         self.source_views = views
 
@@ -1355,6 +1489,23 @@ def _index_from_raw(raw: dict[str, Any] | None) -> TranscriptIndex | None:
     kinds: dict[str, str] = {}
     for fact in facts:
         fact["source_class"] = kinds.setdefault(fact["source_class"], fact["source_class"])
+    journal_rows = (
+        {
+            str(key): value
+            for key, value in raw.get("journal_rows", {}).items()
+            if isinstance(key, str) and type(value) is int and value >= 0
+        }
+        if isinstance(raw.get("journal_rows"), dict)
+        else {}
+    )
+    # The decoded dicts are only the transport format: fold them into the packed
+    # table here so the settled index (and every process that holds it) keeps
+    # arrays and shared id strings, not one dict and one tuple per row.
+    table = RowTable.from_facts(
+        facts,
+        {id_: (span[0], span[1]) for id_, span in raw_ranges.items()},
+        journal_rows,
+    )
     return TranscriptIndex(
         checkpoints=parsed_checkpoints,
         messages=parsed_messages,
@@ -1369,20 +1520,9 @@ def _index_from_raw(raw: dict[str, Any] | None) -> TranscriptIndex | None:
         journal_generation=(
             raw["journal_generation"] if isinstance(raw.get("journal_generation"), str) else ""
         ),
-        source_projection_facts=facts,
-        journal_ranges={
-            (row_id if row_id == id_ else id_): tuple(span)
-            for row_id, (id_, span) in zip(raw_rows, raw_ranges.items(), strict=True)
-        },
-        journal_rows=(
-            {
-                str(key): value
-                for key, value in raw.get("journal_rows", {}).items()
-                if isinstance(key, str) and type(value) is int and value >= 0
-            }
-            if isinstance(raw.get("journal_rows"), dict)
-            else {}
-        ),
+        source_projection_facts=FactTable(table),
+        journal_ranges=JournalRanges(table, journal_rows),
+        journal_rows=journal_rows,
     )
 
 
@@ -1504,6 +1644,10 @@ _PARSED_MAX_BYTES = 128 * 1024 * 1024
 #: is over the resting budget by itself, so each refresh of any other session evicted
 #: it and its next append decoded the whole index again: seconds of GIL, and a larger
 #: peak than keeping it. Above this the oldest goes even if it is in use.
+#: The cap BINDS EVEN FOR A SINGLE ENTRY: since session runtimes no longer keep an
+#: index of their own (#5728), a quiet process holding one huge history has no
+#: reason to keep it past the idle window either -- the companion serves the next
+#: open. The resting budget is what is kept while in use; the ceiling is never kept.
 _PARSED_IN_USE_MAX_BYTES = 320 * 1024 * 1024
 #: An entry untouched this long is not in use, and is dropped if over the resting budget.
 _PARSED_IDLE_S = 120.0
@@ -1516,19 +1660,25 @@ _PARSED_TRIM: threading.Timer | None = None
 
 def _estimate_index_bytes(index: "TranscriptIndex") -> int:
     """Cheap O(1) resident memory weight estimate for one ``TranscriptIndex``."""
+    # Weights follow the packed layout: journal_rows keeps the id strings and
+    # the dict (the one copy of each id), the row table holds ~19 B of columns
+    # per row plus its sparse side maps, and journal_ranges is a view with no
+    # storage of its own.
     return max(
         1024,
-        len(index.journal_rows) * 160
-        + len(index.journal_ranges) * 128
+        len(index.journal_rows) * 112
         + len(index.messages) * 320
         + len(index.runs) * 512
         + len(index.condensed_runs) * 512
         + len(index.checkpoints) * 256
-        + len(index.source_projection_facts) * 256,
+        + len(index.source_projection_facts) * 32,
     )
 
 
-_PARSED_LOCK = threading.Lock()
+# Reentrant: the resident helpers below call each other while holding it
+# (``fresh_resident`` -> ``_touch_resident``), and the trimmer runs on the same
+# lock the worker threads take, so every ``_RESIDENT*`` read/write is consistent.
+_PARSED_LOCK = threading.RLock()
 
 
 def _frame(payload: dict[str, Any]) -> bytes:
@@ -1705,6 +1855,10 @@ def _common_prefix(old: list[Any], new: list[Any]) -> int:
     objects, so the comparison is a pointer check for all of it; equality is the
     fallback that keeps a re-parsed base (fresh objects) honest.
     """
+    if isinstance(old, FactTable) and isinstance(new, FactTable):
+        # Packed columns compare in C; building a dict per row to compare them
+        # would put the old per-row cost back on every append.
+        return old.rows.common_fact_prefix(new.rows)
     limit = min(len(old), len(new))
     position = 0
     while position < limit and (old[position] is new[position] or old[position] == new[position]):
@@ -2204,6 +2358,8 @@ def _apply_frames(
     # reads copies the history once rather than once per frame.
     lists: dict[str, list[Any]] = {}
     facts_cut = 0
+    facts_tail: list[Any] = []
+    base_rows = base._row_table
     for section, typed in _FRAME_TYPES.items():
         old = getattr(base, section)
         cut, tail = len(old), []
@@ -2216,30 +2372,40 @@ def _apply_frames(
         items = [typed(item) for item in tail]
         if any(item is None for item in items):
             return None
+        if section == "source_projection_facts":
+            # Keep only the rewritten suffix as dicts: the kept prefix is seeded
+            # from the packed table, never rebuilt dict by dict.
+            facts_cut, facts_tail = cut, items
+            continue
         lists[section] = old[:cut] + items
-        facts_cut = cut  # the facts table is the last section
-    facts = lists["source_projection_facts"]
     # The two id maps follow from the facts and the frames' spans: an id's row is its
     # LAST ordinal. Any id a frame dropped must come back in the suffix, because its
     # row would otherwise be an earlier one that no frame names.
-    rows, ranges = dict(base.journal_rows), dict(base.journal_ranges)
-    for fact in base.source_projection_facts[facts_cut:]:
-        if fact["id"] and rows.get(fact["id"], -1) >= facts_cut:
-            del rows[fact["id"]]
-            ranges.pop(fact["id"], None)
-            if fact["id"] in base.source_views.duplicates:
+    rows = dict(base.journal_rows)
+    for fid in base_rows.ids[facts_cut:]:
+        if fid and rows.get(fid, -1) >= facts_cut:
+            del rows[fid]
+            if fid in base.source_views.duplicates:
                 return None
-    new_rows = {fact["id"]: fact["seq"] for fact in facts[facts_cut:] if fact["id"]}
+    new_rows = {fact["id"]: fact["seq"] for fact in facts_tail if fact["id"]}
     spans: dict[str, Any] = {}
     for frame in frames:
         spans.update(frame["tail"]["journal_ranges"])
-    if not valid_source_projection_facts(facts[facts_cut:], scan, new_rows, first_seq=facts_cut):
+    if not valid_source_projection_facts(facts_tail, scan, new_rows, first_seq=facts_cut):
         return None
     for id_, seq in new_rows.items():
         if not _valid_byte_range(spans[id_], size):
             return None
-        rows[id_], ranges[id_] = seq, (spans[id_][0], spans[id_][1])
-    views = _views_after_append(base, facts, facts_cut)
+        rows[id_] = seq
+    builder = base_rows.builder(facts_cut)
+    for fact in facts_tail:
+        seq = len(builder)
+        fid = fact.get("id")
+        span = spans.get(fid) if fid and new_rows.get(fid) == seq else None
+        builder.append(fact, span[0] if span else None, span[1] if span else None)
+    table = builder.build()
+    fact_view = FactTable(table)
+    views = _views_after_append(base, table, facts_cut)
     naming = head.get("naming")
     return TranscriptIndex(
         checkpoints=lists["checkpoints"],
@@ -2249,13 +2415,13 @@ def _apply_frames(
         sig=head["sig"],
         coverage=head["coverage"],
         naming=naming if isinstance(naming, dict) else {},
-        scan=scan if scan.rows == len(facts) else replace(scan, rows=len(facts)),
+        scan=scan if scan.rows == table.n else replace(scan, rows=table.n),
         tail_facts=tail_facts,
         journal_generation=base.journal_generation,
         journal_rows=rows,
-        journal_ranges=ranges,
-        source_projection_facts=facts,
-        _precomputed_views=(facts, rows, views) if views is not None else None,
+        journal_ranges=JournalRanges(table, rows),
+        source_projection_facts=fact_view,
+        _precomputed_views=(fact_view, rows, views) if views is not None else None,
     )
 
 
@@ -2335,28 +2501,63 @@ def _drop_parsed_locked(path_key: str) -> None:
     _PARSED_BYTES = max(0, _PARSED_BYTES - _PARSED_SIZES.pop(path_key, 0))
 
 
+def _drop_resident_locked(key: tuple[str, str]) -> None:
+    """Forget one resident index and its weight. Call with ``_PARSED_LOCK`` held."""
+    global _RESIDENT_BYTES
+    _RESIDENT.pop(key, None)
+    _RESIDENT_STAMP.pop(key, None)
+    _RESIDENT_USED.pop(key, None)
+    _RESIDENT_BYTES = max(0, _RESIDENT_BYTES - _RESIDENT_SIZES.pop(key, 0))
+
+
 def _trim_parsed_locked() -> None:
     """Evict oldest first down to the budgets. Call with ``_PARSED_LOCK`` held.
 
-    Only what is held ABOVE the resting budget depends on time, so a runtime that
-    keeps just its own session never drops it for being quiet and never arms a timer.
+    THE CAP BINDS FOR THE LAST ENTRY TOO. Over the resting budget an entry stays
+    only while it is in use and is released after the idle window (the companion
+    answers the next open without a decode); over the ceiling it goes at once,
+    oldest first, even when that is the only entry. A process with one session is
+    no longer exempt: session runtimes stopped keeping indexes of their own, so
+    only the server (and a viewer that asked for the full index) holds them.
+
+    Over the resting budget with nothing to release yet, a single timer is armed
+    for the earliest idle deadline: nothing may refresh again afterwards, so the
+    release cannot wait for one.
     """
     global _PARSED_TRIM
-    while len(_PARSED) > 1:
+    now = time.monotonic()
+    waits: list[float] = []
+    while _PARSED:
         oldest = next(iter(_PARSED))
-        idle = time.monotonic() - _PARSED_USED.get(oldest, 0.0)
-        if len(_PARSED) <= _PARSED_SESSIONS:
-            if _PARSED_BYTES <= _PARSED_MAX_BYTES:
-                break
-            if _PARSED_BYTES <= _PARSED_IN_USE_MAX_BYTES and idle < _PARSED_IDLE_S:
-                # Nothing may refresh again, so the release cannot wait for one.
-                if _PARSED_TRIM is None:
-                    _PARSED_TRIM = threading.Timer(_PARSED_IDLE_S - idle, _trim_parsed_when_idle)
-                    _PARSED_TRIM.name = "transcript-index-trim"
-                    _PARSED_TRIM.daemon = True
-                    _PARSED_TRIM.start()
-                break
-        _drop_parsed_locked(oldest)
+        idle = now - _PARSED_USED.get(oldest, 0.0)
+        if len(_PARSED) > _PARSED_SESSIONS or _PARSED_BYTES > _PARSED_IN_USE_MAX_BYTES:
+            _drop_parsed_locked(oldest)
+            continue
+        if _PARSED_BYTES <= _PARSED_MAX_BYTES:
+            break
+        if idle >= _PARSED_IDLE_S:
+            _drop_parsed_locked(oldest)
+            continue
+        waits.append(_PARSED_IDLE_S - idle)
+        break
+    while _RESIDENT:
+        key = next(iter(_RESIDENT))
+        if len(_RESIDENT) > _RESIDENT_SESSIONS or _RESIDENT_BYTES > _RESIDENT_IN_USE_MAX_BYTES:
+            _drop_resident_locked(key)
+            continue
+        if _RESIDENT_BYTES <= _RESIDENT_MAX_BYTES:
+            break
+        idle = now - _RESIDENT_USED.get(key, 0.0)
+        if idle >= _RESIDENT_IDLE_S:
+            _drop_resident_locked(key)
+            continue
+        waits.append(_RESIDENT_IDLE_S - idle)
+        break
+    if waits and _PARSED_TRIM is None:
+        _PARSED_TRIM = threading.Timer(max(0.0, min(waits)), _trim_parsed_when_idle)
+        _PARSED_TRIM.name = "transcript-index-trim"
+        _PARSED_TRIM.daemon = True
+        _PARSED_TRIM.start()
 
 
 def _trim_parsed_when_idle() -> None:
@@ -2584,10 +2785,15 @@ def _previous_if_current(
 
 def _document(index: TranscriptIndex) -> dict[str, Any]:
     """The canonical document, in base's key order (the head reader depends on it)."""
-    return {
-        key: list(value) if isinstance(value, map) else value
-        for key, value in _document_parts(index).items()
-    }
+    out: dict[str, Any] = {}
+    for key, value in _document_parts(index).items():
+        if isinstance(value, (map, FactTable)):
+            out[key] = list(value)
+        elif isinstance(value, JournalRanges):
+            out[key] = dict(value)
+        else:
+            out[key] = value
+    return out
 
 
 def _document_parts(index: TranscriptIndex) -> dict[str, Any]:
@@ -5235,16 +5441,16 @@ def read_source_index(
     # witness by itself: the descriptor's full stamp must still match below.
     reader = _RowReader(path, 0, 0, stop_offset=expected.st_size, display_seats=True)
     rows: dict[str, int] = {}
-    spans: dict[str, tuple[int, int]] = {}
     display: dict[str, list[str]] = {}
-    facts = []
+    builder = RowTable.empty().builder()
     for row in reader:
-        facts.append(row.source_fact or source_projection_fact(None, row.ordinal))
+        builder.append(
+            row.source_fact or source_projection_fact(None, row.ordinal), row.offset, row.end
+        )
         for seat in dict.fromkeys(row.display_seats):
             display.setdefault(seat, []).append(row.id)
         if row.id:
             rows[row.id] = row.ordinal
-            spans[row.id] = (row.offset, row.end)
     if (
         reader.torn
         or reader.last_end != expected.st_size
@@ -5255,6 +5461,7 @@ def read_source_index(
         or source_stamp(path.stat()) != stamp
     ):
         raise OSError("journal dependency source is incomplete or changed")
+    table = builder.build()
     index = TranscriptIndex(
         checkpoints=[],
         messages=[],
@@ -5263,8 +5470,8 @@ def read_source_index(
         naming={},
         scan=ScanState(rows=reader.rows, offset=reader.last_end, window_offset=0, window_rows=0),
         journal_rows=rows,
-        journal_ranges=spans,
-        source_projection_facts=facts,
+        journal_ranges=JournalRanges(table, rows),
+        source_projection_facts=FactTable(table),
         exact_source_stamp=stamp,
     )
     return index, display
@@ -5280,15 +5487,15 @@ def _scan_full(path: Path, naming_raw: dict[str, Any] | None) -> TranscriptIndex
     reader = _RowReader(path, 0, 0)
     state = _Derivation()
     journal_rows: dict[str, int] = {}
-    journal_ranges: dict[str, tuple[int, int]] = {}
-    source_facts = []
+    builder = RowTable.empty().builder()
     for row in reader:
         if yield_to is not None:
             yield_to()
-        source_facts.append(row.source_fact or source_projection_fact(None, row.ordinal))
+        builder.append(
+            row.source_fact or source_projection_fact(None, row.ordinal), row.offset, row.end
+        )
         if row.id:
             journal_rows[row.id] = row.ordinal
-            journal_ranges[row.id] = (row.offset, row.end)
         state.consume(row)
     _assert_same_file(reader)
     window_offset, window_rows = state.window()
@@ -5302,6 +5509,8 @@ def _scan_full(path: Path, naming_raw: dict[str, Any] | None) -> TranscriptIndex
     wm_off, wm_rows = _watermark_for(
         window_offset, window_rows, reader.rows, reader.last_end, tail_state
     )
+    table = builder.build()
+    fact_view = FactTable(table)
     return TranscriptIndex(
         checkpoints=checkpoints,
         messages=messages,
@@ -5318,9 +5527,9 @@ def _scan_full(path: Path, naming_raw: dict[str, Any] | None) -> TranscriptIndex
         },
         journal_generation=uuid4().hex,
         journal_rows=journal_rows,
-        journal_ranges=journal_ranges,
-        source_projection_facts=source_facts,
-        _origins_complete_hint=(source_facts, journal_rows, True),
+        journal_ranges=JournalRanges(table, journal_rows),
+        source_projection_facts=fact_view,
+        _origins_complete_hint=(fact_view, journal_rows, True),
         _tail_state=tail_state,
         naming=naming,
         runs=runs,
@@ -5380,16 +5589,16 @@ def _scan_incremental(
             has_prior_condensed_runs=bool(keep_condensed),
         )
         journal_rows = dict(previous.journal_rows)
-        journal_ranges = dict(previous.journal_ranges)
-        source_facts = list(previous.source_projection_facts)
-        facts_cut = len(source_facts)
+        builder = previous._row_table.builder()
+        facts_cut = len(builder)
         for row in reader:
             if yield_to is not None:
                 yield_to()
-            source_facts.append(row.source_fact or source_projection_fact(None, row.ordinal))
+            builder.append(
+                row.source_fact or source_projection_fact(None, row.ordinal), row.offset, row.end
+            )
             if row.id:
                 journal_rows[row.id] = row.ordinal
-                journal_ranges[row.id] = (row.offset, row.end)
             state.consume(row)
         _assert_same_file(reader)
         total_rows = ts.rows + reader.rows
@@ -5423,17 +5632,14 @@ def _scan_incremental(
         wm_off, wm_rows = _watermark_for(
             new_window_offset, new_window_rows, total_rows, reader.last_end, next_tail_state
         )
-        precomputed_tail = (
-            (
-                source_facts,
-                journal_rows,
-                previous.source_views.extend_append_only(
-                    source_facts[facts_cut:], origins_complete=True
-                ),
-            )
-            if facts_cut == len(previous.source_projection_facts)
-            else None
-        )
+        table = builder.build()
+        fact_view = FactTable(table)
+        if facts_cut == previous._row_table.n:
+            views = previous.source_views.extend_append_only(table, origins_complete=True)
+        else:
+            views = SourceProjectionViews.build(fact_view)
+            views.origins_complete = True
+        precomputed_tail = (fact_view, journal_rows, views)
         # Preserve the prior committed ``last_id`` when a torn trailing append
         # yields zero complete new rows (``reader.rows == 0``), so ``_extends()``
         # and incremental companion rebuilds retain the true boundary witness.
@@ -5454,10 +5660,10 @@ def _scan_incremental(
             },
             journal_generation=previous.journal_generation,
             journal_rows=journal_rows,
-            journal_ranges=journal_ranges,
-            source_projection_facts=source_facts,
+            journal_ranges=JournalRanges(table, journal_rows),
+            source_projection_facts=fact_view,
             _precomputed_views=precomputed_tail,
-            _origins_complete_hint=(source_facts, journal_rows, True),
+            _origins_complete_hint=(fact_view, journal_rows, True),
             _tail_state=next_tail_state,
             _incremental_base=(
                 previous.publication_identity,
@@ -5548,36 +5754,32 @@ def _scan_incremental(
     # before the reader's ordinal resume point; derive suffix ids in this same
     # verified view so stale suffix mappings cannot survive a re-derivation.
     prev_facts = previous.source_projection_facts
+    prev_rows = previous._row_table
     if (
         previous._origins_complete
         and not previous.source_views.duplicates
         and len(prev_facts) == previous.scan.rows
-        and 0 <= window_rows <= len(prev_facts)
+        and 0 <= window_rows <= prev_rows.n
     ):
         journal_rows = dict(previous.journal_rows)
-        journal_ranges = dict(previous.journal_ranges)
-        for fact in prev_facts[window_rows:]:
-            fid = fact.get("id")
+        for fid in prev_rows.ids[window_rows:]:
             if fid and journal_rows.get(fid, -1) >= window_rows:
                 del journal_rows[fid]
-                journal_ranges.pop(fid, None)
-        source_facts = list(prev_facts[:window_rows])
+        builder = prev_rows.builder(window_rows)
         origins_hint: bool | None = True
     else:
         journal_rows = {id_: seq for id_, seq in previous.journal_rows.items() if seq < window_rows}
-        journal_ranges = {
-            id_: span for id_, span in previous.journal_ranges.items() if id_ in journal_rows
-        }
-        source_facts = [fact for fact in prev_facts if fact["seq"] < window_rows]
+        builder = prev_rows.builder(min(window_rows, prev_rows.n))
         origins_hint = None
-    facts_cut = len(source_facts)
+    facts_cut = len(builder)
     for row in reader:
         if yield_to is not None:
             yield_to()
-        source_facts.append(row.source_fact or source_projection_fact(None, row.ordinal))
+        builder.append(
+            row.source_fact or source_projection_fact(None, row.ordinal), row.offset, row.end
+        )
         if row.id:
             journal_rows[row.id] = row.ordinal
-            journal_ranges[row.id] = (row.offset, row.end)
         state.consume(row)
     _assert_same_file(reader)
     total_rows = window_rows + reader.rows
@@ -5599,8 +5801,10 @@ def _scan_incremental(
     wm_off, wm_rows = _watermark_for(
         new_window_offset, new_window_rows, total_rows, reader.last_end, next_tail_state
     )
-    views = _views_after_append(previous, source_facts, facts_cut) if origins_hint else None
-    precomputed_inc = (source_facts, journal_rows, views) if views is not None else None
+    table = builder.build()
+    fact_view = FactTable(table)
+    views = _views_after_append(previous, table, facts_cut) if origins_hint else None
+    precomputed_inc = (fact_view, journal_rows, views) if views is not None else None
     inc_last_id = reader.last_id if reader.rows > 0 else str(previous.sig.get("last_id") or "")
     return TranscriptIndex(
         checkpoints=checkpoints,
@@ -5618,11 +5822,11 @@ def _scan_incremental(
         },
         journal_generation=previous.journal_generation,
         journal_rows=journal_rows,
-        journal_ranges=journal_ranges,
-        source_projection_facts=source_facts,
+        journal_ranges=JournalRanges(table, journal_rows),
+        source_projection_facts=fact_view,
         _precomputed_views=precomputed_inc,
         _origins_complete_hint=(
-            (source_facts, journal_rows, origins_hint) if origins_hint is not None else None
+            (fact_view, journal_rows, origins_hint) if origins_hint is not None else None
         ),
         _tail_state=next_tail_state,
         _incremental_base=(
@@ -5958,10 +6162,14 @@ def probe_index(config_dir: str | Path, session_id: str) -> IndexProbe:
 #: ``_join_across_loops`` instead of touching that loop's task directly.
 _IN_FLIGHT: dict[tuple[str, str], tuple[asyncio.AbstractEventLoop, "asyncio.Task[Any]"]] = {}
 _RESIDENT: "OrderedDict[tuple[str, str], TranscriptIndex]" = OrderedDict()
-#: Approximate in-memory byte budget for ``_RESIDENT`` (always keeps at least 1
-#: entry so single-session fast hits continue to work).
+#: Approximate in-memory byte budget for ``_RESIDENT``. The same two budgets as the
+#: parse memo: kept above the resting budget only while in use (idle release), and
+#: never above the ceiling, single entry included.
 _RESIDENT_MAX_BYTES = 128 * 1024 * 1024
+_RESIDENT_IN_USE_MAX_BYTES = 320 * 1024 * 1024
+_RESIDENT_IDLE_S = 120.0
 _RESIDENT_SIZES: dict[tuple[str, str], int] = {}
+_RESIDENT_USED: dict[tuple[str, str], float] = {}
 _RESIDENT_BYTES = 0
 #: The latest cross-loop proxy per session, with the JOINER's loop, so
 #: :func:`in_flight_refresh` on that loop can find a build another loop owns.
@@ -6465,13 +6673,17 @@ def _is_unpayable_refresh(config_dir: str | Path, session_id: str) -> bool:
 
 
 def _touch_resident(key: tuple[str, str]) -> None:
-    """Mark a session served from ``_RESIDENT`` as in use (loop thread only).
+    """Mark a session served from ``_RESIDENT`` as in use.
 
     Its parse memo too: a page polling a quiet session never reads that memo, which
     would otherwise look idle and be dropped just before the session's next append.
+    All ``_RESIDENT*`` state is touched under ``_PARSED_LOCK``: the trimmer runs on
+    that lock from worker and timer threads.
     """
-    _RESIDENT.move_to_end(key)
     with _PARSED_LOCK:
+        if key in _RESIDENT:
+            _RESIDENT.move_to_end(key)
+            _RESIDENT_USED[key] = time.monotonic()
         _touch_parsed_locked(str(index_path(*key)))
 
 
@@ -6479,31 +6691,32 @@ def _remember(key: tuple[str, str], index: TranscriptIndex, cache_mtime: float |
     """Keep a just-built index resident (loop thread only), with the cache
     file's mtime it must still match to be served from here."""
     global _RESIDENT_BYTES
-    prev_size = _RESIDENT_SIZES.pop(key, 0)
-    _RESIDENT_BYTES = max(0, _RESIDENT_BYTES - prev_size)
     est_bytes = _estimate_index_bytes(index)
-    _RESIDENT[key] = index
-    _RESIDENT_SIZES[key] = est_bytes
-    _RESIDENT_BYTES += est_bytes
-    _RESIDENT.move_to_end(key)
-    if cache_mtime is None:
-        _RESIDENT_STAMP.pop(key, None)
-    else:
-        _RESIDENT_STAMP[key] = cache_mtime
-    while len(_RESIDENT) > _RESIDENT_SESSIONS or (
-        len(_RESIDENT) > 1 and _RESIDENT_BYTES > _RESIDENT_MAX_BYTES
-    ):
-        old_key, _entry = _RESIDENT.popitem(last=False)
-        _RESIDENT_STAMP.pop(old_key, None)
-        old_size = _RESIDENT_SIZES.pop(old_key, 0)
-        _RESIDENT_BYTES = max(0, _RESIDENT_BYTES - old_size)
+    with _PARSED_LOCK:
+        prev_size = _RESIDENT_SIZES.pop(key, 0)
+        _RESIDENT_BYTES = max(0, _RESIDENT_BYTES - prev_size)
+        _RESIDENT[key] = index
+        _RESIDENT_SIZES[key] = est_bytes
+        _RESIDENT_BYTES += est_bytes
+        _RESIDENT.move_to_end(key)
+        if cache_mtime is None:
+            _RESIDENT_STAMP.pop(key, None)
+        else:
+            _RESIDENT_STAMP[key] = cache_mtime
+        _RESIDENT_USED[key] = time.monotonic()
+        # Same policy as the parse memo: count and ceiling trim at once; over the
+        # resting budget a single entry stays while in use and is released on idle.
+        _trim_parsed_locked()
 
 
 def resident(config_dir: str | Path, session_id: str) -> TranscriptIndex | None:
     """The resident parsed index for a session, when one is held."""
-    entry = _RESIDENT.get(_key(config_dir, session_id))
-    if entry is not None:
-        _RESIDENT.move_to_end(_key(config_dir, session_id))
+    key = _key(config_dir, session_id)
+    with _PARSED_LOCK:
+        entry = _RESIDENT.get(key)
+        if entry is not None:
+            _RESIDENT.move_to_end(key)
+            _RESIDENT_USED[key] = time.monotonic()
     return entry
 
 
@@ -6702,17 +6915,21 @@ def fresh_resident(config_dir: str | Path, session_id: str) -> TranscriptIndex |
     than on a paint path's budget.
     """
     key = _key(config_dir, session_id)
-    index = _RESIDENT.get(key)
+    with _PARSED_LOCK:
+        index = _RESIDENT.get(key)
     if index is None:
         return None
     st, cache_st = _freshness_pair(config_dir, session_id)
-    stamp = _RESIDENT_STAMP.get(key)
-    cache_stable = (stamp is None and cache_st is None) or (
-        stamp is not None and cache_st is not None and stamp == cache_st.st_mtime
-    )
-    if st is not None and _sig_matches(index.sig, st) and cache_stable:
-        _touch_resident(key)
-        return index
+    with _PARSED_LOCK:
+        if _RESIDENT.get(key) is not index:
+            return None
+        stamp = _RESIDENT_STAMP.get(key)
+        cache_stable = (stamp is None and cache_st is None) or (
+            stamp is not None and cache_st is not None and stamp == cache_st.st_mtime
+        )
+        if st is not None and _sig_matches(index.sig, st) and cache_stable:
+            _touch_resident(key)
+            return index
     return None
 
 
@@ -7108,11 +7325,14 @@ async def checkpoints_view(
     cooldown answers ``error`` without hammering a broken journal.
     """
     key = _key(config_dir, session_id)
-    resident_index = _RESIDENT.get(key)
+    with _PARSED_LOCK:
+        resident_index = _RESIDENT.get(key)
     if resident_index is not None:
         st, cache_st = await asyncio.to_thread(_freshness_pair, config_dir, session_id)
-        stamp = _RESIDENT_STAMP.get(key)
-        cache_stable = (
+        with _PARSED_LOCK:
+            still = _RESIDENT.get(key) is resident_index
+            stamp = _RESIDENT_STAMP.get(key)
+        cache_stable = still and (
             # No cache file at all: an unwritable root never held one, so
             # nothing on disk could have moved — serve the resident rather
             # than rescanning on every poll (measured 1,2,3 scans across
@@ -7313,11 +7533,12 @@ def _reset_for_tests() -> None:
     global _PARSED_BYTES, _PARSED_TRIM, _RESIDENT_BYTES
     _IN_FLIGHT.clear()
     _JOINED.clear()
-    _RESIDENT.clear()
-    _RESIDENT_SIZES.clear()
-    _RESIDENT_BYTES = 0
-    _RESIDENT_STAMP.clear()
     with _PARSED_LOCK:
+        _RESIDENT.clear()
+        _RESIDENT_SIZES.clear()
+        _RESIDENT_BYTES = 0
+        _RESIDENT_STAMP.clear()
+        _RESIDENT_USED.clear()
         _PARSED.clear()
         _PARSED_SIZES.clear()
         _PARSED_USED.clear()

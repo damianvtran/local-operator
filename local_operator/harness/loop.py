@@ -1117,12 +1117,19 @@ AUTONOMOUS_CHECKPOINT_STEPS: tuple[int, ...] = (65, 120)
 #: Fraction of tool steps spent on GUI/browser driving at or above which an
 #: autonomous strategic checkpoint switches to a GUI-runaway pivot prompt.
 AUTONOMOUS_GUI_CHECKPOINT_RATIO = 0.75
-#: Early pure-GUI runaway checkpoint step and minimum GUI-step count (28+/35).
+#: Repeated MCP argument/schema validation errors in one turn before emitting
+#: a single schema-compliance and programmatic-tool nudge (zero prefix wipe).
+MCP_SCHEMA_ERROR_NUDGE_THRESHOLD = 3
+#: Consecutive pure-GUI steps (with no programmatic tool calls) before an
+#: autonomous turn with workspace/shell tools receives a once-per-turn strategy
+#: nudge (strictly gated on ``config.autonomous_checkpoints``).
+AUTONOMOUS_GUI_STREAK_NUDGE_STEPS = 12
+#: Early pure-GUI runaway checkpoint step and minimum GUI-step count (20+/25).
 #: Fires at most once per run when ``config.autonomous_checkpoints`` is enabled
 #: and workspace/shell tools are available so click-heavy loops batch or pivot
 #: before burning 65 screenshots.
-AUTONOMOUS_GUI_EARLY_CHECKPOINT_STEP = 35
-AUTONOMOUS_GUI_EARLY_MIN_STEPS = 28
+AUTONOMOUS_GUI_EARLY_CHECKPOINT_STEP = 25
+AUTONOMOUS_GUI_EARLY_MIN_STEPS = 20
 #: Lowercase workspace/shell tool names that make a GUI-to-shell pivot viable.
 _WORKSPACE_OR_SHELL_TOOL_NAMES = frozenset(
     {"bash", "shell", "eval", "read", "read_file", "write", "write_file", "edit", "edit_file"}
@@ -1271,6 +1278,26 @@ SLEEP_POLL_PIVOT_PROMPT = (
     "command (e.g. `bash(timeout=600)` or `wait <pid>`) or check whether the "
     "background process is stuck/finished instead of polling turn-by-turn."
 )
+MCP_SCHEMA_ERROR_NUDGE_PROMPT = (  # i18n: ignore model-facing prompt
+    "Tool-schema note: 3+ MCP calls failed argument validation in this turn. "
+    "Match the tool's declared JSON schema and enum values exactly (never emit "
+    "placeholder names or compound key strings in a single-key field), and prefer "
+    "direct programmatic tools (`eval`, `write`, `edit`, `bash`) over GUI clicking "
+    "whenever faster or more reliable."
+)
+
+
+def autonomous_gui_streak_nudge_prompt(
+    streak: int = AUTONOMOUS_GUI_STREAK_NUDGE_STEPS,
+) -> str:
+    """Compact (~55-token) pure-GUI streak nudge for autonomous runs."""
+    return (  # i18n: ignore model-facing prompt
+        f"Strategy check ({streak} consecutive GUI steps with no programmatic tool calls): "
+        "if this workflow can inspect files, DOM/CDP, app project XML, or batch inputs via "
+        "persistent `eval` or `write`/`edit` scripts, switch now to save turns and eliminate "
+        "click errors (respecting any task rule against programmatic/API/DOM bypasses). "
+        "If pure GUI is required, batch predictable actions per call."
+    )
 
 
 def _has_workspace_or_shell_tools(tools: Sequence[AgentTool]) -> bool:
@@ -1285,7 +1312,7 @@ def autonomous_gui_early_checkpoint_prompt(
     *,
     gui_steps: int = AUTONOMOUS_GUI_EARLY_MIN_STEPS,
 ) -> str:
-    """Compact (~55-token) early GUI-runaway efficiency nudge injected at step 35."""
+    """Compact (~55-token) early GUI-runaway efficiency nudge injected at step 25."""
     return (
         f"GUI efficiency check (step {step}): {gui_steps}/{step} steps were GUI clicks. "
         "Batch predictable UI actions per call instead of single-clicking turn-by-turn, "
@@ -4059,8 +4086,12 @@ class AgentLoop:
         gui_batching_nudges = 0
         tool_steps = 0
         gui_tool_steps = 0
+        consecutive_pure_gui_steps = 0
+        mcp_schema_errors = 0
         checkpoint_steps_fired: set[int] = set()
         gui_early_checkpoint_fired = False
+        gui_streak_nudge_fired = False
+        mcp_schema_error_nudge_fired = False
         # Re-asks this run has spent on turns whose tool calls arrived with no
         # name; see ``MAX_NAMELESS_CALL_RECOVERIES``.
         nameless_call_recoveries = 0
@@ -5612,8 +5643,21 @@ class AgentLoop:
                     if assistant.tool_calls:
                         tool_steps += 1
                         work_calls += sum(map(is_executed_work, tool_results))
-                        if _is_gui_tool_step(assistant.tool_calls, tool_results):
+                        is_gui_step = _is_gui_tool_step(assistant.tool_calls, tool_results)
+                        if is_gui_step:
                             gui_tool_steps += 1
+                        if any(
+                            _normalize_tool_name(call.name) in _VISUAL_OSCILLATION_RESET_TOOL_NAMES
+                            for call in assistant.tool_calls
+                        ):
+                            consecutive_pure_gui_steps = 0
+                        elif is_gui_step:
+                            consecutive_pure_gui_steps += 1
+                        mcp_schema_errors += sum(
+                            1
+                            for result in tool_results
+                            if result.is_error and (result.details or {}).get("mcp_schema_error")
+                        )
                     progress = no_progress.observe_batch(
                         assistant.tool_calls,
                         tool_results,
@@ -5780,6 +5824,45 @@ class AgentLoop:
                         )
                     )
                     has_more_tool_calls = bool(assistant.tool_calls) and not context.quiet_candidate
+                    if (
+                        has_more_tool_calls
+                        and not mcp_schema_error_nudge_fired
+                        and mcp_schema_errors >= MCP_SCHEMA_ERROR_NUDGE_THRESHOLD
+                        and _has_workspace_or_shell_tools(context.tools)
+                    ):
+                        from local_operator.compaction.cutpoint import (
+                            RENDERED_INJECTION_KEY,
+                        )
+
+                        mcp_schema_error_nudge_fired = True
+                        schema_nudge = Message.user(
+                            MCP_SCHEMA_ERROR_NUDGE_PROMPT,
+                            provider_payload={RENDERED_INJECTION_KEY: True},
+                        )
+                        context.messages.append(schema_nudge)
+                        new_messages.append(schema_nudge)
+                        yield MessageStartEvent(message=schema_nudge)
+                        yield MessageEndEvent(message=schema_nudge)
+                    if (
+                        has_more_tool_calls
+                        and config.autonomous_checkpoints
+                        and not gui_streak_nudge_fired
+                        and consecutive_pure_gui_steps >= AUTONOMOUS_GUI_STREAK_NUDGE_STEPS
+                        and _has_workspace_or_shell_tools(context.tools)
+                    ):
+                        from local_operator.compaction.cutpoint import (
+                            RENDERED_INJECTION_KEY,
+                        )
+
+                        gui_streak_nudge_fired = True
+                        streak_nudge = Message.user(
+                            autonomous_gui_streak_nudge_prompt(consecutive_pure_gui_steps),
+                            provider_payload={RENDERED_INJECTION_KEY: True},
+                        )
+                        context.messages.append(streak_nudge)
+                        new_messages.append(streak_nudge)
+                        yield MessageStartEvent(message=streak_nudge)
+                        yield MessageEndEvent(message=streak_nudge)
                     if (
                         has_more_tool_calls
                         and config.autonomous_checkpoints

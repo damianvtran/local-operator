@@ -877,64 +877,6 @@ def _wait_restored(bhome: Path, trees: list[Path]) -> None:
         time.sleep(0.2)
 
 
-def _with_live_subagent(root: Path) -> Path:
-    child = root / "sessions" / "c1c1c1c1c1c1"
-    child.mkdir(parents=True)
-    (child / "transcript.jsonl").write_text("", encoding="utf-8")
-    _launched(root, child.name)
-    return child
-
-
-def test_a_session_with_subagents_on_disk_is_refused_before_anything_is_copied(
-    pair: Devices, monkeypatch: pytest.MonkeyPatch, rig: Rig, bhome: Path
-) -> None:
-    """TEMPORARY, with ``mobility._subagents_stay``: both directions refuse, whatever the
-    answer about the files, and the preview says the same."""
-    from local_operator.network import workset_text
-
-    server_a, server_b, _host, _port = pair
-    source = _setup(pair, monkeypatch, rig, bhome)
-    child = _with_live_subagent(server_a.root)
-    _grant_import(server_b, server_a)
-    target = server_b.identity.device_id
-    before = sorted(p.name for p in source.iterdir())
-
-    preview = _move(server_a, monkeypatch, to=target, dry_run=True)
-    offload = _move(server_a, monkeypatch, to=target, without_working_set=True)
-    recall = _move(server_b, monkeypatch, to="local", without_working_set=True)
-
-    assert preview["refusal"] == "subagents_not_carried"
-    lines = workset_text.summary_lines(preview["working_set"], session=SESSION)
-    assert "Subagent conversations" in lines[0] and ": 1." in lines[0], lines
-    for answer in (offload, recall):
-        assert answer["ok"] is False and answer["changed"] is False, answer
-        assert answer["code"] == "subagents_not_carried"
-        assert "1 subagent conversation " in answer["message"]
-        assert "coming in an update" in answer["message"]
-    assert child.is_dir() and sorted(p.name for p in source.iterdir()) == before
-    assert not (server_b.root / "sessions" / SESSION).exists()
-    assert not workset_move.incoming_staging(server_b.root, SESSION).exists()
-    assert not workset_move.arrived_dir(server_b.root, SESSION).exists()
-
-
-def test_a_keep_copy_of_a_session_with_subagents_goes_ahead_with_a_note(
-    pair: Devices, monkeypatch: pytest.MonkeyPatch, rig: Rig, bhome: Path
-) -> None:
-    from local_operator.network import workset_text
-
-    server_a, server_b, _host, _port = pair
-    source = _setup(pair, monkeypatch, rig, bhome)
-    point_session_at(source, rig.home)  # no worktrees: the note must not depend on one
-    _with_live_subagent(server_a.root)
-
-    kept = _move(server_b, monkeypatch, to="local", keep=True)
-
-    assert kept["ok"] is True, kept
-    assert source.is_dir()
-    text = "\n".join(workset_text.receipt_lines(kept["working_set"], source="A"))
-    assert text.startswith("Subagent conversations that stay on") and text.endswith(": 1."), text
-
-
 def test_an_unclear_folder_stops_the_move_until_each_one_is_answered(
     pair: Devices, monkeypatch: pytest.MonkeyPatch, rig: Rig, bhome: Path
 ) -> None:

@@ -240,11 +240,11 @@ class TestPillar1BudgetWrapupAndCalibration:
                 )
             if step == 2:
                 return _text_turn("Updated draft.txt and left the confirmation dialog open.")
-            # Step 2.45 request 1 (step 3): exploratory read.
-            if step == 3:
-                return _tool_turn("read", {"path": "src.txt"}, call_id="g-r3")
-            # Step 5 (request 3 of 5, right after save-final succeeded): summarize!
-            if step == 5:
+            # Step 2.45 requests 1..2 (steps 3..4): exploratory reads before wrapup notice.
+            if step in (3, 4):
+                return _tool_turn("read", {"path": "src.txt"}, call_id=f"g-r{step}")
+            # Step 6 (request 4 of 6, right after save-final succeeded): summarize!
+            if step == 6:
                 return _text_turn("Saved final_target.txt and verified cleanly.")
             raise AssertionError(f"Unexpected step {step}")
 
@@ -264,20 +264,20 @@ class TestPillar1BudgetWrapupAndCalibration:
         finally:
             await sg.dispose()
 
-        # Fired exactly once right before request 2 of 5 (step 4), with zero prefix wipe.
-        assert notice_steps == [4]
+        # Fired exactly once right before request 3 of 6 (step 5), with zero prefix wipe.
+        assert notice_steps == [5]
         assert notice_payloads == [{RENDERED_INJECTION_KEY: True}]
         assert (ws / "final_target.txt").read_text(
             encoding="utf-8"
         ) == "saved-on-penultimate-turn\n"
         tel = sg.completion_verification_telemetry
         assert tel["skipped_verification_triggered"] is True
-        assert tel["skipped_verification_requests"] == 3
+        assert tel["skipped_verification_requests"] == 4
         assert tel["skipped_verification_budget_hit"] is False
         assert tel["post_mutation_verify_triggered"] is False
 
     def test_gate_budget_constants_and_step225_ceiling_20(self) -> None:
-        assert SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS == 5
+        assert SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS == 6
         assert INTEGRITY_GATE_BUDGET_MAX_REQUESTS == 16
         assert (
             compute_step225_repair_budget(
@@ -661,8 +661,13 @@ class TestPillar3OrderingAndNeutralStep235Audit:
         assert s5.completion_verification_telemetry["contract_verifier_ran"] is False
         assert s5.completion_verification_telemetry["contract_repair_triggered"] is False
 
-        # 6 GUI calls (0 file mutations) -> Step 2.35 runs H1; when H1 returns proof-gated
-        # FAIL, repair handoff fires once and Step 2.45 does NOT stack!
+        # 6 GUI calls (0 file mutations) with an open browser tab target -> Step 2.35
+        # runs H1; when H1 returns proof-gated FAIL, repair handoff fires once and
+        # Step 2.45 does NOT stack!
+        monkeypatch.setattr(
+            "local_operator.harness.verifier_browser.fetch_loopback_cdp_tabs",
+            lambda **_kw: [{"index": "0", "title": "Web Form", "url": "http://127.0.0.1:8000/"}],
+        )
         step6 = 0
         h1_gui = 0
         seen_gui_prompt = ""
@@ -795,11 +800,9 @@ class TestPillar4KickoffAndSystemMdGuard:
         prompt = build_kickoff_prompt(cfg)
         bullets = [line for line in prompt.splitlines() if line.startswith("- **")]
         assert len(bullets) == 5
-        assert (
-            "Before irreversible submits (checkout, send, push), "
-            "verify every stakeholder preference and message thread."
-        ) in bullets[3]
-        assert sum(len(b.split()) for b in bullets) <= 320
+        assert "Before ANY irreversible submit" in bullets[3]
+        assert "character-for-character" in bullets[3]
+        assert sum(len(b.split()) for b in bullets) <= 480
 
         no_ws = render_template(
             "system.md",

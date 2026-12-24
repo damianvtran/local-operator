@@ -404,6 +404,16 @@ MOVE_REFUSAL_CODES: frozenset[str] = frozenset(
         # explicitly allowed to exist (see the contract's own note).
         "already_local",  # --to local for a session that is already here
         "third_device",  # a move asked for by a device that is neither end
+        # A session with subagents (``tree_move.REFUSAL_REASONS``); ``running`` is
+        # reported as ``busy``, the parent's own word for a turn in flight.
+        "destination_too_old",
+        "keep_unsupported",
+        "recall_unsupported",
+        "roster_unreadable",
+        "records_unreadable",
+        "parent_conflict",
+        "tree_changed",
+        "too_large",
         "no_replica",  # --from-replica with nothing synced
         "unconfirmed",  # committed here, never confirmed at the destination (QA R1 Q1)
         # This slice's fourth, and it is a data-integrity refusal rather than a
@@ -418,9 +428,6 @@ MOVE_REFUSAL_CODES: frozenset[str] = frozenset(
         # The fail-closed arm: the roles tree exists but cannot be read, so the
         # gate cannot say whether a move would drop definitions.
         "session_roles_unreadable",
-        # TEMPORARY: the conversation has subagent sessions on this device and a move
-        # does not carry them yet (``_subagents_stay``).
-        "subagents_not_carried",
         # PR #1756 round 1 (design finding D1), and it exists for the SENTENCE
         # discipline rather than the wire: split off ``unreachable`` so a consumer
         # can tell "a peer stopped answering" (its remedy is time) from "no row
@@ -480,7 +487,7 @@ def _peer_predates_worksets(link: Any) -> bool:
 #: ``working_set.state`` of a refusal whose block IS the reason, not a manifest: a surface
 #: shows ``workset_text.summary_lines`` for it instead of the English ``message``.
 STOP_NOTICE_STATES: frozenset[str] = frozenset(
-    {"subagents_stay", "owner_outdated", "cannot_send", "still_running"}
+    {"owner_outdated", "cannot_send", "still_running"}
 )
 
 
@@ -523,7 +530,7 @@ def _nothing_to_carry_here(root: Path, session_id: str) -> bool:
         return True
     try:
         if len(workset.session_tree(Path(root), session_id)) > 1:
-            return False  # that relay cannot refuse over them (``_subagents_stay``)
+            return False  # that relay cannot carry them or refuse over them
         manifest = workset.compute_manifest(
             Path(root),
             session_id,
@@ -669,6 +676,9 @@ class MoveCarryBlock(TypedDict, total=False):
     #: role/team definition(s) stayed on <device> — a mesh move does not carry
     #: them in this version". Present only with ``session_roles``.
     session_roles_notice: str
+    #: How many subagents arrived, and every one that did not and why
+    #: (``tree_move.receipt_notice``); on a replica recovery, that none are included.
+    subagents_notice: str
     #: The working directory the destination REWROTE, ``{"from": old, "to": new}``
     #: (``carry.rewrite_host_cwd``). Present only when there was something to
     #: rewrite: the recorded path did not exist on the destination and was mapped,
@@ -759,6 +769,10 @@ class SessionMoveResult(TypedDict):
     #: outcome never comes back on an offload (see :class:`MoveResumeRequested`). A
     #: recall carries ``engagement`` (the outcome) instead.
     resume_requested: NotRequired["MoveResumeRequested"]
+    #: TREE MOVES ONLY (``network/tree_move.py``), absent otherwise: the destination's
+    #: account of the subagent tree — ``carried`` (child ids promoted here) and
+    #: ``left`` (``{"session_id", "reason"}`` rows this device declined).
+    subagents: NotRequired[dict[str, Any]]
 
 
 class MoveResumeRequested(TypedDict):
@@ -874,6 +888,8 @@ class _Progress:
         self._done_attempt: dict[str, int] = {}
         self._done_untagged: set[str] = set()
         self._carry: dict[str, dict[str, Any]] = {}
+        self._subagents: dict[str, dict[str, Any]] = {}
+        self._owed_rollbacks: list[tuple[str, dict[str, Any]]] = []
         self._arrival_active: dict[str, bool] = {}
         self._workset: dict[str, tuple[dict[str, Any], str]] = {}
         self._workset_sent: dict[str, str] = {}
@@ -1043,6 +1059,31 @@ class _Progress:
             return None
         return code, message
 
+    def owe_rollback(self, device_id: str, frame: dict[str, Any]) -> None:
+        """Remember a rollback report the owner did not acknowledge."""
+        with self._lock:
+            self._owed_rollbacks.append((device_id, dict(frame)))
+
+    def owed_rollbacks(self, device_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(frame) for owner, frame in self._owed_rollbacks if owner == device_id]
+
+    def rollback_delivered(self, device_id: str, frame: dict[str, Any]) -> None:
+        with self._lock:
+            self._owed_rollbacks = [
+                item for item in self._owed_rollbacks if item != (device_id, frame)
+            ]
+
+    def note_subagents(self, session_id: str, block: dict[str, Any]) -> None:
+        """The destination's ``subagents`` block, for this side's receipt (like the carry)."""
+        with self._lock:
+            self._subagents[session_id] = dict(block)
+
+    def subagents(self, session_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            found = self._subagents.get(session_id)
+        return dict(found) if found is not None else None
+
     def note_carry(self, session_id: str, block: dict[str, Any]) -> None:
         """Record the DESTINATION's scheduled-state block for a move this device invited.
 
@@ -1145,6 +1186,7 @@ class _Progress:
         # it describes the supervisor state AFTER one promote, and answering a
         # later move with it would be a claim about a stale adoption.
         self._carry.pop(session_id, None)
+        self._subagents.pop(session_id, None)
         # Same scoping: an earlier move's "was active" must never claim a resume
         # was requested for this one.
         self._arrival_active.pop(session_id, None)
@@ -2128,6 +2170,14 @@ def _queued_receipt(
                 "session_roles": count,
                 "session_roles_notice": notice,
             }
+    if queue.get("subagents_notice"):
+        # Stamped on the record by the owner, so both routes and every re-delivery say it.
+        result["carry"] = {
+            **(result.get("carry") or {}),
+            "subagents_notice": str(queue["subagents_notice"]),
+        }
+    if isinstance(queue.get("subagents"), dict):
+        result["subagents"] = queue["subagents"]
     return cast(SessionMoveResult, result)
 
 
@@ -2200,6 +2250,7 @@ def _destination_move(
     from local_operator import fork as fork_mod
     from local_operator.network import move_team
     from local_operator.network import sync as sync_mod
+    from local_operator.network import tree_move
     from local_operator.resume import ORIGIN_FORK, mark_session_origin
     from local_operator.session.placement import (
         HANDOFF_PHASE_HANDING_OFF,
@@ -2322,6 +2373,10 @@ def _destination_move(
                     # is the record's own transfer and not a third party's
                     # second move — see ``_source_prepare``'s queue guard.
                     "resume_queued": bool(resume_queued),
+                    # A RECALL says so, so a source holding subagents refuses it
+                    # before anything moves (``tree_move.RECALL_KEY``; PR2 carries
+                    # the tree on a recall too). An older source ignores the key.
+                    tree_move.RECALL_KEY: not asked,
                     # LOH-9 S2: without this the SOURCE refuses a conversation that
                     # owns session definitions (see ``_source_prepare``); sent on
                     # every prepare so the key's presence does not depend on a
@@ -2648,128 +2703,228 @@ def _destination_move(
             _move_refusal(session_id, code, str(refusal), phase_reached="prepared"),
             "",
         )
-    # THE DESTINATION'S OWN CONTENT DIGEST, computed from the bytes it actually
-    # holds over the same function the owner uses (``sync.copy_content_digest``),
-    # and the value the owner commits on (review round 1, M-2). Computed HERE,
-    # before the stamp and the origin marker land, and again before the promote
-    # below: the two names the adopting device writes itself are skipped by the
-    # function, so the value is stable across both moments.
-    content_digest = _staging_content_digest(server, target_id, staging)
-    # THE STAMP GOES INTO THE STAGING DIRECTORY, before the promote, so the
-    # session, its ownership and its lineage become visible in ONE step and no
-    # scanner ever sees a half-promoted session (design §6.3 step 16).
-    # ``write_stamp_into`` rather than ``write_stamp``: the latter builds
-    # ``sessions/<id>/mesh.json``, and creating that directory is both the
-    # half-promoted state this ordering exists to prevent and the reason the
-    # promote would then refuse (the target is in the way).
-    write_stamp_into(
-        staging,
-        MeshStamp(
-            session_id=target_id,
-            # The network this move ran over, so a listing can file the row.
-            network_id=transport.link.network_id,
-            home_device=me,
-            placement=SessionPlacement(
-                mode="peer", network_id=transport.link.network_id, home_device=me, stamp_revision=1
+    # THE SUBAGENT TREE (``network/tree_move.py``): every child the source offered is
+    # staged under its own id BEFORE the parent's digest and ready, so the ready frame
+    # can name every member's bytes and the owner commits the tree as one. Gated on
+    # the key's presence: a childless session or an older source sends none, and the
+    # frames below stay byte-identical to a parent-only move. ``--keep`` never carries
+    # a tree (the source refuses that combination in PR1).
+    from local_operator.network import tree_move
+
+    tree_move_active = not keep and tree_move.MEMBERS_KEY in prepared
+    member_digests: dict[str, str] = {}
+    members_left: list[dict[str, str]] = []
+    tree_left_all: list[dict[str, str]] = []
+    tree_unlisted: list[str] = []
+    if tree_move_active:
+        try:
+            member_digests, members_left = tree_move.stage_members(
+                server,
+                session_id,
+                prepared,
+                transport=transport,
+                owner_device=owner_device,
+                owner_name=owner_name,
+                network_id=transport.link.network_id,
+                lease_epoch=lease_epoch,
+                unattended=unattended,
+                parent_team=team_identity,
+            )
+            # Every child that stays, whoever decided it: the source's rows + ours.
+            tree_left_all = tree_move.merged_left(prepared.get(tree_move.LEFT_KEY), members_left)
+            tree_unlisted = tree_move.carried_unlisted(
+                prepared.get(tree_move.UNLISTED_KEY), list(member_digests)
+            )
+        except Exception as failure:  # noqa: BLE001 — every member failure is one rollback
+            # NOTHING HAS COMMITTED (the owner commits only on ``ready``): stage_members
+            # already swept every child it touched, so this sweeps the parent and tells
+            # the owner, exactly like a failed parent copy.
+            member_code = str(getattr(failure, "code", "") or "refused")
+            logger.warning(
+                "mobility: staging the subagents of %s failed", session_id, exc_info=True
+            )
+            _report_destination_rollback(transport, session_id, lease_epoch, member_code)
+            _roll_back_destination(server, session_id, staging)
+            return (
+                None,
+                _move_refusal(
+                    session_id,
+                    member_code,
+                    f"a subagent of {session_id} could not be copied ({failure}). "
+                    f"{owner_name or owner_device} still has the conversation and every "
+                    "subagent; nothing was moved.",
+                    phase_reached="prepared",
+                    changed=False,
+                ),
+                "",
+            )
+    try:
+        # THE DESTINATION'S OWN CONTENT DIGEST, computed from the bytes it actually
+        # holds over the same function the owner uses (``sync.copy_content_digest``),
+        # and the value the owner commits on (review round 1, M-2). Computed HERE,
+        # before the stamp and the origin marker land, and again before the promote
+        # below: the two names the adopting device writes itself are skipped by the
+        # function, so the value is stable across both moments.
+        content_digest = _staging_content_digest(server, target_id, staging)
+        # THE STAMP GOES INTO THE STAGING DIRECTORY, before the promote, so the
+        # session, its ownership and its lineage become visible in ONE step and no
+        # scanner ever sees a half-promoted session (design §6.3 step 16).
+        # ``write_stamp_into`` rather than ``write_stamp``: the latter builds
+        # ``sessions/<id>/mesh.json``, and creating that directory is both the
+        # half-promoted state this ordering exists to prevent and the reason the
+        # promote would then refuse (the target is in the way).
+        write_stamp_into(
+            staging,
+            MeshStamp(
+                session_id=target_id,
+                # The network this move ran over, so a listing can file the row.
+                network_id=transport.link.network_id,
+                home_device=me,
+                placement=SessionPlacement(
+                    mode="peer",
+                    network_id=transport.link.network_id,
+                    home_device=me,
+                    stamp_revision=1,
+                ),
+                origin={
+                    "kind": ORIGIN_FORK if keep else "moved",
+                    "source_device": owner_device,
+                    "source_session_id": session_id,
+                    "moved_at": time.time(),
+                    **({move_team.KEY: team_identity} if team_identity is not None else {}),
+                },
+                # CARRIED AUTO AUTHORITY (§6 defect 2): the flag rode the invite from the
+                # device that held the session, and it is stamped HERE because the
+                # destination's runtime construction reads the STAMP, not the invite. It
+                # is a carry, never the authority: the construction re-checks this
+                # device's ``unattended`` grant for ``owner_device`` (the row the origin
+                # names), so a revoked grant takes effect at the next engage.
+                unattended=unattended,
             ),
-            origin={
-                "kind": ORIGIN_FORK if keep else "moved",
-                "source_device": owner_device,
-                "source_session_id": session_id,
-                "moved_at": time.time(),
-                **({move_team.KEY: team_identity} if team_identity is not None else {}),
-            },
-            # CARRIED AUTO AUTHORITY (§6 defect 2): the flag rode the invite from the
-            # device that held the session, and it is stamped HERE because the
-            # destination's runtime construction reads the STAMP, not the invite. It
-            # is a carry, never the authority: the construction re-checks this
-            # device's ``unattended`` grant for ``owner_device`` (the row the origin
-            # names), so a revoked grant takes effect at the next engage.
-            unattended=unattended,
-        ),
-    )
-    # A rebind-marked arrival lists as detached from the promote on, not only
-    # after its first open (#5060 round 2 MINOR-1). Into STAGING, beside the
-    # stamp, so no reader ever sees the session without it; ``team-state.json``
-    # is outside the copy set, so neither content digest covers it.
-    move_team.mark_arrival_detached(staging, team_identity)
-    # ORIGIN_FORK FOR BOTH MODES, and this is not cosmetic: ``resume`` decides
-    # whether an install's picker shows a directory as the USER's conversation from
-    # ``origin.json`` alone (``resume.USER_ORIGINS`` is ``{fork}``, and
-    # ``is_user_origin`` reads any other value as a delegated child). Writing
-    # ``"moved"`` there would make a moved conversation read as somebody else's
-    # subagent run. The mesh's own "this was moved" fact belongs on the stamp's
-    # ``origin.kind``, which is a different axis with a different reader.
-    mark_session_origin(staging, ORIGIN_FORK, parent=session_id, source_device=owner_device)
-    if keep:
-        # An off-by-one row boundary is then a DIVERGENCE POINT rather than a
-        # corruption (§7.4), which is what makes copying a live session safe.
-        (staging / fork_mod.FORK_BOUNDARY_NAME).write_text(
-            json.dumps({"version": fork_mod.FORK_BOUNDARY_VERSION, "created_at": time.time()}),
-            encoding="utf-8",
         )
-    ready = {
-        "version": 1,
-        "lease_epoch": lease_epoch,
-        # THE VALUE THE OWNER CHECKS. It is a digest of THIS device's bytes (not of
-        # the owner's manifest, which used to be echoed back unchanged and proved
-        # nothing), so the move commits only when the copy is complete.
-        "content_digest": content_digest,
-        "plan_id": str(manifest.get("plan_id") or ""),
-        "mode": "keep" if keep else "move",
-        "owner_device": owner_device,
-        "source_session_id": session_id,
-        # WHETHER THE CONVERSATION WAS HIDDEN WHERE IT CAME FROM, and why it rides
-        # here rather than being asked for again at the promote: this file is the
-        # ONE thing that survives a crash between the copy and the adopt (§6.5 row
-        # 5 adopts from it with the owner possibly gone), so a bit carried only in
-        # memory would be lost in exactly the case the file exists for. The archive
-        # index is device-scoped (``session/archived.py``), which is why nothing
-        # carried it before: a session archived on A arrived unarchived on B.
-        # ``--keep`` DELIBERATELY DOES NOT INHERIT IT: a fork mints a NEW id, and a
-        # copy the user just asked for must not arrive hidden from every listing.
-        "archived": bool(archived) and not keep,
-        "promoted": False,
-        "at": time.time(),
-    }
-    if source_cwd:
-        # ADDITIVE, and deliberately OUTSIDE every digest: the copy's content digest
-        # was computed from the bytes above (``ready.json`` is not content), so a
-        # peer that never wrote this key and one that did agree on the same value.
-        # It is the source's OWN record of the working directory, which a session
-        # with no ``desktop.json`` (a TUI-created one) has nowhere else to carry —
-        # and ``_promote`` turns it into this host's marker.
-        ready["source_cwd"] = source_cwd
-    if carried_projects and not keep:
-        # Outside every digest like ``source_cwd``. A ``--keep`` copy mints a NEW id,
-        # which no carried row links, so only a real move carries projects.
-        ready["projects"] = carried_projects
-    (staging / "ready.json").write_text(json.dumps(ready, sort_keys=True), encoding="utf-8")
-    if not keep:
-        # From HERE the id is in transit on this device too, so an engage here
-        # cannot create a fresh empty session under an id that is about to be
-        # promoted onto it. ``prepared`` until the owner confirms; ``handing-off``
-        # once this device's copy is verified and waiting on the commit.
-        write_handoff_entry(
-            server.root,
-            session_id,
-            {
-                "role": "destination",
-                "phase": HANDOFF_PHASE_HANDING_OFF,
-                "from_device": owner_device,
-                # THE SOURCE'S NAME TOO, because this entry's refusal sentence has to
-                # name the device the conversation is coming FROM: with only
-                # ``to_device`` (which is this device) an engage here was refused
-                # with "being received from <this device's own id>" — a sentence
-                # that names the wrong end and reads as nonsense to the person
-                # reading it (review round 1, M-3/NIT 5).
-                "from_name": owner_name,
-                "to_device": me,
-                "lease_epoch": lease_epoch,
-                "mode": "move",
-                "instance_id": str(server.instance_id),
-                "at": time.time(),
-            },
+        # A rebind-marked arrival lists as detached from the promote on, not only
+        # after its first open (#5060 round 2 MINOR-1). Into STAGING, beside the
+        # stamp, so no reader ever sees the session without it; ``team-state.json``
+        # is outside the copy set, so neither content digest covers it.
+        move_team.mark_arrival_detached(staging, team_identity)
+        # ORIGIN_FORK FOR BOTH MODES, and this is not cosmetic: ``resume`` decides
+        # whether an install's picker shows a directory as the USER's conversation from
+        # ``origin.json`` alone (``resume.USER_ORIGINS`` is ``{fork}``, and
+        # ``is_user_origin`` reads any other value as a delegated child). Writing
+        # ``"moved"`` there would make a moved conversation read as somebody else's
+        # subagent run. The mesh's own "this was moved" fact belongs on the stamp's
+        # ``origin.kind``, which is a different axis with a different reader.
+        mark_session_origin(staging, ORIGIN_FORK, parent=session_id, source_device=owner_device)
+        if keep:
+            # An off-by-one row boundary is then a DIVERGENCE POINT rather than a
+            # corruption (§7.4), which is what makes copying a live session safe.
+            (staging / fork_mod.FORK_BOUNDARY_NAME).write_text(
+                json.dumps({"version": fork_mod.FORK_BOUNDARY_VERSION, "created_at": time.time()}),
+                encoding="utf-8",
+            )
+        ready = {
+            "version": 1,
+            "lease_epoch": lease_epoch,
+            # THE VALUE THE OWNER CHECKS. It is a digest of THIS device's bytes (not of
+            # the owner's manifest, which used to be echoed back unchanged and proved
+            # nothing), so the move commits only when the copy is complete.
+            "content_digest": content_digest,
+            "plan_id": str(manifest.get("plan_id") or ""),
+            "mode": "keep" if keep else "move",
+            "owner_device": owner_device,
+            "source_session_id": session_id,
+            # WHETHER THE CONVERSATION WAS HIDDEN WHERE IT CAME FROM, and why it rides
+            # here rather than being asked for again at the promote: this file is the
+            # ONE thing that survives a crash between the copy and the adopt (§6.5 row
+            # 5 adopts from it with the owner possibly gone), so a bit carried only in
+            # memory would be lost in exactly the case the file exists for. The archive
+            # index is device-scoped (``session/archived.py``), which is why nothing
+            # carried it before: a session archived on A arrived unarchived on B.
+            # ``--keep`` DELIBERATELY DOES NOT INHERIT IT: a fork mints a NEW id, and a
+            # copy the user just asked for must not arrive hidden from every listing.
+            "archived": bool(archived) and not keep,
+            "promoted": False,
+            "at": time.time(),
+        }
+        if source_cwd:
+            # ADDITIVE, and deliberately OUTSIDE every digest: the copy's content digest
+            # was computed from the bytes above (``ready.json`` is not content), so a
+            # peer that never wrote this key and one that did agree on the same value.
+            # It is the source's OWN record of the working directory, which a session
+            # with no ``desktop.json`` (a TUI-created one) has nowhere else to carry —
+            # and ``_promote`` turns it into this host's marker.
+            ready["source_cwd"] = source_cwd
+        if carried_projects and not keep:
+            # Outside every digest like ``source_cwd``. A ``--keep`` copy mints a NEW id,
+            # which no carried row links, so only a real move carries projects.
+            ready["projects"] = carried_projects
+        if member_digests:
+            # WHICH CHILDREN TRAVEL WITH THIS PARENT, durable beside the parent's own
+            # marker: crash recovery (``_finish_from_tombstone``) reads it to promote the
+            # children before the parent, as the live path does.
+            ready[tree_move.JOURNAL_MEMBERS_KEY] = dict(member_digests)
+            ready[tree_move.LEFT_KEY] = tree_left_all  # a recovered receipt names them too
+            ready[tree_move.UNLISTED_KEY] = tree_unlisted
+            # The roster rides the PREPARE frame, already filtered by the source; the
+            # sync copy set keeps excluding it for every copy (replica, --keep, fork).
+            # Filtered again to what was actually staged, ``session_dir`` rewritten to
+            # this store, and written into STAGING so the parent appears with it.
+            tree_move.write_roster(
+                staging,
+                tree_move.filter_roster(
+                    prepared.get(tree_move.ROSTER_KEY),
+                    list(member_digests),
+                    Path(server.root) / "sessions",
+                ),
+            )
+        (staging / "ready.json").write_text(json.dumps(ready, sort_keys=True), encoding="utf-8")
+        if not keep:
+            # From HERE the id is in transit on this device too, so an engage here
+            # cannot create a fresh empty session under an id that is about to be
+            # promoted onto it. ``prepared`` until the owner confirms; ``handing-off``
+            # once this device's copy is verified and waiting on the commit.
+            write_handoff_entry(
+                server.root,
+                session_id,
+                {
+                    "role": "destination",
+                    "phase": HANDOFF_PHASE_HANDING_OFF,
+                    "from_device": owner_device,
+                    # THE SOURCE'S NAME TOO, because this entry's refusal sentence has to
+                    # name the device the conversation is coming FROM: with only
+                    # ``to_device`` (which is this device) an engage here was refused
+                    # with "being received from <this device's own id>" — a sentence
+                    # that names the wrong end and reads as nonsense to the person
+                    # reading it (review round 1, M-3/NIT 5).
+                    "from_name": owner_name,
+                    "to_device": me,
+                    "lease_epoch": lease_epoch,
+                    "mode": "move",
+                    "instance_id": str(server.instance_id),
+                    "at": time.time(),
+                },
+            )
+    except Exception as failure:  # noqa: BLE001 — a full disk or a malformed roster alike
+        # NOTHING HAS COMMITTED until ``ready`` is sent, so any failure up to here is the
+        # same rollback as a failed copy. Escaping left every staged folder on this
+        # device and the conversation locked on its own until a relay restart.
+        logger.warning("mobility: could not finish staging %s", session_id, exc_info=True)
+        failed_code = str(getattr(failure, "code", "") or "refused")
+        if not keep:
+            _report_destination_rollback(transport, session_id, lease_epoch, failed_code)
+        tree_move.roll_back_members(server, member_digests)
+        _roll_back_destination(server, session_id, staging)
+        return (
+            None,
+            _move_refusal(
+                session_id,
+                failed_code,
+                f"the copy of {session_id} could not be prepared here ({failure}). "
+                f"{owner_name or owner_device} still has the conversation; nothing was moved.",
+                phase_reached="prepared",
+                changed=False,
+            ),
+            "",
         )
 
     if not keep:
@@ -2787,6 +2942,16 @@ def _destination_move(
                     # The canonical path -> artifact-digests mapping of what THIS
                     # device verified; the owner commits only if it equals its own.
                     **({"workset_digest": workset_digest_value} if workset_digest_value else {}),
+                    # EVERY MEMBER'S DIGEST, parent included, of the bytes staged HERE;
+                    # a child declined here is absent and named under LEFT_KEY.
+                    **(
+                        {
+                            tree_move.DIGESTS_KEY: {session_id: content_digest, **member_digests},
+                            tree_move.LEFT_KEY: members_left,
+                        }
+                        if tree_move_active
+                        else {}
+                    ),
                 }
             )
         except Moved as refusal:
@@ -2836,6 +3001,9 @@ def _destination_move(
                     "",
                 )
             clear_handoff_entry(server.root, session_id)
+            # A genuine refusal inside the ack: the owner kept the whole tree, so every
+            # child staging goes with the parent's.
+            tree_move.roll_back_members(server, member_digests)
             _roll_back_destination(server, session_id, staging)
             return None, _move_refusal(session_id, refusal.code, refusal.message), ""
         # THE OWNER HAS COMMITTED. ``handing_off`` is reported here rather than at
@@ -2848,6 +3016,15 @@ def _destination_move(
     # copy damaged between the two moments is never presented as a session (M-2's
     # destination half, and the structural form of M-5's "never a partial copy").
     verification_refusal = _verify_staging(server, target_id, staging, ready)
+    landed_members: list[str] = []
+    if verification_refusal is None and member_digests:
+        # CHILDREN BEFORE THE PARENT: verified, promoted, and the parent's staged roster
+        # trimmed to what landed — so the parent never lists a child that is not here.
+        # A child that fails verification refuses the parent too, keeping EVERY staging
+        # dir and entry (the owner has committed; those bytes may be the only copy).
+        landed_members, verification_refusal = tree_move.adopt_members(
+            server, staging, member_digests
+        )
     if verification_refusal is not None:
         code, damaged = verification_refusal
         # The owner may have deleted its copy already, so keep the staging bytes.
@@ -2895,6 +3072,25 @@ def _destination_move(
             "",
         )
     carry_block = _receipt_carry(promote_outcome)
+    # THE DESTINATION'S FACTS about the tree, for both ends' receipts (additive, tree moves
+    # only): which children landed here, which stayed, and which no roster lists.
+    subagents_block = {
+        "carried": landed_members,
+        "left": tree_left_all,
+        "unlisted": tree_move.carried_unlisted(tree_unlisted, landed_members),
+    }
+    if tree_move_active:
+        # On the carry, so it reaches the completion frame and an offload's inviter.
+        subagents_notice = tree_move.receipt_notice(
+            landed_members,
+            list(member_digests),
+            tree_left_all,
+            to=str(_own_block(server)["name"]),
+            source=owner_name or owner_device,
+            unlisted=tree_unlisted,
+        )
+        if subagents_notice:
+            carry_block = {**(carry_block or {}), tree_move.NOTICE_CARRY_KEY: subagents_notice}
     if session_roles_left:
         # THE NOTICE THE TARGET RECORDS (design §3.5): the count came from the
         # source, the device name is the source's, and the sentence rides the
@@ -2932,6 +3128,8 @@ def _destination_move(
             # receipt can report what the destination's supervisor state means for
             # the wakes that just arrived (see ``MoveCarryBlock``).
             done_frame["carry"] = carry_block
+        if tree_move_active:
+            done_frame[tree_move.BLOCK_KEY] = subagents_block
         if workset_digest_value:
             # THE SOURCE'S OFFLOAD RECEIPT READS THIS (#4245): the transfer verified
             # against the digest it committed on, so the planned rows are here. Rows
@@ -3027,6 +3225,8 @@ def _destination_move(
         receipt["engagement"] = engagement
     if arrival_workset is not None:
         receipt["working_set"] = arrival_workset
+    if tree_move_active:
+        receipt[tree_move.BLOCK_KEY] = subagents_block
     return (
         cast(SessionMoveResult, receipt),
         None,
@@ -3320,6 +3520,40 @@ def _finish_from_tombstone(
             ),
             "",
         )
+    from local_operator.network import tree_move
+
+    members = ready.get(tree_move.JOURNAL_MEMBERS_KEY)
+    subagents_notice = ""
+    if isinstance(members, dict) and members:
+        # THE TREE'S CRASH WINDOW (``tree_move``): the parent's tombstone is the commit
+        # point for every child it listed, so the children are verified and promoted
+        # BEFORE the parent here exactly as on the live path. A child already adopted
+        # by its own per-id reconcile counts as landed; a damaged one refuses and keeps
+        # every staging dir, like the parent's own re-hash above.
+        landed, member_refusal = tree_move.adopt_members(
+            server, checked, {str(key): str(value or "") for key, value in members.items()}
+        )
+        if member_refusal is not None:
+            code, damaged = member_refusal
+            return (
+                None,
+                _move_refusal(
+                    session_id,
+                    code,
+                    f"{damaged} (the copies are still under {staging.parent})",
+                    phase_reached="handing_off",
+                    changed=True,
+                ),
+                "",
+            )
+        subagents_notice = tree_move.receipt_notice(
+            landed,
+            [str(key) for key in members],
+            tree_move.merged_left(ready.get(tree_move.LEFT_KEY), []),
+            unlisted=tree_move.carried_unlisted(ready.get(tree_move.UNLISTED_KEY), landed),
+            to=str(_own_block(server)["name"]),
+            source=str(_device_block(server, owner_device)["name"]),
+        )
     promote_outcome = _promote(server, staging, session_id)
     if not promote_outcome.ok:
         return (
@@ -3334,6 +3568,8 @@ def _finish_from_tombstone(
             "",
         )
     carry_block = _receipt_carry(promote_outcome)
+    if subagents_notice:
+        carry_block = {**(carry_block or {}), tree_move.NOTICE_CARRY_KEY: subagents_notice}
     clear_handoff_entry(server.root, session_id)
     progress.note(session_id, "committed")
     _audit(server, AUDIT_DONE, session_id, owner_device, resumed=True)
@@ -3965,23 +4201,50 @@ def _report_destination_rollback(
     cross a later move of the same id on the same link; the epoch is what the source
     compares, so a stale report can never clear a newer handoff.
     """
+    frame = {
+        "op": "net_session_move",
+        "phase": "rollback",
+        "session_id": session_id,
+        "lease_epoch": lease_epoch,
+        "code": code,
+    }
     try:
-        transport.ask(
-            {
-                "op": "net_session_move",
-                "phase": "rollback",
-                "session_id": session_id,
-                "lease_epoch": lease_epoch,
-                "code": code,
-            },
-            timeout=REFUSAL_REPORT_TIMEOUT_S,
-        )
-    except Exception:  # noqa: BLE001 — an unreported rollback is the old behaviour
+        transport.ask(frame, timeout=REFUSAL_REPORT_TIMEOUT_S)
+    except Exception:  # noqa: BLE001 — sent again by ``rollback_tick_step``
+        progress_for(transport.server).owe_rollback(str(transport.link.device_id), frame)
         logger.debug(
             "mobility: could not report the rolled-back copy of %s to its owner",
             session_id,
             exc_info=True,
         )
+
+
+def rollback_tick_step(server: "RelayServer", device_id: str) -> None:
+    """Send again every rollback report ``device_id`` never acknowledged.
+
+    A LOST REPORT MUST NOT LEAVE THE OWNER LOCKED while its link stays up: nothing else
+    can tell it the copy was dropped. Memory is enough, because the two ways to lose it
+    both close the link, and a closed link makes the owner release the entry itself
+    (``_on_link_closed``). Any answer ends it: ``kept`` means a newer move owns the entry.
+    """
+    owed = progress_for(server).owed_rollbacks(device_id)
+    if not owed:
+        return
+    link = server._link_for(device_id)  # noqa: SLF001 — no dial: a dead link needs no report
+    for frame in owed:
+        if link is not None:
+            try:
+                LinkTransport(server, link, str(frame["session_id"])).ask(
+                    dict(frame), timeout=REFUSAL_REPORT_TIMEOUT_S
+                )
+            except Exception:  # noqa: BLE001 — still owed; the next tick asks again
+                logger.debug("mobility: a rollback report is still undelivered", exc_info=True)
+                continue
+        progress_for(server).rollback_delivered(device_id, frame)
+
+
+# Its own cadence: a member whose definitions push is parked still has to be told.
+setattr(rollback_tick_step, "independent_cadence", True)
 
 
 def expire_for_peer(
@@ -5044,75 +5307,13 @@ def _workset_block(
         )
     except workset.WorksetUnknown as failure:
         unknown = _workset_unknown_block(server, failure, to_device=to_device, to_name=to_name)
-        return _note_subagents(server, session_id, unknown) or unknown
+        return unknown
     block: dict[str, Any] = manifest.to_dict()
     details = manifest.local_details()
     if local:
         block.update(details)
     elif details:
         block["mentioned_unsaved"] = True
-    return _note_subagents(server, session_id, block) or block
-
-
-SUBAGENTS_STAY_CODE = "subagents_not_carried"
-
-
-def _subagents_stay(server: "RelayServer", session_id: str) -> dict[str, Any] | None:
-    """The refusal for a session whose subagents a move would leave behind, or ``None``.
-
-    TEMPORARY, AND THE ONLY PLACE THIS IS DECIDED: a move copies one session directory
-    (``sync.py`` leaves the roster out and nothing copies the children), so until it can
-    carry the whole tree, moving a parent would strand its subagents without a word. The
-    change that carries them replaces this function; its callers are the two places a
-    move starts, the preview, and the ``--keep`` note. It runs before anything is copied,
-    journaled or retired.
-    """
-    from local_operator.network import workset
-
-    count = len(workset.session_tree(Path(server.root), session_id)) - 1
-    if count < 1:
-        return None
-    noun = "subagent conversation" if count == 1 else "subagent conversations"
-    return {
-        "result": "refused",
-        "code": SUBAGENTS_STAY_CODE,
-        "message": (
-            f"this conversation has {count} {noun} on this device, and a move would leave "
-            f"{'it' if count == 1 else 'them'} behind, so nothing was moved. Moving "
-            "subagents with their conversation is coming in an update."
-        ),
-        "session_id": session_id,
-        "subagents": count,
-        # Data for the surface, so the sentence is not English in every language.
-        "working_set": {
-            "state": "subagents_stay",
-            "subagents": count,
-            "source": {
-                "device_id": server.identity.device_id,
-                "name": str(server._own_label()),  # noqa: SLF001
-            },
-        },
-    }
-
-
-def _note_subagents(
-    server: "RelayServer", session_id: str, block: dict[str, Any] | None
-) -> dict[str, Any] | None:
-    """``block`` with the subagent count a surface shows; a bare one when there is none."""
-    stay = _subagents_stay(server, session_id)
-    if stay is None:
-        return block
-    if block is None:
-        # A keep copy with no worktrees has no block. ``transferred`` is left out on
-        # purpose: there were no files, so the receipt must not speak about any.
-        block = {
-            "state": "none",
-            "source": {
-                "device_id": server.identity.device_id,
-                "name": str(server._own_label()),  # noqa: SLF001
-            },
-        }
-    block["subagents"] = stay["subagents"]
     return block
 
 
@@ -5156,7 +5357,7 @@ def _workset_keep_gate(
         block = _workset_unknown_block(server, failure, to_device=to_device, to_name=to_name)
         block["transferred"] = False
         block["consent"] = "not_applicable_keep"
-        return None, _note_subagents(server, session_id, block)
+        return None, block
     if manifest.cwd_gap or manifest.cwd_rejected or (manifest.empty and manifest.needs_answer):
         refusal, arrival, _manifest = _workset_gate_full(
             server,
@@ -5171,12 +5372,12 @@ def _workset_keep_gate(
             # Additive: tells the receipt this block describes a COPY (the fork lacks
             # the folders) rather than a move (``workset_text.receipt_lines``).
             arrival["mode"] = "keep"
-        return refusal, _note_subagents(server, session_id, arrival)
+        return refusal, arrival
     if manifest.empty:
-        return None, _note_subagents(server, session_id, None)
+        return None, None
     block = workset.arrival_block(manifest)
     block["consent"] = "not_applicable_keep"
-    return None, _note_subagents(server, session_id, block)
+    return None, block
 
 
 def _workset_unknown_block(
@@ -5931,17 +6132,22 @@ def _workset_preflight_local(
     # Folders the session's commands name that hold unsaved work (``Manifest.named_work``),
     # and stashes or side branches where they ran.
     required = required or bool(block.get("named_unsaved") or block.get("only_here"))
-    answer: dict[str, Any] = {
+    preview: dict[str, Any] = {
         "ok": True,
         "dry_run": True,
         "session_id": session_id,
         "confirmation_required": required,
         "working_set": block,
     }
-    if block.get("subagents"):
-        answer["refusal"] = SUBAGENTS_STAY_CODE  # what the real move would answer
+    if to != "local":
+        # Additive: how many subagents travel, and every one that stays and why.
+        from local_operator.network import tree_move
+
+        subagents = tree_move.preview_block(server, session_id, to=target_name or to)
+        if subagents is not None:
+            preview[tree_move.PREVIEW_KEY] = subagents
     _record_promise(server, session_id, block, to_device=target_device or _device_id(server))
-    return answer
+    return preview
 
 
 def _device_id(server: "RelayServer") -> str:
@@ -5983,15 +6189,16 @@ def _arrival_active(server: "RelayServer", session_id: str, *, resuming: bool) -
     if resuming:
         return True
     try:
-        from local_operator.network import workset
-
         # From ``types``, never ``process``: the relay must not import a session
         # owner (test_relay_e2e::test_the_relay_never_becomes_a_session_owner).
         from local_operator.session.runtime.types import DEFAULT_KEEP_ALIVE_SECONDS
 
         root = Path(server.root)
         horizon = time.time() - float(DEFAULT_KEEP_ALIVE_SECONDS)
-        for member in workset.session_tree(root, session_id):
+        from local_operator.network import tree_move
+
+        # The tree seam, not the receipt walk alone (``tree_move.enumerate_members``).
+        for member in tree_move.enumerate_members(root, session_id):
             if _last_row_ts(root / "sessions" / member / "transcript.jsonl") >= horizon:
                 return True
     except Exception:  # noqa: BLE001 — unknown is "not active" (cold, as before)
@@ -6360,6 +6567,98 @@ def _source_prepare(
         expected_team = team_offer()
     except move_team.TeamIdentityRefused as error:
         return team_refusal(error)
+    # THE SUBAGENT TREE (``tree_move``), read before ANY mutation: a session with
+    # children moves as one transaction or not at all. The paths that cannot carry
+    # children yet (``--keep``, a recall, an older destination) refuse HERE, so the
+    # parent never leaves without its subagents. A childless session reads an empty
+    # tree and takes every path exactly as before.
+    from local_operator.network import tree_move
+
+    try:
+        tree = tree_move.read_tree(Path(server.root), session_id)
+    except tree_move.TreeRefused as undecided:
+        return {
+            "result": "refused",
+            "code": undecided.code,
+            "message": undecided.sentence,
+            "session_id": session_id,
+        }
+    tree_ids = tree.members
+    tree_present = [
+        child for child in tree_ids[1:] if (Path(server.root) / "sessions" / child).is_dir()
+    ]
+    tree_refusal = ""
+    if tree_present:
+        if keep:
+            tree_refusal = tree_move.REASON_KEEP_UNSUPPORTED
+        elif bool(frame.get(tree_move.RECALL_KEY) or False):
+            tree_refusal = tree_move.REASON_RECALL_UNSUPPORTED
+        elif tree_move.TREE_MOVE_CAPABILITY not in tuple(getattr(link, "capabilities", ()) or ()):
+            tree_refusal = tree_move.REASON_DESTINATION_TOO_OLD
+    if tree_refusal:
+        device = (
+            str(server._own_label())  # noqa: SLF001
+            if tree_refusal != tree_move.REASON_DESTINATION_TOO_OLD
+            else (server._member_name(link.device_id) or link.device_id)  # noqa: SLF001
+        )
+        return {
+            "result": "refused",
+            "code": tree_refusal,
+            "message": tree_move.refusal_sentence(
+                tree_refusal, count=len(tree_present), device=device
+            ),
+            "session_id": session_id,
+        }
+    tree_travelling: list[str] = []
+    tree_left: list[dict[str, str]] = []
+    if not keep:
+        tree_left = [
+            {"session_id": child, "reason": tree_move.REASON_UNPROVEN} for child in tree.unproven
+        ]
+    if not keep and len(tree_ids) > 1:
+        tree_travelling, declined = tree_move.check_members(server, session_id, tree_ids)
+        tree_left = declined + tree_left
+        # The rest of the parent's own "would this lose anything" questions, per child,
+        # and whether the answer fits one record: all BEFORE a runtime is retired.
+        for child in tree_travelling:
+            try:
+                sync_mod.assert_complete(Path(server.root) / "sessions" / child)
+                child_roles = _session_role_definitions(server.root, child)
+            except sync_mod.SyncRefused as incomplete:
+                return {
+                    "result": "refused",
+                    "code": incomplete.code,
+                    "message": f"{child}: {incomplete.message}",
+                    "session_id": session_id,
+                }
+            except _SessionRolesUnreadable as unreadable:
+                return {
+                    "result": "refused",
+                    "code": "session_roles_unreadable",
+                    "message": f"{child}: {unreadable}",
+                    "session_id": session_id,
+                }
+            if child_roles and not bool(frame.get("drop_session_roles") or False):
+                refused_roles = _session_roles_refusal(server, child, child_roles)
+                return {**refused_roles, "session_id": session_id}
+        too_big = tree_move.answer_refusal(
+            len(tree_travelling),
+            tree_move.source_rows(
+                Path(server.root),
+                session_id,
+                "0" * 71,  # a plan id's length ("sha256:" + 64 hex)
+                {child: {"plan_id": "0" * 71} for child in tree_travelling},
+                tree_left,
+                tree,
+            ),
+        )
+        if too_big:
+            return {
+                "result": "refused",
+                "code": tree_move.REASON_TOO_LARGE,
+                "message": too_big,
+                "session_id": session_id,
+            }
     # THE ROLE-DEFINITION GATE (LOH-9 S2). The copy set excludes ``roles/`` for
     # v1, so this is the one place that can stop a deleting move from losing
     # definitions no other device has. It runs for BOTH modes (a ``--keep`` copy
@@ -6488,9 +6787,6 @@ def _source_prepare(
         workset_stays_reason = "kept_as_confirmed"
     workset_arrival: dict[str, Any] | None = None
     if not keep:
-        subagents = _subagents_stay(server, session_id)
-        if subagents is not None:
-            return subagents
         refused_ws, workset_arrival = _workset_gate(
             server,
             session_id,
@@ -6645,7 +6941,29 @@ def _source_prepare(
         whole_transcript=sync_mod.whole_transcript_for(sync_mod.COPY_PURPOSE_MOVE),
     )
     outcome = _retire_local_runtime(server.root, session_id)
+    if outcome["result"] in ("retired", "cold") and tree_travelling:
+        # A RUNNING SUBAGENT IS A TURN IN FLIGHT. In-process children already made
+        # the parent's retire answer ``busy``; this catches a child engaged as its
+        # own runtime. Same verdict, same branch below: refused, or queued with
+        # ``--queue`` (the driver waits on ``tree_move.writer_present``). Nothing
+        # here stops, cancels or re-labels the child's job.
+        running = tree_move.running_member(Path(server.root), tree_travelling)
+        if running is not None:
+            child, child_outcome = running
+            outcome = {
+                "result": child_outcome["result"],
+                "sentence": tree_move.running_sentence(
+                    child, str(child_outcome.get("sentence") or child_outcome["result"])
+                ),
+            }
     if outcome["result"] != "retired" and outcome["result"] != "cold":
+        tree_lines, tree_block = tree_move.planned(
+            tree_travelling,
+            tree_left,
+            tree.unlisted,
+            to=str(server._member_name(to_device) or to_device),  # noqa: SLF001
+            source=str(server._own_label()),  # noqa: SLF001
+        )
         if queue_requested and outcome["result"] != "too_old":
             # THE QUEUED MOVE (design note §5.4): instead of today's refusal, record
             # the intent DURABLY ON THIS DEVICE — the record must survive the
@@ -6688,6 +7006,10 @@ def _source_prepare(
                     # The resume prepare runs long after this frame is gone, so the
                     # user's consent rides the intent exactly like the role opt-out.
                     working_set=workset_consent,
+                    # Said when the move is ACCEPTED: by the time it runs, the
+                    # conversation is gone from the screen that asked.
+                    subagents_notice="\n".join(tree_lines),
+                    subagents=tree_block if tree_lines else None,
                 )
             except Exception as exc:  # noqa: BLE001 — a record that cannot be written is a refusal
                 return {
@@ -6753,6 +7075,23 @@ def _source_prepare(
             "message": outcome["sentence"] or "this conversation is busy, so nothing was changed",
             "session_id": session_id,
         }
+    if not keep:
+        # READ AGAIN NOW THAT NOTHING CAN ADD TO IT. The first read was taken while the
+        # parent could still launch a subagent; one born since would stay behind with
+        # nobody saying so. Nothing has been written yet, so this refusal is free.
+        try:
+            settled = tree_move.read_tree(Path(server.root), session_id)
+            moved_on = settled.members != tree.members or settled.unproven != tree.unproven
+            why = ("tree_changed", tree_move.changed_sentence()) if moved_on else None
+        except tree_move.TreeRefused as undecided:
+            why = (undecided.code, undecided.sentence)
+        if why is not None:
+            return {
+                "result": "refused",
+                "code": why[0],
+                "message": why[1],
+                "session_id": session_id,
+            }
     if not sync_mod.stamps_valid(
         Path(server.root) / "sessions" / session_id,
         session_id,
@@ -6901,10 +7240,42 @@ def _source_prepare(
         whole_transcript=sync_mod.whole_transcript_for(sync_mod.COPY_PURPOSE_MOVE),
         stamps=stamps,
     )
+    # Each travelling child is restored to its plain transcript (the parent's own
+    # rule) and its plan id journaled, so the commit can re-derive every member and
+    # crash recovery knows the whole tree (``tree_move.JOURNAL_MEMBERS_KEY``).
+    tree_members = tree_move.prepare_children(Path(server.root), tree_travelling, tree_left)
+    tree_rows: dict[str, Any] = {}
+    if len(tree_ids) > 1 or tree_left:
+        tree_rows = tree_move.source_rows(
+            Path(server.root),
+            session_id,
+            str(manifest.get("plan_id") or ""),
+            tree_members,
+            tree_left,
+            tree,
+        )
+        # Again with the real manifest beside it, still before anything is journaled.
+        too_big = tree_move.answer_refusal(len(tree_members), tree_rows, manifest)
+        if too_big:
+            if workset_bound is not None:
+                from local_operator.network import workset_move
+
+                workset_move.discard_outgoing(server.root, session_id)
+            return {
+                "result": "refused",
+                "code": tree_move.REASON_TOO_LARGE,
+                "message": too_big,
+                "session_id": session_id,
+            }
     write_handoff_entry(
         server.root,
         session_id,
         {
+            **(
+                {tree_move.JOURNAL_MEMBERS_KEY: tree_members, "network_id": str(link.network_id)}
+                if tree_members
+                else {}
+            ),
             "role": "source",
             "phase": HANDOFF_PHASE_PREPARED,
             "to_device": to_device,
@@ -6979,6 +7350,7 @@ def _source_prepare(
     linked_projects = _carry.linked_project_rows(server.root, session_id)
     if linked_projects:
         answer["projects"] = linked_projects
+    answer.update(tree_rows)
     return answer
 
 
@@ -7066,8 +7438,47 @@ def _retire_moved_follow_chain(root: Path, chain: str) -> None:
         logger.warning("mobility: could not retire team follow chain %s", chain, exc_info=True)
 
 
+def _commit_tree_members(
+    server: "RelayServer",
+    session_id: str,
+    entry: Mapping[str, Any],
+    to_device: str,
+    network_id: str,
+) -> None:
+    """Hand off every carried child after the parent committed; never raises.
+
+    A commit already landed, so nothing here may turn it into a refusal frame
+    (the destination answers a refusal by sweeping its copy). A child that could
+    not be removed keeps its tombstone and journal entry for reconcile.
+    """
+    from local_operator.network import tree_move
+
+    carried = [str(c) for c in entry.get(tree_move.CARRIED_KEY) or []]
+    if not carried:
+        return
+    try:
+        tree_move.commit_members(
+            server, session_id, entry, carried, to_device=to_device, network_id=network_id
+        )
+    except Exception:  # noqa: BLE001 — the child entries stay; reconcile finishes them
+        logger.exception("mobility: carried subagents of %s were not all handed off", session_id)
+
+
 def _source_commit(
     server: "RelayServer", link: "PeerLink", frame: dict[str, Any]
+) -> dict[str, Any]:
+    """:func:`_source_commit_claimed`, with every subagent claim released on every exit."""
+    from local_operator.network import tree_move
+
+    claims: list[Any] = []
+    try:
+        return _source_commit_claimed(server, link, frame, claims)
+    finally:
+        tree_move.release_members(claims)
+
+
+def _source_commit_claimed(
+    server: "RelayServer", link: "PeerLink", frame: dict[str, Any], claims: list[Any]
 ) -> dict[str, Any]:
     """The owner decides, and only the owner (§6.3 step 12-15).
 
@@ -7133,6 +7544,8 @@ def _source_commit(
             device_name=server._member_name(to_device),  # noqa: SLF001
             network_id=link.network_id,
         )
+        # The tree committed with the parent's rename; finish every carried child.
+        _commit_tree_members(server, session_id, entry, to_device, str(link.network_id))
         _note_committed(server, session_id, to_device)
         return {
             "result": "committed",
@@ -7219,6 +7632,28 @@ def _source_commit(
                 refusal_code = incomplete.code
                 refusal_cause = "unlisted_content"
                 refusal_message = incomplete.message
+    # EVERY MEMBER OF THE TREE IS RE-DERIVED BEFORE ANY SOURCE COPY IS REMOVED
+    # (``tree_move``). The ready frame's per-member map must cover exactly what the
+    # destination staged; one child that does not verify refuses the whole commit,
+    # and this branch removes nothing, so the source keeps the entire tree.
+    from local_operator.network import tree_move
+
+    tree_offered = entry.get(tree_move.JOURNAL_MEMBERS_KEY) or {}
+    raw_digests = frame.get(tree_move.DIGESTS_KEY)
+    tree_reported: dict[str, str] = {}
+    if not refusal_code and tree_offered:
+        if not isinstance(raw_digests, dict):
+            refusal_code = "digest_mismatch"
+            refusal_cause = "member_content"
+            refusal_message = tree_move.missing_map_sentence()
+        else:
+            tree_reported = {
+                str(k): str(v or "") for k, v in raw_digests.items() if str(k) != session_id
+            }
+            failed = tree_move.verify_digest_map(server, entry, tree_reported)
+            if failed is not None:
+                refusal_code, refusal_message = failed
+                refusal_cause = "member_content"
     if refusal_code:
         clear_handoff_entry(server.root, session_id)
         progress_for(server).note(session_id, "prepared")
@@ -7229,10 +7664,46 @@ def _source_commit(
             "message": refusal_message,
             "session_id": session_id,
         }
+    if tree_offered:
+        # Hashing a whole tree takes long enough for this move's link to die, and that
+        # releases the entry (``expire_for_peer``). The destination may then have been
+        # told the conversation stayed here, so a commit now would be a second answer.
+        live = handoff_in_flight(server.root, session_id) or {}
+        if str(live.get("lease_epoch") or "") != str(entry.get("lease_epoch") or ""):
+            return {
+                "result": "refused",
+                "code": "not_owner",
+                "message": (
+                    f"this device has no handoff of {session_id} in progress, so nothing was "
+                    "handed over"
+                ),
+                "session_id": session_id,
+            }
     entry = dict(entry)
     entry["phase"] = HANDOFF_PHASE_HANDING_OFF
     entry["at"] = time.time()
+    if tree_offered:
+        # THE CARRIED MEMBER LIST is journaled AT the commit point, and each child
+        # gets its own handing-off entry right after, so a crash anywhere later
+        # leaves every member named on disk; reconcile decides each child from the
+        # parent's fate (``tree_move.resolve_member_entry``).
+        entry[tree_move.CARRIED_KEY] = sorted(tree_reported)
+        entry.setdefault("network_id", str(link.network_id))
     write_handoff_entry(server.root, session_id, entry)
+    if tree_offered:
+        tree_move.write_member_entries(Path(server.root), session_id, entry)
+        opened = tree_move.claim_members(Path(server.root), entry, claims)
+        if opened:
+            clear_handoff_entry(server.root, session_id)
+            tree_move.clear_member_entries(Path(server.root), entry)
+            progress_for(server).note(session_id, "prepared")
+            _audit(server, AUDIT_ROLLED_BACK, session_id, to_device, cause="member_opened")
+            return {
+                "result": "refused",
+                "code": "busy",
+                "message": tree_move.opened_sentence(opened),
+                "session_id": session_id,
+            }
     progress_for(server).note(session_id, "handing_off")
     _audit(server, AUDIT_HANDING_OFF, session_id, to_device)
 
@@ -7257,6 +7728,7 @@ def _source_commit(
         # the helper is a no-op when there is nothing to restore.
         _unstash_session_roles(server.root, session_id)
         clear_handoff_entry(server.root, session_id)
+        tree_move.clear_member_entries(Path(server.root), entry)
         progress_for(server).note(session_id, "prepared")
         _audit(server, AUDIT_ROLLED_BACK, session_id, to_device, cause="cleanup_refused")
         return {
@@ -7311,6 +7783,7 @@ def _source_commit(
         # reading it can act on it (QA round 1, Q-4).
         _unstash_session_roles(server.root, session_id)
         clear_handoff_entry(server.root, session_id)
+        tree_move.clear_member_entries(Path(server.root), entry)
         progress_for(server).note(session_id, "prepared")
         _audit(server, AUDIT_ROLLED_BACK, session_id, to_device, cause="cleanup_refused")
         return {
@@ -7334,6 +7807,9 @@ def _source_commit(
         device_name=server._member_name(to_device),  # noqa: SLF001
         network_id=link.network_id,
     )
+    # Children leave only now, once the whole tree has committed (the parent's
+    # rename above is the tree's commit point).
+    _commit_tree_members(server, session_id, entry, to_device, str(link.network_id))
     _note_committed(server, session_id, to_device)
     if retiring_chain is not None:
         _retire_moved_follow_chain(Path(server.root), retiring_chain)
@@ -7515,6 +7991,24 @@ def _source_done(server: "RelayServer", link: "PeerLink", frame: dict[str, Any])
     carry_block = frame.get("carry")
     if isinstance(carry_block, dict) and carry_block:
         progress_for(server).note_carry(session_id, carry_block)
+    from local_operator.network import tree_move
+
+    subagents = tree_move.checked_block(frame.get(tree_move.BLOCK_KEY))
+    if subagents is not None:
+        progress_for(server).note_subagents(session_id, subagents)
+    if isinstance(carry_block, dict) and isinstance(
+        carry_block.get(tree_move.NOTICE_CARRY_KEY), str
+    ):
+        # A QUEUED move's asker reads the record, not this frame: replace what the
+        # accept promised with what actually happened.
+        from local_operator.network import move_queue
+
+        try:
+            move_queue.note_subagents(
+                server.root, session_id, carry_block[tree_move.NOTICE_CARRY_KEY], subagents
+            )
+        except Exception:  # noqa: BLE001 — a note must never fail the completion below
+            logger.warning("mobility: could not update %s's queue record", session_id)
     ws_outcome = frame.get("working_set")
     if isinstance(ws_outcome, dict):
         # Kept raw here and reduced to closed row states against THIS device's own
@@ -7633,6 +8127,28 @@ def _destination_invite(
             },
         )
 
+    def _release_invite_entry() -> None:
+        """Drop the ``prepared`` entry written above when nothing came of the invite.
+
+        Only while it still says ``prepared``: ``_destination_move`` advances it before it
+        sends ``ready``, so an entry past that may describe the last copy and stays.
+        """
+        from local_operator.session.placement import (
+            clear_handoff_entry,
+            handoff_in_flight,
+        )
+
+        try:
+            entry = handoff_in_flight(server.root, session_id) or {}
+        except Exception:  # noqa: BLE001 — worst case the reconcile sweeps it
+            entry = {}
+        if (
+            str(entry.get("role") or "") == "destination"
+            and str(entry.get("phase") or "") == HANDOFF_PHASE_PREPARED
+            and str(entry.get("instance_id") or "") == str(server.instance_id)
+        ):
+            clear_handoff_entry(server.root, session_id)
+
     def _run() -> None:
         transport = LinkTransport(server, link, session_id)
         try:
@@ -7660,6 +8176,7 @@ def _destination_invite(
             )
         except Exception:  # noqa: BLE001 — the inviter polls durable state, not this
             logger.debug("mobility: invited pull of %s failed", session_id, exc_info=True)
+            _release_invite_entry()
             return
         if result is not None and str(result.get("phase") or "") in MOVE_QUEUE_PHASES:
             # THE QUEUE ACCEPTED IT: nothing is staged here and the copy has not
@@ -7668,21 +8185,7 @@ def _destination_invite(
             # refuse an id whose bytes are still entirely the source's, and it would
             # outlive a CANCELLED queue (the entry has no timeout). The queue's own
             # record is the pending state, and it lives on the source.
-            from local_operator.session.placement import (
-                clear_handoff_entry,
-                handoff_in_flight,
-            )
-
-            try:
-                entry = handoff_in_flight(server.root, session_id) or {}
-            except Exception:  # noqa: BLE001 — worst case the reconcile sweeps it
-                entry = {}
-            if (
-                str(entry.get("role") or "") == "destination"
-                and str(entry.get("phase") or "") == HANDOFF_PHASE_PREPARED
-                and str(entry.get("instance_id") or "") == str(server.instance_id)
-            ):
-                clear_handoff_entry(server.root, session_id)
+            _release_invite_entry()
             return
         # NOTHING IS SIGNALLED *LOCALLY*, and that is still right: the inviter watches
         # its OWN durable progress (the tombstone, or this device's `done` handler),
@@ -7699,6 +8202,7 @@ def _destination_invite(
         # invited on, which is the only channel that carries the fact.
         if result is None and refusal is not None:
             logger.info("mobility: invited pull of %s refused: %s", session_id, refusal["message"])
+            _release_invite_entry()
             try:
                 transport.ask(
                     {
@@ -8215,6 +8719,26 @@ def _reconcile_source(
     root: Path, session_id: str, entry: dict[str, Any], *, server: "RelayServer | None"
 ) -> dict[str, Any]:
     """The source's half of the table: roll back at ``prepared``, complete after."""
+    from local_operator.network import tree_move
+
+    if entry.get(tree_move.TREE_ROOT_KEY):
+        # A carried child: its fate is the parent's (§6.5 for a tree).
+        member = tree_move.resolve_member_entry(Path(root), session_id, entry)
+        if member is not None:
+            return member
+    if entry.get(tree_move.CARRIED_KEY) and str(entry.get("phase") or "") != "prepared":
+        # Re-journal every carried child (idempotent) BEFORE the parent resolves,
+        # so no crash between the two can lose a member; then decide them after.
+        tree_move.write_member_entries(Path(root), session_id, entry)
+        report = _reconcile_source_one(root, session_id, entry, server=server)
+        tree_move.resolve_carried(Path(root), entry)
+        return report
+    return _reconcile_source_one(root, session_id, entry, server=server)
+
+
+def _reconcile_source_one(
+    root: Path, session_id: str, entry: dict[str, Any], *, server: "RelayServer | None"
+) -> dict[str, Any]:
     from local_operator.session.placement import clear_handoff_entry
 
     to_device = str(entry.get("to_device") or "")
@@ -8408,6 +8932,14 @@ def _reconcile_destination(
         # committed). The entry goes; the verified bytes STAY, so a retry resumes
         # instead of copying a transcript again.
         clear_handoff_entry(root, session_id)
+        if str(status.get("result") or "") == "state" and not status.get("pending"):
+            # THE CHILDREN'S COPIES GO. ``ready.json`` exempts a folder from every sweep
+            # because it may be the last copy; here the owner has just said it holds the
+            # conversation with no move of it in flight, and children leave only after
+            # their parent, so it holds them all. One folder was tolerable, a tree is not.
+            from local_operator.network import tree_move
+
+            tree_move.sweep_staged_members(server, staging)
         return {"session_id": session_id, "action": "rolled_back", "phase": "prepared"}
     tombstone = status.get("tombstone") or {}
     if not _tombstone_names_this_device(server, tombstone):
@@ -9031,14 +9563,6 @@ def _offload(
                 working_set=refused_keep.get("working_set"),
             )
     else:
-        subagents = _subagents_stay(server, session_id)
-        if subagents is not None:
-            return _move_refusal(
-                session_id,
-                SUBAGENTS_STAY_CODE,
-                str(subagents["message"]),
-                working_set=subagents["working_set"],
-            )
         refused_ws, offload_workset = _workset_gate(
             server,
             session_id,
@@ -9294,6 +9818,9 @@ def _offload(
             carry_block["monitors_notice"] = carry.monitors_notice(monitors_here)
         if carry_block:
             result_doc["carry"] = carry_block
+        subagents = progress.subagents(session_id)
+        if subagents is not None:
+            result_doc["subagents"] = subagents
         if offload_workset is not None:
             ws_answer = progress.workset(session_id, from_device=target_device)
             if ws_answer is not None or progress.workset_sent(session_id, to_device=target_device):
@@ -9560,6 +10087,7 @@ def _recover_from_replica(
 ) -> SessionMoveResult | SessionMoveRefusal:
     """``--from-replica``: a new-id fork of the last synced copy (§1.6, §6.5)."""
     from local_operator.network import sync as sync_mod
+    from local_operator.network import tree_move
 
     try:
         promoted = sync_mod.promote_replica(server.root, session_id)
@@ -9580,6 +10108,9 @@ def _recover_from_replica(
                 {"phase": "committed", "at": time.time()},
             ],
             "recovered": True,
+            # Always true, whether or not the session had any: a replica does not
+            # record subagents, so this device cannot tell.
+            "carry": {tree_move.NOTICE_CARRY_KEY: tree_move.recovery_notice()},
             # A replica promote is a new-id COPY of bytes this device holds; the
             # source was never asked to retire anything, so nothing is in flight.
             "state": "completed",
@@ -10129,6 +10660,9 @@ def install(server: "RelayServer") -> None:
     abandoned copies, then ``reconcile`` scoped away from this instance's own
     in-flight entries.
     """
+    from local_operator.network import definitions
+
+    definitions.add_tick_step(rollback_tick_step)
     server.register_ops(
         make_handler(server),
         local_handlers={

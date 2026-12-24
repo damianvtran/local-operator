@@ -96,6 +96,7 @@ from local_operator.scratchpad import (
 )
 from local_operator.tools import shell_env
 from local_operator.tools.builtin import (
+    EVAL_ERROR_OUTPUT_LIMIT_CHARS,
     EVAL_OUTPUT_LIMIT_CHARS,
     TRACEBACK_TAIL_CHARS,
     _bash_output_summary,
@@ -310,12 +311,16 @@ _PROTOCOL_FRAME_LIMIT = 32 * 1024 * 1024
 #: Parent-side bounds for inline ``show_image()`` attachments. Explicit
 #: ``max_edge`` clamps to ``[EVAL_IMAGE_MIN_EDGE, IMAGE_MAX_EDGE]``
 #: (``[256, 1568]``); omitted ``max_edge`` defaults to
-#: ``EVAL_IMAGE_DEFAULT_EDGE`` (``1024``) or ``EVAL_IMAGE_TALL_DOC_EDGE``
-#: (``1280``) strictly for tall portrait text pages (``height > width`` and
+#: ``EVAL_IMAGE_DEFAULT_EDGE`` (``896``) on single-image calls,
+#: ``EVAL_IMAGE_BATCH_DEFAULT_EDGE`` (``768``) on multi-image calls
+#: (``>= 2`` images), or ``EVAL_IMAGE_TALL_DOC_EDGE`` (``1280`` single /
+#: ``1024`` batch) for tall portrait text pages (``height > width`` and
 #: ``height >= 1300``).
 EVAL_IMAGE_MIN_EDGE = 256
-EVAL_IMAGE_DEFAULT_EDGE = 1024
+EVAL_IMAGE_DEFAULT_EDGE = 896
+EVAL_IMAGE_BATCH_DEFAULT_EDGE = 768
 EVAL_IMAGE_TALL_DOC_EDGE = 1280
+EVAL_IMAGE_TALL_DOC_BATCH_EDGE = 1024
 EVAL_IMAGE_MAX_COUNT = 4
 
 
@@ -2308,6 +2313,7 @@ async def _render(
     reset: str | None = None,
     *,
     default_image_max_edge: int | None = None,
+    output_limit_chars: int | None = None,
     readonly: bool = False,
 ) -> ToolResult:
     """Build the ToolResult from one worker response.
@@ -2394,6 +2400,7 @@ async def _render(
         images,
         default_image_max_edge,
         readonly,
+        output_limit_chars,
     )
 
 
@@ -2502,7 +2509,15 @@ def _process_eval_images(
     if len(rev_prefix) > 250:
         rev_prefix = hashlib.sha256(rev_prefix.encode("utf-8")).hexdigest()
 
-    for slot_index, entry in enumerate(raw_images[:EVAL_IMAGE_MAX_COUNT]):
+    batch_items = raw_images[:EVAL_IMAGE_MAX_COUNT]
+    is_batch = len(batch_items) >= 2
+    has_tool_default_edge = (
+        isinstance(default_max_edge, int)
+        and not isinstance(default_max_edge, bool)
+        and default_max_edge > 0
+    )
+
+    for slot_index, entry in enumerate(batch_items):
         display_index = slot_index + 1
         if not isinstance(entry, dict):
             lines.append(  # i18n: ignore model-facing tool result
@@ -2589,13 +2604,13 @@ def _process_eval_images(
             continue
 
         raw_edge = entry.get("max_edge")
-        base_default_edge = (
-            max(EVAL_IMAGE_MIN_EDGE, min(default_max_edge, max_allowed_edge))
-            if isinstance(default_max_edge, int)
-            and not isinstance(default_max_edge, bool)
-            and default_max_edge > 0
-            else EVAL_IMAGE_DEFAULT_EDGE
-        )
+        if has_tool_default_edge:
+            assert default_max_edge is not None
+            base_default_edge = max(EVAL_IMAGE_MIN_EDGE, min(default_max_edge, max_allowed_edge))
+        else:
+            base_default_edge = (
+                EVAL_IMAGE_BATCH_DEFAULT_EDGE if is_batch else EVAL_IMAGE_DEFAULT_EDGE
+            )
         if isinstance(raw_edge, int) and not isinstance(raw_edge, bool) and raw_edge > 0:
             clamped_edge = max(EVAL_IMAGE_MIN_EDGE, min(raw_edge, max_allowed_edge))
         elif (
@@ -2605,9 +2620,14 @@ def _process_eval_images(
             and info.height >= 1300
         ):
             # Preserve legibility on tall portrait document renders (e.g.
-            # 1034x1462 or 1654x2339 PDF pages) without escalating landscape
-            # slide decks past the 1024px default.
-            clamped_edge = max(base_default_edge, EVAL_IMAGE_TALL_DOC_EDGE)
+            # 1034x1462 or 1654x2339 PDF pages): 1280px single-image (or tool
+            # override such as H2's 1280px), 1024px on multi-image batches.
+            tall_doc_edge = (
+                EVAL_IMAGE_TALL_DOC_EDGE
+                if (has_tool_default_edge or not is_batch)
+                else EVAL_IMAGE_TALL_DOC_BATCH_EDGE
+            )
+            clamped_edge = max(base_default_edge, tall_doc_edge)
         else:
             clamped_edge = base_default_edge
 
@@ -2682,6 +2702,7 @@ def _build_render_result(
     images: list[Any] | None = None,
     default_image_max_edge: int | None = None,
     readonly: bool = False,
+    output_limit_chars: int | None = None,
 ) -> ToolResult:
     """Assemble the ToolResult body off the event loop.
 
@@ -2740,8 +2761,25 @@ def _build_render_result(
     if secret_line:
         notice.append(secret_line)
 
+    has_custom_limit = (
+        isinstance(output_limit_chars, int)
+        and not isinstance(output_limit_chars, bool)
+        and output_limit_chars > 0
+    )
+    ok_output_limit = (
+        output_limit_chars
+        if has_custom_limit and output_limit_chars is not None
+        else EVAL_OUTPUT_LIMIT_CHARS
+    )
+    err_output_limit = (
+        output_limit_chars
+        if has_custom_limit and output_limit_chars is not None
+        else EVAL_ERROR_OUTPUT_LIMIT_CHARS
+    )
+
     def assemble(lead: list[str]) -> str:
-        if printed_failures and len("\n".join(notice + lead)) > EVAL_OUTPUT_LIMIT_CHARS:
+        active_limit = ok_output_limit if ok else err_output_limit
+        if printed_failures and len("\n".join(notice + lead)) > active_limit:
             # About to be elided: say the printed failures up front after all.
             notice.insert(fallback_at, _stopped_sequence_notice(printed_failures))
         return "\n".join(notice + lead)
@@ -2755,7 +2793,7 @@ def _build_render_result(
             + image_lines
             + [_bash_output_summary(stdout, stderr)]
         )
-        text, spill_details = spill_truncate(body, "eval", context, EVAL_OUTPUT_LIMIT_CHARS)
+        text, spill_details = spill_truncate(body, "eval", context, ok_output_limit)
         details = spill_details
         if display:
             details = {**(details or {}), "display": display}
@@ -2786,7 +2824,7 @@ def _build_render_result(
             "re-run show_image() cleanly without the failing code to view.]"
         )
     body = assemble([error_text, *image_lines, *omitted_note, _bash_output_summary(stdout, stderr)])
-    text, spill_details = spill_truncate(body, "eval", context, EVAL_OUTPUT_LIMIT_CHARS)
+    text, spill_details = spill_truncate(body, "eval", context, err_output_limit)
     if failure_count:
         spill_details = {**(spill_details or {}), "tool_failures": failure_count}
     if image_blocks:
@@ -3067,6 +3105,7 @@ async def _execute_readonly_eval(
     *,
     readonly_scratch_root: Path,
     default_image_max_edge: int | None = None,
+    output_limit_chars: int | None = None,
 ) -> ToolResult:
     """Execute one Python cell in an isolated, read-only confined kernel."""
     try:
@@ -3256,6 +3295,7 @@ async def _execute_readonly_eval(
         code=params.code,
         reset=reset,
         default_image_max_edge=default_image_max_edge,
+        output_limit_chars=output_limit_chars,
         readonly=True,
     )
     details: dict[str, Any] = {
@@ -3419,6 +3459,7 @@ def build_readonly_eval_tool(
     readonly_scratch_root: Path | str,
     *,
     default_image_max_edge: int | None = None,
+    output_limit_chars: int | None = None,
 ) -> AgentTool:
     """Build a read-only ``eval`` tool confined to ``readonly_scratch_root``.
 
@@ -3445,6 +3486,7 @@ def build_readonly_eval_tool(
             context,
             readonly_scratch_root=resolved_root,
             default_image_max_edge=default_image_max_edge,
+            output_limit_chars=output_limit_chars,
         )
 
     return AgentTool(
@@ -3471,12 +3513,14 @@ def build_eval_tool(
     *,
     readonly_scratch_root: Path | str | None = None,
     default_image_max_edge: int | None = None,
+    output_limit_chars: int | None = None,
     allow_background: bool = True,
 ) -> AgentTool:
     if readonly_scratch_root is not None:
         return build_readonly_eval_tool(
             readonly_scratch_root=readonly_scratch_root,
             default_image_max_edge=default_image_max_edge,
+            output_limit_chars=output_limit_chars,
         )
     tool = AgentTool(
         name="eval",

@@ -882,11 +882,17 @@ def test_every_python_tree_scan_in_tests_unit_is_placed_or_reviewed() -> None:
 #: 516 -> 519 with the disk-bounds tests: two rglob("*") walks over the temporary
 #: quarantine/jobs fixture folders in test_forge_git.py and one over jobs.jobs_dir in
 #: test_forge_jobs.py. None scans product code.
-#: 519 -> 524 with #5714 (2026-12-23): tests/unit/network/test_workset_move_e2e.py lists
-#: the session folder under the test relay's tmp root (:587, :603, :900, :914, all
-#: ``source.iterdir()``) and the staging folder under tmp_path (:781, ``root.rglob("*")``),
-#: to compare what a refused move left behind. None scans product code.
-_UNSEEN_WALKS = 524
+#: 519 -> 525 with #5715 (2026-12-23): six test-only walks under the tests' own `tmp_path`
+#: roots: test_tree_move_destination.py, test_tree_move_e2e.py and
+#: test_tree_move_guarantees.py list `network/staging`; two sites in
+#: test_tree_move_source.py list one session folder; test_tree_move_nested.py lists a
+#: subagent folder to set its times. None scans product code.
+#: 525 -> 528 with #5714 (2026-12-23): three test-only walks in
+#: tests/unit/network/test_workset_move_e2e.py — the session folder under the test
+#: relay's tmp root (:587, :603, both ``source.iterdir()``) and the staging folder
+#: under tmp_path (:781, ``root.rglob("*")``), to compare what a refused move left
+#: behind. None scans product code.
+_UNSEEN_WALKS = 528
 
 
 def test_the_unseen_walks_in_tests_unit_are_pinned() -> None:

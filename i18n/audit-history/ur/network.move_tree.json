@@ -1,0 +1,60 @@
+{
+  "schema": 1,
+  "locale": "ur",
+  "namespace": "network.move_tree",
+  "history_sha256": "cb7c9036e3f0d23ad93ef8e211e18bd6faa02508f579c82627081121a41790b8",
+  "entries": [
+    {
+      "locale": "ur",
+      "namespace": "network.move_tree",
+      "source_sha256": "620cb83cffc1b4d443bc8f02ff276a1b90627b6721d460279ba6f5da3d79a5b8",
+      "context_sha256": "2bef3bbb9d9751d07fc8b3186b0840f261d34b4495463a31dd1a686a0e0601ee",
+      "target_sha256": "d11fb18630d14fd11b69bb4d320a9a0b8673d8249fd5a1c33f7f4d1219308d63",
+      "translator": {
+        "agent": "local-operator lopdev i18n-translator subagent; did not author the en source",
+        "model": "anthropic/claude-opus-5-6",
+        "fallback": "none observed in its per-call model records",
+        "date": "2026-12-23"
+      },
+      "auditor": {
+        "agent": "local-operator lopdev i18n-auditor subagent; did not author the en source or the original translation; wrote the corrections named in the note",
+        "model": "anthropic/claude-opus-5-6",
+        "fallback": "none observed in this session",
+        "date": "2026-12-23",
+        "result": "passed",
+        "findings": 1,
+        "unresolved_blocker_major": 0,
+        "minor": 1,
+        "nit": 0
+      },
+      "status": "passed",
+      "note": "Independent audit of all 25 keys, PR #5715. 1 MINOR fixed: singular agreement (کا) in refused_destination_too_old. The auditor wrote these fixes; no second reader."
+    },
+    {
+      "locale": "ur",
+      "namespace": "network.move_tree",
+      "source_sha256": "6a9994eeee5d9f10a5eb8e801b1d842e74225bc3cf8b81f33bfc2f2bad9ab4f6",
+      "context_sha256": "dfe124468b59f89e9cac8386fd739bef6aa285c7db3151b093e5a534b75ed104",
+      "target_sha256": "67662ce633448d55c3a181544ddd4d63e7547f10476f9d1ae3d6a25fd985815d",
+      "translator": {
+        "agent": "local-operator lopdev i18n-translator subagent; did not author the en source",
+        "model": "anthropic/claude-opus-5-6",
+        "fallback": "none observed in its per-call model records",
+        "date": "2026-12-23"
+      },
+      "auditor": {
+        "agent": "local-operator lopdev i18n-auditor subagent; did not author the en source or any value changed since the previous receipt; earlier corrections by this auditor were confirmed by the i18n-translator",
+        "model": "anthropic/claude-opus-5-6",
+        "fallback": "none observed in this session",
+        "date": "2026-12-23",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 0
+      },
+      "status": "passed",
+      "note": "Delta audit, PR #5715: records_unreadable and records_unopenable passed; other 24 keys byte-identical to the last receipt. An i18n-translator independently confirmed the auditor's earlier fix here."
+    }
+  ]
+}

@@ -263,9 +263,6 @@ def withheld_lines(block: Mapping[str, Any]) -> list[str]:
 def _stopped_lines(block: Mapping[str, Any], *, device: str) -> list[str]:
     """What a refusal says when its block is not a manifest but the reason itself."""
     state, source = str(block.get("state") or ""), source_label(block, "?")
-    if state == "subagents_stay":
-        count = str(_count(block.get("subagents")))
-        return [_t(_ws.subagents_stay(source=source, count=count))]
     if state == "owner_outdated":
         return [_t(_ws.owner_outdated(device=source))]
     if state == "still_running":
@@ -313,18 +310,6 @@ def summary_lines(
     stopped = _stopped_lines(block, device=device_label(block, device))
     if stopped:
         return stopped
-    subagents = _count(block.get("subagents"))
-    if subagents:
-        # FIRST, and whatever else the block says: the move is refused over these
-        # (``mobility._subagents_stay``), so nothing below it can happen yet.
-        rest = {key: value for key, value in block.items() if key != "subagents"}
-        stay = _ws.subagents_stay(source=source_label(block, "?"), count=str(subagents))
-        return [
-            _t(stay),
-            *summary_lines(
-                rest, session=session, device=device, without_button=without_button, advice=advice
-            ),
-        ]
     state = str(block.get("state") or "")
     label = device_label(block, device)
     keeper = source_label(block, "?")
@@ -575,11 +560,6 @@ def receipt_lines(block: Mapping[str, Any], *, source: str) -> list[str]:
     no prompt was shown, so the receipt is the only place a text-mode user learns
     WHICH worktrees, withheld files and dependency trees stayed. The headline is
     followed by the same row lines the confirmation summary prints."""
-    subagents = _count(block.get("subagents"))
-    if subagents:
-        rest = {key: value for key, value in block.items() if key != "subagents"}
-        note = _ws.receipt_subagents_stay(source=source_label(block, source), count=str(subagents))
-        return [_t(note), *receipt_lines(rest, source=source)]
     keeper = source_label(block, source)
     stays = [*_only_here_lines(block, source=keeper), *_named_lines(block, source=keeper)]
     if stays:

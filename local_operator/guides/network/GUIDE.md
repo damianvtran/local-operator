@@ -1825,8 +1825,8 @@ name by path (`sed -i`, `cp`, a script) is not sent either, but unsaved work the
 needs confirmation. An answer holds only while that folder is unchanged. Stashes and
 unpushed commits on other local branches stay and are named, as do merged, clean
 worktrees. Files that look like secrets or cannot be checked for them (binary, over 1 MB)
-stay by name; if a folder the preview promised cannot be sent, nothing moves. A conversation with subagent sessions on this device cannot
-move yet (`subagents_not_carried`); `--keep` copies it without them. A preview that fails
+stay by name; if a folder the preview promised cannot be sent, nothing moves. A conversation with subagents moves with its whole subagent tree; `--keep`, a recall, or
+a destination that cannot carry the tree is refused. A preview that fails
 means the working files are unknown, not that there are none.
 
 `serve` runs the relay in the foreground (supervision belongs to launchd or to

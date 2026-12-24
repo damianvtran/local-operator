@@ -381,7 +381,10 @@ MEASURED_TOKENS: dict[str, int] = {
     # descriptions/schema slimmed (-659c off wire, net -93 billed tok top-level)
     # while off-wire TOOL_NOTES["ask"] gained the 4-point Pre-ask self-check.
     # Measured through this test's own printed table; no other entry moved.
-    "ask": 1369,
+    # RE-MEASURED (PR #5750, desktop ask copy names the app's Send answer and
+    # drops the retired signing-sheet wording): 1369 -> 1371 (+2). Measured
+    # through this test's own printed table; no other entry moved.
+    "ask": 1371,
     "ask_withdraw": 389,
     # 295 -> 308 (highlights deliverables, #3392): the new ``deliver`` parameter
     # ("Files to show.") -- re-measured via this test's own print; bash is the only

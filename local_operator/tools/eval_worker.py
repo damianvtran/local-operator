@@ -192,8 +192,8 @@ IMAGE_IPC_BUDGET_BYTES = 16 * 1024 * 1024 - 32 * 1024
 _IMAGE_SHRINK_MAX_PIXELS = 50_000_000
 #: Matches ``local_operator.tools.eval.EVAL_IMAGE_DEFAULT_EDGE`` so worker-side
 #: downscaling when ``max_edge`` is omitted lands directly at the parent's
-#: 1024px default cap without a second resize / JPEG generation in ``eval.py``.
-_IMAGE_SHRINK_DEFAULT_EDGE = 1024
+#: 896px default cap without a second resize / JPEG generation in ``eval.py``.
+_IMAGE_SHRINK_DEFAULT_EDGE = 896
 #: Matches ``local_operator.tools.eval.EVAL_IMAGE_TALL_DOC_EDGE`` for tall
 #: portrait document pages (height > width and height >= 1300) when ``max_edge``
 #: is omitted.
@@ -4312,11 +4312,15 @@ def _make_readonly_audit_hook(
         )
 
     def _validate_soffice_argv(argv: list[str], proc_cwd: str | None) -> None:
+        from urllib.parse import urlparse
+        from urllib.request import url2pathname
+
         rest = argv[1:]
         if len(rest) == 1 and rest[0] in ("--version", "-V", "-h", "--help"):
             return
         has_headless = "--headless" in rest
         outdirs: list[str] = []
+        user_installs: list[str] = []
         i = 0
         while i < len(rest):
             arg = rest[i]
@@ -4328,7 +4332,14 @@ def _make_readonly_audit_hook(
                 continue
             if arg.startswith("--outdir="):
                 outdirs.append(arg.split("=", 1)[1])
+            elif arg.startswith("-env:UserInstallation="):
+                user_installs.append(arg.split("=", 1)[1])
             i += 1
+        soffice_err = (
+            "read-only eval: soffice requires "
+            "-env:UserInstallation=file://<RO_SCRATCH_DIR>/lo_profile "
+            "(plus --headless and --outdir inside RO_SCRATCH_DIR) to avoid profile lock hangs"
+        )
         if (
             not has_headless
             or not outdirs
@@ -4336,7 +4347,39 @@ def _make_readonly_audit_hook(
                 not _is_within_ro_root(d, base_cwd=proc_cwd, allow_devnull=False) for d in outdirs
             )
         ):
-            _deny("read-only eval: soffice requires --headless and --outdir inside RO_SCRATCH_DIR")
+            _deny(soffice_err)
+        if not user_installs:
+            _deny(soffice_err)
+        for raw_target in user_installs:
+            if not raw_target:
+                _deny(
+                    "read-only eval: soffice -env:UserInstallation target "
+                    "must be inside RO_SCRATCH_DIR"
+                )
+            if raw_target.startswith("file://") or raw_target.startswith("file:"):
+                parsed = urlparse(raw_target)
+                if parsed.scheme != "file" or parsed.netloc not in ("", "localhost"):
+                    _deny(
+                        "read-only eval: soffice -env:UserInstallation must be a local file:// URI "
+                        "or path inside RO_SCRATCH_DIR",
+                        raw_target,
+                    )
+                profile_path = url2pathname(parsed.path)
+            elif "://" in raw_target:
+                _deny(
+                    "read-only eval: soffice -env:UserInstallation must be a local file:// URI "
+                    "or path inside RO_SCRATCH_DIR",
+                    raw_target,
+                )
+            else:
+                profile_path = raw_target
+            if not profile_path or not _is_within_ro_root(
+                profile_path,
+                base_cwd=proc_cwd,
+                allow_devnull=False,
+                allow_root_itself=True,
+            ):
+                _deny(soffice_err, raw_target)
 
     def _validate_exiftool_argv(argv: list[str]) -> None:
         if kernel_enforced:
