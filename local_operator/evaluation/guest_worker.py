@@ -887,32 +887,36 @@ def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
             (  # i18n: ignore model-facing prompt
                 "- **Programmatic first & batching:** Prefer direct `bash`, `read`, "
                 "`glob`, `grep`, and persistent `eval` (HTTP/API/CDP/DOM/XML/OOXML/"
-                "numeric transforms) over GUI clicking whenever faster or more exact "
+                "numeric transforms) over GUI clicks when faster/exact "
                 "(respecting any task rule against API/DOM bypasses). Keep unavoidable "
                 f"GUI clicks in batched `{actions_tool}` calls (never wrap GUI click-loops "
-                "in `eval` `tool()`). Use persistent `eval` or compound `bash` for one-shot "
-                "logic; reserve `write`/`edit` for deliverables and reusable files. Issue "
-                "parallel read-only calls, emit no filler prose, and do NOT take a "
-                "standalone screenshot on Turn 1 (initial screenshot is attached above)."
+                "in `eval` `tool()`). Keep `eval` cells concise and guard exploratory "
+                "lookups against exceptions; reserve `write`/`edit` for deliverables. "
+                "Batch parallel read-only calls, skip filler prose, and do NOT take a "
+                "standalone screenshot on Turn 1 (initial screenshot attached)."
             ),
             (  # i18n: ignore model-facing prompt
                 "- **Sources, structure & visuals:** Sweep ALL open tabs/messages/files "
                 "and re-check live channels if delayed updates are mentioned. Verify "
-                "factual/numeric/citation values against primary sources (never casual "
-                "chat approximations) and preserve untouched baseline entries/template "
+                "factual/numeric/citation values against primary sources (never chat "
+                "approximations) and preserve untouched baseline entries/template "
                 "structure (native charts, layouts, precision, column positions, "
-                "transitions) in place. For visual/document/3D deliverables, tile >=3 "
-                "pages/slides/views into ONE labeled contact sheet via `eval` `show_image` "
-                "and zoom-crop only suspect regions; visually render 3D/CAD exports "
-                "before finishing."
+                "transitions) in place. Check standard system tool paths (`/snap/bin`, "
+                "`/usr/local/bin`) before downloading tools; for app-specific project "
+                "files, validate or save via the installed native app or CLI. Tile >=3 "
+                "visual pages/slides/views into ONE contact sheet via `eval` `show_image` "
+                "and zoom-crop only suspect regions; visually render 3D/CAD exports."
             ),
             (  # i18n: ignore model-facing prompt
                 "- **Multi-leg & irreversible commits:** Verify end-to-end feasibility "
                 "and total cost/constraints across ALL steps/legs before committing the "
-                "first irreversible payment or submission. Before checkout/booking/send/"
-                "push, verify codes/IDs via zoom crop and confirm all selections/dates/"
-                "amounts; complete requested orders even if preferences are best-effort "
-                "(note caveats). Scrub secrets only in repo copies, keeping originals."
+                "first irreversible payment or submission. Before irreversible spatial/"
+                "visual UI selections (maps, grids, layouts, seat/slot placement), "
+                "inspect the rendered visual or `(x, y)` geometry rather than assuming "
+                "sequential IDs. Before checkout/booking/send/push, verify codes/IDs via "
+                "zoom crop and confirm selections/dates/amounts; complete requested orders "
+                "even if preferences are best-effort (note caveats). Scrub secrets only "
+                "in repo copies, keeping originals."
             ),
         ]
     )
@@ -2715,6 +2719,11 @@ async def run_guest_worker(
                             tdir = row.get("transcript_dir")
                             if jid and tdir:
                                 verifier_transcript_dirs[str(jid)] = str(tdir)
+                    cv_transcripts = core_cv_telemetry.get("contract_verifier_transcripts")
+                    if isinstance(cv_transcripts, Mapping):
+                        for jid, tdir in cv_transcripts.items():
+                            if jid and tdir:
+                                verifier_transcript_dirs[str(jid)] = str(tdir)
                     if core_cv_telemetry.get("repair_budget_hit"):
                         repair_stopped_at_budget = True
                     if core_cv_telemetry.get("unverified_check_budget_hit"):
@@ -3232,7 +3241,7 @@ async def run_guest_worker(
             )
             raw_cv_summary = core_cv_telemetry.get("contract_verifier_summary")
             core_contract_verifier_summary = (
-                str(raw_cv_summary).strip()[:240]
+                str(raw_cv_summary).strip()[:1000]
                 if isinstance(raw_cv_summary, str) and raw_cv_summary.strip()
                 else None
             )
@@ -3245,7 +3254,7 @@ async def run_guest_worker(
             )
             raw_cv_tool_trace = core_cv_telemetry.get("contract_verifier_tool_trace")
             core_contract_verifier_tool_trace = (
-                [str(item) for item in raw_cv_tool_trace[:8] if item]
+                [str(item)[:180] for item in raw_cv_tool_trace[:8] if item]
                 if isinstance(raw_cv_tool_trace, Sequence)
                 and not isinstance(raw_cv_tool_trace, (str, bytes))
                 else []

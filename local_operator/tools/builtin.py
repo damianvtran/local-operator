@@ -331,10 +331,11 @@ EXEC_OUTPUT_LIMIT_CHARS = 4 * 1024
 BASH_OUTPUT_LIMIT_CHARS = EXEC_OUTPUT_LIMIT_CHARS
 
 #: Inline output budget for the Python ``eval`` tool on successful execution
-#: (4 KiB, aligned with ``EXEC_OUTPUT_LIMIT_CHARS``). Structured ``FAIL:`` /
+#: (8 KiB, aligned with ``TOOL_OUTPUT_LIMIT_CHARS``; read-only verifier
+#: ``ro-eval`` keeps its tighter 4 KiB cap). Structured ``FAIL:`` /
 #: ``UNCHECKED:`` / ``PASS:`` outputs are priority-preserved inside ``eval.py``
 #: while full stdout stays 100% lossless via ``spill://`` handles.
-EVAL_OUTPUT_LIMIT_CHARS = 4 * 1024
+EVAL_OUTPUT_LIMIT_CHARS = 8 * 1024
 
 #: Inline output budget for ``eval`` error/traceback results (6 KiB) so Python
 #: stack traces and assertion diffs remain generous without cutting mid-trace.
@@ -1249,8 +1250,21 @@ def _elision_span(text: str, head: str, tail: str) -> tuple[int, int, int] | Non
     2-0 of the saved output]`` inside risk-assessment payloads on 2026-09-17.
     """
     total = len(text.splitlines())
-    head_lines = len(head.splitlines())
-    tail_lines = len(tail.splitlines())
+    if total <= 1:
+        return None
+    head_parts = head.splitlines()
+    if head and not head.endswith(("\n", "\r")):
+        # Head cut mid-line: keep only complete leading lines so the partially
+        # clipped line is included in the reported elided line span.
+        head_lines = max(0, len(head_parts) - 1)
+    else:
+        head_lines = len(head_parts)
+    tail_parts = tail.splitlines()
+    if tail and len(text) > len(tail) and text[len(text) - len(tail) - 1] not in ("\n", "\r"):
+        # Tail cut mid-line: keep only complete trailing lines.
+        tail_lines = max(0, len(tail_parts) - 1)
+    else:
+        tail_lines = len(tail_parts)
     first = head_lines + 1
     last = total - tail_lines
     if first > last:

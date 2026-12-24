@@ -86,11 +86,12 @@ and why lowering the ingest bound leaves every existing 1568px block untouched.
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import io
 import math
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from local_operator.helpers import heif_image_module, pillow_image_module
@@ -1920,3 +1921,118 @@ def perceptual_screens_similar(
     if bw <= max_caret_width and bh <= max_caret_height:
         return True, mad
     return False, mad
+
+
+def compose_contact_sheet(
+    tiles: Sequence[tuple[bytes, str, int, int]],
+    *,
+    max_edge: int = 1024,
+    max_pixels: int = IMAGE_MAX_PIXELS,
+    png_compress_min_bytes: int = PNG_WIRE_COMPRESS_MIN_BYTES,
+) -> tuple[bytes, str, tuple[int, int]] | None:
+    """Compose 2..6 decoded images into one 2-column labeled contact sheet.
+
+    Shared by ``tools/eval.py`` (``show_image`` batch tiling) and
+    ``harness/loop.py`` (multi-image ``read`` batch auto-tiling). Runs off the
+    event loop via ``asyncio.to_thread`` and returns ``(payload, wire_mime,
+    (width, height))`` or ``None`` if Pillow is unavailable or any tile fails
+    to decode.
+    """
+    if not tiles:
+        return None
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+    except Exception:  # noqa: BLE001 — clean fallback to individual images
+        return None
+
+    decoded: list[tuple[Any, str]] = []
+    try:
+        for raw, caption, _orig_w, _orig_h in tiles:
+            with Image.open(io.BytesIO(raw)) as opened:
+                w, h = opened.size
+                if w <= 0 or h <= 0 or w * h > max_pixels:
+                    return None
+                if opened.mode in ("RGBA", "LA", "PA", "RGBa") or (
+                    opened.mode == "P" and "transparency" in opened.info
+                ):
+                    rgba = opened.convert("RGBA")
+                    flat = Image.new("RGB", rgba.size, (255, 255, 255))
+                    flat.paste(rgba, mask=rgba.getchannel("A"))
+                    img = flat
+                elif opened.mode != "RGB":
+                    img = opened.convert("RGB")
+                else:
+                    img = opened.copy()
+                decoded.append((img, caption))
+
+        cols = 2
+        rows = (len(decoded) + cols - 1) // cols
+        pad = 10
+        header_h = 24
+        cell_w = max(160, (max_edge - pad * (cols + 1)) // cols)
+        cell_h = max(120, int(round(cell_w * 0.75)))
+        if rows >= 3:
+            cell_h = max(120, (max_edge - pad * (rows + 1) - rows * header_h) // rows)
+
+        sheet_w = cols * cell_w + (cols + 1) * pad
+        sheet_h = rows * (cell_h + header_h) + (rows + 1) * pad
+        sheet = Image.new("RGB", (sheet_w, sheet_h), (244, 246, 248))
+        draw = ImageDraw.Draw(sheet)
+        font = ImageFont.load_default()
+
+        for idx, (img, caption) in enumerate(decoded):
+            r = idx // cols
+            c = idx % cols
+            x0 = pad + c * (cell_w + pad)
+            y0 = pad + r * (cell_h + header_h + pad)
+            draw.rectangle(
+                [x0 - 1, y0 - 1, x0 + cell_w, y0 + header_h + cell_h],
+                fill=(255, 255, 255),
+                outline=(196, 202, 210),
+                width=1,
+            )
+            draw.rectangle(
+                [x0, y0, x0 + cell_w - 1, y0 + header_h - 1],
+                fill=(32, 39, 51),
+            )
+            label_text = f"[{idx + 1}] {caption}" if caption else f"[{idx + 1}]"
+            if len(label_text) > 52:
+                label_text = label_text[:49].rstrip() + "..."
+            draw.text((x0 + 6, y0 + 5), label_text, fill=(248, 250, 252), font=font)
+
+            scale = min(cell_w / max(1, img.width), cell_h / max(1, img.height), 1.0)
+            new_w = max(1, int(round(img.width * scale)))
+            new_h = max(1, int(round(img.height * scale)))
+            resized = (
+                img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+                if (new_w, new_h) != img.size
+                else img
+            )
+            px = x0 + (cell_w - new_w) // 2
+            py = y0 + header_h + (cell_h - new_h) // 2
+            sheet.paste(resized, (px, py))
+
+        if max(sheet.size) > max_edge:
+            scale = max_edge / max(sheet.size)
+            sheet = sheet.resize(
+                (max(1, int(round(sheet.width * scale))), max(1, int(round(sheet.height * scale)))),
+                Image.Resampling.LANCZOS,
+            )
+
+        out_w, out_h = sheet.size
+        buf = io.BytesIO()
+        sheet.save(buf, format="PNG", optimize=True)
+        payload = buf.getvalue()
+        wire_mime = "image/png"
+        if len(payload) >= png_compress_min_bytes:
+            jpeg_bytes = maybe_compress_opaque_png_to_jpeg(payload, max_pixels=max_pixels)
+            if jpeg_bytes is not None:
+                payload = jpeg_bytes
+                wire_mime = "image/jpeg"
+        return payload, wire_mime, (out_w, out_h)
+    except Exception:  # noqa: BLE001 — degrade cleanly to individual blocks
+        return None
+    finally:
+        for img, _cap in decoded:
+            with contextlib.suppress(Exception):
+                img.close()

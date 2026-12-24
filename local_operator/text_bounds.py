@@ -54,12 +54,15 @@ def clip_head_tail(text: str, limit: int) -> tuple[str, str]:
 
     head = text[:head_budget]
     cut = head.rfind("\n")
-    if cut > 0:
+    # Only snap inward to a line boundary when snapping retains >= 50% of
+    # head_budget; otherwise an early banner newline ahead of a multi-KB
+    # single line discards nearly the entire inline budget.
+    if cut >= head_budget // 2:
         head = head[: cut + 1]
 
     tail = text[len(text) - tail_budget :]
     cut = tail.find("\n")
-    if 0 <= cut < len(tail) - 1:
+    if 0 <= cut < len(tail) - 1 and (len(tail) - (cut + 1)) >= tail_budget // 2:
         tail = tail[cut + 1 :]
 
     return head, tail

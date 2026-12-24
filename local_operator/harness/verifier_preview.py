@@ -24,6 +24,7 @@ and the temporary directory is unconditionally removed in ``finally``.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import json
@@ -32,10 +33,11 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Literal
 
@@ -90,9 +92,47 @@ OFFICE_EXTENSIONS: frozenset[str] = frozenset(
 )
 SVG_EXTENSIONS: frozenset[str] = frozenset({".svg"})
 VIDEO_EXTENSIONS: frozenset[str] = frozenset({".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v"})
+AUDIO_EXTENSIONS: frozenset[str] = frozenset({".wav", ".mp3", ".flac", ".ogg", ".m4a", ".aac"})
+CAD_3D_EXTENSIONS: frozenset[str] = frozenset({".step", ".stp", ".stl", ".obj", ".ply", ".blend"})
+PROJECT_EXTENSIONS: frozenset[str] = frozenset({".mlt"})
+DATA_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".csv",
+        ".tsv",
+        ".json",
+        ".yaml",
+        ".yml",
+        ".toml",
+        ".xml",
+        ".html",
+        ".htm",
+        ".tex",
+        ".md",
+        ".sqlite",
+        ".sqlite3",
+        ".db",
+        ".py",
+        ".sh",
+        ".ics",
+    }
+)
 SUPPORTED_PREVIEW_EXTENSIONS: frozenset[str] = (
     RASTER_EXTENSIONS | PDF_EXTENSIONS | OFFICE_EXTENSIONS | SVG_EXTENSIONS | VIDEO_EXTENSIONS
 )
+#: Standard POSIX binary directories appended when probing host render/validation
+#: binaries (no new environment variables read).
+_EXTENDED_POSIX_BIN_DIRS: tuple[str, ...] = (
+    "/snap/bin",
+    "/usr/local/bin",
+    "/opt/homebrew/bin",
+)
+#: Hard upper bound on inline Turn-1 preflight contact sheets attached to the
+#: cold adversarial verifier.
+MAX_PREFLIGHT_INITIAL_IMAGES = 3
+#: Hard upper bound on deliverables pre-rendered/validated during host preflight.
+MAX_PREFLIGHT_DELIVERABLES = 8
+#: Hard character cap on the secret-scrubbed host preflight digest text.
+MAX_PREFLIGHT_DIGEST_CHARS = 2_400
 
 
 class PreviewRenderError(RuntimeError):
@@ -140,7 +180,24 @@ def _kill_process_group(pid: int | None) -> None:
         pass
 
 
-def _isolated_render_env(tmp_root: Path) -> dict[str, str]:
+def _host_extended_path(base_path: str | None = None) -> str:
+    """Return ``PATH`` extended with standard POSIX binary directories (deduplicated)."""
+    raw = base_path if base_path is not None else os.environ.get("PATH", "")
+    parts = [p for p in raw.split(os.pathsep) if p]
+    seen = set(parts)
+    if not is_windows():
+        for extra in _EXTENDED_POSIX_BIN_DIRS:
+            if extra not in seen and os.path.isdir(extra):
+                parts.append(extra)
+                seen.add(extra)
+    return os.pathsep.join(parts)
+
+
+def _isolated_render_env(
+    tmp_root: Path,
+    *,
+    runtime_dir: Path | None = None,
+) -> dict[str, str]:
     """Build a credential-free subprocess env whose home/cache live inside ``tmp_root``."""
     keys = _SAFE_RENDER_ENV_KEYS
     if is_windows():
@@ -158,17 +215,32 @@ def _isolated_render_env(tmp_root: Path) -> dict[str, str]:
             val = os.environ.get(key)
             if val:
                 env[key] = val
+        extended_path = _host_extended_path(env.get("PATH"))
+        if extended_path:
+            env["PATH"] = extended_path
 
     lo_home = tmp_root / "home"
     xdg_config = tmp_root / "xdg_config"
     xdg_cache = tmp_root / "xdg_cache"
-    lo_home.mkdir(exist_ok=True)
-    xdg_config.mkdir(exist_ok=True)
-    xdg_cache.mkdir(exist_ok=True)
+    xdg_data = tmp_root / "xdg_data"
+    lo_rt = runtime_dir if runtime_dir is not None else (tmp_root / "rt")
+    for directory in (lo_home, xdg_config, xdg_cache, xdg_data, lo_rt):
+        directory.mkdir(parents=True, exist_ok=True)
+    if not is_windows():
+        try:
+            os.chmod(lo_rt, 0o700)
+        except OSError:
+            pass
     env["HOME"] = str(lo_home)
     env["TMPDIR"] = str(tmp_root)
     env["XDG_CONFIG_HOME"] = str(xdg_config)
     env["XDG_CACHE_HOME"] = str(xdg_cache)
+    env["XDG_DATA_HOME"] = str(xdg_data)
+    env["XDG_RUNTIME_DIR"] = str(lo_rt)
+    env["GSETTINGS_BACKEND"] = "memory"
+    env["OOO_DISABLE_RECOVERY"] = "1"
+    env["LIBREOFFICE_NO_SPLASH"] = "1"
+    env["SAL_USE_VCLPLUGIN"] = "svp"
     if is_windows():
         env["TEMP"] = str(tmp_root)
         env["TMP"] = str(tmp_root)
@@ -488,8 +560,9 @@ def _compose_contact_sheets(
 
 
 def _find_soffice() -> str | None:
+    ext_path = _host_extended_path()
     for candidate in ("soffice", "libreoffice"):
-        found = shutil.which(candidate)
+        found = shutil.which(candidate, path=ext_path or None)
         if found:
             return found
     mac_path = Path("/Applications/LibreOffice.app/Contents/MacOS/soffice")
@@ -938,6 +1011,7 @@ def _convert_office_to_pdf(
         "--nodefault",
         "--nofirststartwizard",
         "--norestore",
+        "--nolockcheck",
         f"-env:UserInstallation={profile_dir.resolve().as_uri()}",
         "--convert-to",
         "pdf",
@@ -945,9 +1019,23 @@ def _convert_office_to_pdf(
         str(tmp_root),
         str(copied_file),
     ]
-    rc, _out, err, timed_out = _run_isolated_subprocess(
-        argv, cwd=tmp_root, env=env, timeout_s=timeout_s
-    )
+    short_rt_ctx: tempfile.TemporaryDirectory[str] | None = None
+    run_env = env
+    if not is_windows() and len(env.get("XDG_RUNTIME_DIR", "")) > 40:
+        short_rt_ctx = tempfile.TemporaryDirectory(prefix="lo-rt-")
+        rt_path = Path(short_rt_ctx.name)
+        try:
+            os.chmod(rt_path, 0o700)
+        except OSError:
+            pass
+        run_env = {**env, "XDG_RUNTIME_DIR": str(rt_path)}
+    try:
+        rc, out, err, timed_out = _run_isolated_subprocess(
+            argv, cwd=tmp_root, env=run_env, timeout_s=timeout_s
+        )
+    finally:
+        if short_rt_ctx is not None:
+            short_rt_ctx.cleanup()
     if timed_out:
         return (
             None,
@@ -955,12 +1043,14 @@ def _convert_office_to_pdf(
             False,
         )
     expected_pdf = tmp_root / f"{copied_file.stem}.pdf"
-    if rc == 0 and expected_pdf.is_file():
+    if rc == 0 and expected_pdf.is_file() and expected_pdf.stat().st_size > 0:
         return expected_pdf, None, False
-    pdfs = sorted(tmp_root.glob("*.pdf"))
+    pdfs = sorted(p for p in tmp_root.glob("*.pdf") if p.stat().st_size > 0)
     if rc == 0 and pdfs:
         return pdfs[0], None, False
-    detail = err.decode("utf-8", errors="replace").strip()[:240]
+    err_txt = err.decode("utf-8", errors="replace").strip()
+    out_txt = out.decode("utf-8", errors="replace").strip()
+    detail = (err_txt or out_txt)[:240]
     return (
         None,
         f"LibreOffice failed converting {display_name!r} to PDF (exit {rc}): "
@@ -1274,10 +1364,8 @@ def _extract_video_frame(
     env: dict[str, str],
     deadline: float,
 ) -> tuple[bytes | None, bool, str | None]:
-    """Extract one JPEG frame at ``timestamp_s`` into ``tmp_root``.
-
-    Returns ``(frame_bytes, timed_out, error_detail)``.
-    """
+    """Extract one JPEG frame at ``timestamp_s`` into ``tmp_root``."""
+    # Returns ``(frame_bytes, timed_out, error_detail)``.
     remaining = deadline - time.monotonic()
     if remaining <= 0.25:
         return None, True, None
@@ -1351,13 +1439,11 @@ def _render_video_preview(
     contact_sheet_max_edge: int | None = None,
     display_name: str,
 ) -> PreviewRenderResult:
-    """Probe stream metadata and render a 2x3 timestamped video contact sheet read-only.
-
-    Never mutates ``video_path`` or writes outside ``tmp_root``. Raises
-    :class:`PreviewUnavailableError` when ``ffmpeg`` or ``ffprobe`` is missing on
-    PATH so callers mark the inspection ``not_dispatched=True`` without spending a
-    command slot.
-    """
+    """Probe stream metadata and render a 2x3 timestamped video contact sheet read-only."""
+    # Never mutates ``video_path`` or writes outside ``tmp_root``. Raises
+    # :class:`PreviewUnavailableError` when ``ffmpeg`` or ``ffprobe`` is missing on
+    # PATH so callers mark the inspection ``not_dispatched=True`` without spending a
+    # command slot.
     ffprobe = shutil.which("ffprobe")
     ffmpeg = shutil.which("ffmpeg")
     if not ffprobe or not ffmpeg:
@@ -1828,3 +1914,1116 @@ def render_deliverable_preview(
         )
     finally:
         tmp_dir_obj.cleanup()
+
+
+# ---------------------------------------------------------------------------
+# Gen 25 Pillar 1: Unified Host-Side Preflight (Outside Landlock, $0)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class HostPreflightArtifact:
+    """Host-side pre-render and $0 validation record for one deliverable."""
+
+    source_path: str
+    display_path: str
+    src_mtime_ns: int
+    src_size_bytes: int
+    kind: Literal["office", "pdf", "svg", "raster", "video", "cad3d", "project", "data", "other"]
+    render_status: Literal["ok", "skipped", "unavailable", "error"]
+    renderer: str | None = None
+    total_pages: int | None = None
+    rendered_dpi: int = DEFAULT_PREVIEW_DPI
+    page_png_paths: tuple[str, ...] = ()
+    contact_sheet_paths: tuple[str, ...] = ()
+    render_error: str | None = None
+    metadata_summary: str = ""
+    validation_findings: tuple[dict[str, Any], ...] = ()
+
+
+@dataclass(frozen=True)
+class HostPreflightBundle:
+    """Complete host-side preflight bundle passed into the cold verifier."""
+
+    manifest_path: Path | None
+    browser_snapshot_path: Path | None
+    browser_summary: str
+    digest_text: str
+    initial_images: tuple[ImageContent, ...]
+    initial_image_labels: tuple[str, ...]
+    hard_preflight_failures: tuple[str, ...]
+    artifacts: tuple[HostPreflightArtifact, ...] = ()
+    render_error_count: int = 0
+
+
+def _classify_preflight_kind(
+    suffix: str,
+) -> Literal["office", "pdf", "svg", "raster", "video", "cad3d", "project", "data", "other"]:
+    if suffix in OFFICE_EXTENSIONS:
+        return "office"
+    if suffix in PDF_EXTENSIONS:
+        return "pdf"
+    if suffix in SVG_EXTENSIONS:
+        return "svg"
+    if suffix in RASTER_EXTENSIONS:
+        return "raster"
+    if suffix in VIDEO_EXTENSIONS:
+        return "video"
+    if suffix in CAD_3D_EXTENSIONS:
+        return "cad3d"
+    if suffix in PROJECT_EXTENSIONS:
+        return "project"
+    if suffix in DATA_EXTENSIONS:
+        return "data"
+    return "other"
+
+
+def _preflight_slug(path: Path, index: int) -> str:
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", path.stem).strip("._") or "artifact"
+    return f"{index:02d}_{stem[:40]}"
+
+
+def _find_melt_binary(ext_path: str) -> str | None:
+    """Discover a host ``melt`` CLI binary on extended PATH or generic ``/snap/bin/*.melt``."""
+    found = shutil.which("melt", path=ext_path or None)
+    if found:
+        return found
+    if not is_windows():
+        snap_dir = Path("/snap/bin")
+        if snap_dir.is_dir():
+            try:
+                for cand in sorted(snap_dir.glob("*.melt")):
+                    if cand.is_file() and os.access(cand, os.X_OK):
+                        return str(cand)
+            except OSError:
+                pass
+    return None
+
+
+_CAD_PREFLIGHT_SCRIPT = (
+    "import json, math, os, pathlib, sys\n"
+    "src, out_dir, want_views = sys.argv[1], sys.argv[2], sys.argv[3] == '1'\n"
+    "try:\n"
+    "    import trimesh\n"
+    "except Exception:\n"
+    "    print(json.dumps({'status': 'unavailable'}))\n"
+    "    raise SystemExit(0)\n"
+    "try:\n"
+    "    mesh = trimesh.load(src, force='mesh')\n"
+    "    verts = getattr(mesh, 'vertices', None)\n"
+    "    faces = getattr(mesh, 'faces', None)\n"
+    "    bounds = getattr(mesh, 'bounds', None)\n"
+    "    nv = len(verts) if verts is not None else 0\n"
+    "    nf = len(faces) if faces is not None else 0\n"
+    "    ok_box = (\n"
+    "        bounds is not None\n"
+    "        and len(bounds) == 2\n"
+    "        and all(math.isfinite(float(v)) for row in bounds for v in row)\n"
+    "        and any(abs(float(bounds[1][i]) - float(bounds[0][i])) > 0 for i in range(3))\n"
+    "    )\n"
+    "    if nv <= 0 or nf <= 0 or not ok_box:\n"
+    "        print(json.dumps({'status': 'invalid', 'verts': nv, 'faces': nf}))\n"
+    "        raise SystemExit(0)\n"
+    "    extents = [round(abs(float(bounds[1][i]) - float(bounds[0][i])), 3) for i in range(3)]\n"
+    "    views_out = []\n"
+    "    tris = getattr(mesh, 'triangles', None)\n"
+    "    if want_views and tris is not None and len(tris) > 0:\n"
+    "        try:\n"
+    "            import matplotlib\n"
+    "            matplotlib.use('Agg')\n"
+    "            import matplotlib.pyplot as plt\n"
+    "            from mpl_toolkits.mplot3d.art3d import Poly3DCollection\n"
+    "            sample = tris[:4000]\n"
+    "            pathlib.Path(out_dir).mkdir(parents=True, exist_ok=True)\n"
+    "            for idx, (vn, el, az) in enumerate(\n"
+    "                [('Front', 0, 0), ('Right', 0, 90), ('Top', 90, -90), ('Iso', 30, 45)]\n"
+    "            ):\n"
+    "                fig = plt.figure(figsize=(4, 4), dpi=120)\n"
+    "                ax = fig.add_subplot(111, projection='3d')\n"
+    "                ax.add_collection3d(\n"
+    "                    Poly3DCollection(\n"
+    "                        sample,\n"
+    "                        facecolor=(0.55, 0.72, 0.88, 0.85),\n"
+    "                        edgecolor=(0.2, 0.25, 0.32, 0.35),\n"
+    "                        linewidths=0.3,\n"
+    "                    )\n"
+    "                )\n"
+    "                ax.set_xlim(bounds[0][0], bounds[1][0])\n"
+    "                ax.set_ylim(bounds[0][1], bounds[1][1])\n"
+    "                ax.set_zlim(bounds[0][2], bounds[1][2])\n"
+    "                ax.view_init(elev=el, azim=az)\n"
+    "                ax.set_title(vn)\n"
+    "                vp = os.path.join(out_dir, f'view-{idx}.png')\n"
+    "                fig.savefig(vp, format='png', bbox_inches='tight')\n"
+    "                plt.close(fig)\n"
+    "                views_out.append([vn, vp])\n"
+    "        except Exception:\n"
+    "            views_out = []\n"
+    "    print(json.dumps({'status': 'ok', 'verts': nv, 'faces': nf,\n"
+    "        'extents': extents, 'views': views_out}))\n"
+    "except Exception as exc:\n"
+    "    print(json.dumps({'status': 'error', 'error': str(exc)[:220]}))\n"
+)
+
+
+def _probe_and_render_cad_subprocess(
+    src: Path,
+    *,
+    tmp_root: Path,
+    env: dict[str, str],
+    timeout_s: float = 10.0,
+    render_views: bool = True,
+) -> tuple[list[dict[str, Any]], list[str], str, list[tuple[str, bytes]]]:
+    """Probe (and optionally 4-view render) a 3D mesh in a timeout-bounded isolated subprocess."""
+    findings: list[dict[str, Any]] = []
+    hard_failures: list[str] = []
+    meta = ""
+    labeled_views: list[tuple[str, bytes]] = []
+    if src.suffix.lower() not in (".stl", ".obj", ".ply"):
+        return findings, hard_failures, meta, labeled_views
+    sub_env = dict(env)
+    sub_env["MPLBACKEND"] = "Agg"
+    views_dir = tmp_root / "cad_views"
+    bounded_timeout = max(1.0, min(10.0, float(timeout_s)))
+    argv = [
+        sys.executable,
+        "-c",
+        _CAD_PREFLIGHT_SCRIPT,
+        str(src.resolve()),
+        str(views_dir),
+        "1" if render_views else "0",
+    ]
+    rc, out, err, timed_out = _run_isolated_subprocess(
+        argv, cwd=tmp_root, env=sub_env, timeout_s=bounded_timeout
+    )
+    if timed_out:
+        msg = f"CAD_GEOMETRY_INVALID ({src.name}: timed out probing 3D mesh)"
+        findings.append({"code": "CAD_GEOMETRY_INVALID", "message": msg, "blocking": True})
+        hard_failures.append(msg)
+        return findings, hard_failures, meta, labeled_views
+    raw_out = out.decode("utf-8", errors="replace").strip()
+    if rc != 0 or not raw_out:
+        detail = err.decode("utf-8", errors="replace").strip()[:220]
+        if detail and "No module named" not in detail:
+            msg = f"CAD_GEOMETRY_INVALID ({src.name}: {detail})"
+            findings.append({"code": "CAD_GEOMETRY_INVALID", "message": msg, "blocking": True})
+            hard_failures.append(msg)
+        return findings, hard_failures, meta, labeled_views
+    try:
+        payload = json.loads(raw_out.splitlines()[-1])
+    except Exception:  # noqa: BLE001
+        return findings, hard_failures, meta, labeled_views
+    status = payload.get("status") if isinstance(payload, dict) else None
+    if status == "invalid":
+        msg = (
+            f"CAD_GEOMETRY_INVALID ({src.name}: verts={payload.get('verts', 0)}, "
+            f"faces={payload.get('faces', 0)}, empty or non-finite bounding box)"
+        )
+        findings.append({"code": "CAD_GEOMETRY_INVALID", "message": msg, "blocking": True})
+        hard_failures.append(msg)
+    elif status == "error":
+        msg = f"CAD_GEOMETRY_INVALID ({src.name}: {payload.get('error', 'load failed')})"
+        findings.append({"code": "CAD_GEOMETRY_INVALID", "message": msg, "blocking": True})
+        hard_failures.append(msg)
+    elif status == "ok":
+        meta = (
+            f"mesh verts={payload.get('verts', 0)}, faces={payload.get('faces', 0)}, "
+            f"bbox={payload.get('extents', [])}"
+        )
+        for item in payload.get("views") or ():
+            if isinstance(item, list) and len(item) == 2:
+                vname, vpath = str(item[0]), Path(str(item[1]))
+                if vpath.is_file():
+                    try:
+                        labeled_views.append((vname, vpath.read_bytes()))
+                    except OSError:
+                        pass
+    return findings, hard_failures, meta, labeled_views
+
+
+def _run_native_cli_validation(
+    src: Path,
+    *,
+    tmp_root: Path,
+    env: dict[str, str],
+    timeout_s: float = 10.0,
+    skip_cad_cli: bool = False,
+) -> tuple[list[dict[str, Any]], list[str], str]:
+    """Run read-only native CLI validation purely by file extension (<=10s, $0)."""
+    # Returns (finding_dicts, hard_failures, metadata_summary). Never mutates src
+    # or writes outside tmp_root.
+    suffix = src.suffix.lower()
+    ext_path = env.get("PATH") or _host_extended_path()
+    findings: list[dict[str, Any]] = []
+    hard_failures: list[str] = []
+    meta = ""
+    bounded_timeout = max(1.0, min(10.0, float(timeout_s)))
+
+    if suffix == ".mlt":
+        melt_bin = _find_melt_binary(ext_path)
+        if melt_bin is not None:
+            tmp_root.mkdir(parents=True, exist_ok=True)
+            copied = tmp_root / f"validate_{src.name}"
+            try:
+                shutil.copyfile(src, copied)
+            except OSError:
+                return findings, hard_failures, meta
+            # MLT's xml consumer prints to stdout by default; pass no_meta=1 as a
+            # separate key=value arg (xml:no_assets would bind resource=no_assets).
+            argv = [
+                melt_bin,
+                "-silent",
+                str(copied),
+                "in=0",
+                "out=0",
+                "-consumer",
+                "xml",
+                "no_meta=1",
+            ]
+            rc, out, err, timed_out = _run_isolated_subprocess(
+                argv, cwd=src.parent, env=env, timeout_s=bounded_timeout
+            )
+            bin_label = Path(melt_bin).name
+            out_txt = out.decode("utf-8", errors="replace")
+            err_txt = err.decode("utf-8", errors="replace").strip()
+            has_timeline = any(
+                tok in out_txt for tok in ("<producer", "<chain", "<playlist", "<tractor")
+            )
+            load_err_re = re.search(
+                r"(?:failed to load|unable to open|invalid\s+xml|parse error|not a valid)",
+                f"{err_txt}\n{out_txt[:400]}",
+                re.IGNORECASE,
+            )
+            if timed_out:
+                msg = f"NATIVE_CLI_VALIDATION_FAILED ({bin_label} timed out on {src.name})"
+                findings.append(
+                    {"code": "NATIVE_CLI_VALIDATION_FAILED", "message": msg, "blocking": True}
+                )
+                hard_failures.append(msg)
+            elif (
+                rc != 0
+                or (load_err_re is not None and not has_timeline)
+                or (not has_timeline and out_txt.strip() == "")
+            ):
+                tail = (err_txt or out_txt.strip())[:220]
+                msg = (
+                    f"NATIVE_CLI_VALIDATION_FAILED ({bin_label} rc={rc} on {src.name}: "
+                    f"{tail or 'failed to load project timeline'})"
+                )
+                findings.append(
+                    {"code": "NATIVE_CLI_VALIDATION_FAILED", "message": msg, "blocking": True}
+                )
+                hard_failures.append(msg)
+            else:
+                meta = f"native CLI {bin_label} dry-run OK"
+        return findings, hard_failures, meta
+
+    if suffix in VIDEO_EXTENSIONS or suffix in AUDIO_EXTENSIONS:
+        ffprobe = shutil.which("ffprobe", path=ext_path or None)
+        if ffprobe is not None:
+            argv = [
+                ffprobe,
+                "-v",
+                "error",
+                "-show_format",
+                "-show_streams",
+                "-of",
+                "json",
+                str(src.resolve()),
+            ]
+            rc, out, err, timed_out = _run_isolated_subprocess(
+                argv, cwd=tmp_root, env=env, timeout_s=bounded_timeout
+            )
+            if timed_out:
+                msg = f"MEDIA_PROBE_FAILED (ffprobe timed out on {src.name})"
+                findings.append({"code": "MEDIA_PROBE_FAILED", "message": msg, "blocking": True})
+                hard_failures.append(msg)
+            elif rc != 0:
+                tail = err.decode("utf-8", errors="replace").strip()[:220]
+                msg = (
+                    f"MEDIA_PROBE_FAILED (ffprobe rc={rc} on {src.name}: "
+                    f"{tail or 'corrupt media'})"
+                )
+                findings.append({"code": "MEDIA_PROBE_FAILED", "message": msg, "blocking": True})
+                hard_failures.append(msg)
+            else:
+                try:
+                    payload = json.loads(out.decode("utf-8", errors="replace"))
+                    streams = payload.get("streams") if isinstance(payload, dict) else None
+                    if not isinstance(streams, list) or not streams:
+                        msg = f"MEDIA_PROBE_FAILED ({src.name} has 0 streams)"
+                        findings.append(
+                            {"code": "MEDIA_PROBE_FAILED", "message": msg, "blocking": True}
+                        )
+                        hard_failures.append(msg)
+                    else:
+                        _dur, _nbf, _has_v, meta = _summarize_ffprobe(payload)
+                except Exception as exc:  # noqa: BLE001
+                    msg = f"MEDIA_PROBE_FAILED (invalid ffprobe JSON for {src.name}: {exc})"
+                    findings.append(
+                        {"code": "MEDIA_PROBE_FAILED", "message": msg, "blocking": True}
+                    )
+                    hard_failures.append(msg)
+        return findings, hard_failures, meta
+
+    if suffix in CAD_3D_EXTENSIONS and not skip_cad_cli:
+        cad_f, cad_hard, cad_meta, _views = _probe_and_render_cad_subprocess(
+            src, tmp_root=tmp_root, env=env, timeout_s=bounded_timeout, render_views=False
+        )
+        return cad_f, cad_hard, cad_meta
+
+    return findings, hard_failures, meta
+
+
+def _capture_active_process_digest(secrets: Sequence[str] = ()) -> list[str]:
+    """Return a bounded (<=8), credential-free digest of active desktop/service process names."""
+    if is_windows():
+        return []
+    ps_bin = shutil.which("ps")
+    if not ps_bin:
+        return []
+    try:
+        proc = subprocess.run(
+            [ps_bin, "-eo", "comm="],
+            capture_output=True,
+            text=True,
+            timeout=1.0,
+            check=False,
+        )
+    except Exception:  # noqa: BLE001
+        return []
+    if proc.returncode != 0:
+        return []
+    from local_operator.redaction_shapes import scrub_secrets
+
+    ignore = frozenset(
+        {
+            "ps",
+            "sh",
+            "bash",
+            "zsh",
+            "dash",
+            "init",
+            "systemd",
+            "kthreadd",
+            "launchd",
+            "loginwindow",
+            "kernel_task",
+        }
+    )
+    seen: list[str] = []
+    seen_set: set[str] = set()
+    for line in proc.stdout.splitlines():
+        name = Path(line.strip()).name
+        if not name or name.startswith("-") or name.lower() in ignore:
+            continue
+        cleaned = scrub_secrets(name, secrets)[:48]
+        if cleaned and cleaned not in seen_set:
+            seen_set.add(cleaned)
+            seen.append(cleaned)
+            if len(seen) >= 8:
+                break
+    return seen
+
+
+def _save_image_content(img: ImageContent, dest_stem: Path) -> Path:
+    ext = ".jpg" if "jpeg" in (img.mime_type or "").lower() else ".png"
+    out = dest_stem.with_suffix(ext)
+    out.write_bytes(base64.b64decode(img.data))
+    return out
+
+
+def _rasterize_pdf_to_dir(
+    pdf_path: Path,
+    out_dir: Path,
+    *,
+    tmp_root: Path,
+    env: dict[str, str],
+    dpi: int,
+    max_pages: int,
+    timeout_s: float,
+) -> tuple[list[Path], int | None, str | None, str | None]:
+    """Rasterize up to ``max_pages`` PDF pages into ``out_dir/page-001.png ...``."""
+    ext_path = env.get("PATH") or _host_extended_path()
+    try:
+        total_pages = pdf_page_count(pdf_path.read_bytes())
+    except OSError as exc:
+        return [], None, None, f"Failed reading PDF {pdf_path.name}: {exc}"
+    if total_pages is not None and total_pages <= 0:
+        return [], 0, None, f"PDF {pdf_path.name} has 0 renderable pages"
+    last_page = min(total_pages, max_pages) if total_pages is not None else max_pages
+    pdftoppm = shutil.which("pdftoppm", path=ext_path or None)
+    gs = shutil.which("gs", path=ext_path or None)
+    if not pdftoppm and not gs:
+        return [], total_pages, None, None  # unavailable
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if pdftoppm:
+        prefix = tmp_root / "pf_page"
+        argv = [
+            pdftoppm,
+            "-png",
+            "-r",
+            str(dpi),
+            "-f",
+            "1",
+            "-l",
+            str(last_page),
+            str(pdf_path),
+            str(prefix),
+        ]
+        rc, _out, err, timed_out = _run_isolated_subprocess(
+            argv, cwd=tmp_root, env=env, timeout_s=timeout_s
+        )
+        if timed_out:
+            return [], total_pages, "pdftoppm", "Timed out rasterizing PDF via pdftoppm"
+        if rc != 0:
+            detail = err.decode("utf-8", errors="replace").strip()[:220]
+            return [], total_pages, "pdftoppm", f"pdftoppm failed (rc={rc}): {detail}"
+        raw_pngs = sorted(
+            (p for p in tmp_root.glob("pf_page-*.png") if p.is_file() and p.stat().st_size > 0),
+            key=lambda p: [int(n) for n in re.findall(r"\d+", p.stem)] or [0],
+        )
+        renderer = "pdftoppm"
+    else:
+        assert gs is not None
+        pattern = tmp_root / "pf_gs_%d.png"
+        argv = [
+            gs,
+            "-dSAFER",
+            "-dBATCH",
+            "-dNOPAUSE",
+            "-q",
+            "-sDEVICE=png16m",
+            f"-r{dpi}",
+            "-dFirstPage=1",
+            f"-dLastPage={last_page}",
+            f"-sOutputFile={pattern}",
+            str(pdf_path),
+        ]
+        rc, _out, err, timed_out = _run_isolated_subprocess(
+            argv, cwd=tmp_root, env=env, timeout_s=timeout_s
+        )
+        if timed_out:
+            return [], total_pages, "gs", "Timed out rasterizing PDF via gs"
+        if rc != 0:
+            detail = err.decode("utf-8", errors="replace").strip()[:220]
+            return [], total_pages, "gs", f"gs failed (rc={rc}): {detail}"
+        raw_pngs = sorted(
+            (p for p in tmp_root.glob("pf_gs_*.png") if p.is_file() and p.stat().st_size > 0),
+            key=lambda p: [int(n) for n in re.findall(r"\d+", p.stem)] or [0],
+        )
+        renderer = "gs"
+
+    saved_pages: list[Path] = []
+    for idx, src_png in enumerate(raw_pngs[:max_pages], start=1):
+        dest = out_dir / f"page-{idx:03d}.png"
+        shutil.copyfile(src_png, dest)
+        saved_pages.append(dest)
+    if total_pages is None:
+        total_pages = len(saved_pages)
+    return saved_pages, total_pages, renderer, None
+
+
+def _build_preflight_page_sheets(
+    saved_pages: list[Path],
+    *,
+    art_dir: Path,
+    display_path: str,
+) -> tuple[list[str], list[tuple[ImageContent, str]]]:
+    """Assemble bounded single-page sheets (<=2 pages) or 2x3 contact sheets (>2 pages)."""
+    sheet_paths: list[str] = []
+    inline_candidates: list[tuple[ImageContent, str]] = []
+    if len(saved_pages) <= 2:
+        for idx, p_path in enumerate(saved_pages, start=1):
+            try:
+                b_img, _w, _h = bound_preview_image(
+                    p_path.read_bytes(), max_edge=IMAGE_SCREEN_MAX_EDGE
+                )
+                saved_sheet = _save_image_content(b_img, art_dir / f"sheet-{idx:02d}")
+                sheet_paths.append(str(saved_sheet))
+                inline_candidates.append((b_img, f"{display_path} p{idx}/{len(saved_pages)}"))
+            except Exception:  # noqa: BLE001
+                continue
+        return sheet_paths, inline_candidates
+    rasters = [(idx, p_path.read_bytes()) for idx, p_path in enumerate(saved_pages, start=1)]
+    try:
+        grids, grid_notes = _compose_contact_sheets(rasters, max_edge=IMAGE_SCREEN_MAX_EDGE)
+        for g_idx, g_img in enumerate(grids, start=1):
+            saved_sheet = _save_image_content(g_img, art_dir / f"sheet-{g_idx:02d}")
+            sheet_paths.append(str(saved_sheet))
+            note = grid_notes[g_idx - 1] if g_idx <= len(grid_notes) else f"sheet {g_idx}"
+            inline_candidates.append((g_img, f"{display_path} ({note})"))
+    except Exception:  # noqa: BLE001
+        pass
+    return sheet_paths, inline_candidates
+
+
+def _preflight_render_one(
+    src: Path,
+    *,
+    display_path: str,
+    slug: str,
+    renders_root: Path,
+    backup_path: Path | None,
+    integrity_findings: list[dict[str, Any]],
+    per_file_budget_s: float,
+    max_pages: int,
+    render_dpi: int,
+) -> tuple[HostPreflightArtifact, list[str], list[tuple[ImageContent, str]]]:
+    """Synchronously pre-render & run $0 native validation for one deliverable."""
+    st = src.stat()
+    src_real = os.path.realpath(str(src))
+    suffix = src.suffix.lower()
+    kind = _classify_preflight_kind(suffix)
+    art_dir = renders_root / slug
+    hard_failures: list[str] = []
+    inline_candidates: list[tuple[ImageContent, str]] = []
+    findings_out = list(integrity_findings)
+    meta_parts: list[str] = []
+
+    for fdict in integrity_findings:
+        if fdict.get("blocking"):
+            code = fdict.get("code", "INTEGRITY_ERROR")
+            msg = fdict.get("message", "")
+            hard_failures.append(f"{code} ({display_path}): {msg[:200]}")
+
+    deadline = time.monotonic() + max(1.0, float(per_file_budget_s))
+    with tempfile.TemporaryDirectory(prefix="lop-preflight-") as tmp_str:
+        tmp_root = Path(tmp_str)
+        env = _isolated_render_env(tmp_root)
+
+        # Run $0 native CLI validation for applicable extensions (CAD is probed+rendered
+        # once below inside a single isolated subprocess to avoid double-loading meshes).
+        cli_findings, cli_hard, cli_meta = _run_native_cli_validation(
+            src,
+            tmp_root=tmp_root,
+            env=env,
+            timeout_s=min(10.0, max(1.0, deadline - time.monotonic())),
+            skip_cad_cli=(kind == "cad3d"),
+        )
+        findings_out.extend(cli_findings)
+        hard_failures.extend(cli_hard)
+        if cli_meta:
+            meta_parts.append(cli_meta)
+
+        page_png_paths: list[str] = []
+        sheet_paths: list[str] = []
+        render_status: Literal["ok", "skipped", "unavailable", "error"] = "skipped"
+        renderer: str | None = None
+        total_pages: int | None = None
+        render_error: str | None = None
+
+        if kind == "office":
+            if st.st_size <= MAX_PREVIEW_FILE_BYTES:
+                copied = tmp_root / f"deliverable{suffix}"
+                shutil.copyfile(src, copied)
+                pdf_path, err_msg, unavailable = _convert_office_to_pdf(
+                    copied,
+                    tmp_root=tmp_root,
+                    env=env,
+                    timeout_s=max(1.0, deadline - time.monotonic()),
+                    display_name=display_path,
+                )
+                if unavailable:
+                    render_status = "unavailable"
+                    render_error = err_msg
+                elif err_msg is not None or pdf_path is None:
+                    render_status = "error"
+                    renderer = "soffice"
+                    render_error = err_msg or f"LibreOffice failed on {display_path}"
+                    hard_failures.append(
+                        f"OFFICE_NATIVE_LOAD_FAILED ({display_path}): {render_error[:200]}"
+                    )
+                else:
+                    saved_pages, total_pages, r_name, r_err = _rasterize_pdf_to_dir(
+                        pdf_path,
+                        art_dir,
+                        tmp_root=tmp_root,
+                        env=env,
+                        dpi=render_dpi,
+                        max_pages=max_pages,
+                        timeout_s=max(1.0, deadline - time.monotonic()),
+                    )
+                    if r_name is None and r_err is None:
+                        render_status = "unavailable"
+                        render_error = "neither pdftoppm nor gs installed"
+                    elif r_err is not None or not saved_pages:
+                        render_status = "error"
+                        renderer = f"soffice+{r_name or 'pdf'}"
+                        render_error = r_err or "0 pages produced"
+                        hard_failures.append(
+                            f"OFFICE_NATIVE_LOAD_FAILED ({display_path}): {render_error[:200]}"
+                        )
+                    else:
+                        render_status = "ok"
+                        renderer = f"soffice+{r_name}"
+                        page_png_paths = [str(p) for p in saved_pages]
+                        meta_parts.append(f"pages={total_pages or len(saved_pages)}")
+                        sheet_paths, inline_candidates = _build_preflight_page_sheets(
+                            saved_pages, art_dir=art_dir, display_path=display_path
+                        )
+
+        elif kind == "pdf":
+            if st.st_size <= MAX_PREVIEW_FILE_BYTES:
+                saved_pages, total_pages, r_name, r_err = _rasterize_pdf_to_dir(
+                    src,
+                    art_dir,
+                    tmp_root=tmp_root,
+                    env=env,
+                    dpi=render_dpi,
+                    max_pages=max_pages,
+                    timeout_s=max(1.0, deadline - time.monotonic()),
+                )
+                if r_name is None and r_err is None:
+                    render_status = "unavailable"
+                    render_error = "neither pdftoppm nor gs installed"
+                elif r_err is not None or not saved_pages:
+                    render_status = "error"
+                    renderer = r_name or "pdf"
+                    render_error = r_err or "0 pages produced"
+                else:
+                    render_status = "ok"
+                    renderer = r_name
+                    page_png_paths = [str(p) for p in saved_pages]
+                    meta_parts.append(f"pages={total_pages or len(saved_pages)}")
+                    sheet_paths, inline_candidates = _build_preflight_page_sheets(
+                        saved_pages, art_dir=art_dir, display_path=display_path
+                    )
+
+        elif kind in ("raster", "svg"):
+            if st.st_size <= MAX_PREVIEW_FILE_BYTES:
+                art_dir.mkdir(parents=True, exist_ok=True)
+                after_bytes: bytes | None = None
+                if kind == "raster":
+                    try:
+                        after_bytes = src.read_bytes()
+                        b_img, w, h = bound_preview_image(
+                            after_bytes, max_edge=IMAGE_SCREEN_MAX_EDGE
+                        )
+                        saved_page = _save_image_content(b_img, art_dir / "page-001")
+                        page_png_paths = [str(saved_page)]
+                        total_pages = 1
+                        render_status = "ok"
+                        renderer = "pillow"
+                        meta_parts.append(f"{w}x{h}")
+                        primary_img = b_img
+                    except Exception as exc:  # noqa: BLE001
+                        render_status = "error"
+                        renderer = "pillow"
+                        render_error = str(exc)
+                        primary_img = None
+                else:
+                    copied_svg = tmp_root / "deliverable.svg"
+                    shutil.copyfile(src, copied_svg)
+                    svg_res = _render_svg(
+                        copied_svg,
+                        tmp_root=tmp_root,
+                        env=env,
+                        deadline=deadline,
+                        max_edge=IMAGE_SCREEN_MAX_EDGE,
+                        display_name=display_path,
+                    )
+                    if svg_res.ok:
+                        primary_img = svg_res.images[0]
+                        after_bytes = base64.b64decode(primary_img.data)
+                        saved_page = _save_image_content(primary_img, art_dir / "page-001")
+                        page_png_paths = [str(saved_page)]
+                        total_pages = 1
+                        render_status = "ok"
+                        renderer = svg_res.renderer or "svg"
+                    elif svg_res.preview_unavailable:
+                        render_status = "unavailable"
+                        render_error = svg_res.error
+                        primary_img = None
+                    else:
+                        render_status = "error"
+                        renderer = svg_res.renderer or "svg"
+                        render_error = svg_res.error
+                        primary_img = None
+
+                if render_status == "ok" and primary_img is not None:
+                    # Compose BEFORE | AFTER sheet when a pre-mutation backup exists.
+                    before_after_added = False
+                    if (
+                        backup_path is not None
+                        and backup_path.is_file()
+                        and after_bytes is not None
+                        and kind == "raster"
+                    ):
+                        try:
+                            before_bytes = backup_path.read_bytes()
+                            ba_grids, _notes = _compose_labeled_contact_sheets(
+                                [("BEFORE", before_bytes), ("AFTER", after_bytes)],
+                                max_edge=IMAGE_SCREEN_MAX_EDGE,
+                                compact_cols=True,
+                            )
+                            if ba_grids:
+                                ba_saved = _save_image_content(
+                                    ba_grids[0], art_dir / "before_after"
+                                )
+                                sheet_paths.append(str(ba_saved))
+                                inline_candidates.append(
+                                    (ba_grids[0], f"{display_path} (BEFORE | AFTER)")
+                                )
+                                before_after_added = True
+                        except Exception:  # noqa: BLE001
+                            pass
+                    if not before_after_added:
+                        sheet_paths.append(page_png_paths[0])
+                        inline_candidates.append((primary_img, display_path))
+
+        elif kind == "video":
+            if st.st_size <= MAX_VIDEO_PREVIEW_FILE_BYTES:
+                try:
+                    vid_res = _render_video_preview(
+                        src,
+                        tmp_root=tmp_root,
+                        env=env,
+                        pages=None,
+                        crop=None,
+                        deadline=deadline,
+                        max_edge=IMAGE_SCREEN_MAX_EDGE,
+                        contact_sheet_max_edge=IMAGE_SCREEN_MAX_EDGE,
+                        display_name=display_path,
+                    )
+                    if vid_res.ok:
+                        art_dir.mkdir(parents=True, exist_ok=True)
+                        for idx, v_img in enumerate(vid_res.images, start=1):
+                            saved_sheet = _save_image_content(v_img, art_dir / f"sheet-{idx:02d}")
+                            sheet_paths.append(str(saved_sheet))
+                            page_png_paths.append(str(saved_sheet))
+                            inline_candidates.append((v_img, f"{display_path} (video frames)"))
+                        render_status = "ok"
+                        renderer = vid_res.renderer or "ffmpeg+ffprobe"
+                        total_pages = len(vid_res.images)
+                        if vid_res.summary and not meta_parts:
+                            meta_parts.append(vid_res.summary[:160])
+                    else:
+                        render_status = "error"
+                        renderer = "ffmpeg+ffprobe"
+                        render_error = vid_res.error
+                except PreviewUnavailableError as exc:
+                    render_status = "unavailable"
+                    renderer = "ffmpeg+ffprobe"
+                    render_error = str(exc)
+                except PreviewRenderError as exc:
+                    render_status = "error"
+                    renderer = "ffmpeg+ffprobe"
+                    render_error = str(exc)
+
+        elif kind == "cad3d":
+            render_status = "unavailable"
+            if suffix in (".stl", ".obj", ".ply"):
+                cad_f, cad_hard, cad_meta, labeled_views = _probe_and_render_cad_subprocess(
+                    src,
+                    tmp_root=tmp_root,
+                    env=env,
+                    timeout_s=min(10.0, max(1.0, deadline - time.monotonic())),
+                    render_views=True,
+                )
+                findings_out.extend(cad_f)
+                hard_failures.extend(cad_hard)
+                if cad_meta:
+                    meta_parts.append(cad_meta)
+                if labeled_views:
+                    try:
+                        cad_grids, _notes = _compose_labeled_contact_sheets(
+                            labeled_views,
+                            max_edge=IMAGE_SCREEN_MAX_EDGE,
+                            compact_cols=True,
+                        )
+                        if cad_grids:
+                            art_dir.mkdir(parents=True, exist_ok=True)
+                            saved_sheet = _save_image_content(cad_grids[0], art_dir / "sheet-01")
+                            sheet_paths.append(str(saved_sheet))
+                            page_png_paths.append(str(saved_sheet))
+                            inline_candidates.append((cad_grids[0], f"{display_path} (4-view CAD)"))
+                            render_status = "ok"
+                            renderer = "trimesh+matplotlib"
+                            total_pages = 1
+                    except Exception:  # noqa: BLE001
+                        render_status = "unavailable"
+
+    artifact = HostPreflightArtifact(
+        source_path=src_real,
+        display_path=display_path,
+        src_mtime_ns=st.st_mtime_ns,
+        src_size_bytes=st.st_size,
+        kind=kind,
+        render_status=render_status,
+        renderer=renderer,
+        total_pages=total_pages,
+        rendered_dpi=render_dpi,
+        page_png_paths=tuple(page_png_paths),
+        contact_sheet_paths=tuple(sheet_paths),
+        render_error=render_error,
+        metadata_summary="; ".join(p for p in meta_parts if p)[:240],
+        validation_findings=tuple(findings_out),
+    )
+    return artifact, hard_failures, inline_candidates
+
+
+async def pre_capture_verifier_artifacts(
+    verify_dir: Path,
+    *,
+    candidate_paths: Sequence[str | Path],
+    cwd: Path | None = None,
+    request_text: str = "",
+    pre_mutation_backups: Mapping[str, str | Path] | None = None,
+    open_browser_tabs: Sequence[str] = (),
+    needs_visual_audit: bool = False,
+    secrets: Sequence[str] = (),
+    total_budget_s: float = 30.0,
+    per_file_budget_s: float = 15.0,
+    max_deliverables: int = MAX_PREFLIGHT_DELIVERABLES,
+    max_initial_images: int = MAX_PREFLIGHT_INITIAL_IMAGES,
+    max_pages: int = DEFAULT_MAX_PREVIEW_PAGES,
+    render_dpi: int = DEFAULT_PREVIEW_DPI,
+    browser_ports: Sequence[int] | None = None,
+) -> HostPreflightBundle:
+    """Run trusted host-side pre-rendering, $0 native validation, and browser snapshot.
+
+    Writes all outputs strictly inside ``verify_dir`` (``verify_dir/renders/``,
+    ``verify_dir/preflight_manifest.json``, and ``verify_dir/browser_snapshot.json``)
+    so the read-only Landlock verifier gets instant ``ro_render_pages`` cache hits
+    and up to ``max_initial_images`` inline contact sheets on Turn 1 at ``$0.000``.
+    """
+    from local_operator.harness.artifact_integrity import (
+        check_artifacts_batch,
+        check_xlsx_uncached_formula_count,
+    )
+    from local_operator.harness.verifier_browser import (
+        pre_capture_browser_snapshot_to_dir,
+    )
+    from local_operator.redaction_shapes import scrub_secrets
+
+    verify_dir.mkdir(parents=True, exist_ok=True)
+    renders_root = verify_dir / "renders"
+    renders_root.mkdir(parents=True, exist_ok=True)
+
+    resolved_targets: list[tuple[Path, str]] = []
+    seen_real: set[str] = set()
+    base_cwd = cwd.resolve() if cwd is not None else None
+    for raw in candidate_paths:
+        if len(resolved_targets) >= max_deliverables:
+            break
+        p = Path(raw).expanduser()
+        if not p.is_absolute() and base_cwd is not None:
+            p = base_cwd / p
+        try:
+            if not p.is_file() or p.stat().st_size <= 0:
+                continue
+            real = os.path.realpath(str(p))
+        except OSError:
+            continue
+        if real in seen_real:
+            continue
+        seen_real.add(real)
+        disp = str(p)
+        if base_cwd is not None:
+            try:
+                disp = str(Path(real).relative_to(base_cwd))
+            except ValueError:
+                disp = p.name
+        resolved_targets.append((Path(real), disp))
+
+    backup_map: dict[str, Path] = {}
+    if pre_mutation_backups:
+        for k, v in pre_mutation_backups.items():
+            vp = Path(v)
+            backup_map[str(k)] = vp
+            try:
+                backup_map[os.path.realpath(str(k))] = vp
+            except OSError:
+                pass
+
+    def _run_sync_preflight() -> tuple[
+        list[HostPreflightArtifact],
+        list[str],
+        list[tuple[ImageContent, str]],
+        list[str],
+    ]:
+        batch_paths = [p for p, _d in resolved_targets]
+        integrity_by_real: dict[str, list[dict[str, Any]]] = {}
+        if batch_paths:
+            raw_findings = check_artifacts_batch(
+                batch_paths,
+                max_files=max_deliverables,
+                max_wall_ms=8000.0,
+                request_text=request_text,
+                pre_mutation_backups=backup_map or None,
+            )
+            for f in raw_findings:
+                key = os.path.realpath(f.path)
+                integrity_by_real.setdefault(key, []).append(
+                    {
+                        "code": f.code,
+                        "severity": f.severity,
+                        "location": f.location,
+                        "message": f.message,
+                        "blocking": f.blocking,
+                    }
+                )
+            for p in batch_paths:
+                if p.suffix.lower() in (".xlsx", ".xlsm"):
+                    uncached = check_xlsx_uncached_formula_count(p)
+                    if uncached is not None:
+                        key = os.path.realpath(str(p))
+                        integrity_by_real.setdefault(key, []).append(
+                            {
+                                "code": uncached.code,
+                                "severity": uncached.severity,
+                                "location": uncached.location,
+                                "message": uncached.message,
+                                "blocking": uncached.blocking,
+                                "affected_count": uncached.affected_count,
+                            }
+                        )
+
+        artifacts: list[HostPreflightArtifact] = []
+        hard_failures: list[str] = []
+        primary_sheets: list[tuple[ImageContent, str]] = []
+        secondary_sheets: list[tuple[ImageContent, str]] = []
+        total_deadline = time.monotonic() + max(2.0, float(total_budget_s))
+
+        for idx, (src, disp) in enumerate(resolved_targets, start=1):
+            rem = total_deadline - time.monotonic()
+            if rem <= 1.0:
+                break
+            src_real = os.path.realpath(str(src))
+            art, art_hard, art_inline = _preflight_render_one(
+                src,
+                display_path=disp,
+                slug=_preflight_slug(src, idx),
+                renders_root=renders_root,
+                backup_path=backup_map.get(src_real),
+                integrity_findings=integrity_by_real.get(src_real, []),
+                per_file_budget_s=min(float(per_file_budget_s), rem),
+                max_pages=max_pages,
+                render_dpi=render_dpi,
+            )
+            artifacts.append(art)
+            hard_failures.extend(art_hard)
+            if art_inline:
+                primary_sheets.append(art_inline[0])
+                secondary_sheets.extend(art_inline[1:])
+
+        procs = _capture_active_process_digest(secrets)
+        return artifacts, hard_failures, [*primary_sheets, *secondary_sheets], procs
+
+    artifacts, hard_failures, sheet_candidates, active_procs = await asyncio.to_thread(
+        _run_sync_preflight
+    )
+
+    browser_snapshot_path: Path | None = None
+    browser_summary = ""
+    browser_pngs: list[Path] = []
+    if open_browser_tabs:
+        browser_snapshot_path, browser_summary, browser_pngs = (
+            await pre_capture_browser_snapshot_to_dir(
+                verify_dir,
+                needs_visual_audit=needs_visual_audit,
+                secrets=secrets,
+                ports=browser_ports,
+            )
+        )
+
+    # Select up to ``max_initial_images`` bounded images for Turn 1 inline display.
+    initial_images: list[ImageContent] = []
+    initial_labels: list[str] = []
+    cap_images = max(0, int(max_initial_images))
+    for img_content, label in sheet_candidates:
+        if len(initial_images) >= cap_images:
+            break
+        initial_images.append(img_content)
+        initial_labels.append(scrub_secrets(label, secrets))
+    if needs_visual_audit and browser_pngs and len(initial_images) < cap_images:
+        for b_png in browser_pngs:
+            if len(initial_images) >= cap_images:
+                break
+            try:
+                b_img, _w, _h = bound_preview_image(
+                    b_png.read_bytes(), max_edge=IMAGE_SCREEN_MAX_EDGE
+                )
+                initial_images.append(b_img)
+                initial_labels.append(f"browser tab screenshot ({b_png.name})")
+            except Exception:  # noqa: BLE001
+                continue
+
+    # Deduplicate hard preflight failures preserving order and scrubbing secrets.
+    dedup_hard: list[str] = []
+    seen_hard: set[str] = set()
+    for hf in hard_failures:
+        cleaned = scrub_secrets(hf, secrets)
+        if cleaned not in seen_hard:
+            seen_hard.add(cleaned)
+            dedup_hard.append(cleaned)
+
+    manifest_path: Path | None = verify_dir / "preflight_manifest.json"
+    manifest_payload = {
+        "schema_version": 1,
+        "artifacts": [asdict(a) for a in artifacts],
+        "hard_preflight_failures": dedup_hard,
+        "browser_snapshot_path": str(browser_snapshot_path) if browser_snapshot_path else None,
+        "active_processes": active_procs,
+    }
+    try:
+        manifest_path.write_text(
+            json.dumps(manifest_payload, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except OSError:
+        manifest_path = None
+
+    # Build bounded, secret-scrubbed digest for Turn-1 cold verifier prompt.
+    digest_lines: list[str] = []
+    if manifest_path is not None:
+        digest_lines.append("Host preflight manifest: RO_SCRATCH_DIR / 'preflight_manifest.json'")
+    for art in artifacts:
+        status_note = art.render_status
+        if art.render_status == "ok":
+            rel_pages = [
+                f"RO_SCRATCH_DIR / 'renders/{Path(p).parent.name}/{Path(p).name}'"
+                for p in art.page_png_paths[:2]
+            ]
+            extra = (
+                f" (+{len(art.page_png_paths) - 2} pages)" if len(art.page_png_paths) > 2 else ""
+            )
+            render_info = (
+                f"rendered {len(art.page_png_paths)} page(s) " f"[{', '.join(rel_pages)}{extra}]"
+            )
+        elif art.render_error:
+            render_info = f"{status_note}: {art.render_error[:120]}"
+        else:
+            render_info = status_note
+        meta_part = f" | {art.metadata_summary}" if art.metadata_summary else ""
+        digest_lines.append(f"- {art.display_path} ({art.kind}): {render_info}{meta_part}")
+    if initial_labels:
+        attached = ", ".join(f"[{i}] {lbl}" for i, lbl in enumerate(initial_labels, start=1))
+        digest_lines.append(f"Attached Turn-1 visual sheet(s): {attached}")
+    if browser_summary:
+        digest_lines.append(browser_summary)
+    if dedup_hard:
+        digest_lines.append("HOST PRE-FLIGHT FAILURES (verify or report as hard_violation):")
+        for hf in dedup_hard[:6]:
+            digest_lines.append(f"  * {hf[:220]}")
+    if active_procs:
+        digest_lines.append(f"Active host processes (sample): {', '.join(active_procs[:6])}")
+
+    digest_text = scrub_secrets("\n".join(digest_lines), secrets)
+    if len(digest_text) > MAX_PREFLIGHT_DIGEST_CHARS:
+        digest_text = digest_text[: MAX_PREFLIGHT_DIGEST_CHARS - 3].rstrip() + "..."
+
+    render_error_count = sum(1 for a in artifacts if a.render_status == "error")
+    return HostPreflightBundle(
+        manifest_path=manifest_path,
+        browser_snapshot_path=browser_snapshot_path,
+        browser_summary=browser_summary,
+        digest_text=digest_text,
+        initial_images=tuple(initial_images),
+        initial_image_labels=tuple(initial_labels),
+        hard_preflight_failures=tuple(dedup_hard),
+        artifacts=tuple(artifacts),
+        render_error_count=render_error_count,
+    )

@@ -831,7 +831,7 @@ async def test_e2e_h1_real_ro_eval_catches_defect_warm_repair_fixes_and_round2_p
     assert BROWSER_INSPECT_TOOL_NAME not in seen_h1_tools[0]
     assert {"eval", SUBMIT_VERDICT_TOOL_NAME} == seen_h1_tools[0]
     assert "write" not in seen_h1_tools[0]
-    assert seen_h1_efforts == ["high", "high"]
+    assert seen_h1_efforts == ["medium", "medium"]
 
     # 2. Repair budget was 12 requests, enforced on capped run; Round-2 passed at $0.000!
     assert len(installed_budgets) == 1
@@ -1186,6 +1186,7 @@ async def test_e2e_h2_parallel_visual_crop_forwarding_browser_tool_and_pass_zero
 
     async def _legacy_cold_run_cv(**kwargs: Any) -> Any:
         kwargs["prefer_warm"] = False
+        kwargs["mode"] = "legacy_dual"
         return await _orig_run_cv(**kwargs)
 
     monkeypatch.setattr(_cv_mod, "run_contract_verification", _legacy_cold_run_cv)
@@ -1221,8 +1222,8 @@ async def test_e2e_h2_parallel_visual_crop_forwarding_browser_tool_and_pass_zero
     assert tel["visual_inspector_outcome"] == "fail"
     assert tel["visual_inspector_defect_count"] == 1
     assert tel["visual_inspector_crops_attached"] == 1
-    assert tel["visual_inspector_requests"] == 3
-    assert tel["visual_inspector_cost_usd"] == pytest.approx(0.014)
+    assert tel["visual_inspector_requests"] == 2
+    assert tel["visual_inspector_cost_usd"] == pytest.approx(0.012)
     assert tel["contract_repair_triggered"] is True
     assert tel["contract_repair_edited"] is True
     # MAJOR-1: Step 2.30 visual-inspection-gate must NOT chain after Step 2.35 repair!

@@ -6652,6 +6652,7 @@ class Session:
         self._contract_verifier_summary: str = ""
         self._contract_verifier_defect_checks: list[str] = []
         self._contract_verifier_tool_trace: list[str] = []
+        self._contract_verifier_transcripts: dict[str, str] = {}
         self._visual_inspector_ran: bool = False
         self._visual_inspector_verdict: str | None = None
         self._visual_inspector_outcome: str | None = None
@@ -23363,6 +23364,7 @@ class Session:
             "contract_verifier_summary": self._contract_verifier_summary,
             "contract_verifier_defect_checks": list(self._contract_verifier_defect_checks),
             "contract_verifier_tool_trace": list(self._contract_verifier_tool_trace),
+            "contract_verifier_transcripts": dict(self._contract_verifier_transcripts),
             "visual_inspector_ran": self._visual_inspector_ran,
             "visual_inspector_verdict": self._visual_inspector_verdict,
             "visual_inspector_outcome": self._visual_inspector_outcome,
@@ -41905,16 +41907,14 @@ class Session:
         return (self._run_user_text or "").strip()
 
     def _verification_request_context(self, max_chars: int = 8_000) -> str:
-        """Synthesize multi-turn user requests plus answered ask/ask_user Q&A for Critic.
-
-        Single-turn sessions with no user clarifications return the verbatim user
-        request unchanged. Multi-turn sessions preserve the latest user turn in
-        full plus earlier non-injected, non-chrome user turns from newest backward
-        within ``max_chars``. Answered ``ask``, ``mcp__desktop_ask_user``,
-        ``*_ask_user``, and ``ask_withdraw(reason="answered_in_chat")`` exchanges
-        are appended in a secret-scrubbed clarifications section capped at 2,000
-        chars without ever truncating the latest user turn.
-        """
+        """Synthesize multi-turn user requests plus answered ask/ask_user Q&A for Critic."""
+        # Single-turn sessions with no user clarifications return the verbatim user
+        # request unchanged. Multi-turn sessions preserve the latest user turn in
+        # full plus earlier non-injected, non-chrome user turns from newest backward
+        # within ``max_chars``. Answered ``ask``, ``mcp__desktop_ask_user``,
+        # ``*_ask_user``, and ``ask_withdraw(reason="answered_in_chat")`` exchanges
+        # are appended in a secret-scrubbed clarifications section capped at 2,000
+        # chars without ever truncating the latest user turn.
         from local_operator.harness.rows import is_harness_chrome
         from local_operator.redaction_shapes import scrub_secrets
         from local_operator.tools.builtin import (
@@ -42156,16 +42156,14 @@ class Session:
     def _estimate_usage_cost_with_aggregator_fallback(
         self, model_label: str, usage_obj: Usage
     ) -> float | None:
-        """Price a ``Usage`` with paint-safe registry lookup, stripping aggregator prefixes.
-
-        Order:
-        1. Provider-recorded / stamped cost (``_recorded_cost``).
-        2. Direct ``turn_cost(model_label, usage_obj)``.
-        3. Aggregator prefix-stripped lookup (e.g. ``openrouter/anthropic/claude-sonnet-4-6``
-           -> ``anthropic/claude-sonnet-4-6`` or bare model id against shipped registry rows),
-           always computing via ``cost_for_usage(original_provider, info, usage_obj)`` so
-           cache-inside-input wire semantics stay exact and zero network discovery runs.
-        """
+        """Price a ``Usage`` with paint-safe registry lookup, stripping aggregator prefixes."""
+        # Order:
+        # 1. Provider-recorded / stamped cost (``_recorded_cost``).
+        # 2. Direct ``turn_cost(model_label, usage_obj)``.
+        # 3. Aggregator prefix-stripped lookup (e.g. ``openrouter/anthropic/claude-sonnet-4-6``
+        # -> ``anthropic/claude-sonnet-4-6`` or bare model id against shipped registry rows),
+        # always computing via ``cost_for_usage(original_provider, info, usage_obj)`` so
+        # cache-inside-input wire semantics stay exact and zero network discovery runs.
         from local_operator.model.configure import (
             _registry_fallback,
             cost_for_usage,
@@ -42363,15 +42361,13 @@ class Session:
 
     @staticmethod
     def _ledger_has_indirect_mutations(ledger: Any) -> bool:
-        """Return True when the turn ledger recorded mutations that may write untracked files.
-
-        Pure explicit file-mutation tools (``write``, ``edit``, etc.) already
-        record every exact path in ``explicit_mutated_files`` and never create
-        untracked indirect files; scoping delta scans to indirect mutations
-        (``bash``, ``eval``, background services, and GUI/desktop/browser
-        actions) avoids wasted I/O on pure ``write``/``edit`` turns and keeps
-        downstream Critic delta discovery intact.
-        """
+        """Return True when the turn ledger recorded mutations that may write untracked files."""
+        # Pure explicit file-mutation tools (``write``, ``edit``, etc.) already
+        # record every exact path in ``explicit_mutated_files`` and never create
+        # untracked indirect files; scoping delta scans to indirect mutations
+        # (``bash``, ``eval``, background services, and GUI/desktop/browser
+        # actions) avoids wasted I/O on pure ``write``/``edit`` turns and keeps
+        # downstream Critic delta discovery intact.
         explicit_flag = getattr(ledger, "has_indirect_mutations", None)
         if isinstance(explicit_flag, bool):
             return explicit_flag
@@ -42387,14 +42383,12 @@ class Session:
         *,
         secrets: Sequence[str],
     ) -> Any | None:
-        """Bounded per-yield workspace-delta scan memoized across Steps 2.25/2.30/2.35.
-
-        Triggers only when indirect mutations occurred (``bash``/``eval``,
-        background services, or GUI/desktop/browser actions) and ``self._cwd``
-        is set so indirectly written deliverables are discovered without
-        scanning on pure ``write``/``edit`` turns, paying at most ONE bounded
-        off-loop scan per yield boundary.
-        """
+        """Bounded per-yield workspace-delta scan memoized across Steps 2.25/2.30/2.35."""
+        # Triggers only when indirect mutations occurred (``bash``/``eval``,
+        # background services, or GUI/desktop/browser actions) and ``self._cwd``
+        # is set so indirectly written deliverables are discovered without
+        # scanning on pure ``write``/``edit`` turns, paying at most ONE bounded
+        # off-loop scan per yield boundary.
         if not (self._ledger_has_indirect_mutations(ledger) and self._cwd):
             return None
         gui_mutations = int(getattr(ledger, "gui_mutation_count", 0) or 0)
@@ -42424,15 +42418,13 @@ class Session:
         return delta
 
     async def _artifact_integrity_continuation(self) -> list[AgentMessage]:
-        """Step 2.25 of ``_guardrail_continuations``: zero-cost deterministic integrity gate.
-
-        Validates mutated workspace deliverables off-loop via
-        :func:`local_operator.harness.artifact_integrity.check_artifacts_batch`
-        (strictly filtering to ``blocking=True`` findings for zero false
-        positives) and, only when blocking structural defects exist, issues ONE
-        bounded warm continuation (``ScopedRequestBudget(16,
-        scope="artifact-integrity-gate")``, hard 1/turn latch).
-        """
+        """Step 2.25 of ``_guardrail_continuations``: zero-cost deterministic integrity gate."""
+        # Validates mutated workspace deliverables off-loop via
+        # :func:`local_operator.harness.artifact_integrity.check_artifacts_batch`
+        # (strictly filtering to ``blocking=True`` findings for zero false
+        # positives) and, only when blocking structural defects exist, issues ONE
+        # bounded warm continuation (``ScopedRequestBudget(16,
+        # scope="artifact-integrity-gate")``, hard 1/turn latch).
         if self._completion_verification_mode == "off":
             return []
         if not self.has_workspace_tools():
@@ -42714,13 +42706,11 @@ class Session:
         ]
 
     async def _visual_inspection_continuation(self) -> list[AgentMessage]:
-        """Step 2.30 of ``_guardrail_continuations``: post-mutation visual inspection gate.
-
-        Nudges vision-capable models at most once per turn (``ScopedRequestBudget(6,
-        scope="visual-inspection-gate")``) when an explicitly mutated visual
-        deliverable (or chart-bearing ``.xlsx``/``.xlsm``) was modified AFTER the
-        most recent successful image-returning tool call.
-        """
+        """Step 2.30 of ``_guardrail_continuations``: post-mutation visual inspection gate."""
+        # Nudges vision-capable models at most once per turn (``ScopedRequestBudget(6,
+        # scope="visual-inspection-gate")``) when an explicitly mutated visual
+        # deliverable (or chart-bearing ``.xlsx``/``.xlsm``) was modified AFTER the
+        # most recent successful image-returning tool call.
         if self._completion_verification_mode == "off":
             return []
         if not self.has_workspace_tools():
@@ -43046,22 +43036,20 @@ class Session:
         return []
 
     async def _post_mutation_verify_continuation(self) -> list[AgentMessage]:
-        """Step 2.35 of ``_guardrail_continuations``: ``history[:-1]`` evidence auditor.
-
-        Stage 1 runs ONE off-the-record warm-prefix fork over ``history[:-1]``
-        (withholding the worker's closing prose ``M_last``) plus an ephemeral
-        artifact manifest and strict proof-gated JSON audit prompt:
-        * On ``PASS`` or any fail-open condition (timeout, provider error,
-          Gemini 4+, bare tool call, malformed JSON, unproved gaps), writes ZERO
-          messages to ``_context.messages`` or ``_transcript`` and returns ``[]``
-          immediately (0 main-loop turns).
-        * On ``REPAIR`` / ``VERIFY`` with validated proof-gated gaps, installs
-          ``ScopedRequestBudget(8 if REPAIR else 4, scope="post-mutation-verify-gate")``
-          via ``_install_completion_check_budget`` (preserving ``#5622`` unenforced
-          counting on uncapped sessions) and injects Stage 2's Read-Before-Edit
-          handoff prompt, guarded by a 1-shot anti-rubber-stamp nudge if 0 tools
-          run during Stage 2.
-        """
+        """Step 2.35 of ``_guardrail_continuations``: ``history[:-1]`` evidence auditor."""
+        # Stage 1 runs ONE off-the-record warm-prefix fork over ``history[:-1]``
+        # (withholding the worker's closing prose ``M_last``) plus an ephemeral
+        # artifact manifest and strict proof-gated JSON audit prompt:
+        # * On ``PASS`` or any fail-open condition (timeout, provider error,
+        # Gemini 4+, bare tool call, malformed JSON, unproved gaps), writes ZERO
+        # messages to ``_context.messages`` or ``_transcript`` and returns ``[]``
+        # immediately (0 main-loop turns).
+        # * On ``REPAIR`` / ``VERIFY`` with validated proof-gated gaps, installs
+        # ``ScopedRequestBudget(8 if REPAIR else 4, scope="post-mutation-verify-gate")``
+        # via ``_install_completion_check_budget`` (preserving ``#5622`` unenforced
+        # counting on uncapped sessions) and injects Stage 2's Read-Before-Edit
+        # handoff prompt, guarded by a 1-shot anti-rubber-stamp nudge if 0 tools
+        # run during Stage 2.
         if self._completion_verification_mode == "off":
             return []
         if self._completion_verification_strategy != "deterministic":
@@ -43495,28 +43483,24 @@ class Session:
         ]
 
     async def _handle_active_contract_verify_yield(self) -> list[AgentMessage]:
-        """Handle turn yield after Step 2.35 warm repair or Round-2 recheck follow-up.
-
-        * After ``contract-verify-repair``: uninstalls the repair budget, records
-          edit/request telemetry, and runs ``verify_contract.py`` at ``$0.000``
-          inside an ephemeral ``ro-eval`` sandbox if H1 wrote one and reported
-          defects. Exits cleanly on pass or empirical disproof (read-only tool
-          inspection with zero edits), otherwise installs at most ONE bounded
-          6-request ``contract-verify-recheck`` follow-up with ONLY residual
-          ``FAIL:`` lines.
-        * After ``contract-verify-recheck``: uninstalls the follow-up budget,
-          runs one final ``$0.000`` script check for telemetry, cleans up
-          ``contract_dir``, and ALWAYS returns ``[]``.
-        """
+        """Handle turn yield after Step 2.35 warm repair or Round-2 recheck follow-up."""
+        # * After ``contract-verify-repair``: uninstalls the repair budget, records
+        # edit/request telemetry, and runs ``verify_contract.py`` at ``$0.000``
+        # inside an ephemeral ``ro-eval`` sandbox if H1 wrote one and reported
+        # defects. Exits cleanly on pass or empirical disproof (read-only tool
+        # inspection with zero edits), otherwise installs at most ONE bounded
+        # 6-request ``contract-verify-recheck`` follow-up with ONLY residual
+        # ``FAIL:`` lines.
+        # * After ``contract-verify-recheck``: uninstalls the follow-up budget,
+        # runs one final ``$0.000`` script check for telemetry, cleans up
+        # ``contract_dir``, and ALWAYS returns ``[]``.
         from local_operator.harness.contract_verifier import (
             CONTRACT_RECHECK_FOLLOWUP_MAX_REQUESTS,
             CONTRACT_RECHECK_TIMEOUT_S,
             H2_RECHECK_FOLLOWUP_MAX_REQUESTS,
             build_contract_recheck_followup_prompt,
-            build_h2_recheck_followup_prompt,
             evaluate_contract_recheck_result,
             is_recheck_script_environment_error,
-            run_h2_targeted_recheck,
         )
         from local_operator.tools.eval import run_readonly_eval_script
 
@@ -43671,13 +43655,11 @@ class Session:
                         self._cleanup_turn_contract_verify_dir()
                         return []
 
-        # Path B (Gen 24): Bounded 2-request warm-prefix Round-2 delta recheck
-        # when the author edited deliverables AND either:
+        # Path B (Gen 25): Scoped Round-2 cold delta recheck when the author
+        # edited deliverables AND either:
         #   - H1 had hard contract defects with no usable deterministic script
         #     (``script_written=False`` or ``inconclusive``), OR
         #   - visual defects (``h2_had_fail``) were reported.
-        # Falls back to cold ``run_h2_targeted_recheck`` only when warm-prefix
-        # verification is ineligible and visual defects were reported.
         rem_wall = self._remaining_wall_s()
         rem_usd = self._remaining_usd()
         needs_path_b_contract = (
@@ -43694,130 +43676,87 @@ class Session:
             and (rem_usd is None or (math.isfinite(rem_usd) and rem_usd >= 0.08))
         ):
             from local_operator.harness.contract_verifier import (
-                UNIFIED_WARM_RECHECK_MAX_REQUESTS,
-                UNIFIED_WARM_RECHECK_WALL_TIMEOUT_S,
+                COLD_DELTA_RECHECK_MAX_REQUESTS,
+                COLD_DELTA_RECHECK_WALL_TIMEOUT_S,
                 cleanup_contract_dir,
+                run_cold_delta_recheck,
             )
 
             secrets = self._verification_secrets()
-            if self._can_run_warm_prefix_verifier():
-                recheck_dir_root = h1_dir or h2_dir
-                recheck_sub_dir = (
-                    (recheck_dir_root / "recheck") if recheck_dir_root is not None else None
+            recheck_dir_root = h1_dir or h2_dir
+            recheck_mutated_paths: list[str] = []
+            if ledger is not None:
+                seen_recheck: set[str] = set()
+                for seq_attr in ("explicit_mutated_files", "mutated_files"):
+                    for raw_p in getattr(ledger, seq_attr, ()) or ():
+                        sp = str(raw_p).strip()
+                        if sp and sp not in seen_recheck:
+                            seen_recheck.add(sp)
+                            recheck_mutated_paths.append(sp)
+            delta_outcome = await run_cold_delta_recheck(
+                parent_session=self,
+                verify_dir=recheck_dir_root,
+                request_text=saved_req_text,
+                previous_contract_defects=h1_defects if needs_path_b_contract else (),
+                previous_visual_defects=h2_defects if needs_path_b_visual else (),
+                mutated_paths=recheck_mutated_paths,
+                open_browser_tabs=saved_browser_tabs,
+                secrets=secrets,
+                max_requests=COLD_DELTA_RECHECK_MAX_REQUESTS,
+                wall_timeout_s=COLD_DELTA_RECHECK_WALL_TIMEOUT_S,
+            )
+            self._contract_verifier_requests += delta_outcome.h1.requests
+            self._contract_verifier_cost_usd = round(
+                self._contract_verifier_cost_usd + delta_outcome.h1.cost_usd, 6
+            )
+            if delta_outcome.h1.job_id and delta_outcome.h1.transcript_dir:
+                self._contract_verifier_transcripts[delta_outcome.h1.job_id] = (
+                    delta_outcome.h1.transcript_dir
                 )
-                delta_outcome = await self._run_warm_prefix_verifier(
-                    request_text=saved_req_text,
-                    open_browser_tabs=saved_browser_tabs,
-                    needs_visual_audit=needs_path_b_visual,
-                    secrets=secrets,
-                    max_requests=(
-                        max(UNIFIED_WARM_RECHECK_MAX_REQUESTS, 4)
-                        if needs_path_b_visual
-                        else UNIFIED_WARM_RECHECK_MAX_REQUESTS
-                    ),
-                    max_inspection_turns=1,
-                    wall_timeout_s=UNIFIED_WARM_RECHECK_WALL_TIMEOUT_S,
-                    delta_contract_defects=h1_defects if needs_path_b_contract else (),
-                    delta_visual_defects=h2_defects if needs_path_b_visual else (),
-                    existing_verify_dir=recheck_sub_dir,
+            if recheck_dir_root is None:
+                cleanup_contract_dir(delta_outcome.contract_dir)
+            if (
+                delta_outcome.merged_verdict == "FAIL"
+                and delta_outcome.handoff_text.strip()
+                and not self._completion_verify_forbidden()
+                and not (self._signal is not None and self._signal.aborted)
+            ):
+                self._turn_contract_verify_recheck_attempted = True
+                self._deterministic_recheck_followup_triggered = True
+                recheck_budget, uninstall = self._install_completion_check_budget(
+                    H2_RECHECK_FOLLOWUP_MAX_REQUESTS,
+                    scope="contract-verify-recheck",
                 )
-                self._contract_verifier_requests += delta_outcome.h1.requests
-                self._contract_verifier_cost_usd = round(
-                    self._contract_verifier_cost_usd + delta_outcome.h1.cost_usd, 6
-                )
-                if recheck_sub_dir is None:
-                    cleanup_contract_dir(delta_outcome.contract_dir)
-                if (
-                    delta_outcome.merged_verdict == "FAIL"
-                    and delta_outcome.handoff_text.strip()
-                    and not self._completion_verify_forbidden()
-                    and not (self._signal is not None and self._signal.aborted)
-                ):
-                    self._turn_contract_verify_recheck_attempted = True
-                    self._deterministic_recheck_followup_triggered = True
-                    recheck_budget, uninstall = self._install_completion_check_budget(
-                        H2_RECHECK_FOLLOWUP_MAX_REQUESTS,
-                        scope="contract-verify-recheck",
+                self._turn_contract_verify_budget = recheck_budget
+                self._turn_contract_verify_uninstall = uninstall
+                self._turn_in_contract_verify_recheck = True
+                self._turn_contract_verify_recheck_requests = 0
+                self._turn_active_repair_gate_start_ns = time.time_ns()
+                self._turn_staged_publish_seen = {}
+                content_blocks: list[Content] = [TextContent(text=delta_outcome.handoff_text)]
+                if delta_outcome.handoff_images and self._can_send_verifier_images():
+                    content_blocks.extend(delta_outcome.handoff_images)
+                return [
+                    Message(
+                        role="user",
+                        content=content_blocks,
+                        provider_payload={RENDERED_INJECTION_KEY: True},
                     )
-                    self._turn_contract_verify_budget = recheck_budget
-                    self._turn_contract_verify_uninstall = uninstall
-                    self._turn_in_contract_verify_recheck = True
-                    self._turn_contract_verify_recheck_requests = 0
-                    self._turn_active_repair_gate_start_ns = time.time_ns()
-                    self._turn_staged_publish_seen = {}
-                    content_blocks: list[Content] = [TextContent(text=delta_outcome.handoff_text)]
-                    if delta_outcome.handoff_images and self._can_send_verifier_images():
-                        content_blocks.extend(delta_outcome.handoff_images)
-                    return [
-                        Message(
-                            role="user",
-                            content=content_blocks,
-                            provider_payload={RENDERED_INJECTION_KEY: True},
-                        )
-                    ]
-            elif needs_path_b_visual and h2_dir is not None:
-                h2_recheck = await run_h2_targeted_recheck(
-                    parent_session=self,
-                    h2_dir=h2_dir,
-                    request_text=saved_req_text,
-                    previous_defects=h2_defects,
-                    open_browser_tabs=saved_browser_tabs,
-                    secrets=secrets,
-                )
-                self._visual_inspector_requests += h2_recheck.requests
-                self._visual_inspector_cost_usd = round(
-                    self._visual_inspector_cost_usd + h2_recheck.cost_usd, 6
-                )
-                hard_residual = [d for d in h2_recheck.defects if d.severity == "hard_violation"]
-                if (
-                    h2_recheck.verdict == "FAIL"
-                    and hard_residual
-                    and not self._completion_verify_forbidden()
-                    and not (self._signal is not None and self._signal.aborted)
-                ):
-                    self._turn_contract_verify_recheck_attempted = True
-                    self._deterministic_recheck_followup_triggered = True
-                    recheck_budget, uninstall = self._install_completion_check_budget(
-                        H2_RECHECK_FOLLOWUP_MAX_REQUESTS,
-                        scope="contract-verify-recheck",
-                    )
-                    self._turn_contract_verify_budget = recheck_budget
-                    self._turn_contract_verify_uninstall = uninstall
-                    self._turn_in_contract_verify_recheck = True
-                    self._turn_contract_verify_recheck_requests = 0
-                    self._turn_active_repair_gate_start_ns = time.time_ns()
-                    self._turn_staged_publish_seen = {}
-                    followup_text = build_h2_recheck_followup_prompt(
-                        hard_residual,
-                        crop_labels=h2_recheck.crop_labels,
-                        secrets=secrets,
-                    )
-                    content_blocks = [TextContent(text=followup_text)]
-                    if h2_recheck.crops and self._can_send_verifier_images():
-                        content_blocks.extend(h2_recheck.crops)
-                    return [
-                        Message(
-                            role="user",
-                            content=content_blocks,
-                            provider_payload={RENDERED_INJECTION_KEY: True},
-                        )
-                    ]
+                ]
 
         self._cleanup_turn_contract_verify_dir()
         return []
 
     async def _contract_verification_continuation(self) -> list[AgentMessage]:
-        """Step 2.35 of ``_guardrail_continuations``: Blind proof-carrying contract verifier.
-
-        Launches H1 (blind spec-first contract verifier via ``ro-eval``, strictly
-        withholding the author's closing summary) and, conditionally in parallel,
-        H2 (1280px visual/spatial micro-inspector). On merged ``PASS`` or any
-        fail-open error, cleans up ``contract_dir`` and returns ``[]`` with zero
-        transcript pollution. On proof-gated ``FAIL``, installs a 12-request
-        ``contract-verify-repair`` budget via ``_install_completion_check_budget``
-        (preserving PR ``#5622`` uncapped safety) and injects the surgical repair
-        handoff (with up to 2 H2 crop images when present).
-        """
+        """Step 2.35 of ``_guardrail_continuations``: Blind proof-carrying contract verifier."""
+        # Launches H1 (blind spec-first contract verifier via ``ro-eval``, strictly
+        # withholding the author's closing summary) and, conditionally in parallel,
+        # H2 (1280px visual/spatial micro-inspector). On merged ``PASS`` or any
+        # fail-open error, cleans up ``contract_dir`` and returns ``[]`` with zero
+        # transcript pollution. On proof-gated ``FAIL``, installs a 12-request
+        # ``contract-verify-repair`` budget via ``_install_completion_check_budget``
+        # (preserving PR ``#5622`` uncapped safety) and injects the surgical repair
+        # handoff (with up to 2 H2 crop images when present).
         if self._completion_verification_mode == "off":
             return []
         if self._completion_verification_strategy != "deterministic":
@@ -44123,7 +44062,7 @@ class Session:
             pre_mutation_backups=pre_mutation_backups,
             needs_visual_audit=needs_visual_audit,
             secrets=secrets,
-            prefer_warm=True,
+            mode="cold_adversarial",
         )
 
         # Record H1 & H2 telemetry regardless of PASS / FAIL / fail-open.
@@ -44137,17 +44076,19 @@ class Session:
         )
         self._contract_verifier_sandbox_mode = outcome.h1.sandbox_mode
         self._contract_verifier_script_written = outcome.h1.script_written
-        self._contract_verifier_summary = scrub_secrets(outcome.h1.summary, secrets)[:240]
+        self._contract_verifier_summary = scrub_secrets(outcome.h1.summary, secrets)[:1000]
         self._contract_verifier_defect_checks = [
             scrub_secrets(str(item), secrets)[:80]
             for item in outcome.h1.defect_checks[:H1_MAX_DEFECTS]
             if item
         ]
         self._contract_verifier_tool_trace = [
-            scrub_secrets(str(item), secrets)[:140]
+            scrub_secrets(str(item), secrets)[:180]
             for item in outcome.h1.tool_trace[:H1_MAX_TOOL_TRACE]
             if item
         ]
+        if outcome.h1.job_id and outcome.h1.transcript_dir:
+            self._contract_verifier_transcripts[outcome.h1.job_id] = outcome.h1.transcript_dir
 
         if outcome.h2 is not None and outcome.h2.ran:
             self._visual_inspector_ran = True
@@ -44159,17 +44100,19 @@ class Session:
             self._visual_inspector_cost_usd = round(
                 self._visual_inspector_cost_usd + outcome.h2.cost_usd, 6
             )
-            self._visual_inspector_summary = scrub_secrets(outcome.h2.summary, secrets)[:200]
+            self._visual_inspector_summary = scrub_secrets(outcome.h2.summary, secrets)[:1000]
             self._visual_inspector_defect_targets = [
                 scrub_secrets(str(item), secrets)[:80]
                 for item in outcome.h2.defect_checks[:H2_MAX_DEFECTS]
                 if item
             ]
             self._visual_inspector_tool_trace = [
-                scrub_secrets(str(item), secrets)[:140]
+                scrub_secrets(str(item), secrets)[:180]
                 for item in outcome.h2.tool_trace[:H2_MAX_TOOL_TRACE]
                 if item
             ]
+            if outcome.h2.job_id and outcome.h2.transcript_dir:
+                self._contract_verifier_transcripts[outcome.h2.job_id] = outcome.h2.transcript_dir
 
         if self._completion_verify_forbidden() or (
             self._signal is not None and self._signal.aborted
@@ -44246,19 +44189,17 @@ class Session:
         ]
 
     async def _skipped_verification_continuation(self) -> list[AgentMessage]:
-        """Step 2.45 of ``_guardrail_continuations``: structural incomplete-action fallback gate.
-
-        Runs under ``strategy == "deterministic"`` ONLY (right after Step 2.35
-        and before Step 2.5) with a hard 1/turn latch and
-        ``ScopedRequestBudget(SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS,
-        scope="skipped-verification-gate")``. Skipped whenever Step 2.35 Stage 2
-        actually ran in this turn (zero double-gating), while still acting as a
-        $0 regex fallback when Stage 1 returned ``PASS``, failed open, or the
-        turn stayed below Stage 1's tool-count threshold. Fires ONLY on
-        mutating or GUI turns when the final summary admits stopping on a
-        preview/import dialog, leaving a save blocked/stranded, or (in no-ask
-        sessions) abandoning a requested booking/order/payment.
-        """
+        """Step 2.45 of ``_guardrail_continuations``: structural incomplete-action fallback gate."""
+        # Runs under ``strategy == "deterministic"`` ONLY (right after Step 2.35
+        # and before Step 2.5) with a hard 1/turn latch and
+        # ``ScopedRequestBudget(SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS,
+        # scope="skipped-verification-gate")``. Skipped whenever Step 2.35 Stage 2
+        # actually ran in this turn (zero double-gating), while still acting as a
+        # $0 regex fallback when Stage 1 returned ``PASS``, failed open, or the
+        # turn stayed below Stage 1's tool-count threshold. Fires ONLY on
+        # mutating or GUI turns when the final summary admits stopping on a
+        # preview/import dialog, leaving a save blocked/stranded, or (in no-ask
+        # sessions) abandoning a requested booking/order/payment.
         if self._completion_verification_mode == "off":
             return []
         if self._completion_verification_strategy != "deterministic":
@@ -44354,16 +44295,14 @@ class Session:
         ]
 
     async def _self_confession_continuation(self) -> list[AgentMessage]:
-        """Step 2.5 of ``_guardrail_continuations``: zero-cost warm self-confession fix.
-
-        Runs immediately before the cold fresh-context Critic (Step 3) on clean
-        workspace turns when completion verification is active (``mode != "off"``).
-        Scans the draft final answer locally via :func:`extract_caveat_snippets`
-        (zero LLM calls on clean drafts) and, only when the model explicitly
-        confesses an unresolved fixable gap, pushes ONE warm in-session fix turn
-        bounded by ``ScopedRequestBudget(SELF_CONFESSION_FIX_MAX_REQUESTS,
-        scope="self-confession-fix")`` before handing the updated draft to Step 3.
-        """
+        """Step 2.5 of ``_guardrail_continuations``: zero-cost warm self-confession fix."""
+        # Runs immediately before the cold fresh-context Critic (Step 3) on clean
+        # workspace turns when completion verification is active (``mode != "off"``).
+        # Scans the draft final answer locally via :func:`extract_caveat_snippets`
+        # (zero LLM calls on clean drafts) and, only when the model explicitly
+        # confesses an unresolved fixable gap, pushes ONE warm in-session fix turn
+        # bounded by ``ScopedRequestBudget(SELF_CONFESSION_FIX_MAX_REQUESTS,
+        # scope="self-confession-fix")`` before handing the updated draft to Step 3.
         if self._completion_verification_mode == "off":
             return []
         if self._completion_verification_strategy == "deterministic":
@@ -44509,15 +44448,13 @@ class Session:
         return []
 
     async def _warm_adversarial_verify_continuation(self) -> list[AgentMessage]:
-        """Step 2.75 of ``_guardrail_continuations``: adaptive warm adversarial verification.
-
-        Runs at most once per turn (hard 1/turn latch) ONLY when
-        ``mode != "off"``, ``strategy == "verified"``, workspace tools are
-        present, the turn ended cleanly with no active scoped request budget,
-        and :func:`should_run_warm_adversarial_verify` approves (substantive
-        mutating turn: ``>= 12`` executed tool calls, ``>= 60s`` elapsed,
-        ``>= 1`` mutation, and sufficient wall/USD headroom).
-        """
+        """Step 2.75 of ``_guardrail_continuations``: adaptive warm adversarial verification."""
+        # Runs at most once per turn (hard 1/turn latch) ONLY when
+        # ``mode != "off"``, ``strategy == "verified"``, workspace tools are
+        # present, the turn ended cleanly with no active scoped request budget,
+        # and :func:`should_run_warm_adversarial_verify` approves (substantive
+        # mutating turn: ``>= 12`` executed tool calls, ``>= 60s`` elapsed,
+        # ``>= 1`` mutation, and sufficient wall/USD headroom).
         if self._completion_verification_mode == "off":
             return []
         if self._completion_verification_strategy != "verified":
@@ -44601,44 +44538,42 @@ class Session:
         ]
 
     async def _completion_verification_continuation(self) -> list[AgentMessage]:
-        """Step 3 of ``_guardrail_continuations``: fresh-context Critic v5 check.
-
-        Runs ONLY after ``_todo_continuation``, ``_project_continuation``, and
-        Step 2.5 ``_self_confession_continuation`` return ``[]``, with at most
-        TWO rounds per turn (hard-latched):
-
-        * **Round 1:** Runs when :func:`should_verify_completion` approves
-          (activating Gen 12 simple-task skip gates ``auto-simple-verified`` and
-          ``auto-simple-qa`` before any disk delta scan), using
-          :data:`CRITIC_V5_LIMITS` (5 cmds / 0 local / 8 reqs / 135 s),
-          ``allow_minor_unverified=True``, mandatory
-          ``required_modalities={"image"}`` whenever ``needs_visual_audit`` holds
-          (genuine non-empty strict visual deliverables or visual-cued Office
-          deliverables, with automatic graceful relaxation when host preview
-          renderers are unavailable), surgical adaptive effort, 3-tier Worker
-          Source-Evidence Dossier (with ``local_source_paths`` excluded from
-          Tier 2/3), ``submit_verdict`` + ``stop_when`` zero-waste termination,
-          and ``frame:final_screen`` ONLY on GUI/app-launch turns. Challenges on
-          ``FAIL`` verdicts with concrete ``UNMET`` items using
-          ``strict_evidence_repair=True``, forwarding up to 2 Critic-cited
-          ``verdict.unmet_images`` directly into the repair prompt
-          (``ScopedRequestBudget(10, scope="verifier-repair")``) and, only when
-          ``completion_challenge_on_inconclusive=True`` is explicitly opted in,
-          on evidenced Round-1 ``INCONCLUSIVE`` verdicts with concrete
-          ``UNVERIFIED`` items.
-        * **Selective Round 2:** Fires after a Round-1 ``FAIL`` repair ONLY when
-          ``r1_is_visual`` OR ``len(r1_unmet) >= 2`` OR the worker's post-repair
-          final draft still confesses a caveat (``detect_self_reported_caveats``),
-          provided the repair did not exhaust its budget, the turn ended cleanly,
-          and remaining budgets satisfy ``remaining_wall_s >= 75.0`` and
-          ``remaining_usd >= 0.30`` (when caps are set). Uses
-          :data:`CRITIC_V4_RECHECK_LIMITS` (2 cmds / 4 reqs / 45 s), scopes the
-          prompt strictly to Round 1's ``UNMET`` items, and if still ``FAIL``
-          triggers at most ONE final bounded strategy-change repair
-          (``is_round_two=True``,
-          ``ScopedRequestBudget(6, scope="verifier-repair-r2")``) before hard
-          latching so the turn still emits a single ``AgentEndEvent``.
-        """
+        """Step 3 of ``_guardrail_continuations``: fresh-context Critic v5 check."""
+        # Runs ONLY after ``_todo_continuation``, ``_project_continuation``, and
+        # Step 2.5 ``_self_confession_continuation`` return ``[]``, with at most
+        # TWO rounds per turn (hard-latched):
+        #
+        # * **Round 1:** Runs when :func:`should_verify_completion` approves
+        # (activating Gen 12 simple-task skip gates ``auto-simple-verified`` and
+        # ``auto-simple-qa`` before any disk delta scan), using
+        # :data:`CRITIC_V5_LIMITS` (5 cmds / 0 local / 8 reqs / 135 s),
+        # ``allow_minor_unverified=True``, mandatory
+        # ``required_modalities={"image"}`` whenever ``needs_visual_audit`` holds
+        # (genuine non-empty strict visual deliverables or visual-cued Office
+        # deliverables, with automatic graceful relaxation when host preview
+        # renderers are unavailable), surgical adaptive effort, 3-tier Worker
+        # Source-Evidence Dossier (with ``local_source_paths`` excluded from
+        # Tier 2/3), ``submit_verdict`` + ``stop_when`` zero-waste termination,
+        # and ``frame:final_screen`` ONLY on GUI/app-launch turns. Challenges on
+        # ``FAIL`` verdicts with concrete ``UNMET`` items using
+        # ``strict_evidence_repair=True``, forwarding up to 2 Critic-cited
+        # ``verdict.unmet_images`` directly into the repair prompt
+        # (``ScopedRequestBudget(10, scope="verifier-repair")``) and, only when
+        # ``completion_challenge_on_inconclusive=True`` is explicitly opted in,
+        # on evidenced Round-1 ``INCONCLUSIVE`` verdicts with concrete
+        # ``UNVERIFIED`` items.
+        # * **Selective Round 2:** Fires after a Round-1 ``FAIL`` repair ONLY when
+        # ``r1_is_visual`` OR ``len(r1_unmet) >= 2`` OR the worker's post-repair
+        # final draft still confesses a caveat (``detect_self_reported_caveats``),
+        # provided the repair did not exhaust its budget, the turn ended cleanly,
+        # and remaining budgets satisfy ``remaining_wall_s >= 75.0`` and
+        # ``remaining_usd >= 0.30`` (when caps are set). Uses
+        # :data:`CRITIC_V4_RECHECK_LIMITS` (2 cmds / 4 reqs / 45 s), scopes the
+        # prompt strictly to Round 1's ``UNMET`` items, and if still ``FAIL``
+        # triggers at most ONE final bounded strategy-change repair
+        # (``is_round_two=True``,
+        # ``ScopedRequestBudget(6, scope="verifier-repair-r2")``) before hard
+        # latching so the turn still emits a single ``AgentEndEvent``.
         if self._completion_verification_mode == "off":
             return []
         if self._completion_verification_strategy in ("verified", "deterministic"):
@@ -45297,28 +45232,26 @@ class Session:
         ]
 
     async def _wait_for_held_jobs(self) -> YieldOutcome:
-        """Keep this turn open while a command it queued has not finished.
-
-        ``"cut"`` means a graceful stop ended the wait with a command still owed:
-        the loop then ends the turn as cut off, not as a finished answer.
-        ``"waited"`` means the turn really sat idle, so what ended the wait does
-        not count towards the limit on re-entries without work.
-
-        In EVERY session. A dispose cancels every job, so a heavy command told
-        "it starts by itself" never ran, behind an answer that read as a success
-        (PR #5654 round 1, M1). Hosts that stay open between turns were exempt
-        once, and lost it too: a killed runtime found no live turn to report, and
-        the REPL reached the end of its input (round 3, M4 and M5). An open turn
-        is what the restart handling already recovers, so it covers them all.
-
-        The model is not blocked meanwhile: it has done all it wanted to, and a
-        steer, a note from the parent, another job's result or an abort ends the
-        wait at once. ALL held jobs are awaited, not the first: each re-entry is a
-        model call, and the loop allows only a few in a row without new work.
-        Bounded by the queue's own limit plus the command's timeout. The results
-        reach the model through ``_deferred_job_results`` at the drain that
-        follows this hook.
-        """
+        """Keep this turn open while a command it queued has not finished."""
+        # ``"cut"`` means a graceful stop ended the wait with a command still owed:
+        # the loop then ends the turn as cut off, not as a finished answer.
+        # ``"waited"`` means the turn really sat idle, so what ended the wait does
+        # not count towards the limit on re-entries without work.
+        #
+        # In EVERY session. A dispose cancels every job, so a heavy command told
+        # "it starts by itself" never ran, behind an answer that read as a success
+        # (PR #5654 round 1, M1). Hosts that stay open between turns were exempt
+        # once, and lost it too: a killed runtime found no live turn to report, and
+        # the REPL reached the end of its input (round 3, M4 and M5). An open turn
+        # is what the restart handling already recovers, so it covers them all.
+        #
+        # The model is not blocked meanwhile: it has done all it wanted to, and a
+        # steer, a note from the parent, another job's result or an abort ends the
+        # wait at once. ALL held jobs are awaited, not the first: each re-entry is a
+        # model call, and the loop allows only a few in a row without new work.
+        # Bounded by the queue's own limit plus the command's timeout. The results
+        # reach the model through ``_deferred_job_results`` at the drain that
+        # follows this hook.
         held: set[str] = set()
         idled: YieldOutcome = None
         while self.jobs.turn_holds():
@@ -45372,24 +45305,22 @@ class Session:
         return lines
 
     async def _guardrail_continuations(self) -> list[AgentMessage]:
-        """The ONE follow-up hook: continuation guardrails plus completion verification.
-
-        ``LoopConfig`` carries a single follow-up slot and the loop's
-        per-producer charging is written against it (a batch holding any
-        follow-up re-enters ONCE and charges the follow-up budget — see
-        ``_collect_yield_injections`` / the outer-loop tail), so all producers
-        compose here instead of registering through a second seam the charging
-        rule does not know about. Order is stable — finalize active warm gate
-        budgets (or issue Step 2.75's 1-time zero-tool nudge), then todos
-        (Step 1), projects (Step 2), deterministic artifact integrity +
-        structural diff + git secret gate (Step 2.25), post-mutation visual
-        inspection gate (Step 2.30), laser-precision skipped-verification gate
-        (Step 2.45 under ``strategy == "deterministic"``), warm self-confession
-        auto-fix (Step 2.5),
-        adaptive warm adversarial verification (Step 2.75 when
-        ``strategy == "verified"``), then Step 3 fresh-context completion
-        verification (only for ``strategy in ("finisher", "critic")``).
-        """
+        """The ONE follow-up hook: continuation guardrails plus completion verification."""
+        # ``LoopConfig`` carries a single follow-up slot and the loop's
+        # per-producer charging is written against it (a batch holding any
+        # follow-up re-enters ONCE and charges the follow-up budget — see
+        # ``_collect_yield_injections`` / the outer-loop tail), so all producers
+        # compose here instead of registering through a second seam the charging
+        # rule does not know about. Order is stable — finalize active warm gate
+        # budgets (or issue Step 2.75's 1-time zero-tool nudge), then todos
+        # (Step 1), projects (Step 2), deterministic artifact integrity +
+        # structural diff + git secret gate (Step 2.25), post-mutation visual
+        # inspection gate (Step 2.30), laser-precision skipped-verification gate
+        # (Step 2.45 under ``strategy == "deterministic"``), warm self-confession
+        # auto-fix (Step 2.5),
+        # adaptive warm adversarial verification (Step 2.75 when
+        # ``strategy == "verified"``), then Step 3 fresh-context completion
+        # verification (only for ``strategy in ("finisher", "critic")``).
         if self._turn_in_integrity_gate:
             recheck_ctx = self._turn_integrity_gate_recheck_ctx
             repair_gate_start_ns = self._turn_active_repair_gate_start_ns
@@ -45473,17 +45404,15 @@ class Session:
     async def _journal_prunes(
         self, llm_history: Sequence[AgentMessage], pruned_before: set[str]
     ) -> None:
-        """Persist the blanking that ``prune_tool_outputs`` just did in memory.
-
-        Pruning is the one place where the live context and the transcript
-        drift apart: the session throws away a multi-kilobyte tool output,
-        the transcript keeps it, and the next resume replays the original
-        back into the prompt — so a resumed session costs MORE per turn than
-        the session it resumed. Journalling closes that gap and, once the
-        dead bytes are worth a rewrite, ``compact_file`` takes them off disk
-        too. Best-effort: a transcript write that fails must never abort the
-        turn's compaction, which is load-bearing where this is an optimisation.
-        """
+        """Persist the blanking that ``prune_tool_outputs`` just did in memory."""
+        # Pruning is the one place where the live context and the transcript
+        # drift apart: the session throws away a multi-kilobyte tool output,
+        # the transcript keeps it, and the next resume replays the original
+        # back into the prompt — so a resumed session costs MORE per turn than
+        # the session it resumed. Journalling closes that gap and, once the
+        # dead bytes are worth a rewrite, ``compact_file`` takes them off disk
+        # too. Best-effort: a transcript write that fails must never abort the
+        # turn's compaction, which is load-bearing where this is an optimisation.
         newly = [
             message
             for message in llm_history
@@ -45501,19 +45430,17 @@ class Session:
             logger.warning("could not journal pruned tool outputs: %s", exc)
 
     async def _persist_progress(self, messages: Sequence[AgentMessage]) -> None:
-        """Flush whatever the running turn has produced so far, best-effort.
-
-        The durability floor for a turn. :meth:`_persist_new_messages` is the
-        mechanism and stays strict (its callers on the normal path want a
-        failure to surface); this wrapper is for the two places that must
-        never fail the turn they are protecting — the tool-loop boundary hook
-        and ``_run_turn``'s ``finally`` — where the alternative to a swallowed
-        write error is losing the whole run instead of one message.
-
-        Snapshotted with ``list()`` because the live context is mutated by the
-        loop and the ``finally`` caller passes ``self._context.messages``
-        itself.
-        """
+        """Flush whatever the running turn has produced so far, best-effort."""
+        # The durability floor for a turn. :meth:`_persist_new_messages` is the
+        # mechanism and stays strict (its callers on the normal path want a
+        # failure to surface); this wrapper is for the two places that must
+        # never fail the turn they are protecting — the tool-loop boundary hook
+        # and ``_run_turn``'s ``finally`` — where the alternative to a swallowed
+        # write error is losing the whole run instead of one message.
+        #
+        # Snapshotted with ``list()`` because the live context is mutated by the
+        # loop and the ``finally`` caller passes ``self._context.messages``
+        # itself.
         # Deliberately NOT gated on ``self._disposed``. ``dispose()`` sets that
         # flag BEFORE it aborts and awaits the in-flight turn, precisely so
         # that turn's persistence "must land on a live transcript" — so a
@@ -45591,22 +45518,20 @@ class Session:
     async def _persist_new_messages(
         self, messages: Sequence[AgentMessage], *, checkpoint_phase: str = ""
     ) -> None:
-        """Append every message not already in the transcript, in order.
-
-        Idempotent by message id, which is what lets the mid-turn compaction
-        gate flush a run's messages early (it needs a persisted cut target)
-        without the post-run persistence pass writing them a second time. The
-        transcript stores a message under its OWN id, so "already stored" is
-        an exact check rather than a heuristic.
-
-        ``checkpoint_phase`` rides the SAME atomic commit as this batch, so the
-        checkpoint and the pair it describes are never split: ``resume`` when a
-        coordinator asked this busy runtime to move (see
-        :meth:`request_checkpoint`) and the turn can be carried forward here;
-        ``deferred`` when work on this turn cannot be checkpointed (a provider
-        stream, a PTY, a native child, a non-idempotent effect). Empty means no
-        request is latched and nothing is written — ordinary turns are unchanged.
-        """
+        """Append every message not already in the transcript, in order."""
+        # Idempotent by message id, which is what lets the mid-turn compaction
+        # gate flush a run's messages early (it needs a persisted cut target)
+        # without the post-run persistence pass writing them a second time. The
+        # transcript stores a message under its OWN id, so "already stored" is
+        # an exact check rather than a heuristic.
+        #
+        # ``checkpoint_phase`` rides the SAME atomic commit as this batch, so the
+        # checkpoint and the pair it describes are never split: ``resume`` when a
+        # coordinator asked this busy runtime to move (see
+        # :meth:`request_checkpoint`) and the turn can be carried forward here;
+        # ``deferred`` when work on this turn cannot be checkpointed (a provider
+        # stream, a PTY, a native child, a non-idempotent effect). Empty means no
+        # request is latched and nothing is written — ordinary turns are unchanged.
         # A latched checkpoint rides the NEXT commit that has no explicit phase:
         # the coordinator asked for "checkpoint_at=committed-pair", so any pair
         # boundary serves — the mid-turn gate as much as the settle tail. The
@@ -45667,24 +45592,23 @@ class Session:
             self._checkpoint_pending = False
 
     async def _on_turn_end(self, messages: list[AgentMessage]) -> list[AgentMessage] | None:
-        """Mid-turn compaction gate — runs INSIDE the tool loop, at the safe
-        boundary after each tool batch lands and before the next model call.
-
-        Without this, a single long tool run (dozens of calls, no user turn)
-        grows past the window with no relief until the run ends — the next
-        provider request then fails the whole run, and the post-turn pass
-        recovers a turn that never needed to break. The knob
-        (``values.compaction.mid_turn_enabled``) defaults on; the pass itself
-        is the same single plan+commit the post-turn gate and ``/compact``
-        share, so there is no second compaction implementation to drift.
-
-        Returns the replacement context so the loop can prune its run
-        accumulator (see ``LoopConfig.on_turn_end``), or ``None`` when no
-        compaction ran. The replayability guard in ``_plan_compaction``
-        (kept[0] must be a transcript entry) naturally constrains mid-run
-        cuts to already-persisted history, which is where a cut belongs
-        mid-run anyway.
-        """
+        """Mid-turn compaction gate — runs INSIDE the tool loop, at the safe"""
+        # boundary after each tool batch lands and before the next model call.
+        #
+        # Without this, a single long tool run (dozens of calls, no user turn)
+        # grows past the window with no relief until the run ends — the next
+        # provider request then fails the whole run, and the post-turn pass
+        # recovers a turn that never needed to break. The knob
+        # (``values.compaction.mid_turn_enabled``) defaults on; the pass itself
+        # is the same single plan+commit the post-turn gate and ``/compact``
+        # share, so there is no second compaction implementation to drift.
+        #
+        # Returns the replacement context so the loop can prune its run
+        # accumulator (see ``LoopConfig.on_turn_end``), or ``None`` when no
+        # compaction ran. The replayability guard in ``_plan_compaction``
+        # (kept[0] must be a transcript entry) naturally constrains mid-run
+        # cuts to already-persisted history, which is where a cut belongs
+        # mid-run anyway.
         # TOOL-BATCH BOUNDARY: this runs after each tool batch and before the
         # next model call, so it is the second place (besides every provider
         # call) where a live turn can prove it still holds its BODY lease.
@@ -45916,31 +45840,29 @@ class Session:
         return list(self._context.messages)
 
     async def _maybe_compact(self) -> None:
-        """Post-turn compaction check — the AUTOMATIC trigger.
-
-        Everything except the trigger itself is shared with the manual one
-        (:meth:`compact_now`): :meth:`_plan_compaction` decides, and
-        :meth:`_run_compaction` commits. Order (binding orchestrator
-        decisions):
-
-        1. ``prune_tool_outputs`` over the LLM history (in-place blanking of
-           superseded/useless tool outputs) BEFORE the trigger math;
-           sessions that have captured browser views also sweep stale
-           frames here (see ``_history_captured_browser_views``).
-        2. Trigger on ``compaction_context_tokens`` (max of provider-reported
-           context size and the local estimate).
-        3. Threshold: whatever ``compaction.thresholds.resolve_threshold_tokens``
-           resolves for this window — ``min(threshold_percent * context_window,
-           threshold_tokens)``, defaults 80% and 400k. The gate never derives
-           it here; a mirrored formula in the session is how a 1M-context
-           session ended up compacting at ~235k.
-        4. Strategy resolution: snapcompact for vision models (archive stored
-           under ``preserve_data['snapcompact']``), context-full otherwise;
-           a snapcompact failure falls back to LLM summarization, after a
-           re-plan on the floor's raw window if dense carry had moved the cut.
-        5. After a successful pass, schedule auto-continue only when the
-           residual cleared the recovery band (``residual <= 0.8 * threshold``).
-        """
+        """Post-turn compaction check — the AUTOMATIC trigger."""
+        # Everything except the trigger itself is shared with the manual one
+        # (:meth:`compact_now`): :meth:`_plan_compaction` decides, and
+        # :meth:`_run_compaction` commits. Order (binding orchestrator
+        # decisions):
+        #
+        # 1. ``prune_tool_outputs`` over the LLM history (in-place blanking of
+        # superseded/useless tool outputs) BEFORE the trigger math;
+        # sessions that have captured browser views also sweep stale
+        # frames here (see ``_history_captured_browser_views``).
+        # 2. Trigger on ``compaction_context_tokens`` (max of provider-reported
+        # context size and the local estimate).
+        # 3. Threshold: whatever ``compaction.thresholds.resolve_threshold_tokens``
+        # resolves for this window — ``min(threshold_percent * context_window,
+        # threshold_tokens)``, defaults 80% and 400k. The gate never derives
+        # it here; a mirrored formula in the session is how a 1M-context
+        # session ended up compacting at ~235k.
+        # 4. Strategy resolution: snapcompact for vision models (archive stored
+        # under ``preserve_data['snapcompact']``), context-full otherwise;
+        # a snapcompact failure falls back to LLM summarization, after a
+        # re-plan on the floor's raw window if dense carry had moved the cut.
+        # 5. After a successful pass, schedule auto-continue only when the
+        # residual cleared the recovery band (``residual <= 0.8 * threshold``).
         # The turn is over and the next one has not started: the safest
         # boundary there is, and the one a mid-turn spawn most often lands on
         # (a pass spawned at the last tool batch finishes while the model
@@ -45991,12 +45913,10 @@ class Session:
         self._after_compaction_pass(planned, outcome)
 
     def _after_compaction_pass(self, plan: _CompactionPlan, outcome: CompactionOutcome) -> None:
-        """Post-turn bookkeeping owed by ANY pass that lands at the turn edge.
-
-        Shared by the synchronous gate and by a background pass applied there,
-        so the two cannot drift about what a completed pass implies. Called
-        only after ``_settle_advisor``, which owns the anti-thrash side.
-        """
+        """Post-turn bookkeeping owed by ANY pass that lands at the turn edge."""
+        # Shared by the synchronous gate and by a background pass applied there,
+        # so the two cannot drift about what a completed pass implies. Called
+        # only after ``_settle_advisor``, which owns the anti-thrash side.
         # The provider usage in `_held_end.messages` remains authoritative for
         # BILLING, but its occupancy predates this pass. If it is allowed to win
         # the later agent-end reduction, every frontend briefly paints `after`
@@ -46055,21 +45975,19 @@ class Session:
             self._continuation_queue.append(Message.user(_CONTINUATION_PROMPT))
 
     def _wire_bytes_of(self, compaction_api: Any, messages: list[Message]) -> int:
-        """Serialized size of ``messages``, or 0 when the ruler is unavailable.
-
-        Resolved by name off the module for the same tolerance ``_offloaded``
-        grants its rulers: a partial test double that predates the byte
-        trigger degrades to 0, which reads as "no byte pressure" and leaves
-        the token trigger exactly as it was.
-
-        Not offloaded to a thread: it is a byte sum with no tokenizer behind
-        it, so on the image-heavy histories this exists for the ~50-100 us hop
-        round trip is a real fraction of the work. That holds because tool-call
-        arguments are sized structurally rather than re-serialized — the naive
-        form measured 6.5-7.9 ms on real tool-heavy transcripts, where the
-        trade would flip (agent review round 1, R3). If that sizing ever goes
-        back to ``json.dumps``, this decision has to be revisited with it.
-        """
+        """Serialized size of ``messages``, or 0 when the ruler is unavailable."""
+        # Resolved by name off the module for the same tolerance ``_offloaded``
+        # grants its rulers: a partial test double that predates the byte
+        # trigger degrades to 0, which reads as "no byte pressure" and leaves
+        # the token trigger exactly as it was.
+        #
+        # Not offloaded to a thread: it is a byte sum with no tokenizer behind
+        # it, so on the image-heavy histories this exists for the ~50-100 us hop
+        # round trip is a real fraction of the work. That holds because tool-call
+        # arguments are sized structurally rather than re-serialized — the naive
+        # form measured 6.5-7.9 ms on real tool-heavy transcripts, where the
+        # trade would flip (agent review round 1, R3). If that sizing ever goes
+        # back to ``json.dumps``, this decision has to be revisited with it.
         estimate: Any = getattr(compaction_api, "estimate_wire_bytes", None)
         if not callable(estimate):
             return 0
@@ -46081,19 +45999,17 @@ class Session:
             return 0
 
     def _cleared_wire_headroom(self, plan: _CompactionPlan) -> bool:
-        """Whether the pass left the request comfortably under the byte trigger.
-
-        Measured on a FRESH render rather than on ``outcome``, because the
-        outcome carries token figures only — there is no byte number on it to
-        reuse, and inventing one from tokens is precisely the cross-ruler
-        comparison this package forbids. The render is the same one the next
-        request would build, which is the honest thing to test.
-
-        Degrades to ``True`` (allow the continuation) when the byte band is
-        unavailable: a session whose settings double predates the knob must
-        keep exactly its current auto-continue behaviour, and this guard only
-        ever has authority to WITHHOLD a continuation.
-        """
+        """Whether the pass left the request comfortably under the byte trigger."""
+        # Measured on a FRESH render rather than on ``outcome``, because the
+        # outcome carries token figures only — there is no byte number on it to
+        # reuse, and inventing one from tokens is precisely the cross-ruler
+        # comparison this package forbids. The render is the same one the next
+        # request would build, which is the honest thing to test.
+        #
+        # Degrades to ``True`` (allow the continuation) when the byte band is
+        # unavailable: a session whose settings double predates the knob must
+        # keep exactly its current auto-continue behaviour, and this guard only
+        # ever has authority to WITHHOLD a continuation.
         compaction_api = plan.compaction_api
         # ``Any``-typed so the duck-typed module doubles the suite injects stay
         # assignable; the ``callable`` guard below is the real contract.
@@ -46124,29 +46040,27 @@ class Session:
             return True
 
     def _capture_elision_budget(self, compaction_api: Any, plan: _CompactionPlan) -> int | None:
-        """The byte ceiling capture elision targets at a pass, or ``None``.
-
-        Two cases, keyed on the SAME condition the byte-aware cut is keyed on
-        (:meth:`_advance_cut_for_wire_band`: the planned request is over the
-        byte trigger), so the cut's projection of elision and the elision the
-        commit performs always use one figure:
-
-        - Over the byte trigger: the landing target
-          (:meth:`_wire_landing_bytes`). This pass exists because of image
-          weight, and one that merely shaved a capture and is still near the
-          trigger re-fires a few tool groups later, each time rewriting the
-          prompt prefix.
-        - Not over it (a token-fired, manual or advised pass): the acceptance
-          band (:meth:`_wire_band_bytes`), exactly as before the landing
-          target existed. Nothing about such a pass is driven by bytes, so it
-          must not start shedding captures it kept yesterday.
-
-        ``None`` when the byte trigger is disabled or the resolvers are
-        absent: a session that never opted into byte pressure keeps exactly
-        its token-only behaviour, and duck-typed test doubles that predate the
-        knob do no elision work at all. A ruler failure is ``None`` too -- the
-        band check's posture: it may never fail a pass.
-        """
+        """The byte ceiling capture elision targets at a pass, or ``None``."""
+        # Two cases, keyed on the SAME condition the byte-aware cut is keyed on
+        # (:meth:`_advance_cut_for_wire_band`: the planned request is over the
+        # byte trigger), so the cut's projection of elision and the elision the
+        # commit performs always use one figure:
+        #
+        # - Over the byte trigger: the landing target
+        # (:meth:`_wire_landing_bytes`). This pass exists because of image
+        # weight, and one that merely shaved a capture and is still near the
+        # trigger re-fires a few tool groups later, each time rewriting the
+        # prompt prefix.
+        # - Not over it (a token-fired, manual or advised pass): the acceptance
+        # band (:meth:`_wire_band_bytes`), exactly as before the landing
+        # target existed. Nothing about such a pass is driven by bytes, so it
+        # must not start shedding captures it kept yesterday.
+        #
+        # ``None`` when the byte trigger is disabled or the resolvers are
+        # absent: a session that never opted into byte pressure keeps exactly
+        # its token-only behaviour, and duck-typed test doubles that predate the
+        # knob do no elision work at all. A ruler failure is ``None`` too -- the
+        # band check's posture: it may never fail a pass.
         trigger = self._wire_trigger_bytes(compaction_api, plan.settings)
         if trigger is None:
             return None
@@ -46193,13 +46107,11 @@ class Session:
         return trigger
 
     def _wire_band_bytes(self, compaction_api: Any, settings: Any) -> int | None:
-        """``WIRE_RECOVERY_BAND`` x the resolved wire trigger, or ``None``.
-
-        The ACCEPTANCE line: the auto-continue gate's
-        :func:`cleared_wire_headroom`, and the elision ceiling of a pass that
-        is not under byte pressure (:meth:`_capture_elision_budget`). Where a
-        byte-fired pass AIMS is :meth:`_wire_landing_bytes`, which is lower.
-        """
+        """``WIRE_RECOVERY_BAND`` x the resolved wire trigger, or ``None``."""
+        # The ACCEPTANCE line: the auto-continue gate's
+        # :func:`cleared_wire_headroom`, and the elision ceiling of a pass that
+        # is not under byte pressure (:meth:`_capture_elision_budget`). Where a
+        # byte-fired pass AIMS is :meth:`_wire_landing_bytes`, which is lower.
         band: Any = getattr(compaction_api, "WIRE_RECOVERY_BAND", None)
         trigger = self._wire_trigger_bytes(compaction_api, settings)
         if band is None or trigger is None:
@@ -46207,28 +46119,26 @@ class Session:
         return int(float(band) * trigger)
 
     def _wire_landing_bytes(self, compaction_api: Any, settings: Any) -> int | None:
-        """The byte size a byte-fired pass aims to land the request at, or ``None``.
-
-        The ONE landing target for the two places that must land inside it:
-        the byte-aware cut (:meth:`_advance_cut_for_wire_band`) and capture
-        elision on a pass over the byte trigger
-        (:meth:`_capture_elision_budget`). Neither restates the arithmetic, so
-        they cannot drift from each other.
-
-        The target is ``thresholds.wire_landing_bytes`` (``WIRE_LANDING_BAND``
-        x the resolved wire trigger), deliberately BELOW the acceptance line
-        (:meth:`_wire_band_bytes`). They used to be one number, and a pass that
-        aims at its own acceptance line lands with 20% of the trigger to
-        spare: under three full-size screenshots, so the byte trigger re-fired
-        every few tool groups and each pass rewrote the prompt prefix. The
-        acceptance line is unchanged and stays at or above this target (the
-        resolver clamps it), so a pass that hits the target always clears the
-        auto-continue gate.
-
-        A compaction module without the resolver (a partial test double that
-        predates it) falls back to the acceptance band rather than losing the
-        byte-aware cut altogether.
-        """
+        """The byte size a byte-fired pass aims to land the request at, or ``None``."""
+        # The ONE landing target for the two places that must land inside it:
+        # the byte-aware cut (:meth:`_advance_cut_for_wire_band`) and capture
+        # elision on a pass over the byte trigger
+        # (:meth:`_capture_elision_budget`). Neither restates the arithmetic, so
+        # they cannot drift from each other.
+        #
+        # The target is ``thresholds.wire_landing_bytes`` (``WIRE_LANDING_BAND``
+        # x the resolved wire trigger), deliberately BELOW the acceptance line
+        # (:meth:`_wire_band_bytes`). They used to be one number, and a pass that
+        # aims at its own acceptance line lands with 20% of the trigger to
+        # spare: under three full-size screenshots, so the byte trigger re-fired
+        # every few tool groups and each pass rewrote the prompt prefix. The
+        # acceptance line is unchanged and stays at or above this target (the
+        # resolver clamps it), so a pass that hits the target always clears the
+        # auto-continue gate.
+        #
+        # A compaction module without the resolver (a partial test double that
+        # predates it) falls back to the acceptance band rather than losing the
+        # byte-aware cut altogether.
         landing: Any = getattr(compaction_api, "wire_landing_bytes", None)
         if not callable(landing):
             return self._wire_band_bytes(compaction_api, settings)
@@ -46261,43 +46171,42 @@ class Session:
         llm_history: list[Message],
         cut: int,
     ) -> int:
-        """Move a pass's cut later when the request is over the BYTE trigger,
-        so the pass lands inside the wire band instead of beside the trigger.
-
-        ``find_cut_point`` keeps ``keep_recent_tokens`` of history, and the
-        token ruler prices every image at a flat 1,200, so on a screenshot
-        history that window is ~16 frames (~15 MB) against a 16 MB trigger: the
-        pass landed with a fraction of a frame of headroom and the very next
-        tool group fired it again. Measured on a 295-request run, 62 passes (a
-        burst of six in a row) cost ~24% of the run, because each one rewrites
-        the prompt prefix (27.5% cache-read on the next request against ~80% in
-        steady state). See
-        :func:`~local_operator.compaction.cutpoint.advance_cut_to_wire_band` for
-        the walk and its protections; this method decides WHETHER it runs and
-        supplies the session-side ruler.
-
-        Keyed on the REQUEST being over the byte trigger, not on which arm
-        fired the pass: an image-free history, or a pass with no byte pressure,
-        gets ``cut`` back untouched, which
-        is what keeps those sessions byte-identical to before this existed.
-
-        ``fixed`` is what the commit seats IN FRONT of the kept window: the
-        previous marker (its archive frames included) and the preserved user
-        turns it carries forward. The first pass of a session has no marker to
-        measure, so it is under-counted by one fresh archive (46-315 KB across
-        the three provider shapes, 0.3-2% of the trigger) -- inside the room
-        the landing band leaves under the trigger, and a constant to cover it
-        would be a guess dressed as a measurement.
-
-        Capture elision runs on the kept rows at the commit
-        (:meth:`_capture_elision_budget`), so the ruler counts the bytes it will
-        reclaim as already gone. Without that, a session whose superseded
-        captures elision alone brings inside the band would have its cut
-        advanced anyway, summarizing text to make room that was already free.
-
-        Resolved by name off the module, like the other rulers here, so a
-        partial test double without the helper keeps the plain cut.
-        """
+        """Move a pass's cut later when the request is over the BYTE trigger,"""
+        # so the pass lands inside the wire band instead of beside the trigger.
+        #
+        # ``find_cut_point`` keeps ``keep_recent_tokens`` of history, and the
+        # token ruler prices every image at a flat 1,200, so on a screenshot
+        # history that window is ~16 frames (~15 MB) against a 16 MB trigger: the
+        # pass landed with a fraction of a frame of headroom and the very next
+        # tool group fired it again. Measured on a 295-request run, 62 passes (a
+        # burst of six in a row) cost ~24% of the run, because each one rewrites
+        # the prompt prefix (27.5% cache-read on the next request against ~80% in
+        # steady state). See
+        # :func:`~local_operator.compaction.cutpoint.advance_cut_to_wire_band` for
+        # the walk and its protections; this method decides WHETHER it runs and
+        # supplies the session-side ruler.
+        #
+        # Keyed on the REQUEST being over the byte trigger, not on which arm
+        # fired the pass: an image-free history, or a pass with no byte pressure,
+        # gets ``cut`` back untouched, which
+        # is what keeps those sessions byte-identical to before this existed.
+        #
+        # ``fixed`` is what the commit seats IN FRONT of the kept window: the
+        # previous marker (its archive frames included) and the preserved user
+        # turns it carries forward. The first pass of a session has no marker to
+        # measure, so it is under-counted by one fresh archive (46-315 KB across
+        # the three provider shapes, 0.3-2% of the trigger) -- inside the room
+        # the landing band leaves under the trigger, and a constant to cover it
+        # would be a guess dressed as a measurement.
+        #
+        # Capture elision runs on the kept rows at the commit
+        # (:meth:`_capture_elision_budget`), so the ruler counts the bytes it will
+        # reclaim as already gone. Without that, a session whose superseded
+        # captures elision alone brings inside the band would have its cut
+        # advanced anyway, summarizing text to make room that was already free.
+        #
+        # Resolved by name off the module, like the other rulers here, so a
+        # partial test double without the helper keeps the plain cut.
         advance: Any = getattr(compaction_api, "advance_cut_to_wire_band", None)
         # The LANDING target, not the acceptance band: this walk only runs
         # while the request is over the byte trigger (the guard below), which
@@ -46412,15 +46321,13 @@ class Session:
     # ``G_min`` more growth, surviving a restart like the idle rows do.
 
     def _is_high_wake(self) -> bool:
-        """Whether this session's cadence makes its residual the dominant cost.
-
-        Behavioural first: at least ``HIGH_WAKE_MIN_REQUESTS`` turn requests in
-        the trailing six hours (the fleet's p75 rate; see the constant).
-        The chief of staff is included by IDENTITY as well (``_aida_is_hers``,
-        one stat), so a quiet day does not flip her preserved-block cap back
-        and forth between passes. Never a subagent: a child's context dies with
-        its job. Failure answers False (the ordinary, looser cap).
-        """
+        """Whether this session's cadence makes its residual the dominant cost."""
+        # Behavioural first: at least ``HIGH_WAKE_MIN_REQUESTS`` turn requests in
+        # the trailing six hours (the fleet's p75 rate; see the constant).
+        # The chief of staff is included by IDENTITY as well (``_aida_is_hers``,
+        # one stat), so a quiet day does not flip her preserved-block cap back
+        # and forth between passes. Never a subagent: a child's context dies with
+        # its job. Failure answers False (the ordinary, looser cap).
         if self._parent_session_id:
             return False
         try:
@@ -46442,14 +46349,12 @@ class Session:
     async def _economic_prices(
         self, context_tokens: int | None = None
     ) -> tuple[float, float, float] | None:
-        """Serving-request rates, not million-token probes, in dollars/token.
-
-        Every bucket uses the SAME full prompt size and dispatch provenance.
-        Inclusive-input providers must include cached tokens in input_tokens;
-        otherwise one tuple silently mixes short- and long-context tariffs.
-        Deliberately uncached: size, service tier, TTL, schedule and route all
-        affect prices. Unknown provenance disables only this optional pass.
-        """
+        """Serving-request rates, not million-token probes, in dollars/token."""
+        # Every bucket uses the SAME full prompt size and dispatch provenance.
+        # Inclusive-input providers must include cached tokens in input_tokens;
+        # otherwise one tuple silently mixes short- and long-context tariffs.
+        # Deliberately uncached: size, service tier, TTL, schedule and route all
+        # affect prices. Unknown provenance disables only this optional pass.
         provider, model_id = self._idle_cache_route or (
             self.effective_model.provider,
             self.effective_model.model_id,
@@ -46501,12 +46406,10 @@ class Session:
         ]
         | None
     ):
-        """Validate serving-route provenance and build ratio lookup inputs.
-
-        Shared by :meth:`_stale_flush_cache_ratio` (async full discovery) and
-        :meth:`_wire_route_cache_ratio` (sync memo/paint-registry lookup) so
-        the two can never disagree on fail-closed provenance rules.
-        """
+        """Validate serving-route provenance and build ratio lookup inputs."""
+        # Shared by :meth:`_stale_flush_cache_ratio` (async full discovery) and
+        # :meth:`_wire_route_cache_ratio` (sync memo/paint-registry lookup) so
+        # the two can never disagree on fail-closed provenance rules.
         model = getattr(self, "effective_model", None)
         if model is None:
             return None

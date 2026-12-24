@@ -360,15 +360,15 @@ STALE_FLUSH_HIGH_DISCOUNT_MAX_REQUEST_IMAGES = 90
 
 #: Large-window stale-frame batch-flush ceiling on verified >=10x
 #: cache-discount routes with >=1M context (Anthropic/Gemini/etc., 600-image
-#: provider cap) or >=400k OpenAI context (500-image provider cap). Avoids
-#: avoidable mid-task full-prefix cache wipes on 90-180 frame visual episodes
-#: while staying strictly under the 200-image request cap and provider limit.
-STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_FRAMES = 180
+#: provider cap) or >=400k OpenAI context (500-image provider cap). Lowered from
+#: 180 to 110 so heavy visual episodes cannot silently accumulate >110 stale
+#: frames before flushing.
+STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_FRAMES = 110
 
 #: Large-window per-request image cap on verified >=10x cache-discount routes.
 #: Strictly below OpenAI's 500-image limit and Anthropic's 600-image 1M limit
 #: (with headroom for parallel tool batches).
-STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_REQUEST_IMAGES = 200
+STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_REQUEST_IMAGES = 125
 
 #: Large-window stale text-byte batch-flush ceiling (~128k tokens) on verified
 #: >=10x cache-discount large-window routes. Carrying 128 KB (~32k cached
@@ -429,12 +429,22 @@ STALE_FLUSH_ECONOMIC_HIGH_FREED_TOKENS = 50_000
 STALE_FLUSH_ECONOMIC_HIGH_FREED_MAX_REWRITE_TOKENS = 44_000
 STALE_FLUSH_ECONOMIC_HIGH_FREED_MAX_BREAKEVEN_TURNS = 12.0
 
+#: High-context (>=100k tokens) 2nd stale-frame economic flush tier on verified
+#: high-discount large-window routes. Unlocks a second mid-episode flush when a
+#: long visual run crosses 100k context with >=40 stale frames and >=45k freed
+#: image tokens, while staying inert on all <100k sessions.
+STALE_FLUSH_HIGH_CONTEXT_MIN_TOKENS = 100_000
+STALE_FLUSH_HIGH_CONTEXT_MIN_FRAMES = 40
+STALE_FLUSH_HIGH_CONTEXT_MIN_FREED_TOKENS = 45_000
+STALE_FLUSH_HIGH_CONTEXT_MAX_REWRITE_TOKENS = 72_000
+STALE_FLUSH_HIGH_CONTEXT_MAX_BREAKEVEN_TURNS = 15.0
+
 #: Number of unpruned, unstamped ``read`` image messages in history at which
 #: excess tool-read image reclamation activates, bounding visual inspection
 #: loops that read many distinct image paths without ``captured_frame``
 #: annotations while keeping ordinary multi-image tasks intact. User-role images
 #: without ``captured_frame`` provenance are never reclaimed.
-STALE_TOOL_READ_IMAGES_TRIGGER = 12
+STALE_TOOL_READ_IMAGES_TRIGGER = 8
 
 #: Number of newest unpruned, unstamped ``read`` image messages retained when
 #: :data:`STALE_TOOL_READ_IMAGES_TRIGGER` is reached.
@@ -1815,7 +1825,12 @@ def _stale_flush_diagnosis(
             if is_large_high_discount
             else STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS
         )
-        if stale_images >= econ_min_frames:
+        candidate_min_frames = (
+            min(econ_min_frames, STALE_FLUSH_HIGH_CONTEXT_MIN_FRAMES)
+            if is_large_high_discount
+            else econ_min_frames
+        )
+        if stale_images >= candidate_min_frames:
             # A batch flush lifts the sent-prefix guard for BOTH superseded
             # reads and stale frames. Because providers without a frozen cache
             # breakpoint immediately before ``earliest_victim`` re-write the
@@ -1871,40 +1886,65 @@ def _stale_flush_diagnosis(
                     surviving_rewrite_tokens += text_tokens_here + surviving_img_tokens_by_idx.get(
                         idx, 0
                     )
-                if (
+                has_measured_ctx = (
                     isinstance(measured_conversation_tokens, int)
                     and not isinstance(measured_conversation_tokens, bool)
                     and measured_conversation_tokens > 0
-                ):
+                )
+                if has_measured_ctx:
+                    assert isinstance(measured_conversation_tokens, int)
                     wire_surviving_floor = max(
                         0,
                         measured_conversation_tokens - freed_image_tokens - freed_read_text_tokens,
                     )
                     surviving_rewrite_tokens = max(surviving_rewrite_tokens, wire_surviving_floor)
-                write_to_read = 1.0 / cache_read_to_write_ratio
-                breakeven_turns = (surviving_rewrite_tokens * write_to_read) / freed_image_tokens
-                effective_max_rewrite = STALE_FLUSH_ECONOMIC_MAX_REWRITE_TOKENS
-                effective_max_breakeven = econ_max_breakeven
-                if (
-                    is_large_high_discount
-                    and freed_image_tokens >= STALE_FLUSH_ECONOMIC_HIGH_FREED_TOKENS
-                ):
-                    effective_max_rewrite = STALE_FLUSH_ECONOMIC_HIGH_FREED_MAX_REWRITE_TOKENS
-                    effective_max_breakeven = max(
-                        econ_max_breakeven,
-                        STALE_FLUSH_ECONOMIC_HIGH_FREED_MAX_BREAKEVEN_TURNS,
+                    effective_ctx_tokens = measured_conversation_tokens
+                else:
+                    effective_ctx_tokens = (
+                        surviving_rewrite_tokens + freed_image_tokens + freed_read_text_tokens
                     )
-                if (
-                    breakeven_turns <= effective_max_breakeven
-                    and surviving_rewrite_tokens <= effective_max_rewrite
-                ):
-                    return "stale_frames_economic", {
-                        "stale_frames": stale_images,
-                        "freed_image_tokens": freed_image_tokens,
-                        "surviving_rewrite_tokens": surviving_rewrite_tokens,
-                        "breakeven_turns_x100": int(round(breakeven_turns * 100)),
-                        "earliest_victim": earliest_victim,
-                    }
+                is_high_context_tier = (
+                    is_large_high_discount
+                    and effective_ctx_tokens >= STALE_FLUSH_HIGH_CONTEXT_MIN_TOKENS
+                    and stale_images >= STALE_FLUSH_HIGH_CONTEXT_MIN_FRAMES
+                    and freed_image_tokens >= STALE_FLUSH_HIGH_CONTEXT_MIN_FREED_TOKENS
+                )
+                if stale_images >= econ_min_frames or is_high_context_tier:
+                    write_to_read = 1.0 / cache_read_to_write_ratio
+                    breakeven_turns = (
+                        surviving_rewrite_tokens * write_to_read
+                    ) / freed_image_tokens
+                    effective_max_rewrite = STALE_FLUSH_ECONOMIC_MAX_REWRITE_TOKENS
+                    effective_max_breakeven = econ_max_breakeven
+                    if (
+                        is_large_high_discount
+                        and freed_image_tokens >= STALE_FLUSH_ECONOMIC_HIGH_FREED_TOKENS
+                    ):
+                        effective_max_rewrite = STALE_FLUSH_ECONOMIC_HIGH_FREED_MAX_REWRITE_TOKENS
+                        effective_max_breakeven = max(
+                            econ_max_breakeven,
+                            STALE_FLUSH_ECONOMIC_HIGH_FREED_MAX_BREAKEVEN_TURNS,
+                        )
+                    if is_high_context_tier:
+                        effective_max_rewrite = max(
+                            effective_max_rewrite,
+                            STALE_FLUSH_HIGH_CONTEXT_MAX_REWRITE_TOKENS,
+                        )
+                        effective_max_breakeven = max(
+                            effective_max_breakeven,
+                            STALE_FLUSH_HIGH_CONTEXT_MAX_BREAKEVEN_TURNS,
+                        )
+                    if (
+                        breakeven_turns <= effective_max_breakeven
+                        and surviving_rewrite_tokens <= effective_max_rewrite
+                    ):
+                        return "stale_frames_economic", {
+                            "stale_frames": stale_images,
+                            "freed_image_tokens": freed_image_tokens,
+                            "surviving_rewrite_tokens": surviving_rewrite_tokens,
+                            "breakeven_turns_x100": int(round(breakeven_turns * 100)),
+                            "earliest_victim": earliest_victim,
+                        }
     if stale_images:
         images = sum(
             1

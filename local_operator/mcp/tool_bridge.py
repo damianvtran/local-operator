@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import difflib
 import hashlib
 import json
 import re
@@ -437,11 +438,109 @@ def _enum_already_in_error(error_text: str, enum_vals: Sequence[Any]) -> bool:
     return all(val in error_text for val in rendered)
 
 
+_ENUM_TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
+
+
+def _enum_tokens(value: str) -> set[str]:
+    return {tok for tok in _ENUM_TOKEN_SPLIT_RE.split(value.casefold()) if tok}
+
+
+def _closest_declared_enum(sent: str, declared_enum: Sequence[str]) -> str | None:
+    """Pick the closest valid enum string via pure token overlap + ``difflib``."""
+    if not declared_enum:
+        return None
+    sent_cf = sent.casefold()
+    sent_toks = _enum_tokens(sent)
+    best_opt: str | None = None
+    best_score: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    for opt in declared_enum:
+        opt_cf = opt.casefold()
+        opt_toks = _enum_tokens(opt)
+        overlap = len(sent_toks & opt_toks)
+        tok_score = overlap / max(1, len(opt_toks)) if overlap else 0.0
+        sub_score = 1.0 if (opt_cf and (opt_cf in sent_cf or sent_cf in opt_cf)) else 0.0
+        seq_score = difflib.SequenceMatcher(None, sent_cf, opt_cf).ratio()
+        score = (tok_score, sub_score, seq_score)
+        if score > best_score:
+            best_score = score
+            best_opt = opt
+    if best_opt is not None and (best_score[0] > 0.0 or best_score[1] > 0.0):
+        return best_opt
+    lower_map = {opt.casefold(): opt for opt in declared_enum}
+    matches = difflib.get_close_matches(sent_cf, list(lower_map), n=2, cutoff=0.4)
+    if matches:
+        return lower_map[matches[0]]
+    return None
+
+
+def _find_invalid_enum_values(
+    outbound_args: Mapping[str, Any] | None,
+    input_schema: Mapping[str, Any],
+) -> list[tuple[str, str, list[str]]]:
+    """Find outbound string values violating declared top-level or depth-2 enums."""
+    if not isinstance(outbound_args, Mapping) or not outbound_args:
+        return []
+    raw_props = input_schema.get("properties")
+    if not isinstance(raw_props, Mapping):
+        return []
+    found: list[tuple[str, str, list[str]]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _check_value(field_path: str, value: Any, enum_vals: Any) -> None:
+        if not isinstance(value, str) or not isinstance(enum_vals, list) or not enum_vals:
+            return
+        declared = [str(v) for v in enum_vals if v is not None]
+        if not declared or value in declared:
+            return
+        pair = (field_path, value)
+        if pair in seen:
+            return
+        seen.add(pair)
+        found.append((field_path, value, declared))
+
+    for prop_name, prop_schema in raw_props.items():
+        key = str(prop_name)
+        if key == INTENT_FIELD or key not in outbound_args or not isinstance(prop_schema, Mapping):
+            continue
+        val = outbound_args.get(key)
+        _check_value(key, val, prop_schema.get("enum"))
+
+        prop_type = prop_schema.get("type")
+        if (
+            prop_type == "array"
+            and isinstance(val, list)
+            and isinstance(prop_schema.get("items"), Mapping)
+        ):
+            items_props = prop_schema["items"].get("properties")
+            if isinstance(items_props, Mapping):
+                for item in val:
+                    if not isinstance(item, Mapping):
+                        continue
+                    for sub_name, sub_schema in items_props.items():
+                        sub_key = str(sub_name)
+                        if sub_key in item and isinstance(sub_schema, Mapping):
+                            _check_value(
+                                f"{key}[].{sub_key}", item.get(sub_key), sub_schema.get("enum")
+                            )
+        elif (
+            prop_type == "object"
+            and isinstance(val, Mapping)
+            and isinstance(prop_schema.get("properties"), Mapping)
+        ):
+            nested_props = prop_schema["properties"]
+            for sub_name, sub_schema in nested_props.items():
+                sub_key = str(sub_name)
+                if sub_key in val and isinstance(sub_schema, Mapping):
+                    _check_value(f"{key}.{sub_key}", val.get(sub_key), sub_schema.get("enum"))
+    return found
+
+
 def mcp_validation_schema_hint(
     error_text: str,
     input_schema: Mapping[str, Any] | None,
     *,
     rejected_args: Sequence[str] = (),
+    outbound_args: Mapping[str, Any] | None = None,
     max_chars: int = 360,
 ) -> str | None:
     """Return a bounded schema recovery hint for MCP argument-validation errors.
@@ -449,9 +548,10 @@ def mcp_validation_schema_hint(
     Inspects an ``is_error=True`` MCP tool result whose text matches
     :data:`_MCP_SCHEMA_ERROR_RE` and extracts required fields, nested
     array-item / object ``enum`` lists, numeric ``minimum``/``maximum`` bounds,
-    and any rejected unknown argument names directly from ``input_schema``.
-    Suppresses any enum list already printed verbatim in ``error_text`` so the
-    hint adds pure signal without redundant token bloat.
+    any rejected unknown argument names, and — when ``outbound_args`` is
+    supplied — explicit negative-contrast hints naming any invalid enum value
+    sent plus the closest valid declared option (never suppressed even if the
+    server error already listed the enum).
     """
     if not isinstance(error_text, str) or not error_text.strip():
         return None
@@ -476,6 +576,23 @@ def mcp_validation_schema_hint(
         return None
 
     parts: list[str] = []
+    invalid_enums = _find_invalid_enum_values(outbound_args, input_schema)
+    invalid_enum_fields: set[str] = set()
+    for field_path, sent, declared in invalid_enums[:2]:
+        invalid_enum_fields.add(field_path)
+        enum_str = _bounded_names(declared, _MAX_SCHEMA_HINT_ENUM_VALUES)
+        best = _closest_declared_enum(sent, declared)
+        if best is not None:
+            parts.append(
+                f"INVALID {field_path}='{sent}' (DO NOT repeat '{sent}'; "
+                f"use one of [{enum_str}], closest valid: '{best}')"
+            )
+        else:
+            parts.append(
+                f"INVALID {field_path}='{sent}' (DO NOT repeat '{sent}'; "
+                f"use one of [{enum_str}])"
+            )
+
     if required:
         parts.append(f"required=[{_bounded_names(required, _MAX_SCHEMA_HINT_KEYS)}]")
 
@@ -491,7 +608,8 @@ def mcp_validation_schema_hint(
 
         top_enum = prop_schema.get("enum")
         if (
-            isinstance(top_enum, list)
+            key not in invalid_enum_fields
+            and isinstance(top_enum, list)
             and top_enum
             and not _enum_already_in_error(error_text, top_enum)
         ):
@@ -529,15 +647,17 @@ def mcp_validation_schema_hint(
                     item_key_labels.append(_format_schema_key_with_bounds(sub_key, sub_schema))
                     if isinstance(sub_schema, Mapping):
                         sub_enum = sub_schema.get("enum")
+                        sub_path = f"{nested_prefix}.{sub_key}"
                         if (
-                            isinstance(sub_enum, list)
+                            sub_path not in invalid_enum_fields
+                            and isinstance(sub_enum, list)
                             and sub_enum
                             and not _enum_already_in_error(error_text, sub_enum)
                         ):
                             enum_str = _bounded_names(
                                 (str(v) for v in sub_enum), _MAX_SCHEMA_HINT_ENUM_VALUES
                             )
-                            parts.append(f"{nested_prefix}.{sub_key} enum=[{enum_str}]")
+                            parts.append(f"{sub_path} enum=[{enum_str}]")
                 key_names = _bounded_names(item_key_labels, _MAX_SCHEMA_HINT_KEYS)
                 parts.append(f"{nested_prefix} keys=[{key_names}]")
             else:

@@ -50,7 +50,6 @@ import base64
 import contextlib
 import hashlib
 import importlib.util
-import io
 import json
 import os
 import re
@@ -169,13 +168,11 @@ class EvalParams(BaseModel):
 
     @model_validator(mode="after")
     def _timeout_within_mode_cap(self) -> "EvalParams":
-        """Hold foreground calls to the lower cap.
-
-        The field bound has to admit the larger background ceiling, so the
-        foreground limit is enforced here instead of being quietly dropped.
-        Rejecting is the honest outcome: silently clamping would run the call
-        for a different duration than the caller asked for.
-        """
+        """Hold foreground calls to the lower cap."""
+        # The field bound has to admit the larger background ceiling, so the
+        # foreground limit is enforced here instead of being quietly dropped.
+        # Rejecting is the honest outcome: silently clamping would run the call
+        # for a different duration than the caller asked for.
         if not self.background and self.timeout > EVAL_MAX_TIMEOUT_SECONDS:
             raise ValueError(
                 f"timeout must be <= {EVAL_MAX_TIMEOUT_SECONDS:.0f}s for a "
@@ -332,6 +329,18 @@ EVAL_IMAGE_MAX_COUNT = 4
 EVAL_IMAGE_CONTACT_SHEET_MIN_COUNT = 3
 EVAL_IMAGE_CONTACT_SHEET_MAX_TILES = 6
 EVAL_IMAGE_CONTACT_SHEET_MAX_EDGE = 1024
+EVAL_IMAGE_FULL_FRAME_MIN_SHORT_EDGE = 500
+EVAL_IMAGE_FULL_FRAME_MIN_LONG_EDGE = 900
+EVAL_IMAGE_ULTRA_HIGH_RES_EDGE = 1600
+EVAL_IMAGE_PAIR_FULL_FRAME_MAX_EDGE = 1024
+#: Standard POSIX binary directories appended when probing host CLI tools so
+#: minimal daemon PATH values still surface snap/Homebrew/local CLIs without
+#: introducing any new environment variables.
+_STANDARD_POSIX_BIN_DIRS: tuple[str, ...] = (
+    "/snap/bin",
+    "/usr/local/bin",
+    "/opt/homebrew/bin",
+)
 
 
 class _ResolvedPython(NamedTuple):
@@ -351,15 +360,13 @@ _PYTHON_PROBE_LOCK = threading.Lock()
 
 
 def _is_isolated_lop_install() -> bool:
-    """True when ``local_operator`` runs inside an isolated tool/generation venv.
-
-    Editable developer checkouts live outside ``site-packages`` and expect
-    ``eval`` to stay on the checkout's own ``.venv`` unless a distinct
-    workspace venv or ``LOCAL_OPERATOR_EVAL_PYTHON`` is active. Installed
-    ``uv tool``/``pipx``/wheel/generation builds run inside a private venv where
-    users never install packages, so matching the ambient shell Python makes
-    ``eval`` and ``bash python3`` see the exact same installed packages.
-    """
+    """True when ``local_operator`` runs inside an isolated tool/generation venv."""
+    # Editable developer checkouts live outside ``site-packages`` and expect
+    # ``eval`` to stay on the checkout's own ``.venv`` unless a distinct
+    # workspace venv or ``LOCAL_OPERATOR_EVAL_PYTHON`` is active. Installed
+    # ``uv tool``/``pipx``/wheel/generation builds run inside a private venv where
+    # users never install packages, so matching the ambient shell Python makes
+    # ``eval`` and ``bash python3`` see the exact same installed packages.
     try:
         from local_operator import update as _update
 
@@ -388,13 +395,11 @@ def _is_isolated_lop_install() -> bool:
 
 
 def _probe_python_interpreter(candidate: str) -> tuple[tuple[int, int], str] | None:
-    """Probe ``candidate`` once for ``(major, minor) >= (3, 10)`` and ``realpath(sys.prefix)``.
-
-    Never dereferences ``candidate`` before invoking it: invoking a venv's
-    ``bin/python`` symlink preserves ``sys.prefix == <venv>``, whereas invoking
-    ``realpath(candidate)`` would lose the virtualenv. Omits ``-P`` so Python
-    3.10 interpreters probe cleanly.
-    """
+    """Probe ``candidate`` once for ``(major, minor) >= (3, 10)`` and ``realpath(sys.prefix)``."""
+    # Never dereferences ``candidate`` before invoking it: invoking a venv's
+    # ``bin/python`` symlink preserves ``sys.prefix == <venv>``, whereas invoking
+    # ``realpath(candidate)`` would lose the virtualenv. Omits ``-P`` so Python
+    # 3.10 interpreters probe cleanly.
     try:
         abs_cand = os.path.abspath(candidate)
         st = os.stat(abs_cand)
@@ -510,17 +515,15 @@ def _is_untrusted_ambient_candidate(candidate: str, cwd: str) -> bool:
 
 
 def _resolve_eval_python(cwd: str, child_env: Mapping[str, str]) -> _ResolvedPython:
-    """Resolve the Python interpreter for spawning ``eval_worker.py``.
-
-    Discovery order:
-      0. Opt-out: ``LOCAL_OPERATOR_EVAL_NO_HOST_SITE_PACKAGES`` -> ``sys.executable``.
-      1. Explicit override: ``LOCAL_OPERATOR_EVAL_PYTHON`` (absolute path).
-      2. Active ``VIRTUAL_ENV`` / ``CONDA_PREFIX`` in ``child_env``.
-      3. Workspace venv (``<cwd>/.venv``, ``<cwd>/venv``) requiring ``pyvenv.cfg``.
-      4. Ambient shell Python (ONLY when :func:`_is_isolated_lop_install` is True),
-         rejecting candidates inside ``cwd`` or group/world-writable binaries.
-      5. Fallback: ``sys.executable``.
-    """
+    """Resolve the Python interpreter for spawning ``eval_worker.py``."""
+    # Discovery order:
+    # 0. Opt-out: ``LOCAL_OPERATOR_EVAL_NO_HOST_SITE_PACKAGES`` -> ``sys.executable``.
+    # 1. Explicit override: ``LOCAL_OPERATOR_EVAL_PYTHON`` (absolute path).
+    # 2. Active ``VIRTUAL_ENV`` / ``CONDA_PREFIX`` in ``child_env``.
+    # 3. Workspace venv (``<cwd>/.venv``, ``<cwd>/venv``) requiring ``pyvenv.cfg``.
+    # 4. Ambient shell Python (ONLY when :func:`_is_isolated_lop_install` is True),
+    # rejecting candidates inside ``cwd`` or group/world-writable binaries.
+    # 5. Fallback: ``sys.executable``.
     self_version = (sys.version_info[0], sys.version_info[1])
     self_fallback = _ResolvedPython(sys.executable, self_version, True)
 
@@ -764,10 +767,16 @@ def probe_eval_runtime_capabilities(
 
     py_installed = tuple(m for m in _CAPABILITY_PY_MODULES if m in installed_set)
     py_missing = tuple(m for m in _CAPABILITY_PY_MODULES if m not in installed_set)
+    path_parts = [p for p in path_env.split(os.pathsep) if p] if path_env else []
+    seen_parts = set(path_parts)
+    if os.name != "nt":
+        for extra_dir in _STANDARD_POSIX_BIN_DIRS:
+            if extra_dir not in seen_parts and os.path.isdir(extra_dir):
+                path_parts.append(extra_dir)
+                seen_parts.add(extra_dir)
+    probe_path = os.pathsep.join(path_parts) if path_parts else None
     cli_available = tuple(
-        tool
-        for tool in _CAPABILITY_CLI_TOOLS
-        if shutil.which(tool, path=path_env or None) is not None
+        tool for tool in _CAPABILITY_CLI_TOOLS if shutil.which(tool, path=probe_path) is not None
     )
     caps = RuntimeCapabilities(
         python_executable=resolved.executable,
@@ -806,15 +815,13 @@ def _marker_path(session_dir: str) -> str:
 
 
 def _read_marker(session_dir: str) -> bool:
-    """Whether ``session_dir`` holds a readable restart marker.
-
-    Best-effort by contract: absent, unreadable, or corrupt (anything that is
-    not a JSON object) reads as "no marker" — the marker can decorate a
-    result, it can never refuse a call or turn a healthy state into an error.
-    A valid object with unknown keys still counts: this file only ever has to
-    answer "did a kernel exist", and forward compatibility matters more than
-    schema policing for a signal that is purely advisory.
-    """
+    """Whether ``session_dir`` holds a readable restart marker."""
+    # Best-effort by contract: absent, unreadable, or corrupt (anything that is
+    # not a JSON object) reads as "no marker" — the marker can decorate a
+    # result, it can never refuse a call or turn a healthy state into an error.
+    # A valid object with unknown keys still counts: this file only ever has to
+    # answer "did a kernel exist", and forward compatibility matters more than
+    # schema policing for a signal that is purely advisory.
     try:
         with open(_marker_path(session_dir), encoding="utf-8") as handle:
             return isinstance(json.load(handle), dict)
@@ -823,18 +830,16 @@ def _read_marker(session_dir: str) -> bool:
 
 
 def _write_marker(session_dir: str, generation: str) -> bool:
-    """Best-effort atomic restart-marker write; True when the file was replaced.
-
-    Atomic (tmp + ``os.replace``) because a reader — this process or its
-    successor — must never see a half-written file and read "corrupt" where
-    the truth is "a kernel ran". The tmp name carries the pid so two runtimes
-    racing the same session's marker (a successor can start before the
-    predecessor's last write lands; last writer wins, both were real kernels)
-    never interleave inside one file. Returns False instead of raising: a
-    read-only or removed directory must never fail the call whose result is
-    already in hand, and the caller's latch stays open so the next completed
-    exchange retries.
-    """
+    """Best-effort atomic restart-marker write; True when the file was replaced."""
+    # Atomic (tmp + ``os.replace``) because a reader — this process or its
+    # successor — must never see a half-written file and read "corrupt" where
+    # the truth is "a kernel ran". The tmp name carries the pid so two runtimes
+    # racing the same session's marker (a successor can start before the
+    # predecessor's last write lands; last writer wins, both were real kernels)
+    # never interleave inside one file. Returns False instead of raising: a
+    # read-only or removed directory must never fail the call whose result is
+    # already in hand, and the caller's latch stays open so the next completed
+    # exchange retries.
     path = _marker_path(session_dir)
     try:
         atomic_write_text(
@@ -852,12 +857,10 @@ def _readonly_root_digest(readonly_scratch_root: Path | str) -> str:
 
 
 def _readonly_session_key(readonly_scratch_root: Path | str, context: ToolContext | None) -> str:
-    """Isolated registry key for one read-only eval kernel.
-
-    Scoping by both ``readonly_scratch_root`` digest and ``_session_key`` keeps
-    concurrent read-only children (e.g. parallel verifiers) isolated from each
-    other and from the parent session's read-write ``eval`` kernel.
-    """
+    """Isolated registry key for one read-only eval kernel."""
+    # Scoping by both ``readonly_scratch_root`` digest and ``_session_key`` keeps
+    # concurrent read-only children (e.g. parallel verifiers) isolated from each
+    # other and from the parent session's read-write ``eval`` kernel.
     return f"ro:{_readonly_root_digest(readonly_scratch_root)}:{_session_key(context)}"
 
 
@@ -958,13 +961,11 @@ class _WorkerCrash(Exception):
 
 
 def _session_key(context: ToolContext | None) -> str:
-    """Registry key for one session's kernel.
-
-    ``id(context)`` is the documented fallback for hosts that pass no session
-    id — and because the context object is rebuilt every turn, that fallback
-    means a fresh kernel per call. Hosts that want persistence set
-    ``session_id``; the fallback only has to be deterministic within a call.
-    """
+    """Registry key for one session's kernel."""
+    # ``id(context)`` is the documented fallback for hosts that pass no session
+    # id — and because the context object is rebuilt every turn, that fallback
+    # means a fresh kernel per call. Hosts that want persistence set
+    # ``session_id``; the fallback only has to be deterministic within a call.
     if context is None:
         return "no-context"
     return context.session_id or f"ctx-{id(context):x}"
@@ -1017,10 +1018,8 @@ def _session_id_of(context: ToolContext | None) -> str:
 
 
 def _session_credentials_snapshot(context: ToolContext | None) -> dict[str, str]:
-    """Snapshot the session's in-memory credentials for one eval IPC request (S-6).
-
-    Passed ephemerally over stdin to the worker and never persisted to disk.
-    """
+    """Snapshot the session's in-memory credentials for one eval IPC request (S-6)."""
+    # Passed ephemerally over stdin to the worker and never persisted to disk.
     store = getattr(context, "variables", None) if context is not None else None
     getter = getattr(store, "credential_env", None)
     if not callable(getter):
@@ -1050,13 +1049,11 @@ def _redact_for_context(text: str, context: ToolContext | None) -> str:
 
 
 def _scrub_eval_stream(raw: str, context: ToolContext | None) -> str:
-    """Redact, clean terminal ANSI/CR/repeat noise, and re-redact if altered.
-
-    Mirrors ``builtin.py``'s bash stream scrubber so ANSI escape sequences,
-    ``\\r`` progress spinners (tqdm, rich, pip), and 4+ consecutive identical
-    lines do not bloat eval tool results, while credentials split across ANSI
-    color codes or adjacent to escape bytes cannot reassemble in plaintext.
-    """
+    """Redact, clean terminal ANSI/CR/repeat noise, and re-redact if altered."""
+    # Mirrors ``builtin.py``'s bash stream scrubber so ANSI escape sequences,
+    # ``\\r`` progress spinners (tqdm, rich, pip), and 4+ consecutive identical
+    # lines do not bloat eval tool results, while credentials split across ANSI
+    # color codes or adjacent to escape bytes cannot reassemble in plaintext.
     from local_operator.tools.result_normalize import clean_terminal_output
 
     redacted = _redact_for_context(raw, context)
@@ -1067,12 +1064,10 @@ def _scrub_eval_stream(raw: str, context: ToolContext | None) -> str:
 
 
 def _session_dir_of(context: ToolContext | None) -> str | None:
-    """The session directory a live tool context carries, or ``None``.
-
-    ``""`` reads as absent rather than as a path — matching
-    ``scratchpad_dir_of``, and duck-typed for the same reason: test doubles
-    are not ToolContexts and a bare attribute access would make them raise.
-    """
+    """The session directory a live tool context carries, or ``None``."""
+    # ``""`` reads as absent rather than as a path — matching
+    # ``scratchpad_dir_of``, and duck-typed for the same reason: test doubles
+    # are not ToolContexts and a bare attribute access would make them raise.
     raw = getattr(context, "session_dir", None)
     if not isinstance(raw, str) or not raw:
         return None
@@ -1080,37 +1075,31 @@ def _session_dir_of(context: ToolContext | None) -> str | None:
 
 
 def _kernel_is_managed(context: ToolContext | None) -> bool:
-    """Whether this call's kernel is owned by a session runtime.
-
-    A declared fact on the context (see
-    ``ToolContext.kernel_managed_by_session``), not a liveness probe: at eval
-    time THIS call is turn work, so every "is the session active" probe
-    answers "yes" for an incident session and a dormant one alike. Duck-typed
-    like ``_session_dir_of``.
-    """
+    """Whether this call's kernel is owned by a session runtime."""
+    # A declared fact on the context (see
+    # ``ToolContext.kernel_managed_by_session``), not a liveness probe: at eval
+    # time THIS call is turn work, so every "is the session active" probe
+    # answers "yes" for an incident session and a dormant one alike. Duck-typed
+    # like ``_session_dir_of``.
     return bool(getattr(context, "kernel_managed_by_session", False))
 
 
 def _label_id(session_key: str) -> str:
-    """8 hex characters identifying a session in the process listing.
-
-    Hashed rather than passed through: a session key can be a caller-supplied
-    ``session_id`` string, and argv is world-readable on this host. A stable
-    hex digest identifies the kernel for an operator reading ``ps`` without
-    disclosing anything the key might carry.
-    """
+    """8 hex characters identifying a session in the process listing."""
+    # Hashed rather than passed through: a session key can be a caller-supplied
+    # ``session_id`` string, and argv is world-readable on this host. A stable
+    # hex digest identifies the kernel for an operator reading ``ps`` without
+    # disclosing anything the key might carry.
     if not session_key:
         return "00000000"
     return hashlib.sha256(session_key.encode("utf-8", "replace")).hexdigest()[:8]
 
 
 def _create_windows_kill_job(pid: int) -> int:
-    """Own ``pid`` with a kill-on-close Windows Job Object.
-
-    The worker initially blocks on stdin, so assignment happens before it can
-    execute user code or spawn descendants. Refusing eval startup when this
-    setup fails is safer than advertising a timeout that leaks child processes.
-    """
+    """Own ``pid`` with a kill-on-close Windows Job Object."""
+    # The worker initially blocks on stdin, so assignment happens before it can
+    # execute user code or spawn descendants. Refusing eval startup when this
+    # setup fails is safer than advertising a timeout that leaks child processes.
     import ctypes
     from ctypes import wintypes
 
@@ -1242,12 +1231,10 @@ async def _taskkill_windows_tree(pid: int) -> bool:
 
 
 async def _close_kernel(kernel: _Kernel) -> None:
-    """Kill/reap the worker process GROUP, then release its transport.
-
-    Evaluated code can spawn descendants. The worker is a process-group leader
-    by construction, so killing only the interpreter would leave those
-    descendants running after a timeout, abort, eviction, or session close.
-    """
+    """Kill/reap the worker process GROUP, then release its transport."""
+    # Evaluated code can spawn descendants. The worker is a process-group leader
+    # by construction, so killing only the interpreter would leave those
+    # descendants running after a timeout, abort, eviction, or session close.
     process = kernel.process
     killed_group = False
     if kernel.windows_job is not None:
@@ -1294,28 +1281,24 @@ async def _close_kernel(kernel: _Kernel) -> None:
 
 
 def _retire(kernel: _Kernel) -> None:
-    """Discard a kernel without blocking the call that outgrew it.
-
-    Registry mutations are synchronous (single-threaded loop, no awaits
-    between read and write), so the kill itself must not become an await
-    here — a slow reap during a timeout path would stall the very call being
-    rescued. The await happens in a referenced background task instead.
-    """
+    """Discard a kernel without blocking the call that outgrew it."""
+    # Registry mutations are synchronous (single-threaded loop, no awaits
+    # between read and write), so the kill itself must not become an await
+    # here — a slow reap during a timeout path would stall the very call being
+    # rescued. The await happens in a referenced background task instead.
     task = asyncio.ensure_future(_close_kernel(kernel))
     _CLOSING.add(task)
     task.add_done_callback(_CLOSING.discard)
 
 
 def _reap_idle(now: float) -> None:
-    """Close unused FALLBACK kernels (on access) — never a session-managed one.
-
-    A managed kernel's life is its runtime's life, and the runtime's own idle
-    predicate closes it via the dispose hook; this kernel-only clock is blind
-    to everything the runtime is doing, so it must not second-guess it. That
-    distinction is the incident this split exists for: a session busy with
-    turns, subagents and tool calls for 18.7 minutes between cells is not
-    idle, but this clock would read it as such.
-    """
+    """Close unused FALLBACK kernels (on access) — never a session-managed one."""
+    # A managed kernel's life is its runtime's life, and the runtime's own idle
+    # predicate closes it via the dispose hook; this kernel-only clock is blind
+    # to everything the runtime is doing, so it must not second-guess it. That
+    # distinction is the incident this split exists for: a session busy with
+    # turns, subagents and tool calls for 18.7 minutes between cells is not
+    # idle, but this clock would read it as such.
     stale = [
         key
         for key, kernel in _KERNELS.items()
@@ -1359,21 +1342,19 @@ def _remember(key: str, kernel: _Kernel) -> None:
 
 
 def _restore(key: str, kernel: _Kernel, position: int) -> None:
-    """Put a READ's kernel back exactly where it was: no promotion, no eviction.
-
-    ``_remember`` is the WRITE path's helper, and for a read it is wrong twice
-    over: it moves the entry to the MRU end (so reading chat A's panel decides
-    that chat B is shed next under ``MAX_KERNELS``) and it runs the capacity pass
-    with it. Measured before this existed, with four resident kernels and one of
-    them out on loan: reading the LRU entry evicted a THIRD session and recorded
-    its ``_LOST_KERNELS`` receipt, so the next cell in that chat started on a
-    fresh interpreter because somebody looked at another chat's panel.
-
-    ``position`` is the index the entry held before the verb popped it. The
-    registry holds at most ``MAX_KERNELS`` idle kernels, so rebuilding the order
-    is a handful of entries — and it is the only way to restore an index, since
-    an ``OrderedDict`` assignment always appends.
-    """
+    """Put a READ's kernel back exactly where it was: no promotion, no eviction."""
+    # ``_remember`` is the WRITE path's helper, and for a read it is wrong twice
+    # over: it moves the entry to the MRU end (so reading chat A's panel decides
+    # that chat B is shed next under ``MAX_KERNELS``) and it runs the capacity pass
+    # with it. Measured before this existed, with four resident kernels and one of
+    # them out on loan: reading the LRU entry evicted a THIRD session and recorded
+    # its ``_LOST_KERNELS`` receipt, so the next cell in that chat started on a
+    # fresh interpreter because somebody looked at another chat's panel.
+    #
+    # ``position`` is the index the entry held before the verb popped it. The
+    # registry holds at most ``MAX_KERNELS`` idle kernels, so rebuilding the order
+    # is a handful of entries — and it is the only way to restore an index, since
+    # an ``OrderedDict`` assignment always appends.
     items = list(_KERNELS.items())
     items.insert(min(position, len(items)), (key, kernel))
     _KERNELS.clear()
@@ -1390,31 +1371,29 @@ async def _spawn(
     readonly_scratch_root: Path | str | None = None,
     env_extra: Mapping[str, str] | None = None,
 ) -> _Kernel:
-    """Start a worker with platform-native process-tree ownership.
-
-    POSIX uses a new session/process group. Windows assigns the worker to a
-    kill-on-close Job Object before the first request is sent.
-
-    ``session_key`` only names the worker in the OS process listing (a machine
-    id, never user text — see the argv-is-public note in
-    :mod:`local_operator.procname`), so an operator looking at Activity Monitor
-    can tell WHICH session's eval kernel is burning CPU.
-
-    ``scratchpad_dir`` is the SESSION's own scratchpad root, passed in rather
-    than read from this process's environment: this function is keyed per
-    ``session_key`` and one process holds several child sessions, so a single
-    process-environment read would hand every kernel whichever session happened
-    to be current. A cell is where a great deal of this fleet's scratch is
-    created (``open('/tmp/…')``, ``tempfile.mkdtemp()``), and a persistent
-    kernel can only read the path if it is exported when the worker STARTS —
-    there is no later injection point.
-
-    ``managed`` stamps the kernel as owned by a session runtime
-    (``ToolContext.kernel_managed_by_session``): ``_reap_idle`` never closes
-    such a kernel — its life is the runtime's life, and the dispose hook ends
-    it — so the stamp is taken at spawn, where the spawning context's
-    declaration is the one in hand.
-    """
+    """Start a worker with platform-native process-tree ownership."""
+    # POSIX uses a new session/process group. Windows assigns the worker to a
+    # kill-on-close Job Object before the first request is sent.
+    #
+    # ``session_key`` only names the worker in the OS process listing (a machine
+    # id, never user text — see the argv-is-public note in
+    # :mod:`local_operator.procname`), so an operator looking at Activity Monitor
+    # can tell WHICH session's eval kernel is burning CPU.
+    #
+    # ``scratchpad_dir`` is the SESSION's own scratchpad root, passed in rather
+    # than read from this process's environment: this function is keyed per
+    # ``session_key`` and one process holds several child sessions, so a single
+    # process-environment read would hand every kernel whichever session happened
+    # to be current. A cell is where a great deal of this fleet's scratch is
+    # created (``open('/tmp/…')``, ``tempfile.mkdtemp()``), and a persistent
+    # kernel can only read the path if it is exported when the worker STARTS —
+    # there is no later injection point.
+    #
+    # ``managed`` stamps the kernel as owned by a session runtime
+    # (``ToolContext.kernel_managed_by_session``): ``_reap_idle`` never closes
+    # such a kernel — its life is the runtime's life, and the dispose hook ends
+    # it — so the stamp is taken at spawn, where the spawning context's
+    # declaration is the one in hand.
     spawn_options: dict[str, Any] = {
         "stdin": asyncio.subprocess.PIPE,
         "stdout": asyncio.subprocess.PIPE,
@@ -1731,17 +1710,15 @@ async def _spawn(
 
 
 async def _read_crash_stderr(kernel: _Kernel) -> str:
-    """Best-effort stderr tail from a worker that stopped answering.
-
-    R1: the tail is the worker's REAL fd 2, which the in-worker ``sys.stderr``
-    redirect never touches — user code (``os.write(2, ...)``, or an inherited
-    -stderr subprocess like the guide's own ``curl -v`` with a token in the
-    Authorization header) writes straight past the ledger, and a later crash
-    surfaces it raw. The values to scrub live in the worker's in-process
-    ledger, so the worker publishes each one to this process on the kernel's
-    scrub pipe at the moment of retrieval; the tail is redacted with exactly
-    that set — the SAME source as every other channel, not a second ledger.
-    """
+    """Best-effort stderr tail from a worker that stopped answering."""
+    # R1: the tail is the worker's REAL fd 2, which the in-worker ``sys.stderr``
+    # redirect never touches — user code (``os.write(2, ...)``, or an inherited
+    # -stderr subprocess like the guide's own ``curl -v`` with a token in the
+    # Authorization header) writes straight past the ledger, and a later crash
+    # surfaces it raw. The values to scrub live in the worker's in-process
+    # ledger, so the worker publishes each one to this process on the kernel's
+    # scrub pipe at the moment of retrieval; the tail is redacted with exactly
+    # that set — the SAME source as every other channel, not a second ledger.
     stream = kernel.process.stderr
     if stream is None:
         return ""
@@ -1762,24 +1739,22 @@ async def _read_crash_stderr(kernel: _Kernel) -> str:
 
 
 def _drain_scrub_channel(kernel: _Kernel) -> list[str]:
-    """Drain the scrub pipe into the kernel's set and return it.
-
-    The pipe is framed as ``<len>\x00<bytes>\x00`` per value (see the worker's
-    ``_publish_secret_value``). A crashed worker has closed its write end, so
-    draining reads whatever it buffered; a kernel that never retrieved a secret
-    yields ``[]``. A worker spawned without the channel (``scrub_read is
-    None``) drains to ``[]``, which is the safe pre-R1 behaviour.
-
-    R9: this is called after EVERY exchange, not only on the crash path, so it
-    is incremental — each call consumes what is in the pipe now, and values
-    accumulate on the kernel. Draining is what bounds the worker's publication
-    budget: the worker's write is non-blocking and DROPS a record onto a full
-    pipe, so a pipe left unread turns ordinary secret use into an unscrubbed
-    crash tail (and, before the worker's write was made non-blocking, into a
-    wedged retrieval). A partial trailing record is CARRIED to the next drain
-    rather than dropped, because with routine draining a split record is the
-    normal case rather than a sign of damage.
-    """
+    """Drain the scrub pipe into the kernel's set and return it."""
+    # The pipe is framed as ``<len>\x00<bytes>\x00`` per value (see the worker's
+    # ``_publish_secret_value``). A crashed worker has closed its write end, so
+    # draining reads whatever it buffered; a kernel that never retrieved a secret
+    # yields ``[]``. A worker spawned without the channel (``scrub_read is
+    # None``) drains to ``[]``, which is the safe pre-R1 behaviour.
+    #
+    # R9: this is called after EVERY exchange, not only on the crash path, so it
+    # is incremental — each call consumes what is in the pipe now, and values
+    # accumulate on the kernel. Draining is what bounds the worker's publication
+    # budget: the worker's write is non-blocking and DROPS a record onto a full
+    # pipe, so a pipe left unread turns ordinary secret use into an unscrubbed
+    # crash tail (and, before the worker's write was made non-blocking, into a
+    # wedged retrieval). A partial trailing record is CARRIED to the next drain
+    # rather than dropped, because with routine draining a split record is the
+    # normal case rather than a sign of damage.
     fd = kernel.scrub_read
     if fd is None:
         return kernel.scrub_values
@@ -1851,18 +1826,16 @@ async def _exchange(
     on_stream: Callable[[str, str], None] | None = None,
     dispatch_tool: Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
-    """Send one request line, await its response line by id.
-
-    Lines that are not this request's response are skipped, not fatal: user
-    code can write to fd 1 directly (the worker only intercepts the
-    ``sys.stdout`` OBJECT), and a protocol that dies on stray bytes would
-    lose a healthy kernel over noise. EOF before a response is a crash.
-
-    ``on_stream`` receives intermediate ``stream`` frames (channel, text) when
-    the request asked for them. They are progress only: the response still
-    carries the complete captured streams, so this callback never has to be
-    reconciled with the final result.
-    """
+    """Send one request line, await its response line by id."""
+    # Lines that are not this request's response are skipped, not fatal: user
+    # code can write to fd 1 directly (the worker only intercepts the
+    # ``sys.stdout`` OBJECT), and a protocol that dies on stray bytes would
+    # lose a healthy kernel over noise. EOF before a response is a crash.
+    #
+    # ``on_stream`` receives intermediate ``stream`` frames (channel, text) when
+    # the request asked for them. They are progress only: the response still
+    # carries the complete captured streams, so this callback never has to be
+    # reconciled with the final result.
     stdin = kernel.process.stdin
     assert stdin is not None  # piped at spawn
     try:
@@ -2002,17 +1975,15 @@ async def _run_in_background(
     params: EvalParams,
     context: ToolContext | None,
 ) -> ToolResult:
-    """Run ``code`` as a background job in a kernel of its own.
-
-    A DEDICATED kernel rather than the session's, for the same reason the tool
-    is ``exclusive`` in the first place: the namespace is state, and a job that
-    keeps mutating it for the next half hour would interleave with every
-    foreground call the model makes meanwhile. Isolation is the honest trade —
-    the background run cannot see session variables, and the tool description
-    says so, which is far better than a shared namespace that silently
-    corrupts. The kernel is never registered in ``_KERNELS``: it belongs to the
-    job, and it is killed when the job settles, times out, or is cancelled.
-    """
+    """Run ``code`` as a background job in a kernel of its own."""
+    # A DEDICATED kernel rather than the session's, for the same reason the tool
+    # is ``exclusive`` in the first place: the namespace is state, and a job that
+    # keeps mutating it for the next half hour would interleave with every
+    # foreground call the model makes meanwhile. Isolation is the honest trade —
+    # the background run cannot see session variables, and the tool description
+    # says so, which is far better than a shared namespace that silently
+    # corrupts. The kernel is never registered in ``_KERNELS``: it belongs to the
+    # job, and it is killed when the job settles, times out, or is cancelled.
     jobs = context.jobs if context is not None else None
     if jobs is None:
         return _error(
@@ -2122,15 +2093,13 @@ async def _run_in_background(
             _BACKGROUND_KERNELS.pop(job_id, None)
 
     def _kill_unstarted_kernel() -> None:
-        """Teardown for a cancel that lands before the runner is ever entered.
-
-        The kernel is spawned above, BEFORE ``register``, so between those two
-        points it is owned by nothing the manager can see. ``register`` only
-        schedules the runner, so a cancel in that same event-loop turn would
-        settle the row without the runner's ``finally`` ever running and leave
-        this interpreter alive, reparented to init. The manager drops this the
-        moment the runner starts, so the kernel is never killed twice.
-        """
+        """Teardown for a cancel that lands before the runner is ever entered."""
+        # The kernel is spawned above, BEFORE ``register``, so between those two
+        # points it is owned by nothing the manager can see. ``register`` only
+        # schedules the runner, so a cancel in that same event-loop turn would
+        # settle the row without the runner's ``finally`` ever running and leave
+        # this interpreter alive, reparented to init. The manager drops this the
+        # moment the runner starts, so the kernel is never killed twice.
         _forget_kernel()
         _retire(kernel)
 
@@ -2174,15 +2143,13 @@ async def _run_in_background(
 
 
 def _background_summary(response: dict[str, Any], context: ToolContext | None) -> str:
-    """Render a finished background run the way the foreground result reads.
-
-    Passed through ``spill_truncate`` like every other eval and bash result:
-    the worker caps each stream at 1 MB, and a job that produced that much
-    would otherwise store it whole in ``result_text`` and hand all of it to the
-    model when the completion auto-delivers. The full text stays reachable
-    through the spill handle, which is the same bargain the foreground path
-    already makes.
-    """
+    """Render a finished background run the way the foreground result reads."""
+    # Passed through ``spill_truncate`` like every other eval and bash result:
+    # the worker caps each stream at 1 MB, and a job that produced that much
+    # would otherwise store it whole in ``result_text`` and hand all of it to the
+    # model when the completion auto-delivers. The full text stays reachable
+    # through the spill handle, which is the same bargain the foreground path
+    # already makes.
     stdout = _scrub_eval_stream(str(response.get("stdout") or ""), context)
     stderr = _scrub_eval_stream(str(response.get("stderr") or ""), context)
     raw_error = response.get("error")
@@ -2205,16 +2172,14 @@ def _background_summary(response: dict[str, Any], context: ToolContext | None) -
 def _lost_state_error(
     tool_call_id: str, reason: str, *, details: dict[str, Any] | None = None
 ) -> ToolResult:
-    """The honest result for every path that had to kill the kernel.
-
-    The model must not believe the namespace survived: the next call's
-    ``NameError`` would otherwise read as a tool bug rather than the
-    documented consequence, and the model would start avoiding the tool.
-
-    ``details`` rides through to the result for the same reason every other
-    ``_error`` caller's does: the abort arms MARK the result ``aborted`` (see
-    ``FAULT_ABORTED``), while the crash and timeout arms leave it unmarked.
-    """
+    """The honest result for every path that had to kill the kernel."""
+    # The model must not believe the namespace survived: the next call's
+    # ``NameError`` would otherwise read as a tool bug rather than the
+    # documented consequence, and the model would start avoiding the tool.
+    #
+    # ``details`` rides through to the result for the same reason every other
+    # ``_error`` caller's does: the abort arms MARK the result ``aborted`` (see
+    # ``FAULT_ABORTED``), while the crash and timeout arms leave it unmarked.
     return _error(
         tool_call_id,
         "eval",
@@ -2536,31 +2501,29 @@ async def _render(
     output_limit_chars: int | None = None,
     readonly: bool = False,
 ) -> ToolResult:
-    """Build the ToolResult from one worker response.
-
-    ``display()`` output goes to the update stream and ``details`` only —
-    updates render in the UI and never enter the message history, and
-    ``details`` is never serialized to providers, so the human sees it and
-    the model does not. Everything the model reads is routed through
-    ``spill_truncate`` for the shared 8 KiB budget with a spill handle.
-
-    ``reset`` is a retirement reason from this call's kernel: when present it
-    leads the body as a first-line notice (head-biased truncation keeps it),
-    so the model learns that earlier state is gone before it reads anything
-    the fresh code printed as though the old namespace still existed.
-
-    The ``spill_truncate`` tail is offloaded with ``asyncio.to_thread`` because
-    it runs on the same event loop Textual renders on, and it is not cheap: a
-    result over the 8 KiB spill threshold triggers the spill store's LRU
-    eviction sweep, which stats and reads one sidecar file per stored entry
-    (O(entries), synchronous disk I/O) before writing the new entry. Run inline
-    it froze the render loop — measured at ~84 ms for a 30 KB result and ~0.8-1.2 s
-    for a 900 KB result once the store held ~1.5 k entries — which is the eval
-    freeze the operator reported. Bash offloads the identical oversized-output
-    tail for the same reason; this brings eval in line. Only ``display`` stays on
-    the loop: it is a bounded join published immediately so the human sees it
-    without waiting for the spill/truncate work behind it.
-    """
+    """Build the ToolResult from one worker response."""
+    # ``display()`` output goes to the update stream and ``details`` only —
+    # updates render in the UI and never enter the message history, and
+    # ``details`` is never serialized to providers, so the human sees it and
+    # the model does not. Everything the model reads is routed through
+    # ``spill_truncate`` for the shared 8 KiB budget with a spill handle.
+    #
+    # ``reset`` is a retirement reason from this call's kernel: when present it
+    # leads the body as a first-line notice (head-biased truncation keeps it),
+    # so the model learns that earlier state is gone before it reads anything
+    # the fresh code printed as though the old namespace still existed.
+    #
+    # The ``spill_truncate`` tail is offloaded with ``asyncio.to_thread`` because
+    # it runs on the same event loop Textual renders on, and it is not cheap: a
+    # result over the 8 KiB spill threshold triggers the spill store's LRU
+    # eviction sweep, which stats and reads one sidecar file per stored entry
+    # (O(entries), synchronous disk I/O) before writing the new entry. Run inline
+    # it froze the render loop — measured at ~84 ms for a 30 KB result and ~0.8-1.2 s
+    # for a 900 KB result once the store held ~1.5 k entries — which is the eval
+    # freeze the operator reported. Bash offloads the identical oversized-output
+    # tail for the same reason; this brings eval in line. Only ``display`` stays on
+    # the loop: it is a bounded join published immediately so the human sees it
+    # without waiting for the spill/truncate work behind it.
     ok = bool(response.get("ok"))
     # ``stdout`` and ``stderr`` are redacted and terminal-cleaned off the event
     # loop inside ``_build_render_result`` (via ``asyncio.to_thread``) so large
@@ -2625,15 +2588,13 @@ async def _render(
 
 
 def _stopped_sequence_notice(failures: list[dict[str, Any]]) -> str:
-    """The fallback note for ``tool.steps`` failures whose own lines may be cut.
-
-    A stopped sequence says what failed in the cell's output, next to the steps
-    that ran, and is left out of ``_tool_failures_notice`` for that reason. That
-    holds only while the output is shown whole. Once it is elided the stop line
-    can be in the gap, and a failure nobody reads is the incident the notice
-    exists for -- so the failed calls are named here instead, with the remedy a
-    SEQUENCE needs (the generic "re-run" would replay the steps that ran).
-    """
+    """The fallback note for ``tool.steps`` failures whose own lines may be cut."""
+    # A stopped sequence says what failed in the cell's output, next to the steps
+    # that ran, and is left out of ``_tool_failures_notice`` for that reason. That
+    # holds only while the output is shown whole. Once it is elided the stop line
+    # can be in the gap, and a failure nobody reads is the incident the notice
+    # exists for -- so the failed calls are named here instead, with the remedy a
+    # SEQUENCE needs (the generic "re-run" would replay the steps that ran).
     lines = [
         "A tool.steps sequence in this cell stopped at a failed call, and this output is "
         "cut, so its own `Stopped at step` line may be missing; the failed calls were:"
@@ -2650,18 +2611,16 @@ def _stopped_sequence_notice(failures: list[dict[str, Any]]) -> str:
 
 
 def _tool_failures_notice(failures: list[dict[str, Any]], total: int) -> str:
-    """The loud note carried by every eval result whose cell failed tool calls.
-
-    The incident: thirteen ``sessions`` calls made through ``tool()`` returned
-    ``is_error`` dicts the cell never read, and nothing else carried them — the
-    calling agent could not tell a failed call from a successful empty one.
-    The worker records each failed call per request and this note states the
-    count, the tool names and their error text in the eval result itself, so a
-    failure reaches the agent without the agent inspecting a dict. The dicts
-    are STILL returned to the cell unchanged: code that probes failures keeps
-    working, and an expected failure costs a line of explanation, never a
-    broken pipeline.
-    """
+    """The loud note carried by every eval result whose cell failed tool calls."""
+    # The incident: thirteen ``sessions`` calls made through ``tool()`` returned
+    # ``is_error`` dicts the cell never read, and nothing else carried them — the
+    # calling agent could not tell a failed call from a successful empty one.
+    # The worker records each failed call per request and this note states the
+    # count, the tool names and their error text in the eval result itself, so a
+    # failure reaches the agent without the agent inspecting a dict. The dicts
+    # are STILL returned to the cell unchanged: code that probes failures keeps
+    # working, and an expected failure costs a line of explanation, never a
+    # broken pipeline.
     plural = "s" if total != 1 else ""
     lines = [
         f"{total} tool() call{plural} in this cell returned is_error — do not read the "
@@ -2688,114 +2647,16 @@ def _compose_eval_contact_sheet(
     max_pixels: int,
     png_compress_min_bytes: int,
 ) -> tuple[bytes, str, tuple[int, int]] | None:
-    """Compose 3..6 decoded images into one 2-column labeled contact sheet.
+    """Compose 2..6 decoded images into one 2-column labeled contact sheet."""
+    # Backwards-compatible wrapper around :func:`local_operator.imaging.compose_contact_sheet`.
+    from local_operator.imaging import compose_contact_sheet
 
-    Runs strictly off the event loop (called from ``_build_render_result`` via
-    ``asyncio.to_thread``). Returns ``(payload, wire_mime, (width, height))`` or
-    ``None`` if Pillow is unavailable or any tile fails to decode.
-    """
-    if not tiles:
-        return None
-    try:
-        from PIL import Image, ImageDraw, ImageFont
-
-        from local_operator.imaging import maybe_compress_opaque_png_to_jpeg
-    except Exception:  # noqa: BLE001 — clean fallback to individual images
-        return None
-
-    decoded: list[tuple[Any, str]] = []
-    try:
-        for raw, caption, _orig_w, _orig_h in tiles:
-            with Image.open(io.BytesIO(raw)) as opened:
-                w, h = opened.size
-                if w <= 0 or h <= 0 or w * h > max_pixels:
-                    return None
-                if opened.mode in ("RGBA", "LA", "PA", "RGBa") or (
-                    opened.mode == "P" and "transparency" in opened.info
-                ):
-                    rgba = opened.convert("RGBA")
-                    flat = Image.new("RGB", rgba.size, (255, 255, 255))
-                    flat.paste(rgba, mask=rgba.getchannel("A"))
-                    img = flat
-                elif opened.mode != "RGB":
-                    img = opened.convert("RGB")
-                else:
-                    img = opened.copy()
-                decoded.append((img, caption))
-
-        cols = 2
-        rows = (len(decoded) + cols - 1) // cols
-        pad = 10
-        header_h = 24
-        # Size each cell so the full 2-column grid lands near ``max_edge``
-        # before a final aspect-preserving clamp.
-        cell_w = max(160, (max_edge - pad * (cols + 1)) // cols)
-        cell_h = max(120, int(round(cell_w * 0.75)))
-        if rows >= 3:
-            cell_h = max(120, (max_edge - pad * (rows + 1) - rows * header_h) // rows)
-
-        sheet_w = cols * cell_w + (cols + 1) * pad
-        sheet_h = rows * (cell_h + header_h) + (rows + 1) * pad
-        sheet = Image.new("RGB", (sheet_w, sheet_h), (244, 246, 248))
-        draw = ImageDraw.Draw(sheet)
-        font = ImageFont.load_default()
-
-        for idx, (img, caption) in enumerate(decoded):
-            r = idx // cols
-            c = idx % cols
-            x0 = pad + c * (cell_w + pad)
-            y0 = pad + r * (cell_h + header_h + pad)
-            draw.rectangle(
-                [x0 - 1, y0 - 1, x0 + cell_w, y0 + header_h + cell_h],
-                fill=(255, 255, 255),
-                outline=(196, 202, 210),
-                width=1,
-            )
-            draw.rectangle(
-                [x0, y0, x0 + cell_w - 1, y0 + header_h - 1],
-                fill=(32, 39, 51),
-            )
-            label_text = f"[{idx + 1}] {caption}" if caption else f"[{idx + 1}]"
-            if len(label_text) > 52:
-                label_text = label_text[:49].rstrip() + "..."
-            draw.text((x0 + 6, y0 + 5), label_text, fill=(248, 250, 252), font=font)
-
-            scale = min(cell_w / max(1, img.width), cell_h / max(1, img.height), 1.0)
-            new_w = max(1, int(round(img.width * scale)))
-            new_h = max(1, int(round(img.height * scale)))
-            resized = (
-                img.resize((new_w, new_h), Image.Resampling.LANCZOS)
-                if (new_w, new_h) != img.size
-                else img
-            )
-            px = x0 + (cell_w - new_w) // 2
-            py = y0 + header_h + (cell_h - new_h) // 2
-            sheet.paste(resized, (px, py))
-
-        if max(sheet.size) > max_edge:
-            scale = max_edge / max(sheet.size)
-            sheet = sheet.resize(
-                (max(1, int(round(sheet.width * scale))), max(1, int(round(sheet.height * scale)))),
-                Image.Resampling.LANCZOS,
-            )
-
-        out_w, out_h = sheet.size
-        buf = io.BytesIO()
-        sheet.save(buf, format="PNG", optimize=True)
-        payload = buf.getvalue()
-        wire_mime = "image/png"
-        if len(payload) >= png_compress_min_bytes:
-            jpeg_bytes = maybe_compress_opaque_png_to_jpeg(payload, max_pixels=max_pixels)
-            if jpeg_bytes is not None:
-                payload = jpeg_bytes
-                wire_mime = "image/jpeg"
-        return payload, wire_mime, (out_w, out_h)
-    except Exception:  # noqa: BLE001 — degrade cleanly to individual blocks
-        return None
-    finally:
-        for img, _cap in decoded:
-            with contextlib.suppress(Exception):
-                img.close()
+    return compose_contact_sheet(
+        tiles,
+        max_edge=max_edge,
+        max_pixels=max_pixels,
+        png_compress_min_bytes=png_compress_min_bytes,
+    )
 
 
 def _process_eval_images(
@@ -2805,27 +2666,25 @@ def _process_eval_images(
     tool_call_id: str = "",
     default_max_edge: int | None = None,
 ) -> tuple[list[ImageContent], list[str]]:
-    """Decode, validate, bound, and label inline ``show_image()`` entries off-loop.
-
-    Always called inside :func:`_build_render_result` (via ``asyncio.to_thread``)
-    so base64 decoding, Pillow decode/resize, and SHA-256 hashing never run on
-    the Textual render loop. Corrupt, unrecognized, or undecodable entries emit
-    a compact text error line and NEVER produce a broken :class:`ImageContent`
-    block (which would trigger an unrecoverable provider 400).
-
-    When ``>= EVAL_IMAGE_CONTACT_SHEET_MIN_COUNT`` (3) valid images are queued
-    in one call with no explicit caller ``max_edge`` and no tool-level zoom
-    override, up to ``EVAL_IMAGE_CONTACT_SHEET_MAX_TILES`` (6) images are
-    auto-tiled into ONE labeled 2-column contact sheet (``1024px``) to cut
-    vision-token overhead while preserving individual full-resolution zoom
-    whenever ``max_edge`` is supplied.
-
-    Every emitted :class:`ImageContent` is stamped with a unified harness-owned
-    :class:`CapturedFrame` (``producer_scope="builtin:eval"``,
-    ``stream_id="show_image"``, ``revision_id=f"{rev_prefix}:{slot_index}"``)
-    so stale-frame pruning retains only the newest ``2`` renders across turns
-    instead of pinning up to 8 distinct slot streams permanently.
-    """
+    """Decode, validate, bound, and label inline ``show_image()`` entries off-loop."""
+    # Always called inside :func:`_build_render_result` (via ``asyncio.to_thread``)
+    # so base64 decoding, Pillow decode/resize, and SHA-256 hashing never run on
+    # the Textual render loop. Corrupt, unrecognized, or undecodable entries emit
+    # a compact text error line and NEVER produce a broken :class:`ImageContent`
+    # block (which would trigger an unrecoverable provider 400).
+    #
+    # When ``>= EVAL_IMAGE_CONTACT_SHEET_MIN_COUNT`` (3) valid images are queued
+    # in one call with no explicit caller ``max_edge`` and no tool-level zoom
+    # override, up to ``EVAL_IMAGE_CONTACT_SHEET_MAX_TILES`` (6) images are
+    # auto-tiled into ONE labeled 2-column contact sheet (``1024px``) to cut
+    # vision-token overhead while preserving individual full-resolution zoom
+    # whenever ``max_edge`` is supplied.
+    #
+    # Every emitted :class:`ImageContent` is stamped with a unified harness-owned
+    # :class:`CapturedFrame` (``producer_scope="builtin:eval"``,
+    # ``stream_id="show_image"``, ``revision_id=f"{rev_prefix}:{slot_index}"``)
+    # so stale-frame pruning retains only the newest ``2`` renders across turns
+    # instead of pinning up to 8 distinct slot streams permanently.
     if not raw_images:
         return [], []
 
@@ -2862,20 +2721,29 @@ def _process_eval_images(
         and int(item["max_edge"]) > 0
         for item in candidate_items
     )
-    can_auto_tile = (
+    any_ultra_high_res_edge = any(
+        isinstance(item, dict)
+        and isinstance(item.get("max_edge"), int)
+        and not isinstance(item.get("max_edge"), bool)
+        and int(item["max_edge"]) >= EVAL_IMAGE_ULTRA_HIGH_RES_EDGE
+        for item in candidate_items
+    )
+    might_auto_tile = (
         not has_tool_default_edge
-        and not any_explicit_edge
+        and not any_ultra_high_res_edge
         and len(candidate_items) >= EVAL_IMAGE_CONTACT_SHEET_MIN_COUNT
     )
-    selected_items = candidate_items if can_auto_tile else raw_images[:EVAL_IMAGE_MAX_COUNT]
+    selected_items = candidate_items if might_auto_tile else raw_images[:EVAL_IMAGE_MAX_COUNT]
 
     decoded_entries: list[tuple[int, str, str, bytes, Any, int | None]] = []
+    entry_errors: list[tuple[int, str]] = []
     for slot_index, entry in enumerate(selected_items):
         display_index = slot_index + 1
         if not isinstance(entry, dict):
-            lines.append(  # i18n: ignore model-facing tool result
+            err_msg = (  # i18n: ignore model-facing tool result
                 f"[image {display_index} error: malformed image payload]"
             )
+            entry_errors.append((slot_index, err_msg))
             continue
 
         raw_caption = entry.get("caption")
@@ -2894,9 +2762,10 @@ def _process_eval_images(
             try:
                 raw = base64.b64decode(data_b64.encode("ascii"), validate=True)
             except (ValueError, UnicodeEncodeError):
-                lines.append(  # i18n: ignore model-facing tool result
+                err_msg = (  # i18n: ignore model-facing tool result
                     f"[{label} error: invalid base64 image data]"
                 )
+                entry_errors.append((slot_index, err_msg))
                 continue
         elif isinstance(img_path, str) and img_path and os.path.isabs(img_path):
             from local_operator.tools.eval_worker import IMAGE_SOURCE_MAX_BYTES
@@ -2910,27 +2779,32 @@ def _process_eval_images(
                 fd = os.open(real_img_path, open_flags)
                 st = os.fstat(fd)
                 if not stat.S_ISREG(st.st_mode):
-                    lines.append(  # i18n: ignore model-facing tool result
+                    err_msg = (  # i18n: ignore model-facing tool result
                         f"[{label} error: image path is not a regular file]"
                     )
+                    entry_errors.append((slot_index, err_msg))
                     continue
                 if st.st_size <= 0 or st.st_size > IMAGE_SOURCE_MAX_BYTES:
-                    lines.append(  # i18n: ignore model-facing tool result
+                    err_msg = (  # i18n: ignore model-facing tool result
                         f"[{label} error: image file size out of bounds ({st.st_size} bytes)]"
                     )
+                    entry_errors.append((slot_index, err_msg))
                     continue
                 with os.fdopen(fd, "rb") as handle:
                     fd = None
                     raw = handle.read(IMAGE_SOURCE_MAX_BYTES + 1)
                 if len(raw) > IMAGE_SOURCE_MAX_BYTES:
-                    lines.append(  # i18n: ignore model-facing tool result
-                        f"[{label} error: image file exceeds {IMAGE_SOURCE_MAX_BYTES:,}-byte limit]"
+                    err_msg = (  # i18n: ignore model-facing tool result
+                        f"[{label} error: image file exceeds "
+                        f"{IMAGE_SOURCE_MAX_BYTES:,}-byte limit]"
                     )
+                    entry_errors.append((slot_index, err_msg))
                     continue
             except OSError as exc:
-                lines.append(  # i18n: ignore model-facing tool result
+                err_msg = (  # i18n: ignore model-facing tool result
                     f"[{label} error: cannot read image file ({exc.strerror or exc})]"
                 )
+                entry_errors.append((slot_index, err_msg))
                 continue
             finally:
                 if fd is not None:
@@ -2939,21 +2813,22 @@ def _process_eval_images(
                     except OSError:
                         pass
         else:
-            lines.append(  # i18n: ignore model-facing tool result
+            err_msg = (  # i18n: ignore model-facing tool result
                 f"[{label} error: missing image data]"
             )
+            entry_errors.append((slot_index, err_msg))
             continue
         if not raw:
-            lines.append(  # i18n: ignore model-facing tool result
-                f"[{label} error: empty image data]"
-            )
+            err_msg = f"[{label} error: empty image data]"  # i18n: ignore model-facing tool result
+            entry_errors.append((slot_index, err_msg))
             continue
 
         info = sniff_image(raw)
         if info is None:
-            lines.append(  # i18n: ignore model-facing tool result
+            err_msg = (  # i18n: ignore model-facing tool result
                 f"[{label} error: unrecognized or corrupt image bytes ({len(raw)} bytes)]"
             )
+            entry_errors.append((slot_index, err_msg))
             continue
 
         raw_edge = entry.get("max_edge")
@@ -2964,7 +2839,31 @@ def _process_eval_images(
         )
         decoded_entries.append((slot_index, caption, label, raw, info, explicit_edge))
 
-    if can_auto_tile and len(decoded_entries) >= EVAL_IMAGE_CONTACT_SHEET_MIN_COUNT:
+    def _is_full_frame(info_obj: Any) -> bool:
+        w = getattr(info_obj, "width", None) or 0
+        h = getattr(info_obj, "height", None) or 0
+        return (
+            w > 0
+            and h > 0
+            and min(w, h) >= EVAL_IMAGE_FULL_FRAME_MIN_SHORT_EDGE
+            and max(w, h) >= EVAL_IMAGE_FULL_FRAME_MIN_LONG_EDGE
+        )
+
+    # Auto-tile >=3 valid images when no explicit max_edge was supplied OR when
+    # all images are full-frame renders with caller max_edge < 1600 (preventing
+    # full-frame batches from defeating contact-sheet tiling while preserving
+    # small zoom crops and explicit ultra-high-res inspections).
+    can_auto_tile = (
+        might_auto_tile
+        and len(decoded_entries) >= EVAL_IMAGE_CONTACT_SHEET_MIN_COUNT
+        and (
+            not any_explicit_edge
+            or all(_is_full_frame(info) for _s, _c, _l, _r, info, _e in decoded_entries)
+        )
+    )
+
+    if can_auto_tile:
+        lines.extend(msg for _idx, msg in entry_errors)
         tiles_input = [
             (raw, caption, info.width or 0, info.height or 0)
             for _slot, caption, _label, raw, info, _edge in decoded_entries
@@ -3009,7 +2908,10 @@ def _process_eval_images(
 
     # Non-tiled path (1..2 images, explicit max_edge zoom crops, tool-level
     # zoom override, or Pillow fallback): emit up to EVAL_IMAGE_MAX_COUNT blocks.
-    individual_entries = decoded_entries[:EVAL_IMAGE_MAX_COUNT]
+    lines.extend(msg for idx, msg in entry_errors if idx < EVAL_IMAGE_MAX_COUNT)
+    individual_entries = [entry for entry in decoded_entries if entry[0] < EVAL_IMAGE_MAX_COUNT][
+        :EVAL_IMAGE_MAX_COUNT
+    ]
     is_batch = len(individual_entries) >= 2
     for slot_index, _caption, label, raw, info, explicit_edge in individual_entries:
         if has_tool_default_edge:
@@ -3020,7 +2922,15 @@ def _process_eval_images(
                 EVAL_IMAGE_BATCH_DEFAULT_EDGE if is_batch else EVAL_IMAGE_DEFAULT_EDGE
             )
         if explicit_edge is not None:
-            clamped_edge = max(EVAL_IMAGE_MIN_EDGE, min(explicit_edge, max_allowed_edge))
+            effective_explicit = explicit_edge
+            if (
+                not has_tool_default_edge
+                and len(individual_entries) == 2
+                and _is_full_frame(info)
+                and effective_explicit > EVAL_IMAGE_PAIR_FULL_FRAME_MAX_EDGE
+            ):
+                effective_explicit = EVAL_IMAGE_PAIR_FULL_FRAME_MAX_EDGE
+            clamped_edge = max(EVAL_IMAGE_MIN_EDGE, min(effective_explicit, max_allowed_edge))
         elif (
             info.width is not None
             and info.height is not None
@@ -3098,14 +3008,12 @@ _RO_PASS_LINE_RE = re.compile(r"^\s*PASS:\s*\S")
 
 
 def _priority_truncate_structured_output(body: str, limit: int) -> str | None:
-    """Truncate verbose ``eval``/``ro-eval`` output preserving ``FAIL:``/``UNCHECKED:``/``PASS:``.
-
-    Allocates up to 60% of ``limit`` to ``FAIL:`` lines, 20% to ``UNCHECKED:``
-    lines, and the remaining ~20% to leading header, ``PASS:`` lines, and
-    head/tail diagnostic context. Returns ``None`` when ``body`` contains no
-    structured ``FAIL:``/``UNCHECKED:``/``PASS:`` assertions so callers fall
-    back cleanly to standard :func:`spill_truncate`.
-    """
+    """Truncate verbose eval output preserving ``FAIL:``/``UNCHECKED:``/``PASS:``."""
+    # Allocates up to 60% of ``limit`` to ``FAIL:`` lines, 20% to ``UNCHECKED:``
+    # lines, and the remaining ~20% to leading header, ``PASS:`` lines, and
+    # head/tail diagnostic context. Returns ``None`` when ``body`` contains no
+    # structured ``FAIL:``/``UNCHECKED:``/``PASS:`` assertions so callers fall
+    # back cleanly to standard :func:`spill_truncate`.
     if limit <= 0 or len(body) <= limit:
         return None
     lines = body.splitlines()
@@ -3304,15 +3212,13 @@ def _build_render_result(
     readonly: bool = False,
     output_limit_chars: int | None = None,
 ) -> ToolResult:
-    """Assemble the ToolResult body off the event loop.
-
-    Synchronous by design — ``asyncio.to_thread`` is the only caller (see
-    :func:`_render`). Everything here — stream redaction and terminal cleaning
-    (``_scrub_eval_stream``), inline image decode/bounding (``_process_eval_images``),
-    the ``_bash_output_summary`` join, and the ``spill_truncate`` that may sweep
-    and rewrite the spill store — is CPU/disk work that must not run on the
-    render loop.
-    """
+    """Assemble the ToolResult body off the event loop."""
+    # Synchronous by design — ``asyncio.to_thread`` is the only caller (see
+    # :func:`_render`). Everything here — stream redaction and terminal cleaning
+    # (``_scrub_eval_stream``), inline image decode/bounding (``_process_eval_images``),
+    # the ``_bash_output_summary`` join, and the ``spill_truncate`` that may sweep
+    # and rewrite the spill store — is CPU/disk work that must not run on the
+    # render loop.
     stdout = _scrub_eval_stream(stdout, context)
     stderr = _scrub_eval_stream(stderr, context)
     image_blocks, image_lines = _process_eval_images(
@@ -3480,14 +3386,12 @@ def _build_render_result(
 
 
 def _eval_secret_steer(code: str, context: ToolContext | None) -> str | None:
-    """The secret-sink steer for a cell that RAN under the warn path, if any.
-
-    Re-scanned here rather than threaded through the render call chain: the
-    scan is a pure, cheap function of the cell text, and recomputing it keeps
-    the renderer's signature (shared with the background path) unchanged. It
-    only fires for an advisory result on a live chain — exactly the cells the
-    gate in :func:`execute_eval` let through instead of refusing.
-    """
+    """The secret-sink steer for a cell that RAN under the warn path, if any."""
+    # Re-scanned here rather than threaded through the render call chain: the
+    # scan is a pure, cheap function of the cell text, and recomputing it keeps
+    # the renderer's signature (shared with the background path) unchanged. It
+    # only fires for an advisory result on a live chain — exactly the cells the
+    # gate in :func:`execute_eval` let through instead of refusing.
     cell = _scan_secret_cell(code)
     if not cell.advisory or not secret_redaction_live(context):
         return None
@@ -3502,13 +3406,11 @@ _SESSION_VARIABLES_TIMEOUT_S = 5.0
 
 
 def _variables_refusal(code: str) -> dict[str, Any]:
-    """The refusal envelope, from the ONE table that also words it.
-
-    Imported here rather than at module scope so ``tools/eval.py`` gains no
-    import edge to ``session``: the verb table imports this module lazily
-    ("one table, two shapes"), and a module-level edge back would make the two
-    packages mutually dependent depending on which one is imported first.
-    """
+    """The refusal envelope, from the ONE table that also words it."""
+    # Imported here rather than at module scope so ``tools/eval.py`` gains no
+    # import edge to ``session``: the verb table imports this module lazily
+    # ("one table, two shapes"), and a module-level edge back would make the two
+    # packages mutually dependent depending on which one is imported first.
     from local_operator.session.variable_ops import refusal_for
 
     return refusal_for(code)
@@ -3669,12 +3571,10 @@ async def complete_session_variables(
 
 
 def _describe_eval_approval(args: dict[str, Any], cwd: str) -> str:
-    """The approval sentence: the code's first line, not a JSON dump.
-
-    ``exec``-tier prompts must show the decision-relevant argument, and for a
-    REPL that is the code itself. Only the first line fits a prompt; the
-    rest is in the transcript the reviewer already has open.
-    """
+    """The approval sentence: the code's first line, not a JSON dump."""
+    # ``exec``-tier prompts must show the decision-relevant argument, and for a
+    # REPL that is the code itself. Only the first line fits a prompt; the
+    # rest is in the transcript the reviewer already has open.
     code = args.get("code")
     if not isinstance(code, str) or not code.strip():
         return ""

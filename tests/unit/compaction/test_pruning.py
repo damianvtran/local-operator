@@ -1428,7 +1428,7 @@ def test_stale_flush_ceilings_for_route_high_discount_vs_legacy_defaults():
         STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_TEXT_BYTES,
         STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_REQUEST_IMAGES,
     )
-    assert large_expected == (180, 512_000, 200)
+    assert large_expected == (110, 512_000, 125)
 
     # Verified >=10x cache discount + >=1M window -> (180, 512_000, 200).
     assert (
@@ -1896,7 +1896,7 @@ def test_economic_and_tool_read_constants_exported_across_compaction_surface():
         "STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS": 8.0,
         "STALE_FLUSH_ECONOMIC_LARGE_WINDOW_MAX_BREAKEVEN_TURNS": 10.0,
         "STALE_FLUSH_ECONOMIC_MAX_REWRITE_TOKENS": 32_000,
-        "STALE_TOOL_READ_IMAGES_TRIGGER": 12,
+        "STALE_TOOL_READ_IMAGES_TRIGGER": 8,
         "STALE_TOOL_READ_IMAGES_KEEP": 2,
     }
     for name, value in expected.items():

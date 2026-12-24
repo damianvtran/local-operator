@@ -503,7 +503,7 @@ def test_1b_eval_show_image_jpeg_compression_high_dpi_and_invariants() -> None:
 
     portrait_1462 = _make_photo_png(1034, 1462)
     portrait_2339 = _make_photo_png(1654, 2339)
-    landscape_crop = _make_photo_png(1280, 720)
+    landscape_crop = _make_photo_png(800, 450)
     hi_explicit = _make_photo_png(1800, 1200)
     blocks_dpi, _ = _process_eval_images(
         [
