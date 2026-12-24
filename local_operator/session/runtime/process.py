@@ -1173,6 +1173,25 @@ def _keep_alive_victim(runtime: object, cap: int) -> bool:
     return own_pid not in {pid for _stamp, pid in candidates[:cap]}
 
 
+async def _keep_alive_victim_off_loop(runtime: object, cap: int) -> bool:
+    """Run the keep-alive LRU scan without holding the serving loop.
+
+    ``_keep_alive_victim`` reads and JSON-parses every ``run/mobile/*.json``
+    record, classifies each with a liveness probe, and on a quiet/stale record
+    can run a batched ``ps`` fork. The audit measured 3.4 ms CPU and 11.7 ms
+    median / 79 ms p95 wall per scan on a 29-record run dir (and the tree's own
+    loaded-host measurement was 119.6 ms) — synchronously inside the reaper
+    coroutine every 5 s per warming runtime. That pause delays this runtime's
+    heartbeat, RPC answers and stream frames for the whole scan.
+
+    The scan is filesystem/process inspection only and mutates nothing
+    (``reap=False``); move it to the default executor, like the other blocking
+    reads in this file. ``_keep_alive_victim`` stays synchronous for its direct
+    callers and tests.
+    """
+    return await asyncio.to_thread(_keep_alive_victim, runtime, cap)
+
+
 def _drain_window_s(base_s: float, runtime: object) -> tuple[float, int]:
     """``(window_seconds, lru_cap)`` for a drain that is about to start.
 
@@ -2328,7 +2347,7 @@ async def _reap_until_stopped(handle: object, runtime: object, stop: asyncio.Eve
                 next_lru_check = time.monotonic() + KEEP_ALIVE_SCAN_S if lru_cap > 0 else None
             if next_lru_check is not None and time.monotonic() >= next_lru_check:
                 next_lru_check = time.monotonic() + KEEP_ALIVE_SCAN_S
-                if _keep_alive_victim(runtime, lru_cap):
+                if await _keep_alive_victim_off_loop(runtime, lru_cap):
                     # NOT A FAILURE AND NOT A DEADLINE: the machine has ``lru_cap``
                     # runtimes that acquired their claim more recently, so this window
                     # is the one to give up. The exit that follows is the ordinary

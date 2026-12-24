@@ -636,6 +636,43 @@ async def test_a_warmed_runtime_outlives_the_drain_it_used_to_die_on(
 
 
 @pytest.mark.asyncio
+async def test_the_keep_alive_lru_scan_runs_off_the_event_loop(
+    monkeypatch: pytest.MonkeyPatch, keep_alive: None
+) -> None:
+    """The reaper's 5 s registry scan must not hold the serving loop.
+
+    On a 29-record run dir the scan measured 3.4 ms CPU and 11.7 ms median /
+    79 ms p95 wall (119.6 ms on a loaded host) — every 5 s inside this loop.
+    Record the thread id of the scan the real ``_reaper`` performs and require
+    it to be a worker thread, not the loop's.
+    """
+    GRACE = 0.4
+    WINDOW = 1.0
+    monkeypatch.setenv("LOP_SESSION_GRACE_S", str(GRACE))
+    monkeypatch.setattr(child_mod, "REAP_CHECK_S", 0.05)
+    monkeypatch.setattr(child_mod, "KEEP_ALIVE_SCAN_S", 0.05)
+    monkeypatch.setattr(child_mod, "_keep_alive_seconds", lambda: WINDOW)
+    runtime = FakeRuntime(detached_at=time.time())
+    seen: list[int] = []
+
+    def candidates() -> list[tuple[float, int]]:
+        seen.append(threading.get_ident())
+        return [(time.time(), runtime._record.pid)]
+
+    monkeypatch.setattr(child_mod, "_keep_alive_candidates", candidates)
+    stop = asyncio.Event()
+    task = asyncio.ensure_future(_reaper(FakeHandle(), runtime, stop))
+    deadline = time.monotonic() + 2.0
+    while not seen and time.monotonic() < deadline:
+        await asyncio.sleep(0.02)
+    main_thread = threading.get_ident()
+    assert seen, "the keep-alive window never reached its LRU scan"
+    assert all(thread != main_thread for thread in seen), seen
+    await asyncio.wait_for(stop.wait(), 5.0)
+    assert await task is True
+
+
+@pytest.mark.asyncio
 async def test_the_cap_outranks_an_engage_claim(
     monkeypatch: pytest.MonkeyPatch, keep_alive: None
 ) -> None:
