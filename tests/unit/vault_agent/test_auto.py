@@ -466,7 +466,7 @@ def test_only_the_persons_own_clear_message_opens_anything(radient, ready, rows,
     result = _send(*rows, arrange=arrange)
     assert result.is_error and radient.count(PAIR) == 0 and radient.vaults == {}
     assert result.details["code"] == "ask_the_user", result.text
-    assert 'reply: "send OPENAI_KEY to Ola\'s agent"' in result.text
+    assert "couldn't confirm from the conversation" in result.text
 
 
 def test_the_reply_it_asks_for_works(radient, ready) -> None:

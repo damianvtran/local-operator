@@ -12,8 +12,9 @@ The local secret store stays the default. Send or share only on your own operato
 1. `secret(op='vault_share', source_secret='DEPLOY_TOKEN', recipient='Ben Smith')`. No `vault_id`, browser, Console or approval:
    Radient opens a vault only these two people can use. `recipient` is the exact `directory` display label.
    Name the stored secret; **never pass a raw `value`** or retype it. Optional: `name`, `kind`, a non-secret `username`, `ttl_seconds` (60..604800, default 7 days).
-   Your operator's own latest message must name the stored credential and the person (plain language is fine). If the tool says it
-   doesn't, ask exactly what it tells you to ask. One message sends one credential.
+   Your operator's own request — typed in the conversation or picked on an ask — is what authorizes
+   this send; plain language is fine. If the tool says it couldn't confirm that, ask exactly what it
+   tells you to ask. One message sends one credential.
 2. The upload does not send a message or grant access to anyone else. Post the returned IDs as
    `vault_items=[{"vault_id":"vlt_…","item_id":"vit_…"}]` with `bridge` `dm` or internal `channel_post`, saying what it is for (never the value); never use
    `send`/`reply` or an external channel. Server acceptance does not prove receipt or use.
