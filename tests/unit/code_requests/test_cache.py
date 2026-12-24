@@ -6,6 +6,7 @@ import json
 import os
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -44,11 +45,95 @@ def test_entry_round_trips_memory_and_disk(tmp_path: Path) -> None:
     read = cache.read_entry(tmp_path, REF)
     assert read is not None and read["pieces"]["summary"]["title"] == "t"
     assert read["schema"] == cache.ENTRY_SCHEMA
-    # A memory hit survives deleting the disk copy; the disk hit repopulates
-    # memory after a restart (simulated by clearing the memory layer).
+    # The memory copy is only a memo of the disk file: clearing memory (a
+    # restart) makes the next read go to disk, which repopulates memory, and
+    # drop_entry clears both tiers.
     cache._reset_for_tests()
     assert cache.read_entry(tmp_path, REF) is not None
     cache.drop_entry(tmp_path, REF)
+    assert cache.read_entry(tmp_path, REF) is None
+
+
+def _state_entry(state: str) -> dict[str, Any]:
+    return {"key": REF.key, "pieces": {"summary": {"title": "t", "raw_state": state}}}
+
+
+def _summary_state(tmp_path: Path) -> str | None:
+    read = cache.read_entry(tmp_path, REF)
+    assert read is not None
+    return read["pieces"]["summary"]["raw_state"]
+
+
+def _disk_payload(state: str, **extra: Any) -> str:
+    return json.dumps(
+        {
+            "schema": cache.ENTRY_SCHEMA,
+            "key": REF.key,
+            "pieces": {"summary": {"title": "t", "raw_state": state, **extra}},
+        }
+    )
+
+
+def test_sibling_atomic_replace_invalidates_the_memory_copy(tmp_path: Path) -> None:
+    # The desktop backend and a session runtime share this cache dir: a memory
+    # hit must never shadow a sibling process's newer disk entry (an MR that was
+    # memoized as closed while merging, then merged by the runtime).
+    path = cache.entry_path(tmp_path, host=REF.host, project=REF.project, number=REF.number)
+    assert cache.write_entry(tmp_path, _state_entry("closed"), ref=REF)
+    assert _summary_state(tmp_path) == "closed"
+
+    # A sibling process's atomic write: temp file in the same dir + os.replace.
+    sibling = path.with_name(path.name + ".sibling.tmp")
+    sibling.write_text(_disk_payload("merged"), encoding="utf-8")
+    os.replace(sibling, path)
+    assert _summary_state(tmp_path) == "merged"
+
+
+def test_sibling_removal_invalidates_the_memory_copy(tmp_path: Path) -> None:
+    path = cache.entry_path(tmp_path, host=REF.host, project=REF.project, number=REF.number)
+    assert cache.write_entry(tmp_path, _state_entry("open"), ref=REF)
+    assert cache.read_entry(tmp_path, REF) is not None
+    path.unlink()
+    assert cache.read_entry(tmp_path, REF) is None
+
+
+def test_in_place_rewrite_same_inode_is_detected(tmp_path: Path) -> None:
+    # A plain (non-atomic) rewrite keeps the inode; the size/mtime change must
+    # still invalidate the memoized copy.
+    path = cache.entry_path(tmp_path, host=REF.host, project=REF.project, number=REF.number)
+    assert cache.write_entry(tmp_path, _state_entry("closed"), ref=REF)
+    inode = path.stat().st_ino
+    assert _summary_state(tmp_path) == "closed"
+    path.write_text(_disk_payload("merged", note="rewritten in place"), encoding="utf-8")
+    assert path.stat().st_ino == inode
+    assert _summary_state(tmp_path) == "merged"
+
+
+def test_warm_unchanged_hit_is_served_from_memory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert cache.write_entry(tmp_path, _state_entry("open"), ref=REF)
+    reads = 0
+    real_read_json = cache._read_json
+
+    def counting_read_json(path: Path) -> dict[str, Any] | None:
+        nonlocal reads
+        reads += 1
+        return real_read_json(path)
+
+    monkeypatch.setattr(cache, "_read_json", counting_read_json)
+    assert _summary_state(tmp_path) == "open"
+    assert _summary_state(tmp_path) == "open"
+    assert reads == 0
+
+
+def test_failed_write_leaves_no_servable_memory_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cache, "_write_text", lambda path, text: False)
+    assert cache.write_entry(tmp_path, _state_entry("open"), ref=REF) is False
+    # Nothing landed on disk, so there is no disk identity to validate the
+    # memory copy against: disk decides, and disk has nothing.
     assert cache.read_entry(tmp_path, REF) is None
 
 

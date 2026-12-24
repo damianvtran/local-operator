@@ -209,9 +209,18 @@ class GitLabAdapter:
             # Only reachable for a stored entry with no summary (a partial
             # fetch); the route renders link-only rows for those, never a state.
             return "open"
-        if str(summary.get("raw_state") or "") == "merged" or summary.get("merged"):
+        raw_state = str(summary.get("raw_state") or "")
+        # ``merged_at`` is a second witness to the merged state: a fetch can
+        # land after the merge stamp is set but before the state word flips.
+        if raw_state == "merged" or summary.get("merged") or summary.get("merged_at"):
             return "merged"
-        if str(summary.get("raw_state") or "opened") in ("closed", "locked"):
+        # ``locked`` is NOT closed: GitLab sets it for the duration of
+        # ``MergeService#execute`` (``merge_request.in_locked_state``:
+        # ``lock_mr`` opened -> locked, success -> ``mark_as_merged`` -> merged,
+        # failure -> ``unlock_mr``), and the docs call it "short-lived and
+        # transitional". Mapping it to closed painted a Closed chip on MRs that
+        # were mid-merge; it falls through to the open/draft precedence below.
+        if raw_state == "closed":
             return "closed"
         if summary.get("draft"):
             return "draft"
