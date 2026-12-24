@@ -574,9 +574,9 @@ READ_LINE_CAP = 2000
 #: spill handle, because spilling a copy of a file that is already on disk
 #: would double the bytes for nothing.
 READ_OUTPUT_LIMIT_CHARS = TOOL_OUTPUT_LIMIT_CHARS
-#: Char budget for a ``read`` WITH an explicit ``range`` (8 KiB). Halves
-#: standing per-turn replay bloat from multi-page dump pagination while fitting
-#: comfortably inside ``READ_REPLAY_BOUND_CHARS``.
+#: Char budget for a ``read`` WITH an explicit ``range`` (16 KiB). Sized to
+#: return an explicit ranged slice or rich-document page whole while staying
+#: inside ``READ_REPLAY_BOUND_CHARS``.
 READ_RANGE_OUTPUT_LIMIT_CHARS = 16 * 1024
 
 #: Char budget for an internal-URL read (``skill://``, ``guide://``, ``mcp://``)
