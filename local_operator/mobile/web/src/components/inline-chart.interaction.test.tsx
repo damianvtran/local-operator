@@ -448,3 +448,92 @@ describe("inline chart remediation round 1", () => {
 		expect(also.className).toContain("py-[5px]");
 	});
 });
+
+describe("inline chart highlight emphasis", () => {
+	it("emphasises a highlighted bar with ink and a bold label, dimming the rest", () => {
+		const { container } = show({ type: "bar", title: "Revenue", unit: "USD", data: [["Q1", 10], ["Q2", 20], ["Q3", 30]], highlight: ["Q2"] });
+		const plot = container.querySelector('[data-inline-plot="bar"]')!;
+		const bars = [...plot.querySelectorAll("path")];
+		const marked = bars.filter((bar) => bar.hasAttribute("data-highlighted"));
+		expect(marked).toHaveLength(1);
+		expect(marked[0].getAttribute("class")).toContain("fill-ink");
+		expect(marked[0].getAttribute("class")).not.toContain("fill-chart-1");
+		expect(bars.filter((bar) => bar.getAttribute("class")?.includes("opacity-35"))).toHaveLength(2);
+		const label = plot.querySelector('[data-x-label="1"]')!;
+		expect(label.getAttribute("data-highlighted")).toBe("");
+		expect(label.getAttribute("class")).toContain("font-semibold");
+		expect(plot.querySelector('[data-x-label="0"]')!.getAttribute("class")).not.toContain("font-semibold");
+	});
+
+	it("marks highlighted rows in the Chart data disclosure and names them for screen readers", () => {
+		const { container } = show({ type: "bar", title: "Revenue", unit: "USD", data: [["Q1", 10], ["Q2", 20], ["Q3", 30]], highlight: ["Q2"] });
+		fireEvent.click(screen.getByRole("button", { name: "Chart data" }));
+		const table = screen.getByRole("table", { name: "Revenue" });
+		expect(table.querySelector("caption")?.textContent).toBe("Q2");
+		const row = within(table).getByRole("rowheader", { name: "Q2" }).closest("tr")!;
+		expect(row.getAttribute("data-highlighted")).toBe("");
+		expect(row.className).toContain("font-semibold");
+		expect(within(table).getByRole("rowheader", { name: "Q1" }).closest("tr")!.hasAttribute("data-highlighted")).toBe(false);
+		// The hidden table still describes the chart; highlighted rows are named in it.
+		const chart = screen.getByRole("group", { name: "Revenue" });
+		const described = document.getElementById(chart.getAttribute("aria-describedby")!)!;
+		expect(described.textContent).toContain("Q2");
+		void container;
+	});
+
+	it("leaves charts without highlight unchanged", () => {
+		const { container } = show({ type: "bar", title: "Plain", data: [["A", 1], ["B", 2]] });
+		expect(container.querySelector("[data-highlighted]")).toBeNull();
+		expect([...container.querySelectorAll('[data-inline-plot="bar"] path')].some((bar) => bar.getAttribute("class")?.includes("opacity-35"))).toBe(false);
+		fireEvent.click(screen.getByRole("button", { name: "Chart data" }));
+		const table = screen.getByRole("table", { name: "Plain" });
+		expect(table.querySelector("caption")).toBeNull();
+		expect(table.querySelector("[data-highlighted]")).toBeNull();
+	});
+
+	it("emphasises a highlighted series and its legend label", () => {
+		const { container } = show({ type: "series", title: "Mix", mode: "grouped", unit: "h", labels: ["Mon", "Tue"],
+			series: [{ label: "Build", values: [3, 4] }, { label: "Test", values: [1, 2] }], highlightSeries: ["Test"] });
+		const plot = container.querySelector('[data-inline-plot="grouped"]')!;
+		const bars = [...plot.querySelectorAll("path")];
+		expect(bars).toHaveLength(4);
+		const marked = bars.filter((bar) => bar.hasAttribute("data-highlighted"));
+		expect(marked).toHaveLength(2);
+		expect(marked.every((bar) => bar.getAttribute("class")?.includes("fill-ink"))).toBe(true);
+		expect(bars.filter((bar) => bar.getAttribute("class")?.includes("opacity-35"))).toHaveLength(2);
+		expect(screen.getByText("Test").parentElement!.getAttribute("class")).toContain("font-semibold");
+		fireEvent.click(screen.getByRole("button", { name: "Chart data" }));
+		const table = screen.getByRole("table", { name: "Mix" });
+		const column = within(table).getByRole("columnheader", { name: "Test (h)" });
+		expect(column.getAttribute("data-highlighted")).toBe("");
+		expect(column.getAttribute("class")).toContain("font-semibold");
+	});
+
+	it("emphasises scatter points, heatmap rows and donut slices", () => {
+		const scatter = show({ type: "scatter", title: "Cloud", xLabel: "X", yLabel: "Y", data: [[1, 2], [3, 4]], highlight: [[3, 4]] });
+		const dots = [...scatter.container.querySelectorAll('[data-inline-plot="scatter"] circle')];
+		expect(dots.filter((dot) => dot.hasAttribute("data-highlighted"))).toHaveLength(1);
+		expect(dots.find((dot) => dot.hasAttribute("data-highlighted"))!.getAttribute("class")).toContain("fill-ink");
+		cleanup();
+
+		const heat = show({ type: "heatmap", title: "Hourly", columns: ["Mon", "Tue"], rowLabels: ["Night", "Day"], rows: [[1, 2], [3, 4]], highlight: ["Day"] });
+		const cells = [...heat.container.querySelectorAll('[data-inline-plot="heatmap"] rect')];
+		const markedCells = cells.filter((cell) => cell.hasAttribute("data-highlighted"));
+		expect(markedCells).toHaveLength(2);
+		expect(markedCells.every((cell) => cell.getAttribute("class")?.includes("stroke-ink"))).toBe(true);
+		const rowLabel = [...heat.container.querySelectorAll('[data-inline-plot="heatmap"] text')].find((node) => node.textContent === "Day")!;
+		expect(rowLabel.getAttribute("class")).toContain("font-semibold");
+		expect(rowLabel.getAttribute("data-highlighted")).toBe("");
+		cleanup();
+
+		const pie = show({ type: "pie", title: "Share", data: [["A", 700], ["B", 296], ["C", 4]], highlight: ["B"] });
+		const slices = [...pie.container.querySelectorAll('[data-inline-plot="pie"] path')];
+		const markedSlice = slices.filter((slice) => slice.hasAttribute("data-highlighted"));
+		expect(markedSlice).toHaveLength(1);
+		expect(markedSlice[0].getAttribute("class")).toContain("fill-ink");
+		const legend = pie.container.querySelector('[data-pie-legend="1"]')!;
+		expect(legend.hasAttribute("data-highlighted")).toBe(true);
+		expect(legend.textContent).toContain("B");
+		expect(legend.querySelector("bdi")!.parentElement!.getAttribute("class")).toContain("font-semibold");
+	});
+});

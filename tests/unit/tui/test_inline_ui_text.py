@@ -643,3 +643,89 @@ def test_terminal_inline_ui_overlay_never_duplicates_provider_login_guidance() -
     rendered_mixed = terminal_inline_ui_overlay(basis, "m1", mixed)
     assert rendered_mixed.count(guidance) == 1
     assert "Sibling" in rendered_mixed
+
+
+def test_terminal_bolds_highlighted_bar_label_and_scatter_points() -> None:
+    highlighted = terminal_inline_ui(
+        _widget("bar", data=[["Early", 8], ["Late", 3]], highlight=["Late"]),
+        streaming=False,
+    )
+    assert "| **Late** | 3 |" in highlighted
+    assert "| Early | 8 |" in highlighted
+    plain = terminal_inline_ui(_widget("bar", data=[["Early", 8], ["Late", 3]]), streaming=False)
+    assert "**Late**" not in plain
+
+    scatter = terminal_inline_ui(
+        _widget(
+            "scatter",
+            xLabel="Hours",
+            yLabel="Items",
+            data=[[1, 2], [3, 4]],
+            highlight=[[1, 2]],
+        ),
+        streaming=False,
+    )
+    assert scatter.rstrip("\n").endswith("Highlighted: (1, 2)")
+    assert (
+        terminal_inline_ui(
+            _widget("scatter", xLabel="Hours", yLabel="Items", data=[[1, 2]]), streaming=False
+        ).count("Highlighted:")
+        == 0
+    )
+
+
+def test_terminal_bolds_highlighted_series_label_and_series_header() -> None:
+    source = _widget(
+        "series",
+        mode="grouped",
+        labels=["A", "B"],
+        series=[{"label": "S1", "values": [1, 2]}, {"label": "S2", "values": [3, 4]}],
+        highlight=["B"],
+        highlightSeries=["S2"],
+    )
+    rendered = terminal_inline_ui(source, streaming=False)
+    assert "| **B** | 2 | 4 |" in rendered
+    assert "| x | S1 | **S2** |" in rendered
+    plain = terminal_inline_ui(
+        _widget(
+            "series",
+            mode="grouped",
+            labels=["A", "B"],
+            series=[{"label": "S1", "values": [1, 2]}, {"label": "S2", "values": [3, 4]}],
+        ),
+        streaming=False,
+    )
+    assert "**B**" not in plain and "**S2**" not in plain
+
+
+def test_highlight_label_markup_is_escaped() -> None:
+    source = _widget("bar", data=[["a*b|c", 1]], highlight=["a*b|c"])
+    rendered = terminal_inline_ui(source, streaming=False)
+    assert "**a&#42;b&#124;c**" in rendered
+
+
+def test_highlight_validation_rejects_bad_shapes_and_keeps_near_misses() -> None:
+    assert (
+        _decode(json.dumps({"type": "bar", "title": "T", "data": [["A", 1]], "highlight": []}))
+        is None
+    )
+    assert (
+        _decode(json.dumps({"type": "bar", "title": "T", "data": [["A", 1]], "highlight": "A"}))
+        is None
+    )
+    kept = _decode(
+        json.dumps({"type": "bar", "title": "T", "data": [["A", 1]], "highlight": ["Z"]})
+    )
+    assert kept is not None and kept["payload"]["highlight"] == ["Z"]
+    table = _decode(
+        json.dumps(
+            {
+                "type": "table",
+                "title": "T",
+                "columns": ["A"],
+                "rows": [["x"]],
+                "highlight": ["A"],
+            }
+        )
+    )
+    assert table is not None and "highlight" not in table["payload"]

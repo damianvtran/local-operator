@@ -2362,14 +2362,17 @@ def _inline_ui_hint_tokens(request: ChatRequest) -> int:
     return (len(hint) + 3) // 4 if hint is not None else 0
 
 
-def _fold_radient_inline_ui_hint(messages: list[dict[str, Any]], hint: str) -> None:
-    """Fold ``hint`` into the leading system message for Radient Chat Completions.
+def _fold_chat_inline_ui_hint(messages: list[dict[str, Any]], hint: str) -> None:
+    """Fold ``hint`` into the leading system message for Chat Completions.
 
-    Preserves strict ``system -> user`` role alternation (no trailing user row,
-    no mid-thread developer role) and leaves ``cache_control`` markers on
-    earlier cached system blocks intact. Combined with
-    :func:`inline_ui_hint_binds_head`, the system prefix stays byte-stable
-    across turns for upstream Anthropic prompt caching and signed thinking.
+    Any OpenAI-compatible Chat Completions gateway may serve a strict chat
+    template (Mistral Instruct and friends reject an extra user row after the
+    ordinary user turn), so the discovery hint rides the last leading system
+    message instead of a tail row. Preserves strict ``system -> user`` role
+    alternation (no trailing user row, no mid-thread developer role) and
+    leaves ``cache_control`` markers on earlier cached system blocks intact.
+    Combined with :func:`inline_ui_hint_binds_head`, the system prefix stays
+    byte-stable across turns for upstream prompt caching and signed thinking.
     """
     last_system_idx = -1
     for idx, entry in enumerate(messages):
@@ -2415,6 +2418,12 @@ def inline_ui_hint_binds_head(model: ModelSpec) -> bool:
       the hint into the initial system message so strict chat templates keep
       ``["system", "user", ...]`` alternation and upstream prompt caches and
       Anthropic signed thinking stay byte-stable across turns.
+    - Every other chat-completions provider (registered wire
+      ``"openai-compat"``, except ``openai`` whose chat-vs-responses mode is
+      resolved from settings elsewhere): ``OpenAICompatClient._build_body``
+      folds the hint into the leading system message, so the system prefix is
+      part of every request's cached head and must stay byte-stable across
+      turns — the session latches it per conversation.
 
     The session therefore latches the hint per conversation for these models
     (``Session._inline_ui_head_hint``). Bedrock Converse never encodes the hint
@@ -2429,6 +2438,11 @@ def inline_ui_hint_binds_head(model: ModelSpec) -> bool:
 
     definition = get_provider_definition(model.provider)
     wire = definition.wire if definition is not None else None
+    if wire == "openai-compat":
+        # OpenAI is excluded: whether it uses Chat Completions or Responses is
+        # decided from settings by the caller, and Responses keeps its own
+        # placement rules.
+        return model.provider != "openai"
     return is_anthropic_messages_wire(wire) and thinking_binds_prefix(model)
 
 
@@ -4953,16 +4967,13 @@ class OpenAICompatClient:
         )
         chat_document_budget = document_budget_for_request(chat_document_form, request)
         messages = self._system_messages(request)
-        # Radient routes over Chat Completions; folding the latched inline-UI
-        # discovery hint into the leading system block preserves strict
-        # ``system -> user`` alternation and leaves existing ``cache_control``
-        # markers on earlier system blocks untouched. Non-Radient Chat
-        # Completions gateways keep their wire body unchanged.
-        radient_inline_ui = (
-            request.model.provider == "radient" and request.inline_ui_hint is not None
-        )
-        if radient_inline_ui and request.inline_ui_hint is not None:
-            _fold_radient_inline_ui_hint(messages, request.inline_ui_hint)
+        # Folding the latched inline-UI discovery hint into the leading system
+        # block preserves strict ``system -> user`` alternation (compatible
+        # chat templates can reject another user row) and leaves existing
+        # ``cache_control`` markers on earlier system blocks untouched.
+        chat_inline_ui = request.inline_ui_hint is not None
+        if chat_inline_ui and request.inline_ui_hint is not None:
+            _fold_chat_inline_ui_hint(messages, request.inline_ui_hint)
         wire_messages = request.wire_messages()
         renderable_messages = _without_unrenderable_tool_calls(wire_messages)
 
@@ -5172,7 +5183,7 @@ class OpenAICompatClient:
             extra_native_tokens=echo_turns * reasoning_echo_placeholder_tokens()
             + google_boundary_tokens
             + (_continuation_tokens() if relay_continuation else 0)
-            + (_inline_ui_hint_tokens(request) if radient_inline_ui else 0),
+            + (_inline_ui_hint_tokens(request) if chat_inline_ui else 0),
         )
         if direct_deepseek:
             messages = _deepseek_tool_images(messages)
@@ -6057,11 +6068,7 @@ class OpenAICompatClient:
                 if response.status_code >= 400:
                     await response.aread()
                     raise_for_status(response, provider=request.model.provider)
-                record_inline_ui_wire_receipt(
-                    1
-                    if (request.model.provider == "radient" and request.inline_ui_hint is not None)
-                    else None
-                )
+                record_inline_ui_wire_receipt(1 if request.inline_ui_hint is not None else None)
                 if is_radient_provider:
                     if response.status_code != 200:
                         meta_header_invalid = True

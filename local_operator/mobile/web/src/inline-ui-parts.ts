@@ -5,6 +5,7 @@ export type CategoryChart = {
 	title: string;
 	unit?: string;
 	data: [string, number][];
+	highlight?: string[];
 };
 type Table = {
 	type: "table";
@@ -18,6 +19,7 @@ export type Scatter = {
 	xLabel: string;
 	yLabel: string;
 	data: [number, number][];
+	highlight?: [number, number][];
 };
 export type Heatmap = {
 	type: "heatmap";
@@ -26,6 +28,7 @@ export type Heatmap = {
 	columns: string[];
 	rowLabels: string[];
 	rows: (number | null)[][];
+	highlight?: string[];
 };
 type Spreadsheet = {
 	type: "spreadsheet";
@@ -84,6 +87,19 @@ const desktopTargets = new Set([
 ]);
 const closed = (obj: Record<string, unknown>, keys: string[]) => Object.keys(obj).every(key => keys.includes(key));
 const shortLabel = (value: unknown): value is string => isLabel(value) && value.length <= 64;
+// Mirror the core's closed `highlight` schema: 1..8 exact data labels (or
+// numeric scatter pairs), 1..4 highlighted series labels. Anything outside
+// the shape rejects the whole widget rather than painting a partial emphasis.
+const MAX_HIGHLIGHT = 8;
+// Core `_highlight_labels` reuses `_label` (non-blank, ≤256 UTF-16 units), not
+// the 64-char short-label cap: mirroring it keeps every accepted payload from
+// being dropped on the phone.
+const highlightLabels = (value: unknown): value is string[] =>
+	Array.isArray(value) && value.length >= 1 && value.length <= MAX_HIGHLIGHT && value.every(isLabel);
+const highlightPairs = (value: unknown): value is [number, number][] =>
+	Array.isArray(value) && value.length >= 1 && value.length <= MAX_HIGHLIGHT &&
+	value.every((pair): pair is [number, number] =>
+		Array.isArray(pair) && pair.length === 2 && pair.every(isNumber));
 const shortcutChord = (value: unknown): value is string =>
 	shortLabel(value) && /^[A-Za-z0-9]+(?:\+[A-Za-z0-9]+)*$/.test(value.trim());
 
@@ -162,7 +178,7 @@ function plainReply(value: unknown): boolean {
 function decodePayload(value: unknown): InlineUi | null {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return null;
 	const record = value as Record<string, unknown>;
-	const { type, title, unit, data, columns, rows, rowLabels, xLabel, yLabel } =
+	const { type, title, unit, data, columns, rows, rowLabels, xLabel, yLabel, highlight } =
 		record;
 	if (type === "series") return decodeInlineSeries(record);
 	if (type === "actions" || type === "preferences") return decodeReply(record);
@@ -187,12 +203,16 @@ function decodePayload(value: unknown): InlineUi | null {
 					isNumber(point[1]) &&
 					(type !== "pie" || point[1] > 0) &&
 					(type !== "histogram" || point[1] >= 0),
-			)
+			) ||
+			(highlight !== undefined && !highlightLabels(highlight))
 		)
 			return null;
-		return unit === undefined
-			? { type, title, data }
-			: { type, title, unit, data };
+		return {
+			type, title,
+			...(unit === undefined ? {} : { unit }),
+			data,
+			...(highlight === undefined ? {} : { highlight }),
+		};
 	}
 	if (type === "scatter") {
 		if (
@@ -204,10 +224,11 @@ function decodePayload(value: unknown): InlineUi | null {
 			!data.every(
 				(point): point is [number, number] =>
 					Array.isArray(point) && point.length === 2 && point.every(isNumber),
-			)
+			) ||
+			(highlight !== undefined && !highlightPairs(highlight))
 		)
 			return null;
-		return { type, title, xLabel, yLabel, data };
+		return { type, title, xLabel, yLabel, data, ...(highlight === undefined ? {} : { highlight }) };
 	}
 	if (type === "table" || type === "spreadsheet" || type === "heatmap") {
 		if (
@@ -228,12 +249,16 @@ function decodePayload(value: unknown): InlineUi | null {
 				!rowLabels.every(isLabel) ||
 				!rows.every((row): row is (number | null)[] =>
 					row.every((cell: unknown) => cell === null || isNumber(cell)),
-				)
+				) ||
+				(highlight !== undefined && !highlightLabels(highlight))
 			)
 				return null;
-			return unit === undefined
-				? { type, title, columns, rowLabels, rows }
-				: { type, title, unit, columns, rowLabels, rows };
+			return {
+				type, title,
+				...(unit === undefined ? {} : { unit }),
+				columns, rowLabels, rows,
+				...(highlight === undefined ? {} : { highlight }),
+			};
 		}
 		const isValue = (cell: unknown): cell is string | number =>
 			isText(cell) || isNumber(cell);

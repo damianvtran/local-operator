@@ -21,7 +21,7 @@ import { messageRuntime } from "../store";
 /** Column-major mark address: c = category/slice/column, s = series/row. */
 export type Mark = { c: number; s: number };
 
-export type TipRow = { swatch?: string; label?: string; value: string };
+export type TipRow = { swatch?: string; label?: string; value: string; highlight?: boolean };
 export type Tip = { heading?: string; rows: TipRow[]; notes?: string[] };
 
 /**
@@ -38,6 +38,17 @@ export const SWATCH = ["bg-chart-1", "bg-chart-2", "bg-chart-3", "bg-chart-4", "
 /** Pie "Other": ink-dim, deliberately outside the categorical ramp (spec §4). */
 export const OTHER_FILL = "fill-ink-dim";
 export const OTHER_SWATCH = "bg-ink-dim";
+
+/**
+ * Payload `highlight` / `highlightSeries` emphasis. The categorical ramp is a
+ * hue map — chart-1 is the accent in every palette — so an emphasised mark uses
+ * the foreground ink, which is distinct from every slot and high-contrast on the
+ * ground; labels are bolded too, so emphasis never rests on colour alone.
+ */
+export const HIGHLIGHT_FILL = "fill-ink";
+export const HIGHLIGHT_STROKE = "stroke-ink";
+export const HIGHLIGHT_SWATCH = "bg-ink";
+export const HIGHLIGHT_LABEL = "font-semibold";
 
 /** Highlight: everything but the active mark drops to 35% (spec §5). */
 export const dim = (on: boolean) =>
@@ -139,7 +150,9 @@ export type DataTable = {
 	/** Header of the category column (often empty). */
 	corner?: string;
 	columns: string[];
-	rows: { label?: string; cells: string[] }[];
+	/** Optional per-column emphasis (series `highlightSeries`). */
+	highlightColumns?: boolean[];
+	rows: { label?: string; cells: string[]; highlight?: boolean }[];
 };
 
 /**
@@ -176,6 +189,11 @@ export function ChartBlock({ title, table, children }: {
 		const next = node.offsetWidth > node.parentElement.clientWidth + 0.5;
 		setWide((prev) => (prev === next ? prev : next));
 	}, [open, width, table]);
+	// Name the emphasised rows in the description the chart root points at, so a
+	// screen-reader user hears which items a `highlight` payload singled out.
+	const emphasised = table.rows.filter((row) => row.highlight)
+		.map((row) => row.label ?? row.cells.join(", "));
+	const emphasisedText = emphasised.join(", ");
 	return (
 		// 16px margin + the transcript's 8px gap = the 24px block rhythm. No card,
 		// border or fill: the chart sits on the message ground (spec §1), so the
@@ -196,17 +214,21 @@ export function ChartBlock({ title, table, children }: {
 				role: "region", "aria-labelledby": titleId, tabIndex: 0,
 			} : {})}>
 				<table ref={tableRef} aria-labelledby={titleId} className={`${wide ? "w-max min-w-full" : "w-full"} border-collapse text-meta`}>
+					{emphasised.length > 0 && <caption className="sr-only">{emphasisedText}</caption>}
 					<thead className="text-ink-muted">
 						<tr className="h-7">
 							{table.rows.some((row) => row.label !== undefined) && <th scope="col" className="px-2 text-start font-medium wrap-anywhere"><bdi>{table.corner ?? ""}</bdi></th>}
-							{table.columns.map((column, i) => <th key={i} scope="col" className="px-2 text-end font-medium wrap-anywhere"><bdi>{column}</bdi></th>)}
+							{table.columns.map((column, i) => <th key={i} scope="col" data-highlighted={table.highlightColumns?.[i] ? "" : undefined}
+								className={`px-2 text-end wrap-anywhere ${table.highlightColumns?.[i] ? "font-semibold text-ink" : "font-medium"}`}><bdi>{column}</bdi></th>)}
 						</tr>
 					</thead>
 					<tbody>
 						{table.rows.map((row, i) => (
-							<tr key={i} className="h-7 border-t border-hairline">
-								{row.label !== undefined && <th scope="row" className="px-2 text-start font-normal text-ink-muted wrap-anywhere"><bdi>{row.label}</bdi></th>}
-								{row.cells.map((cell, j) => <td key={j} className="px-2 text-end tabular-nums whitespace-nowrap"><bdi>{cell}</bdi></td>)}
+							<tr key={i} data-highlighted={row.highlight ? "" : undefined}
+								className={`h-7 border-t border-hairline ${row.highlight ? "font-semibold" : ""}`}>
+								{row.label !== undefined && <th scope="row" className={`px-2 text-start wrap-anywhere ${row.highlight ? "font-semibold text-ink" : "font-normal text-ink-muted"}`}><bdi>{row.label}</bdi></th>}
+								{row.cells.map((cell, j) => <td key={j} data-highlighted={row.highlight ? "" : undefined}
+									className={`px-2 text-end tabular-nums whitespace-nowrap ${row.highlight ? "font-semibold" : ""}`}><bdi>{cell}</bdi></td>)}
 							</tr>
 						))}
 					</tbody>
@@ -219,9 +241,9 @@ export function ChartBlock({ title, table, children }: {
 /** One data row of the tooltip: swatch · label · exact value. */
 function TipLine({ row }: { row: TipRow }) {
 	return (
-		<div className="flex items-center gap-2">
+		<div className="flex items-center gap-2" data-highlighted={row.highlight ? "" : undefined}>
 			{row.swatch && <span aria-hidden="true" className={`size-2 shrink-0 rounded-[2px] ${row.swatch}`} />}
-			{row.label && <span className="min-w-0 truncate text-ink-muted"><bdi>{row.label}</bdi></span>}
+			{row.label && <span className={`min-w-0 truncate ${row.highlight ? "font-semibold text-ink" : "text-ink-muted"}`}><bdi>{row.label}</bdi></span>}
 			<span className="ms-auto font-semibold whitespace-nowrap text-ink tabular-nums"><bdi>{row.value}</bdi></span>
 		</div>
 	);
@@ -510,20 +532,22 @@ export function HeaderRow({ start, end, children }: { start?: ReactNode; end?: R
 }
 
 /** One interactive legend entry; hovering it highlights its series (spec §5). */
-export function LegendItem({ swatch, stroke, label, dashed, active, onEnter, onLeave }: {
+export function LegendItem({ swatch, stroke, label, dashed, active, highlighted, onEnter, onLeave }: {
 	/** `bg-chart-N` for the square swatch; `stroke-chart-N` for the dashed one.
 	 * Both spelled in full at the call site: the bundle check (and Tailwind's
 	 * scanner) only see literal class names, never `swatch.replace("bg-", …)`. */
 	swatch: string; stroke: string; label: string; dashed?: boolean; active?: boolean;
+	highlighted?: boolean;
 	onEnter: () => void; onLeave: () => void;
 }) {
 	return (
 		<span className={`inline-flex min-w-0 items-center gap-1.5 ${dim(active === false)}`}
+			data-highlighted={highlighted ? "" : undefined}
 			onPointerEnter={onEnter} onPointerLeave={onLeave}>
 			{dashed
 				? <svg aria-hidden="true" width={12} height={2} className="shrink-0 overflow-visible"><line x1={0} x2={12} y1={1} y2={1} strokeWidth={2} strokeDasharray="4 2" className={stroke} /></svg>
 				: <span aria-hidden="true" className={`size-2.5 shrink-0 rounded-[2px] ${swatch}`} />}
-			<span className="truncate text-ink"><bdi>{label}</bdi></span>
+			<span className={`truncate text-ink ${highlighted ? HIGHLIGHT_LABEL : ""}`}><bdi>{label}</bdi></span>
 		</span>
 	);
 }

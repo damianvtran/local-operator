@@ -1,83 +1,60 @@
 ---
 name: inline-ui
-description: Choose an inline chart, scatter plot, heatmap, table, spreadsheet, or interactive action/preference card for an answer. Read for schemas and JSON shapes.
+description: Prefer inline charts, scatter plot and tables for comparisons, benchmarks, options, trends, rankings or data; read for when to use, schemas, JSON shapes and highlighting.
 ---
 
 # Inline UI catalog
 
-Use this only when the current request advertises inline UI. Discovery is automatic for eligible turns in a compatible viewer on Anthropic Messages, Gemini, OpenAI/Codex Responses, and Radient. Other OpenAI-compatible Chat Completions gateways do not advertise widgets because downstream models can require strict chat templates. Amazon Bedrock Converse also uses normal prose so signed reasoning can replay against the same conversation.
+Use only when the request advertises inline UI. Discovery is automatic on Anthropic Messages, Gemini, OpenAI/Codex Responses, OpenAI-compatible Chat Completions gateways (folded into the system message), and Radient. Amazon Bedrock Converse uses prose so signed reasoning can replay.
 
-Choose the view that answers the question, not the most elaborate one. Keep the main finding in normal prose so it survives in viewers without widgets. Use real data only; retain units, use a consistent scale, and label any aggregation. Don't use HTML, executable formulas, or a separate rendering call.
+## When to choose it
 
-Place a single JSON object inside a top-level fenced block tagged `lop-ui`; put the closing backticks on their own line. Use `type` and a nonempty `title` on every component except the closed, titleless `provider-login` schema below. Data components allow at most 32 rows or points and 8 columns; keep labels short. Use a CSV or workbook deliverable for a full dataset or editable spreadsheet, and put a small read-only preview inline. Do not silently truncate data.
+Prefer a compact visual when the answer compares/ranks numbers, models, options, prices or scores (including "is X better than Y", benchmarks, before/after), shows a trend, distribution, composition, correlation or 2-D pattern, or lists multi-row exact values. Use `table`/`spreadsheet` instead of a Markdown table; add a chart beside an exact table when comparison is the point. Keep the finding and key numbers in one or two prose sentences so the answer survives without widgets; skip widgets for one value or unrelated numbers. Use `bar` for discrete comparisons (sorted descending for rankings), `line`/`series` for ordered trends, `pie` only for a few parts of a whole, `scatter` for relationships, `histogram` for distributions, `heatmap` for matrices.
 
-| Choose | Best for | Fields beyond `type` and `title` |
+Never use a widget to replace `ask`; use `ask` for decisions and approvals. `actions` fits lightweight navigation/settings targets, `preferences` preference capture, `computer_setup` enabling Local Operator Computer, `provider-login` connecting a provider; keep suggested actions sparing. Choose the view that answers the question, use real data only, retain units, use a consistent scale, and label aggregations. No HTML, executable formulas, or separate rendering calls.
+
+Place one JSON object in a top-level `lop-ui` fenced block (closing backticks on their own line). `type` and a nonempty `title` are required except for titleless `provider-login`. Data components allow ≤32 rows/points and 8 columns. Use a CSV/workbook deliverable for full datasets or editable spreadsheets with a small inline preview; do not silently truncate.
+
+| Choose | Best for | Fields beyond `type`, `title` |
 | --- | --- | --- |
-| `bar` | Rank or compare discrete categories | `data`: `[label, value]` pairs; optional `unit` |
-| `series` | Compare multiple series across common categories or periods | See modes below |
-| `line` | Trend over an ordered sequence with evenly spaced observations | Same as `bar`; keep records in chronological order |
-| `pie` | Parts of one whole; use a bar for precise comparisons | Same as `bar`, with positive, mutually exclusive parts; use few categories |
-| `scatter` | Relationship, clustering or outliers between two numeric variables | `xLabel`, `yLabel`, `data`: `[x, y]` numeric pairs |
-| `histogram` | Distribution of one numeric variable | Same as `bar`, but use ordered, nonoverlapping, equal-width bin labels and nonnegative counts |
-| `heatmap` | Two-dimensional patterns, such as weekday by hour or a correlation matrix | `columns`, `rowLabels`, `rows`: rectangular numeric matrix, `null` if missing; optional `unit` |
-| `table` | Exact values or mixed details for comparison | `columns`: labels; `rows`: rectangular strings/numbers |
-| `spreadsheet` | A read-only grid preview for tabular data | Like `table`, but `null` for blank cells; formula-like strings are literal text |
-| `actions` | Direct the user to an app section or offer clickable follow-up replies | Optional `description`; `items` (1–8): `{label, description?, target \| prompt}` |
-| `preferences` | Capture structured user preferences or onboarding profile inline | Optional `description`, `submitLabel`; `fields` (1–6): `{id, label, kind, ...}` |
-| `computer_setup` | Let the user enable Local Operator Computer and configure its summon hotkey inline | Optional `description`, `suggestedShortcut` (e.g. `"alt+space"` or `"ctrl+space"`), `ctaLabel` |
-| `provider-login` | Offer one-click connection for a known provider in a capable Desktop viewer | No `title`; exactly `target: {kind, id}` as specified below |
+| `bar` | Rank/compare categories | `data`: `[label, value]` pairs; optional `unit`, `highlight` |
+| `series` | Series across categories/periods | See modes; optional `highlight`, `highlightSeries` |
+| `line` | Ordered evenly spaced trend | Same as `bar`; chronological; optional `highlight` |
+| `pie` | Parts of one whole | Same as `bar`; positive, mutually exclusive; few categories; optional `highlight` |
+| `scatter` | Relationship/clusters/outliers of 2 numbers | `xLabel`, `yLabel`, `data`: `[x, y]`; optional `highlight` |
+| `histogram` | Distribution of one numeric variable | Same as `bar`; ordered, nonoverlapping, equal-width bins, nonnegative counts; optional `highlight` |
+| `heatmap` | 2-D patterns/matrix | `columns`, `rowLabels`, `rows` numeric matrix (`null` missing); optional `unit`, `highlight` |
+| `table` | Exact values/mixed details | `columns`: labels; `rows`: rectangular strings/numbers |
+| `spreadsheet` | Read-only grid preview | Like `table`; `null` blanks; formula-like strings are literal |
+| `actions` | Navigation or clickable replies | Optional `description`; `items` (1–8): `{label, description?, target \| prompt}` |
+| `preferences` | Structured preferences/onboarding | Optional `description`, `submitLabel`; `fields` (1–6): `{id, label, kind, ...}` |
+| `computer_setup` | Enable Computer and set hotkey | Optional `description`, `suggestedShortcut`, `ctaLabel` |
+| `provider-login` | One-click provider connection | No `title`; exactly `target: {kind, id}` |
 
-For `series`, specify `mode`, `labels` (category labels), and `series` (up to four objects, each with a `label` and `values` aligned to `labels`). Add `unit` when applicable. Choose:
+`series` takes `mode`, `labels`, and `series` (1–4 `{label, values}` aligned to labels), optional `unit`. Modes: `grouped` side-by-side; `stacked` totals and contributions (additive, common unit; signs accumulate separately); `percent` changing composition (nonnegative, positive total; normalized per category); `dual` distinct units (`unit` left, `rightUnit` right, each series `axis`: left/right; use both; prefer separate charts if scales could mislead).
 
-- `grouped`: side-by-side comparisons in the same unit.
-- `stacked`: show both total and contributions. Negative and positive contributions accumulate separately. Use only additive measures in a common unit.
-- `percent`: show changing composition. Use nonnegative values with a positive total in every category; values are normalized within each category.
-- `dual`: compare measurements with distinct units (some viewers show an exact, unit-labeled table). Set `unit` for the left axis and `rightUnit` for the right axis; set each series' `axis` to `left` or `right` and use both. Prefer separate charts if relative magnitudes or visual crossings could mislead.
+`actions` items need `label`, optional `description`, and exactly one of `target` (Desktop navigation) or `prompt` (short reply faithful to the label; no hidden instructions). Allowed targets: `agents`, `agent-hub`, `schedules`, `projects`, `browser`, `library`, `notifications`, `team-bridge`, plus settings: `settings:general`, `settings:models`, `settings:integrations`, `settings:imports`, `settings:instructions`, `settings:notifications`, `settings:appearance`, `settings:voice`, `settings:shortcuts`, `settings:account`, `settings:privacy`.
 
-Use one compact card in place of a list of questions. Give context in prose, but don't repeat the questions or ask for information you already have. Let the user answer in the chat composer. A pending choice or draft isn't a reply: wait for the user to send it before acting on it or saving it.
+Use one compact card instead of a list of questions; don't repeat questions or known info; wait for the composer reply before acting. `preferences` fields: unique `id` (≤64 chars), `label`, `kind`: `single`/`multi` (`options` 2–10, optional matching `default`) or `text` (short optional detail; optional `placeholder`, `default`). Don't guess facts or preselect; say if answers go to global memory. `computer_setup` never auto-enables; `suggestedShortcut` is an ASCII chord (`alt+space` macOS, `ctrl+space` Windows/Linux; omit for platform default).
 
-For `actions`, include 1–8 `items`. Every item has a `label`, an optional `description`, and **exactly one** of `target` (Desktop navigation) or `prompt` (a suggested chat reply). Keep `prompt` short and faithful to the visible label, with no hidden instructions or extra commitments. Allowed `target` values are strictly closed:
+`provider-login` connects a known MCP plugin or model provider: keys exactly `type` and `target:{kind, id}`, `kind` `mcp_plugin` or `model_provider`, `id` unpadded lowercase `^[a-z0-9][a-z0-9_-]*$` (≤64 UTF-16 units). No title, description, icon, URL, account, scope, or credentials. Always include prose action `Open Settings → Integrations to log in.` or `Open Settings → Models to log in.` and never put provider ID/name/URL/account in it. Capable Desktop viewers show the card plus prose; old viewers, mobile and TUI keep prose. Rendering/history/replay/filtering never initiate authentication.
 
-- Top-level views: `agents`, `agent-hub`, `schedules`, `projects`, `browser`, `library`, `notifications`, `team-bridge`
-- Settings sections: `settings:general`, `settings:models`, `settings:integrations`, `settings:imports`, `settings:instructions`, `settings:notifications`, `settings:appearance`, `settings:voice`, `settings:shortcuts`, `settings:account`, `settings:privacy`
+## Highlight the subject
 
-For `preferences`, prefer `single` or `multi` with short labels when you can list the options. Don't guess personal facts or preselect preferences. If you'll save answers in global memory for future chats, say so up front. Include 1–6 `fields`, each with a unique `id` (≤64 chars), `label`, and `kind`:
-- `single`: pick one (`options`: 2–10 labels, `default?` matching one option).
-- `multi`: pick any (`options`: 2–10 labels, `default?` array of matching options).
-- `text`: only for a short, optional, open-ended detail (`placeholder?`, `default?`; no `options`).
+Every chart type accepts optional `highlight` (high-contrast ink emphasis + bold label; others stay legible): `bar`/`line`/`pie`/`histogram` exact data labels (e.g. `"highlight":["Kimi K3.2 Flash"]`); `series` exact `labels` plus optional `highlightSeries` naming series labels; `scatter` `[x,y]` pairs matching `data`; `heatmap` exact `rowLabels`. Highlight only the one to three items asked about; omit when nothing is singled out; name them in prose. Terminal output bolds labels and spells out highlighted points.
 
-For `computer_setup`, emit a compact setup card when the user asks how to pop up, enable, or rebind Local Operator Computer so they can turn it on and record a hotkey inline (or dismiss the card) without digging through Settings. All fields beyond `type` and `title` are optional: `description`, `suggestedShortcut` (canonical ASCII chord such as `"alt+space"` on macOS or `"ctrl+space"` on Windows/Linux; omit to default to the host platform's default), and `ctaLabel` (short accent button label, e.g. `"Enable"`). The card never auto-enables on render — the user clicks the button to save.
+## Plugin-defined views
 
-### Provider login
-
-Use `provider-login` only when the user needs to connect a known MCP plugin or model provider. The payload is closed and has no `title`, description, icon, URL, account, scope, or credential fields:
-
-```lop-ui
-{"type":"provider-login","target":{"kind":"mcp_plugin","id":"notion"}}
-```
-
-Top-level keys are exactly `type` and `target`; target keys are exactly `kind` and `id`. `kind` is `mcp_plugin` or `model_provider`. The ID is an unpadded, nonempty lowercase identifier of at most 64 UTF-16 code units matching `^[a-z0-9][a-z0-9_-]*$`. Arrays, extra keys, unknown kinds, padded IDs, URLs, display names, scopes, account data, and credentials are invalid.
-
-Always include the ordinary-prose takeaway and the action the user can take without a card. Projection inserts deterministic noninteractive guidance for every viewer: `Open Settings → Integrations to log in.` for `mcp_plugin`, or `Open Settings → Models to log in.` for `model_provider`. Do not write the provider ID, name, URL, or account into that fallback prose. Capable Desktop viewers see the same text plus the optional card; old viewers, mobile, and TUI retain actionable prose without an interactive card. Provider placements yield to base prose and sibling widgets when space is limited.
-
-Projection, history, replay, remount, and filtering never initiate authentication. Any browser login and logged-in state are handled separately by the Desktop auth adapter after an explicit click.
+Plugins may declare views via manifest `ui_views` (`lo.ui/v1`) or sandboxed MCP App `ui://` resources; matching tool results carry a host-attributed `plugin_ui` payload, so call the plugin tool normally instead of re-typing its data.
 
 Examples:
 
 ```lop-ui
-{"type":"heatmap","title":"Requests by shift","columns":["Early","Late"],"rowLabels":["Mon","Tue"],"rows":[[18,50],[12,null]],"unit":"requests"}
+{"type":"bar","title":"Coding benchmark pass rate","data":[["Kimi K3.2 Flash",82],["Model B",74],["Model C",68]],"unit":"%","highlight":["Kimi K3.2 Flash"]}
 ```
 
 ```lop-ui
-{"type":"actions","title":"What would you like help with?","items":[{"label":"Help me connect my tools","prompt":"Help me connect my tools"},{"label":"Show me how to build a team","prompt":"Show me how to build a team"}]}
+{"type":"computer_setup","title":"Enable Local Operator Computer","description":"Turn on the shortcut to summon the command bar anywhere.","suggestedShortcut":"alt+space","ctaLabel":"Enable"}
 ```
 
-```lop-ui
-{"type":"preferences","title":"How you work","description":"I'll save the preferences you send in global memory for future chats.","submitLabel":"Reply","fields":[{"id":"tasks","label":"What do you often work on?","kind":"multi","options":["Writing","Research","Code","Planning"]},{"id":"style","label":"How much detail do you prefer?","kind":"single","options":["Just the answer","Key points","Step by step"]}]}
-```
-
-```lop-ui
-{"type":"computer_setup","title":"Enable Local Operator Computer","description":"Turn on the global shortcut to summon or dismiss the floating command bar from anywhere.","suggestedShortcut":"alt+space","ctaLabel":"Enable"}
-```
-
-Plot numbers must be finite and within the safe numeric range (absolute value at most 9,007,199,254,740,991). Put larger exact counts or decimals needing extra precision in a table as quoted values. The schema is strictly closed: no custom CSS, arbitrary URLs, extra fields, or unapproved navigation targets. If no component fits, use prose or a file deliverable instead of inventing a type.
+Plot numbers must be finite and within ±9,007,199,254,740,991; put larger exact counts or high-precision decimals in a table as quoted values. The schema is strictly closed: no CSS, arbitrary URLs, extra fields, or unapproved navigation targets. If no component fits, use prose or a file deliverable.
