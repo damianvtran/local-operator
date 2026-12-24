@@ -599,6 +599,17 @@ export type CommandReceipt = {
 	    runtime is booting and the prompt is NOT admitted yet; the reply streams.
 	    See `continuation-command.ts` for what the retry envelope does then. */
 	waking?: boolean;
+	/** What happened to a queued ask's answer (docs/mobile.md "Signed ask
+	    answers"): whether the record carries the operator's consent label
+	    (`surface` is the label recorded; `reason` a wire token such as "ok",
+	    "unsigned", "operator_key_file_only", "session_not_running",
+	    "device_refused"). Absent on every other op and on an older relay; an
+	    absent block can never be read as counted. */
+	answer_proof?: {
+		counted?: boolean;
+		surface?: string;
+		reason?: string;
+	} | null;
 };
 
 export function sendCommand(sessionId: string, op: CommandOp): Promise<CommandReceipt> {
@@ -949,7 +960,10 @@ export function sendCommandWithProof(
     one action cannot be presented as the other. */
 export function requestOperatorChallenge(
 	sessionId: string,
-	input: { action: "loosen" | "approve"; request_id?: string },
+	/** `answer` is a queued ask's challenge (`request_id` = the ask id): its own
+	    action word, so a signature minted for an answer can never approve a tool
+	    call, and vice versa. */
+	input: { action: "loosen" | "approve" | "answer"; request_id?: string },
 ): Promise<{
 	challenge: string;
 	expires_s: number;

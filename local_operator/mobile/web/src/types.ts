@@ -519,6 +519,15 @@ export interface AttentionUnread {
 	conversations?: AttentionUnreadConversation[];
 }
 
+/** The runtime's forecast of whether a phone signature would count
+    (`asks/answer_proof.py`: `{counts, reason}`). `reason` is a wire token
+    ("ok", "no_operator_key", "operator_key_file_only",
+    "session_on_other_device"); never shown as prose. */
+export interface AskProofBlock {
+	counts: boolean;
+	reason?: string;
+}
+
 export interface PendingAsk {
 	ask_id: string;
 	/** The conversation the ask belongs to. Absent on the per-session projection
@@ -742,6 +751,12 @@ export interface SessionProjection {
 	    addendum). Absent when the list is complete, so a client can never draw a
 	    prefix beside a full count and call it whole. */
 	asks_truncated?: boolean;
+	/** Whether a paired phone's signed answer to a queued ask would count here:
+	    `{counts, reason}` (`asks/answer_proof.mode_for`). Stated by the runtime
+	    that would verify it, only beside `asks`. Absent with asks present is a
+	    runtime that predates signed answers. A FORECAST about the computer — the
+	    reply's `answer_proof` is what actually happened. */
+	ask_proof?: AskProofBlock | null;
 	/** input/output tokens. */
 	usage: Record<string, number>;
 	/**
@@ -1164,6 +1179,11 @@ export interface Capabilities {
 	    relays that have none of these routes). Absent on an older relay, which
 	    must HIDE the action rather than offer a control whose request would 404. */
 	session_tags?: { available: boolean };
+	/** The relay can mint an ask-answer challenge and carry a paired phone's
+	    signature on `ask_respond` / `ask_revise` / `ask_decline` (docs/mobile.md
+	    "Signed ask answers"). Absent on an older relay, which keeps the answer
+	    plain and records it `remote`. */
+	ask_answer_proof?: { available?: boolean; version?: number };
 	/** The relay serves `GET /api/skills`, and honours `expand_skills` on a
 	    prompt/steer body with a `skills: {attached, skipped}` receipt. A RELAY
 	    capability like `session_tags`: an older relay drops the flag silently,
