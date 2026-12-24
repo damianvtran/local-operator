@@ -320,8 +320,9 @@ H1_SYSTEM_INSTRUCTIONS = (  # i18n: ignore model-facing prompt
     "`ro_render_pages(path, dpi=150)` (renders Office/PDF/SVG safely). Use ONLY installed "
     "packages listed below and direct argv lists (never `shell=True`).\n"
     "- Call `submit_verdict` ALONE in your final turn. Mark clear, objective, proof-backed "
-    'contract violations `severity="hard_violation"` with a verbatim `spec_quote` and exact '
-    "observed values in `actual`/`observed_evidence`; mark borderline interpretive notes "
+    'contract violations `severity="hard_violation"` with a verbatim `spec_quote`, exact '
+    "observed values in `actual`/`observed_evidence`, and reuse the exact `<name>` from "
+    "your `FAIL: <name>` line as `check_name`; mark borderline interpretive notes "
     '`severity="ambiguous_boundary"`. If all verifiable requirements hold, submit `PASS`.'
 )
 
@@ -762,9 +763,12 @@ def parse_contract_script_pass_lines(stdout: str) -> tuple[str, ...]:
     return tuple(line.strip() for line in _PASS_LINE_RE.findall(stdout) if line.strip())
 
 
+_CHECK_NAME_SEP_RE = re.compile(r"[^a-z0-9]+")
+
+
 def _normalize_check_name(raw: str) -> str:
-    """Canonical lowercase check identifier for scoped Round-2 recheck matching."""
-    return _WHITESPACE_RE.sub(" ", (raw or "").strip().lower())
+    """Canonical separator-insensitive check identifier for scoped Round-2 recheck matching."""
+    return _CHECK_NAME_SEP_RE.sub(" ", (raw or "").strip().lower()).strip()
 
 
 def _extract_check_name(line: str) -> str:
@@ -867,10 +871,11 @@ def evaluate_contract_recheck_result(
         actionable_fails = now_fail_lines
         ignored_fails = ()
 
+    has_unhandled_tb = "traceback (most recent call last):" in (result.stderr or "").lower()
     passed = (
         not result.timed_out
         and len(actionable_fails) == 0
-        and (result.returncode == 0 or len(now_pass_lines) > 0)
+        and (result.returncode == 0 or (bool(ignored_fails) and not has_unhandled_tb))
     )
     status: Literal["passed", "failed", "inconclusive"] = "passed" if passed else "failed"
     return RecheckOutcome(
@@ -2075,14 +2080,22 @@ async def _run_single_verifier_child(
         )
         # Adaptive setup-error recovery: a pure setup/import/sandbox/syntax
         # failure yielding 0 images and 0 PASS/FAIL lines grants +1 extra
-        # inspection turn (up to max_recovery_turns <= 2) and does not consume
-        # an inspection slot. Clean runs never use recovery turns ($0 overhead).
+        # inspection turn (up to max_recovery_turns <= 2, clamped strictly to
+        # max_extra so _refusal_turn() never exceeds max_requests) and does not
+        # consume an inspection slot. Clean runs never use recovery turns ($0 overhead).
         is_pure_setup_error = (
             bool(result.is_error) and img_count == 0 and not fail_lines and not pass_lines
         )
-        if is_pure_setup_error and int(state["recovery_turns_granted"]) < max_recovery_turns:
+        max_extra = max(0, (int(max_requests) - 1) - base_inspection_turns)
+        if (
+            is_pure_setup_error
+            and int(state["recovery_turns_granted"]) < max_recovery_turns
+            and int(state["extra_inspection_turns"]) < max_extra
+        ):
             state["recovery_turns_granted"] = int(state["recovery_turns_granted"]) + 1
-            state["extra_inspection_turns"] = int(state["extra_inspection_turns"]) + 1
+            state["extra_inspection_turns"] = min(
+                max_extra, int(state["extra_inspection_turns"]) + 1
+            )
         else:
             holder["inspection_calls"] = int(holder.get("inspection_calls", 0) or 0) + 1
         _record_tool_trace(
@@ -2098,14 +2111,11 @@ async def _run_single_verifier_child(
                     holder.setdefault("script_fail_lines", []).extend(fail_lines)
                 if pass_lines:
                     holder.setdefault("script_pass_lines", []).extend(pass_lines)
-                if (
-                    not result.is_error
-                    and not cell_raised
-                    and (fail_lines or pass_lines)
-                    and isinstance(args.get("code"), str)
-                    and args["code"].strip()
-                ):
-                    holder.setdefault("clean_eval_cells", []).append(args["code"])
+                if not result.is_error and not cell_raised:
+                    if fail_lines or pass_lines:
+                        holder["has_structured_check_output"] = True
+                    if isinstance(args.get("code"), str) and args["code"].strip():
+                        holder.setdefault("clean_eval_cells", []).append(args["code"])
 
     ro_eval_raw = build_readonly_eval_tool(
         ro_dir,
@@ -2339,8 +2349,23 @@ def _synthesize_verify_contract_script(
     cells = [str(c).rstrip() for c in clean_eval_cells if isinstance(c, str) and c.strip()]
     if not cells:
         return None
+    future_imports: list[str] = []
+    seen_futures: set[str] = set()
+    body_cells: list[str] = []
+    for cell_code in cells:
+        kept_lines: list[str] = []
+        for ln in cell_code.splitlines():
+            stripped = ln.strip()
+            if stripped.startswith("from __future__ import "):
+                if stripped not in seen_futures:
+                    seen_futures.add(stripped)
+                    future_imports.append(stripped)
+            else:
+                kept_lines.append(ln)
+        body_cells.append("\n".join(kept_lines).rstrip())
     parts: list[str] = [
         "# Auto-persisted from H1 verified inspection cell(s) for Round-2 deterministic recheck",
+        *future_imports,
         "import sys",
         "from pathlib import Path",
         "",
@@ -2348,7 +2373,7 @@ def _synthesize_verify_contract_script(
         '    return ""',
         "",
     ]
-    for idx, cell_code in enumerate(cells, start=1):
+    for idx, cell_code in enumerate(body_cells, start=1):
         parts.append(f"# --- cell {idx} ---")
         parts.append(cell_code)
         parts.append("")
@@ -2458,6 +2483,7 @@ async def _run_h1_verifier(
         verdict == "FAIL"
         and hard_defects
         and not script_candidate.is_file()
+        and holder.get("has_structured_check_output")
         and holder.get("clean_eval_cells")
     ):
         _synthesize_verify_contract_script(h1_dir, holder["clean_eval_cells"])
@@ -2474,11 +2500,27 @@ async def _run_h1_verifier(
 
     reported_seen: set[str] = set()
     reported_list: list[str] = []
+    raw_fail_pairs = [(_extract_check_name(ln), ln) for ln in raw_fail_lines]
     for d in hard_defects:
         cname = _normalize_check_name(d.check_name)
         if cname and cname not in reported_seen:
             reported_seen.add(cname)
             reported_list.append(cname)
+        # Also map validated defects to any matching raw FAIL: <name> line so
+        # wording differences between check_name and stdout FAIL: tags never
+        # drop a reported defect into Round-2 ignored_fails.
+        norm_ev = _normalize_check_name(f"{d.observed_evidence} {d.actual}")
+        for raw_name, raw_line in raw_fail_pairs:
+            if not raw_name or raw_name in reported_seen:
+                continue
+            if (
+                raw_name == cname
+                or (cname and (raw_name in cname or cname in raw_name))
+                or raw_name in norm_ev
+                or (raw_line.strip() and raw_line.strip() in d.observed_evidence)
+            ):
+                reported_seen.add(raw_name)
+                reported_list.append(raw_name)
 
     scrubbed_summary = scrub_secrets(str(holder.get("summary") or "").strip(), secrets)[:240]
     defect_checks = tuple(

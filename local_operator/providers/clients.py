@@ -7419,6 +7419,11 @@ _ANTHROPIC_STRICT_BAILOUT_KEYWORDS: frozenset[str] = frozenset(
         "dependentRequired",
         "allOf",
         "oneOf",
+        "prefixItems",
+        "contains",
+        "propertyNames",
+        "unevaluatedProperties",
+        "unevaluatedItems",
     }
 )
 _CLAUDE_VERSION_RE = re.compile(
@@ -7542,6 +7547,8 @@ def _strictify_anthropic_tool_schema(
                 return None
 
         if "anyOf" in node:
+            if "properties" in node or "items" in node:
+                return None
             branches = node["anyOf"]
             if not isinstance(branches, list) or len(branches) != 2:
                 return None
@@ -7797,10 +7804,17 @@ async def _refuses_strict_tools(response: httpx.Response) -> bool:
         )
     ):
         return True
-    schema_terms = ("tools", "tool", "input_schema", "additionalproperties")
+    schema_terms = ("input_schema", "additionalproperties", "json schema", "tools.")
     if "strict" in haystack and any(
         term in haystack
-        for term in (*schema_terms, "extra inputs", "not permitted", "unsupported", "not supported")
+        for term in (
+            *schema_terms,
+            "extra inputs",
+            "not permitted",
+            "unsupported",
+            "not supported",
+            "unexpected",
+        )
     ):
         return True
     return "not supported" in haystack and any(term in haystack for term in schema_terms)
@@ -9027,7 +9041,6 @@ class AnthropicClient:
         account: str = "",
         scope: str | None = None,
         continuation_ids: list[str] | None = None,
-        unstrict_tools_out: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         blocks = list(request.system_blocks)
         if oauth:
@@ -9116,8 +9129,6 @@ class AnthropicClient:
                 }
                 for tool in request.tools
             ]
-            if unstrict_tools_out is not None:
-                unstrict_tools_out.extend(copy.deepcopy(base_tools))
             if _supports_anthropic_strict_tools(request.model, self._base_url):
                 # Grammar-constrain only enum-bearing tools (prioritizing MCP
                 # and verdict schemas) to eliminate enum hallucinations without
@@ -9622,20 +9633,32 @@ class AnthropicClient:
         # replay gate in ``_build_body`` compare.
         scope = credential_scope(api_key, oauth_access)
         continuation_ids: list[str] = []
-        unstrict_tools: list[dict[str, Any]] = []
         body = self._build_body(
             request,
             oauth=oauth,
             account=overage_account,
             scope=scope,
             continuation_ids=continuation_ids,
-            unstrict_tools_out=unstrict_tools,
         )
         # As posted, for the per-image refusal retry (see the OpenAI client).
         sent["body"] = body
         strict_tools_beta = any(
             isinstance(tool_entry, dict) and tool_entry.get("strict") is True
             for tool_entry in (body.get("tools") or ())
+        )
+        unstrict_tools: list[dict[str, Any]] | None = (
+            [
+                {
+                    "name": tool.name,
+                    "description": tool.description,
+                    "input_schema": copy.deepcopy(
+                        tool.parameters or {"type": "object", "properties": {}}
+                    ),
+                }
+                for tool in request.tools
+            ]
+            if strict_tools_beta and request.tools
+            else None
         )
         # The response's content array, by block index, for native replay (see
         # ``_ANTHROPIC_NATIVE_PROTOCOL``). Text and tool_use are kept beside

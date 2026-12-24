@@ -1048,8 +1048,8 @@ async def test_pillar2_h1_adaptive_recovery_host_synthesized_script_and_severity
         assert outcome.h1.script_written is True
         assert outcome.script_path is not None and outcome.script_path.is_file()
         assert "Auto-persisted from H1" in outcome.script_path.read_text(encoding="utf-8")
-        assert "file_exists" in outcome.h1.initial_pass_checks
-        assert "check_val" in outcome.h1.reported_defect_checks
+        assert "file exists" in outcome.h1.initial_pass_checks
+        assert "check val" in outcome.h1.reported_defect_checks
         # Clean up contract_dir after asserting.
         from local_operator.harness.contract_verifier import cleanup_contract_dir
 
@@ -1789,3 +1789,171 @@ def test_pillar3_step245_patterns_7_8_9_and_zero_fp_corpus() -> None:
         )
         == []
     )
+    # Wave 1 MINOR regressions: benign closing summaries MUST NOT trip Patterns 7 or 9!
+    assert (
+        detect_skipped_verification_admissions(
+            "As requested, the target file still contains the original version."
+        )
+        == []
+    )
+    assert (
+        detect_skipped_verification_admissions(
+            "The remote copy still has the previous version until deployment."
+        )
+        == []
+    )
+    assert (
+        detect_skipped_verification_admissions(
+            "The CDN cache copy still holds the old version for 5 minutes."
+        )
+        == []
+    )
+    assert (
+        detect_skipped_verification_admissions(
+            "CI stopped before replacing the target file, so I fixed it and "
+            "replaced the target file."
+        )
+        == []
+    )
+    assert (
+        detect_skipped_verification_admissions(
+            "I monitored for the full 10-minute wait window; a later message could still arrive.",
+            request_text=wait_request,
+        )
+        == []
+    )
+
+
+@pytest.mark.asyncio
+async def test_wave1_remediation_regressions(tmp_path: Path) -> None:
+    """Wave 1 remediation regressions for PR #5766 (BLOCKER-1, MAJOR-3..6, MINORs)."""
+    # BLOCKER-1: AnthropicClient._build_body keeps its original subclass-compatible signature!
+    import inspect
+
+    import httpx
+
+    from local_operator.harness.contract_verifier import (
+        _normalize_check_name,
+        _synthesize_verify_contract_script,
+        evaluate_contract_recheck_result,
+    )
+    from local_operator.providers.clients import (
+        AnthropicClient,
+        _refuses_strict_tools,
+        _strictify_anthropic_tool_schema,
+    )
+    from local_operator.tools.eval import ReadonlyScriptResult
+
+    sig = inspect.signature(AnthropicClient._build_body)
+    assert "unstrict_tools_out" not in sig.parameters
+
+    # MAJOR-3: Crashed Round-2 script with 1 PASS line + JSONDecodeError MUST NOT pass!
+    crashed = ReadonlyScriptResult(
+        ok=False,
+        returncode=1,
+        stdout="PASS: header_ok | matched\n",
+        stderr=(
+            "Traceback (most recent call last):\n"
+            "  File 'v.py', line 9\n"
+            "json.JSONDecodeError: bad"
+        ),
+        timed_out=False,
+        sandbox_mode="seatbelt",
+    )
+    rc_crash = evaluate_contract_recheck_result(
+        crashed,
+        reported_defect_checks=("body_rows",),
+        initial_pass_checks=("header_ok",),
+    )
+    assert rc_crash.passed is False
+    assert rc_crash.status == "failed"
+
+    # MAJOR-4: Separator drift (row_count vs Row count) still enforces reported defect!
+    assert _normalize_check_name("row_count") == _normalize_check_name("Row count")
+    assert _normalize_check_name("slide-7.total") == _normalize_check_name("Slide 7 total")
+    still_failing = ReadonlyScriptResult(
+        ok=False,
+        returncode=1,
+        stdout="FAIL: row_count | EXPECTED=10 | ACTUAL=8\n",
+        stderr="",
+        timed_out=False,
+        sandbox_mode="seatbelt",
+    )
+    rc_sep = evaluate_contract_recheck_result(
+        still_failing,
+        reported_defect_checks=("Row count",),
+    )
+    assert rc_sep.passed is False
+    assert len(rc_sep.fail_lines) == 1
+
+    # MAJOR-5: Unrelated HTTP 400s ("Image content in tool_result is not supported" /
+    # "tool_choice ... is not supported") MUST NOT latch off strict tools!
+    for unrelated_msg in (
+        '{"error":{"message":"Image content in tool_result is not supported"}}',
+        '{"error":{"message":"tool_choice any is not supported with thinking"}}',
+    ):
+        resp = httpx.Response(400, content=unrelated_msg.encode("utf-8"))
+        assert await _refuses_strict_tools(resp) is False
+
+    strict_refusal = httpx.Response(
+        400,
+        content=(
+            b'{"error":{"message":'
+            b'"tools.0.custom: For integer type, properties maximum are not supported"}}'
+        ),
+    )
+    assert await _refuses_strict_tools(strict_refusal) is True
+
+    # MINOR (clients.py): mixed anyOf+properties & prefixItems/unevaluatedProperties bail out.
+    assert (
+        _strictify_anthropic_tool_schema(
+            {
+                "type": "object",
+                "anyOf": [
+                    {"type": "object", "properties": {"a": {"type": "string"}}},
+                    {"type": "null"},
+                ],
+                "properties": {"extra": {"type": "string"}},
+            }
+        )
+        is None
+    )
+    assert (
+        _strictify_anthropic_tool_schema(
+            {
+                "type": "object",
+                "properties": {"x": {"type": "array", "prefixItems": [{"type": "string"}]}},
+            }
+        )
+        is None
+    )
+
+    # MINOR (contract_verifier.py): host-synthesized script hoists from __future__ imports cleanly.
+    synth = _synthesize_verify_contract_script(
+        tmp_path,
+        [
+            "from __future__ import annotations\nDATA = [1, 2, 3]\n",
+            "from __future__ import annotations\nprint('PASS: len_ok |', len(DATA))\n",
+        ],
+    )
+    assert synth is not None
+    src = synth.read_text(encoding="utf-8")
+    compile(src, str(synth), "exec")
+    assert src.count("from __future__ import annotations") == 1
+
+    # MINOR (eval_worker.py): blender/freecad headless flags after "--" MUST be denied!
+    ro = tmp_path / "ro_dd"
+    ro.mkdir()
+    ws = tmp_path / "ws_dd"
+    ws.mkdir()
+    hook_k = eval_worker._make_readonly_audit_hook(ro, kernel_enforced=True)
+    with pytest.raises(PermissionError, match="-b or --background"):
+        hook_k(
+            "subprocess.Popen",
+            ("blender", ["blender", "scene.blend", "--", "-b"], str(ws), {"PATH": "/usr/bin"}),
+        )
+    with pytest.raises(PermissionError, match="-c or --console"):
+        hook_k(
+            "subprocess.Popen",
+            ("freecad", ["freecad", "part.step", "--", "-c"], str(ws), {"PATH": "/usr/bin"}),
+        )

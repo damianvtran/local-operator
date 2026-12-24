@@ -1938,7 +1938,20 @@ _SKIPPED_VERIFICATION_UNVERIFIED_DELIVERABLE_PATTERN = re.compile(
 #    Pattern 4 outside the "left untouched" exemption, while exempting routine
 #    backup/original/template preservation heads).
 _STALE_TARGET_PRESERVATION_HEAD_RE = re.compile(
-    r"\b(?:backup|original|source|template|baseline|archive)\b",
+    r"\b(?:backup|original|source|template|baseline|archive|"
+    r"remote|upstream|origin|cdn|cache|cached|mirror|staging|production|deployed|published)\b",
+    re.IGNORECASE,
+)
+_STALE_TARGET_REQUESTED_EXEMPTION_RE = re.compile(
+    r"\b(?:as\s+(?:you\s+)?(?:requested|asked|instructed)"
+    r"|per\s+(?:your|the)\s+(?:request|instructions?)"
+    r"|intentionally\s+(?:skipped|omitted|kept|left))\b",
+    re.IGNORECASE,
+)
+_STALE_TARGET_RESOLVED_SUFFIX_RE = re.compile(
+    r"\b(?:so|then|after(?:ward|wards|\s+which)?|subsequently|and\s+(?:then|now))\s+"
+    r"(?:(?:i|we)\s+)?"
+    r"(?:re-?ran|fixed|replaced|copied|published|updated|saved|resolved|completed)\b",
     re.IGNORECASE,
 )
 _SKIPPED_VERIFICATION_STALE_TARGET_BRANCH_A_RE = re.compile(
@@ -1951,7 +1964,8 @@ _SKIPPED_VERIFICATION_STALE_TARGET_BRANCH_A_RE = re.compile(
     re.IGNORECASE,
 )
 _SKIPPED_VERIFICATION_STALE_TARGET_BRANCH_B_RE = re.compile(
-    r"\b(?:stopped|halted|ran\s+out\s+of\s+(?:time|budget|requests))\s+"
+    r"\b(?:(?:i|we)\s+|(?:the\s+)?(?:budget|limit|timeout|gate|run|turn)\s+)?"
+    r"(?:stopped|halted|ran\s+out\s+of\s+(?:time|budget|requests))\s+"
     r"(?:me\s+)?before\s+(?:(?:i|we)\s+could\s+)?(?:[^.!?\n]{0,60}\b)?"
     r"(?:replac(?:e|ing)|overwrit(?:e|ing)|copy(?:ing)?|mov(?:e|ing)|sav(?:e|ing)|publish(?:ing)?)"
     r"\s+(?:the\s+)?(?:[\w/`'~.-]+\s+){0,4}"
@@ -1962,8 +1976,12 @@ _SKIPPED_VERIFICATION_STALE_TARGET_BRANCH_B_RE = re.compile(
 
 def _is_stale_target_admission(normalized: str) -> bool:
     """Return True when ``normalized`` admits a target file still holds a stale version."""
-    if _SKIPPED_VERIFICATION_STALE_TARGET_BRANCH_B_RE.search(normalized) is not None:
-        return True
+    if _STALE_TARGET_REQUESTED_EXEMPTION_RE.search(normalized) is not None:
+        return False
+    b_match = _SKIPPED_VERIFICATION_STALE_TARGET_BRANCH_B_RE.search(normalized)
+    if b_match is not None:
+        if _STALE_TARGET_RESOLVED_SUFFIX_RE.search(normalized[b_match.end() :]) is None:
+            return True
     if _SKIPPED_VERIFICATION_INTENTIONAL_SEPARATION_RE.search(normalized) is not None:
         return False
     for match in _SKIPPED_VERIFICATION_STALE_TARGET_BRANCH_A_RE.finditer(normalized):
@@ -2001,6 +2019,18 @@ _SKIPPED_VERIFICATION_EARLY_WAIT_EXIT_PATTERN = re.compile(
     r"(?:stopped|exited|finished)\s+(?:(?:early|prematurely)\s+)?before\s+(?:the\s+)?"
     r"(?:\d+[- ]?(?:min(?:ute)?|hour)\s+)?(?:wait|notification|polling)\s+window\s+"
     r"(?:ended|elapsed|expired|closed))\b",
+    re.IGNORECASE,
+)
+
+_WAIT_WINDOW_COMPLETED_EXEMPTION_RE = re.compile(
+    r"\b(?:"
+    r"(?:monitored|waited|watched|polled|listened)\s+(?:for|through|across)\s+"
+    r"(?:the\s+)?(?:full|entire)\b"
+    r"|(?:after|once)\s+(?:the\s+)?(?:\d+[- ]?(?:min(?:ute)?|hour)\s+)?"
+    r"(?:wait|monitoring|notification|polling)\s+window\s+"
+    r"(?:ended|elapsed|expired|completed|finished|passed)\b"
+    r"|wait(?:ed)?\s+(?:the\s+)?full\s+\d+"
+    r")\b",
     re.IGNORECASE,
 )
 
@@ -2241,6 +2271,7 @@ def detect_skipped_verification_admissions(
             if (
                 not matched
                 and request_has_wait_window
+                and _WAIT_WINDOW_COMPLETED_EXEMPTION_RE.search(normalized) is None
                 and _SKIPPED_VERIFICATION_EARLY_WAIT_EXIT_PATTERN.search(normalized) is not None
             ):
                 matched = True

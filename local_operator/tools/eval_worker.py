@@ -4971,15 +4971,17 @@ def _make_readonly_audit_hook(
                     f"read-only eval: subprocess {effective_base!r} is only permitted when "
                     "kernel sandbox (Landlock/Seatbelt) is active"
                 )
+            raw_flags = argv[1:]
+            pre_dd_flags = raw_flags[: raw_flags.index("--")] if "--" in raw_flags else raw_flags
             if effective_base == "blender" and not any(
-                arg in ("-b", "--background") for arg in argv[1:]
+                arg in ("-b", "--background") for arg in pre_dd_flags
             ):
                 _deny(
                     "read-only eval: blender requires -b or --background in read-only mode "
                     "so it cannot spawn a GUI window"
                 )
             if effective_base == "freecad" and not any(
-                arg in ("-c", "--console") for arg in argv[1:]
+                arg in ("-c", "--console") for arg in pre_dd_flags
             ):
                 _deny(
                     "read-only eval: freecad requires -c or --console in read-only mode "
@@ -5546,9 +5548,13 @@ def _make_ro_render_pages(ro_root: pathlib.Path) -> Callable[..., list[pathlib.P
     fails silently on a read-only ``HOME``.
     """
 
-    def _page_sort_key(page_path: pathlib.Path) -> tuple[int, str]:
-        match = _RO_PAGE_INDEX_RE.search(page_path.stem)
-        return (int(match.group(1)) if match else 0, page_path.name)
+    def _page_sort_key(page_path: pathlib.Path) -> tuple[int, int, str]:
+        nums = [int(n) for n in re.findall(r"\d+", page_path.stem)]
+        if len(nums) >= 2:
+            return (nums[0], nums[1], page_path.name)
+        if len(nums) == 1:
+            return (nums[0], 0, page_path.name)
+        return (0, 0, page_path.name)
 
     def ro_render_pages(
         path: str | os.PathLike[str],
@@ -5663,65 +5669,79 @@ def _make_ro_render_pages(ro_root: pathlib.Path) -> Callable[..., list[pathlib.P
         else:
             raise ValueError(f"ro_render_pages: unsupported extension {suffix!r} for {src.name}")
 
-        first_page = want_pages[0] if want_pages is not None else 1
-        last_page = want_pages[-1] if want_pages is not None else clamped_max_pages
+        if want_pages is not None:
+            # Group requested pages into contiguous (start, end) ranges so sparse
+            # selections like pages=[1, 500] rasterize only those exact pages
+            # instead of all 500 intermediate pages.
+            page_ranges: list[tuple[int, int]] = []
+            for pg in want_pages:
+                if page_ranges and pg == page_ranges[-1][1] + 1:
+                    page_ranges[-1] = (page_ranges[-1][0], pg)
+                else:
+                    page_ranges.append((pg, pg))
+        else:
+            page_ranges = [(1, clamped_max_pages)]
+
         pdftoppm_bin = shutil.which("pdftoppm")
         if pdftoppm_bin:
-            proc = subprocess.run(
-                [
-                    pdftoppm_bin,
-                    "-png",
-                    "-r",
-                    str(clamped_dpi),
-                    "-f",
-                    str(first_page),
-                    "-l",
-                    str(last_page),
-                    str(pdf_path),
-                    str(out_dir / "page"),
-                ],
-                capture_output=True,
-                text=True,
-                timeout=60,
-                check=False,
-            )
-            if proc.returncode != 0:
-                detail = (proc.stderr or proc.stdout or "").strip()[:400]
-                raise RuntimeError(f"pdftoppm failed (rc={proc.returncode}): {detail}")
+            for r_start, r_end in page_ranges:
+                proc = subprocess.run(
+                    [
+                        pdftoppm_bin,
+                        "-png",
+                        "-r",
+                        str(clamped_dpi),
+                        "-f",
+                        str(r_start),
+                        "-l",
+                        str(r_end),
+                        str(pdf_path),
+                        str(out_dir / "page"),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    detail = (proc.stderr or proc.stdout or "").strip()[:400]
+                    raise RuntimeError(f"pdftoppm failed (rc={proc.returncode}): {detail}")
         else:
             gs_bin = shutil.which("gs")
             if not gs_bin:
                 raise RuntimeError(
                     "ro_render_pages: neither pdftoppm nor gs is installed to rasterize PDF"
                 )
-            proc = subprocess.run(
-                [
-                    gs_bin,
-                    "-q",
-                    "-dSAFER",
-                    "-dNOPAUSE",
-                    "-dBATCH",
-                    "-sDEVICE=png16m",
-                    f"-r{clamped_dpi}",
-                    f"-dFirstPage={first_page}",
-                    f"-dLastPage={last_page}",
-                    f"-sOutputFile={out_dir / 'page-%d.png'}",
-                    str(pdf_path),
-                ],
-                capture_output=True,
-                text=True,
-                timeout=60,
-                check=False,
-            )
-            if proc.returncode != 0:
-                detail = (proc.stderr or proc.stdout or "").strip()[:400]
-                raise RuntimeError(f"gs failed (rc={proc.returncode}): {detail}")
+            for r_start, r_end in page_ranges:
+                prefix = f"page-{r_start}-" if len(page_ranges) > 1 else "page-"
+                proc = subprocess.run(
+                    [
+                        gs_bin,
+                        "-q",
+                        "-dSAFER",
+                        "-dNOPAUSE",
+                        "-dBATCH",
+                        "-sDEVICE=png16m",
+                        f"-r{clamped_dpi}",
+                        f"-dFirstPage={r_start}",
+                        f"-dLastPage={r_end}",
+                        f"-sOutputFile={out_dir / (prefix + '%d.png')}",
+                        str(pdf_path),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    detail = (proc.stderr or proc.stdout or "").strip()[:400]
+                    raise RuntimeError(f"gs failed (rc={proc.returncode}): {detail}")
 
         rendered = sorted(
             (p for p in out_dir.glob("page-*.png") if p.is_file() and p.stat().st_size > 0),
             key=_page_sort_key,
         )
-        if want_pages is not None:
+        if want_pages is not None and len(page_ranges) == 1:
             want_set = set(want_pages)
             filtered: list[pathlib.Path] = []
             for p in rendered:
@@ -5729,7 +5749,7 @@ def _make_ro_render_pages(ro_root: pathlib.Path) -> Callable[..., list[pathlib.P
                 if match and int(match.group(1)) in want_set:
                     filtered.append(p)
             rendered = filtered
-        else:
+        elif want_pages is None:
             rendered = rendered[:clamped_max_pages]
 
         if not rendered:

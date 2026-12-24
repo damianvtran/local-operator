@@ -743,6 +743,8 @@ def probe_eval_runtime_capabilities(
                 text=True,
                 timeout=2.0,
                 check=False,
+                env=dict(effective_env),
+                cwd=str(cwd) if cwd else None,
             )
             if proc.returncode == 0 and proc.stdout.strip():
                 parsed = json.loads(proc.stdout.strip().splitlines()[-1])
