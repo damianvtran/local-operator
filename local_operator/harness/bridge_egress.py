@@ -459,6 +459,14 @@ class BridgeTaintLatch:
         #: Whether the backstop scan has completed once WITHOUT error. A
         #: scan that raised is never cached as clean (§3.6): it is retried.
         self._scanned = False
+        #: Memo of the live message list already scanned by :meth:`observe`.
+        #: The loop's context list is append-only between tool calls; this
+        #: records that list's identity and the exact objects observed so the
+        #: next clean call scans only the newly appended suffix. A different
+        #: list, a pop/truncation or any replaced prefix object falls back to
+        #: a full scan (see ``observe``).
+        self._seen_messages: object | None = None
+        self._seen_prefix: tuple[Any, ...] = ()
         #: Called once, with no argument, the moment the latch first sets in
         #: this process (the latch-time notice and grant suspension hang here).
         self.on_latched: list[Callable[[], None]] = []
@@ -505,6 +513,28 @@ class BridgeTaintLatch:
         # An ``other_session`` latch keeps looking, for wording only: a direct
         # Agent message later upgrades the kind. That costs the same pass a
         # clean session pays on every call.
+        if isinstance(messages, (list, tuple)):
+            count = len(messages)
+            prefix = self._seen_prefix
+            if (
+                self._seen_messages is messages
+                and count >= len(prefix)
+                and all(seen is current for seen, current in zip(prefix, messages, strict=False))
+            ):
+                start = len(prefix)
+            else:
+                start = 0
+            for index in range(start, count):
+                kind = message_source_kind(messages[index])
+                if kind is not None:
+                    self._seen_messages = messages
+                    self._seen_prefix = tuple(messages)
+                    self.mark(kind)
+                    if kind == SOURCE_AGENT_MESSAGE:
+                        return True
+            self._seen_messages = messages
+            self._seen_prefix = tuple(messages)
+            return self._latched
         for message in messages:
             kind = message_source_kind(message)
             if kind is not None:
