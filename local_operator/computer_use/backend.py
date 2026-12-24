@@ -118,6 +118,12 @@ LAUNCH_READY_TIMEOUT_S = 8.0
 #: do not advertise it validate observation_id/frame_id as required and reject
 #: such payloads with ``invalid_params``, so they are refused client-side.
 DIRECT_ACTIONS_CAPABILITY = "direct_actions"
+#: Host capability for the passive user-pointer context (design §4.14):
+#: ``status``/``observe`` results carry ``user_pointer`` and ``observe`` accepts
+#: ``pointer_history_s`` to return the bounded passive ``pointer_trail``. Older
+#: companions ignore or reject those additive fields, so a trail request is
+#: refused client-side when the capability is not advertised.
+USER_POINTER_CAPABILITY = "user_pointer"
 #: Action kinds whose coordinates are frame-relative unless sent frame-less.
 _DIRECT_POINTER_ACTION_KINDS: frozenset[str] = frozenset(
     {
@@ -131,6 +137,36 @@ _DIRECT_POINTER_ACTION_KINDS: frozenset[str] = frozenset(
         "scroll",
     }
 )
+
+
+def host_supports_capability(client: Any, capability: str) -> bool:
+    """Check cached discovery/client capabilities without extra network RPCs."""
+    read_state = getattr(client, "_read_state", None)
+    if callable(read_state):
+        try:
+            host_state = read_state()
+        except Exception:  # noqa: BLE001
+            host_state = None
+        caps = getattr(host_state, "capabilities", None)
+        if isinstance(caps, (list, tuple, set, frozenset)) and capability in caps:
+            return True
+    direct_caps = getattr(client, "capabilities", None)
+    if isinstance(direct_caps, (list, tuple, set, frozenset)) and capability in direct_caps:
+        return True
+    return False
+
+
+def requests_pointer_history(endpoint: str, params: Mapping[str, Any]) -> bool:
+    """True when an ``/observe`` payload asks for a passive pointer trail."""
+    if endpoint != "/observe":
+        return False
+    requested = params.get("pointer_history_s")
+    if requested is None or isinstance(requested, bool):
+        return False
+    try:
+        return float(requested) > 0
+    except (TypeError, ValueError):
+        return False
 
 
 def compute_actions_rpc_timeout_s(
@@ -1445,6 +1481,26 @@ class ComputerHostClient:
                     },
                     http_status=400,
                 )
+            if requests_pointer_history(endpoint, params) and USER_POINTER_CAPABILITY not in (
+                current.capabilities or ()
+            ):
+                # The companion only records/returns the passive pointer trail when
+                # it advertises 'user_pointer'; refuse before sending a field an
+                # older host would reject with invalid_params.
+                raise ComputerHostError(
+                    ErrorCode.CAPABILITY_UNSUPPORTED.value,
+                    "Local Operator Computer does not advertise the 'user_pointer' "
+                    "capability, so observe cannot return a pointer_trail "
+                    "(pointer_history_s). Omit pointer_history_s or update Local "
+                    "Operator Computer to a build with 'user_pointer'.",
+                    retryable=False,
+                    details={
+                        "capability": USER_POINTER_CAPABILITY,
+                        "next_step": "omit_pointer_history_s_or_update_companion",
+                        "app_version": current.app_version,
+                    },
+                    http_status=400,
+                )
             if not self._is_health_cached(current):
                 try:
                     await self.probe_health(current, deadline=deadline)
@@ -1695,6 +1751,7 @@ class ComputerHostClient:
         window_ms: int | None = None,
         wait_ms: int | None = None,
         include_ocr: bool | None = None,
+        pointer_history_s: float | None = None,
         turn_id: str | None = None,
         worker_id: str | None = None,
         lease_id: str | None = None,
@@ -1727,6 +1784,7 @@ class ComputerHostClient:
             window_ms=int(window_ms) if window_ms is not None else None,
             wait_ms=int(wait_ms) if wait_ms is not None else None,
             include_ocr=bool(include_ocr) if include_ocr is not None else None,
+            pointer_history_s=(float(pointer_history_s) if pointer_history_s is not None else None),
         )
         params: dict[str, Any] = validated.model_dump(mode="json", exclude_none=True)
         raw = await self.call(
@@ -2376,6 +2434,7 @@ __all__ = [
     "LAUNCH_READY_TIMEOUT_S",
     "PROBE_CLI_FLAG",
     "PROBE_MARKER",
+    "USER_POINTER_CAPABILITY",
     "CompanionProbeResult",
     "ComputerHostClient",
     "ComputerHostError",
@@ -2384,8 +2443,10 @@ __all__ = [
     "companion_executable_for",
     "default_staged_companion_path",
     "find_companion_pids_for_root",
+    "host_supports_capability",
     "is_companion_process",
     "release_session_lease_best_effort",
+    "requests_pointer_history",
     "should_launch_via_macos_open",
     "stop_companion_pids",
     "verify_staged_companion",
