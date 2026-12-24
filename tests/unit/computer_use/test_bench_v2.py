@@ -1,0 +1,229 @@
+"""Computer v2 benchmark harness: smoke tier in-process + receipt schema (§4.13)."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import sys
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+import pytest
+
+from local_operator.computer_use import bench_scenarios
+from local_operator.computer_use.bench_scenarios import (
+    RECEIPT_SCHEMA,
+    compare_receipts,
+    select_scenarios,
+)
+
+SCRIPT = Path(__file__).resolve().parents[3] / "scripts" / "bench_computer_v2.py"
+
+
+def _load_script() -> ModuleType:
+    name = "bench_computer_v2_under_test"
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture()
+def bench_script() -> ModuleType:
+    return _load_script()
+
+
+@pytest.fixture()
+def isolated_env(tmp_path: Path):
+    """run_bench redirects HOME/config; restore the real environment afterwards."""
+    saved = {k: os.environ.get(k) for k in ("HOME", "LOCAL_OPERATOR_CONFIG_DIR")}
+    try:
+        yield tmp_path
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def _rows(receipt: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {str(row["name"]): row for row in receipt["scenarios"]}
+
+
+@pytest.mark.asyncio
+async def test_smoke_tier_emits_a_complete_receipt(
+    bench_script: ModuleType, isolated_env: Path
+) -> None:
+    """The smoke tier runs the fakes end to end and every scenario passes."""
+    run = await bench_script.run_bench(
+        smoke=True,
+        workdir=isolated_env / "home",
+        receipts_dir=isolated_env / "receipts",
+    )
+    receipt = run.receipt
+    assert receipt["schema"] == RECEIPT_SCHEMA
+    assert receipt["tier"] == "smoke"
+    assert receipt["driver"]["companion"] == "fake"
+    assert receipt["driver"]["model"] == "fake"
+    assert run.exit_code == 0
+    assert run.json_path.exists() and run.markdown_path.exists()
+    assert json.loads((run.receipts_dir / "latest.json").read_text())["schema"] == RECEIPT_SCHEMA
+    assert "| scenario | status | steps | elapsed ms | notes |" in run.markdown
+
+    rows = _rows(receipt)
+    smoke_names = {sc.name for sc in select_scenarios(smoke=True)}
+    assert set(rows) == smoke_names
+    leftovers = {name: row["notes"] for name, row in rows.items() if row["status"] != "passed"}
+    assert leftovers == {}, leftovers
+    assert receipt["totals"]["passed"] == len(smoke_names)
+    assert receipt["totals"]["failed"] == 0
+    assert receipt["totals"]["skipped"] == 0
+    assert receipt["totals"]["steps"] > 0
+
+    # Per-stage timings: observed stages carry samples, unobservable ones do not fake 0.
+    timings = receipt["timings_ms"]
+    assert set(timings) == set(bench_scenarios.STAGES)
+    assert timings["ax_observe"]["n"] > 0 and timings["ax_observe"]["p50_ms"] > 0
+    assert timings["action"]["n"] > 0 and timings["action"]["p50_ms"] > 0
+    assert timings["transcript_to_first_feedback"]["n"] > 0
+    assert timings["hotkey_to_mic"] == {"n": 0}
+    assert timings["speech_end_to_transcript"] == {"n": 0}
+
+    calls = receipt["model_calls"]
+    assert calls["cost_basis"] == "fixture_rates"
+    assert calls["by_tier"]["fast"]["calls"] >= 2  # reflex turn + failover reflex
+    assert calls["by_tier"]["large"]["calls"] >= 1  # failover background loop
+    assert calls["cost_usd"] > 0
+
+
+@pytest.mark.asyncio
+async def test_failover_scenario_serves_both_loops_from_the_secondary(
+    bench_script: ModuleType, isolated_env: Path
+) -> None:
+    run = await bench_script.run_bench(
+        scenarios=["provider_failover", "screen_question_reflex"],
+        workdir=isolated_env / "home",
+        receipts_dir=isolated_env / "receipts",
+    )
+    rows = _rows(run.receipt)
+    failover = rows["provider_failover"]
+    assert failover["status"] == "passed", failover["notes"]
+    metrics = failover["metrics"]
+    assert metrics["primary_attempts"] >= 1
+    assert metrics["secondary_attempts"] == 2
+    assert metrics["reflex_served_by"] == "openai/gpt-5.4"
+    assert metrics["background_served_by"] == "openai/gpt-5.4"
+    assert metrics["route_after"] == "openai/gpt-5.4"
+
+    reflex = rows["screen_question_reflex"]
+    assert reflex["status"] == "passed"
+    assert reflex["metrics"]["transcript_to_first_feedback_ms"] > 0
+
+
+def test_pointer_scenarios_need_the_user_pointer_capability() -> None:
+    """Pointer scenarios declare a capability no driver provides yet (no faked pass)."""
+    pointer = select_scenarios(names=["pointer_resolves_element"])
+    assert pointer[0].requires_any == (bench_scenarios.CAP_USER_POINTER,)
+    assert "pointer_resolves_element" not in {sc.name for sc in select_scenarios(smoke=True)}
+    assert all(sc.requires_any for sc in bench_scenarios.SCENARIOS)
+
+
+@pytest.mark.asyncio
+async def test_pointer_scenario_reports_the_missing_capability(
+    bench_script: ModuleType, isolated_env: Path
+) -> None:
+    run = await bench_script.run_bench(
+        scenarios=["pointer_resolves_element", "pointer_trail_in_reflex_context"],
+        workdir=isolated_env / "home",
+        receipts_dir=isolated_env / "receipts",
+    )
+    for row in run.receipt["scenarios"]:
+        assert row["status"] == "skipped"
+        assert row["skip_reason"] == "missing capability: user_pointer"
+        assert row["steps"] == 0
+
+
+def test_select_scenarios_tiers_and_unknown_names() -> None:
+    smoke = [sc.name for sc in select_scenarios(smoke=True)]
+    full = [sc.name for sc in select_scenarios(smoke=False)]
+    assert set(smoke) < set(full)
+    assert "pointer_resolves_element" not in smoke
+    assert [sc.name for sc in select_scenarios(names=["edge_hung_app"])] == ["edge_hung_app"]
+    with pytest.raises(KeyError):
+        select_scenarios(names=["no_such_scenario"])
+
+
+def _receipt(*rows: tuple[str, str]) -> dict[str, Any]:
+    return {"scenarios": [{"name": name, "status": status} for name, status in rows]}
+
+
+def test_compare_receipts_flags_regressions_and_improvements() -> None:
+    baseline = _receipt(
+        ("kept", "passed"),
+        ("breaks", "passed"),
+        ("downgraded", "passed"),
+        ("fixed", "failed"),
+        ("gone", "passed"),
+    )
+    current = _receipt(
+        ("kept", "passed"),
+        ("breaks", "failed"),
+        ("downgraded", "skipped"),
+        ("fixed", "passed"),
+        ("brand_new", "failed"),
+    )
+    diff = compare_receipts(baseline, current)
+    assert diff["ok"] is False
+    regressed = {row["name"] for row in diff["regressions"]}
+    assert regressed == {"breaks", "downgraded"}
+    assert [row["name"] for row in diff["improvements"]] == ["fixed"]
+    assert diff["new"] == [{"name": "brand_new", "current": "failed"}]
+    assert diff["missing"] == ["gone"]
+    clean = compare_receipts(baseline, baseline)
+    assert clean["ok"] is True and not clean["regressions"]
+
+
+@pytest.mark.asyncio
+async def test_cli_compare_passes_on_same_head_and_fails_on_regression(
+    bench_script: ModuleType, isolated_env: Path
+) -> None:
+    first = await bench_script.run_bench(
+        smoke=True,
+        workdir=isolated_env / "home",
+        receipts_dir=isolated_env / "receipts",
+    )
+    same = await bench_script.run_bench(
+        smoke=True,
+        workdir=isolated_env / "home",
+        receipts_dir=isolated_env / "receipts",
+        baseline=first.json_path,
+        compare=True,
+    )
+    assert same.comparison is not None and same.comparison["ok"] is True
+    assert same.exit_code == 0
+
+    # A baseline where a scenario passed but this head skips it is a regression.
+    tampered = json.loads(first.json_path.read_text(encoding="utf-8"))
+    tampered["scenarios"].append(
+        {"name": "pointer_resolves_element", "status": "passed", "notes": "baseline"}
+    )
+    baseline_path = isolated_env / "baseline.json"
+    baseline_path.write_text(json.dumps(tampered), encoding="utf-8")
+    regressed = await bench_script.run_bench(
+        scenarios=["pointer_resolves_element"],
+        workdir=isolated_env / "home",
+        receipts_dir=isolated_env / "receipts",
+        baseline=baseline_path,
+        compare=True,
+    )
+    assert regressed.comparison is not None and regressed.comparison["ok"] is False
+    assert regressed.exit_code == 2
+    names = [row["name"] for row in regressed.comparison["regressions"]]
+    assert names == ["pointer_resolves_element"]

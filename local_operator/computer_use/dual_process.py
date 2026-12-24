@@ -2017,6 +2017,53 @@ async def invoke_reflex_model(
     return parse_reflex_decision(raw)
 
 
+async def resolve_reflex_decision(
+    stream_fn: Any,
+    *,
+    candidates: Sequence[Any],
+    bench: ReflexRouteBench,
+    utterance: str,
+    snapshot: FrontmostContextSnapshot,
+    abort: Any,
+    timeout_s: float = REFLEX_OUTER_TIMEOUT_S,
+    ledger: Any | None = None,
+) -> ReflexDecision | None:
+    """Serve one reflex turn across ``candidates`` (``mini`` + ``mini_fallbacks``).
+
+    A candidate that raises (quota, 429, transport) is benched on ``bench`` and
+    the next candidate serves the same request; the first non-None decision
+    wins.  Extracted from ``ComputerSession._run_reflex_lane`` so the benchmark
+    harness exercises the same candidate loop the session runs.
+    """
+    for cand in candidates:
+        if bench.is_benched(cand):
+            continue
+        try:
+            decision = await invoke_reflex_model(
+                stream_fn,
+                tier=cand,
+                utterance=utterance,
+                snapshot=snapshot,
+                abort=abort,
+                timeout_s=timeout_s,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 — bench the failing candidate and try the fallback
+            bench.bench(cand)
+            continue
+        if decision is not None:
+            if ledger is not None:
+                # Surface which provider/model served the reflex loop (§4.12).
+                ledger.reflex_route = f"{cand.provider}/{cand.model_id}"
+            return decision
+        if getattr(abort, "aborted", False):
+            return None
+        # Unparsable output from this candidate: bench it and try the next one.
+        bench.bench(cand)
+    return None
+
+
 async def execute_safe_reflex_action(
     decision: ReflexDecision,
     *,
