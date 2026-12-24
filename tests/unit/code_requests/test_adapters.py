@@ -501,6 +501,38 @@ async def test_gitlab_sends_conditional_and_maps_401() -> None:
     assert seen[0].headers.get("if-none-match") == 'W/"mr-1"'
 
 
+@pytest.mark.parametrize(
+    ("raw_state", "extra", "expected"),
+    [
+        ("opened", {}, "open"),
+        ("closed", {}, "closed"),
+        ("merged", {}, "merged"),
+        ("opened", {"merged": True}, "merged"),
+        # A fetch can see merged_at before the state word flips.
+        ("opened", {"merged_at": 1766598941.0}, "merged"),
+        ("opened", {"merged_at": 0.0}, "open"),
+        ("opened", {"draft": True}, "draft"),
+        ("closed", {"draft": True}, "closed"),
+        # GitLab's merge-in-progress state (in_locked_state / lock_mr): an MR
+        # in the merge window is NOT closed — a fetch that landed there used to
+        # store state "closed" and paint a Closed chip on a merged MR.
+        ("locked", {}, "open"),
+        ("locked", {"draft": False}, "open"),
+        ("locked", {"draft": True}, "draft"),
+        ("locked", {"merged_at": 1766598941.0}, "merged"),
+        ("", {}, "open"),
+    ],
+)
+def test_gitlab_state_mapping(raw_state: str, extra: dict[str, Any], expected: str) -> None:
+    adapter = adapter_for(GL)
+    assert adapter is not None
+    summary = {"raw_state": raw_state, "draft": False, **extra}
+    result = adapter.state({"summary": summary})
+    assert result == expected
+    if raw_state == "locked":
+        assert result != "closed"
+
+
 def test_detect_and_link_forges_have_no_adapter() -> None:
     ref = _ref("https://bitbucket.org/team/repo/pull-requests/9")
     assert ref.full is False

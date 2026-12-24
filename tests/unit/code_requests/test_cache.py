@@ -6,6 +6,7 @@ import json
 import os
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -44,12 +45,175 @@ def test_entry_round_trips_memory_and_disk(tmp_path: Path) -> None:
     read = cache.read_entry(tmp_path, REF)
     assert read is not None and read["pieces"]["summary"]["title"] == "t"
     assert read["schema"] == cache.ENTRY_SCHEMA
-    # A memory hit survives deleting the disk copy; the disk hit repopulates
-    # memory after a restart (simulated by clearing the memory layer).
+    # The memory copy is only a memo of the disk file: clearing memory (a
+    # restart) makes the next read go to disk, which repopulates memory, and
+    # drop_entry clears both tiers.
     cache._reset_for_tests()
     assert cache.read_entry(tmp_path, REF) is not None
     cache.drop_entry(tmp_path, REF)
     assert cache.read_entry(tmp_path, REF) is None
+
+
+def _state_entry(state: str) -> dict[str, Any]:
+    return {"key": REF.key, "pieces": {"summary": {"title": "t", "raw_state": state}}}
+
+
+def _summary_state(tmp_path: Path) -> str | None:
+    read = cache.read_entry(tmp_path, REF)
+    assert read is not None
+    return read["pieces"]["summary"]["raw_state"]
+
+
+def _disk_payload(state: str, **extra: Any) -> str:
+    return json.dumps(
+        {
+            "schema": cache.ENTRY_SCHEMA,
+            "key": REF.key,
+            "pieces": {"summary": {"title": "t", "raw_state": state, **extra}},
+        }
+    )
+
+
+def test_sibling_atomic_replace_invalidates_the_memory_copy(tmp_path: Path) -> None:
+    # The desktop backend and a session runtime share this cache dir: a memory
+    # hit must never shadow a sibling process's newer disk entry (an MR that was
+    # memoized as closed while merging, then merged by the runtime).
+    path = cache.entry_path(tmp_path, host=REF.host, project=REF.project, number=REF.number)
+    assert cache.write_entry(tmp_path, _state_entry("closed"), ref=REF)
+    assert _summary_state(tmp_path) == "closed"
+
+    # A sibling process's atomic write: temp file in the same dir + os.replace.
+    sibling = path.with_name(path.name + ".sibling.tmp")
+    sibling.write_text(_disk_payload("merged"), encoding="utf-8")
+    os.replace(sibling, path)
+    assert _summary_state(tmp_path) == "merged"
+
+
+def test_sibling_removal_invalidates_the_memory_copy(tmp_path: Path) -> None:
+    path = cache.entry_path(tmp_path, host=REF.host, project=REF.project, number=REF.number)
+    assert cache.write_entry(tmp_path, _state_entry("open"), ref=REF)
+    assert cache.read_entry(tmp_path, REF) is not None
+    path.unlink()
+    assert cache.read_entry(tmp_path, REF) is None
+
+
+def test_in_place_rewrite_same_inode_is_detected(tmp_path: Path) -> None:
+    # A plain (non-atomic) rewrite keeps the inode; the size/mtime change must
+    # still invalidate the memoized copy.
+    path = cache.entry_path(tmp_path, host=REF.host, project=REF.project, number=REF.number)
+    assert cache.write_entry(tmp_path, _state_entry("closed"), ref=REF)
+    inode = path.stat().st_ino
+    assert _summary_state(tmp_path) == "closed"
+    path.write_text(_disk_payload("merged", note="rewritten in place"), encoding="utf-8")
+    assert path.stat().st_ino == inode
+    assert _summary_state(tmp_path) == "merged"
+
+
+def test_warm_unchanged_hit_is_served_from_memory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert cache.write_entry(tmp_path, _state_entry("open"), ref=REF)
+    reads = 0
+    real_read_disk_entry = cache._read_disk_entry
+
+    def counting_read_disk_entry(path: Path):
+        nonlocal reads
+        reads += 1
+        return real_read_disk_entry(path)
+
+    monkeypatch.setattr(cache, "_read_disk_entry", counting_read_disk_entry)
+    assert _summary_state(tmp_path) == "open"
+    assert _summary_state(tmp_path) == "open"
+    assert reads == 0
+
+
+def test_failed_write_leaves_no_servable_memory_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cache, "_write_text", lambda path, text: False)
+    assert cache.write_entry(tmp_path, _state_entry("open"), ref=REF) is False
+    # Nothing landed on disk, so there is no disk identity to validate the
+    # memory copy against: disk decides, and disk has nothing.
+    assert cache.read_entry(tmp_path, REF) is None
+
+
+def test_failed_write_over_prior_entry_does_not_memoize_the_unpersisted_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # MINOR-1: with an older entry already on disk, a failed write must not
+    # leave memory serving the content that never landed.
+    assert cache.write_entry(tmp_path, _state_entry("closed"), ref=REF)
+    cache._reset_for_tests()  # cold memory: nothing but the write could memoize
+    monkeypatch.setattr(cache, "_write_text", lambda path, text: False)
+    assert cache.write_entry(tmp_path, _state_entry("merged"), ref=REF) is False
+    assert _summary_state(tmp_path) == "closed"
+    assert _summary_state(tmp_path) == "closed"
+
+
+def test_read_race_with_sibling_replace_does_not_pin_stale_content(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # MAJOR-2 (read path): a sibling atomic replace landing right after our
+    # content snapshot must not memoize the sibling's file token over our older
+    # bytes — such a pair would validate forever and serve the stale copy.
+    path = cache.entry_path(tmp_path, host=REF.host, project=REF.project, number=REF.number)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(_disk_payload("closed"), encoding="utf-8")
+    real_read = cache._read_disk_entry
+    raced = False
+
+    def racing_read(target: Path) -> tuple[dict[str, Any] | None, tuple[int, int, int] | None]:
+        nonlocal raced
+        data, token = real_read(target)
+        if not raced and target == path:
+            raced = True
+            sibling = path.with_name(path.name + ".sibling.tmp")
+            sibling.write_text(_disk_payload("merged"), encoding="utf-8")
+            os.replace(sibling, path)
+        return data, token
+
+    monkeypatch.setattr(cache, "_read_disk_entry", racing_read)
+    first = cache.read_entry(tmp_path, REF)
+    assert first is not None
+    assert first["pieces"]["summary"]["raw_state"] == "closed"
+    assert raced
+    # The next reads must see the sibling's state, not the pinned old snapshot.
+    assert _summary_state(tmp_path) == "merged"
+    assert _summary_state(tmp_path) == "merged"
+    # And once the memo pair exists, a further sibling write is still seen.
+    sibling = path.with_name(path.name + ".sibling2.tmp")
+    sibling.write_text(_disk_payload("closed", note="reopened"), encoding="utf-8")
+    os.replace(sibling, path)
+    assert _summary_state(tmp_path) == "closed"
+
+
+def test_write_race_with_sibling_replace_never_pins_our_content(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # MAJOR-2 (write path): a sibling replace landing right after our atomic
+    # write must not have our content memoized under the sibling's token.
+    path = cache.entry_path(tmp_path, host=REF.host, project=REF.project, number=REF.number)
+    real_write = cache._write_text
+    raced = False
+
+    def racing_write(target: Path, text: str) -> bool:
+        nonlocal raced
+        ok = real_write(target, text)
+        if ok and not raced and target == path:
+            raced = True
+            sibling = path.with_name(path.name + ".sibling.tmp")
+            sibling.write_text(_disk_payload("merged"), encoding="utf-8")
+            os.replace(sibling, path)
+        return ok
+
+    monkeypatch.setattr(cache, "_write_text", racing_write)
+    assert cache.write_entry(tmp_path, _state_entry("closed"), ref=REF)
+    assert raced
+    assert json.loads(path.read_text(encoding="utf-8"))["pieces"]["summary"]["raw_state"] == (
+        "merged"
+    )
+    assert _summary_state(tmp_path) == "merged"
+    assert _summary_state(tmp_path) == "merged"
 
 
 def test_schema_mismatch_is_ignored_not_misread(tmp_path: Path) -> None:

@@ -18,7 +18,7 @@ import pytest
 from local_operator.code_requests import cache
 from local_operator.code_requests import credentials as code_credentials
 from local_operator.code_requests import ledger, service
-from local_operator.code_requests.adapters import base, github
+from local_operator.code_requests.adapters import base, github, gitlab
 from local_operator.code_requests.refs import Ref, parse_any
 
 
@@ -199,6 +199,40 @@ async def test_refresh_writes_the_derived_entry(tmp_path: Path, monkeypatch) -> 
     assert lanes[0]["freshness"] == "fresh"
     assert entry["comments_total"] == 1
     assert entry["stale"] is False and entry["refresh_error"] is None
+
+
+GLREF = _ref("https://gitlab.com/g/s/p/-/merge_requests/4")
+
+
+@pytest.mark.asyncio
+async def test_gitlab_locked_summary_is_open_on_the_wire(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A fetch landing in GitLab's merge window sees raw_state "locked": it must
+    # be stored and drawn as open, never closed, so the pane cannot paint a
+    # Closed chip on an MR that is mid-merge (and merging to "merged" next).
+    async def fake_fetch(ref, validators, token, *, stored=None, client=None):
+        return _outcome(
+            {
+                "summary": {
+                    "raw_state": "locked",
+                    "draft": False,
+                    "title": "t",
+                    "head_sha": "a" * 40,
+                    "merged_at": 0.0,
+                },
+                "notes": [],
+            }
+        )
+
+    monkeypatch.setattr(gitlab.ADAPTER, "fetch", fake_fetch)
+    report = await service.refresh_keys(tmp_path, [GLREF])
+    assert report.changed == [GLREF.key]
+    entry = cache.read_entry(tmp_path, GLREF)
+    assert entry is not None and entry["state"] == "open"
+    assert entry["summary"]["state"] == "open"
+    wire = service.view_rows(tmp_path, [{"key": GLREF.key, "ref": GLREF.to_payload()}])
+    assert wire[0]["summary"]["state"] == "open"
 
 
 @pytest.mark.asyncio

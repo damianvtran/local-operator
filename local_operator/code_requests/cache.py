@@ -2,10 +2,20 @@
 
 THREE LAYERS, one entry shape.
 
-1. **Memory** — a per-host LRU of :data:`MEM_ENTRIES_PER_HOST` entries. The
-   heaviest real session's scan found 158 distinct refs (design §D.2); 256
-   holds that whole with headroom, and the eviction is per HOST so one noisy
-   host cannot empty another's cache.
+1. **Memory** — a per-host LRU of :data:`MEM_ENTRIES_PER_HOST` (4096) entries.
+   The heaviest real session's scan found 158 distinct refs (design §D.2), so
+   the cap holds that whole with ample headroom, and the eviction is per HOST so
+   one noisy host cannot empty another's cache. Every copy is memoized with the
+   disk identity token of its entry file (inode, size, mtime_ns) and validated
+   against one ``stat()`` of that path on each read, so a sibling process's
+   write or removal (the desktop backend and a session runtime share the same
+   cache dir) is seen immediately instead of being shadowed by this process's
+   memoized snapshot; on any mismatch the memory copy is dropped and disk
+   decides. The token always describes the bytes it is paired with: a disk read
+   ``fstat``s the very handle it parses and a write re-reads what landed, so a
+   sibling replace racing the operation can at worst memoize an older token
+   (which self-heals on the next read), never pair newer identity with older
+   content or the reverse.
 2. **Disk** — one file per ref at ``<config>/cache/code_requests/<host>/
    <project>__<n>.json`` (the design's path; the project is percent-encoded so
    a GitLab subgroup cannot nest directories). It carries the validators
@@ -158,7 +168,10 @@ def dirty_path(config_dir: str | Path, session_id: str) -> Path:
 # Entry IO (memory + disk)
 # ---------------------------------------------------------------------------
 
-_MEMORY: dict[str, "OrderedDict[str, dict[str, Any]]"] = {}
+#: Per-host LRU keyed by ``ref.key``; each value is ``(disk_token, entry)`` where
+#: ``disk_token`` is the entry file's identity when memoized (``None`` = never
+#: servable from memory, disk decides).
+_MEMORY: dict[str, "OrderedDict[str, tuple[tuple[int, int, int] | None, dict[str, Any]]]"] = {}
 #: Bounded per-host negative cache for missing/unreadable disk entries,
 #: validated by the host cache directory's ``st_mtime_ns`` so any cross-process
 #: write invalidates misses immediately without re-statting every missing file.
@@ -252,25 +265,62 @@ def _missing_invalidate_host(host_dir: Path, host: str) -> None:
         batch.pop(str(host_dir), None)
 
 
-def _memory_get(host: str, key: str) -> dict[str, Any] | None:
+def _stat_token(info: os.stat_result) -> tuple[int, int, int]:
+    """An entry file's disk identity from one stat result: ``(ino, size, mtime_ns)``."""
+    return (info.st_ino, info.st_size, info.st_mtime_ns)
+
+
+def _file_token(path: Path) -> tuple[int, int, int] | None:
+    """The entry file's disk identity: ``(st_ino, st_size, st_mtime_ns)``.
+
+    Cheap enough for every read (one ``stat``) and changes on any sibling
+    process's atomic replace (new inode) or in-place rewrite (new size/mtime).
+    """
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    return _stat_token(info)
+
+
+def _memory_get(host: str, key: str, token: tuple[int, int, int] | None) -> dict[str, Any] | None:
+    """The memoized entry for ``key``, only if its disk token still matches.
+
+    A mismatch (or an unverifiable ``None`` token) drops the memory copy and
+    returns ``None`` so the caller falls through to disk, the source of truth.
+    """
     with _LOCK:
         bucket = _MEMORY.get(host)
         if bucket is None:
             return None
-        entry = bucket.get(key)
-        if entry is None:
+        stored = bucket.get(key)
+        if stored is None:
+            return None
+        stored_token, entry = stored
+        if stored_token is None or token is None or stored_token != token:
+            bucket.pop(key, None)
             return None
         bucket.move_to_end(key)
         return entry
 
 
-def _memory_put(entry: Mapping[str, Any], *, host: str, key: str) -> None:
+def _memory_put(
+    entry: Mapping[str, Any], *, host: str, key: str, token: tuple[int, int, int] | None
+) -> None:
     with _LOCK:
         bucket = _MEMORY.setdefault(host, OrderedDict())
-        bucket[key] = dict(entry)
+        bucket[key] = (token, dict(entry))
         bucket.move_to_end(key)
         while len(bucket) > MEM_ENTRIES_PER_HOST:
             bucket.popitem(last=False)
+
+
+def _memory_drop(host: str, key: str) -> None:
+    """Forget the memoized entry for ``key`` without touching disk."""
+    with _LOCK:
+        bucket = _MEMORY.get(host)
+        if bucket is not None:
+            bucket.pop(key, None)
 
 
 def _read_json(path: Path) -> dict[str, Any] | None:
@@ -280,6 +330,26 @@ def _read_json(path: Path) -> dict[str, Any] | None:
     except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
+
+
+def _read_disk_entry(path: Path) -> tuple[dict[str, Any] | None, tuple[int, int, int] | None]:
+    """Parse one entry file through ONE handle, paired with that handle's token.
+
+    The token is the ``fstat`` of the very descriptor the JSON is read from, so
+    a sibling process's atomic replace between read and stat cannot memoize
+    newer file identity over older bytes (or the reverse): the pair always
+    describes the same inode. ``(None, None)`` when the file is gone, unreadable
+    or not a JSON object.
+    """
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            token = _stat_token(os.fstat(handle.fileno()))
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return None, None
+    if not isinstance(data, dict):
+        return None, None
+    return data, token
 
 
 def _write_text(path: Path, text: str) -> bool:
@@ -299,21 +369,21 @@ def _write_json(path: Path, payload: Mapping[str, Any]) -> bool:
 
 
 def read_entry(config_dir: str | Path, ref: Ref) -> dict[str, Any] | None:
-    """One ref's entry: memory first, then negative cache, then disk."""
-    in_memory = _memory_get(ref.host, ref.key)
+    """One ref's entry: memory (disk-validated) first, then negative cache, then disk."""
+    path = entry_path(config_dir, host=ref.host, project=ref.project, number=ref.number)
+    in_memory = _memory_get(ref.host, ref.key, _file_token(path))
     if in_memory is not None and in_memory.get("schema") == ENTRY_SCHEMA:
         return in_memory
-    path = entry_path(config_dir, host=ref.host, project=ref.project, number=ref.number)
     host_dir = path.parent
     dir_mtime_ns = _host_dir_mtime_ns(host_dir)
     if _missing_get(host_dir, ref.host, ref.key, dir_mtime_ns):
         return None
-    data = _read_json(path)
+    data, token = _read_disk_entry(path)
     if data is None or data.get("schema") != ENTRY_SCHEMA:
         _missing_put(host_dir, ref.host, ref.key, dir_mtime_ns)
         return None
     _missing_drop(host_dir, ref.host, ref.key)
-    _memory_put(data, host=ref.host, key=ref.key)
+    _memory_put(data, host=ref.host, key=ref.key, token=token)
     return data
 
 
@@ -324,14 +394,25 @@ def write_entry(config_dir: str | Path, entry: Mapping[str, Any], *, ref: Ref) -
     prepared, serialized = _bound_serialized(prepared)
     path = entry_path(config_dir, host=ref.host, project=ref.project, number=ref.number)
     ok = _write_text(path, serialized) if serialized is not None else _write_json(path, prepared)
-    if ok:
-        _missing_invalidate_host(path.parent, ref.host)
-    else:
+    if not ok:
+        # A write that did not land must not be memoized: the old (if any)
+        # memory copy is still disk-consistent and disk stays the source of
+        # truth; memoizing ``prepared`` here would serve content never written.
         _missing_drop(path.parent, ref.host, ref.key)
         batch = _DIR_MTIME_BATCH.get()
         if batch is not None:
             batch.pop(str(path.parent), None)
-    _memory_put(prepared, host=ref.host, key=ref.key)
+        return ok
+    _missing_invalidate_host(path.parent, ref.host)
+    # Memoize only bytes that actually landed, paired with their own file
+    # token: a sibling replace right after our write makes the read-back see
+    # the sibling's entry, so we memoize that (or nothing), never our own
+    # content under the sibling's identity.
+    landed, token = _read_disk_entry(path)
+    if landed is not None and token is not None:
+        _memory_put(landed, host=ref.host, key=ref.key, token=token)
+    else:
+        _memory_drop(ref.host, ref.key)
     return ok
 
 
