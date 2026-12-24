@@ -24213,6 +24213,15 @@ def amain(argv: list[str] | None = None) -> int:
     # with one record per request — the same reason the mobile daemon calls both.
     quiet_wire_clients()
     server = RelayServer(settings=settings)
+    # Freeze the relay's process-lifetime boot graph (imports, server, settings)
+    # before serving; peer/session messages stay collectable. See
+    # `local_operator.gc_policy`.
+    try:
+        from local_operator.gc_policy import freeze_startup_heap
+
+        freeze_startup_heap()
+    except Exception:  # noqa: BLE001 — collector policy must never fail boot
+        logger.debug("startup GC freeze unavailable", exc_info=True)
     # A marker left by a stop that never reached a relay (it was already down)
     # must not excuse THIS relay's next unrequested exit; see _exit_status.
     clear_deliberate_stop(server.root)

@@ -168,6 +168,15 @@ async def amain(port: int = DEFAULT_PORT) -> int:
         timeout_keep_alive=75,
     )
     server = uvicorn.Server(config)
+    # Freeze the daemon's process-lifetime boot graph (imports, app, config)
+    # before serving; requests and session state stay collectable. See
+    # `local_operator.gc_policy`.
+    try:
+        from local_operator.gc_policy import freeze_startup_heap
+
+        freeze_startup_heap()
+    except Exception:  # noqa: BLE001 — collector policy must never fail boot
+        logger.debug("startup GC freeze unavailable", exc_info=True)
 
     scanner = asyncio.ensure_future(daemon.scan_loop())
     # THE TEAM BRIDGE RECEIVER CATCH-UP, the mobile daemon's share of "every
