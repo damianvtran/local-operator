@@ -1369,7 +1369,13 @@ earlier write, so nothing is posted twice.
 | `forge_error` | The forge or the owner device failed, or two devices lend a bot for the repository; the message says which. | Follow the message, then run the same command again. |
 
 A push may add at most 128 MiB per file or object, 16 GiB expanded in one pack, and 1,000,000
-objects. A push with a delta chain deeper than 100 objects is refused.
+objects. A push with a delta chain deeper than 100 objects is refused. A push check may use at
+most 384 MiB for the uploaded pack plus the server-side objects a thin pack names as bases;
+each file it writes is capped at 384 MiB (roughly 832 MiB peak including the temporary pack and
+index). A device may hold at most 512 MiB of finished fetch downloads at once; one larger
+download is held only when nothing else is held, and waiting downloads keep no pack on disk
+while waiting. Building a download can still use a pack per worker thread, up to two more
+in-flight packs per worker per device beyond that 512 MiB finished cap.
 
 ## What a remote node can and cannot inherit
 

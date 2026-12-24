@@ -5926,6 +5926,23 @@ def test_the_router_ladder_is_scoped_to_the_router_route_not_the_hosting() -> No
     assert local_auto.reasoning_effort is None
 
 
+@pytest.mark.parametrize("provider", ["radient", "radient-key"])
+def test_the_radient_router_spec_supports_fast_mode_and_births_off(provider: str) -> None:
+    """The SINGLE source reaches the spec the session and TUI read.
+
+    Static support is deliberate: Radient decides per organization whether the
+    router has a fast route, and only a request can ask. The 4xx refusal is the
+    feedback path, so the dial must be offered before a request exists; a fresh
+    spec still starts off because fast mode is a premium opt-in.
+    """
+    spec = build_model_spec(provider, "auto")
+    assert spec.supports_fast_mode is True
+    assert spec.fast_mode is False
+
+    explicit = build_model_spec(provider, "deepseek/deepseek-v4.1-flash")
+    assert explicit.supports_fast_mode is False
+
+
 def test_a_no_data_route_publishes_no_output_cap() -> None:
     """The router routes are the measured case: no data is NOT an 8k cap.
 
