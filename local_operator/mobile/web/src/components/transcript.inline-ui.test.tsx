@@ -463,6 +463,55 @@ describe("live session inline UI negotiation", () => {
 		expect(commands()).toEqual([]);
 	});
 
+	it("accepts and preserves highlight fields on the closed widget shapes", () => {
+		const rows = [entry("Fallback")];
+		const decode = (payload: unknown) => readInlineUiMessages(overlay([{ offset: 0, payload }]), rows);
+		const decoded = (payload: unknown) => {
+			const parts = decode(payload)?.get("answer");
+			const part = parts?.find((item) => item.kind === "ui");
+			return part?.kind === "ui" ? part.value as Record<string, unknown> : undefined;
+		};
+		expect(decoded({ ...bar, highlight: ["Q2"] })?.highlight).toEqual(["Q2"]);
+		expect(decoded({ type: "scatter", title: "Cloud", xLabel: "X", yLabel: "Y", data: [[1, 2]], highlight: [[1, 2]] })?.highlight).toEqual([[1, 2]]);
+		expect(decoded({ type: "heatmap", title: "Heat", columns: ["Mon"], rowLabels: ["Night"], rows: [[1]], highlight: ["Night"] })?.highlight).toEqual(["Night"]);
+		const series = decoded({ type: "series", title: "Mix", mode: "grouped", labels: ["Mon", "Tue"],
+			series: [{ label: "Build", values: [3, 4] }], highlight: ["Tue"], highlightSeries: ["Build"] });
+		expect(series?.highlight).toEqual(["Tue"]);
+		expect(series?.highlightSeries).toEqual(["Build"]);
+	});
+
+	it.each([
+		{ ...bar, highlight: [] },
+		{ ...bar, highlight: [" "] },
+		{ ...bar, highlight: ["X".repeat(257)] },
+		{ ...bar, highlight: Array(9).fill("Q1") },
+		{ ...bar, highlight: "Q2" },
+		{ ...bar, highlight: [1] },
+		{ type: "scatter", title: "Cloud", xLabel: "X", yLabel: "Y", data: [[1, 2]], highlight: [[1]] },
+		{ type: "scatter", title: "Cloud", xLabel: "X", yLabel: "Y", data: [[1, 2]], highlight: [[1, "two"]] },
+		{ type: "scatter", title: "Cloud", xLabel: "X", yLabel: "Y", data: [[1, 2]], highlight: Array.from({ length: 9 }, () => [1, 2]) },
+		{ type: "heatmap", title: "Heat", columns: ["Mon"], rowLabels: ["Night"], rows: [[1]], highlight: [""] },
+		{ type: "series", title: "Mix", mode: "grouped", labels: ["Mon"], series: [{ label: "A", values: [1] }], highlight: ["X".repeat(257)] },
+		{ type: "series", title: "Mix", mode: "grouped", labels: ["Mon"], series: [{ label: "A", values: [1] }], highlightSeries: [] },
+		{ type: "series", title: "Mix", mode: "grouped", labels: ["Mon"], series: [{ label: "A", values: [1] }], highlightSeries: Array(5).fill("A") },
+		{ type: "series", title: "Mix", mode: "grouped", labels: ["Mon"], series: [{ label: "A", values: [1] }], highlightSeries: ["  "] },
+	]) ("rejects a malformed highlight payload %#", (payload) => {
+		expect(readInlineUiMessages(overlay([{ offset: 0, payload }]), [entry("Fallback")])).toBeUndefined();
+	});
+
+	it("renders decoded highlight emphasis through the placed overlay path", () => {
+		const { container } = render(transcript("Legacy prose", undefined, overlay([{ offset: 0, payload: { ...bar, highlight: ["Q2"] } }])));
+		const plot = container.querySelector('[data-inline-plot="bar"]')!;
+		const marked = [...plot.querySelectorAll("path")].filter((bar) => bar.hasAttribute("data-highlighted"));
+		expect(marked).toHaveLength(1);
+		expect(marked[0].getAttribute("class")).toContain("fill-ink");
+		const label = plot.querySelector('[data-x-label="1"]')!;
+		expect(label.getAttribute("class")).toContain("font-semibold");
+		const table = screen.getByRole("table", { name: "Net change", hidden: true });
+		expect(table.querySelector("caption")?.textContent).toBe("Q2");
+		expect(within(table).getByRole("rowheader", { name: "Q2", hidden: true }).closest("tr")!.hasAttribute("data-highlighted")).toBe(true);
+	});
+
 	it("renders exact overlay text through SSE and returns to source on a full repaint without it", async () => {
 		const emit = await openSession(`${path}?steer_journal_order=1&inline_ui=1&have=`);
 		await emit({ ...projection, inline_ui: overlay() });

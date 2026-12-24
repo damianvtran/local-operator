@@ -9,6 +9,10 @@ export type InlineSeries = {
 	series: Series[];
 	unit?: string;
 	rightUnit?: string;
+	/** Category labels to emphasise (1..8). */
+	highlight?: string[];
+	/** Series labels to emphasise (1..4). */
+	highlightSeries?: string[];
 };
 
 const MAX_CATEGORIES = 32;
@@ -19,11 +23,16 @@ const isLabel = (value: unknown): value is string =>
 	isText(value) && value.trim().length > 0;
 const isNumber = (value: unknown): value is number =>
 	typeof value === "number" && Number.isFinite(value);
+// Core `_highlight_labels` uses `_label` (non-blank, ≤256 UTF-16 units).
+const isHighlightList = (value: unknown): value is string[] =>
+	Array.isArray(value) && value.length >= 1 && value.length <= 8 && value.every(isLabel);
+const isHighlightSeries = (value: unknown): value is string[] =>
+	Array.isArray(value) && value.length >= 1 && value.length <= MAX_SERIES && value.every(isLabel);
 
 export function decodeInlineSeries(
 	value: Record<string, unknown>,
 ): InlineSeries | null {
-	const { type, title, mode, labels, unit, rightUnit } = value;
+	const { type, title, mode, labels, unit, rightUnit, highlight, highlightSeries } = value;
 	if (
 		type !== "series" ||
 		!isLabel(title) ||
@@ -39,7 +48,9 @@ export function decodeInlineSeries(
 		!Array.from(labels).every(isLabel) ||
 		!Array.isArray(value.series) ||
 		value.series.length === 0 ||
-		value.series.length > MAX_SERIES
+		value.series.length > MAX_SERIES ||
+		(highlight !== undefined && !isHighlightList(highlight)) ||
+		(highlightSeries !== undefined && !isHighlightSeries(highlightSeries))
 	) {
 		return null;
 	}
@@ -92,5 +103,7 @@ export function decodeInlineSeries(
 		series,
 		...(unit === undefined ? {} : { unit }),
 		...(rightUnit === undefined ? {} : { rightUnit }),
+		...(highlight === undefined ? {} : { highlight }),
+		...(highlightSeries === undefined ? {} : { highlightSeries }),
 	};
 }
