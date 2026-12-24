@@ -88,6 +88,7 @@ from ..client import (
     SCREENING_TEMPLATE_V9_PIN,
     SCREENING_TEMPLATE_V10_PIN,
     SCREENING_TEMPLATE_V11_PIN,
+    SCREENING_TEMPLATE_V12_PIN,
     SCREENING_VERSION_V5,
     SCREENING_VERSION_V6,
     SCREENING_VERSION_V7,
@@ -95,6 +96,7 @@ from ..client import (
     SCREENING_VERSION_V9,
     SCREENING_VERSION_V10,
     SCREENING_VERSION_V11,
+    SCREENING_VERSION_V12,
     BridgeRefusal,
     TeamBridgeClient,
     agent_file_reads_capability,
@@ -720,6 +722,11 @@ def _allocation_sender(display: Mapping[str, Any]) -> dict[str, str]:
     # non-string value is still malformed.
     account = display.get("sender_account_id") or ""
     kind = display.get("sender_kind") or ""
+    # v12 server-stated sender OWNER label: the hub's own account record
+    # (``sender_owner_label`` beside ``sender_label``/``sender_kind``), never the
+    # untrusted display label. Absent/null from an older hub is ``""`` (the envelope
+    # fails closed to ``unknown``); a malformed value holds ``sender_malformed``.
+    owner_label = display.get("sender_owner_label") or ""
     # Imported here for the same reason ``_owner_released`` does: the screening
     # module is the connector's leaf, and this cap must be ITS cap — a 201-256
     # char account used to pass here and then hold ``envelope_malformed``
@@ -733,6 +740,11 @@ def _allocation_sender(display: Mapping[str, Any]) -> dict[str, str]:
         or kind not in ("", *MEMBER_KINDS, INTEGRATION_SENDER_KIND)
     ):
         raise ValueError("invalid classification sender")
+    if not isinstance(owner_label, str):
+        raise ValueError("invalid classification sender")
+    owner_label = " ".join(owner_label.split())
+    if len(owner_label) > _ENVELOPE_LABEL_MAX:
+        raise ValueError("invalid classification sender")
     if kind == INTEGRATION_SENDER_KIND:
         # An app post (Team Integrations): screen it with NO member class rather
         # than hold it as malformed. The class is what the owner and tier rules
@@ -742,11 +754,16 @@ def _allocation_sender(display: Mapping[str, Any]) -> dict[str, str]:
         # per-message lane a kind the client was not built for is a contract
         # change, and holding one message costs nothing else on the page.
         kind = ""
-    return {
+    result = {
         "account_id": account,
         "kind": kind if account else "",
         "display_label": display.get("sender_label", ""),
     }
+    if owner_label and account:
+        # Additive only when the hub stated one, so an older hub's sender dict stays
+        # byte-identical to the pre-v12 shape (the envelope fails closed to unknown).
+        result["owner_label"] = owner_label
+    return result
 
 
 def screening_addressed(ref: Any, display: Mapping[str, Any] | None) -> str:
@@ -910,6 +927,11 @@ def _screening_item(
         "sender": {
             "account_id": str(sender.get("account_id") or ""),
             "name": str(sender.get("display_label") or ""),
+            **(
+                {"owner_label": str(sender.get("owner_label") or "")}
+                if sender.get("owner_label")
+                else {}
+            ),
             **({"tenant_id": sender_tenant_id} if sender_tenant_id else {}),
             **({"tenant_name": sender_tenant_name} if sender_tenant_name else {}),
         },
@@ -3452,7 +3474,7 @@ def _text_admit_template(result: Any) -> str | None:
     """The ``template_sha256`` a TEXT-ONLY allow carries to the hub's admit.
 
     ``None`` (omitted) is the pre-v5 shape: the hub reads it as the ``screening``
-    slot's template. A screen that actually rendered bridge-screen-v5..v11
+    slot's template. A screen that actually rendered bridge-screen-v5..v12
     must say so, because the hub validates a named template's vocabulary on a
     text-only admit and accepts its pinned hash beside the older text templates
     (agent-server ``admitAttachmentGrant``). Only the exact pinned hash qualifies;
@@ -3461,6 +3483,8 @@ def _text_admit_template(result: Any) -> str | None:
 
     rendered = getattr(result, "rendered_template_sha256", None)
     rendered_version = getattr(result, "rendered_version", None)
+    if rendered_version == SCREENING_VERSION_V12 and rendered == SCREENING_TEMPLATE_V12_PIN:
+        return SCREENING_TEMPLATE_V12_PIN
     if rendered_version == SCREENING_VERSION_V11 and rendered == SCREENING_TEMPLATE_V11_PIN:
         return SCREENING_TEMPLATE_V11_PIN
     if rendered_version == SCREENING_VERSION_V10 and rendered == SCREENING_TEMPLATE_V10_PIN:

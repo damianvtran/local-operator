@@ -48,6 +48,7 @@ from local_operator.team_bridge.client import (
     SCREENING_VERSION_V9,
     SCREENING_VERSION_V10,
     SCREENING_VERSION_V11,
+    SCREENING_VERSION_V12,
     TEXT_CAP_BYTES,
     VERSIONED_SCREENING_CAP_BYTES,
 )
@@ -228,6 +229,7 @@ def test_v11_template_bytes_pin_registries_and_eval_artifact() -> None:
     )
 
     assert SCREENING_ADDRESSED_VERSIONS == (
+        SCREENING_VERSION_V12,
         SCREENING_VERSION_V11,
         SCREENING_VERSION_V10,
         SCREENING_VERSION_V9,
@@ -236,8 +238,8 @@ def test_v11_template_bytes_pin_registries_and_eval_artifact() -> None:
         SCREENING_VERSION_V6,
         SCREENING_VERSION_V5,
     )
-    assert SCREENING_ENGINE_VERSION == "bridge-screen-engine-5"
-    assert screening.SCREENING_ENGINE_VERSION == "bridge-screen-engine-5"
+    assert SCREENING_ENGINE_VERSION == "bridge-screen-engine-6"
+    assert screening.SCREENING_ENGINE_VERSION == "bridge-screen-engine-6"
 
     # Same render slots and 2-line output grammar as v10.
     assert SCREENING_TEMPLATE_V11.count("{{nonce}}") == 3

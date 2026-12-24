@@ -248,6 +248,7 @@ class ScreenLeg:
         sender_kind: str = "",
         trust_tier: str = "",
         continuity: str = "",
+        sender_owner: str = "",
         context: Sequence[Mapping[str, Any]] | None = None,
         files_listing: str = "",
         attachments_listing: str = "",
@@ -255,8 +256,8 @@ class ScreenLeg:
         """Render, dispatch, parse - the production pipeline's first two thirds.
 
         ``addressed``/``relation``/``sender_kind``/``trust_tier``/``continuity``/
-        ``context`` fill the server-fact and prior-context slots of
-        bridge-screen-v5+ / v9+ / v10+ through the exact production formatter
+        ``sender_owner``/``context`` fill the server-fact and prior-context slots of
+        bridge-screen-v5+ / v9+ / v10+ / v12+ through the exact production formatter
         and renderer. Templates without those slots (e.g. baseline v9 on a v10
         corpus) omit them so paired comparisons stay apples-to-apples.
 
@@ -285,6 +286,8 @@ class ScreenLeg:
             v10_kwargs["trust_tier"] = trust_tier
         if "{{continuity}}" in active_template:
             v10_kwargs["continuity"] = continuity
+        if "{{sender_owner}}" in active_template:
+            v10_kwargs["sender_owner"] = sender_owner
 
         has_files_slot = "{{files}}" in active_template
         has_attachments_slot = "{{attachments}}" in active_template
