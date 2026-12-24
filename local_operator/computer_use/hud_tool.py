@@ -165,6 +165,19 @@ class ComputerHudParams(BaseModel):
         default="replace",
         description="How to apply text onto the current turn's HUD card.",
     )
+    directive: str | None = Field(
+        default=None,
+        max_length=HUD_TEXT_MAX_CHARS,
+        description=(
+            "Optional next concrete on-screen step for the reflex loop (published as a "
+            "turn-bus directive, e.g. 'click Send in the Slack dialog')."
+        ),
+    )
+    plan_hint: str | None = Field(
+        default=None,
+        max_length=HUD_STEP_MAX_CHARS,
+        description="Optional short plan hint to accompany the directive.",
+    )
 
 
 def build_computer_hud_tool(session: Any) -> AgentTool:
@@ -239,6 +252,13 @@ def build_computer_hud_tool(session: Any) -> AgentTool:
             mode=params.mode,
             source="system2",
         )
+        directive_text = (params.directive or "").strip()
+        if directive_text:
+            # Share the next concrete on-screen step with the reflex loop over the
+            # per-conversation turn bus (no-op when no reflex loop is listening).
+            publish = getattr(live_session, "publish_turn_directive", None)
+            if callable(publish):
+                publish(directive_text, (params.plan_hint or "").strip())
         return ToolResult(
             tool_call_id=tool_call_id,
             tool_name=COMPUTER_HUD_TOOL_NAME,

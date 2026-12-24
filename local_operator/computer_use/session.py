@@ -39,16 +39,19 @@ from local_operator.computer_use.dual_process import (
     FrontmostContextSnapshot,
     ReflexActionReceipt,
     ReflexDecision,
+    ReflexHandoff,
     ReflexRouteBench,
     TurnActionLedger,
     WarmObservationSnapshot,
     classify_launch_track,
+    decision_from_directive,
     deterministic_ack_step,
     evaluate_reflex_safety,
     execute_safe_reflex_action,
     initial_ack_step,
     invoke_reflex_model,
     mint_receipt_id,
+    reflex_handoff,
     snapshot_grounding,
 )
 from local_operator.computer_use.hud_tool import (
@@ -58,6 +61,16 @@ from local_operator.computer_use.hud_tool import (
     plain_hud_text,
 )
 from local_operator.computer_use.policy import ComputerPolicyStore
+from local_operator.computer_use.turn_bus import (
+    ACTION_OWNER_REFLEX,
+    TurnBus,
+    TurnEvent,
+    close as close_turn_bus,
+    current_directive,
+    get_or_create as get_turn_bus,
+    peek as peek_turn_bus,
+    render_steering_context,
+)
 from local_operator.harness.types import (
     AbortSignal,
     AgentEndEvent,
@@ -251,6 +264,68 @@ def _map_computer_act_to_reflex_kind(
     return None, target_app_id, None
 
 
+#: Wire action fields that are transport detail, not part of an action's identity.
+_TURN_ACTION_DROP_FIELDS: frozenset[str] = frozenset(
+    {
+        "kind",
+        "modifiers",
+        "button",
+        "ax_op",
+        "phase",
+        "simultaneous",
+        "observation_id",
+        "frame_id",
+        "settle",
+    }
+)
+#: Wire parameter names normalised onto the reflex decision's vocabulary.
+_TURN_ACTION_FIELD_ALIASES: Mapping[str, str] = {
+    "delta_x": "scroll_dx",
+    "delta_y": "scroll_dy",
+    "text": "text_to_type",
+    "ref": "ax_ref",
+}
+
+
+def _turn_action_params(action: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Canonical action parameters for the shared turn-bus ``ActionLedger``.
+
+    Both loops normalise into one vocabulary (the reflex decision's field names)
+    so the same click/type/scroll from either loop yields one fingerprint.
+    """
+    if not isinstance(action, Mapping):
+        return {}
+    params: dict[str, Any] = {}
+    for key, value in action.items():
+        name = _TURN_ACTION_FIELD_ALIASES.get(str(key), str(key))
+        if name in _TURN_ACTION_DROP_FIELDS:
+            continue
+        if value is None or value == "" or value == [] or value == () or value == 0:
+            continue
+        params[name] = list(value) if isinstance(value, tuple) else value
+    return params
+
+
+def _reflex_action_params(decision: ReflexDecision) -> dict[str, Any]:
+    """Canonical parameters for one reflex decision's action (ledger fingerprint)."""
+    return _turn_action_params(
+        {
+            "x": decision.x,
+            "y": decision.y,
+            "start_x": decision.start_x,
+            "start_y": decision.start_y,
+            "end_x": decision.end_x,
+            "end_y": decision.end_y,
+            "scroll_dx": decision.scroll_dx,
+            "scroll_dy": decision.scroll_dy,
+            "text_to_type": decision.text_to_type,
+            "keys": decision.keys,
+            "ax_ref": decision.ax_ref,
+            "worker_goal": decision.worker_goal,
+        }
+    )
+
+
 @dataclass
 class _EscalationGate:
     """Shared mutable fence flipped the instant a 220 ms headstart escalates to System 2."""
@@ -276,6 +351,11 @@ class ComputerSession(Session):
         self._reflex_bench = ReflexRouteBench()
         self._action_gate = asyncio.Lock()
         self._system2_computer_active: bool = False
+        # Two-loop turn bus (design §4.3): lazily bound to this conversation's
+        # registry entry; ``_background_turn_live`` marks the parallel lane-2
+        # turn (super().prompt) that a reflex handoff rides as steering context.
+        self._turn_bus_ref: TurnBus | None = None
+        self._background_turn_live: bool = False
         # Per-turn facts for the visible-outcome guarantee, read once when the
         # turn finalizes (``_ensure_turn_hud_outcome``). The HUD facts are keyed
         # by generation: a steered continuation can run in this prompt or in
@@ -659,6 +739,7 @@ class ComputerSession(Session):
                             is_error=False,
                         )
 
+            self._mark_system2_turn_action(params_map)
             return await orig_execute(tool_call_id, raw_params, signal, on_update, call_context)
 
     def _merge_capability_tools(self, names: Sequence[str] = SESSION_CAPABILITY_TOOLS) -> None:
@@ -1224,6 +1305,12 @@ class ComputerSession(Session):
                 if fallback_note:
                     text_sections.append(fallback_note)
 
+            # Reflex-loop observation/result/handoff facts from the turn bus: the
+            # background loop reads what the other loop has seen and done.
+            bus_note = self._turn_bus_steering_note()
+            if bus_note:
+                text_sections.append(bus_note)
+
             warm_blocks = self._build_turn1_warm_context_blocks(shaped)
             if not text_sections and not warm_blocks:
                 return shaped
@@ -1449,6 +1536,191 @@ class ComputerSession(Session):
         finally:
             REFLEX_FENCE.reset(token)
 
+    # -- Turn bus: two-loop handoff, directives & steering context -----------
+
+    def _turn_bus(self) -> TurnBus:
+        """Return this conversation's shared reflex/background turn bus."""
+        bus: TurnBus | None = getattr(self, "_turn_bus_ref", None)
+        if bus is None or bus.closed:
+            bus = get_turn_bus(self._session_id)
+            self._turn_bus_ref = bus
+        return bus
+
+    def _sync_turn_bus_generation(self, generation: int | None = None) -> int:
+        """Fence the bus to this session's turn generation.
+
+        Advancing the generation makes every earlier directive inert. Called on
+        every new utterance and on a steer (barge-in).
+        """
+        target = self._computer_turn_generation if generation is None else int(generation)
+        return self._turn_bus().advance_generation(target)
+
+    def publish_turn_directive(
+        self,
+        text: str,
+        plan_hint: str = "",
+        *,
+        action: Mapping[str, Any] | None = None,
+    ) -> TurnEvent | None:
+        """Publish the brain's next concrete on-screen step for the reflex loop.
+
+        ``action`` carries optional structured reflex-decision fields
+        (``action_kind`` + coordinates/text/keys) so the reflex loop turns the
+        directive straight into a tool call; without it the directive is prompt
+        context only.
+        """
+        if self._disposed:
+            return None
+        return self._turn_bus().publish_directive(text, plan_hint, action=action)
+
+    def _turn_bus_steering_note(self) -> str | None:
+        """Render recent reflex observation/result/handoff events for System 2."""
+        bus = peek_turn_bus(self._session_id)
+        if bus is None:
+            return None
+        generation = self._computer_turn_generation
+        if bus.generation != generation:
+            return None
+        note = render_steering_context(
+            bus.events(generation=generation),
+            kinds=("observation", "result", "handoff"),
+        )
+        if not note:
+            return None
+        return f"[Turn bus · gen={generation} · reflex loop facts]\n{note}"
+
+    def _publish_reflex_observation(
+        self,
+        *,
+        utterance: str,
+        turn_id: str,
+        generation: int,
+        snapshot: FrontmostContextSnapshot,
+    ) -> TurnEvent | None:
+        """Publish what is on screen (and the new speech) for the background loop."""
+        bus = self._turn_bus()
+        bus.advance_generation(generation)
+        return bus.publish_nowait(
+            "observation",
+            {
+                "turn_id": turn_id,
+                "utterance": utterance,
+                "app_id": snapshot.app_id,
+                "app_name": snapshot.app_name,
+                "window_title": snapshot.window_title,
+                "secure_input": snapshot.secure_input,
+                "active_worker_id": snapshot.active_worker_id,
+                "active_worker_goal": snapshot.active_worker_goal,
+                "companion_available": snapshot.companion_available,
+                "running_apps": [f"{name}({aid})" for aid, name in snapshot.running_apps[:8]],
+            },
+            generation=generation,
+        )
+
+    def _publish_reflex_result(
+        self,
+        *,
+        turn_id: str,
+        generation: int,
+        decision: ReflexDecision,
+        status: str,
+        ok: bool,
+        target_app_id: str | None,
+        target_label: str | None = None,
+        worker_id: str | None = None,
+        error: str | None = None,
+    ) -> TurnEvent | None:
+        """Publish what the reflex loop executed and record it in the shared ledger."""
+        bus = self._turn_bus()
+        if ok and str(decision.action_kind) != "hud_answer":
+            bus.actions.mark_reflex(
+                str(decision.action_kind),
+                target_app_id or target_label or "",
+                _reflex_action_params(decision),
+            )
+        return bus.publish_nowait(
+            "result",
+            {
+                "turn_id": turn_id,
+                "intent_class": "safe_immediate_action",
+                "action_kind": decision.action_kind,
+                "status": status,
+                "target_app_id": target_app_id,
+                "target_label": target_label,
+                "worker_id": worker_id,
+                "error": error,
+            },
+            generation=generation,
+        )
+
+    def _mark_system2_turn_action(self, params_map: Mapping[str, Any]) -> None:
+        """Record a System-2 computer action in the shared turn-bus ``ActionLedger``."""
+        kind, app_id, label = _map_computer_act_to_reflex_kind(params_map)
+        if kind is None:
+            return
+        bus: TurnBus | None = getattr(self, "_turn_bus_ref", None)
+        if bus is None or bus.closed:
+            return
+        action = params_map.get("action")
+        bus.actions.mark_system2(
+            kind,
+            app_id or label or "",
+            _turn_action_params(action if isinstance(action, Mapping) else None),
+        )
+
+    def _background_turn_active(self) -> bool:
+        return bool(getattr(self, "_background_turn_live", False))
+
+    def _enqueue_background_utterance(self, utterance: str) -> bool:
+        """Put ``utterance`` on the background loop's queue (True when scheduled).
+
+        The normal dual-process prompt already runs the lane-2 turn
+        (``super().prompt``) for this same utterance in parallel, so nothing new
+        is queued and the ``handoff`` event reaches that turn as steering
+        context. Without a live background turn the utterance goes on the
+        session's steering path, which opens its own wake for the background
+        loop.
+        """
+        if self._background_turn_active() or self._disposed or not utterance.strip():
+            return False
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        task = asyncio.create_task(self._deliver_background_utterance(utterance))
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return True
+
+    async def _deliver_background_utterance(self, utterance: str) -> None:
+        try:
+            self.steer(utterance)
+        except Exception:  # noqa: BLE001 — handoff delivery must never break the loop
+            logger.debug("Computer handoff delivery failed", exc_info=True)
+
+    async def _handoff_to_background(self, handoff: ReflexHandoff) -> TurnEvent | None:
+        """Publish ``handoff`` on the turn bus and enqueue the utterance on lane 2."""
+        bus = self._turn_bus()
+        background_live = self._background_turn_active()
+        event = await bus.publish(
+            "handoff",
+            {
+                "turn_id": handoff.turn_id,
+                "utterance": handoff.utterance,
+                "plan_hint": handoff.plan_hint,
+                "intent_class": handoff.intent_class,
+                "hud_step": handoff.hud_step,
+                "hud_text": handoff.hud_text,
+                "background_turn_active": background_live,
+            },
+            generation=handoff.generation,
+        )
+        if event is None:
+            return None
+        if not background_live:
+            self._enqueue_background_utterance(handoff.utterance)
+        return event
+
     async def _run_reflex_lane(
         self,
         *,
@@ -1474,10 +1746,25 @@ class ComputerSession(Session):
 
             controller = getattr(self, "_computer_worker", None)
 
+            bus = self._turn_bus()
+            self._publish_reflex_observation(
+                utterance=utterance, turn_id=turn_id, generation=generation, snapshot=snapshot
+            )
+            # The brain's current directive takes precedence over the reflex
+            # model's own choice; a superseded generation is inert.
+            directive_event = current_directive(bus, generation)
             decision: ReflexDecision | None = None
+            if directive_event is not None:
+                decision = decision_from_directive(
+                    directive_event, current_generation=bus.generation
+                )
+            model_called = False
             for cand in candidates:
+                if decision is not None:
+                    break
                 if self._reflex_bench.is_benched(cand):
                     continue
+                model_called = True
                 try:
                     decision = await invoke_reflex_model(
                         self._stream_fn,
@@ -1485,6 +1772,7 @@ class ComputerSession(Session):
                         utterance=utterance,
                         snapshot=snapshot,
                         abort=abort,
+                        directive=directive_event,
                     )
                 except asyncio.CancelledError:
                     raise
@@ -1498,8 +1786,29 @@ class ComputerSession(Session):
                 if abort.aborted or generation != self._computer_turn_generation:
                     return
                 self._reflex_bench.bench(cand)
+            if model_called and decision is not None:
+                # A directive the brain published while the model call ran takes
+                # precedence over the model's own choice (fenced by generation).
+                late_directive = current_directive(bus, generation)
+                if late_directive is not None and (
+                    directive_event is None or late_directive.seq > directive_event.seq
+                ):
+                    late_decision = decision_from_directive(
+                        late_directive, current_generation=bus.generation
+                    )
+                    if late_decision is not None:
+                        decision, directive_event = late_decision, late_directive
             if decision is None or generation != self._computer_turn_generation or abort.aborted:
                 return
+
+            # Two-loop handoff: the model's own decision (needs_system2 /
+            # delegate_or_plan) hands the utterance to the background session.
+            # Publish it on the turn bus and enqueue it on the lane-2 path.
+            handoff = reflex_handoff(
+                decision, utterance=utterance, turn_id=turn_id, generation=generation
+            )
+            if handoff is not None:
+                await self._handoff_to_background(handoff)
 
             # Deterministic grounding gate: correctness must not depend on the model
             # obeying the "not observed yet" prompt line. Text drawn from a snapshot
@@ -1545,6 +1854,15 @@ class ComputerSession(Session):
                         hud_text=decision.hud_text if grounded else None,
                         error=None if grounded else "ungrounded_desktop_snapshot",
                     )
+                )
+                self._publish_reflex_result(
+                    turn_id=turn_id,
+                    generation=generation,
+                    decision=decision,
+                    status="succeeded" if grounded else "refused_safety",
+                    ok=grounded,
+                    target_app_id=None,
+                    error=None if grounded else "ungrounded_desktop_snapshot",
                 )
                 if not grounded:
                     # System 2 answers. Show only neutral ack copy (never the reflex
@@ -1654,6 +1972,32 @@ class ComputerSession(Session):
                         )
                     return
 
+                # The shared ActionLedger keeps the two loops from repeating the
+                # same click/type: if the background loop already ran this exact
+                # action inside the ledger window, this reflex action is inert.
+                if bus.actions.seen_by_other(
+                    str(decision.action_kind),
+                    verdict.normalized_app_id or decision.target_label or "",
+                    _reflex_action_params(decision),
+                    owner=ACTION_OWNER_REFLEX,
+                ):
+                    ledger.record(
+                        ReflexActionReceipt(
+                            receipt_id=mint_receipt_id(),
+                            turn_id=turn_id,
+                            generation=generation,
+                            ts_ms=time.time_ns() // 1_000_000,
+                            intent_class="safe_immediate_action",
+                            status="superseded",
+                            action_kind=decision.action_kind,  # type: ignore[arg-type]
+                            target_app_id=verdict.normalized_app_id,
+                            target_label=decision.target_label,
+                            error="duplicate_action_other_loop",
+                        )
+                    )
+                    ledger.reflex_outcome = "deduplicated_action"
+                    return
+
                 # Announce acting state before executing the policy-vetted OS call.
                 if generation == self._computer_turn_generation:
                     self.emit_hud_display(
@@ -1700,6 +2044,17 @@ class ComputerSession(Session):
                         hud_text=decision.hud_text or None,
                         error=err,
                     )
+                )
+                self._publish_reflex_result(
+                    turn_id=turn_id,
+                    generation=generation,
+                    decision=decision,
+                    status=status,
+                    ok=ok,
+                    target_app_id=verdict.normalized_app_id,
+                    target_label=decision.target_label,
+                    worker_id=worker_id,
+                    error=err,
                 )
                 if not ok:
                     # Never leave the HUD stranded in state="acting" after a failed reflex RPC.
@@ -1905,6 +2260,7 @@ class ComputerSession(Session):
                 self._pending_hud_steer = None
                 self._hud_tail = None
                 self._computer_turn_generation += 1
+                self._sync_turn_bus_generation()
                 self._active_ledger = None
                 self._steered_workers_context = None
                 self._system2_computer_active = False
@@ -1939,6 +2295,7 @@ class ComputerSession(Session):
         self._cancel_reflex_lane("new_turn")
         self._computer_turn_generation += 1
         generation = self._computer_turn_generation
+        self._sync_turn_bus_generation(generation)
         turn_id = f"ct-{uuid.uuid4().hex[:10]}"
         self._current_turn_id = turn_id
         self._system2_computer_active = False
@@ -1948,6 +2305,9 @@ class ComputerSession(Session):
             utterance=text,
         )
         self._active_ledger = ledger
+        # The lane-2 turn (super().prompt below) is the background loop for this
+        # utterance: a reflex handoff rides it instead of queueing a second turn.
+        self._background_turn_live = True
         self._steered_workers_context = None
         escalation_gate = _EscalationGate(escalated=False)
         self._turn_visible_output_started = False
@@ -2173,6 +2533,7 @@ class ComputerSession(Session):
             failed = True
             raise
         finally:
+            self._background_turn_live = False
             if turn_reflex_abort is not None and self._turn_reflex_abort is turn_reflex_abort:
                 self._turn_reflex_abort = None
             await self._finish_hud(turn_token, ledger, abort_epoch, cancelled, failed)
@@ -2333,6 +2694,14 @@ class ComputerSession(Session):
             # 1. Atomically advance generation fence & cancel obsolete Lane 1 reflex.
             self._computer_turn_generation += 1
             gen_new = self._computer_turn_generation
+            self._sync_turn_bus_generation(gen_new)
+            bus = self._turn_bus()
+            # New user speech is an observation: the reflex loop reads it next turn.
+            bus.publish_nowait(
+                "observation",
+                {"utterance": text, "source": "user_steer"},
+                generation=gen_new,
+            )
             if self._turn_token is not None:
                 # Session.steer enqueues the user row with this same id. Until
                 # the actual drain, neither an old tool nor an old end belongs
@@ -2415,7 +2784,12 @@ class ComputerSession(Session):
         self._hud_tail = None
         self._cancel_reflex_lane("session_disposed")
         self._active_ledger = None
+        self._background_turn_live = False
         self._steered_workers_context = None
+        bus = getattr(self, "_turn_bus_ref", None)
+        if bus is not None and peek_turn_bus(self._session_id) is bus:
+            close_turn_bus(self._session_id)
+        self._turn_bus_ref = None
         self._turn_reflex_abort = None
         bg = list(self._bg_tasks)
         self._bg_tasks.clear()
