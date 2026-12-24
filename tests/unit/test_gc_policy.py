@@ -9,7 +9,6 @@ the rest of the pytest worker. The lifespan wiring test runs the real app in a
 
 from __future__ import annotations
 
-import gc
 import subprocess
 import sys
 from collections.abc import Iterator
