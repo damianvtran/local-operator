@@ -8,23 +8,28 @@ wakes the loop can wait several slices before it can answer ``/health``,
 admit a message or take an answer. Measured on 2026-12-24 with a 10 ms asyncio
 timer and busy Python threads on the same interpreter:
 
-    1 CPU thread:  p50 18.3 ms -> 6.0 ms   at 5 ms -> 1 ms interval
-    4 CPU threads: p50 33.4 ms -> 26.0 ms  at 5 ms -> 1 ms interval
-    16 CPU threads: p50 222.1 ms -> 97.0 ms, p95 654.7 ms -> 294.0 ms
+    1 CPU thread:   p50 28.49 ms -> 3.98 ms
+    4 CPU threads:  p50 62.12 ms -> 24.33 ms, p95 186.97 ms -> 70.61 ms
+    16 CPU threads: p50 153.68 ms -> 99.33 ms, p95 501.28 ms -> 257.43 ms
 
-with a ~5% wall cost for the same CPU-bound work over eight threads. That is
-the trade this module makes: a serving process is a control plane first, so the
-event loop must get turns within a millisecond even while readers are busy.
-The same reasoning applies to a session runtime, which owns the event loop
-that receives message admission and answer-gate frames while frontend state
-and transcript work share its GIL.
+(``scratchpad/perf-review-20261223/bench_gil_switch_interval.out``; the
+throughput cost was not separately measured, so treat that trade as unknown
+until a dedicated run says otherwise). That is the trade this module makes: a
+serving process is a control plane first, so the event loop must get turns
+within a millisecond even while readers are busy. The same reasoning applies
+to a session runtime, which owns the event loop that receives message
+admission and answer-gate frames while frontend state and transcript work
+share its GIL, and to the mobile daemon and network relay, which are serving
+loops too.
 
 WHAT IT DOES NOT CHANGE. Thread counts, work, freshness and ordering are all
 untouched; every thread still runs to completion. It only changes how often a
 thread is asked to give another thread a turn. An interval already shorter
 than the target is left alone, and platforms/builds without a GIL simply keep
-their current interval. Only the two interactive entry points call this; CLI
-one-shots and tests keep the interpreter default.
+their current interval. The long-running serving loops call this at startup
+(serve's lifespan, session runtime, mobile daemon, network relay); CLI
+one-shots keep the interpreter default. A test that starts one of those loops
+restores the previous interval in ``tests/conftest.py``.
 """
 
 from __future__ import annotations

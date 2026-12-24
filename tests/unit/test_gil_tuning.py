@@ -40,12 +40,24 @@ def test_tuning_is_idempotent() -> None:
     assert first == second == pytest.approx(INTERACTIVE_SWITCH_INTERVAL_S)
 
 
-def test_both_interactive_entry_points_call_the_tuning() -> None:
-    """A silent deletion at either entry point would leave the serving loop on 5 ms."""
-    from local_operator import cli
+def test_every_long_running_serving_loop_calls_the_tuning() -> None:
+    """A silent deletion at any entry point would leave that serving loop on 5 ms.
+
+    ``server.app.lifespan`` is the server's own wrapper: it covers both the
+    normal serve process and a uvicorn ``--reload`` child, which imports the
+    app directly and never runs ``_serve_command``.
+    """
+    from local_operator.mobile import service as mobile_service
+    from local_operator.network import relay
+    from local_operator.server import app as server_app
     from local_operator.session.runtime import process
 
-    for owner, name in ((cli, "_serve_command"), (process, "amain")):
+    for owner, name in (
+        (server_app, "lifespan"),
+        (process, "amain"),
+        (mobile_service, "amain"),
+        (relay, "amain"),
+    ):
         source = inspect.getsource(getattr(owner, name))
         assert "tune_interactive_switch_interval()" in source, f"{owner.__name__}.{name}"
         assert "gil_tuning" in source

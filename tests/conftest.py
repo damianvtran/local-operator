@@ -1583,6 +1583,24 @@ def restore_active_locale() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
+def restore_gil_switch_interval() -> Iterator[None]:
+    """Undo an interactive entry point's process-global GIL-slice tuning.
+
+    ``serve``/runtime/mobile/relay startup shortens ``sys.setswitchinterval``
+    from 5 ms to 1 ms; tests that start a real serving loop would otherwise
+    leave that change in the worker for every later test in the same process
+    (and for ``pytest_sessionfinish``). Each test gets the interval it started
+    with, whether it passes or fails.
+    """
+    previous = sys.getswitchinterval()
+    try:
+        yield
+    finally:
+        if sys.getswitchinterval() != previous:
+            sys.setswitchinterval(previous)
+
+
+@pytest.fixture(autouse=True)
 def no_real_pkexec(monkeypatch: pytest.MonkeyPatch) -> None:
     """No test may launch the machine's real pkexec.
 

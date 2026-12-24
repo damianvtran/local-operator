@@ -143,6 +143,15 @@ logger = get_logger("local_operator.server")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    # A serving process is a control plane: the event loop must get GIL turns
+    # between worker rows so /health, message admission and answer touches stay
+    # responsive under a burst. This wrapper is reached by BOTH the normal
+    # serve process and a --reload child (which imports the app directly), so
+    # it owns the tuning rather than _serve_command doing it once. Idempotent.
+    from local_operator.gil_tuning import tune_interactive_switch_interval
+
+    tune_interactive_switch_interval()
+
     # CLI serve already owns the sink; embedded/reloader starts own one here.
     # Repeat routing after uvicorn config has installed its named handlers.
     existing = any(

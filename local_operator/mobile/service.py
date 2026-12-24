@@ -28,6 +28,13 @@ logger = logging.getLogger(__name__)
 
 
 async def amain(port: int = DEFAULT_PORT) -> int:
+    # The mobile daemon is another long-running serving loop: its request
+    # handlers share the GIL with snapshot and attention reads, so it uses the
+    # same shorter interactive slice as serve and the session runtime.
+    from local_operator.gil_tuning import tune_interactive_switch_interval
+
+    tune_interactive_switch_interval()
+
     # The daemon's stderr IS its log file: the LaunchAgent this repo installs
     # points StandardOutPath and StandardErrorPath at log_dir()/mobile.log. So
     # this process has to own that stream, because unconfigured it inherits
