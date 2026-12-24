@@ -228,6 +228,7 @@ from local_operator.harness.types import (
     ToolContext,
     ToolResult,
 )
+from local_operator.tools.builtin import spill_truncate
 
 from . import agent_attachments, agent_files, reply_guard, secret_guard
 from .client import (
@@ -7609,6 +7610,27 @@ def _crossing_owner_context(context: object, runtime: BridgeRuntime) -> bool:
     return callable(getattr(context, "owner_turn_witness", None))
 
 
+def _spill_context(context: object) -> ToolContext | None:
+    """The ``ToolContext`` that ``spill_truncate`` reads ``variables``/``session_id``
+    from.
+
+    ``build_bridge_tool`` accepts a ``LoopContext`` as well as a ``ToolContext``;
+    a loop carries its bound ``ToolContext`` on ``.tool_context``, and handing
+    the loop itself to ``_spill`` would fail on ``context.session_id``.
+    Duck-typed test contexts that carry ``variables`` pass straight through.
+    ``None`` is safe here: the text is still stored, only without span stripping
+    or a session id.
+    """
+    if context is None:
+        return None
+    if hasattr(context, "variables"):
+        return cast(ToolContext, context)
+    inner = getattr(context, "tool_context", None)
+    if inner is not None and hasattr(inner, "variables"):
+        return cast(ToolContext, inner)
+    return None
+
+
 class _BridgeTool(AgentTool):
     # Host-only metadata follows the tool through scoped model_copy wrappers,
     # never the provider schema. None means the warm build had no owner host.
@@ -7796,6 +7818,30 @@ def build_bridge_tool(context: ToolContext | LoopContext) -> AgentTool | None:
                     blocks.append(TextContent(text=f"[bridge guidance — advisory]\n{note}"))
                 else:
                     content = f"{content}\n\n[bridge guidance — advisory]\n{note}"
+                    blocks = [TextContent(text=content)]
+            if not peer_receipt:
+                # A read-shaped page is sender-controlled prose and unbounded:
+                # fleet session 3ad6b838a87b took 18 bridge results over 8 K
+                # chars (345,767 total; 38,657 for one default 20-message
+                # channel_history). The inline-data bound above withholds
+                # base64 bodies only, never length, so route the ONE
+                # model-facing text block through the harness's bounded-inline
+                # + spill path instead of a plain cut: the display keeps head
+                # and tail (the untrusted clause leads) plus a footer naming a
+                # ``spill://`` handle that ``read`` resolves, and the FULL copy
+                # is stored losslessly. Applied AFTER the notes and guidance so
+                # everything appended is inside this one bounded block, and
+                # BEFORE the image captions so they still follow it.
+                #
+                # ``details=outcome`` stays raw: the returned spill dict is
+                # deliberately discarded so transcript renderers keep
+                # ``details["content"]`` byte-identical and gain no ``spill``
+                # key. A peer receipt is closed JSON the model must parse on its
+                # own, so it is never spilled; a result at or under the limit
+                # comes back byte-identical with no footer.
+                bounded, _ = spill_truncate(content, "bridge", _spill_context(context))
+                if bounded != content:
+                    content = bounded
                     blocks = [TextContent(text=content)]
             # Caption-then-image, the shape every image tool result uses
             # (``tools.builtin._image``): a text-only consumer still reads what
