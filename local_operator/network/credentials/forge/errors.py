@@ -20,6 +20,7 @@ REFUSAL_CODES: frozenset[str] = frozenset(
         "author_not_bot",
         "branch_not_ours",
         "auto_merge_on",
+        "workflow_file",
         # requests
         "quick_action",
         "not_ours",

@@ -481,9 +481,12 @@ def _index_or_arm(directory: Path) -> Any:
     build lock in ``refresh_index`` still dedups this build against a
     concurrent ``start_refresh`` of the same journal.
     """
-    from local_operator.session import transcript_index
+    from local_operator.session import journal_order, transcript_index
 
     root, session_id = directory.parent.parent, directory.name
+    # From here on this process keeps the session's whole index current, so the
+    # next page finds it ready (see ``journal_order``).
+    journal_order.want_full_index(root, session_id)
     index = transcript_index.current_without_build(root, session_id)
     if index is not None:
         return index

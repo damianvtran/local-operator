@@ -62,6 +62,9 @@ CANCEL_BUDGET_S = 5.0
 _NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 _OWNER = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9_][A-Za-z0-9._-]*)*")
 
+#: The device whose bot ``forge-agent push`` was told to use, for the remote helper git starts.
+DEVICE_ENV = "LOCAL_OPERATOR_FORGE_DEVICE"
+
 _retry_at: dict[tuple[str, str], float] = {}
 _setup_lock = threading.Lock()
 
@@ -185,6 +188,14 @@ def forward(client: Any, frame: Mapping[str, Any]) -> dict[str, Any]:
                 "forge_error", f"{label} runs a version that cannot do this. Update it first."
             ).to_detail()
     if not isinstance(detail, dict):
+        entry = client.entry(key)
+        if entry is not None and not entry.is_holder(client.self_device):
+            # This device already knows of the revoke, so waking the owner would not help.
+            return ForgeRefusal(
+                "access_off",
+                f"access is off for this device. Turn it on in Mesh on {label}.",
+                owner=label,
+            ).to_detail()
         return ForgeRefusal(
             "mac_offline",
             f"{label} is not reachable. Your commits are safe here; try again when it is back.",
@@ -357,12 +368,17 @@ def may_lend(root: Path | None, network_id: str, device: str) -> bool:
         return False
 
 
-def known_workers(root: Path | None = None, *, refresh: bool = True) -> list[dict[str, Any]]:
+def known_workers(
+    root: Path | None = None, *, refresh: bool = True, every: bool = False
+) -> list[dict[str, Any]]:
     """The public view of every worker another device lends, or used to lend, to this one.
 
     A worker whose switch is off STAYS here once it was seen: its repositories must go on
     being sent to the owner and be answered ``access_off``. Dropping it would hand them back to
     whatever personal login this device has.
+
+    Where several devices cover the same repositories only the one git uses is returned, unless
+    ``every``: ``forge-agent --device`` lets a person name another of them.
     """
     from local_operator.network import identity
     from local_operator.network.credentials.placement import (
@@ -411,8 +427,57 @@ def known_workers(root: Path | None = None, *, refresh: bool = True) -> list[dic
                     daemon=True,
                 ).start()
         if view is not None and not any(_overlap(view, mine) for mine in own):
-            views[key] = {**view, "key": key}
-    return _settle_routes(root, views, on)
+            entry = placement.entries[key]
+            name = _printable(entry.owner_device_name) or entry.owner_device
+            views[key] = {**view, "key": key, "device_id": entry.owner_device, "device": name}
+    return list(views.values()) if every else _settle_routes(root, views, on)
+
+
+def ignored_workers(root: Path | None = None) -> list[dict[str, Any]]:
+    """Lent workers this device ignores, each with :func:`lend_ignored`'s reason.
+
+    ``forge-agent check`` names one when nothing else covers a repository, so a missing
+    right is shown as such instead of as a missing bot.
+    """
+    from local_operator.network import identity
+    from local_operator.network.credentials.placement import (
+        PlacementDocument,
+        has_any_placement,
+    )
+
+    root = _root(root)
+    if not has_any_placement(root):
+        return []
+    me = identity.load(root)
+    placement = PlacementDocument.resolve(root, self_device=me.device_id) if me else None
+    if me is None or placement is None:
+        return []
+    found: list[dict[str, Any]] = []
+    for key, entry in sorted(placement.entries.items()):
+        own, device = split_lent_forge_key(key)
+        if not (entry.lent and _NAME.fullmatch(forge_name_from_key(own))):
+            continue
+        reason = lend_ignored(root, placement.network_id, device)
+        if not reason:
+            continue
+        view = _read_view(root, key) or {}
+        host, owner = str(view.get("host") or ""), str(view.get("owner") or "")
+        if not host or not owner:
+            host, _, owner = entry.identity_label.partition("/")
+        if not host or not owner:
+            continue
+        name = _printable(entry.owner_device_name) or entry.owner_device
+        found.append(
+            {
+                "key": key,
+                "host": host,
+                "owner": owner,
+                "device_id": entry.owner_device,
+                "device": name,
+                "reason": reason,
+            }
+        )
+    return found
 
 
 def _view_of_row(root: Path, key: str, label: str) -> dict[str, Any] | None:
@@ -590,7 +655,9 @@ def session_env(base: Mapping[str, str], *, root: Path | None = None) -> dict[st
         workers = known_workers(root)
         if not workers:
             return {}
-        entries = [entry for view in workers for entry in _git_entries(root, view)]
+        # The last identity git reads wins, and ``worker_for_url`` takes the first bot. When two
+        # devices lend one for the same repositories, both have to mean the same bot.
+        entries = [entry for view in reversed(workers) for entry in _git_entries(root, view)]
         # Unknown transports are refused inside submodules unless allowed by name.
         entries.append((f"protocol.{TRANSPORT}.allow", "always"))
         env = append_git_config(base, entries)
@@ -736,7 +803,12 @@ def _launchers(root: Path) -> Path:
 def worker_for_url(host: str, path: str, root: Path | None = None) -> dict[str, Any] | None:
     """The known worker whose owner covers ``path`` on ``host``. Reads files only."""
     host = normal_host(host)
-    for view in known_workers(root, refresh=False):
+    chosen = os.environ.get(DEVICE_ENV)
+    views = known_workers(root, refresh=False)
+    if chosen:
+        named = known_workers(root, refresh=False, every=True)
+        views = [view for view in named if view["device_id"] == chosen] + views
+    for view in views:
         if view["host"] == host and path.lower().startswith(f"{view['owner'].lower()}/"):
             return view
     return None

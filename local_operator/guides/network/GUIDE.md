@@ -1278,18 +1278,54 @@ values:
             # GitHub only, together: app_id and installation_id
 ```
 
-Every worker starts off. Turn one on for a device with
-`lop network credential share forge:acme --with <device>` and off with
-`lop network credential revoke forge:acme --from <device>`, which also ends what is
-running. The other device uses the bot only if the lending device may prompt sessions
-there; `lop network credentials` shows a lend from another device as ignored and why
-when that right is missing. A mistake in any entry stops all workers, and `share` says what to fix. The
-secret a worker names is never copied, offered or shared, not even by an explicit
-`secret:` share. While the worker settings cannot be read, no secret is newly shared;
-copies made before stay.
+Store the credential on the same device with `lop secret set ACME_BOT_TOKEN`. On GitLab it
+is an access token of the bot account with the `api` scope, and the bot needs the Developer
+role in the group. A mistake in any entry stops all workers, and `share` says what to fix.
+The secret a worker names is never copied, offered or shared, not even by an explicit
+`secret:` share. While the worker settings cannot be read, no secret is newly
+shared; copies made before stay.
 
-On the borrowing device, git reaches a covered owner only through the bot, also while the
-lending device is offline. Write addresses as `https://HOST/OWNER/REPO` or
+GitHub bots need one more hand edit on that device, `github_enabled: true` beside
+`workers`. Until then they answer every device as if switched off. A GitHub bot is a
+GitHub App of your own:
+
+- Give it `contents: write`, `pull_requests: write` and `actions: read`. Leave out
+  `workflows` and `administration`.
+- `secret` names the App's private key (PEM), `login` is `<app-slug>[bot]` and `bot_id` is
+  that account's numeric id (`gh api "/users/<app-slug>[bot]" --jq .id`), not the App id.
+- The key stays put. Each operation runs on a token made for one repository with only the
+  permissions it needs, deleted at GitHub when the operation ends. If the relay is killed
+  outright, a token it held works until GitHub ends it, at most one hour later.
+- A push that changes anything under `.github/workflows/` is refused. Merging a branch that
+  already has such changes is fine.
+- A new branch is refused when GitHub does not say which names a classic protection rule
+  covers, unless the only such rule is the one on the default branch. Create the branch from
+  the owner device once, or use rulesets. A classic wildcard rule that matches no existing
+  branch cannot be seen from here; GitHub still applies it to the push.
+- A pull request waiting in a merge queue is treated like one with auto-merge on.
+- Every owner with a GitHub bot is left out of the ordinary `github` share, also while
+  `github_enabled` is off, so its repositories are reached through the bot or not at all.
+
+**Turn it on and off.** Every worker starts off. All of these run on the device that holds
+the credential:
+
+1. On: `lop network credential share forge:acme --with <device>`.
+2. Check, in a new shell of a session on the other device:
+   `forge-agent check acme/app` prints
+   `worker=acme-bot id=1001 repo=acme/app expires=2030-01-31`.
+3. Off: `lop network credential revoke forge:acme --from <device>`. This also ends whatever
+   the bot is doing for that device at that moment.
+4. On again: a plain `share` is refused once access was taken away, so that nothing can
+   quietly undo a revoke. Add `--request-approval` to the same command. It prints two
+   commands: `lop network approvals approve <id>`, which a person answers with the operator
+   key, and the same `share` with `--approval <id>`, which then turns the bot on.
+
+The other device uses the bot only if the lending device may prompt sessions there;
+`lop network credentials` shows a lend from another device as ignored and why when that right
+is missing.
+
+**Where git goes.** On the borrowing device, git reaches a covered owner only through the
+bot, also while the lending device is offline. Write addresses as `https://HOST/OWNER/REPO` or
 `git@HOST:OWNER/REPO`. An https address with a user name, or with the host in other
 letters, is refused with the address to use. Not caught, so they use that device's own
 login: ssh with a user other than `git`, ssh with the host in other letters, and an owner
@@ -1299,8 +1335,47 @@ restarts.
 If the lending device's relay is killed outright (SIGKILL), a git command it had started
 runs on until it is done or times out; a normal stop, a revoke and `panic` end it.
 
+**What a session does with it.** Plain `git clone`, `fetch`, `commit` and `push` work in the
+bot's repositories and are done as the bot. `forge-agent --help` lists the rest: `open`,
+`comment`, `reply`, `edit` and `ready` for merge requests, and reading diffs, discussions,
+pipelines and job logs. Merging, approving, closing, deleting branches and starting or
+retrying pipelines are not available to the other device at all. When two devices lend a bot
+for the same repository, name one: `forge-agent comment --device studio ...`, and for `commit`
+and `push` directly after the command, as in `forge-agent push --device studio`. Plain `git`
+does not ask and always uses the same one of them.
+
+**When it refuses.** Every refusal starts with its code in brackets, and nothing was changed
+on the forge unless the text says it may have been. That happens when the answer to a write
+was lost: the text links to the request, and running the same command again first looks for the
+earlier write, so nothing is posted twice.
+
+| Code | Why | What to do |
+| --- | --- | --- |
+| `access_off` | The bot is off for this device. | Turn it on, as above. |
+| `wrong_org` | The repository is outside the bot's `owner`, or it moved. | Use a repository of that owner, or point the remote at the new path. |
+| `mac_only` | Only the device that holds the credential does this. | Ask a session or a person there. |
+| `mac_offline` | That device did not answer. Commits are safe where they are. | Wake it, then run the same command again. A request or comment is not written twice. |
+| `protected_branch` | The branch is protected, or is the default, `main`, `master` or `production`. | Push another branch and open a merge request. |
+| `branches_only` | Something other than a branch was pushed, such as a tag. | Push a branch. Tags are made on the owner device. |
+| `no_delete` | The push would delete a branch. | Delete it on the owner device. |
+| `no_force` | The push would drop commits the branch already has. | Fetch, merge or rebase onto it, and push again. |
+| `author_not_bot` | A new commit has somebody else as author or committer. | `git commit --amend --reset-author`, for each such commit, then push. |
+| `branch_not_ours` | Somebody else made the branch. | Push to a branch of your own, and open the request from it. |
+| `workflow_file` | GitHub only: a new commit changes a file under `.github/workflows/`. | Leave those files out, or have the change made on the owner device. |
+| `auto_merge_on` | The open request merges by itself, so a change could merge it. | Have a person turn auto-merge off first. |
+| `quick_action` | A line of the text starts like a command, such as `/merge`. | Put a word before the slash. |
+| `not_ours` | The request was not opened by the bot. | Comment on it instead; only its author changes it. |
+| `too_large` | The text, push or answer is over a limit, which the message names. | Send less at once. |
+| `forge_error` | The forge or the owner device failed, or two devices lend a bot for the repository; the message says which. | Follow the message, then run the same command again. |
+
 A push may add at most 128 MiB per file or object, 16 GiB expanded in one pack, and 1,000,000
-objects. A push with a delta chain deeper than 100 objects is refused.
+objects. A push with a delta chain deeper than 100 objects is refused. A push check may use at
+most 384 MiB for the uploaded pack plus the server-side objects a thin pack names as bases;
+each file it writes is capped at 384 MiB (roughly 832 MiB peak including the temporary pack and
+index). A device may hold at most 512 MiB of finished fetch downloads at once; one larger
+download is held only when nothing else is held, and waiting downloads keep no pack on disk
+while waiting. Building a download can still use a pack per worker thread, up to two more
+in-flight packs per worker per device beyond that 512 MiB finished cap.
 
 ## What a remote node can and cannot inherit
 

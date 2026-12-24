@@ -63,7 +63,8 @@ GLOBEX = {
 def _configure(root: Path, configured: Any) -> None:
     root.mkdir(parents=True, exist_ok=True)
     path = root / "config.yml"
-    values = {"network": {"credentials": {"forge": {"workers": configured}}}}
+    forge = {"workers": configured, "github_enabled": True}
+    values = {"network": {"credentials": {"forge": forge}}}
     path.write_text(yaml.safe_dump({"version": "0.0.0", "values": values}), encoding="utf-8")
 
 

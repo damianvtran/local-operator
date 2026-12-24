@@ -14,7 +14,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-from local_operator.network.credentials.forge import workers
+from local_operator.network.credentials.forge import github_api, workers
 from local_operator.network.credentials.forge.errors import ForgeRefusal
 from local_operator.network.credentials.forge.packscan import MAX_OBJECT_BYTES
 from local_operator.network.credentials.forge.workers import ForgeWorker
@@ -94,16 +94,19 @@ def git_username(worker: ForgeWorker) -> str:
 #: How each kind of forge gets the token git signs in with. A GitHub worker's stored secret is
 #: an App private key, which must never be sent anywhere: without a source here, git for that
 #: kind is refused rather than falling back to the stored secret.
-TOKEN_SOURCES: dict[str, Callable[[ForgeWorker, Path | None], str]] = {
-    "gitlab": lambda worker, root: workers.read_secret(worker, root),
+TOKEN_SOURCES: dict[str, Callable[..., str]] = {
+    "gitlab": lambda worker, root, _repo, *, write: workers.read_secret(worker, root),
+    "github": github_api.git_token,
 }
 
 
-def git_token(worker: ForgeWorker, root: Path | None) -> str:
+def git_token(worker: ForgeWorker, root: Path | None, repo: str, *, write: bool = False) -> str:
+    """What git signs in with. On GitHub a token for ``repo`` alone, that can push only if
+    ``write``; a GitLab token has one fixed reach."""
     source = TOKEN_SOURCES.get(worker.kind)
     if source is None:
         raise ForgeRefusal("forge_error", f"git is not available for {worker.name} yet")
-    return source(worker, root)
+    return source(worker, root, repo, write=write)
 
 
 def remote_base(worker: ForgeWorker) -> str:
@@ -217,6 +220,7 @@ class OwnerGit:
         what: str = "",
         repo: bool = True,
         timeout: float | None = None,
+        file_bytes: int | None = None,
     ) -> Any:
         env = git_environment(
             self.worker,
@@ -234,6 +238,7 @@ class OwnerGit:
             stdout=stdout,
             timeout=timeout or (NETWORK_TIMEOUT_S if token else LOCAL_TIMEOUT_S),
             limited=self.quarantine is not None,
+            file_bytes=file_bytes,
         )
         if done.returncode not in ok:
             stderr = done.stderr.replace(token, "[redacted]") if token else done.stderr

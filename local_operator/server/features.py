@@ -63,8 +63,8 @@ DESKTOP_ONLY_FEATURES = frozenset(
         # reverse lookup (`GET /v1/desktop/sessions/{id}/projects` lives only in
         # routes/desktop_projects.py), so a phone told it may ask would 404.
         "projects_by_session",
-        # The relay answers asks on its own route, which carries no
-        # `consent_bearing` receipt (a phone answer is stamped `remote` anyway).
+        # The relay answers asks on its own route, whose reply says whether the answer
+        # counted in its own block (`answer_proof`), not in a `consent_bearing` receipt.
         "ask_consent_bearing",
         # Same class: the relay serves no
         # `/v1/desktop/sessions/{id}/notification-avatar`; it is the desktop main

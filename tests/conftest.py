@@ -804,6 +804,10 @@ _AMBIENT_VARS = (
     "LOCAL_OPERATOR_GOOGLE_OAUTH_CLIENT_SECRET",
     "LOCAL_OPERATOR_MS_OAUTH_CLIENT_ID",
     "LOCAL_OPERATOR_MS_OAUTH_TENANT_ID",
+    # Which lending device's bot the git remote helper uses (``forge/node_env.py``). Set by
+    # ``forge-agent push --device`` for the git it starts, so a suite run from a git hook of such
+    # a push would inherit it and pick the wrong one of two bots.
+    "LOCAL_OPERATOR_FORGE_DEVICE",
 )
 
 #: The two escape hatches that keep a test from reaching the developer's real

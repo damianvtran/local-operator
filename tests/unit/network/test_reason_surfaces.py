@@ -102,6 +102,10 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
         2,
         "local abort-signal reason in an abort notice, never a mesh peer code",
     ),
+    ("local_operator/network/credentials/forge/agent_cli.py", "locate", "reason"): (
+        1,
+        "node_env.lend_ignored's English sentence for a local ignored lend, never a peer code",
+    ),
     ("local_operator/tools/eval.py", "_execute_readonly_eval", "reason"): (
         2,
         "local abort-signal reason in an abort notice, never a mesh peer code",
@@ -276,6 +280,14 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
     ("local_operator/session/runtime/server.py", "_ask_answer_stamp", "reason"): (
         1,
         "ask_dismiss closed-set token bound into the app attestation key, never rendered",
+    ),
+    # ``asks/answer_proof``'s verdict token, copied out as ``answer_proof.reason`` on
+    # the reply to the phone relay. It is a closed machine code (``ok``, ``unsigned``,
+    # ``signature_mismatch``, ...), never rendered to a person: the phone maps it to
+    # its own copy, and the surfaced sentence for a refused proof is the phone's.
+    ("local_operator/session/runtime/server.py", "RuntimeServer._judge_phone_answer", "reason"): (
+        1,
+        "ask answer-proof machine verdict token on the reply, never rendered to a person",
     ),
     # Not a mesh surface: the module joined the scan when its warm-import list named
     # ``local_operator.network.credentials.store`` (#5676). Both reads are older.

@@ -4710,6 +4710,7 @@ class ServingSessionHandle(SessionHandle):
         *,
         inline_ui_sidecars: bool = False,
         inline_ui_provider_login: bool = False,
+        has_viewers: Callable[[], bool] | None = None,
     ) -> Callable[[], None]:
         """Feed serialized AgentEvents to the runtime's v4 relay.
 
@@ -4751,32 +4752,68 @@ class ServingSessionHandle(SessionHandle):
         )
         if not isinstance(transcript, Transcript):
             return unsubscribe_events
-        from local_operator.session import transcript_index
+        from local_operator.session import journal_order, transcript_index
 
         directory = Path(transcript.directory)
         root, session_id = directory.parent.parent, directory.name
         pending: dict[str, tuple[dict[str, Any], tuple[int, int, float]]] = {}
         correction: asyncio.Task[Any] | None = None
         closed = False
+        order = journal_order.JournalOrder(root, session_id)
+        keeper = journal_order.IndexKeeper(root, session_id)
+
+        async def resident_order() -> journal_order.OrderAnswer | None:
+            task, _ = transcript_index.start_refresh(root, session_id)
+            await asyncio.shield(task)
+            index = transcript_index.fresh_resident(root, session_id)
+            return None if index is None else journal_order.answer_from_index(index)
+
+        async def read_order() -> journal_order.OrderAnswer | None:
+            # THE WHOLE INDEX IS NOT BUILT HERE for a row number (see
+            # ``journal_order``): only for a session whose peer-cycle display
+            # already needs it, or a journal small enough that it costs nothing.
+            if journal_order.full_index_wanted(root, session_id):
+                return await resident_order()
+            sources = {id_: source for id_, (_descriptor, source) in pending.items()}
+            answer = await asyncio.to_thread(order.lookup, sources)
+            if answer is not None:
+                return answer
+            if has_viewers is not None and not has_viewers():
+                # No published index for this file and nobody to tell. A viewer
+                # that attaches later numbers its page from its own read.
+                for id_ in sources:
+                    pending.pop(id_, None)
+                return None
+            newest = max(source[1] for source in sources.values())
+            if newest < journal_order.SMALL_JOURNAL_BYTES:
+                return await resident_order()
+            if has_viewers is None:
+                # This host did not say whether anyone is watching: do not start
+                # a builder child on its behalf (a viewer that attaches later
+                # numbers its page from its own read).
+                for id_ in sources:
+                    pending.pop(id_, None)
+                return None
+            await keeper.build_now()
+            return await asyncio.to_thread(order.lookup, sources)
 
         async def emit_order() -> None:
             # All-row durable boundaries, NOT tokens, trigger this single-flight
-            # scan. The callback returns immediately; a cold index never blocks
+            # read. The callback returns immediately; a cold index never blocks
             # the live relay. The pending map carries identities, not payloads.
             attempts = 0
             while pending and not closed:
                 attempts += 1
-                task, _ = transcript_index.start_refresh(root, session_id)
+                asked = set(pending)
                 try:
-                    await asyncio.shield(task)
+                    answer = await read_order()
                 except Exception:  # noqa: BLE001 - correction never undoes durability
                     logger.debug("journal order refresh failed", exc_info=True)
                     pending.clear()
                     on_event({"type": JOURNAL_ORDER_EVENT, "reconcile": True})
                     return
-                index = transcript_index.fresh_resident(root, session_id)
-                if index is None:
-                    if attempts >= 3:
+                if answer is None:
+                    if attempts >= 3 and pending:
                         pending.clear()
                         on_event({"type": JOURNAL_ORDER_EVENT, "reconcile": True})
                         return
@@ -4784,17 +4821,20 @@ class ServingSessionHandle(SessionHandle):
                 rows = []
                 reconcile = False
                 for id_, (descriptor, source) in list(pending.items()):
+                    if (
+                        id_ not in asked
+                        and source[0] == answer.source[0]
+                        and source[1] > answer.source[1]
+                    ):
+                        # Written after the read above: the next pass covers it.
+                        # A row that WAS asked about is always settled here, so a
+                        # file that shrank cannot keep this loop running.
+                        continue
                     pending.pop(id_, None)
                     # A later append preserves this prefix; a replaced writer
                     # inode or a same-size changed source does not. Never label
                     # a late old-file notification with a rebuilt domain.
-                    if index.sig.get("inode") != source[0] or index.sig.get("size", -1) < source[1]:
-                        reconcile = True
-                        continue
-                    if index.sig.get("size") == source[1] and index.sig.get("mtime") != source[2]:
-                        reconcile = True
-                        continue
-                    seq = index.journal_rows.get(id_)
+                    seq = answer.number(id_, source)
                     if seq is not None:
                         rows.append({**descriptor, "journal_seq": seq})
                     else:
@@ -4803,7 +4843,7 @@ class ServingSessionHandle(SessionHandle):
                     on_event(
                         {
                             "type": JOURNAL_ORDER_EVENT,
-                            "journal_generation": index.journal_generation,
+                            "journal_generation": answer.generation,
                             "rows": rows[at : at + 128],
                         }
                     )
@@ -4830,6 +4870,9 @@ class ServingSessionHandle(SessionHandle):
                     },
                     source,
                 )
+            if not journal_order.full_index_wanted(root, session_id):
+                # The resident refresh publishes by itself.
+                keeper.note_append(source[1])
             if len(pending) > 4096:
                 # Bounded even if a cold build outlives an unusual burst. A
                 # coalesced authoritative snapshot is the recovery, not a
@@ -4847,6 +4890,7 @@ class ServingSessionHandle(SessionHandle):
             unsubscribe_events()
             unsubscribe_commits()
             pending.clear()
+            keeper.close()
             if correction is not None:
                 correction.cancel()
 
@@ -5210,6 +5254,12 @@ class ServingSessionHandle(SessionHandle):
             # the code switch is off).
             or getattr(self._session, "_team_follow_state", None) is not None
         )
+        # A session another device placed here is usually messaged only over the
+        # mesh, so that sender must be able to finish the restore once the team's
+        # definitions allow it. It is the restore opening runs: it compares, and
+        # who sent the message grants nothing.
+        placed_team = getattr(self._session, "placed_team_unresolved", None)
+        held_placed_team = callable(placed_team) and placed_team() is True
         pending_standalone_agent = (
             mesh_origin is None
             and owner_typed
@@ -5217,7 +5267,7 @@ class ServingSessionHandle(SessionHandle):
             and getattr(self._session, "_standalone_agent_recovery", None) == "pending"
         )
         recover_attachment = False
-        if pending_bound_team or pending_standalone_agent:
+        if pending_bound_team or held_placed_team or pending_standalone_agent:
             turn_lock = getattr(self._session, "_turn_lock", None)
             recover_attachment = not (
                 self._disposing
@@ -5421,9 +5471,12 @@ class ServingSessionHandle(SessionHandle):
             # Nothing awaited on this route: the same owner is still idle and
             # eligible. Do not freeze a file ticket until attachment admission
             # succeeds, just as on the preflight path above.
-            if pending_bound_team:
+            if pending_bound_team or held_placed_team:
                 try:
-                    self._session._retry_bound_team_for_admission()
+                    if held_placed_team:
+                        self._session._retry_held_team()
+                    else:
+                        self._session._retry_bound_team_for_admission()
                 except ProfileRegistryUnavailable:
                     self._command_reservations.reject(command_id)
                     raise
@@ -8803,6 +8856,23 @@ class ServingSessionHandle(SessionHandle):
         queue = getter() if callable(getter) else None
         probe = getattr(queue, "minted_here", None)
         return bool(probe(ask_id)) if callable(probe) else False
+
+    def ask_proof_view(self, ask_id: str) -> dict[str, Any] | None:
+        """The stored ask a phone's signature is checked against (``asks/answer_proof``).
+
+        ``questions`` as THIS session's log holds them, and ``answered_surface``, the
+        label on the record now (empty while unanswered, and for a decline, whose
+        record carries no answer). Synchronous and read on the session's own loop by
+        its caller, because ``ask_queue()`` builds the queue lazily there.
+        """
+        queue = self._session.ask_queue()
+        record = queue.find(ask_id) if queue is not None else None
+        if record is None:
+            return None
+        return {
+            "questions": [dict(question) for question in record.get("questions") or ()],
+            "answered_surface": str((record.get("answered_by") or {}).get("surface") or ""),
+        }
 
     @_on_session_loop
     async def ask_respond(

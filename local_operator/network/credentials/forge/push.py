@@ -65,9 +65,24 @@ MAX_COMMITS_BYTES = 64 * 1024 * 1024
 #: Delta-chain checking and strict object checks are bounded; a slow pack is stopped with its
 #: process group well before the job deadline.
 PUSH_VERIFY_S = 120.0
+#: What one push check may put in its quarantine folder: the uploaded pack plus the mirror
+#: objects a thin pack names as bases. It fits a full 256 MiB upload and a 128 MiB base object.
+#: ``index-pack`` writes its temporary pack and the completed pack here; a per-file limit of
+#: MAX_CHECK_PACK_BYTES on that child and the post-check below bound the transient peak to
+#: about twice this pack cap plus the index (MAX_CHECK_PEAK_BYTES).
+MAX_CHECK_PACK_BYTES = 384 * 1024 * 1024
+MAX_CHECK_PEAK_BYTES = 2 * MAX_CHECK_PACK_BYTES + 64 * 1024 * 1024
+#: Pack and compression overhead between the uploaded bytes and the completed pack.
+_PACK_SLACK = 1024 * 1024
+#: Per-object framing (header and zlib framing) when a thin base is appended; measured at
+#: 8.47 B/object for 8 B bases, with margin for the largest object header.
+_BASE_FRAMING_BYTES = 32
+_BASE_BATCH = 65536
 
 #: Refused whether or not the forge protects them: these usually deploy.
 ALWAYS_PROTECTED = frozenset({"main", "master", "production"})
+
+WORKFLOWS = ".github/workflows"
 
 _HEADS = "refs/heads/"
 _FORBIDDEN_IN_REF = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]|\.\.|@\{|//")
@@ -109,17 +124,20 @@ def git_push(ctx: Any, fields: dict[str, Any]) -> dict[str, Any]:
         # Zero is a real case: a new branch on a commit the forge already has.
         if size != 0 or isinstance(size, bool):
             pack = ctx.job.receive(size, MAX_PACK_BYTES)
-    token = gitexec.git_token(worker, root)
+    token = gitexec.git_token(worker, root, repo)
     with open_mirror(ctx, repo) as git:
         tips = update(git, repo, token)
         updates = {ref: sha for ref, sha in updates.items() if tips.get(ref) != sha}
         if not updates:
             return {"updates": [], "remote": []}  # a retry of a push that did arrive
         # In the job's folder: gone with the job, however the job ends.
-        _unpack(git, ctx.job.dir / "quarantine", pack, len(next(iter(updates.values()))) // 2)
+        _unpack(git, ctx.job.dir / "quarantine", pack)
         bot = facts_mod.identity(worker, root)
         _check_history(git, updates, tips)
-        _check_authors(git, updates, bot)
+        new = _new_commits(git, updates)
+        _check_authors(git, list(new), bot)
+        if worker.kind == "github":
+            _check_workflows(git, new)
         # The forge's own facts last, as close to the push as they can be.
         _check_protected(updates, facts_mod.repository(worker, repo, root, names))
         made = {ref for ref, row in made_branches(git, tips).items() if row[1] == bot.email}
@@ -127,9 +145,12 @@ def git_push(ctx: Any, fields: dict[str, Any]) -> dict[str, Any]:
             _check_branch(ctx, git, repo, ref, tips.get(ref, ""), bot, ref in made)
         remote: list[str] = []
         if not dry_run:
+            token = gitexec.git_token(worker, root, repo, write=True)
             remote, created = _push(ctx, git, repo, token, updates, tips)
-            new = {r: [sha, bot.email] for r, sha in updates.items() if r in made or r in created}
-            remember_branches(git, tips, new)
+            new_tips = {
+                r: [sha, bot.email] for r, sha in updates.items() if r in made or r in created
+            }
+            remember_branches(git, tips, new_tips)
     return {
         "updates": [
             {"ref": ref, "old": tips.get(ref, ""), "new": sha} for ref, sha in updates.items()
@@ -207,12 +228,90 @@ def _check_protected(updates: dict[str, str], repo: RepoFacts) -> None:
     _refuse_protected(updates, (repo.default_branch, *repo.protected))
 
 
-def _unpack(git: OwnerGit, quarantine: Path, pack: Path | None, id_bytes: int) -> None:
+def _thin_base_bytes(git: OwnerGit, bases: frozenset[str], *, stop_over: int) -> int:
+    """Bytes the mirror objects a thin pack names as bases add when copied into the pack.
+
+    Each base counts its uncompressed size and its per-object pack/zlib framing. Missing
+    names are not counted: they are either already in the upload (the complete pack carries
+    them) or ``index-pack`` refuses the pack itself. Stops once over ``stop_over``, since
+    only the comparison with the budget remains.
+    """
+    total = 0
+    ordered = sorted(bases)
+    for start in range(0, len(ordered), _BASE_BATCH):
+        batch = ordered[start : start + _BASE_BATCH]
+        done = git.run(
+            "cat-file",
+            "--batch-check=%(objectsize)",
+            stdin="".join(f"{oid}\n" for oid in batch).encode(),
+            what="reading the pushed commits (run git fetch, then push again)",
+        )
+        for line in done.stdout.splitlines():
+            text = line.strip()
+            if text.isdigit():
+                total += int(text) + _BASE_FRAMING_BYTES
+        if total > stop_over:
+            return total
+    return total
+
+
+def _object_id_bytes(git: OwnerGit) -> int:
+    """The mirror's object id width (sha1=20, sha256=32), never the borrower's update sha."""
+    fmt = git.lines("rev-parse", "--show-object-format")
+    return 32 if fmt and fmt[0].strip() == "sha256" else 20
+
+
+def _check_quarantine(quarantine: Path) -> None:
+    """The post-check for OSes that do not enforce the index-pack file-size limit."""
+    total = 0
+    for path in quarantine.rglob("*"):
+        if not path.is_file():
+            continue
+        size = path.stat().st_size
+        total += size
+        if size > MAX_CHECK_PACK_BYTES:
+            raise ForgeRefusal(
+                "too_large",
+                "checking this push would need more than "
+                f"{MAX_CHECK_PACK_BYTES // (1024 * 1024)} MiB of temporary space on the "
+                "owner device",
+            )
+    if total > MAX_CHECK_PEAK_BYTES:
+        raise ForgeRefusal(
+            "too_large",
+            f"checking this push would use more than {MAX_CHECK_PEAK_BYTES // (1024 * 1024)} MiB "
+            "of temporary space on the owner device",
+        )
+
+
+def _unpack(git: OwnerGit, quarantine: Path, pack: Path | None) -> None:
     (quarantine / "pack").mkdir(mode=0o700, parents=True)
-    git.quarantine = quarantine
     if pack is None:
+        git.quarantine = quarantine
         return
-    packscan.check_pack(pack, git.job.check, id_bytes=id_bytes)
+    info = packscan.check_pack(pack, git.job.check, id_bytes=_object_id_bytes(git))
+    uploaded = pack.stat().st_size
+    budget = MAX_CHECK_PACK_BYTES - _PACK_SLACK - uploaded
+    if budget < 0:
+        raise ForgeRefusal(
+            "too_large",
+            f"this push needs more than {MAX_CHECK_PACK_BYTES // (1024 * 1024)} MiB of "
+            "temporary space on the owner device",
+        )
+    left = max(0, packscan.MAX_EXPANDED_BYTES - info.expanded)
+    thin_bytes = _thin_base_bytes(git, info.bases, stop_over=min(budget, left))
+    if thin_bytes > budget:
+        raise ForgeRefusal(
+            "too_large",
+            f"this push needs more than {MAX_CHECK_PACK_BYTES // (1024 * 1024)} MiB of "
+            "temporary space on the owner device",
+        )
+    if info.expanded + thin_bytes > packscan.MAX_EXPANDED_BYTES:
+        raise ForgeRefusal(
+            "too_large",
+            f"this push expands to more than {packscan.MAX_EXPANDED_BYTES // 1024**3} GiB",
+        )
+    git.quarantine = quarantine
     git.run(
         "index-pack",
         f"--threads={gitexec.OWNER_GIT_THREADS}",
@@ -223,7 +322,9 @@ def _unpack(git: OwnerGit, quarantine: Path, pack: Path | None, id_bytes: int) -
         stdin=pack,
         what="reading the pushed commits (run git fetch, then push again)",
         timeout=PUSH_VERIFY_S,
+        file_bytes=MAX_CHECK_PACK_BYTES,
     )
+    _check_quarantine(quarantine)
     pack.unlink(missing_ok=True)
 
 
@@ -241,23 +342,32 @@ def _check_history(git: OwnerGit, updates: dict[str, str], tips: dict[str, str])
             )
 
 
-def _check_authors(git: OwnerGit, updates: dict[str, str], bot: BotIdentity) -> None:
-    """Every commit the forge does not have yet is by the bot, as author and as committer.
+def _new_commits(git: OwnerGit, updates: dict[str, str]) -> dict[str, list[str]]:
+    """Every commit the forge does not have yet, with its parents.
 
     "Have" means reachable from its branches and tags, so merging ``main`` with other people's
-    commits is fine. The raw commit is read instead of ``git log``'s rendering, which decodes
-    names by a charset the commit itself declares.
+    commits adds one commit and not theirs.
     """
-    new = git.lines(
+    rows = git.lines(
         "rev-list",
+        "--parents",
         f"--max-count={MAX_NEW_COMMITS + 1}",
         "--stdin",
         "--not",
         "--all",
         stdin=_stdin(updates.values()),
     )
-    if len(new) > MAX_NEW_COMMITS:
+    if len(rows) > MAX_NEW_COMMITS:
         raise ForgeRefusal("too_large", f"a push may add at most {MAX_NEW_COMMITS} commits")
+    return {row.split()[0]: row.split()[1:] for row in rows}
+
+
+def _check_authors(git: OwnerGit, new: list[str], bot: BotIdentity) -> None:
+    """Every new commit is by the bot, as author and as committer.
+
+    The raw commit is read instead of ``git log``'s rendering, which decodes names by a
+    charset the commit itself declares.
+    """
     if not new:
         return
     total = 0
@@ -301,6 +411,47 @@ def _check_authors(git: OwnerGit, updates: dict[str, str], bot: BotIdentity) -> 
     for at, sha in enumerate(new):
         _tree, name, email, committer, address = shown[5 * at : 5 * at + 5]
         _require_bot(sha, {"author": (name, email), "committer": (committer, address)}, bot)
+
+
+def _check_workflows(git: OwnerGit, new: dict[str, list[str]]) -> None:
+    """No new commit touches the workflows folder, whatever the branch looks like at the end.
+
+    GitHub runs the workflow files of a pushed branch with the repository's own secrets. It
+    refuses such a push too, from a token without ``workflows``; this does not depend on that.
+
+    A commit is compared with its parent by the folder's tree id, which changes with any file
+    in it. A merge must take the folder from one parent as a whole, and not from one that left
+    it alone while the other changed it: that would undo a change under the name of a merge.
+    """
+    folders: dict[str, str] = {}
+
+    def look_up(commits: Any) -> None:
+        missing = sorted(set(commits) - set(folders))
+        if missing:
+            asked = [f"{sha}:{WORKFLOWS}" for sha in missing]
+            found = git.lines("cat-file", "--batch-check", stdin=_stdin(asked))
+            for sha, line in zip(missing, found, strict=True):
+                folders[sha] = "" if line.endswith(" missing") else line.split()[0]
+
+    look_up([*new, *(parent for parents in new.values() for parent in parents)])
+    for sha, parents in new.items():
+        mine = folders[sha]
+        others = [parent for parent in parents if folders[parent] != mine]
+        if not others and (parents or not mine):
+            continue
+        same = [parent for parent in parents if folders[parent] == mine]
+        kept = bool(same)
+        for other in others if same else ():
+            base = git.run("merge-base", same[0], other, ok=(0, 1)).stdout.decode().split()
+            look_up(base)
+            kept = kept and folders[base[0]] != mine if base else False
+        if not kept:
+            raise ForgeRefusal(
+                "workflow_file",
+                f"{sha[:9]} changes {WORKFLOWS}. Workflow files are changed on the owner device. "
+                "Take that change out of the commit, then push.",
+                commit=sha,
+            )
 
 
 def _require_bot(sha: str, people: dict[str, tuple[bytes, bytes]], bot: BotIdentity) -> None:

@@ -96,7 +96,9 @@ def display_name(config_dir: Path | str | None = None) -> str:
     except Exception:  # noqa: BLE001 — a display name must not break a read path
         logger.debug("aida: could not read aida.name; using the default", exc_info=True)
         return DEFAULT_NAME
-    if not isinstance(raw, str):
+    # The packaged name is valid by construction, and answering it here keeps the
+    # settings registry (about 20 MB) out of every process that only asks her name.
+    if not isinstance(raw, str) or raw == DEFAULT_NAME:
         return DEFAULT_NAME
     try:
         return validate_name(raw)

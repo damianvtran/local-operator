@@ -145,12 +145,17 @@ def kill_jobs(
         jobs = getattr(server, _JOBS_ATTR, None)
     if jobs is None:
         return 0
+    from local_operator.network.credentials.forge import github_tokens
+
+    name = workers.forge_name_from_key(key) if key is not None else None
     try:
-        name = workers.forge_name_from_key(key) if key is not None else None
         return int(jobs.kill(worker_name=name, device_id=device_id, cause=cause) or 0)
     except Exception:  # noqa: BLE001 — see above
         logger.warning("forge: ending running operations failed (%s)", cause, exc_info=True)
         return 0
+    finally:
+        # Not left to the job: a thread inside a call to the forge ends on its own time.
+        github_tokens.end_scopes(name, device_id)
 
 
 def close_jobs(server: Any) -> None:
@@ -159,10 +164,15 @@ def close_jobs(server: Any) -> None:
         jobs = getattr(server, _JOBS_ATTR, None)
     if jobs is None:
         return
+    from local_operator.network.credentials.forge import github_tokens
+
     try:
         jobs.close()
     except Exception:  # noqa: BLE001 — a relay must finish stopping
         logger.warning("forge: closing the job pool failed", exc_info=True)
+    finally:
+        github_tokens.end_scopes()
+        github_tokens.wait_for_deletions()
 
 
 def _seal(job_id: str, worker: ForgeWorker, network_id: str, device_id: str) -> str:
@@ -280,15 +290,24 @@ def _start(
     ):
         raise ForgeRefusal("forge_error", "the request is malformed")
 
+    from local_operator.network.credentials.forge import github_tokens
     from local_operator.network.credentials.forge.jobs import UploadPending
 
     def run(job: Any) -> dict[str, Any]:
         context = OperationContext(server, worker, network_id, device_id, job, request_id)
         outcome = "forge_error"
+
+        def still_on() -> None:
+            job.check()
+            context.recheck()
+
         try:
             # It may have waited in the queue while the switch went off.
             context.recheck()
-            result = handler(context, dict(fields))
+            # GitHub tokens made for this job end with it, however it ends.
+            with github_tokens.scope(worker.name, device_id, still_on) as end_tokens:
+                job.on_kill = end_tokens
+                result = handler(context, dict(fields))
             outcome = "ok"
             return result
         except UploadPending:
@@ -355,7 +374,8 @@ def _audit(
         server.audit.record(
             AuditEvent(
                 event="credential.forge",
-                outcome="ok" if outcome == "ok" else "refused",
+                # "unknown": the forge may have done it, so it is neither.
+                outcome=outcome if outcome in ("ok", "unknown") else "refused",
                 network_id=network_id,
                 actor=device_id,
                 actor_kind="device",

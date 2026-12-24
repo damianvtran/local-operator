@@ -514,9 +514,9 @@ EXCLUDED_ENTRIES: dict[str, str] = {
     # and a carried "attached" would vouch for a restore that never ran there.
     "team-state.json": "this device's runtime's team-attachment observation; re-observed on adopt",
     # ``move_team.REDERIVATION_JOURNAL_NAME``: the audit trail of re-derivations
-    # of that local binding. It describes a binding that does not travel, and an
-    # arrival is re-attested strictly (never re-derived), so a copy would audit
-    # nothing the destination holds.
+    # of that local binding. It describes a binding that does not travel. An
+    # arrival is attested afresh and journals its own later re-derivations, so a
+    # copy would audit nothing the destination holds.
     "team-rederivations.jsonl": "audit of this device's local team binding re-derivations",
     # Describes a replica, means nothing inside a session.
     REPLICA_CURSOR_NAME: "the replica cursor, which is about this device's copy",

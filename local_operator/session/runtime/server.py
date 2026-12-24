@@ -83,6 +83,7 @@ if TYPE_CHECKING:
     from local_operator.harness.types import AudioContent, DocumentContent, ImageContent
     from local_operator.i18n.messages import Msg
 
+from local_operator.asks import answer_proof
 from local_operator.asks.store import parse_mirror_request_id
 from local_operator.asks.surfaces import StampedReceipt, stamp_answer_surface
 from local_operator.harness.approval import (
@@ -140,6 +141,7 @@ from local_operator.session.runtime.registry import RecordPublisher
 from local_operator.session.runtime.types import (
     ASK_ATTACHMENTS_CAPABILITY,
     ASK_ATTACHMENTS_UNSUPPORTED,
+    ASK_PROOF_CAPABILITY,
     ATTACH_ACTIVITY_CAPABILITY,
     ATTACH_MAX_CLIENTS,
     AUTO_STEER_CAPABILITY,
@@ -228,13 +230,18 @@ def _stamp_ask_answer(
         mirror=mirror,
         minted=minted,
         attested=_attested if attested is not None else None,
+        phone_signed=authority.phone_signed,
     )
     from local_operator.asks import surfaces as _surfaces
 
     proof = (
         _surfaces.APP_SIGNATURE_PROOF
         if any(used)
-        else ("cap" if stamped in _surfaces.GUARD_TRUSTED_SURFACES else "none")
+        else (
+            _surfaces.DEVICE_SIGNATURE_PROOF
+            if stamped == _surfaces.PHONE
+            else ("cap" if stamped in _surfaces.GUARD_TRUSTED_SURFACES else "none")
+        )
     )
     # ``ask`` (and ``conn.surface``, from the dialer's hello) are client-supplied
     # and unvalidated here, so they are ``%r``: a newline in a forged id must not
@@ -242,7 +249,7 @@ def _stamp_ask_answer(
     # this log exists to be trusted for (PR #4127 review R1-m1).
     logger.info(
         "ask answer stamped: op=%s ask=%r surface=%s proof=%s conn.kind=%s "
-        "conn.surface=%r locality=%s minted=%s proved=%s",
+        "conn.surface=%r locality=%s phone=%s minted=%s proved=%s",
         op,
         ask_id,
         stamped,
@@ -250,6 +257,9 @@ def _stamp_ask_answer(
         authority.kind or "-",
         authority.surface or "-",
         authority.locality,
+        # Why a phone's signature did or did not count (``answer_proof``'s tokens);
+        # ``-`` for every caller that is not the phone relay.
+        authority.phone_reason or "-",
         minted,
         authority.operator_proved,
     )
@@ -257,6 +267,8 @@ def _stamp_ask_answer(
         # Persisted as ``answered_by.proof`` beside the stamp (R1-m3), so the
         # audit trail says WHY this answer is ``desktop`` without the log.
         return _surfaces.ProvenSurface(stamped, _surfaces.APP_SIGNATURE_PROOF)
+    if stamped == _surfaces.PHONE:
+        return _surfaces.ProvenSurface(stamped, _surfaces.DEVICE_SIGNATURE_PROOF)
     return stamped
 
 
@@ -2370,6 +2382,25 @@ async def _answer_attachment_kwargs(
     return {"attachments": attachments}
 
 
+def _is_phone_relay(conn: _ClientConn) -> bool:
+    """Whether this connection is this machine's phone relay, and nothing else.
+
+    The phone relay is the one non-local hop whose far end can be PROVED per answer
+    (a device signature), so the proof path must not open for any other relayed
+    connection. Auth-time facts only: ``origin`` is in no version of the mesh relay's
+    forwarded allowlist (``network/dial.AUTH_FIELDS``), so a peer cannot present it,
+    and a mesh dial names its ``peer``. This says where a frame came from, never that
+    it is genuine: any local process can dial this way, and none can sign.
+    """
+    return (
+        conn.kind == "daemon"
+        and conn.locality == "remote"
+        and conn.origin == "mobile"
+        and not conn.peer
+        and not conn.mesh_verified
+    )
+
+
 def _takes_auto_steer(handle: Any) -> bool:
     """Whether ``handle.prompt`` accepts ``auto_steer`` for 1-RTT busy steer routing."""
     method = getattr(handle, "prompt", None)
@@ -2606,7 +2637,10 @@ def _ack_frame_parts(outcome: Any) -> tuple[str, dict[str, Any]]:
     if isinstance(outcome, StampedReceipt):
         # F2: an ask answer's ack names the label the runtime STAMPED, so the
         # caller reports what was recorded rather than inferring it from its cap.
-        return str(outcome), {"surface": outcome.surface}
+        parts: dict[str, Any] = {"surface": outcome.surface}
+        if outcome.answer_proof is not None:
+            parts["answer_proof"] = outcome.answer_proof
+        return str(outcome), parts
     delivery = getattr(outcome, "delivery", None)
     if isinstance(delivery, dict):
         return str(outcome), {"delivery": delivery}
@@ -2671,6 +2705,12 @@ class _ConnectionAuthority:
     input_surface: str = ""
     #: Presentation negotiation only; never grants permission to run an op.
     inline_ui: bool = False
+    #: Whether THIS ask answer carried a paired phone's valid signature over its own
+    #: content (``RuntimeServer._phone_answer_proof``), and the token saying why or
+    #: why not. Empty reason = not an answer from the phone relay at all, which is
+    #: also what decides whether the reply reports the outcome.
+    phone_signed: bool = False
+    phone_reason: str = ""
 
     def mesh_origin(self) -> dict[str, Any] | None:
         """The G5 stamp for a row or answer this connection writes, or ``None``.
@@ -3933,6 +3973,14 @@ class RuntimeServer:
                 # REFUSE (rather than strip) when it is absent: an image is
                 # content on a terminal answer. See ``ASK_ATTACHMENTS_CAPABILITY``.
                 + ([ASK_ATTACHMENTS_CAPABILITY] if _takes_ask_attachments(handle) else [])
+                # A PHONE'S SIGNED ANSWER, gated on the handle that can read the
+                # ask back out of its own store: without that the runtime has
+                # nothing to check the signed question against.
+                + (
+                    [ASK_PROOF_CAPABILITY]
+                    if callable(getattr(handle, "ask_proof_view", None))
+                    else []
+                )
                 # SENDER-MINTED MESSAGE IDENTITY, on the same fail-closed
                 # argument as the carriage above: the string is the sender's
                 # licence to RETRY a send, and a receiver that would silently
@@ -5205,6 +5253,8 @@ class RuntimeServer:
                                     and _accepts_kw(subscribe, "inline_ui_provider_login")
                                 ):
                                     subscribe_kwargs["inline_ui_provider_login"] = True
+                            if _accepts_kw(subscribe, "has_viewers"):
+                                subscribe_kwargs["has_viewers"] = self._has_order_viewers
                             self._unsubscribe_events = await _maybe_await(
                                 subscribe(self._relay_event, **subscribe_kwargs)
                             )
@@ -8164,6 +8214,107 @@ class RuntimeServer:
         )
         return verdict, str(challenge)
 
+    async def _phone_answer_proof(
+        self, op: str, frame: dict[str, Any], conn: _ClientConn
+    ) -> tuple[bool, str]:
+        """``(signed, reason)`` for one ask answer; ``(False, "")`` when not the phone's.
+
+        DECIDES A LABEL, NEVER ADMISSION. An ask answer is an ordinary op, so
+        nothing here may raise or refuse: every failure is a reason token, the
+        answer is applied, and it is recorded as ``remote``.
+
+        THE CHALLENGE IS SPENT FIRST, before any check that could fail, for
+        :meth:`_operator_signature_check`'s reason: a presented signature has
+        exactly one use whatever becomes of it.
+        """
+        if op not in answer_proof.OP_TO_ACT or not _is_phone_relay(conn):
+            return False, ""
+        signature = frame.get("operator_sig")
+        if signature is None:
+            return False, answer_proof.UNSIGNED
+        ask_id = frame.get("ask_id")
+        if not isinstance(ask_id, str):
+            return False, answer_proof.MALFORMED
+        entry = conn.operator_challenges.pop((answer_proof.CHALLENGE_ACTION, ask_id), None)
+        if entry is None:
+            return False, answer_proof.CHALLENGE_MISSING
+        challenge, expires_at = entry
+        self._live_challenges.pop(challenge, None)
+        if time.monotonic() > expires_at:
+            return False, answer_proof.CHALLENGE_EXPIRED
+        try:
+            reason = await self._judge_phone_answer(op, frame, ask_id, signature, challenge)
+        except (ValueError, TypeError):
+            # The answers, images or signature are not a shape a phone would have
+            # signed. ``binascii.Error`` is a ``ValueError``.
+            reason = answer_proof.MALFORMED
+        except Exception:  # noqa: BLE001 — a proof check must never cost the answer
+            logger.warning("phone answer proof check failed for ask=%r", ask_id, exc_info=True)
+            reason = answer_proof.MALFORMED
+        return reason == answer_proof.OK, reason
+
+    async def _judge_phone_answer(
+        self, op: str, frame: dict[str, Any], ask_id: str, signature: object, challenge: str
+    ) -> str:
+        """The verdict on one signed answer whose challenge was live and is now spent.
+
+        The question is read from THIS runtime's store, never from the frame: the
+        relay carried both the question to the phone and the answer back, so its
+        copy of either is what is being checked.
+        """
+        loaded = self._anchor_cache.get()
+        mode = answer_proof.mode_for(loaded)
+        if not mode["counts"]:
+            return str(mode["reason"])
+        point = self._device_cert_point(frame.get("operator_cert"), loaded.anchor)
+        if point is None:
+            return answer_proof.DEVICE_REFUSED
+        view = await self._ask_proof_view(ask_id)
+        if view is None:
+            return answer_proof.ASK_UNKNOWN
+        if not isinstance(signature, str):
+            return answer_proof.MALFORMED
+        message = answer_proof.message_for(
+            session_id=str(self._record.session_id),
+            ask_id=ask_id,
+            act=answer_proof.OP_TO_ACT[op],
+            questions=view["questions"],
+            answers=frame.get("answers"),
+            images=frame.get("images"),
+            challenge=challenge,
+        )
+        held = operator_verify.verify_signature(
+            spki=point, message=message, signature=bytes.fromhex(signature)
+        )
+        return answer_proof.OK if held else answer_proof.SIGNATURE_MISMATCH
+
+    async def _ask_proof_view(self, ask_id: str) -> dict[str, Any] | None:
+        """The stored ask a proof is checked against, read on the session's loop."""
+        probe = getattr(self._handle, "ask_proof_view", None)
+        if not callable(probe):
+            return None
+        view = await self._handle_call_on_session_loop(probe, ask_id)
+        return view if isinstance(view, dict) else None
+
+    async def _phone_answer_report(
+        self, ask_id: str, stamped: str, authority: _ConnectionAuthority
+    ) -> dict[str, Any]:
+        """What the phone's reply says about the label that was RECORDED.
+
+        Read back from the store after the write, because the record keeps the
+        weakest of every write to the ask and the stamp describes only this one. A
+        failed read falls back to the stamp rather than failing a recorded answer.
+        """
+        recorded = ""
+        try:
+            view = await self._ask_proof_view(ask_id)
+            recorded = str((view or {}).get("answered_surface") or "")
+        except Exception:  # noqa: BLE001 — the answer is already recorded
+            logger.debug("could not read back the answer label", exc_info=True)
+        return answer_proof.reply_block(
+            stamped=str(stamped), recorded=recorded, reason=authority.phone_reason
+        )
+
     def _device_cert_point(self, certificate: object, anchor: Any) -> bytes | None:
         """The device point behind a certificate, verified once per TTL.
 
@@ -8919,8 +9070,14 @@ class RuntimeServer:
                 # loosening is whatever the client chose. All four are baked into
                 # the signed message, so a challenge cannot be moved between them.
                 action = str(frame.get("action") or "")
-                if action not in ("loosen", "approve", "decide"):
-                    raise ValueError("action must be 'loosen', 'approve' or 'decide'")
+                if action not in ("loosen", "approve", "decide", answer_proof.CHALLENGE_ACTION):
+                    raise ValueError("action must be 'loosen', 'approve', 'decide' or 'answer'")
+                if action == answer_proof.CHALLENGE_ACTION and not _is_phone_relay(conn):
+                    # A signed answer counts only on the phone relay's own
+                    # connection, so a challenge for one is worth nothing anywhere
+                    # else. Refused here so that a mesh member holding ``approve``
+                    # (``INNER_OP_CAPABILITY``) is handed no new kind of material.
+                    raise ValueError("an answer challenge is only for this computer's phone relay")
                 request_id = frame.get("request_id", "")
                 if not isinstance(request_id, str):
                     raise ValueError("request_id must be a string")
@@ -10391,11 +10548,20 @@ class RuntimeServer:
                 client_nonce=conn.operator_nonce,
                 server_salt=conn.operator_salt,
             )
+            # AND THE PHONE'S SIGNATURE, for the same reason and with the same
+            # consequence: it decides the label, never whether the answer lands.
+            phone_signed, phone_reason = (
+                await self._phone_answer_proof(op, frame, conn)
+                if op in answer_proof.OP_TO_ACT
+                else (False, "")
+            )
             kwargs["authority"] = _ConnectionAuthority(
                 conn.locality,
                 conn.capabilities,
                 dict(conn.peer),
                 operator_proved=proved,
+                phone_signed=phone_signed,
+                phone_reason=phone_reason,
                 surface=conn.surface,
                 kind=conn.kind,
                 # ``getattr``: a reader test may hand in a reduced connection
@@ -10987,7 +11153,19 @@ class RuntimeServer:
             # desktop's ``consent_bearing``) instead of inferring it from its own
             # cap. A ``str`` subclass: direct ``_dispatch`` callers still read
             # the sentence.
-            return StampedReceipt(str(detail), stamped_by)
+            return StampedReceipt(
+                str(detail),
+                stamped_by,
+                # Only the phone relay is told more: its person has to know, before
+                # walking away, whether this answer will count as their approval.
+                (
+                    await self._phone_answer_report(
+                        str(frame.get("ask_id", "")), stamped_by, authority
+                    )
+                    if authority.phone_reason
+                    else None
+                ),
+            )
         if op == "bridge_decide":
             # TB-02 P1: the VERIFIED door for a bridge decision. The authority
             # seam above has already admitted this frame (capability proof or a
@@ -12151,6 +12329,18 @@ class RuntimeServer:
         await event.wait()
         conn.aside_flushed.pop(req, None)
 
+    def _has_order_viewers(self) -> bool:
+        """Whether any connection receives journal-order events.
+
+        The recipient rule of :meth:`_relay_on_loop`, minus the per-moment
+        readiness: a viewer still joining counts. Asked from the session's loop,
+        so the table is snapshotted like every other cross-loop read of it.
+        """
+        return any(
+            conn.kind == "attach" and conn.wants_events and conn.journal_order
+            for conn in list(self._clients.values())
+        )
+
     def _relay_on_loop(self, data: dict[str, Any]) -> None:
         """Fan one serialized AgentEvent out to event-subscribed attach clients.
 
@@ -12811,6 +13001,13 @@ class RuntimeServer:
             )
         elif not degraded:
             self._frame_cap_warned = False
+        if data.get("asks") and callable(getattr(self._handle, "ask_proof_view", None)):
+            # WHETHER A SIGNED ANSWER WOULD COUNT HERE, said beside the asks it is
+            # about so the phone can say so BEFORE the person answers. Added after
+            # the cap, from the live anchor, and only when there is an ask: a frame
+            # with none stays byte-identical, and an absent block with asks present
+            # is how a phone recognises a runtime that predates signed answers.
+            data["ask_proof"] = answer_proof.mode_for(self._anchor_cache.get())
         return {"op": "projection", "data": data}
 
     def _projection_frame(self, conn: _ClientConn, ordinary: dict[str, Any]) -> dict[str, Any]:

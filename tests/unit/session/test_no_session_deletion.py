@@ -1738,6 +1738,20 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         3,
     ),
     (
+        "local_operator/network/credentials/forge/jobs.py::ForgeJob._finish",
+        "<path>.unlink",
+        "Drops a waiting download's own pack FILE in <config>/network/forge/jobs/<id>/, where "
+        "the id is a token this module drew; the handler rebuilds it on its next turn.",
+        1,
+    ),
+    (
+        "local_operator/network/credentials/forge/jobs.py::ForgeJobs.chunk_get",
+        "<path>.unlink",
+        "The finished download's own pack FILE in <config>/network/forge/jobs/<id>/ after its "
+        "last chunk is read; the id is this module's token, never a borrower path.",
+        1,
+    ),
+    (
         "local_operator/network/credentials/forge/mirror.py::open_mirror",
         "shutil.rmtree",
         "A git mirror whose creation was cut short: "
@@ -1763,6 +1777,30 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "<path>.unlink",
         "Lock and temporary FILES a killed git left inside one mirror, whose lock is held.",
         1,
+    ),
+    (
+        "local_operator/network/credentials/forge/agent_cli.py::write_once",
+        "<path>.unlink",
+        # The path is `_pending_file(...)`: a sha256 of the request, plus `.json`, under the fixed
+        # folder network/forge-node/pending. No text of the request reaches the name, and
+        # unlink removes one file, never a folder.
+        "Drops <config>/network/forge-node/pending/<sha256>.json, the request id of a write, once "
+        "the owner has answered it (both exits: refused, and done).",
+        2,
+    ),
+    (
+        "local_operator/network/credentials/forge/requests.py::ReplayStore.once",
+        "<path>.unlink",
+        # Named by a hash like the pending file above, in the store's own folder under network/.
+        "Drops the record of one forge write that certainly was not sent, so that the same request "
+        "can be tried again. The name is a hash; no session data is under that folder.",
+    ),
+    (
+        "local_operator/network/credentials/forge/requests.py::ReplayStore._prune",
+        "<path>.unlink",
+        # A glob over the same folder, which only `_save` writes to.
+        "Keeps the newest records of forge writes for one device and drops older ones, all "
+        "*.json files directly in the store's own folder.",
     ),
     (
         "local_operator/network/credentials/forge/node_env.py::_write",

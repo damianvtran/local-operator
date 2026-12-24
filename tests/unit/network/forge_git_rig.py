@@ -28,6 +28,7 @@ import local_operator
 from local_operator.network.credentials.forge import (
     facts,
     gitexec,
+    github_tokens,
     mirror,
     node_env,
     push,
@@ -117,6 +118,7 @@ class Rig:
         self.server = SimpleNamespace(root=self.root, identity=SimpleNamespace(name="the-owner"))
         self.jobs = ForgeJobs(self.server)
         self.facts = FakeFacts()
+        self.worker = WORKER
         self.open = True
         self.rechecks = 0
         #: Called by the handler's ``recheck``, the instant before a push.
@@ -196,17 +198,15 @@ class Rig:
                 raise ForgeRefusal("access_off", "acme access is off for this device.")
 
         return SimpleNamespace(
-            server=self.server, worker=WORKER, device_id=device, job=job, recheck=recheck
+            server=self.server, worker=self.worker, device_id=device, job=job, recheck=recheck
         )
 
     def start(self, verb: str, fields: dict[str, Any], request_id: str = "") -> str:
-        return self.jobs.start(
-            WORKER,
-            DEVICE,
-            verb,
-            lambda job: HANDLERS[verb](self.context(job), fields),
-            request_id,
-        )["job"]
+        def run(job: Any) -> dict[str, Any]:
+            with github_tokens.scope(self.worker.name, DEVICE):  # as ``dispatch`` does
+                return HANDLERS[verb](self.context(job), fields)
+
+        return self.jobs.start(self.worker, DEVICE, verb, run, request_id)["job"]
 
     def finish(self, job: str, timeout: float = 30.0) -> dict[str, Any]:
         until = time.monotonic() + timeout
@@ -375,7 +375,7 @@ def install(rig: Rig, monkeypatch: Any) -> None:
     """Point the owner's git at the local forge and its facts at the fake one."""
     monkeypatch.setattr(gitexec, "ALLOWED_PROTOCOLS", ("file",))
     monkeypatch.setattr(gitexec, "remote_url", lambda worker, repo: f"file://{rig.bare(repo)}")
-    monkeypatch.setitem(gitexec.TOKEN_SOURCES, "gitlab", lambda worker, root: TOKEN)
+    monkeypatch.setitem(gitexec.TOKEN_SOURCES, "gitlab", lambda *_, **__: TOKEN)
     monkeypatch.setitem(facts._sources, "gitlab", rig.facts)
     view = {
         "name": "acme",
