@@ -241,10 +241,10 @@ def test_constants_step225_restored_and_ephemeral_dir_lifecycle(tmp_path: Path) 
     assert CONTRACT_VERIFY_MIN_GUI_TOOL_CALLS == 6
     assert CONTRACT_VERIFY_MIN_WALL_S == 120.0
     assert CONTRACT_VERIFY_MIN_USD == 0.25
-    assert H1_MAX_REQUESTS == 4
+    assert H1_MAX_REQUESTS == 6
     assert H1_WALL_TIMEOUT_S == 120.0
-    assert H2_MAX_REQUESTS == 3
-    assert H2_WALL_TIMEOUT_S == 90.0
+    assert H2_MAX_REQUESTS == 5
+    assert H2_WALL_TIMEOUT_S == 150.0
     assert CONTRACT_REPAIR_MAX_REQUESTS == 12
     assert CONTRACT_RECHECK_FOLLOWUP_MAX_REQUESTS == 6
 
@@ -310,7 +310,7 @@ def test_h1_blind_prompt_withholds_summary_scrubs_secrets_and_caps_entries(tmp_p
     )
     assert secret not in prompt
     assert "AUTHOR SUMMARY WITHHELD" in prompt
-    assert str(h1_dir / CONTRACT_VERIFY_SCRIPT) in prompt
+    assert f"RO_SCRATCH_DIR: {h1_dir}" in prompt
     assert "src_15.csv" in prompt and "src_16.csv" not in prompt
     assert "out_19.csv" in prompt and "out_20.csv" not in prompt
     assert "block_3" in prompt and "block_4" not in prompt
@@ -1124,6 +1124,13 @@ async def test_e2e_h2_parallel_visual_crop_forwarding_browser_tool_and_pass_zero
             )
 
         if "[role: visual_inspector]" in first_u:
+            if "TARGETED POST-REPAIR VISUAL RE-VERIFICATION" in first_u:
+                return _tool_turn(
+                    SUBMIT_VERDICT_TOOL_NAME,
+                    {"verdict": "PASS", "summary": "Legend fixed.", "defects": []},
+                    call_id="h2-recheck-pass",
+                    cost=0.002,
+                )
             h2_step += 1
             h2_tool_names.update(t.name for t in req.tools)
             if h2_step == 1:
@@ -1203,8 +1210,8 @@ async def test_e2e_h2_parallel_visual_crop_forwarding_browser_tool_and_pass_zero
     assert tel["visual_inspector_outcome"] == "fail"
     assert tel["visual_inspector_defect_count"] == 1
     assert tel["visual_inspector_crops_attached"] == 1
-    assert tel["visual_inspector_requests"] == 2
-    assert tel["visual_inspector_cost_usd"] == pytest.approx(0.012)
+    assert tel["visual_inspector_requests"] == 3
+    assert tel["visual_inspector_cost_usd"] == pytest.approx(0.014)
     assert tel["contract_repair_triggered"] is True
     assert tel["contract_repair_edited"] is True
     # MAJOR-1: Step 2.30 visual-inspection-gate must NOT chain after Step 2.35 repair!

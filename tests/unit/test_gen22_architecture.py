@@ -453,7 +453,7 @@ async def test_mcp_manager_call_tool_appends_schema_hint_and_respects_machine_re
 @pytest.mark.asyncio
 async def test_loop_mcp_schema_error_and_autonomous_gui_streak_nudges() -> None:
     assert MCP_SCHEMA_ERROR_NUDGE_THRESHOLD == 3
-    assert AUTONOMOUS_GUI_STREAK_NUDGE_STEPS == 12
+    assert AUTONOMOUS_GUI_STREAK_NUDGE_STEPS == 20
     assert AUTONOMOUS_GUI_EARLY_CHECKPOINT_STEP == 25
     assert AUTONOMOUS_GUI_EARLY_MIN_STEPS == 20
 
@@ -518,13 +518,19 @@ async def test_loop_mcp_schema_error_and_autonomous_gui_streak_nudges() -> None:
     ]
     assert len(schema_nudges) == 1
 
-    # 2. Pure-GUI streak nudge fires ONCE at 12 pure-GUI steps when autonomous_checkpoints=True,
+    # 2. Pure-GUI streak nudge fires ONCE at 20 stalled pure-GUI steps
+    #    (visual_stagnation_streak >= 2) when autonomous_checkpoints=True,
     #    and NEVER when autonomous_checkpoints=False (interactive sessions untouched!).
+    stalled_png_b64 = base64.b64encode(_make_photo_bytes(160, 100)).decode("ascii")
+
     async def _ok_gui(call_id: str, args: dict[str, Any], *_rest: Any) -> ToolResult:
         return ToolResult(
             tool_call_id=call_id,
             tool_name="mcp__desktop_actions",
-            content=[TextContent(text=f"step {args.get('n')}")],
+            content=[
+                TextContent(text=f"step {args.get('n')}"),
+                ImageContent(data=stalled_png_b64, mime_type="image/jpeg"),
+            ],
         )
 
     gui_tools = [
@@ -550,7 +556,7 @@ async def test_loop_mcp_schema_error_and_autonomous_gui_streak_nudges() -> None:
         def _gui_stream(_req: ChatRequest) -> list[Any]:
             nonlocal gstep
             gstep += 1
-            if gstep <= 14:
+            if gstep <= 21:
                 return _tool_turn("mcp__desktop_actions", {"n": gstep}, call_id=f"gs-{gstep}")
             return _text_turn("Finished.")
 
@@ -569,7 +575,7 @@ async def test_loop_mcp_schema_error_and_autonomous_gui_streak_nudges() -> None:
             for m in gctx.messages
             if isinstance(m, Message)
             and m.role == "user"
-            and "12 consecutive GUI steps" in (m.text or "")
+            and "20 consecutive GUI steps" in (m.text or "")
         ]
         assert len(streak_nudges) == expect_count
 
@@ -588,13 +594,14 @@ def test_kickoff_prompt_gen22_generalizable_rules(tmp_path: Path) -> None:
     # Zero benchmark/app-specific identifiers.
     for forbidden in ("osworld", "trippza", "nippets", "overleaf", "wandb", "todo"):
         assert forbidden not in lowered
-    # Key generalizable Gen 22 guidance present.
-    assert "Programmatic-first" in prompt
-    assert 'type="hotkey"' in prompt or '{"type":"hotkey","keys":["ctrl","a"]}' in prompt
-    assert "Exhaustive multi-source sweep" in prompt
+    # Key generalizable Gen 23 kickoff guidance present.
+    assert "Right-tool choice & parallel batching" in prompt
+    assert 'hotkey (keys list e.g. ["ctrl","s"])' in prompt
+    assert "Multi-source sweep & async re-check" in prompt
     assert "character-for-character" in prompt
-    assert "scrub only the git repo/staging copy" in prompt
-    assert "never extrapolate from page 1 and last page only" in prompt
+    assert "scrub only the repo/staging copy" in prompt
+    assert "never extrapolate from first and last page only" in prompt
+    assert "Runtime env:" in prompt
 
 
 # ===========================================================================
@@ -671,10 +678,11 @@ def test_collect_workspace_inventory_priority_filters_and_secret_scrubbing(tmp_p
 
 
 def test_h1_turn1_template_injects_ro_scratch_dir_and_file_globals(tmp_path: Path) -> None:
-    """Wave 1 MAJOR-1: H1 Turn-1 exec template passes __file__ and RO_SCRATCH_DIR."""
-    assert '"RO_SCRATCH_DIR": RO_SCRATCH_DIR' in H1_SYSTEM_INSTRUCTIONS
-    assert '"__file__": str(p)' in H1_SYSTEM_INSTRUCTIONS
-    # Execute the exact Turn-1 pattern with a script referencing both globals.
+    """Gen 23: H1 Turn-1 runs lean direct Python using RO_SCRATCH_DIR & ro_render_pages."""
+    assert "RO_SCRATCH_DIR" in H1_SYSTEM_INSTRUCTIONS
+    assert "ro_render_pages(path, dpi=150)" in H1_SYSTEM_INSTRUCTIONS
+    assert "MANDATORY TURN-2 FAST-PASS" in H1_SYSTEM_INSTRUCTIONS
+    # Execute a script referencing both __file__ and RO_SCRATCH_DIR globals.
     ro_dir = tmp_path / "ro_scratch"
     ro_dir.mkdir()
     script = (
@@ -699,11 +707,11 @@ def test_h1_turn1_template_injects_ro_scratch_dir_and_file_globals(tmp_path: Pat
 
 
 def test_h1_constants_repair_budget_and_three_tier_grounding() -> None:
-    assert H1_MAX_REQUESTS == 4
+    assert H1_MAX_REQUESTS == 6
     assert H1_WALL_TIMEOUT_S == 120.0
-    assert H2_MAX_REQUESTS == 3
-    assert H2_WALL_TIMEOUT_S == 90.0
-    assert H1_RO_EVAL_OUTPUT_LIMIT_CHARS == 4 * 1024
+    assert H2_MAX_REQUESTS == 5
+    assert H2_WALL_TIMEOUT_S == 150.0
+    assert H1_RO_EVAL_OUTPUT_LIMIT_CHARS == 10 * 1024
     assert compute_contract_repair_budget(0) == 12
     assert compute_contract_repair_budget(1) == 12
     assert compute_contract_repair_budget(2) == 16
@@ -1458,8 +1466,9 @@ def test_pruning_dimension_aware_image_tokens_and_32k_rewrite_cap() -> None:
     assert metrics["freed_image_tokens"] == 50 * 1_104
     assert metrics["surviving_rewrite_tokens"] <= STALE_FLUSH_ECONOMIC_MAX_REWRITE_TOKENS
 
-    # Rewrites > 32,000 tokens are blocked by the tightened late-episode cap!
-    reason_late, _ = _stale_flush_diagnosis(
+    # Gen 23 adaptive cap: 34,000 surviving with 55,200 freed (>= 50k) flushes on
+    # high-discount large-window routes, while rewrites > 44,000 stay blocked!
+    reason_mid, _ = _stale_flush_diagnosis(
         msgs,
         context_window=1_050_000,
         keep_recent_frames=6,
@@ -1469,12 +1478,24 @@ def test_pruning_dimension_aware_image_tokens_and_32k_rewrite_cap() -> None:
         cache_read_to_write_ratio=0.10,
         measured_conversation_tokens=50 * 1_104 + 34_000,
     )
+    assert reason_mid == "stale_frames_economic"
+
+    reason_late, _ = _stale_flush_diagnosis(
+        msgs,
+        context_window=1_050_000,
+        keep_recent_frames=6,
+        max_frames=120,
+        max_request_images=200,
+        model=OPENAI_LARGE_MODEL,
+        cache_read_to_write_ratio=0.10,
+        measured_conversation_tokens=50 * 1_104 + 46_000,
+    )
     assert reason_late is None
 
 
 @pytest.mark.asyncio
 async def test_eval_output_caps_and_smart_single_vs_batch_image_scaling(tmp_path: Path) -> None:
-    assert builtin.EVAL_OUTPUT_LIMIT_CHARS == 4 * 1024
+    assert builtin.EVAL_OUTPUT_LIMIT_CHARS == 10 * 1024
     assert builtin.EVAL_ERROR_OUTPUT_LIMIT_CHARS == 6 * 1024
     assert builtin.TOOL_OUTPUT_LIMIT_CHARS == 8 * 1024
     assert builtin.READ_OUTPUT_LIMIT_CHARS == 8 * 1024
@@ -1483,14 +1504,21 @@ async def test_eval_output_caps_and_smart_single_vs_batch_image_scaling(tmp_path
     assert eval_tool.EVAL_IMAGE_BATCH_DEFAULT_EDGE == 768
     assert eval_tool.EVAL_IMAGE_TALL_DOC_EDGE == 1280
 
-    # 1. Ok eval output of 5 KiB spills at 4 KiB; error traceback of 5 KiB stays inline (<= 6 KiB)!
+    # 1. Ok eval output of 5 KiB stays inline (<= 10 KiB), 11 KiB spills at 10 KiB;
+    #    error traceback of 5 KiB stays inline (<= 6 KiB)!
     ctx = ToolContext(cwd=str(tmp_path), session_id="gen22-eval-caps")
     try:
-        ok_res = await eval_tool.execute_eval(
+        ok_5k = await eval_tool.execute_eval(
             "tc-ok-5k", {"code": "print('A' * 5200)"}, None, None, ctx
         )
-        assert ok_res.is_error is False
-        assert "spill://" in ok_res.text
+        assert ok_5k.is_error is False
+        assert "spill://" not in ok_5k.text
+
+        ok_11k = await eval_tool.execute_eval(
+            "tc-ok-11k", {"code": "print('A' * 11200)"}, None, None, ctx
+        )
+        assert ok_11k.is_error is False
+        assert "spill://" in ok_11k.text
 
         err_res = await eval_tool.execute_eval(
             "tc-err-5k",

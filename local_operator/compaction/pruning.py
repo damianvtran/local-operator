@@ -418,8 +418,16 @@ STALE_FLUSH_ECONOMIC_LARGE_WINDOW_MAX_BREAKEVEN_TURNS = 10.0
 
 #: Hard ceiling on surviving rewrite tokens for an economic stale-image flush.
 #: Even on high-discount large-window routes, rewriting >32k surviving tokens
-#: destroys too much warm cache late in a long turn to pay back reliably.
+#: destroys too much warm cache late in a long turn to pay back reliably unless
+#: a large stale image backlog (>=50k freed tokens) makes the rewrite pay back.
 STALE_FLUSH_ECONOMIC_MAX_REWRITE_TOKENS = 32_000
+
+#: Freed stale-image token threshold at which high-discount large-window routes
+#: widen the economic stale-frame rewrite ceiling and breakeven horizon so
+#: long visual runs still flush heavy screenshot backlogs mid-turn.
+STALE_FLUSH_ECONOMIC_HIGH_FREED_TOKENS = 50_000
+STALE_FLUSH_ECONOMIC_HIGH_FREED_MAX_REWRITE_TOKENS = 44_000
+STALE_FLUSH_ECONOMIC_HIGH_FREED_MAX_BREAKEVEN_TURNS = 12.0
 
 #: Number of unpruned, unstamped ``read`` image messages in history at which
 #: excess tool-read image reclamation activates, bounding extreme visual
@@ -1856,9 +1864,20 @@ def _stale_flush_diagnosis(
                     surviving_rewrite_tokens = max(surviving_rewrite_tokens, wire_surviving_floor)
                 write_to_read = 1.0 / cache_read_to_write_ratio
                 breakeven_turns = (surviving_rewrite_tokens * write_to_read) / freed_image_tokens
+                effective_max_rewrite = STALE_FLUSH_ECONOMIC_MAX_REWRITE_TOKENS
+                effective_max_breakeven = econ_max_breakeven
                 if (
-                    breakeven_turns <= econ_max_breakeven
-                    and surviving_rewrite_tokens <= STALE_FLUSH_ECONOMIC_MAX_REWRITE_TOKENS
+                    is_large_high_discount
+                    and freed_image_tokens >= STALE_FLUSH_ECONOMIC_HIGH_FREED_TOKENS
+                ):
+                    effective_max_rewrite = STALE_FLUSH_ECONOMIC_HIGH_FREED_MAX_REWRITE_TOKENS
+                    effective_max_breakeven = max(
+                        econ_max_breakeven,
+                        STALE_FLUSH_ECONOMIC_HIGH_FREED_MAX_BREAKEVEN_TURNS,
+                    )
+                if (
+                    breakeven_turns <= effective_max_breakeven
+                    and surviving_rewrite_tokens <= effective_max_rewrite
                 ):
                     return "stale_frames_economic", {
                         "stale_frames": stale_images,

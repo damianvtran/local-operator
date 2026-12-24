@@ -26,6 +26,7 @@ import hashlib
 import inspect
 import json
 import logging
+import math
 import os
 import posixpath
 import re
@@ -1121,9 +1122,10 @@ AUTONOMOUS_GUI_CHECKPOINT_RATIO = 0.75
 #: a single schema-compliance and programmatic-tool nudge (zero prefix wipe).
 MCP_SCHEMA_ERROR_NUDGE_THRESHOLD = 3
 #: Consecutive pure-GUI steps (with no programmatic tool calls) before an
-#: autonomous turn with workspace/shell tools receives a once-per-turn strategy
-#: nudge (strictly gated on ``config.autonomous_checkpoints``).
-AUTONOMOUS_GUI_STREAK_NUDGE_STEPS = 12
+#: autonomous turn with workspace/shell tools and stalled screen progress
+#: (``visual_stagnation_streak >= 2``) receives a once-per-turn strategy nudge
+#: (strictly gated on ``config.autonomous_checkpoints``).
+AUTONOMOUS_GUI_STREAK_NUDGE_STEPS = 20
 #: Early pure-GUI runaway checkpoint step and minimum GUI-step count (20+/25).
 #: Fires at most once per run when ``config.autonomous_checkpoints`` is enabled
 #: and workspace/shell tools are available so click-heavy loops batch or pivot
@@ -1292,11 +1294,11 @@ def autonomous_gui_streak_nudge_prompt(
 ) -> str:
     """Compact (~55-token) pure-GUI streak nudge for autonomous runs."""
     return (  # i18n: ignore model-facing prompt
-        f"Strategy check ({streak} consecutive GUI steps with no programmatic tool calls): "
-        "if this workflow can inspect files, DOM/CDP, app project XML, or batch inputs via "
-        "persistent `eval` or `write`/`edit` scripts, switch now to save turns and eliminate "
-        "click errors (respecting any task rule against programmatic/API/DOM bypasses). "
-        "If pure GUI is required, batch predictable actions per call."
+        f"Strategy check ({streak} consecutive GUI steps with stalled screen progress): "
+        "batch predictable GUI actions into multi-action calls, or switch to direct "
+        "CLI/file/DOM inspection via `bash`, `read`, or `eval` when a non-GUI path exists "
+        "(respecting any task rule against API/DOM bypasses — do not wrap GUI click-loops "
+        "inside `eval`)."
     )
 
 
@@ -2750,7 +2752,11 @@ class _NoProgressGuard:
         # cannot support one another; the latest prior state wins over older matches.
         previous = {obs.action: obs for obs in self.history} if check_unchanged else {}
         batch.unchanged = bool(previous)
-        errors = hashlib.sha256() if all(r.is_error for r in results) else None
+        errors = (
+            hashlib.sha256()
+            if all(r.is_error or bool((r.details or {}).get("cell_raised")) for r in results)
+            else None
+        )
         had_abort_or_skip = False
         batch_visual: tuple[str, bytes] | None = None
         had_non_gui_work_call = False
@@ -4089,6 +4095,7 @@ class AgentLoop:
         consecutive_pure_gui_steps = 0
         mcp_schema_errors = 0
         checkpoint_steps_fired: set[int] = set()
+        wall_checkpoints_fired: set[int] = set()
         gui_early_checkpoint_fired = False
         gui_streak_nudge_fired = False
         mcp_schema_error_nudge_fired = False
@@ -5817,6 +5824,7 @@ class AgentLoop:
                         and len(tool_results) == len(assistant.tool_calls)
                         and all(
                             not result.is_error
+                            and not (result.details or {}).get("cell_raised")
                             and not (result.details or {}).get(FAULT_KEY)
                             and not (result.details or {}).get(OUTPUT_LIMIT_KEY)
                             and not (result.details or {}).get("partial_result")
@@ -5848,6 +5856,7 @@ class AgentLoop:
                         and config.autonomous_checkpoints
                         and not gui_streak_nudge_fired
                         and consecutive_pure_gui_steps >= AUTONOMOUS_GUI_STREAK_NUDGE_STEPS
+                        and no_progress.visual_stagnation_streak >= 2
                         and _has_workspace_or_shell_tools(context.tools)
                     ):
                         from local_operator.compaction.cutpoint import (
@@ -5905,6 +5914,67 @@ class AgentLoop:
                         new_messages.append(checkpoint)
                         yield MessageStartEvent(message=checkpoint)
                         yield MessageEndEvent(message=checkpoint)
+                    if (
+                        has_more_tool_calls
+                        and config.autonomous_checkpoints
+                        and config.wall_budget_s is not None
+                        and config.wall_budget_s > 0
+                        and config.remaining_wall_s_provider is not None
+                    ):
+                        rem_wall_val: float | None = None
+                        try:
+                            rem_wall_val = config.remaining_wall_s_provider()
+                        except Exception:  # noqa: BLE001 — never fail a turn on wall probe
+                            rem_wall_val = None
+                        if (
+                            isinstance(rem_wall_val, (int, float))
+                            and not isinstance(rem_wall_val, bool)
+                            and math.isfinite(rem_wall_val)
+                            and rem_wall_val >= 0.0
+                        ):
+                            elapsed_frac = 1.0 - (float(rem_wall_val) / float(config.wall_budget_s))
+                            wall_pct: int | None = None
+                            if elapsed_frac >= 0.80 and 80 not in wall_checkpoints_fired:
+                                wall_pct = 80
+                            elif elapsed_frac >= 0.50 and 50 not in wall_checkpoints_fired:
+                                wall_pct = 50
+                            if wall_pct is not None:
+                                has_deliverable = False
+                                if config.has_persisted_deliverable is not None:
+                                    try:
+                                        has_deliverable = bool(config.has_persisted_deliverable())
+                                    except Exception:  # noqa: BLE001
+                                        has_deliverable = False
+                                if not has_deliverable:
+                                    from local_operator.compaction.cutpoint import (
+                                        RENDERED_INJECTION_KEY,
+                                    )
+
+                                    wall_checkpoints_fired.add(wall_pct)
+                                    if wall_pct == 80:
+                                        wall_checkpoints_fired.add(50)
+                                        rem_min = max(1, int(round(float(rem_wall_val) / 60.0)))
+                                        wall_text = (  # i18n: ignore model-facing prompt
+                                            f"[Wall-time checkpoint (80% elapsed, ~{rem_min}m "
+                                            "left): prioritize exporting/saving the complete "
+                                            "requested deliverable to its final path and "
+                                            "verifying it on disk NOW.]"
+                                        )
+                                    else:
+                                        wall_text = (  # i18n: ignore model-facing prompt
+                                            "[Wall-time checkpoint (50% elapsed): no final "
+                                            "deliverable is saved on disk yet. Export/save a "
+                                            "complete working baseline to the requested output "
+                                            "path before continuing iterative refinement.]"
+                                        )
+                                    wall_msg = Message.user(
+                                        wall_text,
+                                        provider_payload={RENDERED_INJECTION_KEY: True},
+                                    )
+                                    context.messages.append(wall_msg)
+                                    new_messages.append(wall_msg)
+                                    yield MessageStartEvent(message=wall_msg)
+                                    yield MessageEndEvent(message=wall_msg)
                     if has_more_tool_calls and progress.unchanged:
                         from local_operator.compaction.cutpoint import (
                             RENDERED_INJECTION_KEY,

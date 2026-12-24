@@ -976,9 +976,10 @@ async def test_eval_captured_frame_participates_in_pruning_downscaling_and_sessi
 async def test_show_image_then_cell_exception_returns_text_only_error_and_valid_anthropic_body(
     context: ToolContext, tmp_path: Path
 ) -> None:
-    """Gen 16 PR 1: show_image() followed by an exception must NOT attach
-    ImageContent onto an is_error=True ToolResult (Anthropic HTTP 400s on any
-    non-text block inside is_error=True tool_result)."""
+    """Gen 23: show_image() followed by a cell exception preserves queued
+    ImageContent previews with ``is_error=False`` + ``details["cell_raised"]=True``
+    (valid on Anthropic /v1/messages, which forbids non-text blocks under
+    ``is_error=True``), while 0-image failures remain ``is_error=True`` text-only."""
     from local_operator.harness.types import ChatRequest, Message, ModelSpec, ToolCall
     from local_operator.providers.clients import AnthropicClient
 
@@ -986,19 +987,18 @@ async def test_show_image_then_cell_exception_returns_text_only_error_and_valid_
     img_path = tmp_path / "slide_08.png"
     img_path.write_bytes(png)
 
-    # 1. Single queued show_image() followed by ModuleNotFoundError (t077 crash shape).
+    # 1. Single queued show_image() followed by ModuleNotFoundError preserves preview!
     code = f"show_image({str(img_path)!r}, 'Slide 8')\n" "import nonexistent_pptx_module_gen16\n"
     result = await _call(context, code)
-    assert result.is_error is True
-    assert _image_blocks(result) == []
-    assert all(isinstance(block, TextContent) for block in result.content)
+    assert result.is_error is False
+    assert len(_image_blocks(result)) == 1
     assert "ModuleNotFoundError" in result.text
     assert "[image 1: Slide 8 (" in result.text
-    assert "1 queued show_image() preview omitted" in result.text
-    assert (result.details or {}).get("omitted_image_count") == 1
-    assert "image_count" not in (result.details or {})
+    assert "Cell raised an error after queuing 1 show_image() preview" in result.text
+    assert (result.details or {}).get("cell_raised") is True
+    assert (result.details or {}).get("image_count") == 1
 
-    # End-to-end wire check through AnthropicClient._build_body.
+    # End-to-end wire check through AnthropicClient._build_body: is_error absent/False + image!
     body = AnthropicClient()._build_body(
         ChatRequest(
             model=ModelSpec(provider="anthropic", model_id="claude-sonnet-5-5"),
@@ -1017,27 +1017,28 @@ async def test_show_image_then_cell_exception_returns_text_only_error_and_valid_
     )
     tool_result_block = body["messages"][-1]["content"][0]
     assert tool_result_block["type"] == "tool_result"
-    assert tool_result_block["is_error"] is True
-    assert tool_result_block["content"]
-    assert all(block["type"] == "text" for block in tool_result_block["content"])
+    assert not tool_result_block.get("is_error")
+    assert any(block["type"] == "text" for block in tool_result_block["content"])
+    assert any(block["type"] == "image" for block in tool_result_block["content"])
 
-    # 2. Plural queued images before exception use plural wording and omit all images.
+    # 2. Plural queued images before exception preserve all images with plural banner.
     plural_code = (
         f"show_image({str(img_path)!r}, 'first')\n"
         f"show_image({str(img_path)!r}, 'second')\n"
         "1 / 0\n"
     )
     plural_result = await _call(context, plural_code)
-    assert plural_result.is_error is True
-    assert _image_blocks(plural_result) == []
-    assert "2 queued show_image() previews omitted" in plural_result.text
-    assert (plural_result.details or {}).get("omitted_image_count") == 2
+    assert plural_result.is_error is False
+    assert len(_image_blocks(plural_result)) == 2
+    assert "Cell raised an error after queuing 2 show_image() previews" in plural_result.text
+    assert (plural_result.details or {}).get("cell_raised") is True
+    assert (plural_result.details or {}).get("image_count") == 2
 
-    # 3. Corrupt show_image() (no valid queued image) + exception emits no false omission note.
+    # 3. Corrupt show_image() (0 valid queued images) + exception stays is_error=True text-only.
     corrupt_err = await _call(
         context, "show_image(b'not-an-image', 'bad')\nraise RuntimeError('boom')"
     )
     assert corrupt_err.is_error is True
     assert _image_blocks(corrupt_err) == []
-    assert "queued show_image()" not in corrupt_err.text
-    assert "omitted_image_count" not in (corrupt_err.details or {})
+    assert "Cell raised an error after queuing" not in corrupt_err.text
+    assert "cell_raised" not in (corrupt_err.details or {})

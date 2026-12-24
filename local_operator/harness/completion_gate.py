@@ -1934,6 +1934,106 @@ _SKIPPED_VERIFICATION_UNVERIFIED_DELIVERABLE_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+# 7. Unapplied staged deliverable / stale target version admission (runs beside
+#    Pattern 4 outside the "left untouched" exemption, while exempting routine
+#    backup/original/template preservation heads).
+_STALE_TARGET_PRESERVATION_HEAD_RE = re.compile(
+    r"\b(?:backup|original|source|template|baseline|archive|"
+    r"remote|upstream|origin|cdn|cache|cached|mirror|staging|production|deployed|published)\b",
+    re.IGNORECASE,
+)
+_STALE_TARGET_REQUESTED_EXEMPTION_RE = re.compile(
+    r"\b(?:as\s+(?:you\s+)?(?:requested|asked|instructed)"
+    r"|per\s+(?:your|the)\s+(?:request|instructions?)"
+    r"|intentionally\s+(?:skipped|omitted|kept|left))\b",
+    re.IGNORECASE,
+)
+_STALE_TARGET_RESOLVED_SUFFIX_RE = re.compile(
+    r"\b(?:so|then|after(?:ward|wards|\s+which)?|subsequently|and\s+(?:then|now))\s+"
+    r"(?:(?:i|we)\s+)?"
+    r"(?:re-?ran|fixed|replaced|copied|published|updated|saved|resolved|completed)\b",
+    re.IGNORECASE,
+)
+_SKIPPED_VERIFICATION_STALE_TARGET_BRANCH_A_RE = re.compile(
+    r"\b(?P<subject>(?:the\s+)?(?:[\w/`'~.-]+\s+){0,4}"
+    r"(?:file|deck|document|workbook|sheet|report|video|image|copy|deliverable|artifact|output)"
+    r"(?:\s+[\w/`'~.-]+){0,2})"
+    r"\s+still\s+(?:contains|has|holds)\s+the\s+"
+    r"(?:earlier|old|older|previous|original|broken|unmodified|unfixed)\s+"
+    r"(?:version|copy|file|deck|state)\b",
+    re.IGNORECASE,
+)
+_SKIPPED_VERIFICATION_STALE_TARGET_BRANCH_B_RE = re.compile(
+    r"\b(?:(?:i|we)\s+|(?:the\s+)?(?:budget|limit|timeout|gate|run|turn)\s+)?"
+    r"(?:stopped|halted|ran\s+out\s+of\s+(?:time|budget|requests))\s+"
+    r"(?:me\s+)?before\s+(?:(?:i|we)\s+could\s+)?(?:[^.!?\n]{0,60}\b)?"
+    r"(?:replac(?:e|ing)|overwrit(?:e|ing)|copy(?:ing)?|mov(?:e|ing)|sav(?:e|ing)|publish(?:ing)?)"
+    r"\s+(?:the\s+)?(?:[\w/`'~.-]+\s+){0,4}"
+    r"(?:copy|file|deck|target|deliverable|version)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_stale_target_admission(normalized: str) -> bool:
+    """Return True when ``normalized`` admits a target file still holds a stale version."""
+    if _STALE_TARGET_REQUESTED_EXEMPTION_RE.search(normalized) is not None:
+        return False
+    b_match = _SKIPPED_VERIFICATION_STALE_TARGET_BRANCH_B_RE.search(normalized)
+    if b_match is not None:
+        if _STALE_TARGET_RESOLVED_SUFFIX_RE.search(normalized[b_match.end() :]) is None:
+            return True
+    if _SKIPPED_VERIFICATION_INTENTIONAL_SEPARATION_RE.search(normalized) is not None:
+        return False
+    for match in _SKIPPED_VERIFICATION_STALE_TARGET_BRANCH_A_RE.finditer(normalized):
+        subject = match.group("subject") or ""
+        if _STALE_TARGET_PRESERVATION_HEAD_RE.search(subject) is not None:
+            continue
+        return True
+    return False
+
+
+# 8. Unauthorized edit to a protected source file (guarded by standard exemptions).
+_SKIPPED_VERIFICATION_UNAUTHORIZED_EDIT_PATTERN = re.compile(
+    r"\b(?:i|we)\s+(?:also\s+)?(?:made|introduced|applied|left)\s+"
+    r"(?:an?|one|some|\d+)\s+(?:unauthorized|unrequested|forbidden|disallowed)\s+"
+    r"(?:edit|change|modification)s?\s+(?:to|in)\b"
+    r"|\b(?:i|we)\s+(?:also\s+)?(?:edited|modified|changed|altered)\s+"
+    r"[\w/`'~.-]+\s+(?:that|which)\s+(?:[\w' -]{1,30}\s+)?"
+    r"(?:did\s+not|didn't)\s+authorize\b",
+    re.IGNORECASE,
+)
+
+# 9. Premature exit during an explicit async wait/notification window
+#    (strictly requires BOTH a timed wait/notification window in ``request_text``
+#    AND an explicit early-exit admission in the closing response).
+_REQUEST_EXPLICIT_WAIT_WINDOW_RE = re.compile(
+    r"\b(?:wait|monitor|watch|poll|listen|check)\b[^.\n]{0,80}\b"
+    r"(?:\d+\s*(?:min(?:ute)?s?|hr|hours?)|notification\s+window|wait\s+window|"
+    r"periodic|later\s+(?:message|update|instruction)s?|"
+    r"upcoming\s+(?:message|update|instruction)s?)\b",
+    re.IGNORECASE,
+)
+_SKIPPED_VERIFICATION_EARLY_WAIT_EXIT_PATTERN = re.compile(
+    r"\b(?:(?:a|any)\s+later\s+(?:message|update|instruction|reply|notification)s?\s+"
+    r"(?:could|may|might)\s+still\s+arrive|"
+    r"(?:stopped|exited|finished)\s+(?:(?:early|prematurely)\s+)?before\s+(?:the\s+)?"
+    r"(?:\d+[- ]?(?:min(?:ute)?|hour)\s+)?(?:wait|notification|polling)\s+window\s+"
+    r"(?:ended|elapsed|expired|closed))\b",
+    re.IGNORECASE,
+)
+
+_WAIT_WINDOW_COMPLETED_EXEMPTION_RE = re.compile(
+    r"\b(?:"
+    r"(?:monitored|waited|watched|polled|listened)\s+(?:for|through|across)\s+"
+    r"(?:the\s+)?(?:full|entire)\b"
+    r"|(?:after|once)\s+(?:the\s+)?(?:\d+[- ]?(?:min(?:ute)?|hour)\s+)?"
+    r"(?:wait|monitoring|notification|polling)\s+window\s+"
+    r"(?:ended|elapsed|expired|completed|finished|passed)\b"
+    r"|wait(?:ed)?\s+(?:the\s+)?full\s+\d+"
+    r")\b",
+    re.IGNORECASE,
+)
+
 # Strict sentence-level exemptions guaranteeing 0% FP on intentional restraint,
 # user-requested omissions, real-payment safety notes, read-only assurances,
 # unrelated/optional/out-of-scope notes, and external credential/secret caveats.
@@ -2083,6 +2183,7 @@ def detect_skipped_verification_admissions(
     text: str,
     *,
     no_ask: bool = False,
+    request_text: str = "",
     max_snippets: int = 3,
     max_chars: int = 500,
 ) -> list[str]:
@@ -2093,9 +2194,16 @@ def detect_skipped_verification_admissions(
     action stoppages only:
     - Pattern 3: leaving an import/export/confirmation/checkout preview dialog
       unfinished.
-    - Pattern 4: involuntary blocked-save or scratchpad-stranded deliverable.
+    - Pattern 4 / 7: involuntary blocked-save, scratchpad-stranded deliverable,
+      or stale target version still unreplaced.
     - Pattern 5 (``no_ask=True`` only): explicit uncompleted booking/order/
       payment refusal.
+    - Pattern 6: explicit unverified deliverable, memory-over-lookup, or
+      unresolved core defect admission.
+    - Pattern 8: admitted unauthorized edit to a protected source file.
+    - Pattern 9 (strictly when ``request_text`` states an explicit timed wait
+      or notification window): admitted premature exit before the wait window
+      elapsed.
 
     Prose-hedge verification disclaimers (former Patterns 1 & 2) were retired
     in Gen 20B so Step 2.35 Stage 1 owns semantic evidence verification without
@@ -2107,6 +2215,12 @@ def detect_skipped_verification_admissions(
     stripped_text = _strip_fenced_code_blocks(text)
     if not stripped_text.strip():
         return []
+
+    request_has_wait_window = bool(
+        isinstance(request_text, str)
+        and request_text.strip()
+        and _REQUEST_EXPLICIT_WAIT_WINDOW_RE.search(request_text) is not None
+    )
 
     candidates: list[str] = []
     for block in _logical_lines(stripped_text):
@@ -2120,10 +2234,10 @@ def detect_skipped_verification_admissions(
         if not snippet:
             continue
         normalized = _normalize_typographic_quotes(snippet)
-        # Pattern 4 (blocked-save admission) runs even if the sentence also says
-        # "left untouched", distinguishing involuntary save blocks/strands from
-        # routine intentional preservation summaries.
-        matched = _is_blocked_save_admission(normalized)
+        # Patterns 4 & 7 (blocked-save / stale-target admissions) run even if
+        # the sentence also says "left untouched", distinguishing involuntary
+        # save blocks/strands from routine intentional preservation summaries.
+        matched = _is_blocked_save_admission(normalized) or _is_stale_target_admission(normalized)
 
         if not matched and _SKIPPED_VERIFICATION_EXEMPTION_RE.search(normalized) is None:
             # Pattern 3: stopped on an import/confirmation preview dialog, guarded
@@ -2145,6 +2259,20 @@ def detect_skipped_verification_admissions(
                 not matched
                 and _SKIPPED_VERIFICATION_UNVERIFIED_DELIVERABLE_PATTERN.search(normalized)
                 is not None
+            ):
+                matched = True
+            # Pattern 8: admitted unauthorized edit to a protected source file.
+            if (
+                not matched
+                and _SKIPPED_VERIFICATION_UNAUTHORIZED_EDIT_PATTERN.search(normalized) is not None
+            ):
+                matched = True
+            # Pattern 9: admitted early exit during an explicit request wait window.
+            if (
+                not matched
+                and request_has_wait_window
+                and _WAIT_WINDOW_COMPLETED_EXEMPTION_RE.search(normalized) is None
+                and _SKIPPED_VERIFICATION_EARLY_WAIT_EXIT_PATTERN.search(normalized) is not None
             ):
                 matched = True
 

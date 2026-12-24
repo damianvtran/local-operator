@@ -552,6 +552,81 @@ VISUAL_CUED_OFFICE_EXTENSIONS: frozenset[str] = frozenset(
     }
 )
 
+#: 3D/CAD model extensions routed to H2 visual inspection ONLY in Step 2.35
+#: (``include_cad_3d=True``) where H2 has ``ro-eval`` + headless CAD/3D renderers;
+#: kept separate from :data:`STRICT_VISUAL_EXTENSIONS` so legacy preview tools
+#: maintain ``STRICT_VISUAL_EXTENSIONS <= SUPPORTED_PREVIEW_EXTENSIONS``.
+CAD_3D_VISUAL_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".step",
+        ".stp",
+        ".stl",
+        ".obj",
+        ".glb",
+        ".blend",
+    }
+)
+
+#: Embedded OOXML/ODF archive preview thumbnails that must never independently
+#: trigger visual audits unless explicitly named in the user's request.
+_ARCHIVE_THUMBNAIL_PATH_RE = re.compile(
+    r"(?:^|/)(?:thumbnails/thumbnail|docprops/thumbnail)\.(?:png|jpe?g|webp|gif|bmp)$",
+    re.IGNORECASE,
+)
+
+_RUNTIME_KICKOFF_PREFIX = "Direct desktop access with native tools"
+_RUNTIME_KICKOFF_TASK_MARKER = "\n\nTask:\n"
+_RUNTIME_KICKOFF_DATE_RE = re.compile(r"(?:^|\n)(Current date:[^\n]+)$")
+
+
+def _strip_runtime_kickoff_preamble(request_text: str) -> str:
+    """Strip the generic desktop-agent kickoff wrapper before cue/verifier prompts.
+
+    Matches ONLY when ``request_text`` starts with the generic desktop-tools
+    header and contains ``\\n\\nTask:\\n``. Preserves any ``Current date: ...``
+    line immediately before ``Task:`` and everything after ``Task:`` (including
+    appended clarifications). Ordinary user prompts are returned verbatim.
+    """
+    if not request_text or not request_text.startswith(_RUNTIME_KICKOFF_PREFIX):
+        return request_text
+    marker_idx = request_text.find(_RUNTIME_KICKOFF_TASK_MARKER)
+    if marker_idx < 0:
+        return request_text
+    head = request_text[:marker_idx]
+    tail = request_text[marker_idx + len(_RUNTIME_KICKOFF_TASK_MARKER) :]
+    date_match = _RUNTIME_KICKOFF_DATE_RE.search(head)
+    if date_match is not None:
+        return f"{date_match.group(1).strip()}\n\n{tail}"
+    return tail
+
+
+def _is_path_explicitly_named_in_request(
+    raw_path_str: str,
+    basename: str,
+    req_text: str,
+) -> bool:
+    """Boundary-anchored check for whether ``raw_path_str`` or ``basename`` is named."""
+    if not req_text:
+        return False
+    posix_raw = raw_path_str.replace("\\", "/")
+    candidates: list[str] = [posix_raw]
+    if posix_raw.startswith("./"):
+        candidates.append(posix_raw[2:])
+    if raw_path_str != posix_raw:
+        candidates.append(raw_path_str)
+    if basename:
+        candidates.append(basename)
+    for candidate in candidates:
+        if not candidate:
+            continue
+        pattern = (
+            rf"(?<![A-Za-z0-9_.\-/\\]){re.escape(candidate)}" r"(?!\.[A-Za-z0-9]|[A-Za-z0-9_\-/\\])"
+        )
+        if re.search(pattern, req_text, re.IGNORECASE):
+            return True
+    return False
+
+
 #: Explicit visual/layout/formatting cues in user request context that elevate
 #: mutated Office deliverables into mandatory visual inspection.
 _VISUAL_OFFICE_CUE_RE = re.compile(
@@ -583,27 +658,20 @@ def _needs_visual_audit(
     has_final_screen: bool = False,
     cwd: str | Path | None = None,
     explicit_mutated_files: Collection[str] | None = None,
+    include_cad_3d: bool = False,
 ) -> bool:
     """Return True when mutated deliverables warrant mandatory visual image verification.
 
     Strictly excludes ``.html``/``.htm`` and any extension unsupported by
-    ``verifier_preview.SUPPORTED_PREVIEW_EXTENSIONS``, excludes ambient hidden
-    dot-directory paths (e.g. ``.config/...``, ``.local/...``, ``.cache/...``)
-    and ``/tmp`` / ``tempfile.gettempdir()`` / ``scratchpad://`` scratch previews
-    unless explicitly named in ``request_text``, gates Office docs/sheets
-    (``.docx``/``.doc``/``.odt``/``.xlsx``/``.xls``/``.ods``) on explicit
-    visual/layout/chart cues in ``request_text``, and when ``cwd`` is provided
-    skips deleted, non-regular, or empty (0-byte) files so ``git rm`` or
-    transient visual files never deadlock ``render_preview`` into ``INCONCLUSIVE``.
-
-    ``has_final_screen`` is retained as a backwards-compatible keyword argument
-    only: an ambient desktop screenshot stays attached as ``initial_images``
-    (``frame:final_screen``) on GUI turns without unconditionally forcing
-    ``needs_visual_audit=True`` / ``required_modalities={"image"}`` on
-    non-visual deliverables.
+    ``verifier_preview.SUPPORTED_PREVIEW_EXTENSIONS`` (unless ``include_cad_3d=True``
+    is passed for Step 2.35 H2 CAD/3D rendering), strips any generic desktop
+    kickoff preamble before scanning ``_VISUAL_OFFICE_CUE_RE`` or path names,
+    excludes ambient hidden dot-directory paths, ``/tmp``/scratchpad previews,
+    passive ambient desktop screenshots, and embedded archive preview thumbnails
+    unless explicitly named in ``request_text``.
     """
     del has_final_screen
-    req_text = request_text or ""
+    req_text = _strip_runtime_kickoff_preamble(request_text or "")
     base_dir = Path(cwd).expanduser() if cwd else None
     resolved_base_dir: Path | None = None
     if base_dir is not None:
@@ -632,32 +700,6 @@ def _needs_visual_audit(
                 return True
         return False
 
-    def _is_explicitly_named(raw_path_str: str, basename: str) -> bool:
-        if not req_text:
-            return False
-        posix_raw = raw_path_str.replace("\\", "/")
-        candidates: list[str] = [posix_raw]
-        if posix_raw.startswith("./"):
-            candidates.append(posix_raw[2:])
-        if raw_path_str != posix_raw:
-            candidates.append(raw_path_str)
-        if basename:
-            candidates.append(basename)
-        for candidate in candidates:
-            if not candidate:
-                continue
-            # Anchor both full-path and bare-basename matches at path-token
-            # boundaries so "/tmp/a.png" never matches "/tmp/a.png.bak",
-            # "/var/tmp/a.png", or "my_a.png", while exact path mentions and
-            # bare filename mentions ("Save a.png.") still match.
-            pattern = (
-                rf"(?<![A-Za-z0-9_.\-/\\]){re.escape(candidate)}"
-                r"(?!\.[A-Za-z0-9]|[A-Za-z0-9_\-/\\])"
-            )
-            if re.search(pattern, req_text, re.IGNORECASE):
-                return True
-        return False
-
     base_is_temp_root = (
         resolved_base_dir is not None and resolved_base_dir.as_posix().rstrip("/") in temp_roots
     )
@@ -665,6 +707,11 @@ def _needs_visual_audit(
         frozenset(str(p).strip() for p in explicit_mutated_files if str(p).strip())
         if explicit_mutated_files is not None
         else None
+    )
+    strict_exts = (
+        STRICT_VISUAL_EXTENSIONS | CAD_3D_VISUAL_EXTENSIONS
+        if include_cad_3d
+        else STRICT_VISUAL_EXTENSIONS
     )
     has_office_deliverable = False
     for raw_path in mutated_files:
@@ -674,11 +721,13 @@ def _needs_visual_audit(
         posix_raw = raw_str.replace("\\", "/")
         path_obj = Path(posix_raw)
         suffix = path_obj.suffix.lower()
-        if suffix not in STRICT_VISUAL_EXTENSIONS and suffix not in VISUAL_CUED_OFFICE_EXTENSIONS:
+        if suffix not in strict_exts and suffix not in VISUAL_CUED_OFFICE_EXTENSIONS:
             continue
 
-        if not _is_explicitly_named(raw_str, path_obj.name):
+        if not _is_path_explicitly_named_in_request(raw_str, path_obj.name, req_text):
             if posix_raw.lower().startswith("scratchpad://"):
+                continue
+            if _ARCHIVE_THUMBNAIL_PATH_RE.search(posix_raw) is not None:
                 continue
             if (
                 explicit_set is not None
@@ -730,7 +779,7 @@ def _needs_visual_audit(
                     continue
             except OSError:
                 continue
-        if suffix in STRICT_VISUAL_EXTENSIONS:
+        if suffix in strict_exts:
             return True
         has_office_deliverable = True
     if has_office_deliverable and _VISUAL_OFFICE_CUE_RE.search(req_text) is not None:
@@ -1173,6 +1222,7 @@ def _run_step225_checks_sync(
     pre_mutation_backups: Mapping[str, Any] | None = None,
     scratchpad_dir: str | None = None,
     has_guardrail_block: bool = False,
+    repair_gate_start_ns: int = 0,
 ) -> tuple[list[Any], list[Any], list[Any]]:
     """Run Step 2.25 integrity, structural-diff, and git-credential checks off-loop."""
     from local_operator.harness.artifact_integrity import (
@@ -1326,6 +1376,7 @@ def _run_step225_checks_sync(
                 baseline_stats=baseline_stats,
                 cwd=cwd,
                 has_guardrail_block=has_guardrail_block,
+                repair_gate_start_ns=repair_gate_start_ns,
             )
             for finding in uncommitted_findings:
                 if getattr(finding, "blocking", False):
@@ -8296,12 +8347,22 @@ class Session:
         self._turn_contract_verify_recheck_requests: int = 0
         self._turn_contract_verify_dir: Path | None = None
         self._turn_contract_verify_h1_dir: Path | None = None
+        self._turn_contract_verify_h2_dir: Path | None = None
         self._turn_contract_verify_script_path: Path | None = None
         self._turn_contract_verify_h1_had_fail: bool = False
+        self._turn_contract_verify_h2_had_fail: bool = False
+        self._turn_contract_verify_h2_defects: tuple[Any, ...] = ()
+        self._turn_contract_verify_h1_initial_pass_checks: tuple[str, ...] = ()
+        self._turn_contract_verify_h1_reported_defect_checks: tuple[str, ...] = ()
+        self._turn_contract_verify_request_text: str = ""
+        self._turn_contract_verify_open_browser_tabs: list[dict[str, str]] = []
         self._turn_contract_verify_repair_start_file_mutations: int = 0
         self._turn_contract_verify_repair_start_gui_mutations: int = 0
         self._turn_contract_verify_repair_start_step_seq: int = 0
         self._turn_contract_verify_repair_start_tool_calls: int = 0
+        self._turn_active_repair_gate_start_ns: int = 0
+        self._turn_staged_publish_seen: dict[str, int] = {}
+        self._turn_integrity_gate_recheck_ctx: dict[str, Any] | None = None
         self._turn_skipped_verification_attempted: bool = False
         self._turn_in_skipped_verification: bool = False
         self._turn_skipped_verification_budget: Any = None
@@ -23494,12 +23555,12 @@ class Session:
             break
         return False
 
-    def _has_uncommitted_scratchpad_deliverable(self) -> bool:
-        """Fast (< 2 ms) check for a newer repaired deliverable sitting in scratchpad."""
+    def _find_uncommitted_scratchpad_pairs(self) -> list[tuple[Path, Path]]:
+        """Fast (< 2 ms) discovery of newer staged scratchpad -> target pairs."""
         scratchpad_dir = self._scratchpad_dir()
         ledger = self._turn_artifact_ledger
         if not scratchpad_dir or ledger is None:
-            return False
+            return []
         raw_paths: list[str] = [
             *(str(p) for p in (getattr(ledger, "explicit_mutated_files", ()) or ())),
             *(str(p) for p in (getattr(ledger, "source_files_read", ()) or ())),
@@ -23507,8 +23568,13 @@ class Session:
         if self._turn_delta_scan_cache is not None:
             cached_delta = self._turn_delta_scan_cache[1]
             raw_paths.extend(str(p) for p in (getattr(cached_delta, "discovered_files", ()) or ()))
+        if self._turn_integrity_gate_recheck_ctx is not None:
+            for _raw, resolved in self._turn_integrity_gate_recheck_ctx.get(
+                "candidate_entries", ()
+            ):
+                raw_paths.append(str(resolved))
         if not raw_paths:
-            return False
+            return []
         targets: list[Path] = []
         for raw_path in raw_paths:
             resolved = _resolve_deterministic_gate_path(
@@ -23520,24 +23586,80 @@ class Session:
             if resolved is not None:
                 targets.append(resolved)
         if not targets:
-            return False
+            return []
         from local_operator.harness.artifact_integrity import (
-            check_uncommitted_scratchpad_deliverables,
+            find_staged_scratchpad_pairs,
         )
 
         baseline_stats = dict(self._turn_baseline_stats) if self._turn_baseline_stats else None
         has_guardrail_block = bool(getattr(ledger, "guardrail_blocks", ()) or ())
-        return bool(
-            check_uncommitted_scratchpad_deliverables(
-                scratchpad_dir,
-                targets,
-                turn_start_ns=self._turn_start_ns,
-                final_text="",
-                baseline_stats=baseline_stats,
-                cwd=self._cwd or None,
-                has_guardrail_block=has_guardrail_block,
-            )
+        return find_staged_scratchpad_pairs(
+            scratchpad_dir,
+            targets,
+            turn_start_ns=self._turn_start_ns,
+            final_text="",
+            baseline_stats=baseline_stats,
+            cwd=self._cwd or None,
+            has_guardrail_block=has_guardrail_block,
+            repair_gate_start_ns=self._turn_active_repair_gate_start_ns,
         )
+
+    def _has_uncommitted_scratchpad_deliverable(self) -> bool:
+        """Fast (< 2 ms) check for a newer repaired deliverable sitting in scratchpad."""
+        return bool(self._find_uncommitted_scratchpad_pairs())
+
+    def _has_turn_persisted_deliverable(self) -> bool:
+        """Fast check for >=1 non-scratchpad workspace deliverable persisted this turn."""
+        ledger = self._turn_artifact_ledger
+        if ledger is None:
+            return False
+        scratchpad_dir = self._scratchpad_dir()
+        raw_explicit = tuple(str(p) for p in (getattr(ledger, "explicit_mutated_files", ()) or ()))
+        for raw_path in raw_explicit:
+            resolved = _resolve_deterministic_gate_path(
+                raw_path,
+                cwd=self._cwd or None,
+                scratchpad_dir=scratchpad_dir,
+                allow_xdg_templates=False,
+            )
+            if resolved is not None:
+                try:
+                    if resolved.is_file() and resolved.stat().st_size > 0:
+                        return True
+                except OSError:
+                    continue
+        if self._turn_delta_scan_cache is not None:
+            cached_delta = self._turn_delta_scan_cache[1]
+            for raw_path in getattr(cached_delta, "discovered_files", ()) or ():
+                resolved = _resolve_deterministic_gate_path(
+                    str(raw_path),
+                    cwd=self._cwd or None,
+                    scratchpad_dir=scratchpad_dir,
+                    allow_xdg_templates=False,
+                )
+                if resolved is None or _AMBIENT_SCREENSHOT_NAME_RE.match(resolved.name):
+                    continue
+                try:
+                    if resolved.is_file() and resolved.stat().st_size > 0:
+                        return True
+                except OSError:
+                    continue
+        return False
+
+    def _format_staged_pair_labels(self, scratch_path: Path, target_path: Path) -> tuple[str, str]:
+        """Format compact display labels for a ``(scratch_path, target_path)`` pair."""
+        scratchpad_dir = self._scratchpad_dir()
+        scratch_rel = scratch_path.name
+        if scratchpad_dir:
+            try:
+                rel = Path(os.path.realpath(str(scratch_path))).relative_to(
+                    Path(os.path.realpath(str(Path(scratchpad_dir).expanduser())))
+                )
+                scratch_rel = f"scratchpad/{rel.as_posix()}"
+            except (OSError, ValueError):
+                scratch_rel = str(scratch_path)
+        target_rel = _relative_gate_display_path(target_path, cwd=self._cwd or None)
+        return scratch_rel, target_rel
 
     def _has_programmatic_tools(self) -> bool:
         """Whether this session currently exposes ``eval`` or ``bash``."""
@@ -23566,25 +23688,93 @@ class Session:
                 if ident in seen:
                     continue
                 seen.add(ident)
-                # Bounded 1-time +2 save-commit grace ONLY on enforced completion-gate
-                # budgets right at the tool-lock cliff after a failed tool batch with
-                # a newer repaired file sitting in scratchpad (never on subagents or
-                # unenforced #5622 budgets).
-                if (
-                    bool(getattr(budget, "enforced", False))
-                    and str(getattr(budget, "scope", "")) in _SAVE_COMMIT_GRACE_SCOPES
-                    and int(getattr(budget, "remaining_tool_requests", 1)) == 0
-                    and not bool(getattr(budget, "_save_commit_grace_used", False))
-                    and callable(getattr(budget, "grant_save_commit_grace", None))
-                    and self._last_tool_batch_had_error()
-                    and self._has_uncommitted_scratchpad_deliverable()
-                    and budget.grant_save_commit_grace(2)
-                ):
-                    grace_notice_fn = getattr(budget, "save_commit_grace_notice", None)
-                    if callable(grace_notice_fn):
-                        grace_notice = grace_notice_fn(2)
-                        if isinstance(grace_notice, str) and grace_notice:
-                            return grace_notice
+                enforced = bool(getattr(budget, "enforced", False))
+                scope = str(getattr(budget, "scope", ""))
+                rem_tools = int(getattr(budget, "remaining_tool_requests", 1))
+                max_reqs = int(getattr(budget, "max_requests", 0) or 0)
+                used_reqs = int(getattr(budget, "used", 0) or 0)
+                if enforced and scope in _SAVE_COMMIT_GRACE_SCOPES:
+                    # Publish-Now directive at rem == 2 (or 1 on tiny budgets)
+                    # whenever a newer staged candidate sits in scratchpad.
+                    publish_threshold = 2 if max_reqs >= 5 else 1
+                    if (
+                        used_reqs >= 1
+                        and max_reqs >= 4
+                        and rem_tools == publish_threshold
+                        and not bool(getattr(budget, "_wrapup_notice_sent", False))
+                    ):
+                        staged_pairs = self._find_uncommitted_scratchpad_pairs()
+                        if staged_pairs:
+                            for _s_path, t_path in staged_pairs:
+                                try:
+                                    t_real = os.path.realpath(str(t_path))
+                                    self._turn_staged_publish_seen[t_real] = (
+                                        t_path.stat().st_mtime_ns
+                                    )
+                                except OSError:
+                                    continue
+                            setattr(budget, "_wrapup_notice_sent", True)
+                            scratch_rel, target_rel = self._format_staged_pair_labels(
+                                *staged_pairs[0]
+                            )
+                            publish_notice_fn = getattr(budget, "publish_now_notice", None)
+                            if callable(publish_notice_fn):
+                                publish_notice = publish_notice_fn(
+                                    rem_tools,
+                                    scratch_rel=scratch_rel,
+                                    target_rel=target_rel,
+                                )
+                                if isinstance(publish_notice, str) and publish_notice:
+                                    return publish_notice
+                    # Bounded 1-time +2 save-commit / finalization grace ONLY on
+                    # enforced completion-gate budgets at rem == 0 (never on
+                    # subagents or unenforced #5622 budgets).
+                    if (
+                        rem_tools == 0
+                        and not bool(getattr(budget, "_save_commit_grace_used", False))
+                        and callable(getattr(budget, "grant_save_commit_grace", None))
+                    ):
+                        staged_pairs = self._find_uncommitted_scratchpad_pairs()
+                        grace_notice_fn = getattr(budget, "save_commit_grace_notice", None)
+                        if staged_pairs and budget.grant_save_commit_grace(2):
+                            scratch_rel, target_rel = self._format_staged_pair_labels(
+                                *staged_pairs[0]
+                            )
+                            if callable(grace_notice_fn):
+                                reason = (
+                                    "error_stranded"
+                                    if self._last_tool_batch_had_error()
+                                    else "stranded"
+                                )
+                                try:
+                                    grace_notice = grace_notice_fn(
+                                        2,
+                                        reason=reason,
+                                        scratch_rel=scratch_rel,
+                                        target_rel=target_rel,
+                                    )
+                                except TypeError:
+                                    grace_notice = grace_notice_fn(2)
+                                if isinstance(grace_notice, str) and grace_notice:
+                                    return grace_notice
+                        elif not staged_pairs and self._turn_staged_publish_seen:
+                            published_now = False
+                            for t_real, old_mtime in list(self._turn_staged_publish_seen.items()):
+                                try:
+                                    if Path(t_real).stat().st_mtime_ns > old_mtime:
+                                        published_now = True
+                                        break
+                                except OSError:
+                                    continue
+                            if published_now and budget.grant_save_commit_grace(2):
+                                self._turn_staged_publish_seen.clear()
+                                if callable(grace_notice_fn):
+                                    try:
+                                        grace_notice = grace_notice_fn(2, reason="finalization")
+                                    except TypeError:
+                                        grace_notice = grace_notice_fn(2)
+                                    if isinstance(grace_notice, str) and grace_notice:
+                                        return grace_notice
                 notice_fn = getattr(budget, "consume_wrapup_notice", None)
                 if callable(notice_fn):
                     notice = notice_fn()
@@ -33034,6 +33224,16 @@ class Session:
                 and self._person_steer_queued()
             ):
                 drain_steering_on_open = True
+            wall_provider = self._completion_remaining_wall_s_provider
+            turn_wall_budget_s: float | None = None
+            if callable(wall_provider):
+                initial_wall = self._remaining_wall_s()
+                if (
+                    initial_wall is not None
+                    and math.isfinite(initial_wall)
+                    and initial_wall >= 300.0
+                ):
+                    turn_wall_budget_s = float(initial_wall)
             config = LoopConfig(
                 # The conversation BODY goes in HERE and nowhere else: the loop
                 # calls this once per PHYSICAL request, so a turn that makes
@@ -33208,6 +33408,15 @@ class Session:
                 autonomous_checkpoints=(
                     self._ask_user is None
                     and (self.interactivity() is not True or bool(self._parent_session_id))
+                ),
+                # 50%/80% wall-clock deliverable checkpoints strictly gated on an
+                # explicit session wall budget (None on interactive uncapped runs).
+                wall_budget_s=turn_wall_budget_s,
+                remaining_wall_s_provider=(
+                    wall_provider if turn_wall_budget_s is not None else None
+                ),
+                has_persisted_deliverable=(
+                    self._has_turn_persisted_deliverable if turn_wall_budget_s is not None else None
                 ),
             )
 
@@ -35057,6 +35266,7 @@ class Session:
             session_control=(
                 self._session_control_factory() if self._session_control_factory else None
             ),
+            remaining_wall_s_provider=self._completion_remaining_wall_s_provider,
             team_id=lineage[-1] if lineage else "",
             memory_config_dir=str(self._config_dir),
             plugin_setup_authority=(
@@ -40908,10 +41118,19 @@ class Session:
         self._turn_contract_verify_repair_requests = 0
         self._turn_contract_verify_recheck_requests = 0
         self._turn_contract_verify_h1_had_fail = False
+        self._turn_contract_verify_h2_had_fail = False
+        self._turn_contract_verify_h2_defects = ()
+        self._turn_contract_verify_h1_initial_pass_checks = ()
+        self._turn_contract_verify_h1_reported_defect_checks = ()
+        self._turn_contract_verify_request_text = ""
+        self._turn_contract_verify_open_browser_tabs = []
         self._turn_contract_verify_repair_start_file_mutations = 0
         self._turn_contract_verify_repair_start_gui_mutations = 0
         self._turn_contract_verify_repair_start_step_seq = 0
         self._turn_contract_verify_repair_start_tool_calls = 0
+        self._turn_active_repair_gate_start_ns = 0
+        self._turn_staged_publish_seen = {}
+        self._turn_integrity_gate_recheck_ctx = None
         self._turn_skipped_verification_attempted = False
         self._turn_in_skipped_verification = False
         self._turn_skipped_verification_budget = None
@@ -41294,6 +41513,8 @@ class Session:
             )
         self._turn_in_integrity_gate = False
         self._turn_integrity_gate_requests = 0
+        self._turn_active_repair_gate_start_ns = 0
+        self._turn_staged_publish_seen.clear()
         return budget_hit
 
     def _finalize_active_visual_gate(self) -> bool:
@@ -41360,7 +41581,14 @@ class Session:
         contract_dir = self._turn_contract_verify_dir
         self._turn_contract_verify_dir = None
         self._turn_contract_verify_h1_dir = None
+        self._turn_contract_verify_h2_dir = None
         self._turn_contract_verify_script_path = None
+        self._turn_contract_verify_h2_had_fail = False
+        self._turn_contract_verify_h2_defects = ()
+        self._turn_contract_verify_h1_initial_pass_checks = ()
+        self._turn_contract_verify_h1_reported_defect_checks = ()
+        self._turn_contract_verify_request_text = ""
+        self._turn_contract_verify_open_browser_tabs = []
         if contract_dir is not None:
             from local_operator.harness.contract_verifier import cleanup_contract_dir
 
@@ -41404,6 +41632,8 @@ class Session:
         self._turn_in_contract_verify_recheck = False
         self._turn_contract_verify_repair_requests = 0
         self._turn_contract_verify_recheck_requests = 0
+        self._turn_active_repair_gate_start_ns = 0
+        self._turn_staged_publish_seen.clear()
         return budget_hit
 
     def _finalize_active_skipped_verification_gate(self) -> bool:
@@ -42362,6 +42592,25 @@ class Session:
         self._turn_integrity_gate_uninstall = uninstall
         self._turn_in_integrity_gate = True
         self._turn_integrity_gate_requests = 0
+        self._turn_active_repair_gate_start_ns = time.time_ns()
+        self._turn_staged_publish_seen = {}
+        self._turn_integrity_gate_recheck_ctx = {
+            "candidate_entries": list(candidate_entries),
+            "cwd": cwd_path,
+            "pre_fingerprints": pre_fingerprints,
+            "has_git_write_activity": has_git_write_activity,
+            "git_start_head": effective_git_start_head,
+            "extra_git_probe_dirs": list(extra_git_probe_dirs),
+            "subdir_git_start_heads": dict(self._turn_subdir_git_start_heads),
+            "turn_start_ns": self._turn_start_ns,
+            "extra_git_mutated_paths": list(extra_git_mutated_paths),
+            "source_files_read": list(source_files_read),
+            "baseline_stats": baseline_stats,
+            "request_text": request_text,
+            "pre_mutation_backups": pre_mutation_backups,
+            "scratchpad_dir": scratchpad_dir,
+            "has_guardrail_block": has_guardrail_block,
+        }
 
         prompt_text = _build_artifact_integrity_gate_prompt(
             blocking_findings,
@@ -42460,6 +42709,7 @@ class Session:
         from local_operator.redaction_shapes import scrub_secrets
 
         request_text = self._verification_request_context(max_chars=MAX_REQUEST_CHARS)
+        clean_request_text = _strip_runtime_kickoff_preamble(request_text)
         scratchpad_dir = self._scratchpad_dir()
         uninspected_paths: list[str] = []
         seen_real: set[str] = set()
@@ -42476,10 +42726,19 @@ class Session:
                 cwd=self._cwd or None,
                 scratchpad_dir=scratchpad_dir,
                 allow_xdg_templates=(
-                    is_explicit and _is_xdg_template_explicitly_requested(raw_path, request_text)
+                    is_explicit
+                    and _is_xdg_template_explicitly_requested(raw_path, clean_request_text)
                 ),
             )
             if resolved is None:
+                continue
+            if (
+                not is_explicit
+                and _AMBIENT_SCREENSHOT_NAME_RE.match(resolved.name) is not None
+                and not _is_path_explicitly_named_in_request(
+                    raw_path, resolved.name, clean_request_text
+                )
+            ):
                 continue
             try:
                 st = resolved.stat()
@@ -42521,10 +42780,10 @@ class Session:
 
             is_visual = _needs_visual_audit(
                 (raw_path,),
-                request_text=request_text,
+                request_text=clean_request_text,
                 has_final_screen=False,
                 cwd=self._cwd or None,
-                explicit_mutated_files=candidate_files,
+                explicit_mutated_files=explicit_set,
             )
             if not is_visual and resolved.suffix.lower() in {".xlsx", ".xlsm"}:
                 try:
@@ -42842,6 +43101,7 @@ class Session:
         from local_operator.redaction_shapes import scrub_secrets
 
         request_text = self._verification_request_context(max_chars=MAX_REQUEST_CHARS)
+        clean_request_text = _strip_runtime_kickoff_preamble(request_text)
         scratchpad_dir = self._scratchpad_dir()
         deliverable_paths: list[str] = []
         deliverable_entries: list[str] = []
@@ -42856,10 +43116,18 @@ class Session:
                     scratchpad_dir=scratchpad_dir,
                     allow_xdg_templates=(
                         is_explicit
-                        and _is_xdg_template_explicitly_requested(raw_path, request_text)
+                        and _is_xdg_template_explicitly_requested(raw_path, clean_request_text)
                     ),
                 )
                 if resolved is None:
+                    continue
+                if (
+                    not is_explicit
+                    and _AMBIENT_SCREENSHOT_NAME_RE.match(resolved.name) is not None
+                    and not _is_path_explicitly_named_in_request(
+                        raw_path, resolved.name, clean_request_text
+                    )
+                ):
                     continue
                 try:
                     st = resolved.stat()
@@ -42886,10 +43154,10 @@ class Session:
 
                 is_visual = _needs_visual_audit(
                     (raw_path,),
-                    request_text=request_text,
+                    request_text=clean_request_text,
                     has_final_screen=False,
                     cwd=self._cwd or None,
-                    explicit_mutated_files=candidate_files,
+                    explicit_mutated_files=explicit_set,
                 )
                 if not is_visual and resolved.suffix.lower() in {".xlsx", ".xlsm"}:
                     try:
@@ -43154,9 +43422,12 @@ class Session:
         from local_operator.harness.contract_verifier import (
             CONTRACT_RECHECK_FOLLOWUP_MAX_REQUESTS,
             CONTRACT_RECHECK_TIMEOUT_S,
+            H2_RECHECK_FOLLOWUP_MAX_REQUESTS,
             build_contract_recheck_followup_prompt,
+            build_h2_recheck_followup_prompt,
             evaluate_contract_recheck_result,
             is_recheck_script_environment_error,
+            run_h2_targeted_recheck,
         )
         from local_operator.tools.eval import run_readonly_eval_script
 
@@ -43164,7 +43435,14 @@ class Session:
         was_recheck = self._turn_in_contract_verify_recheck
         script_path = self._turn_contract_verify_script_path
         h1_dir = self._turn_contract_verify_h1_dir
+        h2_dir = self._turn_contract_verify_h2_dir
         h1_had_fail = self._turn_contract_verify_h1_had_fail
+        h2_had_fail = self._turn_contract_verify_h2_had_fail
+        h2_defects = self._turn_contract_verify_h2_defects
+        h1_initial_pass_checks = self._turn_contract_verify_h1_initial_pass_checks
+        h1_reported_defect_checks = self._turn_contract_verify_h1_reported_defect_checks
+        saved_req_text = self._turn_contract_verify_request_text
+        saved_browser_tabs = list(self._turn_contract_verify_open_browser_tabs)
 
         budget_hit = self._finalize_active_contract_verify_gate()
 
@@ -43214,85 +43492,153 @@ class Session:
                         timeout_s=CONTRACT_RECHECK_TIMEOUT_S,
                     )
                     self._deterministic_recheck_ran = True
-                    final_passed, _ = evaluate_contract_recheck_result(final_res)
-                    self._deterministic_recheck_passed = final_passed
+                    final_outcome = evaluate_contract_recheck_result(
+                        final_res,
+                        reported_defect_checks=h1_reported_defect_checks,
+                        initial_pass_checks=h1_initial_pass_checks,
+                    )
+                    self._deterministic_recheck_passed = bool(final_outcome.passed)
                 except Exception:  # noqa: BLE001 — never fail turn on recheck telemetry
                     logger.debug("Final deterministic recheck script failed", exc_info=True)
             self._cleanup_turn_contract_verify_dir()
             return []
 
-        if not was_repair:
+        if not was_repair or aborted:
             self._cleanup_turn_contract_verify_dir()
             return []
 
-        if (
-            aborted
-            or not h1_had_fail
-            or script_path is None
-            or h1_dir is None
-            or not script_path.is_file()
-        ):
-            self._cleanup_turn_contract_verify_dir()
-            return []
-
-        try:
-            recheck_res = await run_readonly_eval_script(
-                script_path,
-                cwd=self._cwd or ".",
-                readonly_scratch_root=h1_dir,
-                timeout_s=CONTRACT_RECHECK_TIMEOUT_S,
-            )
-        except Exception:  # noqa: BLE001 — fail open on recheck harness error
-            logger.debug("Round-2 deterministic recheck failed; failing open", exc_info=True)
-            self._cleanup_turn_contract_verify_dir()
-            return []
-
-        self._deterministic_recheck_ran = True
-        if recheck_res.timed_out or is_recheck_script_environment_error(recheck_res):
-            # Fail open on a hanging or script-import/syntax-broken verification
-            # script instead of burning a 6-request follow-up on verifier faults.
-            self._deterministic_recheck_passed = False
-            self._cleanup_turn_contract_verify_dir()
-            return []
-        recheck_passed, fail_lines = evaluate_contract_recheck_result(recheck_res)
-        self._deterministic_recheck_passed = recheck_passed
-        if recheck_passed:
-            self._cleanup_turn_contract_verify_dir()
-            return []
-
-        # Empirical disproof escape valve: author inspected via tool call(s)
-        # without editing the deliverable — accept and exit with zero spin.
-        if not edited_since_repair_start and repair_tool_calls >= 1:
-            self._cleanup_turn_contract_verify_dir()
-            return []
-
-        if (
-            not self._turn_contract_verify_recheck_attempted
-            and not budget_hit
-            and self._completion_turn_ended_cleanly()
-        ):
-            self._turn_contract_verify_recheck_attempted = True
-            self._deterministic_recheck_followup_triggered = True
-            recheck_budget, uninstall = self._install_completion_check_budget(
-                CONTRACT_RECHECK_FOLLOWUP_MAX_REQUESTS,
-                scope="contract-verify-recheck",
-            )
-            self._turn_contract_verify_budget = recheck_budget
-            self._turn_contract_verify_uninstall = uninstall
-            self._turn_in_contract_verify_recheck = True
-            self._turn_contract_verify_recheck_requests = 0
-            followup_text = build_contract_recheck_followup_prompt(
-                recheck_res,
-                fail_lines,
-                script_path=script_path,
-                secrets=self._verification_secrets(),
-            )
-            return [
-                Message.user(
-                    followup_text,
-                    provider_payload={RENDERED_INJECTION_KEY: True},
+        if h1_had_fail and script_path is not None and h1_dir is not None and script_path.is_file():
+            try:
+                recheck_res = await run_readonly_eval_script(
+                    script_path,
+                    cwd=self._cwd or ".",
+                    readonly_scratch_root=h1_dir,
+                    timeout_s=CONTRACT_RECHECK_TIMEOUT_S,
                 )
-            ]
+            except Exception:  # noqa: BLE001 — fail open on recheck harness error
+                logger.debug("Round-2 deterministic recheck failed; failing open", exc_info=True)
+                self._cleanup_turn_contract_verify_dir()
+                return []
+
+            self._deterministic_recheck_ran = True
+            if recheck_res.timed_out or is_recheck_script_environment_error(recheck_res):
+                # Fail open on a hanging or script-import/syntax/NameError-broken
+                # verification script instead of burning a follow-up on verifier faults.
+                self._deterministic_recheck_passed = False
+            else:
+                recheck_outcome = evaluate_contract_recheck_result(
+                    recheck_res,
+                    reported_defect_checks=h1_reported_defect_checks,
+                    initial_pass_checks=h1_initial_pass_checks,
+                )
+                if recheck_outcome.status == "inconclusive":
+                    # 0-line stdout exit-0 script: neither claim passed nor burn follow-up.
+                    self._deterministic_recheck_passed = False
+                elif recheck_outcome.passed:
+                    self._deterministic_recheck_passed = True
+                else:
+                    self._deterministic_recheck_passed = False
+                    # Empirical disproof escape valve: author inspected via tool
+                    # call(s) without editing — accept and exit with zero spin.
+                    if not edited_since_repair_start and repair_tool_calls >= 1:
+                        self._cleanup_turn_contract_verify_dir()
+                        return []
+                    if (
+                        not self._turn_contract_verify_recheck_attempted
+                        and not budget_hit
+                        and self._completion_turn_ended_cleanly()
+                    ):
+                        self._turn_contract_verify_recheck_attempted = True
+                        self._deterministic_recheck_followup_triggered = True
+                        recheck_budget, uninstall = self._install_completion_check_budget(
+                            CONTRACT_RECHECK_FOLLOWUP_MAX_REQUESTS,
+                            scope="contract-verify-recheck",
+                        )
+                        self._turn_contract_verify_budget = recheck_budget
+                        self._turn_contract_verify_uninstall = uninstall
+                        self._turn_in_contract_verify_recheck = True
+                        self._turn_contract_verify_recheck_requests = 0
+                        self._turn_active_repair_gate_start_ns = time.time_ns()
+                        self._turn_staged_publish_seen = {}
+                        followup_text = build_contract_recheck_followup_prompt(
+                            recheck_res,
+                            recheck_outcome.fail_lines,
+                            script_path=script_path,
+                            secrets=self._verification_secrets(),
+                        )
+                        return [
+                            Message.user(
+                                followup_text,
+                                provider_payload={RENDERED_INJECTION_KEY: True},
+                            )
+                        ]
+                    self._cleanup_turn_contract_verify_dir()
+                    return []
+
+        # Lightweight 2-request post-repair H2 re-verify when H2 reported hard
+        # visual defects and the author edited deliverables (covers H2-only
+        # repairs as well as H1+H2 repairs where H1 recheck cleared).
+        rem_wall = self._remaining_wall_s()
+        rem_usd = self._remaining_usd()
+        if (
+            h2_had_fail
+            and h2_dir is not None
+            and h2_defects
+            and edited_since_repair_start
+            and not budget_hit
+            and not self._turn_contract_verify_recheck_attempted
+            and self._completion_turn_ended_cleanly()
+            and self._can_send_verifier_images()
+            and (rem_wall is None or (math.isfinite(rem_wall) and rem_wall >= 45.0))
+            and (rem_usd is None or (math.isfinite(rem_usd) and rem_usd >= 0.08))
+        ):
+            secrets = self._verification_secrets()
+            h2_recheck = await run_h2_targeted_recheck(
+                parent_session=self,
+                h2_dir=h2_dir,
+                request_text=saved_req_text,
+                previous_defects=h2_defects,
+                open_browser_tabs=saved_browser_tabs,
+                secrets=secrets,
+            )
+            self._visual_inspector_requests += h2_recheck.requests
+            self._visual_inspector_cost_usd = round(
+                self._visual_inspector_cost_usd + h2_recheck.cost_usd, 6
+            )
+            hard_residual = [d for d in h2_recheck.defects if d.severity == "hard_violation"]
+            if (
+                h2_recheck.verdict == "FAIL"
+                and hard_residual
+                and not self._completion_verify_forbidden()
+                and not (self._signal is not None and self._signal.aborted)
+            ):
+                self._turn_contract_verify_recheck_attempted = True
+                self._deterministic_recheck_followup_triggered = True
+                recheck_budget, uninstall = self._install_completion_check_budget(
+                    H2_RECHECK_FOLLOWUP_MAX_REQUESTS,
+                    scope="contract-verify-recheck",
+                )
+                self._turn_contract_verify_budget = recheck_budget
+                self._turn_contract_verify_uninstall = uninstall
+                self._turn_in_contract_verify_recheck = True
+                self._turn_contract_verify_recheck_requests = 0
+                self._turn_active_repair_gate_start_ns = time.time_ns()
+                self._turn_staged_publish_seen = {}
+                followup_text = build_h2_recheck_followup_prompt(
+                    hard_residual,
+                    crop_labels=h2_recheck.crop_labels,
+                    secrets=secrets,
+                )
+                content_blocks: list[Content] = [TextContent(text=followup_text)]
+                if h2_recheck.crops and self._can_send_verifier_images():
+                    content_blocks.extend(h2_recheck.crops)
+                return [
+                    Message(
+                        role="user",
+                        content=content_blocks,
+                        provider_payload={RENDERED_INJECTION_KEY: True},
+                    )
+                ]
 
         self._cleanup_turn_contract_verify_dir()
         return []
@@ -43419,6 +43765,7 @@ class Session:
         request_text = self._verification_request_context(
             max_chars=CONTRACT_VERIFY_REQUEST_MAX_CHARS
         )
+        clean_request_text = _strip_runtime_kickoff_preamble(request_text)
         scratchpad_dir = self._scratchpad_dir()
 
         mutated_entries: list[str] = []
@@ -43434,10 +43781,21 @@ class Session:
                 cwd=self._cwd or None,
                 scratchpad_dir=scratchpad_dir,
                 allow_xdg_templates=(
-                    is_explicit and _is_xdg_template_explicitly_requested(raw_path, request_text)
+                    is_explicit
+                    and _is_xdg_template_explicitly_requested(raw_path, clean_request_text)
                 ),
             )
             if resolved is None:
+                continue
+            # Drop passive ambient desktop screenshots (e.g. server/screenshots/screenshot.png)
+            # from both H1 and H2 unless explicitly named in the user's task.
+            if (
+                not is_explicit
+                and _AMBIENT_SCREENSHOT_NAME_RE.match(resolved.name) is not None
+                and not _is_path_explicitly_named_in_request(
+                    raw_path, resolved.name, clean_request_text
+                )
+            ):
                 continue
             try:
                 real_key = os.path.realpath(str(resolved))
@@ -43472,10 +43830,11 @@ class Session:
             if st.st_size > 0:
                 is_visual = _needs_visual_audit(
                     (raw_path,),
-                    request_text=request_text,
+                    request_text=clean_request_text,
                     has_final_screen=False,
                     cwd=self._cwd or None,
-                    explicit_mutated_files=candidate_files,
+                    explicit_mutated_files=explicit_set,
+                    include_cad_3d=True,
                 )
                 if is_visual:
                     any_visual_deliverable = True
@@ -43589,7 +43948,7 @@ class Session:
 
         outcome = await run_contract_verification(
             parent_session=self,
-            request_text=request_text,
+            request_text=clean_request_text,
             source_files_read=source_files_read,
             referenced_urls=referenced_urls,
             mutated_entries=mutated_entries,
@@ -43658,11 +44017,20 @@ class Session:
             cleanup_contract_dir(outcome.contract_dir)
             return []
 
-        # Retain ephemeral contract_dir until Round-2 deterministic recheck completes.
+        # Retain ephemeral contract_dir until Round-2 deterministic / H2 recheck completes.
         self._turn_contract_verify_dir = outcome.contract_dir
         self._turn_contract_verify_h1_dir = outcome.h1_dir
+        self._turn_contract_verify_h2_dir = outcome.h2_dir
         self._turn_contract_verify_script_path = outcome.script_path
         self._turn_contract_verify_h1_had_fail = outcome.h1_had_fail_defects
+        self._turn_contract_verify_h2_had_fail = outcome.h2_had_fail_defects
+        self._turn_contract_verify_h2_defects = (
+            outcome.h2.defects if (outcome.h2 is not None and outcome.h2_had_fail_defects) else ()
+        )
+        self._turn_contract_verify_h1_initial_pass_checks = outcome.h1.initial_pass_checks
+        self._turn_contract_verify_h1_reported_defect_checks = outcome.h1.reported_defect_checks
+        self._turn_contract_verify_request_text = clean_request_text
+        self._turn_contract_verify_open_browser_tabs = list(open_browser_tabs)
         self._turn_contract_verify_repair_start_file_mutations = int(
             getattr(ledger, "file_mutation_count", 0) or 0
         )
@@ -43672,8 +44040,16 @@ class Session:
         self._turn_contract_verify_repair_start_step_seq = int(getattr(ledger, "step_seq", 0) or 0)
         self._turn_contract_verify_repair_start_tool_calls = self._turn_executed_tool_calls
 
-        total_defects = len(outcome.h1.defects) + (
-            len(outcome.h2.defects)
+        total_defects = sum(
+            1
+            for d in outcome.h1.defects
+            if getattr(d, "severity", "hard_violation") == "hard_violation"
+        ) + (
+            sum(
+                1
+                for d in outcome.h2.defects
+                if getattr(d, "severity", "hard_violation") == "hard_violation"
+            )
             if outcome.h2 is not None and outcome.h2.verdict == "FAIL"
             else 0
         )
@@ -43688,6 +44064,8 @@ class Session:
         self._contract_repair_triggered = True
         self._turn_in_contract_verify_repair = True
         self._turn_contract_verify_repair_requests = 0
+        self._turn_active_repair_gate_start_ns = time.time_ns()
+        self._turn_staged_publish_seen = {}
 
         repair_images = list(outcome.handoff_images) if self._can_send_verifier_images() else []
         if outcome.h2 is not None and outcome.h2.ran:
@@ -43776,9 +44154,11 @@ class Session:
 
         secrets = self._verification_secrets()
         scrubbed_final_text = scrub_secrets(final_text, secrets)
+        clean_request_text = _strip_runtime_kickoff_preamble(self._verification_request_context())
         snippets = detect_skipped_verification_admissions(
             scrubbed_final_text,
             no_ask=self._is_no_ask_session(),
+            request_text=clean_request_text,
         )
         if not snippets:
             return []
@@ -44844,7 +45224,27 @@ class Session:
         verification (only for ``strategy in ("finisher", "critic")``).
         """
         if self._turn_in_integrity_gate:
-            self._finalize_active_integrity_gate()
+            recheck_ctx = self._turn_integrity_gate_recheck_ctx
+            repair_gate_start_ns = self._turn_active_repair_gate_start_ns
+            self._turn_integrity_gate_recheck_ctx = None
+            budget_hit = self._finalize_active_integrity_gate()
+            if (
+                budget_hit
+                and recheck_ctx is not None
+                and not self._completion_verify_forbidden()
+                and not (self._signal is not None and self._signal.aborted)
+            ):
+                try:
+                    i_blk, s_blk, g_blk = await asyncio.to_thread(
+                        _run_step225_checks_sync,
+                        **recheck_ctx,
+                        final_text=self._last_turn_assistant_text() or "",
+                        repair_gate_start_ns=repair_gate_start_ns,
+                    )
+                    if not i_blk and not s_blk and not g_blk:
+                        self._integrity_gate_budget_hit = False
+                except Exception:  # noqa: BLE001 — keep budget_hit=True on recheck error
+                    logger.debug("Post-budget Step 2.25 recheck failed", exc_info=True)
         if self._turn_in_visual_gate:
             self._finalize_active_visual_gate()
         if self._turn_in_post_mutation_verify:

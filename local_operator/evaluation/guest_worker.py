@@ -132,6 +132,7 @@ from local_operator.redaction_shapes import is_credential_name, scrub_secrets
 from local_operator.session.compression import ArchiveError, has_transcript, iter_lines
 from local_operator.session.request_observation import RequestFinalObservation
 from local_operator.session.spec import ApprovalPolicy, SessionRoots, SessionSpec
+from local_operator.tools.eval import probe_eval_runtime_capabilities
 from local_operator.tools.shell_env import (
     MODE_ALLOWLIST,
     is_credential_shaped,
@@ -859,93 +860,85 @@ def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
     ask_tool = create_mcp_tool_name(DESKTOP_SERVER_NAME, ASK_USER_TOOL)
 
     lines = [
-        (
+        (  # i18n: ignore model-facing prompt
             "Direct desktop access with native tools "
             "(read, write, edit, glob, grep, bash, eval) and GUI MCP tools:"
         ),
-        f"- `{actions_tool}`: mouse/keyboard actions in model_visible coords + fresh screenshot.",
-        (
-            "  Schema: actions=[{type: click|double_click|right_click|move|drag|scroll|"
-            "type|paste_text|key|hotkey|wait|screenshot, x, y, end_x, end_y, button, "
-            "clicks, delta_x, delta_y, text, key, keys:[...], seconds}]. "
-            'Use type="click" (NEVER "left_click" or "*_placeholder"); never pass '
-            '"zoom" (use '
-            f"`{inspect_tool}`) or compound chords like "
-            '"ctrl+a" to type="key" — use {"type":"hotkey","keys":["ctrl","a"]}; '
-            "clamp |delta_x|,|delta_y|<=500. Batch predictable steps, e.g. "
-            '[{"type":"click","x":400,"y":220},{"type":"type","text":"query"},'
-            '{"type":"key","key":"Return"}] or '
-            '[{"type":"click","x":300,"y":500},{"type":"scroll","delta_y":-400},'
-            '{"type":"wait","seconds":0.5}].'
+        (  # i18n: ignore model-facing prompt
+            f"- `{actions_tool}`: mouse/keyboard actions in model_visible coords + "
+            "fresh screenshot."
         ),
-        f"- `{inspect_tool}`: read-only 1:1 native-pixel zoom of a screen region.",
-        (
+        (  # i18n: ignore model-facing prompt
+            "  Schema: actions=[{type, x, y, end_x, end_y, button, clicks, delta_x, delta_y, "
+            "text, key, keys, seconds}]. Valid types: click, double_click, right_click, move, "
+            "drag, scroll, type, paste_text, key (single key name), hotkey (keys list e.g. "
+            '["ctrl","s"]), wait (seconds <= 30), screenshot. Clamp |delta_x|,|delta_y| <= 500. '
+            "Batch predictable UI sequences in one call."
+        ),
+        (  # i18n: ignore model-facing prompt
+            f"- `{inspect_tool}`: read-only 1:1 native-pixel zoom of a screen region."
+        ),
+        (  # i18n: ignore model-facing prompt
             f"- `{ui_tree_tool}`: accessibility tree with exact model_visible coords "
             "for visible UI nodes."
         ),
-        f"- `{service_tool}`: start servers/daemons/apps that must stay running after exit.",
+        (  # i18n: ignore model-facing prompt
+            f"- `{service_tool}`: start servers/daemons/apps that must stay running after exit."
+        ),
     ]
     if config.ask_dir:
         lines.append(f"- `{ask_tool}`: ask the user when requirements are ambiguous or missing.")
     lines.extend(
         [
-            "Operating rules:",
+            "Operating rules:",  # i18n: ignore model-facing prompt
             (  # i18n: ignore model-facing prompt
-                "- **Programmatic-first (`eval` + `write`/`edit`) & origins:** Prefer "
-                "persistent `eval` (cached imports, PIL contact sheets/crops, direct "
-                "file/XML/HTTP/CDP API/DOM inspection) and saved scripts edited via "
-                "`write`/`edit` in `$LOCAL_OPERATOR_SCRATCHPAD` over repeated inline `bash` "
-                "heredocs or blind GUI clicking — call local app HTTP/CDP APIs/DOM instead of "
-                "`pyautogui` click-loops inside `eval`, print concise counts/diffs per phase, "
-                "write zero prose between tool calls, and never proxy a local app onto another "
-                "port."
+                "- **Right-tool choice & parallel batching:** Use `bash`, `read`, `glob`, `grep` "
+                "— and issue parallel read-only tool calls in a single turn for independent "
+                "inspections, file reads, CLI checks (`pdftotext`, `ffmpeg`, `ffprobe`, `git`, "
+                "`ls`, `curl`), and multi-file queries. Use `eval` for stateful Python "
+                "data/XML/OOXML/numeric transforms, PIL crops, and `show_image` — keep GUI clicks "
+                f"in direct batched `{actions_tool}` calls rather than wrapping GUI click-loops "
+                "inside `eval` `tool(...)`. Save non-trivial scripts via `write`/`edit` in "
+                "`$LOCAL_OPERATOR_SCRATCHPAD`, print concise counts/diffs per phase, emit zero "
+                "filler prose between tool calls, and keep local app ports directly bound."
             ),
             (  # i18n: ignore model-facing prompt
-                "- **Exhaustive multi-source sweep & async re-check:** Before editing or "
-                "submitting, sweep ALL relevant sources (open tabs, chat channels, pinned "
-                "messages, nested threads, DMs, emails, reference files) into a concise "
-                "checklist reconciling exact definitions and rules. When a prompt or message "
-                "notes upcoming/delayed updates or periodic releases, re-check live channels "
-                "after initial work and before finalizing/pushing. Never rely on memory for "
-                "factual, citation, or data checks — verify every item against primary sources "
-                "and keep untouched baseline entries/lists unless explicitly asked to change them."
+                "- **Multi-source sweep & async re-check:** Sweep ALL relevant sources (open "
+                "tabs, chat channels, pinned messages, threads, DMs, emails, reference files) "
+                "into a concise checklist reconciling exact requirements. When any prompt or "
+                "message notes upcoming/delayed updates or periodic releases, re-check live "
+                "channels after initial work and before finalizing/pushing. Verify factual, "
+                "citation, and data checks against primary sources and keep untouched baseline "
+                "entries unless explicitly asked to change them."
             ),
             (  # i18n: ignore model-facing prompt
-                "- **In-place OOXML, native-app schemas & full-surface visual checks:** Inspect "
-                "visuals via `read` (`visual=true`) or `eval` `show_image`; update existing "
+                "- **In-place OOXML, native schemas & full-surface visual checks:** Inspect "
+                "visuals via `read` (`visual=true`) or `eval` `show_image`. Update existing "
                 "`.pptx`/`.xlsx`/`.docx`/`.tex` files in place preserving native charts, "
-                "template layouts, filenames, and exact source precision (plus column "
-                "positions, chart series, and native transitions; never clear slide `spTree`, "
-                "hide slides, or substitute videos for local viewer gaps); inspect native XML "
-                "schemas before "
-                "hand-authoring project files (`.mlt`, `.pptx`, `.xlsx`, `.ods`, `.step`), and "
-                "render and inspect EVERY modified page, slide, sheet, and projection "
-                "(including compiler/render logs such as `output.log`, orthographic views vs "
-                "drawings, and target-app playback) — never extrapolate from page 1 and last "
-                "page only."
+                "template layouts, filenames, exact precision, column positions, chart series, "
+                "and native transitions (never clear slide `spTree` or hide slides). Inspect "
+                "native XML schemas before authoring project files (`.mlt`, `.pptx`, `.xlsx`, "
+                "`.ods`, `.step`), and render and inspect EVERY modified page, slide, sheet, "
+                "and projection (plus compiler/render logs) — never extrapolate from first and "
+                "last page only."
             ),
             (  # i18n: ignore model-facing prompt
                 "- **Spatial UI, pre-submit verification & completing flows:** On spatial "
-                "maps/grids, visually verify physical adjacency on the rendered map (never "
-                "assume consecutive seat numbers are adjacent); complete requested bookings, "
-                "purchases, and submissions even when a site marks preferences best-effort "
-                "(note caveats rather than abandoning checkout), and finish requested GUI "
-                "import/save/submit dialogs rather than stopping on a preview window. Before "
-                "ANY irreversible submit (payment/checkout, booking, email/chat send, git push): "
-                "(a) verify every entered number/code/ID character-for-character and length-"
-                "checked against its source image/doc via zoom crop, and (b) visually/DOM-"
-                "confirm every selected option, toggle, recipient, date, and amount on the live "
-                "form right before clicking submit — never fire a blind coordinate click-macro "
-                "through checkout. When sanitizing secrets before `git commit`/`push`, scrub "
-                "only the git repo/staging copy so original files outside the commit stay intact."
+                "maps/grids, visually verify physical adjacency on the rendered map; complete "
+                "requested bookings, purchases, submissions, and import/save dialogs even when "
+                "a site marks preferences best-effort (note caveats rather than abandoning). "
+                "Before ANY irreversible submit (checkout, booking, email/chat send, git push), "
+                "verify entered numbers/codes/IDs character-for-character via zoom crop and "
+                "visually/DOM-confirm every selected option, toggle, recipient, date, and amount "
+                "right before clicking submit. When scrubbing secrets before `git commit`/`push`, "
+                "scrub only the repo/staging copy so external original files stay intact."
             ),
             (  # i18n: ignore model-facing prompt
-                "- **Pre-finish cross-deliverable audit & isolated checks:** On multi-part "
-                "tasks, run one concise verification pass (1 script/turn) checking every "
-                "requirement against final saved files in the target host runtime and "
-                "deliverable directory; test each checklist item against clean state so one "
-                "failure never contaminates unrelated items, fix real defects, and never "
-                "re-verify items already confirmed clean."
+                "- **Pre-finish isolated audit:** Run one concise verification pass checking "
+                "every requirement against final saved files in the target host runtime; test "
+                "each checklist item against clean isolated state so one failure never "
+                "contaminates unrelated items, fix real defects, and skip re-checking already "
+                "clean items."
             ),
         ]
     )
@@ -956,6 +949,12 @@ def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
             f"unavailable requirements via `{ask_tool}` instead of guessing, and do not "
             "abandon orders over best-effort preference notices."
         )
+    try:
+        runtime_summary = probe_eval_runtime_capabilities(config.cwd).format_kickoff_summary()
+        if runtime_summary:
+            lines.append(runtime_summary)
+    except Exception:  # noqa: BLE001 — never fail kickoff prompt if probe errors
+        pass
     if config.current_date and config.current_date.strip():
         lines.append(f"Current date: {config.current_date.strip()}")
     lines.extend(["", "Task:", config.instruction])

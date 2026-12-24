@@ -49,8 +49,10 @@ import asyncio
 import base64
 import contextlib
 import hashlib
+import importlib.util
 import json
 import os
+import re
 import shutil
 import signal as process_signal
 import stat
@@ -619,6 +621,158 @@ def _resolve_eval_python(cwd: str, child_env: Mapping[str, str]) -> _ResolvedPyt
 
     # 5. Fallback to lop's own interpreter.
     return self_fallback
+
+
+_CAPABILITY_PY_MODULES: tuple[str, ...] = (
+    "PIL",
+    "openpyxl",
+    "lxml",
+    "numpy",
+    "scipy",
+    "pandas",
+    "fitz",
+    "pypdf",
+    "pdfplumber",
+    "pdf2image",
+    "cv2",
+    "docx",
+    "pptx",
+    "nibabel",
+    "trimesh",
+    "matplotlib",
+)
+
+_CAPABILITY_CLI_TOOLS: tuple[str, ...] = (
+    "soffice",
+    "pdftoppm",
+    "pdftotext",
+    "pdfinfo",
+    "ffmpeg",
+    "ffprobe",
+    "gs",
+    "rsvg-convert",
+    "blender",
+    "freecadcmd",
+)
+
+_CAPABILITY_PROBE_SNIPPET = (
+    "import importlib.util, json, sys; "
+    "mods = sys.argv[1:]; "
+    "out = []; "
+    "\nfor m in mods:\n"
+    "  try:\n"
+    "    if importlib.util.find_spec(m) is not None: out.append(m)\n"
+    "  except Exception:\n"
+    "    pass\n"
+    "print(json.dumps(out))"
+)
+
+_RUNTIME_CAP_CACHE_MAX = 32
+_RUNTIME_CAP_CACHE_TTL_S = 300.0
+_RUNTIME_CAP_LOCK = threading.Lock()
+_RUNTIME_CAP_CACHE: OrderedDict[tuple[str, str, str], tuple[float, RuntimeCapabilities]] = (
+    OrderedDict()
+)
+
+
+@dataclass(frozen=True)
+class RuntimeCapabilities:
+    """Cached snapshot of packages and CLI tools available in the target eval env."""
+
+    python_executable: str
+    python_installed: tuple[str, ...]
+    python_missing: tuple[str, ...]
+    cli_available: tuple[str, ...]
+
+    def format_verifier_manifest(self) -> str:
+        py_ok = ", ".join(self.python_installed) or "stdlib only"
+        py_miss = ", ".join(self.python_missing) or "none"
+        cli_ok = ", ".join(self.cli_available) or "none"
+        return (
+            "Runtime capabilities (ro-eval):\n"
+            f"- Python installed: {py_ok} | NOT installed: {py_miss}\n"
+            f"- CLI renderers/tools: {cli_ok} | Helpers: RO_SCRATCH_DIR, "
+            "ro_render_pages(path, dpi=150) | Subprocesses: direct argv list ONLY "
+            "(never shell=True)."
+        )
+
+    def format_kickoff_summary(self) -> str:
+        py_ok = ", ".join(self.python_installed) or "stdlib"
+        py_miss = ", ".join(self.python_missing) or "none"
+        cli_ok = ", ".join(self.cli_available) or "none"
+        return f"Runtime env: py={py_ok} | missing={py_miss} | cli={cli_ok}"
+
+
+def probe_eval_runtime_capabilities(
+    cwd: str,
+    env: Mapping[str, str] | None = None,
+) -> RuntimeCapabilities:
+    """Probe the exact Python interpreter and CLI tools available to ``eval``.
+
+    Uses :func:`_resolve_eval_python` so the probe reflects the actual target
+    interpreter (workspace venv, ambient system Python, or self) rather than
+    assuming ``lop``'s own environment. Cached per ``(executable, real_cwd,
+    PATH)`` with a 5-minute TTL so repeated calls cost <0.1 ms.
+    """
+    effective_env: Mapping[str, str] = env if env is not None else os.environ
+    resolved = _resolve_eval_python(cwd, effective_env)
+    real_cwd = os.path.realpath(cwd) if cwd else ""
+    path_env = str(effective_env.get("PATH") or os.environ.get("PATH") or "")
+    cache_key = (resolved.executable, real_cwd, path_env)
+    now = time.monotonic()
+
+    with _RUNTIME_CAP_LOCK:
+        cached = _RUNTIME_CAP_CACHE.get(cache_key)
+        if cached is not None and (now - cached[0]) < _RUNTIME_CAP_CACHE_TTL_S:
+            _RUNTIME_CAP_CACHE.move_to_end(cache_key)
+            return cached[1]
+
+    installed_set: set[str] = set()
+    if resolved.is_self:
+        for mod in _CAPABILITY_PY_MODULES:
+            try:
+                if importlib.util.find_spec(mod) is not None:
+                    installed_set.add(mod)
+            except Exception:  # noqa: BLE001 — broken package finder must not break probe
+                continue
+    else:
+        try:
+            proc = subprocess.run(
+                [resolved.executable, "-c", _CAPABILITY_PROBE_SNIPPET, *_CAPABILITY_PY_MODULES],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+                env=dict(effective_env),
+                cwd=str(cwd) if cwd else None,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                parsed = json.loads(proc.stdout.strip().splitlines()[-1])
+                if isinstance(parsed, list):
+                    installed_set.update(str(m) for m in parsed if isinstance(m, str))
+        except Exception:  # noqa: BLE001 — fail open with empty module list
+            pass
+
+    py_installed = tuple(m for m in _CAPABILITY_PY_MODULES if m in installed_set)
+    py_missing = tuple(m for m in _CAPABILITY_PY_MODULES if m not in installed_set)
+    cli_available = tuple(
+        tool
+        for tool in _CAPABILITY_CLI_TOOLS
+        if shutil.which(tool, path=path_env or None) is not None
+    )
+    caps = RuntimeCapabilities(
+        python_executable=resolved.executable,
+        python_installed=py_installed,
+        python_missing=py_missing,
+        cli_available=cli_available,
+    )
+
+    with _RUNTIME_CAP_LOCK:
+        _RUNTIME_CAP_CACHE[cache_key] = (now, caps)
+        _RUNTIME_CAP_CACHE.move_to_end(cache_key)
+        while len(_RUNTIME_CAP_CACHE) > _RUNTIME_CAP_CACHE_MAX:
+            _RUNTIME_CAP_CACHE.popitem(last=False)
+    return caps
 
 
 def _record_reset(key: str, reason: str) -> None:
@@ -2685,6 +2839,157 @@ def _process_eval_images(
     return blocks, lines
 
 
+_RO_FAIL_LINE_RE = re.compile(r"^\s*FAIL:\s*\S")
+_RO_PASS_LINE_RE = re.compile(r"^\s*PASS:\s*\S")
+
+
+def _priority_truncate_readonly_output(body: str, limit: int) -> str | None:
+    """Truncate verbose ``ro-eval`` output while preserving ``FAIL:``/``PASS:`` lines.
+
+    Returns ``None`` when ``body`` contains no ``FAIL:`` or ``PASS:`` assertions
+    so callers fall back to standard :func:`spill_truncate`.
+    """
+    if limit <= 0 or len(body) <= limit:
+        return None
+    lines = body.splitlines()
+    fail_indices: list[int] = []
+    pass_indices: list[int] = []
+    for idx, line in enumerate(lines):
+        if _RO_FAIL_LINE_RE.match(line):
+            fail_indices.append(idx)
+        elif _RO_PASS_LINE_RE.match(line):
+            pass_indices.append(idx)
+    if not fail_indices and not pass_indices:
+        return None
+
+    fail_set = set(fail_indices)
+    pass_set = set(pass_indices)
+
+    # Preserve compact leading header lines (result:/image/error banner) up to 1 KiB.
+    header_cap = min(1024, max(256, limit // 6))
+    header_lines: list[str] = []
+    header_indices: set[int] = set()
+    header_used = 0
+    for idx, line in enumerate(lines):
+        if idx in fail_set or idx in pass_set:
+            break
+        add_len = len(line) + (1 if header_lines else 0)
+        if header_lines and header_used + add_len > header_cap:
+            break
+        if not header_lines and add_len > header_cap:
+            header_lines.append(line[:header_cap])
+            header_indices.add(idx)
+            header_used = header_cap
+            break
+        header_lines.append(line)
+        header_indices.add(idx)
+        header_used += add_len
+
+    # Preserve FAIL: lines with highest priority (up to 60% of limit).
+    fail_budget = max(512, int(limit * 0.60))
+    kept_fails: list[str] = []
+    fail_used = 0
+    omitted_fails = 0
+    for idx in fail_indices:
+        line = lines[idx]
+        add_len = len(line) + (1 if kept_fails else 0)
+        if kept_fails and fail_used + add_len > fail_budget:
+            omitted_fails += 1
+            continue
+        if not kept_fails and add_len > fail_budget:
+            kept_fails.append(line[:fail_budget])
+            fail_used = fail_budget
+            continue
+        kept_fails.append(line)
+        fail_used += add_len
+
+    # Preserve PASS: lines up to remaining budget minus context reserve.
+    context_reserve = min(1500, limit // 4)
+    marker_reserve = 120
+    pass_budget = max(0, limit - header_used - fail_used - context_reserve - marker_reserve)
+    kept_passes: list[str] = []
+    pass_used = 0
+    omitted_passes = 0
+    for idx in pass_indices:
+        line = lines[idx]
+        add_len = len(line) + (1 if kept_passes else 0)
+        if pass_used + add_len > pass_budget:
+            omitted_passes += 1
+            continue
+        kept_passes.append(line)
+        pass_used += add_len
+
+    other_lines = [
+        line
+        for idx, line in enumerate(lines)
+        if idx not in header_indices and idx not in fail_set and idx not in pass_set
+    ]
+    base_sections: list[str] = []
+    if header_lines:
+        base_sections.append("\n".join(header_lines))
+    if kept_fails:
+        base_sections.append("\n".join(kept_fails))
+    if kept_passes:
+        base_sections.append("\n".join(kept_passes))
+    base_text = "\n".join(base_sections)
+
+    remaining_chars = max(0, limit - len(base_text) - marker_reserve)
+    head_ctx: list[str] = []
+    tail_ctx: list[str] = []
+    if other_lines and remaining_chars > 80:
+        half = remaining_chars // 2
+        used_head = 0
+        head_count = 0
+        for line in other_lines:
+            add_len = len(line) + (1 if head_ctx else 0)
+            if used_head + add_len > half:
+                break
+            head_ctx.append(line)
+            used_head += add_len
+            head_count += 1
+        used_tail = 0
+        for line in reversed(other_lines[head_count:]):
+            add_len = len(line) + (1 if tail_ctx else 0)
+            if used_tail + add_len > (remaining_chars - used_head):
+                break
+            tail_ctx.append(line)
+            used_tail += add_len
+        tail_ctx.reverse()
+
+    omitted_other = max(0, len(other_lines) - len(head_ctx) - len(tail_ctx))
+    extra_note_parts: list[str] = []
+    if omitted_other:
+        extra_note_parts.append(f"{omitted_other} diagnostic lines omitted")
+    if omitted_passes:
+        extra_note_parts.append(f"{omitted_passes} PASS lines omitted")
+    if omitted_fails:
+        extra_note_parts.append(f"{omitted_fails} FAIL lines omitted")
+    else:
+        extra_note_parts.append(
+            "all FAIL/PASS lines preserved" if not omitted_passes else "all FAIL lines preserved"
+        )
+    marker = f"[... {'; '.join(extra_note_parts)} ...]"
+
+    # Order: header -> FAIL -> PASS -> marker -> diagnostic context, so FAIL
+    # lines always lead and can never be sliced off by a final length clamp.
+    out_parts: list[str] = []
+    if header_lines:
+        out_parts.append("\n".join(header_lines))
+    if kept_fails:
+        out_parts.append("\n".join(kept_fails))
+    if kept_passes:
+        out_parts.append("\n".join(kept_passes))
+    out_parts.append(marker)
+    if head_ctx:
+        out_parts.append("\n".join(head_ctx))
+    if tail_ctx:
+        out_parts.append("\n".join(tail_ctx))
+    result = "\n".join(out_parts)
+    if len(result) > limit:
+        result = result[:limit]
+    return result
+
+
 def _build_render_result(
     tool_call_id: str,
     ok: bool,
@@ -2793,7 +3098,15 @@ def _build_render_result(
             + image_lines
             + [_bash_output_summary(stdout, stderr)]
         )
-        text, spill_details = spill_truncate(body, "eval", context, ok_output_limit)
+        priority_text = (
+            _priority_truncate_readonly_output(body, ok_output_limit)
+            if readonly and len(body) > ok_output_limit
+            else None
+        )
+        if priority_text is not None:
+            text, spill_details = priority_text, {"truncated": True}
+        else:
+            text, spill_details = spill_truncate(body, "eval", context, ok_output_limit)
         details = spill_details
         if display:
             details = {**(details or {}), "display": display}
@@ -2811,24 +3124,57 @@ def _build_render_result(
         return _text(tool_call_id, "eval", text, details=details)
 
     error_text = str(error or "(no error reported)")
-    # Anthropic `/v1/messages` rejects any non-text block inside a `tool_result`
-    # with `is_error=True` (HTTP 400: "all content must be type 'text' if
-    # 'is_error' is true"). Omit queued ImageContent blocks on cell failure and
-    # leave an actionable note so the agent can re-run `show_image()` cleanly.
-    omitted_note: list[str] = []
+    # When queued ``show_image()`` previews exist on a cell exception, preserve
+    # the rendered previews instead of discarding them: emit ``is_error=False``
+    # (Anthropic ``/v1/messages`` rejects non-text blocks under ``is_error=True``)
+    # with an unmistakable banner and ``details["cell_raised"] = True`` so both
+    # the model and loop/verifier telemetry know the cell raised after rendering.
     if image_blocks:
         count = len(image_blocks)
         noun = "preview" if count == 1 else "previews"
-        omitted_note.append(
-            f"[Note: {count} queued show_image() {noun} omitted because the cell raised an error; "
-            "re-run show_image() cleanly without the failing code to view.]"
+        banner = (
+            f"[Cell raised an error after queuing {count} show_image() {noun} "
+            "— preview(s) attached below]"
         )
-    body = assemble([error_text, *image_lines, *omitted_note, _bash_output_summary(stdout, stderr)])
-    text, spill_details = spill_truncate(body, "eval", context, err_output_limit)
+        body = assemble([banner, error_text, *image_lines, _bash_output_summary(stdout, stderr)])
+        priority_text = (
+            _priority_truncate_readonly_output(body, err_output_limit)
+            if readonly and len(body) > err_output_limit
+            else None
+        )
+        if priority_text is not None:
+            text, spill_details = priority_text, {"truncated": True}
+        else:
+            text, spill_details = spill_truncate(body, "eval", context, err_output_limit)
+        details = {
+            **(spill_details or {}),
+            "cell_raised": True,
+            "image_count": count,
+        }
+        if display:
+            details["display"] = display
+        if failure_count:
+            details["tool_failures"] = failure_count
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            tool_name="eval",
+            content=[TextContent(text=text), *image_blocks],
+            details=details,
+            is_error=False,
+        )
+
+    body = assemble([error_text, *image_lines, _bash_output_summary(stdout, stderr)])
+    priority_text = (
+        _priority_truncate_readonly_output(body, err_output_limit)
+        if readonly and len(body) > err_output_limit
+        else None
+    )
+    if priority_text is not None:
+        text, spill_details = priority_text, {"truncated": True}
+    else:
+        text, spill_details = spill_truncate(body, "eval", context, err_output_limit)
     if failure_count:
         spill_details = {**(spill_details or {}), "tool_failures": failure_count}
-    if image_blocks:
-        spill_details = {**(spill_details or {}), "omitted_image_count": len(image_blocks)}
     return ToolResult(
         tool_call_id=tool_call_id,
         tool_name="eval",

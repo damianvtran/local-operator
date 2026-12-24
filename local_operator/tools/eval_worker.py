@@ -52,6 +52,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import base64
+import builtins
 import contextlib
 import ctypes
 import errno
@@ -66,6 +67,7 @@ import platform
 import re
 import reprlib
 import shlex
+import shutil
 import site
 import stat
 import subprocess
@@ -2975,6 +2977,21 @@ _RO_SUBPROCESS_ALLOWLIST: frozenset[str] = frozenset(
         "tshark",
         "exiftool",
         "mediainfo",
+        "ps",
+        "pgrep",
+        "xprop",
+    }
+)
+
+# Headless 3D/CAD renderers permitted ONLY when kernel filesystem confinement
+# (Linux Landlock or macOS Seatbelt) enforces zero writes outside
+# ``RO_SCRATCH_DIR``, and only with explicit headless flags so they cannot open
+# interactive windows on the user's display.
+_RO_KERNEL_ENFORCED_RENDER_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "blender",
+        "freecadcmd",
+        "freecad",
     }
 )
 
@@ -3807,6 +3824,8 @@ def _make_readonly_audit_hook(
         if real_base == invoked_base:
             return True
         if real_base in _RO_SUBPROCESS_ALLOWLIST:
+            return True
+        if kernel_enforced and real_base in _RO_KERNEL_ENFORCED_RENDER_ALLOWLIST:
             return True
         if real_base in _RO_REALPATH_ALIAS_EXTRAS:
             return True
@@ -4945,7 +4964,30 @@ def _make_readonly_audit_hook(
                 "read-only eval: spawning child python is only permitted when kernel "
                 "sandbox (Landlock/Seatbelt) is active"
             )
-        if effective_base not in _RO_SUBPROCESS_ALLOWLIST:
+        is_kernel_renderer = effective_base in _RO_KERNEL_ENFORCED_RENDER_ALLOWLIST
+        if is_kernel_renderer:
+            if not kernel_enforced:
+                _deny(
+                    f"read-only eval: subprocess {effective_base!r} is only permitted when "
+                    "kernel sandbox (Landlock/Seatbelt) is active"
+                )
+            raw_flags = argv[1:]
+            pre_dd_flags = raw_flags[: raw_flags.index("--")] if "--" in raw_flags else raw_flags
+            if effective_base == "blender" and not any(
+                arg in ("-b", "--background") for arg in pre_dd_flags
+            ):
+                _deny(
+                    "read-only eval: blender requires -b or --background in read-only mode "
+                    "so it cannot spawn a GUI window"
+                )
+            if effective_base == "freecad" and not any(
+                arg in ("-c", "--console") for arg in pre_dd_flags
+            ):
+                _deny(
+                    "read-only eval: freecad requires -c or --console in read-only mode "
+                    "(or invoke freecadcmd)"
+                )
+        elif effective_base not in _RO_SUBPROCESS_ALLOWLIST:
             _deny(
                 f"read-only eval: subprocess {effective_base!r} is not on the read-only "
                 "inspection allowlist"
@@ -5490,6 +5532,225 @@ def _configure_readonly_sandbox() -> pathlib.Path | None:
     return ro_root
 
 
+_RO_RASTER_EXTS: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"})
+_RO_OFFICE_EXTS: frozenset[str] = frozenset(
+    {".pptx", ".ppt", ".odp", ".docx", ".doc", ".odt", ".xlsx", ".xls", ".ods"}
+)
+_RO_PAGE_INDEX_RE = re.compile(r"(\d+)$")
+
+
+def _make_ro_render_pages(ro_root: pathlib.Path) -> Callable[..., list[pathlib.Path]]:
+    """Build the pre-bound read-only document/slide/page renderer helper.
+
+    All temporary copies, LibreOffice profile/home/XDG state, intermediate PDFs,
+    and rasterized PNG pages stay strictly inside ``ro_root`` so read-only
+    Landlock/Seatbelt/audit-hook verification never mutates the workspace or
+    fails silently on a read-only ``HOME``.
+    """
+
+    def _page_sort_key(page_path: pathlib.Path) -> tuple[int, int, str]:
+        nums = [int(n) for n in re.findall(r"\d+", page_path.stem)]
+        if len(nums) >= 2:
+            return (nums[0], nums[1], page_path.name)
+        if len(nums) == 1:
+            return (nums[0], 0, page_path.name)
+        return (0, 0, page_path.name)
+
+    def ro_render_pages(
+        path: str | os.PathLike[str],
+        dpi: int = 150,
+        *,
+        pages: Sequence[int] | None = None,
+        max_pages: int = 24,
+    ) -> list[pathlib.Path]:
+        src = pathlib.Path(path).expanduser().resolve()
+        if not src.exists():
+            raise FileNotFoundError(f"ro_render_pages: file not found: {src}")
+        if not src.is_file():
+            raise ValueError(f"ro_render_pages: path is not a regular file: {src}")
+        if src.stat().st_size <= 0:
+            raise ValueError(f"ro_render_pages: file is empty: {src}")
+
+        clamped_dpi = max(72, min(300, int(dpi)))
+        clamped_max_pages = max(1, min(60, int(max_pages)))
+
+        want_pages: list[int] | None = None
+        if pages is not None:
+            want_pages = sorted({int(p) for p in pages if int(p) >= 1})[:clamped_max_pages]
+            if not want_pages:
+                raise ValueError("ro_render_pages: pages must contain positive 1-based integers")
+
+        suffix = src.suffix.lower()
+        if suffix in _RO_RASTER_EXTS:
+            return [src]
+
+        safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", src.stem).strip("._") or "doc"
+        out_dir = ro_root / "renders" / f"{safe_stem}_{uuid.uuid4().hex[:8]}"
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        if suffix == ".svg":
+            rsvg_bin = shutil.which("rsvg-convert")
+            if rsvg_bin:
+                out_png = out_dir / "page-1.png"
+                proc = subprocess.run(
+                    [rsvg_bin, "-f", "png", "-o", str(out_png), str(src)],
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                )
+                if proc.returncode == 0 and out_png.is_file() and out_png.stat().st_size > 0:
+                    return [out_png]
+                err_txt = (proc.stderr or proc.stdout or "").strip()[:400]
+                if not shutil.which("soffice"):
+                    raise RuntimeError(f"rsvg-convert failed (rc={proc.returncode}): {err_txt}")
+
+        pdf_path: pathlib.Path
+        if suffix == ".pdf":
+            pdf_path = src
+        elif suffix in _RO_OFFICE_EXTS or suffix == ".svg":
+            soffice_bin = shutil.which("soffice") or shutil.which("libreoffice")
+            if not soffice_bin:
+                raise RuntimeError(
+                    f"ro_render_pages: soffice/libreoffice not installed to render {suffix}"
+                )
+            lo_home = ro_root / "lo_home"
+            lo_profile = ro_root / "lo_profile"
+            lo_config = ro_root / "config"
+            lo_cache = ro_root / "cache"
+            lo_data = ro_root / "data"
+            lo_tmp = ro_root / "tmp"
+            for d in (lo_home, lo_profile, lo_config, lo_cache, lo_data, lo_tmp):
+                d.mkdir(parents=True, exist_ok=True)
+            copied_src = out_dir / src.name
+            shutil.copy2(src, copied_src)
+            lo_env = dict(os.environ)
+            lo_env.update(
+                {
+                    "HOME": str(lo_home),
+                    "XDG_CONFIG_HOME": str(lo_config),
+                    "XDG_CACHE_HOME": str(lo_cache),
+                    "XDG_DATA_HOME": str(lo_data),
+                    "TMPDIR": str(lo_tmp),
+                    "SAL_USE_VCLPLUGIN": "svp",
+                }
+            )
+            proc = subprocess.run(
+                [
+                    soffice_bin,
+                    "--headless",
+                    "--norestore",
+                    "--nofirststartwizard",
+                    f"-env:UserInstallation={lo_profile.as_uri()}",
+                    "--convert-to",
+                    "pdf",
+                    "--outdir",
+                    str(out_dir),
+                    str(copied_src),
+                ],
+                env=lo_env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            expected_pdf = out_dir / f"{copied_src.stem}.pdf"
+            pdfs = (
+                [expected_pdf]
+                if expected_pdf.is_file() and expected_pdf.stat().st_size > 0
+                else sorted(p for p in out_dir.glob("*.pdf") if p.stat().st_size > 0)
+            )
+            if proc.returncode != 0 or not pdfs:
+                detail = (proc.stderr or proc.stdout or "").strip()[:400]
+                raise RuntimeError(
+                    f"soffice failed (rc={proc.returncode}, pdfs={len(pdfs)}): {detail}"
+                )
+            pdf_path = pdfs[0]
+        else:
+            raise ValueError(f"ro_render_pages: unsupported extension {suffix!r} for {src.name}")
+
+        if want_pages is not None:
+            # Group requested pages into contiguous (start, end) ranges so sparse
+            # selections like pages=[1, 500] rasterize only those exact pages
+            # instead of all 500 intermediate pages.
+            page_ranges: list[tuple[int, int]] = []
+            for pg in want_pages:
+                if page_ranges and pg == page_ranges[-1][1] + 1:
+                    page_ranges[-1] = (page_ranges[-1][0], pg)
+                else:
+                    page_ranges.append((pg, pg))
+        else:
+            page_ranges = [(1, clamped_max_pages)]
+
+        pdftoppm_bin = shutil.which("pdftoppm")
+        if pdftoppm_bin:
+            for r_start, r_end in page_ranges:
+                proc = subprocess.run(
+                    [
+                        pdftoppm_bin,
+                        "-png",
+                        "-r",
+                        str(clamped_dpi),
+                        "-f",
+                        str(r_start),
+                        "-l",
+                        str(r_end),
+                        str(pdf_path),
+                        str(out_dir / "page"),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    detail = (proc.stderr or proc.stdout or "").strip()[:400]
+                    raise RuntimeError(f"pdftoppm failed (rc={proc.returncode}): {detail}")
+        else:
+            gs_bin = shutil.which("gs")
+            if not gs_bin:
+                raise RuntimeError(
+                    "ro_render_pages: neither pdftoppm nor gs is installed to rasterize PDF"
+                )
+            for r_start, r_end in page_ranges:
+                prefix = f"page-{r_start}-" if len(page_ranges) > 1 else "page-"
+                proc = subprocess.run(
+                    [
+                        gs_bin,
+                        "-q",
+                        "-dSAFER",
+                        "-dNOPAUSE",
+                        "-dBATCH",
+                        "-sDEVICE=png16m",
+                        f"-r{clamped_dpi}",
+                        f"-dFirstPage={r_start}",
+                        f"-dLastPage={r_end}",
+                        f"-sOutputFile={out_dir / (prefix + '%d.png')}",
+                        str(pdf_path),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    detail = (proc.stderr or proc.stdout or "").strip()[:400]
+                    raise RuntimeError(f"gs failed (rc={proc.returncode}): {detail}")
+
+        rendered = sorted(
+            (p for p in out_dir.glob("page-*.png") if p.is_file() and p.stat().st_size > 0),
+            key=_page_sort_key,
+        )
+        if want_pages is None:
+            rendered = rendered[:clamped_max_pages]
+
+        if not rendered:
+            raise RuntimeError(f"ro_render_pages: rasterizer produced 0 PNG pages for {src.name}")
+        return rendered
+
+    return ro_render_pages
+
+
 def main() -> None:
     """Read requests, run them, answer — until stdin closes or the tool kills
     the process. Either ending is normal from this side: the tool owns the
@@ -5506,23 +5767,44 @@ def main() -> None:
         # _LazySecrets for why this is a proxy rather than the real mapping.
         "secrets": _LazySecrets(),
     }
+    prev_builtins: dict[str, Any] = {}
+    _sentinel = object()
     if ro_root is not None:
+        render_helper = _make_ro_render_pages(ro_root)
         namespace["RO_SCRATCH_DIR"] = ro_root
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            request = json.loads(line)
-            if not isinstance(request, dict):
-                raise ValueError("request is not a JSON object")
-        except ValueError:
-            # The tool only writes well-formed lines; anything else on stdin
-            # means the pipe is not worth trusting further.
-            continue
-        response = _handle(namespace, request)
-        _PROTOCOL_OUT.write(json.dumps(response) + "\n")
-        _PROTOCOL_OUT.flush()
+        namespace["ro_render_pages"] = render_helper
+        # Bind into ``builtins`` as well so ``exec(code, {"__name__": "__main__"})``,
+        # ``runpy.run_path(...)``, and imported helpers resolve both names without
+        # raising ``NameError``. Restored cleanly in ``finally`` for in-process tests.
+        for bname, bval in (
+            ("RO_SCRATCH_DIR", ro_root),
+            ("ro_render_pages", render_helper),
+        ):
+            prev_builtins[bname] = getattr(builtins, bname, _sentinel)
+            setattr(builtins, bname, bval)
+    try:
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                request = json.loads(line)
+                if not isinstance(request, dict):
+                    raise ValueError("request is not a JSON object")
+            except ValueError:
+                # The tool only writes well-formed lines; anything else on stdin
+                # means the pipe is not worth trusting further.
+                continue
+            response = _handle(namespace, request)
+            _PROTOCOL_OUT.write(json.dumps(response) + "\n")
+            _PROTOCOL_OUT.flush()
+    finally:
+        for bname, prev_val in prev_builtins.items():
+            if prev_val is _sentinel:
+                with contextlib.suppress(AttributeError):
+                    delattr(builtins, bname)
+            else:
+                setattr(builtins, bname, prev_val)
 
 
 if __name__ == "__main__":
