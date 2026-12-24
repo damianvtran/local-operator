@@ -178,6 +178,15 @@ class ComputerHudParams(BaseModel):
         max_length=HUD_STEP_MAX_CHARS,
         description="Optional short plan hint to accompany the directive.",
     )
+    action: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "Optional structured on-screen action for the directive, using the reflex "
+            "decision fields (action_kind plus x/y, text_to_type or keys). The reflex "
+            "loop executes it directly; without it the directive text is resolved by a "
+            "fast-tier model call."
+        ),
+    )
 
 
 def build_computer_hud_tool(session: Any) -> AgentTool:
@@ -258,7 +267,11 @@ def build_computer_hud_tool(session: Any) -> AgentTool:
             # per-conversation turn bus (no-op when no reflex loop is listening).
             publish = getattr(live_session, "publish_turn_directive", None)
             if callable(publish):
-                publish(directive_text, (params.plan_hint or "").strip())
+                publish(
+                    directive_text,
+                    (params.plan_hint or "").strip(),
+                    action=params.action,
+                )
         return ToolResult(
             tool_call_id=tool_call_id,
             tool_name=COMPUTER_HUD_TOOL_NAME,

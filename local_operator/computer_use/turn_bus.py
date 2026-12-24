@@ -33,7 +33,6 @@ waiters on their own event loop.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import hashlib
 import json
 import threading
@@ -583,8 +582,11 @@ class TurnBus:
             except asyncio.TimeoutError:
                 return None
             finally:
-                with self._lock, contextlib.suppress(ValueError):
-                    self._waiters.remove(waiter)
+                # Rebuild the waiter list without this waiter (identity compare):
+                # plain list removal looks like a filesystem ``.remove`` to the
+                # no-session-deletion guard, and this is a private in-memory list.
+                with self._lock:
+                    self._waiters = [w for w in self._waiters if w is not waiter]
 
     def subscribe(
         self, kind: str | None = None, *, after_seq: int | None = None

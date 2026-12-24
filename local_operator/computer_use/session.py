@@ -65,12 +65,12 @@ from local_operator.computer_use.turn_bus import (
     ACTION_OWNER_REFLEX,
     TurnBus,
     TurnEvent,
-    close as close_turn_bus,
-    current_directive,
-    get_or_create as get_turn_bus,
-    peek as peek_turn_bus,
-    render_steering_context,
 )
+from local_operator.computer_use.turn_bus import close as close_turn_bus
+from local_operator.computer_use.turn_bus import current_directive
+from local_operator.computer_use.turn_bus import get_or_create as get_turn_bus
+from local_operator.computer_use.turn_bus import peek as peek_turn_bus
+from local_operator.computer_use.turn_bus import render_steering_context
 from local_operator.harness.types import (
     AbortSignal,
     AgentEndEvent,
@@ -326,6 +326,12 @@ def _reflex_action_params(decision: ReflexDecision) -> dict[str, Any]:
     )
 
 
+#: One bounded directive-listener wait slice (turn liveness is re-checked each slice).
+TURN_DIRECTIVE_WAIT_S: float = 0.25
+#: Overall lifetime bound for a turn's directive listener (the turn also ends it).
+TURN_DIRECTIVE_LISTEN_MAX_S: float = 600.0
+
+
 @dataclass
 class _EscalationGate:
     """Shared mutable fence flipped the instant a 220 ms headstart escalates to System 2."""
@@ -356,6 +362,11 @@ class ComputerSession(Session):
         # turn (super().prompt) that a reflex handoff rides as steering context.
         self._turn_bus_ref: TurnBus | None = None
         self._background_turn_live: bool = False
+        # Highest directive seq already claimed for execution on this bus (the
+        # lane's start/after-model reads and the bounded turn listener share it,
+        # so one directive is acted on at most once).
+        self._turn_directive_cursor: int = 0
+        self._directive_task: asyncio.Task[None] | None = None
         # Per-turn facts for the visible-outcome guarantee, read once when the
         # turn finalizes (``_ensure_turn_hud_outcome``). The HUD facts are keyed
         # by generation: a steered continuation can run in this prompt or in
@@ -1544,7 +1555,150 @@ class ComputerSession(Session):
         if bus is None or bus.closed:
             bus = get_turn_bus(self._session_id)
             self._turn_bus_ref = bus
+            # Sequence numbers restart with a fresh bus: release any old claim.
+            self._turn_directive_cursor = 0
         return bus
+
+    def _claim_turn_directive(self, event: TurnEvent | None) -> bool:
+        """Claim one directive event for execution (at most once per bus seq).
+
+        The lane's start-of-turn read, its post-model read and the bounded turn
+        listener all run on the same event loop, so this check-and-set is
+        atomic: no directive can be executed twice by two claimers.
+        """
+        if event is None or event.kind != "directive":
+            return False
+        cursor = int(getattr(self, "_turn_directive_cursor", 0))
+        if event.seq <= cursor:
+            return False
+        self._turn_directive_cursor = event.seq
+        return True
+
+    async def _execute_turn_directive(
+        self,
+        event: TurnEvent,
+        *,
+        turn_id: str,
+        generation: int,
+        snapshot: FrontmostContextSnapshot,
+        tiers: ResolvedModelTiers,
+        ledger: TurnActionLedger,
+    ) -> None:
+        """Run one turn-bus directive through the reflex action path.
+
+        A directive is the brain's next concrete on-screen step: a structured
+        action executes directly, a text-only directive gets one bounded
+        fast-tier call with the directive in the prompt. This never
+        short-circuits the background turn (the brain is driving it).
+        """
+        await self._run_reflex_lane(
+            utterance=ledger.utterance,
+            turn_id=turn_id,
+            generation=generation,
+            snapshot=snapshot,
+            tiers=tiers,
+            ledger=ledger,
+            abort=AbortSignal(),
+            headstart_done=None,
+            allow_skip_system2=False,
+            escalation_gate=None,
+            parallel_short_circuit=False,
+            directive=event,
+            publish_observation=False,
+        )
+
+    async def _follow_turn_directives(
+        self,
+        *,
+        turn_id: str,
+        generation: int,
+        snapshot: FrontmostContextSnapshot,
+        tiers: ResolvedModelTiers,
+        ledger: TurnActionLedger,
+    ) -> None:
+        """Bounded listener: execute directives that arrive after Lane 1 finished.
+
+        Runs while the background (lane-2) turn is live. Every wait is bounded
+        (``TURN_DIRECTIVE_WAIT_S`` slice, ``TURN_DIRECTIVE_LISTEN_MAX_S`` total)
+        and the loop ends with the turn, a generation change, a closed bus or
+        the budget — nothing waits unbounded.
+        """
+        bus = self._turn_bus()
+        # Scan from the start of the ring: the claim cursor (not the wait cursor)
+        # is what makes a directive execute at most once, so a directive that
+        # landed between Lane 1's last read and this listener starting is still
+        # picked up, and anything Lane 1 already claimed is skipped.
+        cursor = 0
+        deadline = time.monotonic() + TURN_DIRECTIVE_LISTEN_MAX_S
+        while (
+            not self._disposed
+            and generation == self._computer_turn_generation
+            and self._background_turn_active()
+            and not bus.closed
+            and time.monotonic() < deadline
+        ):
+            event = await bus.wait_for(
+                "directive", generation, TURN_DIRECTIVE_WAIT_S, after_seq=cursor
+            )
+            if event is None:
+                continue
+            cursor = event.seq
+            if event.generation != bus.generation or event.generation != generation:
+                continue  # superseded by a newer generation
+            if not self._claim_turn_directive(event):
+                continue  # the lane already acted on this one
+            await self._execute_turn_directive(
+                event,
+                turn_id=turn_id,
+                generation=generation,
+                snapshot=snapshot,
+                tiers=tiers,
+                ledger=ledger,
+            )
+
+    async def _invoke_reflex_candidates(
+        self,
+        *,
+        tiers: ResolvedModelTiers,
+        utterance: str,
+        snapshot: FrontmostContextSnapshot,
+        abort: AbortSignal,
+        generation: int,
+        directive: TurnEvent | None,
+    ) -> tuple[ReflexDecision | None, bool]:
+        """Ask the fast-tier candidates for one decision; returns ``(decision, called)``."""
+        called = False
+        # Fast tier first (metadata-ranked + one-time classified), legacy
+        # mini roster deduped behind it as a backstop (design §4.12).
+        candidates = await self._tier_resolver.resolve_reflex_candidates(tiers)
+        ledger = getattr(self, "_active_ledger", None)
+        for cand in candidates:
+            if self._reflex_bench.is_benched(cand):
+                continue
+            called = True
+            try:
+                decision = await invoke_reflex_model(
+                    self._stream_fn,
+                    tier=cand,
+                    utterance=utterance,
+                    snapshot=snapshot,
+                    abort=abort,
+                    directive=directive,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 — bench failing mini candidate and try fallback
+                self._reflex_bench.bench(cand)
+                continue
+            if decision is not None:
+                if ledger is not None:
+                    # Surface which provider/model served the reflex loop.
+                    ledger.reflex_route = f"{cand.provider}/{cand.model_id}"
+                return decision, called
+            if abort.aborted or generation != self._computer_turn_generation:
+                return None, called
+            self._reflex_bench.bench(cand)
+        return None, called
 
     def _sync_turn_bus_generation(self, generation: int | None = None) -> int:
         """Fence the bus to this session's turn generation.
@@ -1735,8 +1889,15 @@ class ComputerSession(Session):
         allow_skip_system2: bool = False,
         escalation_gate: _EscalationGate | None = None,
         parallel_short_circuit: bool = False,
+        directive: TurnEvent | None = None,
+        publish_observation: bool = True,
     ) -> None:
-        """Execute Lane 1 (System-1 fast reflex on the ``fast`` tier, ``isolated=True``)."""
+        """Execute Lane 1 (System-1 fast reflex on ``mini``, ``isolated=True``).
+
+        ``directive`` is a turn-bus directive already claimed by the caller (the
+        bounded listener); ``None`` lets the lane read and claim the current one
+        itself. Re-entry for a directive passes ``publish_observation=False``.
+        """
         try:
             # Fast tier first (metadata-ranked + one-time classified), legacy
             # mini roster deduped behind it as a backstop.
@@ -1747,55 +1908,59 @@ class ComputerSession(Session):
             controller = getattr(self, "_computer_worker", None)
 
             bus = self._turn_bus()
-            self._publish_reflex_observation(
-                utterance=utterance, turn_id=turn_id, generation=generation, snapshot=snapshot
-            )
+            if publish_observation:
+                self._publish_reflex_observation(
+                    utterance=utterance,
+                    turn_id=turn_id,
+                    generation=generation,
+                    snapshot=snapshot,
+                )
             # The brain's current directive takes precedence over the reflex
-            # model's own choice; a superseded generation is inert.
-            directive_event = current_directive(bus, generation)
+            # model's own choice; a superseded generation is inert and each
+            # directive seq is claimed at most once.
             decision: ReflexDecision | None = None
+            directive_event = directive
+            if directive_event is None:
+                candidate_directive = current_directive(bus, generation)
+                if self._claim_turn_directive(candidate_directive):
+                    directive_event = candidate_directive
             if directive_event is not None:
                 decision = decision_from_directive(
                     directive_event, current_generation=bus.generation
                 )
             model_called = False
-            for cand in candidates:
-                if decision is not None:
-                    break
-                if self._reflex_bench.is_benched(cand):
-                    continue
-                model_called = True
-                try:
-                    decision = await invoke_reflex_model(
-                        self._stream_fn,
-                        tier=cand,
-                        utterance=utterance,
-                        snapshot=snapshot,
-                        abort=abort,
-                        directive=directive_event,
-                    )
-                except asyncio.CancelledError:
-                    raise
-                except Exception:  # noqa: BLE001 — bench failing mini candidate and try fallback
-                    self._reflex_bench.bench(cand)
-                    continue
-                if decision is not None:
-                    # Surface which provider/model served the reflex loop.
-                    ledger.reflex_route = f"{cand.provider}/{cand.model_id}"
-                    break
-                if abort.aborted or generation != self._computer_turn_generation:
-                    return
-                self._reflex_bench.bench(cand)
+            if decision is None:
+                decision, model_called = await self._invoke_reflex_candidates(
+                    tiers=tiers,
+                    utterance=utterance,
+                    snapshot=snapshot,
+                    abort=abort,
+                    generation=generation,
+                    directive=directive_event,
+                )
             if model_called and decision is not None:
                 # A directive the brain published while the model call ran takes
                 # precedence over the model's own choice (fenced by generation).
                 late_directive = current_directive(bus, generation)
-                if late_directive is not None and (
-                    directive_event is None or late_directive.seq > directive_event.seq
+                if (
+                    late_directive is not None
+                    and (directive_event is None or late_directive.seq > directive_event.seq)
+                    and self._claim_turn_directive(late_directive)
                 ):
                     late_decision = decision_from_directive(
                         late_directive, current_generation=bus.generation
                     )
+                    if late_decision is None:
+                        # Text-only directive: one bounded fast-tier call with the
+                        # directive in the prompt turns it into a concrete decision.
+                        late_decision, _ = await self._invoke_reflex_candidates(
+                            tiers=tiers,
+                            utterance=utterance,
+                            snapshot=snapshot,
+                            abort=abort,
+                            generation=generation,
+                            directive=late_directive,
+                        )
                     if late_decision is not None:
                         decision, directive_event = late_decision, late_directive
             if decision is None or generation != self._computer_turn_generation or abort.aborted:
@@ -2322,6 +2487,7 @@ class ComputerSession(Session):
         cancelled = failed = False
         turn_reflex_abort: AbortSignal | None = None
         self._turn_reflex_abort = None
+        directive_task: asyncio.Task[None] | None = None
         messages_before_turn = len(self._context.messages)
 
         try:
@@ -2489,6 +2655,20 @@ class ComputerSession(Session):
                     )
                 )
 
+            # Bounded listener while this background turn is live: a directive the
+            # brain publishes after Lane 1 finished is still turned into a tool call.
+            if tiers.mini is not None and generation == self._computer_turn_generation:
+                directive_task = asyncio.create_task(
+                    self._follow_turn_directives(
+                        turn_id=turn_id,
+                        generation=generation,
+                        snapshot=snapshot,
+                        tiers=tiers,
+                        ledger=ledger,
+                    )
+                )
+                self._directive_task = directive_task
+
             await super().prompt(
                 text,
                 images,
@@ -2534,6 +2714,12 @@ class ComputerSession(Session):
             raise
         finally:
             self._background_turn_live = False
+            if directive_task is not None and not directive_task.done():
+                directive_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await directive_task
+            if self._directive_task is directive_task:
+                self._directive_task = None
             if turn_reflex_abort is not None and self._turn_reflex_abort is turn_reflex_abort:
                 self._turn_reflex_abort = None
             await self._finish_hud(turn_token, ledger, abort_epoch, cancelled, failed)
@@ -2785,6 +2971,10 @@ class ComputerSession(Session):
         self._cancel_reflex_lane("session_disposed")
         self._active_ledger = None
         self._background_turn_live = False
+        directive_task = getattr(self, "_directive_task", None)
+        self._directive_task = None
+        if directive_task is not None and not directive_task.done():
+            directive_task.cancel()
         self._steered_workers_context = None
         bus = getattr(self, "_turn_bus_ref", None)
         if bus is not None and peek_turn_bus(self._session_id) is bus:

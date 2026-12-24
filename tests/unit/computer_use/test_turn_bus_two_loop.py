@@ -13,6 +13,7 @@ import asyncio
 import json
 import os
 import time
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -402,23 +403,39 @@ def _session(
     isolated_env: Path,
     name: str,
     *,
-    reflex_body: dict[str, Any],
-    s2_delay_s: float,
+    reflex_body: dict[str, Any] | list[dict[str, Any]],
+    s2_delay_s: float = 0.05,
+    s2_gate: asyncio.Event | None = None,
 ) -> tuple[ComputerSession, dict[str, Any]]:
+    """Real ComputerSession with a scripted reflex/S2 stream and a grounded snapshot.
+
+    ``reflex_body`` may be a list: each fast-tier call consumes the next body
+    (the last one repeats). When ``s2_gate`` is given, the background stream
+    stays live until the gate is set (bounded to 5 s).
+    """
     sdir = isolated_env / "sessions" / name
     sdir.mkdir(parents=True)
-    seen: dict[str, Any] = {"reflex_prompts": [], "s2_calls": 0}
+    bodies = list(reflex_body) if isinstance(reflex_body, list) else [reflex_body]
+    seen: dict[str, Any] = {
+        "reflex_prompts": [],
+        "s2_calls": 0,
+        "s2_started": asyncio.Event(),
+    }
 
     async def _stream_fn(request: Any, signal: Any = None) -> Any:
         if getattr(request, "purpose", "") == "computer_reflex":
             seen["reflex_prompts"].append(request.messages[-1].content[0].text)
+            body = bodies[min(len(seen["reflex_prompts"]) - 1, len(bodies) - 1)]
             yield StreamStartEvent()
-            yield StreamTextDelta(delta=json.dumps(reflex_body))
+            yield StreamTextDelta(delta=json.dumps(body))
             yield StreamEndEvent(stop_reason="stop")
             return
         seen["s2_calls"] += 1
-        deadline = time.perf_counter() + s2_delay_s
+        seen["s2_started"].set()
+        deadline = time.perf_counter() + (5.0 if s2_gate is not None else s2_delay_s)
         while time.perf_counter() < deadline:
+            if s2_gate is not None and s2_gate.is_set():
+                break
             if signal is not None and signal.aborted:
                 return
             await asyncio.sleep(0.005)
@@ -674,7 +691,7 @@ class _HudFakeSession:
         self._disposed = False
         self._pending_hud_steer = None
         self.emitted: list[dict[str, Any]] = []
-        self.directives: list[tuple[str, str]] = []
+        self.directives: list[tuple[str, str, dict[str, Any] | None]] = []
 
     def emit_hud_display(self, **kwargs: Any) -> Any:
         from types import SimpleNamespace
@@ -682,8 +699,10 @@ class _HudFakeSession:
         self.emitted.append(kwargs)
         return SimpleNamespace(hud_seq=len(self.emitted), **kwargs)
 
-    def publish_turn_directive(self, text: str, plan_hint: str = "") -> None:
-        self.directives.append((text, plan_hint))
+    def publish_turn_directive(
+        self, text: str, plan_hint: str = "", *, action: dict[str, Any] | None = None
+    ) -> None:
+        self.directives.append((text, plan_hint, action))
         return None
 
 
@@ -708,11 +727,279 @@ async def test_hud_tool_publishes_a_turn_bus_directive() -> None:
         ctx,
     )
     assert not result.is_error
-    assert fake.directives == [("click the #general channel", "Open channel")]
+    assert fake.directives == [("click the #general channel", "Open channel", None)]
     # Without a directive the tool publishes nothing on the bus.
+    # A structured action rides the directive: the reflex loop executes it directly.
+    structured = await tool.execute(
+        "tc-hud-3",
+        {
+            "text": "Opened Slack",
+            "state": "answering",
+            "step": "Opening Slack",
+            "directive": "click Send",
+            "plan_hint": "Send",
+            "action": {"action_kind": "click", "x": 12, "y": 34},
+        },
+        None,
+        None,
+        ctx,
+    )
+    assert not structured.is_error
+    assert fake.directives[-1] == ("click Send", "Send", {"action_kind": "click", "x": 12, "y": 34})
     plain = await tool.execute(
         "tc-hud-2", {"text": "Still working", "state": "answering"}, None, None, ctx
     )
     assert not plain.is_error
-    assert fake.directives == [("click the #general channel", "Open channel")]
-    assert len(fake.emitted) == 2
+    assert fake.directives == [
+        ("click the #general channel", "Open channel", None),
+        ("click Send", "Send", {"action_kind": "click", "x": 12, "y": 34}),
+    ]
+    assert len(fake.emitted) == 3
+
+
+# ---------------------------------------------------------------------------
+# Real-path turn listener: directives published after Lane 1 finished
+# ---------------------------------------------------------------------------
+
+
+async def _wait_until(predicate: Any, *, timeout: float = 3.0) -> None:
+    deadline = time.perf_counter() + timeout
+    while time.perf_counter() < deadline:
+        if predicate():
+            return
+        await asyncio.sleep(0.005)
+    raise AssertionError("condition not met in time")
+
+
+def _delegate_reflex_body() -> dict[str, Any]:
+    return {
+        "intent_class": "delegate_or_plan",
+        "action_kind": "hud_answer",
+        "confidence": 0.9,
+        "needs_system2": True,
+        "hud_step": "Checking Notes",
+        "hud_text": "",
+    }
+
+
+def _click_reflex_body() -> dict[str, Any]:
+    return {
+        "intent_class": "safe_immediate_action",
+        "action_kind": "click",
+        "confidence": 0.95,
+        "needs_system2": False,
+        "hud_step": "Clicking Send",
+        "hud_text": "Clicked Send.",
+        "target_app_id": "com.apple.Notes",
+        "x": 120,
+        "y": 240,
+    }
+
+
+async def _wait_lane_done(cs: ComputerSession) -> None:
+    await _wait_until(lambda: cs._reflex_task is None or cs._reflex_task.done())
+
+
+def _recording_exec(monkeypatch: pytest.MonkeyPatch, calls: list[Any]) -> None:
+    async def _fake_exec_reflex(**kwargs: Any) -> tuple[bool, str | None, str | None]:
+        calls.append(kwargs["decision"])
+        return True, None, None
+
+    monkeypatch.setattr(computer_session_mod, "execute_safe_reflex_action", _fake_exec_reflex)
+
+
+@pytest.mark.asyncio()
+async def test_after_lane_text_only_directive_is_resolved_and_executed(
+    isolated_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A text-only directive published after Lane 1 finished becomes a tool call."""
+    gate = asyncio.Event()
+    cs, seen = _session(
+        isolated_env,
+        "after_lane_text",
+        reflex_body=[_delegate_reflex_body(), _click_reflex_body()],
+        s2_gate=gate,
+    )
+    calls: list[Any] = []
+    _recording_exec(monkeypatch, calls)
+    await _install_cache(cs, _ScriptedDesktopCache(_SNAP))
+    bus = get_or_create(cs._session_id)
+    task = asyncio.create_task(cs.prompt("reply to Bob on Slack"))
+    try:
+        await asyncio.wait_for(seen["s2_started"].wait(), timeout=3.0)
+        await _wait_lane_done(cs)
+        assert calls == [] and len(seen["reflex_prompts"]) == 1
+        # The bounded turn listener is live while the background turn is live.
+        assert cs._directive_task is not None and not cs._directive_task.done()
+        # Text-only directive (what computer_hud publishes) after the lane finished.
+        directive = publish_directive(cs._session_id, "click the Send button", "Send reply")
+        assert directive is not None and directive.generation == 1
+        await _wait_until(lambda: len(calls) == 1)
+        gate.set()
+        await asyncio.wait_for(task, timeout=5.0)
+        assert [str(d.action_kind) for d in calls] == ["click"]
+        assert (calls[0].x, calls[0].y) == (120, 240)
+        assert len(seen["reflex_prompts"]) == 2
+        assert "click the Send button" in seen["reflex_prompts"][1]
+        assert "Current directive from the background session" in seen["reflex_prompts"][1]
+        results = bus.events("result")
+        assert [r.payload["action_kind"] for r in results] == ["click"]
+        assert [r.payload["status"] for r in results] == ["succeeded"]
+    finally:
+        gate.set()
+        if not task.done():
+            task.cancel()
+        with suppress(asyncio.CancelledError, Exception):
+            await task
+        await cs.dispose()
+
+
+@pytest.mark.asyncio()
+async def test_after_lane_structured_directive_is_executed_without_a_model_call(
+    isolated_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A structured directive after the lane finished executes directly."""
+    gate = asyncio.Event()
+    cs, seen = _session(
+        isolated_env,
+        "after_lane_structured",
+        reflex_body=_delegate_reflex_body(),
+        s2_gate=gate,
+    )
+    calls: list[Any] = []
+    _recording_exec(monkeypatch, calls)
+    await _install_cache(cs, _ScriptedDesktopCache(_SNAP))
+    bus = get_or_create(cs._session_id)
+    task = asyncio.create_task(cs.prompt("send the reply"))
+    try:
+        await asyncio.wait_for(seen["s2_started"].wait(), timeout=3.0)
+        await _wait_lane_done(cs)
+        directive = publish_directive(
+            cs._session_id,
+            "click Send",
+            "Send reply",
+            action={"action_kind": "click", "x": 300, "y": 420, "target_app_id": "com.apple.Notes"},
+        )
+        assert directive is not None
+        await _wait_until(lambda: len(calls) == 1)
+        gate.set()
+        await asyncio.wait_for(task, timeout=5.0)
+        assert [str(d.action_kind) for d in calls] == ["click"]
+        assert (calls[0].x, calls[0].y) == (300, 420)
+        # Structured directives execute directly: no fast-tier resolution call.
+        assert len(seen["reflex_prompts"]) == 1
+        assert bus.events("result")[0].payload["action_kind"] == "click"
+    finally:
+        gate.set()
+        if not task.done():
+            task.cancel()
+        with suppress(asyncio.CancelledError, Exception):
+            await task
+        await cs.dispose()
+
+
+@pytest.mark.asyncio()
+async def test_stale_generation_directive_is_ignored(
+    isolated_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A directive from a previous generation never executes; a current one does."""
+    gate = asyncio.Event()
+    cs, seen = _session(
+        isolated_env,
+        "stale_generation",
+        reflex_body=_delegate_reflex_body(),
+        s2_gate=gate,
+    )
+    calls: list[Any] = []
+    _recording_exec(monkeypatch, calls)
+    await _install_cache(cs, _ScriptedDesktopCache(_SNAP))
+    try:
+        # Turn 1 (generation 1) completes.
+        gate.set()
+        await asyncio.wait_for(cs.prompt("first question"), timeout=5.0)
+        # A late directive stamped with the finished generation.
+        stale = publish_directive(
+            cs._session_id,
+            "click an old button",
+            "Old plan",
+            action={"action_kind": "click", "x": 5, "y": 6},
+        )
+        assert stale is not None and stale.generation == 1
+        # Turn 2 advances the generation: the stale directive is inert.
+        seen["s2_started"].clear()
+        gate.clear()
+        task = asyncio.create_task(cs.prompt("second question"))
+        await asyncio.wait_for(seen["s2_started"].wait(), timeout=3.0)
+        await _wait_lane_done(cs)
+        # Even a directive explicitly stamped with the old generation is ignored.
+        publish_directive(
+            cs._session_id,
+            "click another old button",
+            "Old plan",
+            action={"action_kind": "click", "x": 7, "y": 8},
+            generation=1,
+        )
+        await asyncio.sleep(0.8)  # several bounded listener slices
+        assert calls == []
+        assert current_directive(cs._session_id) is None
+        # A current-generation directive is still executed in this live turn.
+        publish_directive(
+            cs._session_id,
+            "click Send",
+            "Send",
+            action={"action_kind": "click", "x": 90, "y": 95},
+        )
+        await _wait_until(lambda: len(calls) == 1)
+        gate.set()
+        await asyncio.wait_for(task, timeout=5.0)
+        assert [str(d.action_kind) for d in calls] == ["click"]
+        assert (calls[0].x, calls[0].y) == (90, 95)
+    finally:
+        gate.set()
+        await cs.dispose()
+
+
+@pytest.mark.asyncio()
+async def test_next_utterance_does_not_swallow_a_current_directive(
+    isolated_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A current directive is honoured in its own turn; the next turn is clean."""
+    gate = asyncio.Event()
+    cs, seen = _session(
+        isolated_env,
+        "next_utterance",
+        reflex_body=_delegate_reflex_body(),
+        s2_gate=gate,
+    )
+    calls: list[Any] = []
+    _recording_exec(monkeypatch, calls)
+    await _install_cache(cs, _ScriptedDesktopCache(_SNAP))
+    try:
+        task = asyncio.create_task(cs.prompt("first question"))
+        await asyncio.wait_for(seen["s2_started"].wait(), timeout=3.0)
+        await _wait_lane_done(cs)
+        publish_directive(
+            cs._session_id,
+            "click Send",
+            "Send",
+            action={"action_kind": "click", "x": 11, "y": 22},
+        )
+        await _wait_until(lambda: len(calls) == 1)
+        gate.set()
+        await asyncio.wait_for(task, timeout=5.0)
+
+        # The next utterance starts a fresh generation: the honoured directive is
+        # not re-executed, and it does not leak into the next lane's prompt.
+        seen["s2_started"].clear()
+        gate.clear()
+        next_task = asyncio.create_task(cs.prompt("second question"))
+        await asyncio.wait_for(seen["s2_started"].wait(), timeout=3.0)
+        gate.set()
+        await asyncio.wait_for(next_task, timeout=5.0)
+        assert len(calls) == 1
+        assert (calls[0].x, calls[0].y) == (11, 22)
+        assert len(seen["reflex_prompts"]) == 2
+        assert "Current directive" not in seen["reflex_prompts"][1]
+    finally:
+        gate.set()
+        await cs.dispose()
