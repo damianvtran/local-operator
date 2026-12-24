@@ -3150,6 +3150,33 @@ kimi_models: Dict[str, ModelInfo] = {
         description="Moonshot Kimi K3 flagship: 1M context, flat per-token pricing.",
         recommended=True,
     ),
+    # Kimi K3.2 Flash. Official published list prices from
+    # https://www.kimi.ai/resources/kimi-k3-2-flash-pricing (read 2026-12-24):
+    # $0.30 input / $1.20 output / $0.006 cache hit per million tokens; cache
+    # writes are $0.30 (5m TTL, default) or $0.60 (1h TTL) — cost_for_usage has
+    # no Kimi 1h-write split, so the default 5m write rate is carried here.
+    # They price ``turn_cost`` on the Kimi Code coding-plan route (``k3.2-flash``
+    # on ``api.kimi.com/coding/v1``) the same way ``k3``'s row does: a list-rate
+    # estimate even though the OAuth plan itself bills membership credits and
+    # ``/coding/v1/models`` quotes no ``pricing`` block. On this OpenAI-shaped
+    # wire ``cache_read_tokens``/``cache_write_tokens`` sit inside
+    # ``input_tokens`` and ``cost_for_usage`` subtracts them before applying
+    # ``input_price`` (configure.py ``_cache_tokens_are_inside_input``).
+    # Served on OAuth only so far — NOT ``kimi-k3.2-flash`` on api.moonshot.cn.
+    "k3.2-flash": ModelInfo(
+        id="k3.2-flash",
+        name="Kimi K3.2 Flash",
+        max_tokens=131_072,
+        context_window=1_048_576,
+        supports_images=True,
+        supports_prompt_cache=True,
+        input_price=0.30,
+        output_price=1.20,
+        cache_writes_price=0.30,
+        cache_reads_price=0.006,
+        description="Kimi Code's fast K3.2 Flash model: 1M context, native multimodal input.",
+        recommended=True,
+    ),
 }
 # ``kimi-k3`` is the SAME model under the API-key host's spelling (see the
 # comment on ``k3``): the coding-plan id ``k3`` does not exist on

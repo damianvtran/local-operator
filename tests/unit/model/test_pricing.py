@@ -1340,3 +1340,113 @@ def test_the_two_published_rows_share_one_schedule_and_its_aliases_inherit_it() 
     for alias in ("deepseek-v4-flash", "deepseek-v4-flash-vision-exp"):
         assert deepseek_models[alias].time_of_use == DEEPSEEK_TOU, alias
         assert deepseek_models[alias].input_price == deepseek_models["deepseek-flash"].input_price
+
+
+# ---------------------------------------------------------------------------
+# Kimi K3.2 Flash (coding-plan OAuth route)
+# ---------------------------------------------------------------------------
+#
+# Kimi Code's /coding/v1/models listing quotes NO ``pricing`` block, so without
+# a priced registry row ``turn_cost("kimi/k3.2-flash", usage)`` was ``None`` and
+# the status band rendered ``$–``. Published list rates (read 2026-12-24):
+# https://www.kimi.ai/resources/kimi-k3-2-flash-pricing
+
+
+def _kimi_k32_listing_row() -> DiscoveredModel:
+    """A row shaped like Kimi Code's live price-less ``/coding/v1/models`` entry."""
+    return DiscoveredModel(
+        id="k3.2-flash",
+        name="K3.2 Flash",
+        context_window=1_048_576,
+        input_price=0,
+        output_price=0,
+        supports_images=True,
+        reasoning=True,
+        reasoning_efforts=("low", "high", "max"),
+    )
+
+
+def test_kimi_k32_flash_prices_uncached_and_cached_turns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``turn_cost`` and ``stamp_record_estimate`` price ``kimi/k3.2-flash``.
+
+    Kimi speaks an OpenAI-shaped wire: ``cache_read_tokens`` and
+    ``cache_write_tokens`` are a SUBSET of ``input_tokens``
+    (``_cache_tokens_are_inside_input("kimi")`` is True), so ``cost_for_usage``
+    bills ``input - read - written`` at the fresh-input rate plus the two cache
+    buckets at their own rates.
+    """
+    from local_operator.model.costs import stamp_record_estimate, turn_cost
+
+    # Hermetic: stub the background refresh a cold paint-memo miss schedules and
+    # never let any catalogue leg touch the network.
+    monkeypatch.setattr(
+        "local_operator.model.configure.refresh_model_info_background", lambda *a, **kw: None
+    )
+    monkeypatch.setattr(
+        "local_operator.model.discovery.available_models",
+        lambda *a, **kw: ([_kimi_k32_listing_row()], "ok"),
+    )
+    monkeypatch.setattr("local_operator.model.prices.price_catalogue_row", lambda *a, **kw: None)
+    invalidate_model_info_cache()
+    try:
+        # Uncached: 1M input * $0.30/MTok + 1M output * $1.20/MTok = $1.50.
+        uncached = Usage(input_tokens=1_000_000, output_tokens=1_000_000)
+        cold_cost = turn_cost("kimi/k3.2-flash", uncached)
+        assert cold_cost is not None and cold_cost > 0
+        assert cold_cost == pytest.approx(1.50)
+
+        # Warm the paint memo through the live-resolution path (stubbed listing).
+        resolved = resolve_model_info("kimi", "k3.2-flash")
+        assert resolved.input_price == pytest.approx(0.30)
+        assert resolved.output_price == pytest.approx(1.20)
+        assert turn_cost("kimi/k3.2-flash", uncached) == pytest.approx(1.50)
+
+        # Cached: 1M total prompt tokens of which 500k cache-read and 100k
+        # cache-write -> plain input = 1,000,000 - 500,000 - 100,000 = 400,000.
+        # (400,000 * $0.30 + 500,000 * $0.006 + 100,000 * $0.30 + 200,000 * $1.20) / 1e6
+        # = ($0.12 + $0.003 + $0.03 + $0.24) = $0.393.
+        cached = Usage(
+            input_tokens=1_000_000,
+            output_tokens=200_000,
+            cache_read_tokens=500_000,
+            cache_write_tokens=100_000,
+        )
+        cached_cost = turn_cost("kimi/k3.2-flash", cached)
+        assert cached_cost is not None and cached_cost > 0
+        assert cached_cost == pytest.approx(0.393)
+
+        # A realistic turn (~12k in, 1.5k cached read, 800 out) yields a positive
+        # sub-cent estimate and gets stamped onto the durable usage record while
+        # ``usd_cost`` stays None (no provider receipt).
+        realistic = Usage(
+            input_tokens=12_000,
+            output_tokens=800,
+            cache_read_tokens=1_500,
+        )
+        realistic_cost = turn_cost("kimi/k3.2-flash", realistic)
+        assert realistic_cost is not None and 0 < realistic_cost < 0.01
+        stamped = stamp_record_estimate(realistic, "kimi", "k3.2-flash")
+        assert stamped.estimated_usd_cost == pytest.approx(realistic_cost)
+        assert stamped.usd_cost is None
+    finally:
+        invalidate_model_info_cache()
+
+
+def test_kimi_k32_flash_registry_prices_survive_priceless_listing() -> None:
+    """A 0/0 listing row fills limits and capabilities without wiping list prices."""
+    from local_operator.model.configure import info_from_discovered_model
+
+    row = _kimi_k32_listing_row()
+    assert row.input_price == 0 and row.output_price == 0
+    merged = info_from_discovered_model(
+        "kimi", "k3.2-flash", row, get_model_info("kimi", "k3.2-flash")
+    )
+    assert merged.input_price == pytest.approx(0.30)
+    assert merged.output_price == pytest.approx(1.20)
+    assert merged.cache_reads_price == pytest.approx(0.006)
+    assert merged.cache_writes_price == pytest.approx(0.30)
+    assert merged.context_window == 1_048_576
+    assert merged.max_tokens == 131_072
+    assert merged.supports_images is True

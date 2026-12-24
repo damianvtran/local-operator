@@ -1556,11 +1556,11 @@ async def test_provider_census_carries_the_suggested_model(desktop):
     assert rows["typesafe"]["suggested_model"] is None
     # Per method, because the route decides the spelling (Kimi). Both OAuth
     # entries (kimi.ai and the WeChat entry) reach the same coding host, so
-    # both spell K3.1 Pro `k3.1-pro`; only the API-key method uses the mainland `kimi-k3.1-pro`.
+    # both spell K3.2 Flash `k3.2-flash`; only the API-key method uses the mainland `kimi-k3.1-pro`.
     kimi = {m["method_id"]: m["suggested_model"]["id"] for m in rows["kimi"]["auth_methods"]}
     assert kimi == {
-        "kimi": "k3.1-pro",
-        "kimi-wechat": "k3.1-pro",
+        "kimi": "k3.2-flash",
+        "kimi-wechat": "k3.2-flash",
         "kimi:api-key": "kimi-k3.1-pro",
     }
 

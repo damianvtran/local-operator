@@ -66,7 +66,7 @@ async def test_default_follows_actual_wire_credential(
     store = AuthStore(tmp_path / "auth.db", config_dir=tmp_path)
     cloud_id, key_id = {
         "google-vertex": ("gemini-4-neon", "gemini-2.5-flash"),
-        "kimi": ("k3.1-pro", "kimi-k3.1-pro"),
+        "kimi": ("k3.2-flash", "kimi-k3.1-pro"),
     }[provider]
     seen: list[httpx.Request] = []
 

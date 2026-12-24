@@ -122,7 +122,7 @@ async def test_auth_route_default_survives_real_journal_resume(
     selection: str,
 ) -> None:
     rig = route_rig
-    cloud_id, key_id = "k3.1-pro", "kimi-k3.1-pro"
+    cloud_id, key_id = "k3.2-flash", "kimi-k3.1-pro"
     oauth_id = rig.sign_in("kimi")
     first = rig.owner(configure_model("kimi", "", config_dir=rig.root).spec, "route-resume")
     directory = first.transcript.directory

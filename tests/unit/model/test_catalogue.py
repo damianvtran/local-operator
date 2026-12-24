@@ -1761,6 +1761,9 @@ def test_an_unshipped_xai_id_does_not_keep_the_unknown_placeholder_name(monkeypa
         # be caught by the k3 arm's "k<digit>" shape.
         ("kimi", "k3", False),
         ("kimi", "k3-256k", False),
+        # Dotted coding-plan generations pin temperature=1 too (live 400 on 0.7).
+        ("kimi", "k3.1-pro", False),
+        ("kimi", "k3.2-flash", False),
         # Live-probed alongside k3: pins the pair the same way.
         ("kimi", "k2-thinking", False),
         ("kimi", "kimi-for-coding", False),
@@ -2077,6 +2080,9 @@ def test_a_providers_listing_may_narrow_the_sampling_policy_but_never_widen_it()
         # The aggregator routes reach the same weights and must agree.
         ("openrouter", "anthropic/claude-opus-4-7"),
         ("radient", "openai/gpt-6-astra"),
+        # Kimi Code coding-host ids 400 on temperature != 1 / top_p overrides.
+        ("kimi", "k3.2-flash"),
+        ("kimi", "k3.1-pro"),
     ],
 )
 def test_a_reject_family_suppresses_an_override_instead_of_400ing(provider, model_id) -> None:
