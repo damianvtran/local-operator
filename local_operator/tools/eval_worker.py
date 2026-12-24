@@ -5741,15 +5741,7 @@ def _make_ro_render_pages(ro_root: pathlib.Path) -> Callable[..., list[pathlib.P
             (p for p in out_dir.glob("page-*.png") if p.is_file() and p.stat().st_size > 0),
             key=_page_sort_key,
         )
-        if want_pages is not None and len(page_ranges) == 1:
-            want_set = set(want_pages)
-            filtered: list[pathlib.Path] = []
-            for p in rendered:
-                match = _RO_PAGE_INDEX_RE.search(p.stem)
-                if match and int(match.group(1)) in want_set:
-                    filtered.append(p)
-            rendered = filtered
-        elif want_pages is None:
+        if want_pages is None:
             rendered = rendered[:clamped_max_pages]
 
         if not rendered:

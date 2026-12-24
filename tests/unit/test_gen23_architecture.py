@@ -426,13 +426,47 @@ async def test_pillar1_anthropic_strict_tools_schema_headers_bedrock_and_400_fal
     )
     assert b_out.get("anthropic_beta") == ["effort-2025-11-24"]
 
-    # 2. Pure wire-only transform on real desktop_actions_schema() (never mutates original!).
+    # 2. High-optional polymorphic schemas (like real desktop_actions_schema() with
+    # 14 optional properties) must bail out of strict: true to avoid Anthropic's
+    # O(2^k) CFG compile blowup ("Schema is too complex."), never mutating the original.
     orig_schema = desktop_actions_schema()
     orig_snapshot = json.dumps(orig_schema, sort_keys=True)
-    converted = _strictify_anthropic_tool_schema(orig_schema)
+    assert _strictify_anthropic_tool_schema(orig_schema) is None
+    assert json.dumps(orig_schema, sort_keys=True) == orig_snapshot
+
+    # Compact enum-bearing schema (<=6 optional properties per object) strictifies
+    # purely wire-only without mutating the original schema, folding stripped bounds.
+    compact_enum_schema: dict[str, Any] = {
+        "type": "object",
+        "properties": {
+            "actions": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 16,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "type": {"type": "string", "enum": ["click", "type", "wait"]},
+                        "x": {"type": "integer", "minimum": 0, "maximum": 1920},
+                        "y": {"type": "integer", "minimum": 0, "maximum": 1080},
+                        "seconds": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 30,
+                            "description": "Wait time.",
+                        },
+                    },
+                    "required": ["type"],
+                },
+            }
+        },
+        "required": ["actions"],
+    }
+    compact_snapshot = json.dumps(compact_enum_schema, sort_keys=True)
+    converted = _strictify_anthropic_tool_schema(compact_enum_schema)
     assert converted is not None
     strict_schema, prop_count = converted
-    assert prop_count > 5
+    assert prop_count == 5
     assert strict_schema["additionalProperties"] is False
     items = strict_schema["properties"]["actions"]["items"]
     assert items["additionalProperties"] is False
@@ -441,7 +475,7 @@ async def test_pillar1_anthropic_strict_tools_schema_headers_bedrock_and_400_fal
     assert "range: 0..30" in items["properties"]["seconds"]["description"]
     assert "minItems" not in strict_schema["properties"]["actions"]
     assert "maxItems" not in strict_schema["properties"]["actions"]
-    assert json.dumps(orig_schema, sort_keys=True) == orig_snapshot
+    assert json.dumps(compact_enum_schema, sort_keys=True) == compact_snapshot
 
     # 3. Bailout on free-form objects, $ref, patternProperties, non-string enum.
     assert _strictify_anthropic_tool_schema({"type": "object", "properties": {}}) is None
@@ -467,8 +501,16 @@ async def test_pillar1_anthropic_strict_tools_schema_headers_bedrock_and_400_fal
         is None
     )
 
-    # 4. Selective targeting & determinism in _build_body: enum tool strict, plain tool unstrict.
+    # 4. Selective targeting & determinism in _build_body: compact enum tool strict,
+    # polymorphic >6-optional tool & plain tool unstrict, and total optional cap <=12.
     enum_tool = AgentTool(
+        name="mcp__compact_actions",
+        label="Compact",
+        description="Compact enum actions",
+        parameters=compact_enum_schema,
+        execute=lambda *_a, **_kw: asyncio.sleep(0),  # type: ignore[arg-type]
+    )
+    polymorphic_tool = AgentTool(
         name="mcp__desktop_actions",
         label="Desktop",
         description="Desktop GUI actions",
@@ -490,15 +532,51 @@ async def test_pillar1_anthropic_strict_tools_schema_headers_bedrock_and_400_fal
         model=m_sonnet55,
         system_blocks=["sys"],
         messages=[Message.user("click")],
-        tools=[enum_tool, plain_tool],
+        tools=[enum_tool, polymorphic_tool, plain_tool],
     )
     client_det = AnthropicClient(base_url="https://openrouter.ai/api")
     body1 = client_det._build_body(req)
     body2 = client_det._build_body(req)
     assert json.dumps(body1["tools"], sort_keys=True) == json.dumps(body2["tools"], sort_keys=True)
     by_name = {t["name"]: t for t in body1["tools"]}
-    assert by_name["mcp__desktop_actions"]["strict"] is True
+    assert by_name["mcp__compact_actions"]["strict"] is True
+    assert "strict" not in by_name["mcp__desktop_actions"]
     assert "strict" not in by_name["read"]
+
+    # Total optional-property cap (<=12) across multiple compact enum tools prevents
+    # exceeding Anthropic's 24-optional-parameter combined grammar limit.
+    five_opt_schema: dict[str, Any] = {
+        "type": "object",
+        "properties": {
+            "mode": {"type": "string", "enum": ["a", "b"]},
+            "o1": {"type": "string"},
+            "o2": {"type": "string"},
+            "o3": {"type": "string"},
+            "o4": {"type": "string"},
+            "o5": {"type": "string"},
+        },
+        "required": ["mode"],
+    }
+    multi_tools = [
+        AgentTool(
+            name=f"enum_tool_{i}",
+            label=f"T{i}",
+            description=f"Tool {i}",
+            parameters=five_opt_schema,
+            execute=lambda *_a, **_kw: asyncio.sleep(0),  # type: ignore[arg-type]
+        )
+        for i in range(4)
+    ]
+    body_multi = client_det._build_body(
+        ChatRequest(
+            model=m_sonnet55,
+            system_blocks=["sys"],
+            messages=[Message.user("hi")],
+            tools=multi_tools,
+        )
+    )
+    strict_names = [t["name"] for t in body_multi["tools"] if t.get("strict") is True]
+    assert strict_names == ["enum_tool_0", "enum_tool_1"]
 
     # Enum-free request emits no strict tools and no structured-outputs beta header.
     req_plain = ChatRequest(
@@ -1895,14 +1973,20 @@ async def test_wave1_remediation_regressions(tmp_path: Path) -> None:
         resp = httpx.Response(400, content=unrelated_msg.encode("utf-8"))
         assert await _refuses_strict_tools(resp) is False
 
-    strict_refusal = httpx.Response(
-        400,
-        content=(
-            b'{"error":{"message":'
-            b'"tools.0.custom: For integer type, properties maximum are not supported"}}'
+    for strict_msg in (
+        (
+            '{"error":{"message":'
+            '"tools.0.custom: For integer type, properties maximum are not supported"}}'
         ),
-    )
-    assert await _refuses_strict_tools(strict_refusal) is True
+        '{"error":{"message":"Schema is too complex."}}',
+        (
+            '{"error":{"message":'
+            '"Schemas contains too many optional parameters (51), '
+            'which would make grammar compilation inefficient"}}'
+        ),
+    ):
+        strict_refusal = httpx.Response(400, content=strict_msg.encode("utf-8"))
+        assert await _refuses_strict_tools(strict_refusal) is True
 
     # MINOR (clients.py): mixed anyOf+properties & prefixItems/unevaluatedProperties bail out.
     assert (

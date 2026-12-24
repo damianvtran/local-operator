@@ -7386,6 +7386,14 @@ _ANTHROPIC_STRICT_TOOLS_REFUSED_MAX = 256
 _ANTHROPIC_STRICT_MAX_TOOLS = 16
 _ANTHROPIC_STRICT_MAX_TOTAL_PROPERTIES = 160
 _ANTHROPIC_STRICT_MAX_NODE_PROPERTIES = 64
+# Anthropic's structured-outputs CFG compiler exhibits O(2^k) state growth on
+# optional object properties (measured live on Claude Sonnet 5.5: <=6 optional
+# props compile fast, 9 optional props exceed 30s compile timeout, and 14
+# optional props return HTTP 400 "Schema is too complex.") and caps total
+# optional parameters across all strict tools in a request at 24. Stay well
+# below both server limits so polymorphic MCP/TUI tools never fail Turn 1.
+_ANTHROPIC_STRICT_MAX_NODE_OPTIONAL_PROPERTIES = 6
+_ANTHROPIC_STRICT_MAX_TOTAL_OPTIONAL_PROPERTIES = 12
 _ANTHROPIC_STRICT_MAX_DEPTH = 6
 
 _ANTHROPIC_STRICT_UNSUPPORTED_KEYWORDS: frozenset[str] = frozenset(
@@ -7526,6 +7534,29 @@ def _fold_strict_constraint_hints(node: dict[str, Any], stripped: dict[str, Any]
     node["description"] = f"{desc}{suffix}" if desc else suffix.strip()
 
 
+def _count_schema_optional_properties(node: Any, depth: int = 0) -> int:
+    """Count total optional object properties across a strictified tool schema."""
+    if depth > _ANTHROPIC_STRICT_MAX_DEPTH or not isinstance(node, Mapping):
+        return 0
+    total = 0
+    props = node.get("properties")
+    if isinstance(props, Mapping):
+        req_raw = node.get("required")
+        req_set = {k for k in req_raw if isinstance(k, str)} if isinstance(req_raw, list) else set()
+        total += sum(1 for k in props if k not in req_set)
+        for child in props.values():
+            total += _count_schema_optional_properties(child, depth + 1)
+    items = node.get("items")
+    if isinstance(items, Mapping):
+        total += _count_schema_optional_properties(items, depth + 1)
+    for union_key in ("anyOf", "oneOf", "allOf"):
+        branches = node.get(union_key)
+        if isinstance(branches, list):
+            for branch in branches:
+                total += _count_schema_optional_properties(branch, depth + 1)
+    return total
+
+
 def _strictify_anthropic_tool_schema(
     schema: Mapping[str, Any],
 ) -> tuple[dict[str, Any], int] | None:
@@ -7595,6 +7626,13 @@ def _strictify_anthropic_tool_schema(
             if not isinstance(props, dict) or not props:
                 return None
             if len(props) > _ANTHROPIC_STRICT_MAX_NODE_PROPERTIES:
+                return None
+            req_raw = node.get("required")
+            req_set = (
+                {k for k in req_raw if isinstance(k, str)} if isinstance(req_raw, list) else set()
+            )
+            node_optional = sum(1 for k in props if k not in req_set)
+            if node_optional > _ANTHROPIC_STRICT_MAX_NODE_OPTIONAL_PROPERTIES:
                 return None
             addl = node.get("additionalProperties")
             if addl is True or isinstance(addl, dict):
@@ -7801,6 +7839,11 @@ async def _refuses_strict_tools(response: httpx.Response) -> bool:
             "structured-outputs",
             "structured_outputs",
             "grammar",
+            "schema is too complex",
+            "schemas is too complex",
+            "too many optional parameters",
+            "grammar compilation",
+            "schema complexity",
         )
     ):
         return True
@@ -9153,6 +9196,7 @@ class AnthropicClient:
                 )
                 strict_count = 0
                 strict_props = 0
+                strict_optional_props = 0
                 for idx in enum_indices:
                     if strict_count >= _ANTHROPIC_STRICT_MAX_TOOLS:
                         break
@@ -9160,12 +9204,19 @@ class AnthropicClient:
                     if converted is None:
                         continue
                     strict_schema, prop_count = converted
+                    opt_count = _count_schema_optional_properties(strict_schema)
                     if strict_props + prop_count > _ANTHROPIC_STRICT_MAX_TOTAL_PROPERTIES:
+                        continue
+                    if (
+                        strict_optional_props + opt_count
+                        > _ANTHROPIC_STRICT_MAX_TOTAL_OPTIONAL_PROPERTIES
+                    ):
                         continue
                     base_tools[idx]["input_schema"] = strict_schema
                     base_tools[idx]["strict"] = True
                     strict_count += 1
                     strict_props += prop_count
+                    strict_optional_props += opt_count
             body["tools"] = base_tools
         # Resolve any transport-specific prefix binding before both output
         # sizing and cache decoration. These passes must see the actual blocks
