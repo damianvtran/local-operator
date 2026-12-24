@@ -5521,6 +5521,38 @@ def _bound_usage_diagnostics_in_place(payload: dict[str, Any], snapshot: dict[st
     snapshot["usage_components"] = components[dropped:]
 
 
+def bound_usage_delta_in_place(payload: dict[str, Any]) -> None:
+    """Apply the snapshot's two usage-receipt bounds to a FRONTEND delta.
+
+    ``sync_wire_payload`` caps ``snapshot.usage_components`` at
+    :data:`USAGE_COMPONENT_CAP` and, if the complete frame is still over the
+    model-catalogue line limit, yields the oldest receipts via
+    :func:`_bound_usage_diagnostics_in_place`. The desktop bridge used to roll a
+    whole ``self.state()["snapshot"]`` to get those bound bytes for a
+    ``changes["usage_components"]`` delta — measured 17 ms at 100 desktop jobs,
+    44 ms at 300 and 95 ms at 600 for the same ~22 KB usage delta (the 600-job
+    full-snapshot path even dropped all 30 receipts, leaving a 279-byte frame),
+    plus a full roster clone/serialize on the event loop.
+
+    Reproduce the same two bounds on the delta list and the delta's own
+    complete payload; no state, roster or other snapshot field is touched.
+    A non-list value is left for the caller's legacy full-snapshot path.
+    """
+    changes = payload.get("changes")
+    if not isinstance(changes, dict):
+        return
+    components = changes.get("usage_components")
+    if not isinstance(components, list):
+        return
+    capped = _capped_components(components)
+    # Install the capped list BEFORE measuring: the trim's excess is computed
+    # from the complete frame, exactly as it is for a snapshot.
+    changes["usage_components"] = capped
+    holder = {"usage_components": capped}
+    _bound_usage_diagnostics_in_place(payload, holder)
+    changes["usage_components"] = holder["usage_components"]
+
+
 def _yield_pending_gates_when_the_frame_has_no_room(
     snapshot: dict[str, Any], payload: dict[str, Any]
 ) -> None:
