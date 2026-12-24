@@ -16,7 +16,7 @@ const mocks = vi.hoisted(() => ({
 	signAskAnswer: vi.fn(),
 	readAskPairingState: vi.fn(),
 	retainProjectionStream: vi.fn(() => () => {}),
-	slot: { capabilities: null as unknown, projection: null as unknown },
+	slot: { capabilities: null as unknown, projection: null as unknown, connected: true },
 }));
 
 vi.mock("./api", async (importOriginal) => {
@@ -51,7 +51,7 @@ vi.mock("./store", async (importOriginal) => {
 	return {
 		...actual,
 		useCapabilities: () => mocks.slot.capabilities,
-		useProjection: () => ({ projection: mocks.slot.projection, connected: true }),
+		useProjection: () => ({ projection: mocks.slot.projection, connected: mocks.slot.connected }),
 		retainProjectionStream: mocks.retainProjectionStream,
 	};
 });
@@ -111,6 +111,7 @@ beforeEach(() => {
 	localStorage.clear();
 	vi.clearAllMocks();
 	mocks.slot.capabilities = CAPABLE;
+	mocks.slot.connected = true;
 	mocks.slot.projection = projectionWith({ counts: true, reason: "ok" });
 	mocks.readAskPairingState.mockResolvedValue("paired");
 	mocks.requestOperatorChallenge.mockResolvedValue({
@@ -173,12 +174,22 @@ describe("AskCard signed answers", () => {
 		expect(screen.queryByTestId("ask-answer-outcome")).toBeNull();
 	});
 
+	it("does not flash the notice before the retained projection's first snapshot", () => {
+		mocks.slot.projection = null;
+		mocks.slot.connected = false;
+		renderCard();
+		expect(screen.queryByTestId("ask-approval-notice")).toBeNull();
+	});
+
 	it("shows the notice before answering when ask_proof says counts false, and sends plain", async () => {
 		mocks.slot.projection = projectionWith({ counts: false, reason: "operator_key_file_only" });
 		renderCard();
 		const notice = await screen.findByTestId("ask-approval-notice");
-		expect(notice.textContent).toBe(
+		expect(notice.textContent).toContain(
 			"Your answer will reach the agent, but it won't count as approval to delete or move files. To approve that, answer on your computer.",
+		);
+		expect(notice.textContent).toContain(
+			"Won't count as approval to delete or move files. Approve on your computer.",
 		);
 		const send = screen.getByRole("button", { name: /Send answer/ });
 		expect(send.getAttribute("aria-describedby")).toBe(notice.id);
@@ -225,8 +236,11 @@ describe("AskCard signed answers", () => {
 		});
 		await waitFor(() =>
 			expect(screen.getByTestId("ask-answer-outcome").textContent).toContain(
-				"doesn't count as approval to delete or move files",
+				"this phone isn't paired for signed answers",
 			),
+		);
+		expect(screen.getByTestId("ask-answer-outcome").textContent).toContain(
+			"doesn't count as approval to delete or move files",
 		);
 		await waitFor(() =>
 			expect(settled).toHaveBeenCalledWith("respond", {
@@ -253,6 +267,10 @@ describe("AskCard signed answers", () => {
 		expect(
 			await screen.findByText("Bringing the conversation up. This can take up to 30 s."),
 		).toBeTruthy();
+		const waitingSend = screen.getByRole("button", { name: /Send answer/ });
+		expect((waitingSend as HTMLButtonElement).disabled).toBe(true);
+		expect(waitingSend.className).toContain("bg-sunken");
+		expect(waitingSend.className).not.toContain("bg-accent");
 		await waitFor(() => expect(mocks.sendCommandWithProof).toHaveBeenCalledTimes(1), {
 			timeout: 8000,
 		});

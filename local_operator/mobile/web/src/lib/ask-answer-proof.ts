@@ -556,3 +556,34 @@ export async function deliverAskAnswer(
 	});
 	return finish(reply, "ok", true);
 }
+
+// ---------------------------------------------------------------------------
+// Wording the outcome, and the notice shown before answering
+// ---------------------------------------------------------------------------
+
+/** The outcome-copy categories the reply/notice reasons fold into. Only the
+    honest, actionable distinctions get their own sentence; everything else
+    shares the plain "does not count" sentence. */
+export type AnswerProofCopy =
+	| "unpaired"
+	| "file_only"
+	| "no_key"
+	| "not_running"
+	| "not_counted";
+
+export function answerProofCopy(reason: string): AnswerProofCopy {
+	switch (reason) {
+		case "unpaired":
+		case "key_lost":
+		case "device_refused":
+			return "unpaired";
+		case "operator_key_file_only":
+			return "file_only";
+		case "no_operator_key":
+			return "no_key";
+		case "session_not_running":
+			return "not_running";
+		default:
+			return "not_counted";
+	}
+}

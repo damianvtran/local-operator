@@ -18,6 +18,7 @@ import { describe, expect, it, vi } from "vitest";
 import { HttpError } from "../api";
 import {
 	ASK_CHALLENGE_ATTEMPTS,
+	answerProofCopy,
 	ASK_CHALLENGE_RETRY_MS,
 	answersDigest,
 	askAnswerDigests,
@@ -199,6 +200,16 @@ describe("whether a proof would count here (the up-front forecast)", () => {
 		expect(
 			askProofForecast({ capabilities: capable, askProof: counting, pairing: "key_lost" }),
 		).toEqual({ counts: false, reason: "key_lost" });
+	});
+
+	it("maps reasons to the honest outcome-copy categories without exposing tokens", () => {
+		expect(answerProofCopy("unpaired")).toBe("unpaired");
+		expect(answerProofCopy("device_refused")).toBe("unpaired");
+		expect(answerProofCopy("operator_key_file_only")).toBe("file_only");
+		expect(answerProofCopy("no_operator_key")).toBe("no_key");
+		expect(answerProofCopy("session_not_running")).toBe("not_running");
+		expect(answerProofCopy("signature_mismatch")).toBe("not_counted");
+		expect(answerProofCopy("anything_else")).toBe("not_counted");
 	});
 });
 

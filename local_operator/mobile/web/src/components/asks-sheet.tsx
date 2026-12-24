@@ -759,7 +759,7 @@ export function AsksSheet({
 		if (kind !== "dismiss") setReceipt(null);
 		setAnswerNote(
 			kind !== "dismiss" && outcome !== undefined && !outcome.counted
-				? { askId: row.ask_id, text: answerOutcomeText() }
+				? { askId: row.ask_id, text: answerOutcomeText(outcome.reason) }
 				: null,
 		);
 		/* Read BEFORE the re-read replaces the row: whether this ask was waiting is a

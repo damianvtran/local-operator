@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "relay.asks",
-  "history_sha256": "f3ae81f9aa3b19170769773ad196411c080e3bd2d41219a139f7baa8489552cc",
+  "history_sha256": "fed337f85b648188df087ab8bad6f6b40fe33f0980f1ab46b9c18deaa0ed6a02",
   "entries": [
     {
       "locale": "zh-CN",
@@ -166,6 +166,25 @@
       },
       "status": "passed",
       "note": "Independent i18n round 1 (radient/auto): 0 blocker/major translation findings, 10 minor wording notes listed in the PR comment; approval_notice/_short byte-identical to native mobile.asks in all 8 locales; source 935e502a661eabd1ddd62e286229da1d051443099a80ddde9f14e01a11c5dd76."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "relay.asks",
+      "source_sha256": "274a8fcd7d73213e41e4fdc90d67bf190d10d59928279df6e8854b552590c9a6",
+      "translator": {
+        "agent": "lopdev coder (deepseek/deepseek-flash) — notice keys copied verbatim from the native app's approved mobile.asks.approval_notice/_short translations; outcome keys translated in-branch",
+        "model": "deepseek/deepseek-flash",
+        "date": "2026-12-23"
+      },
+      "auditor": {
+        "agent": "independent i18n-auditor (PR #5742 i18n round 1 review at this source; round 2 delta confirmation; separate agent from the translator)",
+        "model": "radient/auto",
+        "date": "2026-12-23",
+        "result": "passed",
+        "findings": 10
+      },
+      "status": "passed",
+      "note": "7-key source 274a8fcd7d73213e41e4fdc90d67bf190d10d59928279df6e8854b552590c9a6 audited round 1 (0 blocker/major; 10 optional notes m1-m10); round 2 confirmed retained keys; restored four outcome keys are byte-identical to round 1. Round 3 re-audit requested."
     }
   ]
 }

@@ -81,6 +81,10 @@ export type MessageParams = {
   "relay.asks.card.progress_tally": { "answered": string; "total": string };
   "relay.asks.card.progress_type": undefined;
   "relay.asks.card.proof_not_counted": undefined;
+  "relay.asks.card.proof_not_counted_file_only": undefined;
+  "relay.asks.card.proof_not_counted_no_key": undefined;
+  "relay.asks.card.proof_not_counted_not_running": undefined;
+  "relay.asks.card.proof_not_counted_unpaired": undefined;
   "relay.asks.card.recommended": undefined;
   "relay.asks.card.secret_notice": undefined;
   "relay.asks.card.secret_notice_persisted": undefined;

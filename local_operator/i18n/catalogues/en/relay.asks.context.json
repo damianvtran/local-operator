@@ -125,14 +125,14 @@
     "note": "Owned relay SPA asks copy. Shown only while answering a cold conversation, where the operation really does cost about 30 seconds."
   },
   "relay.asks.card.approval_notice": {
-    "role": "pre-send notice when a phone signature would not count",
-    "tone": "Sentence case. Two short sentences, final full stops; no em or en dash separator.",
-    "note": "Owned relay SPA asks copy. Shown only when a proof would not count: the answer reaches the agent but is not approval to delete or move files; approve on the computer. Verbatim native app mobile.asks.approval_notice."
+    "role": "pre-send notice when a phone answer will not count as consent",
+    "tone": "Sentence case (capital first letter). Full sentences end with a full stop; no em or en dash as a separator.",
+    "note": "Owned relay SPA asks copy. Shown before the person answers only when a signed answer would not count here: no relay proof capability, an older runtime (no ask_proof), ask_proof.counts false, or this phone not paired for signed answers. Same meaning and wording as the native app mobile.asks.approval_notice, which is its approved source: the answer reaches the agent but does not count as approval to delete or move files; that consent is given on the computer. Quiet line in the card body, associated with Send/Decline through aria-describedby so screen readers hear the full sentence."
   },
   "relay.asks.card.approval_notice_short": {
     "role": "short pre-send notice for large text or an open keyboard",
-    "tone": "Sentence case. Two short sentences, final full stops; no em or en dash separator.",
-    "note": "Owned relay SPA asks copy. Same line as approval_notice in as few words as possible; the full sentence goes to screen readers. Verbatim native app mobile.asks.approval_notice_short."
+    "tone": "Sentence case (capital first letter). Two short sentences with final full stops; no em or en dash as a separator.",
+    "note": "Owned relay SPA asks copy. Same line as relay.asks.card.approval_notice in as few words as possible, for a small screen with large text or an open keyboard; the full sentence is provided to screen readers. Verbatim copy of the native app mobile.asks.approval_notice_short."
   },
   "relay.asks.card.send_answers": {
     "role": "submit action label for a multi-question ask",
@@ -650,7 +650,27 @@
   },
   "relay.asks.card.proof_not_counted": {
     "role": "outcome sentence after the answer was sent but did not count",
-    "tone": "Sentence case. Two short sentences, final full stops; no em or en dash separator.",
-    "note": "Owned relay SPA asks copy. Shown beside the ask when the reply answer_proof.counted is false: the answer was sent but is not approval to delete or move files; answer on the computer."
+    "tone": "Sentence case (capital first letter). Two short sentences with final full stops; no em or en dash as a separator.",
+    "note": "Owned relay SPA asks copy. Shown beside the ask after sending when the reply answer_proof.counted is false and no more specific reason sentence applies (bad proof, malformed, expired challenge, signature mismatch, other write unproven, unsupported runtime). States the answer was sent, that it is not approval to delete or move files, and the remedy: answer on your computer. Say \"your computer\", never \"Mac\"."
+  },
+  "relay.asks.card.proof_not_counted_unpaired": {
+    "role": "outcome sentence when the phone is not paired for signed answers",
+    "tone": "Sentence case (capital first letter). Final full stops; no em or en dash as a separator.",
+    "note": "Owned relay SPA asks copy. Same as relay.asks.card.proof_not_counted with the honest reason: this phone is not paired (or the runtime refused its certificate: device_refused). Never names internal tokens."
+  },
+  "relay.asks.card.proof_not_counted_file_only": {
+    "role": "outcome sentence when the computer keeps its operator key in a readable file",
+    "tone": "Sentence case (capital first letter). Final full stops; no em or en dash as a separator.",
+    "note": "Owned relay SPA asks copy. Same as relay.asks.card.proof_not_counted with the honest reason: the computer cannot safely verify a phone approval because its key is only a readable file (operator_key_file_only). Plain words, no key-file jargon."
+  },
+  "relay.asks.card.proof_not_counted_no_key": {
+    "role": "outcome sentence when the computer has no operator key",
+    "tone": "Sentence case (capital first letter). Final full stops; no em or en dash as a separator.",
+    "note": "Owned relay SPA asks copy. Same as relay.asks.card.proof_not_counted with the honest reason: the computer has no operator key (no_operator_key), so it is not set up to verify a phone approval."
+  },
+  "relay.asks.card.proof_not_counted_not_running": {
+    "role": "outcome sentence when the conversation was not running to verify the answer",
+    "tone": "Sentence case (capital first letter). Final full stops; no em or en dash as a separator.",
+    "note": "Owned relay SPA asks copy. Same as relay.asks.card.proof_not_counted with the honest reason: the conversation could not be woken to verify the signed answer (session_not_running)."
   }
 }

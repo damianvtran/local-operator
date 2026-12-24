@@ -65,12 +65,14 @@ import { clearAskDraft, messageRuntime, retainProjectionStream, useAskDraft, use
 import type { AskDraft } from "../store";
 import type { AskQuestion, CommandOp, PendingAsk } from "../types";
 import {
+	answerProofCopy,
 	askProofForecast,
 	deliverAskAnswer,
 	readAskPairingState,
 	signAskAnswer,
 	type AskAnswerOutcome,
 	type AskAnswerImage,
+	type AnswerProofCopy,
 	type AskPairingState,
 } from "../lib/ask-answer-proof";
 import { useLargeText } from "../lib/large-text";
@@ -95,11 +97,22 @@ const DISMISS_COPY = {
 
 const DISMISS_REASONS = ["moot", "answered_in_chat"] as const;
 
-/** The plain sentence for a sent answer that did not count. One honest generic
-    line in every locale keeps the shipped bundle small; the reply's internal
-    reason tokens stay internal. */
-export function answerOutcomeText(): string {
-	return messageRuntime.t("relay.asks.card.proof_not_counted");
+/** The outcome sentence for each honest, actionable reason the answer did not
+    count. Spelled out (never built from the token) so the static key check
+    and the generated key union both see every key. */
+const PROOF_OUTCOME_KEYS = {
+	unpaired: "relay.asks.card.proof_not_counted_unpaired",
+	file_only: "relay.asks.card.proof_not_counted_file_only",
+	no_key: "relay.asks.card.proof_not_counted_no_key",
+	not_running: "relay.asks.card.proof_not_counted_not_running",
+	not_counted: "relay.asks.card.proof_not_counted",
+} as const satisfies Record<AnswerProofCopy, string>;
+
+/** The plain sentence for a sent answer that did not count: reason-specific
+    where the reason is honest and useful, the generic sentence otherwise. The
+    reply's internal reason tokens stay internal. */
+export function answerOutcomeText(reason: string): string {
+	return messageRuntime.t(PROOF_OUTCOME_KEYS[answerProofCopy(reason)]);
 }
 
 /** The one line a queued ask's own state is stated in, for the open card and
@@ -794,7 +807,13 @@ export function AskCard({
 	   forecast can only be wrong in the conservative direction (a revoked phone
 	   is not described by it); the reply is what actually happened. */
 	const capabilities = useCapabilities();
-	const projection = useProjection(sessionId).projection;
+	const projectionSlot = useProjection(sessionId);
+	const projection = projectionSlot.projection;
+	/* A retained stream starts null/disconnected until its first snapshot. Treat
+	   that as unknown rather than "no ask_proof": otherwise the sheet flashes the
+	   "won't count" notice before the row's real projection lands. Sending inside
+	   that brief window still falls back to the plain send, honestly reported. */
+	const projectionPending = projection === null && !projectionSlot.connected;
 	/* THE CROSS-CONVERSATION SHEET HAS NO SESSION SCREEN TO RETAIN ITS STREAM:
 	   without this the ask card there read an empty projection and every answer
 	   went plain. Retaining is refcounted, so a card that opts in shares a stream
@@ -1111,31 +1130,6 @@ export function AskCard({
 
 	const body = (
 		<>
-			{/* THE ANSWER THAT WILL NOT COUNT, SAID BEFORE THE PERSON ANSWERS.
-			    Shown only when a signature would not count here (no proof
-			    capability, older runtime, `counts: false`, or this phone not
-			    paired), and the same words the native app uses. It sits at the TOP
-			    of the card, above the state line and question, so it is visible
-			    before answering at 320 px and 200% text without growing the pinned
-			    control bar; the buttons name it through aria-describedby so a screen
-			    reader hears the full sentence with the control it qualifies. Once an
-			    outcome exists only the after-send sentence is shown. */}
-			{offered && !terminal && !lapsed && !outcome && !proofMode.counts ? (
-				<p id={noticeId} data-testid="ask-approval-notice" className="text-meta text-ink-dim">
-					{largeText || keyboardUp ? (
-						<>
-							<span aria-hidden="true">
-								{messageRuntime.t("relay.asks.card.approval_notice_short")}
-							</span>
-							<span className="sr-only">
-								{messageRuntime.t("relay.asks.card.approval_notice")}
-							</span>
-						</>
-					) : (
-						messageRuntime.t("relay.asks.card.approval_notice")
-					)}
-				</p>
-			) : null}
 			{/* THE STATE LINE STANDS DOWN WHEN THE CARD IS TERMINAL. "Queued — the
 			    agent is continuing; expires in 11 m" beside "this conversation no
 			    longer exists" is the same contradiction §5's preamble forbids — the
@@ -1152,7 +1146,7 @@ export function AskCard({
 			{terminal ? null : lead}
 			{outcome && !outcome.counted ? (
 				<p role="status" data-testid="ask-answer-outcome" className="text-body-sm text-ink-muted">
-					{messageRuntime.t("relay.asks.card.proof_not_counted")}
+					{answerOutcomeText(outcome.reason)}
 				</p>
 			) : null}
 
@@ -1358,7 +1352,15 @@ export function AskCard({
 	const hasBar = !terminal && (offered || (lapsed && dismissible));
 	/* The notice's id when the controls this card draws are the ones it qualifies
 	   (the bar is absent on terminal/settled cards, where no notice renders). */
-	const noticeForControls = !terminal && offered && !outcome && !proofMode.counts ? noticeId : undefined;
+	const noticeForControls =
+		!terminal && offered && !outcome && !proofMode.counts && !projectionPending ? noticeId : undefined;
+	const noticeInHelperRow = noticeForControls !== undefined && !largeText && !keyboardUp;
+	const noticeCopy = (
+		<>
+			<span aria-hidden="true">{messageRuntime.t("relay.asks.card.approval_notice_short")}</span>
+			<span className="sr-only">{messageRuntime.t("relay.asks.card.approval_notice")}</span>
+		</>
+	);
 	const unfilled = open_questions.filter((question) => !filled(String(question.id)));
 	/* WHY SEND IS GREY, said in words (the native panel's rule): a disabled button
 	   alone gives the reader no reason. Only while the form is incomplete and
@@ -1463,6 +1465,18 @@ export function AskCard({
 				</div>
 			) : (
 				<>
+					{/* THE ANSWER THAT WILL NOT COUNT, SAID BEFORE THE PERSON ANSWERS.
+					    In the pinned bar: at normal text it replaces the helper-line copy
+					    (sharing the row with Dismiss so the bar does not grow and push the
+					    options under it); at large text/keyboard-up it sits above Send,
+					    where its short form fits the visible bar and stays clear of the bar
+					    edge. The full sentence stays in the DOM for screen readers and is
+					    named by Send/Decline through aria-describedby. */}
+					{noticeForControls !== undefined && !noticeInHelperRow ? (
+						<p id={noticeId} data-testid="ask-approval-notice" className="-mx-2 text-start text-meta text-ink-dim">
+							{noticeCopy}
+						</p>
+					) : null}
 					{/* THE COLD ANSWER'S CLOCK, STATED (design round 1, D1 = UX U1). A cold
 					    answer is an engage plus a dial plus an ack in ONE call — ~30 s
 					    measured, against the 1–3 s a warm answer pays — and until this line
@@ -1506,7 +1520,7 @@ export function AskCard({
 								   accent that reads as live-but-pale. In flight it keeps the accent
 								   and dims, so the pressed label still says what was chosen. */
 								busy === "respond"
-									? "bg-accent text-on-accent opacity-50"
+									? "bg-sunken text-ink-muted"
 									: "bg-accent text-on-accent active:bg-accent-active disabled:bg-sunken disabled:text-ink-muted",
 							)}
 						>
@@ -1531,13 +1545,28 @@ export function AskCard({
 					    (R5, §15's amended D6; it asks WHY first, hence the ellipsis). It
 					    steps aside while the on-screen keyboard is up, which is when the
 					    question needs the room. */}
-					{progressLine || (reason_needed && !keyboardUp) ? (
+					{progressLine || (reason_needed && !keyboardUp) || noticeInHelperRow ? (
 						<div className="flex flex-wrap items-center gap-x-3">
-							{/* `flex-auto` sizes the sentence to its own one-line width, so the
-							    link shares its row when both fit and wraps onto a row of its
-							    own, start-aligned, when the sentence would need two lines (a
-							    narrow phone or large text), never truncating either. */}
-							<p className="min-w-0 flex-auto text-start text-meta text-ink-dim">{progressLine}</p>
+							{/* The helper line shares this row with Dismiss when both fit; when
+							    the approval notice is up it takes the visible helper slot and
+							    the progress sentence stays available to screen readers. */}
+							{noticeInHelperRow ? (
+								<p
+									id={noticeId}
+									data-testid="ask-approval-notice"
+									className="min-w-0 flex-1 text-start text-meta text-ink-dim"
+								>
+									{noticeCopy}
+								</p>
+							) : null}
+							<p
+								className={cn(
+									"min-w-0 flex-auto text-start text-meta text-ink-dim",
+									noticeInHelperRow && "sr-only",
+								)}
+							>
+								{progressLine}
+							</p>
 							{reason_needed && !keyboardUp ? (
 								<button
 									ref={dismissLink}
