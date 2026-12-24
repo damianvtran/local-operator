@@ -1646,31 +1646,16 @@ def _frame_victims(
         if after[index] is messages[index]:
             continue
         message = messages[index]
-        # Markers are never candidates (a marker's frames are a snapcompact
-        # archive). Ordinary user-attached images (captured_frame=None) are
-        # NEVER in ``resolved_reclaimable`` and stay 100% protected forever.
-        # A user message carrying a harness-stamped ``CapturedFrame`` (e.g. an
-        # initial desktop kickoff frame) may be reclaimed ONLY when explicitly
-        # superseded by a newer ``CapturedFrame`` on the exact same
-        # ``(producer_scope, stream_id)``.
-        if marker_exists([message]):
+        # User frames and markers are never candidates (see the sweep's
+        # docstring); the marker check is belt-and-braces — markers are
+        # user-role by construction — and keeps a future renderer that moves
+        # them out of that class from letting an archive be corrupted here.
+        # User-role CapturedFrames (e.g. an initial desktop kickoff frame) are
+        # still classified as reclaimable by ``partition_captures`` so
+        # compaction epochs and wire-budget shedding elide them safely.
+        if message.role != "tool" or marker_exists([message]):
             continue
-        if message.role == "user":
-            if resolved_reclaimable is None:
-                continue
-            has_superseded_capture = any(
-                isinstance(block, ImageContent)
-                and block.captured_frame is not None
-                and (index, position) in resolved_reclaimable
-                for position, block in enumerate(message.content)
-            )
-            if not has_superseded_capture:
-                continue
-        elif message.role != "tool":
-            continue
-        elif not _is_prunable(message):
-            continue
-        if _is_pruned(message):
+        if not _is_prunable(message) or _is_pruned(message):
             continue
         if estimate_tokens(message) < MIN_PRUNE_TOKENS:
             continue

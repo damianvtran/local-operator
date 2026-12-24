@@ -917,18 +917,52 @@ def test_pruning_user_captured_frame_reclaimable_only_when_superseded_and_bounds
             content=[TextContent(text="ok"), later_desktop],
         ),
     ]
+    # partition_captures classifies the superseded user CapturedFrame as
+    # reclaimable (for compaction epochs / wire-budget shedding) while keeping
+    # the unstamped user upload protected; in-place stale-frame pruning keeps
+    # user-role messages immutable and reclaims older tool-role frames.
+    partition = pruning.partition_captures(messages)
+    reclaimable_coords = {(c.message_index, c.content_index) for c in partition.reclaimable}
+    assert (0, 1) in reclaimable_coords
+    assert (0, 2) not in reclaimable_coords
+    assert (0, 2) in set(partition.protected)
+
+    # Tool-role unified show_image stream keeps newest SHOW_IMAGE_STREAM_KEEP (2)
+    # frames and reclaims older show_image tool frames in place.
+    show_msgs: list[Message] = [Message.user("inspect pages")]
+    for idx in range(5):
+        show_img = ImageContent(
+            data=img_b64,
+            mime_type="image/png",
+            captured_frame=CapturedFrame(
+                producer_scope="builtin:eval",
+                stream_id="show_image",
+                revision_id=f"tc-{idx}:0",
+            ),
+        )
+        show_msgs.append(
+            Message(
+                id=f"t{idx}",
+                role="tool",
+                tool_call_id=f"tc-{idx}",
+                tool_name="eval",
+                content=[TextContent(text=f"page {idx} " * 20), show_img],
+            )
+        )
     pruned = pruning.prune_stale_frames_in_place(
-        messages,
+        show_msgs,
         now_ms=10_000_000,
         last_activity_ms=0,
         keep_recent_frames=1,
         flush=True,
     )
-    # Initial desktop CapturedFrame on user message is reclaimed; unstamped user upload stays!
-    assert pruned == 1
-    surviving_user_imgs = [b for b in messages[0].content if isinstance(b, ImageContent)]
-    assert len(surviving_user_imgs) == 1
-    assert surviving_user_imgs[0].captured_frame is None
+    assert pruned == 3
+    surviving_show = [
+        idx
+        for idx, msg in enumerate(show_msgs[1:])
+        if any(isinstance(b, ImageContent) for b in msg.content)
+    ]
+    assert surviving_show == [3, 4]
 
 
 @pytest.mark.asyncio
