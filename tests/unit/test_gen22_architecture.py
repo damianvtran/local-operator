@@ -1499,7 +1499,7 @@ async def test_eval_output_caps_and_smart_single_vs_batch_image_scaling(tmp_path
     assert builtin.EVAL_ERROR_OUTPUT_LIMIT_CHARS == 6 * 1024
     assert builtin.TOOL_OUTPUT_LIMIT_CHARS == 8 * 1024
     assert builtin.READ_OUTPUT_LIMIT_CHARS == 8 * 1024
-    assert builtin.READ_RANGE_OUTPUT_LIMIT_CHARS == 8 * 1024
+    assert builtin.READ_RANGE_OUTPUT_LIMIT_CHARS == 16 * 1024
     assert eval_tool.EVAL_IMAGE_DEFAULT_EDGE == 768
     assert eval_tool.EVAL_IMAGE_BATCH_DEFAULT_EDGE == 640
     assert eval_tool.EVAL_IMAGE_TALL_DOC_EDGE == 1280

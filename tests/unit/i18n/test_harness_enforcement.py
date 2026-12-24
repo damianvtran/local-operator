@@ -16,7 +16,9 @@ REPO = Path(__file__).resolve().parents[3]
 PATHS = {
     # 2 -> 4: #5735 added two model-facing prompt pragmas (the MCP schema-error
     # nudge and its return), so the pinned count follows the file.
-    "local_operator/harness/loop.py": 4,
+    # 4 -> 9: #5776 added five model-facing prompt pragmas (sequential-probe
+    # batch nudge, soft/hard wait-loop breakers, and 50%/80% wall-cap checkpoints).
+    "local_operator/harness/loop.py": 9,
     # 14 -> 15: the failover sentence in `Incident.render` is the same
     # model-facing incident block as its siblings, so it carries the same
     # pragma rather than an extracted string.

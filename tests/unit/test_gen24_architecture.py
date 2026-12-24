@@ -934,8 +934,8 @@ def test_pruning_user_captured_frame_reclaimable_only_when_superseded_and_bounds
 @pytest.mark.asyncio
 async def test_output_read_diet_and_third_page_ranged_read_hint(tmp_path: Path) -> None:
     assert builtin.EVAL_OUTPUT_LIMIT_CHARS == 4 * 1024
-    assert builtin.READ_RANGE_OUTPUT_LIMIT_CHARS == 8 * 1024
-    assert builtin.READ_IMAGE_MAX_EDGE == 768
+    assert builtin.READ_RANGE_OUTPUT_LIMIT_CHARS == 16 * 1024
+    assert eval_tool.EVAL_IMAGE_DEFAULT_EDGE == 768
     assert DUPLICATE_READ_TEXT_MAX_AGE_ASSISTANT_TURNS == 16
 
     # Priority truncation preserves FAIL:/UNCHECKED:/PASS: on regular eval too.

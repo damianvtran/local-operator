@@ -169,6 +169,7 @@ from local_operator.i18n.keys import wire_sessions_files as _wsf
 from local_operator.i18n.keys import wire_sessions_remote_stop as _wrs
 from local_operator.i18n.text import tr
 from local_operator.imaging import (
+    IMAGE_INGEST_MAX_EDGE,
     IMAGE_JPEG_QUALITY,
     IMAGE_MAX_BYTES,
     IMAGE_MAX_PIXELS,
@@ -560,7 +561,7 @@ READ_IMAGE_LIMIT_BYTES = 16 * 1024 * 1024
 #: for both. Re-exported under the historical names because they are part of
 #: this module's tested surface.
 READ_IMAGE_MAX_PIXELS = IMAGE_MAX_PIXELS
-READ_IMAGE_MAX_EDGE = 768
+READ_IMAGE_MAX_EDGE = IMAGE_INGEST_MAX_EDGE
 READ_IMAGE_MAX_BYTES = IMAGE_MAX_BYTES
 READ_IMAGE_JPEG_QUALITY = IMAGE_JPEG_QUALITY
 #: Maximum lines read renders; larger files show the head plus a footer
@@ -576,7 +577,7 @@ READ_OUTPUT_LIMIT_CHARS = TOOL_OUTPUT_LIMIT_CHARS
 #: Char budget for a ``read`` WITH an explicit ``range`` (8 KiB). Halves
 #: standing per-turn replay bloat from multi-page dump pagination while fitting
 #: comfortably inside ``READ_REPLAY_BOUND_CHARS``.
-READ_RANGE_OUTPUT_LIMIT_CHARS = 8 * 1024
+READ_RANGE_OUTPUT_LIMIT_CHARS = 16 * 1024
 
 #: Char budget for an internal-URL read (``skill://``, ``guide://``, ``mcp://``)
 #: before it is shaped into a map. DELIBERATELY 16 KiB rather than
@@ -4146,8 +4147,9 @@ class BashParams(BaseModel):
     memory_mb: float | None = Field(
         default=None,
         description=(
-            "Process-group RAM cap (MB). Omit=default; 0=off; positive applies "
-            "when bash.memory.enabled=true. Kills group on breach."
+            "Process-group RAM ceiling in MB. Omit for configured budget; "
+            "0 disables this call's limit; Positive overrides the budget only "
+            "when bash.memory.enabled=true. Exceeding the limit kills the group."
         ),
     )
     # Highlights pin (``supplements.pins``): files to show under the final answer. Read by
@@ -13012,7 +13014,7 @@ async def _read_path(
                     display=display_path,
                     limit=READ_RANGE_OUTPUT_LIMIT_CHARS,
                 )
-            if context is not None:
+            if context is not None and rendered.count("\n") >= 9:
                 ranged_counts = getattr(context, "ranged_read_counts", None)
                 if isinstance(ranged_counts, dict):
                     canon_key = str(path)

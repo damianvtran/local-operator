@@ -3772,6 +3772,23 @@ def build_unified_warm_verifier_prompt(
     return "\n\n".join(parts)
 
 
+def build_unified_turn_limit_wrap_prompt() -> str:
+    """Model-facing nudge emitted when the warm verifier exhausts its inspection turns."""
+    return (  # i18n: ignore model-facing prompt
+        "Inspection turn limit reached. Stop calling tools and emit ONLY "
+        "your final JSON verdict object now."
+    )
+
+
+def build_unified_invalid_verdict_nudge(parse_err: str | None) -> str:
+    """Model-facing retry nudge when the warm verifier emits unparseable verdict text."""
+    return (  # i18n: ignore model-facing prompt
+        f"Invalid verdict format ({parse_err}). Return ONLY a valid JSON "
+        'object matching {"verdict": "PASS" | "FAIL", "summary": "...", '
+        '"passing_checks": [...], "defects": [...]}.'
+    )
+
+
 def build_warm_delta_recheck_prompt(
     *,
     verify_dir: Path,

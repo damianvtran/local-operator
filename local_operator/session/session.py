@@ -52691,7 +52691,9 @@ class Session:
             H1Verdict,
             UnifiedValidationResult,
             _WarmVerifierToolRouter,
+            build_unified_invalid_verdict_nudge,
             build_unified_outcome_from_validation,
+            build_unified_turn_limit_wrap_prompt,
             build_unified_warm_verifier_prompt,
             build_warm_delta_recheck_prompt,
             create_contract_dir,
@@ -52951,12 +52953,7 @@ class Session:
                         fork_turns.append(tool_msg)
 
                     if inspection_turns_remaining == 0 or next_is_last_request:
-                        wrap_msg = Message.user(
-                            (  # i18n: ignore model-facing prompt
-                                "Inspection turn limit reached. Stop calling tools and emit ONLY "
-                                "your final JSON verdict object now."
-                            )
-                        )
+                        wrap_msg = Message.user(build_unified_turn_limit_wrap_prompt())
                         wrap_msg._ephemeral = True
                         fork_turns.append(wrap_msg)
                     continue
@@ -52968,13 +52965,7 @@ class Session:
                         retry_used = True
                         assistant_msg._ephemeral = True
                         fork_turns.append(assistant_msg)
-                        nudge = Message.user(
-                            (  # i18n: ignore model-facing prompt
-                                f"Invalid verdict format ({parse_err}). Return ONLY a valid JSON "
-                                'object matching {"verdict": "PASS" | "FAIL", "summary": "...", '
-                                '"passing_checks": [...], "defects": [...]}.'
-                            )
-                        )
+                        nudge = Message.user(build_unified_invalid_verdict_nudge(parse_err))
                         nudge._ephemeral = True
                         fork_turns.append(nudge)
                         continue
