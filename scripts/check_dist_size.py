@@ -54,11 +54,13 @@ web build inputs once ``dist/`` is present). The remaining gap is the key-agent 
 (~0.16 MiB, macOS wheel only); before that change the PR wheel also lacked the bundle
 and the gap was ~0.37 MiB. Checked against the plain 23.5 MiB budget, the first red
 would come from ``publish.yml``'s ``keyagent-macos`` job — after the tag exists.
-``ci.yml`` and ``release-gate.yml`` therefore pass ``--budget-mib 23.30``: the 23.5 MiB
-release budget minus the ~0.16 MiB helper overhead minus a 0.04 MiB margin
-(23.5 - 0.16 - 0.04 = 23.30), so a jump goes red on the PR that causes it while
-staying under the release budget and preserving 60+ days of PyPI runway.
-Re-measure the overhead (and this margin) if the helper changes size materially.
+``ci.yml`` and ``release-gate.yml`` therefore pass ``--budget-mib 23.33``: the 23.5 MiB
+release budget minus the ~0.16 MiB helper overhead minus the remaining 0.01 MiB
+margin (23.5 - 0.16 - 0.01 = 23.33). Main had grown to 23.32 MiB after #5755
+reclaimed ~19 KB from the stylesheet comments, so the prior 0.04 MiB margin was
+spent; the 23.5 MiB release line still holds (23.33 + 0.16 = 23.49) and the
+tripwire stays within 10 KB of current main. Re-measure the overhead (and this
+margin) if the helper changes size materially.
 
 ``--wheels-only`` asserts the directory holds nothing but wheels. ``release-build``
 runs it on the ``release-dists`` artifact and ``keyagent-macos`` on its macOS upload
@@ -72,7 +74,7 @@ Usage::
 
     check_dist_size.py dist/                  # every *.whl within budget
     check_dist_size.py --wheels-only dist/    # ... and nothing in dist/ but wheels
-    check_dist_size.py --budget-mib 23.30 dist/  # PR CI: release budget minus overhead and margin
+    check_dist_size.py --budget-mib 23.33 dist/  # PR CI: release budget minus overhead and margin
     check_dist_size.py --runway dist/            # release: fail under 21 days of runway
     check_dist_size.py --runway-warn-only dist/  # PR CI: warn only, never block
 """

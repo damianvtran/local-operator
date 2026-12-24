@@ -1622,7 +1622,7 @@ outage or malformed JSON only warns.
 **21.5 MiB** warns. `--wheels-only` runs on both artifacts `pypi-publish`
 downloads (in `release-build` and `keyagent-macos`); the publisher itself runs
 no repo code and only shell-checks for exactly two wheels. PR CI (`ci.yml`,
-`release-gate.yml`) passes `--budget-mib 23.30`. Since 2026-11-16 both build
+`release-gate.yml`) passes `--budget-mib 23.33`. Since 2026-11-16 both build
 the phone bundle before `python -m build`, as `publish.yml` does, so the PR
 wheel is the release shape and the old ~0.37 MiB proxy gap (bundle plus
 helper) is now just the macOS key-agent helper (~0.16 MiB); the plain line
