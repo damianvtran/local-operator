@@ -11004,6 +11004,15 @@ class DesktopSessions:
             tuple[Any, ...],
             tuple[int, asyncio.AbstractEventLoop, asyncio.Task[SessionPage]],
         ] = {}
+        #: In-flight read-only ``search()`` coalescing, keyed by the full query
+        #: parameters. A search is not fenced by an output mutation epoch of
+        #: its own, so it joins a flight only while that flight started at the
+        #: current ``_list_mutation_epoch``: a write during the scan must not
+        #: hand pre-write hits to a caller that arrived after the write.
+        self._inflight_searches: dict[
+            tuple[Any, ...],
+            tuple[int, asyncio.AbstractEventLoop, asyncio.Task[list[dict[str, Any]]]],
+        ] = {}
         #: Session ids with at least one caller inside the HANDOUT window — from
         #: the moment this pool resolves a bridge for them to the moment that
         #: caller's first ``acquire()`` returns. Eviction skips a session in this
@@ -13346,7 +13355,37 @@ class DesktopSessions:
                 )
             return hits
 
-        return await run_interactive(self._executors, rows)
+        # Concurrent identical searches normally arrive from a client retry, a
+        # second surface, or a query re-issued when the list was invalidated.
+        # They are read-only and independent, so share one store walk/index
+        # build/inspect pass; the callers get independent hit lists. Different
+        # parameters (including the limit) never share, and a later write
+        # starts a fresh flight even for the same key.
+        loop = asyncio.get_running_loop()
+        start_epoch = self._list_mutation_epoch
+        search_key = (query, limit, bool(include_archived), bool(include_peers))
+        existing_flight = self._inflight_searches.get(search_key)
+        if existing_flight is not None:
+            flight_epoch, flight_loop, flight_task = existing_flight
+            if flight_epoch == start_epoch and flight_loop is loop and not flight_task.done():
+                return [dict(hit) for hit in await asyncio.shield(flight_task)]
+
+        async def _compute() -> list[dict[str, Any]]:
+            return await run_interactive(self._executors, rows)
+
+        task = loop.create_task(_compute())
+        self._inflight_searches[search_key] = (start_epoch, loop, task)
+
+        def _cleanup(done_task: asyncio.Task[list[dict[str, Any]]]) -> None:
+            current = self._inflight_searches.get(search_key)
+            if current is not None and current[2] is done_task:
+                self._inflight_searches.pop(search_key, None)
+            if not done_task.cancelled():
+                # Consume any unretrieved exception if every waiter cancelled.
+                done_task.exception()
+
+        task.add_done_callback(_cleanup)
+        return [dict(hit) for hit in await asyncio.shield(task)]
 
     def _take_handout(self, session_id: str) -> None:
         """Enter this session's eviction-protected window. Call under the pool lock."""
@@ -14847,6 +14886,12 @@ class DesktopSessions:
             task.cancel()
         if inflight:
             await asyncio.gather(*inflight, return_exceptions=True)
+        searches = [task for _, _, task in self._inflight_searches.values()]
+        self._inflight_searches.clear()
+        for task in searches:
+            task.cancel()
+        if searches:
+            await asyncio.gather(*searches, return_exceptions=True)
         await asyncio.gather(*(bridge.close() for bridge in self.bridges.values()))
         self.bridges.clear()
         retiring = list(self._retiring_bridges.values())
