@@ -672,7 +672,7 @@ def test_v11_batch_template_selection_rules_and_render_guards(
     )
 
     def _env(**kwargs: Any) -> Any:
-        base = dict(
+        base: dict[str, Any] = dict(
             addressed="ambient",
             trust_tier="established",
             continuity="cold_start",
