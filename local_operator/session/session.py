@@ -28828,13 +28828,23 @@ class Session:
         """
         resolver = getattr(self, "_computer_tier_resolver_cache", None)
         if resolver is None:
+            from local_operator.providers.model_fast_tier import LargeTierForkClassifier
             from local_operator.providers.model_tiers import ProviderModelTierResolver
 
             stream_fn = self._stream_fn
+            # The fast tier's classification fork runs on the large (session)
+            # model; a weakref keeps the resolver from a strong cycle with self.
+            session_ref = weakref.ref(self)
+
+            def _large_model(_ref: Any = session_ref) -> Any:
+                session = _ref()
+                return getattr(session, "_model", None) if session is not None else None
+
             resolver = ProviderModelTierResolver(
                 config_dir=self._config_dir,
                 auth_store=getattr(stream_fn, "_auth_store", None),
                 settings_getter=lambda _sf=stream_fn: getattr(_sf, "routing_settings", {}),
+                fast_tier_classifier=LargeTierForkClassifier(stream_fn, _large_model),
             )
             self._computer_tier_resolver_cache = resolver
         return resolver

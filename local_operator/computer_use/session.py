@@ -1466,8 +1466,9 @@ class ComputerSession(Session):
     ) -> None:
         """Execute Lane 1 (System-1 fast reflex on the ``fast`` tier, ``isolated=True``)."""
         try:
-            # Provider-relative fast tier first, legacy mini roster as fallback.
-            candidates = reflex_candidates(tiers)
+            # Fast tier first (metadata-ranked + one-time classified), legacy
+            # mini roster deduped behind it as a backstop.
+            candidates = await self._tier_resolver.resolve_reflex_candidates(tiers)
             if not candidates:
                 return
 

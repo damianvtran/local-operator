@@ -145,6 +145,9 @@ class ModelMetadata:
     speed_tps: float | None = None
     ttft_ms: float | None = None
     tier_hint: str | None = None
+    #: Declared output modalities (``architecture.output_modalities`` / the
+    #: payload ``modalities.output``); ``None`` means the provider stated none.
+    output_modalities: tuple[str, ...] | None = None
 
     @property
     def cost(self) -> float | None:
@@ -197,8 +200,9 @@ class FastTierClassificationRequest:
     models: tuple[ModelMetadata, ...]
 
 
-#: Async fork hook returning ``{model_id: "fast" | "mid" | "large"}``.
-FastTierClassifier = Callable[[FastTierClassificationRequest], Awaitable[Mapping[str, str]]]
+#: Async fork hook returning ``{model_id: "fast" | "mid" | "large"}``, or
+#: ``None`` when the fork could not answer (nothing is cached, so it retries).
+FastTierClassifier = Callable[[FastTierClassificationRequest], Awaitable[Mapping[str, str] | None]]
 
 
 # ---------------------------------------------------------------------------
@@ -290,7 +294,41 @@ def metadata_from_row(provider: str, row: Any) -> ModelMetadata | None:
         speed_tps=_opt_float(_field(row, "speed_tps", "tokens_per_second", "speed")),
         ttft_ms=_opt_float(_field(row, "ttft_ms", "latency_ms")),
         tier_hint=_opt_str(_field(row, "tier_hint", "tier", "model_tier", "service_tier")),
+        output_modalities=_output_modalities(row),
     )
+
+
+def _output_modalities(row: Any) -> tuple[str, ...] | None:
+    """Declared output modalities from a listing row, or ``None`` when unstated."""
+    raw = _field(row, "modalities", "output_modalities")
+    if isinstance(raw, Mapping):
+        raw = raw.get("output")
+    if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence):
+        return None
+    items = tuple(
+        str(item).strip().lower() for item in raw if isinstance(item, str) and item.strip()
+    )
+    return items or None
+
+
+def _is_chat_capable(model: ModelMetadata) -> bool:
+    """Whether this row is a text-output chat model rather than a generator.
+
+    Two metadata signals, both already ingested by :mod:`local_operator.model.discovery`:
+
+    * declared output modalities (``architecture.output_modalities``): when
+      stated and they exclude ``text``, the model produces images/audio/video,
+      not turns;
+    * per-artifact pricing: a stated input price beside a zero output price on
+      a non-free model is a per-image / per-artifact rate (``grok-2-image``),
+      not a token bill — the non-token-billed class
+      :func:`local_operator.model.discovery._bills_in_tokens` guards against.
+    """
+    if model.output_modalities is not None and "text" not in model.output_modalities:
+        return False
+    if not model.free and model.input_price > 0 and model.output_price <= 0:
+        return False
+    return True
 
 
 def normalize_model_metadata(provider: str, rows: Sequence[Any]) -> tuple[ModelMetadata, ...]:
@@ -457,6 +495,7 @@ def catalogue_version(models: Sequence[ModelMetadata]) -> str:
             str(model.ttft_ms),
             str(model.tier_hint),
             model.family or "",
+            ",".join(model.output_modalities or ()),
         )
         digest.update("|".join(parts).encode("utf-8"))
         digest.update(b"\n")
@@ -516,6 +555,11 @@ def rank_fast_tier_candidates(provider: str, models: Sequence[ModelMetadata]) ->
     explicitly_excluded = False
     for model in metas:
         if model.routed:
+            continue
+        if not _is_chat_capable(model):
+            # Image/video/audio generators are never chat-tier candidates, and
+            # the metadata said so explicitly: do not fall back over it.
+            explicitly_excluded = True
             continue
         if model.supports_vision is False or model.supports_tools is False:
             # A stated denial is metadata too: never fall back over it.
@@ -678,6 +722,121 @@ def _order_unclassified(models: Sequence[ModelMetadata]) -> list[ModelMetadata]:
         return (0 if cost is not None else 1, cost if cost is not None else 0.0, model.model_id)
 
     return sorted(models, key=_key)
+
+
+#: System prompt for the default classification fork (one small isolated call).
+_CLASSIFICATION_SYSTEM_PROMPT = (
+    "You label models from one LLM provider's catalogue for a latency-sensitive, "
+    "vision-capable assistant loop. Return ONLY one JSON object mapping every model id "
+    'you were given to exactly one label: "fast" (cheap, low time-to-first-token chat '
+    'model that suits short vision + tool calls), "mid", or "large" (most capable / '
+    "heavy reasoning). No prose, no code fences."
+)
+
+#: Upper bound on the classification fork so a slow large model cannot stall a loop.
+DEFAULT_CLASSIFICATION_TIMEOUT_S: float = 8.0
+
+
+def _classification_prompt(request: FastTierClassificationRequest) -> str:
+    lines = [f"Provider: {request.provider}", "Models:"]
+    for model in request.models:
+        bits = [model.model_id]
+        if model.name:
+            bits.append(f"name={model.name!r}")
+        if model.family:
+            bits.append(f"family={model.family}")
+        if model.context_window:
+            bits.append(f"context={model.context_window}")
+        cost = model.cost
+        if cost is not None:
+            bits.append(f"price_per_mtok_in_plus_out={cost:g}")
+        if model.reasoning_efforts:
+            bits.append(f"efforts={'/'.join(model.reasoning_efforts)}")
+        lines.append("- " + " ".join(bits))
+    return "\n".join(lines)
+
+
+def _parse_json_object(raw: str) -> Mapping[str, str] | None:
+    """Extract the first JSON object from a model reply, tolerating fences/prose."""
+    text = raw.strip()
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        parsed = json.loads(text[start : end + 1])
+    except Exception:  # noqa: BLE001 — a malformed reply is "no answer"
+        return None
+    return parsed if isinstance(parsed, Mapping) else None
+
+
+class LargeTierForkClassifier:
+    """Default fast-tier classification fork: one isolated call on the large model.
+
+    Labels models the metadata heuristics cannot place (no stated vision
+    capability). :func:`fast_tier_candidates` caches the verdict per catalogue
+    version (memory + disk), so the fork runs once when a provider's listing
+    changes and never again until it does. Any failure returns ``None`` so
+    nothing is cached and the next caller retries.
+    """
+
+    def __init__(
+        self,
+        stream_fn: Any,
+        model: Any = None,
+        *,
+        timeout_s: float = DEFAULT_CLASSIFICATION_TIMEOUT_S,
+    ) -> None:
+        self._stream_fn = stream_fn
+        self._model = model
+        self._timeout_s = max(0.5, float(timeout_s))
+
+    def _resolve_model(self) -> Any:
+        candidate = self._model() if callable(self._model) else self._model
+        return candidate
+
+    async def __call__(self, request: FastTierClassificationRequest) -> Mapping[str, str] | None:
+        import asyncio
+        import inspect
+
+        from local_operator.harness.types import AbortSignal, ChatRequest, Message
+
+        model = self._resolve_model()
+        if model is None or not request.models:
+            return None
+        chat = ChatRequest(
+            model=model,
+            system_blocks=[_CLASSIFICATION_SYSTEM_PROMPT],
+            messages=[Message.user(_classification_prompt(request))],
+            tools=[],
+            max_tokens=512,
+            temperature=None,
+            tool_choice="none",
+            isolated=True,
+            purpose="tier_classification",
+        )
+        abort = AbortSignal()
+
+        async def _collect() -> str:
+            stream = self._stream_fn(chat, abort)
+            if inspect.isawaitable(stream):
+                stream = await stream
+            chunks: list[str] = []
+            async for event in stream:
+                if abort.aborted:
+                    break
+                if getattr(event, "type", None) == "error":
+                    return ""
+                delta = getattr(event, "delta", None)
+                if isinstance(delta, str):
+                    chunks.append(delta)
+            return "".join(chunks)
+
+        try:
+            raw = await asyncio.wait_for(_collect(), timeout=self._timeout_s)
+        except Exception:  # noqa: BLE001 — a failed fork degrades to metadata-only
+            logger.debug("large-tier tier classification fork failed", exc_info=True)
+            return None
+        return _parse_json_object(raw)
 
 
 async def fast_tier_candidates(
@@ -858,6 +1017,7 @@ class FastTierResolver:
 
 
 __all__ = [
+    "DEFAULT_CLASSIFICATION_TIMEOUT_S",
     "DEFAULT_METADATA_TTL_S",
     "FAST_TIER_CANDIDATES_PER_PROVIDER",
     "FastTierCandidate",
@@ -867,6 +1027,7 @@ __all__ = [
     "FastTierRanking",
     "FastTierResolver",
     "FastTierSource",
+    "LargeTierForkClassifier",
     "ModelMetadata",
     "catalogue_version",
     "clear_metadata_cache",

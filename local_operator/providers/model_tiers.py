@@ -269,16 +269,29 @@ class ResolvedModelTiers:
 def reflex_candidates(tiers: ResolvedModelTiers) -> tuple[TierTarget, ...]:
     """Ordered reflex-loop candidates for one turn's resolved tiers.
 
-    Prefers the provider-relative ``fast`` tier and fails over through its
-    fallbacks; falls back to the legacy ``mini`` tier when no provider metadata
-    produced a fast tier (and to an empty list when neither exists, which the
-    reflex lane renders as a deterministic HUD ack).
+    The provider-relative ``fast`` tier and its fallbacks come first, then the
+    legacy ``mini`` tier and its fallbacks as a deduped backstop — so a fast
+    tier whose every candidate is benched or failing can never leave the reflex
+    lane with nothing left to try. When no provider metadata produced a fast
+    tier, the legacy cascade alone is returned (and an empty tuple when neither
+    exists, which the reflex lane renders as a deterministic HUD ack).
     """
+    ordered: list[TierTarget] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _add(targets: Sequence[TierTarget]) -> None:
+        for target in targets:
+            key = (target.provider, target.model_id)
+            if key in seen:
+                continue
+            seen.add(key)
+            ordered.append(target)
+
     if tiers.fast is not None:
-        return (tiers.fast, *tiers.fast_fallbacks)
+        _add((tiers.fast, *tiers.fast_fallbacks))
     if tiers.mini is not None:
-        return (tiers.mini, *tiers.mini_fallbacks)
-    return ()
+        _add((tiers.mini, *tiers.mini_fallbacks))
+    return tuple(ordered)
 
 
 def _is_heavy_model(provider: str, model_id: str) -> bool:
@@ -421,6 +434,7 @@ class ProviderModelTierResolver:
         settings_getter: Callable[[], Mapping[str, Any]] | None = None,
         session_id: str | None = None,
         cache_ttl_s: float = DEFAULT_TIER_CACHE_TTL_S,
+        fast_tier_classifier: Any = None,
     ) -> None:
         self._config_dir = config_dir
         self._auth_store = auth_store
@@ -431,6 +445,10 @@ class ProviderModelTierResolver:
             tuple[str, str, str | None, str | None], tuple[float, ResolvedModelTiers]
         ] = {}
         self._local_bench: dict[tuple[str, str], float] = {}
+        #: Async fork hook for fast-tier models the metadata heuristics cannot
+        #: place; default is the large-tier model (wired by ``Session``).
+        self._fast_tier_classifier = fast_tier_classifier
+        self._fast_classification_cache: Any = None
 
     def invalidate(self) -> None:
         """Clear cached tier resolutions so the next call re-probes local state."""
@@ -933,6 +951,124 @@ class ProviderModelTierResolver:
                             providers.append(prov)
         return providers
 
+    def _ordered_fast_providers(self, primary_provider: str) -> list[str]:
+        """Deduplicated provider evaluation order for the fast / mini tiers.
+
+        1. Primary session provider (warm TLS pool + sticky OAuth account)
+        2. User fallback chain providers
+        3. Remaining fast-tier providers in latency preference order
+        """
+        ordered: list[str] = []
+        for prov in (primary_provider, *self._fallback_chain_providers(), *FAST_PROVIDER_ORDER):
+            canonical = _canonical_provider(prov)
+            if (
+                canonical
+                and canonical not in ordered
+                and canonical not in LOCAL_SINGLE_TIER_PROVIDERS
+            ):
+                ordered.append(canonical)
+        return ordered
+
+    def _fast_classification_cache_store(self) -> Any:
+        if self._fast_classification_cache is None:
+            from local_operator.providers.model_fast_tier import FastTierClassificationCache
+
+            path = (
+                self._config_dir / "fast_tier_classifications.json"
+                if self._config_dir is not None
+                else None
+            )
+            self._fast_classification_cache = FastTierClassificationCache(path)
+        return self._fast_classification_cache
+
+    async def resolve_reflex_candidates(self, tiers: ResolvedModelTiers) -> tuple[TierTarget, ...]:
+        """Reflex-loop candidate list: fast tier → classified → legacy mini backstop.
+
+        ``resolve()`` is synchronous and cannot await the classification fork, so
+        the reflex lane builds its candidate list through this async entry point:
+        models the metadata heuristics cannot place (no stated vision capability)
+        are labelled once per catalogue version by the configured classifier —
+        in production the large-tier model's fork — health-filtered, and placed
+        after the metadata-ranked fast tier but before the legacy mini cascade.
+        A fast tier whose every candidate is benched therefore still fails over to
+        the legacy roster rather than leaving the lane with nothing to try.
+        """
+        base = reflex_candidates(tiers)
+        if self._fast_tier_classifier is None:
+            return base
+        classified = await self._classified_fast_targets(tiers)
+        if not classified:
+            return base
+        ordered: list[TierTarget] = []
+        seen: set[tuple[str, str]] = set()
+
+        def _add(target: TierTarget) -> None:
+            key = (target.provider, target.model_id)
+            if key in seen:
+                return
+            seen.add(key)
+            ordered.append(target)
+
+        if tiers.fast is not None:
+            _add(tiers.fast)
+            for target in tiers.fast_fallbacks:
+                _add(target)
+        for target in classified:
+            _add(target)
+        for target in (tiers.mini, *tiers.mini_fallbacks) if tiers.mini is not None else ():
+            _add(target)
+        return tuple(ordered)
+
+    async def _classified_fast_targets(self, tiers: ResolvedModelTiers) -> list[TierTarget]:
+        """Health-filtered candidates from the one-time classification fork."""
+        from local_operator.providers.model_fast_tier import (
+            FAST_TIER_CANDIDATES_PER_PROVIDER,
+            fast_tier_candidates,
+            provider_model_metadata,
+            rank_fast_tier_candidates,
+        )
+
+        primary = _canonical_provider(tiers.large.provider) or tiers.large.provider
+        out: list[TierTarget] = []
+        for provider in self._ordered_fast_providers(primary):
+            if not (self._provider_credentials(provider) or self._has_env_or_secret(provider)):
+                continue
+            models = provider_model_metadata(provider, config_dir=self._config_dir)
+            if not rank_fast_tier_candidates(provider, models).unclassified:
+                continue
+            try:
+                candidates = await fast_tier_candidates(
+                    provider,
+                    models,
+                    classify=self._fast_tier_classifier,
+                    cache=self._fast_classification_cache_store(),
+                )
+            except Exception:  # noqa: BLE001 — classification never breaks the reflex lane
+                logger.debug("fast tier classification failed for %s", provider, exc_info=True)
+                continue
+            source: TierSource = (
+                "same_provider" if provider == primary else "cross_provider_fallback"
+            )
+            added = 0
+            for candidate in candidates:
+                if candidate.source != "classification":
+                    continue
+                usable, _rank = self._candidate_health(provider, candidate.model_id)
+                if not usable:
+                    continue
+                out.append(
+                    TierTarget(
+                        provider=provider,
+                        model_id=candidate.model_id,
+                        reasoning_effort=candidate.reasoning_effort,
+                        source=source,
+                    )
+                )
+                added += 1
+                if added >= FAST_TIER_CANDIDATES_PER_PROVIDER:
+                    break
+        return out
+
     def _resolve_uncached(
         self,
         session_model: ModelSpec,
@@ -959,15 +1095,7 @@ class ProviderModelTierResolver:
         # 1. Primary session provider (warm TLS pool + sticky OAuth account)
         # 2. User fallback chain providers
         # 3. Remaining fast-tier providers in latency preference order
-        ordered_providers: list[str] = []
-        for prov in (primary_provider, *self._fallback_chain_providers(), *FAST_PROVIDER_ORDER):
-            canonical = _canonical_provider(prov)
-            if (
-                canonical
-                and canonical not in ordered_providers
-                and canonical not in LOCAL_SINGLE_TIER_PROVIDERS
-            ):
-                ordered_providers.append(canonical)
+        ordered_providers = self._ordered_fast_providers(primary_provider)
 
         mini_candidates: list[TierTarget] = []
         mid_candidates: list[TierTarget] = []

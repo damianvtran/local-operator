@@ -17,11 +17,13 @@ from local_operator.providers.model_fast_tier import (
     FastTierClassificationCache,
     FastTierClassificationRequest,
     FastTierResolver,
+    LargeTierForkClassifier,
     ModelMetadata,
     catalogue_version,
     clear_metadata_cache,
     derive_model_family,
     fast_tier_candidates,
+    metadata_from_row,
     rank_fast_tier_candidates,
 )
 from local_operator.providers.model_tiers import (
@@ -112,6 +114,59 @@ def test_filters_models_without_vision_or_tools() -> None:
     ranking = rank_fast_tier_candidates("acme", models)
     assert [c.model_id for c in ranking.candidates] == ["acme-ok"]
     assert [m.model_id for m in ranking.unclassified] == ["acme-unknown"]
+
+
+def test_generation_models_never_rank_as_fast_chat_tier() -> None:
+    """xai-shaped catalogue: image generators are cheap but are not chat models."""
+    models = [
+        _meta("xai", "grok-4.5", input_price=2.0, output_price=6.0),
+        _meta("xai", "grok-4.3", input_price=1.25, output_price=2.5),
+        # Per-image pricing: input leg stated, output leg zero, not free.
+        _meta("xai", "grok-2-image", input_price=0.07, output_price=0.0),
+        _meta("xai", "grok-2-image-1212", input_price=0.07, output_price=0.0),
+        _meta("xai", "grok-2-image-latest", input_price=0.07, output_price=0.0),
+        # Declared non-text output modality, even with zero token price.
+        _meta(
+            "xai",
+            "grok-video-1",
+            input_price=0.0,
+            output_price=0.0,
+            free=True,
+            output_modalities=("video",),
+        ),
+    ]
+    ranking = rank_fast_tier_candidates("xai", models)
+    assert [c.model_id for c in ranking.candidates] == ["grok-4.3", "grok-4.5"]
+    assert ranking.unclassified == ()
+
+    # Output modalities round-trip from a listing row (architecture.output_modalities).
+    audio = metadata_from_row(
+        "xai",
+        {
+            "id": "lyria-3-pro-preview",
+            "input_price": 0.08,
+            "output_price": 0.08,
+            "modalities": {"input": ["text"], "output": ["audio"]},
+            "supports_images": True,
+        },
+    )
+    assert audio is not None and audio.output_modalities == ("audio",)
+    assert rank_fast_tier_candidates("xai", [audio]).candidates == ()
+
+    text_out = metadata_from_row(
+        "xai",
+        {
+            "id": "grok-chat",
+            "input_price": 1.0,
+            "output_price": 2.0,
+            "modalities": {"output": ["text"]},
+            "supports_images": True,
+        },
+    )
+    assert text_out is not None and text_out.output_modalities == ("text",)
+    assert [c.model_id for c in rank_fast_tier_candidates("xai", [text_out]).candidates] == [
+        "grok-chat"
+    ]
 
 
 def test_fast_reasoning_effort_picks_lowest_ladder_rung() -> None:
@@ -356,7 +411,12 @@ def test_reflex_candidates_prefers_fast_tier_and_falls_back_to_mini() -> None:
         fast=TierTarget("anthropic", "claude-fast", source="same_provider"),
         fast_fallbacks=(TierTarget("openai", "gpt-fast", source="cross_provider_fallback"),),
     )
-    assert [t.model_id for t in reflex_candidates(with_fast)] == ["claude-fast", "gpt-fast"]
+    assert [t.model_id for t in reflex_candidates(with_fast)] == [
+        "claude-fast",
+        "gpt-fast",
+        # Legacy mini cascade stays behind the fast tier as a deduped backstop.
+        "claude-haiku-4-5-20251001",
+    ]
     assert with_fast.loop_routes() == {
         "large": "anthropic/claude-opus-5-5",
         "mid": None,
@@ -364,6 +424,16 @@ def test_reflex_candidates_prefers_fast_tier_and_falls_back_to_mini() -> None:
         "fast_fallbacks": ["openai/gpt-fast"],
         "fast_source": "metadata",
     }
+
+    # A legacy mini target that is already a fast candidate is never duplicated.
+    overlapping = ResolvedModelTiers(
+        large=large,
+        mid=None,
+        mini=TierTarget("openai", "gpt-fast", source="cross_provider_fallback"),
+        fast=TierTarget("anthropic", "claude-fast", source="same_provider"),
+        fast_fallbacks=(TierTarget("openai", "gpt-fast", source="cross_provider_fallback"),),
+    )
+    assert [t.model_id for t in reflex_candidates(overlapping)] == ["claude-fast", "gpt-fast"]
 
 
 def test_reflex_receipt_surfaces_served_provider_model() -> None:
@@ -400,3 +470,132 @@ def test_reflex_receipt_surfaces_served_provider_model() -> None:
         )
     )
     assert explicit.served_by == "openai/gpt-fast"
+
+
+# ---------------------------------------------------------------------------
+# Classification fork wiring (product candidate builder)
+# ---------------------------------------------------------------------------
+
+
+async def _fake_fork_stream(raw_reply: str) -> Any:
+    """A stream_fn that answers one isolated fork call with ``raw_reply``."""
+
+    async def _stream_fn(request: Any, signal: Any = None) -> Any:
+        from local_operator.harness.types import StreamEndEvent, StreamStartEvent, StreamTextDelta
+
+        yield StreamStartEvent()
+        yield StreamTextDelta(delta=raw_reply)
+        yield StreamEndEvent(stop_reason="stop")
+
+    return _stream_fn
+
+
+@pytest.mark.asyncio()
+async def test_large_tier_fork_classifier_labels_from_model_reply() -> None:
+    stream_fn = await _fake_fork_stream('```json\n{"claude-new": "fast", "claude-x": "large"}\n```')
+    fork = LargeTierForkClassifier(
+        stream_fn, ModelSpec(provider="anthropic", model_id="claude-opus-5-5")
+    )
+    request = FastTierClassificationRequest(
+        provider="anthropic",
+        catalogue_version="v1",
+        models=(_meta("anthropic", "claude-new", supports_vision=None),),
+    )
+    labels = await fork(request)
+    assert labels == {"claude-new": "fast", "claude-x": "large"}
+
+    # A failed fork answers None so nothing is cached and the next turn retries.
+    async def _failing(request: Any, signal: Any = None) -> Any:
+        raise RuntimeError("large model unavailable")
+        yield  # pragma: no cover
+
+    failing = LargeTierForkClassifier(
+        _failing, ModelSpec(provider="anthropic", model_id="claude-opus-5-5")
+    )
+    assert await failing(request) is None
+
+
+@pytest.mark.asyncio()
+async def test_unplaceable_model_classified_by_fork_and_ordered_before_legacy_mini(
+    monkeypatch: pytest.MonkeyPatch, isolated_env: Path
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-anthropic-key")
+    metadata = {
+        "anthropic": (
+            _meta("anthropic", "claude-chat", input_price=0.2, output_price=1.0),
+            _meta(
+                "anthropic",
+                "claude-new",
+                supports_vision=None,
+                input_price=0.05,
+                output_price=0.1,
+            ),
+        ),
+    }
+    monkeypatch.setattr(
+        model_fast_tier,
+        "provider_model_metadata",
+        lambda provider, **kw: metadata.get(_canonical_provider(provider), ()),
+    )
+    calls: list[FastTierClassificationRequest] = []
+
+    async def fork(request: FastTierClassificationRequest) -> Mapping[str, str]:
+        calls.append(request)
+        return {"claude-new": "fast"}
+
+    resolver = ProviderModelTierResolver(config_dir=isolated_env, fast_tier_classifier=fork)
+    tiers = resolver.resolve(ModelSpec(provider="anthropic", model_id="claude-opus-5-5"))
+    assert tiers.fast is not None and tiers.fast.model_id == "claude-chat"
+    # The sync resolution cannot await the fork: the unplaceable model is dropped.
+    assert all(t.model_id != "claude-new" for t in (tiers.fast, *tiers.fast_fallbacks))
+
+    candidates = await resolver.resolve_reflex_candidates(tiers)
+    ids = [(t.provider, t.model_id) for t in candidates]
+    assert ("anthropic", "claude-chat") in ids
+    assert ("anthropic", "claude-new") in ids
+    # Metadata-ranked fast, then the classified model, then the legacy mini backstop.
+    assert ids.index(("anthropic", "claude-chat")) < ids.index(("anthropic", "claude-new"))
+    legacy_mini = tiers.mini.model_id if tiers.mini is not None else None
+    assert legacy_mini is not None
+    assert ids.index(("anthropic", "claude-new")) < ids.index(("anthropic", legacy_mini))
+    assert len(calls) == 1
+    assert [m.model_id for m in calls[0].models] == ["claude-new"]
+
+    # Cached per catalogue version: repeated turns never re-fork.
+    await resolver.resolve_reflex_candidates(tiers)
+    assert len(calls) == 1
+
+    # Disk cache: a fresh resolver over the same config dir reuses the verdict.
+    second_calls: list[FastTierClassificationRequest] = []
+
+    async def fork_again(request: FastTierClassificationRequest) -> Mapping[str, str]:
+        second_calls.append(request)
+        return {"claude-new": "fast"}
+
+    fresh = ProviderModelTierResolver(config_dir=isolated_env, fast_tier_classifier=fork_again)
+    fresh_tiers = fresh.resolve(ModelSpec(provider="anthropic", model_id="claude-opus-5-5"))
+    fresh_ids = [t.model_id for t in await fresh.resolve_reflex_candidates(fresh_tiers)]
+    assert "claude-new" in fresh_ids
+    assert second_calls == []
+
+    # A listing change (new catalogue version) asks the fork again.
+    changed = {
+        "anthropic": (
+            *metadata["anthropic"],
+            _meta(
+                "anthropic",
+                "claude-newer",
+                supports_vision=None,
+                input_price=0.02,
+                output_price=0.04,
+            ),
+        )
+    }
+    monkeypatch.setattr(
+        model_fast_tier,
+        "provider_model_metadata",
+        lambda provider, **kw: changed.get(_canonical_provider(provider), ()),
+    )
+    tiers_changed = fresh.resolve(ModelSpec(provider="anthropic", model_id="claude-opus-5-5"))
+    await fresh.resolve_reflex_candidates(tiers_changed)
+    assert len(second_calls) == 1
