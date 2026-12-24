@@ -8,7 +8,7 @@ description: Install, configure, list, troubleshoot, and remove Model Context Pr
 
 For first-time setup of the curated Gmail / Google Workspace or Outlook / Microsoft 365 plugins, start with `guide://plugins`. They run in-process and use a separate account consent flow; do not add a third-party MCP server just to connect one of these accounts.
 
-If you are the author of a plugin or MCP server that wants rich views for its own tool results, read `guide://plugin-ui` for the `ui_views` (`lo.ui/v1`) and `ui://` MCP Apps schema.
+If you are the author of a plugin or MCP server that wants rich views for its own tool results, see `docs/plugin-ui.md` in the local-operator repository for the `ui_views` (`lo.ui/v1`) and `ui://` MCP Apps schema.
 
 Use Local Operator's MCP commands instead of editing merged configuration unless a server needs options the CLI does not expose.
 
