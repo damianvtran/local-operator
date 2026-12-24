@@ -3521,24 +3521,56 @@ def _is_scratch_candidate_excluded(path: Path) -> bool:
     return False
 
 
+_SCRATCH_REPAIRED_DIR_NAMES: frozenset[str] = frozenset(
+    {
+        "restored",
+        "repaired",
+        "fixed",
+        "final",
+        "published",
+        "output",
+        "clean",
+        "updated",
+    }
+)
+
+
 def _scratch_match_kind(
     scratch_file: Path,
     target_file: Path,
     *,
     targets_with_same_ext: int,
+    scratchpad_root: Path | None = None,
 ) -> Literal["none", "bare_name", "explicit_repair"]:
     """Classify how ``scratch_file`` corresponds to ``target_file``.
 
     Separating explicit repair/final markers from bare identical filenames lets
     :func:`check_uncommitted_scratchpad_deliverables` ignore intermediate
     scratch copies written alongside an already-updated workspace deliverable
-    while still catching genuinely stranded repairs.
+    while still catching genuinely stranded repairs (including bare-named
+    files placed inside repair-named subdirectories such as ``restored/``,
+    ``fixed/``, ``repaired/``, or ``final/`` under ``scratchpad_root``).
     """
     s_ext = scratch_file.suffix.lower()
     t_ext = target_file.suffix.lower()
     if not s_ext or s_ext != t_ext or s_ext not in _DELIVERABLE_EXTENSIONS:
         return "none"
     if scratch_file.name.lower() == target_file.name.lower():
+        rel_parents: tuple[str, ...] = ()
+        if scratchpad_root is not None:
+            try:
+                rel_parents = scratch_file.relative_to(scratchpad_root).parts[:-1]
+            except ValueError:
+                try:
+                    rel_parents = (
+                        Path(os.path.realpath(str(scratch_file)))
+                        .relative_to(Path(os.path.realpath(str(scratchpad_root))))
+                        .parts[:-1]
+                    )
+                except (ValueError, OSError):
+                    rel_parents = ()
+        if any(part.lower() in _SCRATCH_REPAIRED_DIR_NAMES for part in rel_parents):
+            return "explicit_repair"
         return "bare_name"
     s_stem = scratch_file.stem.lower()
     t_stem = target_file.stem.lower()
@@ -3558,18 +3590,20 @@ def _scratch_matches_target(
     target_file: Path,
     *,
     targets_with_same_ext: int,
+    scratchpad_root: Path | None = None,
 ) -> bool:
     return (
         _scratch_match_kind(
             scratch_file,
             target_file,
             targets_with_same_ext=targets_with_same_ext,
+            scratchpad_root=scratchpad_root,
         )
         != "none"
     )
 
 
-def check_uncommitted_scratchpad_deliverables(
+def find_staged_scratchpad_pairs(
     scratchpad_dir: Path | str | None,
     target_paths: Sequence[Path],
     *,
@@ -3578,9 +3612,15 @@ def check_uncommitted_scratchpad_deliverables(
     baseline_stats: Mapping[str, tuple[int, int]] | None = None,
     cwd: Path | str | None = None,
     has_guardrail_block: bool = False,
-) -> list[IntegrityFinding]:
-    """Detect finished repaired deliverables stranded in scratchpad without being
-    copied over their workspace target (strict 0%-FP conjunction, < 2 ms)."""
+    repair_gate_start_ns: int = 0,
+) -> list[tuple[Path, Path]]:
+    """Return ``(scratch_path, target_path)`` pairs for newer staged deliverables.
+
+    Shared by :func:`check_uncommitted_scratchpad_deliverables` and the
+    session-level Publish-Now / save-commit grace checks so both inspect the
+    exact same staging rules (repair-named subdirectories, post-gate bare-name
+    staging, strict mtime ordering, and differing SHA-256 bytes).
+    """
     if not scratchpad_dir or not target_paths:
         return []
     if final_text and _INTENTIONALLY_SEPARATE_SCRATCH_RE.search(final_text) is not None:
@@ -3692,7 +3732,7 @@ def check_uncommitted_scratchpad_deliverables(
 
     # Sort newest scratch candidates first so each target matches its latest fix.
     scratch_files.sort(key=lambda item: item[1].st_mtime_ns, reverse=True)
-    findings: list[IntegrityFinding] = []
+    pairs: list[tuple[Path, Path]] = []
     flagged_targets: set[str] = set()
     for s_path, st_s in scratch_files:
         for t_path, t_real_str, st_t in valid_targets:
@@ -3703,14 +3743,22 @@ def check_uncommitted_scratchpad_deliverables(
                 s_path,
                 t_path,
                 targets_with_same_ext=ext_counts[t_path.suffix.lower()],
+                scratchpad_root=pad,
             )
             if match_kind == "none":
                 continue
+            post_repair_gate_staged = (
+                repair_gate_start_ns > 0
+                and st_s.st_mtime_ns >= repair_gate_start_ns
+                and st_t.st_mtime_ns < repair_gate_start_ns
+            )
             if match_kind == "bare_name":
                 # A bare filename match (e.g. scratchpad/predictions.csv) is often
                 # an intermediate copy written after the workspace target was already
                 # updated this turn. Only flag bare-name matches when the target is
-                # still untouched since turn baseline or a guardrail blocked a write.
+                # untouched since turn baseline, untouched since an active repair
+                # gate started (with a newer post-gate scratch copy), or a guardrail
+                # blocked a write.
                 baseline_entry = baseline_stat_by_real.get(t_real_str)
                 if baseline_entry is not None:
                     target_untouched_since_baseline = baseline_entry == (
@@ -3721,33 +3769,71 @@ def check_uncommitted_scratchpad_deliverables(
                     target_untouched_since_baseline = st_t.st_mtime_ns < turn_start_ns
                 else:
                     target_untouched_since_baseline = True
-                if not (target_untouched_since_baseline or has_guardrail_block):
+                if not (
+                    target_untouched_since_baseline
+                    or post_repair_gate_staged
+                    or has_guardrail_block
+                ):
                     continue
-            # Strictly >= 1s newer than target AND different SHA-256 bytes.
-            if st_s.st_mtime_ns <= st_t.st_mtime_ns + 1_000_000_000:
+            # Strictly newer than target (1 s margin outside repair-gate boundary)
+            # AND different SHA-256 bytes.
+            if post_repair_gate_staged:
+                if st_s.st_mtime_ns <= st_t.st_mtime_ns:
+                    continue
+            elif st_s.st_mtime_ns <= st_t.st_mtime_ns + 1_000_000_000:
                 continue
             s_hash = _sha256_bounded(s_path)
             t_hash = _sha256_bounded(t_path)
             if not s_hash or not t_hash or s_hash == t_hash:
                 continue
             flagged_targets.add(t_key)
-            findings.append(
-                IntegrityFinding(
-                    code="UNCOMMITTED_SCRATCHPAD_DELIVERABLE",
-                    severity="error",
-                    path=t_key,
-                    location=s_path.name,
-                    message=(
-                        f"A newer repaired deliverable '{s_path.name}' sits in scratchpad "
-                        f"with different contents than target '{t_path.name}'."
-                    ),
-                    remediation_hint=(
-                        f"Copy/move the finalized scratchpad file {s_path} into place over "
-                        f"{t_path}, then re-verify {t_path}."
-                    ),
-                    blocking=True,
-                )
+            pairs.append((s_path, t_path))
+    return pairs
+
+
+def check_uncommitted_scratchpad_deliverables(
+    scratchpad_dir: Path | str | None,
+    target_paths: Sequence[Path],
+    *,
+    turn_start_ns: int,
+    final_text: str = "",
+    baseline_stats: Mapping[str, tuple[int, int]] | None = None,
+    cwd: Path | str | None = None,
+    has_guardrail_block: bool = False,
+    repair_gate_start_ns: int = 0,
+) -> list[IntegrityFinding]:
+    """Detect finished repaired deliverables stranded in scratchpad without being
+    copied over their workspace target (strict 0%-FP conjunction, < 2 ms)."""
+    pairs = find_staged_scratchpad_pairs(
+        scratchpad_dir,
+        target_paths,
+        turn_start_ns=turn_start_ns,
+        final_text=final_text,
+        baseline_stats=baseline_stats,
+        cwd=cwd,
+        has_guardrail_block=has_guardrail_block,
+        repair_gate_start_ns=repair_gate_start_ns,
+    )
+    findings: list[IntegrityFinding] = []
+    for s_path, t_path in pairs:
+        t_key = str(t_path)
+        findings.append(
+            IntegrityFinding(
+                code="UNCOMMITTED_SCRATCHPAD_DELIVERABLE",
+                severity="error",
+                path=t_key,
+                location=s_path.name,
+                message=(
+                    f"A newer repaired deliverable '{s_path.name}' sits in scratchpad "
+                    f"with different contents than target '{t_path.name}'."
+                ),
+                remediation_hint=(
+                    f"Copy/move the finalized scratchpad file {s_path} into place over "
+                    f"{t_path}, then re-verify {t_path}."
+                ),
+                blocking=True,
             )
+        )
     return findings
 
 

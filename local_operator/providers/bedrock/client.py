@@ -217,7 +217,13 @@ ALLOWED_BODY_KEYS = frozenset(
 )
 
 #: Betas that are first-party-only and must never reach Bedrock.
-_DROPPED_BETAS = frozenset({"oauth-2025-04-20", "context-management-2025-06-27"})
+_DROPPED_BETAS = frozenset(
+    {
+        "oauth-2025-04-20",
+        "context-management-2025-06-27",
+        "structured-outputs-2025-11-13",
+    }
+)
 
 # Request-local sidecar: the first selected block's native anchor belongs to
 # this render, not to the client, a retry, or Bedrock's wire. The explicit
@@ -457,6 +463,7 @@ class BedrockAnthropicClient(AnthropicClient):
         account: str = "",
         scope: str | None = None,
         continuation_ids: list[str] | None = None,
+        unstrict_tools_out: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         call = _warm_call.get()
         if call is not None:
@@ -470,7 +477,12 @@ class BedrockAnthropicClient(AnthropicClient):
                 partial(super()._build_body, oauth=oauth, account=account, scope=scope),
             )
         return super()._build_body(
-            request, oauth=oauth, account=account, scope=scope, continuation_ids=continuation_ids
+            request,
+            oauth=oauth,
+            account=account,
+            scope=scope,
+            continuation_ids=continuation_ids,
+            unstrict_tools_out=unstrict_tools_out,
         )
 
     def _cache_ttl_for(

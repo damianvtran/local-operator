@@ -4917,24 +4917,21 @@ class TestMatchedEvaluationHooks:
 
         cfg = _base_config(tmp_path / "kickoff_guidance")
         kickoff = build_kickoff_prompt(cfg)
-        assert "Programmatic-first (`eval` + `write`/`edit`)" in kickoff
-        assert "call local app HTTP/CDP APIs" in kickoff
-        assert "`pyautogui` click-loops inside `eval`" in kickoff
-        assert "never proxy a local app onto another port" in kickoff
+        assert "Right-tool choice & parallel batching" in kickoff
+        assert "issue parallel read-only tool calls in a single turn" in kickoff
+        assert "wrapping GUI click-loops inside `eval` `tool(...)`" in kickoff
+        assert "keep local app ports directly bound" in kickoff
         assert "`visual=true`" in kickoff
         assert "`eval` `show_image`" in kickoff
-        assert "update existing `.pptx`/`.xlsx`/`.docx`/`.tex` files in place" in kickoff
-        assert (
-            "preserving native charts, template layouts, filenames, and exact source precision"
-            in (kickoff)
-        )
+        assert "Update existing `.pptx`/`.xlsx`/`.docx`/`.tex` files in place" in kickoff
+        assert "preserving native charts, template layouts, filenames, exact precision" in kickoff
         assert "visually verify physical adjacency on the rendered map" in kickoff
-        assert "never assume consecutive seat numbers are adjacent" in kickoff
         assert "never clear slide `spTree`" in kickoff
-        assert "Pre-finish cross-deliverable audit" in kickoff
-        assert "run one concise verification pass (1 script/turn)" in kickoff
-        assert "never re-verify items already confirmed clean" in kickoff
-        assert "test each checklist item against clean state" in kickoff
+        assert "Pre-finish isolated audit" in kickoff
+        assert "Run one concise verification pass" in kickoff
+        assert "skip re-checking already clean items" in kickoff
+        assert "test each checklist item against clean isolated state" in kickoff
+        assert "Runtime env:" in kickoff
         assert "respecting any task rule against programmatic/DOM bypasses" not in kickoff
         assert "todo" not in kickoff.lower()
         assert "Before irreversible commits" not in kickoff
@@ -7151,14 +7148,11 @@ class TestMatchedEvaluationHooks:
                 _base_config(tmp_path / f"ko_{bool(ask_dir)}", ask_dir=ask_dir)
             )
             assert (
-                "complete requested bookings, purchases, and submissions even when a site" in prompt
+                "complete requested bookings, purchases, submissions, and import/save dialogs"
+                in prompt
             )
             assert "best-effort" in prompt
-            assert "rather than abandoning checkout" in prompt
-            assert (
-                "finish requested GUI import/save/submit dialogs rather than stopping "
-                "on a preview window" in prompt
-            )
+            assert "note caveats rather than abandoning" in prompt
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

@@ -7304,6 +7304,9 @@ ANTHROPIC_VERSION = "2023-06-01"
 #: Anthropic's server-side default of clearing prior-turn thinking blocks on
 #: adaptive-thinking turns).
 ANTHROPIC_CONTEXT_MANAGEMENT_BETA = "context-management-2025-06-27"
+#: Anthropic Structured Outputs beta required for wire-level ``"strict": true``
+#: grammar-constrained tool calling on enum-bearing schemas.
+ANTHROPIC_STRUCTURED_OUTPUTS_BETA = "structured-outputs-2025-11-13"
 
 #: Anthropic's mid-stream ``error`` events carry the diagnosis in ``type``, not
 #: in a status: the HTTP response was 200 long before one arrives. Mapping the
@@ -7374,6 +7377,246 @@ _ANTHROPIC_DIAGNOSTICS_REFUSED: list[bool] = [False]
 _ANTHROPIC_CONTEXT_MGMT_REFUSED: set[tuple[str, str]] = set()
 #: Leak ceiling for :data:`_ANTHROPIC_CONTEXT_MGMT_REFUSED`.
 _ANTHROPIC_CONTEXT_MGMT_REFUSED_MAX = 256
+
+#: ``(base_url, model_id)`` pairs that refused wire-level ``strict: true`` tool
+#: schemas (or :data:`ANTHROPIC_STRUCTURED_OUTPUTS_BETA`) with HTTP 400 in this
+#: process. Latched on Turn 1 before any cache write or thinking signature.
+_ANTHROPIC_STRICT_TOOLS_REFUSED: set[tuple[str, str]] = set()
+_ANTHROPIC_STRICT_TOOLS_REFUSED_MAX = 256
+_ANTHROPIC_STRICT_MAX_TOOLS = 16
+_ANTHROPIC_STRICT_MAX_TOTAL_PROPERTIES = 160
+_ANTHROPIC_STRICT_MAX_NODE_PROPERTIES = 64
+_ANTHROPIC_STRICT_MAX_DEPTH = 6
+
+_ANTHROPIC_STRICT_UNSUPPORTED_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "multipleOf",
+        "minLength",
+        "maxLength",
+        "pattern",
+        "minItems",
+        "maxItems",
+        "uniqueItems",
+        "minProperties",
+        "maxProperties",
+    }
+)
+_ANTHROPIC_STRICT_BAILOUT_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "$ref",
+        "$defs",
+        "definitions",
+        "patternProperties",
+        "not",
+        "if",
+        "then",
+        "else",
+        "dependentSchemas",
+        "dependentRequired",
+        "allOf",
+        "oneOf",
+    }
+)
+_CLAUDE_VERSION_RE = re.compile(
+    r"claude-(?:(?:sonnet|opus|haiku)-)?(\d+)(?:[.-](\d{1,2}))?(?:\b|$)"
+)
+
+
+def _supports_anthropic_strict_tools(model: ModelSpec, base_url: str) -> bool:
+    """Whether ``model`` on ``base_url`` supports wire-only ``strict: true`` tools.
+
+    Restricted to Claude 4.5+ on non-Bedrock Anthropic Messages routes (first-party
+    and OpenRouter ``/api/v1/messages``) and cleared for any ``(base_url, model_id)``
+    pair that returned HTTP 400 on Turn 1.
+    """
+    if model.provider == "bedrock":
+        return False
+    if (base_url, model.model_id) in _ANTHROPIC_STRICT_TOOLS_REFUSED:
+        return False
+    norm = model.model_id.strip().lower()
+    if "/" in norm:
+        norm = norm.rsplit("/", 1)[-1]
+    for sep in (":", "@"):
+        if sep in norm:
+            norm = norm.split(sep, 1)[0]
+    norm = re.sub(r"-\d{8}$", "", norm)
+    match = _CLAUDE_VERSION_RE.search(norm)
+    if match is None:
+        return False
+    major = int(match.group(1))
+    minor = int(match.group(2)) if match.group(2) is not None else 0
+    return major >= 5 or (major == 4 and minor >= 5)
+
+
+def _schema_has_string_enum(node: Any, depth: int = 0) -> bool:
+    """Return True iff ``node`` recursively contains a non-empty string ``enum``."""
+    if depth > _ANTHROPIC_STRICT_MAX_DEPTH or not isinstance(node, Mapping):
+        return False
+    enum_val = node.get("enum")
+    if isinstance(enum_val, list) and enum_val and all(isinstance(v, str) for v in enum_val):
+        return True
+    props = node.get("properties")
+    if isinstance(props, Mapping):
+        for child in props.values():
+            if _schema_has_string_enum(child, depth + 1):
+                return True
+    items = node.get("items")
+    if isinstance(items, Mapping) and _schema_has_string_enum(items, depth + 1):
+        return True
+    for union_key in ("anyOf", "oneOf", "allOf"):
+        branches = node.get(union_key)
+        if isinstance(branches, list):
+            for branch in branches:
+                if _schema_has_string_enum(branch, depth + 1):
+                    return True
+    return False
+
+
+def _fold_strict_constraint_hints(node: dict[str, Any], stripped: dict[str, Any]) -> None:
+    """Append stripped numeric/length/array bounds into ``description`` if absent."""
+    hints: list[str] = []
+    lo = stripped.get("minimum", stripped.get("exclusiveMinimum"))
+    hi = stripped.get("maximum", stripped.get("exclusiveMaximum"))
+    if lo is not None and hi is not None:
+        hints.append(f"range: {lo}..{hi}")
+    elif lo is not None:
+        op = ">" if "exclusiveMinimum" in stripped and "minimum" not in stripped else ">="
+        hints.append(f"{op} {lo}")
+    elif hi is not None:
+        op = "<" if "exclusiveMaximum" in stripped and "maximum" not in stripped else "<="
+        hints.append(f"{op} {hi}")
+
+    min_items = stripped.get("minItems")
+    max_items = stripped.get("maxItems")
+    if min_items is not None and max_items is not None:
+        hints.append(f"items: {min_items}..{max_items}")
+    elif min_items is not None:
+        hints.append(f"items >= {min_items}")
+    elif max_items is not None:
+        hints.append(f"items <= {max_items}")
+
+    min_len = stripped.get("minLength")
+    max_len = stripped.get("maxLength")
+    if min_len == 1 and max_len is None:
+        hints.append("non-empty")
+    elif min_len is not None and max_len is not None:
+        hints.append(f"length: {min_len}..{max_len}")
+    elif min_len is not None:
+        hints.append(f"length >= {min_len}")
+    elif max_len is not None:
+        hints.append(f"length <= {max_len}")
+
+    if not hints:
+        return
+    desc = str(node.get("description") or "")
+    desc_low = desc.lower()
+    missing_hints = [hint for hint in hints if hint.lower() not in desc_low]
+    if not missing_hints:
+        return
+    suffix = f" ({'; '.join(missing_hints)})"
+    node["description"] = f"{desc}{suffix}" if desc else suffix.strip()
+
+
+def _strictify_anthropic_tool_schema(
+    schema: Mapping[str, Any],
+) -> tuple[dict[str, Any], int] | None:
+    """Return ``(strict_schema, property_count)`` for Anthropic ``strict: true``, or ``None``.
+
+    Pure wire-only transform: deep-copies ``schema`` so ``AgentTool.parameters``
+    (and context-budget measurements) are never mutated. Returns ``None`` on
+    unsupported JSON Schema constructs so the caller leaves that tool non-strict.
+    """
+    cloned = copy.deepcopy(dict(schema))
+
+    def _walk(node: Any, depth: int) -> int | None:
+        if depth > _ANTHROPIC_STRICT_MAX_DEPTH:
+            return None
+        if not isinstance(node, dict):
+            return None
+        for bad_kw in _ANTHROPIC_STRICT_BAILOUT_KEYWORDS:
+            if bad_kw in node:
+                return None
+
+        if "anyOf" in node:
+            branches = node["anyOf"]
+            if not isinstance(branches, list) or len(branches) != 2:
+                return None
+            non_null = [b for b in branches if not (isinstance(b, dict) and b == {"type": "null"})]
+            if len(non_null) != 1 or not isinstance(non_null[0], dict):
+                return None
+            branch_props = _walk(non_null[0], depth + 1)
+            if branch_props is None:
+                return None
+            # Strip unsupported validation keywords on the outer nullable wrapper too.
+            stripped_outer = {
+                kw: node.pop(kw)
+                for kw in list(_ANTHROPIC_STRICT_UNSUPPORTED_KEYWORDS)
+                if kw in node
+            }
+            if stripped_outer:
+                _fold_strict_constraint_hints(node, stripped_outer)
+            return branch_props
+
+        if "enum" in node:
+            enum_val = node["enum"]
+            if (
+                not isinstance(enum_val, list)
+                or not enum_val
+                or not all(isinstance(v, str) for v in enum_val)
+            ):
+                return None
+
+        stripped = {
+            kw: node.pop(kw) for kw in list(_ANTHROPIC_STRICT_UNSUPPORTED_KEYWORDS) if kw in node
+        }
+        if stripped:
+            _fold_strict_constraint_hints(node, stripped)
+
+        node_type = node.get("type")
+        is_object = (
+            node_type == "object"
+            or (isinstance(node_type, list) and "object" in node_type)
+            or "properties" in node
+        )
+        prop_count = 0
+        if is_object:
+            props = node.get("properties")
+            if not isinstance(props, dict) or not props:
+                return None
+            if len(props) > _ANTHROPIC_STRICT_MAX_NODE_PROPERTIES:
+                return None
+            addl = node.get("additionalProperties")
+            if addl is True or isinstance(addl, dict):
+                return None
+            node["additionalProperties"] = False
+            prop_count += len(props)
+            for child in props.values():
+                child_props = _walk(child, depth + 1)
+                if child_props is None:
+                    return None
+                prop_count += child_props
+
+        is_array = node_type == "array" or (isinstance(node_type, list) and "array" in node_type)
+        if is_array:
+            items = node.get("items")
+            if not isinstance(items, dict):
+                return None
+            item_props = _walk(items, depth + 1)
+            if item_props is None:
+                return None
+            prop_count += item_props
+
+        return prop_count
+
+    total_props = _walk(cloned, 0)
+    if total_props is None:
+        return None
+    return cloned, total_props
+
 
 #: ``StreamStartEvent.cache_miss_type`` values that are NOT a prefix break:
 #: the conversation's first diagnosed request, a compared request whose prefix
@@ -7527,6 +7770,40 @@ async def _refuses_context_management(response: httpx.Response) -> bool:
             ANTHROPIC_CONTEXT_MANAGEMENT_BETA,
         )
     )
+
+
+async def _refuses_strict_tools(response: httpx.Response) -> bool:
+    """Whether ``response`` is an HTTP 400 refusing wire-level ``strict: true`` tools.
+
+    Matches only when the error body explicitly implicates structured-outputs /
+    grammar / ``strict`` tool schema fields — never on unrelated 400 errors.
+    """
+    if response.status_code != 400:
+        return False
+    await response.aread()
+    message = _extract_error_message(response, _error_payload(response)).strip().lower()
+    try:
+        raw = response.text.lower()
+    except Exception:  # noqa: BLE001 — fall back to extracted error text if body decode fails
+        raw = ""
+    haystack = f"{message}\n{raw}" if message and message not in raw else (raw or message)
+    if any(
+        token in haystack
+        for token in (
+            ANTHROPIC_STRUCTURED_OUTPUTS_BETA,
+            "structured-outputs",
+            "structured_outputs",
+            "grammar",
+        )
+    ):
+        return True
+    schema_terms = ("tools", "tool", "input_schema", "additionalproperties")
+    if "strict" in haystack and any(
+        term in haystack
+        for term in (*schema_terms, "extra inputs", "not permitted", "unsupported", "not supported")
+    ):
+        return True
+    return "not supported" in haystack and any(term in haystack for term in schema_terms)
 
 
 def _strip_anthropic_beta(headers: dict[str, str], beta: str) -> None:
@@ -7907,6 +8184,7 @@ class AnthropicClient:
         effort: str | None = None,
         fast_beta: str | None = None,
         context_management_beta: bool = False,
+        strict_tools_beta: bool = False,
     ) -> dict[str, str]:
         headers = {"anthropic-version": ANTHROPIC_VERSION, "Content-Type": "application/json"}
         if self._is_oauth(oauth_access):
@@ -7937,6 +8215,15 @@ class AnthropicClient:
                 f"{existing},{ANTHROPIC_CONTEXT_MANAGEMENT_BETA}"
                 if existing
                 else ANTHROPIC_CONTEXT_MANAGEMENT_BETA
+            )
+        if strict_tools_beta:
+            # Paired with ``strict: true`` tool entries in ``body["tools"]`` by
+            # the caller so header and wire schema can never drift apart.
+            existing = headers.get("anthropic-beta")
+            headers["anthropic-beta"] = (
+                f"{existing},{ANTHROPIC_STRUCTURED_OUTPUTS_BETA}"
+                if existing
+                else ANTHROPIC_STRUCTURED_OUTPUTS_BETA
             )
         return headers
 
@@ -8740,6 +9027,7 @@ class AnthropicClient:
         account: str = "",
         scope: str | None = None,
         continuation_ids: list[str] | None = None,
+        unstrict_tools_out: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         blocks = list(request.system_blocks)
         if oauth:
@@ -8820,7 +9108,7 @@ class AnthropicClient:
         if system:
             body["system"] = system
         if request.tools:
-            body["tools"] = [
+            base_tools = [
                 {
                     "name": tool.name,
                     "description": tool.description,
@@ -8828,6 +9116,46 @@ class AnthropicClient:
                 }
                 for tool in request.tools
             ]
+            if unstrict_tools_out is not None:
+                unstrict_tools_out.extend(copy.deepcopy(base_tools))
+            if _supports_anthropic_strict_tools(request.model, self._base_url):
+                # Grammar-constrain only enum-bearing tools (prioritizing MCP
+                # and verdict schemas) to eliminate enum hallucinations without
+                # triggering combined CFG grammar-size errors on enum-free tools.
+                enum_indices = [
+                    idx
+                    for idx, entry in enumerate(base_tools)
+                    if _schema_has_string_enum(entry["input_schema"])
+                ]
+                enum_indices.sort(
+                    key=lambda idx: (
+                        (
+                            0
+                            if (
+                                str(base_tools[idx]["name"]).startswith("mcp__")
+                                or base_tools[idx]["name"] == "submit_verdict"
+                            )
+                            else 1
+                        ),
+                        idx,
+                    )
+                )
+                strict_count = 0
+                strict_props = 0
+                for idx in enum_indices:
+                    if strict_count >= _ANTHROPIC_STRICT_MAX_TOOLS:
+                        break
+                    converted = _strictify_anthropic_tool_schema(base_tools[idx]["input_schema"])
+                    if converted is None:
+                        continue
+                    strict_schema, prop_count = converted
+                    if strict_props + prop_count > _ANTHROPIC_STRICT_MAX_TOTAL_PROPERTIES:
+                        continue
+                    base_tools[idx]["input_schema"] = strict_schema
+                    base_tools[idx]["strict"] = True
+                    strict_count += 1
+                    strict_props += prop_count
+            body["tools"] = base_tools
         # Resolve any transport-specific prefix binding before both output
         # sizing and cache decoration. These passes must see the actual blocks
         # that will go out, and the prefix proof excludes only cache markers.
@@ -9146,10 +9474,11 @@ class AnthropicClient:
         *,
         evidence_binding: Any = None,
         proof_scope: str | None = None,
+        unstrict_tools: list[dict[str, Any]] | None = None,
     ) -> AsyncIterator[tuple[httpx.Response, _NativeCommit | None]]:
         """Open the Messages stream, shedding refused optional fields cleanly.
 
-        Fail-open handling for two optional wire fields:
+        Fail-open handling for three optional wire fields:
         - ``diagnostics``: if the API answers HTTP 400 naming the field, flip
           the process-wide latch, pop ``diagnostics`` IN PLACE (the caller reads
           ``"diagnostics" in body``), and retry.
@@ -9158,12 +9487,17 @@ class AnthropicClient:
           :data:`ANTHROPIC_CONTEXT_MANAGEMENT_BETA`, latch
           ``(self._base_url, model_id)``, pop ``context_management`` IN PLACE,
           strip the beta header, and retry.
+        - ``strict`` tool schemas: if the endpoint answers HTTP 400 refusing
+          ``strict`` / structured-outputs / grammar compilation, latch
+          ``(self._base_url, model_id)``, restore unstrict ``body["tools"]``
+          IN PLACE (preserving any ``cache_control`` marker), strip
+          :data:`ANTHROPIC_STRUCTURED_OUTPUTS_BETA`, and retry.
 
         Nothing has been streamed yet, so the retry is invisible to the turn;
         unrelated 400s and every other status pass through untouched.
         """
         active_headers = dict(headers)
-        for _ in range(3):
+        for _ in range(4):
             url, content, sent_headers, commit = await self._messages_request(
                 body,
                 active_headers,
@@ -9173,6 +9507,11 @@ class AnthropicClient:
             )
             shed_diagnostics = False
             shed_context_mgmt = False
+            shed_strict_tools = False
+            has_strict_tools = any(
+                isinstance(tool_entry, dict) and tool_entry.get("strict") is True
+                for tool_entry in (body.get("tools") or ())
+            )
             async with self._http.stream(
                 "POST", url, content=content, headers=sent_headers
             ) as response:
@@ -9180,7 +9519,13 @@ class AnthropicClient:
                     shed_diagnostics = True
                 if "context_management" in body and await _refuses_context_management(response):
                     shed_context_mgmt = True
-                if not shed_diagnostics and not shed_context_mgmt:
+                if (
+                    has_strict_tools
+                    and unstrict_tools is not None
+                    and await _refuses_strict_tools(response)
+                ):
+                    shed_strict_tools = True
+                if not shed_diagnostics and not shed_context_mgmt and not shed_strict_tools:
                     # A redirect under a supplied HTTP pool must not attest to a
                     # different route than the one which actually produced output.
                     yield response, commit if not response.history else None
@@ -9201,6 +9546,30 @@ class AnthropicClient:
                 _strip_anthropic_beta(active_headers, ANTHROPIC_CONTEXT_MANAGEMENT_BETA)
                 logger.info(
                     "anthropic: context_management refused by %s for model %s (HTTP 400); "
+                    "disabled for this (base URL, model) in this process",
+                    self._base_url,
+                    refused_model or "<unknown>",
+                )
+            if shed_strict_tools and unstrict_tools is not None:
+                refused_model = str(body.get("model") or "")
+                if len(_ANTHROPIC_STRICT_TOOLS_REFUSED) >= _ANTHROPIC_STRICT_TOOLS_REFUSED_MAX:
+                    _ANTHROPIC_STRICT_TOOLS_REFUSED.clear()
+                _ANTHROPIC_STRICT_TOOLS_REFUSED.add((self._base_url, refused_model))
+                current_tools = body.get("tools") or []
+                restored_tools: list[dict[str, Any]] = []
+                for idx, orig in enumerate(unstrict_tools):
+                    restored = copy.deepcopy(orig)
+                    if (
+                        idx < len(current_tools)
+                        and isinstance(current_tools[idx], dict)
+                        and "cache_control" in current_tools[idx]
+                    ):
+                        restored["cache_control"] = current_tools[idx]["cache_control"]
+                    restored_tools.append(restored)
+                body["tools"] = restored_tools
+                _strip_anthropic_beta(active_headers, ANTHROPIC_STRUCTURED_OUTPUTS_BETA)
+                logger.info(
+                    "anthropic: strict tool schemas refused by %s for model %s (HTTP 400); "
                     "disabled for this (base URL, model) in this process",
                     self._base_url,
                     refused_model or "<unknown>",
@@ -9253,15 +9622,21 @@ class AnthropicClient:
         # replay gate in ``_build_body`` compare.
         scope = credential_scope(api_key, oauth_access)
         continuation_ids: list[str] = []
+        unstrict_tools: list[dict[str, Any]] = []
         body = self._build_body(
             request,
             oauth=oauth,
             account=overage_account,
             scope=scope,
             continuation_ids=continuation_ids,
+            unstrict_tools_out=unstrict_tools,
         )
         # As posted, for the per-image refusal retry (see the OpenAI client).
         sent["body"] = body
+        strict_tools_beta = any(
+            isinstance(tool_entry, dict) and tool_entry.get("strict") is True
+            for tool_entry in (body.get("tools") or ())
+        )
         # The response's content array, by block index, for native replay (see
         # ``_ANTHROPIC_NATIVE_PROTOCOL``). Text and tool_use are kept beside
         # thinking so the replay preserves the provider's exact block order
@@ -9296,6 +9671,7 @@ class AnthropicClient:
                     else None
                 ),
                 context_management_beta=("context_management" in body),
+                strict_tools_beta=strict_tools_beta,
             ),
             api_key,
             evidence_binding=(
@@ -9304,6 +9680,7 @@ class AnthropicClient:
             # A raw one-turn overlay must never become a durable digest, even
             # if a caller uses this codec below the router's payload scrubber.
             proof_scope=None if request.has_one_turn_secrets else scope,
+            unstrict_tools=unstrict_tools or None,
         ) as (response, commit):
             native_proven = commit is not None
             if overage_account:

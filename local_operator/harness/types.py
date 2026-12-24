@@ -2619,6 +2619,12 @@ class ToolContext(BaseModel):
     session_control: Callable[..., Awaitable[dict[str, Any]]] | None = Field(
         default=None, exclude=True, repr=False
     )
+    #: Explicit remaining wall-clock budget callback (seconds), set ONLY on
+    #: wall-capped autonomous sessions. ``None`` on interactive uncapped runs
+    #: so foreground bash clamping and wall checkpoints are a strict no-op.
+    remaining_wall_s_provider: Callable[[], float | None] | None = Field(
+        default=None, exclude=True, repr=False
+    )
 
     cwd: str = "."
     #: Explicit host-owned attention-turn identity. No value means the host has
@@ -5055,6 +5061,13 @@ class LoopConfig(BaseModel):
     #: for long autonomous turns without a human in the loop. Off by default so
     #: interactive TUI/Desktop turns and direct loop embedders are unaffected.
     autonomous_checkpoints: bool = False
+    #: Optional explicit wall-clock budget (seconds), live remaining-wall
+    #: callback, and persisted-deliverable probe for wall-capped autonomous
+    #: sessions. All stay ``None`` on interactive uncapped sessions (#5622) so
+    #: 50%/80% wall checkpoints are strictly a no-op.
+    wall_budget_s: float | None = Field(default=None, exclude=True)
+    remaining_wall_s_provider: Callable[[], float | None] | None = Field(default=None, exclude=True)
+    has_persisted_deliverable: Callable[[], bool] | None = Field(default=None, exclude=True)
 
 
 # ---------------------------------------------------------------------------

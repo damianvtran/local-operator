@@ -330,11 +330,12 @@ EXEC_OUTPUT_LIMIT_CHARS = 4 * 1024
 #: Back-compat name for the bash-specific budget.
 BASH_OUTPUT_LIMIT_CHARS = EXEC_OUTPUT_LIMIT_CHARS
 
-#: Inline output budget for the Python ``eval`` tool on successful execution.
-#: Aligned with ``bash`` (4 KiB) to curb multi-turn stdout replay bloat while
-#: staying 100% lossless via ``spill://`` handles (``read`` keeps 8 KiB /
-#: 16 KiB ranged).
-EVAL_OUTPUT_LIMIT_CHARS = EXEC_OUTPUT_LIMIT_CHARS
+#: Inline output budget for the Python ``eval`` tool on successful execution
+#: (10 KiB). Decoupled from ``EXEC_OUTPUT_LIMIT_CHARS`` (4 KiB) to avoid
+#: costly ``read spill://`` follow-up turns on structured Python audit outputs
+#: while staying 100% lossless via ``spill://`` handles (``read`` keeps 8 KiB /
+#: 16 KiB ranged; ``bash`` keeps 4 KiB).
+EVAL_OUTPUT_LIMIT_CHARS = 10 * 1024
 
 #: Inline output budget for ``eval`` error/traceback results (6 KiB) so Python
 #: stack traces and assertion diffs remain generous without cutting mid-trace.
@@ -362,6 +363,36 @@ BASH_AUTO_BACKGROUND_PATH: tuple[str, ...] = ("bash", "auto_background_seconds")
 #: Hard cap on the per-command timeout; longer runs are a session bug, not a
 #: tool feature.
 BASH_MAX_TIMEOUT_SECONDS = 3600.0
+
+
+def _clamp_bash_fg_timeout(
+    requested_s: float,
+    remaining_wall_s_provider: Callable[[], float | None] | None,
+) -> tuple[float, float | None]:
+    """Clamp foreground ``bash`` timeout strictly when an explicit wall budget exists.
+
+    Returns ``(effective_timeout_s, clamped_from_s)``; ``clamped_from_s`` is
+    ``None`` on interactive uncapped sessions (#5622) or when ``requested_s``
+    already fits within the computed wall cap.
+    """
+    effective = float(requested_s)
+    if not callable(remaining_wall_s_provider):
+        return effective, None
+    rem_wall = remaining_wall_s_provider()
+    if (
+        isinstance(rem_wall, (int, float))
+        and not isinstance(rem_wall, bool)
+        and math.isfinite(rem_wall)
+        and rem_wall > 0
+    ):
+        wall_cap = max(120.0, float(int(0.25 * float(rem_wall))))
+        if rem_wall < 150.0:
+            wall_cap = max(30.0, float(rem_wall) - 30.0)
+        if effective > wall_cap:
+            return wall_cap, effective
+    return effective, None
+
+
 #: How often the live scratchpad watchdog re-walks the pad while a command runs.
 #: One walk is bounded (it stops at the cap or 20k entries), but the interval is
 #: the overshoot window: a command writing at R bytes/s can put R * PAD_TICK_S
@@ -7374,7 +7405,19 @@ async def _execute_bash(
         )
 
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + params.timeout
+    # Clamp foreground commands only when the host explicitly bound a session
+    # wall budget (``remaining_wall_s_provider``). Interactive uncapped sessions
+    # leave the provider ``None`` so long foreground commands run untouched.
+    rem_wall_fn = (
+        getattr(context, "remaining_wall_s_provider", None) if context is not None else None
+    )
+    if not params.background:
+        effective_fg_timeout, wall_clamped_from = _clamp_bash_fg_timeout(
+            float(params.timeout), rem_wall_fn
+        )
+    else:
+        effective_fg_timeout, wall_clamped_from = float(params.timeout), None
+    deadline = loop.time() + effective_fg_timeout
     wait_task = asyncio.create_task(process.wait())
     abort_waiter = asyncio.create_task(signal.wait()) if signal is not None else None
 
@@ -8234,7 +8277,16 @@ async def _execute_bash(
         # Its own line, so stdout/stderr bodies stay byte-for-byte what ran.
         parts.insert(1, sed_hint)
     if timed_out:
-        parts.insert(0, f"TIMEOUT after {params.timeout}s (process killed)")
+        if wall_clamped_from is not None:
+            parts.insert(
+                0,
+                f"TIMEOUT after {effective_fg_timeout:.0f}s "
+                f"(clamped from {wall_clamped_from:g}s to protect remaining session "
+                "wall budget; use background=True for long jobs or converge and save "
+                "a baseline deliverable)",
+            )
+        else:
+            parts.insert(0, f"TIMEOUT after {params.timeout}s (process killed)")
     if bash_scope is not None and bash_scope.notes:
         # Directly under the exit code, where the tool card keeps it: the clamp
         # and start-anomaly disclosures (S-1, S-4), one line each.

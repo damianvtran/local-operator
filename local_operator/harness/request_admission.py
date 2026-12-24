@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import Literal
 
 
 class RequestAdmissionRefused(Exception):
@@ -150,8 +151,48 @@ class ScopedRequestBudget:
         self._save_commit_grace_used = True
         return True
 
-    def save_commit_grace_notice(self, extra_requests: int = 2) -> str:
+    def publish_now_notice(
+        self,
+        remaining_tool_requests: int,
+        *,
+        scratch_rel: str,
+        target_rel: str,
+    ) -> str:
+        """Model-facing Publish-Now reminder when a staged deliverable sits in scratchpad."""
+        return (  # i18n: ignore model-facing prompt
+            f"[Verification budget notice — PUBLISH NOW: {remaining_tool_requests} tool "
+            f"request(s) remaining. Newer staged candidate {scratch_rel} has "
+            f"NOT replaced target {target_rel} yet. Copy/publish "
+            f"{scratch_rel} to {target_rel} and confirm it on disk NOW "
+            "before running any further diagnostic scripts.]"
+        )
+
+    def save_commit_grace_notice(
+        self,
+        extra_requests: int = 2,
+        *,
+        reason: Literal["error_stranded", "stranded", "finalization"] = "error_stranded",
+        scratch_rel: str | None = None,
+        target_rel: str | None = None,
+    ) -> str:
         """Model-facing reminder injected once after granting save-commit grace."""
+        if reason == "finalization":
+            return (  # i18n: ignore model-facing prompt
+                f"[Finalization grace (+{extra_requests} requests): target deliverable "
+                "published — run one quick on-disk verification check and summarize.]"
+            )
+        if reason == "stranded":
+            if scratch_rel and target_rel:
+                return (  # i18n: ignore model-facing prompt
+                    f"[Save-commit grace (+{extra_requests} requests): newer staged file "
+                    f"{scratch_rel} has not replaced {target_rel} yet — copy/publish "
+                    f"{scratch_rel} to {target_rel}, confirm it on disk, and summarize.]"
+                )
+            return (  # i18n: ignore model-facing prompt
+                f"[Save-commit grace (+{extra_requests} requests): a newer staged file "
+                "sits in scratchpad — save/publish it to the target path, confirm it on "
+                "disk, and summarize.]"
+            )
         return (  # i18n: ignore model-facing prompt
             f"[Save-commit grace (+{extra_requests} requests): your last tool step errored "
             "while a newer file sits in scratchpad — save it to the target "

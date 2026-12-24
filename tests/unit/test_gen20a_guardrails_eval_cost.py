@@ -969,12 +969,12 @@ async def test_20d_exec_output_cap_4kib_while_read_stays_8kib(
 ) -> None:
     assert builtin.EXEC_OUTPUT_LIMIT_CHARS == 4 * 1024
     assert builtin.BASH_OUTPUT_LIMIT_CHARS == 4 * 1024
-    assert builtin.EVAL_OUTPUT_LIMIT_CHARS == 4 * 1024
+    assert builtin.EVAL_OUTPUT_LIMIT_CHARS == 10 * 1024
     assert builtin.EVAL_ERROR_OUTPUT_LIMIT_CHARS == 6 * 1024
     assert builtin.READ_OUTPUT_LIMIT_CHARS == 8 * 1024
     assert builtin.TOOL_OUTPUT_LIMIT_CHARS == 8 * 1024
 
-    # ~6 KiB file: read returns inline (8 KiB); bash and ok eval spill at 4 KiB.
+    # ~6 KiB file: read (8 KiB) and ok eval (10 KiB) stay inline; bash spills at 4 KiB.
     sample = tmp_path / "six_kib.txt"
     sample.write_text(
         "\n".join(f"line-{i:04d}-" + ("x" * 50) for i in range(100)), encoding="utf-8"
@@ -997,7 +997,14 @@ async def test_20d_exec_output_cap_4kib_while_read_stays_8kib(
         "tc-eval", {"code": f"print(open({str(sample)!r}).read())"}, None, None, ctx
     )
     assert eval_res.is_error is False
-    assert "spill://" in eval_res.text
+    assert "spill://" not in eval_res.text
+    assert "line-0099-" in eval_res.text
+
+    eval_big = await eval_tool.execute_eval(
+        "tc-eval-big", {"code": "print('Z' * 11500)"}, None, None, ctx
+    )
+    assert eval_big.is_error is False
+    assert "spill://" in eval_big.text
 
 
 def test_20d_eval_show_image_896_default_and_1024_tall_doc_only() -> None:
@@ -1163,20 +1170,18 @@ def test_20d_kickoff_prompt_schema_traps_examples_and_system_md_sha(tmp_path: Pa
         model="anthropic/claude-sonnet-5.5",
     )
     prompt = build_kickoff_prompt(cfg)
-    assert 'Use type="click" (NEVER "left_click" or "*_placeholder")' in prompt
-    assert "clamp |delta_x|,|delta_y|<=500" in prompt
-    assert (
-        '[{"type":"click","x":400,"y":220},{"type":"type","text":"query"},'
-        '{"type":"key","key":"Return"}]' in prompt
-    )
-    assert (
-        '[{"type":"click","x":300,"y":500},{"type":"scroll","delta_y":-400},'
-        '{"type":"wait","seconds":0.5}]' in prompt
-    )
+    # Gen 23 positive-only schema: zero Pink Elephant negative examples.
+    assert "Valid types: click, double_click, right_click" in prompt
+    assert "left_click" not in prompt
+    assert "_placeholder" not in prompt
+    assert "ctrl+a" not in prompt
+    assert "Clamp |delta_x|,|delta_y| <= 500" in prompt
+    assert 'hotkey (keys list e.g. ["ctrl","s"])' in prompt
+    assert "Batch predictable UI sequences in one call." in prompt
     bullets = [line for line in prompt.splitlines() if line.startswith("- **")]
     assert len(bullets) == 5
     assert sum(len(b.split()) for b in bullets) <= 480
-    assert len(prompt) < 4500
+    assert len(prompt) < 4000
 
     # system.md updates + exact no_workspace SHA-256 invariance.
     ws_md = render_template(
