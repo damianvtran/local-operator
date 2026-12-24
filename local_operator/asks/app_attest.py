@@ -45,16 +45,26 @@ WHAT "VERIFIED" MEANS (all must hold, see :meth:`AppAttestVerifier.verify`):
    shows node mode, ``NODE_OPTIONS`` and ``--inspect`` off and asar integrity
    on (:data:`REQUIRED_FUSES`). Without this a NEW main executable next to an
    OLD same-team framework would pass step 2.
-5. TOCTOU guard for step 4, run on EVERY verify and never cached: every entry
-   under ``Contents`` (``os.walk``, symlinks not followed, any unreadable
-   directory a refusal) has a ``ctime`` older than the peer's start time.
-   Unprivileged code cannot set ``ctime``, an in-place write bumps the file's
-   own, and renaming a staged directory into place bumps both the moved
-   directory's and its parent's. It covers the WHOLE tree, not just the files
-   step 4's fuse read touches, because the cached nested check vouches for all
-   of it: helper apps, framework resources, ``app.asar.unpacked`` (agent review
-   round 1, R1-M1: a helper overwritten in place after the first check stayed
-   ``ok`` while a guard over four files looked on).
+5. TOCTOU guard for step 4: the bundle must be UNCHANGED since the static
+   check that vouched for it. Every entry under ``Contents`` (``os.walk``,
+   symlinks not followed, any unreadable directory a refusal) is walked:
+   on a cache miss the newest ``ctime`` is read before and after the static
+   check, and any difference refuses with ``modified-after-launch``; on a
+   cache hit it is compared with the baseline stored alongside the cached
+   verdict, and any difference refuses the same way. The invariant is
+   "unchanged since the static check", NOT "older than the peer's start
+   time": an install or auto-update that finishes writing around relaunch
+   legitimately leaves bundle ctimes a fraction of a second after process
+   start, and comparing to start falsely refused a freshly updated genuine
+   app for the whole life of that process (production incident, 0.80.8 ->
+   0.80.9 auto-update). Unprivileged code cannot set ``ctime``, an in-place
+   write bumps the file's own, and renaming a staged directory into place
+   bumps both the moved directory's and its parent's. It covers the WHOLE
+   tree, not just the files step 4's fuse read touches, because the cached
+   nested check vouches for all of it: helper apps, framework resources,
+   ``app.asar.unpacked`` (agent review round 1, R1-M1: a helper overwritten in
+   place after the first check stayed ``ok`` while a guard over four files
+   looked on).
 6. The peer's LAUNCH path (``sysctl KERN_PROCARGS2``) resolves to the same
    file as step 4's vnode path, else ``moved-after-launch``. Steps 4-5 follow
    the main executable's vnode, which travels with a rename; Chromium spawns
@@ -70,10 +80,11 @@ WHAT "VERIFIED" MEANS (all must hold, see :meth:`AppAttestVerifier.verify`):
    caught too.
 
 Step 4 costs 1.6-3.3 s (one measurement each, warm cache, design note), so its
-result is cached per ``(pid, pidversion, bundle)``. That cache is sound only
-because step 5 runs after it on every call: the cached check saw the tree as it
-was at some moment after launch, and a ctime older than launch on every entry
-proves nothing has changed since. The walk measured 2355 entries in 0.04-0.23 s
+result is cached per ``(pid, pidversion, bundle)`` as ``(reason, ctime
+baseline)``. That cache is sound only because step 5 checks it on every call:
+the cached check saw the tree as it was at the instant recorded in the
+baseline, and a whole-tree ctime that still equals the baseline proves nothing
+has changed since. The walk measured 2355 entries in 0.04-0.23 s
 on the installed 0.57.8 app (5 runs, this Mac, 2026-11-16) and runs in the
 listener's worker thread with the rest of ``verify`` (``asyncio.to_thread``),
 never on the event loop.
@@ -362,9 +373,10 @@ class AppAttestVerifier:
         self._read_fuses = read_fuses
         self._newest_ctime = newest_ctime
         self._lock = threading.Lock()
-        #: (pid, pidversion, bundle) -> static verdict reason ("" = ok). Sound
-        #: only with the whole-tree ctime walk after it on every call (step 5).
-        self._static_cache: dict[tuple[Any, ...], str] = {}
+        #: (pid, pidversion, bundle) -> (static verdict reason ("" = ok), newest
+        #: whole-tree ctime read when that check ran). Sound only because every
+        #: call compares the current ctime against that baseline (step 5).
+        self._static_cache: dict[tuple[Any, ...], tuple[str, float]] = {}
 
     def _get_backend(self) -> SecurityBackend:
         if self._backend is None:
@@ -407,20 +419,37 @@ class AppAttestVerifier:
         with self._lock:
             cached = self._static_cache.get(key)
         if cached is None:
-            cached = self._static_reason(backend, bundle)
+            # Snapshot the whole tree around the static check: if it changed
+            # while the check ran, the check vouched for a tree that is gone.
+            before = self._newest_ctime(bundle)
+            reason = self._static_reason(backend, bundle)
+            after = self._newest_ctime(bundle)
+            if after != before:
+                return Verdict(False, "modified-after-launch", pid)
+            baseline = after
             with self._lock:
                 # Bounded by the number of distinct app processes a runtime
                 # ever sees; drop stale entries for this pid on a new version.
                 for old in [k for k in self._static_cache if k[0] == pid]:
                     del self._static_cache[old]
-                self._static_cache[key] = cached
-        if cached:
-            return Verdict(False, cached, pid)
-        # AFTER the static result, cached or fresh, on every call (R1-M1): a
-        # change made before or during the static check, or at any time since
-        # a cached one, carries a ctime at or after launch and is caught here.
-        if self._newest_ctime(bundle) >= started:
-            return Verdict(False, "modified-after-launch", pid)
+                self._static_cache[key] = (reason, baseline)
+        else:
+            reason, baseline = cached
+            # ON EVERY CALL after the static result, cached or fresh (R1-M1).
+            # The invariant is "the bundle is unchanged since the static check
+            # that vouched for it", NOT "every ctime is older than process
+            # start": an install or auto-update can legitimately finish writing
+            # a fraction of a second after the new process starts, and
+            # comparing to ``started`` refused that genuine app for its whole
+            # life (production incident, 0.80.8 -> 0.80.9). ctime cannot be
+            # forged by unprivileged code, an in-place write bumps the file's
+            # own, and a staged directory renamed into place bumps the moved
+            # directory's and its parent's, so equality with the baseline the
+            # static check recorded proves nothing has changed since.
+            if self._newest_ctime(bundle) != baseline:
+                return Verdict(False, "modified-after-launch", pid)
+        if reason:
+            return Verdict(False, reason, pid)
         # Step 6 (R2-M1), LAST so it brackets steps 4-5: the vnode path
         # follows a rename of the bundle root, while Chromium spawns helpers
         # from the launch path. The vnode path is read again AFTER the walk and

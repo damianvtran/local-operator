@@ -29,7 +29,7 @@ import tempfile
 import time
 import types
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import pytest
 
@@ -102,12 +102,16 @@ _HARDENED_WIRE = [b"010011011"]
 
 
 def _verifier(
-    backend: _Backend, *, wires: list[bytes] | None = None, ctime: float = 500.0
+    backend: _Backend,
+    *,
+    wires: list[bytes] | None = None,
+    ctime: float | Callable[[Path], float] = 500.0,
 ) -> AppAttestVerifier:
+    newest = ctime if callable(ctime) else (lambda bundle: ctime)
     return AppAttestVerifier(
         backend,
         read_fuses=lambda path: list(_HARDENED_WIRE if wires is None else wires),
-        newest_ctime=lambda bundle: ctime,
+        newest_ctime=newest,
     )
 
 
@@ -186,10 +190,40 @@ def test_each_dynamic_disqualifier_refuses(
     assert backend.static_calls == 0
 
 
-def test_a_bundle_changed_after_launch_is_refused() -> None:
-    """The ctime guard: a file swapped in after the process started (TOCTOU)."""
-    verdict = _verifier(_Backend(start=1000.0), ctime=1000.5).verify(_token())
-    assert verdict.reason == "modified-after-launch"
+def test_a_bundle_updated_around_launch_is_verified() -> None:
+    """Incident regression: an auto-update that finished writing ~150 ms after
+    the relaunched app started must not be refused for its whole life.
+
+    The bundle's newest ctime sits AFTER process start (1000.5 > 1000.0) but
+    the tree is stable across the static check and every later verify.
+    """
+    backend = _Backend(start=1000.0)
+    verifier = _verifier(backend, ctime=1000.5)
+    for _ in range(2):
+        assert verifier.verify(_token()) == app_attest.Verdict(True, "ok", _PID)
+    assert backend.static_calls == 1
+
+
+def test_a_bundle_changed_after_the_first_verify_is_refused() -> None:
+    """The ctime guard: a file swapped in after the cached static check."""
+    backend = _Backend(start=1000.0)
+    reads = iter([1000.5, 1000.5, 1001.0])  # before, after, cache-hit check
+    verifier = _verifier(backend, ctime=lambda bundle: next(reads))
+    assert verifier.verify(_token()) == app_attest.Verdict(True, "ok", _PID)
+    assert verifier.verify(_token()) == app_attest.Verdict(
+        False, "modified-after-launch", _PID
+    )
+    assert backend.static_calls == 1
+
+
+def test_a_bundle_changed_during_the_static_check_is_refused() -> None:
+    """A change between the before and after ctime reads refuses."""
+    backend = _Backend(start=1000.0)
+    reads = iter([1000.0, 1000.5])
+    verifier = _verifier(backend, ctime=lambda bundle: next(reads))
+    verdict = verifier.verify(_token())
+    assert verdict == app_attest.Verdict(False, "modified-after-launch", _PID)
+    assert backend.static_calls == 1
 
 
 def test_a_broken_nested_seal_or_unfused_framework_is_refused() -> None:
