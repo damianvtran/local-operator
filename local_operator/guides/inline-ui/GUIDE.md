@@ -24,7 +24,7 @@ Place one JSON object in a top-level `lop-ui` fenced block (closing backticks on
 | `scatter` | Relationship/clusters/outliers of 2 numbers | `xLabel`, `yLabel`, `data`: `[x, y]`; optional `highlight` |
 | `histogram` | Distribution of one numeric variable | Same as `bar`; ordered, nonoverlapping, equal-width bins, nonnegative counts; optional `highlight` |
 | `heatmap` | 2-D patterns/matrix | `columns`, `rowLabels`, `rows` numeric matrix (`null` missing); optional `unit`, `highlight` |
-| `table` | Exact values/mixed details | `columns`: labels; `rows`: rectangular strings/numbers |
+| `table` | Exact values/mixed details | `columns`: nonblank labels; `rows`: one per item, strings/numbers |
 | `spreadsheet` | Read-only grid preview | Like `table`; `null` blanks; formula-like strings are literal |
 | `actions` | Navigation or clickable replies | Optional `description`; `items` (1–8): `{label, description?, target \| prompt}` |
 | `preferences` | Structured preferences/onboarding | Optional `description`, `submitLabel`; `fields` (1–6): `{id, label, kind, ...}` |
@@ -54,7 +54,7 @@ Examples:
 ```
 
 ```lop-ui
-{"type":"computer_setup","title":"Enable Local Operator Computer","description":"Turn on the shortcut to summon the command bar anywhere.","suggestedShortcut":"alt+space","ctaLabel":"Enable"}
+{"type":"table","title":"Hosting plans","columns":["Plan","$/mo","RAM"],"rows":[["Hobby",0,"4 GB"],["Team",49,"32 GB"]]}
 ```
 
 Plot numbers must be finite and within ±9,007,199,254,740,991; put larger exact counts or high-precision decimals in a table as quoted values. The schema is strictly closed: no CSS, arbitrary URLs, extra fields, or unapproved navigation targets. If no component fits, use prose or a file deliverable.
