@@ -335,9 +335,11 @@ _NO_SAMPLING_PARAMS = re.compile(
 #: later": ``k3``, ``k3-256k``, ``k2-thinking`` (the live probe confirmed it
 #: pins the pair too) and ``kimi-for-coding*`` all exist only on the coding
 #: host, so matching the ``k<digit>``/``kimi-for-coding`` shapes is matching
-#: the endpoint that pins the values. Anchored at the start:
-#: ``kimi-k2-0711-preview`` must not match on its ``k2`` fragment.
-_KIMI_PINNED_SAMPLING = re.compile(r"^(?:k\d+(?:-|$)|kimi-for-coding)")
+#: the endpoint that pins the values. Both dashed (``k3-256k``) and dotted
+#: (``k3.1-pro``, ``k3.2-flash``) generations pin the pair (live 400 probe on
+#: ``temperature=0.7``, 2026-12-24). Anchored at the start: ``kimi-k2-0711-preview``
+#: must not match on its ``k2`` fragment.
+_KIMI_PINNED_SAMPLING = re.compile(r"^(?:k\d+(?:[.-]|$)|kimi-for-coding)")
 
 
 #: The per-family SAMPLING POLICY table: what this app may assert about

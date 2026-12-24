@@ -125,12 +125,17 @@ SUGGESTED_MODELS: dict[str, SuggestedModel] = {
 }
 
 #: Overrides are for a different inference route, not just a different sign-in
-#: flow. Kimi Code documents ``k3.1-pro`` for the same plan tiers as ``k3``;
-#: Vertex uses the project/location endpoint for Cloud and service accounts.
+#: flow. Kimi Code's OAuth host (``api.kimi.com/coding/v1``) serves ``k3.2-flash``
+#: (verified in ``GET /coding/v1/models`` on 2026-12-24), whereas the Moonshot
+#: API-key host does not serve ``kimi-k3.2-flash`` yet
+#: (https://platform.kimi.ai/docs/pricing/chat, read 2026-12-24), so the OAuth
+#: override differs from the API-key ``kimi-k3.1-pro`` suggestion by both
+#: generation and wire id. Vertex uses the project/location endpoint for Cloud
+#: and service accounts.
 OAUTH_SUGGESTED_MODELS: dict[str, SuggestedModel] = {
     # Paid ChatGPT plans in Codex: https://openai.com/index/introducing-gpt-6-3-astra/
     "openai": SuggestedModel("gpt-6.3-astra", "GPT-6.3 Astra"),
-    "kimi": SuggestedModel("k3.1-pro", "Kimi K3.1 Pro"),
+    "kimi": SuggestedModel("k3.2-flash", "Kimi K3.2 Flash"),
     "google-vertex": SuggestedModel("gemini-4-neon", "Vertex Gemini 4 Neon"),
 }
 

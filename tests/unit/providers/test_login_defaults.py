@@ -263,7 +263,7 @@ def test_resolve_hosting_model_falls_back_to_default_model(
         ("google-vertex", {"location": "eu"}, "gemini-4-neon"),
         ("google-vertex", {"location": "asia-northeast1"}, "gemini-3.8-flash"),
         ("kimi", None, "kimi-k3.1-pro"),
-        ("kimi", {}, "k3.1-pro"),
+        ("kimi", {}, "k3.2-flash"),
     ],
 )
 def test_omitted_model_uses_the_local_inference_route(
@@ -635,12 +635,23 @@ def test_default_model_names_is_derived_from_the_suggestions() -> None:
 
 
 def test_the_route_decides_the_kimi_spelling() -> None:
-    """Kimi's OAuth grant reaches the coding-plan host (``k3.1-pro``); a key reaches
+    """Kimi's OAuth grant reaches the coding-plan host (``k3.2-flash``); a key reaches
     api.moonshot.cn (``kimi-k3.1-pro``). Each must get the id its host serves."""
+    from local_operator.model.defaults import suggested_model_for
     from local_operator.providers.login_defaults import plan_login_defaults
 
-    assert plan_login_defaults("kimi", "", None).model_name == "k3.1-pro"
+    assert plan_login_defaults("kimi", "", None).model_name == "k3.2-flash"
+    assert plan_login_defaults("kimi-wechat", "", None).model_name == "k3.2-flash"
     assert plan_login_defaults("kimi", "", None, oauth=False).model_name == "kimi-k3.1-pro"
+    oauth_suggestion = suggested_model_for("kimi", oauth=True)
+    key_suggestion = suggested_model_for("kimi", oauth=False)
+    assert oauth_suggestion is not None
+    assert key_suggestion is not None
+    assert oauth_suggestion.id == "k3.2-flash"
+    assert key_suggestion.id == "kimi-k3.1-pro"
+    # OAuth and API-key suggestions also carry their route's model display name.
+    assert oauth_suggestion.name == "Kimi K3.2 Flash"
+    assert key_suggestion.name == "Kimi K3.1 Pro (Moonshot API)"
     # Some OAuth flavours still serve the API-key id.
     assert plan_login_defaults("xai-oauth", "", None).model_name == "grok-4.7"
     assert plan_login_defaults("zai-oauth", "", None).model_name == "glm-5.4"
@@ -663,7 +674,7 @@ def test_cli_login_does_not_pin_the_kimi_route(
             "kimi", {"type": "api_key", "key": "synthetic-key", "source": "login"}
         )
         auth_cli._apply_login_defaults("kimi", oauth=False)
-        assert "model to 'k3.1-pro'" in capsys.readouterr().out
+        assert "model to 'k3.2-flash'" in capsys.readouterr().out
         config = ConfigManager(tmp_path)
         assert config.get_config_value("hosting") == "kimi"
         assert not config.get_config_value("model_name")
