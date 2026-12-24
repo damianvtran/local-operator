@@ -296,6 +296,61 @@ def test_classify_next_env_native_windows_never_raises(tmp_path: Path) -> None:
         assert isinstance(result, bool)
 
 
+@pytest.mark.skipif(
+    not (hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY")),
+    reason="dir_fd opens are POSIX-only; Windows takes the early return instead",
+)
+def test_classify_next_env_witness_tolerates_missing_o_nonblock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#5782: O_NONBLOCK is getattr-guarded like every other flag in the function.
+
+    On Windows O_NOFOLLOW/O_DIRECTORY are absent so the early return hides the
+    bare flag today; a host that has those two without O_NONBLOCK must still
+    read the bounded declaration instead of raising AttributeError at os.open.
+    """
+    (tmp_path / "next-env.d.ts").write_bytes(classify._NEXT_ENV_LF)
+    portable_os = SimpleNamespace(**{k: v for k, v in vars(os).items() if k != "O_NONBLOCK"})
+    monkeypatch.setattr(classify, "os", portable_os)
+
+    witness = classify._next_env_witness(str(tmp_path))
+
+    assert witness is not None
+
+
+def test_cleanup_noreplace_rename_skips_cdll_none_on_windows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#5783 sweep: cleanup's no-replace rename never calls CDLL(None) on Windows."""
+    import ctypes
+
+    from local_operator.session import cleanup
+
+    def refuse(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("ctypes.CDLL must not be called on win32")
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(ctypes, "CDLL", refuse)
+
+    assert cleanup._noreplace_rename_call() is None
+
+
+def test_cleanup_noreplace_rename_treats_cdll_type_error_as_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ctypes
+
+    from local_operator.session import cleanup
+
+    def refuse(*_args: Any, **_kwargs: Any) -> Any:
+        raise TypeError("argument of type 'NoneType' is not iterable")
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(ctypes, "CDLL", refuse)
+
+    assert cleanup._noreplace_rename_call() is None
+
+
 # ---------------------------------------------------------------------------
 # 3. Legacy WSL bash detection, shell resolution, and stdin transport
 # ---------------------------------------------------------------------------

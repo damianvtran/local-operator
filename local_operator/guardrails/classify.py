@@ -2411,7 +2411,11 @@ def _next_env_witness(real: str) -> _NextEnvWitness | None:
         stamp = _remnant_stamp(before)
         # NOFOLLOW rejects a swapped link; NONBLOCK and fstat keep a swapped
         # FIFO from hanging the guard or being read as a regular file.
-        fd = os.open(_REMNANT_NEXT_ENV, os.O_RDONLY | os.O_NONBLOCK | nofollow, dir_fd=root_fd)
+        fd = os.open(
+            _REMNANT_NEXT_ENV,
+            os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | nofollow,
+            dir_fd=root_fd,
+        )
         try:
             if _remnant_stamp(os.fstat(fd)) != stamp:
                 raise OSError("Next.js declaration changed before read")

@@ -44,6 +44,7 @@ if TYPE_CHECKING:
     from local_operator.session.protocol import SessionProtocol
 
 from local_operator.i18n.keys import cli_exec_worker_help as _ehw
+from local_operator.stdio_encoding import ensure_utf8_stdio
 
 #: Exit code for an interrupted (SIGTERM/SIGINT) run — distinct from the
 #: engine's 0/1 success/error codes so job ledgers can tell them apart.
@@ -656,6 +657,10 @@ def main() -> int:
     caller's process with nothing to restore it. ``_install_sighup_ignore`` says
     the same about the runtime's entry.
     """
+    # BEFORE the parse and any run output: the worker's stderr IS the job log a
+    # person reads, and its reported crash was a cp1252 UnicodeEncodeError on an
+    # arrow (#5781). Reconfigure stdout/stderr to UTF-8 with replacement first.
+    ensure_utf8_stdio()
     parsed = build_parser().parse_args()
     # THE WORKER'S RUNTIME LANGUAGE. A spawned (``--background``) worker is its
     # own process: ``cli.main``'s boot activation belongs to the launcher, so

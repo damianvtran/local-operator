@@ -129,6 +129,7 @@ from local_operator.paths import config_dir
 # onto the CLI startup path, which test_import_graph exists to prevent.
 from local_operator.remote_compute.arguments import add_remote_arguments, wants_remote
 from local_operator.resume import RESUME_LATEST
+from local_operator.stdio_encoding import ensure_utf8_stdio
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -20095,6 +20096,11 @@ def _dispatch_lazy_cli_subcommand(args: argparse.Namespace) -> int | None:
 
 
 def main() -> int:
+    # FIRST: Windows binds stdout/stderr to the ANSI code page (cp1252), which
+    # raises UnicodeEncodeError on the first arrow or non-Latin glyph any command
+    # prints (#5781). Before anything else can write, switch both streams to
+    # UTF-8 with replacement so output never kills the command.
+    ensure_utf8_stdio()
     # Name this process in the OS process listing. On Linux this is a
     # ~microsecond `prctl` on the current process and nothing else happens; the
     # macOS half (which needs a re-exec) is deferred until after the parse, for

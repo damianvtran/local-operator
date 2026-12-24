@@ -109,11 +109,16 @@ def _libc() -> Any:
     on Darwin that is ``libSystem`` (which carries ``getifaddrs``) and on Linux it
     is the loader's global namespace, where glibc's are. The named fallbacks are
     for a Python linked some other way (musl, a statically linked runtime).
+    Windows has no ``CDLL(None)`` — it raises ``TypeError`` — and no ``getifaddrs``,
+    so ``None`` is skipped there and ``TypeError`` is treated like a failed candidate;
+    the callers then take their "table not readable" path and return ``None``.
     """
     for name in (None, "libc.so.6", "libSystem.B.dylib", "libc.so"):
+        if name is None and sys.platform == "win32":
+            continue
         try:
             return ctypes.CDLL(name)
-        except OSError:
+        except (OSError, TypeError):
             continue
     raise OSError("no libc available for getifaddrs")
 
