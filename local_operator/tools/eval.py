@@ -59,6 +59,7 @@ import signal as process_signal
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -238,6 +239,7 @@ class _Kernel:
         managed: bool = False,
         readonly: bool = False,
         sandbox_mode: str | None = None,
+        temp_runtime_dir: Path | None = None,
     ) -> None:
         self.process = process
         # On Windows, closing this Job Object is the process-tree equivalent of
@@ -270,6 +272,7 @@ class _Kernel:
         self.managed = managed
         self.readonly = readonly
         self.sandbox_mode = sandbox_mode
+        self.temp_runtime_dir = temp_runtime_dir
         #: Latched once the cross-process restart marker for this generation
         #: has been written — set only on a SUCCESSFUL write, so a transient
         #: failure retries on the next completed exchange. One write per
@@ -1285,6 +1288,9 @@ async def _close_kernel(kernel: _Kernel) -> None:
         with contextlib.suppress(OSError):
             os.close(kernel.scrub_read)
         kernel.scrub_read = None
+    if kernel.temp_runtime_dir is not None:
+        shutil.rmtree(kernel.temp_runtime_dir, ignore_errors=True)
+        kernel.temp_runtime_dir = None
 
 
 def _retire(kernel: _Kernel) -> None:
@@ -1450,6 +1456,7 @@ async def _spawn(
     scrub_read: int | None = None
     scrub_write: int | None = None
     ro_root: Path | None = None
+    temp_runtime_dir: Path | None = None
     initial_sandbox_mode: str | None = None
     if readonly_scratch_root is not None:
         # Read-only kernels are never session-managed (no cross-process restart
@@ -1462,6 +1469,21 @@ async def _spawn(
         ro_config = ro_root / "config"
         ro_data = ro_root / "data"
         ro_rt = ro_root / "rt"
+        # Unix domain sockets (e.g. LibreOffice OSL_PIPE_*) have a strict
+        # sun_path limit (104B macOS / 108B Linux). When ro_root/rt exceeds 40B
+        # (common on macOS /private/var/folders/... or long TMPDIRs), allocate a
+        # short 0o700 runtime dir under /tmp and remove it on kernel teardown.
+        if os.name == "posix" and len(str(ro_rt)) > 40:
+            short_base = Path("/tmp") if Path("/tmp").is_dir() else Path(tempfile.gettempdir())
+            try:
+                created_rt = Path(tempfile.mkdtemp(prefix="lo-rt-", dir=str(short_base))).resolve()
+                with contextlib.suppress(OSError):
+                    os.chmod(created_rt, 0o700)
+                ro_rt = created_rt
+                temp_runtime_dir = created_rt
+            except OSError:
+                ro_rt = ro_root / "rt"
+                temp_runtime_dir = None
         for subdir in (ro_tmp, ro_mpl, ro_cache, ro_config, ro_data, ro_rt):
             subdir.mkdir(parents=True, exist_ok=True)
         with contextlib.suppress(OSError):
@@ -1479,6 +1501,7 @@ async def _spawn(
                     not in {
                         "HOME",
                         "LOCAL_OPERATOR_EVAL_READONLY_ROOT",
+                        "LOCAL_OPERATOR_EVAL_READONLY_RT_DIR",
                         "LOCAL_OPERATOR_EVAL_KERNEL_SANDBOX",
                         "DISPLAY",
                         "WAYLAND_DISPLAY",
@@ -1489,10 +1512,12 @@ async def _spawn(
                     injections[k] = v
         # Confine temp/library cache/config/runtime writes inside ro_root without
         # ever overriding HOME (so ~/Desktop and Path.home() keep resolving to
-        # the real user workspace). Redirecting XDG_RUNTIME_DIR into ro_root/rt
-        # (short path < 108B for Unix socket sun_path) and setting
+        # the real user workspace). Redirecting XDG_RUNTIME_DIR into ro_rt
+        # (short path <= 40B for Unix socket sun_path) and setting
         # GSETTINGS_BACKEND=memory prevent Linux Landlock crashes in dconf/soffice.
         injections["LOCAL_OPERATOR_EVAL_READONLY_ROOT"] = str(ro_root)
+        if temp_runtime_dir is not None:
+            injections["LOCAL_OPERATOR_EVAL_READONLY_RT_DIR"] = str(temp_runtime_dir)
         injections["LOCAL_OPERATOR_EVAL_KERNEL_SANDBOX"] = ""
         injections["RO_SCRATCH_DIR"] = str(ro_root)
         injections["TMPDIR"] = str(ro_tmp)
@@ -1624,7 +1649,10 @@ async def _spawn(
         )
 
         if await shell_sandbox_unavailable_reason_async() is None:
-            ro_confinement = ShellWriteConfinement.at(ro_root)
+            ro_confinement = ShellWriteConfinement.at(
+                ro_root,
+                extra_write_roots=(temp_runtime_dir,) if temp_runtime_dir is not None else (),
+            )
             if ro_confinement.unavailable_reason() is None:
                 # In the resolved.is_self branch, spawn_argv[0] is a branded
                 # argv0 label when spawn_options["executable"] holds the real
@@ -1662,6 +1690,8 @@ async def _spawn(
         if scrub_write is not None:
             with contextlib.suppress(OSError):
                 os.close(scrub_write)
+        if temp_runtime_dir is not None:
+            shutil.rmtree(temp_runtime_dir, ignore_errors=True)
         raise
     windows_job: int | None = None
     if procstate.is_windows():
@@ -1677,6 +1707,8 @@ async def _spawn(
             transport = getattr(process, "_transport", None)
             if transport is not None:
                 transport.close()
+            if temp_runtime_dir is not None:
+                shutil.rmtree(temp_runtime_dir, ignore_errors=True)
             raise
     # The write end must not stay open in the parent once the child holds it:
     # the crash path drains the pipe to collect the values, and an open parent
@@ -1691,6 +1723,7 @@ async def _spawn(
         managed=managed,
         readonly=(ro_root is not None),
         sandbox_mode=initial_sandbox_mode,
+        temp_runtime_dir=temp_runtime_dir,
     )
 
 

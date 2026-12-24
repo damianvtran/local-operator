@@ -43686,7 +43686,11 @@ class Session:
                     open_browser_tabs=saved_browser_tabs,
                     needs_visual_audit=needs_path_b_visual,
                     secrets=secrets,
-                    max_requests=UNIFIED_WARM_RECHECK_MAX_REQUESTS,
+                    max_requests=(
+                        max(UNIFIED_WARM_RECHECK_MAX_REQUESTS, 4)
+                        if needs_path_b_visual
+                        else UNIFIED_WARM_RECHECK_MAX_REQUESTS
+                    ),
                     max_inspection_turns=1,
                     wall_timeout_s=UNIFIED_WARM_RECHECK_WALL_TIMEOUT_S,
                     delta_contract_defects=h1_defects if needs_path_b_contract else (),
@@ -52987,7 +52991,9 @@ class Session:
                     any_output_truncated=router.any_output_truncated,
                     any_inspection_error=router.any_inspection_error,
                     needs_visual_audit=needs_visual_audit,
-                    has_local_visual_targets=bool(mutated_entries),
+                    has_local_visual_targets=bool(
+                        mutated_entries or delta_visual_defects or _tab_pngs
+                    ),
                     allow_retry=(not retry_used and (req_idx + 1) < max_requests),
                 )
                 if validation.needs_retry_prompt is not None:

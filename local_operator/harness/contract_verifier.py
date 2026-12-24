@@ -3415,6 +3415,8 @@ def validate_unified_submission(
         severity: DefectSeverity = raw.severity
 
         if raw.kind == "visual":
+            if len(visual_defects) >= H2_MAX_DEFECTS:
+                continue
             if images_inspected < 1:
                 rejected_reasons.append(f"visual_without_image:{check_name}")
                 continue
@@ -3429,8 +3431,9 @@ def validate_unified_submission(
                     severity=severity,
                 )
             )
-            if len(visual_defects) >= H2_MAX_DEFECTS:
-                continue
+            continue
+
+        if len(contract_defects) >= H1_MAX_DEFECTS:
             continue
 
         # Contract defect grounding.
@@ -3471,8 +3474,6 @@ def validate_unified_submission(
                 candidate = replace(candidate, severity="ambiguous_boundary")
 
         contract_defects.append(candidate)
-        if len(contract_defects) >= H1_MAX_DEFECTS:
-            break
 
     hard_contract = [d for d in contract_defects if d.severity == "hard_violation"]
     hard_visual = [d for d in visual_defects if d.severity == "hard_violation"]

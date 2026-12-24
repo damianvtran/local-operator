@@ -30,6 +30,7 @@ import math
 import os
 import posixpath
 import re
+import shlex
 import struct
 import sys
 import time
@@ -45,6 +46,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Literal, TypedDict, TypeVar, cast
@@ -2659,7 +2661,6 @@ def _sleep_poll_signature(call: ToolCall) -> str | None:
 
 
 _SIMPLE_PROBE_TOOL_NAMES = frozenset({"read", "read_file", "glob", "grep", "eval"})
-_MUTATING_WORKSPACE_TOOL_NAMES = frozenset({"write", "write_file", "edit", "edit_file"})
 
 
 def _positive_number(val: object) -> float:
@@ -2720,8 +2721,168 @@ def _passive_wait_seconds(call: ToolCall) -> float:
     return 0.0
 
 
+_PASSIVE_POLL_SHELL_COMMANDS: frozenset[str] = frozenset(
+    {
+        "ps",
+        "pgrep",
+        "tail",
+        "head",
+        "cat",
+        "test",
+        "[",
+        "stat",
+        "ls",
+        "wc",
+        "grep",
+        "egrep",
+        "fgrep",
+        "true",
+        "false",
+        "echo",
+        "date",
+    }
+)
+_SOFT_DETACHED_LOG_RE = re.compile(r"\bfg_detached_(?P<pid>\d+)(?:_[A-Za-z0-9_-]+)?\.log\b")
+
+
+def _pid_is_alive(pid: int) -> bool:
+    """Cross-platform liveness probe via ``procstate.pid_alive`` (never ``os.kill(pid, 0)``)."""
+    if pid <= 0:
+        return False
+    from local_operator import procstate
+
+    try:
+        return bool(procstate.pid_alive(pid))
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+def _is_signal_zero_kill_argv(argv: Sequence[str]) -> bool:
+    """Return True iff ``argv`` is strictly a liveness probe (``kill -0`` / ``kill -s 0``)."""
+    if len(argv) < 3:
+        return False
+    if argv[1] == "-0":
+        return all(not tok.startswith("-") or tok == "--" for tok in argv[2:])
+    if argv[1] in ("-s", "-n") and len(argv) >= 4 and argv[2] in ("0", "SIGNULL"):
+        return all(not tok.startswith("-") or tok == "--" for tok in argv[3:])
+    return False
+
+
+def _is_pure_passive_wait_shell_cmd(cmd: str) -> bool:
+    """Return True iff ``cmd`` only sleeps and runs read-only status/liveness polls.
+
+    Real work commands that include a brief ``sleep`` (e.g.
+    ``python3 -m http.server & sleep 2 && curl http://localhost:8000``) return
+    ``False`` so the wait-loop circuit breaker never blocks legitimate setup or
+    readiness workflows.
+    """
+    if not _SLEEP_POLL_CMD_RE.search(cmd):
+        return False
+    if "$(" in cmd or "`" in cmd:
+        return False
+    try:
+        lexer = shlex.shlex(cmd, posix=True, punctuation_chars="();<>|&\n")
+        lexer.whitespace = " \t\r"
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        return False
+    if not tokens:
+        return False
+
+    segments: list[list[str]] = []
+    current: list[str] = []
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok in ("&&", "||", ";", "|") or tok.strip("\n") == "":
+            if current:
+                segments.append(current)
+                current = []
+            idx += 1
+            continue
+        if tok in ("&", "(", ")"):
+            # Background job launch (`cmd & sleep ...`) or subshell: not a pure wait.
+            return False
+        if tok in (">", ">>", "&>", "&>>"):
+            if idx + 1 >= len(tokens) or tokens[idx + 1] != "/dev/null":
+                return False
+            if current and current[-1].isdigit():
+                current.pop()
+            idx += 2
+            continue
+        if tok == ">&":
+            if idx + 1 >= len(tokens) or not (tokens[idx + 1].isdigit() or tokens[idx + 1] == "-"):
+                return False
+            if current and current[-1].isdigit():
+                current.pop()
+            idx += 2
+            continue
+        if tok == "<":
+            if idx + 1 >= len(tokens):
+                return False
+            idx += 2
+            continue
+        if tok[0] in ("<", ">", "&"):
+            return False
+        current.append(tok)
+        idx += 1
+    if current:
+        segments.append(current)
+    if not segments:
+        return False
+
+    saw_sleep = False
+    for seg in segments:
+        if seg and seg[0] == "!" and len(seg) > 1:
+            seg = seg[1:]
+        if not seg:
+            return False
+        head = seg[0].rsplit("/", 1)[-1]
+        if head == "sleep":
+            saw_sleep = True
+        elif head == "kill":
+            if not _is_signal_zero_kill_argv(seg):
+                return False
+        elif head not in _PASSIVE_POLL_SHELL_COMMANDS:
+            return False
+    return saw_sleep
+
+
+def _is_soft_detached_poll_call(
+    call: ToolCall,
+    *,
+    tracked_pids: Mapping[int, bool] | AbstractSet[int] = frozenset(),
+    tracked_logs: AbstractSet[str] = frozenset(),
+    exited_pids: AbstractSet[int] = frozenset(),
+) -> bool:
+    """Return True when ``call`` polls a 5m-TTL soft-detached foreground bash job."""
+    cmd = _sleep_poll_command_text(call)
+    if cmd is None:
+        return False
+    for pid in tracked_pids:
+        if pid > 0 and re.search(rf"(?<!\d){pid}(?!\d)", cmd):
+            return True
+    for log_path in tracked_logs:
+        if not log_path:
+            continue
+        if log_path in cmd:
+            return True
+        base = log_path.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+        if base and base in cmd:
+            return True
+    for match in _SOFT_DETACHED_LOG_RE.finditer(cmd):
+        try:
+            pid = int(match.group("pid"))
+        except ValueError:
+            continue
+        if pid not in exited_pids:
+            return True
+    return False
+
+
 def _is_pure_passive_wait_call(call: ToolCall) -> bool:
-    """Return True iff ``call`` performs passive waiting (and at most passive screenshots)."""
+    """Return True iff ``call`` performs passive waiting (and at most passive screenshots/polls)."""
     if _passive_wait_seconds(call) <= 0.0:
         return False
     args = call.arguments
@@ -2737,8 +2898,9 @@ def _is_pure_passive_wait_call(call: ToolCall) -> bool:
             elif action_type != "screenshot":
                 return False
         return saw_wait
-    if _sleep_poll_command_text(call) is not None:
-        return _sleep_poll_signature(call) is not None
+    cmd = _sleep_poll_command_text(call)
+    if cmd is not None:
+        return _is_pure_passive_wait_shell_cmd(cmd)
     norm_name = _normalize_tool_name(call.name)
     return norm_name in ("wait", "sleep") or norm_name.endswith(("_wait", "_sleep"))
 
@@ -2863,6 +3025,13 @@ class _NoProgressGuard:
     consecutive_single_probe_turns: int = 0
     cumulative_fruitless_wait_s: float = 0.0
     wait_circuit_soft_nudged: bool = False
+    last_passive_wait_result_digest: bytes | None = None
+    #: Active 5m-TTL soft-detached foreground bash PIDs mapped to whether the
+    #: PID was live in the OS when registered (``False`` for synthetic test PIDs).
+    soft_detached_jobs: dict[int, bool] = field(default_factory=dict)
+    soft_detached_pid_logs: dict[int, str] = field(default_factory=dict)
+    soft_detached_logs: set[str] = field(default_factory=set)
+    exited_soft_detached_pids: set[int] = field(default_factory=set)
 
     def observe_batch(
         self,
@@ -2890,6 +3059,7 @@ class _NoProgressGuard:
         had_abort_or_skip = False
         batch_visual: tuple[str, bytes] | None = None
         had_non_gui_work_call = False
+        result_digests: list[bytes] = []
         for call, result, injected in zip(calls, results, injected_intents, strict=True):
             if result.text in (ABORTED_RESULT_TEXT, SKIPPED_RESULT_TEXT):
                 self.reset()
@@ -2898,9 +3068,11 @@ class _NoProgressGuard:
                 had_abort_or_skip = True
                 batch_visual = None
                 had_non_gui_work_call = False
+                result_digests.append(b"")
                 continue
             action = _action_digest(call, injected)
             value, visual_sample = self._result_digest_and_visual_sample(result)
+            result_digests.append(value)
             if _normalize_tool_name(call.name) in _VISUAL_OSCILLATION_RESET_TOOL_NAMES:
                 had_non_gui_work_call = True
             # Feed only GUI-driving tool frames into visual stagnation and
@@ -3081,37 +3253,111 @@ class _NoProgressGuard:
             else:
                 self.consecutive_single_probe_turns = 0
 
-            # Cumulative fruitless passive wait accounting (covers BOTH shell
-            # sleep and polymorphic MCP actions[].type == "wait" / "sleep").
+            # Track 5m-TTL soft-detached foreground bash jobs so polling a
+            # healthy running soft-detached PID/log stays orthogonal to the
+            # fruitless-wait circuit breaker.
+            newly_soft_detached = False
+            for r in results:
+                r_details = r.details or {}
+                if r_details.get("soft_detached"):
+                    newly_soft_detached = True
+                    det_pid = r_details.get("pid")
+                    det_log = r_details.get("log_path")
+                    if isinstance(det_pid, int) and not isinstance(det_pid, bool) and det_pid > 0:
+                        self.exited_soft_detached_pids.discard(det_pid)
+                        self.soft_detached_jobs[det_pid] = _pid_is_alive(det_pid)
+                        if isinstance(det_log, str) and det_log.strip():
+                            self.soft_detached_pid_logs[det_pid] = det_log.strip()
+                    if isinstance(det_log, str) and det_log.strip():
+                        self.soft_detached_logs.add(det_log.strip())
+
+            # Cumulative fruitless passive wait accounting (covers BOTH pure
+            # passive shell sleep/poll commands and polymorphic MCP
+            # actions[].type == "wait" / "sleep"). Resets cleanly whenever real
+            # non-wait progress work runs or screen/poll output advances.
             # Caller gates enforcement strictly on remaining_wall_s_provider +
             # autonomous_checkpoints (100% #5622 no-op on uncapped sessions).
-            had_file_mutation = any(
-                _normalize_tool_name(c.name) in _MUTATING_WORKSPACE_TOOL_NAMES and not r.is_error
-                for c, r in zip(calls, results, strict=True)
-            )
             visual_actually_changed = (
                 batch_visual is not None and had_prior_visual and not is_same_screen
             )
-            batch_wait_s = sum(
-                _passive_wait_seconds(c)
-                for c, r in zip(calls, results, strict=True)
-                if not (r.details or {}).get("wait_circuit_breaker")
-            )
-            if batch_wait_s > 0.0:
-                if visual_actually_changed or had_file_mutation:
+            had_non_wait_progress_work = newly_soft_detached
+            pure_wait_s = 0.0
+            pure_wait_digests: list[bytes] = []
+            polled_soft_cmds: list[str] = []
+            for idx_call, (c, r) in enumerate(zip(calls, results, strict=True)):
+                if (r.details or {}).get("wait_circuit_breaker"):
+                    continue
+                if _is_soft_detached_poll_call(
+                    c,
+                    tracked_pids=self.soft_detached_jobs,
+                    tracked_logs=self.soft_detached_logs,
+                    exited_pids=self.exited_soft_detached_pids,
+                ):
+                    soft_cmd = _sleep_poll_command_text(c)
+                    if soft_cmd is not None:
+                        polled_soft_cmds.append(soft_cmd)
+                    continue
+                if _is_pure_passive_wait_call(c):
+                    pure_wait_s += _passive_wait_seconds(c)
+                    pure_wait_digests.append(result_digests[idx_call])
+                elif (
+                    is_executed_work(r)
+                    and not r.is_error
+                    and _normalize_tool_name(c.name) in _VISUAL_OSCILLATION_RESET_TOOL_NAMES
+                ):
+                    had_non_wait_progress_work = True
+
+            # Once a real soft-detached PID has exited AND been polled (so the
+            # model observed completion), retire it from exemption so an
+            # infinite loop polling a dead PID can still be caught later.
+            if polled_soft_cmds and self.soft_detached_jobs:
+                for tracked_pid, was_alive in list(self.soft_detached_jobs.items()):
+                    if not was_alive or _pid_is_alive(tracked_pid):
+                        continue
+                    tracked_log = self.soft_detached_pid_logs.get(tracked_pid, "")
+                    tracked_base = (
+                        tracked_log.rsplit("/", 1)[-1].rsplit("\\", 1)[-1] if tracked_log else ""
+                    )
+                    if any(
+                        re.search(rf"(?<!\d){tracked_pid}(?!\d)", sc)
+                        or (tracked_log and tracked_log in sc)
+                        or (tracked_base and tracked_base in sc)
+                        for sc in polled_soft_cmds
+                    ):
+                        self.soft_detached_jobs.pop(tracked_pid, None)
+                        self.soft_detached_pid_logs.pop(tracked_pid, None)
+                        if tracked_log:
+                            self.soft_detached_logs.discard(tracked_log)
+                        self.exited_soft_detached_pids.add(tracked_pid)
+
+            wait_output_changed = False
+            cur_wait_digest: bytes | None = None
+            if pure_wait_digests and batch_visual is None:
+                cur_wait_digest = hashlib.sha256(b"".join(pure_wait_digests)).digest()
+                if (
+                    self.last_passive_wait_result_digest is not None
+                    and cur_wait_digest != self.last_passive_wait_result_digest
+                ):
+                    wait_output_changed = True
+
+            if visual_actually_changed or had_non_wait_progress_work:
+                self.cumulative_fruitless_wait_s = 0.0
+                self.wait_circuit_soft_nudged = False
+                self.last_passive_wait_result_digest = None
+            elif pure_wait_s > 0.0:
+                if wait_output_changed:
                     self.cumulative_fruitless_wait_s = 0.0
                     self.wait_circuit_soft_nudged = False
-                elif self.visual_stagnation_streak >= 1 or not had_file_mutation:
-                    self.cumulative_fruitless_wait_s += batch_wait_s
+                else:
+                    self.cumulative_fruitless_wait_s += pure_wait_s
                     if not self.wait_circuit_soft_nudged and (
                         self.cumulative_fruitless_wait_s >= WAIT_CIRCUIT_BREAKER_SOFT_S
-                        or batch_wait_s > WAIT_CIRCUIT_BREAKER_SINGLE_BATCH_SOFT_S
+                        or pure_wait_s > WAIT_CIRCUIT_BREAKER_SINGLE_BATCH_SOFT_S
                     ):
                         batch.wait_circuit_soft_warn = True
                         self.wait_circuit_soft_nudged = True
-            elif visual_actually_changed or had_file_mutation:
-                self.cumulative_fruitless_wait_s = 0.0
-                self.wait_circuit_soft_nudged = False
+                if cur_wait_digest is not None:
+                    self.last_passive_wait_result_digest = cur_wait_digest
         batch.error_fingerprint = errors.hexdigest() if errors is not None else None
         return batch
 
@@ -3200,6 +3446,11 @@ class _NoProgressGuard:
         self.consecutive_single_probe_turns = 0
         self.cumulative_fruitless_wait_s = 0.0
         self.wait_circuit_soft_nudged = False
+        self.last_passive_wait_result_digest = None
+        self.soft_detached_jobs.clear()
+        self.soft_detached_pid_logs.clear()
+        self.soft_detached_logs.clear()
+        self.exited_soft_detached_pids.clear()
 
 
 # ``AgentLoop._model_turn`` sits at pyright's code-flow complexity ceiling
@@ -5640,6 +5891,9 @@ class AgentLoop:
                             tool_results,
                             injected_intents=injected_intents,
                             wait_circuit_breaker_active=wait_breaker_armed,
+                            soft_detached_pids=no_progress.soft_detached_jobs,
+                            soft_detached_logs=no_progress.soft_detached_logs,
+                            exited_soft_detached_pids=no_progress.exited_soft_detached_pids,
                         ):
                             yield event
                         await self._append_results(
@@ -8003,6 +8257,9 @@ class AgentLoop:
         results: list[ToolResult],
         injected_intents: list[bool] | None = None,
         wait_circuit_breaker_active: bool = False,
+        soft_detached_pids: Mapping[int, bool] | AbstractSet[int] = frozenset(),
+        soft_detached_logs: AbstractSet[str] = frozenset(),
+        exited_soft_detached_pids: AbstractSet[int] = frozenset(),
     ) -> AsyncIterator[AgentEvent]:
         """Resolve, validate and schedule one batch of calls.
 
@@ -8056,7 +8313,16 @@ class AgentLoop:
                 )
                 continue
             seen_ids.add(call.id)
-            if wait_circuit_breaker_active and _is_pure_passive_wait_call(call):
+            if (
+                wait_circuit_breaker_active
+                and _is_pure_passive_wait_call(call)
+                and not _is_soft_detached_poll_call(
+                    call,
+                    tracked_pids=soft_detached_pids,
+                    tracked_logs=soft_detached_logs,
+                    exited_pids=exited_soft_detached_pids,
+                )
+            ):
                 plan.append(
                     _PlannedCall(
                         call=call,

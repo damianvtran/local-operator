@@ -1071,16 +1071,17 @@ def _profile_roots() -> tuple[Path, tuple[Path, ...]]:
     return home, tuple(sorted(roots))
 
 
-def _profile_roots_refusal(root: Path) -> str | None:
+def _profile_roots_refusal(root: Path, extra_write_roots: Sequence[Path] = ()) -> str | None:
     """Why a profile for ``root`` cannot be built safely, or ``None``.
 
-    Every path the profile interpolates: the write root, HOME and the config
-    roots. A HOME that cannot be written into the profile means the credential
-    denials cannot be either, so that refuses too -- fail closed.
+    Every path the profile interpolates: the write root, any extra write roots,
+    HOME and the config roots. A HOME that cannot be written into the profile
+    means the credential denials cannot be either, so that refuses too -- fail
+    closed.
     """
 
     home, config_roots = _profile_roots()
-    for path in (root, home, *config_roots):
+    for path in (root, *extra_write_roots, home, *config_roots):
         refusal = profile_path_refusal(path)
         if refusal is not None:
             return refusal
@@ -1098,12 +1099,26 @@ class ShellWriteConfinement:
     """
 
     root: Path
+    extra_write_roots: tuple[Path, ...] = ()
 
     @classmethod
-    def at(cls, root: str | Path) -> ShellWriteConfinement:
+    def at(
+        cls,
+        root: str | Path,
+        *,
+        extra_write_roots: Sequence[str | Path] = (),
+    ) -> ShellWriteConfinement:
         """A confinement for ``root``, resolved once (see :meth:`ToolConfinement.at`)."""
 
-        return cls(root=Path(root).expanduser().resolve())
+        resolved_root = Path(root).expanduser().resolve()
+        resolved_extras: list[Path] = []
+        seen = {resolved_root}
+        for extra in extra_write_roots:
+            resolved = Path(extra).expanduser().resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                resolved_extras.append(resolved)
+        return cls(root=resolved_root, extra_write_roots=tuple(resolved_extras))
 
     @classmethod
     def from_context(cls, context: ToolContext | None) -> ShellWriteConfinement | None:
@@ -1136,7 +1151,10 @@ class ShellWriteConfinement:
         (:func:`profile_path_refusal`). Both refuse the command.
         """
 
-        return _profile_roots_refusal(self.root) or shell_sandbox_unavailable_reason()
+        return (
+            _profile_roots_refusal(self.root, self.extra_write_roots)
+            or shell_sandbox_unavailable_reason()
+        )
 
     def spawn_refusal(self) -> str:
         """The failure-closed sentence for a host that cannot enforce the boundary."""
@@ -1174,11 +1192,14 @@ class ShellWriteConfinement:
         so the shell cannot ``kill`` the operator's processes.
         """
 
-        refusal = _profile_roots_refusal(self.root)
+        refusal = _profile_roots_refusal(self.root, self.extra_write_roots)
         if refusal is not None:
             # Never build the string: ``wrap`` refuses first, and a direct
             # caller must not get a profile whose meaning a path could change.
             raise ValueError(refusal)
+        write_subpaths = " ".join(
+            f'(subpath "{path}")' for path in (self.root, *self.extra_write_roots)
+        )
         writes = " ".join(f'(literal "{path}")' for path in _SYSTEM_WRITE_LITERALS)
         mach = " ".join(f'(global-name "{name}")' for name in _MACH_LOOKUP_GLOBAL_NAMES)
         denials = " ".join(_secret_read_denials())
@@ -1192,7 +1213,7 @@ class ShellWriteConfinement:
             f"(allow mach-lookup {mach})\n"
             "(deny network*)\n"
             "(allow file-read*)\n"
-            f'(allow file-write* (subpath "{self.root}") {writes})\n'
+            f"(allow file-write* {write_subpaths} {writes})\n"
             '(allow file-ioctl (literal "/dev/null") (literal "/dev/tty"))\n'
             f"(deny file-read* {denials})\n"
         )

@@ -5851,12 +5851,23 @@ def check_structural_preservation(
         )
         pre_env_map = dict(pre.env_counts)
         post_env_map = dict(post.env_counts)
+        # Compare combined list blocks (itemize + enumerate) so benign list-type
+        # conversions (e.g. ``\begin{itemize}`` -> ``\begin{enumerate}``) that
+        # preserve total list count never false-positive, while genuine deletion
+        # of a list block still triggers ``TEX_STRUCTURE_DROPPED``.
+        pre_list_total = pre_env_map.get("itemize", 0) + pre_env_map.get("enumerate", 0)
+        post_list_total = post_env_map.get("itemize", 0) + post_env_map.get("enumerate", 0)
+        list_count_dropped = (
+            not list_removal_requested and pre_list_total >= 1 and post_list_total < pre_list_total
+        )
         dropped_env_names = [
             env
             for env in _TEX_TRACKED_ENVS
             if env in _TEX_REQUIRED_STRUCTURE_ENVS
-            and not (list_removal_requested and env in ("itemize", "enumerate"))
-            and not (table_removal_requested and env in ("tabular", "table", "figure"))
+            and (
+                (env in ("itemize", "enumerate") and list_count_dropped)
+                or (env in ("tabular", "table", "figure") and not table_removal_requested)
+            )
             and pre_env_map.get(env, 0) >= 1
             and post_env_map.get(env, 0) < pre_env_map.get(env, 0)
         ]

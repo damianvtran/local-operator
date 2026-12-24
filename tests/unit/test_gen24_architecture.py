@@ -141,8 +141,14 @@ async def test_ro_eval_env_sets_xdg_runtime_dir_ro_scratch_dir_and_strips_gui_va
         )
         assert json_line, f"Missing ENV_JSON in output: {res.text!r}"
         data = json.loads(json_line)
-        expected_rt = str((ro_dir.resolve() / "rt"))
-        assert data["xdg_rt"] == expected_rt
+        xdg_rt = Path(data["xdg_rt"])
+        ro_default_rt = ro_dir.resolve() / "rt"
+        if os.name == "posix" and len(str(ro_default_rt)) > 40:
+            assert len(data["xdg_rt"]) <= 40
+            assert xdg_rt.name.startswith("lo-rt-")
+        else:
+            assert data["xdg_rt"] == str(ro_default_rt)
+        assert xdg_rt.is_dir()
         assert data["ro_scratch"] == str(ro_dir.resolve())
         assert data["gsettings"] == "memory"
         assert data["ooo_rec"] == "1"
@@ -153,10 +159,12 @@ async def test_ro_eval_env_sets_xdg_runtime_dir_ro_scratch_dir_and_strips_gui_va
         assert data["dbus"] is None
         assert data["is_path"] is True
         if os.name == "posix":
-            rt_mode = stat.S_IMODE((ro_dir / "rt").stat().st_mode)
+            rt_mode = stat.S_IMODE(xdg_rt.stat().st_mode)
             assert rt_mode == 0o700
     finally:
         await eval_tool.close_readonly_kernel(ro_dir, "gen24-ro-env-test")
+    if os.name == "posix" and len(str(ro_dir.resolve() / "rt")) > 40:
+        assert not xdg_rt.exists()
 
 
 def test_ro_render_pages_env_and_soffice_bin_fallback(
@@ -308,6 +316,11 @@ def test_supports_anthropic_strict_tools_direct_api_only() -> None:
     )
     assert _supports_anthropic_strict_tools(sonnet, ANTHROPIC_API_URL) is True
     assert _supports_anthropic_strict_tools(sonnet, f"{ANTHROPIC_API_URL}/") is True
+    assert _supports_anthropic_strict_tools(sonnet, f"{ANTHROPIC_API_URL}/v1") is True
+    assert _supports_anthropic_strict_tools(sonnet, f"{ANTHROPIC_API_URL}/v1/") is True
+    assert _supports_anthropic_strict_tools(sonnet, "https://api.anthropic.com.evil.com") is False
+    assert _supports_anthropic_strict_tools(sonnet, "https://api.anthropic.com/v2") is False
+    assert _supports_anthropic_strict_tools(sonnet, "http://api.anthropic.com") is False
     assert _supports_anthropic_strict_tools(or_sonnet, "https://openrouter.ai/api/v1") is False
     assert _supports_anthropic_strict_tools(sonnet, "http://127.0.0.1:43210") is False
     assert _supports_anthropic_strict_tools(bedrock_sonnet, ANTHROPIC_API_URL) is False
@@ -1217,3 +1230,611 @@ def test_artifact_integrity_tex_partial_drop_section_drop_and_md_drop(tmp_path: 
         md, pre_md, request_text="Update numbers in README.md"
     )
     assert any(f.code == "MD_STRUCTURE_DROPPED" and f.blocking for f in md_findings)
+
+
+# ---------------------------------------------------------------------------
+# Wave 1 Remediation Regression Tests (5 MAJOR + 5 MINOR)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_wave1_major1_wait_breaker_work_commands_progress_reset_and_soft_detach(
+    tmp_path: Path,
+) -> None:
+    """MAJOR #1: real work with sleep, progress resets, and soft-detach polls."""
+    # 1. _is_pure_passive_wait_call distinguishes real work from pure passive waits.
+    for non_passive_cmd in (
+        "python3 -m http.server & sleep 2 && curl http://localhost:8000",
+        "sleep 2 && curl http://localhost:8000",
+        "sleep 1 && make build",
+        "echo hi > /tmp/out.txt && sleep 2",
+        "sleep 5 && kill -9 1234",
+        "sleep 5 && kill 1234",
+    ):
+        assert (
+            loop_mod._is_pure_passive_wait_call(
+                ToolCall(id="np", name="bash", arguments={"command": non_passive_cmd})
+            )
+            is False
+        ), non_passive_cmd
+
+    for pure_passive_cmd in (
+        "sleep 60",
+        "sleep 120 && ps -p 1234",
+        "sleep 30 && kill -0 1234 && tail -n 30 /tmp/app.log",
+        "sleep 10 && test -f /tmp/done",
+        "sleep 10 && stat /tmp/out.csv",
+        "sleep 10 && ls -la /tmp",
+        "sleep 10 && cat /tmp/status.txt",
+        "sleep 10 && ps -p 1234 2>/dev/null || true",
+    ):
+        assert (
+            loop_mod._is_pure_passive_wait_call(
+                ToolCall(id="pw", name="bash", arguments={"command": pure_passive_cmd})
+            )
+            is True
+        ), pure_passive_cmd
+
+    # 2. Reset logic: advancing stdout and non-wait bash/eval work both reset
+    # cumulative_fruitless_wait_s cleanly.
+    guard = loop_mod._NoProgressGuard(history=loop_mod.deque(maxlen=64))
+    c_poll = ToolCall(id="p1", name="bash", arguments={"command": "sleep 30 && cat prog.txt"})
+    guard.observe_batch(
+        [c_poll],
+        [ToolResult(tool_call_id="p1", tool_name="bash", content=[TextContent(text="step 1")])],
+        [False],
+        check_unchanged=False,
+    )
+    assert guard.cumulative_fruitless_wait_s == 30.0
+    # Changing stdout resets cumulative_fruitless_wait_s to 0.
+    guard.observe_batch(
+        [ToolCall(id="p2", name="bash", arguments={"command": "sleep 30 && cat prog.txt"})],
+        [ToolResult(tool_call_id="p2", tool_name="bash", content=[TextContent(text="step 2")])],
+        [False],
+        check_unchanged=False,
+    )
+    assert guard.cumulative_fruitless_wait_s == 0.0
+    # Repeated unchanged stdout accumulates.
+    guard.observe_batch(
+        [ToolCall(id="p3", name="bash", arguments={"command": "sleep 30 && cat prog.txt"})],
+        [ToolResult(tool_call_id="p3", tool_name="bash", content=[TextContent(text="step 2")])],
+        [False],
+        check_unchanged=False,
+    )
+    assert guard.cumulative_fruitless_wait_s == 30.0
+    # Non-wait eval resets cleanly (no tautological stuck state).
+    guard.observe_batch(
+        [ToolCall(id="e1", name="eval", arguments={"code": "print(1+1)"})],
+        [ToolResult(tool_call_id="e1", tool_name="eval", content=[TextContent(text="2")])],
+        [False],
+        check_unchanged=False,
+    )
+    assert guard.cumulative_fruitless_wait_s == 0.0
+
+    # 3. Soft-detached foreground bash polls NEVER trip soft warning or hard breaker!
+    det_log = str(tmp_path / "fg_detached_424242_abcd.log")
+    step = 0
+    dispatched_cmds: list[str] = []
+
+    async def _soft_poll_stream(_req: ChatRequest, _sig: Any):
+        nonlocal step
+        step += 1
+        import json as _json
+
+        if step == 1:
+            cmd = "python3 train.py"
+        elif step in (2, 3, 4):
+            cmd = "sleep 120 && ps -p 424242"
+        else:
+            yield StreamTextDelta(delta="Training completed.")
+            yield StreamEndEvent(stop_reason="stop")
+            return
+        yield StreamToolCallDelta(
+            index=0,
+            id=f"call_bash_{step}",
+            name="bash",
+            argument_delta=_json.dumps({"command": cmd}),
+        )
+        yield StreamEndEvent(stop_reason="tool_use")
+
+    async def _soft_bash_exec(tc_id: str, args: dict[str, Any], *_rest: Any) -> ToolResult:
+        cmd = str(args.get("command", ""))
+        dispatched_cmds.append(cmd)
+        if cmd == "python3 train.py":
+            return ToolResult(
+                tool_call_id=tc_id,
+                tool_name="bash",
+                content=[TextContent(text="[detached (NOT killed)]")],
+                details={"soft_detached": True, "pid": 424242, "log_path": det_log},
+            )
+        return ToolResult(
+            tool_call_id=tc_id,
+            tool_name="bash",
+            content=[TextContent(text="424242 running")],
+        )
+
+    bash_tool = AgentTool(
+        name="bash",
+        label="Bash",
+        description="bash",
+        parameters={"type": "object", "properties": {"command": {"type": "string"}}},
+        execute=_soft_bash_exec,
+    )
+    ctx_soft = loop_mod.LoopContext(system_blocks=["sys"], messages=[], tools=[bash_tool])
+    cfg_soft = LoopConfig(
+        model=ModelSpec(provider="test", model_id="m", context_window=100_000),
+        stream_fn=_soft_poll_stream,
+        convert_to_llm=lambda msgs: [m for m in msgs if isinstance(m, Message)],
+        autonomous_checkpoints=True,
+        remaining_wall_s_provider=lambda: 900.0,
+        wall_budget_s=1800.0,
+    )
+    async for _ev in loop_mod.AgentLoop().run([Message.user("train model")], ctx_soft, cfg_soft):
+        pass
+    soft_texts = [m.text or "" for m in ctx_soft.messages if isinstance(m, Message)]
+    assert len(dispatched_cmds) == 4
+    assert not any("Wait-loop guard:" in t for t in soft_texts)
+    assert not any("Wait-loop circuit breaker:" in t for t in soft_texts)
+
+    # 4. Even when the hard breaker IS armed, a real work command containing sleep
+    # is NOT blocked and resets the breaker!
+    armed_step = 0
+    armed_dispatched: list[str] = []
+
+    async def _armed_stream(_req: ChatRequest, _sig: Any):
+        nonlocal armed_step
+        armed_step += 1
+        import json as _json
+
+        if armed_step <= 3:
+            yield StreamToolCallDelta(
+                index=0,
+                id=f"w_{armed_step}",
+                name="bash",
+                argument_delta=_json.dumps({"command": "sleep 90"}),
+            )
+            yield StreamEndEvent(stop_reason="tool_use")
+            return
+        if armed_step == 4:
+            yield StreamToolCallDelta(
+                index=0,
+                id="work_with_sleep",
+                name="bash",
+                argument_delta=_json.dumps(
+                    {"command": "python3 -m http.server & sleep 2 && curl http://localhost:8000"}
+                ),
+            )
+            yield StreamEndEvent(stop_reason="tool_use")
+            return
+        yield StreamTextDelta(delta="Done.")
+        yield StreamEndEvent(stop_reason="stop")
+
+    async def _armed_bash_exec(tc_id: str, args: dict[str, Any], *_rest: Any) -> ToolResult:
+        armed_dispatched.append(str(args.get("command", "")))
+        return ToolResult(tool_call_id=tc_id, tool_name="bash", content=[TextContent(text="ok")])
+
+    bash_tool2 = AgentTool(
+        name="bash",
+        label="Bash",
+        description="bash",
+        parameters={"type": "object", "properties": {"command": {"type": "string"}}},
+        execute=_armed_bash_exec,
+    )
+    ctx_armed = loop_mod.LoopContext(system_blocks=["sys"], messages=[], tools=[bash_tool2])
+    cfg_armed = LoopConfig(
+        model=ModelSpec(provider="test", model_id="m", context_window=100_000),
+        stream_fn=_armed_stream,
+        convert_to_llm=lambda msgs: [m for m in msgs if isinstance(m, Message)],
+        autonomous_checkpoints=True,
+        remaining_wall_s_provider=lambda: 900.0,
+        wall_budget_s=1800.0,
+    )
+    async for _ev in loop_mod.AgentLoop().run([Message.user("serve")], ctx_armed, cfg_armed):
+        pass
+    assert "python3 -m http.server & sleep 2 && curl http://localhost:8000" in armed_dispatched
+
+
+def test_wave1_major2_git_ls_remote_strict_allowlist_blocks_abbreviated_options(
+    tmp_path: Path,
+) -> None:
+    """MAJOR #2: strict allowlist blocks abbreviated/unknown git ls-remote flags."""
+    import subprocess as _sp
+
+    def _run_probe(argv: list[str]) -> _sp.CompletedProcess[str]:
+        script = (
+            "import pathlib, sys\n"
+            "from local_operator.tools import eval_worker\n"
+            f"ro = pathlib.Path({str(tmp_path)!r})\n"
+            "eval_worker._install_readonly_audit_hook(ro, kernel_enforced=True)\n"
+            f"sys.audit('subprocess.Popen', {argv[0]!r}, {argv!r}, None, None)\n"
+            "print('AUDIT_ALLOWED')\n"
+        )
+        return _sp.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+
+    # All allowlisted read-only flags succeed cleanly.
+    for good_argv in (
+        [
+            "git",
+            "ls-remote",
+            "--heads",
+            "-h",
+            "--tags",
+            "-t",
+            "--refs",
+            "--quiet",
+            "-q",
+            "--exit-code",
+            "--get-url",
+            "--symref",
+            "--sort=-v:refname",
+            "https://example.com/repo.git",
+        ],
+        ["git", "ls-remote", "--sort", "refname", "--", "origin", "refs/heads/*"],
+    ):
+        res = _run_probe(good_argv)
+        assert res.returncode == 0 and "AUDIT_ALLOWED" in res.stdout, (good_argv, res.stderr)
+
+    # Abbreviated remote-exec options and unrecognized flags MUST be denied!
+    for bad_argv in (
+        ["git", "ls-remote", "--upload-p=sh", "origin"],
+        ["git", "ls-remote", "--exe=sh", "origin"],
+        ["git", "ls-remote", "--u=sh", "origin"],
+        ["git", "ls-remote", "origin", "--upload-p=sh"],
+        ["git", "ls-remote", "-hu", "origin"],
+        ["git", "ls-remote", "-c", "core.sshCommand=sh", "origin"],
+        ["git", "ls-remote", "--sort", "--upload-pack=sh", "origin"],
+        ["git", "ls-remote", "--unknown-flag", "origin"],
+    ):
+        res = _run_probe(bad_argv)
+        assert res.returncode != 0 and "PermissionError" in res.stderr, bad_argv
+
+
+def test_wave1_major3_validate_unified_submission_caps_and_mixed_defects() -> None:
+    """MAJOR #3: H2_MAX_DEFECTS clips visual defects and H1 cap preserves visual defects."""
+    # 1. 10 visual defects clip cleanly to H2_MAX_DEFECTS (6).
+    many_visual = cv._UnifiedVerdictPayload(
+        verdict="FAIL",
+        summary="Many visual defects",
+        defects=[
+            cv._UnifiedDefectPayload(
+                kind="visual",
+                check_name=f"vis_{i}",
+                expected=f"Clean layout {i}",
+                actual=f"Overlap {i}",
+                observed_evidence=f"Slide {i} text overlaps chart legend visibly",
+                target_path=f"slide_{i}.png",
+            )
+            for i in range(10)
+        ],
+    )
+    res_vis = cv.validate_unified_submission(
+        many_visual,
+        inspection_calls=1,
+        images_inspected=2,
+        captured_outputs=("rendered slides",),
+        script_fail_lines=(),
+    )
+    assert res_vis.verdict == "FAIL"
+    assert len(res_vis.visual_defects) == cv.H2_MAX_DEFECTS
+
+    # 2. H1_MAX_DEFECTS + 2 contract defects followed by 2 visual defects
+    # preserves BOTH capped contract defects AND trailing visual defects!
+    captured = tuple(
+        f"FAIL: c_{i} actual={i} expected={i + 1}" for i in range(cv.H1_MAX_DEFECTS + 2)
+    )
+    mixed_defects = [
+        cv._UnifiedDefectPayload(
+            kind="contract",
+            check_name=f"c_{i}",
+            expected=str(i + 1),
+            actual=str(i),
+            observed_evidence=f"FAIL: c_{i} actual={i} expected={i + 1}",
+        )
+        for i in range(cv.H1_MAX_DEFECTS + 2)
+    ] + [
+        cv._UnifiedDefectPayload(
+            kind="visual",
+            check_name="trailing_visual_1",
+            expected="Chart readable",
+            actual="Clipped axis label",
+            observed_evidence="Chart y-axis label is clipped on page 2",
+            target_path="page_2.png",
+        ),
+        cv._UnifiedDefectPayload(
+            kind="visual",
+            check_name="trailing_visual_2",
+            expected="Title centered",
+            actual="Title overflows margin",
+            observed_evidence="Title overflows right margin on page 3",
+            target_path="page_3.png",
+        ),
+    ]
+    res_mixed = cv.validate_unified_submission(
+        cv._UnifiedVerdictPayload(verdict="FAIL", summary="Mixed", defects=mixed_defects),
+        inspection_calls=1,
+        images_inspected=1,
+        captured_outputs=captured,
+        script_fail_lines=captured,
+    )
+    assert len(res_mixed.contract_defects) == cv.H1_MAX_DEFECTS
+    assert len(res_mixed.visual_defects) == 2
+
+
+@pytest.mark.asyncio
+async def test_wave1_major4_soft_detach_pre_start_cancel_kills_child_and_closes_fd(
+    tmp_path: Path,
+) -> None:
+    """MAJOR #4 + MINOR #4: immediate pre-start watcher cancel kills child + mkstemp 0o600 log."""
+    watchers: list[asyncio.Task[Any]] = []
+    ctx = ToolContext(
+        cwd=str(tmp_path),
+        scratchpad_dir=str(tmp_path),
+        allow_background_jobs=False,
+        remaining_wall_s_provider=lambda: 600.0,
+        cache_ttl_fg_soft_detach_s=0.15,
+        register_soft_detached_pid=lambda _pid, task: watchers.append(task),
+    )
+    cmd = f'{sys.executable} -c "import time; time.sleep(15)"'
+    res = await builtin.execute_bash(
+        "tc-prestart-cancel", {"command": cmd, "timeout": 30.0}, None, None, ctx
+    )
+    assert (res.details or {}).get("soft_detached") is True
+    pid = int((res.details or {})["pid"])
+    log_path = Path(str((res.details or {})["log_path"]))
+    assert log_path.is_file()
+    # MINOR #4: mkstemp unpredictable filename + 0o600 permissions.
+    assert log_path.name.startswith(f"fg_detached_{pid}_")
+    assert log_path.name != f"fg_detached_{pid}.log"
+    if os.name == "posix":
+        assert stat.S_IMODE(log_path.stat().st_mode) == 0o600
+
+    assert len(watchers) == 1
+    watcher = watchers[0]
+    # Cancel IMMEDIATELY before yielding so _watch_soft_detached never enters its try: block!
+    watcher.cancel()
+    await asyncio.gather(watcher, return_exceptions=True)
+    assert watcher not in builtin._SOFT_DETACHED_WATCHERS
+    # Wait briefly for OS reap and confirm the child process is dead (not leaked live!).
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and loop_mod._pid_is_alive(pid):
+        await asyncio.sleep(0.05)
+    assert not loop_mod._pid_is_alive(
+        pid
+    ), f"Soft-detached child pid={pid} leaked after pre-start cancel!"
+
+
+@pytest.mark.asyncio
+async def test_wave1_major5_warm_path_b_visual_delta_enforces_image_inspection(
+    tmp_path: Path,
+) -> None:
+    """MAJOR #5: Path B warm visual delta recheck cannot PASS with images_inspected == 0."""
+    img_path = tmp_path / "slide_1.png"
+    img_path.write_bytes(_make_png(200, 150))
+
+    captured_requests: list[ChatRequest] = []
+    turn = 0
+
+    async def _fake_stream(request: ChatRequest, _signal: Any):
+        nonlocal turn
+        captured_requests.append(request)
+        turn += 1
+        import json as _json
+
+        if turn == 1:
+            # Turn 1: text-only eval without show_image!
+            yield StreamToolCallDelta(
+                index=0,
+                id="tc_text_only",
+                name="eval",
+                argument_delta=_json.dumps({"code": "print('text check ok')"}),
+            )
+            yield StreamEndEvent(stop_reason="tool_use")
+            return
+        if turn == 2:
+            # Turn 2: tries to PASS with images_inspected == 0 -> MUST trigger visual retry!
+            yield StreamTextDelta(
+                delta=(
+                    '{"verdict":"PASS","summary":"Looks fixed",'
+                    '"passing_checks":["slide"],"defects":[]}'
+                )
+            )
+            yield StreamEndEvent(stop_reason="stop")
+            return
+        if turn == 3:
+            # Turn 3: obeys retry nudge and inspects the image via show_image().
+            yield StreamToolCallDelta(
+                index=0,
+                id="tc_show_img",
+                name="eval",
+                argument_delta=_json.dumps({"code": f"show_image({str(img_path)!r}, 'slide 1')"}),
+            )
+            yield StreamEndEvent(stop_reason="tool_use")
+            return
+        # Turn 4: final PASS after real visual inspection.
+        yield StreamTextDelta(
+            delta=(
+                '{"verdict":"PASS","summary":"Visually verified",'
+                '"passing_checks":["slide"],"defects":[]}'
+            )
+        )
+        yield StreamEndEvent(stop_reason="stop")
+
+    model = ModelSpec(provider="anthropic", model_id="claude-sonnet-5-5", context_window=200_000)
+    sess = Session(
+        model=model,
+        stream_fn=_fake_stream,
+        transcript=Transcript(tmp_path / "sess_vis_r2"),
+        cwd=str(tmp_path),
+        tools=[eval_tool.build_eval_tool(), builtin.build_read_tool()],
+        system_blocks_provider=lambda: ["stable", "env"],
+    )
+    sess._context.messages = [
+        Message.user("Fix slide overlap"),
+        Message(role="assistant", content=[TextContent(text="Fixed.")]),
+    ]
+    sess._published_tools = list(sess._tools)
+
+    outcome = await sess._run_warm_prefix_verifier(
+        request_text="Fix slide overlap",
+        mutated_entries=(),
+        needs_visual_audit=True,
+        max_requests=4,
+        max_inspection_turns=1,
+        delta_visual_defects=[
+            cv.VisualDefect(
+                target=str(img_path),
+                issue="Title overlapped chart",
+                expected="No overlap",
+                severity="hard_violation",
+            )
+        ],
+    )
+    try:
+        assert outcome.merged_verdict == "PASS"
+        assert len(captured_requests) == 4
+        # Turn 3 MUST contain the visual-inspection retry nudge!
+        turn3_texts = [m.text or "" for m in captured_requests[2].messages]
+        assert any("without inspecting any rendered image" in t for t in turn3_texts)
+    finally:
+        cv.cleanup_contract_dir(outcome.contract_dir)
+        await sess.dispose()
+
+
+def test_wave1_minor2_capture_image_bytes_preserves_tall_portrait_doc() -> None:
+    """MINOR #2: 1654x2339 portrait doc keeps height >= 1300 for parent 1280px tall-doc resize."""
+    portrait = Image.new("RGB", (1654, 2339), (245, 245, 245))
+    raw = eval_worker._capture_image_bytes(portrait, target_max_edge=1024)
+    with Image.open(io.BytesIO(raw)) as decoded:
+        w, h = decoded.size
+    assert h >= 1300 and h <= eval_worker._IMAGE_SHRINK_MAX_EDGE
+    assert h > w
+
+    # Parent eval._process_eval_images recognizes h >= 1300 and applies 1280px tall-doc edge!
+    blocks, _lines = eval_tool._process_eval_images(
+        [
+            {
+                "data_b64": base64.b64encode(raw).decode("ascii"),
+                "caption": "page 1",
+                "max_edge": None,
+            }
+        ],
+        None,
+        tool_call_id="tc-tall-doc",
+        default_max_edge=1024,
+    )
+    assert len(blocks) == 1
+    with Image.open(io.BytesIO(base64.b64decode(blocks[0].data))) as final_im:
+        assert max(final_im.size) == eval_tool.EVAL_IMAGE_TALL_DOC_EDGE == 1280
+
+
+def test_wave1_minor3_tex_itemize_to_enumerate_swap_no_false_positive(tmp_path: Path) -> None:
+    """MINOR #3: benign itemize -> enumerate conversion does not trigger TEX_STRUCTURE_DROPPED."""
+    tex = tmp_path / "doc.tex"
+    tex.write_text(
+        "\\section{A}\n"
+        "\\begin{itemize}\\item One\\end{itemize}\n"
+        "\\section{B}\n"
+        "\\begin{itemize}\\item Two\\end{itemize}\n",
+        encoding="utf-8",
+    )
+    pre = ai.capture_structural_fingerprint(tex)
+    assert pre is not None
+
+    # Convert one itemize to enumerate (combined list total stays 2 -> 2): NO finding!
+    tex.write_text(
+        "\\section{A}\n"
+        "\\begin{itemize}\\item One\\end{itemize}\n"
+        "\\section{B}\n"
+        "\\begin{enumerate}\\item Two\\end{enumerate}\n",
+        encoding="utf-8",
+    )
+    swap_findings = ai.check_structural_preservation(
+        tex, pre, request_text="Update formatting in section B"
+    )
+    assert not any(f.code == "TEX_STRUCTURE_DROPPED" for f in swap_findings)
+
+    # Genuine deletion of one list block (total 2 -> 1) STILL triggers TEX_STRUCTURE_DROPPED!
+    tex.write_text(
+        "\\section{A}\n"
+        "\\begin{itemize}\\item One\\end{itemize}\n"
+        "\\section{B}\n"
+        "Plain paragraph.\n",
+        encoding="utf-8",
+    )
+    drop_findings = ai.check_structural_preservation(
+        tex, pre, request_text="Update formatting in section B"
+    )
+    assert any(f.code == "TEX_STRUCTURE_DROPPED" for f in drop_findings)
+
+
+def test_wave1_minor4_bounded_detach_log_writer_enforces_utf8_bytes(tmp_path: Path) -> None:
+    """MINOR #4: _BoundedDetachLogWriter enforces cap in UTF-8 bytes, never overshooting."""
+    log_path = tmp_path / "multibyte.log"
+    writer = builtin._BoundedDetachLogWriter(log_path, max_bytes=20)
+    try:
+        # 20 emoji = 20 chars = 80 UTF-8 bytes (4 bytes each).
+        writer.write("😀" * 20)
+        writer.write("more text that must be ignored")
+    finally:
+        writer.close()
+
+    raw = log_path.read_bytes()
+    marker = builtin._BoundedDetachLogWriter._TRUNCATED_MARKER
+    assert raw.endswith(marker)
+    prefix = raw[: -len(marker)]
+    assert len(prefix) <= 20
+    # Valid UTF-8 with no split multibyte sequence (5 emojis = 20 bytes exact).
+    assert prefix.decode("utf-8") == "😀" * 5
+
+
+@pytest.mark.asyncio
+async def test_wave1_minor5_ro_eval_long_path_allocates_short_writable_rt_and_cleans_up(
+    tmp_path: Path,
+) -> None:
+    """MINOR #5: long ro_root allocates short <=40B 0o700 XDG_RUNTIME_DIR, writable & cleaned up."""
+    if os.name != "posix":
+        pytest.skip("POSIX XDG_RUNTIME_DIR sun_path check")
+    long_ro = tmp_path / ("very_long_directory_segment_" * 2) / "ro"
+    long_ro.mkdir(parents=True)
+    assert len(str(long_ro.resolve() / "rt")) > 40
+
+    ro_tool = eval_tool.build_readonly_eval_tool(long_ro)
+    assert ro_tool.execute is not None
+    ctx = ToolContext(cwd=str(tmp_path), session_id="gen24-minor5-long-rt")
+    rt_path: Path | None = None
+    try:
+        res = await ro_tool.execute(
+            "tc-rt-write",
+            {
+                "code": (
+                    "import os, pathlib\n"
+                    "rt = pathlib.Path(os.environ['XDG_RUNTIME_DIR'])\n"
+                    "(rt / 'probe.sock').write_text('ok')\n"
+                    "print('RT_PATH:' + str(rt))\n"
+                )
+            },
+            None,
+            None,
+            ctx,
+        )
+        assert not res.is_error, res.text
+        rt_line = next(
+            (ln.split("RT_PATH:", 1)[1] for ln in res.text.splitlines() if "RT_PATH:" in ln),
+            "",
+        )
+        assert rt_line, res.text
+        rt_path = Path(rt_line)
+        # Strict < 40B so XDG_RUNTIME_DIR + "/OSL_PIPE_<60B>" stays well below 104B/108B!
+        assert len(rt_line) <= 40
+        assert rt_path.is_dir()
+        assert stat.S_IMODE(rt_path.stat().st_mode) == 0o700
+        assert (rt_path / "probe.sock").read_text(encoding="utf-8") == "ok"
+    finally:
+        await eval_tool.close_readonly_kernel(long_ro, "gen24-minor5-long-rt")
+    assert rt_path is not None and not rt_path.exists()

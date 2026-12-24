@@ -7454,7 +7454,14 @@ def _supports_anthropic_strict_tools(model: ModelSpec, base_url: str) -> bool:
     """
     if model.provider == "bedrock":
         return False
-    if base_url.rstrip("/").lower() != ANTHROPIC_API_URL:
+    parsed = urllib.parse.urlsplit(base_url.strip())
+    if (
+        parsed.scheme.lower() != "https"
+        or parsed.netloc.lower() != "api.anthropic.com"
+        or parsed.path.rstrip("/").lower() not in ("", "/v1")
+        or parsed.query
+        or parsed.fragment
+    ):
         return False
     if (base_url, model.model_id) in _ANTHROPIC_STRICT_TOOLS_REFUSED:
         return False

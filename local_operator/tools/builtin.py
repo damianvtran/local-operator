@@ -352,6 +352,59 @@ BASH_5M_TTL_SOFT_DETACH_LOG_MAX_BYTES = 2 * 1024 * 1024
 #: never drops a live pipe-draining watcher prematurely.
 _SOFT_DETACHED_WATCHERS: set[asyncio.Task[Any]] = set()
 
+
+class _BoundedDetachLogWriter:
+    """Bounded UTF-8 byte-capped file writer for 5m-TTL foreground soft-detach."""
+
+    _TRUNCATED_MARKER = b"\n[... soft-detached log truncated at 2 MiB ...]\n"
+
+    def __init__(self, log_path: Path, max_bytes: int, *, fd: int | None = None) -> None:
+        self._path = log_path
+        self._max_bytes = max(0, int(max_bytes))
+        self._written = 0
+        self._truncated = False
+        self._fh: Any = os.fdopen(fd, "wb") if fd is not None else open(log_path, "wb")
+
+    def write(self, text: str) -> None:
+        if self._fh is None or not text:
+            return
+        raw = text.encode("utf-8", errors="replace")
+        if self._written >= self._max_bytes:
+            if not self._truncated:
+                self._truncated = True
+                with contextlib.suppress(OSError):
+                    self._fh.write(self._TRUNCATED_MARKER)
+                    self._fh.flush()
+            return
+        remaining = self._max_bytes - self._written
+        if len(raw) <= remaining:
+            chunk = raw
+            overflowed = False
+        else:
+            # Slice on a valid UTF-8 byte boundary so encoded bytes never exceed remaining.
+            chunk = raw[:remaining].decode("utf-8", errors="ignore").encode("utf-8")
+            overflowed = True
+        if chunk:
+            with contextlib.suppress(OSError):
+                self._fh.write(chunk)
+                self._fh.flush()
+            self._written += len(chunk)
+        if overflowed:
+            self._written = self._max_bytes
+            if not self._truncated:
+                self._truncated = True
+                with contextlib.suppress(OSError):
+                    self._fh.write(self._TRUNCATED_MARKER)
+                    self._fh.flush()
+
+    def close(self) -> None:
+        fh = self._fh
+        self._fh = None
+        if fh is not None:
+            with contextlib.suppress(OSError):
+                fh.close()
+
+
 #: Maximum number of matches returned by grep.
 GREP_MATCH_LIMIT = 200
 #: Maximum number of paths returned by glob.
@@ -7958,41 +8011,6 @@ async def _execute_bash(
             "its result auto-delivers when it finishes.",
         )
 
-    class _BoundedDetachLogWriter:
-        """Bounded file writer for non-killing 5m-TTL foreground soft-detach."""
-
-        def __init__(self, log_path: Path, max_bytes: int) -> None:
-            self._path = log_path
-            self._max_bytes = max_bytes
-            self._written = 0
-            self._truncated = False
-            self._fh: Any = open(log_path, "w", encoding="utf-8", errors="replace")
-
-        def write(self, text: str) -> None:
-            if self._fh is None or not text:
-                return
-            encoded_len = len(text.encode("utf-8", errors="replace"))
-            if self._written >= self._max_bytes:
-                if not self._truncated:
-                    self._truncated = True
-                    with contextlib.suppress(OSError):
-                        self._fh.write("\n[... soft-detached log truncated at 2 MiB ...]\n")
-                        self._fh.flush()
-                return
-            remaining = self._max_bytes - self._written
-            chunk = text if encoded_len <= remaining else text[:remaining]
-            with contextlib.suppress(OSError):
-                self._fh.write(chunk)
-                self._fh.flush()
-            self._written += min(encoded_len, remaining)
-
-        def close(self) -> None:
-            fh = self._fh
-            self._fh = None
-            if fh is not None:
-                with contextlib.suppress(OSError):
-                    fh.close()
-
     def _resolve_cache_ttl_soft_detach_s() -> float | None:
         """Return active 5m-TTL foreground soft-detach seconds, or None.
 
@@ -8032,16 +8050,50 @@ async def _execute_bash(
             log_dir = Path(tempfile.gettempdir())
         with contextlib.suppress(OSError):
             log_dir.mkdir(parents=True, exist_ok=True)
-        log_path = log_dir / f"fg_detached_{process.pid}.log"
         writer: _BoundedDetachLogWriter | None = None
+        log_path: Path | None = None
         try:
-            writer = _BoundedDetachLogWriter(log_path, BASH_5M_TTL_SOFT_DETACH_LOG_MAX_BYTES)
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f"fg_detached_{process.pid}_",
+                suffix=".log",
+                dir=str(log_dir),
+            )
+            log_path = Path(tmp_name)
+            try:
+                writer = _BoundedDetachLogWriter(
+                    log_path, BASH_5M_TTL_SOFT_DETACH_LOG_MAX_BYTES, fd=fd
+                )
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+                raise
             initial_partial = _bash_partial_summary(stdout_chunks, stderr_chunks)
             if initial_partial and initial_partial != "(no output)":
                 writer.write(_redact_tool_text(initial_partial, context) + "\n")
             live_job["log_writer"] = writer
         except OSError:
             writer = None
+            if log_path is None:
+                log_path = log_dir / f"fg_detached_{process.pid}.log"
+
+        cleaned = False
+
+        def _cleanup_detached(*, kill: bool) -> None:
+            nonlocal cleaned
+            if cleaned:
+                return
+            cleaned = True
+            if kill and process.returncode is None:
+                _kill()
+            if not wait_task.done():
+                wait_task.cancel()
+            for st_task in stream_tasks:
+                if not st_task.done():
+                    st_task.cancel()
+            live_job["log_writer"] = None
+            if writer is not None:
+                writer.close()
+            _reap_synchronously()
 
         async def _watch_soft_detached() -> None:
             try:
@@ -8070,20 +8122,21 @@ async def _execute_bash(
                     with contextlib.suppress(BaseException):
                         await asyncio.wait_for(wait_task, timeout=1.0)
             except asyncio.CancelledError:
-                _kill()
-                for st_task in stream_tasks:
-                    if not st_task.done():
-                        st_task.cancel()
+                _cleanup_detached(kill=True)
                 raise
             finally:
-                live_job["log_writer"] = None
-                if writer is not None:
-                    writer.close()
-                _reap_synchronously()
+                _cleanup_detached(kill=(process.returncode is None))
+
+        def _on_watcher_done(task: asyncio.Task[None]) -> None:
+            _SOFT_DETACHED_WATCHERS.discard(task)
+            if not cleaned:
+                # Handles pre-start cancellation (cancelled before coroutine
+                # enters its try: block) so the child process & log FD never leak.
+                _cleanup_detached(kill=True)
 
         watcher = asyncio.create_task(_watch_soft_detached())
         _SOFT_DETACHED_WATCHERS.add(watcher)
-        watcher.add_done_callback(_SOFT_DETACHED_WATCHERS.discard)
+        watcher.add_done_callback(_on_watcher_done)
         reg_cb = (
             getattr(context, "register_soft_detached_pid", None) if context is not None else None
         )
@@ -8095,7 +8148,7 @@ async def _execute_bash(
             f"[Still running after {detach_s:g}s — detached (NOT killed) to preserve "
             f"5m prompt cache: pid={process.pid}, log={log_path}. Check progress with "
             f"'ps -p {process.pid} && tail -n 30 {log_path}' or "
-            f"'sleep 120 && ps -p {process.pid}'.]"
+            f"'sleep 60 && ps -p {process.pid} && tail -n 30 {log_path}'.]"
         )
         return ToolResult(
             tool_call_id=tool_call_id,
