@@ -25,6 +25,7 @@
  */
 
 import { HttpError } from "../api";
+import type { Capabilities } from "../types";
 import {
 	CHALLENGE_HEX_CHARS,
 	NotPairedError,
@@ -117,7 +118,7 @@ function concatBytes(parts: readonly Uint8Array[]): Uint8Array {
 
 /** Refused rather than coerced: `String(5)` and `"5"` would sign alike. */
 function text(value: unknown, field: string): string {
-	if (typeof value !== "string") throw new Error(`a signed ask ${field} must be a string`);
+	if (typeof value !== "string") throw new Error(`bad ask ${field}`);
 	return value;
 }
 
@@ -145,7 +146,7 @@ function base64ToBytes(data: string): Uint8Array {
 	   the alphabet and requires on-grid padding; atob alone is laxer, so the
 	   shape is checked first. */
 	if (data.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(data)) {
-		throw new Error("a signed image must carry valid base64 bytes");
+		throw new Error("bad base64 bytes");
 	}
 	const binary = atob(data);
 	const out = new Uint8Array(binary.length);
@@ -162,7 +163,7 @@ export async function questionsDigest(
 	for (const question of questions) {
 		const options = question.options || [];
 		const every = question.recommended_all || [];
-		if (!Array.isArray(every)) throw new Error("recommended_all must be a list of indexes");
+		if (!Array.isArray(every)) throw new Error("bad index list");
 		const recommended = question.recommended;
 		fields.push(
 			text(question.id, "question id"),
@@ -175,7 +176,7 @@ export async function questionsDigest(
 			String(every.length),
 		);
 		for (const row of every) {
-			if (!isIndex(row)) throw new Error("a recommended row must be an index");
+			if (!isIndex(row)) throw new Error("bad index");
 			fields.push(String(row));
 		}
 		fields.push(String(options.length));
@@ -194,21 +195,17 @@ export async function answersDigest(
 	answers: Readonly<Record<string, readonly string[]>> | null | undefined,
 ): Promise<string> {
 	if (answers === null || typeof answers !== "object" || Array.isArray(answers)) {
-		throw new Error("answers must be a map");
+		throw new Error("bad answers map");
 	}
 	const ids = questions.map((question) => text(question.id, "question id"));
 	const answerKeys = Object.keys(answers);
-	const idSet = new Set(ids);
-	if (
-		answerKeys.length !== idSet.size ||
-		answerKeys.some((key) => !idSet.has(key))
-	) {
-		throw new Error("answers must name every question and nothing else");
+	if (answerKeys.length !== ids.length || answerKeys.some((key) => !ids.includes(key))) {
+		throw new Error("every question once");
 	}
 	const fields: string[] = ["lop-ask-answers-v1", String(ids.length)];
 	for (const id of ids) {
 		const cells = answers[id];
-		if (!Array.isArray(cells)) throw new Error("each answer must be a list of strings");
+		if (!Array.isArray(cells)) throw new Error("bad answer list");
 		fields.push(id, String(cells.length));
 		for (const cell of cells) fields.push(text(cell, "answer"));
 	}
@@ -221,16 +218,16 @@ export async function imagesDigest(
 	images: readonly AskAnswerImage[] | null | undefined,
 ): Promise<string> {
 	if (images !== null && images !== undefined && !Array.isArray(images)) {
-		throw new Error("images must be a list");
+		throw new Error("bad image list");
 	}
 	const list = images || [];
 	const fields: string[] = ["lop-ask-images-v1", String(list.length)];
 	for (const image of list) {
 		if (image === null || typeof image !== "object" || Array.isArray(image)) {
-			throw new Error("each image must be an object");
+			throw new Error("bad image");
 		}
 		const data = text(image.data_b64, "image");
-		if (!data) throw new Error("a signed image must carry its bytes");
+		if (!data) throw new Error("no image bytes");
 		fields.push(
 			text(image.question_id, "image question id"),
 			text(image.mime_type, "image mime type"),

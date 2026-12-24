@@ -1,20 +1,17 @@
 /**
  * Signed ask answers, pinned against the runtime's own bytes.
  *
- * The golden vectors in `src/lib/ask-answer-proof.parity.json` are the
- * runtime's `tests/fixtures/ask_answer_proof_vectors.json` (from the runtime
- * PR that adds signed ask answers — `asks/answer_proof.py` +
- * `operator/verify.py`). They are produced by the Python side, so a drift in a
- * length prefix, a field order or a default fails HERE rather than as a
- * refused signature on a real phone. When that fixture is present in the repo,
- * the test also checks the local copy is still byte-identical to it.
+ * The golden vectors in `tests/fixtures/ask_answer_proof_vectors.json` are the
+ * runtime's own (`asks/answer_proof.py` + `operator/verify.py`). They are
+ * produced by the Python side, so a drift in a length prefix, a field order
+ * or a default fails HERE rather than as a refused signature on a real phone.
  *
  * The delivery flow is exercised with injected senders so every branch the
  * card can hit is checked without a network: counted, not counted, unpaired,
  * a retryable wake, a failing challenge, a plain fallback, and proof that the
  * answer is never sent twice.
  */
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
@@ -73,14 +70,8 @@ interface Fixture {
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const fixture = JSON.parse(
-	readFileSync(join(HERE, "ask-answer-proof.parity.json"), "utf-8"),
+	readFileSync(join(HERE, "../../../../../tests/fixtures/ask_answer_proof_vectors.json"), "utf-8"),
 ) as Fixture;
-
-it("matches the runtime's shared fixture when that file is in the tree", () => {
-	const shared = join(HERE, "../../../../../tests/fixtures/ask_answer_proof_vectors.json");
-	if (!existsSync(shared)) return; // the runtime PR that adds it has not merged yet
-	expect(JSON.parse(readFileSync(shared, "utf-8"))).toEqual(fixture);
-});
 
 function inputFor(vector: Vector): AskAnswerMessageInput {
 	return {
