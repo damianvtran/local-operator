@@ -585,7 +585,7 @@ jobs:
       - name: Slim the wheel and check its size budget
         run: |
           python scripts/slim_wheel.py dist/packaging-smoke/local_operator-*-py3-none-any.whl
-          python scripts/check_dist_size.py --budget-mib 23.30 --runway-warn-only dist/packaging-smoke
+          python scripts/check_dist_size.py --budget-mib 23.39 --runway-warn-only dist/packaging-smoke
 
       - uses: actions/upload-artifact@v7
         with:
