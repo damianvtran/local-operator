@@ -280,13 +280,30 @@ def test_runtime_idle_reads_the_snapshot(tmp_path, monkeypatch):
     remote._ready_for_events = True
     assert not remote.is_cold
 
-    def store(**fields: Any) -> Any:
-        base = {"streaming": False, "pending_gate": None, "jobs": []}
-        base.update(fields)
-        return SimpleNamespace(state=SimpleNamespace(**base))
+    class Store:
+        """The copy-free accessors ``runtime_idle`` reads; no ``state`` attribute.
+
+        Deliberately exposes no ``state``: a regression to the whole-state clone
+        would raise here instead of passing quietly on a tiny fake roster.
+        """
+
+        def __init__(self, **fields: Any) -> None:
+            base = {"streaming": False, "pending_gate": None, "jobs": []}
+            base.update(fields)
+            self._fields = base
+
+        def read_field(self, name: str) -> Any:
+            return self._fields[name]
+
+        @property
+        def pending_gate(self) -> Any:
+            return self._fields["pending_gate"]
+
+        def has_running_job(self) -> bool:
+            return any(getattr(job, "status", "") == "running" for job in self._fields["jobs"])
 
     def with_state(**fields: Any) -> None:
-        remote._frontend_store = store(**fields)  # type: ignore[assignment]
+        remote._frontend_store = Store(**fields)  # type: ignore[assignment]
 
     with_state()
     assert remote.runtime_idle() is True

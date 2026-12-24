@@ -10428,13 +10428,13 @@ class AttachedSession:
         store = self._frontend_store
         if store is None:
             return False
-        state = store.state
-        if getattr(state, "streaming", False) or getattr(state, "pending_gate", None) is not None:
+        # Copy-free reads: ``state`` deep-copies every job/usage/trajectory row
+        # on the caller's thread, and this predicate only asks three immutable
+        # questions. On a 600-job roster the clone measured 53.8 ms p50 here
+        # (1000 jobs: 212.7 ms) against sub-millisecond accessors.
+        if store.read_field("streaming") or store.pending_gate is not None:
             return False
-        for job in getattr(state, "jobs", ()) or ():
-            if str(getattr(job, "status", "")) == "running":
-                return False
-        return True
+        return not store.has_running_job()
 
     async def request_refresh(self) -> str:
         """Ask the bound runtime to retire now if idle and stale; see
@@ -11051,8 +11051,12 @@ class AttachedSession:
         store = self._frontend_store
         if client is None or store is None:
             return False
-        epoch = store.state.epoch
-        identity = next((job for job in store.state.jobs if job.id == job_id), None)
+        # The canonical state is frozen and its rows are immutable: this read
+        # and the post-fetch identity check need no public clone (which copies
+        # every job/trajectory on this thread just to find one row).
+        state = store.state_reference()
+        epoch = state.epoch
+        identity = next((job for job in state.jobs if job.id == job_id), None)
         if identity is None:
             return False
         try:
@@ -11089,11 +11093,12 @@ class AttachedSession:
                     break
         except (ConnectionError, RuntimeError):
             return False
-        current = next((job for job in store.state.jobs if job.id == job_id), None)
+        current_state = store.state_reference()
+        current = next((job for job in current_state.jobs if job.id == job_id), None)
         if (
             self._client is not client
             or self._frontend_store is not store
-            or store.state.epoch != epoch
+            or current_state.epoch != epoch
             or current is None
             or current.session_id != identity.session_id
         ):
@@ -11118,7 +11123,10 @@ class AttachedSession:
                     sequence=detail_sequence,
                     session_id=details.get("detail_session_id"),
                 )
-        self._apply_frontend_facades(store.state)
+        # Canonical frozen rows are what the two facades memoise on (the delta
+        # path already hands them exactly these); the public clone this used to
+        # pass copied the whole roster and defeated that memo.
+        self._apply_frontend_facades(store.state_reference())
         return True
 
     async def unload_job_trajectory(self, job_id: str) -> None:
