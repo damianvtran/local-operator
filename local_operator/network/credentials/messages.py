@@ -294,7 +294,7 @@ def render_broker_error(
             f"{owner} — the network guide has the ladder)."
         )
     if error.code == "github_app_not_shareable":
-        return _github_text(_github_strings.app_key_stays())
+        return f"{owner}: {_github_text(_github_strings.app_key_stays())}"
 
     if error.code == "owner_offline":
         return (
