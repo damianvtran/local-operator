@@ -13,6 +13,11 @@ vocabulary in :mod:`local_operator.evaluation.protocol`:
   rejecting out-of-bounds coordinates).
 * Enforces strict JSON decoding: 16 MiB cap, duplicate-key rejection, finite
   numbers only, and ``extra="forbid"`` on top-level envelopes.
+* Live actions do not require a prior observation: ``observation_id`` (and
+  pointer ``frame_id``) are optional on click/double_click/scroll/drag/type/key
+  and friends. Without a ``frame_id`` pointer coordinates are top-left display
+  points (non-negative integers); with one they stay frame-relative pixels.
+  ``ax_action``/``wait_until`` still require ``observation_id``.
 * Normalizes canonical key names to lowercase (``meta``, ``ctrl``, ``alt``,
   ``shift``, ``enter``, ``esc``, ``tab``, ``space``, ``backspace``, ``delete``,
   arrows, ``f1``–``f24``, single printable ASCII) while rejecting ambiguous
@@ -754,8 +759,18 @@ def _normalize_keys(keys: Any) -> tuple[str, ...]:
     return tuple(normalized)
 
 
+# ``observation_id``/``frame_id`` are optional on live actions (see module
+# docstring), while the evaluation-protocol bases type them as required. Each
+# optional redeclaration below deliberately narrows an inherited field.
 class ClickAction(eval_protocol.ClickAction):
-    """Pointer click reusing :class:`evaluation.protocol.ClickAction` with lowercase modifiers."""
+    """Pointer click reusing :class:`evaluation.protocol.ClickAction` with lowercase modifiers.
+
+    ``observation_id``/``frame_id`` are optional: without them click coordinates
+    are top-left display points, so actions no longer require a prior observation.
+    """
+
+    observation_id: Identifier | None = None  # pyright: ignore[reportIncompatibleVariableOverride]
+    frame_id: Identifier | None = None  # pyright: ignore[reportIncompatibleVariableOverride]
 
     @model_validator(mode="before")
     @classmethod
@@ -778,6 +793,9 @@ class ClickAction(eval_protocol.ClickAction):
 
 class DoubleClickAction(eval_protocol.DoubleClickAction):
     """Double-click reusing :class:`evaluation.protocol.DoubleClickAction`."""
+
+    observation_id: Identifier | None = None  # pyright: ignore[reportIncompatibleVariableOverride]
+    frame_id: Identifier | None = None  # pyright: ignore[reportIncompatibleVariableOverride]
 
     @model_validator(mode="before")
     @classmethod
@@ -806,6 +824,8 @@ class DragAction(eval_protocol.DragAction):
     host capability) and ``cancel`` (abort mid-drag cleanly).
     """
 
+    observation_id: Identifier | None = None  # pyright: ignore[reportIncompatibleVariableOverride]
+    frame_id: Identifier | None = None  # pyright: ignore[reportIncompatibleVariableOverride]
     waypoints: list[Point] | None = Field(default=None, max_length=MAX_DRAG_WAYPOINTS)
     cancel: bool = False
     duration_ms: int = Field(default=500, ge=0)
@@ -841,6 +861,9 @@ class DragAction(eval_protocol.DragAction):
 class ScrollAction(eval_protocol.ScrollAction):
     """Scroll wheel action reusing :class:`evaluation.protocol.ScrollAction`."""
 
+    observation_id: Identifier | None = None  # pyright: ignore[reportIncompatibleVariableOverride]
+    frame_id: Identifier | None = None  # pyright: ignore[reportIncompatibleVariableOverride]
+
     @model_validator(mode="before")
     @classmethod
     def _allow_empty_modifiers_in_wire(cls, value: Any) -> Any:
@@ -863,6 +886,8 @@ class ScrollAction(eval_protocol.ScrollAction):
 class TypeAction(eval_protocol.TypeAction):
     """Unicode text typing reusing :class:`evaluation.protocol.TypeAction`."""
 
+    observation_id: Identifier | None = None  # pyright: ignore[reportIncompatibleVariableOverride]
+
 
 class KeyAction(eval_protocol.KeyAction):
     """Key chord action reusing :class:`evaluation.protocol.KeyAction` with lowercase names.
@@ -872,6 +897,7 @@ class KeyAction(eval_protocol.KeyAction):
     and ``simultaneous`` (chord vs ordered modifier-key press).
     """
 
+    observation_id: Identifier | None = None  # pyright: ignore[reportIncompatibleVariableOverride]
     phase: KeyPhase = "press"
     simultaneous: bool = True
 
@@ -896,6 +922,8 @@ def unsupported_keys_for_platform(action: KeyAction, platform: str | None) -> tu
 class PasteTextAction(eval_protocol.PasteTextAction):
     """Explicit clipboard paste reusing :class:`evaluation.protocol.PasteTextAction`."""
 
+    observation_id: Identifier | None = None  # pyright: ignore[reportIncompatibleVariableOverride]
+
     @field_validator("keys", mode="before")
     @classmethod
     def _validate_computer_keys(cls, value: Any) -> tuple[str, ...]:
@@ -910,6 +938,7 @@ class PasteTextAction(eval_protocol.PasteTextAction):
 class WaitAction(eval_protocol.WaitAction):
     """Sleep (``>= 0`` ms, bounded naturally by lease/cancellation) extending ``WaitAction``."""
 
+    observation_id: Identifier | None = None  # pyright: ignore[reportIncompatibleVariableOverride]
     duration_ms: int = Field(ge=0)
 
 
@@ -959,8 +988,8 @@ class HoverAction(_WireModel):
     """Move the pointer over ``(x, y)`` without clicking (reveals tooltips/handles)."""
 
     kind: Literal["hover"] = "hover"
-    observation_id: Identifier
-    frame_id: Identifier
+    observation_id: Identifier | None = None
+    frame_id: Identifier | None = None
     x: Coordinate
     y: Coordinate
 
@@ -974,8 +1003,8 @@ class TripleClickAction(_WireModel):
     """Triple-click pointer action (e.g. select line/paragraph or timeline clip)."""
 
     kind: Literal["triple_click"] = "triple_click"
-    observation_id: Identifier
-    frame_id: Identifier
+    observation_id: Identifier | None = None
+    frame_id: Identifier | None = None
     x: Coordinate
     y: Coordinate
     button: MouseButton = "left"
@@ -996,8 +1025,8 @@ class MouseDownAction(_WireModel):
     """Press and hold a mouse button at ``(x, y)`` until a matching ``mouse_up``."""
 
     kind: Literal["mouse_down"] = "mouse_down"
-    observation_id: Identifier
-    frame_id: Identifier
+    observation_id: Identifier | None = None
+    frame_id: Identifier | None = None
     x: Coordinate
     y: Coordinate
     button: MouseButton = "left"
@@ -1018,8 +1047,8 @@ class MouseUpAction(_WireModel):
     """Release a mouse button at ``(x, y)`` after a ``mouse_down``."""
 
     kind: Literal["mouse_up"] = "mouse_up"
-    observation_id: Identifier
-    frame_id: Identifier
+    observation_id: Identifier | None = None
+    frame_id: Identifier | None = None
     x: Coordinate
     y: Coordinate
     button: MouseButton = "left"
@@ -1164,10 +1193,16 @@ def remap_action_for_host_space(
 def validate_action_for_observation(
     action: ComputerAction, observation: Observation | None
 ) -> None:
-    """Reject stale observations, unknown frames, or out-of-bounds pointer coords."""
+    """Reject stale observations, unknown frames, or out-of-bounds pointer coords.
+
+    Observation binding is optional: an action with no ``observation_id`` is not
+    bound to ``observation`` at all, and a pointer action with no ``frame_id``
+    uses top-left display coordinates (validated non-negative/finite at parse
+    time) rather than frame-relative pixels.
+    """
     if observation is None:
         return
-    if action.observation_id != observation.observation_id:
+    if action.observation_id is not None and action.observation_id != observation.observation_id:
         raise ValueError(
             f"action observation_id {action.observation_id!r} does not match "
             f"current observation {observation.observation_id!r}"
@@ -1185,6 +1220,8 @@ def validate_action_for_observation(
             ScrollAction,
         ),
     ):
+        if action.frame_id is None:
+            return
         candidate_frames = ([observation.frame] if observation.frame is not None else []) + [
             unwrap_stream_frame(item) for item in (observation.frames or ())
         ]

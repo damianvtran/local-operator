@@ -60,7 +60,12 @@ class _Host(MockComputerHostServer):
 
     @property
     def scopes(self) -> list[tuple[str, str | None]]:
-        return [(r["path"], r["headers"].get(SCOPE)) for r in self.requests]
+        # Cursor keepalives are presentation heartbeats, not scope-bearing calls.
+        return [
+            (r["path"], r["headers"].get(SCOPE))
+            for r in self.requests
+            if r["path"] != "/cursor/state"
+        ]
 
 
 @pytest_asyncio.fixture
@@ -122,8 +127,8 @@ async def test_explicit_desktop_only_follows_its_lease_and_automatic_observation
     await _call(tool, "lease_release")
     await _call(tool, "observe", app_id=OTHER)
     assert host.scopes == [
-        ("/observe", None),
-        ("/observe", None),
+        ("/observe", "desktop"),
+        ("/observe", "desktop"),
         ("/apps", None),
         ("/lease", "desktop"),
         ("/apps", "desktop"),
@@ -136,7 +141,7 @@ async def test_explicit_desktop_only_follows_its_lease_and_automatic_observation
         ("/observe", "desktop"),
         ("/observe", "desktop"),
         ("/lease", None),
-        ("/observe", None),
+        ("/observe", "desktop"),
     ]
     assert host.requests[3]["envelope"]["params"] == {
         "operation": "acquire",
@@ -148,7 +153,11 @@ async def test_explicit_desktop_only_follows_its_lease_and_automatic_observation
     await _call(tool, "observe", app_id=OTHER, app_ids=[OTHER], error="policy_denied")
     await controller.cleanup_turn()
     await _call(tool, "observe", app_id=OTHER)
-    assert host.scopes[-3:] == [("/lease", "desktop"), ("/lease", None), ("/observe", None)]
+    assert host.scopes[-3:] == [
+        ("/lease", "desktop"),
+        ("/lease", None),
+        ("/observe", "desktop"),
+    ]
 
 
 @pytest.mark.asyncio
@@ -203,7 +212,7 @@ async def test_background_rejects_mixed_batch_and_conflicting_or_unbound_request
     )
     await _call(tool, "observe", app_id=APP)
     assert all(r["envelope"]["params"]["target"] == WINDOW for r in host.requests[before:])
-    assert all(scope is None for _, scope in host.scopes)
+    assert all(scope is None for _, scope in host.scopes[before:])
 
 
 @pytest.mark.asyncio
@@ -260,14 +269,14 @@ async def test_expiry_requires_deliberate_reacquisition(rig, mode, op):
         delta = host.requests[before:]
         assert [r["path"] for r in delta] == ["/observe", "/observe"]
         assert delta[1]["envelope"]["lease_id"] is None
-        assert host.scopes[-1] == ("/observe", None)
+        assert host.scopes[-1] == ("/observe", "desktop")
         assert controller.pending_direct_cursor_scope == "desktop"
     else:
         await _call(tool, op, **WINDOW, error="lease_expired")
         assert len(host.requests) == before + 1
     assert controller.direct_lease is None
     await _call(tool, "observe", **WINDOW)
-    assert host.scopes[-1] == ("/observe", None)
+    assert host.scopes[-1] == ("/observe", "desktop")
     await _call(tool, "lease_acquire", **WINDOW, lease_mode=mode)
     assert host.active_lease["mode"] == mode
     assert host.active_lease["lease_id"] == controller.direct_lease_id != host.expired_id
@@ -284,10 +293,10 @@ async def test_interrupted_direct_lease_does_not_resume_or_reuse_desktop_scope(r
     await _call(tool, "observe", **WINDOW)
     await _call(tool, "act", action=PRESS, error="user_interrupted")
     await _call(tool, "lease_acquire", **WINDOW, error="user_interrupted")
-    assert host.scopes[-2:] == [("/act", "desktop"), ("/observe", None)]
+    assert host.scopes[-2:] == [("/act", "desktop"), ("/observe", "desktop")]
     await controller.cleanup_turn()
     await _call(tool, "lease_acquire", **WINDOW)
-    assert host.scopes[-1] == ("/lease", None)
+    assert host.scopes[-1] == ("/lease", "desktop")
 
 
 async def _start_worker(controller, **params):
@@ -509,7 +518,15 @@ async def test_desktop_worker_keeps_scope_not_authority_across_apps(rig):
     assert worker and worker._custom_task
     await worker._custom_task
     assert worker.state == "completed", worker.last_error
-    assert host.scopes == [("/lease", "desktop"), ("/observe", "desktop"), ("/lease", None)] * 2
+    assert (
+        host.scopes
+        == [
+            ("/lease", "desktop"),
+            ("/observe", "desktop"),
+            ("/lease", None),
+        ]
+        * 2
+    )
 
 
 @pytest.mark.asyncio

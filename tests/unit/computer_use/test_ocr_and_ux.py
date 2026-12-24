@@ -1394,7 +1394,8 @@ async def test_action_normalization_cross_app_window_leak_autofill_scope_and_mal
     assert no_target_act.is_error is True
     assert no_target_act.details is not None
     assert no_target_act.details["code"] == ErrorCode.INVALID_REQUEST.value
-    assert "Hint: type expects:" in no_target_act.text
+    # type without observation_id is valid now; the missing target app_id is the refusal.
+    assert "target app_id is required" in no_target_act.text
 
     # 2) M5: Desktop multi-app switch from (APP_A, winA) to APP_B must not leak winA
     obs_b = await tool.execute(
@@ -1612,7 +1613,7 @@ async def test_expired_direct_input_lease_transparently_reacquires_preserving_sc
     await tool.execute("c-rel-app", {"op": "lease_release"}, None, None, ctx)
     app_focus = await tool.execute(
         "c-focus-app",
-        {"op": "apps", "operation": "focus", "app_id": APP_A},
+        {"op": "apps", "operation": "focus", "app_id": APP_A, "cursor_scope": "app"},
         None,
         None,
         ctx,
@@ -1623,7 +1624,7 @@ async def test_expired_direct_input_lease_transparently_reacquires_preserving_sc
     expired_app = host.expire_active_lease(code=expiry_code)
     app_retry = await tool.execute(
         "c-focus-app-retry",
-        {"op": "apps", "operation": "focus", "app_id": APP_A},
+        {"op": "apps", "operation": "focus", "app_id": APP_A, "cursor_scope": "app"},
         None,
         None,
         ctx,
@@ -2917,8 +2918,9 @@ async def test_desktop_scoped_cross_app_and_cross_window_observe_and_ground_with
     assert host.requests[-1]["envelope"]["lease_id"] is None
 
     # 6) Negative controls STILL strictly enforce all policy & narrowing boundaries!
-    before = len(host.requests)
-    # 6a. User blocklist & hard-denied apps still denied (0 RPCs).
+    # 6a. User blocklist & hard-denied apps still denied at the single live policy
+    # check (the refused observation is never cached or emitted).
+    cached_before = set(controller._recent_observations)
     for denied_app, expected_code in (
         ("com.example.Blocked", ErrorCode.POLICY_DENIED.value),
         ("com.1password.1password", ErrorCode.HARD_DENIED_SURFACE.value),
@@ -2932,6 +2934,15 @@ async def test_desktop_scoped_cross_app_and_cross_window_observe_and_ground_with
         )
         assert res_d.is_error is True and res_d.details is not None
         assert res_d.details["code"] == expected_code
+        assert "observation_id" not in res_d.details
+    # The refused observations cached nothing new: a denied surface is never
+    # stored in the controller's observation cache.
+    assert set(controller._recent_observations) == cached_before
+    denied_apps = {"com.example.Blocked", "com.1password.1password"}
+    assert all(
+        (obs.get("target") or {}).get("app_id") not in denied_apps
+        for obs in controller._recent_observations.values()
+    )
 
     # 6b. Explicit params.app_ids still narrows.
     res_app_ids = await tool.execute(
@@ -2957,7 +2968,9 @@ async def test_desktop_scoped_cross_app_and_cross_window_observe_and_ground_with
     assert res_tool_narrow.is_error is True and res_tool_narrow.details is not None
     assert res_tool_narrow.details["code"] == ErrorCode.POLICY_DENIED.value
 
-    # 6d. Explicit cursor_scope="app" downgrade still denies cross-app read.
+    # 6d. Explicit cursor_scope="app" downgrade still denies cross-app read
+    # (deterministic lease-scope narrowing refuses before any host RPC).
+    before_downgrade = len(host.requests)
     res_downgrade = await tool.execute(
         "c-ma-downgrade",
         {"op": "observe", "app_id": APP_A, "cursor_scope": "app"},
@@ -2967,7 +2980,7 @@ async def test_desktop_scoped_cross_app_and_cross_window_observe_and_ground_with
     )
     assert res_downgrade.is_error is True and res_downgrade.details is not None
     assert res_downgrade.details["code"] == ErrorCode.POLICY_DENIED.value
-    assert len(host.requests) == before
+    assert len(host.requests) == before_downgrade
 
     # 6e. Returned sensitive title & Secure Input still fail closed on cross-app observe.
     host.next_observe_overrides.append({"secure_input": True})
@@ -3536,7 +3549,7 @@ async def test_sliding_ttl_renewal_on_active_direct_input_leases(
     clock[0] = 2000.0
     res_app1 = await tool.execute(
         "c-sl-app1",
-        {"op": "act", "app_id": APP_A, "window_id": "w1", "action": press},
+        {"op": "act", "app_id": APP_A, "window_id": "w1", "action": press, "cursor_scope": "app"},
         None,
         None,
         ctx,
@@ -3548,7 +3561,7 @@ async def test_sliding_ttl_renewal_on_active_direct_input_leases(
     before = len(host.requests)
     res_app2 = await tool.execute(
         "c-sl-app2",
-        {"op": "act", "app_id": APP_A, "window_id": "w1", "action": press},
+        {"op": "act", "app_id": APP_A, "window_id": "w1", "action": press, "cursor_scope": "app"},
         None,
         None,
         ctx,

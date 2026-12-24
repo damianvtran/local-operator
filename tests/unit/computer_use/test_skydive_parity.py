@@ -1267,6 +1267,8 @@ async def test_reflex_allows_user_requested_actions_and_enforces_os_policy_walls
             action_kind=action,
             target_app_id=app_id,
             worker_goal=utterance if action == "worker_start" else None,
+            x=512 if action == "scroll" else None,
+            y=384 if action == "scroll" else None,
             scroll_dy=-240 if action == "scroll" else 0,
             confidence=0.95,
         )
@@ -1392,25 +1394,26 @@ async def test_reflex_allows_user_requested_actions_and_enforces_os_policy_walls
         )
     ).reason == "secure_input"
 
-    # Text entry, unsupported action_kind, low confidence, unsafe AX role
-    assert (
-        await evaluate_reflex_safety(
-            ReflexDecision(
-                intent_class="safe_immediate_action",
-                action_kind="open_app",
-                target_app_id="com.apple.mail",
-                text_to_type="secret",
-                confidence=0.95,
-            ),
-            utterance="Type in Mail",
-            snapshot=snap,
-            policy_store=store,
-            decision_generation=1,
-            current_generation=1,
-            pending_card=False,
-            system2_computer_active=False,
-        )
-    ).reason == "text_entry_forbidden"
+    # Lane 1 dispatches the full computer-tool vocabulary: typing text and
+    # acting on a low-confidence decision are allowed (policy still applies),
+    # while an unknown action kind and an unbound click_ax still fail closed.
+    type_verdict = await evaluate_reflex_safety(
+        ReflexDecision(
+            intent_class="safe_immediate_action",
+            action_kind="type",
+            target_app_id="com.apple.mail",
+            text_to_type="secret",
+            confidence=0.95,
+        ),
+        utterance="Type in Mail",
+        snapshot=snap,
+        policy_store=store,
+        decision_generation=1,
+        current_generation=1,
+        pending_card=False,
+        system2_computer_active=False,
+    )
+    assert type_verdict.allowed is True, type_verdict
 
     assert (
         await evaluate_reflex_safety(
@@ -1428,25 +1431,24 @@ async def test_reflex_allows_user_requested_actions_and_enforces_os_policy_walls
             pending_card=False,
             system2_computer_active=False,
         )
-    ).reason == "action_not_allowed:media_key"
+    ).reason == "unknown_action:media_key"
 
-    assert (
-        await evaluate_reflex_safety(
-            ReflexDecision(
-                intent_class="safe_immediate_action",
-                action_kind="open_app",
-                target_app_id="com.apple.mail",
-                confidence=0.40,
-            ),
-            utterance="Open Mail",
-            snapshot=snap,
-            policy_store=store,
-            decision_generation=1,
-            current_generation=1,
-            pending_card=False,
-            system2_computer_active=False,
-        )
-    ).reason == "low_confidence"
+    low_confidence_verdict = await evaluate_reflex_safety(
+        ReflexDecision(
+            intent_class="safe_immediate_action",
+            action_kind="open_app",
+            target_app_id="com.apple.mail",
+            confidence=0.40,
+        ),
+        utterance="Open Mail",
+        snapshot=snap,
+        policy_store=store,
+        decision_generation=1,
+        current_generation=1,
+        pending_card=False,
+        system2_computer_active=False,
+    )
+    assert low_confidence_verdict.allowed is True, low_confidence_verdict
 
     unsafe_role_verdict = await evaluate_reflex_safety(
         ReflexDecision(
@@ -1465,8 +1467,10 @@ async def test_reflex_allows_user_requested_actions_and_enforces_os_policy_walls
         pending_card=False,
         system2_computer_active=False,
     )
+    # AX binding is still required (a secure field is refused by the tool's
+    # AX-node policy check, not by a role allow-list here).
     assert unsafe_role_verdict.allowed is False
-    assert unsafe_role_verdict.reason == "unsafe_ax_role:AXSecureTextField"
+    assert unsafe_role_verdict.reason == "missing_ax_observation_ref"
 
     # Hard-denied OS/credential/vault/companion apps
     for denied_bundle in (

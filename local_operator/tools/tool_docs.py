@@ -1742,10 +1742,9 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             "Rules: Never bypass browser denials. Foreground auto-acquires input lease; "
             "cursor_scope='desktop' crosses apps; return_screenshot=True returns updated frame "
             "(deduped). hover/mouse_down/mouse_up default settle='none'. "
-            "Background needs background_ax (AX press/set_value & waits). Ordinary System "
-            "Settings panes allowed; Privacy/TCC/Passwords/Touch ID/FileVault/Users & Groups, "
-            "SecurityAgent, Keychain, password vaults, UAC/polkit, secure fields, and "
-            "blocklist denied; `app_ids` narrows."
+            "Background needs background_ax (AX press/set_value & waits). Sensitive System "
+            "Settings panes, credential prompts, password vaults and secure fields denied; "
+            "`app_ids` narrows."
         ),
     ),
     # -- overview -----------------------------------------------------------

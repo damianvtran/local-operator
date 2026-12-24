@@ -8,7 +8,7 @@ import io
 import os
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import patch
 
 import httpx
@@ -26,6 +26,7 @@ from local_operator.computer_use.protocol import (
     ErrorCode,
     Frame,
     FrameGeometry,
+    Identifier,
     KeyAction,
     LeaseParams,
     LeaseUpdateParams,
@@ -123,7 +124,9 @@ class _StubHostClient:
             return self.next_receipt
         return Receipt(
             action_kind=action.kind,
-            observation_id=action.observation_id,
+            # The stub companion echoes the action's id; Receipt validates it, so
+            # a frame-less action still fails here exactly as before.
+            observation_id=cast(Identifier, action.observation_id),
             ok=True,
             elapsed_ms=2.0,
         )

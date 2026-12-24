@@ -40,7 +40,8 @@ def test_atomic_state_file_permissions_and_read_only_absence(tmp_path: Path) -> 
     assert not root.exists()
     assert state_store.liveness(root) == (state_store.Liveness.ABSENT, None)
     assert not state_store.available(root)
-    assert not state_store.advertisable(root)
+    # Advertisement is unconditional: the tool auto-starts the companion on use.
+    assert state_store.advertisable(root)
 
     rec = state_store.ComputerHostState(
         instance_id="inst-123",

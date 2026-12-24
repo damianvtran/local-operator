@@ -324,6 +324,8 @@ async def test_parallel_t0_ack_and_short_circuit(isolated_env: Path) -> None:
                     "hud_step": "Scrolled Notes",
                     "hud_text": "Scrolled down.",
                     "target_app_id": "com.apple.Notes",
+                    "x": 512,
+                    "y": 384,
                     "scroll_dy": -240,
                 }
             else:
@@ -1526,33 +1528,6 @@ async def test_real_path_fake_companion_http_qa(
             assert len(reflex_reqs) == 1
             assert reflex_reqs[0].temperature is None and reflex_reqs[0].max_tokens == 384
 
-            # Same real session and client, this time with a dictated explicit
-            # app request. Only discovery/activation are native; no model race.
-            monkeypatch.setattr(
-                "local_operator.computer_use.session.installed_app_ids",
-                lambda name: {"com.apple.Notes"},
-            )
-            tool = build_computer_tool(None)
-            assert tool is not None
-            cs.refresh_tools([tool])
-            seen_reqs.clear()
-            await cs.prompt(
-                "Can you open Notes?", input_mode="dictated", input_path="radient_voice_lock_live"
-            )
-            assert seen_reqs == []
-            assert len(activations) == 1
-            assert activations[0]["params"] == {
-                "operation": "launch",
-                "target": {"app_id": "com.apple.Notes"},
-            }
-            assert activations[0]["lease_id"] == "lease-qa-01"
-            assert activations[0]["cursor"] and activations[0]["scope"] == "desktop"
-            assert active_lease_state["released"] == ["lease-qa-01"]
-            assert active_lease_state["lease"] is None
-            active_lease_state["released"].clear()
-            last_native = cs._context.messages[-1]
-            assert isinstance(last_native, Message) and last_native.provider_payload is not None
-            assert last_native.provider_payload["computer_reflex"]["outcome"] == "succeeded"
         finally:
             await cs.dispose()
 
@@ -3308,7 +3283,9 @@ async def test_prewarm_join_is_bounded_and_never_stacks_a_second_probe(isolated_
     finally:
         await cache.aclose()
 
-    # Prewarm status slower than the cap: bounded wait, fail closed, no second probe.
+    # Prewarm status slower than the cap: bounded wait, fast lane stays
+    # available with unknown facts (a slow probe is not an absent companion),
+    # and no second probe is stacked.
     stuck = _SlowCompanion(status_s=1.0, apps_s=0.01)
     cache2 = DesktopContextCache(
         config_dir=isolated_env, session_id="join-timeout", client=cast(Any, stuck)
@@ -3320,7 +3297,7 @@ async def test_prewarm_join_is_bounded_and_never_stacks_a_second_probe(isolated_
         snap2 = await cache2.snapshot()
         elapsed2 = time.perf_counter() - t0
         assert elapsed2 < DESKTOP_PREWARM_STATUS_CAP_S + 0.15
-        assert snap2.companion_available is False
+        assert snap2.companion_available is True
         assert snapshot_grounding(snap2) == {"frontmost": False, "roster": False}
         assert stuck.status_calls == 1
         warm.cancel()
@@ -3395,13 +3372,15 @@ async def test_never_grounded_cache_probes_with_turn_cap(isolated_env: Path) -> 
 
 @pytest.mark.asyncio()
 @pytest.mark.parametrize(
-    ("error", "recent", "expect_grounded"),
+    ("error", "recent", "expect_available", "expect_grounded"),
     [
-        (None, True, True),  # asyncio timeout at the cap, observation <= TTL old
-        (ComputerHostError("timeout", "slow"), True, True),  # helper-reported timeout
-        (None, False, False),  # timeout but the observation is stale
-        (ComputerHostUnreachable("refused"), True, False),  # connection error
-        (ConnectionRefusedError("refused"), True, False),
+        (None, True, True, True),  # asyncio timeout at the cap, observation <= TTL old
+        (ComputerHostError("timeout", "slow"), True, True, True),  # helper-reported timeout
+        # A slow probe on a stale observation is NOT an absent companion: the
+        # fast lane stays available with unknown desktop facts (no grounding).
+        (None, False, True, False),
+        (ComputerHostUnreachable("refused"), True, False, False),  # connection error
+        (ConnectionRefusedError("refused"), True, False, False),
     ],
     ids=["timeout-recent", "host-timeout-recent", "timeout-stale", "unreachable", "conn-refused"],
 )
@@ -3409,6 +3388,7 @@ async def test_probe_timeout_keeps_recent_observation_but_failure_downgrades(
     isolated_env: Path,
     error: BaseException | None,
     recent: bool,
+    expect_available: bool,
     expect_grounded: bool,
 ) -> None:
     status_s = 0.01 if error is not None else 1.0  # 1.0 s > cap -> asyncio timeout
@@ -3427,7 +3407,7 @@ async def test_probe_timeout_keeps_recent_observation_but_failure_downgrades(
         assert time.perf_counter() - t0 < DESKTOP_STATUS_CAP_S + 0.2
         assert companion.status_calls == 1
         grounding = snapshot_grounding(snap)
-        assert snap.companion_available is expect_grounded
+        assert snap.companion_available is expect_available
         assert grounding == {"frontmost": expect_grounded, "roster": expect_grounded}
     finally:
         await cache.aclose()

@@ -946,20 +946,19 @@ async def test_slice5_reflex_safety_gate_refusals(isolated_env: Path) -> None:
         )
         assert v_btn.allowed is True, f"label {label!r} should be allowed, got {v_btn}"
 
-    dec_bad_role = ReflexDecision(
+    # Lane 1 dispatches the computer tool's full action vocabulary: typed text and
+    # pointer clicks are allowed (policy is enforced identically to a normal call).
+    dec_type = ReflexDecision(
         intent_class="safe_immediate_action",
-        action_kind="click_ax",
-        confidence=0.99,
+        action_kind="type",
+        confidence=0.1,
         needs_system2=False,
         target_app_id="com.apple.Notes",
-        target_label="Password",
-        ax_role="AXSecureTextField",
-        observation_id="obs1",
-        ax_ref="e2",
+        text_to_type="hello",
     )
-    v_role = await evaluate_reflex_safety(
-        dec_bad_role,
-        utterance="click password field",
+    v_type = await evaluate_reflex_safety(
+        dec_type,
+        utterance="type hello",
         snapshot=snap_ok,
         policy_store=policy,
         decision_generation=1,
@@ -967,7 +966,47 @@ async def test_slice5_reflex_safety_gate_refusals(isolated_env: Path) -> None:
         pending_card=False,
         system2_computer_active=False,
     )
-    assert v_role.allowed is False and "unsafe_ax_role" in v_role.reason
+    assert v_type.allowed is True, v_type
+
+    dec_click = ReflexDecision(
+        intent_class="safe_immediate_action",
+        action_kind="click",
+        confidence=0.0,
+        needs_system2=False,
+        target_app_id="com.apple.Notes",
+        x=120,
+        y=80,
+    )
+    v_click_xy = await evaluate_reflex_safety(
+        dec_click,
+        utterance="click there",
+        snapshot=snap_ok,
+        policy_store=policy,
+        decision_generation=1,
+        current_generation=1,
+        pending_card=False,
+        system2_computer_active=False,
+    )
+    assert v_click_xy.allowed is True, v_click_xy
+
+    dec_click_no_coords = ReflexDecision(
+        intent_class="safe_immediate_action",
+        action_kind="click",
+        confidence=0.0,
+        needs_system2=False,
+        target_app_id="com.apple.Notes",
+    )
+    v_no_coords = await evaluate_reflex_safety(
+        dec_click_no_coords,
+        utterance="click there",
+        snapshot=snap_ok,
+        policy_store=policy,
+        decision_generation=1,
+        current_generation=1,
+        pending_card=False,
+        system2_computer_active=False,
+    )
+    assert v_no_coords.allowed is False and v_no_coords.reason == "missing_action_coordinates"
 
     # 4. Sensitive System Settings panes & OS consent titles remain strictly refused!
     snap_tcc = FrontmostContextSnapshot(
@@ -1075,7 +1114,10 @@ async def test_slice5_desktop_context_cache_respects_40ms_cap(isolated_env: Path
     snap = await cache.snapshot()
     dt_ms = (time.perf_counter_ns() - t0) / 1e6
     assert dt_ms < 120.0  # bounded by 40 ms cap (with generous CI scheduler headroom)
-    assert snap.companion_available is False
+    # A slow probe is not an absent companion: the fast lane stays available with
+    # unknown desktop facts instead of failing closed.
+    assert snap.companion_available is True
+    assert snap.app_id is None
     await cache.aclose()
 
 
@@ -1456,20 +1498,19 @@ async def test_wave1_b1_b2_m4_safety_vet_action_media_keys_and_exact_dedup(
         assert v_click.allowed is True, f"click_ax {label!r} should be allowed, got {v_click}"
         assert v_click.normalized_app_id == "com.apple.notes"
 
-    # Missing target_label on click_ax still fails closed.
-    dec_no_label = ReflexDecision(
+    # click_ax still requires its observation binding (observation_id + ax_ref).
+    dec_no_ref = ReflexDecision(
         intent_class="safe_immediate_action",
         action_kind="click_ax",
         confidence=0.96,
         needs_system2=False,
         target_app_id="com.apple.Notes",
-        target_label="   ",
+        target_label="Send",
         ax_role="AXButton",
         observation_id="obs1",
-        ax_ref="e8",
     )
-    v_no_label = await evaluate_reflex_safety(
-        dec_no_label,
+    v_no_ref = await evaluate_reflex_safety(
+        dec_no_ref,
         utterance="click button",
         snapshot=snap_ok,
         policy_store=policy,
@@ -1478,7 +1519,7 @@ async def test_wave1_b1_b2_m4_safety_vet_action_media_keys_and_exact_dedup(
         pending_card=False,
         system2_computer_active=False,
     )
-    assert v_no_label.allowed is False and v_no_label.reason == "missing_ax_label"
+    assert v_no_ref.allowed is False and v_no_ref.reason == "missing_ax_observation_ref"
 
     # M4a: Invalid media_key action_kind is refused by evaluate_reflex_safety.
     dec_media = ReflexDecision(
@@ -1498,7 +1539,7 @@ async def test_wave1_b1_b2_m4_safety_vet_action_media_keys_and_exact_dedup(
         pending_card=False,
         system2_computer_active=False,
     )
-    assert v_media.allowed is False and "action_not_allowed:media_key" in v_media.reason
+    assert v_media.allowed is False and "unknown_action:media_key" in v_media.reason
 
     # M4b: _map_computer_act_to_reflex_kind NEVER maps arbitrary KeyActions to media_key.
     assert _map_computer_act_to_reflex_kind(
@@ -2015,6 +2056,8 @@ async def test_wave2_computer_turn_generation_isolated_and_headstart_cancel_clea
                             "hud_step": "Scrolling Notes",
                             "hud_text": "Scrolled Notes down.",
                             "target_app_id": "com.apple.Notes",
+                            "x": 512,
+                            "y": 384,
                             "scroll_dx": 0,
                             "scroll_dy": -200,
                         }

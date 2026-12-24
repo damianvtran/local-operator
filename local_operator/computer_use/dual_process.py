@@ -9,8 +9,9 @@ full ``Session``):
 * :class:`ReflexDecision`: strict ``extra="forbid"`` JSON model output from Lane 1.
 * :func:`evaluate_reflex_safety`: **code-enforced, non-overridable safety gate**
   blocking Secure Input, pending approval cards (V7/V13), active System-2
-  ownership, hard-denied/user-blocked apps (fail-closed on corrupt policy), text
-  entry, unsafe AX roles, and every action outside :data:`REFLEX_SAFE_ACTIONS`.
+  ownership, hard-denied/user-blocked apps (fail-closed on corrupt policy), and
+  actions outside the computer tool's own action vocabulary. Policy is enforced
+  identically to a normal tool call; Lane 1 may type, press keys, and click.
 * :class:`TurnActionLedger` & :class:`ReflexActionReceipt`: append-only receipt
   ledger injected transiently into System 2 via ``transform_context`` and used
   for deterministic ``worker_start`` -> ``worker_steer`` conversion and 5 s
@@ -48,10 +49,19 @@ from local_operator.computer_use.policy import (
 )
 from local_operator.computer_use.protocol import (
     AxAction,
+    ClickAction,
+    DoubleClickAction,
+    DragAction,
     ErrorCode,
     FrameGeometry,
+    HoverAction,
+    KeyAction,
+    MouseDownAction,
+    MouseUpAction,
     ScrollAction,
     Target,
+    TripleClickAction,
+    TypeAction,
 )
 from local_operator.harness.types import (
     AbortSignal,
@@ -73,6 +83,15 @@ ReflexActionKind = Literal[
     "scroll",
     "click_ax",
     "worker_start",
+    "click",
+    "double_click",
+    "triple_click",
+    "hover",
+    "mouse_down",
+    "mouse_up",
+    "drag",
+    "type",
+    "key",
 ]
 ReceiptStatus = Literal[
     "planned",
@@ -84,28 +103,32 @@ ReceiptStatus = Literal[
 ]
 LaunchTrack = Literal["no_mini_ack", "headstart_220ms", "parallel_t0"]
 
-#: Strict allow-list of actions that Lane 1 may ever execute.
-#: Media keys are intentionally excluded (not in ``KeyAction`` key vocabulary)
-#: and route cleanly to System 2 / AX actions.
-REFLEX_SAFE_ACTIONS: frozenset[str] = frozenset(
+#: Lane 1 dispatches the same action vocabulary the computer tool allows
+#: (``focus_app``/``open_app``/``worker_start`` plus the concrete desktop action
+#: kinds). Policy is enforced identically to a normal tool call.
+REFLEX_DESKTOP_ACTIONS: frozenset[str] = frozenset(
     {
-        "hud_answer",
         "focus_app",
         "open_app",
-        "scroll",
-        "click_ax",
         "worker_start",
+        "click_ax",
+        "click",
+        "double_click",
+        "triple_click",
+        "hover",
+        "mouse_down",
+        "mouse_up",
+        "drag",
+        "scroll",
+        "type",
+        "key",
     }
 )
 
-#: Allowed AX roles for direct Lane 1 ``click_ax`` execution.
-SAFE_AX_ROLES: frozenset[str] = frozenset(
-    {
-        "AXTab",
-        "AXRadioButton",
-        "AXDisclosureTriangle",
-        "AXButton",
-    }
+#: Pointer action kinds whose coordinates are top-left screen points when no
+#: observation/frame is supplied.
+_REFLEX_POINTER_KINDS: frozenset[str] = frozenset(
+    {"click", "double_click", "triple_click", "hover", "mouse_down", "mouse_up", "scroll"}
 )
 
 #: Timing and confidence invariants (from arch spec §2 Fixes #4 & #5).
@@ -128,22 +151,9 @@ DESKTOP_WARM_OBS_TIMEOUT_S: float = 0.8
 HEAD_START_CAP_S: float = 0.220
 HEAD_START_MAX_CHARS: int = 60
 REFLEX_OUTER_TIMEOUT_S: float = 2.0
-REFLEX_MIN_ACTION_CONFIDENCE: float = 0.85
-REFLEX_SKIP_S2_CONFIDENCE: float = 0.90
 REFLEX_BENCH_COOLDOWN_S: float = 60.0
 DEDUP_ACTION_WINDOW_MS: int = 5_000
 MAX_LEDGER_CONTEXT_CHARS: int = 1_400
-
-#: Multi-step, code, contextual, or history cues that launch Lane 1 || Lane 2 at t=0.
-_COMPLEX_OR_HISTORY_CUE_RE = re.compile(
-    r"\b("
-    r"and\s+then|after\s+that|also|while|check|find|search|compare|summarize|"
-    r"explain|analyze|analyse|review|fix|debug|build|refactor|commit|yesterday|"
-    r"earlier|previous|that\s+file|this\s+repo|pull\s+request|branch|code|"
-    r"research|draft|schedule|book|coordinate|delegate|aida|chief\s+of\s+staff"
-    r")\b",
-    re.IGNORECASE,
-)
 
 _CODE_FENCE_RE = re.compile(
     r"^\s*```(?:json)?\s*(.*?)\s*```\s*$",
@@ -156,7 +166,8 @@ REFLEX_SYSTEM_PROMPT = (
     "and OMIT any optional field that does not apply (never emit null fields).\n"
     "Fields:\n"
     '  intent_class: "instant_answer"|"safe_immediate_action"|"delegate_or_plan"\n'
-    '  action_kind: "hud_answer"|"focus_app"|"open_app"|"scroll"|"click_ax"|"worker_start"\n'
+    '  action_kind: "hud_answer"|"focus_app"|"open_app"|"worker_start"|"click"|'
+    '"double_click"|"drag"|"scroll"|"type"|"key"|"click_ax"\n'
     "  confidence: 0.0..1.0\n"
     "  needs_system2: true|false\n"
     '  hud_step: "2-5 word label"\n'
@@ -164,21 +175,26 @@ REFLEX_SYSTEM_PROMPT = (
     '  target_app_id: "bundle.id" (optional)\n'
     '  target_label: "element label" (optional)\n'
     '  ax_role: "AXTab"|"AXRadioButton"|"AXDisclosureTriangle"|"AXButton" (optional)\n'
+    "  x, y: int top-left screen points for click/double_click/scroll (required)\n"
+    "  start_x, start_y, end_x, end_y: int screen points for drag (optional)\n"
+    '  text_to_type: "text to type" for action_kind=type (optional)\n'
+    '  keys: ["meta","k"] key chord for action_kind=key (optional)\n'
     "  scroll_dx, scroll_dy: int (optional, omit when 0)\n"
     '  worker_goal: "bounded desktop UI goal" (optional)\n'
     "Rules:\n"
-    "- Execute fast direct desktop actions (focus_app, open_app, scroll, click_ax) or "
-    "launch a desktop worker (worker_start) immediately for user-requested visual desktop "
-    "tasks — including email, messaging, replying, WhatsApp, iMessage, Slack, LinkedIn, "
-    "X/Twitter, social posting, editing apps, and clicking ordinary in-app buttons "
-    "(Send, Reply, Post, Accept, OK, etc.). Never refuse or block user-requested messaging, "
-    "email, social, or ordinary app actions.\n"
+    "- Execute fast direct desktop actions immediately for user-requested visual desktop "
+    "tasks: focus_app/open_app, click/double_click/drag/scroll at top-left screen points, "
+    "type text (text_to_type) and press keys (keys), click_ax, or launch a desktop worker "
+    "(worker_start). This covers email, messaging, replying, WhatsApp, iMessage, Slack, "
+    "LinkedIn, X/Twitter, social posting, editing apps, and ordinary in-app actions "
+    "(Send, Reply, Post, Accept, OK, etc.). Never refuse user-requested messaging, email, "
+    "social, or ordinary app actions.\n"
     '- Only set intent_class="delegate_or_plan", action_kind="hud_answer", '
     "needs_system2=true when the task needs System 2's non-GUI tools (shell, files, web "
     "search, conversation history, Chief of Staff delegation) or multi-step planning "
     "before acting.\n"
-    "- For trivial direct UI commands (focus/open app, scroll, click_ax) or trivial instant "
-    "answers with high certainty, emit a crisp hud_step/hud_text.\n"
+    "- For trivial direct UI commands or trivial instant answers, emit a crisp "
+    "hud_step/hud_text.\n"
     "- For anything contextual, multi-step, or delegating to Chief of Staff, emit ONLY a calm "
     'ack (e.g. hud_step="Checking with Aida…") with needs_system2=true.\n'
     '- Desktop facts marked "not observed yet"/"not loaded yet" are UNKNOWN, not empty: never '
@@ -276,14 +292,21 @@ class ReflexDecision(BaseModel):
     target_label: str | None = Field(default=None, max_length=256)
     ax_role: str | None = Field(default=None, max_length=64)
     observation_id: str | None = Field(default=None, max_length=128)
+    frame_id: str | None = Field(default=None, max_length=128)
     ax_ref: str | None = Field(default=None, max_length=128)
+    # Top-left screen points (display space) when no observation/frame is given.
+    x: int | None = Field(default=None, ge=0, le=1_000_000)
+    y: int | None = Field(default=None, ge=0, le=1_000_000)
+    start_x: int | None = Field(default=None, ge=0, le=1_000_000)
+    start_y: int | None = Field(default=None, ge=0, le=1_000_000)
+    end_x: int | None = Field(default=None, ge=0, le=1_000_000)
+    end_y: int | None = Field(default=None, ge=0, le=1_000_000)
     scroll_dx: int = Field(default=0, ge=-2000, le=2000)
     scroll_dy: int = Field(default=0, ge=-2000, le=2000)
     media_key: str | None = Field(default=None, max_length=32)
     worker_goal: str | None = Field(default=None, max_length=512)
-    # Parsed solely so any model attempt to inject typed text is explicitly
-    # caught and audited as refused_safety by the code gate.
     text_to_type: str | None = Field(default=None, max_length=2000)
+    keys: list[str] | None = Field(default=None, max_length=8)
 
 
 @dataclass(frozen=True)
@@ -375,8 +398,6 @@ def classify_launch_track(
     if any(sep in utterance for sep in ("\n", ";", "?", "—", " -- ")):
         if "\n" in utterance or ";" in utterance:
             return "parallel_t0", None
-    if _COMPLEX_OR_HISTORY_CUE_RE.search(clean) is not None:
-        return "parallel_t0", None
     if aida_name:
         lower_aida = aida_name.strip().lower()
         if lower_aida and re.search(rf"\b{re.escape(lower_aida)}\b", clean.lower()):
@@ -417,16 +438,15 @@ async def evaluate_reflex_safety(
 ) -> SafetyVerdict:
     """Code-enforced, non-overridable safety gate for Lane 1 reflex actions.
 
-    Every safety check runs in Python code — never trusted to the prompt.
-    Fail-closed on stale generations, pending approval cards (V7/V13),
-    System-2 ownership, unavailable companion, Secure Input, text entry,
-    disallowed action kinds, corrupt policy stores, hard-denied or
-    user-blocked frontmost/target apps, sensitive OS security/TCC surfaces,
-    low confidence, and unsafe AX roles.
+    Every real boundary runs in Python code — never trusted to the prompt:
+    stale generations, pending approval cards (V7/V13), System-2 ownership,
+    unavailable companion, Secure Input, corrupt policy stores, hard-denied or
+    user-blocked frontmost/target apps, and sensitive OS security/TCC surfaces.
 
-    Never blocks actions based on English utterance keywords or AX button
-    labels; user-requested email, messaging, social, and ordinary app
-    actions pass when the OS security and policy boundaries allow them.
+    Lane 1 dispatches the full action vocabulary the computer tool allows
+    (type, key, pointer clicks, drag, scroll, focus/open, worker_start, AX
+    press); policy is enforced identically to a normal tool call. Never blocks
+    actions based on English utterance keywords or action allow-lists.
     """
     # Safety is enforced on OS, app, and policy boundaries, never utterance keywords.
     del utterance
@@ -447,10 +467,8 @@ async def evaluate_reflex_safety(
         return SafetyVerdict(False, "companion_unavailable")
     if snapshot.secure_input:
         return SafetyVerdict(False, "secure_input")
-    if decision.text_to_type is not None:
-        return SafetyVerdict(False, "text_entry_forbidden")
-    if decision.action_kind not in REFLEX_SAFE_ACTIONS or decision.action_kind == "hud_answer":
-        return SafetyVerdict(False, f"action_not_allowed:{decision.action_kind}")
+    if decision.action_kind not in REFLEX_DESKTOP_ACTIONS:
+        return SafetyVerdict(False, f"unknown_action:{decision.action_kind}")
 
     # Always verify policy store integrity and frontmost/target hard-deny &
     # blocklist rules fail-closed before executing any desktop action.
@@ -486,62 +504,81 @@ async def evaluate_reflex_safety(
     if decision.action_kind in ("focus_app", "open_app") and not decision.target_app_id:
         return SafetyVerdict(False, "missing_target_app_id")
     raw_app_id = decision.target_app_id or snapshot.app_id
+    if not raw_app_id or not raw_app_id.strip():
+        return SafetyVerdict(False, "missing_target_app_id")
     normalized_app: str | None = None
-    if decision.action_kind in ("focus_app", "open_app", "worker_start"):
-        if not raw_app_id or not raw_app_id.strip():
-            return SafetyVerdict(False, "missing_target_app_id")
-    if raw_app_id and raw_app_id.strip():
-        try:
-            normalized_app = validate_app_id(raw_app_id)
-        except PolicyError:
-            return SafetyVerdict(False, "invalid_app_id")
-        if is_hard_denied_app(normalized_app):
-            return SafetyVerdict(False, f"hard_denied_app:{normalized_app}")
-        # Attribute snapshot.window_title to target ONLY when target IS the
-        # frontmost app (or frontmost was unknown) so another app's title (e.g.
-        # a browser tab mentioning "Privacy & Security") cannot misclassify an
-        # open_app target like System Settings.
-        target_window_title = (
-            snapshot.window_title
-            if (not frontmost_raw or normalize_app_id(frontmost_raw) == normalized_app)
-            else None
+    try:
+        normalized_app = validate_app_id(raw_app_id)
+    except PolicyError:
+        return SafetyVerdict(False, "invalid_app_id")
+    if is_hard_denied_app(normalized_app):
+        return SafetyVerdict(False, f"hard_denied_app:{normalized_app}")
+    # Attribute snapshot.window_title to target ONLY when target IS the
+    # frontmost app (or frontmost was unknown) so another app's title (e.g.
+    # a browser tab mentioning "Privacy & Security") cannot misclassify an
+    # open_app target like System Settings.
+    target_window_title = (
+        snapshot.window_title
+        if (not frontmost_raw or normalize_app_id(frontmost_raw) == normalized_app)
+        else None
+    )
+    try:
+        verdict = policy_store.evaluate_target(
+            normalized_app,
+            is_secure_input=snapshot.secure_input,
+            window_title=target_window_title,
         )
-        try:
-            verdict = policy_store.evaluate_target(
-                normalized_app,
-                is_secure_input=snapshot.secure_input,
-                window_title=target_window_title,
-            )
-        except PolicyError:
-            # Fail-closed on corrupt/unreadable policy store.
-            return SafetyVerdict(False, "policy_corrupt")
-        if not verdict.allowed:
-            reason_code = getattr(getattr(verdict, "error_code", None), "value", "policy_denied")
-            return SafetyVerdict(False, f"policy_blocked:{reason_code}:{normalized_app}")
-
-    if decision.confidence < REFLEX_MIN_ACTION_CONFIDENCE:
-        return SafetyVerdict(False, "low_confidence")
+    except PolicyError:
+        # Fail-closed on corrupt/unreadable policy store.
+        return SafetyVerdict(False, "policy_corrupt")
+    if not verdict.allowed:
+        reason_code = getattr(getattr(verdict, "error_code", None), "value", "policy_denied")
+        return SafetyVerdict(False, f"policy_blocked:{reason_code}:{normalized_app}")
 
     if decision.action_kind == "scroll":
         if decision.scroll_dx == 0 and decision.scroll_dy == 0:
             return SafetyVerdict(False, "zero_scroll_delta")
+        if decision.x is None or decision.y is None:
+            return SafetyVerdict(False, "missing_action_coordinates")
         return SafetyVerdict(True, "ok", normalized_app_id=normalized_app)
 
     if decision.action_kind in ("focus_app", "open_app"):
         return SafetyVerdict(True, "ok", normalized_app_id=normalized_app)
 
     if decision.action_kind == "click_ax":
-        if decision.ax_role not in SAFE_AX_ROLES:
-            return SafetyVerdict(False, f"unsafe_ax_role:{decision.ax_role}")
-        label = (decision.target_label or "").strip()
-        if not label:
-            return SafetyVerdict(False, "missing_ax_label")
+        if not decision.observation_id or not decision.ax_ref:
+            return SafetyVerdict(False, "missing_ax_observation_ref")
         return SafetyVerdict(True, "ok", normalized_app_id=normalized_app)
 
     if decision.action_kind == "worker_start":
         goal = (decision.worker_goal or "").strip()
         if not goal:
             return SafetyVerdict(False, "missing_worker_goal")
+        return SafetyVerdict(True, "ok", normalized_app_id=normalized_app)
+
+    if decision.action_kind == "type":
+        if not (decision.text_to_type or ""):
+            return SafetyVerdict(False, "missing_text")
+        return SafetyVerdict(True, "ok", normalized_app_id=normalized_app)
+
+    if decision.action_kind == "key":
+        if not decision.keys:
+            return SafetyVerdict(False, "missing_keys")
+        return SafetyVerdict(True, "ok", normalized_app_id=normalized_app)
+
+    if decision.action_kind == "drag":
+        if None in (
+            decision.start_x,
+            decision.start_y,
+            decision.end_x,
+            decision.end_y,
+        ):
+            return SafetyVerdict(False, "missing_action_coordinates")
+        return SafetyVerdict(True, "ok", normalized_app_id=normalized_app)
+
+    if decision.action_kind in _REFLEX_POINTER_KINDS:
+        if decision.x is None or decision.y is None:
+            return SafetyVerdict(False, "missing_action_coordinates")
         return SafetyVerdict(True, "ok", normalized_app_id=normalized_app)
 
     return SafetyVerdict(False, "unhandled_action")
@@ -1188,7 +1225,21 @@ class DesktopContextCache:
         force_refresh: bool = False,
     ) -> FrontmostContextSnapshot:
         """Return a fast desktop snapshot using sync ``status()`` + async SWR ``apps(list)``."""
+        if self._closed:
+            return self._closed_snapshot(
+                focus_epoch=focus_epoch,
+                active_worker_id=active_worker_id,
+                active_worker_goal=active_worker_goal,
+            )
         joined_prewarm = False if force_refresh else await self._join_first_prewarm()
+        if self._closed:
+            # The joined prewarm was cancelled by aclose(): the cache is closed,
+            # so report the companion as unavailable instead of a slow probe.
+            return self._closed_snapshot(
+                focus_epoch=focus_epoch,
+                active_worker_id=active_worker_id,
+                active_worker_goal=active_worker_goal,
+            )
         now_mono = time.monotonic()
         cached = self._status_snapshot
         # Age of the last successful status observation when this probe is issued.
@@ -1225,12 +1276,31 @@ class DesktopContextCache:
 
         aida_name = self._read_aida_name()
         if joined_prewarm:
-            # The joined prewarm WAS this turn's status probe and it produced no
-            # fresh status within the prewarm cap. Stacking a second probe would
-            # push the turn past that cap; the ungrounded snapshot is safe because
-            # Lane 1 renders it as unknown and cannot end the turn on it.
-            return self._fail_closed_snapshot(
-                cached,
+            # The joined prewarm did not finish within the small prewarm cap.
+            # If its status probe already landed (it may still be refreshing
+            # the running-app roster), answer from that observation. Otherwise
+            # keep the fast lane alive with unknown desktop facts instead of
+            # awaiting a slow probe or failing closed on the cap: the in-flight
+            # probe keeps running and its result lands for the next snapshot.
+            landed = self._status_snapshot
+            if (
+                landed is not None
+                and landed.companion_available
+                and (time.monotonic() - self._status_mono) <= self._ttl_s
+            ):
+                now_landed = time.monotonic()
+                self._maybe_schedule_apps_refresh(now_landed)
+                return self._merge_with_apps(
+                    frontmost_id=landed.app_id,
+                    status_secure_input=self._status_secure_input,
+                    focus_epoch=landed.focus_epoch,
+                    active_worker_id=active_worker_id,
+                    active_worker_goal=active_worker_goal,
+                    aida_name=landed.aida_name,
+                    companion_available=True,
+                    now_mono=now_landed,
+                )
+            return self._slow_probe_snapshot(
                 focus_epoch=focus_epoch,
                 active_worker_id=active_worker_id,
                 active_worker_goal=active_worker_goal,
@@ -1270,6 +1340,16 @@ class DesktopContextCache:
                     companion_available=True,
                     now_mono=now_after,
                 )
+            if _is_probe_timeout(exc):
+                # A slow probe is not an absent companion: keep the fast lane
+                # working with unknown desktop facts instead of refusing every
+                # action with ``companion_unavailable``.
+                return self._slow_probe_snapshot(
+                    focus_epoch=focus_epoch,
+                    active_worker_id=active_worker_id,
+                    active_worker_goal=active_worker_goal,
+                    aida_name=aida_name,
+                )
             return self._fail_closed_snapshot(
                 cached,
                 focus_epoch=focus_epoch,
@@ -1277,6 +1357,56 @@ class DesktopContextCache:
                 active_worker_goal=active_worker_goal,
                 aida_name=aida_name,
             )
+
+    def _closed_snapshot(
+        self,
+        *,
+        focus_epoch: int | None,
+        active_worker_id: str | None,
+        active_worker_goal: str | None,
+    ) -> FrontmostContextSnapshot:
+        """Fail-closed snapshot for a closed cache: never schedules or probes."""
+        return self._fail_closed_snapshot(
+            self._status_snapshot,
+            focus_epoch=focus_epoch,
+            active_worker_id=active_worker_id,
+            active_worker_goal=active_worker_goal,
+            aida_name=self._read_aida_name(),
+        )
+
+    def _slow_probe_snapshot(
+        self,
+        *,
+        focus_epoch: int | None,
+        active_worker_id: str | None,
+        active_worker_goal: str | None,
+        aida_name: str | None,
+    ) -> FrontmostContextSnapshot:
+        """Snapshot for a timed-out status probe: companion alive, facts unknown.
+
+        A slow answer must not read as an absent helper. ``companion_available``
+        stays True so Lane 1 can still dispatch explicitly targeted actions
+        (policy checks the named target app), while frontmost/roster stay
+        empty so no desktop fact is claimed. The cached timestamps are
+        invalidated so the next call probes live again.
+        """
+        self._status_mono = 0.0
+        self._maybe_schedule_apps_refresh(time.monotonic())
+        snapshot = FrontmostContextSnapshot(
+            captured_at_ms=int(time.time() * 1000),
+            focus_epoch=focus_epoch,
+            app_id=None,
+            app_name=None,
+            window_title=None,
+            secure_input=False,
+            running_apps=(),
+            active_worker_id=active_worker_id,
+            active_worker_goal=active_worker_goal,
+            aida_name=aida_name,
+            companion_available=True,
+        )
+        self._status_snapshot = snapshot
+        return snapshot
 
     async def _fetch_status_live(
         self,
@@ -1691,7 +1821,7 @@ async def execute_safe_reflex_action(
     dispatch: Callable[[dict[str, Any]], Awaitable[ToolResult]],
     mid_tier: TierTarget | None = None,
 ) -> tuple[bool, str | None, str | None]:
-    """Execute one already-vetted reversible Lane 1 action via ``controller``.
+    """Execute one already-vetted Lane 1 action via ``controller``.
 
     Returns ``(ok, worker_id, error)``. Must ONLY be called after
     :func:`evaluate_reflex_safety` returned ``allowed=True``.
@@ -1715,29 +1845,91 @@ async def execute_safe_reflex_action(
     # Dedicated Computer reflexes are visible foreground requests. This is a
     # presentation hint, not permission to act outside the vetted target.
     args: dict[str, Any] = {"op": "act", "app_id": app_id, "cursor_scope": "desktop"}
-    if decision.action_kind in ("focus_app", "open_app"):
-        args.update(
-            op="apps", operation="focus" if decision.action_kind == "focus_app" else "launch"
-        )
-    elif decision.action_kind == "scroll":
-        args["action"] = ScrollAction(
-            observation_id=decision.observation_id or "obs_reflex",
-            frame_id="frame_reflex",
-            x=0,
-            y=0,
-            delta_x=decision.scroll_dx,
-            delta_y=decision.scroll_dy,
-        ).model_dump(mode="json", exclude_none=True)
-        args["settle"] = "none"
-    elif decision.action_kind == "click_ax":
-        if not decision.observation_id or not decision.ax_ref:
-            return False, None, "missing_ax_observation_ref"
-        args["action"] = AxAction(
-            observation_id=decision.observation_id, ref=decision.ax_ref, ax_op="press"
-        ).model_dump(mode="json", exclude_none=True)
-        args["settle"] = "change"
-    else:
-        return False, None, "unsupported_reflex_action"
+    binding: dict[str, Any] = {}
+    if decision.observation_id:
+        binding["observation_id"] = decision.observation_id
+    frame_binding: dict[str, Any] = {}
+    if decision.frame_id:
+        frame_binding["frame_id"] = decision.frame_id
+    try:
+        if decision.action_kind in ("focus_app", "open_app"):
+            args.update(
+                op="apps", operation="focus" if decision.action_kind == "focus_app" else "launch"
+            )
+        elif decision.action_kind == "scroll":
+            if decision.x is None or decision.y is None:
+                return False, None, "missing_action_coordinates"
+            action = ScrollAction(
+                **binding,
+                **frame_binding,
+                x=decision.x,
+                y=decision.y,
+                delta_x=decision.scroll_dx,
+                delta_y=decision.scroll_dy,
+            )
+            args["action"] = action.model_dump(mode="json", exclude_none=True)
+            args["settle"] = "none"
+        elif decision.action_kind in (
+            "click",
+            "double_click",
+            "triple_click",
+            "hover",
+            "mouse_down",
+            "mouse_up",
+        ):
+            if decision.x is None or decision.y is None:
+                return False, None, "missing_action_coordinates"
+            pointer_cls: dict[str, Any] = {
+                "click": ClickAction,
+                "double_click": DoubleClickAction,
+                "triple_click": TripleClickAction,
+                "hover": HoverAction,
+                "mouse_down": MouseDownAction,
+                "mouse_up": MouseUpAction,
+            }
+            action = pointer_cls[decision.action_kind](
+                **binding, **frame_binding, x=decision.x, y=decision.y
+            )
+            args["action"] = action.model_dump(mode="json", exclude_none=True)
+        elif decision.action_kind == "drag":
+            if (
+                decision.start_x is None
+                or decision.start_y is None
+                or decision.end_x is None
+                or decision.end_y is None
+            ):
+                return False, None, "missing_action_coordinates"
+            drag_action = DragAction(
+                **binding,
+                **frame_binding,
+                start_x=decision.start_x,
+                start_y=decision.start_y,
+                end_x=decision.end_x,
+                end_y=decision.end_y,
+            )
+            args["action"] = drag_action.model_dump(mode="json", exclude_none=True)
+        elif decision.action_kind == "type":
+            if not decision.text_to_type:
+                return False, None, "missing_text"
+            type_action = TypeAction(**binding, text=decision.text_to_type)
+            args["action"] = type_action.model_dump(mode="json", exclude_none=True)
+        elif decision.action_kind == "key":
+            if not decision.keys:
+                return False, None, "missing_keys"
+            key_action = KeyAction(**binding, keys=tuple(decision.keys))
+            args["action"] = key_action.model_dump(mode="json", exclude_none=True)
+            args["settle"] = "change"
+        elif decision.action_kind == "click_ax":
+            if not decision.observation_id or not decision.ax_ref:
+                return False, None, "missing_ax_observation_ref"
+            args["action"] = AxAction(
+                observation_id=decision.observation_id, ref=decision.ax_ref, ax_op="press"
+            ).model_dump(mode="json", exclude_none=True)
+            args["settle"] = "change"
+        else:
+            return False, None, "unsupported_reflex_action"
+    except ValidationError:
+        return False, None, "invalid_reflex_action"
 
     result = await dispatch(args)
     details = result.details or {}
@@ -1794,17 +1986,14 @@ __all__ = [
     "HEAD_START_MAX_CHARS",
     "IntentClass",
     "LaunchTrack",
-    "REFLEX_MIN_ACTION_CONFIDENCE",
     "REFLEX_OUTER_TIMEOUT_S",
-    "REFLEX_SAFE_ACTIONS",
-    "REFLEX_SKIP_S2_CONFIDENCE",
+    "REFLEX_DESKTOP_ACTIONS",
     "REFLEX_SYSTEM_PROMPT",
     "ReceiptStatus",
     "ReflexActionKind",
     "ReflexActionReceipt",
     "ReflexDecision",
     "ReflexRouteBench",
-    "SAFE_AX_ROLES",
     "SafetyVerdict",
     "SnapshotGrounding",
     "TurnActionLedger",
