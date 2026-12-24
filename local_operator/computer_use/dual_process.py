@@ -1892,11 +1892,11 @@ async def execute_safe_reflex_action(
             )
             args["action"] = action.model_dump(mode="json", exclude_none=True)
         elif decision.action_kind == "drag":
-            if None in (
-                decision.start_x,
-                decision.start_y,
-                decision.end_x,
-                decision.end_y,
+            if (
+                decision.start_x is None
+                or decision.start_y is None
+                or decision.end_x is None
+                or decision.end_y is None
             ):
                 return False, None, "missing_action_coordinates"
             drag_action = DragAction(

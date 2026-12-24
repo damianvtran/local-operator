@@ -636,6 +636,10 @@ def _remap_action_for_dispatch(
         ),
     ):
         return action
+    if action.observation_id is None or action.frame_id is None:
+        # Frame-less live action: no cached frame to remap from (the host-size
+        # lookup treats missing ids as unknown anyway).
+        return action
     host_size = controller.get_host_model_visible(action.observation_id, action.frame_id)
     if host_size is None:
         return action
@@ -2304,17 +2308,13 @@ _ACTION_SCHEMA_HINTS: dict[str, str] = {
         'drag expects: {"kind":"drag","start_x":int,"start_y":int,"end_x":int,"end_y":int}; '
         "screen points unless frame_id/observation_id are supplied"
     ),
-    "scroll": (
-        'scroll expects: {"kind":"scroll","x":int,"y":int,"delta_x":int,"delta_y":int}'
-    ),
+    "scroll": ('scroll expects: {"kind":"scroll","x":int,"y":int,"delta_x":int,"delta_y":int}'),
     "type": 'type expects: {"kind":"type","text":"..."} (observation_id optional)',
     "key": (
         'key expects: {"kind":"key","keys":["meta","k"]} '
         '(use "meta" on macOS, never "cmd"/"command"; observation_id optional)'
     ),
-    "paste_text": (
-        'paste_text expects: {"kind":"paste_text","text":"...","keys":["meta","v"]}'
-    ),
+    "paste_text": ('paste_text expects: {"kind":"paste_text","text":"...","keys":["meta","v"]}'),
     "wait": 'wait expects: {"kind":"wait","duration_ms":int}',
     "wait_until": (
         'wait_until expects: {"kind":"wait_until","observation_id":"...",'
@@ -3012,9 +3012,9 @@ async def _op_observe(oc: _OpContext) -> ToolResult:
             )
         requested_app_id = params.app_id
         target = Target(app_id=requested_app_id, window_id=params.window_id)
-        if oc.effective_allowed_apps is not None and normalize_app_id(
-            requested_app_id
-        ) not in {normalize_app_id(item) for item in oc.effective_allowed_apps}:
+        if oc.effective_allowed_apps is not None and normalize_app_id(requested_app_id) not in {
+            normalize_app_id(item) for item in oc.effective_allowed_apps
+        }:
             # Deterministic narrowing scope (never depends on live window
             # state): refuse a target outside the call/worker/lease scope before
             # any host RPC. The single policy evaluation still runs once on the
@@ -3428,7 +3428,7 @@ async def _resolve_post_diff(
     *,
     inline_obs: Observation | None,
     rpc_target: Target,
-    base_observation_id: str,
+    base_observation_id: str | None,
     cursor_intent: str | None,
 ) -> tuple[str | None, dict[str, Any] | None, str | None]:
     """Resolve the optional AX diff separately from the confirmed mutation."""

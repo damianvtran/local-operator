@@ -881,9 +881,7 @@ def _cursor_intent_header(
     return base64.b64encode(intent.encode("utf-8")).decode("ascii")
 
 
-def _unbound_direct_action_kinds(
-    endpoint: str, params: Mapping[str, Any]
-) -> list[str]:
+def _unbound_direct_action_kinds(endpoint: str, params: Mapping[str, Any]) -> list[str]:
     """Action kinds in an ``/act`` or ``/batch`` payload that need ``direct_actions``.
 
     An action is frame-less when it omits ``observation_id``, or is a pointer
@@ -1425,9 +1423,7 @@ class ComputerHostClient:
                     "Computer host changed during preflight.",
                 )
             unbound_direct = _unbound_direct_action_kinds(endpoint, params)
-            if unbound_direct and DIRECT_ACTIONS_CAPABILITY not in (
-                current.capabilities or ()
-            ):
+            if unbound_direct and DIRECT_ACTIONS_CAPABILITY not in (current.capabilities or ()):
                 # Older companions (e.g. 0.80.14) require observation_id on every
                 # action and frame_id on pointer actions; refuse before sending a
                 # payload the host would reject with invalid_params, and tell the

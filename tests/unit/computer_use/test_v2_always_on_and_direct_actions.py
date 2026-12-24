@@ -99,9 +99,7 @@ async def test_missing_companion_returns_structured_setup_error(
     ctx = _ctx(root)
     tool = build_computer_tool(ctx)
     assert tool is not None
-    result = await tool.execute(
-        "tc-setup", {"op": "apps", "operation": "list"}, None, None, ctx
-    )
+    result = await tool.execute("tc-setup", {"op": "apps", "operation": "list"}, None, None, ctx)
     assert result.is_error is True
     assert result.details is not None
     assert result.details["code"] == "host_unavailable"
@@ -319,9 +317,7 @@ async def test_cross_app_auto_switch_without_setting_cursor_scope(env: Any) -> N
     assert controller.direct_lease.cursor_scope == "desktop"
     assert controller.direct_lease.lease_id != lease_a
     lease_ops = [
-        r["envelope"]["params"].get("operation")
-        for r in host.requests
-        if r["path"] == "/lease"
+        r["envelope"]["params"].get("operation") for r in host.requests if r["path"] == "/lease"
     ]
     assert lease_ops.count("acquire") >= 2
     assert "release" in lease_ops

@@ -518,11 +518,15 @@ async def test_desktop_worker_keeps_scope_not_authority_across_apps(rig):
     assert worker and worker._custom_task
     await worker._custom_task
     assert worker.state == "completed", worker.last_error
-    assert host.scopes == [
-        ("/lease", "desktop"),
-        ("/observe", "desktop"),
-        ("/lease", None),
-    ] * 2
+    assert (
+        host.scopes
+        == [
+            ("/lease", "desktop"),
+            ("/observe", "desktop"),
+            ("/lease", None),
+        ]
+        * 2
+    )
 
 
 @pytest.mark.asyncio

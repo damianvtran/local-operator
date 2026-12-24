@@ -106,6 +106,7 @@ _HEAVY_EFFORT_CAP_LEVELS: frozenset[str] = frozenset({"high", "xhigh", "max"})
 #: guarantee (``ComputerSession._ensure_turn_hud_outcome``) adds nothing.
 _TERMINAL_HUD_STATES: frozenset[str] = frozenset({"done", "delegated", "error"})
 
+
 def _hud_redaction_values(variables: Any) -> list[str]:
     # VariableStore's public API first; keep the older embedder interfaces.
     result: list[str] = []

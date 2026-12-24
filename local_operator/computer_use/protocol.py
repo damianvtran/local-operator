@@ -759,6 +759,9 @@ def _normalize_keys(keys: Any) -> tuple[str, ...]:
     return tuple(normalized)
 
 
+# ``observation_id``/``frame_id`` are optional on live actions (see module
+# docstring), while the evaluation-protocol bases type them as required. Each
+# optional redeclaration below deliberately narrows an inherited field.
 class ClickAction(eval_protocol.ClickAction):
     """Pointer click reusing :class:`evaluation.protocol.ClickAction` with lowercase modifiers.
 
@@ -766,8 +769,8 @@ class ClickAction(eval_protocol.ClickAction):
     are top-left display points, so actions no longer require a prior observation.
     """
 
-    observation_id: Identifier | None = None
-    frame_id: Identifier | None = None
+    observation_id: Identifier | None = None  # pyright: ignore[reportIncompatibleVariableOverride]
+    frame_id: Identifier | None = None  # pyright: ignore[reportIncompatibleVariableOverride]
 
     @model_validator(mode="before")
     @classmethod
@@ -791,8 +794,8 @@ class ClickAction(eval_protocol.ClickAction):
 class DoubleClickAction(eval_protocol.DoubleClickAction):
     """Double-click reusing :class:`evaluation.protocol.DoubleClickAction`."""
 
-    observation_id: Identifier | None = None
-    frame_id: Identifier | None = None
+    observation_id: Identifier | None = None  # pyright: ignore[reportIncompatibleVariableOverride]
+    frame_id: Identifier | None = None  # pyright: ignore[reportIncompatibleVariableOverride]
 
     @model_validator(mode="before")
     @classmethod
@@ -821,8 +824,8 @@ class DragAction(eval_protocol.DragAction):
     host capability) and ``cancel`` (abort mid-drag cleanly).
     """
 
-    observation_id: Identifier | None = None
-    frame_id: Identifier | None = None
+    observation_id: Identifier | None = None  # pyright: ignore[reportIncompatibleVariableOverride]
+    frame_id: Identifier | None = None  # pyright: ignore[reportIncompatibleVariableOverride]
     waypoints: list[Point] | None = Field(default=None, max_length=MAX_DRAG_WAYPOINTS)
     cancel: bool = False
     duration_ms: int = Field(default=500, ge=0)
@@ -858,8 +861,8 @@ class DragAction(eval_protocol.DragAction):
 class ScrollAction(eval_protocol.ScrollAction):
     """Scroll wheel action reusing :class:`evaluation.protocol.ScrollAction`."""
 
-    observation_id: Identifier | None = None
-    frame_id: Identifier | None = None
+    observation_id: Identifier | None = None  # pyright: ignore[reportIncompatibleVariableOverride]
+    frame_id: Identifier | None = None  # pyright: ignore[reportIncompatibleVariableOverride]
 
     @model_validator(mode="before")
     @classmethod
@@ -883,7 +886,7 @@ class ScrollAction(eval_protocol.ScrollAction):
 class TypeAction(eval_protocol.TypeAction):
     """Unicode text typing reusing :class:`evaluation.protocol.TypeAction`."""
 
-    observation_id: Identifier | None = None
+    observation_id: Identifier | None = None  # pyright: ignore[reportIncompatibleVariableOverride]
 
 
 class KeyAction(eval_protocol.KeyAction):
@@ -894,7 +897,7 @@ class KeyAction(eval_protocol.KeyAction):
     and ``simultaneous`` (chord vs ordered modifier-key press).
     """
 
-    observation_id: Identifier | None = None
+    observation_id: Identifier | None = None  # pyright: ignore[reportIncompatibleVariableOverride]
     phase: KeyPhase = "press"
     simultaneous: bool = True
 
@@ -919,7 +922,7 @@ def unsupported_keys_for_platform(action: KeyAction, platform: str | None) -> tu
 class PasteTextAction(eval_protocol.PasteTextAction):
     """Explicit clipboard paste reusing :class:`evaluation.protocol.PasteTextAction`."""
 
-    observation_id: Identifier | None = None
+    observation_id: Identifier | None = None  # pyright: ignore[reportIncompatibleVariableOverride]
 
     @field_validator("keys", mode="before")
     @classmethod
@@ -935,7 +938,7 @@ class PasteTextAction(eval_protocol.PasteTextAction):
 class WaitAction(eval_protocol.WaitAction):
     """Sleep (``>= 0`` ms, bounded naturally by lease/cancellation) extending ``WaitAction``."""
 
-    observation_id: Identifier | None = None
+    observation_id: Identifier | None = None  # pyright: ignore[reportIncompatibleVariableOverride]
     duration_ms: int = Field(ge=0)
 
 

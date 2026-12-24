@@ -518,11 +518,12 @@ async def test_session_reconcile_keeps_computer_tool_without_host_record(
 
     # Start with NO host.json -> `computer` is advertised and stays in the inventory
     # (the builder returns a tool on supported platforms; the first call auto-starts).
-    assert build_computer_tool(None) is not None
+    computer_tool = build_computer_tool(None)
+    assert computer_tool is not None
     session = Session(
         model=model,
         stream_fn=_never_streams,
-        tools=[build_computer_tool(None)],
+        tools=[computer_tool],
         transcript=transcript,
         system_blocks_provider=lambda: [],
         cwd=str(tmp_path),
