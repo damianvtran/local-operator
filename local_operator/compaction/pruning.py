@@ -1149,6 +1149,9 @@ def fit_frames_to_wire_budget(
 
     if budget <= 0:
         return list(messages), 0, 0, None
+    # No image: no rung can change the result; skip the wire estimate.
+    if not any(_has_frame(message) for message in messages):
+        return list(messages), 0, 0, None
     if estimate_wire_bytes(messages) <= budget:
         return list(messages), 0, 0, None
     # The render fallback obeys the SAME protection rules as the epoch

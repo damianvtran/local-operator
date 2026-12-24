@@ -9152,6 +9152,11 @@ class Session:
         # that carry something are decoded.
         # Required-media callers must not turn a transport repair into a false
         # text-only success. Ordinary sessions keep their existing degradation.
+        # A text-only history makes the image-only passes below no-ops; one
+        # type census also lets the fit ladder skip its unconditional estimate.
+        has_images = any(
+            isinstance(block, ImageContent) for message in rendered for block in message.content
+        )
         required_media = getattr(self, "_required_image_evidence", False) and not keep_images
         required_count = (
             sum(
@@ -9170,7 +9175,9 @@ class Session:
             or not self._model.supports_images_stated
         ):
             raise ValueError("required image evidence cannot be served by the current model")
-        rendered, missing_media = _without_unresolvable_frames(rendered)
+        rendered, missing_media = (
+            _without_unresolvable_frames(rendered) if has_images else (rendered, 0)
+        )
         if required_images and missing_media:
             raise ValueError("required image evidence is missing or corrupt")
         if missing_media:
@@ -9197,21 +9204,22 @@ class Session:
             # Nothing to rebound once images are being dropped outright, and
             # dropping first saves decoding a block that is about to become a
             # one-line notice.
-            return _without_images(rendered)
+            return _without_images(rendered) if has_images else rendered
         if not self._model.supports_images and not keep_images:
             # ``rendered`` is the PRE-strip view here: exactly what the
             # omission is about to take away, and what the announcement
             # reports on.
             self._announce_text_only_omission_once(rendered)
-            return _without_images(rendered, model_incapable=True)
-        if not keep_images and not required_media:
+            return _without_images(rendered, model_incapable=True) if has_images else rendered
+        if not keep_images and not required_media and has_images:
             # Elide newly arrived consecutive byte-identical captures on the
             # same ``(producer_scope, stream_id)`` BEFORE rebounding or wire-
             # budget fitting so duplicate frames skip Pillow decodes and do not
             # inflate wire pressure, while leaving canonical durable history
             # (and every already-sent prefix) untouched.
             rendered = self._elide_duplicate_captured_frames(rendered, read_only=read_only)
-        rendered = _rebound_history_images(rendered)
+        if has_images:
+            rendered = _rebound_history_images(rendered)
         if required_images:
             from local_operator.harness.verifier_evidence import validate_required_image
 
@@ -9232,6 +9240,7 @@ class Session:
         # drops any.
         if (
             apply_image_count_cap
+            and has_images
             and not keep_images
             and not required_media
             and self._request_images_budget_override is not None
@@ -9243,7 +9252,11 @@ class Session:
             if count_shed:
                 self._announce_frames_shed_once(count_shed)
         wire_budget = self._wire_bytes_budget()
-        rendered, downscaled, shed, rung = _fit_frames_to_budget(rendered, budget=wire_budget)
+        if has_images:
+            rendered, downscaled, shed, rung = _fit_frames_to_budget(rendered, budget=wire_budget)
+        else:
+            downscaled = shed = 0
+            rung = None
         if downscaled:
             self._announce_frames_downscaled_once(downscaled, rung)
         if shed:
