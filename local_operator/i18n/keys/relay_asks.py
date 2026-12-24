@@ -125,22 +125,6 @@ def card_proof_not_counted() -> Msg:
     return Msg("relay.asks.card.proof_not_counted", {})
 
 
-def card_proof_not_counted_file_only() -> Msg:
-    return Msg("relay.asks.card.proof_not_counted_file_only", {})
-
-
-def card_proof_not_counted_no_key() -> Msg:
-    return Msg("relay.asks.card.proof_not_counted_no_key", {})
-
-
-def card_proof_not_counted_not_running() -> Msg:
-    return Msg("relay.asks.card.proof_not_counted_not_running", {})
-
-
-def card_proof_not_counted_unpaired() -> Msg:
-    return Msg("relay.asks.card.proof_not_counted_unpaired", {})
-
-
 def card_recommended() -> Msg:
     return Msg("relay.asks.card.recommended", {})
 

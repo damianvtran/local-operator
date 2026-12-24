@@ -424,16 +424,21 @@ export async function signChallenge(input: {
 	requestId: string;
 	challenge: string;
 }): Promise<OperatorProof> {
+	if (input.challenge.length !== CHALLENGE_HEX_CHARS) {
+		throw new Error("the runtime sent a challenge this build cannot sign");
+	}
+	return signDeviceMessage(signedMessageBytes(input));
+}
+
+/** Sign exact bytes with this device's key; signed ask answers reuse this so
+    both proofs reconcile the key and wrap the DER signature the same way. */
+export async function signDeviceMessage(message: Uint8Array): Promise<OperatorProof> {
 	/* U16 at the moment it matters: a certificate whose key was evicted would
 	   otherwise sign with a freshly minted key and be refused as a forgery. */
 	if (await reconcileDeviceKey()) throw new NotPairedError();
 	const stored = storedCertificate();
 	if (stored === null) throw new NotPairedError();
-	if (input.challenge.length !== CHALLENGE_HEX_CHARS) {
-		throw new Error("the runtime sent a challenge this build cannot sign");
-	}
 	const key = await loadOrCreateDeviceKey();
-	const message = signedMessageBytes(input);
 	const raw = new Uint8Array(
 		await crypto.subtle.sign(
 			{ name: "ECDSA", hash: "SHA-256" },
@@ -510,16 +515,26 @@ export async function pushLinkFields(input: {
 }
 
 /** The fields an authority-increasing frame carries when this phone signs it. */
+/** The operator proof fields for exact message bytes, ready to send. */
+export async function operatorFieldsForMessage(message: Uint8Array): Promise<{
+	operator_sig: string;
+	operator_key_id: string;
+	operator_cert: string;
+}> {
+	const proof = await signDeviceMessage(message);
+	return {
+		operator_sig: proof.sig,
+		operator_key_id: proof.keyId,
+		operator_cert: proof.certificate,
+	};
+}
+
+/** The fields an authority-increasing frame carries when this phone signs it. */
 export async function operatorFieldsFor(input: {
 	action: OperatorAction;
 	sessionId: string;
 	requestId: string;
 	challenge: string;
 }): Promise<Record<string, string>> {
-	const proof = await signChallenge(input);
-	return {
-		operator_sig: proof.sig,
-		operator_key_id: proof.keyId,
-		operator_cert: proof.certificate,
-	};
+	return operatorFieldsForMessage(signedMessageBytes(input));
 }

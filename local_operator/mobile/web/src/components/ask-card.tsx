@@ -65,7 +65,6 @@ import { clearAskDraft, messageRuntime, useAskDraft, useCapabilities, useProject
 import type { AskDraft } from "../store";
 import type { AskQuestion, CommandOp, PendingAsk } from "../types";
 import {
-	answerProofCopy,
 	askProofForecast,
 	deliverAskAnswer,
 	readAskPairingState,
@@ -73,7 +72,6 @@ import {
 	type AskAnswerOutcome,
 	type AskAnswerImage,
 	type AskPairingState,
-	type AnswerProofCopy,
 } from "../lib/ask-answer-proof";
 import { useLargeText } from "../lib/large-text";
 import { storedCertificate } from "../lib/operator-device";
@@ -97,21 +95,11 @@ const DISMISS_COPY = {
 
 const DISMISS_REASONS = ["moot", "answered_in_chat"] as const;
 
-/** The outcome sentence for each honest, actionable reason the answer did not
-    count. Spelled out (never built from the token) so the static key check
-    and the generated key union both see every key. */
-const PROOF_OUTCOME_KEYS = {
-	unpaired: "relay.asks.card.proof_not_counted_unpaired",
-	file_only: "relay.asks.card.proof_not_counted_file_only",
-	no_key: "relay.asks.card.proof_not_counted_no_key",
-	not_running: "relay.asks.card.proof_not_counted_not_running",
-	not_counted: "relay.asks.card.proof_not_counted",
-} as const satisfies Record<AnswerProofCopy, string>;
-
-/** The plain sentence for a sent answer that did not count: reason-specific
-    where the reason is honest and useful, the generic sentence otherwise. */
-export function answerOutcomeText(reason: string): string {
-	return messageRuntime.t(PROOF_OUTCOME_KEYS[answerProofCopy(reason)]);
+/** The plain sentence for a sent answer that did not count. One honest generic
+    line in every locale keeps the shipped bundle small; the reply's internal
+    reason tokens stay internal. */
+export function answerOutcomeText(): string {
+	return messageRuntime.t("relay.asks.card.proof_not_counted");
 }
 
 /** The one line a queued ask's own state is stated in, for the open card and
@@ -1125,7 +1113,7 @@ export function AskCard({
 			{terminal ? null : lead}
 			{outcome && !outcome.counted ? (
 				<p role="status" data-testid="ask-answer-outcome" className="text-body-sm text-ink-muted">
-					{messageRuntime.t(PROOF_OUTCOME_KEYS[answerProofCopy(outcome.reason)])}
+					{messageRuntime.t("relay.asks.card.proof_not_counted")}
 				</p>
 			) : null}
 

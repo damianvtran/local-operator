@@ -203,7 +203,7 @@ describe("AskCard signed answers", () => {
 		expect(await screen.findByTestId("ask-approval-notice")).toBeTruthy();
 	});
 
-	it("sends plain when unpaired and says the answer did not count because the phone is not paired", async () => {
+	it("sends plain when unpaired and states that the answer did not count", async () => {
 		mocks.readAskPairingState.mockResolvedValue("unpaired");
 		const settled = vi.fn();
 		renderCard(settled);
@@ -217,7 +217,9 @@ describe("AskCard signed answers", () => {
 			answers: { q1: ["Yes, delete it"] },
 		});
 		await waitFor(() =>
-			expect(screen.getByTestId("ask-answer-outcome").textContent).toContain("isn't paired"),
+			expect(screen.getByTestId("ask-answer-outcome").textContent).toContain(
+				"doesn't count as approval to delete or move files",
+			),
 		);
 		await waitFor(() =>
 			expect(settled).toHaveBeenCalledWith("respond", {
@@ -278,7 +280,7 @@ describe("AskCard signed answers", () => {
 		expect(mocks.sendCommandWithProof).not.toHaveBeenCalled();
 	});
 
-	it("names the reply's own not-counted reason in the outcome sentence", async () => {
+	it("states honestly that the answer was sent but did not count when the reply says so", async () => {
 		mocks.sendCommandWithProof.mockResolvedValue({
 			ok: true,
 			detail: "answered",
@@ -288,7 +290,7 @@ describe("AskCard signed answers", () => {
 		pickYesAndSend();
 		await waitFor(() =>
 			expect(screen.getByTestId("ask-answer-outcome").textContent).toContain(
-				"wasn't running to verify it",
+				"doesn't count as approval to delete or move files",
 			),
 		);
 	});

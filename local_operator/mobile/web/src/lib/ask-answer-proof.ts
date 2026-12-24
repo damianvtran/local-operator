@@ -25,14 +25,12 @@
  */
 
 import { HttpError } from "../api";
-import type { Capabilities } from "../types";
 import {
 	CHALLENGE_HEX_CHARS,
 	NotPairedError,
 	bytesToHex,
 	lengthPrefix,
-	loadOrCreateDeviceKey,
-	rawSignatureToDer,
+	operatorFieldsForMessage,
 	reconcileDeviceKey,
 	storedCertificate,
 } from "./operator-device";
@@ -283,29 +281,10 @@ export async function askAnswerMessageBytes(
 export async function signAskAnswer(
 	input: AskAnswerMessageInput,
 ): Promise<AskProofFields> {
-	/* A certificate whose key was evicted would otherwise sign with a freshly
-	   minted key and be refused as a forgery; reconcile first, like the tool
-	   approval path (`signChallenge`). */
-	if (await reconcileDeviceKey()) throw new NotPairedError();
-	const stored = storedCertificate();
-	if (stored === null) throw new NotPairedError();
 	if (input.challenge.length !== CHALLENGE_HEX_CHARS) {
 		throw new Error("the runtime sent a challenge this build cannot sign");
 	}
-	const message = await askAnswerMessageBytes(input);
-	const key = await loadOrCreateDeviceKey();
-	const raw = new Uint8Array(
-		await crypto.subtle.sign(
-			{ name: "ECDSA", hash: "SHA-256" },
-			key.privateKey,
-			message as unknown as ArrayBuffer,
-		),
-	);
-	return {
-		operator_sig: bytesToHex(rawSignatureToDer(raw)),
-		operator_key_id: stored.keyId,
-		operator_cert: stored.certificate,
-	};
+	return operatorFieldsForMessage(await askAnswerMessageBytes(input));
 }
 
 // ---------------------------------------------------------------------------
@@ -571,35 +550,4 @@ export async function deliverAskAnswer(
 		...proof,
 	});
 	return finish(reply, "ok", true);
-}
-
-// ---------------------------------------------------------------------------
-// Wording the outcome, and the notice shown before answering
-// ---------------------------------------------------------------------------
-
-/** The outcome-copy categories the reply/notice reasons fold into. Only the
-    honest, actionable distinctions get their own sentence; everything else
-    shares the plain "does not count" sentence. */
-export type AnswerProofCopy =
-	| "unpaired"
-	| "file_only"
-	| "no_key"
-	| "not_running"
-	| "not_counted";
-
-export function answerProofCopy(reason: string): AnswerProofCopy {
-	switch (reason) {
-		case "unpaired":
-		case "key_lost":
-		case "device_refused":
-			return "unpaired";
-		case "operator_key_file_only":
-			return "file_only";
-		case "no_operator_key":
-			return "no_key";
-		case "session_not_running":
-			return "not_running";
-		default:
-			return "not_counted";
-	}
 }
