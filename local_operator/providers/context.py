@@ -9,10 +9,17 @@ compaction, tools, system instructions and model changes invalidate calibration.
 from __future__ import annotations
 
 import json
+import threading
+import weakref
+from collections import OrderedDict
 from dataclasses import dataclass, replace
 from typing import Any
 
-from local_operator.compaction.tokens import estimate_messages_tokens
+from local_operator.compaction.tokens import (
+    estimate_messages_tokens,
+    register_invalidator,
+)
+from local_operator.harness.derived_ids import derived_copy_ids
 from local_operator.harness.types import (
     AttachmentContent,
     AudioContent,
@@ -39,7 +46,7 @@ def _native_key(value: Any) -> Any:
     return hash(value) if isinstance(value, str) else value
 
 
-def _message_key(message: Message) -> tuple[Any, ...]:
+def _compute_message_key(message: Message) -> tuple[Any, ...]:
     # Strings cache their Python hash, so revisiting long immutable history
     # does not encode it again. Include content rather than only stable ids:
     # pruning and restored/editable transcripts can retain an id after an edit.
@@ -102,6 +109,87 @@ def _message_key(message: Message) -> tuple[Any, ...]:
         _native_key((message.provider_payload or {}).get("native_replay")),
         message.usage.reasoning_tokens if message.usage else 0,
     )
+
+
+#: The request-key memo is bounded, like the token estimator's cache it sits
+#: beside. One entry per distinct live message object (its id plus a weakref,
+#: so a rebuilt object reusing an old id never inherits a stale key); a long
+#: history retains only hashes and the tool-call JSON strings it has already
+#: built, not copies of text/images. 4096 entries covers this host's long
+#: histories without letting an unbounded conversation grow process memory.
+_MESSAGE_KEY_CACHE_MAX = 4096
+_MessageKeyCacheEntry = tuple[weakref.ReferenceType[Message], tuple[Any, ...], tuple[Any, ...]]
+_MESSAGE_KEY_CACHE: "OrderedDict[str, _MessageKeyCacheEntry]" = OrderedDict()
+_MESSAGE_KEY_CACHE_LOCK = threading.Lock()
+
+
+def _dynamic_message_part(message: Message) -> tuple[Any, ...]:
+    """The cheap tail callers update in place without an explicit invalidation.
+
+    ``provider_payload`` and ``usage.reasoning_tokens`` are finalized by the
+    loop and by replay rewriting; a wire-key reader must see those updates
+    even when no message-cache invalidator ran. Content and tool-call
+    arguments are the expensive, immutable-between-edits part and live in the
+    cached body; edits there use the documented invalidation handshake.
+    """
+    return (
+        message.id,
+        message.role,
+        message.tool_call_id,
+        message.tool_name,
+        _native_key((message.provider_payload or {}).get("native_replay")),
+        message.usage.reasoning_tokens if message.usage else 0,
+    )
+
+
+def _message_key(message: Message) -> tuple[Any, ...]:
+    """The stable identity of ``message`` as sent, memoised across rounds.
+
+    ``measure_request`` runs before every provider round and the request
+    history is the same objects plus a small suffix, so re-hashing every old
+    text block and re-serialising every old tool-call argument is repeated
+    O(history) work on the pre-dispatch critical path. The token estimator
+    already memoises per message id; this brings the request key under the
+    same invalidation contract. A cache entry stores the message's weakref
+    and only answers for that exact live object: a rebuilt message that reuses
+    an id recomputes, while an in-place edit calls
+    ``invalidate_message_cache`` and drops both the id and its derived-copy
+    suffixes (the same handshake the token cache uses). The cheap mutable
+    tail (native replay payload, reasoning usage) is re-read on every call, so
+    a finalized field is never hidden by an un-invalidated cache entry.
+    """
+    dynamic = _dynamic_message_part(message)
+    with _MESSAGE_KEY_CACHE_LOCK:
+        entry = _MESSAGE_KEY_CACHE.get(message.id)
+        if entry is not None:
+            reference, cached, signature = entry
+            if reference() is message and signature == dynamic:
+                _MESSAGE_KEY_CACHE.move_to_end(message.id)
+                return cached
+    key = _compute_message_key(message)
+    with _MESSAGE_KEY_CACHE_LOCK:
+        _MESSAGE_KEY_CACHE[message.id] = (weakref.ref(message), key, dynamic)
+        _MESSAGE_KEY_CACHE.move_to_end(message.id)
+        while len(_MESSAGE_KEY_CACHE) > _MESSAGE_KEY_CACHE_MAX:
+            _MESSAGE_KEY_CACHE.popitem(last=False)
+    return key
+
+
+def _drop_cached_message_keys(message: Message) -> None:
+    """Forget the key for an edited message and any derived copy of it."""
+    ids = (message.id, *derived_copy_ids(message.id))
+    with _MESSAGE_KEY_CACHE_LOCK:
+        for message_id in ids:
+            _MESSAGE_KEY_CACHE.pop(message_id, None)
+
+
+def _clear_message_key_cache() -> None:
+    """Drop all memo entries (tests and memory-pressure callers)."""
+    with _MESSAGE_KEY_CACHE_LOCK:
+        _MESSAGE_KEY_CACHE.clear()
+
+
+register_invalidator(_drop_cached_message_keys)
 
 
 @dataclass(frozen=True)
