@@ -121,6 +121,7 @@ _MESSAGE_KEY_CACHE_MAX = 4096
 _MessageKeyCacheEntry = tuple[weakref.ReferenceType[Message], tuple[Any, ...], tuple[Any, ...]]
 _MESSAGE_KEY_CACHE: "OrderedDict[str, _MessageKeyCacheEntry]" = OrderedDict()
 _MESSAGE_KEY_CACHE_LOCK = threading.Lock()
+_MESSAGE_KEY_CACHE_GENERATION = 0
 
 
 def _dynamic_message_part(message: Message) -> tuple[Any, ...]:
@@ -156,10 +157,14 @@ def _message_key(message: Message) -> tuple[Any, ...]:
     ``invalidate_message_cache`` and drops both the id and its derived-copy
     suffixes (the same handshake the token cache uses). The cheap mutable
     tail (native replay payload, reasoning usage) is re-read on every call, so
-    a finalized field is never hidden by an un-invalidated cache entry.
+    a finalized field is never hidden by an un-invalidated cache entry. An
+    invalidation that lands while this thread is computing the key bumps the
+    generation; the late result is returned to this caller but not inserted,
+    so the mutation cannot be lost behind a stale cache entry.
     """
     dynamic = _dynamic_message_part(message)
     with _MESSAGE_KEY_CACHE_LOCK:
+        generation = _MESSAGE_KEY_CACHE_GENERATION
         entry = _MESSAGE_KEY_CACHE.get(message.id)
         if entry is not None:
             reference, cached, signature = entry
@@ -168,24 +173,33 @@ def _message_key(message: Message) -> tuple[Any, ...]:
                 return cached
     key = _compute_message_key(message)
     with _MESSAGE_KEY_CACHE_LOCK:
-        _MESSAGE_KEY_CACHE[message.id] = (weakref.ref(message), key, dynamic)
-        _MESSAGE_KEY_CACHE.move_to_end(message.id)
-        while len(_MESSAGE_KEY_CACHE) > _MESSAGE_KEY_CACHE_MAX:
-            _MESSAGE_KEY_CACHE.popitem(last=False)
+        # An invalidate that raced the unlocked compute found no entry to pop;
+        # the generation change is what tells this writer its result is now
+        # the pre-edit snapshot. Serve it to this caller, but leave the cache
+        # empty so the next reader computes from the current message.
+        if generation == _MESSAGE_KEY_CACHE_GENERATION:
+            _MESSAGE_KEY_CACHE[message.id] = (weakref.ref(message), key, dynamic)
+            _MESSAGE_KEY_CACHE.move_to_end(message.id)
+            while len(_MESSAGE_KEY_CACHE) > _MESSAGE_KEY_CACHE_MAX:
+                _MESSAGE_KEY_CACHE.popitem(last=False)
     return key
 
 
 def _drop_cached_message_keys(message: Message) -> None:
     """Forget the key for an edited message and any derived copy of it."""
+    global _MESSAGE_KEY_CACHE_GENERATION
     ids = (message.id, *derived_copy_ids(message.id))
     with _MESSAGE_KEY_CACHE_LOCK:
+        _MESSAGE_KEY_CACHE_GENERATION += 1
         for message_id in ids:
             _MESSAGE_KEY_CACHE.pop(message_id, None)
 
 
 def _clear_message_key_cache() -> None:
     """Drop all memo entries (tests and memory-pressure callers)."""
+    global _MESSAGE_KEY_CACHE_GENERATION
     with _MESSAGE_KEY_CACHE_LOCK:
+        _MESSAGE_KEY_CACHE_GENERATION += 1
         _MESSAGE_KEY_CACHE.clear()
 
 

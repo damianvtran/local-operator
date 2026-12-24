@@ -72,6 +72,29 @@ def test_an_in_place_edit_invalidates_the_cached_key() -> None:
     assert after != before, "the edited message reused its pre-edit key"
 
 
+def test_an_invalidation_during_the_key_computation_is_not_lost(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    message = Message.user("before", id="request-key-cache-race")
+    real_compute = request_context._compute_message_key
+
+    def compute_then_invalidate(current: Message) -> tuple[Any, ...]:
+        key = real_compute(current)
+        assert isinstance(current.content[0], TextContent)
+        current.content[0].text = "after"
+        invalidate_message_cache(current)
+        return key
+
+    monkeypatch.setattr(request_context, "_compute_message_key", compute_then_invalidate)
+    stale = request_context._message_key(message)
+
+    assert message.id not in request_context._MESSAGE_KEY_CACHE
+    monkeypatch.setattr(request_context, "_compute_message_key", real_compute)
+    fresh = request_context._message_key(message)
+    assert fresh != stale
+    assert fresh == real_compute(message)
+
+
 def test_a_rebuilt_message_with_the_same_id_recomputes() -> None:
     message = Message.user("original text", id="request-key-cache-rebuilt")
     before = request_context._message_key(message)
