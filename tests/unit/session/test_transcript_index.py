@@ -842,6 +842,29 @@ async def test_checkpoints_view_missing_journal_is_ready_empty(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_checkpoints_view_builds_the_manifest_off_the_event_loop(tmp_path, monkeypatch):
+    write_rows(tmp_path, [user("u1", 1.0), assistant("a1", 1.1)])
+    index = refreshed(tmp_path)
+    cache_path = ti.index_path(tmp_path, SID)
+    ti._remember(ti._key(tmp_path, SID), index, cache_path.stat().st_mtime)
+
+    seen_threads: list[int] = []
+    real_manifest_state = ti._manifest_state
+
+    def recording_manifest_state(*args):
+        seen_threads.append(threading.get_ident())
+        return real_manifest_state(*args)
+
+    monkeypatch.setattr(ti, "_manifest_state", recording_manifest_state)
+    main_thread = threading.get_ident()
+    view = await ti.checkpoints_view(tmp_path, SID)
+
+    assert [checkpoint["id"] for checkpoint in view["checkpoints"]] == ["u1", "a1"]
+    assert seen_threads, "the resident fast path did not build a manifest"
+    assert all(thread != main_thread for thread in seen_threads), seen_threads
+
+
+@pytest.mark.asyncio
 async def test_checkpoints_view_builds_in_background_then_settles(tmp_path, monkeypatch):
     write_rows(
         tmp_path,
