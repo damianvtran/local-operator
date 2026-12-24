@@ -2371,14 +2371,32 @@ class VpnCoordinator:
 
         self.store.update(_mutate)
 
-    def _notify(self, title: str, body: str, key: str, *, episode: str = "") -> bool:
+    def _notify(
+        self,
+        title: str,
+        body: str,
+        key: str,
+        *,
+        episode: str = "",
+        desktop_notification: bool = True,
+    ) -> bool:
         # Injected notifiers use the established three-argument callback contract.
         if self.notify_fn is not None:
             return self.notify_fn(title, body, key)
-        return notify_vpn_incident(self.store.config_dir, title, body, key, episode=episode)
+        return notify_vpn_incident(
+            self.store.config_dir,
+            title,
+            body,
+            key,
+            episode=episode,
+            desktop_notification=desktop_notification,
+        )
 
     def check_pre_expiry_warning(self, req: ProfileRequirement, rep: ProbeReport) -> bool:
-        """Send a proactive pre-expiry alert AT MOST ONCE per ``(profile, connected_since)``."""
+        """Record a pre-expiry alert in the inbox AT MOST ONCE per ``(profile, connected_since)``.
+
+        The reminder is inbox-only: it does not send an OS desktop notification.
+        """
         if (
             rep.verdict not in CONNECTED_VERDICTS
             or rep.remaining_s is None
@@ -2412,7 +2430,10 @@ class VpnCoordinator:
         key = f"vpn:expiring:{slugify_profile(req.name) or 'profile'}"
         title = _t(_vpn_keys.alert_expiring_title(profile=req.profile_name))
         body = _t(_vpn_keys.alert_expiring_body(minutes=str(mins_left)))
-        self._notify(title, body, key)
+        # The supervisor reconnects on its own at session timeout, so the
+        # routine pre-expiry reminder stays in the inbox without popping an OS
+        # notification every hour.
+        self._notify(title, body, key, desktop_notification=False)
         return True
 
     def set_paused(self, name: str, paused: bool) -> None:
