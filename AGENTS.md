@@ -1609,7 +1609,7 @@ changes cut a release's bytes:
 --runway` reads `https://pypi.org/pypi/local-operator/json` and computes used
 bytes (all files, yanked too), cadence (releases first uploaded in the last 30
 days / 30), bytes per release (pure + macOS wheel; with only the pure wheel,
-pure x2 + 0.16 MiB) and `runway_days = (cap - used) / (bytes_per_release x
+pure x2 + 0.07 MiB) and `runway_days = (cap - used) / (bytes_per_release x
 cadence)`. Under **60 days** it warns: the retention decision goes to the
 operator then. Under **21 days** it fails `release-gate.yml` (before the tag) and
 `publish.yml` `release-build`. `ci.yml` `packaging-smoke-build` passes
@@ -1622,12 +1622,13 @@ outage or malformed JSON only warns.
 **21.5 MiB** warns. `--wheels-only` runs on both artifacts `pypi-publish`
 downloads (in `release-build` and `keyagent-macos`); the publisher itself runs
 no repo code and only shell-checks for exactly two wheels. PR CI (`ci.yml`,
-`release-gate.yml`) passes `--budget-mib 23.30`. Since 2026-11-16 both build
+`release-gate.yml`) passes `--budget-mib 23.39`. Since 2026-11-16 both build
 the phone bundle before `python -m build`, as `publish.yml` does, so the PR
 wheel is the release shape and the old ~0.37 MiB proxy gap (bundle plus
-helper) is now just the macOS key-agent helper (~0.16 MiB); the plain line
-would still first go red in the release's `keyagent-macos` job, after the tag
-exists.
+helper) is now just the macOS key-agent helper (~0.07 MiB, measured 2026-12-24
+on the published 0.132.1 pair: macOS wheel 24,461,916 B minus pure wheel
+24,389,051 B = 72,865 B); the plain line would still first go red in the
+release's `keyagent-macos` job, after the tag exists.
 
 **Growth, measured.** The pure wheel grew 12.62 MiB (0.65.0, 10-01) to
 19.07 MiB (0.90.18, 10-27) unslimmed: ~0.25 MiB/day, ~0.18 MiB/day slim.

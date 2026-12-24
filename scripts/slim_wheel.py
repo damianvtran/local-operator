@@ -73,7 +73,7 @@ is committed pretty-printed (indent 2) so a reviewer reads a readable diff, and 
 back with ``json.loads`` (``i18n/catalogues.py``), which never looks at whitespace.
 Measured on the 0.130.24 wheel, its 1,904 catalogue files are therefore dead
 indentation: minifying them saves ~19 KB compressed, enough to keep the PR CI budget at
-23.30 MiB without a product change. ``ensure_ascii=False`` keeps the non-ASCII messages
+23.39 MiB without a product change. ``ensure_ascii=False`` keeps the non-ASCII messages
 (Urdu, Chinese, ...) as UTF-8 rather than ``\\uXXXX`` escapes that would make the files
 LARGER, and ``json.loads``/``json.dumps`` preserve key order. Each rewritten file is
 verified (the parsed value before and after must be equal, and a duplicate key —

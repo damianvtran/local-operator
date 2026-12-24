@@ -21,7 +21,7 @@ JSON from PyPI and computes::
     cadence          = releases first uploaded in the last 30 days / 30   (per day)
     bytes_per_release = the wheels this release uploads: pure + macOS when both are
                        in the directory; with only the pure wheel (PR CI, and
-                       release-build before keyagent-macos), pure + (pure + 0.16 MiB
+                       release-build before keyagent-macos), pure + (pure + 0.07 MiB
                        for the key-agent helper the macOS wheel adds)
     runway_days      = (PROJECT_CAP - used) / (bytes_per_release * cadence)
 
@@ -51,13 +51,15 @@ Since 2026-11-16 ``ci.yml``'s packaging-smoke wheel and ``release-gate.yml``'s w
 build the phone bundle before ``python -m build``, exactly as ``publish.yml`` does, so
 they carry the bundle and are slimmed to the release shape (``slim_wheel.py`` drops the
 web build inputs once ``dist/`` is present). The remaining gap is the key-agent helper
-(~0.16 MiB, macOS wheel only); before that change the PR wheel also lacked the bundle
-and the gap was ~0.37 MiB. Checked against the plain 23.5 MiB budget, the first red
-would come from ``publish.yml``'s ``keyagent-macos`` job — after the tag exists.
-``ci.yml`` and ``release-gate.yml`` therefore pass ``--budget-mib 23.30``: the 23.5 MiB
-release budget minus the ~0.16 MiB helper overhead minus a 0.04 MiB margin
-(23.5 - 0.16 - 0.04 = 23.30), so a jump goes red on the PR that causes it while
-staying under the release budget and preserving 60+ days of PyPI runway.
+(~0.07 MiB, macOS wheel only): measured 2026-12-24 on the published 0.132.1 pair,
+macOS wheel 24,461,916 B minus pure wheel 24,389,051 B = 72,865 B = 0.07 MiB. Before
+that change the PR wheel also lacked the bundle and the gap was ~0.37 MiB. Checked
+against the plain 23.5 MiB budget, the first red would come from ``publish.yml``'s
+``keyagent-macos`` job — after the tag exists. ``ci.yml`` and ``release-gate.yml``
+therefore pass ``--budget-mib 23.39``: the 23.5 MiB release budget minus the measured
+~0.07 MiB helper overhead minus a 0.04 MiB margin (23.5 - 0.07 - 0.04 = 23.39), so a
+jump goes red on the PR that causes it while staying under the release budget and
+preserving 60+ days of PyPI runway.
 Re-measure the overhead (and this margin) if the helper changes size materially.
 
 ``--wheels-only`` asserts the directory holds nothing but wheels. ``release-build``
@@ -72,7 +74,7 @@ Usage::
 
     check_dist_size.py dist/                  # every *.whl within budget
     check_dist_size.py --wheels-only dist/    # ... and nothing in dist/ but wheels
-    check_dist_size.py --budget-mib 23.30 dist/  # PR CI: release budget minus overhead and margin
+    check_dist_size.py --budget-mib 23.39 dist/  # PR CI: release budget minus overhead and margin
     check_dist_size.py --runway dist/            # release: fail under 21 days of runway
     check_dist_size.py --runway-warn-only dist/  # PR CI: warn only, never block
 """
@@ -104,7 +106,7 @@ WARN_AT = int(21.5 * MIB)
 
 #: What the macOS wheel adds to the pure one (the signed key-agent helper), used to
 #: estimate a release's bytes when only the pure wheel has been built.
-KEYAGENT_OVERHEAD = int(0.16 * MIB)
+KEYAGENT_OVERHEAD = int(0.07 * MIB)
 
 PYPI_JSON_URL = "https://pypi.org/pypi/local-operator/json"
 PYPI_TIMEOUT_S = 20
@@ -162,7 +164,9 @@ def release_bytes(wheels: list[Path]) -> tuple[int, str]:
         return pure[0].stat().st_size + mac[0].stat().st_size, "pure + macOS wheels, measured"
     if pure:
         size = pure[0].stat().st_size
-        return 2 * size + KEYAGENT_OVERHEAD, "pure wheel x2 + 0.16 MiB key agent, estimated"
+        return 2 * size + KEYAGENT_OVERHEAD, (
+            f"pure wheel x2 + {KEYAGENT_OVERHEAD / MIB:.2f} MiB key agent, estimated"
+        )
     return sum(w.stat().st_size for w in wheels), "wheels present, measured"
 
 

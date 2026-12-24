@@ -284,11 +284,11 @@ def test_size_guard_fails_over_budget(tmp_path: Path, capsys: pytest.CaptureFixt
 def test_a_tighter_budget_fails_what_the_release_budget_passes(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """PR CI's ``--budget-mib 23.30`` goes red before the release's 23.5 MiB would."""
+    """PR CI's ``--budget-mib 23.39`` goes red before the release's 23.5 MiB would."""
     _sized(tmp_path / "a-1.0-py3-none-any.whl", int(23.4 * SIZE["MIB"]))
     assert SIZE["main"]([str(tmp_path)]) == 0
-    assert SIZE["main"](["--budget-mib", "23.30", str(tmp_path)]) == 1
-    assert "over the 23.3 MiB budget" in capsys.readouterr().err
+    assert SIZE["main"](["--budget-mib", "23.39", str(tmp_path)]) == 1
+    assert "over the 23.39 MiB budget" in capsys.readouterr().err
 
 
 def test_the_budget_flag_cannot_raise_the_line(tmp_path: Path) -> None:
@@ -459,7 +459,7 @@ def test_the_cap_is_30_gib() -> None:
 def test_pure_only_estimates_the_macos_wheel(tmp_path: Path) -> None:
     pure = _sized(tmp_path / "a-1.0-py3-none-any.whl", 17 * SIZE["MIB"])
     size, how = SIZE["release_bytes"]([pure])
-    assert size == 2 * 17 * SIZE["MIB"] + int(0.16 * SIZE["MIB"]) and "estimated" in how
+    assert size == 2 * 17 * SIZE["MIB"] + int(0.07 * SIZE["MIB"]) and "estimated" in how
     mac = _sized(tmp_path / "a-1.0-py3-none-macosx_11_0_universal2.whl", 18 * SIZE["MIB"])
     assert SIZE["release_bytes"]([pure, mac])[0] == 35 * SIZE["MIB"]
 
@@ -477,7 +477,7 @@ def test_a_long_runway_passes_quietly(tmp_path: Path, capsys: pytest.CaptureFixt
 def test_under_60_days_warns_but_passes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     wheel = _sized(tmp_path / "a-1.0-py3-none-any.whl", 17 * SIZE["MIB"])
     payload = _payload(used=20 * GIB, recent=180)
-    assert 21 < _days(payload, 34 * SIZE["MIB"] + int(0.16 * SIZE["MIB"])) < 60
+    assert 21 < _days(payload, 34 * SIZE["MIB"] + int(0.07 * SIZE["MIB"])) < 60
     assert _runway([wheel], payload) == []
     assert "::warning::PyPI runway is" in capsys.readouterr().out
 
@@ -485,7 +485,7 @@ def test_under_60_days_warns_but_passes(tmp_path: Path, capsys: pytest.CaptureFi
 def test_under_21_days_fails_and_names_the_retention_owner(tmp_path: Path) -> None:
     wheel = _sized(tmp_path / "a-1.0-py3-none-any.whl", 17 * SIZE["MIB"])
     payload = _payload(used=27 * GIB, recent=180)
-    assert _days(payload, 34 * SIZE["MIB"] + int(0.16 * SIZE["MIB"])) < 21
+    assert _days(payload, 34 * SIZE["MIB"] + int(0.07 * SIZE["MIB"])) < 21
     problems = _runway([wheel], payload)
     assert len(problems) == 1 and "retention decision is the operator's" in problems[0]
 
