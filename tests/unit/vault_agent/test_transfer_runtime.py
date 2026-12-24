@@ -44,6 +44,7 @@ from local_operator.vault_agent import (
     trust,
     wire,
 )
+from local_operator.vault_agent.client import user_agent
 from local_operator.vault_agent.transfer_client import Device
 from local_operator.vault_agent.transfer_receiver import TransferHost
 from local_operator.vault_agent.transfer_signin import NATIVE_REDIRECT, ProtectedChild
@@ -78,7 +79,7 @@ def _pin_prod_with_fixture(
     prod_pin = transfer_wire.BRIDGE_PIN
     assert prod_pin is not None
     pin = replace(prod_pin, not_before=now - 10, valid_until=now + 7200)
-    monkeypatch.setattr(trust, "RELEASE_ROOT_PK", fa.root_pk)
+    monkeypatch.setattr(trust, "RELEASE_ROOT_PKS", (fa.root_pk,))
     monkeypatch.setattr(transfer_wire, "BRIDGE_PIN", pin)
     monkeypatch.setattr(transfer_wire.time, "time", lambda: now)
     monkeypatch.setattr(transfer_runtime.time, "time", lambda: now)
@@ -147,6 +148,8 @@ class FakeWireServer:
     def handler(self, request: httpx.Request) -> httpx.Response:
         url = str(request.url)
         method = request.method
+        if url.startswith(f"{BASE}/vaults/"):
+            assert request.headers["User-Agent"] == user_agent()
         if method == "POST" and url == f"{BASE}/vaults/transfers/v1/device/register":
             return self._handle_register(request)
         if method == "POST" and url == f"{BASE}/auth/oauth/token":
@@ -591,7 +594,7 @@ def test_production_bridge_pin_matches_frozen_contract() -> None:
     assert pin.pk == crypto.b64url_decode_strict("UOOKkl0fuKlxk5iwIQCO9_ZxOSs3Mf4ywobelLhRiRQ")
     assert len(pin.pk) == 32
     crypto.validate_ed25519_public_key(pin.pk)
-    assert pin.pk != trust.RELEASE_ROOT_PK
+    assert pin.pk not in trust.RELEASE_ROOT_PKS
     assert pin.not_before == 1797696000
     assert pin.valid_until == 1804291200
 
