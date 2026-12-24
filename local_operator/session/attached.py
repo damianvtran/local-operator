@@ -10428,13 +10428,14 @@ class AttachedSession:
         store = self._frontend_store
         if store is None:
             return False
-        # Copy-free reads: ``state`` deep-copies every job/usage/trajectory row
-        # on the caller's thread, and this predicate only asks three immutable
-        # questions. On a 600-job roster the clone measured 53.8 ms p50 here
-        # (1000 jobs: 212.7 ms) against sub-millisecond accessors.
-        if store.read_field("streaming") or store.pending_gate is not None:
+        # One frozen canonical snapshot, no public clone: the clone copied
+        # every job/usage/trajectory row on the caller's thread just to ask
+        # these three questions (53.8 ms p50 at 600 jobs, 212.7 ms at 1000).
+        # Keeping one reference preserves the old single-snapshot semantics.
+        state = store.state_reference()
+        if state.streaming or state.pending_gate is not None:
             return False
-        return not store.has_running_job()
+        return not any(str(getattr(job, "status", "")) == "running" for job in state.jobs)
 
     async def request_refresh(self) -> str:
         """Ask the bound runtime to retire now if idle and stale; see

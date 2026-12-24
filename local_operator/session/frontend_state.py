@@ -8092,7 +8092,7 @@ class FrontendStateStore:
         return self._public_state(self._state)
 
     def state_reference(self) -> FrontendSessionState:
-        """The CANONICAL state object itself, O(1), for a reader that clones it elsewhere.
+        """The CANONICAL state object itself, O(1), for a read-only caller.
 
         WHY THIS EXISTS: ``state`` deep-copies every job and usage row ON THE
         CALLER'S THREAD, and the desktop snapshot route called it on the serving
@@ -8102,13 +8102,17 @@ class FrontendStateStore:
         so ``/health`` timed out and the watchdog restarted ``lop serve``.
 
         WHY HANDING OUT THE OWNING OBJECT IS SAFE HERE, when ``read_field``
-        refuses anything but scalars: the one caller (the desktop snapshot,
-        ``server/utils/desktop_sessions._wire_state_of``) only SERIALIZES it, on
-        a worker thread, and never keeps or mutates it. Every write to this
-        store INSTALLS A NEW OBJECT (``_install``; ``_fold_live_event`` and the
-        other shallow arms copy the lists they change) and nothing assigns into
-        ``self._state`` in place, so the object returned here never changes after
-        it is read. Taken under
+        refuses anything but scalars: every caller treats it as READ-ONLY. The
+        desktop snapshot (``server/utils/desktop_sessions._wire_state_of``) only
+        serializes it on a worker thread; the attachment facade uses it for
+        ``runtime_idle`` and ``load_job_trajectory`` — the latter holds the
+        reference across an await and re-checks epoch/identity before seeding —
+        and passes it to the frontend facades, whose documented contract accepts
+        the canonical frozen rows. No caller mutates it or returns it to a host
+        that might. Every write to this store INSTALLS A NEW OBJECT (``_install``;
+        ``_fold_live_event`` and the other shallow arms copy the lists they
+        change) and nothing assigns into ``self._state`` in place, so the object
+        returned here never changes after it is read. Taken under
         ``_publish_lock`` for the same reason :meth:`_join` takes its reference
         there: one consistent object, never a field-by-field mix of two states.
         """
