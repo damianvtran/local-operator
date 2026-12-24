@@ -169,7 +169,8 @@ class RowTableBuilder:
             self._ends.append(end)
             self._classes.append(0)
             self._flags.append(_UNENCODED)
-            self._ids.append(fact.get("id") if isinstance(fact.get("id"), str) else "")
+            raw_id = fact.get("id")
+            self._ids.append(raw_id if isinstance(raw_id, str) else "")
             self._extra[seq] = fact
             return
         self._starts.append(start)
@@ -255,10 +256,10 @@ class RowTable:
         self,
         *,
         n: int,
-        offsets: array,
+        offsets: array[int],
         ends: dict[int, int],
         classes: Any,
-        flags: array,
+        flags: array[int],
         ids: list[str],
         call_ids: dict[int, tuple[str, ...]],
         results: dict[int, str],
@@ -295,7 +296,15 @@ class RowTable:
         return (self.offsets[seq], self.end_of(seq))
 
     def fact(self, seq: int) -> dict[str, Any]:
-        """The ``source_projection_fact`` dict for one ordinal, built on demand."""
+        """The ``source_projection_fact`` dict for one ordinal, built on demand.
+
+        FLAGS ARE CANONICALIZED. The packed column stores a bitmask, so this
+        returns flag names sorted and without duplicates -- exactly what
+        ``source_projection_fact`` emits (``sorted(set(...))``) and what every
+        reader compares by membership. A hand-authored document that wrote the
+        same flag set in another order or repeated a flag loads to the canonical
+        form; the set of flags is preserved.
+        """
         if seq < 0:
             seq += self.n
         if not 0 <= seq < self.n:
@@ -396,6 +405,7 @@ class RowTable:
                 if right is not None and (left is None or right[0] < left[0]):
                     diff = min(diff, right[0])
                     break
+                assert left is not None and right is not None
                 if left[1] != right[1]:
                     diff = min(diff, left[0])
                     break
@@ -462,7 +472,7 @@ class RowTable:
         return builder.build()
 
 
-class FactsById(Mapping):
+class FactsById(Mapping[str, dict[str, Any]]):
     """``id -> fact dict`` over an ``{id: last ordinal}`` map and a :class:`RowTable`.
 
     The old ``views.by_id`` stored one fact dict per id, which kept every decoded
@@ -496,7 +506,7 @@ class FactsById(Mapping):
         return len(self._ordinals)
 
 
-class FactTable(Sequence):
+class FactTable(Sequence[dict[str, Any]]):
     """The old ``list[dict]`` facts surface over a :class:`RowTable`.
 
     Slices return plain dict lists so the existing frame, validation and read
@@ -528,7 +538,7 @@ class FactTable(Sequence):
         return NotImplemented
 
 
-class JournalRanges(Mapping):
+class JournalRanges(Mapping[str, tuple[int, int]]):
     """``id -> (start, end)`` over a :class:`RowTable` and its ``journal_rows``."""
 
     __slots__ = ("rows", "journal_rows")

@@ -1114,6 +1114,54 @@ def test_the_resident_cap_binds_for_a_single_session(
     assert key not in ti._RESIDENT
 
 
+def test_the_resident_cache_is_consistent_under_concurrent_trimming(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Worker threads touch the resident cache while the trimmer runs on its own thread.
+
+    Every ``_RESIDENT*`` access takes the same lock as the trimmer: without it the
+    trimmer iterated an OrderedDict being mutated (``RuntimeError``), byte counters
+    drifted, and ``move_to_end`` could raise after a concurrent drop.
+    """
+    _append(tmp_path, _rows(0, 5))
+    index = ti._scan_full(_journal(tmp_path), None)
+    key = ti._key(tmp_path, SID)
+    ti._reset_for_tests()
+    monkeypatch.setattr(ti, "_RESIDENT_MAX_BYTES", 100)
+    monkeypatch.setattr(ti, "_RESIDENT_IN_USE_MAX_BYTES", 100)
+    errors: list[BaseException] = []
+    stop = threading.Event()
+
+    def worker() -> None:
+        try:
+            for _ in range(300):
+                ti._remember(key, index, 1.0)
+                ti._touch_resident(key)
+                ti.resident(tmp_path, SID)
+        except BaseException as exc:  # surfaced by the assertion below
+            errors.append(exc)
+
+    def trimmer() -> None:
+        try:
+            while not stop.is_set():
+                with ti._PARSED_LOCK:
+                    ti._trim_parsed_locked()
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=trimmer)
+    thread.start()
+    try:
+        worker()
+    finally:
+        stop.set()
+        thread.join(timeout=10)
+    assert not errors, errors
+    assert ti._RESIDENT_BYTES == sum(ti._RESIDENT_SIZES.values())
+    assert set(ti._RESIDENT) == set(ti._RESIDENT_SIZES) == set(ti._RESIDENT_USED)
+    ti._reset_for_tests()
+
+
 def test_no_single_json_call_holds_the_gil_for_the_whole_snapshot(tmp_path, monkeypatch):
     """One call per document froze the server's event loop for its whole length."""
     monkeypatch.setattr(batched_json, "BATCH_BYTES", 4096)

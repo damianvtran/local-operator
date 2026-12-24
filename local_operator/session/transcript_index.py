@@ -130,9 +130,9 @@ import stat
 import threading
 import time
 import zlib
-from collections.abc import Mapping
 from bisect import bisect_left, bisect_right
 from collections import OrderedDict
+from collections.abc import Mapping
 from contextlib import contextmanager
 from copy import copy as _shallow_copy
 from dataclasses import dataclass, field, replace
@@ -142,15 +142,6 @@ from uuid import uuid4
 
 from local_operator.harness.intent import INTENT_FIELD, sanitize_intent
 from local_operator.session import batched_json, open_trace
-from local_operator.session.row_table import (
-    CODE_COMPACTION,
-    FLAG_GLOBAL_UNKNOWN,
-    FLAG_OPAQUE_CAUSAL,
-    FactTable,
-    FactsById,
-    JournalRanges,
-    RowTable,
-)
 from local_operator.session.condensed_projection import (
     MAX_CONDENSED_SINGLE_RUN_ROWS,
     CondensedRunSummary,
@@ -168,6 +159,16 @@ from local_operator.session.condensed_projection import (
     paints_something,
     project_run,
     tool_op,
+)
+from local_operator.session.row_table import (
+    CODE_COMPACTION,
+    CODE_PRUNE,
+    FLAG_GLOBAL_UNKNOWN,
+    FLAG_OPAQUE_CAUSAL,
+    FactsById,
+    FactTable,
+    JournalRanges,
+    RowTable,
 )
 from local_operator.session.runtime.engagement import TRANSCRIPT_FILENAME
 
@@ -783,7 +784,11 @@ class SourceProjectionViews:
             if mask & FLAG_OPAQUE_CAUSAL:
                 self.opaque_causal_seqs.append(seq)
             target = rows.prunes.get(seq)
-            if target is not None:
+            # Same rule as ``_add_fact``: a prune_target counts only on a row the
+            # validator classifies as ``prune``. A validator-accepted document may
+            # carry the key on another class; cold build and incremental append
+            # must agree on it.
+            if target is not None and rows.classes[seq] == CODE_PRUNE:
                 self.prunes.setdefault(target, []).append(rows.fact(seq))
                 self.prune_seqs.setdefault(target, []).append(seq)
             if rows.classes[seq] == CODE_COMPACTION:
@@ -1232,16 +1237,16 @@ class TranscriptIndex:
     journal_rows: dict[str, int] = field(default_factory=dict)
     # PROTOTYPE: offsets come from the same scanner/witness as ordinals. They
     # retain no payload and do not certify settled replay projection semantics.
-    journal_ranges: dict[str, tuple[int, int]] = field(default_factory=dict)
-    source_projection_facts: list[dict[str, Any]] = field(default_factory=list)
+    journal_ranges: Mapping[str, tuple[int, int]] = field(default_factory=dict)
+    source_projection_facts: FactTable | list[dict[str, Any]] = field(default_factory=list)
     source_views: SourceProjectionViews = field(
         default_factory=SourceProjectionViews, init=False, repr=False, compare=False
     )
     _precomputed_views: (
-        tuple[list[dict[str, Any]], dict[str, int], SourceProjectionViews] | None
+        tuple[FactTable | list[dict[str, Any]], dict[str, int], SourceProjectionViews] | None
     ) = field(default=None, repr=False, compare=False)
-    _origins_complete_hint: tuple[list[dict[str, Any]], dict[str, int], bool] | None = field(
-        default=None, repr=False, compare=False
+    _origins_complete_hint: tuple[FactTable | list[dict[str, Any]], dict[str, int], bool] | None = (
+        field(default=None, repr=False, compare=False)
     )
     _tail_state: Any = field(default=None, repr=False, compare=False)
     _incremental_base: tuple[tuple[int, int, int] | None, dict[str, int]] | None = field(
@@ -1258,6 +1263,14 @@ class TranscriptIndex:
     exact_source_stamp: tuple[int, int, int, int, int] | None = field(
         default=None, repr=False, compare=False
     )
+
+    @property
+    def _row_table(self) -> RowTable:
+        """The packed table behind ``source_projection_facts`` (FactTable after init)."""
+        facts = self.source_projection_facts
+        if isinstance(facts, FactTable):
+            return facts.rows
+        return RowTable.from_facts(facts, {}, self.journal_rows)
 
     def __post_init__(self) -> None:
         # Packed row storage is the one home for row facts and byte spans: builders
@@ -1662,7 +1675,10 @@ def _estimate_index_bytes(index: "TranscriptIndex") -> int:
     )
 
 
-_PARSED_LOCK = threading.Lock()
+# Reentrant: the resident helpers below call each other while holding it
+# (``fresh_resident`` -> ``_touch_resident``), and the trimmer runs on the same
+# lock the worker threads take, so every ``_RESIDENT*`` read/write is consistent.
+_PARSED_LOCK = threading.RLock()
 
 
 def _frame(payload: dict[str, Any]) -> bytes:
@@ -2343,7 +2359,7 @@ def _apply_frames(
     lists: dict[str, list[Any]] = {}
     facts_cut = 0
     facts_tail: list[Any] = []
-    base_rows = base.source_projection_facts.rows
+    base_rows = base._row_table
     for section, typed in _FRAME_TYPES.items():
         old = getattr(base, section)
         cut, tail = len(old), []
@@ -5573,7 +5589,7 @@ def _scan_incremental(
             has_prior_condensed_runs=bool(keep_condensed),
         )
         journal_rows = dict(previous.journal_rows)
-        builder = previous.source_projection_facts.rows.builder()
+        builder = previous._row_table.builder()
         facts_cut = len(builder)
         for row in reader:
             if yield_to is not None:
@@ -5618,7 +5634,7 @@ def _scan_incremental(
         )
         table = builder.build()
         fact_view = FactTable(table)
-        if facts_cut == previous.source_projection_facts.rows.n:
+        if facts_cut == previous._row_table.n:
             views = previous.source_views.extend_append_only(table, origins_complete=True)
         else:
             views = SourceProjectionViews.build(fact_view)
@@ -5738,7 +5754,7 @@ def _scan_incremental(
     # before the reader's ordinal resume point; derive suffix ids in this same
     # verified view so stale suffix mappings cannot survive a re-derivation.
     prev_facts = previous.source_projection_facts
-    prev_rows = prev_facts.rows
+    prev_rows = previous._row_table
     if (
         previous._origins_complete
         and not previous.source_views.duplicates
@@ -6657,14 +6673,17 @@ def _is_unpayable_refresh(config_dir: str | Path, session_id: str) -> bool:
 
 
 def _touch_resident(key: tuple[str, str]) -> None:
-    """Mark a session served from ``_RESIDENT`` as in use (loop thread only).
+    """Mark a session served from ``_RESIDENT`` as in use.
 
     Its parse memo too: a page polling a quiet session never reads that memo, which
     would otherwise look idle and be dropped just before the session's next append.
+    All ``_RESIDENT*`` state is touched under ``_PARSED_LOCK``: the trimmer runs on
+    that lock from worker and timer threads.
     """
-    _RESIDENT.move_to_end(key)
-    _RESIDENT_USED[key] = time.monotonic()
     with _PARSED_LOCK:
+        if key in _RESIDENT:
+            _RESIDENT.move_to_end(key)
+            _RESIDENT_USED[key] = time.monotonic()
         _touch_parsed_locked(str(index_path(*key)))
 
 
@@ -6672,31 +6691,32 @@ def _remember(key: tuple[str, str], index: TranscriptIndex, cache_mtime: float |
     """Keep a just-built index resident (loop thread only), with the cache
     file's mtime it must still match to be served from here."""
     global _RESIDENT_BYTES
-    prev_size = _RESIDENT_SIZES.pop(key, 0)
-    _RESIDENT_BYTES = max(0, _RESIDENT_BYTES - prev_size)
     est_bytes = _estimate_index_bytes(index)
-    _RESIDENT[key] = index
-    _RESIDENT_SIZES[key] = est_bytes
-    _RESIDENT_BYTES += est_bytes
-    _RESIDENT.move_to_end(key)
-    if cache_mtime is None:
-        _RESIDENT_STAMP.pop(key, None)
-    else:
-        _RESIDENT_STAMP[key] = cache_mtime
-    _RESIDENT_USED[key] = time.monotonic()
-    # Same policy as the parse memo: count and ceiling trim at once; over the
-    # resting budget a single entry stays while in use and is released on idle.
     with _PARSED_LOCK:
+        prev_size = _RESIDENT_SIZES.pop(key, 0)
+        _RESIDENT_BYTES = max(0, _RESIDENT_BYTES - prev_size)
+        _RESIDENT[key] = index
+        _RESIDENT_SIZES[key] = est_bytes
+        _RESIDENT_BYTES += est_bytes
+        _RESIDENT.move_to_end(key)
+        if cache_mtime is None:
+            _RESIDENT_STAMP.pop(key, None)
+        else:
+            _RESIDENT_STAMP[key] = cache_mtime
+        _RESIDENT_USED[key] = time.monotonic()
+        # Same policy as the parse memo: count and ceiling trim at once; over the
+        # resting budget a single entry stays while in use and is released on idle.
         _trim_parsed_locked()
 
 
 def resident(config_dir: str | Path, session_id: str) -> TranscriptIndex | None:
     """The resident parsed index for a session, when one is held."""
     key = _key(config_dir, session_id)
-    entry = _RESIDENT.get(key)
-    if entry is not None:
-        _RESIDENT.move_to_end(key)
-        _RESIDENT_USED[key] = time.monotonic()
+    with _PARSED_LOCK:
+        entry = _RESIDENT.get(key)
+        if entry is not None:
+            _RESIDENT.move_to_end(key)
+            _RESIDENT_USED[key] = time.monotonic()
     return entry
 
 
@@ -6895,17 +6915,21 @@ def fresh_resident(config_dir: str | Path, session_id: str) -> TranscriptIndex |
     than on a paint path's budget.
     """
     key = _key(config_dir, session_id)
-    index = _RESIDENT.get(key)
+    with _PARSED_LOCK:
+        index = _RESIDENT.get(key)
     if index is None:
         return None
     st, cache_st = _freshness_pair(config_dir, session_id)
-    stamp = _RESIDENT_STAMP.get(key)
-    cache_stable = (stamp is None and cache_st is None) or (
-        stamp is not None and cache_st is not None and stamp == cache_st.st_mtime
-    )
-    if st is not None and _sig_matches(index.sig, st) and cache_stable:
-        _touch_resident(key)
-        return index
+    with _PARSED_LOCK:
+        if _RESIDENT.get(key) is not index:
+            return None
+        stamp = _RESIDENT_STAMP.get(key)
+        cache_stable = (stamp is None and cache_st is None) or (
+            stamp is not None and cache_st is not None and stamp == cache_st.st_mtime
+        )
+        if st is not None and _sig_matches(index.sig, st) and cache_stable:
+            _touch_resident(key)
+            return index
     return None
 
 
@@ -7301,11 +7325,14 @@ async def checkpoints_view(
     cooldown answers ``error`` without hammering a broken journal.
     """
     key = _key(config_dir, session_id)
-    resident_index = _RESIDENT.get(key)
+    with _PARSED_LOCK:
+        resident_index = _RESIDENT.get(key)
     if resident_index is not None:
         st, cache_st = await asyncio.to_thread(_freshness_pair, config_dir, session_id)
-        stamp = _RESIDENT_STAMP.get(key)
-        cache_stable = (
+        with _PARSED_LOCK:
+            still = _RESIDENT.get(key) is resident_index
+            stamp = _RESIDENT_STAMP.get(key)
+        cache_stable = still and (
             # No cache file at all: an unwritable root never held one, so
             # nothing on disk could have moved — serve the resident rather
             # than rescanning on every poll (measured 1,2,3 scans across
@@ -7506,12 +7533,12 @@ def _reset_for_tests() -> None:
     global _PARSED_BYTES, _PARSED_TRIM, _RESIDENT_BYTES
     _IN_FLIGHT.clear()
     _JOINED.clear()
-    _RESIDENT.clear()
-    _RESIDENT_SIZES.clear()
-    _RESIDENT_BYTES = 0
-    _RESIDENT_STAMP.clear()
-    _RESIDENT_USED.clear()
     with _PARSED_LOCK:
+        _RESIDENT.clear()
+        _RESIDENT_SIZES.clear()
+        _RESIDENT_BYTES = 0
+        _RESIDENT_STAMP.clear()
+        _RESIDENT_USED.clear()
         _PARSED.clear()
         _PARSED_SIZES.clear()
         _PARSED_USED.clear()

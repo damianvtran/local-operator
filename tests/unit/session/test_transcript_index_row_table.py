@@ -116,10 +116,9 @@ def test_one_dict_per_row_is_not_held(tmp_path: Path) -> None:
     _write(tmp_path, rows)
     index = ti.refresh_index(tmp_path, SID)
     assert index is not None
+    assert isinstance(index.source_projection_facts, FactTable)
     table = index.source_projection_facts.rows
-    packed = sum(
-        sys.getsizeof(column) for column in (table.offsets, table.classes, table.flags)
-    )
+    packed = sum(sys.getsizeof(column) for column in (table.offsets, table.classes, table.flags))
     assert packed < 64 * len(rows)
     # The old representation would have known facts by identity; here a lookup
     # builds a fresh dict on demand and every source_class is one shared string.
@@ -155,3 +154,30 @@ def test_replacing_the_facts_with_a_plain_list_still_normalizes(tmp_path: Path) 
     assert rebuilt.source_projection_facts == index.source_projection_facts
     assert dict(rebuilt.journal_ranges) == dict(index.journal_ranges)
     assert rebuilt.source_views.origins_complete
+
+
+def test_prune_target_counts_only_on_a_prune_row(tmp_path: Path) -> None:
+    """Cold build and incremental append agree on a validator-accepted stray prune_target."""
+    facts = [
+        {"id": "a", "seq": 0, "source_class": "plain_message", "flags": [], "prune_target": "x"},
+        {"id": "b", "seq": 1, "source_class": "prune", "flags": [], "prune_target": "x"},
+    ]
+
+    def build(subset: list[dict[str, Any]], rows: dict[str, int]) -> ti.TranscriptIndex:
+        return ti.TranscriptIndex(
+            checkpoints=[],
+            messages=[],
+            sig={"size": 2, "mtime": 1.0, "inode": 1},
+            coverage={"complete": True},
+            naming={},
+            scan=ti.ScanState(rows=len(subset), offset=2, window_offset=0, window_rows=0),
+            journal_rows=rows,
+            journal_ranges={key: (seq, seq + 1) for key, seq in rows.items()},
+            source_projection_facts=subset,
+        )
+
+    whole = build(facts, {"a": 0, "b": 1})
+    assert whole.source_views.prunes == {"x": [facts[1]]}
+    previous = build(facts[:1], {"a": 0})
+    extended = previous.source_views.extend_append_only(whole._row_table, origins_complete=True)
+    assert extended == whole.source_views
