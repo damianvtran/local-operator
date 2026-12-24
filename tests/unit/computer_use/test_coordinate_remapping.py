@@ -1112,3 +1112,403 @@ async def test_ocr_and_vlm_ground_roundtrip_maps_once_without_double_scaling(
                 await controller.dispose()
     finally:
         host.close()
+
+
+# ---------------------------------------------------------------------------
+# 9. Wave-1 remediation regressions: stream_frames / dual eviction / fallback / dispose
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_digest_match_after_stream_frames_and_eviction_preserves_remap(
+    host_and_tool,
+) -> None:
+    """Digest match must keep 1024x662 -> 1280x827 remapping even when caches evict."""
+    host, controller, tool, ctx = host_and_tool
+    same_png_b64 = make_tiny_png_b64(1280, 827, color=(20, 60, 140))
+
+    # Establish an active direct input lease first so `observe` and `act` share the
+    # same `lease:<id>:<app>:<win>` dedup scope key.
+    bootstrap_obs = await tool.execute(
+        "t-obs-boot",
+        {"op": "observe", "app_id": APP_ID, "mode": "window_screenshot"},
+        None,
+        None,
+        ctx,
+    )
+    assert not bootstrap_obs.is_error
+    boot_obs_id = bootstrap_obs.details["observation_id"]
+    boot_act = await tool.execute(
+        "t-act-boot",
+        {
+            "op": "act",
+            "app_id": APP_ID,
+            "return_screenshot": False,
+            "action": {"kind": "wait", "observation_id": boot_obs_id, "duration_ms": 5},
+        },
+        None,
+        None,
+        ctx,
+    )
+    assert not boot_act.is_error
+    assert controller.direct_lease is not None
+
+    # Path A: stream_frames burst leaves observation.frame=None and puts frames in `frames`.
+    host.next_observe_overrides.append(
+        {
+            "observation_id": "obs-stream-1",
+            "frame": None,
+            "frames": [
+                {
+                    "seq": 1,
+                    "pts_ns": 1000,
+                    "captured_at": 1700000001.0,
+                    "frame": _make_frame_dict(
+                        frame_id="frame-stream-0",
+                        mv_w=1280,
+                        mv_h=827,
+                        nat_w=3456,
+                        nat_h=2234,
+                        data_b64=make_tiny_png_b64(1280, 827, color=(10, 10, 10)),
+                    ),
+                },
+                {
+                    "seq": 2,
+                    "pts_ns": 2000,
+                    "captured_at": 1700000002.0,
+                    "frame": _make_frame_dict(
+                        frame_id="frame-stream-1",
+                        mv_w=1280,
+                        mv_h=827,
+                        nat_w=3456,
+                        nat_h=2234,
+                        data_b64=same_png_b64,
+                    ),
+                },
+            ],
+        }
+    )
+    obs = await tool.execute(
+        "t-obs-stream",
+        {"op": "observe", "app_id": APP_ID, "mode": "stream_frames"},
+        None,
+        None,
+        ctx,
+    )
+    assert not obs.is_error and "model_visible=1024x662" in obs.text
+
+    # Evict _recent_frames AND strip stored model_visible from the digest map so resolution
+    # MUST come from `ref_obs.frames` when `ref_obs.frame is None`.
+    controller._recent_frames.clear()
+    for sk, (dig, oid, fid, _mv) in list(controller._last_emitted_frame_digests.items()):
+        controller._last_emitted_frame_digests[sk] = (dig, oid, fid, None)
+
+    orig_dispatch = host._dispatch
+    step = {"mode": "stream_evicted"}
+
+    def _dispatch(path: str, env: dict[str, Any]):
+        if path == "/act" and step["mode"] == "stream_evicted":
+            step["mode"] = "passthrough"
+            req_id = str(env.get("request_id", "req"))
+            return host._ok(
+                req_id,
+                {
+                    "action_kind": "wait",
+                    "observation_id": "obs-stream-1",
+                    "ok": True,
+                    "elapsed_ms": 2.0,
+                    "settled": True,
+                    "new_observation_id": "obs-after-stream",
+                    "frame_id": "frame-after-stream",
+                    "screenshot": _make_frame_dict(
+                        frame_id="frame-after-stream",
+                        mv_w=1280,
+                        mv_h=827,
+                        nat_w=3456,
+                        nat_h=2234,
+                        data_b64=same_png_b64,
+                    ),
+                },
+            )
+        if path == "/act" and step["mode"] == "dual_evicted":
+            step["mode"] = "passthrough"
+            req_id = str(env.get("request_id", "req"))
+            return host._ok(
+                req_id,
+                {
+                    "action_kind": "wait",
+                    "observation_id": "obs-after-stream",
+                    "ok": True,
+                    "elapsed_ms": 2.0,
+                    "settled": True,
+                    "new_observation_id": "obs-after-dual-evict",
+                    "frame_id": "frame-after-dual-evict",
+                    "screenshot": _make_frame_dict(
+                        frame_id="frame-after-dual-evict",
+                        mv_w=1280,
+                        mv_h=827,
+                        nat_w=3456,
+                        nat_h=2234,
+                        data_b64=same_png_b64,
+                    ),
+                },
+            )
+        return orig_dispatch(path, env)
+
+    host._dispatch = _dispatch  # type: ignore[method-assign]
+
+    res_a = await tool.execute(
+        "t-act-stream-evicted",
+        {
+            "op": "act",
+            "app_id": APP_ID,
+            "return_screenshot": True,
+            "action": {"kind": "wait", "observation_id": "obs-stream-1", "duration_ms": 10},
+        },
+        None,
+        None,
+        ctx,
+    )
+    assert not res_a.is_error and res_a.details is not None
+    assert res_a.details.get("screenshot_unchanged") is True
+
+    before = len(host.requests)
+    click_a = await tool.execute(
+        "t-click-stream-evicted",
+        {
+            "op": "act",
+            "app_id": APP_ID,
+            "action": {
+                "kind": "click",
+                "observation_id": "obs-after-stream",
+                "frame_id": "frame-after-stream",
+                "x": 405,
+                "y": 427,
+            },
+        },
+        None,
+        None,
+        ctx,
+    )
+    assert not click_a.is_error, click_a.text
+    sent_a = [r for r in host.requests[before:] if r["path"] == "/act"][-1]["envelope"]["params"][
+        "action"
+    ]
+    assert (sent_a["x"], sent_a["y"]) == (506, 533)
+
+    # Path B: Now evict BOTH _recent_frames AND _recent_observations (simulating a >32 obs
+    # multi-window session). The digest entry saved (1024, 662) and MUST still omit + remap.
+    controller._recent_frames.clear()
+    controller._recent_observations.clear()
+    step["mode"] = "dual_evicted"
+
+    res_b = await tool.execute(
+        "t-act-dual-evicted",
+        {
+            "op": "act",
+            "app_id": APP_ID,
+            "return_screenshot": True,
+            "action": {"kind": "wait", "observation_id": "obs-after-stream", "duration_ms": 10},
+        },
+        None,
+        None,
+        ctx,
+    )
+    assert not res_b.is_error and res_b.details is not None
+    assert res_b.details.get("screenshot_unchanged") is True
+
+    before = len(host.requests)
+    click_b = await tool.execute(
+        "t-click-dual-evicted",
+        {
+            "op": "act",
+            "app_id": APP_ID,
+            "action": {
+                "kind": "click",
+                "observation_id": "obs-after-dual-evict",
+                "frame_id": "frame-after-dual-evict",
+                "x": 405,
+                "y": 427,
+            },
+        },
+        None,
+        None,
+        ctx,
+    )
+    assert not click_b.is_error, click_b.text
+    sent_b = [r for r in host.requests[before:] if r["path"] == "/act"][-1]["envelope"]["params"][
+        "action"
+    ]
+    assert (sent_b["x"], sent_b["y"]) == (506, 533)
+
+
+@pytest.mark.asyncio
+async def test_digest_match_without_resolvable_prior_geometry_emits_fresh_frame(
+    host_and_tool,
+) -> None:
+    """When digest matches but prior model_visible is unknown, emit fresh downscaled frame."""
+    import base64
+
+    host, controller, tool, ctx = host_and_tool
+    same_png_b64 = make_tiny_png_b64(1280, 827, color=(90, 40, 20))
+    same_png_bytes = base64.b64decode(same_png_b64)
+
+    # Establish an active lease first, then observe under that lease so the digest key matches.
+    boot_obs = await tool.execute(
+        "t-obs-boot-2",
+        {"op": "observe", "app_id": APP_ID, "mode": "window_screenshot"},
+        None,
+        None,
+        ctx,
+    )
+    assert not boot_obs.is_error
+    boot_act = await tool.execute(
+        "t-act-boot-2",
+        {
+            "op": "act",
+            "app_id": APP_ID,
+            "return_screenshot": False,
+            "action": {
+                "kind": "wait",
+                "observation_id": boot_obs.details["observation_id"],
+                "duration_ms": 5,
+            },
+        },
+        None,
+        None,
+        ctx,
+    )
+    assert not boot_act.is_error
+    assert controller.direct_lease is not None
+
+    host.next_observe_overrides.append(
+        {
+            "observation_id": "obs-seed",
+            "frame": _make_frame_dict(
+                frame_id="frame-seed",
+                mv_w=1280,
+                mv_h=827,
+                nat_w=3456,
+                nat_h=2234,
+                data_b64=same_png_b64,
+            ),
+        }
+    )
+    obs = await tool.execute(
+        "t-obs-seed",
+        {"op": "observe", "app_id": APP_ID, "mode": "window_screenshot"},
+        None,
+        None,
+        ctx,
+    )
+    assert not obs.is_error
+
+    # Wipe all geometry sources while verifying the digest key DOES match under the active lease.
+    controller._recent_frames.clear()
+    controller._recent_observations.clear()
+    lease_scope_key = f"lease:{controller.direct_lease.lease_id}:{APP_ID.lower()}:"
+    assert lease_scope_key in controller._last_emitted_frame_digests
+    for sk, (dig, oid, fid, _mv) in list(controller._last_emitted_frame_digests.items()):
+        controller._last_emitted_frame_digests[sk] = (dig, oid, fid, None)
+    matched, _, _, prev_mv = controller.match_emitted_frame_digest(
+        lease_scope_key,
+        image_bytes=same_png_bytes,
+    )
+    assert matched is True and prev_mv is None
+
+    orig_dispatch = host._dispatch
+    fired = {"done": False}
+
+    def _dispatch(path: str, env: dict[str, Any]):
+        if path == "/act" and not fired["done"]:
+            fired["done"] = True
+            req_id = str(env.get("request_id", "req"))
+            return host._ok(
+                req_id,
+                {
+                    "action_kind": "wait",
+                    "observation_id": "obs-seed",
+                    "ok": True,
+                    "elapsed_ms": 2.0,
+                    "settled": True,
+                    "new_observation_id": "obs-fallback-emit",
+                    "frame_id": "frame-fallback-emit",
+                    "screenshot": _make_frame_dict(
+                        frame_id="frame-fallback-emit",
+                        mv_w=1280,
+                        mv_h=827,
+                        nat_w=3456,
+                        nat_h=2234,
+                        data_b64=same_png_b64,
+                    ),
+                },
+            )
+        return orig_dispatch(path, env)
+
+    host._dispatch = _dispatch  # type: ignore[method-assign]
+
+    res = await tool.execute(
+        "t-act-fallback",
+        {
+            "op": "act",
+            "app_id": APP_ID,
+            "return_screenshot": True,
+            "action": {"kind": "wait", "observation_id": "obs-seed", "duration_ms": 10},
+        },
+        None,
+        None,
+        ctx,
+    )
+    assert not res.is_error and res.details is not None
+    # Must NOT omit the image when prior model_visible is unresolvable.
+    assert res.details.get("screenshot_unchanged") is False
+    assert "model_visible=1024x662" in res.text
+
+    # Clicking (405, 427) on the newly emitted frame MUST remap to (506, 533).
+    before = len(host.requests)
+    click = await tool.execute(
+        "t-click-fallback",
+        {
+            "op": "act",
+            "app_id": APP_ID,
+            "action": {
+                "kind": "click",
+                "observation_id": "obs-fallback-emit",
+                "frame_id": "frame-fallback-emit",
+                "x": 405,
+                "y": 427,
+            },
+        },
+        None,
+        None,
+        ctx,
+    )
+    assert not click.is_error, click.text
+    sent = [r for r in host.requests[before:] if r["path"] == "/act"][-1]["envelope"]["params"][
+        "action"
+    ]
+    assert (sent["x"], sent["y"]) == (506, 533)
+
+
+@pytest.mark.asyncio
+async def test_dispose_clears_host_model_visible_and_emitted_digests(host_and_tool) -> None:
+    """ComputerUseWorkerController.dispose() must clear host geometry and digest caches."""
+    _host, controller, _tool, _ctx = host_and_tool
+    controller.remember_host_model_visible("obs-dispose", "frame-dispose", (1280, 827))
+    controller.record_emitted_frame_digest(
+        "lease:l1:app:com.example.test",
+        image_bytes=b"png-bytes",
+        observation_id="obs-dispose",
+        frame_id="frame-dispose",
+        model_visible=(1024, 662),
+    )
+    assert controller.get_host_model_visible("obs-dispose", "frame-dispose") == (1280, 827)
+    assert controller.get_last_emitted_frame("lease:l1:app:com.example.test") == (
+        "obs-dispose",
+        "frame-dispose",
+    )
+
+    await controller.dispose()
+
+    assert controller._host_model_visible == {}
+    assert controller._last_emitted_frame_digests == {}

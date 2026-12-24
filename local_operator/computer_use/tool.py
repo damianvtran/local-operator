@@ -3233,6 +3233,10 @@ async def _op_observe(oc: _OpContext) -> ToolResult:
                     image_bytes=raw_bytes,
                     observation_id=observation.observation_id,
                     frame_id=eff_frame.frame_id,
+                    model_visible=(
+                        eff_frame.geometry.model_visible.width,
+                        eff_frame.geometry.model_visible.height,
+                    ),
                 )
             if artifact_ref:
                 artifact_refs.append(artifact_ref)
@@ -3303,6 +3307,10 @@ async def _op_observe(oc: _OpContext) -> ToolResult:
                 image_bytes=raw_frame_bytes,
                 observation_id=observation.observation_id,
                 frame_id=obs_frame.frame_id,
+                model_visible=(
+                    obs_frame.geometry.model_visible.width,
+                    obs_frame.geometry.model_visible.height,
+                ),
             )
         if artifact_ref:
             artifact_refs.append(artifact_ref)
@@ -3619,6 +3627,10 @@ async def _resolve_post_screenshot(
             image_bytes=prior_cached_frame.image_bytes,
             observation_id=resolved_obs_id,
             frame_id=resolved_frame_id,
+            model_visible=(
+                prior_cached_frame.geometry.model_visible.width,
+                prior_cached_frame.geometry.model_visible.height,
+            ),
         )
         _cache_merged_observation(
             oc.controller,
@@ -3688,32 +3700,65 @@ async def _resolve_post_screenshot(
     raw_bytes = await asyncio.to_thread(_decode_frame_raw_bytes, frame)
     digest_matched = False
     prev_obs_id: str | None = None
+    prev_frame_id: str | None = None
+    prev_emitted_mv: tuple[int, int] | None = None
     if raw_bytes:
-        digest_matched, prev_obs_id, _prev_frame_id = oc.controller.record_emitted_frame_digest(
+        (
+            digest_matched,
+            prev_obs_id,
+            prev_frame_id,
+            prev_emitted_mv,
+        ) = oc.controller.match_emitted_frame_digest(
             scope_key,
             image_bytes=raw_bytes,
-            observation_id=shot_obs.observation_id,
-            frame_id=frame.frame_id,
         )
-    # Only honor companion_unchanged when a prior cached frame actually existed;
-    # otherwise emit the freshly captured screenshot so the caller sees the screen.
-    is_unchanged = bool(digest_matched or (companion_unchanged and prior_cached_frame is not None))
+
+    # Resolve the exact model_visible geometry of the prior image still shown to
+    # the model before omitting this frame. If prior geometry cannot be proven
+    # (for instance, all caches were evicted and no emitted size was recorded),
+    # fall through to decode and emit so model_visible never desynchronizes from
+    # host_model_visible.
+    prior_model_visible: CoordinateSpace | None = None
+    if digest_matched:
+        ref_cached = oc.controller.get_cached_frame(prev_obs_id) if prev_obs_id else None
+        if ref_cached is not None and (not prev_frame_id or ref_cached.frame_id == prev_frame_id):
+            prior_model_visible = ref_cached.geometry.model_visible
+        elif prev_obs_id:
+            ref_obs = _load_existing_obs(prev_obs_id)
+            if ref_obs is not None:
+                if ref_obs.frame is not None and (
+                    not prev_frame_id or ref_obs.frame.frame_id == prev_frame_id
+                ):
+                    prior_model_visible = ref_obs.frame.geometry.model_visible
+                elif ref_obs.frames:
+                    matched_stream_frame = None
+                    for item in ref_obs.frames:
+                        sf = unwrap_stream_frame(item)
+                        if prev_frame_id and sf.frame_id == prev_frame_id:
+                            matched_stream_frame = sf
+                            break
+                    if matched_stream_frame is None and not prev_frame_id:
+                        matched_stream_frame = unwrap_stream_frame(ref_obs.frames[-1])
+                    if matched_stream_frame is not None:
+                        prior_model_visible = matched_stream_frame.geometry.model_visible
+        if prior_model_visible is None and prev_emitted_mv is not None:
+            prior_model_visible = CoordinateSpace(
+                width=prev_emitted_mv[0],
+                height=prev_emitted_mv[1],
+            )
+    elif companion_unchanged and prior_cached_frame is not None:
+        prior_model_visible = prior_cached_frame.geometry.model_visible
+
+    is_unchanged = bool(
+        (digest_matched or (companion_unchanged and prior_cached_frame is not None))
+        and prior_model_visible is not None
+    )
 
     if is_unchanged:
         # The model keeps viewing the prior emitted image (which may have been
         # downscaled to model_max_edge), while the host cached this new frame at
         # orig_host_mv. Sync model_visible to the prior shown image and preserve
         # orig_host_mv so subsequent clicks remap accurately.
-        prior_model_visible: CoordinateSpace | None = None
-        ref_cached = (
-            oc.controller.get_cached_frame(prev_obs_id) if prev_obs_id else prior_cached_frame
-        )
-        if ref_cached is not None:
-            prior_model_visible = ref_cached.geometry.model_visible
-        elif prev_obs_id:
-            ref_obs = _load_existing_obs(prev_obs_id)
-            if ref_obs is not None and ref_obs.frame is not None:
-                prior_model_visible = ref_obs.frame.geometry.model_visible
         if prior_model_visible is not None and prior_model_visible != frame.geometry.model_visible:
             frame = frame.model_copy(
                 update={
@@ -3748,6 +3793,16 @@ async def _resolve_post_screenshot(
                 host_model_visible=orig_host_mv,
                 app_id=rpc_target.app_id,
                 window_id=rpc_target.window_id,
+            )
+            oc.controller.record_emitted_frame_digest(
+                scope_key,
+                image_bytes=raw_bytes,
+                observation_id=shot_obs.observation_id,
+                frame_id=frame.frame_id,
+                model_visible=(
+                    frame.geometry.model_visible.width,
+                    frame.geometry.model_visible.height,
+                ),
             )
         merged_shot = _cache_merged_observation(
             oc.controller,
@@ -3796,6 +3851,16 @@ async def _resolve_post_screenshot(
             host_model_visible=orig_host_mv,
             app_id=rpc_target.app_id,
             window_id=rpc_target.window_id,
+        )
+        oc.controller.record_emitted_frame_digest(
+            scope_key,
+            image_bytes=raw_bytes,
+            observation_id=shot_obs.observation_id,
+            frame_id=frame.frame_id,
+            model_visible=(
+                frame.geometry.model_visible.width,
+                frame.geometry.model_visible.height,
+            ),
         )
     merged_shot = _cache_merged_observation(
         oc.controller,

@@ -936,8 +936,10 @@ class ComputerUseWorkerController:
         #: so pointer actions in downscaled model space remap back to host space on dispatch.
         self._host_model_visible: dict[tuple[str, str], tuple[int, int]] = {}
         #: Per-lease/target last emitted screenshot digest for unchanged-frame dedup:
-        #: ``scope_key -> (sha256_hex, observation_id, frame_id)``.
-        self._last_emitted_frame_digests: dict[str, tuple[str, str, str]] = {}
+        #: ``scope_key -> (sha256_hex, observation_id, frame_id, model_visible_size)``.
+        self._last_emitted_frame_digests: dict[
+            str, tuple[str, str, str, tuple[int, int] | None]
+        ] = {}
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._cursor_heartbeat_interval_s: float = CURSOR_HEARTBEAT_INTERVAL_S
         self._cursor_heartbeat_tasks: dict[str, asyncio.Task[None]] = {}
@@ -1157,6 +1159,26 @@ class ComputerUseWorkerController:
                 return st_inst
         return None
 
+    def match_emitted_frame_digest(
+        self,
+        scope_key: str,
+        *,
+        image_bytes: bytes,
+    ) -> tuple[bool, str | None, str | None, tuple[int, int] | None]:
+        """Check whether ``image_bytes`` matches the last emitted digest without mutating state.
+
+        Returns ``(matched, prior_observation_id, prior_frame_id, prior_model_visible)``.
+        """
+        if not scope_key or not image_bytes:
+            return False, None, None, None
+        prev = self._last_emitted_frame_digests.get(scope_key)
+        if prev is None:
+            return False, None, None, None
+        digest = hashlib.sha256(image_bytes).hexdigest()
+        if prev[0] != digest:
+            return False, None, None, None
+        return True, prev[1], prev[2], prev[3]
+
     def record_emitted_frame_digest(
         self,
         scope_key: str,
@@ -1164,12 +1186,14 @@ class ComputerUseWorkerController:
         image_bytes: bytes,
         observation_id: str,
         frame_id: str,
+        model_visible: tuple[int, int] | None = None,
     ) -> tuple[bool, str | None, str | None]:
         """Track the latest emitted screenshot digest for ``scope_key``.
 
         Returns ``(matched_prior, prior_observation_id, prior_frame_id)``.
         Always updates the stored entry to the newest valid ``observation_id`` /
-        ``frame_id`` while keeping the map bounded to 32 active scopes.
+        ``frame_id`` (and ``model_visible`` size when provided) while keeping
+        the map bounded to 32 active scopes.
         """
         if not scope_key or not image_bytes:
             return False, None, None
@@ -1178,8 +1202,27 @@ class ComputerUseWorkerController:
         matched = prev is not None and prev[0] == digest
         prior_obs_id = prev[1] if prev is not None else None
         prior_frame_id = prev[2] if prev is not None else None
+        stored_mv: tuple[int, int] | None = None
+        if model_visible is not None:
+            mv_w, mv_h = model_visible
+            if (
+                not isinstance(mv_w, bool)
+                and isinstance(mv_w, int)
+                and mv_w >= 1
+                and not isinstance(mv_h, bool)
+                and isinstance(mv_h, int)
+                and mv_h >= 1
+            ):
+                stored_mv = (mv_w, mv_h)
+        elif matched and prev is not None:
+            stored_mv = prev[3]
         self._last_emitted_frame_digests.pop(scope_key, None)
-        self._last_emitted_frame_digests[scope_key] = (digest, observation_id, frame_id)
+        self._last_emitted_frame_digests[scope_key] = (
+            digest,
+            observation_id,
+            frame_id,
+            stored_mv,
+        )
         while len(self._last_emitted_frame_digests) > 32:
             oldest = next(iter(self._last_emitted_frame_digests))
             self._last_emitted_frame_digests.pop(oldest, None)
@@ -3943,6 +3986,8 @@ class ComputerUseWorkerController:
             self._runner_factory = None
             self._recent_observations.clear()
             self._recent_frames.clear()
+            self._host_model_visible.clear()
+            self._last_emitted_frame_digests.clear()
             try:
                 await self._client.aclose()
             except Exception:  # noqa: BLE001
