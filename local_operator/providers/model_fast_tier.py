@@ -696,9 +696,10 @@ class FastTierClassificationCache:
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             payload = {"version": 1, "entries": entries}
-            tmp = self._path.with_name(self._path.name + ".tmp")
-            tmp.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
-            tmp.replace(self._path)
+            # Shared temp-then-replace writer (atomic_files owns the guarded call).
+            from local_operator.atomic_files import atomic_write_text
+
+            atomic_write_text(self._path, json.dumps(payload, sort_keys=True))
         except Exception:  # noqa: BLE001 — persistence is best-effort
             logger.debug("fast tier classification cache write failed", exc_info=True)
 
