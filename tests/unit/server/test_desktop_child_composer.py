@@ -112,6 +112,11 @@ class ComposerRemote(SimpleNamespace):
                 "label": "anthropic/fable-5.2",
                 "requested_label": "",
             },
+            "selected_model": {
+                "provider": "anthropic",
+                "model_id": "fable-5.2",
+                "label": "anthropic/fable-5.2",
+            },
             "effort": "medium",
             "effort_choices": ["low", "medium", "high"],
             "audio_capable": False,
@@ -304,6 +309,11 @@ async def test_model_recall_pause_and_status_routes(desktop) -> None:
     assert result["effort_choices"] == ["low", "medium", "high"]
     assert result["model"]["label"] == "anthropic/fable-5.2" and result["queued_steers"] == 1
     assert "display_name" not in result["model"]  # older-runtime payloads still pass through
+    assert result["selected_model"] == {
+        "provider": "anthropic",
+        "model_id": "fable-5.2",
+        "label": "anthropic/fable-5.2",
+    }
 
 
 @pytest.mark.asyncio
@@ -329,6 +339,14 @@ async def test_status_reads_the_resolved_child_model_through_the_desktop_route(
         "model_id": model_id,
         "label": "google-vertex/gemini-4-neon",
         "requested_label": "",
+        "display_name": "Vertex Gemini 4 Neon",
+    }
+    # Nothing fell back here, so the SELECTED spec is the same spec; it may not
+    # be when a pinned fallback serves (see ``child_status``).
+    assert response.json()["result"]["selected_model"] == {
+        "provider": provider,
+        "model_id": model_id,
+        "label": "google-vertex/gemini-4-neon",
         "display_name": "Vertex Gemini 4 Neon",
     }
 
