@@ -42,6 +42,15 @@ from local_operator.tunnels.request_log import RequestLog, note_reason
 MAX_BODY_BYTES = 10 * 1024 * 1024
 MAX_STREAM_SECONDS = 60
 AUTHORIZATION_LEASE_SECONDS = 30
+#: Clock-skew leeway (seconds) for the Radient-signed origin assertion
+#: (`OriginVerifier`). The edge mints `iat` on its own clock, so a host whose
+#: clock trails the signer by a fraction of a second (a Windows host 0.77 s
+#: behind was observed) would otherwise see `iat` in the future and fail every
+#: request with ImmatureSignatureError. Five seconds absorbs that skew; the
+#: assertion's own 30 s lifetime (exp - iat <= 30) is still enforced below.
+#: Because PyJWT applies the leeway to `exp` too, a token is also accepted up
+#: to this long after expiry; the nonce cache accounts for that window.
+ORIGIN_ASSERTION_LEEWAY_SECONDS = 5
 #: How long the gateway keeps serving on its LAST POSITIVE authorization while
 #: the control plane gives no definitive answer (a 429, a 5xx, a timeout, no
 #: network): measured from that positive check, never from the failure, so a
@@ -776,6 +785,7 @@ class OriginVerifier:
             algorithms=["RS256"],
             audience=host,
             issuer=self.access["issuer"],
+            leeway=ORIGIN_ASSERTION_LEEWAY_SECONDS,
             options={"require": ["exp", "iat", "iss", "aud", "sub", "jti"]},
         )
         expected = {
@@ -824,7 +834,12 @@ class OriginVerifier:
                 or len(self.used) >= 10000
             ):
                 raise ValueError("Replayed origin assertion.")
-            self.used[nonce] = float(expires)
+            # PyJWT's leeway also accepts the token up to ORIGIN_ASSERTION_LEEWAY_SECONDS
+            # after `exp`, so the nonce must stay remembered for the whole
+            # acceptance window: pruning at `exp` alone would let a token still
+            # admitted during the expiry leeway be replayed once its cache entry
+            # is gone.
+            self.used[nonce] = float(expires) + ORIGIN_ASSERTION_LEEWAY_SECONDS
         return claims
 
 

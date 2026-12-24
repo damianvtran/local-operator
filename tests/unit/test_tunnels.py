@@ -464,6 +464,71 @@ async def test_invalid_proofs_never_reach_loopback(connection, signing_key, clai
 
 
 @pytest.mark.asyncio
+async def test_origin_assertion_iat_skew_within_leeway_is_accepted(connection, signing_key):
+    """The edge signs `iat` on its own clock; a host a fraction of a second
+    behind sees `iat` in the future. Up to 5s of skew must still authenticate."""
+    calls = []
+
+    def origin(request):
+        calls.append(request)
+        return httpx.Response(200, stream=httpx.ByteStream(b"{}"))
+
+    now = int(time.time())
+    token = proof(signing_key, iat=now + 1, exp=now + 31)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(origin)) as upstream:
+        gateway = Gateway(connection, upstream, mobile_password="pw")
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=gateway.app()), base_url="https://" + HOST
+        ) as client:
+            response = await client.get("/api/sessions", headers={PROOF_HEADER: token})
+    assert response.status_code == 200
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_origin_assertion_iat_beyond_leeway_is_rejected(connection, signing_key):
+    origin = AsyncMock(return_value=httpx.Response(200))
+    now = int(time.time())
+    token = proof(signing_key, iat=now + 10, exp=now + 40)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(origin)) as upstream:
+        gateway = Gateway(connection, upstream, mobile_password="pw")
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=gateway.app()), base_url="https://" + HOST
+        ) as client:
+            response = await client.get("/api/sessions", headers={PROOF_HEADER: token})
+    assert response.status_code == 401
+    origin.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_expired_within_leeway_mutation_stays_single_use(connection, signing_key):
+    """PyJWT's leeway admits a token up to 5s past `exp`; the nonce cache must
+    remember it for that whole acceptance window, or a replay after the
+    `exp`-keyed entry would be pruned would be accepted a second time."""
+    calls = []
+
+    def origin(request):
+        calls.append(request)
+        return httpx.Response(200, stream=httpx.ByteStream(b"{}"))
+
+    body = b'{"text":"hello"}'
+    now = int(time.time())
+    exp = now - 1
+    token = proof(signing_key, method="POST", body=body, iat=exp - 30, exp=exp)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(origin)) as upstream:
+        gateway = Gateway(connection, upstream, mobile_password="pw")
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=gateway.app()), base_url="https://" + HOST
+        ) as client:
+            headers = {PROOF_HEADER: token, "origin": "https://" + HOST}
+            first = await client.post("/api/sessions", content=body, headers=headers)
+            replay = await client.post("/api/sessions", content=body, headers=headers)
+    assert first.status_code == 200
+    assert replay.status_code == 401
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
 async def test_oversize_body_and_expired_policy_never_reach_origin(connection, signing_key):
     origin = AsyncMock()
     async with httpx.AsyncClient(transport=httpx.MockTransport(origin)) as upstream:
