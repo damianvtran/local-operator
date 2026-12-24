@@ -486,9 +486,7 @@ def _peer_predates_worksets(link: Any) -> bool:
 
 #: ``working_set.state`` of a refusal whose block IS the reason, not a manifest: a surface
 #: shows ``workset_text.summary_lines`` for it instead of the English ``message``.
-STOP_NOTICE_STATES: frozenset[str] = frozenset(
-    {"owner_outdated", "cannot_send", "still_running"}
-)
+STOP_NOTICE_STATES: frozenset[str] = frozenset({"owner_outdated", "cannot_send", "still_running"})
 
 
 def is_stop_notice(block: Any) -> bool:
