@@ -59,6 +59,7 @@ from local_operator.computer_use.bench_scenarios import (  # noqa: E402
     CAP_HUNG_APP,
     CAP_MISSING_PERMISSION,
     CAP_PROVIDER_FAILOVER,
+    CAP_USER_POINTER,
     CAP_SHEET_WINDOW,
     CAP_VOICE_INGRESS,
     STAGE_TRANSCRIPT_TO_FIRST_FEEDBACK,
@@ -330,7 +331,43 @@ class FakeCompanion:
                 "truncated": False,
             },
             "frame": frame,
+            # Native ``user_pointer`` (local-operator-ui #2677): position in
+            # display points + the element under the pointer. Present on every
+            # observation, independent of ``pointer_history_s``.
+            "user_pointer": {
+                "x": 140.0,
+                "y": 76.0,
+                "display_id": "main",
+                "element": {
+                    "app_id": app_id,
+                    "role": "AXButton",
+                    "name": "Save",
+                },
+            },
         }
+        if params.get("pointer_history_s") is not None:
+            span_s = float(params.get("pointer_history_s") or 0.0)
+            span_s = max(0.0, min(span_s, 30.0))
+            payload["pointer_trail"] = {
+                "span_s": span_s,
+                "points": [
+                    {"x": 118.0, "y": 74.0, "t_ms": 900},
+                    {"x": 132.0, "y": 90.0, "t_ms": 600},
+                    {"x": 148.0, "y": 82.0, "t_ms": 300},
+                    {"x": 140.0, "y": 76.0, "t_ms": 20},
+                ],
+                "clicks": [{"x": 140.0, "y": 76.0, "t_ms": 80}],
+                "bbox": {"x": 118.0, "y": 74.0, "width": 30.0, "height": 16.0},
+                "dwells": [
+                    {
+                        "x": 140.0,
+                        "y": 76.0,
+                        "start_ms": 420,
+                        "end_ms": 60,
+                        "duration_ms": 360,
+                    }
+                ],
+            }
         return self._ok(req_id, payload)
 
     def _act(
@@ -418,6 +455,18 @@ class FakeCompanion:
                     ],
                     "active_lease": self._active_lease(),
                     "listening": False,
+                    # Native user pointer: position in display points, display
+                    # id, and the element under the pointer.
+                    "user_pointer": {
+                        "x": 140.0,
+                        "y": 76.0,
+                        "display_id": "main",
+                        "element": {
+                            "app_id": APP_NOTES,
+                            "role": "AXButton",
+                            "name": "Save",
+                        },
+                    },
                     "capture_tier": 0,
                 },
             )
@@ -712,6 +761,7 @@ class ToolBenchEnv:
             CAP_COVERED_WINDOW,
             CAP_HUNG_APP,
             CAP_MISSING_PERMISSION,
+            CAP_USER_POINTER,
         }
     )
 
@@ -838,6 +888,30 @@ class ToolBenchEnv:
     def wire(self, path: str) -> Sequence[Mapping[str, Any]]:
         return self._companion.wire(path)
 
+    async def _reflex_snapshot(self) -> Any:
+        """Build the reflex snapshot through the real desktop-context path.
+
+        ``status`` supplies the current ``user_pointer``; the speech-onset warm
+        observation (``include_observation=True``) requests ``pointer_history_s``
+        from the companion, so the snapshot's ``pointer_trail`` comes from the same
+        code path a live utterance uses — never hand-assembled.
+        """
+        from local_operator.computer_use.dual_process import DesktopContextCache
+
+        cache = DesktopContextCache(config_dir=self._config_root, session_id=self._session_id)
+        try:
+            await cache.prewarm(force=True, include_observation=True)
+            warm = getattr(cache, "_warm_obs_task", None)
+            if warm is not None:
+                await asyncio.wait({warm}, timeout=2.0)
+            return await cache.snapshot(force_refresh=True)
+        finally:
+            closer = getattr(cache, "aclose", None)
+            if callable(closer):
+                closed = closer()
+                if inspect.isawaitable(closed):
+                    await closed
+
     async def reflex(
         self, utterance: str, *, scripted: Mapping[str, Any] | None = None
     ) -> ReflexOutcome:
@@ -849,7 +923,7 @@ class ToolBenchEnv:
         from local_operator.providers.model_tiers import TierTarget
 
         self._shared_steps.count += 1
-        snapshot = _bench_snapshot()
+        snapshot = await self._reflex_snapshot()
         prompt_text = build_reflex_user_prompt(utterance, snapshot)
         self._model.queue_decision(scripted)
         started = time.perf_counter()
@@ -1265,7 +1339,14 @@ class _Roots:
 
 
 def _prepare_roots(workdir: Path | None, receipts_dir: Path | None) -> _Roots:
-    root = Path(workdir).resolve() if workdir else Path(tempfile.mkdtemp(prefix="lop-bench-v2-"))
+    # Resolve the temp root: on macOS mkdtemp returns a /var/folders/... path
+    # that walks through the /var symlink, and Guard's fail-closed seal check
+    # (O_NOFOLLOW root walk) then treats the bench session as sealed.
+    root = (
+        Path(workdir).resolve()
+        if workdir
+        else Path(tempfile.mkdtemp(prefix="lop-bench-v2-")).resolve()
+    )
     config_root = root / ".local-operator"
     config_root.mkdir(parents=True, exist_ok=True)
     os.environ["HOME"] = str(root)

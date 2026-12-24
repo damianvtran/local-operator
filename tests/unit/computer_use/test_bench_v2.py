@@ -137,8 +137,14 @@ def test_pointer_scenarios_need_the_user_pointer_capability() -> None:
 
 @pytest.mark.asyncio
 async def test_pointer_scenario_reports_the_missing_capability(
-    bench_script: ModuleType, isolated_env: Path
+    bench_script: ModuleType, isolated_env: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # An older host without the `user_pointer` capability must skip, never fake a pass.
+    monkeypatch.setattr(
+        bench_script.ToolBenchEnv,
+        "_CAPS",
+        frozenset(c for c in bench_script.ToolBenchEnv._CAPS if c != "user_pointer"),
+    )
     run = await bench_script.run_bench(
         scenarios=["pointer_resolves_element", "pointer_trail_in_reflex_context"],
         workdir=isolated_env / "home",
@@ -148,6 +154,20 @@ async def test_pointer_scenario_reports_the_missing_capability(
         assert row["status"] == "skipped"
         assert row["skip_reason"] == "missing capability: user_pointer"
         assert row["steps"] == 0
+
+
+@pytest.mark.asyncio
+async def test_pointer_scenarios_run_when_the_capability_is_present(
+    bench_script: ModuleType, isolated_env: Path
+) -> None:
+    run = await bench_script.run_bench(
+        scenarios=["pointer_resolves_element", "pointer_trail_in_reflex_context"],
+        workdir=isolated_env / "home",
+        receipts_dir=isolated_env / "receipts",
+    )
+    for row in run.receipt["scenarios"]:
+        assert row["status"] == "passed", row
+        assert row["skip_reason"] is None
 
 
 def test_select_scenarios_tiers_and_unknown_names() -> None:
@@ -192,7 +212,7 @@ def test_compare_receipts_flags_regressions_and_improvements() -> None:
 
 @pytest.mark.asyncio
 async def test_cli_compare_passes_on_same_head_and_fails_on_regression(
-    bench_script: ModuleType, isolated_env: Path
+    bench_script: ModuleType, isolated_env: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     first = await bench_script.run_bench(
         smoke=True,
@@ -210,12 +230,19 @@ async def test_cli_compare_passes_on_same_head_and_fails_on_regression(
     assert same.exit_code == 0
 
     # A baseline where a scenario passed but this head skips it is a regression.
+    # Run the pointer scenario on a host without its capability so it really
+    # skips against a baseline that recorded a pass.
     tampered = json.loads(first.json_path.read_text(encoding="utf-8"))
     tampered["scenarios"].append(
         {"name": "pointer_resolves_element", "status": "passed", "notes": "baseline"}
     )
     baseline_path = isolated_env / "baseline.json"
     baseline_path.write_text(json.dumps(tampered), encoding="utf-8")
+    monkeypatch.setattr(
+        bench_script.ToolBenchEnv,
+        "_CAPS",
+        frozenset(c for c in bench_script.ToolBenchEnv._CAPS if c != "user_pointer"),
+    )
     regressed = await bench_script.run_bench(
         scenarios=["pointer_resolves_element"],
         workdir=isolated_env / "home",
