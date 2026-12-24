@@ -327,6 +327,9 @@ class ReflexActionReceipt:
     error: str | None = None
     route: str | None = None
     elapsed_ms: int | None = None
+    #: ``provider/model`` of the fast-tier candidate that served this receipt's
+    #: reflex decision (status/debug observability, design §4.12).
+    served_by: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1501,8 +1504,12 @@ class TurnActionLedger:
         self.reflex_outcome: str = ""
         self.reflex_completed_alone: bool = False
         self.reflex_final_text: str = ""
+        #: ``provider/model`` of the fast-tier candidate that served Lane 1.
+        self.reflex_route: str | None = None
 
     def record(self, receipt: ReflexActionReceipt) -> ReflexActionReceipt:
+        if receipt.served_by is None and self.reflex_route:
+            receipt = replace(receipt, served_by=self.reflex_route)
         self.receipts.append(receipt)
         return receipt
 
@@ -1628,9 +1635,10 @@ class TurnActionLedger:
                     "summarize as they progress]"
                 )
         if self.receipts:
-            lines.append(
-                f"[Computer Dual-Process Ledger · turn={self.turn_id} gen={self.generation}]"
-            )
+            header = f"[Computer Dual-Process Ledger · turn={self.turn_id} gen={self.generation}"
+            if self.reflex_route:
+                header += f" reflex={self.reflex_route}"
+            lines.append(header + "]")
             for item in self.receipts[-6:]:
                 parts = [f"- {item.action_kind} ({item.status})"]
                 if item.target_app_id:

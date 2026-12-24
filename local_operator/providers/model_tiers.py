@@ -228,13 +228,57 @@ class TierTarget:
 
 @dataclass(frozen=True)
 class ResolvedModelTiers:
-    """Resolved ``mini`` / ``mid`` / ``large`` roster for one session turn."""
+    """Resolved ``fast`` / ``mini`` / ``mid`` / ``large`` roster for one session turn.
+
+    ``fast`` / ``fast_fallbacks`` are the provider-relative fast tier derived
+    from each provider's published model metadata (see
+    :mod:`local_operator.providers.model_fast_tier`); ``mini`` /
+    ``mini_fallbacks`` remain the legacy roster-resolved tier and are only the
+    reflex loop's candidate list when no metadata produced a ``fast`` tier.
+    """
 
     large: TierTarget
     mid: TierTarget | None
     mini: TierTarget | None
     mini_fallbacks: tuple[TierTarget, ...] = ()
     mid_fallbacks: tuple[TierTarget, ...] = ()
+    fast: TierTarget | None = None
+    fast_fallbacks: tuple[TierTarget, ...] = ()
+
+    def loop_routes(self) -> dict[str, Any]:
+        """Provider/model per loop for status and debug receipts (never secrets)."""
+
+        def _label(target: TierTarget | None) -> str | None:
+            return f"{target.provider}/{target.model_id}" if target is not None else None
+
+        fast = self.fast if self.fast is not None else self.mini
+        fast_fallbacks = self.fast_fallbacks if self.fast is not None else self.mini_fallbacks
+        return {
+            "large": _label(self.large),
+            "mid": _label(self.mid),
+            "fast": _label(fast),
+            "fast_fallbacks": [_label(target) for target in fast_fallbacks],
+            "fast_source": (
+                "metadata"
+                if self.fast is not None
+                else ("mini_roster" if self.mini is not None else None)
+            ),
+        }
+
+
+def reflex_candidates(tiers: ResolvedModelTiers) -> tuple[TierTarget, ...]:
+    """Ordered reflex-loop candidates for one turn's resolved tiers.
+
+    Prefers the provider-relative ``fast`` tier and fails over through its
+    fallbacks; falls back to the legacy ``mini`` tier when no provider metadata
+    produced a fast tier (and to an empty list when neither exists, which the
+    reflex lane renders as a deterministic HUD ack).
+    """
+    if tiers.fast is not None:
+        return (tiers.fast, *tiers.fast_fallbacks)
+    if tiers.mini is not None:
+        return (tiers.mini, *tiers.mini_fallbacks)
+    return ()
 
 
 def _is_heavy_model(provider: str, model_id: str) -> bool:
@@ -407,6 +451,22 @@ class ProviderModelTierResolver:
             self._local_bench.pop(key, None)
             return False
         return True
+
+    def candidate_usable(self, provider: str, model_id: str) -> bool:
+        """Public zero-I/O health probe: usable credentials, not benched, not depleted."""
+        usable, _rank = self._candidate_health(provider, model_id)
+        return usable
+
+    def fallback_chain_providers(self) -> list[str]:
+        """Providers from the user's configured fallback order, canonicalized."""
+        return self._fallback_chain_providers()
+
+    def has_credentials(self, provider: str) -> bool:
+        """Whether ``provider`` has a stored credential or configured env key."""
+        canonical = _canonical_provider(provider)
+        if not canonical:
+            return False
+        return bool(self._provider_credentials(canonical)) or self._has_env_or_secret(canonical)
 
     def resolve(
         self,
@@ -787,6 +847,50 @@ class ProviderModelTierResolver:
         ranked.sort(key=lambda item: (item[0], item[1]))
         return ranked[0][2]
 
+    def _fast_targets_for_provider(self, provider: str, *, source: TierSource) -> list[TierTarget]:
+        """Provider-relative ``fast`` candidates from published model metadata.
+
+        Never reads the network: the model listing comes from the discovery
+        cache (:func:`model_fast_tier.provider_model_metadata`). Providers with
+        no usable metadata fall back to ``FAST_VISION_MODEL_DEFAULTS`` inside the
+        ranking; a provider with no credentials contributes nothing.
+        """
+        from local_operator.providers.model_fast_tier import (
+            FAST_TIER_CANDIDATES_PER_PROVIDER,
+            provider_model_metadata,
+            rank_fast_tier_candidates,
+        )
+
+        canonical = _canonical_provider(provider)
+        if not canonical or canonical in LOCAL_SINGLE_TIER_PROVIDERS:
+            return []
+        if not (self._provider_credentials(canonical) or self._has_env_or_secret(canonical)):
+            return []
+        try:
+            models = provider_model_metadata(canonical, config_dir=self._config_dir)
+            ranking = rank_fast_tier_candidates(canonical, models)
+        except Exception:  # noqa: BLE001 — missing metadata never breaks tier resolution
+            return []
+        ranked: list[tuple[int, int, TierTarget]] = []
+        for idx, candidate in enumerate(ranking.candidates):
+            usable, rank = self._candidate_health(canonical, candidate.model_id)
+            if not usable:
+                continue
+            ranked.append(
+                (
+                    rank,
+                    idx,
+                    TierTarget(
+                        provider=canonical,
+                        model_id=candidate.model_id,
+                        reasoning_effort=candidate.reasoning_effort,
+                        source=source,
+                    ),
+                )
+            )
+        ranked.sort(key=lambda item: (item[0], item[1]))
+        return [target for _rank, _idx, target in ranked[:FAST_TIER_CANDIDATES_PER_PROVIDER]]
+
     def _read_effort_override(self, tier_key: Literal["lo", "med"]) -> TierTarget | None:
         try:
             from local_operator.harness.subagent import read_effort_tier_targets
@@ -867,9 +971,12 @@ class ProviderModelTierResolver:
 
         mini_candidates: list[TierTarget] = []
         mid_candidates: list[TierTarget] = []
+        fast_candidates: list[TierTarget] = []
 
         if mini_override is not None:
             mini_candidates.append(mini_override)
+            # The user's ``lo`` selection is also the first fast-tier candidate.
+            fast_candidates.append(mini_override)
         if mid_override is not None:
             mid_candidates.append(mid_override)
 
@@ -891,6 +998,15 @@ class ProviderModelTierResolver:
             ):
                 mid_candidates.append(mid_pick)
 
+            # Each provider contributes its own provider-relative fast-tier
+            # candidates, in the same primary -> fallback -> credentialed order.
+            for fast_pick in self._fast_targets_for_provider(prov, source=src):
+                if not any(
+                    c.provider == fast_pick.provider and c.model_id == fast_pick.model_id
+                    for c in fast_candidates
+                ):
+                    fast_candidates.append(fast_pick)
+
         # Filter out mini candidates that collapse onto the exact same heavy large model.
         filtered_mini: list[TierTarget] = []
         for cand in mini_candidates:
@@ -907,6 +1023,21 @@ class ProviderModelTierResolver:
             tuple(filtered_mini[1:]) if len(filtered_mini) > 1 else ()
         )
 
+        filtered_fast: list[TierTarget] = []
+        for cand in fast_candidates:
+            if (
+                cand.provider == large.provider
+                and cand.model_id == large.model_id
+                and _is_heavy_model(large.provider, large.model_id)
+            ):
+                continue
+            filtered_fast.append(cand)
+
+        fast: TierTarget | None = filtered_fast[0] if filtered_fast else None
+        fast_fallbacks: tuple[TierTarget, ...] = (
+            tuple(filtered_fast[1:]) if len(filtered_fast) > 1 else ()
+        )
+
         mid: TierTarget | None = mid_candidates[0] if mid_candidates else None
         mid_fallbacks: tuple[TierTarget, ...] = (
             tuple(mid_candidates[1:]) if len(mid_candidates) > 1 else ()
@@ -918,6 +1049,8 @@ class ProviderModelTierResolver:
             mini=mini,
             mini_fallbacks=mini_fallbacks,
             mid_fallbacks=mid_fallbacks,
+            fast=fast,
+            fast_fallbacks=fast_fallbacks,
         )
 
 
@@ -933,4 +1066,5 @@ __all__ = [
     "TierSource",
     "TierTarget",
     "fast_vision_candidates",
+    "reflex_candidates",
 ]
