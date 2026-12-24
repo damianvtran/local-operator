@@ -238,10 +238,14 @@ def test_s13_a_recall_offer_outside_the_confirmed_rows_is_refused(tmp_path: Path
         assert transport.frames == [], path
     assert not (home / "src" / "other").exists()
 
-    # Control: the confirmed row itself is taken (planned against this device).
+    # Control: the confirmed row itself is taken (planned against this device). This owner
+    # then sends nothing for it, which breaks the preview's promise, so the move stops
+    # THERE, after the plan, and not at the scope check above.
     transport = _PlanOnly()
-    _recall(server, _bound_offer(_snapshot_rows("~/src/app")), transport)
+    with pytest.raises(workset_move.WorksetTransferRefused) as info:
+        _recall(server, _bound_offer(_snapshot_rows("~/src/app")), transport)
     assert [f.get("phase") for f in transport.frames] == ["workset_plan"]
+    assert (info.value.notice or {}).get("state") == "cannot_send"
 
 
 def test_s13_a_recall_with_no_preflight_record_carries_no_files(tmp_path: Path) -> None:

@@ -103,7 +103,7 @@ def test_git_attributes_cannot_hide_history_content_from_the_scan(rig: Rig, attr
 def test_history_too_large_to_scan_is_never_read_as_clean(
     rig: Rig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(workset, "_HISTORY_DIFF_MAX_BYTES", 8)
+    monkeypatch.setattr(workset, "_HISTORY_SCAN_MAX_BYTES", 4)
 
     feat = _feat(rig)
 

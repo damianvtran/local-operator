@@ -1,0 +1,132 @@
+{
+ "schema": 1,
+ "audit_id": "pr5714-r2-vi",
+ "audit_kind": "second independent audit with corrections applied by the auditor",
+ "pr": 5714,
+ "locale": "vi",
+ "audit_date": "2026-12-23",
+ "audited_head": "6849b019c0b2650ed8b267186985593eb21ffecc",
+ "source_sha256": "44107de0e9c4fd80378f8b08e92697b78fce4dd092d5e0fdf138db3f2cf6c0e6",
+ "context_sha256": "a3c7d4a44380ab5e205ac5bbb321e1f69e67acfae40ff803c52a7812697b4ea4",
+ "target_sha256_before": "0d22348a9be5e94e096463d5bbc2c1a8b8f25356b3512642731809538305add5",
+ "target_sha256": "67e733a68c1b4809eb11d46790ba6d47303ae88e5b1d024b9a070070d38c73a2",
+ "keys_audited": [
+  "reason.left_by_choice",
+  "reason.already_merged",
+  "reason.ownership_unknown",
+  "unsaved_counts",
+  "unclear_lead",
+  "unclear_how",
+  "folder_prompt",
+  "mentioned_unsaved",
+  "mentioned_unchecked",
+  "mentioned_unsaved_elsewhere",
+  "withheld_more",
+  "unknown_transcript",
+  "none_of_its_own",
+  "help_take_folder",
+  "help_leave_folder",
+  "preview_progress",
+  "preview_failed",
+  "yes_unclear",
+  "subagents_stay",
+  "receipt_subagents_stay",
+  "withheld_unscannable",
+  "check_below",
+  "stashes_stay",
+  "branches_stay",
+  "branches_more",
+  "plan_stopped",
+  "cannot_send",
+  "cannot_send_how",
+  "still_running",
+  "owner_outdated",
+  "yes_named",
+  "reason.history_unscannable"
+ ],
+ "existing_keys_corrected_outside_that_list": [
+  "withheld_secret",
+  "withheld_history"
+ ],
+ "first_audit": {
+  "audit_id": "pr5714-r1-vi",
+  "commit": "41d39596eee6ec914da6441c3dc3eefa9f4990d9",
+  "corrections_rechecked": 6,
+  "still_current_and_confirmed": [
+   "reason.already_merged",
+   "mentioned_unchecked",
+   "unknown_transcript",
+   "preview_failed",
+   "yes_unclear",
+   "subagents_stay"
+  ],
+  "still_current_and_corrected_again": [],
+  "reworded_since_by_translator": []
+ },
+ "translator": {
+  "agent": "coder (lopdev)",
+  "session": "e08e9100dd0c",
+  "model": "anthropic/claude-opus-5-6",
+  "source": "session transcript"
+ },
+ "auditor": {
+  "agent": "i18n-auditor (lopdev)",
+  "session": "6780035d1ba9",
+  "model": "anthropic/claude-opus-5-6",
+  "fallback": "none",
+  "model_independent": false
+ },
+ "result": "passed",
+ "unresolved_blocker_major": 0,
+ "corrected_values_independently_reviewed": false,
+ "corrections": [
+  {
+   "key": "withheld_secret",
+   "severity": "MAJOR",
+   "kind": "meaning",
+   "why": "\"giữ lại\" is this catalogue's word for keeping something, so a file that is not sent could read as kept; now \"không gửi\". Existing key, same list.",
+   "before": "giữ lại (trông như bí mật): {path}",
+   "after": "không gửi (trông như bí mật): {path}"
+  },
+  {
+   "key": "withheld_history",
+   "severity": "MAJOR",
+   "kind": "meaning",
+   "why": "\"giữ lại\" is this catalogue's word for keeping something, so a file that is not sent could read as kept; now \"không gửi\". Existing key, same list.",
+   "before": "giữ lại (commit chưa push có nội dung trông như bí mật): {path}",
+   "after": "không gửi (commit chưa push có nội dung trông như bí mật): {path}"
+  },
+  {
+   "key": "withheld_unscannable",
+   "severity": "MAJOR",
+   "kind": "meaning",
+   "why": "\"giữ lại\" is this catalogue's word for keeping something, so a file that is not sent could read as kept; now \"không gửi\". \"không kiểm tra được bí mật\" also presupposed a secret; now \"whether it contains one\".",
+   "before": "giữ lại (không kiểm tra được bí mật: tệp nhị phân hoặc lớn hơn 1 MB): {path}",
+   "after": "không gửi (không kiểm tra được có chứa bí mật hay không: tệp nhị phân hoặc lớn hơn 1 MB): {path}"
+  },
+  {
+   "key": "withheld_more",
+   "severity": "MAJOR",
+   "kind": "meaning",
+   "why": "\"giữ lại\" is this catalogue's word for keeping something, so a file that is not sent could read as kept; now \"không gửi\".",
+   "before": "và {count} mục khác bị giữ lại; --json liệt kê tất cả",
+   "after": "và {count} tệp khác không được gửi; --json liệt kê tất cả"
+  },
+  {
+   "key": "reason.history_unscannable",
+   "severity": "MINOR",
+   "kind": "meaning",
+   "why": "\"không kiểm tra được bí mật\" also presupposed a secret; now \"whether it contains one\".",
+   "before": "các commit chưa push của nó có tệp không kiểm tra được bí mật (tệp nhị phân hoặc quá lớn); hãy push chúng trước",
+   "after": "các commit chưa push của nó có tệp không kiểm tra được có chứa bí mật hay không (tệp nhị phân hoặc quá lớn); hãy push chúng trước"
+  },
+  {
+   "key": "yes_named",
+   "severity": "MINOR",
+   "kind": "meaning",
+   "why": "\"it prints\" attached to the wrong flag or to nothing; names --dry-run as the shipped yes_cwd_unknown does.",
+   "before": "--yes chưa xác nhận: các lệnh trong cuộc trò chuyện này nêu tên những thư mục trên {source} có phần việc chưa lưu hoặc không kiểm tra được, và việc chuyển sẽ để chúng lại đó. Chưa có gì được chuyển. Hãy xem chúng bằng --dry-run, rồi chạy lại với --confirm-working-set và digest được in ra, hoặc với --without-working-set.",
+   "after": "--yes chưa xác nhận: các lệnh trong cuộc trò chuyện này nêu tên những thư mục trên {source} có phần việc chưa lưu hoặc không kiểm tra được, và việc chuyển sẽ để chúng lại đó. Chưa có gì được chuyển. Hãy xem chúng bằng --dry-run, rồi chạy lại với --confirm-working-set và digest mà --dry-run hiển thị, hoặc với --without-working-set."
+  }
+ ]
+}

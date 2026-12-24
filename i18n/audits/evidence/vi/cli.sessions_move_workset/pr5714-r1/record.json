@@ -1,0 +1,102 @@
+{
+ "schema": 1,
+ "audit_id": "pr5714-r1-vi",
+ "audit_kind": "independent audit with corrections applied by the auditor (20 new keys)",
+ "pr": 5714,
+ "locale": "vi",
+ "audit_date": "2026-12-23",
+ "audited_head": "74afac8a2fe9b5a370366a1dfbc70acecad74893",
+ "source_sha256": "c1bc188c3c14e559460dd1c019c201c2b6f74c97b8f5b87f5e1ccbcaf008a28f",
+ "context_sha256": "6d03d30a154eeadd2a0d2cb218cf193f1418d94aafaf16874cabe9f6992f69d3",
+ "target_sha256_before": "b79ecc69d9db00ccc4800e87aa5ea519c6faabc92e253b9c4942b8fd20185678",
+ "target_sha256": "37673946f582b92994954219085c58b86118996cba4762eef13c64e6a9b5575f",
+ "keys_audited": [
+  "reason.left_by_choice",
+  "reason.already_merged",
+  "reason.ownership_unknown",
+  "unsaved_counts",
+  "unclear_lead",
+  "unclear_how",
+  "folder_prompt",
+  "mentioned_unsaved",
+  "mentioned_unchecked",
+  "mentioned_unsaved_elsewhere",
+  "withheld_more",
+  "unknown_transcript",
+  "none_of_its_own",
+  "help_take_folder",
+  "help_leave_folder",
+  "preview_progress",
+  "preview_failed",
+  "yes_unclear",
+  "subagents_stay",
+  "receipt_subagents_stay"
+ ],
+ "carried": "117 existing keys byte-identical to the catalogue certified at en d782f1ded36d",
+ "translator": {
+  "agent": "coder (lopdev)",
+  "session": "e08e9100dd0c",
+  "model": "anthropic/claude-opus-5-6",
+  "source": "session transcript"
+ },
+ "auditor": {
+  "agent": "i18n-auditor (lopdev)",
+  "session": "48866a2987c9",
+  "model": "anthropic/claude-opus-5-6",
+  "fallback": "none",
+  "model_independent": false
+ },
+ "result": "passed",
+ "unresolved_blocker_major": 0,
+ "corrections": [
+  {
+   "key": "reason.already_merged",
+   "severity": "MINOR",
+   "kind": "wording",
+   "why": "Idiom and agreement with the sibling reasons; Latin merge where the glossary keeps it.",
+   "before": "các thay đổi đã được hợp nhất và không còn gì chưa lưu",
+   "after": "các thay đổi của nó đã được merge và không còn gì chưa lưu"
+  },
+  {
+   "key": "mentioned_unchecked",
+   "severity": "MAJOR",
+   "kind": "meaning",
+   "why": "Said the unsaved work could not be checked, asserting there is some; now \"whether there is any\".",
+   "before": "{path}  (không kiểm tra được phần việc chưa lưu)",
+   "after": "{path}  (không kiểm tra được có phần việc chưa lưu hay không)"
+  },
+  {
+   "key": "unknown_transcript",
+   "severity": "MINOR",
+   "kind": "meaning",
+   "why": "\"ở đó\" could point at the destination; names {source}.",
+   "before": "Không đọc được lịch sử của cuộc trò chuyện này trên {source}, nên không biết các tệp làm việc của nó và chưa có gì được chuyển. Chạy lại với --without-working-set để chuyển cuộc trò chuyện và để lại mọi tệp làm việc ở đó.",
+   "after": "Không đọc được lịch sử của cuộc trò chuyện này trên {source}, nên không rõ nó có những tệp làm việc nào và chưa có gì được chuyển. Chạy lại với --without-working-set để chuyển cuộc trò chuyện và để lại mọi tệp làm việc trên {source}."
+  },
+  {
+   "key": "preview_failed",
+   "severity": "MAJOR",
+   "kind": "meaning",
+   "why": "\"chưa hoàn tất\" reads as \"not finished yet\"; now \"could not be finished\".",
+   "before": "Bản xem trước chưa hoàn tất, nên không biết các tệp làm việc của cuộc trò chuyện này. Chưa có gì được chuyển.",
+   "after": "Không hoàn tất được bản xem trước, nên không rõ cuộc trò chuyện này có những tệp làm việc nào. Chưa có gì được chuyển."
+  },
+  {
+   "key": "yes_unclear",
+   "severity": "MINOR",
+   "kind": "meaning",
+   "why": "\"nó\" was ambiguous; names the conversation.",
+   "before": "--yes không xác nhận: cuộc trò chuyện này đã chạy lệnh trong các thư mục trên {source} có phần việc chưa lưu, và lop không xác định được chúng có thuộc về nó hay không. Chưa có gì được chuyển. Hãy quyết định từng thư mục bằng --take-folder hoặc --leave-folder.",
+   "after": "--yes chưa xác nhận: cuộc trò chuyện này đã chạy lệnh trong các thư mục trên {source} có phần việc chưa lưu, và lop không xác định được chúng có thuộc về cuộc trò chuyện hay không. Chưa có gì được chuyển. Hãy quyết định từng thư mục bằng --take-folder hoặc --leave-folder."
+  },
+  {
+   "key": "subagents_stay",
+   "severity": "MINOR",
+   "kind": "meaning",
+   "why": "Promised the NEXT update; now \"an update\".",
+   "before": "Cuộc trò chuyện của tác nhân con trên {source}: {count}. Việc chuyển sẽ bỏ chúng lại nên tạm thời bị từ chối. Bản cập nhật sắp tới sẽ chuyển được cả chúng. Với --keep, bản sao được tạo mà không có chúng.",
+   "after": "Cuộc trò chuyện của tác nhân con trên {source}: {count}. Việc chuyển sẽ bỏ chúng lại nên tạm thời bị từ chối. Khả năng chuyển chúng cùng cuộc trò chuyện sẽ có trong một bản cập nhật. Với --keep, bản sao được tạo mà không có chúng."
+  }
+ ],
+ "corrected_values_independently_reviewed": false
+}

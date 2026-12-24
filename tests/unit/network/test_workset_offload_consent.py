@@ -509,82 +509,72 @@ def _revoke_after_preflight(monkeypatch: pytest.MonkeyPatch, server_a: Any, serv
     owner's narrowing case, ``mobility._workset_gate_full``)."""
     real = cli._sessions_move_preflight  # noqa: SLF001
 
-    def then_revoke(session_id: str, *, to: str) -> dict[str, Any]:
-        answer = real(session_id, to=to)
+    def then_revoke(session_id: str, *, to: str, **options: Any) -> dict[str, Any]:
+        answer = real(session_id, to=to, **options)
         _grant_import(server_b, server_a, revoke=True)
         return answer
 
     monkeypatch.setattr(cli, "_sessions_move_preflight", then_revoke)
 
 
-def test_a_confirmed_carry_that_did_not_happen_leads_with_not_sent(
+def test_a_confirmed_carry_that_cannot_happen_stops_the_move(
     pair: Devices,
     monkeypatch: pytest.MonkeyPatch,
     rig: Rig,
     bhome: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """UX U1: "Moved … (done)" plus "stays … as confirmed for this move" read as
-    success and misstated the consent. The keyed "not sent" line now leads, on stderr,
-    and no row says "as confirmed"."""
-    from local_operator.i18n.keys import cli_sessions_move_workset as wsh
-    from local_operator.i18n.messages import render_resolved
-
+    """UX U1, now stricter. The preview said the files would be sent, then the destination
+    stopped taking them. The conversation used to go without them and the CLI said "not
+    sent" afterwards; now nothing moves, and the fresh list says the files stay."""
     server_a, server_b, _host, _port = pair
-    _setup(pair, monkeypatch, rig, bhome)
+    source = _setup(pair, monkeypatch, rig, bhome)
     _grant_import(server_b, server_a)
     target = server_b.identity.device_id
     _revoke_after_preflight(monkeypatch, server_a, server_b)
 
     code, out = _cli(server_a, monkeypatch, capsys, "--to", target, "--yes")
 
+    text = out.out + out.err
     assert code == 1, out
-    expected = render_resolved(wsh.plan_not_honoured(device="device-b", source="device-a"))
-    assert out.err.splitlines()[0] == expected, out.err
-    assert expected.startswith("The working files were not sent."), expected
-    assert "as confirmed" not in out.out + out.err, out
-    # The row says the real cause; the conversation did move.
-    assert "the other device cannot receive it" in out.out, out.out
+    assert out.err.splitlines()[0].startswith("The working files were not sent."), out.err
+    assert source.is_dir() and not (server_b.root / "sessions" / SESSION).exists()
+    assert "as confirmed" not in text and "Moved " not in text, out
+    assert "They stay on device-a" in text and "~/proj/.worktrees/feat" in text, out
     assert not (bhome / "proj" / ".worktrees" / "feat").exists()
 
 
-def test_an_explicit_carrying_digest_the_owner_narrowed_exits_1(
+def test_an_explicit_carrying_digest_that_cannot_be_kept_is_refused(
     pair: Devices,
     monkeypatch: pytest.MonkeyPatch,
     rig: Rig,
     bhome: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Security S1: the same narrowing under ``--confirm-working-set <carrying>``
-    exited 0 with no ``confirmed_plan`` while ``--yes`` exited 1."""
+    """Security S1: ``--confirm-working-set <carrying>`` is held to what it confirmed, the
+    same as ``--yes``. Confirming the fresh list, which says the files stay, moves."""
     server_a, server_b, _host, _port = pair
-    _setup(pair, monkeypatch, rig, bhome)
+    source = _setup(pair, monkeypatch, rig, bhome)
     _grant_import(server_b, server_a)
     target = server_b.identity.device_id
     sends = _move(server_a, monkeypatch, to=target, dry_run=True)["working_set"]
     assert sends["carries_files"] is True
     _grant_import(server_b, server_a, revoke=True)
+    confirm = ["--to", target, "--json", "--confirm-working-set"]
 
-    code, out = _cli(
-        server_a,
-        monkeypatch,
-        capsys,
-        "--to",
-        target,
-        "--confirm-working-set",
-        sends["scope_digest"],
-        "--json",
-    )
+    code, out = _cli(server_a, monkeypatch, capsys, *confirm, sends["scope_digest"])
 
-    receipt = json.loads(out.out)
-    assert code == 1, receipt
-    assert receipt["ok"] is True and receipt["working_set"]["transferred"] is False
-    assert receipt["confirmed_plan"] == {
-        "scope_digest": sends["scope_digest"],
-        "carries_files": True,
-        "honoured": False,
-        "reason": "files_not_sent",
-    }
+    refused = json.loads(out.out)
+    assert code == 1, refused
+    assert refused["ok"] is False and refused["code"] == "working_set_changed", refused
+    assert refused["working_set"]["carries_files"] is False and source.is_dir()
+
+    fresh = refused["working_set"]["scope_digest"]
+    code, out = _cli(server_a, monkeypatch, capsys, *confirm, fresh)
+
+    moved = json.loads(out.out)
+    assert code == 0 and moved["ok"] is True, moved
+    assert moved["working_set"]["transferred"] is False
 
 
 def test_the_prompt_in_an_agent_shell_refuses_a_carrying_plan(

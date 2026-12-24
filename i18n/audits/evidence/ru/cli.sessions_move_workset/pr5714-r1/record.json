@@ -1,0 +1,102 @@
+{
+ "schema": 1,
+ "audit_id": "pr5714-r1-ru",
+ "audit_kind": "independent audit with corrections applied by the auditor (20 new keys)",
+ "pr": 5714,
+ "locale": "ru",
+ "audit_date": "2026-12-23",
+ "audited_head": "74afac8a2fe9b5a370366a1dfbc70acecad74893",
+ "source_sha256": "c1bc188c3c14e559460dd1c019c201c2b6f74c97b8f5b87f5e1ccbcaf008a28f",
+ "context_sha256": "6d03d30a154eeadd2a0d2cb218cf193f1418d94aafaf16874cabe9f6992f69d3",
+ "target_sha256_before": "f4d917d48f2a77fbadefa5e96dd2dfd71eb58aa5360f32a6f20ae2cf806c26ba",
+ "target_sha256": "b53095b12d2c9fe3e0a8fdce6792bd4a3237fb2395d57705fdcb58251e4ee9ad",
+ "keys_audited": [
+  "reason.left_by_choice",
+  "reason.already_merged",
+  "reason.ownership_unknown",
+  "unsaved_counts",
+  "unclear_lead",
+  "unclear_how",
+  "folder_prompt",
+  "mentioned_unsaved",
+  "mentioned_unchecked",
+  "mentioned_unsaved_elsewhere",
+  "withheld_more",
+  "unknown_transcript",
+  "none_of_its_own",
+  "help_take_folder",
+  "help_leave_folder",
+  "preview_progress",
+  "preview_failed",
+  "yes_unclear",
+  "subagents_stay",
+  "receipt_subagents_stay"
+ ],
+ "carried": "117 existing keys byte-identical to the catalogue certified at en d782f1ded36d",
+ "translator": {
+  "agent": "coder (lopdev)",
+  "session": "e08e9100dd0c",
+  "model": "anthropic/claude-opus-5-6",
+  "source": "session transcript"
+ },
+ "auditor": {
+  "agent": "i18n-auditor (lopdev)",
+  "session": "48866a2987c9",
+  "model": "anthropic/claude-opus-5-6",
+  "fallback": "none",
+  "model_independent": false
+ },
+ "result": "passed",
+ "unresolved_blocker_major": 0,
+ "corrections": [
+  {
+   "key": "reason.left_by_choice",
+   "severity": "MINOR",
+   "kind": "wording",
+   "why": "Agrees with the sibling reasons, or replaces a calque.",
+   "before": "вы решили оставить её",
+   "after": "вы решили его оставить"
+  },
+  {
+   "key": "reason.already_merged",
+   "severity": "MINOR",
+   "kind": "wording",
+   "why": "Idiom and agreement with the sibling reasons; Latin merge where the glossary keeps it.",
+   "before": "изменения уже слиты, несохранённого в ней нет",
+   "after": "его изменения уже слиты, и в нём нет ничего несохранённого"
+  },
+  {
+   "key": "unsaved_counts",
+   "severity": "MINOR",
+   "kind": "wording",
+   "why": "Matches the shipped words for uncommitted files and commits in this namespace.",
+   "before": "незакоммиченных файлов: {files}, коммитов, которых нет ни в одном удалённом репозитории: {commits}",
+   "after": "незафиксированных файлов: {files}, commit, которых нет ни в одном удалённом репозитории: {commits}"
+  },
+  {
+   "key": "unclear_lead",
+   "severity": "MINOR",
+   "kind": "meaning",
+   "why": "\"ему\" grammatically refers to lop; names the conversation.",
+   "before": "Этот разговор выполнял команды в этих папках на {source}. В них есть несохранённая работа, и lop не может определить, принадлежат ли они ему. Перенос ждёт вашего решения по каждой:",
+   "after": "Этот разговор выполнял команды в этих папках на {source}. В них есть несохранённая работа, и lop не может определить, относятся ли они к этому разговору. Перенос ждёт вашего решения по каждой:"
+  },
+  {
+   "key": "unknown_transcript",
+   "severity": "MINOR",
+   "kind": "meaning",
+   "why": "\"там\" could point at the destination; names {source}.",
+   "before": "Не удалось прочитать историю этого разговора на {source}, поэтому его рабочие файлы неизвестны и ничего не перенесено. Запустите снова с --without-working-set, чтобы перенести разговор и оставить там все рабочие файлы.",
+   "after": "Не удалось прочитать историю этого разговора на {source}, поэтому его рабочие файлы неизвестны и ничего не перенесено. Запустите снова с --without-working-set, чтобы перенести разговор и оставить все рабочие файлы на {source}."
+  },
+  {
+   "key": "yes_unclear",
+   "severity": "MINOR",
+   "kind": "meaning",
+   "why": "Same \"ему\" fix; opening matches the sibling --yes refusals.",
+   "before": "--yes не подтвердил: этот разговор выполнял команды в папках на {source}, где есть несохранённая работа, и lop не может определить, принадлежат ли они ему. Ничего не перенесено. Решите по каждой с помощью --take-folder или --leave-folder.",
+   "after": "--yes ничего не подтвердил: этот разговор выполнял команды в папках на {source}, где есть несохранённая работа, и lop не может определить, относятся ли они к этому разговору. Ничего не перенесено. Решите по каждой с помощью --take-folder или --leave-folder."
+  }
+ ],
+ "corrected_values_independently_reviewed": false
+}

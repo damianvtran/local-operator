@@ -158,6 +158,10 @@ CREDENTIAL_RENEW_PUSH_V1 = "credential-renew-push-v1"
 #: §11.1): the ``workset_preflight``/``workset_probe`` phases of ``net_session_move`` and
 #: the ``dry_run``/``working_set`` fields of a local move request.
 SESSION_MOVE_WORKSET_V1 = "session-move-workset-v1"
+#: The gate above, PLUS a manifest that finds the folders a session created or worked in
+#: through bash and its subagents. A separate string because a v1 relay answers the same
+#: request with "no working files" for those and then moves away from them.
+SESSION_MOVE_WORKSET_V2 = "session-move-workset-v2"
 #: An offload destination can echo its invite's attempt token (``mobility``).
 #: Additive: older links omit this string, older readers ignore it, and no op
 #: or member grant changes shape.
@@ -241,6 +245,7 @@ LINK_CAPABILITIES: tuple[str, ...] = (
     # both and performs a real, ungated move — so a CLI newer than its relay must
     # refuse rather than send them. Additive: an older peer ignores the string.
     SESSION_MOVE_WORKSET_V1,
+    SESSION_MOVE_WORKSET_V2,
     # The idle-only remote stop; see SESSION_STOP_IDLE_V1 above.
     SESSION_STOP_IDLE_V1,
     # Owner-folded mobile history/projection; never infer this schema from a

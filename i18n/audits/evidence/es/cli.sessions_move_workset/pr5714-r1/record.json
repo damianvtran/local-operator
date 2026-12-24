@@ -1,0 +1,110 @@
+{
+ "schema": 1,
+ "audit_id": "pr5714-r1-es",
+ "audit_kind": "independent audit with corrections applied by the auditor (20 new keys)",
+ "pr": 5714,
+ "locale": "es",
+ "audit_date": "2026-12-23",
+ "audited_head": "74afac8a2fe9b5a370366a1dfbc70acecad74893",
+ "source_sha256": "c1bc188c3c14e559460dd1c019c201c2b6f74c97b8f5b87f5e1ccbcaf008a28f",
+ "context_sha256": "6d03d30a154eeadd2a0d2cb218cf193f1418d94aafaf16874cabe9f6992f69d3",
+ "target_sha256_before": "ea6245e222a5097246f5b88c62d5ca58243dffb377b2ab29c52eb54e719adb1c",
+ "target_sha256": "4477de486f5fdb895537b7e71f91259bd065f2494133253cf5d8f4639f9cc10f",
+ "keys_audited": [
+  "reason.left_by_choice",
+  "reason.already_merged",
+  "reason.ownership_unknown",
+  "unsaved_counts",
+  "unclear_lead",
+  "unclear_how",
+  "folder_prompt",
+  "mentioned_unsaved",
+  "mentioned_unchecked",
+  "mentioned_unsaved_elsewhere",
+  "withheld_more",
+  "unknown_transcript",
+  "none_of_its_own",
+  "help_take_folder",
+  "help_leave_folder",
+  "preview_progress",
+  "preview_failed",
+  "yes_unclear",
+  "subagents_stay",
+  "receipt_subagents_stay"
+ ],
+ "carried": "117 existing keys byte-identical to the catalogue certified at en d782f1ded36d",
+ "translator": {
+  "agent": "coder (lopdev)",
+  "session": "e08e9100dd0c",
+  "model": "anthropic/claude-opus-5-6",
+  "source": "session transcript"
+ },
+ "auditor": {
+  "agent": "i18n-auditor (lopdev)",
+  "session": "48866a2987c9",
+  "model": "anthropic/claude-opus-5-6",
+  "fallback": "none",
+  "model_independent": false
+ },
+ "result": "passed",
+ "unresolved_blocker_major": 0,
+ "corrections": [
+  {
+   "key": "reason.left_by_choice",
+   "severity": "MINOR",
+   "kind": "wording",
+   "why": "Agrees with the sibling reasons, or replaces a calque.",
+   "before": "elegiste dejarla",
+   "after": "elegiste dejarlo ahí"
+  },
+  {
+   "key": "unsaved_counts",
+   "severity": "MAJOR",
+   "kind": "meaning",
+   "why": "\"sin confirmar\" is this namespace's word for an unconfirmed move, so uncommitted files read as unconfirmed ones; uses the shipped \"sin commit\".",
+   "before": "archivos sin confirmar: {files}, commits que no están en ningún remoto: {commits}",
+   "after": "archivos sin commit: {files}, commits que no están en ningún remoto: {commits}"
+  },
+  {
+   "key": "unclear_lead",
+   "severity": "MINOR",
+   "kind": "meaning",
+   "why": "\"suyas\" can read as \"yours\"; names the conversation.",
+   "before": "Esta conversación ejecutó comandos en estas carpetas de {source}. Contienen trabajo sin guardar y lop no puede saber si son suyas. El movimiento espera a que decidas sobre cada una:",
+   "after": "Esta conversación ejecutó comandos en estas carpetas de {source}. Contienen trabajo sin guardar y lop no puede saber si pertenecen a la conversación. El movimiento espera a que decidas sobre cada una:"
+  },
+  {
+   "key": "withheld_more",
+   "severity": "MINOR",
+   "kind": "wording",
+   "why": "The old wording was ungrammatical when the count is 1.",
+   "before": "y {count} más retenidos por el mismo motivo; --json los muestra todos",
+   "after": "otros archivos retenidos por el mismo motivo: {count}; --json los muestra todos"
+  },
+  {
+   "key": "unknown_transcript",
+   "severity": "MINOR",
+   "kind": "meaning",
+   "why": "\"allí\" after \"mover la conversación\" could point at the destination; names {source}.",
+   "before": "No se pudo leer el historial de esta conversación en {source}, así que se desconocen sus archivos de trabajo y no se movió nada. Vuelve a ejecutar con --without-working-set para mover la conversación y dejar allí todos los archivos de trabajo.",
+   "after": "No se pudo leer el historial de esta conversación en {source}, así que se desconocen sus archivos de trabajo y no se movió nada. Vuelve a ejecutar con --without-working-set para mover la conversación y dejar todos los archivos de trabajo en {source}."
+  },
+  {
+   "key": "yes_unclear",
+   "severity": "MINOR",
+   "kind": "meaning",
+   "why": "Same \"suyas\" fix; opening matches the sibling --yes refusals.",
+   "before": "--yes no confirmó: esta conversación ejecutó comandos en carpetas de {source} con trabajo sin guardar, y lop no puede saber si son suyas. No se movió nada. Decide sobre cada una con --take-folder o --leave-folder.",
+   "after": "--yes no confirmó nada: esta conversación ejecutó comandos en carpetas de {source} con trabajo sin guardar, y lop no puede saber si pertenecen a la conversación. No se movió nada. Decide sobre cada una con --take-folder o --leave-folder."
+  },
+  {
+   "key": "subagents_stay",
+   "severity": "MINOR",
+   "kind": "wording",
+   "why": "Says together with the conversation, or house spacing.",
+   "before": "Conversaciones de subagentes en {source}: {count}. Un movimiento las dejaría atrás, así que por ahora se rechaza. Moverlas juntas llegará en una actualización. Con --keep, la copia se hace sin ellas.",
+   "after": "Conversaciones de subagentes en {source}: {count}. Un movimiento las dejaría atrás, así que por ahora se rechaza. Poder moverlas junto con la conversación llegará en una actualización. Con --keep, la copia se hace sin ellas."
+  }
+ ],
+ "corrected_values_independently_reviewed": false
+}

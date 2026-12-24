@@ -272,10 +272,13 @@ def session_uses_team_bridge(root: Path, session_id: str) -> bool:
     except Exception:  # noqa: BLE001 — absent/damaged store reads as "not designated"
         pass
     try:
-        from local_operator.network import workset
+        from local_operator.session import compression
 
-        for text in workset._transcript_texts(root / "sessions" / session_id):  # noqa: SLF001
-            if _BRIDGE_USE.search(text):
+        # Whole transcript, a line at a time: a head limit missed a conversation that
+        # started using the bridge late. The literal test comes first because it is what
+        # keeps this cheap on a long transcript.
+        for line in compression.iter_lines(root / "sessions" / session_id):
+            if "bridge" in line and _BRIDGE_USE.search(line):
                 return True
     except Exception:  # noqa: BLE001 — unreadable transcript reads as "no trace"
         pass

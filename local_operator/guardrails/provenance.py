@@ -6872,6 +6872,56 @@ def worktree_creators(real: str, *, strict: bool = True) -> frozenset[str]:
     return frozenset(creators)
 
 
+def worktrees_created_by(
+    creators: Iterable[str], *, state_root: str | os.PathLike[str] | None = None
+) -> list[tuple[str, bool]]:
+    """``(path, current)`` for every worktree the ledger says ``creators`` made.
+
+    The reverse of :func:`worktree_creators`, for a caller that knows WHO and needs
+    WHERE (``network/workset.py``: what a moving session leaves on this device).
+    ``current`` is True only when the folder at ``path`` is the same generation
+    (dev, ino, stamp) the row recorded, so a folder somebody recreated at the path is
+    never credited to the earlier creator. On Linux the stamp is a ctime and moves
+    when the folder changes (:func:`creation_stamp`), so ``current`` False means "not
+    proven", never "someone else's". Paths that no longer exist are omitted.
+
+    RAISES ``OSError``/``sqlite3.Error`` when the ledger exists but cannot be read:
+    "nothing was created" and "the record is unreadable" must stay different answers.
+    An absent ledger is an honest empty one.
+    """
+    wanted = [c for c in dict.fromkeys(creators) if c]
+    path = ledger_path(state_root)
+    conn = _connect(path, create=False)
+    if conn is None:
+        # Same distinction as ``worktree_creators``: ``exists()`` is also False for a
+        # ledger behind an unreadable directory or a dangling link.
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return []
+        raise OSError("creation ledger could not be opened")
+    generations: dict[str, set[tuple[Any, ...]]] = {}
+    try:
+        for start in range(0, len(wanted), 500):  # under SQLite's bound-variable limit
+            chunk = wanted[start : start + 500]
+            for row_path, *generation in conn.execute(
+                "SELECT DISTINCT path, dev, ino, stamp FROM created WHERE kind='worktree'"
+                f" AND creator IN ({','.join('?' * len(chunk))})",
+                chunk,
+            ):
+                generations.setdefault(str(row_path), set()).add(tuple(generation))
+    finally:
+        conn.close()
+    out: list[tuple[str, bool]] = []
+    for row_path, recorded in sorted(generations.items()):
+        try:
+            now = _sqlite_generation(_stat(row_path))
+        except OSError:
+            continue
+        out.append((row_path, now in recorded))
+    return out
+
+
 def _running_owners(
     real: str,
     session_id: str,

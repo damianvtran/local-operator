@@ -1,0 +1,142 @@
+{
+ "schema": 1,
+ "audit_id": "pr5714-r1-ur",
+ "audit_kind": "independent audit with corrections applied by the auditor (20 new keys)",
+ "pr": 5714,
+ "locale": "ur",
+ "audit_date": "2026-12-23",
+ "audited_head": "74afac8a2fe9b5a370366a1dfbc70acecad74893",
+ "source_sha256": "c1bc188c3c14e559460dd1c019c201c2b6f74c97b8f5b87f5e1ccbcaf008a28f",
+ "context_sha256": "6d03d30a154eeadd2a0d2cb218cf193f1418d94aafaf16874cabe9f6992f69d3",
+ "target_sha256_before": "2f7639074477872649fb0fa62cbd9c8323bb322187ed19f1e601574864306d88",
+ "target_sha256": "35c63e144ac43e89c5c8620fbfcbc56c4b7d42a6ad602b972400f4acc163f6d9",
+ "keys_audited": [
+  "reason.left_by_choice",
+  "reason.already_merged",
+  "reason.ownership_unknown",
+  "unsaved_counts",
+  "unclear_lead",
+  "unclear_how",
+  "folder_prompt",
+  "mentioned_unsaved",
+  "mentioned_unchecked",
+  "mentioned_unsaved_elsewhere",
+  "withheld_more",
+  "unknown_transcript",
+  "none_of_its_own",
+  "help_take_folder",
+  "help_leave_folder",
+  "preview_progress",
+  "preview_failed",
+  "yes_unclear",
+  "subagents_stay",
+  "receipt_subagents_stay"
+ ],
+ "carried": "117 existing keys byte-identical to the catalogue certified at en d782f1ded36d",
+ "translator": {
+  "agent": "coder (lopdev)",
+  "session": "e08e9100dd0c",
+  "model": "anthropic/claude-opus-5-6",
+  "source": "session transcript"
+ },
+ "auditor": {
+  "agent": "i18n-auditor (lopdev)",
+  "session": "48866a2987c9",
+  "model": "anthropic/claude-opus-5-6",
+  "fallback": "none",
+  "model_independent": false
+ },
+ "result": "passed",
+ "unresolved_blocker_major": 0,
+ "corrections": [
+  {
+   "key": "reason.left_by_choice",
+   "severity": "MINOR",
+   "kind": "wording",
+   "why": "Agrees with the sibling reasons, or replaces a calque.",
+   "before": "آپ نے اسے وہیں چھوڑنا چنا",
+   "after": "آپ نے اسے وہیں چھوڑنے کا فیصلہ کیا"
+  },
+  {
+   "key": "reason.already_merged",
+   "severity": "MAJOR",
+   "kind": "meaning",
+   "why": "\"کچھ بھی غیر محفوظ نہیں\" reads as \"nothing is unsafe\"; now \"no unsaved work\". Glossary: merge stays Latin.",
+   "before": "اس کی تبدیلیاں پہلے ہی ضم ہو چکی ہیں اور اس میں کچھ بھی غیر محفوظ نہیں",
+   "after": "اس کی تبدیلیاں پہلے ہی merge ہو چکی ہیں اور اس میں کوئی غیر محفوظ شدہ کام نہیں"
+  },
+  {
+   "key": "unsaved_counts",
+   "severity": "MAJOR",
+   "kind": "wording",
+   "why": "Glossary: commit stays Latin.",
+   "before": "بغیر کمٹ فائلیں: {files}، کسی ریموٹ پر نہ موجود کمٹس: {commits}",
+   "after": "غیر commit شدہ فائلیں: {files}، ایسے commits جو کسی ریموٹ پر نہیں: {commits}"
+  },
+  {
+   "key": "unclear_lead",
+   "severity": "MAJOR",
+   "kind": "meaning",
+   "why": "\"غیر محفوظ\" normally means \"unsafe\"; now \"غیر محفوظ شدہ\" (not saved).",
+   "before": "اس گفتگو نے {source} پر ان فولڈروں میں کمانڈز چلائیں۔ ان میں غیر محفوظ کام ہے اور lop نہیں بتا سکتا کہ یہ اسی گفتگو کے ہیں یا نہیں۔ جب تک آپ ہر ایک کا فیصلہ نہ کریں، منتقلی رکی رہے گی:",
+   "after": "اس گفتگو نے {source} پر ان فولڈروں میں کمانڈز چلائیں۔ ان میں غیر محفوظ شدہ کام ہے اور lop نہیں بتا سکتا کہ یہ اسی گفتگو کے ہیں یا نہیں۔ جب تک آپ ہر ایک کا فیصلہ نہ کریں، منتقلی رکی رہے گی:"
+  },
+  {
+   "key": "unclear_how",
+   "severity": "MINOR",
+   "kind": "wording",
+   "why": "Natural purpose clause / house style for directives and spacing.",
+   "before": "ہر فولڈر کے لیے، بھیجنے کو --take-folder PATH یا وہیں چھوڑنے کو --leave-folder PATH شامل کریں۔",
+   "after": "ہر فولڈر کو بھیجنے کے لیے --take-folder PATH یا وہیں چھوڑنے کے لیے --leave-folder PATH شامل کریں۔"
+  },
+  {
+   "key": "mentioned_unsaved",
+   "severity": "MAJOR",
+   "kind": "meaning",
+   "why": "\"ہر چیز … محفوظ نہیں\" can read as \"nothing is safe elsewhere\"; now \"some of it has not been saved elsewhere\".",
+   "before": "اس گفتگو میں صرف ذکر ہوا، اس لیے شامل نہیں، لیکن ان کی ہر چیز کہیں اور محفوظ نہیں۔ یہ {source} پر ہی رہیں گے:",
+   "after": "اس گفتگو میں ان کا صرف ذکر ہوا ہے، اس لیے یہ شامل نہیں ہیں، لیکن ان میں کچھ ایسا ہے جو کہیں اور محفوظ نہیں کیا گیا۔ یہ {source} پر ہی رہیں گے:"
+  },
+  {
+   "key": "mentioned_unchecked",
+   "severity": "MAJOR",
+   "kind": "meaning",
+   "why": "\"غیر محفوظ\" normally means \"unsafe\"; now \"غیر محفوظ شدہ\" (not saved).",
+   "before": "{path}  (جانچا نہ جا سکا کہ اس میں غیر محفوظ کام ہے یا نہیں)",
+   "after": "{path}  (جانچا نہیں جا سکا کہ اس میں غیر محفوظ شدہ کام ہے یا نہیں)"
+  },
+  {
+   "key": "mentioned_unsaved_elsewhere",
+   "severity": "MAJOR",
+   "kind": "meaning",
+   "why": "\"غیر محفوظ\" normally means \"unsafe\"; now \"غیر محفوظ شدہ\" (not saved).",
+   "before": "اس گفتگو میں صرف مذکور کچھ فولڈروں میں غیر محفوظ کام ہو سکتا ہے۔ وہ {source} پر ہی رہیں گے؛ کون سے ہیں، یہ دیکھنے کے لیے وہاں منتقلی کا پیش منظر چلائیں۔",
+   "after": "جن فولڈروں کا اس گفتگو میں صرف ذکر ہوا ہے، ان میں سے کچھ میں غیر محفوظ شدہ کام ہو سکتا ہے۔ وہ {source} پر ہی رہیں گے؛ کون سے ہیں، یہ دیکھنے کے لیے وہاں منتقلی کا پیش منظر چلائیں۔"
+  },
+  {
+   "key": "withheld_more",
+   "severity": "MINOR",
+   "kind": "wording",
+   "why": "The old wording was ungrammatical when the count is 1.",
+   "before": "اور اسی وجہ سے {count} مزید روکے گئے؛ --json سب دکھاتا ہے",
+   "after": "اسی وجہ سے روکی گئی مزید فائلیں: {count}؛ --json سب دکھاتا ہے"
+  },
+  {
+   "key": "unknown_transcript",
+   "severity": "MAJOR",
+   "kind": "meaning",
+   "why": "\"اور کچھ بھی منتقل نہیں ہوا\" can read as \"nothing ELSE was moved\"; split. \"تاریخ\" also means date, now \"ہسٹری\". Names {source}.",
+   "before": "{source} پر اس گفتگو کی تاریخ پڑھی نہ جا سکی، اس لیے اس کی ورکنگ فائلیں نامعلوم ہیں اور کچھ بھی منتقل نہیں ہوا۔ گفتگو منتقل کرنے اور تمام ورکنگ فائلیں وہیں چھوڑنے کے لیے --without-working-set کے ساتھ دوبارہ چلائیں۔",
+   "after": "{source} پر اس گفتگو کی ہسٹری پڑھی نہیں جا سکی، اس لیے اس کی ورکنگ فائلیں نامعلوم ہیں۔ کچھ بھی منتقل نہیں ہوا۔ گفتگو منتقل کرنے اور تمام ورکنگ فائلیں {source} پر ہی چھوڑنے کے لیے --without-working-set کے ساتھ دوبارہ چلائیں۔"
+  },
+  {
+   "key": "yes_unclear",
+   "severity": "MAJOR",
+   "kind": "meaning",
+   "why": "\"غیر محفوظ\" normally means \"unsafe\"; now \"غیر محفوظ شدہ\" (not saved).",
+   "before": "--yes نے تصدیق نہیں کی: اس گفتگو نے {source} پر غیر محفوظ کام والے فولڈروں میں کمانڈز چلائیں اور lop نہیں بتا سکتا کہ وہ اسی کے ہیں یا نہیں۔ کچھ بھی منتقل نہیں ہوا۔ ہر ایک کے لیے --take-folder یا --leave-folder سے فیصلہ کریں۔",
+   "after": "--yes نے تصدیق نہیں کی: اس گفتگو نے {source} پر ایسے فولڈروں میں کمانڈز چلائیں جن میں غیر محفوظ شدہ کام ہے، اور lop نہیں بتا سکتا کہ وہ اسی گفتگو کے ہیں یا نہیں۔ کچھ بھی منتقل نہیں ہوا۔ ہر ایک کے لیے --take-folder یا --leave-folder سے فیصلہ کریں۔"
+  }
+ ],
+ "corrected_values_independently_reviewed": false
+}

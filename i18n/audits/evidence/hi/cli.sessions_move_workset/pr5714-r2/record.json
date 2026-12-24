@@ -1,0 +1,164 @@
+{
+ "schema": 1,
+ "audit_id": "pr5714-r2-hi",
+ "audit_kind": "second independent audit with corrections applied by the auditor",
+ "pr": 5714,
+ "locale": "hi",
+ "audit_date": "2026-12-23",
+ "audited_head": "6849b019c0b2650ed8b267186985593eb21ffecc",
+ "source_sha256": "44107de0e9c4fd80378f8b08e92697b78fce4dd092d5e0fdf138db3f2cf6c0e6",
+ "context_sha256": "a3c7d4a44380ab5e205ac5bbb321e1f69e67acfae40ff803c52a7812697b4ea4",
+ "target_sha256_before": "c9a8198715c3a75a6734e65f7e542b7b835029176cfb6f787bdb06af2ec6a87d",
+ "target_sha256": "c7e670bf589733cae99f5e5e18f0c02735cdef87fa1080dd3dcbf47d3c4385f6",
+ "keys_audited": [
+  "reason.left_by_choice",
+  "reason.already_merged",
+  "reason.ownership_unknown",
+  "unsaved_counts",
+  "unclear_lead",
+  "unclear_how",
+  "folder_prompt",
+  "mentioned_unsaved",
+  "mentioned_unchecked",
+  "mentioned_unsaved_elsewhere",
+  "withheld_more",
+  "unknown_transcript",
+  "none_of_its_own",
+  "help_take_folder",
+  "help_leave_folder",
+  "preview_progress",
+  "preview_failed",
+  "yes_unclear",
+  "subagents_stay",
+  "receipt_subagents_stay",
+  "withheld_unscannable",
+  "check_below",
+  "stashes_stay",
+  "branches_stay",
+  "branches_more",
+  "plan_stopped",
+  "cannot_send",
+  "cannot_send_how",
+  "still_running",
+  "owner_outdated",
+  "yes_named",
+  "reason.history_unscannable"
+ ],
+ "existing_keys_corrected_outside_that_list": [
+  "reason.history_secret"
+ ],
+ "first_audit": {
+  "audit_id": "pr5714-r1-hi",
+  "commit": "41d39596eee6ec914da6441c3dc3eefa9f4990d9",
+  "corrections_rechecked": 14,
+  "still_current_and_confirmed": [
+   "reason.left_by_choice",
+   "reason.already_merged",
+   "unsaved_counts",
+   "unclear_lead",
+   "unclear_how",
+   "mentioned_unchecked",
+   "mentioned_unsaved_elsewhere",
+   "unknown_transcript",
+   "help_take_folder",
+   "preview_progress",
+   "preview_failed",
+   "yes_unclear"
+  ],
+  "still_current_and_corrected_again": [],
+  "reworded_since_by_translator": [
+   "mentioned_unsaved",
+   "withheld_more"
+  ]
+ },
+ "translator": {
+  "agent": "coder (lopdev)",
+  "session": "e08e9100dd0c",
+  "model": "anthropic/claude-opus-5-6",
+  "source": "session transcript"
+ },
+ "auditor": {
+  "agent": "i18n-auditor (lopdev)",
+  "session": "6780035d1ba9",
+  "model": "anthropic/claude-opus-5-6",
+  "fallback": "none",
+  "model_independent": false
+ },
+ "result": "passed",
+ "unresolved_blocker_major": 0,
+ "corrected_values_independently_reviewed": false,
+ "corrections": [
+  {
+   "key": "reason.history_unscannable",
+   "severity": "MAJOR",
+   "kind": "meaning",
+   "why": "\"इसके बिना push किए\" reads first as \"pushed without it\", the opposite of unpushed; now says the commits are not pushed yet.",
+   "before": "इसके बिना push किए गए commit में ऐसी फ़ाइलें हैं जिन्हें सीक्रेट के लिए जाँचा नहीं जा सकता (बाइनरी या बहुत बड़ी); पहले उन्हें push करें",
+   "after": "इसके जो commits अभी push नहीं हुए हैं, उनमें ऐसी फ़ाइलें हैं जिनमें सीक्रेट की जाँच नहीं हो सकती (बाइनरी या बहुत बड़ी); पहले उन्हें push करें"
+  },
+  {
+   "key": "reason.history_secret",
+   "severity": "MAJOR",
+   "kind": "meaning",
+   "why": "\"इसके बिना push किए\" reads first as \"pushed without it\", the opposite of unpushed; now says the commits are not pushed yet. Existing sibling key.",
+   "before": "इसके बिना push किए commits में सीक्रेट जैसी सामग्री है; पहले उन्हें push करें या दोबारा लिखें",
+   "after": "इसके जो commits अभी push नहीं हुए हैं, उनमें सीक्रेट जैसी सामग्री है; पहले उन्हें push करें या दोबारा लिखें"
+  },
+  {
+   "key": "withheld_unscannable",
+   "severity": "MINOR",
+   "kind": "wording",
+   "why": "Calque \"examined for secret\" and broken gender agreement.",
+   "before": "रोका गया (सीक्रेट के लिए जाँचा नहीं जा सकता: बाइनरी या 1 MB से बड़ी): {path}",
+   "after": "रोका गया (सीक्रेट की जाँच नहीं हो सकती: बाइनरी या 1 MB से बड़ी फ़ाइल): {path}"
+  },
+  {
+   "key": "mentioned_unsaved",
+   "severity": "MINOR",
+   "kind": "meaning",
+   "why": "\"it could not be checked\" could mean the unsaved work; now the folder.",
+   "before": "शामिल नहीं हैं, क्योंकि इस बातचीत में इन फ़ोल्डरों का सिर्फ़ ज़िक्र हुआ है या किसी कमांड में इनका नाम आया है। ये {source} पर ही रहेंगे, और हर एक में बिना सहेजा काम है या उसे जाँचा नहीं जा सका:",
+   "after": "शामिल नहीं हैं, क्योंकि इस बातचीत में इन फ़ोल्डरों का सिर्फ़ ज़िक्र हुआ है या किसी कमांड में इनका नाम आया है। ये {source} पर ही रहेंगे, और हर एक में बिना सहेजा काम है या वह फ़ोल्डर जाँचा नहीं जा सका:"
+  },
+  {
+   "key": "branches_stay",
+   "severity": "MINOR",
+   "kind": "wording",
+   "why": "Oblique plural, and the same words for commits and remote as unsaved_counts.",
+   "before": "{repo}: इन लोकल ब्रांच में ऐसे commit हैं जो किसी remote पर नहीं हैं। ये मूव नहीं होतीं और {source} पर ही रहेंगी: {branches}",
+   "after": "{repo}: इन लोकल ब्रांचों में ऐसे commits हैं जो किसी रिमोट पर नहीं हैं। ये मूव नहीं होतीं और {source} पर ही रहेंगी: {branches}"
+  },
+  {
+   "key": "branches_more",
+   "severity": "MINOR",
+   "kind": "wording",
+   "why": "Ungrammatical when the count is 1; label form as in withheld_more.",
+   "before": "{count} और नहीं दिखाई गईं; --json सभी दिखाता है",
+   "after": "न दिखाई गई अन्य ब्रांचें: {count}; --json सभी दिखाता है"
+  },
+  {
+   "key": "cannot_send",
+   "severity": "MINOR",
+   "kind": "term",
+   "why": "One word for preview across the move strings.",
+   "before": "कुछ भी मूव नहीं हुआ। प्रीव्यू में बताया गया था कि ये फ़ोल्डर {device} पर भेजे जाएँगे, लेकिन इन्हें भेजा नहीं जा सकता। सब कुछ अब भी {source} पर है:",
+   "after": "कुछ भी मूव नहीं हुआ। पूर्वावलोकन में बताया गया था कि ये फ़ोल्डर {device} पर भेजे जाएँगे, लेकिन इन्हें भेजा नहीं जा सकता। सब कुछ अब भी {source} पर है:"
+  },
+  {
+   "key": "cannot_send_how",
+   "severity": "MINOR",
+   "kind": "meaning",
+   "why": "\"without a folder\" could read as \"without any folder\"; now \"so that folder stays and the move goes without it\". One word for preview.",
+   "before": "प्रीव्यू फिर से चलाएँ, या किसी फ़ोल्डर के बिना मूव करने और उसे {source} पर छोड़ने के लिए --leave-folder PATH जोड़ें।",
+   "after": "पूर्वावलोकन फिर से चलाएँ, या --leave-folder PATH जोड़ें ताकि वह फ़ोल्डर {source} पर ही रहे और मूव उसके बिना हो।"
+  },
+  {
+   "key": "yes_named",
+   "severity": "MINOR",
+   "kind": "meaning",
+   "why": "\"it prints\" attached to the wrong flag or to nothing; names --dry-run as the shipped yes_cwd_unknown does.",
+   "before": "--yes ने पुष्टि नहीं की: इस बातचीत की कमांड {source} पर ऐसे फ़ोल्डरों का नाम लेती हैं जिनमें बिना सहेजा काम है या जिन्हें जाँचा नहीं जा सका, और मूव करने पर वे वहीं रह जाते हैं। कुछ भी मूव नहीं हुआ। उन्हें --dry-run से देखें, फिर --confirm-working-set और उसमें दिखे digest के साथ, या --without-working-set के साथ दोबारा चलाएँ।",
+   "after": "--yes ने पुष्टि नहीं की: इस बातचीत की कमांड में {source} के ऐसे फ़ोल्डरों के नाम हैं जिनमें बिना सहेजा काम है या जिन्हें जाँचा नहीं जा सका, और मूव करने पर वे वहीं रह जाते हैं। कुछ भी मूव नहीं हुआ। उन्हें --dry-run से देखें, फिर --confirm-working-set और --dry-run के दिखाए डाइजेस्ट के साथ, या --without-working-set के साथ दोबारा चलाएँ।"
+  }
+ ]
+}

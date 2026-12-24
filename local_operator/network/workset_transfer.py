@@ -572,12 +572,41 @@ def _tree_entries(body: bytes, oid_len: int) -> Iterator[tuple[str, str, str]]:
         yield mode, name, oid
 
 
+def scan_content(
+    body: bytes | None, size: int, *, max_bytes: int = SCAN_MAX_BLOB_BYTES
+) -> list[tuple[str, str]]:
+    """``(verdict, rule)`` pairs for one file's bytes; empty means it may travel.
+
+    THE ONE CONTENT RULE, for the preview (``workset.classify_exclusions``) and for the
+    transfer (:func:`history_check`). They were two: the preview read a binary as "no
+    secret found" and promised its folder, and the transfer then refused the folder for
+    the same file, after the person had confirmed. ``verdict`` is ``unscannable`` (over
+    the bound, binary, or unreadable: never assumed clean) or ``secret_content``.
+    ``body`` may be ``None`` when ``size`` alone decides.
+    """
+    from local_operator.team_bridge.secret_guard import credential_classes
+
+    if size > max_bytes:
+        return [("unscannable", "over_scan_limit")]
+    if body is None:
+        return [("unscannable", "unreadable")]
+    if b"\x00" in body:
+        return [("unscannable", "binary")]
+    try:
+        text = body.decode("utf-8")
+    except UnicodeDecodeError:
+        return [("unscannable", "binary")]
+    return [("secret_content", label) for label in credential_classes(text)]
+
+
 def history_check(
     repo: Path,
     tips: Sequence[str],
     have: Sequence[str],
     *,
     max_blob_bytes: int = SCAN_MAX_BLOB_BYTES,
+    against_remotes: bool = False,
+    max_total_bytes: int = 0,
 ) -> HistoryCheck:
     """Scan EVERY object ``git bundle create <tips> --not <have>`` would carry (§8.1).
 
@@ -593,6 +622,10 @@ def history_check(
     Best effort: shape scanning recognises known credential shapes and names
     only. Raises ``MoveWorksetError("history_unverifiable")`` when the object
     set itself cannot be enumerated.
+
+    ``against_remotes`` also leaves out what any remote-tracking ref has: the preview's
+    stand-in for a ``have`` only the destination can give. ``max_total_bytes`` bounds that
+    preview: past it nothing is read and the history is unverifiable, never clean.
     """
     from local_operator.supplements.denylist import is_sensitive
     from local_operator.team_bridge.secret_guard import credential_classes
@@ -600,7 +633,8 @@ def history_check(
     root = Path(repo)
     tip_ids = tuple(sorted({_out(root, "rev-parse", "--verify", f"{t}^{{commit}}") for t in tips}))
     have_ids = tuple(sorted({h for h in have if _HEX_RE.match(h) and _is_commit(root, h)}))
-    proc = _git(root, "rev-list", "--objects", *tip_ids, "--not", *have_ids, check=False)
+    remotes = ["--remotes"] if against_remotes else []
+    proc = _git(root, "rev-list", "--objects", *tip_ids, "--not", *have_ids, *remotes, check=False)
     if proc.returncode != 0:
         raise MoveWorksetError("history_unverifiable", proc.stderr.strip()[:200])
     listed: dict[str, str] = {}
@@ -608,7 +642,13 @@ def history_check(
         oid, _, path = line.partition(" ")
         listed.setdefault(oid, path)
     oid_len = len(next(iter(listed), "0" * 40)) // 2
-    kinds = {oid: kind for oid, kind, _, _ in _batch(root, list(listed), check_only=True)}
+    kinds: dict[str, str] = {}
+    total = 0
+    for oid, kind, size, _ in _batch(root, list(listed), check_only=True):
+        kinds[oid] = kind
+        total += size if kind == "blob" else 0
+    if max_total_bytes and total > max_total_bytes:
+        raise MoveWorksetError("history_unverifiable", "over the scan bound")
     findings: dict[tuple[str, str, str, str], Excluded] = {}
 
     def add(path: str, why: str, rule: str, oid: str) -> None:
@@ -672,25 +712,10 @@ def history_check(
     blobs = [oid for oid, kind in kinds.items() if kind == "blob"]
     for oid, kind, size, body in _batch(root, blobs, check_only=False):
         names = paths.get(oid) or [listed.get(oid, "")]
-        if kind != "blob" or body is None:
+        verdicts = scan_content(body if kind == "blob" else None, size, max_bytes=max_blob_bytes)
+        for verdict, rule in verdicts:
             for name in names:
-                add(name, "history_unscannable", "unreadable", oid)
-            continue
-        if size > max_blob_bytes:
-            for name in names:
-                add(name, "history_unscannable", "over_scan_limit", oid)
-            continue
-        try:
-            if b"\x00" in body:
-                raise UnicodeDecodeError("utf-8", body, 0, 1, "nul byte")
-            text = body.decode("utf-8")
-        except UnicodeDecodeError:
-            for name in names:
-                add(name, "history_unscannable", "binary", oid)
-            continue
-        for label in credential_classes(text):
-            for name in names:
-                add(name, "history_secret_content", label, oid)
+                add(name, f"history_{verdict}", rule, oid)
     for oid, kind in kinds.items():
         if kind == "missing":
             add(listed.get(oid, ""), "history_unscannable", "unreadable", oid)
