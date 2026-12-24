@@ -66,6 +66,13 @@ APPROVAL_DOMAIN = b"lop-approval-v1\x00"
 #: declared in one module.
 RELEASE_DOMAIN = b"lop-bridge-release-v1\x00"
 
+#: The domain tag for a paired phone's ANSWER TO A QUEUED ASK. Its own tag rather
+#: than a member of :data:`ACTIONS`: a tool approval and an ask answer are read by
+#: different code as different consent, so a signature the phone made for one must
+#: be worthless as the other. The questions/answers digests are built in
+#: ``asks/answer_proof.py``; the tag and the one message builder live here.
+ASK_ANSWER_DOMAIN = b"lop-ask-answer-v1\x00"
+
 #: A signature is DER-encoded ECDSA over a P-256 key: 8 (sequence) + up to 2*33
 #: of integers. Bounded rather than exact, because DER length varies with the
 #: leading byte of each integer; the bound exists so a megabyte of junk cannot
@@ -109,6 +116,39 @@ def signed_message(
       use, because its challenge is spent).
     """
     return DOMAIN + _lp(action) + _lp(session_id) + _lp(request_id) + _lp(challenge)
+
+
+def ask_answer_message(
+    *,
+    session_id: str,
+    ask_id: str,
+    act: str,
+    questions_digest: str,
+    answers_digest: str,
+    images_digest: str,
+    challenge: str,
+) -> bytes:
+    """The ONE message a phone's signature over an ask answer covers.
+
+    It binds CONTENT, which :func:`signed_message` does not have to: a tool card is
+    named by an id the runtime minted for one action, while an ask answer's meaning
+    is the question the person read and the words they chose, and both travel through
+    a relay that could rewrite either. The digests are lowercase hex SHA-256
+    (``asks/answer_proof.py``); ``act`` keeps a decline from being replayed as an
+    answer; ``challenge`` is single-use.
+    """
+    return ASK_ANSWER_DOMAIN + b"".join(
+        _lp(part)
+        for part in (
+            session_id,
+            ask_id,
+            act,
+            questions_digest,
+            answers_digest,
+            images_digest,
+            challenge,
+        )
+    )
 
 
 def key_id_for(spki: bytes) -> str:

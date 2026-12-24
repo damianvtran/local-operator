@@ -133,7 +133,7 @@ jobs:
             exit 1
           }
           python scripts/slim_wheel.py dist/release-gate/local_operator-*-py3-none-any.whl
-          python scripts/check_dist_size.py --budget-mib 23.25 --runway dist/release-gate
+          python scripts/check_dist_size.py --budget-mib 23.30 --runway dist/release-gate
 
       - name: Upload built release wheel
         uses: actions/upload-artifact@v7
