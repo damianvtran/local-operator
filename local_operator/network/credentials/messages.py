@@ -215,6 +215,16 @@ def render_broker_error(
                 "clones and non-GitHub work are unaffected."
             )
 
+    if is_mcp and error.code in (
+        "github_token_not_limited",
+        "github_token_unusable",
+        "github_token_unverified",
+    ):
+        detail = str(error.message or "").strip()
+        if not detail:
+            detail = "its token is not a limited (fine-grained) one, so nothing was lent."
+        return f"{owner} refused to lend {render_lend_label(key)}: {detail}"
+
     if error.code == "device_scope_required":
         return (
             f"{owner} refused to lend '{label}' to a session: this credential is "
@@ -283,6 +293,8 @@ def render_broker_error(
             "credential could be resolved there: nothing was lent (repair or restore it on "
             f"{owner} — the network guide has the ladder)."
         )
+    if error.code == "github_app_not_shareable":
+        return f"{owner}: {_github_text(_github_strings.app_key_stays())}"
 
     if error.code == "owner_offline":
         return (

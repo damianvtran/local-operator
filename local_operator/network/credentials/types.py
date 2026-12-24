@@ -688,6 +688,9 @@ BROKER_ERROR_TTL_MS: dict[str, int] = {
     # The store itself could not be read, so no arm could be resolved — the
     # ladder STOPS rather than serving a wider arm (review round 1, M1).
     "github_store_unreadable": 300_000,
+    # The App key stays on the device that holds it and is never shared or copied:
+    # a policy answer no retry can change, repaired by sharing the GitHub credential.
+    "github_app_not_shareable": 300_000,
     # The frame named a sender other than the device the transport authenticated
     # (review round 1, F1). An honest client never produces it, so it is cached like
     # an authorisation refusal rather than retried.

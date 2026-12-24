@@ -29,6 +29,10 @@ def age_unknown() -> Msg:
     return Msg("wire.github.age_unknown", {})
 
 
+def app_key_stays() -> Msg:
+    return Msg("wire.github.app_key_stays", {})
+
+
 def borrower_limited_required(*, owner: str, url: str, command: str) -> Msg:
     return Msg(
         "wire.github.borrower_limited_required",

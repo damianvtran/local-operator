@@ -1571,6 +1571,28 @@ class MeshCredentialBroker:
                 owner_device_name=self.self_device_name,
                 message=render_repair_notice(self.self_device_name or self.self_device, key),
             )
+        if github_app.is_github_mcp_url(url):
+            # A GitHub-hosted MCP server's login is a GitHub credential: lent only
+            # once GitHub confirms the access token is a limited (fine-grained) one.
+            # The check is remembered per token value and runs off the loop because
+            # it makes one bounded HTTP request; an unanswered check refuses.
+            try:
+                await asyncio.to_thread(
+                    github_app.check_limited_token_remembered,
+                    token,
+                    root=self.root,
+                    minter=self._github_minter,
+                    check=self._github_source.confirm,
+                )
+            except github_app.GithubTokenError as exc:
+                return BrokerError(
+                    code=github_app.token_refusal_code(exc.kind),
+                    key=key,
+                    owner_device=self.self_device,
+                    owner_device_name=self.self_device_name,
+                    retry_after_ms=30_000 if exc.kind == "unverified" else 0,
+                    message=github_app.mcp_login_refusal_message(exc.kind, url),
+                )
         return self._mint_checked(
             by=by,
             key=key,

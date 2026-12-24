@@ -129,6 +129,7 @@ import binascii
 import contextlib
 import dataclasses
 import datetime
+import hashlib
 import json
 import logging
 import os
@@ -140,7 +141,7 @@ import time
 import weakref
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Sequence
-from urllib.parse import unquote_to_bytes
+from urllib.parse import unquote_to_bytes, urlsplit
 
 from local_operator.i18n.keys import wire_github as _github_strings
 from local_operator.i18n.text import tr as _github_tr
@@ -169,6 +170,19 @@ GITHUB_KIND = "github-app"
 #: ``private_key`` (PEM). One name, so the checklist is one command; see
 #: ``local_operator/guides/network/GUIDE.md``.
 APP_SECRET_NAME = "GITHUB_APP"
+
+#: The desktop GitHub integration's stored token (``server/plugin_catalog.py``),
+#: referenced by its MCP header as ``${GITHUB_MCP_TOKEN}``. A class-2 store secret
+#: that follows the SAME limited-token rule as ``GITHUB_TOKEN``: a classic or OAuth
+#: token in this name is never copied to another device.
+MCP_TOKEN_SECRET_NAME = "GITHUB_MCP_TOKEN"
+
+#: Hosts whose MCP server definitions are GitHub: an MCP login behind one is a
+#: GitHub credential and is lent only after the same limited-token check. A
+#: subdomain of these domains is GitHub-owned too.
+GITHUB_MCP_HOSTS: frozenset[str] = frozenset(
+    {"api.githubcopilot.com", "api.github.com", "github.com"}
+)
 
 #: Where the designated repositories live. The SAME key is read by the owner (the
 #: mint narrows to it — and refuses when it is empty rather than minting a token
@@ -326,6 +340,9 @@ CODE_APP_UNUSABLE = "github_app_unusable"
 CODE_REPOSITORIES_UNSET = "github_repositories_unset"
 CODE_REPOSITORIES_OVERFLOW = "github_repositories_overflow"
 CODE_REPO_REFUSED = "github_repo_refused"
+#: The App key is never shared or copied to another device: it stays on the
+#: device that holds it, and GitHub access is lent through the ``github`` key.
+CODE_APP_NOT_SHAREABLE = "github_app_not_shareable"
 
 #: How long a fetch may block on one HTTP round trip. Sequential and bounded: a
 #: mint sits inside one slow-op worker, and the CLI's revoke op waits for its
@@ -357,6 +374,53 @@ REVOKE_SYNC_MAX = 4
 def is_github_key(key: str) -> bool:
     """Whether ``key`` names this adapter's credential. The one spelling rule."""
     return str(key or "") == GITHUB_KEY
+
+
+def _secret_key_name(key: str) -> str:
+    """The upper-cased, store-normalised secret NAME of a ``secret:<name>`` key, or ``""``."""
+    from local_operator.network.credentials.types import (
+        is_secret_key,
+        secret_name_from_key,
+    )
+    from local_operator.secrets.crypto import normalize_name
+
+    text = str(key or "")
+    if not is_secret_key(text):
+        return ""
+    try:
+        return normalize_name(secret_name_from_key(text)).upper()
+    except ValueError:
+        return ""
+
+
+def is_app_secret_key(key: str) -> bool:
+    """Whether ``key`` names the GitHub App key's secret-store row."""
+    return _secret_key_name(key) == APP_SECRET_NAME
+
+
+def is_mcp_token_secret_key(key: str) -> bool:
+    """Whether ``key`` names the desktop GitHub integration's stored MCP token."""
+    return _secret_key_name(key) == MCP_TOKEN_SECRET_NAME
+
+
+def is_limited_token_secret_key(key: str) -> bool:
+    """Whether ``key`` names a store secret that is copied under the limited-token rule."""
+    return is_token_secret_key(key) or is_mcp_token_secret_key(key)
+
+
+def is_github_mcp_url(url: str) -> bool:
+    """Whether an MCP server URL is on a GitHub host (the server definition is GitHub)."""
+    try:
+        host = (urlsplit(str(url or "")).hostname or "").rstrip(".").lower()
+    except ValueError:
+        return False
+    if not host:
+        return False
+    return (
+        host in GITHUB_MCP_HOSTS
+        or host.endswith(".github.com")
+        or host.endswith(".githubcopilot.com")
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1575,6 +1639,92 @@ def check_limited_token(token: str, *, minter: "GithubMinter | None" = None) -> 
     return _expires_from_header(reply.headers.get(EXPIRY_HEADER))
 
 
+#: How long a successful limited-token answer is remembered for one token value.
+CHECK_MEMORY_S = 300.0
+#: How long a failed answer is reused for the same token value (a burst of retries
+#: shares one request); long enough to stop a retry storm, short enough to retry.
+CHECK_RETRY_S = 5.0
+#: ``sha256(root + NUL + token)`` -> ``(failure_kind, expires, checked_at_monotonic)``.
+#: Only a digest is stored, never the token or a value derived from it that can be
+#: reversed; the map is process-local and cleared with the process.
+_REMEMBERED_CHECKS: dict[str, tuple[str, str, float]] = {}
+_REMEMBERED_CHECKS_LOCK = threading.Lock()
+
+
+def _remembered_check_key(root: Path | None, token: str) -> str:
+    return hashlib.sha256(f"{root or ''}\0{token}".encode("utf-8", "replace")).hexdigest()
+
+
+def check_limited_token_remembered(
+    token: str,
+    *,
+    root: Path | None = None,
+    minter: "GithubMinter | None" = None,
+    check: Callable[..., str] | None = None,
+) -> str:
+    """:func:`check_limited_token` remembered per token VALUE and config root.
+
+    The same token value is not sent to GitHub again within :data:`CHECK_MEMORY_S`
+    after a confirmation, nor within :data:`CHECK_RETRY_S` after a refusal. Both
+    clocks guard the entry like the relay's source (a sleep can exclude a
+    monotonic clock), and a remembered confirmation never outlives the token's
+    own expiry. Failing closed: an unexpected error is remembered and raised as
+    ``unverified``.
+    """
+    key = _remembered_check_key(root, token)
+    now = time.monotonic()
+    with _REMEMBERED_CHECKS_LOCK:
+        row = _REMEMBERED_CHECKS.get(key)
+    if row is not None:
+        kind, expires, at = row
+        ttl = CHECK_RETRY_S if kind else CHECK_MEMORY_S
+        if 0 <= now - at < ttl:
+            if kind:
+                raise token_error(kind)
+            ends = expires_at(expires)
+            if not ends or time.time() < ends:
+                return expires
+        with _REMEMBERED_CHECKS_LOCK:
+            if _REMEMBERED_CHECKS.get(key) == row:
+                _REMEMBERED_CHECKS.pop(key, None)
+    try:
+        if check is not None:
+            expires = check(token, minter=minter)
+        else:
+            from local_operator.network.credentials import github_source
+
+            expires = github_source.confirm_shared(token, root=root, minter=minter)
+    except GithubTokenError as exc:
+        with _REMEMBERED_CHECKS_LOCK:
+            _REMEMBERED_CHECKS[key] = (exc.kind, "", time.monotonic())
+        raise
+    except Exception as exc:  # noqa: BLE001 — no answer is a refusal, never a pass
+        with _REMEMBERED_CHECKS_LOCK:
+            _REMEMBERED_CHECKS[key] = ("unverified", "", time.monotonic())
+        raise token_error("unverified") from exc
+    with _REMEMBERED_CHECKS_LOCK:
+        _REMEMBERED_CHECKS[key] = ("", expires, time.monotonic())
+    return expires
+
+
+def _remembered_refusal(root: Path | None, token: bytes) -> str:
+    """The remembered refusal kind for this value, or ``""`` (no call, sync tick safe)."""
+    try:
+        text = token.decode("utf-8", "replace").strip()
+    except Exception:  # noqa: BLE001 — undecodable is not a token we confirmed
+        return "not_limited"
+    key = _remembered_check_key(root, text)
+    with _REMEMBERED_CHECKS_LOCK:
+        row = _REMEMBERED_CHECKS.get(key)
+    if row is None:
+        return ""
+    kind, _expires, at = row
+    ttl = CHECK_RETRY_S if kind else CHECK_MEMORY_S
+    if not 0 <= time.monotonic() - at < ttl:
+        return ""
+    return kind if kind in ("not_limited", "rejected") else ""
+
+
 def check_stored_token(
     root: Path | None,
     token: str,
@@ -1736,6 +1886,9 @@ def copy_ruled_out(key: str, token: bytes, root: Path | None = None) -> str:
     """
     if not token.strip().startswith(LIMITED_TOKEN_PREFIX.encode()):
         return "not_limited"
+    remembered = _remembered_refusal(root, token)
+    if remembered:
+        return remembered
     known = token_check(root).get("result", "") if _is_canonical_token_key(key) else ""
     return known if known in ("not_limited", "rejected") else ""
 
@@ -1756,9 +1909,88 @@ def check_token_copy(
 
     if _is_canonical_token_key(key):
         return lendable_token(root, minter=minter, check=check)[0].encode()
-    token = read_token_secret(root, name=secret_name_from_key(key))
-    (check or check_limited_token)(token, minter=minter)
+    name = secret_name_from_key(key)
+    token = read_token_secret(root, name=name)
+    if is_mcp_token_secret_key(key):
+        check_limited_token_remembered(token, root=root, minter=minter, check=check)
+    else:
+        (check or check_limited_token)(token, minter=minter)
     return token.encode()
+
+
+def check_mcp_token_secret(
+    root: Path | None = None,
+    *,
+    name: str = MCP_TOKEN_SECRET_NAME,
+    minter: "GithubMinter | None" = None,
+    check: Callable[..., str] | None = None,
+) -> str:
+    """Confirm the stored ``GITHUB_MCP_TOKEN`` row is a limited token (remembered)."""
+    token = read_token_secret(root, name=name)
+    return check_limited_token_remembered(token, root=root, minter=minter, check=check)
+
+
+def mcp_login_token(url: str, root: Path | None = None) -> str:
+    """The stored access token for an MCP server URL, or ``""`` (never raises)."""
+    try:
+        from local_operator.mcp.auth import McpTokenStorage
+        from local_operator.network import readiness as readiness_mod
+
+        base = root
+        if base is None:
+            from local_operator.paths import config_dir
+
+            base = config_dir()
+        store = readiness_mod._open_store(base)  # noqa: SLF001 — the one read-only store guard
+        if store is None:
+            return ""
+        try:
+            return McpTokenStorage(url, store=store).stored_access_token()
+        finally:
+            try:
+                store.close()
+            except Exception:  # noqa: BLE001 — a close failure changes nothing
+                pass
+    except Exception:  # noqa: BLE001 — an unreadable login is not a lendable token
+        return ""
+
+
+def mcp_login_refusal_message(kind: str, url: str) -> str:
+    """The refusal sentence for a GitHub-hosted MCP server login of ``kind``."""
+    host = ""
+    try:
+        host = urlsplit(str(url or "")).hostname or ""
+    except ValueError:
+        host = ""
+    host = host or "a GitHub host"
+    reason_kind = kind if kind in ("not_limited", "rejected", "unverified") else "unverified"
+    return _token_reason(reason_kind, f"the GitHub MCP server login for {host}")
+
+
+def check_github_mcp_login(
+    url: str,
+    root: Path | None = None,
+    *,
+    minter: "GithubMinter | None" = None,
+    check: Callable[..., str] | None = None,
+) -> str:
+    """Confirm the MCP login behind a GitHub-hosted server is a limited token.
+
+    Raises :class:`GithubTokenError` when the token is not a limited one, its
+    kind cannot be confirmed, or it cannot be read at all (fail closed).
+    """
+    token = mcp_login_token(url, root)
+    if not token:
+        raise GithubTokenError("unverified", mcp_login_refusal_message("unverified", url))
+    try:
+        return check_limited_token_remembered(token, root=root, minter=minter, check=check)
+    except GithubTokenError as exc:
+        raise GithubTokenError(exc.kind, mcp_login_refusal_message(exc.kind, url)) from exc
+
+
+def app_key_refusal() -> tuple[str, str]:
+    """``(code, why)`` the GitHub App key is never shared or copied to another device."""
+    return CODE_APP_NOT_SHAREABLE, _github_text(_github_strings.app_key_stays())
 
 
 def _token_check_path(root: Path | None) -> Path:
@@ -1839,12 +2071,13 @@ def not_lent_reason(source: str, root: Path | None = None) -> str:
     return _token_reason(result) if result in ("not_limited", "rejected") else ""
 
 
-def limited_token_step(source: str) -> str:
+def limited_token_step(source: str, *, name: str = TOKEN_SECRET_NAME) -> str:
     """The one step that makes this device able to lend, for what it has now."""
     if source == SOURCE_TOKEN:
-        return _github_text(
-            _github_strings.step_replace(url=limited_token_url(), command=REPLACE_TOKEN_COMMAND)
+        command = (
+            REPLACE_TOKEN_COMMAND if name == TOKEN_SECRET_NAME else f"lop secret update {name}"
         )
+        return _github_text(_github_strings.step_replace(url=limited_token_url(), command=command))
     return _github_text(
         _github_strings.step_create(url=limited_token_url(), command=SAVE_TOKEN_COMMAND)
     )

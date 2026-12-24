@@ -1245,6 +1245,10 @@ def grant_key_set(
             # order. A concurrent newer deny still wins at the owner serve guard;
             # finite projection writes cannot erase that authority/tombstone.
             consent.check_borrow(document.network_id, self_device, device, key, {}, config)
+            refused_code, _why = offers_mod.share_refusal(key, config)
+            if refused_code:
+                skipped.append({"key": key, "reason": refused_code})
+                continue
             if not offers_mod.credential_here(key, config):
                 skipped.append({"key": key, "reason": "no_local_credential"})
                 continue

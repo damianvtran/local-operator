@@ -256,14 +256,16 @@ class GithubSource:
                 if self._future is future:
                     self._future = None
 
-    def confirm(self, token: str, *, minter: Any = None) -> str:
+    def confirm(self, token: str, *, minter: Any = None, scope: str = "") -> str:
         """:func:`github.check_limited_token` within :data:`CHECK_TIMEOUT_S`. Blocking.
 
         Callers asking about the same token meanwhile, lend or copy, wait for the same
         answer. A call past the limit is left to finish on its own thread and not
         repeated beside itself; until it does, every caller is refused at once.
+        ``scope`` isolates the same token bytes under different config roots for
+        the process-wide helper below; a broker's own source leaves it empty.
         """
-        digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        digest = hashlib.sha256(f"{scope}\0{token}".encode("utf-8")).hexdigest()
         with self._lock:
             if self._closed:
                 raise github.token_error("unverified")
@@ -345,3 +347,30 @@ class GithubSource:
         for thread in threads:
             if thread is not None:
                 thread.join(max(0.0, ends - time.monotonic()))
+
+
+_SHARED_SOURCE: GithubSource | None = None
+_SHARED_SOURCE_LOCK = threading.Lock()
+
+
+def confirm_shared(token: str, *, root: Any = None, minter: Any = None) -> str:
+    """One process-wide :meth:`GithubSource.confirm`, bounded and per-token shared.
+
+    For surfaces with no broker (the pairing offer build, the share verb, a
+    GitHub-hosted MCP server's serve check): the same 3-second wait, the same
+    sharing of concurrent asks, and a per-root scope so one test root never
+    borrows another root's answer.
+    """
+    global _SHARED_SOURCE
+    with _SHARED_SOURCE_LOCK:
+        if _SHARED_SOURCE is None:
+            _SHARED_SOURCE = GithubSource()
+        source = _SHARED_SOURCE
+    return source.confirm(token, minter=minter, scope=str(root or ""))
+
+
+def reset_shared_checks() -> None:
+    """Forget the process-wide checker's state (tests that switch fake GitHub)."""
+    with _SHARED_SOURCE_LOCK:
+        if _SHARED_SOURCE is not None:
+            _SHARED_SOURCE.invalidate()

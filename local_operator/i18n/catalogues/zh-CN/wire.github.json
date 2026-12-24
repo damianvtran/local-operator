@@ -92,5 +92,6 @@
   "wire.github.ready_lends": "已出借给你其他设备的GitHub访问权限：{label}",
   "wire.github.ready_borrows": "从{owner}借用的GitHub访问权限：{label}",
   "wire.github.label_with_expiry": "{label}，{expiry}",
-  "wire.github.reason_with_expiry": "{reason}（{expiry}）"
+  "wire.github.reason_with_expiry": "{reason}（{expiry}）",
+  "wire.github.app_key_stays": "GitHub App密钥保留在此设备上，绝不会共享或复制到其他设备。如需向其他设备出借GitHub访问权限，请改为共享GitHub凭据：lop network credential share github --with <device>。"
 }

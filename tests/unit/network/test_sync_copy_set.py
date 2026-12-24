@@ -1529,14 +1529,15 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "device-local store files beside ``sessions/``, never session entries",
     ),
     "local_operator/network/credentials/github.py": (
-        9,
+        10,
         "``SELF_REVOKE_BELT_THREAD_NAME`` and ``REVOKE_NOW_THREAD_NAME``: thread names, "
         "not sync paths — the names the revoke belt and revoke-now worker threads run "
         "under so an overrun teardown names them; identifiers, never a file anywhere. "
-        "``APP_SECRET_NAME`` and ``TOKEN_SECRET_NAME``: the secret-store NAMES the "
-        "owner's ladder arms live under (the GitHub App key; the GITHUB_TOKEN-class "
-        "token) — the identifier-not-a-path case this file's docstring names (the "
-        "reply-channel/action-tool precedent), never a file in a session directory. "
+        "``APP_SECRET_NAME``, ``TOKEN_SECRET_NAME`` and ``MCP_TOKEN_SECRET_NAME``: the "
+        "secret-store NAMES the owner's ladder arms and the desktop GitHub integration "
+        "token live under (the GitHub App key; the GITHUB_TOKEN-class token; "
+        "GITHUB_MCP_TOKEN) — the identifier-not-a-path case this file's docstring names "
+        "(the reply-channel/action-tool precedent), never a file in a session directory. "
         "``ENUMERATION_CACHE_NAME`` (``github-pushable.json``): the OWNER's cache of "
         "the repos its own GitHub login can push to, at ``<config>/network/`` "
         "(``network_root``), keyed by token hash and login hint — DEVICE-LOCAL and "

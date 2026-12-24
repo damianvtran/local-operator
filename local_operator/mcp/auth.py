@@ -1477,6 +1477,23 @@ class McpTokenStorage:
         data = row.data
         return dict(data) if isinstance(data, dict) else None
 
+    def stored_access_token(self) -> str:
+        """The stored access token for this server, or ``""`` (sync, never raises).
+
+        The one synchronous read for callers outside the SDK's async token methods
+        (the mesh offer builder and the share verb): the value is a bearer, so it
+        never becomes a field of any evidence record and only the limited-token
+        check may send it onward.
+        """
+        try:
+            creds = self._read()
+        except Exception:  # noqa: BLE001 — an unreadable row is no token
+            return ""
+        tokens = creds.get("tokens") if isinstance(creds, dict) else None
+        if not isinstance(tokens, dict):
+            return ""
+        return str(tokens.get("access_token") or "")
+
     def _row_was_removed(self) -> bool:
         """Whether this server's credential row is DEFINITIVELY gone (a logout).
 

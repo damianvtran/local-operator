@@ -92,5 +92,6 @@
   "wire.github.ready_lends": "आपके दूसरे डिवाइसों को उधार दी गई GitHub पहुँच: {label}",
   "wire.github.ready_borrows": "{owner} से उधार ली गई GitHub पहुँच: {label}",
   "wire.github.label_with_expiry": "{label}, {expiry}",
-  "wire.github.reason_with_expiry": "{reason} ({expiry})"
+  "wire.github.reason_with_expiry": "{reason} ({expiry})",
+  "wire.github.app_key_stays": "GitHub App की कुंजी इसी डिवाइस पर रहती है और कभी किसी दूसरे डिवाइस के साथ साझा या कॉपी नहीं की जाती। किसी दूसरे डिवाइस को GitHub पहुँच उधार देने के लिए, इसके बजाय GitHub क्रेडेंशियल साझा करें: lop network credential share github --with <device>।"
 }

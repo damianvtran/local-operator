@@ -597,8 +597,8 @@
       ],
       "references": {
         "network/cli.py": 33,
-        "network/credentials/github.py": 46,
-        "network/credentials/messages.py": 9,
+        "network/credentials/github.py": 47,
+        "network/credentials/messages.py": 10,
         "network/readiness.py": 15
       }
     },

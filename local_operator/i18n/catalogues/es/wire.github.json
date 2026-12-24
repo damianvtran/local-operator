@@ -92,5 +92,6 @@
   "wire.github.ready_lends": "Acceso a GitHub prestado a tus otros dispositivos: {label}",
   "wire.github.ready_borrows": "Acceso a GitHub que presta {owner}: {label}",
   "wire.github.label_with_expiry": "{label}, {expiry}",
-  "wire.github.reason_with_expiry": "{reason} ({expiry})"
+  "wire.github.reason_with_expiry": "{reason} ({expiry})",
+  "wire.github.app_key_stays": "La clave de la GitHub App se queda en este dispositivo y nunca se comparte ni se copia a otro dispositivo. Para prestar acceso a GitHub a otro dispositivo, comparte en su lugar la credencial de GitHub: lop network credential share github --with <device>."
 }

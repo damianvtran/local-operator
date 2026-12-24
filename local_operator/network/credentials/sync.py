@@ -433,15 +433,18 @@ def _token_ruled_out(key: str, meta: Mapping[str, Any], root: Path | None) -> st
     """Why this secret is known not to be copyable, without a call; ``""`` otherwise.
 
     For every secret, whether a GitHub OAuth token (what a ``gh`` login holds) is in it, or
-    could not be ruled out; for the GitHub token's row also :func:`github.copy_ruled_out`.
+    could not be ruled out; for a token-limited store secret also :func:`github.copy_ruled_out`,
+    and the GitHub App key is never copyable at all.
     """
     from local_operator.network.credentials import github as github_mod
 
     if not is_secret_key(key):
         return ""
+    if github_mod.is_app_secret_key(key):
+        return github_mod.CODE_APP_NOT_SHAREABLE
     if _oauth_scan(meta):
         return "not_limited"
-    if not github_mod.is_token_secret_key(key):
+    if not github_mod.is_limited_token_secret_key(key):
         return ""
     return github_mod.copy_ruled_out(key, _copied_token(meta), root)
 
@@ -1850,6 +1853,12 @@ class SyncEngine:
         The store object is opened per read and closed in ``finally``: the
         syncer thread is long-lived and must not leak a SQLite handle per tick.
         """
+        from local_operator.network.credentials import github as github_mod
+
+        if github_mod.is_app_secret_key(key):
+            # The GitHub App key stays on this device: never announced, and an
+            # earlier copy is owed a wipe on the next pass.
+            return None
         try:
             store = self._store()
         except Exception:  # noqa: BLE001 — an unopenable store holds nothing
@@ -2287,6 +2296,10 @@ class SyncEngine:
         entry = document.entry(key)
         if entry is None or str(entry.owner_device) != owner:
             return "refused:not_a_holder"
+        from local_operator.network.credentials import github as github_mod
+
+        if github_mod.is_app_secret_key(key):
+            return f"refused:{github_mod.CODE_APP_NOT_SHAREABLE}"
         if (
             isinstance(detail, dict)
             and str(detail.get("kind") or "") == "in_sync"
@@ -2492,6 +2505,10 @@ class SyncEngine:
         try:
             name = secret_name_from_key(key)
         except ValueError:
+            return None
+        from local_operator.network.credentials import github as github_mod
+
+        if github_mod.is_app_secret_key(key):
             return None
         if str(value.get("name") or "") != name:
             # The payload must name the key it claims to be: defence in depth
@@ -3029,8 +3046,12 @@ def owner_copy(broker: Any, link: Any, frame: Mapping[str, Any]) -> dict[str, An
     # the value it reads is then compared with the one checked.
     from local_operator.network.credentials import github as github_mod
 
+    if github_mod.is_app_secret_key(key):
+        code, why = github_mod.app_key_refusal()
+        return broker._refuse(link, key, key, by, code, why)
+
     checked_token: bytes | None = None
-    if github_mod.is_token_secret_key(key) and not _holds_allowed_token(
+    if github_mod.is_limited_token_secret_key(key) and not _holds_allowed_token(
         broker, key, entry, held_digest
     ):
         try:
@@ -3042,8 +3063,16 @@ def owner_copy(broker: Any, link: Any, frame: Mapping[str, Any]) -> dict[str, An
             )
         except github_mod.GithubTokenError as exc:
             if exc.kind != "absent":  # an absent one is the ``no_value`` answer below
+                step = github_mod.limited_token_step(
+                    github_mod.SOURCE_TOKEN, name=secret_name_from_key(key)
+                )
                 return broker._refuse(
-                    link, key, key, by, github_mod.token_refusal_code(exc.kind), str(exc)
+                    link,
+                    key,
+                    key,
+                    by,
+                    github_mod.token_refusal_code(exc.kind),
+                    f"{exc} {step}",
                 )
     # Copy is also an owner serve. Keep the current deny check and local
     # extraction under the same bounded consent lock; no rotating OAuth enters
@@ -3075,7 +3104,7 @@ def owner_copy(broker: Any, link: Any, frame: Mapping[str, Any]) -> dict[str, An
                 return broker._refuse(link, key, key, by, code, why)
             digest = str(meta.get("digest") or "")
             if (
-                github_mod.is_token_secret_key(key)
+                github_mod.is_limited_token_secret_key(key)
                 and _copied_token(meta).strip() != checked_token
                 and not (held_digest and held_digest == digest)
             ):
