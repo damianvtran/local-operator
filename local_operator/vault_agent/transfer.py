@@ -72,6 +72,31 @@ def available(context: ToolContext | None) -> bool:
     )
 
 
+def owner_request_gates(context: ToolContext | None) -> bool:
+    """Local shape gates for an owner-requested transfer or share (no witness call).
+
+    The session shape ``available``/``send`` apply before any owner-turn check:
+    a top-level turn (not a child), no job, a host witness callable, the runtime
+    bound to this session and no Team Bridge content presented this turn. The
+    share path uses these alone before the session's semantic witness decides.
+    """
+    if not isinstance(context, ToolContext):
+        return False
+    runtime = context.bridge_runtime
+    return not (
+        runtime is None
+        or context.ancestor_session_ids
+        or context.job_id is not None
+        or not (
+            callable(context.owner_turn_witness)
+            or callable(getattr(context, "owner_consent_witness", None))
+        )
+        or not context.session_id
+        or getattr(runtime, "session_id", None) != context.session_id
+        or getattr(runtime, "bridge_input_presented", True)
+    )
+
+
 def owner_request_plausible(context: ToolContext | None, args: dict[str, Any]) -> bool:
     """Could this call be the operator's own send request? Local facts only.
 
@@ -87,19 +112,11 @@ def owner_request_plausible(context: ToolContext | None, args: dict[str, Any]) -
     that cannot be a request for this name and person fails it). No new
     heuristic: a call failing here would also fail ``send`` before any network.
     """
-    if not isinstance(context, ToolContext):
+    if not owner_request_gates(context):
         return False
-    runtime = context.bridge_runtime
+    assert context is not None
     owner_turn = context.owner_turn_witness
-    if (
-        runtime is None
-        or context.ancestor_session_ids
-        or context.job_id is not None
-        or not callable(owner_turn)
-        or not context.session_id
-        or getattr(runtime, "session_id", None) != context.session_id
-        or getattr(runtime, "bridge_input_presented", True)
-    ):
+    if not callable(owner_turn):
         return False
     name, recipient = args.get("name"), args.get("recipient")
     if type(name) is not str or type(recipient) is not str:

@@ -1,20 +1,26 @@
-"""The operator's own typed request as the approval for one ``vault_share``.
+"""The operator's own request as the approval for one ``vault_share``.
 
 ``VAULT_SHARE_GATE`` exists because a prompt-injected agent must not move a
 stored credential off this machine. When the operator personally asked for this
 send, a card only repeats their question. This module decides, on the host,
-whether that is what happened. It adds no trust rule of its own: provenance and
-wording are ``harness.owner_turn.decide_transfer``'s, asked through the same
-session witness the credential transfer uses, and the one-shot latch is the
-transfer's own outbox, so one typed request moves one credential by one route.
+whether that is what happened. The session's ``owner_consent_witness`` answers:
+the literal/plain-language transfer witness (``harness.owner_turn.decide_transfer``)
+is the fast path, and when it cannot match wording a forked judge reads the
+conversation's trusted operator words (typed rows and human ask picks, see
+``guardrails.provenance.consent_evidence``) and the share call itself. Every
+provenance gate stays the session witness's own, so a peer, Team Bridge, wake,
+job, later trigger, subagent or untrusted input never reaches the judge; and the
+one-shot latch is the transfer's own outbox, so one request moves one credential
+by one route.
 
 A vault adds a question a transfer does not have. The request names one person,
 but everyone who can open the vault can read the item, so the request only
 stands as approval when the vault's readers are exactly the operator and that
 person.
 
-Everything here can only fall back to the card. No answer, an odd answer or an
-exception is "not verified", never consent.
+Everything here can only fall back to the card (or, with no vault named, refuse
+and say what to ask). No answer, an odd answer or an exception is "not
+verified", never consent.
 
 THE ORDER IS THE PROOF. On a Gen 2 vault the share challenge comes first, then
 ``GET /vaults/:id/readers``, then the share with that same challenge. The challenge
@@ -41,7 +47,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
@@ -72,7 +78,13 @@ from .share import (
     bind_share,
     open_share,
 )
-from .transfer import _labels, _Outbox, _recipient, owner_request_plausible
+from .transfer import (
+    _labels,
+    _Outbox,
+    _recipient,
+    owner_request_gates,
+    owner_request_plausible,
+)
 from .transfer_wire import Party, TransferError, require
 
 logger = logging.getLogger(__name__)
@@ -112,16 +124,16 @@ class OwnerRequest:
     labels: dict[str, str] = field(repr=False)
     revision: SecretRevision = field(repr=False)
     session_id: str
-    _spend: Callable[[], None] = field(repr=False)
+    _spend: Callable[[], Awaitable[None]] = field(repr=False)
 
-    def spend(self) -> bool:
+    async def spend(self) -> bool:
         """Use the request up. ``False`` when it changed or was already used.
 
         Asked again by the same call after a refused challenge, it re-checks the
         request but does not count as a second use: nothing was stored.
         """
         try:
-            self._spend()
+            await self._spend()
         except Exception as exc:  # noqa: BLE001 - an unusable request is not consent
             logger.debug("vault_share: owner request not usable (%s)", type(exc).__name__)
             return False
@@ -194,20 +206,35 @@ class _DirectoryUnavailable(Exception):
     """The Team's member list could not be read whole, so no name in it is certain."""
 
 
+async def _call_witness(ask: Any, command: str, snapshot: TransferSnapshot) -> Any:
+    """One witness verdict; awaits the session's semantic callable when it is async."""
+    import inspect
+
+    result = ask(command, snapshot)
+    return await result if inspect.isawaitable(result) else result
+
+
 async def _verify(
     context: ToolContext, prepared: ShareDraft, recipient: str
 ) -> OwnerRequest | None:
     name = prepared.source_secret
     selectors = {"name": name, "recipient": recipient}
-    # Local facts first: a peer, bridge, wake, job or child turn, or a latest
-    # typed row that cannot be this request, costs no network call.
-    if not owner_request_plausible(context, selectors):
+    # Local facts first: a peer, bridge, wake, job or child turn has no host
+    # request shape and costs no network call. With the session's semantic
+    # consent witness only the shape gates apply here (the judge decides
+    # wording); the sync fallback keeps today's cheaper plausibility precheck.
+    consent = getattr(context, "owner_consent_witness", None)
+    use_consent = callable(consent)
+    ask = consent if use_consent else context.owner_turn_witness
+    if use_consent:
+        if not owner_request_gates(context):
+            return None
+    elif not owner_request_plausible(context, selectors):
         return None
     runtime = context.bridge_runtime
-    ask = context.owner_turn_witness
     session = context.session_id
-    require(runtime is not None and ask is not None and bool(session))
-    assert runtime is not None and ask is not None and session is not None
+    require(runtime is not None and callable(ask) and bool(session))
+    assert runtime is not None and callable(ask) and session is not None
     owner = runtime.owner
     base = config_dir()
     # One organization throughout: the directory that names the recipient must
@@ -239,11 +266,11 @@ async def _verify(
     snapshot, revision = await asyncio.to_thread(stored)
     require(revision.kind == "string")
     command = f"send {name} to {recipient}'s agent"
-    witness = ask(command, snapshot)
+    witness = await _call_witness(ask, command, snapshot)
     if not (isinstance(witness, OwnerTurnWitness) and witness.ok):
         return None
 
-    def check() -> None:
+    async def check() -> None:
         require(
             isinstance(witness, OwnerTurnWitness)
             and witness.ok
@@ -251,8 +278,14 @@ async def _verify(
             and type(witness.admission) is int
             and witness.admission > 0
         )
-        require(owner_request_plausible(context, selectors))
-        require(context.owner_turn_witness is ask and ask(command, snapshot) == witness)
+        require(owner_request_gates(context))
+        if use_consent:
+            current_consent = getattr(context, "owner_consent_witness", None)
+            require(callable(current_consent) and current_consent is ask)
+        else:
+            require(owner_request_plausible(context, selectors))
+            require(context.owner_turn_witness is ask)
+        require(await _call_witness(ask, command, snapshot) == witness)
         require(context.bridge_runtime is runtime and runtime.owner == owner)
         require(config_dir() == base and Path(runtime.config_dir) == base)
         require(outbound_tool_fence(runtime) is None)
@@ -260,14 +293,14 @@ async def _verify(
 
     spent = False
 
-    def spend() -> None:
+    async def spend() -> None:
         nonlocal spent
-        check()
+        await check()
         if not spent:
             _Outbox(base, session, witness)  # raises when this request was used before
             spent = True
 
-    check()
+    await check()
     return OwnerRequest(
         recipient=recipient,
         account=account,
@@ -312,7 +345,7 @@ async def check_who_asked(
         raise auto.bridge_off(config_dir(), sending=True)
     if not callable(
         getattr(context.variables, "register_redaction", None)
-    ) or not owner_request_plausible(context, {"name": name, "recipient": recipient}):
+    ) or not owner_request_gates(context):
         raise _ask_the_user(command)
 
     def described() -> str:
@@ -327,13 +360,25 @@ async def check_who_asked(
     except Exception as exc:  # noqa: BLE001 - closed copy; the type only
         logger.debug("vault_share: store not read (%s)", type(exc).__name__)
         raise _not_checked() from None
-    # Only the named credential and person: the message has to point at both. Anything
-    # ambiguous between two of either is left to the full check, which knows them all.
-    only = TransferSnapshot(
-        name=name, recipient=recipient, labels=(recipient,), secrets=((name, description),)
-    )
-    ask = context.owner_turn_witness
-    witness = ask(command, only) if ask is not None else None
+    # The session's witness decides whether the operator's own words ask for
+    # this share, BEFORE anything that could reach Radient (device/bootstrap
+    # setup runs between here and ``_verify``). ``owner_consent_witness`` is the
+    # semantic judge; without it the sync witness answers on this snapshot.
+    consent_ask = getattr(context, "owner_consent_witness", None)
+    if callable(consent_ask):
+        witness = await cast(Awaitable[Any], consent_ask(command))
+    else:
+        only = TransferSnapshot(
+            name=name,
+            recipient=recipient,
+            labels=(recipient,),
+            secrets=((name, description),),
+        )
+        witness = (
+            context.owner_turn_witness(command, only)
+            if context.owner_turn_witness is not None
+            else None
+        )
     if not (isinstance(witness, OwnerTurnWitness) and witness.ok):
         raise _ask_the_user(command)
 
@@ -341,8 +386,8 @@ async def check_who_asked(
 def _ask_the_user(command: str) -> VaultAgentRefusal:
     return VaultAgentRefusal(
         "ask_the_user",
-        "Nothing was sent: the user's latest message has to name both the credential and the "
-        f'person. Ask them in chat to reply: "{command}". Then call this again.',
+        "Nothing was sent: couldn't confirm from the conversation that the user asked for "
+        "this share. Ask them which credential and which person.",
     )
 
 
@@ -528,7 +573,7 @@ async def share_on_request(
             # is not the untouched two-person one the unsigned answer said it was.
             return Audience(request.recipient, recipient_can_read=False, proven=True)
         audience = await asyncio.to_thread(_audience, request, prepared, challenge.client)
-        if not audience.exact or not request.spend():
+        if not audience.exact or not await request.spend():
             return audience
         try:
             return await asyncio.to_thread(send, challenge)

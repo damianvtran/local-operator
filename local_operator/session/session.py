@@ -6382,10 +6382,23 @@ class Session:
         # accepting a newer typed input revokes the older command immediately,
         # but only consumption of the exact admitted row can grant authority.
         self._owner_turn_admission = 0
-        self._owner_turn_admitted_input: weakref.ReferenceType[Message] | None = None
+        self._owner_turn_admitted_input: weakref.ReferenceType[AgentMessage] | None = None
+        #: ``(row id, admission)`` of the last admitted ask answer. An ask row
+        #: may be replaced by the queue's refreshed copy before consumption,
+        #: so its admission also matches by row id (never a typed prompt's).
+        self._owner_turn_admitted_ask: tuple[str, int] | None = None
         self._run_owner_turn_admission: int | None = None
         self._run_owner_consent = False
         self._run_untrusted_input = False
+        #: Untrusted input that is NOT a person's answer to an ask (``ask_answer_is_person``
+        #: excludes ask rows from this split flag). Existing consumers keep reading
+        #: ``_run_untrusted_input``; the semantic share-consent judge reads this one.
+        self._run_untrusted_other_input = False
+        #: ``(row id, ask id)`` for each PERSON's ask answer consumed in this run.
+        self._run_owner_ask_ids: list[tuple[str, str]] = []
+        #: Per-run cache of semantic share-consent verdicts, keyed by
+        #: ``(required_text, admission, evidence digest)``. Never persisted.
+        self._run_consent_judgement: dict[tuple[Any, ...], Any] = {}
         #: This run read content from an external (Crossing) channel (either a
         #: ``bridge`` tool result carrying ``external_read_taint: True`` or an
         #: external ``team_bridge_message`` card). Blocks mutating Crossing ops
@@ -18248,6 +18261,9 @@ class Session:
         """
         if not messages or self._disposed:
             return
+        for message in messages:
+            if ask_answer_is_person(message):
+                self._admit_owner_turn_input(message)
         if any(self._user_answered_card(message) for message in messages):
             # Answering a card is the user acting, like a typed message, so a goal
             # they stopped may go on from here. A decline, a dismissal and a
@@ -24371,17 +24387,38 @@ class Session:
         return True
 
     def _admit_owner_turn_input(
-        self, message: Message, *, input_surface: str | None = None
+        self, message: AgentMessage, *, input_surface: str | None = None
     ) -> None:
-        """Track typed prompt/steer acceptance without licensing a pending row."""
-        if _profile_input_class(message) == "owner":
-            # Prompt and steer admission run synchronously on the session loop.
-            # Use row identity, not a producer-chosen id. A weak reference
-            # neither retains discarded input nor rolls back its watermark.
-            self._owner_turn_admission += 1
-            self._owner_turn_admitted_input = weakref.ref(message)
+        """Track typed prompt/steer/ask-answer acceptance without licensing a pending row."""
+        owner = _profile_input_class(message) == "owner"
+        ask_answer = not owner and ask_answer_is_person(message)
+        if not (owner or ask_answer):
+            return
+        # Prompt and steer admission run synchronously on the session loop.
+        # Use row identity, not a producer-chosen id. A weak reference
+        # neither retains discarded input nor rolls back its watermark.
+        self._owner_turn_admission += 1
+        self._owner_turn_admitted_input = weakref.ref(message)
+        if ask_answer:
+            # An ask answer is a local human act only when the ask store
+            # proves a kept pick on an admissible local surface (never
+            # remote/chat, a decline or a missing answer).
+            from local_operator.guardrails.provenance import operator_ask_pick
+
+            details = getattr(message, "details", None)
+            ask_id = str(details.get("ask_id") or "") if isinstance(details, Mapping) else ""
+            row_id = str(getattr(message, "id", "") or "")
+            self._owner_turn_admitted_ask = (row_id, self._owner_turn_admission) if row_id else None
+            pick = (
+                operator_ask_pick(self._session_id, ask_id, state_root=self._config_dir)
+                if ask_id
+                else None
+            )
+            self._owner_turn_from_local_ui = pick is not None
+        else:
             # Only an explicit, connection-derived local surface counts here.
             # Headless argv also defaults to "tui" for notification routing.
+            self._owner_turn_admitted_ask = None
             self._owner_turn_from_local_ui = input_surface in ("tui", "desktop")
 
     def _has_external_read_taint(self) -> bool:
@@ -24417,30 +24454,15 @@ class Session:
         ):
             return owner_turn.OwnerTurnWitness(False, reason=owner_turn.REASON_NOT_NAMED)
         try:
-            from local_operator.guardrails.provenance import session_lineage
-
             if is_transfer:
-                # No second card for an exact transfer command. The default
-                # notification surface (including headless argv) is NOT evidence
-                # of a local person, nor is an old row in another run.
-                if (
-                    not self._owner_turn_from_local_ui
-                    or not self._run_control_input
-                    or not self._has_local_foreground_approval_input()
-                    or self._job_id is not None
-                    or self._confinement_root is not None
-                    or self._shell_write_root is not None
-                ):
+                host_ok, operator_opened = self._owner_transfer_host()
+                if not host_ok:
                     return owner_turn.OwnerTurnWitness(
                         False, reason=owner_turn.REASON_NOT_OWNER_HOST
                     )
-                _, operator_opened = session_lineage(
-                    self._session_id,
-                    self._ancestor_session_ids(),
-                    state_root=self._config_dir,
-                    strict=True,
-                )
             else:
+                from local_operator.guardrails.provenance import session_lineage
+
                 _, operator_opened = session_lineage(self._session_id)
         except Exception:  # noqa: BLE001 -- unknown lineage is not operator-opened
             logger.debug("owner_turn_witness: lineage unreadable", exc_info=True)
@@ -24466,6 +24488,191 @@ class Session:
         if admission is None or admission != self._owner_turn_admission:
             return owner_turn.OwnerTurnWitness(False, reason=owner_turn.REASON_SUPERSEDED)
         return owner_turn.OwnerTurnWitness(True, entry_id=verdict.entry_id, admission=admission)
+
+    def _foreground_run_ok(self, *, person_input: bool, untrusted: bool) -> bool:
+        """Whether the approval run origin is this live, locally driven turn.
+
+        ``person_input`` and ``untrusted`` are the caller's own evidence flags,
+        so ``_has_local_foreground_approval_input`` (typed prompts only) and
+        ``owner_consent_witness`` (which also counts a local ask pick and the
+        split untrusted flag) share this ONE origin/taint/wake check.
+        """
+        origin = _APPROVAL_RUN.get()
+        if origin is None or origin[0] is not self:
+            return False
+        if origin[1] is None:
+            return True  # local input expansion, before a run has been admitted
+        # The pipeline resets these facts per run and updates them as inputs
+        # are consumed. The persisted surface/last driver intentionally survives
+        # across wakes; it cannot establish that THIS work is foreground.
+        return (
+            self._turn_task is not None
+            and origin[1] == self._attention_run_token
+            and person_input
+            and not untrusted
+            and not self._has_external_read_taint()
+            and self._run_triggers.isdisjoint(
+                (WAKE_PROMPT_MESSAGE_TYPE, MONITOR_PROMPT_MESSAGE_TYPE)
+            )
+        )
+
+    def _has_local_foreground_approval_input(self) -> bool:
+        """Whether this decision belongs to a live, locally driven run."""
+        return self._foreground_run_ok(
+            person_input=bool(self._run_owner_texts or self._run_owner_consent),
+            untrusted=self._run_untrusted_input,
+        )
+
+    def _owner_share_shape_ok(self, *, foreground: bool) -> bool:
+        """Local-UI, control-input, foreground and pinned-root gates.
+
+        Shared by ``owner_turn_witness``'s transfer branch and
+        ``owner_consent_witness`` so the two card-free paths cannot drift.
+        """
+        return (
+            self._owner_turn_from_local_ui
+            and self._run_control_input
+            and foreground
+            and self._job_id is None
+            and self._confinement_root is None
+            and self._shell_write_root is None
+        )
+
+    def _owner_transfer_foreground(self) -> bool:
+        """Foreground rule for a card-free transfer/share: typed rows and local ask picks."""
+        return self._foreground_run_ok(
+            person_input=bool(
+                self._run_owner_texts or self._run_owner_consent or self._run_owner_ask_ids
+            ),
+            untrusted=self._run_untrusted_other_input,
+        )
+
+    def _owner_transfer_host(self) -> tuple[bool, bool]:
+        """``(host_ok, operator_opened)`` for ``owner_turn_witness``'s transfer path.
+
+        The gate set is the one ``owner_consent_witness`` reuses: no second card
+        for a transfer or share, so the same local UI, control input, foreground
+        approval, pinned-root and strict lineage checks apply to both.
+        """
+        if not self._owner_share_shape_ok(foreground=self._owner_transfer_foreground()):
+            return False, False
+        try:
+            from local_operator.guardrails.provenance import session_lineage
+
+            _, operator_opened = session_lineage(
+                self._session_id,
+                self._ancestor_session_ids(),
+                state_root=self._config_dir,
+                strict=True,
+            )
+        except Exception:  # noqa: BLE001 -- unknown lineage is not operator-opened
+            logger.debug("owner_turn_witness: lineage unreadable", exc_info=True)
+            return True, False
+        return True, operator_opened
+
+    async def owner_consent_witness(self, required_text: str, transfer: Any = None) -> Any:
+        """Host-only: did the operator ask for this credential share, judged semantically?
+
+        ``owner_turn_witness`` answers first and stays the fast path (exact
+        command, then the snapshot-bound plain-language binding; no model call
+        when it succeeds or when its reason is terminal). Only when its refusal
+        is purely about wording/absence does a forked judge read the
+        conversation's trusted operator words (typed rows and ask picks, see
+        ``guardrails.provenance.consent_evidence``) and the share call itself.
+        Every provenance gate is the transfer witness's own set; every failure
+        (no evidence, no judge, timeout, error, off-contract reply) refuses.
+        The verdict is cached per run so a re-check inside one call is cheap.
+        """
+        from local_operator.guardrails.judge import (
+            CONSENT_JUDGE_TIMEOUT_S,
+            CONSENT_SYSTEM_PROMPT,
+            JudgeBrief,
+            run_judge,
+        )
+        from local_operator.guardrails.provenance import consent_evidence
+        from local_operator.harness import owner_turn
+
+        verdict = self.owner_turn_witness(required_text, transfer)
+        if isinstance(verdict, owner_turn.OwnerTurnWitness) and verdict.ok:
+            return verdict
+        reason = getattr(verdict, "reason", "")
+        if reason not in (
+            owner_turn.REASON_NOT_NAMED,
+            owner_turn.REASON_PLAIN_UNVERIFIED,
+            owner_turn.REASON_NO_OWNER_TURN,
+            owner_turn.REASON_UNTRUSTED_INPUT,
+        ):
+            return verdict
+        requested = owner_turn.transfer_command(required_text)
+        if requested is None:
+            return owner_turn.OwnerTurnWitness(False, reason=owner_turn.REASON_NOT_NAMED)
+        host_ok, operator_opened = self._owner_transfer_host()
+        if not host_ok:
+            return owner_turn.OwnerTurnWitness(False, reason=owner_turn.REASON_NOT_OWNER_HOST)
+        if not operator_opened:
+            return owner_turn.OwnerTurnWitness(False, reason=owner_turn.REASON_AGENT_OPENED)
+        if self._run_last_trigger != TRIGGER_TYPED:
+            return owner_turn.OwnerTurnWitness(False, reason=owner_turn.REASON_LATER_TRIGGER)
+        if self._run_untrusted_other_input:
+            return owner_turn.OwnerTurnWitness(False, reason=owner_turn.REASON_UNTRUSTED_INPUT)
+        if self._has_external_read_taint():
+            return owner_turn.OwnerTurnWitness(False, reason=owner_turn.REASON_EXTERNAL_READ_TAINT)
+        runtime = getattr(self, "bridge_runtime", None)
+        if (
+            runtime is None
+            or getattr(runtime, "session_id", None) != self._session_id
+            or getattr(runtime, "bridge_input_presented", True)
+        ):
+            return owner_turn.OwnerTurnWitness(False, reason=owner_turn.REASON_NOT_OWNER_HOST)
+        admission = self._run_owner_turn_admission
+        if admission is None or admission != self._owner_turn_admission:
+            return owner_turn.OwnerTurnWitness(False, reason=owner_turn.REASON_SUPERSEDED)
+        try:
+            evidence = consent_evidence(
+                getattr(self._context, "messages", ()),
+                session_id=self._session_id,
+                ancestors=self._ancestor_session_ids(),
+                state_root=self._config_dir,
+            )
+        except Exception:  # noqa: BLE001 -- unreadable evidence is no evidence
+            logger.debug("owner_consent_witness: evidence unreadable", exc_info=True)
+            evidence = ()
+        if not evidence:
+            return owner_turn.OwnerTurnWitness(False, reason=owner_turn.REASON_NOT_NAMED)
+        digest = hashlib.sha256(
+            "\x1f".join(f"{label}\x1e{text}\x1e{row}" for (label, text), row in evidence).encode(
+                "utf-8", "replace"
+            )
+        ).hexdigest()
+        key = (required_text, admission, digest)
+        cached = self._run_consent_judgement.get(key)
+        if cached is not None:
+            return cached
+        _, name, recipient = requested
+        brief = JudgeBrief(
+            system=CONSENT_SYSTEM_PROMPT,
+            tool="secret",
+            call_text=f"share {name} with {recipient} (vault_share)",
+            flagged="person-directed vault share (no confirmation card)",
+            question="Did the operator ask to send this credential to this person?",
+            operator_words=tuple((label, text) for (label, text), _row in evidence),
+        )
+        judge = getattr(self, "_guard_judge_forked", None)
+        try:
+            result = await run_judge(brief, judge, timeout=CONSENT_JUDGE_TIMEOUT_S)
+            allowed = bool(getattr(result, "allowed", False))
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 -- a failed check is a refusal, never consent
+            logger.debug("owner_consent_witness: judge failed", exc_info=True)
+            allowed = False
+        decided = (
+            owner_turn.OwnerTurnWitness(True, entry_id=evidence[0][1], admission=admission)
+            if allowed
+            else owner_turn.OwnerTurnWitness(False, reason=owner_turn.REASON_NOT_NAMED)
+        )
+        self._run_consent_judgement[key] = decided
+        return decided
 
     def owner_turn_entries(self) -> tuple[tuple[str, str], ...]:
         """Host-only: ``(session id, row id)`` for each row :meth:`owner_turn_witness` would judge.
@@ -27166,6 +27373,11 @@ class Session:
         self._note_run_input_surface(message)
         if input_class == "untrusted":
             self._run_untrusted_input = True
+            # A person's ask answer is not "other" untrusted input: existing
+            # consumers read ``_run_untrusted_input`` unchanged, while the
+            # semantic share-consent judge reads this narrower flag.
+            if not ask_answer_is_person(message):
+                self._run_untrusted_other_input = True
         elif input_class == "consent":
             self._run_owner_consent = True
         self._note_profile_episode(input_class)
@@ -27213,15 +27425,38 @@ class Session:
             # harness-minted row (``attribution`` system/agent) stay refused.
             if ask_answer_is_person(message):
                 answered_id = (getattr(message, "details", None) or {}).get("ask_id")
+                row_id = str(getattr(message, "id", "") or "")
                 if isinstance(answered_id, str) and answered_id:
                     self._run_answered_ask_ids.add(answered_id)
+                    self._run_owner_ask_ids.append((row_id, answered_id))
                 self._run_direct_input = True
                 self._run_typed_user = True
+                self._run_control_input = True
                 self._run_last_trigger = TRIGGER_TYPED
                 self._run_user_text = ask_answer_text(
                     self._last_typed_user_text, getattr(message, "details", None)
                 )
                 self._advance_input_epoch()
+                pending = self._owner_turn_admitted_input
+                admitted_row = pending() if pending is not None else None
+                admitted_ask = self._owner_turn_admitted_ask
+                if (
+                    admitted_ask is not None
+                    and bool(row_id)
+                    and admitted_ask == (row_id, self._owner_turn_admission)
+                ):
+                    self._run_owner_turn_admission = self._owner_turn_admission
+                    self._owner_turn_admitted_input = None
+                    self._owner_turn_admitted_ask = None
+                elif admitted_row is message or (
+                    admitted_row is not None
+                    and bool(row_id)
+                    and str(getattr(admitted_row, "id", "") or "") == row_id
+                ):
+                    self._run_owner_turn_admission = self._owner_turn_admission
+                    self._owner_turn_admitted_input = None
+                else:
+                    self._run_owner_turn_admission = None
         else:
             # Harness-minted user-role rows (goal/judge continuations, loop
             # iterations, spooled owner chrome) carry ``harness_injected=True``
@@ -27284,27 +27519,6 @@ class Session:
                         # Draining an older row cannot advance the watermark to
                         # a newer instruction still queued, dropped or recalled.
                         self._run_owner_turn_admission = None
-
-    def _has_local_foreground_approval_input(self) -> bool:
-        """Whether this decision belongs to a live, locally driven run."""
-        origin = _APPROVAL_RUN.get()
-        if origin is None or origin[0] is not self:
-            return False
-        if origin[1] is None:
-            return True  # local input expansion, before a run has been admitted
-        # The pipeline resets these facts per run and updates them as inputs
-        # are consumed. The persisted surface/last driver intentionally survives
-        # across wakes; it cannot establish that THIS work is foreground.
-        return (
-            self._turn_task is not None
-            and origin[1] == self._attention_run_token
-            and bool(self._run_owner_texts or self._run_owner_consent)
-            and not self._run_untrusted_input
-            and not self._has_external_read_taint()
-            and self._run_triggers.isdisjoint(
-                (WAKE_PROMPT_MESSAGE_TYPE, MONITOR_PROMPT_MESSAGE_TYPE)
-            )
-        )
 
     def _turn_is_user_directed(self) -> bool:
         """Whether a person's own message drives this run (body-exclusion gate).
@@ -30993,6 +31207,9 @@ class Session:
         self._workstream_profile_run = None
         self._run_owner_consent = False
         self._run_untrusted_input = False
+        self._run_untrusted_other_input = False
+        self._run_owner_ask_ids = []
+        self._run_consent_judgement = {}
         self._run_external_read_taint = False
         _bridge_rt = getattr(self, "bridge_runtime", None)
         if _bridge_rt is not None and hasattr(_bridge_rt, "run_external_read_tainted"):
@@ -34946,6 +35163,7 @@ class Session:
             # Host-held witness for ops that act AS the owner (bridge
             # channel_rename); a model argument can never supply it.
             owner_turn_witness=self.owner_turn_witness,
+            owner_consent_witness=self.owner_consent_witness,
             owner_turn_entries=self.owner_turn_entries,
             register_profile_action=self._profile_actions.register,
             ask_user=self._ask_user,
