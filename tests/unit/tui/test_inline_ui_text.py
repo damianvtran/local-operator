@@ -775,6 +775,9 @@ def test_scatter_highlight_resolves_labels_to_pairs_for_all_viewers() -> None:
     assert payload is not None
     assert payload["labels"] == base["labels"]
     assert payload["highlight"] == [[1.5, 44], [5, 78.4]]
+    # Padded names are trimmed before lookup, the way desktop matches them.
+    padded = _decode_widget({**base, "highlight": [" K3.2 Flash "]})
+    assert padded is not None and padded["highlight"] == [[1.5, 44]]
     # Pairs still work without labels, and labels never cross the wire unvalidated.
     pair_only = _decode_widget({**base, "highlight": [[5, 78.4]]})
     assert pair_only is not None and pair_only["highlight"] == [[5, 78.4]]
@@ -806,14 +809,54 @@ def test_highlight_labels_align_with_viewer_64_char_limit() -> None:
         _decode_widget({"type": "bar", "title": "T", "data": [["A", 1]], "highlight": ["x" * 65]})
         is None
     )
+    # Desktop trims an entry before the 64-unit cap: " Kimi " names "Kimi", and
+    # the payload carries the trimmed text every viewer matches against.
+    padded = _decode_widget(
+        {"type": "bar", "title": "T", "data": [["A", 1]], "highlight": [" Kimi "]}
+    )
+    assert padded is not None and padded["highlight"] == ["Kimi"]
+    # Padding does not count toward the cap: 64 units trimmed pass, 65 do not.
+    edge = _decode_widget(
+        {"type": "bar", "title": "T", "data": [["A", 1]], "highlight": [" " + "x" * 64 + " "]}
+    )
+    assert edge is not None and edge["highlight"] == ["x" * 64]
     assert (
-        _decode_widget({"type": "bar", "title": "T", "data": [["A", 1]], "highlight": [" padded "]})
+        _decode_widget(
+            {
+                "type": "bar",
+                "title": "T",
+                "data": [["A", 1]],
+                "highlight": [" " + "x" * 65 + " "],
+            }
+        )
+        is None
+    )
+    assert (
+        _decode_widget({"type": "bar", "title": "T", "data": [["A", 1]], "highlight": ["   "]})
         is None
     )
     assert (
         _decode_widget({"type": "bar", "title": "T", "data": [["A", 1]], "highlight": ["x" * 64]})
         is not None
     )
+
+
+def test_table_highlight_matches_a_numeric_first_column_like_desktop() -> None:
+    widget = _decode(
+        json.dumps(
+            {
+                "type": "table",
+                "title": "Ranks",
+                "columns": ["#", "Name"],
+                "rows": [[1, "A"], [2, "B"]],
+                "highlight": [" 1 "],
+            }
+        )
+    )
+    assert widget is not None
+    assert widget["payload"]["highlight"] == ["1"]
+    assert "| **1** | A |" in widget["terminal"]
+    assert "**2**" not in widget["terminal"]
 
 
 def test_series_line_mode_and_heatmap_and_table_highlights() -> None:

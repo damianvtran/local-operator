@@ -14,6 +14,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -23,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--repo", required=True)
     parser.add_argument("--output", required=True)
@@ -31,47 +32,29 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--scenarios", default="")
     parser.add_argument("--timeout", type=float, default=300.0)
     parser.add_argument("--repeat", type=int, default=1)
-    return parser.parse_args()
+    # One isolated case, run by a child process of the parent run below.
+    parser.add_argument("--case-file", default="", help=argparse.SUPPRESS)
+    return parser.parse_args(argv)
 
 
-ARGS = parse_args()
-REPO = Path(ARGS.repo).resolve()
-sys.path.insert(0, str(REPO))
-# An editable install elsewhere (e.g. the primary checkout) registers a meta
-# path finder that would shadow --repo; drop it so the benchmark runs the code
-# under test.
-sys.meta_path[:] = [
-    finder
-    for finder in sys.meta_path
-    if "editable" not in (repr(finder) + getattr(finder, "__module__", "")).lower()
-]
+def bootstrap(repo: str | Path, *, announce: bool = True) -> Path:
+    """Put ``repo`` first on the import path before any local_operator import."""
+    root = Path(repo).resolve()
+    sys.path.insert(0, str(root))
+    # An editable install elsewhere (e.g. the primary checkout) registers a meta
+    # path finder that would shadow --repo; drop it so the benchmark runs the
+    # code under test.
+    sys.meta_path[:] = [
+        finder
+        for finder in sys.meta_path
+        if "editable" not in (repr(finder) + getattr(finder, "__module__", "")).lower()
+    ]
+    if announce:
+        import local_operator
 
-from local_operator.guides.discovery import (  # noqa: E402
-    discover_guides,
-    guides_available,
-    make_guide_resolver,
-)
-from local_operator.harness.types import (  # noqa: E402
-    AgentTool,
-    ToolContext,
-    ToolResult,
-)
-from local_operator.model.configure import (  # noqa: E402
-    build_model_spec,
-    create_stream_fn,
-)
-from local_operator.prompts_api import build_system_blocks  # noqa: E402
-from local_operator.providers.auth_store import AuthStore  # noqa: E402
-from local_operator.session.inline_ui_text import (  # noqa: E402
-    INLINE_UI_V1,
-    project_inline_ui,
-)
-from local_operator.session.session import Session  # noqa: E402
-from local_operator.session.transcript import Transcript  # noqa: E402
-from local_operator.tools.registry import create_tools  # noqa: E402
-import local_operator  # noqa: E402
+        print(f"local_operator={local_operator.__file__}", flush=True)
+    return root
 
-print(f"local_operator={local_operator.__file__}", flush=True)
 
 DEFAULT_MODELS = [
     "kimi/k3.2-flash",
@@ -180,13 +163,53 @@ def last_assistant_text(events: list[Any]) -> tuple[str, int | None]:
     return text, version
 
 
+def _normalised(value: object) -> str:
+    return " ".join(str(value).split()).casefold()
+
+
+def names_target(item: object, target: str) -> bool:
+    """Whether ``item`` names ``target`` as a whole word run.
+
+    Substring matching read "Kimi" inside "Kimiko", and joining items into one
+    haystack let two separate highlights spell out a target neither named.
+    """
+    want = _normalised(target)
+    if not want:
+        return False
+    return re.search(rf"(?<!\w){re.escape(want)}(?!\w)", _normalised(item)) is not None
+
+
+def fence_count_of(text: str) -> int:
+    """Count the top-level ``lop-ui`` fences the projection's block grammar parses.
+
+    ``MarkdownIt().enable("table")`` is the option set
+    ``local_operator.session.inline_ui_text`` builds its block grammar with, so
+    tilde and longer backtick fences count exactly as the parser accepts them
+    and a sample inside a quote or list never counts.
+    """
+    from markdown_it import MarkdownIt
+
+    return sum(
+        1
+        for token in MarkdownIt().enable("table").parse(text)
+        if token.type == "fence"
+        and not token.level
+        and token.map is not None
+        and token.info.strip().split(maxsplit=1)[:1] == ["lop-ui"]
+    )
+
+
 def score(text: str, tool_calls: list[dict[str, Any]], spec: dict[str, Any]) -> dict[str, Any]:
+    from local_operator.session.inline_ui_text import INLINE_UI_V1, project_inline_ui
+
     projection = project_inline_ui(
         text, streaming=False, source_version=1, capabilities=frozenset({INLINE_UI_V1})
     )
     widgets = [w["payload"] for w in projection.get("inline_ui", {}).get("widgets", [])]
     types = [w.get("type") for w in widgets]
-    fence_count = text.count("```lop-ui")
+    # The parser's own block grammar decides what a fence is (tilde and longer
+    # backtick fences included); a fence the schema rejected is a dropped one.
+    fence_count = fence_count_of(text)
 
     highlight_items: list[Any] = []
     highlighted_series: list[str] = []
@@ -221,21 +244,17 @@ def score(text: str, tool_calls: list[dict[str, Any]], spec: dict[str, Any]) -> 
     target_label = spec.get("target_label")
     target_series = spec.get("target_series")
     if target_label is not None:
-        haystack = " ".join(str(item) for item in [*highlight_items, *labeled_highlights]).lower()
         # A model that charted the subject as a series names it in
         # highlightSeries instead of a category/row highlight.
-        label_ok = target_label.lower() in haystack or any(
-            target_label.lower() in str(item).lower() for item in highlighted_series
+        highlight_ok = any(
+            names_target(item, target_label)
+            for item in [*highlight_items, *labeled_highlights, *highlighted_series]
         )
-        highlight_ok = label_ok
     else:
         highlight_ok = any(
-            (target_series or "").lower() in item.lower() for item in highlighted_series
+            names_target(item, target_series or "")
+            for item in [*highlighted_series, *highlight_items]
         )
-        if not highlight_ok and target_series:
-            highlight_ok = any(
-                (target_series or "").lower() in str(item).lower() for item in highlight_items
-            )
 
     read_guide = any(
         call.get("tool") == "read" and "guide://inline-ui" in json.dumps(call.get("args", {}))
@@ -259,19 +278,37 @@ def score(text: str, tool_calls: list[dict[str, Any]], spec: dict[str, Any]) -> 
     }
 
 
-async def run_case(
-    selector: str,
-    scenario_id: str,
-    spec: dict[str, Any],
-    output: Path,
-    timeout: float,
-) -> dict[str, Any]:
+async def run_case(case: dict[str, Any]) -> dict[str, Any]:
+    """Run one (model, scenario, attempt) turn inside THIS process.
+
+    The caller owns isolation: the parent runs every case as a child process
+    whose ``LOCAL_OPERATOR_CONFIG_DIR`` points at a directory only that case
+    uses. The config dir is read from the process environment, so four
+    concurrent cases in one process clobbered each other's.
+    """
+    from local_operator.guides.discovery import (
+        discover_guides,
+        guides_available,
+        make_guide_resolver,
+    )
+    from local_operator.harness.types import AgentTool, ToolContext, ToolResult
+    from local_operator.model.configure import build_model_spec, create_stream_fn
+    from local_operator.prompts_api import build_system_blocks
+    from local_operator.providers.auth_store import AuthStore
+    from local_operator.session.session import Session
+    from local_operator.session.transcript import Transcript
+    from local_operator.tools.registry import create_tools
+
+    selector = case["selector"]
+    scenario_id = case["scenario_id"]
+    spec = case["spec"]
+    attempt = case["attempt"]
+    timeout = case["timeout"]
+    result_path = Path(case["result"])
     provider, _, model_id = selector.partition("/")
     root = Path(tempfile.mkdtemp(prefix=f"lop-hl-{scenario_id}-"))
     workspace = root / "workspace"
     workspace.mkdir()
-    (root / "config").mkdir()
-    os.environ["LOCAL_OPERATOR_CONFIG_DIR"] = str(root / "config")
     auth = AuthStore(Path.home() / ".local-operator" / "auth.db")
     session_id = f"hl-{scenario_id}-{uuid.uuid4().hex[:8]}"
     settings = {
@@ -360,30 +397,121 @@ async def run_case(
             tool_calls.append(
                 {"tool": getattr(event, "tool_name", None), "args": getattr(event, "args", {})}
             )
-    text, _version = last_assistant_text(events)
+    text, version = last_assistant_text(events)
     scored = score(text, tool_calls, spec) if text else {"ok": False, "error": "empty reply"}
     result = {
         "model": selector,
         "scenario": scenario_id,
+        "attempt": attempt,
         "failure": failure,
         "elapsed_s": round(elapsed, 2),
         "tool_calls": [
             {"tool": c.get("tool"), "args_preview": str(c.get("args"))[:120]} for c in tool_calls
         ],
         "score": scored,
+        "inline_ui_source_version": version,
         "reply": text,
     }
-    (output / f"{selector.replace('/', '_')}--{scenario_id}.json").write_text(
-        json.dumps(result, indent=2)
-    )
+    result_path.write_text(json.dumps(result, indent=2))
     shutil.rmtree(root, ignore_errors=True)
     return result
 
 
-async def main() -> None:
-    models = [m.strip() for m in ARGS.models.split(",") if m.strip()] or DEFAULT_MODELS
-    scenario_ids = [s.strip() for s in ARGS.scenarios.split(",") if s.strip()] or list(SCENARIOS)
-    output = Path(ARGS.output).resolve()
+def _result_path(output: Path, selector: str, scenario_id: str, attempt: int, repeat: int) -> Path:
+    tag = scenario_id if repeat == 1 else f"{scenario_id}-r{attempt}"
+    return output / f"{selector.replace('/', '_')}--{tag}.json"
+
+
+def case_payload(
+    selector: str,
+    scenario_id: str,
+    spec: dict[str, Any],
+    output: Path,
+    timeout: float,
+    attempt: int,
+    repeat: int,
+) -> dict[str, Any]:
+    return {
+        "selector": selector,
+        "scenario_id": scenario_id,
+        "spec": spec,
+        "timeout": timeout,
+        "attempt": attempt,
+        "repeat": repeat,
+        "result": str(_result_path(output, selector, scenario_id, attempt, repeat)),
+    }
+
+
+def summary_line(selector: str, sid: str, attempt: int, result: dict[str, Any]) -> str:
+    score_ = result["score"]
+    round_tag = "" if attempt == 1 else f" r{attempt}"
+    return (
+        f"{selector} :: {sid}{round_tag} :: ok={score_.get('ok')} types={score_.get('types')} "
+        f"modes={score_.get('modes')} hl={score_.get('highlight_items')} "
+        f"hs={score_.get('highlight_series')} "
+        f"named={score_.get('scatter_point_names')} target={score_.get('highlight_target_hit')} "
+        f"dropped={score_.get('dropped_fences')} guide={score_.get('read_guide')} "
+        f"fail={result.get('failure')} ({result.get('elapsed_s')}s)"
+    )
+
+
+async def spawn_case(
+    repo: Path,
+    output: Path,
+    selector: str,
+    sid: str,
+    spec: dict[str, Any],
+    timeout: float,
+    attempt: int,
+    repeat: int,
+) -> dict[str, Any]:
+    """Run one case in its own process, with a config dir only it uses."""
+    root = Path(tempfile.mkdtemp(prefix=f"lop-hl-{sid}-"))
+    (root / "config").mkdir()
+    case = case_payload(selector, sid, spec, output, timeout, attempt, repeat)
+    case_file = root / "case.json"
+    case_file.write_text(json.dumps(case))
+    env = {**os.environ, "LOCAL_OPERATOR_CONFIG_DIR": str(root / "config")}
+    proc = None
+    stdout = b""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            str(Path(__file__).resolve()),
+            "--repo",
+            str(repo),
+            "--output",
+            str(output),
+            "--case-file",
+            str(case_file),
+            env=env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        stdout, _ = await proc.communicate()
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+    result_file = Path(case["result"])
+    returncode = proc.returncode if proc is not None else None
+    if returncode == 0 and result_file.is_file():
+        return json.loads(result_file.read_text())
+    tail = " / ".join((stdout or b"").decode("utf-8", "replace").strip().splitlines()[-5:])
+    return {
+        "model": selector,
+        "scenario": sid,
+        "attempt": attempt,
+        "failure": f"case process exited {returncode}: {tail}"[:400],
+        "elapsed_s": 0.0,
+        "tool_calls": [],
+        "score": {"ok": False, "error": "case process failed"},
+        "reply": "",
+    }
+
+
+async def run_all(repo: Path, args: argparse.Namespace) -> None:
+    models = [m.strip() for m in args.models.split(",") if m.strip()] or DEFAULT_MODELS
+    scenario_ids = [s.strip() for s in args.scenarios.split(",") if s.strip()] or list(SCENARIOS)
+    output = Path(args.output).resolve()
     output.mkdir(parents=True, exist_ok=True)
     sem = asyncio.Semaphore(4)
     results: list[dict[str, Any]] = []
@@ -391,26 +519,24 @@ async def main() -> None:
 
     async def one(selector: str, sid: str) -> None:
         async with sem:
-            for attempt in range(ARGS.repeat):
-                tag = f"{sid}" if ARGS.repeat == 1 else f"{sid}-r{attempt + 1}"
-                spec = dict(SCENARIOS[sid])
-                r = await run_case(selector, tag, spec, output, ARGS.timeout)
-                s = r["score"]
-                print(
-                    f"{selector} :: {sid} :: ok={s.get('ok')} types={s.get('types')} "
-                    f"modes={s.get('modes')} hl={s.get('highlight_items')} "
-                    f"hs={s.get('highlight_series')} "
-                    f"named={s.get('scatter_point_names')} target={s.get('highlight_target_hit')} "
-                    f"dropped={s.get('dropped_fences')} guide={s.get('read_guide')} "
-                    f"fail={r['failure']} ({r['elapsed_s']}s)",
-                    flush=True,
+            for attempt in range(1, args.repeat + 1):
+                r = await spawn_case(
+                    repo,
+                    output,
+                    selector,
+                    sid,
+                    dict(SCENARIOS[sid]),
+                    args.timeout,
+                    attempt,
+                    args.repeat,
                 )
+                print(summary_line(selector, sid, attempt, r), flush=True)
                 async with lock:
                     results.append(r)
 
     await asyncio.gather(*(one(m, s) for m in models for s in scenario_ids))
     summary = {
-        "repo": str(REPO),
+        "repo": str(repo),
         "total": len(results),
         "ok": sum(1 for r in results if r["score"].get("ok")),
         "visuals": sum(1 for r in results if r["score"].get("types")),
@@ -423,5 +549,16 @@ async def main() -> None:
     print("SUMMARY", json.dumps(summary), flush=True)
 
 
+def main(argv: list[str] | None = None) -> None:
+    args = parse_args(argv)
+    if args.case_file:
+        bootstrap(args.repo, announce=False)
+        case = json.loads(Path(args.case_file).read_text())
+        asyncio.run(run_case(case))
+        return
+    repo = bootstrap(args.repo)
+    asyncio.run(run_all(repo, args))
+
+
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()

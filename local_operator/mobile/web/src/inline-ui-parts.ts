@@ -95,11 +95,12 @@ const shortLabel = (value: unknown): value is string => isLabel(value) && value.
 // numeric scatter pairs), 1..4 highlighted series labels. Anything outside
 // the shape rejects the whole widget rather than painting a partial emphasis.
 const MAX_HIGHLIGHT = 8;
-// Core `_highlight_labels` reuses `_label` (non-blank, ≤256 UTF-16 units), not
-// the 64-char short-label cap: mirroring it keeps every accepted payload from
-// being dropped on the phone.
+// Core `_highlight_labels` trims each entry and then applies the 64-char
+// short-label cap (the same rule `labels` uses, not the 256-char text cap):
+// mirroring `shortLabel` keeps every payload core accepts from being dropped
+// on the phone.
 const highlightLabels = (value: unknown): value is string[] =>
-	Array.isArray(value) && value.length >= 1 && value.length <= MAX_HIGHLIGHT && value.every(isLabel);
+	Array.isArray(value) && value.length >= 1 && value.length <= MAX_HIGHLIGHT && value.every(shortLabel);
 const highlightPairs = (value: unknown): value is [number, number][] =>
 	Array.isArray(value) && value.length >= 1 && value.length <= MAX_HIGHLIGHT &&
 	value.every((pair): pair is [number, number] =>

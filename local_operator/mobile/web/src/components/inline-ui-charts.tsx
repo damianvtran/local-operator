@@ -92,7 +92,7 @@ function XLabels({ labels, xs, slot, measure, edge, top, width, highlighted }: {
 		{thinLabels(labels, xs, slot, measure, edge, [0, width]).map(({ index, text, anchor, x }) => (
 			<text key={index} data-x-label={index} x={x} y={top + 18} textAnchor={anchor}
 				data-highlighted={highlighted?.has(index) ? "" : undefined}
-				className={`fill-ink-muted text-meta${highlighted?.has(index) ? ` ${HIGHLIGHT_LABEL}` : ""}`}>{text}</text>
+				className={`${highlighted?.has(index) ? `fill-ink ${HIGHLIGHT_LABEL}` : "fill-ink-muted"} text-meta`}>{text}</text>
 		))}
 	</g>;
 }
@@ -445,6 +445,32 @@ function ScatterChart({ value, tableId, width }: { value: Scatter; tableId: stri
 		return { tip: { heading: pointName(i), rows: lines(i) }, anchor: { x: x(data[i][0]), y: y(data[i][1]) - 6, below: y(data[i][1]) + 6 } };
 	};
 	const xs = xTicks.values.map(x);
+	// On-plot names for highlighted points (Pareto frontier, outliers): ink
+	// emphasis + bold, never colour alone. Ported from the desktop renderer:
+	// the anchor flips at the right edge, later callouts stack clear of earlier
+	// ones, and every label stays inside the plot vertically. Plain text only:
+	// an HTML <bdi> inside an SVG <text> paints nothing.
+	const plotRight = left + plotW;
+	const placed: { x: number; y: number; w: number }[] = [];
+	const callouts: { i: number; text: string; x: number; y: number; anchor: "start" | "end" }[] = [];
+	order.forEach((i) => {
+		const name = pointName(i);
+		if (!name || !pointHighlighted(i)) return;
+		const px = x(data[i][0]);
+		const w = measure(name);
+		const anchor: "start" | "end" = px + 9 + w > plotRight ? "end" : "start";
+		const tx = anchor === "end" ? px - 8 : px + 8;
+		let ty = y(data[i][1]) - 9;
+		for (let attempt = 0; attempt < 8; attempt++) {
+			const overlap = placed.find((p) => Math.abs(p.y - ty) < 14
+				&& tx - (anchor === "end" ? w : 0) < p.x + p.w && tx + (anchor === "end" ? 0 : w) > p.x);
+			if (!overlap) break;
+			ty = overlap.y + 15;
+		}
+		ty = Math.max(top + 11, Math.min(bottom - 4, ty));
+		placed.push({ x: anchor === "end" ? tx - w : tx, y: ty, w });
+		callouts.push({ i, text: name, x: tx, y: ty, anchor });
+	});
 	return (
 		<div ref={probe} className="text-meta">
 			<ChartSurface title={title} tableId={tableId} width={width} height={bottom + MARGIN.bottom} plotBottom={bottom} kind="scatter"
@@ -462,14 +488,12 @@ function ScatterChart({ value, tableId, width }: { value: Scatter; tableId: stri
 							<circle cx={x(data[i][0])} cy={y(data[i][1])} r={on ? 6 : hl ? 5 : 4} fillOpacity={0.85}
 								data-highlighted={hl ? "" : undefined}
 								className={`${hl ? HIGHLIGHT_FILL : "fill-chart-1"} ${dim((Boolean(active) && !on) || (hasHighlight && !hl))}`} />
-							{hl && pointName(i) && (
-								<text x={x(data[i][0]) + 7} y={y(data[i][1]) - 6} textAnchor="start"
-									className="fill-ink text-meta font-semibold pointer-events-none">
-									<bdi>{pointName(i)}</bdi>
-								</text>
-							)}
 						</g>;
 					})}
+					{callouts.map((callout) => (
+						<text key={`callout-${callout.i}`} data-scatter-callout={callout.text} x={callout.x} y={callout.y} textAnchor={callout.anchor}
+							className="fill-ink text-meta font-semibold pointer-events-none">{callout.text}</text>
+					))}
 				</>}
 			</ChartSurface>
 		</div>

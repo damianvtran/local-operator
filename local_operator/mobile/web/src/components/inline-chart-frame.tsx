@@ -189,11 +189,13 @@ export function ChartBlock({ title, table, children }: {
 		const next = node.offsetWidth > node.parentElement.clientWidth + 0.5;
 		setWide((prev) => (prev === next ? prev : next));
 	}, [open, width, table]);
-	// Name the emphasised rows in the description the chart root points at, so a
-	// screen-reader user hears which items a `highlight` payload singled out.
+	// Name the emphasised rows AND columns in the description the chart root
+	// points at, so a screen-reader user hears which items a `highlight` or
+	// `highlightColumns` payload singled out.
 	const emphasised = table.rows.filter((row) => row.highlight)
 		.map((row) => row.label ?? row.cells.join(", "));
-	const emphasisedText = emphasised.join(", ");
+	const emphasisedColumns = table.columns.filter((_, i) => table.highlightColumns?.[i]);
+	const emphasisedText = [...emphasised, ...emphasisedColumns].join(", ");
 	return (
 		// 16px margin + the transcript's 8px gap = the 24px block rhythm. No card,
 		// border or fill: the chart sits on the message ground (spec §1), so the
@@ -214,7 +216,7 @@ export function ChartBlock({ title, table, children }: {
 				role: "region", "aria-labelledby": titleId, tabIndex: 0,
 			} : {})}>
 				<table ref={tableRef} aria-labelledby={titleId} className={`${wide ? "w-max min-w-full" : "w-full"} border-collapse text-meta`}>
-					{emphasised.length > 0 && <caption className="sr-only">{emphasisedText}</caption>}
+					{emphasisedText && <caption className="sr-only">{emphasisedText}</caption>}
 					<thead className="text-ink-muted">
 						<tr className="h-7">
 							{table.rows.some((row) => row.label !== undefined) && <th scope="col" className="px-2 text-start font-medium wrap-anywhere"><bdi>{table.corner ?? ""}</bdi></th>}
