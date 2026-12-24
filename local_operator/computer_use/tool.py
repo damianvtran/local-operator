@@ -6045,19 +6045,16 @@ def build_computer_tool(
         label="Computer",
         describe_approval=_describe_computer_approval,
         description=(
-            "Drive native desktop apps via the Local Operator Computer companion (always "
-            "available; the first call auto-starts it). AX-first with sparse-AX "
-            "auto-screenshot, pointer/keyboard/type/key actions and batches — no prior "
-            "observe needed: type/key and click/double_click/scroll/drag accept screen "
-            "coordinates (top-left display points) without observation_id/frame_id "
-            "(requires the companion's 'direct_actions' capability; older hosts return "
-            "capability_unsupported — observe first and pass observation_id/frame_id); "
-            "pass observation_id/frame_id for frame-relative accuracy. "
-            "cursor_scope defaults to 'desktop' (cross-app auto-switch). Leases and "
-            "steerable workers with executive_session_id/ask_executive. Use `browser` for "
-            "web (never bypass denial) and `bash`/`console` for terminals. "
-            "background=one-window AX; input=foreground. Keep `i` public. Playbook: "
-            "`guide://computer`."
+            "Drive native desktop apps via the Local Operator Computer companion (auto-starts on "
+            "first call). AX-first with sparse-AX auto-screenshot, "
+            "pointer/key/type actions and batches. No prior observe: type/key and "
+            "click/double_click/scroll/drag take screen coordinates (top-left display points) "
+            "without observation_id/frame_id on hosts with 'direct_actions' (older hosts: "
+            "observe first, then pass ids; ids also give frame-relative accuracy). "
+            "cursor_scope defaults to 'desktop'. Leases; steerable workers with "
+            "executive_session_id/ask_executive. Use `browser` for web (never bypass denial), "
+            "`bash`/`console` for terminals. background=one-window AX; input=foreground. "
+            "Keep `i` public. Playbook: `guide://computer`."
         ),
         parameters=schema,
         approval_tier="exec",
