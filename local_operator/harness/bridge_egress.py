@@ -515,6 +515,18 @@ class BridgeTaintLatch:
         # clean session pays on every call.
         if isinstance(messages, (list, tuple)):
             count = len(messages)
+            if count == 0:
+                # The no-argument default is ``observe(())``: callers such as
+                # ``is_latched()`` and ``context_is_latched(ctx)`` ask about the
+                # durable latch without passing the live list. An empty scan
+                # finds no source and must not throw away the memo that makes
+                # the next real tool-call scan incremental (review N1).
+                if messages == ():
+                    return self._latched
+                if messages is not self._seen_messages:
+                    self._seen_messages = messages
+                    self._seen_prefix = ()
+                return self._latched
             prefix = self._seen_prefix
             if (
                 self._seen_messages is messages

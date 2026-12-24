@@ -408,6 +408,27 @@ def test_observe_rescans_after_a_pop_and_append() -> None:
     assert latch.observe(messages) is True
 
 
+def test_an_empty_no_argument_observe_keeps_the_append_memo(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``is_latched()``'s ``observe(())`` must not force the next call to rescan."""
+    scanned: list[Any] = []
+    real = be.message_source_kind
+
+    def recording(message: Any) -> Any:
+        scanned.append(message)
+        return real(message)
+
+    monkeypatch.setattr(be, "message_source_kind", recording)
+    messages = [Message.user("one"), Message.user("two")]
+    latch = be.BridgeTaintLatch()
+    assert latch.observe(messages) is False
+    assert latch.is_latched() is False
+    messages.append(Message.user("three"))
+    assert latch.observe(messages) is False
+    assert len(scanned) == 3, "the memo was discarded by the no-argument observe"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tool", ["read", "grep"])
 async def test_s60_reading_a_latched_sessions_files_latches(store: Path, tool: str) -> None:
