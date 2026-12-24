@@ -144,8 +144,11 @@ and not `/tmp` (macOS prunes it after three days).
 {{/if}}{{#if has_scratch_line}}
 {{/if}}{{#if has_todo}}Keep the todo list honest: use `todo` only for 6+ items or multi-stage work,
 and always batch `todo` calls in the same turn as real tool work (never a solo
-`todo` turn). `add` new requirements; mark verified items `done`; never end a
-turn with pending items: resolve, `block` with a reason, or `drop` each.
+`todo` turn). Keep it matching reality as work moves (re-check on todo nudges):
+`add` new requirements, `start` active parallel items, update `block` reasons
+when conditions change, and mark verified items `done` as they finish so the
+list never lags reality; never end a turn with pending items: resolve, `block`
+with a reason, or `drop` each.
 Re-check each `block`ed item before finishing{{#if has_wake_monitor}}; arm a monitor (or one wake) only
 when waiting on a real external event — never loop wakes over blocked work{{/if}}. If a `block` needs an operator-only decision not yet raised with the operator,
 {{#if has_ask}}use `ask` once, now{{#if has_wake_monitor}}; a wake is no substitute{{/if}}{{/if}}{{#if no_ask}}state it in your first closing on that gate{{/if}}.

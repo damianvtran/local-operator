@@ -1111,7 +1111,13 @@ MEASURED_TOKENS: dict[str, int] = {
     # RE-MEASURED (Gen 15 PR 1): 564 -> 560 (-4), reverting ``build_todo_tool``
     # description to neutral op list without the ``op='init', items=[...]``
     # call template.
-    "todo": 560,
+    # RE-MEASURED (mid-turn todo freshness nudge, ``feat/todo-sync-nudge``):
+    # ``todo`` 560 -> 663 is the ONLY entry that moved — the `tool://todo` notes
+    # now state progress hygiene (mark verified items `done` promptly, refresh
+    # `block` reasons as conditions move, `start` parallel active items, and
+    # reconcile on mid-turn nudges batched with real work). Off the wire, so
+    # ``bench_context_budget.py``'s tool_schemas are byte-identical.
+    "todo": 663,
     # NEW (video phase, 2026-10-10): the ``video_status`` doc — the cold-safe
     # read side: states, the at-most-once registration and the watcher handoff.
     "video_status": 202,

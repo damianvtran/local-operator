@@ -780,7 +780,14 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             "`block` a pending item with a reason naming the decision or "
             "service it is waiting on (blocked items are accounted for at the "
             "turn boundary, not left unwatched); `add` a mid-turn requirement "
-            "instead of rewriting the list."
+            "instead of rewriting the list. Keep the list matching what is "
+            "actually happening — the operator reads it to judge real progress: "
+            "mark verified items `done` as soon as they complete (yours or a "
+            "subagent's), re-`block` with an updated reason when a blocker "
+            "changes or new decision context arrives, and `start` all currently "
+            "active items when running parallel work. When a harness todo nudge "
+            "arrives mid-turn, reconcile the list by batching `todo` updates "
+            "with real work calls (or keep working if it is already current)."
         ),
     ),
     # -- send ---------------------------------------------------------------

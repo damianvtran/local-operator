@@ -3407,6 +3407,63 @@ _PROJECT_REMINDER_MAX_ROWS = 4
 #: the frame, and the full text is always one ``project op='show'`` away.
 _PROJECT_REMINDER_EXCERPT_CHARS = 80
 
+#: Mid-turn todo freshness nudge (``Session._mid_turn_todo_nudge``). Fires only
+#: when BOTH clocks agree the list has gone untouched while real work moved on:
+#: elapsed active-turn time since the last successful ``todo`` call AND executed
+#: non-waiting tool calls since then. Pure waiting (``wait``/``jobs`` polling)
+#: never increments the work counter, so a manager parked on subagents is not
+#: nagged on wall time alone. Injected as a live-only ``todo_reminder`` at a
+#: CONTINUING tool-batch boundary — zero extra provider requests, zero prompt
+#: prefix rewrites, never persisted or rendered on resume. Kill switch:
+#: ``LOP_TODO_STALE_NUDGE=0``.
+_TODO_STALE_NUDGE_MIN_AGE_S = 600.0
+_TODO_STALE_NUDGE_MIN_WORK_CALLS = 12
+_TODO_STALE_NUDGE_COOLDOWN_S = 900.0
+_TODO_STALE_NUDGE_MAX_PER_TURN = 4
+#: Bookkeeping and passive-wait tools that never count as work moving on.
+_TODO_STALE_NUDGE_NON_WORK_TOOLS = frozenset({"todo", "no_reply", "wait", "sleep", "jobs"})
+
+
+def _todo_stale_nudge_enabled() -> bool:
+    """Whether the mid-turn stale-todo nudge is enabled (default on, env kill switch)."""
+    raw = os.environ.get("LOP_TODO_STALE_NUDGE", "").strip().lower()
+    if raw:
+        return raw not in {"0", "false", "no", "off"}
+    return True
+
+
+def _mid_turn_todo_reminder_text(
+    pending_count: int,
+    blocked_count: int,
+    age_minutes: int,
+    work_calls: int,
+) -> str:
+    """Compact, non-commandeering mid-turn todo sync reminder.
+
+    Deliberately lists NO item texts: item claims go stale the moment any row
+    moves, whereas "N open / last touched X minutes ago" expires cleanly via the
+    list fingerprint and states only counts the model can verify at a glance.
+    The explicit "ignore if already current" exit is load-bearing — a model
+    doing one long item whose todo list is ALREADY accurate must never spend a
+    turn or derail its task to satisfy bookkeeping.
+    """
+    open_total = pending_count + blocked_count
+    # Model-facing prompt copy stays English like ``_todo_reminder_text`` (not
+    # user-facing UI text; outside a call node the i18n checker never inspects
+    # it, and `test_session_enforcement.py` pins the pragma count).
+    return (
+        "<system-reminder>\n"
+        "Harness nudge, not from the user and not shown to them.\n"
+        f"Todo check: {open_total} open ({pending_count} pending, {blocked_count} "
+        f"blocked); `todo` last touched ~{age_minutes}m ago ({work_calls} tool "
+        "calls since). If work has moved on — items finished, delegated, or newly "
+        "waiting on a decision or service — update `todo` in the same batch as "
+        "your next real work calls (statuses, active items, or `block` reasons) "
+        "so the progress list matches reality. If it already matches what is "
+        "happening, ignore this and continue your current work.\n"
+        "</system-reminder>"
+    )
+
 
 def _project_reminder_text(stale: list[Project], *, now: float | None = None) -> str:
     """The nudge the completion-time project check injects (``_project_continuation``).
@@ -8233,6 +8290,11 @@ class Session:
         self._todo_accounted_pending: _TodoPending = ()
         self._todo_projections: dict[str, tuple[_TodoPending, dict[_TodoKey, _TodoBlock]]] = {}
         self._todo_offer_id = ""
+        # Mid-turn stale-todo nudge clocks (monotonic; reset per user turn).
+        self._todo_last_touch_monotonic: float = time.monotonic()
+        self._todo_last_stale_nudge_monotonic: float = 0.0
+        self._todo_work_since_touch: int = 0
+        self._todo_stale_nudges_this_turn: int = 0
         # Wire-immutability map for Gemini 4+: once a continuation reminder
         # (todo or project) has been dispatched on the wire, its exact
         # ``(wire_id, wire_text)`` is pinned by live ``CustomMessage.id`` so
@@ -31341,6 +31403,11 @@ class Session:
         self._project_sync_checked_turn = False
         self._turn_tool_args.clear()
         self._turn_work_signals = 0
+        # Fresh per-turn todo staleness window: idle time between user turns must
+        # never count toward mid-turn staleness on the first tool batch.
+        self._todo_last_touch_monotonic = time.monotonic()
+        self._todo_work_since_touch = 0
+        self._todo_stale_nudges_this_turn = 0
         self._turn_todos_completed.clear()
         self._turn_project_written_since_work = False
         self._turn_milestone_completed_bare = False
@@ -33411,7 +33478,7 @@ class Session:
                 # reaches the next tool.
                 post_tool_hooks=self._run_post_tool_hooks,
                 interrupt_mode="immediate",
-                on_turn_end=self._on_turn_end,
+                on_turn_end=self._on_tool_batch_boundary,
                 # Whether a WORDLESS stop in this run is a failure the loop
                 # must recover: the quiet-end rule inverted, so a person-asked
                 # or notify run gets one bounded re-ask while an internal
@@ -33742,6 +33809,7 @@ class Session:
                         self._session_todo_calls += 1
                     tool_args = self._turn_tool_args.pop(event.tool_call_id, {})
                     details = event.result.details or {}
+                    self._record_todo_freshness_tool_end(event.tool_name, is_error=event.is_error)
                     self._record_completion_ledger_tool_end(
                         event.tool_name,
                         tool_args,
@@ -40849,6 +40917,117 @@ class Session:
             else self._turn_secondary_artifact_paths
         )
         target[:] = [item for item in target if item != resolved][-15:] + [resolved]
+
+    def _record_todo_freshness_tool_end(self, tool_name: str, *, is_error: bool) -> None:
+        """Track successful `todo` touches vs intervening work for mid-turn nudges.
+
+        Only SUCCESSFUL tool calls count: a refused or malformed `todo` call did
+        not update the list, and a failed probe did not move the work forward.
+        """
+        if is_error:
+            return
+        if tool_name == "todo":
+            # Any successful `todo` call (including `view`) means the model just
+            # engaged with the live list; restarting the clock on `view` avoids
+            # nagging a model that is actively inspecting or reconciling it.
+            self._todo_last_touch_monotonic = time.monotonic()
+            self._todo_work_since_touch = 0
+        elif tool_name not in _TODO_STALE_NUDGE_NON_WORK_TOOLS:
+            self._todo_work_since_touch += 1
+
+    def _mid_turn_todo_nudge(self, *, now: float | None = None) -> CustomMessage | None:
+        """One compact mid-turn `todo` sync nudge when open todos have gone stale.
+
+        Carried as a live-only ``todo_reminder`` ``CustomMessage`` appended to
+        ``context.messages`` at a CONTINUING tool-batch boundary (never as a
+        yield follow-up). Consequences by construction:
+
+        - rides the next provider request that is ALREADY running — zero extra
+          LLM calls and zero prompt-cache prefix invalidation (pure tail append);
+        - never persisted (``_PERSISTABLE_CUSTOM_TYPES`` excludes it), never in
+          ``AgentEndEvent.messages``, never painted by any UI, and excluded from
+          compaction by ``_is_ephemeral_for_compaction``;
+        - expires automatically on non-wire-pinned renders as soon as `todo`
+          changes the list fingerprint (``_live_todo_reminders``), and renders
+          newest-only alongside every other `todo_reminder`.
+
+        Independent of ``_todo_continuation``'s yield-boundary latches so this
+        nudge can never alter continuation budgets or completion accounting.
+        """
+        if not _todo_stale_nudge_enabled():
+            return None
+        if self._disposed or self._todo_retry_forbidden() or self._side_conversation:
+            return None
+        if self._signal is not None and self._signal.aborted:
+            return None
+        if self._todo_stale_nudges_this_turn >= _TODO_STALE_NUDGE_MAX_PER_TURN:
+            return None
+        if not any(getattr(tool, "name", "") == "todo" for tool in self._context.tools):
+            return None
+
+        now = time.monotonic() if now is None else now
+        age_s = now - self._todo_last_touch_monotonic
+        if age_s < _TODO_STALE_NUDGE_MIN_AGE_S:
+            return None
+        if self._todo_work_since_touch < _TODO_STALE_NUDGE_MIN_WORK_CALLS:
+            return None
+        if (
+            self._todo_last_stale_nudge_monotonic > 0.0
+            and now - self._todo_last_stale_nudge_monotonic < _TODO_STALE_NUDGE_COOLDOWN_S
+        ):
+            return None
+
+        pending_count = 0
+        blocked_count = 0
+        for _key, item in _todo_rows(todo_snapshot(self._session_id)):
+            status = item.get("status")
+            if status == "pending":
+                pending_count += 1
+            elif status == "blocked":
+                blocked_count += 1
+        if pending_count + blocked_count == 0:
+            # Every item done or dropped: a nudge here could only be noise.
+            return None
+
+        age_minutes = max(1, int(age_s // 60))
+        text = _mid_turn_todo_reminder_text(
+            pending_count, blocked_count, age_minutes, self._todo_work_since_touch
+        )
+        # Arm cooldown/clock BEFORE returning so this offer is counted once.
+        self._todo_last_stale_nudge_monotonic = now
+        self._todo_work_since_touch = 0
+        self._todo_stale_nudges_this_turn += 1
+        return CustomMessage(
+            custom_type=TODO_REMINDER_MESSAGE_TYPE,
+            attribution="system",
+            details={
+                "text": text,
+                "fingerprint": todo_fingerprint(self._session_id),
+            },
+        )
+
+    async def _on_tool_batch_boundary(
+        self, messages: list[AgentMessage]
+    ) -> list[AgentMessage] | None:
+        """``LoopConfig.on_turn_end`` entry: mid-turn compaction gate + todo nudge.
+
+        Wraps ``_on_turn_end`` (kept intact and called via ``self._on_turn_end``
+        so existing monkeypatches on ``session._on_turn_end`` still apply).
+        Appends to ``self._context.messages`` in place AND returns a list so both
+        branches of ``AgentLoop``'s ``on_turn_end`` handling converge on a context
+        whose last row is the reminder, with ``new_messages`` untouched.
+        """
+        outcome = await self._on_turn_end(messages)
+        nudge = self._mid_turn_todo_nudge()
+        if nudge is None:
+            return outcome
+        # `self._context` is the exact LoopContext the running loop holds: when
+        # `_on_turn_end` compacted, it returns the rebuilt message list without
+        # having written it back yet — apply it before appending our tail row.
+        if outcome is not None:
+            self._context.messages[:] = outcome
+        self._context.messages.append(nudge)
+        return list(self._context.messages)
 
     def _record_project_sync_tool_end(
         self,
