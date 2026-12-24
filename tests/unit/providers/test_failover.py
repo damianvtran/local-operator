@@ -7648,6 +7648,18 @@ def test_a_rejected_service_tier_is_a_refusal_the_driver_recovers_from() -> None
     assert is_fast_mode_refusal_for(error, fast_requested=False) is False
 
 
+def test_a_radient_fast_mode_refusal_is_a_refusal_the_driver_recovers_from() -> None:
+    """The Radient Auto contract: a 4xx whose message says "fast mode is not
+    supported…" when the organization's routing configuration has no fast route.
+
+    The marker list already carries that phrasing. This pins it to the 4xx
+    status the contract returns and to the fast-requested gate the driver uses.
+    """
+    error = ProviderError(400, "fast mode is not supported for this organization")
+    assert is_fast_mode_refusal_for(error, fast_requested=True) is True
+    assert is_fast_mode_refusal_for(error, fast_requested=False) is False
+
+
 def test_a_quota_body_that_merely_names_the_field_stays_quota() -> None:
     """The bare `service_tier` marker was dropped (review F2): a priority-tier
     rate limit that names the field is still a rate limit."""
@@ -7784,6 +7796,41 @@ async def test_the_driver_serves_a_refused_fast_request_at_standard_on_the_same_
     # The refusal is latched on the route state and announced exactly once.
     assert route_state.fast_refused_for("anthropic/claude-opus-5")
     assert refusals == [("anthropic/claude-opus-5", "Usage credits are required for fast mode.")]
+
+
+async def test_a_radient_fast_refusal_retries_auto_at_standard_on_the_same_key() -> None:
+    """The Radient contract's observed shape, through the real driver.
+
+    The agent-server answers a 4xx "fast mode is not supported…" when the org's
+    routing configuration has no fast route. The dial must drop and the SAME
+    credential retry at standard speed — the refusal is not a credential fault.
+    """
+    client = _FastThenStandard(
+        ProviderError(400, "fast mode is not supported for this organization")
+    )
+    auth = FakeAuth({"radient": ["k1"]})
+    route_state = FailoverRouteState()
+
+    async def client_for(spec: ModelSpec) -> Any:
+        return client
+
+    got = await asyncio.wait_for(
+        _collect(
+            stream_with_failover(
+                _fast_request("radient", "auto"),
+                auth,
+                {"retry": {"enabled": True, "maxRetries": 3}},
+                client_for,
+                route_state=route_state,
+            )
+        ),
+        timeout=10,
+    )
+    assert "StreamTextDelta" in [type(e).__name__ for e in got]
+    assert "StreamEndEvent" in [type(e).__name__ for e in got]
+    assert client.attempts == [(True, "k1"), (False, "k1")], "same key, exactly one retry"
+    assert auth.rotations == [], "a refusal is not a credential problem"
+    assert route_state.fast_refused_for("radient/auto")
 
 
 async def test_a_latched_refusal_stops_the_driver_re_paying_it() -> None:

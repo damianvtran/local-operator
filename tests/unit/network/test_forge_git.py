@@ -10,6 +10,7 @@ import resource
 import signal
 import subprocess
 import sys
+import threading
 import time
 import zlib
 from collections.abc import Iterator
@@ -802,7 +803,9 @@ def test_git_has_a_memory_limit_of_its_own(
 ) -> None:
     """The second line, with the first one switched off."""
     sha = rig.commit(work, "a", BOT)
-    monkeypatch.setattr(packscan, "check_pack", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        packscan, "check_pack", lambda *args, **kwargs: packscan.PackInfo(0, frozenset())
+    )
     pack = _bomb(16 * 1024 * 1024 - 1, 20)
     _refused(rig.raw_push(work, {FEATURE: sha}, pack=pack), "forge_error")
     if sys.platform == "darwin":
@@ -811,6 +814,180 @@ def test_git_has_a_memory_limit_of_its_own(
     monkeypatch.setattr(gitexec, "MAX_OBJECT_BYTES", 2**40)
     monkeypatch.setattr(jobs_mod, "UNTRUSTED_MEMORY_BYTES", 256 * 1024 * 1024)
     _refused(rig.raw_push(work, {FEATURE: sha}, pack=pack), "forge_error")
+
+
+def _large_thin_pack(rig: Rig) -> tuple[Path, str, bytes]:
+    """A 30 MiB blob on the forge's main, and a small thin pack changing one byte of it."""
+    seed = rig.seed()
+    big = os.urandom(30 * 1024 * 1024)
+    (seed / "big.bin").write_bytes(big)
+    rig.git("add", "-A", cwd=seed)
+    main = rig.commit_index(seed, "big", HUMAN)
+    rig.git("push", "-q", str(rig.bare()), "main", cwd=seed)
+    path = rig.base / "thin-work"
+    rig.git("clone", "-q", str(rig.bare()), str(path))
+    rig.git("switch", "-q", "-c", "feat/thin", cwd=path)
+    changed = bytearray(big)
+    changed[-1] ^= 1
+    (path / "big.bin").write_bytes(bytes(changed))
+    rig.git("add", "-A", cwd=path)
+    sha = rig.commit_index(path, "thin", BOT)
+    return path, sha, rig.pack(path, sha, without=(main,))
+
+
+def test_a_tiny_thin_pack_is_bounded_by_its_base_objects(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reviewer's repro: 1 KiB uploaded, 30 MiB mirror base copied; bounded, not capped out."""
+    path, sha, pack = _large_thin_pack(rig)
+    assert len(pack) < 4096
+    seen: dict[str, int] = {}
+    original = push._check_quarantine
+
+    def observe(quarantine: Path) -> None:
+        files = [p for p in quarantine.rglob("*") if p.is_file()]
+        seen["completed"] = sum(p.stat().st_size for p in files if p.suffix == ".pack")
+        seen["largest"] = max((p.stat().st_size for p in files), default=0)
+        original(quarantine)
+
+    monkeypatch.setattr(push, "_check_quarantine", observe)
+    peak = [0]
+    stop = threading.Event()
+    jobs_dir = rig.root / "network" / "forge" / "jobs"
+
+    def watch() -> None:
+        while not stop.is_set():
+            total = 0
+            if jobs_dir.exists():
+                for item in jobs_dir.rglob("*"):
+                    with contextlib.suppress(OSError):
+                        total += item.stat().st_size
+            peak[0] = max(peak[0], total)
+            stop.wait(0.005)
+
+    thread = threading.Thread(target=watch, daemon=True)
+    thread.start()
+    try:
+        assert rig.raw_push(path, {"refs/heads/feat/thin": sha}, pack=pack)["state"] == "done"
+    finally:
+        stop.set()
+        thread.join()
+    assert seen["completed"] >= 30 * 1024 * 1024
+    assert seen["largest"] <= push.MAX_CHECK_PACK_BYTES
+    assert peak[0] <= push.MAX_CHECK_PEAK_BYTES
+
+
+def test_a_thin_pack_over_the_check_budget_is_refused_before_it_runs(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path, sha, pack = _large_thin_pack(rig)
+    monkeypatch.setattr(push, "MAX_CHECK_PACK_BYTES", 4 * 1024 * 1024)
+    called = []
+    monkeypatch.setattr(push, "_check_quarantine", lambda quarantine: called.append(1))
+    _refused(rig.raw_push(path, {"refs/heads/feat/thin": sha}, pack=pack), "too_large")
+    assert called == []
+
+
+def _tiny_bases_forge(rig: Rig, count: int) -> list[str]:
+    """``count`` distinct 8-byte blobs on the forge main, so a mirror can name them as bases."""
+    bare = rig.bare()
+    main = rig.on_forge("refs/heads/main")
+    objects = bare / "objects"
+    oids: list[str] = []
+    entries: list[str] = []
+    for number in range(count):
+        content = b"%08d" % number
+        raw = b"blob %d\0" % len(content) + content
+        oid = hashlib.sha1(raw).hexdigest()
+        folder = objects / oid[:2]
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / oid[2:]
+        if not target.exists():
+            target.write_bytes(zlib.compress(raw))
+        oids.append(oid)
+        entries.append(f"100644 blob {oid}\tf{number:05d}\n")
+    env = rig_mod.clean_env(rig.home)
+    tree = (
+        subprocess.run(
+            ["git", "mktree"],
+            cwd=bare,
+            env=env,
+            input="".join(entries).encode(),
+            capture_output=True,
+            check=True,
+        )
+        .stdout.decode()
+        .strip()
+    )
+    commit = subprocess.run(
+        ["git", "commit-tree", tree, "-p", main, "-m", "tiny bases"],
+        cwd=bare,
+        env={
+            **env,
+            "GIT_AUTHOR_NAME": HUMAN[0],
+            "GIT_AUTHOR_EMAIL": HUMAN[1],
+            "GIT_COMMITTER_NAME": HUMAN[0],
+            "GIT_COMMITTER_EMAIL": HUMAN[1],
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    rig.git("update-ref", "refs/heads/main", commit, main, cwd=bare)
+    return oids
+
+
+def _tiny_bases_pack(oids: list[str]) -> bytes:
+    delta = b"\x08\x08\x90\x08"  # base 8, result 8, copy 8 from offset 0
+    entries = [_entry(7, len(delta), delta, bytes.fromhex(oid)) for oid in oids]
+    body = b"PACK" + (2).to_bytes(4, "big") + len(entries).to_bytes(4, "big")
+    body += b"".join(entries)
+    return body + hashlib.sha1(body).digest()
+
+
+def test_many_tiny_thin_bases_are_counted_with_their_framing(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    count = 4000
+    pack = _tiny_bases_pack(_tiny_bases_forge(rig, count))
+    # The old accounting (sizes only) fits under this scaled cap; per-object framing does not.
+    monkeypatch.setattr(push, "MAX_CHECK_PACK_BYTES", len(pack) + count * 8 + 1000)
+    monkeypatch.setattr(push, "_PACK_SLACK", 512)
+    called: list[int] = []
+    monkeypatch.setattr(push, "_check_quarantine", lambda quarantine: called.append(1))
+    view = rig.raw_push(
+        rig.seed(),
+        {"refs/heads/feat/tiny": rig.on_forge("refs/heads/main")},
+        pack=pack,
+    )
+    _refused(view, "too_large")
+    assert called == []
+
+
+def test_the_pack_reader_uses_the_mirror_object_format(
+    rig: Rig, work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sha = rig.commit(work, "a", BOT)
+    main = rig.on_forge("refs/heads/main")
+    pack = rig.pack(work, sha, without=(main,))
+    seen: list[int] = []
+    original = packscan.check_pack
+
+    def spy(path: Path, tick: Any, *, id_bytes: int = 20) -> packscan.PackInfo:
+        seen.append(id_bytes)
+        return original(path, tick, id_bytes=id_bytes)
+
+    monkeypatch.setattr(packscan, "check_pack", spy)
+    view = rig.raw_push(work, {FEATURE: "f" * 64}, pack=pack)
+    assert seen == [20]
+    _refused(view, "branches_only")
+
+
+def test_a_normal_thin_pack_still_passes(rig: Rig, work: Path) -> None:
+    main = rig.on_forge("refs/heads/main")
+    sha = rig.commit(work, "normal thin", BOT)
+    pack = rig.pack(work, sha, without=(main,))
+    assert rig.raw_push(work, {FEATURE: sha}, pack=pack)["state"] == "done"
 
 
 def test_the_pack_reader_agrees_with_git(rig: Rig, work: Path, tmp_path: Path) -> None:

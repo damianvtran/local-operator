@@ -61,6 +61,16 @@ the tier is bought through a Vertex provisioning path we do not use — so a
 dial here would be a switch wired to nothing. DeepSeek, Kimi, Z.ai, Alibaba and
 Ollama document no fast tier; sending an unknown top-level key to them is a
 400 on a turn the user did not ask to risk.
+
+The Radient routes (``radient`` browser sign-in, ``radient-key`` pasted key) are
+keyed on their ``auto`` ROUTER rather than on a model: its agent-server reads
+the same OpenAI ``service_tier: "priority"`` key and picks an org-specific fast
+route, or answers a 4xx whose message says "fast mode is not supported…" when
+the organization's pinned/tier configuration has none. That policy is
+per-organization and only a request can ask, so ``auto`` is statically marked
+capable and that refusal is the feedback path — failover drops the dial and
+retries at standard speed. Explicit Radient model ids are not in the server
+contract and stay unsupported.
 """
 
 from __future__ import annotations
@@ -161,6 +171,15 @@ def fast_mode_support(provider: str, model_id: str) -> FastModeSupport | None:
         return _SERVICE_TIER_FAST if _OPENAI_FAST_MODELS.search(lowered) else None
     if route == "xai":
         return _SERVICE_TIER_FAST if _XAI_FAST_MODELS.search(lowered) else None
+    if route in ("radient", "radient-key"):
+        # The `auto` router is the ONE Radient route the server accepts a fast
+        # tier on. Whether this organization has a fast route is decided by
+        # its pinned/tier configuration and can only be learned by asking, so
+        # advertise the dial statically for `auto` and let the 4xx refusal
+        # ("fast mode is not supported…") drive the existing standard-speed
+        # retry (`providers.failover.is_fast_mode_refusal_for`). Explicit
+        # Radient model ids are outside that contract, so do not widen them.
+        return _SERVICE_TIER_FAST if lowered == "auto" else None
     if route == "openrouter":
         # OpenRouter is the one route that may be asked for a tier it cannot
         # serve without penalty, so it is gated on the UNDERLYING model rather

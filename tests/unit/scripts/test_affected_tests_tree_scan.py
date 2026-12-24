@@ -879,7 +879,10 @@ def test_every_python_tree_scan_in_tests_unit_is_placed_or_reviewed() -> None:
 #: folders under tmp_path; it never scans product code.
 #: 514 -> 516 for the GitHub forge tests: test_forge_github_git.py and
 #: test_forge_two_forges.py walk fixture folders under tmp_path.
-_UNSEEN_WALKS = 516
+#: 516 -> 519 with the disk-bounds tests: two rglob("*") walks over the temporary
+#: quarantine/jobs fixture folders in test_forge_git.py and one over jobs.jobs_dir in
+#: test_forge_jobs.py. None scans product code.
+_UNSEEN_WALKS = 519
 
 
 def test_the_unseen_walks_in_tests_unit_are_pinned() -> None:

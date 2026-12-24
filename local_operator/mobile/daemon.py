@@ -59,6 +59,7 @@ from typing import (
     Awaitable,
     Callable,
     Literal,
+    Mapping,
     NamedTuple,
     Protocol,
 )
@@ -82,6 +83,7 @@ if TYPE_CHECKING:
     from local_operator.skills.discovery import Skill
     from local_operator.skills.invoke import ExpandedInvocation
 
+from local_operator.asks import answer_proof
 from local_operator.harness.approval import (
     frame_authority,
     handshake_proof,
@@ -3617,6 +3619,9 @@ def _durable_projection(
     if ask_rows:
         outstanding = sum(1 for row in ask_rows if ask_store.is_outstanding(row.get("status")))
         fold.set_asks(ask_rows[:PROJECTION_CAP], outstanding)
+        # Stopped is not a reason a signature would not count: asking for the challenge
+        # wakes the conversation first (``MobileDaemon.wake_for_ask_answer``).
+        projection.ask_proof = _ask_proof_here()
     elif ask_store.read_entry(read_root, session_id) is not None:
         # AN ENTRY WHOSE ROWS ARE ALL HIDDEN still installs its (empty) fold.
         # Skipping ``set_asks`` here left this frame one version BELOW the frame
@@ -4660,6 +4665,94 @@ def _projection_frame(projection: SessionProjection) -> dict[str, Any]:
 #: reader, so engaging for it started a session (a boot reconcile, the deadline
 #: notice and a paid turn) behind a button labelled "send no reply".
 _ASK_ANSWER_OPS = ("ask_respond", "ask_revise", "ask_decline", "ask_dismiss")
+
+#: The three fields a phone's signature travels in, on every op that takes one.
+_SIGNATURE_FIELDS = ("operator_sig", "operator_key_id", "operator_cert")
+
+
+def _ask_proof_here() -> dict[str, Any]:
+    """The ``ask_proof`` block for a stopped conversation: this computer's own answer.
+
+    The function a runtime publishes from, over the anchor one would load, so the block
+    does not change meaning when the conversation wakes. ``load_anchor`` can raise on a
+    path that is not a file (see :func:`_device_refusal`), which is no usable key.
+    """
+    from local_operator.operator.trust import load_anchor
+
+    try:
+        return answer_proof.mode_for(load_anchor())
+    except OSError:
+        return answer_proof.blocked(answer_proof.NO_OPERATOR_KEY)
+
+
+def _stopped_ask_refusal(session_id: str, ask_id: str) -> str:
+    """Why a stopped conversation's ask would not take an answer; ``""`` if it would.
+
+    ``render.refusal_copy`` IS THE ANSWER PATH'S OWN RULE (``AskQueue.respond``), so
+    the late window has one definition: a timed-out ask inside it can still be signed,
+    an expired one cannot. Read from the log rather than the index, which is derived.
+    """
+    from local_operator.asks import render, store
+    from local_operator.paths import config_dir
+
+    events = store.read_events(store.session_dir(config_dir(), session_id))
+    records = store.fold(events, store.now_ms(), session_id=session_id)
+    return render.refusal_copy(next((r for r in records if r["ask_id"] == ask_id), None))
+
+
+def _weigh_signature(op: str, body: dict[str, Any]) -> "tuple[JSONResponse | None, str]":
+    """``(refusal, dropped)`` for the phone signature a command body may carry.
+
+    AN ASK ANSWER IS NEVER REFUSED OVER ITS PROOF, which is where it parts from every
+    other signed op: there the signature IS the authority, so a phone this computer
+    does not admit is answered 403 (:func:`_device_refusal`); here it only decides
+    the label, and refusing would cost the person their answer to a question the
+    agent is waiting on. So the proof is removed from ``body``, the answer goes on,
+    and ``dropped`` is the ``answer_proof`` token saying why (``""`` = nothing was
+    dropped). That covers a revoked or unconfirmed phone and fields the frame
+    validator would have refused. A dismissal is never signed, so any it carries go
+    unremarked.
+    """
+    if op not in _ASK_ANSWER_OPS:
+        return _device_refusal(body.get("operator_cert")), ""
+    if not any(field in body for field in _SIGNATURE_FIELDS):
+        return None, ""
+    from local_operator.mobile.types import validate_signature_fields
+
+    dropped = ""
+    try:
+        validate_signature_fields(body)
+    except ValueError:
+        dropped = answer_proof.MALFORMED
+    if not dropped and _device_refusal(body.get("operator_cert")) is not None:
+        dropped = answer_proof.DEVICE_REFUSED
+    if dropped or op not in answer_proof.OP_TO_ACT:
+        for field in _SIGNATURE_FIELDS:
+            body.pop(field, None)
+    return None, dropped
+
+
+def _ask_proof_reply(op: str, reply: Mapping[str, Any], reason: str) -> dict[str, Any]:
+    """``{"answer_proof": ...}`` for an ask answer's HTTP reply, ``{}`` for other ops.
+
+    THE LABEL THAT WAS RECORDED, so the phone never has to infer whether its answer
+    counts from whether it signed. The runtime's own block wins, except that a proof
+    THIS relay dropped reached the runtime as no proof at all, so its "unsigned" is
+    replaced by the reason the phone can act on. With no block (an older runtime, or
+    the wake path, which cannot sign) the answer did not count, and the label is
+    whatever the ack named, empty when it named none.
+    """
+    if op not in answer_proof.OP_TO_ACT:
+        return {}
+    reported = reply.get("answer_proof")
+    if not isinstance(reported, dict):
+        surface = str(reply.get("surface") or "")
+        missing = reason or answer_proof.RUNTIME_UNSUPPORTED
+        return {"answer_proof": {"counted": False, "surface": surface, "reason": missing}}
+    block = dict(reported)
+    if reason and block.get("reason") == answer_proof.UNSIGNED:
+        block["reason"] = reason
+    return {"answer_proof": block}
 
 
 #: The refusal for an ask whose conversation is GONE (deleted, or an id that was
@@ -6285,6 +6378,8 @@ class MobileDaemon:
         #: runtime's watch count without a teardown or a redial.
         self._phone_view_graces: dict[str, asyncio.TimerHandle] = {}
         self._session_starts: dict[str, asyncio.Task[int]] = {}
+        #: In-flight wakes for a signed ask answer (``wake_for_ask_answer``).
+        self._answer_wakes: dict[str, asyncio.Task[None]] = {}
         # The daemon's display-settings subscription (see
         # :meth:`watch_display_settings`); ``None`` until attached.
         self._display_watch_unsubscribe: Callable[[], None] | None = None
@@ -6336,6 +6431,68 @@ class MobileDaemon:
 
             self._start_receipts = StartReceipts(config_dir())
         return self._start_receipts
+
+    async def wake_for_ask_answer(self, session_id: str, ask_id: str) -> None:
+        """Bring a stopped conversation up so a phone can SIGN an answer to its ask.
+
+        WHY BEFORE THE ANSWER. Answering a stopped conversation already wakes it, but
+        a signature needs a challenge first, minted on the connection the answer will
+        arrive on. So the same engage (``engage_runtime`` with an ``AskErrand``, the
+        one arbitration point) runs one step earlier, and then the relay adopts the
+        runtime the way it adopts any started session, which is what puts its OWN
+        connection there. The handoff lease (``PHONE_HANDOFF_S``) outlives the
+        challenge, so an otherwise unwatched runtime does not exit before the answer.
+
+        ONE WAKE PER CONVERSATION, and it outlives the request: concurrent callers
+        and a retry after a timeout join the task in flight (``spawn_session``'s
+        rule). THIS CALL waits ``SESSION_START_TIMEOUT_S`` and then raises
+        ``TimeoutError`` with the wake still running; otherwise it raises whatever the
+        engage refused with. The caller has checked the ask.
+        """
+        task = self._answer_wakes.get(session_id)
+        if task is None:
+            task = asyncio.create_task(self._wake_for_ask_answer(session_id, ask_id))
+            self._answer_wakes[session_id] = task
+
+            def finished(done: asyncio.Task[None]) -> None:
+                if self._answer_wakes.get(session_id) is done:
+                    self._answer_wakes.pop(session_id, None)
+                if not done.cancelled():
+                    done.exception()  # retrieve failure even if every caller left
+
+            task.add_done_callback(finished)
+        async with asyncio.timeout(SESSION_START_TIMEOUT_S):
+            await asyncio.shield(task)
+
+    async def _wake_for_ask_answer(self, session_id: str, ask_id: str) -> None:
+        from local_operator.paths import config_dir
+        from local_operator.session.runtime.launch import AskErrand, engage_runtime
+
+        started = time.monotonic()
+
+        async def engage() -> str:
+            await engage_runtime(
+                session_id,
+                "",
+                AskErrand(ask_id=ask_id),
+                config_dir=config_dir(),
+                # The BOOT deadline, not the request's: one boot in ten takes longer
+                # than a request may wait (the figures at PROMPT_WAKE_DEADLINE_S), and
+                # ending the wake with the request would leave a retry nothing to join.
+                deadline_s=PROMPT_WAKE_DEADLINE_S,
+            )
+            # Armed BEFORE the adoption: the viewer that holds residency attaches only
+            # for a conversation a phone wants, and one answering from a notification
+            # has no stream open to say so.
+            self._arm_phone_handoff(session_id)
+            if await self.recover_started_session(session_id) is None:
+                raise TimeoutError("the conversation stopped again before it could be reached")
+            return ""
+
+        # The claim is kept on failure for the cold answer's reason: the runtime may
+        # exist and only be late, and the settle scan clears a claim it can refute.
+        await _engage_and_publish(self, session_id, engage, keep_claim_on_failure=True)
+        logger.info("phone ask signature: woke %s in %.1fs", session_id, time.monotonic() - started)
 
     async def recover_started_session(self, session_id: str) -> int | None:
         """Adopt a verified exact owner, never speculate a second constructor.
@@ -8006,6 +8163,7 @@ class MobileDaemon:
         self._phone_view_graces.clear()
         tasks: list[asyncio.Task[Any]] = [
             *self._session_starts.values(),
+            *self._answer_wakes.values(),
             *self._phone_attach_tasks.values(),
         ]
         for task in tasks:
@@ -9293,6 +9451,12 @@ def build_app(daemon: MobileDaemon):
                 # never sends a flag an older relay would silently drop — which
                 # on the wire looks exactly like a skill that did not fire.
                 "skill_invocation": {"available": True},
+                # SIGNED ASK ANSWERS: this relay forwards an ask answer's phone
+                # signature, mints its challenge (``action: "answer"``) and reports
+                # ``answer_proof`` on the reply. Whether one COUNTS is per session:
+                # the projection's ``ask_proof`` block. Absent on an older relay,
+                # which would refuse the challenge.
+                "ask_answer_proof": {"available": True, "version": 1},
                 # The paired phone's notification-sound routes (C5): the list,
                 # the sha-checked audio and the per-device cache report. A
                 # RELAY capability like ``session_tags``: an older daemon lacks
@@ -12033,6 +12197,84 @@ def build_app(daemon: MobileDaemon):
         await fit_request_frame(frame)
         return entry
 
+    async def _answer_cold(
+        session_id: str, op: str, body: dict[str, Any], dropped: str
+    ) -> Response:
+        """Engage a stopped session and deliver one queued-ask answer to it.
+
+        ``_local_command``'s cold arm, called inside its ``try`` so every raise below
+        keeps the status it always had. ``dropped`` is ``_weigh_signature``'s token.
+        """
+        if not daemon.dial_registrants:
+            raise RuntimeError("observer daemon cannot wake sessions")
+        from local_operator.mobile.attach_client import engage_session_client
+        from local_operator.paths import config_dir
+        from local_operator.session.runtime.launch import AskErrand
+
+        ask_id = str(body.get("ask_id") or "")
+        # The body's ``by`` is NOT forwarded: anyone holding the portal
+        # cookie writes this body, and the runtime stamps the surface
+        # itself (``asks/surfaces``). This client never opts into the
+        # operator proof either, so a portal answer is recorded, never
+        # read as a local operator's consent.
+        by = ""
+        answers = {
+            str(key): [str(item) for item in (value or [])]
+            for key, value in (body.get("answers") or {}).items()
+        }
+        # Already shape-checked by ``validate_control_frame`` above; the
+        # client re-checks the owner's capability and REFUSES (a 422 via
+        # ``_engage_and_publish``'s error path) rather than stripping.
+        images = list(body.get("images") or [])
+
+        async def _deliver_answer() -> str:
+            # BUDGET, because the surface has to live with it: this call
+            # is an ENGAGE plus a DIAL plus an ACK in one, so its worst
+            # case composes ``DEFAULT_DEADLINE_S`` (30 s, the engage) with
+            # ``ACK_TIMEOUT_S`` (15 s, the op) — measured end to end on
+            # this fleet at ~30 s, not the 1-3 s a warm prompt pays. A
+            # phone's in-flight state must be sized for that window;
+            # nothing here may shorten it by dropping the engage, because
+            # a refusal that arrives without a runtime is the bug this
+            # arm exists to fix.
+            # ``remote``: a portal answer is a relayed answer, so the
+            # runtime records it as ``remote`` (``asks.surfaces``), the
+            # label the live daemon route already gets — not consent.
+            client, _ = await engage_session_client(
+                config_dir(),
+                session_id,
+                AskErrand(ask_id=ask_id),
+                locality="remote",
+                # ADR 0009: the cold answer is the phone's input.
+                origin="mobile",
+            )
+            try:
+                if op == "ask_respond":
+                    if images:
+                        return await client.ask_respond(ask_id, answers, by=by, images=images)
+                    return await client.ask_respond(ask_id, answers, by=by)
+                if op == "ask_revise":
+                    return await client.ask_revise(ask_id, answers, by=by)
+                if op == "ask_decline":
+                    return await client.ask_decline(ask_id, by=by)
+                dismiss_reason = str(body.get("reason") or "")
+                if dismiss_reason:
+                    return await client.ask_dismiss(ask_id, by=by, reason=dismiss_reason)
+                return await client.ask_dismiss(ask_id, by=by)
+            finally:
+                client.close()
+
+        detail = await _engage_and_publish(
+            daemon, session_id, _deliver_answer, keep_claim_on_failure=True
+        )
+        # Never counted here, signed or not. A phone that signs asked for a challenge,
+        # which left this conversation running, so a signature arriving at a stopped
+        # one outlived the runtime (and the connection) its challenge was bound to.
+        stamped = {"surface": getattr(detail, "surface", None)}
+        signed = "operator_sig" in body
+        why = dropped or (answer_proof.CHALLENGE_MISSING if signed else answer_proof.UNSIGNED)
+        return JSONResponse({"ok": True, "detail": detail, **_ask_proof_reply(op, stamped, why)})
+
     async def _local_command(
         session_id: str, body: dict[str, Any], upload: Request | None
     ) -> Response:
@@ -12079,7 +12321,7 @@ def build_app(daemon: MobileDaemon):
         # be answered ``waking`` before the runtime admits it (see
         # ``_prompt_wake``). Anything else is the legacy client.
         accept_waking = body.pop("accept_waking", False) is True
-        denied = _device_refusal(body.get("operator_cert"))
+        denied, dropped_proof = _weigh_signature(op, body)
         if denied is not None:
             return denied
         # The receipt's additive ``skills`` block, filled only when expansion ran.
@@ -12368,70 +12610,7 @@ def build_app(daemon: MobileDaemon):
                     # a runtime the same question would spend a boot to be told it.
                     if outcome.get("code") != "ask_owner_present":
                         raise ValueError(str(outcome.get("error") or "the dismissal was refused"))
-                if not daemon.dial_registrants:
-                    raise RuntimeError("observer daemon cannot wake sessions")
-                from local_operator.mobile.attach_client import engage_session_client
-                from local_operator.session.runtime.launch import AskErrand
-
-                ask_id = str(body.get("ask_id") or "")
-                # The body's ``by`` is NOT forwarded: anyone holding the portal
-                # cookie writes this body, and the runtime stamps the surface
-                # itself (``asks/surfaces``). This client never opts into the
-                # operator proof either, so a portal answer is recorded, never
-                # read as a local operator's consent.
-                by = ""
-                answers = {
-                    str(key): [str(item) for item in (value or [])]
-                    for key, value in (body.get("answers") or {}).items()
-                }
-                # Already shape-checked by ``validate_control_frame`` above; the
-                # client re-checks the owner's capability and REFUSES (a 422 via
-                # ``_engage_and_publish``'s error path) rather than stripping.
-                images = list(body.get("images") or [])
-
-                async def _deliver_answer() -> str:
-                    # BUDGET, because the surface has to live with it: this call
-                    # is an ENGAGE plus a DIAL plus an ACK in one, so its worst
-                    # case composes ``DEFAULT_DEADLINE_S`` (30 s, the engage) with
-                    # ``ACK_TIMEOUT_S`` (15 s, the op) — measured end to end on
-                    # this fleet at ~30 s, not the 1-3 s a warm prompt pays. A
-                    # phone's in-flight state must be sized for that window;
-                    # nothing here may shorten it by dropping the engage, because
-                    # a refusal that arrives without a runtime is the bug this
-                    # arm exists to fix.
-                    # ``remote``: a portal answer is a relayed answer, so the
-                    # runtime records it as ``remote`` (``asks.surfaces``), the
-                    # label the live daemon route already gets — not consent.
-                    client, _ = await engage_session_client(
-                        config_dir(),
-                        session_id,
-                        AskErrand(ask_id=ask_id),
-                        locality="remote",
-                        # ADR 0009: the cold answer is the phone's input.
-                        origin="mobile",
-                    )
-                    try:
-                        if op == "ask_respond":
-                            if images:
-                                return await client.ask_respond(
-                                    ask_id, answers, by=by, images=images
-                                )
-                            return await client.ask_respond(ask_id, answers, by=by)
-                        if op == "ask_revise":
-                            return await client.ask_revise(ask_id, answers, by=by)
-                        if op == "ask_decline":
-                            return await client.ask_decline(ask_id, by=by)
-                        dismiss_reason = str(body.get("reason") or "")
-                        if dismiss_reason:
-                            return await client.ask_dismiss(ask_id, by=by, reason=dismiss_reason)
-                        return await client.ask_dismiss(ask_id, by=by)
-                    finally:
-                        client.close()
-
-                detail = await _engage_and_publish(
-                    daemon, session_id, _deliver_answer, keep_claim_on_failure=True
-                )
-                return JSONResponse({"ok": True, "detail": detail})
+                return await _answer_cold(session_id, op, body, dropped_proof)
             if entry is None:
                 raise KeyError(session_id)
             if resolved is not None:
@@ -12499,6 +12678,7 @@ def build_app(daemon: MobileDaemon):
             # ``detail`` exactly as it always did.
             return JSONResponse({"ok": True, "detail": detail, "tone": tone, "refused": refused})
         answer = receipt(reply.get("detail", ""))
+        answer.update(_ask_proof_reply(op, reply, dropped_proof))
         if op in ("prompt", "steer") and answer.get("detail") != "already admitted":
             # ADDITIVE: which channel carried a continuation, so the phone can say
             # "steered into the running turn" rather than imply a new turn. Absent
@@ -12510,6 +12690,41 @@ def build_app(daemon: MobileDaemon):
             # read "prompt"), and the owner does not record which it was.
             answer["delivered_as"] = delivered_as
         return JSONResponse(answer)
+
+    async def _wake_to_sign(session_id: str, ask_id: str) -> Response | None:
+        """Wake a stopped LOCAL conversation for one answerable ask; ``None`` once up.
+
+        EVERY CHECK COMES BEFORE THE WAKE, because a boot is the cost being guarded:
+        an observer daemon, another device's conversation, one with no transcript, and
+        an ask that would not take an answer all refuse without starting anything.
+        ``approve`` and ``loosen`` never come here; what they act on is a live card or
+        a live gate, which a stopped conversation does not have.
+
+        A failed wake costs only the signature. The phone sends the answer unsigned,
+        and the cold arm of the command route delivers it exactly as before.
+        """
+        # A conversation with a local transcript is this device's (``remote_row``'s rule).
+        local = await asyncio.to_thread(_durable_user_session_dir, session_id)
+        if not daemon.dial_registrants or local is None:
+            return JSONResponse({"error": "session not connected"}, status_code=409)
+        refusal = await asyncio.to_thread(_stopped_ask_refusal, session_id, ask_id)
+        if refusal:
+            return JSONResponse({"error": refusal, "code": "ask_not_answerable"}, status_code=409)
+        try:
+            await daemon.wake_for_ask_answer(session_id, ask_id)
+        except Exception as exc:  # noqa: BLE001 — every cause has one remedy, sent unsigned
+            logger.warning("phone ask signature: could not wake %s: %r", session_id, exc)
+            return JSONResponse(
+                {
+                    "error": "this conversation could not be woken to sign the answer",
+                    "code": answer_proof.SESSION_NOT_RUNNING,
+                    # A boot that is late or a connection that dropped may work next
+                    # time (``TimeoutError`` is an ``OSError``); a refusal will not.
+                    "retryable": isinstance(exc, OSError),
+                },
+                status_code=503,
+            )
+        return None
 
     async def api_operator_challenge(request: Request) -> Response:
         """Mint a per-action operator challenge for THIS session's live connection.
@@ -12553,16 +12768,25 @@ def build_app(daemon: MobileDaemon):
         for field in ("operator_cap", "operator_sig", "operator_key_id", "operator_cert"):
             body.pop(field, None)
         action = body.pop("action", None)
-        if action not in ("loosen", "approve"):
-            return JSONResponse({"error": "action must be 'loosen' or 'approve'"}, status_code=422)
+        # ``answer`` (an ask answer, ``request_id`` = the ask id) is minted under its
+        # own action so the signature it leads to can never approve a tool call.
+        if action not in ("loosen", "approve", answer_proof.CHALLENGE_ACTION):
+            return JSONResponse(
+                {"error": "action must be 'loosen', 'approve' or 'answer'"}, status_code=422
+            )
         request_id = body.pop("request_id", "")
         if not isinstance(request_id, str):
             return JSONResponse({"error": "request_id must be a string"}, status_code=422)
         session_id = str(body.pop("session_id", "") or request.path_params.get("session_id", ""))
+        if action == answer_proof.CHALLENGE_ACTION and not _session_is_live(daemon, session_id):
+            refused = await _wake_to_sign(session_id, request_id)
+            if refused is not None:
+                return refused
         entry = _entry_for_session(daemon, session_id)
         if entry is None:
             return JSONResponse({"error": "session not connected"}, status_code=409)
         try:
+            # Minted only now, so the challenge's lifetime starts after any wake.
             reply = await daemon.request(
                 entry.record.pid, "operator_challenge", action=action, request_id=request_id
             )

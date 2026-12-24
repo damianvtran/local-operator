@@ -754,6 +754,21 @@ class _PendingSeed:
     frame: dict[str, Any]
 
 
+def _owned_elsewhere(frame: dict[str, Any]) -> dict[str, Any]:
+    """The owner's frame with THIS relay's answer about signed ask answers.
+
+    The owner's own ``ask_proof`` describes a phone paired with the owner and dialling
+    it directly. This relay does not answer another device's asks at all
+    (``admit_remote_command`` takes ``prompt``/``steer``) and no proof crosses the
+    mesh, so passing the owner's "yes" on would be false.
+    """
+    if not frame.get("asks"):
+        return frame
+    from local_operator.asks import answer_proof
+
+    return {**frame, "ask_proof": answer_proof.blocked(answer_proof.SESSION_ON_OTHER_DEVICE)}
+
+
 class RemoteView:
     """One upstream mobile projection stream, shared by HTTP viewers only."""
 
@@ -842,7 +857,7 @@ class RemoteView:
         # Negotiate the complete owner-side mobile schema even for a LIVE
         # runtime. Otherwise an old peer could appear to open successfully but
         # fail history/media only after the user scrolls or opens an attachment.
-        await self._publish_seed(result["projection"], keepalive=keepalive)
+        await self._publish_seed(_owned_elsewhere(result["projection"]), keepalive=keepalive)
         owner = await asyncio.to_thread(
             remote_owner_for,
             self.row.id,
@@ -918,7 +933,7 @@ class RemoteView:
                     raw, _visible_mobile_rows(raw), head_pinned=projection.transcript_head_pinned
                 )
             projection.pid = record.pid
-            frame = _projection_frame(projection)
+            frame = _owned_elsewhere(_projection_frame(projection))
             if anchor is None:
                 pending = None
                 self.publish(frame)

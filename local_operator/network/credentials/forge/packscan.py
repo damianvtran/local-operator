@@ -16,6 +16,7 @@ import re
 import time
 import zlib
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 from local_operator.network.credentials.forge.errors import ForgeRefusal
@@ -36,17 +37,25 @@ _STEP = 64 * 1024
 _VARINT = re.compile(rb"[\x80-\xff]{0,9}[\x00-\x7f]", re.DOTALL)
 
 
-def check_pack(path: Path, tick: Callable[[], None], *, id_bytes: int = 20) -> None:
+@dataclass(frozen=True)
+class PackInfo:
+    """What the scan found: expanded bytes of the uploaded objects, and thin-pack base ids."""
+
+    expanded: int
+    bases: frozenset[str]
+
+
+def check_pack(path: Path, tick: Callable[[], None], *, id_bytes: int = 20) -> PackInfo:
     """Refuse the pack at ``path`` if it would expand too far. ``tick`` may raise to stop."""
     try:
         with open(path, "rb") as handle:
             with mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
-                _scan(data, tick, id_bytes)
+                return _scan(data, tick, id_bytes)
     except (IndexError, ValueError, zlib.error):
         raise ForgeRefusal("forge_error", "the pushed pack is malformed") from None
 
 
-def _scan(data: mmap.mmap, tick: Callable[[], None], id_bytes: int) -> None:
+def _scan(data: mmap.mmap, tick: Callable[[], None], id_bytes: int) -> PackInfo:
     if data[:4] != b"PACK" or len(data) < 12 + id_bytes:
         raise ValueError("not a pack")
     count = int.from_bytes(data[8:12], "big")
@@ -56,6 +65,7 @@ def _scan(data: mmap.mmap, tick: Callable[[], None], id_bytes: int) -> None:
     deadline = time.monotonic() + MAX_SCAN_SECONDS
     offsets: dict[int, int] = {}
     bases: list[tuple[bool, int | None, bytes | None]] = []
+    thin_bases: set[str] = set()
 
     def bounded() -> None:
         if time.monotonic() > deadline:
@@ -77,6 +87,7 @@ def _scan(data: mmap.mmap, tick: Callable[[], None], id_bytes: int) -> None:
         elif kind == _REF_DELTA:
             ref_base = bytes(data[at : at + id_bytes])
             at += id_bytes
+            thin_bases.add(ref_base.hex())
         elif kind not in (1, 2, 3, 4):
             raise ValueError("unknown object kind")
         bases.append((kind in (_OFS_DELTA, _REF_DELTA), ofs_base, ref_base))
@@ -106,6 +117,7 @@ def _scan(data: mmap.mmap, tick: Callable[[], None], id_bytes: int) -> None:
                     f"this push has a delta chain deeper than {MAX_DELTA_DEPTH} objects",
                 )
     tick()
+    return PackInfo(expanded, frozenset(thin_bases))
 
 
 def _check_object(size: int) -> None:
