@@ -1833,10 +1833,29 @@ class MemberRecord:
         ``now`` is for a caller that already read the clock and must ask about several
         rows at ONE instant (the expiry sweep); every other reader takes the wall clock,
         because the stop is absolute on this device and this is where it is enforced.
+
+        THE STOP APPLIES TO A POOL ROW ONLY: a device was admitted by a person comparing
+        a code and carries no stop, so ``kind != "pool"`` answers False whatever
+        ``expires_at`` holds — a stray number in a peer's field must not brick it.
+
+        NEVER RAISES ON A MALFORMED VALUE: ``expires_at`` that is not a finite number
+        (a string, a list, a bool, NaN/inf) got there by some route that bypassed
+        ``from_json``'s normalisation, and a pool row whose stop cannot be read is not a
+        live grant — fail closed (expired) rather than raise out of ``active`` into the
+        heartbeat sweep. ``None`` is the ABSENT stop (every device row), not a malformed
+        one; ``from_json`` normalises a malformed pool stop to ``0.0`` so the stored
+        value itself is JSON-valid and already past.
         """
-        if self.expires_at is None:
+        if self.kind != "pool":
             return False
-        return (time.time() if now is None else now) >= self.expires_at
+        value = self.expires_at
+        if value is None:
+            return False
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return True
+        if isinstance(value, float) and not math.isfinite(value):
+            return True
+        return (time.time() if now is None else now) >= value
 
     @property
     def active(self) -> bool:
@@ -1857,6 +1876,22 @@ class MemberRecord:
         # an unusable proof degrades to "no proof", never to a raise.
         if not isinstance(fields.get("rotation_proof"), dict):
             fields["rotation_proof"] = {}
+        # ``expires_at`` IS NORMALISED ONCE HERE, at the parse seam: a peer's row can
+        # carry anything in the field (a string, a list, a bool, NaN/inf), and left
+        # as-is it raised out of ``is_expired``/``active`` for every later reader — one
+        # malformed row was enough to stop the heartbeat sweep (and with it publish and
+        # the audit flush) for every network on the relay. A POOL row fails closed to
+        # ``0.0`` (already past, and JSON-valid where ``-inf`` is not); a DEVICE row's
+        # expiry is meaningless and becomes ``None`` so a stray field cannot brick it.
+        # ``None`` itself is the absent stop and is kept: a device row's normal state,
+        # and the field every pre-expiry pool row was written without.
+        expiry = fields.get("expires_at")
+        if expiry is not None and (
+            isinstance(expiry, bool)
+            or not isinstance(expiry, (int, float))
+            or (isinstance(expiry, float) and not math.isfinite(expiry))
+        ):
+            fields["expires_at"] = 0.0 if fields.get("kind") == "pool" else None
         return MemberRecord(**fields)
 
 

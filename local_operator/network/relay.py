@@ -127,6 +127,7 @@ from local_operator.network.identity import (
     verify_rotation_statement,
 )
 from local_operator.network.invite import (
+    REASON_INVALID,
     REASON_USED,
     MintedInvite,
     claim_or_consume,
@@ -2314,6 +2315,37 @@ def _retire_superseded_rows(
     survivor.previous_ids = carried
 
 
+#: The member-row fields ADMISSION fixes on THIS device and a key rotation may not move:
+#: the hard stop a pool grant was admitted with and the kind it belongs to. A rotator's
+#: copy of the row is a peer's word — an older build lacks the field (which cleared the
+#: stop), a peer that never learned it carries ``None``, and a pool member signing its
+#: own rotation can declare ``kind: device``/``expires_at: null`` — so both preservation
+#: sites (``_keep_local_authority`` for an epoch frame and ``_take_over_standing`` for an
+#: adopted rotation successor) read THIS one tuple, so a future admission-fixed field
+#: cannot be added to one and forgotten in the other.
+_ROTATION_FIXED_FIELDS: tuple[str, ...] = ("expires_at", "kind")
+
+
+def _keep_admission_fixed(local: MemberRecord, row: MemberRecord) -> None:
+    """Copy this device's admission-fixed grant fields onto a rotated row.
+
+    WHY LOCAL WINS: the statement proves the row IS the device this record already
+    admitted, and the grant's stop and kind were decided HERE from the saved invite —
+    a rotation changes the id and the key, never the grant.
+    """
+    for name in _ROTATION_FIXED_FIELDS:
+        setattr(row, name, getattr(local, name))
+
+
+def _expiry_retired(row: MemberRecord) -> bool:
+    """True for a pool row the expiry sweep retired (not a removal).
+
+    ``removed_at is None`` is what separates it from a tombstone: a person's removal
+    writes ``lifecycle=\"expired\"`` too, and that row's fate is the epoch path's.
+    """
+    return row.lifecycle == "expired" and row.removed_at is None and row.expires_at is not None
+
+
 def _take_over_standing(local: MemberRecord, successor: MemberRecord) -> None:
     """Give an adopted successor the standing THIS record already held for it.
 
@@ -2324,6 +2356,11 @@ def _take_over_standing(local: MemberRecord, successor: MemberRecord) -> None:
     the id, the public key, the id list — comes from the row. This record's own
     observations come along too, so a rotation does not erase evidence about a
     device it is still watching.
+
+    THE HARD STOP AND THE KIND COME ALONG TOO (``_ROTATION_FIXED_FIELDS``): the
+    successor row's own ``expires_at``/``kind`` are the rotating device's word about
+    itself, and a pool member that signs a rotation to a fresh key answered with
+    ``kind: device`` and ``expires_at: null`` became an unbounded drive member here.
     """
     successor.role = local.role
     successor.capabilities = list(local.capabilities)
@@ -2341,6 +2378,7 @@ def _take_over_standing(local: MemberRecord, successor: MemberRecord) -> None:
     # allowed to move it.
     successor.name = local.name or successor.name
     successor.endpoints = list(successor.endpoints or local.endpoints)
+    _keep_admission_fixed(local, successor)
 
 
 def adopt_members(
@@ -3509,9 +3547,25 @@ def _keep_local_authority(record: NetworkRecord, rows: list[MemberRecord]) -> No
     the rotation statement it carries signs ids and the new public key, never a
     name. A name update is believed only from the device the row names
     (:func:`adopt_members`), so this path may add a row but may not rename one.
+
+    THE HARD STOP AND THE KIND ARE LOCAL TOO, for a row this device holds WHETHER OR
+    NOT IT IS STILL ACTIVE (``_ROTATION_FIXED_FIELDS``): the rotator's copy can be an
+    older build's (field absent — which wiped the stop), a device that never learned
+    the field (``None``), or a frame carrying a LATER stop (which extended it), and a
+    frame that says ``kind: device`` must not turn a pool row into a device row.
+    They are fixed at admission on THIS device, so they are copied before the
+    active/else split rather than inside the active branch.
+
+    AN EXPIRY-RETIRED POOL ROW IS NOT RESURRECTED: the sweep wrote ``lifecycle =
+    "expired"`` (``removed_at is None``, the mark of an expiry, not a removal) and the
+    row is inactive, so it takes the else branch — where a frame's ``lifecycle:
+    "active"`` would otherwise put a finished grant back into service. Locally removed
+    rows are left to the pre-existing handling, unchanged.
     """
     for row in rows:
         local = next((m for m in record.members if m.device_id == row.device_id), None)
+        if local is not None:
+            _keep_admission_fixed(local, row)
         if local is not None and local.active:
             row.role = local.role
             row.capabilities = list(local.capabilities)
@@ -3519,6 +3573,8 @@ def _keep_local_authority(record: NetworkRecord, rows: list[MemberRecord]) -> No
         else:
             # Taken as the frame carries it, minus what only this device may grant.
             row.capabilities = _without_receiver_local(row.capabilities)
+            if local is not None and _expiry_retired(local):
+                row.lifecycle = "expired"
     # LAST, so it also covers the name just copied from a held row that has none.
     _sanitise_frame_names(rows, source="a rotation frame")
 
@@ -6869,6 +6925,26 @@ def _tcp_listener(address: tuple[str, int], backlog: int) -> socket.socket:
     return listener
 
 
+def _cut_expired_member_links(links: Mapping[str, Any], network_id: str, device_id: str) -> None:
+    """Tell a retired pool member why, then close its live links in one network.
+
+    THE CUT IS WHAT MAKES THE STOP REAL FOR A LINK ALREADY OPEN: it was authorised
+    at handshake time, so the same shape ``_rehandshake_network`` uses applies here —
+    ``net_bye`` with the reason, then close with it. Only THAT network's links to
+    THAT device: the same device may hold a link in another network, and another
+    device's link here is not its own.
+
+    RUNS ON ITS OWN DAEMON THREAD (``RelayServer._expire_pool_members``): both calls
+    block on the peer's socket — ``send`` up to ``op_wait_s`` on a full queue,
+    ``close`` up to ``CLOSE_FLUSH_S`` — so inline on the heartbeat one wedged peer
+    would hold ``publish`` and ``audit.flush`` for every network on the relay.
+    """
+    for link in list(links.values()):
+        if link.network_id == network_id and link.device_id == device_id:
+            link.send({"op": "net_bye", "reason": "member_expired"})
+            link.close("member_expired")
+
+
 class RelayServer:
     """The listener, the links, the dispatch, and the loopback control surface."""
 
@@ -8692,13 +8768,21 @@ class RelayServer:
     def _heartbeat_loop(self) -> None:
         """Re-publish the record, retire expired pool grants and flush the audit
         tail, on the session runtime's own heartbeat interval so a reader needs ONE
-        freshness rule."""
+        freshness rule.
+
+        THE GUARD IS WIDE ON PURPOSE: the loop is the relay's only re-publisher and
+        audit flusher for EVERY network on it, so a ``TypeError`` out of a malformed
+        member row (or any other non-OSError fault in publish, the expiry sweep or the
+        audit flush) must be logged and the next beat taken, not allowed to end the
+        thread for the rest of the process's life.
+        """
         while not self._stop.wait(HEARTBEAT_S):
             try:
                 self.publish()
                 self._expire_pool_members()
                 self.audit.flush()
-            except OSError:
+            except Exception:  # noqa: BLE001 — one failed beat must not kill the thread
+                logger.debug("mesh heartbeat beat failed", exc_info=True)
                 continue
 
     def _expire_pool_members(self, now: float | None = None) -> list[str]:
@@ -8720,28 +8804,54 @@ class RelayServer:
         ``pool_member_expired``) is never audited a second time. One row, one audit
         event, one cut.
 
+        A ROW A DRAIN IS HOLDING (``lifecycle == "draining"``) IS SKIPPED in both the
+        scan and the re-check: the drain coordinator owns that row's ending and its own
+        ``pool_member_expired``, and cutting a link mid-flight would cut a session the
+        barrier is still flushing. (The coordinator is not wired into the relay today;
+        this is the invariant the slice that wires it relies on.)
+
+        EXPIRY IS NOT A REMOVAL (the design's ``expired`` state): the row is not
+        tombstoned (no ``removed_at``, no removed-id burn) and the removal path's
+        ``revoke_lent_on_removal`` (lent GitHub tokens, renewal lends, forge job kills)
+        does NOT run here — that call does network work and expiry withdraws authority
+        (``active`` is already False, so ``role_capabilities()`` grants nothing and a
+        borrow is refused) rather than ending membership. A slice that wants lent
+        credentials converged at expiry should do it explicitly, off the heartbeat.
+
+        THE LINK CUT RUNS OFF THE HEARTBEAT (``_cut_expired_member_links``): a wedged
+        peer makes ``link.send`` and ``link.close`` block for ~``op_wait_s`` +
+        ``CLOSE_FLUSH_S`` per link, which inline would hold ``publish`` and
+        ``audit.flush`` for every network on the relay.
+
         Never raises: it runs in the heartbeat loop, and one unreadable or unwritable
         record is that network's problem, not a reason to stop every loop on the relay.
-        ``now`` is for a caller that already read the clock; the default is this
-        device's own wall clock, the only clock an absolute stop is compared against.
+        The per-record scan and the per-device retire each catch, so one malformed row
+        skips itself and the rows and links after it are still processed. ``now`` is for
+        a caller that already read the clock; the default is this device's own wall
+        clock, the only clock an absolute stop is compared against.
         """
         moment = time.time() if now is None else now
         retired: list[str] = []
         try:
             records = store.list_networks(self.root)
-        except OSError:
+        except Exception:  # noqa: BLE001 — an unreadable store must not stop the heartbeat
             logger.debug("pool expiry sweep could not list networks", exc_info=True)
             return retired
         for record in records:
-            due = [
-                member.device_id
-                for member in record.members
-                if member.kind == "pool"
-                and member.expires_at is not None
-                and member.expires_at <= moment
-                and member.lifecycle != "expired"
-                and member.removed_at is None
-            ]
+            try:
+                due = [
+                    member.device_id
+                    for member in record.members
+                    if member.kind == "pool"
+                    and member.is_expired(moment)
+                    and member.lifecycle not in ("expired", "draining")
+                    and member.removed_at is None
+                ]
+            except Exception:  # noqa: BLE001 — one malformed row must not abort the scan
+                logger.debug(
+                    "pool expiry sweep could not scan %s", record.network_id, exc_info=True
+                )
+                continue
             for device_id in due:
                 try:
                     with store.mutate(record.network_id, self.root) as fresh:
@@ -8749,9 +8859,8 @@ class RelayServer:
                         if (
                             row is None
                             or row.kind != "pool"
-                            or row.expires_at is None
-                            or row.expires_at > moment
-                            or row.lifecycle == "expired"
+                            or not row.is_expired(moment)
+                            or row.lifecycle in ("expired", "draining")
                             or row.removed_at is not None
                         ):
                             continue
@@ -8759,7 +8868,7 @@ class RelayServer:
                         store.save(fresh, self.root)
                         actor = fresh.self_device_id
                         epoch = fresh.epoch
-                except (OSError, ValueError, TypeError):
+                except Exception:  # noqa: BLE001 — one record's failure is skipped, not fatal
                     # A record that vanished, is unreadable, or could not be written:
                     # skipped, never fatal here — the next heartbeat tries again.
                     logger.debug(
@@ -8771,27 +8880,34 @@ class RelayServer:
                     continue
                 # THE CUT IS WHAT MAKES THE STOP REAL FOR A LINK ALREADY OPEN: it was
                 # authorised at handshake time, so the same shape ``_rehandshake_network``
-                # uses applies here — tell the peer why, then close with that reason.
-                # Only THIS network's links to THIS device: the same device may hold a
-                # link in another network, and another device's link here is not its own.
-                for link in list(self.links.values()):
-                    if link.network_id == record.network_id and link.device_id == device_id:
-                        link.send({"op": "net_bye", "reason": "member_expired"})
-                        link.close("member_expired")
-                self.audit.record(
-                    AuditEvent(
-                        event="pool_member_expired",
-                        actor=actor,
-                        subject=device_id,
-                        network_id=record.network_id,
-                        epoch=epoch,
-                        # The drain's own detail keys (``DETAIL_KEYS``): no session was
-                        # placed on this member by the sweep, so ``sessions`` and ``cut``
-                        # are empty lists — the same shape whether a drain or a stop
-                        # retired the row.
-                        detail={"member": device_id, "sessions": [], "cut": []},
+                # uses applies here — tell the peer why, then close with that reason —
+                # on its own daemon thread (see the docstring: it blocks on the peer).
+                try:
+                    threading.Thread(
+                        target=_cut_expired_member_links,
+                        args=(self.links, record.network_id, device_id),
+                        name="mesh-pool-expiry-cut",
+                        daemon=True,
+                    ).start()
+                except Exception:  # noqa: BLE001 — the stop is already enforced by ``active``
+                    logger.warning("pool expiry sweep: could not start the link cut", exc_info=True)
+                try:
+                    self.audit.record(
+                        AuditEvent(
+                            event="pool_member_expired",
+                            actor=actor,
+                            subject=device_id,
+                            network_id=record.network_id,
+                            epoch=epoch,
+                            # The drain's own detail keys (``DETAIL_KEYS``): no session was
+                            # placed on this member by the sweep, so ``sessions`` and ``cut``
+                            # are empty lists — the same shape whether a drain or a stop
+                            # retired the row.
+                            detail={"member": device_id, "sessions": [], "cut": []},
+                        )
                     )
-                )
+                except Exception:  # noqa: BLE001 — the row is retired; a log write is not fatal
+                    logger.debug("pool expiry sweep could not audit %s", device_id, exc_info=True)
                 retired.append(device_id)
         return retired
 
@@ -21608,17 +21724,31 @@ def _invite_role(record: NetworkRecord, invite_id: str) -> str:
     return invite.role if invite else "read"
 
 
-def _invite_expires_at(record: NetworkRecord, invite_id: str) -> float | None:
+def _invite_expires_at(record: NetworkRecord, invite_id: str) -> float:
     """The hard stop a POOL joiner is admitted with: the SAVED invite row's own expiry.
 
     Read off the record on disk, inside the admission lock — the same source as the
     role and the capability set — because the token's payload can be re-tagged by any
     holder of the network secret and only the saved row is what this device minted and
-    timed. ``None`` when the row is gone; the caller has already refused an invite that
-    does not exist, so that branch is a torn read, not a way to admit an unbounded member.
+    timed.
+
+    REFUSES RATHER THAN RETURNING ``None`` when the saved row's expiry cannot be read:
+    ``expires_at=None`` on a ``kind="pool"`` admission would mean "never expires".
+    Unreachable today — ``acquire_invite`` runs first in the same lock and refuses an
+    invite this device does not hold — so this is a local invariant in the writer, and
+    the reason code and sentence are the existing ones for that case (not retryable:
+    the token is refused, the caller's row is what is wrong).
     """
     invite = record.invite(invite_id)
-    return invite.expires_at if invite is not None else None
+    expires_at = invite.expires_at if invite is not None else None
+    if (
+        expires_at is None
+        or isinstance(expires_at, bool)
+        or not isinstance(expires_at, (int, float))
+        or (isinstance(expires_at, float) and not math.isfinite(expires_at))
+    ):
+        raise PairingRefusal(REASON_INVALID, "that invite was never minted here")
+    return float(expires_at)
 
 
 def _pool_admitted_role(record: NetworkRecord, invite_id: str) -> str:

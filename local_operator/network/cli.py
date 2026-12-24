@@ -43,6 +43,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import os
 import re
 import shlex
@@ -2086,7 +2087,17 @@ def _expires_suffix(value: Any) -> str:
     """
     if not isinstance(value, (int, float)) or isinstance(value, bool):
         return ""
-    return "  expires=" + time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(value)))
+    # A crafted or corrupt value must not turn a listing into a traceback: ``inf`` and
+    # ``NaN`` fail ``gmtime``, and so does a finite number past the platform's time_t
+    # (``1e30``) — the same class ``_age_words`` fixed. No stop is shown rather than
+    # an unprintable one.
+    try:
+        if not math.isfinite(value):
+            return ""
+        shown = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(value)))
+    except (OverflowError, OSError, ValueError):
+        return ""
+    return "  expires=" + shown
 
 
 def _show_lines(payload: dict[str, Any], *, show_removed: bool = False) -> list[str]:
