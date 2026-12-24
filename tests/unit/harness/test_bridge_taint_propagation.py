@@ -367,6 +367,68 @@ def test_s60_network_sessions_send_reply_is_stamped() -> None:
 # -- S-60: read/grep of another session's files -------------------------------------
 
 
+def test_observe_scans_only_the_appended_suffix_of_the_live_message_list(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A clean long session must not re-scan its whole context on every tool call."""
+    scanned: list[Any] = []
+    real = be.message_source_kind
+
+    def recording(message: Any) -> Any:
+        scanned.append(message)
+        return real(message)
+
+    monkeypatch.setattr(be, "message_source_kind", recording)
+    messages = [Message.user("one"), Message.user("two")]
+    latch = be.BridgeTaintLatch()
+    assert latch.observe(messages) is False
+    assert len(scanned) == 2
+    messages.extend([Message.user("three"), Message.user("four")])
+    assert latch.observe(messages) is False
+    assert len(scanned) == 4, "the observed prefix was scanned again"
+    assert latch.observe(messages) is False
+    assert len(scanned) == 4, "an unchanged list was scanned again"
+
+
+def test_observe_rescans_when_a_prefix_message_is_replaced_in_place() -> None:
+    """Same list and same last object is not enough: an edited prefix is a new state."""
+    messages: list[Any] = [Message.user("one"), Message.user("two"), Message.user("three")]
+    latch = be.BridgeTaintLatch()
+    assert latch.observe(messages) is False
+    messages[0] = CustomMessage(custom_type="team_bridge_message")
+    assert latch.observe(messages) is True
+
+
+def test_observe_rescans_after_a_pop_and_append() -> None:
+    messages: list[Any] = [Message.user("one"), Message.user("two"), Message.user("three")]
+    latch = be.BridgeTaintLatch()
+    assert latch.observe(messages) is False
+    messages.pop()
+    messages.append(CustomMessage(custom_type="team_bridge_message"))
+    assert latch.observe(messages) is True
+
+
+def test_an_empty_no_argument_observe_keeps_the_append_memo(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``is_latched()``'s ``observe(())`` must not force the next call to rescan."""
+    scanned: list[Any] = []
+    real = be.message_source_kind
+
+    def recording(message: Any) -> Any:
+        scanned.append(message)
+        return real(message)
+
+    monkeypatch.setattr(be, "message_source_kind", recording)
+    messages = [Message.user("one"), Message.user("two")]
+    latch = be.BridgeTaintLatch()
+    assert latch.observe(messages) is False
+    assert latch.is_latched() is False
+    messages.append(Message.user("three"))
+    assert latch.observe(messages) is False
+    assert len(scanned) == 3, "the memo was discarded by the no-argument observe"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tool", ["read", "grep"])
 async def test_s60_reading_a_latched_sessions_files_latches(store: Path, tool: str) -> None:
