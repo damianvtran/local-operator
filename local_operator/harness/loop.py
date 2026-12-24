@@ -207,13 +207,11 @@ def _notice(
     kind: Literal["info", "warning", "error"] = "warning",
     headline: str = "",
 ) -> NoticeEvent:
-    """One typed notice: catalogue text plus its additive ``code``/``params``.
-
-    ``text`` stays present and English-first (RFC §2.6) so every existing
-    client keeps rendering what it rendered before; the id and parameters let
-    a locale-aware viewer re-render without parsing the sentence. Callers keep
-    passing ``kind``/``headline`` exactly as they did on the raw constructor.
-    """
+    """One typed notice: catalogue text plus its additive ``code``/``params``."""
+    # ``text`` stays present and English-first (RFC §2.6) so every existing
+    # client keeps rendering what it rendered before; the id and parameters let
+    # a locale-aware viewer re-render without parsing the sentence. Callers keep
+    # passing ``kind``/``headline`` exactly as they did on the raw constructor.
     # PINNED to ``en`` (see ``i18n.messages.envelope``): a NoticeEvent is written
     # to the transcript and replayed, so its ``text`` must not depend on the
     # language the process happened to have when it was emitted. ``code`` and
@@ -464,16 +462,14 @@ def _is_image_block_dict(value: Mapping[str, Any]) -> bool:
 
 
 def _is_magic_verified_base64_image(data: str) -> bool:
-    """Return True iff ``data`` is >=4 KiB strict single-line base64 with verified image framing.
-
-    Enforces ``len(data) % 4 == 0`` and strict single-line ASCII base64 (no embedded
-    ``\\r``/``\\n``/whitespace/mid-body ``=``) matching ``tool_bridge._block_image()``,
-    verifies BOTH header magic AND container trailer/declared byte length in O(1)
-    (PNG ``IEND`` chunk, JPEG ``EOI``, GIF trailer, WEBP RIFF size, BMP ``bfSize`` +
-    DIB header size), and fails closed if any base64-alphabet credential shape
-    (``AKIA``/``ASIA``/``AIza``/``whsec``/``shpat``/``shpss``/``githubpat``) appears
-    at a word boundary inside ``data``.
-    """
+    """Return True iff ``data`` is >=4 KiB strict single-line base64 with verified image framing."""
+    # Enforces ``len(data) % 4 == 0`` and strict single-line ASCII base64 (no embedded
+    # ``\r``/``\n``/whitespace/mid-body ``=``) matching ``tool_bridge._block_image()``,
+    # verifies BOTH header magic AND container trailer/declared byte length in O(1)
+    # (PNG ``IEND`` chunk, JPEG ``EOI``, GIF trailer, WEBP RIFF size, BMP ``bfSize`` +
+    # DIB header size), and fails closed if any base64-alphabet credential shape
+    # (``AKIA``/``ASIA``/``AIza``/``whsec``/``shpat``/``shpss``/``githubpat``) appears
+    # at a word boundary inside ``data``.
     if len(data) < _IMAGE_DATA_REDACTION_SKIP_MIN_CHARS or len(data) % 4 != 0:
         return False
     if data.endswith("=="):
@@ -526,12 +522,10 @@ def _is_magic_verified_base64_image(data: str) -> bool:
 def _extract_registered_redaction_values(
     redact: Callable[[str], str],
 ) -> tuple[str, ...] | None:
-    """Extract registered exact-value secrets when ``redact`` is store-backed, else ``None``.
-
-    Supports ``VariableStore.redact`` directly and ``Session._redact_tool_result_text``
-    (via ``owner._variables``). Returns ``None`` for opaque callables so callers fail
-    closed into ``redaction_scope("values")`` rather than skipping unknown secret sets.
-    """
+    """Extract registered exact-value secrets when ``redact`` is store-backed, else ``None``."""
+    # Supports ``VariableStore.redact`` directly and ``Session._redact_tool_result_text``
+    # (via ``owner._variables``). Returns ``None`` for opaque callables so callers fail
+    # closed into ``redaction_scope("values")`` rather than skipping unknown secret sets.
     owner = getattr(redact, "__self__", None)
     if owner is None:
         return None
@@ -564,23 +558,21 @@ def _base64_compatible_secret_forms(values: Sequence[str]) -> tuple[str, ...]:
 def _redact_nested_strings(
     value: Any, redact: Callable[[str], str], *, content_only: bool = False
 ) -> Any:
-    """A copy of a JSON-shaped ``value`` with every string VALUE passed through ``redact``.
-
-    Keys, numbers, booleans and container TYPES are kept (a tuple stays a
-    tuple), so a reader comparing a field it did not expect to change — a
-    counter, a flag, a ``job_ids`` tuple — sees exactly what it stored.
-
-    ``content_only`` gives a string with no whitespace, ``=`` or ``:`` only the
-    exact-value pass (``redaction_scope("values")``): that is an IDENTIFIER (a
-    question id, a model name, a path, a handle) that its reader matches
-    exactly. Measured on the 200 most recent sessions before the filter: the
-    shape pass masked ``questions[].id``, ``question_ids[]`` and ``model`` values
-    through the vendor-prefix rule — an ask answer keyed by that id could no
-    longer be matched. A value the session already holds as a credential carries
-    no such risk, so it is still masked there (PR #3789 review R3). Prose,
-    command output, URLs and ``KEY=value`` lines (where a credential actually
-    travels in details: ``rows``, ``text``, ``prompt``) get the full pass.
-    """
+    """A copy of a JSON-shaped ``value`` with every string VALUE passed through ``redact``."""
+    # Keys, numbers, booleans and container TYPES are kept (a tuple stays a
+    # tuple), so a reader comparing a field it did not expect to change — a
+    # counter, a flag, a ``job_ids`` tuple — sees exactly what it stored.
+    #
+    # ``content_only`` gives a string with no whitespace, ``=`` or ``:`` only the
+    # exact-value pass (``redaction_scope("values")``): that is an IDENTIFIER (a
+    # question id, a model name, a path, a handle) that its reader matches
+    # exactly. Measured on the 200 most recent sessions before the filter: the
+    # shape pass masked ``questions[].id``, ``question_ids[]`` and ``model`` values
+    # through the vendor-prefix rule — an ask answer keyed by that id could no
+    # longer be matched. A value the session already holds as a credential carries
+    # no such risk, so it is still masked there (PR #3789 review R3). Prose,
+    # command output, URLs and ``KEY=value`` lines (where a credential actually
+    # travels in details: ``rows``, ``text``, ``prompt``) get the full pass.
     registered_values = _extract_registered_redaction_values(redact)
     b64_secret_forms: tuple[str, ...] | None = (
         _base64_compatible_secret_forms(registered_values)
@@ -641,12 +633,10 @@ _DETAIL_SCAN_MIN_CHARS = 8
 
 
 def _carries_scannable_string(value: Any, depth: int = 0) -> bool:
-    """Whether a JSON-shaped ``value`` holds a string long enough to need the redactor.
-
-    The cheap ON-loop gate for :meth:`AgentLoop._redact_details`: most results'
-    details are ids, modes, counters and flags, and must not pay a thread hop.
-    Past a nesting depth it answers ``True`` (scan it) rather than recursing.
-    """
+    """Whether a JSON-shaped ``value`` holds a string long enough to need the redactor."""
+    # The cheap ON-loop gate for :meth:`AgentLoop._redact_details`: most results'
+    # details are ids, modes, counters and flags, and must not pay a thread hop.
+    # Past a nesting depth it answers ``True`` (scan it) rather than recursing.
     if isinstance(value, str):
         return len(value) >= _DETAIL_SCAN_MIN_CHARS
     if depth > 32:
@@ -671,27 +661,26 @@ _DIFF_ROW_BREAKS = frozenset("\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029")
 
 
 def _changed_rows(rows: list[tuple[int, str]], result: str) -> set[int]:
-    """Keys of ``rows`` whose text ``result`` (the redaction of their
-    ``"\n"``-join) did not return unchanged.
-
-    Occurrence-anchored, never LCS: a row is kept only when it appears exactly
-    once on each side, in order; every unanchored changed gap is affected
-    whole, so the error direction is over-masking. Raises ``ValueError`` when
-    no safe projection exists (callers withhold).
-    """
+    """Keys of ``rows`` whose text ``result`` (the redaction of their"""
+    # ``"
+    # "``-join) did not return unchanged.
+    #
+    # Occurrence-anchored, never LCS: a row is kept only when it appears exactly
+    # once on each side, in order; every unanchored changed gap is affected
+    # whole, so the error direction is over-masking. Raises ``ValueError`` when
+    # no safe projection exists (callers withhold).
     if any(char in _DIFF_ROW_BREAKS - {"\n"} for char in result):
         raise ValueError
     return _anchored_affected(rows, result.split("\n"))
 
 
 def _anchored_affected(rows: list[tuple[int, str]], returned: list[str]) -> set[int]:
-    """The occurrence-anchored projection behind :func:`_changed_rows`.
-
-    ``returned`` is the redacted text already split into rows the SAME way
-    ``rows`` were; split here so the exact-source pass of
-    :func:`_source_affected_lines` can split on every ``splitlines``
-    separator (ends kept) while the seam keeps its ``"\n"`` contract.
-    """
+    """The occurrence-anchored projection behind :func:`_changed_rows`."""
+    # ``returned`` is the redacted text already split into rows the SAME way
+    # ``rows`` were; split here so the exact-source pass of
+    # :func:`_source_affected_lines` can split on every ``splitlines``
+    # separator (ends kept) while the seam keeps its ``"
+    # "`` contract.
     original = [text for _, text in rows]
     if original == returned:
         return set()
@@ -731,14 +720,12 @@ def _anchored_affected(rows: list[tuple[int, str]], returned: list[str]) -> set[
 
 
 def _source_affected_lines(text: str, redact: Callable[[str], str]) -> set[int]:
-    """0-based line indices of ``text`` that ``redact`` changes, judged WHOLE.
-
-    Redaction calls over the complete file side (normalized and exact), so a
-    registered value of any height is seen in full; the occurrence-anchored projection maps the
-    output back to source lines and over-masks on ambiguity. Lines come from
-    ``splitlines`` exactly as the rendered diff's do, so indices match the
-    hunk headers' line numbers.
-    """
+    """0-based line indices of ``text`` that ``redact`` changes, judged WHOLE."""
+    # Redaction calls over the complete file side (normalized and exact), so a
+    # registered value of any height is seen in full; the occurrence-anchored projection maps the
+    # output back to source lines and over-masks on ambiguity. Lines come from
+    # ``splitlines`` exactly as the rendered diff's do, so indices match the
+    # hunk headers' line numbers.
     lines = text.splitlines()
     if not lines:
         return set()
@@ -776,16 +763,14 @@ _COUNTERPART_CHECK_BUDGET = 32 * 1024 * 1024
 
 
 def _sensitive_line_texts(text: str, affected: set[int]) -> set[str]:
-    """The source TEXT of every line the whole-side judgement masked.
-
-    Index evidence proves a line position; this is what lets a COPY of that
-    line elsewhere in the diff (QA F1 on #3762: a duplicate of one line of a
-    registered 10-line literal, which the redactor alone does not match) be
-    recognised by :func:`_mask_by_source_evidence`. Whitespace-only lines are
-    left out: they carry no value bytes, and an over-masked gap often holds a
-    blank line, which would otherwise mask every blank row in the file.
-    Local to one settlement -- never registered with the redactor or stored.
-    """
+    """The source TEXT of every line the whole-side judgement masked."""
+    # Index evidence proves a line position; this is what lets a COPY of that
+    # line elsewhere in the diff (QA F1 on #3762: a duplicate of one line of a
+    # registered 10-line literal, which the redactor alone does not match) be
+    # recognised by :func:`_mask_by_source_evidence`. Whitespace-only lines are
+    # left out: they carry no value bytes, and an over-masked gap often holds a
+    # blank line, which would otherwise mask every blank row in the file.
+    # Local to one settlement -- never registered with the redactor or stored.
     if not affected:
         return set()
     lines = text.splitlines()
@@ -798,33 +783,31 @@ def _mask_by_source_evidence(
     affected_new: set[int],
     sensitive: set[str] | frozenset[str] = frozenset(),
 ) -> list[str]:
-    """Mask every diff row whose source line the whole-side redaction touched.
-
-    Line numbers come from the hunk headers (1-based starts; a zero count names
-    the line before), advanced row by row: `` `` rows are on both sides, ``-``
-    old only, ``+`` new only. A masked row keeps its sign and becomes
-    ``sign + REDACTION_MARKER``, the seam's own masked-row form, so counts and
-    geometry are unchanged. Anything that is not a well-formed diff raises
-    ``ValueError`` (the caller withholds).
-
-    Index evidence alone under-masks two shapes once the diff is long enough
-    that they leave the hunk that holds the value (QA F1 on #3762; the preview
-    hid them only because they fell past its 200 rows):
-
-    * a DUPLICATE -- a row whose text equals a masked source line (``sensitive``,
-      from :func:`_sensitive_line_texts` over the ORIGINAL sides) is masked
-      wherever it appears, on either side; and
-    * a COUNTERPART -- anywhere in the diff, a content row (context included) whose
-      stripped body contains, or is contained in, a sensitive source line or a
-      masked row's body (``SECRET-LINE`` edited to ``SECRET-LINE-X``, even in a
-      separate hunk from an unchanged original) is masked too.
-
-    One pass, not transitive: the seed set is frozen before the counterpart
-    check, so a masked counterpart never spreads further. Work is bounded by
-    :data:`_COUNTERPART_CHECK_BUDGET`; past it every remaining unverified
-    content row is masked (fail closed). With no seeds the rows pass through
-    byte-exact. Nothing is re-diffed.
-    """
+    """Mask every diff row whose source line the whole-side redaction touched."""
+    # Line numbers come from the hunk headers (1-based starts; a zero count names
+    # the line before), advanced row by row: `` `` rows are on both sides, ``-``
+    # old only, ``+`` new only. A masked row keeps its sign and becomes
+    # ``sign + REDACTION_MARKER``, the seam's own masked-row form, so counts and
+    # geometry are unchanged. Anything that is not a well-formed diff raises
+    # ``ValueError`` (the caller withholds).
+    #
+    # Index evidence alone under-masks two shapes once the diff is long enough
+    # that they leave the hunk that holds the value (QA F1 on #3762; the preview
+    # hid them only because they fell past its 200 rows):
+    #
+    # * a DUPLICATE -- a row whose text equals a masked source line (``sensitive``,
+    # from :func:`_sensitive_line_texts` over the ORIGINAL sides) is masked
+    # wherever it appears, on either side; and
+    # * a COUNTERPART -- anywhere in the diff, a content row (context included) whose
+    # stripped body contains, or is contained in, a sensitive source line or a
+    # masked row's body (``SECRET-LINE`` edited to ``SECRET-LINE-X``, even in a
+    # separate hunk from an unchanged original) is masked too.
+    #
+    # One pass, not transitive: the seed set is frozen before the counterpart
+    # check, so a masked counterpart never spreads further. Work is bounded by
+    # :data:`_COUNTERPART_CHECK_BUDGET`; past it every remaining unverified
+    # content row is masked (fail closed). With no seeds the rows pass through
+    # byte-exact. Nothing is re-diffed.
     from local_operator.redaction_shapes import REDACTION_MARKER
 
     if len(rows) < 2 or not rows[0].startswith("--- ") or not rows[1].startswith("+++ "):
@@ -906,15 +889,13 @@ def _redact_diff_detail(
     max_rows: int = _DIFF_DETAIL_ROWS,
     max_bytes: int = _DIFF_DETAIL_BYTES,
 ) -> Any:
-    """Publish a bounded diff COPY without losing multiline credential proof.
-
-    A line-at-a-time callback releases unknown PEM body rows. Joining the raw
-    diff is also wrong: a removed header and an added footer can manufacture a
-    cross-side credential and erase unrelated documentation. Parse complete
-    hunks, judge original old/new views separately, and project only consumed
-    equality evidence. No executor bytes, metadata, types or registrations are
-    rewritten; ambiguous/capped/invalid fields are explicitly withheld.
-    """
+    """Publish a bounded diff COPY without losing multiline credential proof."""
+    # A line-at-a-time callback releases unknown PEM body rows. Joining the raw
+    # diff is also wrong: a removed header and an added footer can manufacture a
+    # cross-side credential and erase unrelated documentation. Parse complete
+    # hunks, judge original old/new views separately, and project only consumed
+    # equality evidence. No executor bytes, metadata, types or registrations are
+    # rewritten; ambiguous/capped/invalid fields are explicitly withheld.
     from local_operator.redaction_shapes import REDACTION_MARKER
 
     scalar = isinstance(value, str)
@@ -1060,13 +1041,11 @@ STEERING_INTERRUPT_POLL_S = 0.25
 
 
 def _is_call_interruptible(tool: AgentTool, args: dict[str, Any]) -> bool:
-    """Resolve per-call steering interruptibility, failing closed to static.
-
-    Mirrors ``call_approval_tier``: when a multi-op tool defines
-    ``call_interruptible``, read-only ops may opt into steering interruption
-    while static ``interruptible=False`` protects mutating ops. Any exception
-    from the predicate falls back to ``tool.interruptible``.
-    """
+    """Resolve per-call steering interruptibility, failing closed to static."""
+    # Mirrors ``call_approval_tier``: when a multi-op tool defines
+    # ``call_interruptible``, read-only ops may opt into steering interruption
+    # while static ``interruptible=False`` protects mutating ops. Any exception
+    # from the predicate falls back to ``tool.interruptible``.
     hook = tool.call_interruptible
     if hook is None:
         return bool(tool.interruptible)
@@ -1230,15 +1209,13 @@ def _is_non_gui_image_tool(name: str) -> bool:
 
 
 def _is_gui_driving_visual_call(name: str) -> bool:
-    """Return True when an image-bearing call from ``name`` drives a GUI screen.
-
-    Excludes file-read tools (``read``, ``read_file``), read-only desktop MCP
-    helpers (``desktop_inspect_region``, ``desktop_ui_tree``,
-    ``desktop_start_service``, ``desktop_ask_user``), and non-GUI shell/file
-    tools (``bash``, ``shell``, ``eval``, ``write``, ``edit``) so reading PNGs
-    or zooming regions never feeds GUI stagnation or oscillation detectors while
-    third-party GUI MCP servers still qualify.
-    """
+    """Return True when an image-bearing call from ``name`` drives a GUI screen."""
+    # Excludes file-read tools (``read``, ``read_file``), read-only desktop MCP
+    # helpers (``desktop_inspect_region``, ``desktop_ui_tree``,
+    # ``desktop_start_service``, ``desktop_ask_user``), and non-GUI shell/file
+    # tools (``bash``, ``shell``, ``eval``, ``write``, ``edit``) so reading PNGs
+    # or zooming regions never feeds GUI stagnation or oscillation detectors while
+    # third-party GUI MCP servers still qualify.
     lowered = _normalize_tool_name(name)
     if not lowered:
         return False
@@ -1250,19 +1227,17 @@ def _is_gui_driving_visual_call(name: str) -> bool:
 
 
 def _is_gui_tool_step(calls: Sequence[ToolCall], results: Sequence[ToolResult]) -> bool:
-    """Classify a tool-call step as a GUI/browser step.
-
-    Counts steps whose tool call drives a GUI/browser surface (such as
-    ``desktop_actions``, ``mcp__desktop_actions``, or ``browser``) or whose
-    non-excluded result carries an ``ImageContent`` block (e.g. screenshots
-    returned by any third-party GUI MCP server). File-read tools (``read``,
-    ``read_file``), read-only desktop helpers (``desktop_inspect_region``,
-    ``desktop_ui_tree``, ``desktop_start_service``, ``desktop_ask_user``), and
-    ``eval`` (which returns inline plots/images via ``show_image(...)``) are
-    excluded from the ``ImageContent`` fallback so reading PNGs / contact
-    sheets, inspecting screen regions, or plotting inside ``eval`` never
-    increments ``gui_tool_steps``.
-    """
+    """Classify a tool-call step as a GUI/browser step."""
+    # Counts steps whose tool call drives a GUI/browser surface (such as
+    # ``desktop_actions``, ``mcp__desktop_actions``, or ``browser``) or whose
+    # non-excluded result carries an ``ImageContent`` block (e.g. screenshots
+    # returned by any third-party GUI MCP server). File-read tools (``read``,
+    # ``read_file``), read-only desktop helpers (``desktop_inspect_region``,
+    # ``desktop_ui_tree``, ``desktop_start_service``, ``desktop_ask_user``), and
+    # ``eval`` (which returns inline plots/images via ``show_image(...)``) are
+    # excluded from the ``ImageContent`` fallback so reading PNGs / contact
+    # sheets, inspecting screen regions, or plotting inside ``eval`` never
+    # increments ``gui_tool_steps``.
     if any(_is_gui_tool_name(call.name) for call in calls):
         return True
     call_name_by_id = {call.id: call.name for call in calls}
@@ -1579,19 +1554,17 @@ INTERRUPTED_RECOVERY_WINDOW_MS = 600_000.0
 
 
 def _continuation_instruction(*, resumable_text: bool, interrupted: list[ToolCall]) -> str:
-    """The instruction appended to an interrupted turn, shaped to the cut.
-
-    Both halves are independent, because the two cuts are: the interruption can
-    land in prose, inside a tool call, or — the incident's shape — in prose with
-    a call already being dictated. The prose half is added only when there is
-    partial prose to continue (this is the same view of "text" the serializer
-    takes; the whitespace-only guard in the continuation branch is what keeps
-    the two from disagreeing), and the call half only when a call was cut off.
-
-    A turn that has NEITHER is re-asked whole rather than continued, so it never
-    reaches here: with nothing committed to history there is no partial answer
-    to refer to and the retry is a clean re-ask.
-    """
+    """The instruction appended to an interrupted turn, shaped to the cut."""
+    # Both halves are independent, because the two cuts are: the interruption can
+    # land in prose, inside a tool call, or — the incident's shape — in prose with
+    # a call already being dictated. The prose half is added only when there is
+    # partial prose to continue (this is the same view of "text" the serializer
+    # takes; the whitespace-only guard in the continuation branch is what keeps
+    # the two from disagreeing), and the call half only when a call was cut off.
+    #
+    # A turn that has NEITHER is re-asked whole rather than continued, so it never
+    # reaches here: with nothing committed to history there is no partial answer
+    # to refer to and the retry is a clean re-ask.
     parts: list[str] = []
     if resumable_text:
         parts.append(CONNECTIVITY_CONTINUATION_PROMPT)
@@ -1627,21 +1600,19 @@ MAX_REASONING_ECHO_RETRIES = 1
 
 
 def _describe_stream_failure(exc: BaseException) -> str:
-    """The diagnosable text for a stream that raised, attribution included.
-
-    Used for the LOG line, not for ``AgentEndEvent.error``: that field is read
-    by ``incidents.classify_incident`` and stays the kind label plus the
-    provider's own words. A log reader needs one sentence that names the model
-    that actually failed, because the log has no sidebar, no incident card and
-    no session model to fall back on — which is how a log line about an OpenAI
-    refusal came to be read as Anthropic's problem.
-
-    ``ProviderError.describe()`` writes that sentence and then repeats
-    ``str(exc)`` — the kind, the status and the provider's words — UNCHANGED.
-    Read through ``getattr`` because this module does not import ``providers``
-    (the loop is deliberately downstream of it); a plain ``httpx`` error or a
-    tool defect takes the old ``str()`` path untouched.
-    """
+    """The diagnosable text for a stream that raised, attribution included."""
+    # Used for the LOG line, not for ``AgentEndEvent.error``: that field is read
+    # by ``incidents.classify_incident`` and stays the kind label plus the
+    # provider's own words. A log reader needs one sentence that names the model
+    # that actually failed, because the log has no sidebar, no incident card and
+    # no session model to fall back on — which is how a log line about an OpenAI
+    # refusal came to be read as Anthropic's problem.
+    #
+    # ``ProviderError.describe()`` writes that sentence and then repeats
+    # ``str(exc)`` — the kind, the status and the provider's words — UNCHANGED.
+    # Read through ``getattr`` because this module does not import ``providers``
+    # (the loop is deliberately downstream of it); a plain ``httpx`` error or a
+    # tool defect takes the old ``str()`` path untouched.
     describe = getattr(exc, "describe", None)
     if callable(describe):
         return str(describe())
@@ -1657,16 +1628,14 @@ def _is_reasoning_echo_rejection(error: str | None) -> bool:
 
 
 def _thinking_off_effort(model: "ModelSpec") -> str | None:
-    """The ladder rung that switches thinking OFF for a model that supports it.
-
-    ``None`` when the model's ladder has no such rung, or when it is already on
-    it -- a retry that cannot change the body is a wasted provider call, so the
-    caller ends the turn instead. Reading the rung off the model's own ladder
-    rather than inventing a wire key keeps this loop free of provider knowledge:
-    the effort levels are shared vocabulary and each client spells the off state
-    its own way (the DeepSeek chat body renders ``thinking: {"type":
-    "disabled"}`` from it).
-    """
+    """The ladder rung that switches thinking OFF for a model that supports it."""
+    # ``None`` when the model's ladder has no such rung, or when it is already on
+    # it -- a retry that cannot change the body is a wasted provider call, so the
+    # caller ends the turn instead. Reading the rung off the model's own ladder
+    # rather than inventing a wire key keeps this loop free of provider knowledge:
+    # the effort levels are shared vocabulary and each client spells the off state
+    # its own way (the DeepSeek chat body renders ``thinking: {"type":
+    # "disabled"}`` from it).
     ladder = list(model.reasoning_efforts)
     if "none" not in ladder or model.reasoning_effort == "none":
         return None
@@ -1674,22 +1643,21 @@ def _thinking_off_effort(model: "ModelSpec") -> str | None:
 
 
 def _lower_effort(model: "ModelSpec") -> str | None:
-    """The effort one rung below ``model.reasoning_effort`` on its own ladder.
-
-    ``None`` when the model has no ladder or already runs at its bottom rung:
-    there is no cheaper setting to retry at, and a retry at the SAME effort
-    would reproduce the same silent truncation, so the caller ends the turn
-    instead.
-
-    The ``auto`` SENTINEL sits at index 0 of the Radient router ladder
-    (``configure.ROUTER_EFFORT_LADDERS``), so from ``auto`` this returns ``None``
-    -- a DELIBERATE choice, not an accident of placement. ``auto`` is not a
-    depth: it delegates the level to the server, so there is no rung below it to
-    retreat to, and inventing one (dropping to ``low``) would put a level on the
-    wire the user never chose while the band still read ``auto``. Declining the
-    retreat ends the truncated turn with the loop's own notice, which is the
-    honest frame. A caller that wants a cheaper retry from ``auto`` must first
-    pick a real rung with ``/effort``."""
+    """The effort one rung below ``model.reasoning_effort`` on its own ladder."""
+    # ``None`` when the model has no ladder or already runs at its bottom rung:
+    # there is no cheaper setting to retry at, and a retry at the SAME effort
+    # would reproduce the same silent truncation, so the caller ends the turn
+    # instead.
+    #
+    # The ``auto`` SENTINEL sits at index 0 of the Radient router ladder
+    # (``configure.ROUTER_EFFORT_LADDERS``), so from ``auto`` this returns ``None``
+    # -- a DELIBERATE choice, not an accident of placement. ``auto`` is not a
+    # depth: it delegates the level to the server, so there is no rung below it to
+    # retreat to, and inventing one (dropping to ``low``) would put a level on the
+    # wire the user never chose while the band still read ``auto``. Declining the
+    # retreat ends the truncated turn with the loop's own notice, which is the
+    # honest frame. A caller that wants a cheaper retry from ``auto`` must first
+    # pick a real rung with ``/effort``.
     ladder = list(model.reasoning_efforts)
     current = model.reasoning_effort
     if not ladder or current is None or current not in ladder:
@@ -1705,23 +1673,21 @@ def _lower_effort(model: "ModelSpec") -> str | None:
 
 
 def _graceful_cancel_requested(config: LoopConfig) -> bool:
-    """Has a supervisor asked the loop to stop at the next safe boundary?
-
-    Read at EVERY next-model safe point, not just the post-response boundary:
-    the post-tool boundary AND each recovery decision that would otherwise
-    spend another provider request on this turn (the nameless-call re-ask, the
-    empty-truncation retreat). Those recoveries exist to keep a turn alive;
-    the one thing they must never do is outlive the caller's stop -- a
-    recovery firing here while the flag was set spent request N+1 AFTER the
-    cancel landed on request N, which is the leak reported from the QA
-    step-boundary matrix (a nameless call on the Nth request was re-asked and
-    paid for with a third request the caller's budget never admitted).
-
-    Asked as one helper because the dangerous rule is the same at every site:
-    a broken host hook must degrade to "no cancel" and never strand a turn
-    (see the boundary's own note). A copied try/except is how one site ends up
-    raising where another swallows, so every caller shares this reading.
-    """
+    """Has a supervisor asked the loop to stop at the next safe boundary?"""
+    # Read at EVERY next-model safe point, not just the post-response boundary:
+    # the post-tool boundary AND each recovery decision that would otherwise
+    # spend another provider request on this turn (the nameless-call re-ask, the
+    # empty-truncation retreat). Those recoveries exist to keep a turn alive;
+    # the one thing they must never do is outlive the caller's stop -- a
+    # recovery firing here while the flag was set spent request N+1 AFTER the
+    # cancel landed on request N, which is the leak reported from the QA
+    # step-boundary matrix (a nameless call on the Nth request was re-asked and
+    # paid for with a third request the caller's budget never admitted).
+    #
+    # Asked as one helper because the dangerous rule is the same at every site:
+    # a broken host hook must degrade to "no cancel" and never strand a turn
+    # (see the boundary's own note). A copied try/except is how one site ends up
+    # raising where another swallows, so every caller shares this reading.
     if config.graceful_cancel_requested is None:
         return False
     try:
@@ -1741,29 +1707,27 @@ _QueueItemT = TypeVar("_QueueItemT")
 
 
 async def _get_before_timeout(queue: asyncio.Queue[_QueueItemT], timeout: float) -> _QueueItemT:
-    """Get one queue item before ``timeout`` without losing a boundary item.
-
-    The timeout and a queue delivery can become ready in the same event-loop
-    turn. ``wait_for(queue.get())`` may report the timeout after the getter has
-    already dequeued an item, orphaning that event from both this drain and its
-    final queue flush. Racing explicit tasks lets delivery win every tie; if the
-    timer wins alone, the getter is cancelled and joined before control returns,
-    so it cannot consume a later item in the background.
-
-    THE INVARIANT, on every exit path including the caller being cancelled: an
-    item this call took off the queue is either returned to the caller or put
-    back. Nothing is consumed and dropped. The first version of this helper held
-    only the timeout half of that promise, which made it a silent behavioural
-    divergence from the ``wait_for`` it replaced — ``wait_for`` never touches an
-    already-completed getter, so a caller cancelled in the delivery turn left
-    the item in the queue, while this helper's cleanup discarded it (R1-1, agent
-    review round 1). In a helper whose entire reason to exist is event loss at a
-    cancellation boundary, only the full invariant is worth stating.
-
-    A reclaimed item returns at the TAIL. The promise is that it is still in the
-    queue for the next reader, not that FIFO order survives a cancelled read;
-    the abort drain that calls this abandons the queue on that path anyway.
-    """
+    """Get one queue item before ``timeout`` without losing a boundary item."""
+    # The timeout and a queue delivery can become ready in the same event-loop
+    # turn. ``wait_for(queue.get())`` may report the timeout after the getter has
+    # already dequeued an item, orphaning that event from both this drain and its
+    # final queue flush. Racing explicit tasks lets delivery win every tie; if the
+    # timer wins alone, the getter is cancelled and joined before control returns,
+    # so it cannot consume a later item in the background.
+    #
+    # THE INVARIANT, on every exit path including the caller being cancelled: an
+    # item this call took off the queue is either returned to the caller or put
+    # back. Nothing is consumed and dropped. The first version of this helper held
+    # only the timeout half of that promise, which made it a silent behavioural
+    # divergence from the ``wait_for`` it replaced — ``wait_for`` never touches an
+    # already-completed getter, so a caller cancelled in the delivery turn left
+    # the item in the queue, while this helper's cleanup discarded it (R1-1, agent
+    # review round 1). In a helper whose entire reason to exist is event loss at a
+    # cancellation boundary, only the full invariant is worth stating.
+    #
+    # A reclaimed item returns at the TAIL. The promise is that it is still in the
+    # queue for the next reader, not that FIFO order survives a cancelled read;
+    # the abort drain that calls this abandons the queue on that path anyway.
     getter = asyncio.create_task(queue.get())
     timer = asyncio.create_task(asyncio.sleep(timeout))
 
@@ -1827,19 +1791,17 @@ def _describe_call(
     cwd: str,
     context: ToolContext | None,
 ) -> str:
-    """Call a describer, handing it the turn's context only if it asks for one.
-
-    Opt-in by PARAMETER NAME, the way ``harness/approval.py`` resolves a gate's
-    ``job_id``: every describer that takes ``(args, cwd)`` — which is all of them
-    but the path one — is called exactly as before, while a describer that also
-    declares ``context`` receives it. Counting parameters would be wrong in both
-    directions (a ``*args`` describer would be handed an argument it cannot
-    name, and a keyword-only third parameter would be missed), and the reason a
-    describer needs the context at all is that some targets have no path to name
-    without the session's roots: ``scratchpad://perf.md`` resolves to a file
-    under the session directory, and an approval prompt that cannot name it is
-    asking a person to authorise a file it will not show them.
-    """
+    """Call a describer, handing it the turn's context only if it asks for one."""
+    # Opt-in by PARAMETER NAME, the way ``harness/approval.py`` resolves a gate's
+    # ``job_id``: every describer that takes ``(args, cwd)`` — which is all of them
+    # but the path one — is called exactly as before, while a describer that also
+    # declares ``context`` receives it. Counting parameters would be wrong in both
+    # directions (a ``*args`` describer would be handed an argument it cannot
+    # name, and a keyword-only third parameter would be missed), and the reason a
+    # describer needs the context at all is that some targets have no path to name
+    # without the session's roots: ``scratchpad://perf.md`` resolves to a file
+    # under the session directory, and an approval prompt that cannot name it is
+    # asking a person to authorise a file it will not show them.
     try:
         parameters = inspect.signature(describe).parameters
     except (TypeError, ValueError):
@@ -1851,21 +1813,19 @@ def _describe_call(
 
 
 def _consume_claim(claimed: Counter[str], call_id: str) -> bool:
-    """Spend one suppression owed for ``call_id``; say whether there was one.
-
-    Module level, and named, so a test can exercise THIS rule rather than a
-    retyped copy of it. The branch it serves is unreachable today (the
-    source-side guard in ``park`` removes the collision it defends against), so
-    no behavioural test can reach it — which is exactly why the rule needs a
-    handle a unit test can hold (R7-3, agent review round 7).
-
-    COUNTING, not membership, is the whole point. Call ids are not unique within
-    a batch: a duplicate id yields one slot that started and one that did not,
-    and matching by id suppressed the started call's genuine end event along
-    with its twin's parked one (R5-1). Spending one claim per event leaves
-    exactly the right number, and the events are identical to a consumer, so
-    which one survives does not matter.
-    """
+    """Spend one suppression owed for ``call_id``; say whether there was one."""
+    # Module level, and named, so a test can exercise THIS rule rather than a
+    # retyped copy of it. The branch it serves is unreachable today (the
+    # source-side guard in ``park`` removes the collision it defends against), so
+    # no behavioural test can reach it — which is exactly why the rule needs a
+    # handle a unit test can hold (R7-3, agent review round 7).
+    #
+    # COUNTING, not membership, is the whole point. Call ids are not unique within
+    # a batch: a duplicate id yields one slot that started and one that did not,
+    # and matching by id suppressed the started call's genuine end event along
+    # with its twin's parked one (R5-1). Spending one claim per event leaves
+    # exactly the right number, and the events are identical to a consumer, so
+    # which one survives does not matter.
     if not claimed.get(call_id, 0):
         return False
     claimed[call_id] -= 1
@@ -1992,15 +1952,13 @@ DESTRUCTIVE_TIMEOUT_NOTE = "Command killed mid-run — verify what changed befor
 
 
 def _plan_guard_creations(tool_name: str, args: Any, tool_context: Any) -> Any:
-    """Snapshot what a bash call may create, for the guardrail's creation ledger.
-
-    WHY HERE. The ledger (``guardrails/provenance.py``) lets a session delete
-    the directories it made itself without a judge; "made itself" is only
-    provable around the real execution, so the loop snapshots the candidates
-    just before ``tool.execute`` and records the survivors just after. Never
-    raises and never delays a call it cannot parse: provenance is an
-    optimisation of the guard, not a gate.
-    """
+    """Snapshot what a bash call may create, for the guardrail's creation ledger."""
+    # WHY HERE. The ledger (``guardrails/provenance.py``) lets a session delete
+    # the directories it made itself without a judge; "made itself" is only
+    # provable around the real execution, so the loop snapshots the candidates
+    # just before ``tool.execute`` and records the survivors just after. Never
+    # raises and never delays a call it cannot parse: provenance is an
+    # optimisation of the guard, not a gate.
     if tool_name != "bash" or not isinstance(args, Mapping):
         return None
     command = args.get("command")
@@ -2042,14 +2000,12 @@ _GUARD_CREATION_SETTLE_TASKS: set[asyncio.Task[Any]] = set()
 
 
 def _defer_guard_creations(pending: Any, tool_context: Any, result: Any) -> bool:
-    """Commit a background bash call's planned creations once its job settles.
-
-    ``background=True`` returns a job id before the detached process starts, so
-    the ordinary commit immediately after ``tool.execute`` finds no directory
-    yet and the ledger silently loses the creator's ownership.  Wait for the
-    job manager's settled event instead; cancelled or failed jobs still record
-    only directories that exist when they settle.
-    """
+    """Commit a background bash call's planned creations once its job settles."""
+    # ``background=True`` returns a job id before the detached process starts, so
+    # the ordinary commit immediately after ``tool.execute`` finds no directory
+    # yet and the ledger silently loses the creator's ownership.  Wait for the
+    # job manager's settled event instead; cancelled or failed jobs still record
+    # only directories that exist when they settle.
     try:
         details = getattr(result, "details", None)
         if not isinstance(details, Mapping):
@@ -2155,26 +2111,24 @@ def _tool_start_event(
     intent: str | None,
     redact: Callable[[str], str] | None = None,
 ) -> ToolExecutionStartEvent:
-    """Build a ``tool_execution_start`` stamped with WHEN the call began.
-
-    One factory for the three sites that dispatch a tool — the parallel
-    ``runner``, its ``interruptible_runner`` sibling and the eval bridge —
-    because the stamp is the only thing a late-attaching viewer can seed a
-    live row's clock from, and a site that forgot it would leave that row
-    counting from the switch. Nothing else in this file would notice the
-    drift, so the three sites deliberately do not hold three copies of the
-    construction.
-
-    Stamped with ``time.time()``, not ``time.monotonic()``, because the value
-    crosses a process boundary: ``live_events`` is serialized onto the attach
-    wire, where a monotonic reading means nothing. It deliberately does NOT
-    cross the durable boundary — ``FrontendSessionState.checkpoint()`` strips
-    the folded map — so this stamp reaches an ATTACHING viewer and never a
-    resumed session; a reader must not look for it as durable state.
-    Readers convert the AGE once and tick on their own monotonic clock (see
-    ``ToolCard.restore``), so a system-clock adjustment after the seed cannot
-    move a counter that is already running.
-    """
+    """Build a ``tool_execution_start`` stamped with WHEN the call began."""
+    # One factory for the three sites that dispatch a tool — the parallel
+    # ``runner``, its ``interruptible_runner`` sibling and the eval bridge —
+    # because the stamp is the only thing a late-attaching viewer can seed a
+    # live row's clock from, and a site that forgot it would leave that row
+    # counting from the switch. Nothing else in this file would notice the
+    # drift, so the three sites deliberately do not hold three copies of the
+    # construction.
+    #
+    # Stamped with ``time.time()``, not ``time.monotonic()``, because the value
+    # crosses a process boundary: ``live_events`` is serialized onto the attach
+    # wire, where a monotonic reading means nothing. It deliberately does NOT
+    # cross the durable boundary — ``FrontendSessionState.checkpoint()`` strips
+    # the folded map — so this stamp reaches an ATTACHING viewer and never a
+    # resumed session; a reader must not look for it as durable state.
+    # Readers convert the AGE once and tick on their own monotonic clock (see
+    # ``ToolCard.restore``), so a system-clock adjustment after the seed cannot
+    # move a counter that is already running.
     if redact is not None:
         # Secret-active execution still needs raw arguments privately, but this
         # event is serialized into live attach/UI state. Failure drops optional
@@ -2202,12 +2156,10 @@ def _tool_start_event(
 
 
 def _batches_shared(item: _PlannedCall) -> bool:
-    """Whether this call may run alongside its neighbours in one batch.
-
-    An unresolved or pre-failed call counts as shared: it never executes, so
-    it cannot conflict with anything. Only a resolved ``exclusive`` tool
-    forces a batch of one.
-    """
+    """Whether this call may run alongside its neighbours in one batch."""
+    # An unresolved or pre-failed call counts as shared: it never executes, so
+    # it cannot conflict with anything. Only a resolved ``exclusive`` tool
+    # forces a batch of one.
     return (
         item.failure is not None
         or item.tool is None
@@ -2271,12 +2223,10 @@ class _ToolWaveClass:
 
 
 def _is_explicitly_read_only(tool: AgentTool | None) -> bool:
-    """Whether tool metadata explicitly declares read-only semantics.
-
-    Uses strict ``is True`` checks to match the MCP monitor read-only contract
-    (``annotations.readOnlyHint is True``) so truthy strings or absent hints
-    never bypass dependency barriers.
-    """
+    """Whether tool metadata explicitly declares read-only semantics."""
+    # Uses strict ``is True`` checks to match the MCP monitor read-only contract
+    # (``annotations.readOnlyHint is True``) so truthy strings or absent hints
+    # never bypass dependency barriers.
     if tool is None:
         return False
     if getattr(tool, "read_only", False) is True:
@@ -2294,16 +2244,14 @@ def _normalize_write_path(
     cwd: str | None = None,
     scratchpad_dir: str | None = None,
 ) -> str | None:
-    """Pure, I/O-free path normalization for WAW conflict detection.
-
-    Deliberately avoids ``Path.resolve()`` because wave partitioning runs on
-    the event loop and must remain pure/deterministic with zero filesystem
-    probes. Builtin ``write``/``edit`` calls that ran through ``_plan_call``
-    also carry off-thread canonical/inode keys in ``item.resources``. When
-    ``cwd`` / ``scratchpad_dir`` are provided, relative paths join against
-    ``cwd`` and ``scratchpad://<rel>`` resolves against ``scratchpad_dir`` so
-    mixed URI/literal or relative/absolute spellings collide cleanly.
-    """
+    """Pure, I/O-free path normalization for WAW conflict detection."""
+    # Deliberately avoids ``Path.resolve()`` because wave partitioning runs on
+    # the event loop and must remain pure/deterministic with zero filesystem
+    # probes. Builtin ``write``/``edit`` calls that ran through ``_plan_call``
+    # also carry off-thread canonical/inode keys in ``item.resources``. When
+    # ``cwd`` / ``scratchpad_dir`` are provided, relative paths join against
+    # ``cwd`` and ``scratchpad://<rel>`` resolves against ``scratchpad_dir`` so
+    # mixed URI/literal or relative/absolute spellings collide cleanly.
     text = raw.strip()
     if not text:
         return None
@@ -2362,14 +2310,12 @@ def _extract_write_keys(
 
 
 def _extract_mcp_server(name: str, tool: AgentTool | None) -> str:
-    """Identify the MCP server owning ``mcp__*`` so same-server writes serialize.
-
-    ``tool_bridge.py`` sets ``label="{server_name}/{raw_name}"``, which recovers
-    the exact server name even when it contains underscores (e.g.
-    ``desktop_actions/click``). When no slash label is present (e.g. synthetic
-    tools), split consistently on the first ``_`` after ``mcp__`` so tools on
-    the same unlabelled server never diverge when one tool name contains ``__``.
-    """
+    """Identify the MCP server owning ``mcp__*`` so same-server writes serialize."""
+    # ``tool_bridge.py`` sets ``label="{server_name}/{raw_name}"``, which recovers
+    # the exact server name even when it contains underscores (e.g.
+    # ``desktop_actions/click``). When no slash label is present (e.g. synthetic
+    # tools), split consistently on the first ``_`` after ``mcp__`` so tools on
+    # the same unlabelled server never diverge when one tool name contains ``__``.
     if tool is not None and isinstance(tool.label, str) and "/" in tool.label:
         server = tool.label.split("/", 1)[0].strip().lower()
         if server:
@@ -2414,21 +2360,19 @@ def _partition_tool_waves(
     cwd: str | None = None,
     scratchpad_dir: str | None = None,
 ) -> list[list[tuple[int, _PlannedCall]]]:
-    """Partition runnable calls into sequential dependency-safe waves.
-
-    Preserves exact original slot order while keeping maximum safe concurrency:
-    - Contiguous pure read-only calls (including read-only MCP tools) share one wave.
-    - Contiguous orchestration calls (e.g. parallel ``task`` fan-out) share one wave.
-    - Contiguous ``bash`` / ``eval`` calls share one wave.
-    - Contiguous ``write`` / ``edit`` calls on distinct normalized paths share one
-      wave; duplicate or missing paths split into sequential waves (WAW barrier).
-    - Contiguous stateful ``mcp__*`` calls on distinct servers share one wave;
-      same-server calls split into sequential waves so GUI/stateful actions never
-      interleave.
-    - Transitions across read/write/exec/mcp/orchestration/other introduce a wave
-      barrier (enforcing RAW, WAR, exec-after-write, write-after-exec, and
-      MCP-vs-local hazards).
-    """
+    """Partition runnable calls into sequential dependency-safe waves."""
+    # Preserves exact original slot order while keeping maximum safe concurrency:
+    # - Contiguous pure read-only calls (including read-only MCP tools) share one wave.
+    # - Contiguous orchestration calls (e.g. parallel ``task`` fan-out) share one wave.
+    # - Contiguous ``bash`` / ``eval`` calls share one wave.
+    # - Contiguous ``write`` / ``edit`` calls on distinct normalized paths share one
+    # wave; duplicate or missing paths split into sequential waves (WAW barrier).
+    # - Contiguous stateful ``mcp__*`` calls on distinct servers share one wave;
+    # same-server calls split into sequential waves so GUI/stateful actions never
+    # interleave.
+    # - Transitions across read/write/exec/mcp/orchestration/other introduce a wave
+    # barrier (enforcing RAW, WAR, exec-after-write, write-after-exec, and
+    # MCP-vs-local hazards).
     if not runnable:
         return []
 
@@ -2506,54 +2450,52 @@ def _partition_tool_waves(
 
 
 def _limit_cut_arguments(call: ToolCall) -> bool:
-    """Whether the OUTPUT LIMIT cut this call's arguments mid-dictation.
-
-    The length arm appends its placeholder to every call in the turn, but only
-    some of those calls were cut. A turn can dictate a call to COMPLETION and
-    then spend its remaining budget on prose or on a second call, and the loop
-    already treats such a call as a request the model did make -- the
-    connectivity arm draws the same line (``truncated = [...]`` below: "a call
-    whose arguments finished arriving BEFORE the cut is a complete request").
-    Handing it the size framing would assert a cause the loop has not
-    established: measured, the identical 43-byte arguments re-issued on the next
-    turn ran and wrote the file (review F1 == QA Q1).
-
-    Deliberately STRICTER than that site's ``raw_arguments and not arguments``,
-    which cannot tell "the raw text would not parse" from "it parsed to an empty
-    mapping": a zero-argument call serialized as ``{}`` -- or any complete call
-    whose JSON is not an object -- has truthy raw text and empty ``arguments``
-    either way, so the shorthand would repeat the false cause here. Re-parsing
-    the raw text answers the question the TEXT needs answered -- did the
-    arguments finish arriving -- and this runs only in the length arm, once per
-    call, on a string the assembler already parsed once this turn.
-
-    The parse failing means the arguments did not arrive as a COMPLETE JSON
-    document. On a length-stopped turn that is the truncation: a JSON object
-    cannot balance and then continue, so a fragment that fails to parse is a
-    fragment that never finished, and a value that parses is a value the model
-    finished emitting (``_assemble_tool_call`` reads the accumulated deltas
-    once and leaves BOTH ``arguments`` empty and the unparseable fragment in
-    ``raw_arguments`` when it cannot parse).
-
-    It is NOT only that, and this is the boundary the predicate really draws:
-    a call whose arguments arrived COMPLETE but are not valid JSON -- the case
-    ``validate_tool_arguments`` exists for, e.g. a dictation cut short by the
-    model rather than by the limit, like ``{"a": }`` -- fails the same parse
-    and takes the size claim, on a call that was neither cut nor oversize
-    (review round 2, MINOR-3). The two are NOT distinguishable from the
-    fragment alone, and the residual is accepted in this direction on purpose:
-    "cut" tells the model the call as dictated cannot be sent and to send it
-    again, which is actionable for both, whereas the other arm's text asserts
-    the arguments arrived COMPLETE -- a claim nothing unparseable supports, and
-    the false-cause class this family exists to remove. The malformed case also
-    self-corrects one turn later, where the next call's validation reports the
-    parse failure by name.
-
-    Unreachable for whitespace-only ``raw_arguments`` in production, and the
-    ``not call.raw_arguments`` arm below says why: ``_assemble_tool_call``
-    stores ``raw or None``, so a whitespace-only fragment arrives as ``None``
-    rather than as a string that fails to parse (review round 2, NIT-1).
-    """
+    """Whether the OUTPUT LIMIT cut this call's arguments mid-dictation."""
+    # The length arm appends its placeholder to every call in the turn, but only
+    # some of those calls were cut. A turn can dictate a call to COMPLETION and
+    # then spend its remaining budget on prose or on a second call, and the loop
+    # already treats such a call as a request the model did make -- the
+    # connectivity arm draws the same line (``truncated = [...]`` below: "a call
+    # whose arguments finished arriving BEFORE the cut is a complete request").
+    # Handing it the size framing would assert a cause the loop has not
+    # established: measured, the identical 43-byte arguments re-issued on the next
+    # turn ran and wrote the file (review F1 == QA Q1).
+    #
+    # Deliberately STRICTER than that site's ``raw_arguments and not arguments``,
+    # which cannot tell "the raw text would not parse" from "it parsed to an empty
+    # mapping": a zero-argument call serialized as ``{}`` -- or any complete call
+    # whose JSON is not an object -- has truthy raw text and empty ``arguments``
+    # either way, so the shorthand would repeat the false cause here. Re-parsing
+    # the raw text answers the question the TEXT needs answered -- did the
+    # arguments finish arriving -- and this runs only in the length arm, once per
+    # call, on a string the assembler already parsed once this turn.
+    #
+    # The parse failing means the arguments did not arrive as a COMPLETE JSON
+    # document. On a length-stopped turn that is the truncation: a JSON object
+    # cannot balance and then continue, so a fragment that fails to parse is a
+    # fragment that never finished, and a value that parses is a value the model
+    # finished emitting (``_assemble_tool_call`` reads the accumulated deltas
+    # once and leaves BOTH ``arguments`` empty and the unparseable fragment in
+    # ``raw_arguments`` when it cannot parse).
+    #
+    # It is NOT only that, and this is the boundary the predicate really draws:
+    # a call whose arguments arrived COMPLETE but are not valid JSON -- the case
+    # ``validate_tool_arguments`` exists for, e.g. a dictation cut short by the
+    # model rather than by the limit, like ``{"a": }`` -- fails the same parse
+    # and takes the size claim, on a call that was neither cut nor oversize
+    # (review round 2, MINOR-3). The two are NOT distinguishable from the
+    # fragment alone, and the residual is accepted in this direction on purpose:
+    # "cut" tells the model the call as dictated cannot be sent and to send it
+    # again, which is actionable for both, whereas the other arm's text asserts
+    # the arguments arrived COMPLETE -- a claim nothing unparseable supports, and
+    # the false-cause class this family exists to remove. The malformed case also
+    # self-corrects one turn later, where the next call's validation reports the
+    # parse failure by name.
+    #
+    # Unreachable for whitespace-only ``raw_arguments`` in production, and the
+    # ``not call.raw_arguments`` arm below says why: ``_assemble_tool_call``
+    # stores ``raw or None``, so a whitespace-only fragment arrives as ``None``
+    # rather than as a string that fails to parse (review round 2, NIT-1).
     if not call.raw_arguments:
         # No raw text at all: a zero-argument call, complete by definition.
         return False
@@ -2603,15 +2545,13 @@ _SHELL_POLL_TOOL_NAMES = frozenset({"bash", "shell"})
 
 
 def _decode_image_and_clock_masked_digest(block: ImageContent) -> tuple[str | None, bytes | None]:
-    """Decode ``block.data`` and compute its full-resolution clock-masked SHA-256.
-
-    Imported lazily so ``harness.loop`` keeps its startup import graph untouched
-    when no screenshots appear. Uses full-resolution cropped pixels (zero
-    downscaling, zero quantization) so ticking OS bars never mask a loop while
-    any single-character UI update inside the workspace stays 100% distinct.
-    Returns ``(None, None)`` for non-image or malformed payloads so callers
-    fall back cleanly to raw base64 SHA-256.
-    """
+    """Decode ``block.data`` and compute its full-resolution clock-masked SHA-256."""
+    # Imported lazily so ``harness.loop`` keeps its startup import graph untouched
+    # when no screenshots appear. Uses full-resolution cropped pixels (zero
+    # downscaling, zero quantization) so ticking OS bars never mask a loop while
+    # any single-character UI update inside the workspace stays 100% distinct.
+    # Returns ``(None, None)`` for non-image or malformed payloads so callers
+    # fall back cleanly to raw base64 SHA-256.
     if not block.data:
         return None, None
     try:
@@ -2661,13 +2601,11 @@ def _sleep_poll_duration_seconds(call: ToolCall) -> float | None:
 
 
 def _sleep_poll_signature(call: ToolCall) -> str | None:
-    """Structural signature for a shell sleep-polling call, or ``None``.
-
-    Normalizes whitespace, compound ``;``/``&&`` separators, and standalone
-    numeric durations/counts so consecutive ``sleep 2 && ps aux``,
-    ``sleep 5 ; ps aux``, or ``sleep 100; wc`` / ``sleep 110 && wc`` turns share
-    one signature while distinct scripts or non-sleep commands do not.
-    """
+    """Structural signature for a shell sleep-polling call, or ``None``."""
+    # Normalizes whitespace, compound ``;``/``&&`` separators, and standalone
+    # numeric durations/counts so consecutive ``sleep 2 && ps aux``,
+    # ``sleep 5 ; ps aux``, or ``sleep 100; wc`` / ``sleep 110 && wc`` turns share
+    # one signature while distinct scripts or non-sleep commands do not.
     cmd = _sleep_poll_command_text(call)
     if cmd is None or not _SLEEP_POLL_CMD_RE.search(cmd):
         return None
@@ -2688,12 +2626,10 @@ def _positive_number(val: object) -> float:
 
 
 def _passive_wait_seconds(call: ToolCall) -> float:
-    """Extract total passive wait/sleep duration (seconds) from ANY tool call.
-
-    100% generic across shell commands (``sleep <N>[smhd]``), polymorphic
-    action-list tools (``actions=[{"type": "wait"|"sleep", "seconds": N}]``),
-    and direct wait/sleep tools without hardcoding any MCP server or app name.
-    """
+    """Extract total passive wait/sleep duration (seconds) from ANY tool call."""
+    # 100% generic across shell commands (``sleep <N>[smhd]``), polymorphic
+    # action-list tools (``actions=[{"type": "wait"|"sleep", "seconds": N}]``),
+    # and direct wait/sleep tools without hardcoding any MCP server or app name.
     cmd = _sleep_poll_command_text(call)
     if cmd is not None:
         total = 0.0
@@ -2785,13 +2721,11 @@ def _is_signal_zero_kill_argv(argv: Sequence[str]) -> bool:
 
 
 def _is_pure_passive_wait_shell_cmd(cmd: str) -> bool:
-    """Return True iff ``cmd`` only sleeps and runs read-only status/liveness polls.
-
-    Real work commands that include a brief ``sleep`` (e.g.
-    ``python3 -m http.server & sleep 2 && curl http://localhost:8000``) return
-    ``False`` so the wait-loop circuit breaker never blocks legitimate setup or
-    readiness workflows.
-    """
+    """Return True iff ``cmd`` only sleeps and runs read-only status/liveness polls."""
+    # Real work commands that include a brief ``sleep`` (e.g.
+    # ``python3 -m http.server & sleep 2 && curl http://localhost:8000``) return
+    # ``False`` so the wait-loop circuit breaker never blocks legitimate setup or
+    # readiness workflows.
     if not _SLEEP_POLL_CMD_RE.search(cmd):
         return False
     if "$(" in cmd or "`" in cmd:
@@ -3480,34 +3414,28 @@ class _NoProgressGuard:
 
 
 def _inline_ui_hint_for(config: LoopConfig, model: "ModelSpec") -> str | None:
-    """This call's request-only discovery hint, re-resolved per provider call.
-
-    Resolved per call, not per run: a folded steer can change the input
-    surface between requests (see ``LoopConfig.get_inline_ui_hint``). Resolved
-    for ``model``, the spec the request is built with, so head-row placement
-    (bound into signed thinking on Anthropic) cannot tear from the request.
-    """
+    """This call's request-only discovery hint, re-resolved per provider call."""
+    # Resolved per call, not per run: a folded steer can change the input
+    # surface between requests (see ``LoopConfig.get_inline_ui_hint``). Resolved
+    # for ``model``, the spec the request is built with, so head-row placement
+    # (bound into signed thinking on Anthropic) cannot tear from the request.
     return config.get_inline_ui_hint(model) if config.get_inline_ui_hint else None
 
 
 def _native_replay_floor_for(config: LoopConfig) -> str | None:
-    """This call's inline-UI replay floor, read per call beside the hint.
-
-    ``get_native_replay_floor`` is optional on ``LoopConfig``; an embedder that
-    does not supply it replays native signed thinking as before (no floor).
-    """
+    """This call's inline-UI replay floor, read per call beside the hint."""
+    # ``get_native_replay_floor`` is optional on ``LoopConfig``; an embedder that
+    # does not supply it replays native signed thinking as before (no floor).
     return config.get_native_replay_floor() if config.get_native_replay_floor is not None else None
 
 
 def _provider_turn_start(
     request: ChatRequest, event: StreamStartEvent, model: ModelSpec
 ) -> ProviderTurnStartEvent:
-    """The harness "on the wire" boundary for one provider stream start.
-
-    A native continuation names the selector it actually reached, which can
-    differ from the run's resolved model; fall back to that model otherwise.
-    Every field passes the one-turn-secret public-text boundary.
-    """
+    """The harness "on the wire" boundary for one provider stream start."""
+    # A native continuation names the selector it actually reached, which can
+    # differ from the run's resolved model; fall back to that model otherwise.
+    # Every field passes the one-turn-secret public-text boundary.
     provider, model_id = event._native_selector or (model.provider, model.model_id)
     return ProviderTurnStartEvent(
         response_id=one_turn_public_text(request, event.response_id),
@@ -3521,50 +3449,48 @@ async def _abortable_stream(
     signal: AbortSignal | None,
     *cuts: AbortSignal | None,
 ) -> AsyncIterator[StreamEvent]:
-    """Yield from ``stream`` but stop as soon as ``signal`` aborts.
-
-    A provider stream is an ``async for`` parked in ``await``: between two
-    tokens the loop is inside the socket read, and nothing there consults the
-    abort flag. Aborting mid-stream therefore did nothing until the model's
-    NEXT event arrived - for a model that had gone quiet (a long reasoning
-    block, a stalled connection, a slow first token) that is seconds of a UI
-    still painting a turn the user has already stopped, and on a wedged
-    connection it is the read timeout.
-
-    The stream is drained by a PUMP TASK feeding a queue, and the abort cancels
-    that task. The cancellation lands inside the socket read, which is what
-    actually releases the provider connection; the consumer here is woken by
-    the same event and simply stops. Ending quietly rather than raising is what
-    keeps the caller simple - the loop sees the stream finish, and its existing
-    ``signal.aborted`` check labels the turn ``aborted``, pairs every dangling
-    tool call, and emits the events a stopped turn owes the UI.
-
-    A pump rather than the obvious "race each pull against the signal": racing
-    per event costs two tasks and an ``asyncio.wait`` per token. Over a
-    4000-delta response (an ordinary long answer), measured on an M-series Mac:
-    a bare ``async for`` takes single-digit milliseconds, this pump takes
-    single-digit milliseconds too, and the per-event race takes roughly **1.5
-    SECONDS** - three orders of magnitude worse, and a visible stutter in the
-    very stream this function exists to make more responsive. The pump pays one
-    task for the whole stream instead of one per token.
-
-    The queue is unbounded, which is safe for a reason specific to this caller:
-    ``_model_turn`` already accumulates every delta of the response in
-    ``text_parts``, so a transient second reference to data the loop is holding
-    anyway cannot change the memory profile. In practice the queue stays near
-    empty - the producer is network-bound and the consumer is not.
-
-    ``cut`` is a second, CONSUMER-OWNED stop for this one stream: the loop's
-    in-stream degeneration guard (``harness.degeneration``) fires it when the
-    response has collapsed into a verbatim loop. It ends the stream exactly the
-    way an abort does -- same pump cancellation inside the socket read, same
-    quiet end -- but it is deliberately NOT merged into ``signal``: the
-    caller's signal means "the user stopped the run", the loop reads it after
-    the stream to label the turn ``aborted``, and the provider holds its own
-    reference to it. A guard stop is not a user stop and must reach neither. A
-    watcher per signal rather than ``AbortSignal.any_of``: these watchers die
-    in the ``finally`` below on every exit, so nothing outlives the stream.
-    """
+    """Yield from ``stream`` but stop as soon as ``signal`` aborts."""
+    # A provider stream is an ``async for`` parked in ``await``: between two
+    # tokens the loop is inside the socket read, and nothing there consults the
+    # abort flag. Aborting mid-stream therefore did nothing until the model's
+    # NEXT event arrived - for a model that had gone quiet (a long reasoning
+    # block, a stalled connection, a slow first token) that is seconds of a UI
+    # still painting a turn the user has already stopped, and on a wedged
+    # connection it is the read timeout.
+    #
+    # The stream is drained by a PUMP TASK feeding a queue, and the abort cancels
+    # that task. The cancellation lands inside the socket read, which is what
+    # actually releases the provider connection; the consumer here is woken by
+    # the same event and simply stops. Ending quietly rather than raising is what
+    # keeps the caller simple - the loop sees the stream finish, and its existing
+    # ``signal.aborted`` check labels the turn ``aborted``, pairs every dangling
+    # tool call, and emits the events a stopped turn owes the UI.
+    #
+    # A pump rather than the obvious "race each pull against the signal": racing
+    # per event costs two tasks and an ``asyncio.wait`` per token. Over a
+    # 4000-delta response (an ordinary long answer), measured on an M-series Mac:
+    # a bare ``async for`` takes single-digit milliseconds, this pump takes
+    # single-digit milliseconds too, and the per-event race takes roughly **1.5
+    # SECONDS** - three orders of magnitude worse, and a visible stutter in the
+    # very stream this function exists to make more responsive. The pump pays one
+    # task for the whole stream instead of one per token.
+    #
+    # The queue is unbounded, which is safe for a reason specific to this caller:
+    # ``_model_turn`` already accumulates every delta of the response in
+    # ``text_parts``, so a transient second reference to data the loop is holding
+    # anyway cannot change the memory profile. In practice the queue stays near
+    # empty - the producer is network-bound and the consumer is not.
+    #
+    # ``cut`` is a second, CONSUMER-OWNED stop for this one stream: the loop's
+    # in-stream degeneration guard (``harness.degeneration``) fires it when the
+    # response has collapsed into a verbatim loop. It ends the stream exactly the
+    # way an abort does -- same pump cancellation inside the socket read, same
+    # quiet end -- but it is deliberately NOT merged into ``signal``: the
+    # caller's signal means "the user stopped the run", the loop reads it after
+    # the stream to label the turn ``aborted``, and the provider holds its own
+    # reference to it. A guard stop is not a user stop and must reach neither. A
+    # watcher per signal rather than ``AbortSignal.any_of``: these watchers die
+    # in the ``finally`` below on every exit, so nothing outlives the stream.
     signals = [s for s in (signal, *cuts) if s is not None]
     if not signals:
         async for event in stream:
@@ -3638,43 +3564,39 @@ async def _cancel_when_aborted(signal: AbortSignal, task: asyncio.Task[None]) ->
 
 
 def _session_cwd(context: "LoopContext") -> str | None:
-    """The root the READER resolves a relative path against, or None.
-
-    One definition for both redaction sites, because it is the same value the
-    reader itself uses: ``_safe_cwd`` hands ``context.cwd`` to
-    ``_resolve_workspace_path`` in every reading tool, and this is the loop's
-    view of that same field. A site that reconstructed it from the process CWD
-    is exactly the divergence the guard-area exemption must not have (see
-    ``harness/guard_area.py``).
-    """
+    """The root the READER resolves a relative path against, or None."""
+    # One definition for both redaction sites, because it is the same value the
+    # reader itself uses: ``_safe_cwd`` hands ``context.cwd`` to
+    # ``_resolve_workspace_path`` in every reading tool, and this is the loop's
+    # view of that same field. A site that reconstructed it from the process CWD
+    # is exactly the divergence the guard-area exemption must not have (see
+    # ``harness/guard_area.py``).
     return context.tool_context.cwd if context.tool_context is not None else None
 
 
 def _call_arguments(context: "LoopContext", tool_call_id: str) -> dict[str, Any]:
-    """The ORIGINAL arguments of the call a result belongs to, for the redaction hook.
-
-    Recorded at DISPATCH by ``_runner_result``, where ``item.args`` -- what the
-    tool is actually run with -- is in hand, and CONSUMED here (popped) so the
-    recording does not outlive the result it belongs to.
-
-    ``context.messages`` is deliberately NOT the source. The assistant turn the
-    loop stores there is the SCRUBBED copy (``_scrub_history_arguments``), kept
-    for persistence/replay, while the tool that ran -- and the reader inside it
-    -- saw the ORIGINAL. Searching ``messages`` therefore hands this hook a
-    different string than the reader resolved, and the two disagree exactly where
-    it matters: a credential-SHAPED path segment makes the guard resolve
-    ``[redacted]/../...`` while the reader resolved ``<shape>/../...``. Those are
-    identical bytes after scrubbing, so the control sees a guard-area read
-    (escalation ``[True]``) while the attack is silently cleared (``[]``) -- in
-    both ``read`` and ``grep``. R3-1 against PR #1502.
-
-    The ``messages`` search remains as a FALLBACK only for calls that never
-    dispatched -- a planning failure, or a synthetic result the loop invented --
-    where nothing was recorded and the stored arguments are all there is. It is
-    reached only when ``config.redact_tool_result`` is set, and the record is
-    only written under that same condition, so an unconfigured hook leaves this
-    empty either way.
-    """
+    """The ORIGINAL arguments of the call a result belongs to, for the redaction hook."""
+    # Recorded at DISPATCH by ``_runner_result``, where ``item.args`` -- what the
+    # tool is actually run with -- is in hand, and CONSUMED here (popped) so the
+    # recording does not outlive the result it belongs to.
+    #
+    # ``context.messages`` is deliberately NOT the source. The assistant turn the
+    # loop stores there is the SCRUBBED copy (``_scrub_history_arguments``), kept
+    # for persistence/replay, while the tool that ran -- and the reader inside it
+    # -- saw the ORIGINAL. Searching ``messages`` therefore hands this hook a
+    # different string than the reader resolved, and the two disagree exactly where
+    # it matters: a credential-SHAPED path segment makes the guard resolve
+    # ``[redacted]/../...`` while the reader resolved ``<shape>/../...``. Those are
+    # identical bytes after scrubbing, so the control sees a guard-area read
+    # (escalation ``[True]``) while the attack is silently cleared (``[]``) -- in
+    # both ``read`` and ``grep``. R3-1 against PR #1502.
+    #
+    # The ``messages`` search remains as a FALLBACK only for calls that never
+    # dispatched -- a planning failure, or a synthetic result the loop invented --
+    # where nothing was recorded and the stored arguments are all there is. It is
+    # reached only when ``config.redact_tool_result`` is set, and the record is
+    # only written under that same condition, so an unconfigured hook leaves this
+    # empty either way.
     recorded = context.original_call_args.pop(tool_call_id, None)
     if recorded is not None:
         return recorded
@@ -3695,29 +3617,27 @@ def _call_arguments(context: "LoopContext", tool_call_id: str) -> dict[str, Any]
 def _exempt_verdict_recorder(
     context: "LoopContext", tool_name: str, tool_call_id: str
 ) -> Callable[[str, bool], None]:
-    """The callback a READER uses to publish the path it just resolved.
-
-    Installed on ``ToolContext.record_resolved_path`` for the duration of ONE call
-    whose result will be redacted, and called by ``execute_read``/``execute_grep``
-    at the resolution they are about to open. The membership test is
-    :func:`guard_area.resolves_to_exempt_source`, so the exemption's one definition
-    stays with the exemption.
-
-    Two properties are enforced HERE rather than by convention, because the hook
-    sits on a context every dispatched tool receives (PR #1502 review round 6, M1):
-
-    * **the id is the loop's**, captured from the call this recorder was made for,
-      never an argument a tool body can supply -- so one call cannot file a verdict
-      against another call's id;
-    * **only a READING tool may confer it**: a tool outside
-      :data:`guard_area.READING_TOOLS` filing anything files ``False``, which is the
-      escalating reading. Before this seam existed the matcher itself enforced that
-      with a tool-name check; it is restated here so the property survives the move.
-
-    A reader that never resolves (a scheme handle, a validation failure) records
-    nothing, and the redaction then falls back to resolving for itself -- the
-    escalating direction, unchanged.
-    """
+    """The callback a READER uses to publish the path it just resolved."""
+    # Installed on ``ToolContext.record_resolved_path`` for the duration of ONE call
+    # whose result will be redacted, and called by ``execute_read``/``execute_grep``
+    # at the resolution they are about to open. The membership test is
+    # :func:`guard_area.resolves_to_exempt_source`, so the exemption's one definition
+    # stays with the exemption.
+    #
+    # Two properties are enforced HERE rather than by convention, because the hook
+    # sits on a context every dispatched tool receives (PR #1502 review round 6, M1):
+    #
+    # * **the id is the loop's**, captured from the call this recorder was made for,
+    # never an argument a tool body can supply -- so one call cannot file a verdict
+    # against another call's id;
+    # * **only a READING tool may confer it**: a tool outside
+    # :data:`guard_area.READING_TOOLS` filing anything files ``False``, which is the
+    # escalating reading. Before this seam existed the matcher itself enforced that
+    # with a tool-name check; it is restated here so the property survives the move.
+    #
+    # A reader that never resolves (a scheme handle, a validation failure) records
+    # nothing, and the redaction then falls back to resolving for itself -- the
+    # escalating direction, unchanged.
 
     def record(resolved: str, resolvable: bool) -> None:
         if tool_name not in READING_TOOLS:
@@ -3731,32 +3651,28 @@ def _exempt_verdict_recorder(
 
 
 def _exempt_source_verdict(context: "LoopContext", tool_call_id: str) -> bool | None:
-    """The guard-area verdict the READER recorded for the result being redacted.
-
-    Recorded by the reader itself, at the resolution it is about to open
-    (:func:`_exempt_verdict_recorder`), and CONSUMED here (popped), the same
-    dispatch/consume shape as :func:`_call_arguments` beside it. ``None`` means
-    this call never resolved -- a planning failure, a synthetic result, a scheme
-    handle -- so ``exempt_from_escalation`` falls back to resolving the verdict
-    itself, which escalates.
-
-    Consuming the reader's own answer rather than re-deriving it is the whole
-    point (R3-2, R4-1 and R5 against PR #1502): every other resolution is a
-    second MOMENT as well as a second input, and a symlink moved in that gap --
-    by a same-batch sibling, by a background process, by anything -- decided the
-    verdict for bytes the reader had already taken from a file the exemption does
-    not cover.
-    """
+    """The guard-area verdict the READER recorded for the result being redacted."""
+    # Recorded by the reader itself, at the resolution it is about to open
+    # (:func:`_exempt_verdict_recorder`), and CONSUMED here (popped), the same
+    # dispatch/consume shape as :func:`_call_arguments` beside it. ``None`` means
+    # this call never resolved -- a planning failure, a synthetic result, a scheme
+    # handle -- so ``exempt_from_escalation`` falls back to resolving the verdict
+    # itself, which escalates.
+    #
+    # Consuming the reader's own answer rather than re-deriving it is the whole
+    # point (R3-2, R4-1 and R5 against PR #1502): every other resolution is a
+    # second MOMENT as well as a second input, and a symlink moved in that gap --
+    # by a same-batch sibling, by a background process, by anything -- decided the
+    # verdict for bytes the reader had already taken from a file the exemption does
+    # not cover.
     return context.exempt_source_verdicts.pop(tool_call_id, None)
 
 
 def _scrub_argument_value(value: Any, redact: Callable[[str], str]) -> tuple[Any, bool]:
-    """Recursively scrub every string in a JSON-ish argument value.
-
-    Recursive rather than top-level because an argument may be a dict or a list
-    of dicts (a batch of paths, a structured query), and a credential in one of
-    those positions is persisted exactly like a top-level one.
-    """
+    """Recursively scrub every string in a JSON-ish argument value."""
+    # Recursive rather than top-level because an argument may be a dict or a list
+    # of dicts (a batch of paths, a structured query), and a credential in one of
+    # those positions is persisted exactly like a top-level one.
     if isinstance(value, str):
         scrubbed = redact(value)
         return scrubbed, scrubbed != value
@@ -3817,25 +3733,23 @@ def _decode_json_string_body(body: str) -> str:
 
 
 def _scrub_json_string_values(text: str, redact: Callable[[str], str]) -> str:
-    """Scrub the JSON string VALUES in ``text``, judged as the characters they denote.
-
-    The raw carrier (``raw_arguments``) is JSON TEXT: a newline inside a string value is
-    the two characters backslash-n, and the shape rules' word-boundary and line-start
-    anchors cannot see it (QA on PR #2133, Q-1 / Q-7). This pass closes that gap exactly:
-    each string value's body is DECODED (``\\n`` -> a real newline), judged on its own --
-    the same characters, judged the same way as ``arguments`` gets -- and only a value the
-    scrub changed is re-encoded. Everything else keeps the exact bytes the provider sent.
-
-    Works whether or not ``text`` parses: an unterminated body (a stream cut mid-call, the
-    fragment ``_assemble_tool_call`` leaves beside empty ``arguments``) is judged as the
-    truncated value it is.
-
-    THIS pass skips a string that is recognisably an object KEY (a closing quote followed by
-    a colon), because a masked key would rename the argument -- mirroring
-    ``_scrub_argument_value``, which scrubs values only. The claim is scoped to this pass:
-    pass 1 (``redact`` over the whole rendering) can still rewrite a key-shaped string, and
-    is deliberately untouched -- its spans are what the shape corpus pins.
-    """
+    """Scrub the JSON string VALUES in ``text``, judged as the characters they denote."""
+    # The raw carrier (``raw_arguments``) is JSON TEXT: a newline inside a string value is
+    # the two characters backslash-n, and the shape rules' word-boundary and line-start
+    # anchors cannot see it (QA on PR #2133, Q-1 / Q-7). This pass closes that gap exactly:
+    # each string value's body is DECODED (``\n`` -> a real newline), judged on its own --
+    # the same characters, judged the same way as ``arguments`` gets -- and only a value the
+    # scrub changed is re-encoded. Everything else keeps the exact bytes the provider sent.
+    #
+    # Works whether or not ``text`` parses: an unterminated body (a stream cut mid-call, the
+    # fragment ``_assemble_tool_call`` leaves beside empty ``arguments``) is judged as the
+    # truncated value it is.
+    #
+    # THIS pass skips a string that is recognisably an object KEY (a closing quote followed by
+    # a colon), because a masked key would rename the argument -- mirroring
+    # ``_scrub_argument_value``, which scrubs values only. The claim is scoped to this pass:
+    # pass 1 (``redact`` over the whole rendering) can still rewrite a key-shaped string, and
+    # is deliberately untouched -- its spans are what the shape corpus pins.
 
     def judge(match: re.Match[str]) -> str:
         body, closing = match.group(1), match.group(2)
@@ -3851,49 +3765,47 @@ def _scrub_json_string_values(text: str, redact: Callable[[str], str]) -> str:
 
 
 def _scrub_raw_arguments(raw: str, redact: Callable[[str], str]) -> str:
-    """The copy of a call's ``raw_arguments`` that history stores and replays.
-
-    **The defect this fixes (QA on PR #2133, Q-1 / Q-7).** ``redact(raw)`` judged the JSON
-    TEXT, where a newline is the two characters backslash-n. The shape rules anchor on word
-    boundaries and real line starts, so a key, ``Bearer`` value or bare token after a line
-    break in a heredoc, a ``write`` body or an env block was not recognised and was
-    persisted to ``transcript.jsonl`` and replayed to the provider on every later request --
-    while the identical value in ``arguments`` was masked. (The session hook happened to
-    contain some parseable rows by registering the value during the ``arguments`` pass
-    first; that is an ordering accident, not cover: with the shape function alone, or when
-    ``arguments`` is empty because the call never parsed, the value survived.)
-
-    Two passes, VALUE-FIRST, and the order is load-bearing (QA round 2, Q-1, measured):
-
-    * :func:`_scrub_json_string_values` first -- each string value's body is decoded and
-      judged on the characters it DENOTES, the same judgement ``_scrub_argument_value``
-      gives the decoded view. This runs first because the text pass can EAT the boundary
-      this pass needs: when a credential assignment sits directly before a ``Bearer`` line
-      (two values, one escaped newline apart in the payload), the text pass rewrote the
-      assignment's value AND consumed the escape between the two lines -- judging the
-      rendering, it read the value as running on to the end of the string -- so the
-      word-boundary rule could no longer anchor the bearer value at all. Judging the values
-      first masks the bearer value before anything can rewrite its neighbourhood.
-    * ``redact`` on the text, LAST, because the keyed rules (``"api_key": "..."``) need the
-      key beside the value in one string, and masking a span ACROSS a quote (which the
-      shapes can do) is behaviour the corpus pins here. What the value pass masked is
-      already the mask marker by then, and the marker is stable under the text pass.
-
-    Ordering differential, measured over this repository's shape corpus (323 positive / 220
-    negative rows, each judged as ``json.dumps({"command": row})``): 15 positive rows and NO
-    negative row differ between the two orders, and every differing row keeps its mask in
-    both, at the same marker count. What the old order's text pass additionally covered in
-    those rows was damage: in 14 of the 15 it left the rendering unparseable (a span ran
-    across the escape, into a neighbouring name), while the value-first order leaves valid
-    JSON; in the one row that stayed parseable it masked a following name the value pass
-    leaves intact. Nothing released (any negative row) moved in either direction.
-
-    Deliberately NOT derived by re-serialising ``arguments`` (the direction PR #2133's
-    discussion floated): ``json.dumps`` adds a second escaping layer, and on the rows built
-    around escaped spellings that layer is judged differently from the value it came from
-    (six corpus rows measured over-masked through it), while the text pass above already
-    gives the keyed cover a re-serialise would lose.
-    """
+    """The copy of a call's ``raw_arguments`` that history stores and replays."""
+    # **The defect this fixes (QA on PR #2133, Q-1 / Q-7).** ``redact(raw)`` judged the JSON
+    # TEXT, where a newline is the two characters backslash-n. The shape rules anchor on word
+    # boundaries and real line starts, so a key, ``Bearer`` value or bare token after a line
+    # break in a heredoc, a ``write`` body or an env block was not recognised and was
+    # persisted to ``transcript.jsonl`` and replayed to the provider on every later request --
+    # while the identical value in ``arguments`` was masked. (The session hook happened to
+    # contain some parseable rows by registering the value during the ``arguments`` pass
+    # first; that is an ordering accident, not cover: with the shape function alone, or when
+    # ``arguments`` is empty because the call never parsed, the value survived.)
+    #
+    # Two passes, VALUE-FIRST, and the order is load-bearing (QA round 2, Q-1, measured):
+    #
+    # * :func:`_scrub_json_string_values` first -- each string value's body is decoded and
+    # judged on the characters it DENOTES, the same judgement ``_scrub_argument_value``
+    # gives the decoded view. This runs first because the text pass can EAT the boundary
+    # this pass needs: when a credential assignment sits directly before a ``Bearer`` line
+    # (two values, one escaped newline apart in the payload), the text pass rewrote the
+    # assignment's value AND consumed the escape between the two lines -- judging the
+    # rendering, it read the value as running on to the end of the string -- so the
+    # word-boundary rule could no longer anchor the bearer value at all. Judging the values
+    # first masks the bearer value before anything can rewrite its neighbourhood.
+    # * ``redact`` on the text, LAST, because the keyed rules (``"api_key": "..."``) need the
+    # key beside the value in one string, and masking a span ACROSS a quote (which the
+    # shapes can do) is behaviour the corpus pins here. What the value pass masked is
+    # already the mask marker by then, and the marker is stable under the text pass.
+    #
+    # Ordering differential, measured over this repository's shape corpus (323 positive / 220
+    # negative rows, each judged as ``json.dumps({"command": row})``): 15 positive rows and NO
+    # negative row differ between the two orders, and every differing row keeps its mask in
+    # both, at the same marker count. What the old order's text pass additionally covered in
+    # those rows was damage: in 14 of the 15 it left the rendering unparseable (a span ran
+    # across the escape, into a neighbouring name), while the value-first order leaves valid
+    # JSON; in the one row that stayed parseable it masked a following name the value pass
+    # leaves intact. Nothing released (any negative row) moved in either direction.
+    #
+    # Deliberately NOT derived by re-serialising ``arguments`` (the direction PR #2133's
+    # discussion floated): ``json.dumps`` adds a second escaping layer, and on the rows built
+    # around escaped spellings that layer is judged differently from the value it came from
+    # (six corpus rows measured over-masked through it), while the text pass above already
+    # gives the keyed cover a re-serialise would lose.
     return redact(_scrub_json_string_values(raw, redact))
 
 
@@ -3902,41 +3814,39 @@ def _scrub_history_arguments(
     redact: Callable[[str], str] | None,
     redact_arguments: Callable[[str], str] | None = None,
 ) -> Message:
-    """The copy of an assistant turn that history STORES and REPLAYS.
-
-    **Why a copy rather than a scrub in place.** ``tool_calls[].arguments`` is
-    what the tool is asked to run, so the object the executor reads must be
-    untouched — scrubbing it would change the command. The same dict is what the
-    transcript persists and what every later provider request replays, so a
-    credential typed into a call (``mysql -p…``, ``curl -u…``, a DSN behind a
-    ``--flag``) was surviving in the journal in full even though the RESULT of
-    that call is scrubbed. This returns the copy for that second use; the caller
-    keeps executing the original.
-
-    **BOTH carriers of the call are scrubbed, each with real line boundaries**:
-    ``arguments`` (decoded values) and ``raw_arguments`` (the JSON string the wire replays
-    verbatim). See :func:`_scrub_raw_arguments` for why the string cannot simply be
-    redacted as text.
-
-    **IDENTITY IS PRESERVED when nothing changed**, and that is load-bearing
-    rather than tidy: the loop's error and refusal paths retract a message they
-    just appended by identity (``context.messages[-1] is assistant``). Those
-    paths never carry tool calls, so a scrubbed copy is only ever produced where
-    that check is not in play — but returning a copy unconditionally would leave
-    a refused turn in history the moment one of them grew a call.
-
-    **ARGUMENTS USE THEIR OWN PASS** (``redact_arguments``) where the session
-    provides one. This text is CODE: the model wrote it, the harness executes it,
-    and the retained copy is replayed to the provider on every later request — so a
-    shape heuristic that rewrites it rewrites the program the model then reads back
-    and copies. Session 6ccea512c372 measured exactly that: a Python keyword masked
-    as an assignment value in a ``bash`` call, replayed, and copied into new
-    ``eval`` cells that died with ``NameError``. The argument pass keeps the
-    exact-value scrub and a high-confidence shape floor, and skips the
-    name-driven guesses. ``redact`` remains the fallback for a caller that
-    supplies only the result hook, so a store outside this tree keeps its current
-    behaviour rather than losing argument scrubbing entirely.
-    """
+    """The copy of an assistant turn that history STORES and REPLAYS."""
+    # **Why a copy rather than a scrub in place.** ``tool_calls[].arguments`` is
+    # what the tool is asked to run, so the object the executor reads must be
+    # untouched — scrubbing it would change the command. The same dict is what the
+    # transcript persists and what every later provider request replays, so a
+    # credential typed into a call (``mysql -p…``, ``curl -u…``, a DSN behind a
+    # ``--flag``) was surviving in the journal in full even though the RESULT of
+    # that call is scrubbed. This returns the copy for that second use; the caller
+    # keeps executing the original.
+    #
+    # **BOTH carriers of the call are scrubbed, each with real line boundaries**:
+    # ``arguments`` (decoded values) and ``raw_arguments`` (the JSON string the wire replays
+    # verbatim). See :func:`_scrub_raw_arguments` for why the string cannot simply be
+    # redacted as text.
+    #
+    # **IDENTITY IS PRESERVED when nothing changed**, and that is load-bearing
+    # rather than tidy: the loop's error and refusal paths retract a message they
+    # just appended by identity (``context.messages[-1] is assistant``). Those
+    # paths never carry tool calls, so a scrubbed copy is only ever produced where
+    # that check is not in play — but returning a copy unconditionally would leave
+    # a refused turn in history the moment one of them grew a call.
+    #
+    # **ARGUMENTS USE THEIR OWN PASS** (``redact_arguments``) where the session
+    # provides one. This text is CODE: the model wrote it, the harness executes it,
+    # and the retained copy is replayed to the provider on every later request — so a
+    # shape heuristic that rewrites it rewrites the program the model then reads back
+    # and copies. Session 6ccea512c372 measured exactly that: a Python keyword masked
+    # as an assignment value in a ``bash`` call, replayed, and copied into new
+    # ``eval`` cells that died with ``NameError``. The argument pass keeps the
+    # exact-value scrub and a high-confidence shape floor, and skips the
+    # name-driven guesses. ``redact`` remains the fallback for a caller that
+    # supplies only the result hook, so a store outside this tree keeps its current
+    # behaviour rather than losing argument scrubbing entirely.
     # The executor still holds the original assistant/calls. Only the retained
     # copy changes, following this function's existing secret-argument contract.
     from local_operator.memory_privacy import retained_message
@@ -3972,31 +3882,29 @@ def _scrub_history_arguments(
 
 
 def _plan_guard_arguments(name: str, arguments: Any) -> Any:
-    """``arguments`` with the two ADMITTED reference positions left out of the guard.
-
-    Each position mirrors, on the same classifier, what the TOOL layer exempts — the
-    plan gate must ask its question about the same copy the tools ask theirs of, or the
-    call is refused one level above the exemption that was meant to admit it:
-
-    * a ``memory`` call with ``op=recall`` whose ``text`` IS a minted reference
-      (``tools/memory_tools._guarded_fact_args``, #2524 — spelled here because that
-      helper is not on main yet; the masking is identical: the ``text`` VALUE is
-      emptied, the parameter and every sibling argument are kept);
-    * a ``read`` call whose ``path`` carries an admitted ``q`` VALUE, built from
-      ``memory_tools``' own ``_recall_reference``/``_guarded_path`` (#2511) so the two
-      layers cannot drift on which character of the call is removed.
-
-    Both are decided by ``memory.structural_reference``, so a secret-shaped value in
-    either position is left in place and still trips the guard. A call with no admitted
-    position — every other op, name and shape — is returned BY IDENTITY, which is what
-    lets the caller keep today's inputs, and today's verdict, exactly.
-
-    A masked copy is handed over only if the guard's own walk of it ANSWERS, which is what
-    ``_plan_guard_copy_encodable`` decides by ASKING that walk — read it for why no check
-    of a serialization can answer this question. A copy the walk cannot be asked about is
-    not used, and the caller's ORIGINALS go to the guard instead: that is the copy, and
-    therefore the verdict, of the tree before this change.
-    """
+    """``arguments`` with the two ADMITTED reference positions left out of the guard."""
+    # Each position mirrors, on the same classifier, what the TOOL layer exempts — the
+    # plan gate must ask its question about the same copy the tools ask theirs of, or the
+    # call is refused one level above the exemption that was meant to admit it:
+    #
+    # * a ``memory`` call with ``op=recall`` whose ``text`` IS a minted reference
+    # (``tools/memory_tools._guarded_fact_args``, #2524 — spelled here because that
+    # helper is not on main yet; the masking is identical: the ``text`` VALUE is
+    # emptied, the parameter and every sibling argument are kept);
+    # * a ``read`` call whose ``path`` carries an admitted ``q`` VALUE, built from
+    # ``memory_tools``' own ``_recall_reference``/``_guarded_path`` (#2511) so the two
+    # layers cannot drift on which character of the call is removed.
+    #
+    # Both are decided by ``memory.structural_reference``, so a secret-shaped value in
+    # either position is left in place and still trips the guard. A call with no admitted
+    # position — every other op, name and shape — is returned BY IDENTITY, which is what
+    # lets the caller keep today's inputs, and today's verdict, exactly.
+    #
+    # A masked copy is handed over only if the guard's own walk of it ANSWERS, which is what
+    # ``_plan_guard_copy_encodable`` decides by ASKING that walk — read it for why no check
+    # of a serialization can answer this question. A copy the walk cannot be asked about is
+    # not used, and the caller's ORIGINALS go to the guard instead: that is the copy, and
+    # therefore the verdict, of the tree before this change.
     if not isinstance(arguments, dict):
         return arguments
     if name == "memory" and arguments.get("op") == "recall":
@@ -4021,33 +3929,31 @@ def _plan_guard_arguments(name: str, arguments: Any) -> Any:
 
 
 def _plan_guard_copy_encodable(value: Any) -> bool:
-    """Whether the guard's own walk over ``value`` ANSWERS, rather than raising out of it.
-
-    ``retained_arguments`` walks a memory call with ``memory_privacy.guard_encoded``, and
-    that walk ENCODES every string it reaches (``guard()``'s byte-cap arm is
-    ``len(value.encode("utf-8"))``) and re-serializes every dict/list with
-    ``ensure_ascii=False``. A wire document carrying a lone-surrogate escape (``"\\ud800"``)
-    decodes to a bare surrogate character, which the re-serialization writes back
-    UNWRAPPED, so encoding it raises ``UnicodeEncodeError``. Nothing on the path catches
-    it — it is a ``ValueError``, and ``retained_arguments`` catches ``MemoryError`` — so
-    it would leave the planning loop and abort the rest of the batch's planning rather
-    than produce a verdict.
-
-    The walk is MORE than a serialization of ``value``: it also ``json.loads``es any
-    string that ``lstrip()``s to ``{``/``[`` and walks the DECODED copy (depth <= 4, see
-    ``memory_privacy.guard_encoded``). That decoded copy is where a wire document can carry
-    the character as PLAIN ASCII text — ``{"a": "\\ud800"}`` is thirteen characters that
-    encode fine, and only the string's own re-DECODE reaches the bare surrogate. MEASURED
-    on ``d259fb91d``: for a read whose admitted ``q`` reference was blanked and which
-    carried that spelling as a sibling, a check of the copy's JSON spelling answered
-    ``True``, the masked copy was handed over, and the walk raised ``UnicodeEncodeError``
-    out of the seam two frames later.
-
-    Which is why this helper asks the question OF the walk instead of re-spelling its
-    reach: the copy it approves is the copy the walk then gets, so the two cannot
-    disagree about which strings are reached. The cost is one extra walk, paid only by the
-    calls that HAVE an admitted reference position.
-    """
+    """Whether the guard's own walk over ``value`` ANSWERS, rather than raising out of it."""
+    # ``retained_arguments`` walks a memory call with ``memory_privacy.guard_encoded``, and
+    # that walk ENCODES every string it reaches (``guard()``'s byte-cap arm is
+    # ``len(value.encode("utf-8"))``) and re-serializes every dict/list with
+    # ``ensure_ascii=False``. A wire document carrying a lone-surrogate escape (``"\ud800"``)
+    # decodes to a bare surrogate character, which the re-serialization writes back
+    # UNWRAPPED, so encoding it raises ``UnicodeEncodeError``. Nothing on the path catches
+    # it — it is a ``ValueError``, and ``retained_arguments`` catches ``MemoryError`` — so
+    # it would leave the planning loop and abort the rest of the batch's planning rather
+    # than produce a verdict.
+    #
+    # The walk is MORE than a serialization of ``value``: it also ``json.loads``es any
+    # string that ``lstrip()``s to ``{``/``[`` and walks the DECODED copy (depth <= 4, see
+    # ``memory_privacy.guard_encoded``). That decoded copy is where a wire document can carry
+    # the character as PLAIN ASCII text — ``{"a": "\ud800"}`` is thirteen characters that
+    # encode fine, and only the string's own re-DECODE reaches the bare surrogate. MEASURED
+    # on ``d259fb91d``: for a read whose admitted ``q`` reference was blanked and which
+    # carried that spelling as a sibling, a check of the copy's JSON spelling answered
+    # ``True``, the masked copy was handed over, and the walk raised ``UnicodeEncodeError``
+    # out of the seam two frames later.
+    #
+    # Which is why this helper asks the question OF the walk instead of re-spelling its
+    # reach: the copy it approves is the copy the walk then gets, so the two cannot
+    # disagree about which strings are reached. The cost is one extra walk, paid only by the
+    # calls that HAVE an admitted reference position.
     from local_operator.memory import MemoryError
     from local_operator.memory_privacy import guard_encoded
 
@@ -4067,36 +3973,34 @@ def _plan_guard_copy_encodable(value: Any) -> bool:
 
 
 def _decode_plan_guard_raw(raw: str) -> tuple[Any, bool]:
-    """``json.loads(raw)``, and whether decode -> encode provably keeps every value.
-
-    ``_plan_guard_raw`` replaces the guard's copy of the wire JSON with a decode ->
-    re-serialize round trip while the executor still dispatches the ORIGINAL
-    ``call.raw_arguments``. So anything that trip cannot carry across is content the
-    guard stops seeing: a call the guard refuses today would run. A JSON document has
-    exactly two spellings a provider can stream where that happens, and both are
-    DETECTED here rather than judged safe one by one:
-
-    * a DUPLICATE KEY — ``json.loads`` keeps the last occurrence and silently drops the
-      earlier value, and the value it drops leaves the guard's copy while the original
-      raw still carries it. Measured: a read whose raw is
-      ``{"path":"memory://global?q=<colliding id>","raw":"<Luhn-valid card>","raw":"true"}``
-      is refused when the raw reaches the guard and RUNS on the re-encoded copy.
-      ``json.dumps`` cannot emit a duplicate key at all, so no corpus row spelled with
-      it can express this case: the tests spell that raw by hand.
-    * a NUMBER LITERAL whose own spelling the encoder does not reproduce, because
-      ``json.dumps`` writes ``repr()`` of the parsed value (``1E5`` -> ``100000.0``),
-      which can shorten a digit run the card/IBAN arms look for. The review's second
-      spelling does NOT reproduce: ``4111111111111111.0`` parses to a float whose
-      ``repr()`` is that same literal, so the encoder emits ``4111111111111111.0`` —
-      MEASURED, and therefore no test asserts an evasion for it.
-
-    Escape and whitespace spellings are NOT lossy in the direction that matters: the
-    decoded copy holds the same or more literal characters than the wire spelling did,
-    so they are left to the round trip — which is what keeps an ordinary spaced
-    ``{"path": "memory://global?q=<ref>"}`` masking exactly as it does today. A raw
-    this cannot PROVE lossless makes the caller hand the guard the original (fail
-    closed), so the refusal it produces today still fires.
-    """
+    """``json.loads(raw)``, and whether decode -> encode provably keeps every value."""
+    # ``_plan_guard_raw`` replaces the guard's copy of the wire JSON with a decode ->
+    # re-serialize round trip while the executor still dispatches the ORIGINAL
+    # ``call.raw_arguments``. So anything that trip cannot carry across is content the
+    # guard stops seeing: a call the guard refuses today would run. A JSON document has
+    # exactly two spellings a provider can stream where that happens, and both are
+    # DETECTED here rather than judged safe one by one:
+    #
+    # * a DUPLICATE KEY — ``json.loads`` keeps the last occurrence and silently drops the
+    # earlier value, and the value it drops leaves the guard's copy while the original
+    # raw still carries it. Measured: a read whose raw is
+    # ``{"path":"memory://global?q=<colliding id>","raw":"<Luhn-valid card>","raw":"true"}``
+    # is refused when the raw reaches the guard and RUNS on the re-encoded copy.
+    # ``json.dumps`` cannot emit a duplicate key at all, so no corpus row spelled with
+    # it can express this case: the tests spell that raw by hand.
+    # * a NUMBER LITERAL whose own spelling the encoder does not reproduce, because
+    # ``json.dumps`` writes ``repr()`` of the parsed value (``1E5`` -> ``100000.0``),
+    # which can shorten a digit run the card/IBAN arms look for. The review's second
+    # spelling does NOT reproduce: ``4111111111111111.0`` parses to a float whose
+    # ``repr()`` is that same literal, so the encoder emits ``4111111111111111.0`` —
+    # MEASURED, and therefore no test asserts an evasion for it.
+    #
+    # Escape and whitespace spellings are NOT lossy in the direction that matters: the
+    # decoded copy holds the same or more literal characters than the wire spelling did,
+    # so they are left to the round trip — which is what keeps an ordinary spaced
+    # ``{"path": "memory://global?q=<ref>"}`` masking exactly as it does today. A raw
+    # this cannot PROVE lossless makes the caller hand the guard the original (fail
+    # closed), so the refusal it produces today still fires.
     duplicated = False
     respelled = False
 
@@ -4131,18 +4035,16 @@ def _decode_plan_guard_raw(raw: str) -> tuple[Any, bool]:
 
 
 def _plan_guard_raw(name: str, raw: str) -> str:
-    """``raw`` with the same two positions blanked, or ``raw`` itself unchanged.
-
-    The streamed wire JSON is a SEPARATE carrier: ``retained_arguments`` decodes it
-    and guards its text as well, so masking the argument dict alone would leave a
-    live (streamed) call refused on its raw spelling. Only a parseable ``raw`` whose
-    own copy holds an admitted reference is re-serialized, and only when the decoder
-    and the encoder can carry the rest of it ACROSS UNCHANGED (see
-    ``_decode_plan_guard_raw``) — an unparseable ``raw``, a non-object one, one whose
-    own value is NOT an admitted reference, one whose masked copy the guard's walk cannot
-    be asked about (``_plan_guard_copy_encodable``), and one whose round trip is lossy are
-    all returned untouched, so the fail-closed refusal each produces today is unchanged.
-    """
+    """``raw`` with the same two positions blanked, or ``raw`` itself unchanged."""
+    # The streamed wire JSON is a SEPARATE carrier: ``retained_arguments`` decodes it
+    # and guards its text as well, so masking the argument dict alone would leave a
+    # live (streamed) call refused on its raw spelling. Only a parseable ``raw`` whose
+    # own copy holds an admitted reference is re-serialized, and only when the decoder
+    # and the encoder can carry the rest of it ACROSS UNCHANGED (see
+    # ``_decode_plan_guard_raw``) — an unparseable ``raw``, a non-object one, one whose
+    # own value is NOT an admitted reference, one whose masked copy the guard's walk cannot
+    # be asked about (``_plan_guard_copy_encodable``), and one whose round trip is lossy are
+    # all returned untouched, so the fail-closed refusal each produces today is unchanged.
     try:
         decoded, lossless = _decode_plan_guard_raw(raw)
     except (ValueError, TypeError):
@@ -4157,26 +4059,24 @@ def _plan_guard_raw(name: str, raw: str) -> str:
 
 
 def _plan_guard_inputs(name: str, arguments: Any, raw: str | None) -> tuple[Any, str | None]:
-    """The inputs the plan-time sensitivity guard is asked about, and NOTHING else.
-
-    ``_plan_call`` asks ``retained_arguments`` whether one call carries a recognised
-    sensitive memory value, and refuses the call before any schema validator or tool
-    sees it. That question is asked of the WHOLE argument dict and of the whole wire
-    JSON, so the exemption PR #2511 gave a read's ``q`` and PR #2524 gave a recall's
-    ``text`` — both applied at the TOOL layer — never got to run: the call was
-    refused one level ABOVE them, and every live path (native dispatch, the eval
-    bridge's ``dispatch_tool``, the monitor runner) funnels through this seam.
-
-    So the guard is handed a MASKED COPY that blanks exactly those two value
-    positions, each classified by the same ``structural_reference`` the tool layer
-    uses. It is for the DECISION alone: ``_plan_call`` still dispatches the caller's
-    original arguments, and ``retained_arguments`` keeps computing its own redacted
-    copies for history/events from those originals. A masked copy that still trips
-    the guard — a secret in a sibling parameter, a secret-shaped value in either of
-    the two positions, an unparseable raw — refuses through the very same branch,
-    byte-identically to today. A masked copy the guard's walk cannot be ASKED about
-    (see ``_plan_guard_copy_encodable``) is not handed over at all, in either carrier.
-    """
+    """The inputs the plan-time sensitivity guard is asked about, and NOTHING else."""
+    # ``_plan_call`` asks ``retained_arguments`` whether one call carries a recognised
+    # sensitive memory value, and refuses the call before any schema validator or tool
+    # sees it. That question is asked of the WHOLE argument dict and of the whole wire
+    # JSON, so the exemption PR #2511 gave a read's ``q`` and PR #2524 gave a recall's
+    # ``text`` — both applied at the TOOL layer — never got to run: the call was
+    # refused one level ABOVE them, and every live path (native dispatch, the eval
+    # bridge's ``dispatch_tool``, the monitor runner) funnels through this seam.
+    #
+    # So the guard is handed a MASKED COPY that blanks exactly those two value
+    # positions, each classified by the same ``structural_reference`` the tool layer
+    # uses. It is for the DECISION alone: ``_plan_call`` still dispatches the caller's
+    # original arguments, and ``retained_arguments`` keeps computing its own redacted
+    # copies for history/events from those originals. A masked copy that still trips
+    # the guard — a secret in a sibling parameter, a secret-shaped value in either of
+    # the two positions, an unparseable raw — refuses through the very same branch,
+    # byte-identically to today. A masked copy the guard's walk cannot be ASKED about
+    # (see ``_plan_guard_copy_encodable``) is not handed over at all, in either carrier.
     masked_arguments = _plan_guard_arguments(name, arguments)
     if masked_arguments is arguments:
         return arguments, raw
@@ -4201,17 +4101,15 @@ _INPUT_REFUSAL_DEGRADE_COPY = {
 
 
 def _input_refusal_recovery_notice(recovery: Mapping[str, Any]) -> str:
-    """The one line a recovered input refusal shows the user.
-
-    The turn succeeded, but on a request that is NOT the one the caller built:
-    the provider's content screen refused the original bytes and the answer
-    came back from a narrowed retry (see ``providers.failover``,
-    ``_next_input_refusal_degrade``). A silent degradation would be a
-    correctness problem -- the model reasoned over less than the transcript
-    shows -- so it is stated, the same transparency rule the sticky
-    image-degrade notice follows. Composed rather than a constant so the
-    sentence names exactly what was removed.
-    """
+    """The one line a recovered input refusal shows the user."""
+    # The turn succeeded, but on a request that is NOT the one the caller built:
+    # the provider's content screen refused the original bytes and the answer
+    # came back from a narrowed retry (see ``providers.failover``,
+    # ``_next_input_refusal_degrade``). A silent degradation would be a
+    # correctness problem -- the model reasoned over less than the transcript
+    # shows -- so it is stated, the same transparency rule the sticky
+    # image-degrade notice follows. Composed rather than a constant so the
+    # sentence names exactly what was removed.
     degradations = recovery.get("degradations")
     names = (
         [name for name in degradations if isinstance(name, str)]
@@ -4229,16 +4127,14 @@ def _input_refusal_recovery_notice(recovery: Mapping[str, Any]) -> str:
 
 
 def _divergence_turn_index(messages: Sequence[AgentMessage]) -> int:
-    """Which turn the call being judged belongs to, 1-based.
-
-    One turn = one assistant message that emitted text or tool calls, which is
-    the unit the false-positive baseline counted (1,642 turns over 20 sessions),
-    so a rate measured here is comparable with that measurement. The assistant
-    message carrying the calls being judged is already appended when a tool
-    runs, so the current turn's index is the count including it; every call in
-    one batch shares it, which is what makes "a SECOND turn named this root" a
-    different fact from "the same turn named it twice".
-    """
+    """Which turn the call being judged belongs to, 1-based."""
+    # One turn = one assistant message that emitted text or tool calls, which is
+    # the unit the false-positive baseline counted (1,642 turns over 20 sessions),
+    # so a rate measured here is comparable with that measurement. The assistant
+    # message carrying the calls being judged is already appended when a tool
+    # runs, so the current turn's index is the count including it; every call in
+    # one batch shares it, which is what makes "a SECOND turn named this root" a
+    # different fact from "the same turn named it twice".
     total = 0
     for message in messages:
         if getattr(message, "role", None) == "assistant":
@@ -6510,7 +6406,8 @@ class AgentLoop:
                                     wall_emitted_this_step = True
                             stale_compute_loop = compute_steps_since_mutation >= 4 and (
                                 last_deliverable_mutation_monotonic is None
-                                or (time.monotonic() - last_deliverable_mutation_monotonic) >= 0.0
+                                or (time.monotonic() - last_deliverable_mutation_monotonic)
+                                >= WALL_BASELINE_FINAL_ADVISORY_S
                             )
                             if (
                                 not wall_emitted_this_step
@@ -6828,24 +6725,22 @@ class AgentLoop:
 
     @staticmethod
     def _current_model(config: LoopConfig) -> "ModelSpec":
-        """The spec to call RIGHT NOW, re-read at every provider call.
-
-        ``config.model`` is bound once when the host builds the config, so on
-        its own it pins a whole run — model, tools, model, tools — to whichever
-        model the run started on. A user switching model mid-turn is switching
-        precisely because the running model is doing badly, and their switch
-        used to reach nothing until the turn ended. ``get_model`` is the host's
-        answer to "which model now", asked once per call.
-
-        Falls back to the snapshot when the host supplies no resolver (every
-        embedder and test double that builds a ``LoopConfig`` by hand), which
-        is what keeps this backwards compatible.
-
-        A resolver that RAISES falls back too, rather than killing the run. The
-        host is reading its own state, so a failure here is a host bug, and the
-        useful behaviour is to keep the turn alive on the model it already had
-        instead of losing the work in flight to a bad accessor.
-        """
+        """The spec to call RIGHT NOW, re-read at every provider call."""
+        # ``config.model`` is bound once when the host builds the config, so on
+        # its own it pins a whole run — model, tools, model, tools — to whichever
+        # model the run started on. A user switching model mid-turn is switching
+        # precisely because the running model is doing badly, and their switch
+        # used to reach nothing until the turn ended. ``get_model`` is the host's
+        # answer to "which model now", asked once per call.
+        #
+        # Falls back to the snapshot when the host supplies no resolver (every
+        # embedder and test double that builds a ``LoopConfig`` by hand), which
+        # is what keeps this backwards compatible.
+        #
+        # A resolver that RAISES falls back too, rather than killing the run. The
+        # host is reading its own state, so a failure here is a host bug, and the
+        # useful behaviour is to keep the turn alive on the model it already had
+        # instead of losing the work in flight to a bad accessor.
         resolver = config.get_model
         if resolver is None:
             return config.model
@@ -6862,13 +6757,11 @@ class AgentLoop:
     async def _current_system_blocks(
         context: LoopContext, config: LoopConfig, model: "ModelSpec"
     ) -> list[str]:
-        """Resolve session-scoped prompt blocks immediately before one call.
-
-        ``context.system_blocks`` remains the compatible snapshot for hosts that
-        do not expose a live provider. Resolver failures are host bugs, but losing
-        a running turn over a status-tail refresh would be worse than sending the
-        last valid snapshot, so this mirrors :meth:`_current_model`'s fallback.
-        """
+        """Resolve session-scoped prompt blocks immediately before one call."""
+        # ``context.system_blocks`` remains the compatible snapshot for hosts that
+        # do not expose a live provider. Resolver failures are host bugs, but losing
+        # a running turn over a status-tail refresh would be worse than sending the
+        # last valid snapshot, so this mirrors :meth:`_current_model`'s fallback.
         resolver = config.get_system_blocks
         if resolver is None:
             return list(context.system_blocks)
@@ -6898,17 +6791,15 @@ class AgentLoop:
         config: LoopConfig,
         model: "ModelSpec",
     ) -> tuple[list[str], Exception | None]:
-        """Resolve system blocks ahead of ``_model_turn``'s stream ``try:`` block.
-
-        Fatal standing-instruction prefix ``OSError``s (tagged
-        ``_fatal_prefix_error``) and turn-1 empty-snapshot resolver failures
-        propagate straight out of ``_model_turn`` so the loop never appends a
-        synthetic error ``AssistantMessage`` or emits a misleading incident.
-        Non-fatal dynamic state-delta ``OSError``s (e.g. ``session_state``
-        append failure) are returned to be raised inside ``try:``, keeping the
-        provider-stopped error-event contract without adding branches to
-        ``_model_turn`` or ``run()``.
-        """
+        """Resolve system blocks ahead of ``_model_turn``'s stream ``try:`` block."""
+        # Fatal standing-instruction prefix ``OSError``s (tagged
+        # ``_fatal_prefix_error``) and turn-1 empty-snapshot resolver failures
+        # propagate straight out of ``_model_turn`` so the loop never appends a
+        # synthetic error ``AssistantMessage`` or emits a misleading incident.
+        # Non-fatal dynamic state-delta ``OSError``s (e.g. ``session_state``
+        # append failure) are returned to be raised inside ``try:``, keeping the
+        # provider-stopped error-event contract without adding branches to
+        # ``_model_turn`` or ``run()``.
         try:
             return await cls._current_system_blocks(context, config, model), None
         except OSError as exc:
@@ -6963,12 +6854,10 @@ class AgentLoop:
 
     @classmethod
     def _host_system_cache_layout(cls, config: LoopConfig) -> _SystemCacheLayout:
-        """The ``ChatRequest`` system marker-placement fields, read per call.
-
-        One splat at the request site rather than one kwarg per field: the
-        request builder already sits at pyright's flow-analysis complexity
-        limit, and each extra call expression there tipped it over.
-        """
+        """The ``ChatRequest`` system marker-placement fields, read per call."""
+        # One splat at the request site rather than one kwarg per field: the
+        # request builder already sits at pyright's flow-analysis complexity
+        # limit, and each extra call expression there tipped it over.
         return {
             "system_blocks_frozen": cls._host_system_blocks_frozen(config),
             "system_stable_head_blocks": cls._host_system_stable_head_blocks(config),
@@ -6986,11 +6875,11 @@ class AgentLoop:
 
     @staticmethod
     def _host_context_tokens_hint(config: LoopConfig) -> int | None:
-        """The host's cross-turn context-size seed, or ``None`` when it has
-        none — a zero is treated as "nothing reported" because a provider
-        never reports an empty context, so 0 here can only be an unset
-        default, not a deliberate suppression (that is ``ChatRequest``'s
-        explicit ``0``, which only the session's own direct calls set)."""
+        """The host's cross-turn context-size seed, or ``None`` when it has"""
+        # none — a zero is treated as "nothing reported" because a provider
+        # never reports an empty context, so 0 here can only be an unset
+        # default, not a deliberate suppression (that is ``ChatRequest``'s
+        # explicit ``0``, which only the session's own direct calls set).
         reader = config.get_context_tokens_hint
         if reader is None:
             return None
@@ -6999,12 +6888,10 @@ class AgentLoop:
 
     @staticmethod
     def _one_turn_request_template(request: ChatRequest) -> tuple[Any, ...]:
-        """Capture the safe request identity used to recognize an exact retry.
-
-        This runs BEFORE arming, so neither equality nor serialization can touch
-        the raw value. Only wall-clock preparation and the observational retry
-        marker are excluded; every provider-affecting field still participates.
-        """
+        """Capture the safe request identity used to recognize an exact retry."""
+        # This runs BEFORE arming, so neither equality nor serialization can touch
+        # the raw value. Only wall-clock preparation and the observational retry
+        # marker are excluded; every provider-affecting field still participates.
         return request._one_turn_safe_template()
 
     def _release_one_turn_secret(self, context: LoopContext, call_id: str) -> None:
@@ -7107,15 +6994,13 @@ class AgentLoop:
         config: LoopConfig,
         secrets: Sequence[SecretStr],
     ) -> tuple[Message, Message, str | None, bool]:
-        """Publish one scrubbed final copy while preserving executable arguments.
-
-        This synchronous core is shared by success, provider failure, generator
-        close, and hard cancellation. In particular, cancellation cannot skip an
-        awaited scrub and leave the MessageStart placeholder holding raw text.
-        The returned executor keeps original tool arguments; its content and the
-        public/history copy are both scrubbed because the outer run derives its
-        retained assistant from that executor.
-        """
+        """Publish one scrubbed final copy while preserving executable arguments."""
+        # This synchronous core is shared by success, provider failure, generator
+        # close, and hard cancellation. In particular, cancellation cannot skip an
+        # awaited scrub and leave the MessageStart placeholder holding raw text.
+        # The returned executor keeps original tool arguments; its content and the
+        # public/history copy are both scrubbed because the outer run derives its
+        # retained assistant from that executor.
         try:
             redact = config.redact_tool_result
             if redact is None:
@@ -7327,22 +7212,21 @@ class AgentLoop:
         recovery: "_InterruptedRecovery | None" = None,
         source_photos: dict[str, AttachmentContent] | None = None,
     ) -> AsyncIterator[AgentEvent | _ModelTurnResult]:
-        """One provider call: build the request, stream it, assemble the
-        assistant message, emitting message_start/update/end events.
-
-        The model is resolved HERE, per call, not once per run — see
-        :meth:`_current_model`. ``context_tokens_hint`` is stamped onto the
-        request by THIS loop, which owns the conversation the call belongs
-        to — never remembered on the shared stream fn, where a subagent's
-        registration would overwrite the parent's (review F8).
-
-        ``echo_fill_route`` is the run's standing decision that this route's
-        requests must carry the reasoning echo, taken after a provider REFUSED
-        one for missing it. It is applied to the RESOLVED spec for the same
-        reason ``effort_ceiling`` is: the host's resolver returns its own
-        model, so a capability set only on the run's snapshot would reach one
-        request and be undone on the next.
-        """
+        """One provider call: build the request, stream it, assemble the"""
+        # assistant message, emitting message_start/update/end events.
+        #
+        # The model is resolved HERE, per call, not once per run — see
+        # :meth:`_current_model`. ``context_tokens_hint`` is stamped onto the
+        # request by THIS loop, which owns the conversation the call belongs
+        # to — never remembered on the shared stream fn, where a subagent's
+        # registration would overwrite the parent's (review F8).
+        #
+        # ``echo_fill_route`` is the run's standing decision that this route's
+        # requests must carry the reasoning echo, taken after a provider REFUSED
+        # one for missing it. It is applied to the RESOLVED spec for the same
+        # reason ``effort_ceiling`` is: the host's resolver returns its own
+        # model, so a capability set only on the run's snapshot would reach one
+        # request and be undone on the next.
         assistant = Message(role="assistant")
         text_parts: list[str] = []
         tool_states: dict[int, dict[str, Any]] = {}
@@ -8262,49 +8146,47 @@ class AgentLoop:
         *,
         secret_active: bool = False,
     ) -> ToolCallComposeEvent:
-        """The terminal compose frame for a call that will never START.
-
-        A call parked at planning (an unknown tool, invalid arguments, a
-        duplicate id whose twin won the slot) or skipped by steering gets no
-        ``tool_execution_start`` and — deliberately — no ``tool_execution_end``
-        either: the API server matches tool records by id, and an end with no
-        start "either resurrects a record that was never opened or, when a
-        duplicate id collides, closes the REAL call's record early" (see
-        ``_execute_batch.park``). It also never ran, so a start would claim the
-        tool executed, moving approval, reporting and the analytics chokepoint
-        (``_report_tool_call``) with it.
-
-        That suppression is right, and it left the COMPOSE surface with no
-        ending at all: the row the model's dictation announced stayed
-        ``composing…``, with a ticking clock, until the TURN ended — settled
-        then as ``never sent · N composed`` under the word ``interrupted``,
-        which describes a call that was never interrupted. This frame is the
-        ending the compose surface was missing, and it says nothing to the API
-        server: it rides the same wire the announcement did.
-
-        ``reason`` is the synthetic result's own text, so the row states the
-        failure in the harness's words rather than in a second vocabulary this
-        path would have to keep in step. It is bounded to one clipped line,
-        because it rides the live relay and the reconnect seed, both of which
-        budget text (``LIVE_EVENT_TEXT_FRAME_BUDGET_CHARS``) — the whole
-        synthetic result is the mistake this avoids.
-
-        ``kind`` is the FAULT_* CLASS of the verdict, for a consumer to route on
-        without parsing the reason's wording. Callers read it RAW from the
-        verdict's own ``details`` — never through ``_classify_fault``, whose job
-        is the ANALYTICS table and which would collapse
-        ``unknown_tool``/``invalid_arguments``/``duplicate_id`` to
-        ``execution`` here. ``None`` is the legacy meaning (no class), and the
-        only values that change a frontend's settle are the
-        ``INTERRUPTED_FAULTS`` pair.
-
-        Only an ANNOUNCED call gets one: the compose surface exists solely for
-        a call whose dictation reached a viewer, and a frame for a call nobody
-        was shown would mount a row for something that was never on screen.
-        Every call reaching here has a name (``_assemble_tool_call`` copies the
-        latched one), and the announcement is minted on the first name
-        fragment, so a truthy name is exactly "this call was announced".
-        """
+        """The terminal compose frame for a call that will never START."""
+        # A call parked at planning (an unknown tool, invalid arguments, a
+        # duplicate id whose twin won the slot) or skipped by steering gets no
+        # ``tool_execution_start`` and — deliberately — no ``tool_execution_end``
+        # either: the API server matches tool records by id, and an end with no
+        # start "either resurrects a record that was never opened or, when a
+        # duplicate id collides, closes the REAL call's record early" (see
+        # ``_execute_batch.park``). It also never ran, so a start would claim the
+        # tool executed, moving approval, reporting and the analytics chokepoint
+        # (``_report_tool_call``) with it.
+        #
+        # That suppression is right, and it left the COMPOSE surface with no
+        # ending at all: the row the model's dictation announced stayed
+        # ``composing…``, with a ticking clock, until the TURN ended — settled
+        # then as ``never sent · N composed`` under the word ``interrupted``,
+        # which describes a call that was never interrupted. This frame is the
+        # ending the compose surface was missing, and it says nothing to the API
+        # server: it rides the same wire the announcement did.
+        #
+        # ``reason`` is the synthetic result's own text, so the row states the
+        # failure in the harness's words rather than in a second vocabulary this
+        # path would have to keep in step. It is bounded to one clipped line,
+        # because it rides the live relay and the reconnect seed, both of which
+        # budget text (``LIVE_EVENT_TEXT_FRAME_BUDGET_CHARS``) — the whole
+        # synthetic result is the mistake this avoids.
+        #
+        # ``kind`` is the FAULT_* CLASS of the verdict, for a consumer to route on
+        # without parsing the reason's wording. Callers read it RAW from the
+        # verdict's own ``details`` — never through ``_classify_fault``, whose job
+        # is the ANALYTICS table and which would collapse
+        # ``unknown_tool``/``invalid_arguments``/``duplicate_id`` to
+        # ``execution`` here. ``None`` is the legacy meaning (no class), and the
+        # only values that change a frontend's settle are the
+        # ``INTERRUPTED_FAULTS`` pair.
+        #
+        # Only an ANNOUNCED call gets one: the compose surface exists solely for
+        # a call whose dictation reached a viewer, and a frame for a call nobody
+        # was shown would mount a row for something that was never on screen.
+        # Every call reaching here has a name (``_assemble_tool_call`` copies the
+        # latched one), and the announcement is minted on the first name
+        # fragment, so a truthy name is exactly "this call was announced".
         text = " ".join((reason or "").split()) or "Tool call not run"
         if len(text) > NOT_RUN_REASON_MAX_CHARS:
             text = text[: NOT_RUN_REASON_MAX_CHARS - 1].rstrip() + "…"
@@ -8330,13 +8212,11 @@ class AgentLoop:
         *,
         secret_active: bool = False,
     ) -> list[ToolCallComposeEvent]:
-        """Terminal frames for a set of calls that will never START, one verdict.
-
-        The steering skip's shape: every call it drops after the batch's first
-        slot shares one verdict, so they share one reason AND one class
-        (``skipped``). The planning-failure path above carries a per-call reason
-        and calls :meth:`_not_run_compose_frame` directly for that reason.
-        """
+        """Terminal frames for a set of calls that will never START, one verdict."""
+        # The steering skip's shape: every call it drops after the batch's first
+        # slot shares one verdict, so they share one reason AND one class
+        # (``skipped``). The planning-failure path above carries a per-call reason
+        # and calls :meth:`_not_run_compose_frame` directly for that reason.
         return [
             self._not_run_compose_frame(call, reason, kind=kind, secret_active=secret_active)
             for call in calls
@@ -8356,29 +8236,27 @@ class AgentLoop:
         soft_detached_logs: AbstractSet[str] = frozenset(),
         exited_soft_detached_pids: AbstractSet[int] = frozenset(),
     ) -> AsyncIterator[AgentEvent]:
-        """Resolve, validate and schedule one batch of calls.
-
-        ``shared`` tools run in parallel, ``exclusive`` tools run alone. When
-        ``interrupt_mode == "immediate"`` and steering is queued, remaining
-        calls are skipped with synthetic results. Duplicate call ids within
-        the batch are deduplicated (first wins; later duplicates become
-        skipped results so tool_use/tool_result pairing stays legal).
-        Approval prompts happen per-call INSIDE the tool task (after
-        ``tool_execution_start``), so the UI shows the call while waiting and
-        skipped calls never prompt.
-
-        This call is also the TURN boundary for the two redaction records, which is
-        the scope ``_append_results`` mirrors: every record a turn writes is
-        consumed by that turn's own append. A turn that never reaches it -- a
-        consumer that stops iterating between a tool's end and the append -- leaves
-        its records behind, and a later call reusing the id would be priced on them
-        (review round 6, L1). Sweeping HERE closes that without touching a live
-        turn: a turn whose calls split into several batches (``exclusive`` or keyed
-        resources) keeps batch 1's records until batch N is done, which a sweep at
-        the BATCH boundary destroyed -- and the redaction then fell back to the
-        scrubbed arguments and a second resolution, silently clearing a real
-        escalation (review round 7, F1).
-        """
+        """Resolve, validate and schedule one batch of calls."""
+        # ``shared`` tools run in parallel, ``exclusive`` tools run alone. When
+        # ``interrupt_mode == "immediate"`` and steering is queued, remaining
+        # calls are skipped with synthetic results. Duplicate call ids within
+        # the batch are deduplicated (first wins; later duplicates become
+        # skipped results so tool_use/tool_result pairing stays legal).
+        # Approval prompts happen per-call INSIDE the tool task (after
+        # ``tool_execution_start``), so the UI shows the call while waiting and
+        # skipped calls never prompt.
+        #
+        # This call is also the TURN boundary for the two redaction records, which is
+        # the scope ``_append_results`` mirrors: every record a turn writes is
+        # consumed by that turn's own append. A turn that never reaches it -- a
+        # consumer that stops iterating between a tool's end and the append -- leaves
+        # its records behind, and a later call reusing the id would be priced on them
+        # (review round 6, L1). Sweeping HERE closes that without touching a live
+        # turn: a turn whose calls split into several batches (``exclusive`` or keyed
+        # resources) keeps batch 1's records until batch N is done, which a sweep at
+        # the BATCH boundary destroyed -- and the redaction then fell back to the
+        # scrubbed arguments and a second resolution, silently clearing a real
+        # escalation (review round 7, F1).
         context.original_call_args.clear()
         context.exempt_source_verdicts.clear()
         seen_ids: set[str] = set()
@@ -8578,9 +8456,9 @@ class AgentLoop:
     async def _plan_call(
         self, call: ToolCall, context: LoopContext, config: LoopConfig
     ) -> _PlannedCall:
-        """Resolve + validate one call. Approval is deliberately NOT here: it
-        happens inside the runner after ``tool_execution_start`` so skipped
-        calls never prompt (see :meth:`_runner_result`)."""
+        """Resolve + validate one call. Approval is deliberately NOT here: it"""
+        # happens inside the runner after ``tool_execution_start`` so skipped
+        # calls never prompt (see :meth:`_runner_result`).
         tool = next((t for t in context.tools if t.name == call.name), None)
         if tool is None and config.resolve_fallback_tool is not None:
             tool = config.resolve_fallback_tool(call.name)
@@ -8770,31 +8648,27 @@ class AgentLoop:
 
     @classmethod
     def _with_deferred_hint(cls, text: str, name: str, config: LoopConfig) -> str:
-        """Point a MODEL fault at ``tool://<name>`` when the schema was withheld.
-
-        A DEFERRED tool (see ``tools/deferral.py``) was called without its schema
-        having been sent, so the model guessed the shape. Name the door to the
-        real one. For a built-in deferred tool the host also publishes the
-        schema from the next turn on the strength of the same failure; for a
-        deferred MCP tool (dispatched through ``resolve_fallback_tool``) it does
-        NOT — that would re-grow the cache-prefix array — and ``tool://<name>``
-        renders the schema inline instead. No-op for a published schema, or
-        when the text already carries the pointer.
-        """
+        """Point a MODEL fault at ``tool://<name>`` when the schema was withheld."""
+        # A DEFERRED tool (see ``tools/deferral.py``) was called without its schema
+        # having been sent, so the model guessed the shape. Name the door to the
+        # real one. For a built-in deferred tool the host also publishes the
+        # schema from the next turn on the strength of the same failure; for a
+        # deferred MCP tool (dispatched through ``resolve_fallback_tool``) it does
+        # NOT — that would re-grow the cache-prefix array — and ``tool://<name>``
+        # renders the schema inline instead. No-op for a published schema, or
+        # when the text already carries the pointer.
         if cls._schema_was_published(name, config) or f"tool://{name}" in text:
             return text
         return text + f". Its schema was not in your tool list: read tool://{name}"
 
     @staticmethod
     def _schema_was_published(name: str, config: LoopConfig) -> bool:
-        """Whether ``name``'s schema is in the array this turn advertised.
-
-        ``True`` when the host publishes no separate array (``get_tools`` unset:
-        the array IS ``context.tools``) or the read fails — the hint this gates
-        is advice, so an unknown answer says nothing rather than something
-        wrong. Reading ``get_tools`` here is free on the session host: planning
-        runs after the turn's first provider call, which latched the array.
-        """
+        """Whether ``name``'s schema is in the array this turn advertised."""
+        # ``True`` when the host publishes no separate array (``get_tools`` unset:
+        # the array IS ``context.tools``) or the read fails — the hint this gates
+        # is advice, so an unknown answer says nothing rather than something
+        # wrong. Reading ``get_tools`` here is free on the session host: planning
+        # runs after the turn's first provider call, which latched the array.
         if config.get_tools is None:
             return True
         try:
@@ -9021,12 +8895,10 @@ class AgentLoop:
         queue: asyncio.Queue[AgentEvent | _ToolDone | _BatchDone],
         allow_one_turn_secret: bool = True,
     ) -> ToolResult:
-        """Execute one planned call and return its result.
-
-        Approval (write/exec tiers with a configured callback) runs here —
-        AFTER ``tool_execution_start`` has been emitted — so the UI shows the
-        pending call while the user decides, and a denied call never executed.
-        """
+        """Execute one planned call and return its result."""
+        # Approval (write/exec tiers with a configured callback) runs here —
+        # AFTER ``tool_execution_start`` has been emitted — so the UI shows the
+        # pending call while the user decides, and a denied call never executed.
         call = item.call
         # Pin absence as well as identity before *any* gate can suspend. A
         # session id is reused across turns, including a later opt-in.
@@ -9805,27 +9677,25 @@ class AgentLoop:
         item: _PlannedCall,
         tool_name: str,
     ) -> None:
-        """Hand one finished call to the session's divergence observer.
-
-        The call site is HERE (after the result exists, beside the other
-        post-result hooks) because the observer judges what the model ASSERTED —
-        and it must judge it at the moment the call happened, against the
-        history as it stood then, not against a transcript rewritten later.
-
-        ``item.args`` is the ORIGINAL argument mapping the tool ran with, not
-        the scrubbed copy ``context.messages`` retains, for the same reason the
-        guard-area recorder uses it (R3-1): the observation is about the bytes
-        the model actually emitted.
-
-        OBSERVATION ONLY. The judge never denies, approves or delays: it returns
-        events, writes audit rows, and hands the host an optional notice
-        payload. Nothing here may break a turn, so every failure is a DEBUG
-        line — a guard that can kill a turn is a gate with a disguise on.
-
-        ``divergence_judge`` is duck-typed on purpose: ``harness/types.py`` is
-        on a deliberately light import path and must not drag
-        ``local_operator.divergence`` (and its filesystem audit writer) in.
-        """
+        """Hand one finished call to the session's divergence observer."""
+        # The call site is HERE (after the result exists, beside the other
+        # post-result hooks) because the observer judges what the model ASSERTED —
+        # and it must judge it at the moment the call happened, against the
+        # history as it stood then, not against a transcript rewritten later.
+        #
+        # ``item.args`` is the ORIGINAL argument mapping the tool ran with, not
+        # the scrubbed copy ``context.messages`` retains, for the same reason the
+        # guard-area recorder uses it (R3-1): the observation is about the bytes
+        # the model actually emitted.
+        #
+        # OBSERVATION ONLY. The judge never denies, approves or delays: it returns
+        # events, writes audit rows, and hands the host an optional notice
+        # payload. Nothing here may break a turn, so every failure is a DEBUG
+        # line — a guard that can kill a turn is a gate with a disguise on.
+        #
+        # ``divergence_judge`` is duck-typed on purpose: ``harness/types.py`` is
+        # on a deliberately light import path and must not drag
+        # ``local_operator.divergence`` (and its filesystem audit writer) in.
         judge = config.divergence_judge
         if judge is None:
             return
@@ -9853,12 +9723,10 @@ class AgentLoop:
         result: ToolResult,
         secret_active: bool = False,
     ) -> ToolResult:
-        """Append forwarded ``PostToolUse`` hook context to a real tool result.
-
-        Only results a tool actually returned reach here: synthetic results
-        (denied, aborted, skipped, unknown tool) never ran, and Claude Code
-        does not fire the event for them either.
-        """
+        """Append forwarded ``PostToolUse`` hook context to a real tool result."""
+        # Only results a tool actually returned reach here: synthetic results
+        # (denied, aborted, skipped, unknown tool) never ran, and Claude Code
+        # does not fire the event for them either.
         hook = config.post_tool_hooks
         if hook is None:
             return result
@@ -9914,41 +9782,39 @@ class AgentLoop:
         signal: AbortSignal | None,
         results: list[ToolResult],
     ) -> AsyncIterator[AgentEvent]:
-        """Run one concurrency batch, streaming start/update/end events out as
-        the tools produce them (order of completion, per-slot results kept).
-
-        ``interruptible`` tools race against a steering poll (every
-        ``STEERING_INTERRUPT_POLL_S`` while ``interrupt_mode == "immediate"``);
-        on a steering signal the tool task is cancelled and paired with a
-        synthetic skipped result so tool_use/tool_result pairing stays legal.
-        The poll uses the URGENT peek: courtesy injections (a scheduled wake
-        riding the busy path) share the steering queue but must wait for the
-        next successful tool boundary rather than kill a running tool.
-        On generator cancellation (GeneratorExit) every runner task is
-        cancelled before this generator returns.
-
-        An ABORT is different from steering and stronger than both: a watcher
-        cancels EVERY runner in the batch the instant the signal fires, whether
-        or not the tool declared itself ``interruptible``. Steering is a
-        redirect and may only interrupt a tool that opted in; an abort is the
-        user pressing Esc, and a stop that waits for the slowest call in the
-        batch is not a stop. Before this, a batch of non-interruptible tools
-        (a `read` of a huge tree, an `edit`, an MCP call) ignored the signal
-        entirely and the turn ended only when the last one finished — measured
-        at multiple seconds after the keypress, with the UI still painting the
-        work as live.
-
-        ``interruptible`` therefore keeps exactly one meaning — "steering may
-        interrupt this" — instead of quietly doubling as "the user may stop
-        this", which is not a property any tool should get to decline.
-
-        Results are keyed by BATCH SLOT, not call id: a model can emit two
-        calls with the same id in one batch, and keying by id made the two
-        slots collide into one result (duplicate tool_result ids on the wire,
-        which Anthropic rejects). A slot whose call failed planning never
-        runs; its synthetic result is parked in its slot up front.
-
-        """
+        """Run one concurrency batch, streaming start/update/end events out as"""
+        # the tools produce them (order of completion, per-slot results kept).
+        #
+        # ``interruptible`` tools race against a steering poll (every
+        # ``STEERING_INTERRUPT_POLL_S`` while ``interrupt_mode == "immediate"``);
+        # on a steering signal the tool task is cancelled and paired with a
+        # synthetic skipped result so tool_use/tool_result pairing stays legal.
+        # The poll uses the URGENT peek: courtesy injections (a scheduled wake
+        # riding the busy path) share the steering queue but must wait for the
+        # next successful tool boundary rather than kill a running tool.
+        # On generator cancellation (GeneratorExit) every runner task is
+        # cancelled before this generator returns.
+        #
+        # An ABORT is different from steering and stronger than both: a watcher
+        # cancels EVERY runner in the batch the instant the signal fires, whether
+        # or not the tool declared itself ``interruptible``. Steering is a
+        # redirect and may only interrupt a tool that opted in; an abort is the
+        # user pressing Esc, and a stop that waits for the slowest call in the
+        # batch is not a stop. Before this, a batch of non-interruptible tools
+        # (a `read` of a huge tree, an `edit`, an MCP call) ignored the signal
+        # entirely and the turn ended only when the last one finished — measured
+        # at multiple seconds after the keypress, with the UI still painting the
+        # work as live.
+        #
+        # ``interruptible`` therefore keeps exactly one meaning — "steering may
+        # interrupt this" — instead of quietly doubling as "the user may stop
+        # this", which is not a property any tool should get to decline.
+        #
+        # Results are keyed by BATCH SLOT, not call id: a model can emit two
+        # calls with the same id in one batch, and keying by id made the two
+        # slots collide into one result (duplicate tool_result ids on the wire,
+        # which Anthropic rejects). A slot whose call failed planning never
+        # runs; its synthetic result is parked in its slot up front.
         queue: asyncio.Queue[AgentEvent | _ToolDone | _BatchDone] = asyncio.Queue()
         results_by_slot: list[ToolResult | None] = [None] * len(batch)
         tasks: list[asyncio.Task[None]] = []
@@ -10642,15 +10508,13 @@ class AgentLoop:
     def _approval_summary(
         tool: AgentTool, call: ToolCall, cwd: str, context: ToolContext | None = None
     ) -> str:
-        """The sentence the approval prompt shows for ``call``.
-
-        The tool's own ``describe_approval`` when it has one, because only the
-        tool knows which argument IS the decision — `bash`'s command, `write`'s
-        resolved path, `browser`'s URL. The JSON fallback is for third-party and
-        MCP tools the harness cannot introspect; it is honest but unranked, so a
-        narrow terminal shows whichever field the serialiser happened to put
-        first rather than the one that matters.
-        """
+        """The sentence the approval prompt shows for ``call``."""
+        # The tool's own ``describe_approval`` when it has one, because only the
+        # tool knows which argument IS the decision — `bash`'s command, `write`'s
+        # resolved path, `browser`'s URL. The JSON fallback is for third-party and
+        # MCP tools the harness cannot introspect; it is honest but unranked, so a
+        # narrow terminal shows whichever field the serialiser happened to put
+        # first rather than the one that matters.
         describe = tool.describe_approval
         if describe is not None:
             try:
@@ -10671,24 +10535,22 @@ class AgentLoop:
 
     @staticmethod
     def _classify_fault(result: ToolResult) -> str:
-        """The fault class for a finished call: ``""`` when it ran cleanly.
-
-        Reads the marker the SOURCE set (see the ``FAULT_*`` constants), and
-        falls back to ``execution`` for any other error — a tool that ran and
-        returned ``is_error``, which is by definition not a planning failure and
-        so not the model's fault. Deliberately NOT a text match on the result:
-        the reason is known where the result is built and nowhere else, and a
-        reworded message must not silently reclassify a model fault as an
-        execution error (or the reverse, which would inflate the benchmark).
-
-        A TOOL BODY is one such source. The fallback is right only for a call
-        whose arguments were usable, so a tool that rejects a malformed
-        argument its JSON-Schema type was too coarse to catch must say so —
-        by raising ``InvalidToolArgumentsError`` or returning a result already
-        carrying the marker. Without that, an argument-shape rejection is
-        indistinguishable here from a genuine execution failure and is
-        silently laundered into the execution bucket.
-        """
+        """The fault class for a finished call: ``""`` when it ran cleanly."""
+        # Reads the marker the SOURCE set (see the ``FAULT_*`` constants), and
+        # falls back to ``execution`` for any other error — a tool that ran and
+        # returned ``is_error``, which is by definition not a planning failure and
+        # so not the model's fault. Deliberately NOT a text match on the result:
+        # the reason is known where the result is built and nowhere else, and a
+        # reworded message must not silently reclassify a model fault as an
+        # execution error (or the reverse, which would inflate the benchmark).
+        #
+        # A TOOL BODY is one such source. The fallback is right only for a call
+        # whose arguments were usable, so a tool that rejects a malformed
+        # argument its JSON-Schema type was too coarse to catch must say so —
+        # by raising ``InvalidToolArgumentsError`` or returning a result already
+        # carrying the marker. Without that, an argument-shape rejection is
+        # indistinguishable here from a genuine execution failure and is
+        # silently laundered into the execution bucket.
         if not result.is_error:
             return ""
         details = result.details or {}
@@ -10704,26 +10566,24 @@ class AgentLoop:
         *,
         origin: str,
     ) -> None:
-        """Hand one finished call's outcome to the host. Never raises, never blocks.
-
-        Called from ``park`` and from the nested ``dispatch_tool`` bridge, both
-        of which are on the EVENT LOOP inside a live turn. The whole body is
-        inside one guard because the callback is host-supplied: the harness's
-        contract is that a measurement can never break the thing it measures,
-        and that has to hold even against a host hook that throws.
-
-        The callback is invoked SYNCHRONOUSLY and is deliberately NOT wrapped in
-        a timeout or handed to a thread: at ~0.0018 ms for the shipped hook,
-        scheduling would cost more than the work and would reorder samples. The
-        consequence is that the non-blocking half of the contract is the host's
-        to keep and cannot be enforced here — a hook that blocks adds its full
-        duration to the turn (measured 0.002 s → 0.754 s against a 0.75 s
-        sleep). ``LoopConfig.record_tool_call`` states the budget.
-
-        The tool name is taken from the resolved tool when there is one and from
-        the CALL otherwise — a hallucinated name has no tool, and that name is
-        exactly what a "which tool does this model get wrong" view needs.
-        """
+        """Hand one finished call's outcome to the host. Never raises, never blocks."""
+        # Called from ``park`` and from the nested ``dispatch_tool`` bridge, both
+        # of which are on the EVENT LOOP inside a live turn. The whole body is
+        # inside one guard because the callback is host-supplied: the harness's
+        # contract is that a measurement can never break the thing it measures,
+        # and that has to hold even against a host hook that throws.
+        #
+        # The callback is invoked SYNCHRONOUSLY and is deliberately NOT wrapped in
+        # a timeout or handed to a thread: at ~0.0018 ms for the shipped hook,
+        # scheduling would cost more than the work and would reorder samples. The
+        # consequence is that the non-blocking half of the contract is the host's
+        # to keep and cannot be enforced here — a hook that blocks adds its full
+        # duration to the turn (measured 0.002 s → 0.754 s against a 0.75 s
+        # sleep). ``LoopConfig.record_tool_call`` states the budget.
+        #
+        # The tool name is taken from the resolved tool when there is one and from
+        # the CALL otherwise — a hallucinated name has no tool, and that name is
+        # exactly what a "which tool does this model get wrong" view needs.
         if config.capture_prepared_write is not None:
             try:
                 config.capture_prepared_write(item.call, result)
@@ -10753,16 +10613,14 @@ class AgentLoop:
     async def _guardrail_outcome(
         self, item: _PlannedCall, context: LoopContext, config: LoopConfig
     ) -> Any:
-        """Run the guardrail checkpoint for one call; ``None`` means proceed.
-
-        A fault INSIDE the guardrail fails closed for bash (the one tool whose
-        calls it classifies) and for a call that edits the guard's own policy
-        (``guardrails.policy.policy_hits``; also when that check itself raises),
-        and open for every other tool: refusing every ``read`` or ``write``
-        because a user rule file is broken would be a harness outage, while
-        refusing a shell command or a rule/hook edit the checkpoint could not
-        vet is the posture the incident asked for.
-        """
+        """Run the guardrail checkpoint for one call; ``None`` means proceed."""
+        # A fault INSIDE the guardrail fails closed for bash (the one tool whose
+        # calls it classifies) and for a call that edits the guard's own policy
+        # (``guardrails.policy.policy_hits``; also when that check itself raises),
+        # and open for every other tool: refusing every ``read`` or ``write``
+        # because a user rule file is broken would be a harness outage, while
+        # refusing a shell command or a rule/hook edit the checkpoint could not
+        # vet is the posture the incident asked for.
         from local_operator.guardrails import check as guard_check
 
         tool = item.tool
@@ -10927,11 +10785,9 @@ class AgentLoop:
     def _policy_hits(
         tool_name: str, args: Any, cwd: str, settings: Any, scratchpad: str | None
     ) -> tuple[Any, ...]:
-        """The guard-policy edits a non-bash call would make (``guardrails.policy``).
-
-        ``settings`` is ``None`` when ``read_settings`` itself raised: the rules
-        folder every install loads is then the only one this can name.
-        """
+        """The guard-policy edits a non-bash call would make (``guardrails.policy``)."""
+        # ``settings`` is ``None`` when ``read_settings`` itself raised: the rules
+        # folder every install loads is then the only one this can name.
         from local_operator.guardrails.policy import policy_hits
         from local_operator.paths import config_dir
 
@@ -10948,12 +10804,10 @@ class AgentLoop:
     def _synthetic_result(
         call: ToolCall, text: str, details: Mapping[str, Any] | None = None
     ) -> ToolResult:
-        """A result the loop invented because the call never ran.
-
-        ``details`` carries an extra machine-readable marker for the cases a host
-        must tell apart. ``__synthetic`` alone cannot: "the user said no" and
-        "the approval gate crashed" are the same shape and opposite meanings.
-        """
+        """A result the loop invented because the call never ran."""
+        # ``details`` carries an extra machine-readable marker for the cases a host
+        # must tell apart. ``__synthetic`` alone cannot: "the user said no" and
+        # "the approval gate crashed" are the same shape and opposite meanings.
         return ToolResult(
             tool_call_id=call.id,
             tool_name=call.name,
@@ -11020,11 +10874,9 @@ class AgentLoop:
         context: LoopContext,
         results: list[ToolResult],
     ) -> list[ToolResult]:
-        """Auto-tile >=3 parallel ``read`` image results into 1024px contact sheets.
-
-        Preserves every ``tool_call_id`` pairing and keeps 1-2 image reads (and
-        any ranged/zoomed reads) completely untouched at full ``read`` resolution.
-        """
+        """Auto-tile >=3 parallel ``read`` image results into 1024px contact sheets."""
+        # Preserves every ``tool_call_id`` pairing and keeps 1-2 image reads (and
+        # any ranged/zoomed reads) completely untouched at full ``read`` resolution.
         eligible_indices: list[int] = []
         for idx, res in enumerate(results):
             if res.tool_name != "read" or res.is_error:
@@ -11083,7 +10935,7 @@ class AgentLoop:
                 basename, dims = meta[slot_idx]
                 placeholder = TextContent(
                     text=(
-                        f"[Image tiled at slot [{slot_idx + 1}] in this turn's "
+                        f"\n[Image tiled at slot [{slot_idx + 1}] in this turn's "
                         f"contact sheet: {basename} ({dims})]"
                     )
                 )
@@ -11099,7 +10951,7 @@ class AgentLoop:
             )
             legend_block = TextContent(
                 text=(
-                    f"[contact sheet: {len(chunk)} read images tiled "
+                    f"\n[contact sheet: {len(chunk)} read images tiled "
                     f"({sheet_w}x{sheet_h}): {legend}; call read(path=...) "
                     "on 1 file alone for full 1024px zoom]"
                 )
@@ -11214,17 +11066,15 @@ class AgentLoop:
 
     @staticmethod
     def _span_stripped_result(result: ToolResult, context: LoopContext) -> ToolResult:
-        """The copy a LIVE ``ToolExecutionEndEvent`` may carry (LOH-28 R3-1).
-
-        ``_append_results`` redacts the model's copy later, but the event is
-        emitted from the raw result and read by the TUI, the attached client
-        and the operator API. The identifier span's per-session token is
-        protocol, not content: a live reader must never see it (nor a PUA
-        marker), so the event gets a plain-text copy with every own span
-        resolved to its content. The raw result is left untouched for the
-        existing redaction path, which stays the single writer of the
-        model-visible text.
-        """
+        """The copy a LIVE ``ToolExecutionEndEvent`` may carry (LOH-28 R3-1)."""
+        # ``_append_results`` redacts the model's copy later, but the event is
+        # emitted from the raw result and read by the TUI, the attached client
+        # and the operator API. The identifier span's per-session token is
+        # protocol, not content: a live reader must never see it (nor a PUA
+        # marker), so the event gets a plain-text copy with every own span
+        # resolved to its content. The raw result is left untouched for the
+        # existing redaction path, which stays the single writer of the
+        # model-visible text.
         store = getattr(getattr(context, "tool_context", None), "variables", None)
         strip = getattr(store, "strip_identifier_spans", None)
         if not callable(strip):
@@ -11258,56 +11108,54 @@ class AgentLoop:
         session_cwd: str | None = None,
         exempt_verdict: bool | None = None,
     ) -> list[Content]:
-        """Mask one result's text blocks OFF the event loop.
-
-        The host's hook is a pure function of text for the whole duration of the
-        call — ``Session._redact_tool_result_text`` reads the store and queues a
-        report, and neither is observable to anyone else until this returns — so
-        the STALL is the only thing the loop thread owns here, and it is 300 ms
-        to 5 s per multi-MB result (measured). Moving it to a worker thread is
-        the whole change: the numbers do not move, the OTHER children and the
-        TUI do. This is C-level work under the GIL, so while it ran on the loop
-        every concurrent child and the frame were parked.
-
-        The tool identity rides ``tool_source`` EXPLICITLY rather than relying on
-        the context being inherited: ``asyncio.to_thread`` does copy the calling
-        context (verified — the worker sees the published name), but that copy is
-        an implementation detail of that one helper, and a switch to
-        ``run_in_executor`` would silently drop it (verified — a bare executor
-        call reads ``("", "")``). Publishing INSIDE the worker makes the seam
-        correct for either spelling.
-
-        Cancellation is deliberately NOT plumbed through: ``asyncio.to_thread``
-        has no cancellation, so an abort mid-scan leaves one pool thread
-        finishing a pure function the loop is no longer waiting on. PR #1422
-        accepted exactly this cost for the same function on the bash stream; an
-        abort channel here would put a signal into a table every caller shares.
-
-        The GUARD-AREA exemption is published HERE, around the result's bytes, and
-        not in ``tool_source`` beside it: this text came from the file the call
-        named, which is the only thing the exemption is about, while the same
-        context also wraps the scrub of a call's own ARGUMENTS — where a
-        credential typed into a different argument of a reading tool would be
-        laundered past the guard by scoping the call to the guard's own file.
-
-        ``session_cwd`` is threaded in for that same exemption: a relative
-        ``path`` must be resolved against the root the READER uses, and a
-        verdict that resolved it against anything else would exempt a read of a
-        different file — the round-1 blocker on PR #1502. ``None`` does NOT make
-        the verdict fail safe, and must not be read as if it did: the guard then
-        falls back to the process CWD (``guard_area.py`` resolves
-        ``session_cwd or "."``), which is the same fallback ``_safe_cwd``
-        applies to a context-less reader — so the two still AGREE, but they
-        agree on the process CWD, and a relative spelling resolves somewhere
-        other than the session root whenever the two differ. That route is only
-        ever exercised by a caller that forgot the argument; this one does not.
-
-        ``exempt_verdict`` is the ALREADY-DECIDED exemption recorded at dispatch
-        (R3-2): resolving it HERE re-reads a filesystem a same-batch mutation has
-        already changed, so the reader and the guard would disagree on which
-        bytes were being masked. ``None`` — a call that never dispatched — tells
-        the guard to resolve it, the same fallback ``_call_arguments`` keeps.
-        """
+        """Mask one result's text blocks OFF the event loop."""
+        # The host's hook is a pure function of text for the whole duration of the
+        # call — ``Session._redact_tool_result_text`` reads the store and queues a
+        # report, and neither is observable to anyone else until this returns — so
+        # the STALL is the only thing the loop thread owns here, and it is 300 ms
+        # to 5 s per multi-MB result (measured). Moving it to a worker thread is
+        # the whole change: the numbers do not move, the OTHER children and the
+        # TUI do. This is C-level work under the GIL, so while it ran on the loop
+        # every concurrent child and the frame were parked.
+        #
+        # The tool identity rides ``tool_source`` EXPLICITLY rather than relying on
+        # the context being inherited: ``asyncio.to_thread`` does copy the calling
+        # context (verified — the worker sees the published name), but that copy is
+        # an implementation detail of that one helper, and a switch to
+        # ``run_in_executor`` would silently drop it (verified — a bare executor
+        # call reads ``("", "")``). Publishing INSIDE the worker makes the seam
+        # correct for either spelling.
+        #
+        # Cancellation is deliberately NOT plumbed through: ``asyncio.to_thread``
+        # has no cancellation, so an abort mid-scan leaves one pool thread
+        # finishing a pure function the loop is no longer waiting on. PR #1422
+        # accepted exactly this cost for the same function on the bash stream; an
+        # abort channel here would put a signal into a table every caller shares.
+        #
+        # The GUARD-AREA exemption is published HERE, around the result's bytes, and
+        # not in ``tool_source`` beside it: this text came from the file the call
+        # named, which is the only thing the exemption is about, while the same
+        # context also wraps the scrub of a call's own ARGUMENTS — where a
+        # credential typed into a different argument of a reading tool would be
+        # laundered past the guard by scoping the call to the guard's own file.
+        #
+        # ``session_cwd`` is threaded in for that same exemption: a relative
+        # ``path`` must be resolved against the root the READER uses, and a
+        # verdict that resolved it against anything else would exempt a read of a
+        # different file — the round-1 blocker on PR #1502. ``None`` does NOT make
+        # the verdict fail safe, and must not be read as if it did: the guard then
+        # falls back to the process CWD (``guard_area.py`` resolves
+        # ``session_cwd or "."``), which is the same fallback ``_safe_cwd``
+        # applies to a context-less reader — so the two still AGREE, but they
+        # agree on the process CWD, and a relative spelling resolves somewhere
+        # other than the session root whenever the two differ. That route is only
+        # ever exercised by a caller that forgot the argument; this one does not.
+        #
+        # ``exempt_verdict`` is the ALREADY-DECIDED exemption recorded at dispatch
+        # (R3-2): resolving it HERE re-reads a filesystem a same-batch mutation has
+        # already changed, so the reader and the guard would disagree on which
+        # bytes were being masked. ``None`` — a call that never dispatched — tells
+        # the guard to resolve it, the same fallback ``_call_arguments`` keeps.
         texts = [item.text for item in content if isinstance(item, TextContent)]
         if not texts:
             return content  # decided ON THE LOOP: imagery/empty pays no hop
@@ -11347,34 +11195,32 @@ class AgentLoop:
         arguments: Mapping[str, Any] | None = None,
         verdict: bool | None = None,
     ) -> None:
-        """Publish a write/edit diff only after its COMPLETE sources were judged.
-
-        The producer (``tools/builtin._diff_text_result``) leaves the withheld
-        receipt in ``details['diff']`` and the raw ``(before, after, preview)``
-        on the private ``ToolResult._diff_source``. This is the one seam that
-        consumes it (single take, so the raw text stops existing on the result):
-
-        1. Each complete file side is redacted ONCE and projected back to the
-           source lines it touched (:func:`_source_affected_lines`). A hunk
-           holds two context lines, so a multi-line registered value longer
-           than that window, or cut by the 200-row preview, is only provable
-           from the whole side (see ``tools/diff_limits``).
-        2. Every preview row on a touched line is masked, sign kept
-           (:func:`_mask_by_source_evidence`); no re-diff, so counts and signs
-           stay the executor's.
-        3. The ordinary per-hunk seam (:func:`_redact_diff_detail`) then runs
-           on that copy as well, so nothing it masked before is lost.
-
-        Runs in ``_runner_result`` right after ``execute`` -- before the guard
-        annotation, the one-turn public copy and post-tool hooks, each of which
-        copies the result and so drops the carrier -- with idempotent backstops
-        before ``park``, in the nested eval bridge and in ``_append_results``;
-        the live card, the one-turn public copy, the persisted row and an eval
-        result therefore read the same safe diff.
-        Fail-closed: any refusal or error keeps the receipt. With no redactor
-        configured nothing is redacted anywhere, so the raw preview is restored
-        exactly as before.
-        """
+        """Publish a write/edit diff only after its COMPLETE sources were judged."""
+        # The producer (``tools/builtin._diff_text_result``) leaves the withheld
+        # receipt in ``details['diff']`` and the raw ``(before, after, preview)``
+        # on the private ``ToolResult._diff_source``. This is the one seam that
+        # consumes it (single take, so the raw text stops existing on the result):
+        #
+        # 1. Each complete file side is redacted ONCE and projected back to the
+        # source lines it touched (:func:`_source_affected_lines`). A hunk
+        # holds two context lines, so a multi-line registered value longer
+        # than that window, or cut by the 200-row preview, is only provable
+        # from the whole side (see ``tools/diff_limits``).
+        # 2. Every preview row on a touched line is masked, sign kept
+        # (:func:`_mask_by_source_evidence`); no re-diff, so counts and signs
+        # stay the executor's.
+        # 3. The ordinary per-hunk seam (:func:`_redact_diff_detail`) then runs
+        # on that copy as well, so nothing it masked before is lost.
+        #
+        # Runs in ``_runner_result`` right after ``execute`` -- before the guard
+        # annotation, the one-turn public copy and post-tool hooks, each of which
+        # copies the result and so drops the carrier -- with idempotent backstops
+        # before ``park``, in the nested eval bridge and in ``_append_results``;
+        # the live card, the one-turn public copy, the persisted row and an eval
+        # result therefore read the same safe diff.
+        # Fail-closed: any refusal or error keeps the receipt. With no redactor
+        # configured nothing is redacted anywhere, so the raw preview is restored
+        # exactly as before.
         carried = result.take_diff_source()
         if carried is None:
             return
@@ -11459,18 +11305,16 @@ class AgentLoop:
         tool_name: str,
         result: ToolResult,
     ) -> None:
-        """Make a NESTED call's archived diff reachable, or stop advertising it.
-
-        Only the outer ``eval`` row is persisted, so a nested write/edit has no
-        tool row for the diff routes to prove membership with (QA F5 on #3762:
-        archived descriptor live and in the cell, GET 404). The host binding is
-        awaited HERE -- after the settle wrote the descriptor and before the
-        end event or the cell sees it -- so whatever later happens to the outer
-        call, nothing was offered that the journal cannot serve. The binding is
-        built from this host-settled result only, never from what the cell
-        returns. No binding (no host hook, a write failure) downgrades the
-        descriptor to ``unavailable``: an honest state, never a dead link.
-        """
+        """Make a NESTED call's archived diff reachable, or stop advertising it."""
+        # Only the outer ``eval`` row is persisted, so a nested write/edit has no
+        # tool row for the diff routes to prove membership with (QA F5 on #3762:
+        # archived descriptor live and in the cell, GET 404). The host binding is
+        # awaited HERE -- after the settle wrote the descriptor and before the
+        # end event or the cell sees it -- so whatever later happens to the outer
+        # call, nothing was offered that the journal cannot serve. The binding is
+        # built from this host-settled result only, never from what the cell
+        # returns. No binding (no host hook, a write failure) downgrades the
+        # descriptor to ``unavailable``: an honest state, never a dead link.
         if tool_name not in ("write", "edit") or result.is_error:
             return
         details = result.details or {}
@@ -11504,17 +11348,15 @@ class AgentLoop:
         verdict: bool | None,
         cwd: str | None,
     ) -> dict[str, Any]:
-        """Redact and store the COMPLETE diff; return its content-free descriptor.
-
-        Same evidence order as the preview (``tools/diff_archive`` step 3): the
-        whole-side projection ``affected`` (computed once by the caller from
-        the exact original sides) masks the full signed diff, then the per-hunk
-        seam runs with the archive's scaled budgets. Nothing is re-diffed, and
-        only the redacted rows are written. No source projection (the whole
-        side refused) means no proof, so nothing is stored (``withheld``); no
-        session to bind the artifact to means no reader could ever prove
-        membership, so nothing is stored either (``unavailable``).
-        """
+        """Redact and store the COMPLETE diff; return its content-free descriptor."""
+        # Same evidence order as the preview (``tools/diff_archive`` step 3): the
+        # whole-side projection ``affected`` (computed once by the caller from
+        # the exact original sides) masks the full signed diff, then the per-hunk
+        # seam runs with the archive's scaled budgets. Nothing is re-diffed, and
+        # only the redacted rows are written. No source projection (the whole
+        # side refused) means no proof, so nothing is stored (``withheld``); no
+        # session to bind the artifact to means no reader could ever prove
+        # membership, so nothing is stored either (``unavailable``).
         if isinstance(full, str):
             return diff_archive.descriptor(diff_archive.STATE_OVERSIZED)
         if affected is None:
@@ -11563,48 +11405,46 @@ class AgentLoop:
         session_cwd: str | None = None,
         exempt_verdict: bool | None = None,
     ) -> dict[str, Any] | None:
-        """Mask the content-bearing text of a result's ``details`` OFF the loop.
-
-        **The channel this closes (follow-up to PR #2140, Aida-directed).**
-        ``write`` and ``edit`` render a unified diff of the file's before/after
-        into ``details['diff']`` (``tools/builtin._diff_details``), and the
-        stored row keeps it: ``Message.tool_result`` lifts ``details`` into
-        ``provider_payload['details']``, which the persisted transcript, the
-        settled tool card's expanded view, the mobile projection and every
-        replay read. A real credential written through ``write`` was masked in
-        the result TEXT (the sibling seam above) and left QUOTED in that diff,
-        so the transcript carried exactly the value the text scrub had removed.
-
-        **The mask belongs HERE, not at the diff's source.** ``_diff_details``
-        builds the diff from the bytes the executor actually wrote, and those
-        bytes are ground truth — the write itself stays byte-exact (the
-        standing rule: the harness must never alter what a tool writes). The
-        source cannot both describe the true bytes and stay masked. This seam
-        redacts a COPY built for storage and display: the executor's own
-        ``ToolResult``, the disk and the live event that already left for the
-        UI are all untouched, while the stored copy, the replay and the
-        transcript get the mask the result text already had.
-
-        **Every string, and only strings.** :data:`_CONTENT_BEARING_DETAIL_KEYS`
-        (the file tools' diff) gets the hunk-aware masking below; every other
-        key's strings go through ``redact`` in place, without registering what
-        they match (follow-up to PR #3756: a details string outside the diff was
-        persisted unmasked); identifier-shaped strings get only the exact-value
-        pass (see :func:`_redact_nested_strings`). Numbers,
-        booleans, keys and container types keep their exact values — the
-        ``added``/``removed`` counters the diff badge reads, compaction's flags —
-        and an ordinary string (a ``path``, a ``spill`` handle) carries no shape,
-        so the redactor returns it unchanged.
-
-        **A sibling of :meth:`_redact_content`, not a fusion**, because the two
-        fire at different rates: the content scan is every result's hot path,
-        while a content-bearing details field exists only on the file tools'
-        results, so the common case must pay nothing — the walk below decides
-        ON the loop and only then crosses to the worker. The worker repeats the
-        tool-identity/exemption publish for the same reason
-        :meth:`_redact_content` does: the host's hook reads it to name the call
-        in the shape report, and a bare executor spelling would drop it.
-        """
+        """Mask the content-bearing text of a result's ``details`` OFF the loop."""
+        # **The channel this closes (follow-up to PR #2140, Aida-directed).**
+        # ``write`` and ``edit`` render a unified diff of the file's before/after
+        # into ``details['diff']`` (``tools/builtin._diff_details``), and the
+        # stored row keeps it: ``Message.tool_result`` lifts ``details`` into
+        # ``provider_payload['details']``, which the persisted transcript, the
+        # settled tool card's expanded view, the mobile projection and every
+        # replay read. A real credential written through ``write`` was masked in
+        # the result TEXT (the sibling seam above) and left QUOTED in that diff,
+        # so the transcript carried exactly the value the text scrub had removed.
+        #
+        # **The mask belongs HERE, not at the diff's source.** ``_diff_details``
+        # builds the diff from the bytes the executor actually wrote, and those
+        # bytes are ground truth — the write itself stays byte-exact (the
+        # standing rule: the harness must never alter what a tool writes). The
+        # source cannot both describe the true bytes and stay masked. This seam
+        # redacts a COPY built for storage and display: the executor's own
+        # ``ToolResult``, the disk and the live event that already left for the
+        # UI are all untouched, while the stored copy, the replay and the
+        # transcript get the mask the result text already had.
+        #
+        # **Every string, and only strings.** :data:`_CONTENT_BEARING_DETAIL_KEYS`
+        # (the file tools' diff) gets the hunk-aware masking below; every other
+        # key's strings go through ``redact`` in place, without registering what
+        # they match (follow-up to PR #3756: a details string outside the diff was
+        # persisted unmasked); identifier-shaped strings get only the exact-value
+        # pass (see :func:`_redact_nested_strings`). Numbers,
+        # booleans, keys and container types keep their exact values — the
+        # ``added``/``removed`` counters the diff badge reads, compaction's flags —
+        # and an ordinary string (a ``path``, a ``spill`` handle) carries no shape,
+        # so the redactor returns it unchanged.
+        #
+        # **A sibling of :meth:`_redact_content`, not a fusion**, because the two
+        # fire at different rates: the content scan is every result's hot path,
+        # while a content-bearing details field exists only on the file tools'
+        # results, so the common case must pay nothing — the walk below decides
+        # ON the loop and only then crosses to the worker. The worker repeats the
+        # tool-identity/exemption publish for the same reason
+        # :meth:`_redact_content` does: the host's hook reads it to name the call
+        # in the shape report, and a bare executor spelling would drop it.
         if not details:
             return details
         # The sibling public-copy rule: the sanctioned reader's structured payload
@@ -11703,15 +11543,14 @@ class AgentLoop:
     async def _collect_yield_injections(
         config: LoopConfig,
     ) -> list[tuple[str, AgentMessage]]:
-        """Steering + asides + follow-ups at the yield boundary, each TAGGED
-        with the producer that supplied it.
-
-        The tag is what lets the outer-loop guard budget the producers
-        separately (see ``_run``). It cannot be recovered later from the
-        messages themselves: a ``CustomMessage`` and an aside are both plain
-        ``AgentMessage``s by the time they are drained, and the producers are
-        the only place that knows which drain a message came from.
-        """
+        """Steering + asides + follow-ups at the yield boundary, each TAGGED"""
+        # with the producer that supplied it.
+        #
+        # The tag is what lets the outer-loop guard budget the producers
+        # separately (see ``_run``). It cannot be recovered later from the
+        # messages themselves: a ``CustomMessage`` and an aside are both plain
+        # ``AgentMessage``s by the time they are drained, and the producers are
+        # the only place that knows which drain a message came from.
         pending: list[tuple[str, AgentMessage]] = []
         if config.get_steering_messages is not None:
             pending.extend(("steering", m) for m in await config.get_steering_messages())
@@ -11725,12 +11564,10 @@ class AgentLoop:
 
     @staticmethod
     def _peek_steering(config: LoopConfig) -> bool:
-        """Whether queued STEERING may cancel a running tool.
-
-        Steering alone, deliberately narrow: this is the predicate the
-        batch-skip branch reads, and skipping a batch's remaining calls is only
-        ever right when the USER redirected the work.
-        """
+        """Whether queued STEERING may cancel a running tool."""
+        # Steering alone, deliberately narrow: this is the predicate the
+        # batch-skip branch reads, and skipping a batch's remaining calls is only
+        # ever right when the USER redirected the work.
         peek = (
             config.has_urgent_steering_messages
             if config.has_urgent_steering_messages is not None
@@ -11745,19 +11582,17 @@ class AgentLoop:
 
     @staticmethod
     def _peek_interrupt(config: LoopConfig) -> bool:
-        """Whether ANYTHING wants the running tool to stop now.
-
-        Two reasons today: queued steering, and a pending fork waiting for a
-        safe boundary. Spelled as one concept because the tool-cancellation
-        sites genuinely ask that one question — a reader who found the fork
-        check bolted onto something named ``_peek_steering`` would reasonably
-        conclude a fork IS a steer, which is the misreading that leads to a fork
-        injecting a user turn into the parent.
-
-        The distinction from :meth:`_peek_steering` is not cosmetic: this one
-        may interrupt a tool, and ONLY :meth:`_peek_steering` may skip a batch's
-        remaining calls. See ``LoopConfig.has_pending_fork``.
-        """
+        """Whether ANYTHING wants the running tool to stop now."""
+        # Two reasons today: queued steering, and a pending fork waiting for a
+        # safe boundary. Spelled as one concept because the tool-cancellation
+        # sites genuinely ask that one question — a reader who found the fork
+        # check bolted onto something named ``_peek_steering`` would reasonably
+        # conclude a fork IS a steer, which is the misreading that leads to a fork
+        # injecting a user turn into the parent.
+        #
+        # The distinction from :meth:`_peek_steering` is not cosmetic: this one
+        # may interrupt a tool, and ONLY :meth:`_peek_steering` may skip a batch's
+        # remaining calls. See ``LoopConfig.has_pending_fork``.
         if AgentLoop._peek_steering(config):
             return True
         fork = config.has_pending_fork
@@ -11774,15 +11609,13 @@ class AgentLoop:
 
     @staticmethod
     def _arm_recovery_window(recovery_signal: AbortSignal, delay_s: float) -> asyncio.Task[None]:
-        """One task that trips the interrupted-recovery window.
-
-        Same shape as ``_wire_deadline``'s timer and for the same reason: the
-        signal is what cuts the stream, a sleeping task only flips it, so the
-        two can never argue. It is cancelled by the same ``finally`` that
-        unwires the caller's deadline and by the first clean turn after it was
-        armed -- a timer that outlives its reason is the leak this shape has
-        already cost this fleet once.
-        """
+        """One task that trips the interrupted-recovery window."""
+        # Same shape as ``_wire_deadline``'s timer and for the same reason: the
+        # signal is what cuts the stream, a sleeping task only flips it, so the
+        # two can never argue. It is cancelled by the same ``finally`` that
+        # unwires the caller's deadline and by the first clean turn after it was
+        # armed -- a timer that outlives its reason is the leak this shape has
+        # already cost this fleet once.
 
         async def _trip() -> None:
             await asyncio.sleep(delay_s)
@@ -11817,14 +11650,12 @@ class AgentLoop:
 
 
 def _materialize_asides(asides: Sequence[Aside]) -> list[AgentMessage]:
-    """Invoke aside thunks at injection time and keep the live messages.
-
-    A ``None`` result is dropped silently; a :class:`StaleAside` result is
-    dropped too, but its originating :class:`CustomMessage` gets its
-    ``on_discard`` hook fired here. ``on_commit`` is NOT fired here — it
-    fires in :meth:`AgentLoop._drain_pending` when the message actually
-    enters context, so an aborted run never commits pending asides.
-    """
+    """Invoke aside thunks at injection time and keep the live messages."""
+    # A ``None`` result is dropped silently; a :class:`StaleAside` result is
+    # dropped too, but its originating :class:`CustomMessage` gets its
+    # ``on_discard`` hook fired here. ``on_commit`` is NOT fired here — it
+    # fires in :meth:`AgentLoop._drain_pending` when the message actually
+    # enters context, so an aborted run never commits pending asides.
     out: list[AgentMessage] = []
     for item in asides:
         message = item() if callable(item) else item
@@ -11879,15 +11710,13 @@ async def _attach_cited_photos(
 
 
 def _last_assistant_text(messages: Sequence[AgentMessage]) -> str | None:
-    """The last assistant message's text, or ``None`` when there is none.
-
-    Backwards scan, and the distinction between ``None`` and ``""`` is
-    load-bearing: a turn whose assistant message carried no text produced an
-    EMPTY answer (a failing answer under a contract), while a turn with no
-    assistant message at all produced no answer to check (also a failure, but
-    reported differently). Only ``Message`` rows count — a ``CustomMessage``
-    has no ``role``/``text`` pair here and is never an assistant answer.
-    """
+    """The last assistant message's text, or ``None`` when there is none."""
+    # Backwards scan, and the distinction between ``None`` and ``""`` is
+    # load-bearing: a turn whose assistant message carried no text produced an
+    # EMPTY answer (a failing answer under a contract), while a turn with no
+    # assistant message at all produced no answer to check (also a failure, but
+    # reported differently). Only ``Message`` rows count — a ``CustomMessage``
+    # has no ``role``/``text`` pair here and is never an assistant answer.
     for message in reversed(messages):
         if isinstance(message, Message) and message.role == "assistant":
             return message.text

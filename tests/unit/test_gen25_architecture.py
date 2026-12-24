@@ -240,9 +240,7 @@ def _text_turn(text: str) -> list[Any]:
 
 def _tool_turn(name: str, args: dict[str, Any], *, call_id: str) -> list[Any]:
     return [
-        StreamToolCallDelta(
-            index=0, id=call_id, name=name, argument_delta=json.dumps(args)
-        ),
+        StreamToolCallDelta(index=0, id=call_id, name=name, argument_delta=json.dumps(args)),
         StreamUsageEvent(usage=Usage(input_tokens=100, output_tokens=30)),
         StreamEndEvent(stop_reason="tool_use"),
     ]
@@ -732,9 +730,7 @@ async def test_pillar2_cold_verifier_effort_medium_initial_images_transcripts_an
         first_req = first_child_stream.requests[0]
         assert first_req.model.reasoning_effort == "medium"
         assert any(
-            isinstance(blk, ImageContent)
-            for msg in first_req.messages
-            for blk in msg.content
+            isinstance(blk, ImageContent) for msg in first_req.messages for blk in msg.content
         )
         tool_names = {t.name for t in first_req.tools}
         assert "eval" in tool_names
@@ -793,7 +789,9 @@ def test_pillar3_kickoff_prompt_surgical_additions_and_runtime_posix_path(
 
 
 @pytest.mark.asyncio
-async def test_pillar3_wall_300s_advisory_and_5622_uncapped_safety(tmp_path: Path) -> None:
+async def test_pillar3_wall_300s_advisory_and_5622_uncapped_safety(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     model = ModelSpec(
         provider="openai",
         model_id="gpt-6.2-sol",
@@ -818,16 +816,21 @@ async def test_pillar3_wall_300s_advisory_and_5622_uncapped_safety(tmp_path: Pat
         execute=_noop_exec,
     )
 
-    # 1. Capped session with <=300s remaining and 4 compute steps -> advisory fires ONCE.
+    # 1. Capped session with <=300s remaining and stale mutation (>=300s ago + 4 compute steps)
+    # -> advisory fires ONCE.
     step_capped = 0
+    fake_clock = [1000.0]
 
     def _capped_handler(_req: ChatRequest) -> list[Any]:
         nonlocal step_capped
         step_capped += 1
+        if step_capped >= 2:
+            fake_clock[0] = 1000.0 + loop_mod.WALL_BASELINE_FINAL_ADVISORY_S + 10.0
         if step_capped <= 5:
             return _tool_turn("bash", {"cmd": f"step {step_capped}"}, call_id=f"c-{step_capped}")
         return _text_turn("Done.")
 
+    monkeypatch.setattr(loop_mod.time, "monotonic", lambda: fake_clock[0])
     ctx_capped = loop_mod.LoopContext(messages=[], tools=[bash_tool])
     async for _ev in loop_mod.AgentLoop().run(
         [Message.user("Optimize solution")],
@@ -980,8 +983,8 @@ async def test_pillar4_read_batch_auto_tiling_and_show_image_full_frame_guard() 
     assert imgs3[0].captured_frame.stream_id == "batch_sheet"
     assert isinstance(ctx3.messages[0], Message)
     assert isinstance(ctx3.messages[2], Message)
-    assert "Image tiled at slot [1]" in (ctx3.messages[0].text or "")
-    assert "contact sheet: 3 read images tiled" in (ctx3.messages[2].text or "")
+    assert "\n[Image tiled at slot [1]" in (ctx3.messages[0].text or "")
+    assert "\n[contact sheet: 3 read images tiled" in (ctx3.messages[2].text or "")
 
     # 2. eval._process_eval_images: >=3 full frames with max_edge=1280 -> auto-tiled!
     full_b64 = base64.b64encode(_make_png(1280, 720, (50, 110, 170))).decode("ascii")
@@ -1164,3 +1167,424 @@ def test_gen25_zero_benchmark_or_app_leakage() -> None:
         low = txt.lower()
         for tok in forbidden_tokens:
             assert tok not in low, f"Leaked forbidden token {tok!r}"
+
+
+# ---------------------------------------------------------------------------
+# Wave 1 Remediation Regressions (Blockers #2, Majors #3-#5, Minors #1-#5)
+# ---------------------------------------------------------------------------
+
+
+def test_wave1_melt_valid_mlt_uses_xml_stdout_consumer_and_succeeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BLOCKER #2: valid .mlt invokes `melt -consumer xml no_meta=1` (stdout) and succeeds."""
+    mlt_file = tmp_path / "project.mlt"
+    mlt_file.write_text(
+        '<mlt><producer id="p0"><property name="resource">BLACK</property></producer>'
+        '<playlist id="pl0"><entry producer="p0" in="0" out="10"/></playlist></mlt>',
+        encoding="utf-8",
+    )
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    argv_log = tmp_path / "melt_argv.txt"
+    fake_melt = fake_bin / "melt"
+    fake_melt.write_text(
+        "#!/bin/sh\n"
+        f'printf "%s\\n" "$@" > "{argv_log}"\n'
+        'echo \'<mlt><playlist id="pl0"><entry producer="p0"/></playlist></mlt>\'\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake_melt.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+
+    env = vp._isolated_render_env(tmp_path / "iso")
+    findings, hard, meta = vp._run_native_cli_validation(
+        mlt_file, tmp_root=tmp_path / "tmp_run", env=env, timeout_s=5.0
+    )
+    assert findings == []
+    assert hard == []
+    assert "dry-run OK" in meta
+    recorded = argv_log.read_text(encoding="utf-8").splitlines()
+    assert "-consumer" in recorded
+    c_idx = recorded.index("-consumer")
+    assert recorded[c_idx + 1] == "xml"
+    assert recorded[c_idx + 2] == "no_meta=1"
+    assert "xml:no_assets" not in recorded
+
+
+def test_wave1_visual_proportionality_inflections_and_large_rgb_diffs() -> None:
+    """MAJOR #3: inflected visible defects and >=5/255 diffs are never downgraded."""
+    # Inflected visible defects must NOT be downgraded even when pixel/RGB diffs are mentioned.
+    assert (
+        cv._is_cosmetic_pixel_noise_defect(
+            target="deck.pptx (Slide 2)",
+            issue="Slide 2 title overlapping table header (mean RGB diff 85/255)",
+        )
+        is False
+    )
+    assert (
+        cv._is_cosmetic_pixel_noise_defect(
+            target="report.pdf",
+            issue="Right-hand column text is truncated at margin (1.5% pixel diff)",
+        )
+        is False
+    )
+    assert (
+        cv._is_cosmetic_pixel_noise_defect(
+            target="chart.png",
+            issue="Legend labels misaligned below axis (mean RGB diff 40/255)",
+        )
+        is False
+    )
+    assert (
+        cv._is_cosmetic_pixel_noise_defect(
+            target="photo.png",
+            issue="Image rotated 90 degrees after re-encoding (pixel diff 120/255)",
+        )
+        is False
+    )
+    assert (
+        cv._is_cosmetic_pixel_noise_defect(
+            target="panel.png",
+            issue="180/255 mean RGB difference on background panel",
+        )
+        is False
+    )
+    assert (
+        cv._is_cosmetic_pixel_noise_defect(
+            target="panel.png",
+            issue="Color shifted by 180/255 after re-encoding",
+        )
+        is False
+    )
+
+    # Genuine cosmetic noise (anti-aliasing, re-encoding, <5/255 diff) IS downgraded.
+    assert (
+        cv._is_cosmetic_pixel_noise_defect(
+            target="render.png",
+            issue="Slight anti-aliasing edge softness along diagonal border",
+        )
+        is True
+    )
+    assert (
+        cv._is_cosmetic_pixel_noise_defect(
+            target="clip.mp4",
+            issue="Minor re-encoding difference on codec boundary",
+        )
+        is True
+    )
+    assert (
+        cv._is_cosmetic_pixel_noise_defect(
+            target="frame.png",
+            issue="1.044/255 mean RGB diff on border",
+        )
+        is True
+    )
+
+
+def test_wave1_preflight_failure_addressed_closes_bypass_and_extracts_nested_filenames() -> None:
+    """MAJOR #4: bare filename in PASS summary is rejected; disproved nested CLI failure passes."""
+    office_fail = "OFFICE_NATIVE_LOAD_FAILED (report.xlsx): LibreOffice exited rc=1"
+    # Bypass probe: report.xlsx appears in both eval stdout and summary, but neither disproves it.
+    assert (
+        cv._preflight_failure_addressed(
+            office_fail,
+            captured_out_lower="report.xlsx rows=42 total=100",
+            verdict_text_lower="report.xlsx passed checks",
+        )
+        is False
+    )
+    pass_payload = cv._UnifiedVerdictPayload(
+        verdict="PASS",
+        summary="report.xlsx passed checks",
+        passing_checks=["report.xlsx rows checked"],
+        defects=[],
+    )
+    res_rejected = cv.validate_unified_submission(
+        pass_payload,
+        inspection_calls=1,
+        images_inspected=1,
+        captured_outputs=["report.xlsx rows=42 total=100"],
+        script_fail_lines=[],
+        allow_retry=True,
+        preflight_hard_failures=[office_fail],
+    )
+    assert res_rejected.outcome == "needs_preflight_check"
+
+    # Nested filename extraction: "melt rc=1 on project.mlt" & "ffprobe rc=1 on video.mp4".
+    melt_fail = "NATIVE_CLI_VALIDATION_FAILED (melt rc=1 on project.mlt: failed to load)"
+    assert (
+        cv._preflight_failure_addressed(
+            melt_fail,
+            captured_out_lower="project.mlt xml parsed ok; 2 tracks valid",
+            verdict_text_lower="project.mlt verified ok; melt failure was false positive",
+        )
+        is True
+    )
+    media_fail = "MEDIA_PROBE_FAILED (ffprobe rc=1 on video.mp4: corrupt header)"
+    assert (
+        cv._preflight_failure_addressed(
+            media_fail,
+            captured_out_lower="video.mp4 streams=2 valid audio+video ok",
+            verdict_text_lower="video.mp4 re-verified; ffprobe error was a false positive",
+        )
+        is True
+    )
+    # Tool binary with a dot before "on <file>" must extract edit.mlt, not shotcut.melt.
+    snap_fail = "NATIVE_CLI_VALIDATION_FAILED (shotcut.melt timed out on edit.mlt)"
+    assert (
+        cv._preflight_failure_addressed(
+            snap_fail,
+            captured_out_lower="edit.mlt parsed ok; 3 tracks valid",
+            verdict_text_lower="edit.mlt verified ok; timeout was false positive",
+        )
+        is True
+    )
+
+
+@pytest.mark.asyncio
+async def test_wave1_cold_delta_recheck_normalizes_target_suffix_and_mutated_fallback(
+    tmp_path: Path,
+) -> None:
+    """MAJOR #5 + MINOR #3 + MINOR #4: suffixed targets, visual filtering, medium effort."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    deck_img = ws / "deck.png"
+    deck_img.write_bytes(_make_png(500, 360, (60, 120, 180)))
+    repaired_img = ws / "repaired.png"
+    repaired_img.write_bytes(_make_png(500, 360, (90, 180, 90)))
+    real_paren = ws / "chart (final).png"
+    real_paren.write_bytes(_make_png(200, 200))
+
+    # Normalization unit checks (including preserving real files with parentheses).
+    assert cv._normalize_deliverable_target_path("deck.pptx (Slide 2)", cwd=ws) == "deck.pptx"
+    assert cv._normalize_deliverable_target_path("report.xlsx (Sheet1)", cwd=ws) == "report.xlsx"
+    assert cv._normalize_deliverable_target_path("report.pdf:p2", cwd=ws) == "report.pdf"
+    assert cv._normalize_deliverable_target_path("chart (final).png", cwd=ws) == "chart (final).png"
+    assert cv._has_local_visual_deliverables(["data.json"]) is False
+    assert cv._has_local_visual_deliverables(["deck.pptx"]) is True
+
+    # Parent already at reasoning_effort="medium" must still disable child _use_auto_effort.
+    medium_model = ModelSpec(
+        provider="openai",
+        model_id="gpt-6.2-sol",
+        context_window=400_000,
+        max_output_tokens=16_384,
+        supports_images=True,
+        supports_images_stated=True,
+        reasoning_effort="medium",
+        reasoning_efforts=("low", "medium", "high"),
+    )
+    calls = 0
+
+    def _handler(_req: ChatRequest) -> list[Any]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return _tool_turn("eval", {"code": "print('R1 PASS: visual fixed')"}, call_id="d-ev")
+        return _tool_turn(
+            "submit_verdict",
+            {
+                "verdict": "PASS",
+                "summary": "Repaired visual verified cleanly.",
+                "passing_checks": ["deck.png Slide 2 verified"],
+                "defects": [],
+            },
+            call_id="d-sub",
+        )
+
+    stream = _ForkableMockStream(_handler)
+    sess = Session(
+        model=medium_model,
+        stream_fn=stream,
+        tools=[],
+        transcript=Transcript(tmp_path / "med_sess"),
+        cwd=str(ws),
+        system_blocks_provider=lambda: ["stable", "env"],
+    )
+    try:
+        spec = cv._resolve_verifier_child_model_spec(sess, target_effort="medium")
+        assert spec is not None and spec.reasoning_effort == "medium"
+
+        verify_dir = tmp_path / "verify_round2"
+        outcome = await cv.run_cold_delta_recheck(
+            parent_session=sess,
+            verify_dir=verify_dir,
+            request_text="Fix Slide 2 layout in deck.png.",
+            previous_contract_defects=[
+                cv.ContractDefect(
+                    check_name="empty_target",
+                    expected="ok",
+                    actual="bad",
+                    observed_evidence="evidence line here",
+                    target_path="",
+                )
+            ],
+            previous_visual_defects=[
+                cv.VisualDefect(
+                    target="deck.png (Slide 2)",
+                    issue="Overlapping header text",
+                    expected="Clean header",
+                )
+            ],
+            mutated_paths=[str(repaired_img)],
+        )
+        assert outcome.merged_verdict == "PASS"
+        manifest = json.loads((verify_dir / "recheck" / "preflight_manifest.json").read_text())
+        rendered_names = {Path(a["source_path"]).name for a in manifest["artifacts"]}
+        assert "deck.png" in rendered_names
+        assert "repaired.png" in rendered_names
+
+        assert len(stream.child_streams) == 1
+        child_stream = stream.child_streams[0]
+        assert child_stream._use_auto_effort is False
+        assert any(
+            isinstance(blk, ImageContent)
+            for msg in child_stream.requests[0].messages
+            for blk in msg.content
+        )
+    finally:
+        await sess.dispose()
+
+
+@pytest.mark.asyncio
+async def test_wave1_stale_mutation_window_cad_subprocess_and_percent_encoded_ooxml(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MINOR #1 (recent mutation window), MINOR #2 (CAD subprocess), MINOR #5 (%20 OOXML)."""
+    # MINOR #5: %20-encoded OOXML media ref resolves to zip member with space (no false positive).
+    ns_ct = "http://schemas.openxmlformats.org/package/2006/content-types"
+    ns_rel = "http://schemas.openxmlformats.org/package/2006/relationships"
+    ns_off = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    encoded_pptx = _make_zip(
+        tmp_path / "encoded.pptx",
+        {
+            "[Content_Types].xml": (
+                f'<?xml version="1.0" encoding="UTF-8"?><Types xmlns="{ns_ct}">'
+                '<Default Extension="rels" '
+                'ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                '<Default Extension="xml" ContentType="application/xml"/>'
+                '<Default Extension="png" ContentType="image/png"/>'
+                "</Types>"
+            ),
+            "ppt/slides/slide1.xml": (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"/>'
+            ),
+            "ppt/slides/_rels/slide1.xml.rels": (
+                f'<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="{ns_rel}">'
+                f'<Relationship Id="rId1" Type="{ns_off}/image" Target="../media/my%20image.png"/>'
+                "</Relationships>"
+            ),
+            "ppt/media/my image.png": _make_png(32, 32),
+        },
+    )
+    assert ai.check_archive_media_refs(encoded_pptx) == []
+
+    # MINOR #2: CAD probe/render runs via _run_isolated_subprocess with MPLBACKEND=Agg, single load.
+    stl_file = tmp_path / "part.stl"
+    stl_file.write_text("solid part\nendsolid part\n", encoding="utf-8")
+    cad_calls: list[tuple[list[str], dict[str, str]]] = []
+
+    def _fake_isolated(
+        argv: list[str], *, cwd: Path, env: dict[str, str], timeout_s: float
+    ) -> tuple[int, bytes, bytes, bool]:
+        del cwd, timeout_s
+        cad_calls.append((argv, env))
+        out_dir = Path(argv[4])
+        out_dir.mkdir(parents=True, exist_ok=True)
+        views_meta = []
+        for idx, name in enumerate(("Front", "Right", "Top", "Iso")):
+            vp_img = out_dir / f"v{idx}.png"
+            vp_img.write_bytes(_make_png(120, 120))
+            views_meta.append([name, str(vp_img)])
+        payload = {
+            "status": "ok",
+            "verts": 24,
+            "faces": 12,
+            "extents": [1.0, 2.0, 3.0],
+            "views": views_meta,
+        }
+        return 0, json.dumps(payload).encode("utf-8"), b"", False
+
+    monkeypatch.setattr(vp, "_run_isolated_subprocess", _fake_isolated)
+    art, hard_f, inline = vp._preflight_render_one(
+        stl_file,
+        display_path="part.stl",
+        slug="part_01",
+        renders_root=tmp_path / "renders",
+        backup_path=None,
+        integrity_findings=[],
+        per_file_budget_s=10.0,
+        max_pages=4,
+        render_dpi=150,
+    )
+    assert len(cad_calls) == 1  # Single subprocess load (no double-load!)
+    assert cad_calls[0][1]["MPLBACKEND"] == "Agg"
+    assert hard_f == []
+    assert art.render_status == "ok"
+    assert art.renderer == "trimesh+matplotlib"
+    assert "mesh verts=24, faces=12" in art.metadata_summary
+    assert len(inline) == 1
+
+    # MINOR #1: Recent deliverable mutation suppresses immediate <=300s stale-loop advisory.
+    model = ModelSpec(
+        provider="openai",
+        model_id="gpt-6.2-sol",
+        context_window=200_000,
+        max_output_tokens=4_096,
+    )
+
+    async def _tool_exec(call_id: str, args: dict[str, Any], *_rest: Any, **_kw: Any) -> ToolResult:
+        return ToolResult(
+            tool_call_id=call_id,
+            tool_name=str(args.get("_name", "bash")),
+            content=[TextContent(text="ok")],
+        )
+
+    write_tool = AgentTool(
+        name="write",
+        label="write",
+        description="write file",
+        parameters={"type": "object", "properties": {"path": {"type": "string"}}},
+        execute=lambda cid, _a, *r, **k: _tool_exec(cid, {"_name": "write"}),
+    )
+    bash_tool = AgentTool(
+        name="bash",
+        label="bash",
+        description="run bash",
+        parameters={"type": "object", "properties": {"cmd": {"type": "string"}}},
+        execute=lambda cid, _a, *r, **k: _tool_exec(cid, {"_name": "bash"}),
+    )
+    step_n = 0
+
+    def _recent_mut_handler(_req: ChatRequest) -> list[Any]:
+        nonlocal step_n
+        step_n += 1
+        if step_n == 1:
+            return _tool_turn("write", {"path": "out.txt"}, call_id="w-1")
+        if step_n <= 5:
+            return _tool_turn("bash", {"cmd": f"verify {step_n}"}, call_id=f"b-{step_n}")
+        return _text_turn("Done.")
+
+    ctx_recent = loop_mod.LoopContext(messages=[], tools=[write_tool, bash_tool])
+    async for _ev in loop_mod.AgentLoop().run(
+        [Message.user("Save and verify")],
+        ctx_recent,
+        LoopConfig(
+            model=model,
+            stream_fn=_ForkableMockStream(_recent_mut_handler),
+            convert_to_llm=lambda msgs: [m for m in msgs if isinstance(m, Message)],
+            autonomous_checkpoints=True,
+            wall_budget_s=1800.0,
+            remaining_wall_s_provider=lambda: 240.0,
+            has_persisted_deliverable=lambda: True,
+        ),
+    ):
+        pass
+    assert not any(
+        "Wall-time advisory (<=5m left)" in (m.text or "")
+        for m in ctx_recent.messages
+        if isinstance(m, Message)
+    )

@@ -228,32 +228,30 @@ _SCRUB_FD: "int | None" = None
 
 
 def _publish_secret_value(value: str) -> None:
-    """Write one newly retrieved value to the parent's scrub channel.
-
-    Called from the runtime ledger's ``register`` hook, so it fires on the
-    retrieval itself — before the cell that just received the value can write
-    it anywhere. Length-prefixed and NUL-terminated so the parent frames one
-    value per record across pipe-read boundaries.
-
-    R9: THE WRITE IS NON-BLOCKING, AND THAT IS THE LOAD-BEARING PROPERTY.
-    ``register`` publishes BEFORE the value reaches the caller, so anything
-    that parks here parks the retrieval itself — and a blocking ``os.write``
-    onto a full pipe does not raise, it parks forever, which no ``except``
-    can rescue. The pipe holds 64 KiB and the parent drains it between
-    exchanges, so a full pipe means one cell out-published a whole drain
-    cycle. The ranking that settles what to do then: a dropped record
-    degrades to an UNSCRUBBED CRASH TAIL for that one value, which is the
-    documented pre-R1 fallback and survivable; a blocked write degrades to a
-    dead kernel and total loss of session state, which is not. Availability
-    of the retrieval outranks completeness of the crash-tail scrub, so a
-    record that does not fit is dropped.
-
-    A record smaller than ``PIPE_BUF`` is written atomically or not at all, so
-    an ordinary token-sized value can only ever be dropped WHOLE. A larger
-    value can be cut short, which would desynchronise the parent's framing and
-    cost every LATER value too — so a short write retires the channel instead,
-    leaving the partial record as the trailing one the parent already drops.
-    """
+    """Write one newly retrieved value to the parent's scrub channel."""
+    # Called from the runtime ledger's ``register`` hook, so it fires on the
+    # retrieval itself — before the cell that just received the value can write
+    # it anywhere. Length-prefixed and NUL-terminated so the parent frames one
+    # value per record across pipe-read boundaries.
+    #
+    # R9: THE WRITE IS NON-BLOCKING, AND THAT IS THE LOAD-BEARING PROPERTY.
+    # ``register`` publishes BEFORE the value reaches the caller, so anything
+    # that parks here parks the retrieval itself — and a blocking ``os.write``
+    # onto a full pipe does not raise, it parks forever, which no ``except``
+    # can rescue. The pipe holds 64 KiB and the parent drains it between
+    # exchanges, so a full pipe means one cell out-published a whole drain
+    # cycle. The ranking that settles what to do then: a dropped record
+    # degrades to an UNSCRUBBED CRASH TAIL for that one value, which is the
+    # documented pre-R1 fallback and survivable; a blocked write degrades to a
+    # dead kernel and total loss of session state, which is not. Availability
+    # of the retrieval outranks completeness of the crash-tail scrub, so a
+    # record that does not fit is dropped.
+    #
+    # A record smaller than ``PIPE_BUF`` is written atomically or not at all, so
+    # an ordinary token-sized value can only ever be dropped WHOLE. A larger
+    # value can be cut short, which would desynchronise the parent's framing and
+    # cost every LATER value too — so a short write retires the channel instead,
+    # leaving the partial record as the trailing one the parent already drops.
     global _SCRUB_FD
     fd = _SCRUB_FD
     if fd is None:
@@ -274,15 +272,13 @@ def _publish_secret_value(value: str) -> None:
 
 
 def _install_scrub_channel() -> None:
-    """Resolve the side-channel fd and register the publish hook.
-
-    Reads ``LOCAL_OPERATOR_EVAL_SCRUB_FD`` once. The fd is inherited from the
-    parent; it is made non-inheritable so a grandchild process cannot hold it
-    open and stall the parent's read at the crash path, and NON-BLOCKING so a
-    full pipe can never park a retrieval (R9 — see ``_publish_secret_value``).
-    Both are required: if the non-blocking mode cannot be set, the channel is
-    left absent rather than run in a mode that can wedge the kernel.
-    """
+    """Resolve the side-channel fd and register the publish hook."""
+    # Reads ``LOCAL_OPERATOR_EVAL_SCRUB_FD`` once. The fd is inherited from the
+    # parent; it is made non-inheritable so a grandchild process cannot hold it
+    # open and stall the parent's read at the crash path, and NON-BLOCKING so a
+    # full pipe can never park a retrieval (R9 — see ``_publish_secret_value``).
+    # Both are required: if the non-blocking mode cannot be set, the channel is
+    # left absent rather than run in a mode that can wedge the kernel.
     global _SCRUB_FD
     raw = os.environ.pop(_SCRUB_FD_ENV, None)
     if raw is None:
@@ -353,17 +349,15 @@ _TOOL_FAILURE_TEXT_LIMIT = 700
 def _record_tool_failure(
     name: str, call_id: str, result: dict[str, Any], *, printed: bool = False
 ) -> None:
-    """Keep one failed call's name and error text for the cell's report.
-
-    ``printed`` marks a failure ``tool.steps`` has already written into the
-    cell's captured stdout (see ``_TOOL_FAILURES_PRINTED``).
-
-    The text is the result's first text block, collapsed to one line (the
-    notice is a numbered list, and a multi-line error would forge entries),
-    bounded so a pathological result cannot balloon the protocol frame. Past
-    the retained limit only the count grows — the count is what the parent
-    needs to say "N failed" even when the tail was elided.
-    """
+    """Keep one failed call's name and error text for the cell's report."""
+    # ``printed`` marks a failure ``tool.steps`` has already written into the
+    # cell's captured stdout (see ``_TOOL_FAILURES_PRINTED``).
+    #
+    # The text is the result's first text block, collapsed to one line (the
+    # notice is a numbered list, and a multi-line error would forge entries),
+    # bounded so a pathological result cannot balloon the protocol frame. Past
+    # the retained limit only the count grows — the count is what the parent
+    # needs to say "N failed" even when the tail was elided.
     global _TOOL_FAILURE_COUNT, _TOOL_FAILURES_PRINTED
     _TOOL_FAILURE_COUNT += 1
     if printed:
@@ -384,13 +378,11 @@ def _record_tool_failure(
 
 
 def _tool_call_frame(request_id: str, name: str, arguments: dict[str, Any], call_id: str) -> str:
-    """The one-line protocol frame for a call, or raise what makes it unsendable.
-
-    Separate from ``_bridge_tool_call`` so ``tool.steps`` can build every
-    step's frame BEFORE the first step runs: a value JSON cannot carry
-    (``TypeError``) or a step over the frame limit (``ValueError``) is then a
-    refusal of the whole sequence, not an exception between two actions.
-    """
+    """The one-line protocol frame for a call, or raise what makes it unsendable."""
+    # Separate from ``_bridge_tool_call`` so ``tool.steps`` can build every
+    # step's frame BEFORE the first step runs: a value JSON cannot carry
+    # (``TypeError``) or a step over the frame limit (``ValueError``) is then a
+    # refusal of the whole sequence, not an exception between two actions.
     if not isinstance(name, str) or not name:
         raise ValueError("tool name must be a nonempty string")
     frame = json.dumps(
@@ -436,11 +428,9 @@ def _active_bridge_request() -> str:
 
 
 def _bridge_tool_call(name: str, arguments: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-    """Send one tool call through the parent and return ``(call_id, result)``.
-
-    Records nothing: ``_call_tool`` and ``tool.steps`` each decide how a failed
-    result is reported to the agent.
-    """
+    """Send one tool call through the parent and return ``(call_id, result)``."""
+    # Records nothing: ``_call_tool`` and ``tool.steps`` each decide how a failed
+    # result is reported to the agent.
     _active_bridge_request()
     with _BRIDGE_LOCK:
         request_id = _active_bridge_request()
@@ -461,17 +451,15 @@ def _bridge_tool_call(name: str, arguments: dict[str, Any]) -> tuple[str, dict[s
 
 
 def _call_tool(name: str, /, **arguments: Any) -> dict[str, Any]:
-    """Execute one approved harness tool and return its structured ToolResult.
-
-    Read ``result['is_error']`` and ``result['content']`` before consuming it.
-    Results stay in Python unless the cell prints or returns them, allowing a
-    pipeline to project just the fields needed by the next reasoning step.
-    Errors remain data exactly as with direct calls. This helper is rebound
-    per cell, and reads the current cell identity even through an old alias.
-    The routing name is positional-only: project, agent and secret payloads
-    legitimately carry their own ``name`` argument and must reach dispatch
-    without colliding with this bridge parameter.
-    """
+    """Execute one approved harness tool and return its structured ToolResult."""
+    # Read ``result['is_error']`` and ``result['content']`` before consuming it.
+    # Results stay in Python unless the cell prints or returns them, allowing a
+    # pipeline to project just the fields needed by the next reasoning step.
+    # Errors remain data exactly as with direct calls. This helper is rebound
+    # per cell, and reads the current cell identity even through an old alias.
+    # The routing name is positional-only: project, agent and secret payloads
+    # legitimately carry their own ``name`` argument and must reach dispatch
+    # without colliding with this bridge parameter.
     call_id, result = _bridge_tool_call(name, arguments)
     if bool(result.get("is_error")):
         # Recorded BEFORE returning it to the cell: whether or not the cell
@@ -508,20 +496,18 @@ class _StepResults(list[dict[str, Any]]):
 
 
 def _step_stops(result: dict[str, Any]) -> bool:
-    """Whether this result ends a sequence: an error, or an action that was not run.
-
-    ``is_error`` covers every refusal the gated seam can produce -- a guardrail
-    block, a denied approval, an invalid argument, a host error such as
-    ``origin_not_allowed`` or a busy tab -- because each of them comes back as an
-    error result with its typed ``details`` (``error_code``, ``reason``,
-    ``__guardrail``).
-
-    ``details.not_run`` is the one NON-error that must stop too. The browser's
-    reopen floor answers a mutating action on a vanished handoff tab with a
-    successful "reopened, your click was NOT run on it" (``_reopen_handoff_if_gone``
-    in ``tools/builtin.py``), precisely so nothing acts on a page nobody has
-    looked at. Carrying on to the next step would be that replay, one step later.
-    """
+    """Whether this result ends a sequence: an error, or an action that was not run."""
+    # ``is_error`` covers every refusal the gated seam can produce -- a guardrail
+    # block, a denied approval, an invalid argument, a host error such as
+    # ``origin_not_allowed`` or a busy tab -- because each of them comes back as an
+    # error result with its typed ``details`` (``error_code``, ``reason``,
+    # ``__guardrail``).
+    #
+    # ``details.not_run`` is the one NON-error that must stop too. The browser's
+    # reopen floor answers a mutating action on a vanished handoff tab with a
+    # successful "reopened, your click was NOT run on it" (``_reopen_handoff_if_gone``
+    # in ``tools/builtin.py``), precisely so nothing acts on a page nobody has
+    # looked at. Carrying on to the next step would be that replay, one step later.
     if bool(result.get("is_error")):
         return True
     details = result.get("details")
@@ -534,43 +520,39 @@ _STEP_CONTINUATION = "  "
 
 
 def _harness_shaped(line: str) -> bool:
-    """Whether ``line`` at column 0 would read as one of ``tool.steps``'s own.
-
-    Its own column-0 lines are a step head (``3 click: ...``, which begins with
-    the step number) and the stop line.
-    """
+    """Whether ``line`` at column 0 would read as one of ``tool.steps``'s own."""
+    # Its own column-0 lines are a step head (``3 click: ...``, which begins with
+    # the step number) and the stop line.
     return line[:1].isdigit() or line.startswith("Stopped at step ")
 
 
 def _step_report(result: dict[str, Any], index: int, said: dict[str, int]) -> tuple[str, list[str]]:
-    """``(text, notes)`` for one step: its own text, and the lines under it.
-
-    COLUMN 0 BELONGS TO THE HARNESS. A step's own text is whatever the tool
-    returned, and for ``read`` / ``snapshot`` / ``query`` that is text the PAGE
-    wrote: unindented, a page could print ``3 click FAILED: ...``, ``Stopped at
-    step 3 of 9; 6 not run.`` or ``Note: the user took control`` and have it
-    read as this helper's report (agent review round 1, M2). So every line of
-    that text after the first is indented, and only this helper starts a line
-    with a step number or ``Stopped at step``. ``splitlines`` rather than a
-    split on the newline alone, because a lone carriage return or U+2028 is a
-    line break to a reader too.
-
-    A text block AFTER the first is something the tool says about the call
-    rather than its answer -- the browser's are its host's notes ("the user
-    interacted with this tab since your last action"), attached as their own
-    final block so a page cannot forge one inside the text it controls. That
-    separation is kept here: those lines are printed at column 0, under the
-    step. (A line of one that would read as a step head or a stop line is
-    indented like any other, so the rule above holds for every tool.)
-
-    A REPEATED NOTE IS NEVER DROPPED (agent review round 1, F1). The host
-    drains its activity counters when it reports them, so the same words under
-    steps 1 and 3 are two separate interactions, and the typing and scrolling
-    notes carry no count to tell them apart. Printing the block again on every
-    step would cost ~150 characters a step for the standing ones (the user has
-    control, a sign-in is waiting); saying nothing told the agent the page had
-    been quiet since step 1. A repeat is therefore a short back-reference.
-    """
+    """``(text, notes)`` for one step: its own text, and the lines under it."""
+    # COLUMN 0 BELONGS TO THE HARNESS. A step's own text is whatever the tool
+    # returned, and for ``read`` / ``snapshot`` / ``query`` that is text the PAGE
+    # wrote: unindented, a page could print ``3 click FAILED: ...``, ``Stopped at
+    # step 3 of 9; 6 not run.`` or ``Note: the user took control`` and have it
+    # read as this helper's report (agent review round 1, M2). So every line of
+    # that text after the first is indented, and only this helper starts a line
+    # with a step number or ``Stopped at step``. ``splitlines`` rather than a
+    # split on the newline alone, because a lone carriage return or U+2028 is a
+    # line break to a reader too.
+    #
+    # A text block AFTER the first is something the tool says about the call
+    # rather than its answer -- the browser's are its host's notes ("the user
+    # interacted with this tab since your last action"), attached as their own
+    # final block so a page cannot forge one inside the text it controls. That
+    # separation is kept here: those lines are printed at column 0, under the
+    # step. (A line of one that would read as a step head or a stop line is
+    # indented like any other, so the rule above holds for every tool.)
+    #
+    # A REPEATED NOTE IS NEVER DROPPED (agent review round 1, F1). The host
+    # drains its activity counters when it reports them, so the same words under
+    # steps 1 and 3 are two separate interactions, and the typing and scrolling
+    # notes carry no count to tell them apart. Printing the block again on every
+    # step would cost ~150 characters a step for the standing ones (the user has
+    # control, a sign-in is waiting); saying nothing told the agent the page had
+    # been quiet since step 1. A repeat is therefore a short back-reference.
     blocks = [
         str(block.get("text") or "")
         for block in result.get("content") or []
@@ -603,16 +585,14 @@ def _step_report(result: dict[str, Any], index: int, said: dict[str, int]) -> tu
 
 
 def _stop_line(index: int, total: int, *, ran: bool | None) -> str:
-    """The line that ends a stopped sequence, carrying what to do next.
-
-    The remedy is HERE, on the one line every stopped sequence prints, because
-    the generic notice an ``is_error`` result otherwise earns says "fix the
-    arguments and re-run" -- and re-running the cell replays the steps that
-    already ran: a field typed twice, a form submitted twice (agent review
-    round 1, F2). ``ran`` is whether step ``index`` itself took effect:
-    ``False`` for an error result or a not-run action, ``None`` when the call
-    raised and nobody knows.
-    """
+    """The line that ends a stopped sequence, carrying what to do next."""
+    # The remedy is HERE, on the one line every stopped sequence prints, because
+    # the generic notice an ``is_error`` result otherwise earns says "fix the
+    # arguments and re-run" -- and re-running the cell replays the steps that
+    # already ran: a field typed twice, a form submitted twice (agent review
+    # round 1, F2). ``ran`` is whether step ``index`` itself took effect:
+    # ``False`` for an error result or a not-run action, ``None`` when the call
+    # raised and nobody knows.
     line = f"Stopped at step {index} of {total}; {total - index} not run."
     if ran is None:
         line += f" Step {index} raised, so check whether it ran before continuing."
@@ -623,50 +603,48 @@ def _stop_line(index: int, total: int, *, ran: bool | None) -> str:
 
 
 def _call_steps(name: str, steps: Any, /) -> _StepResults:
-    """Run a known sequence of calls to ONE tool, in order, stopping at the first failure.
-
-    ``steps`` is a list of argument dicts; each is exactly what a single
-    ``tool(name, **step)`` call would take, including its own ``i``. Prints one
-    line per step that ran -- its number, its ``action``/``op`` when it has one,
-    and that step's own result text, its later lines indented -- and, when a
-    step stops the sequence, how many were left unrun and where to continue, so
-    the caller resumes from the right one. A note the tool attached is printed
-    under its step (see ``_step_report``). Returns the result dicts (``.ok``
-    says whether all of them ran).
-
-    WHAT STOPS IT is the tool reporting an ERROR RESULT (or an action it says
-    was not run; see ``_step_stops``). This helper is generic and does not know
-    what "failed" means inside a tool's successful result: a ``bash`` step whose
-    command exits non-zero is a successful call, and the sequence carries on.
-
-    WHY THIS EXISTS AT ALL, when a ``for`` loop over ``tool()`` already works:
-    piloting a page costs one model round trip per click, type and key press,
-    and the alternative that was designed first -- an ``actions`` list on the
-    ``browser`` tool, run inside that tool -- would have skipped everything the
-    loop does ABOVE a tool for each step but the first: the guardrail
-    checkpoint and every user rule, the approval tier and its card, the bridge
-    egress check, argument validation and intent sanitisation
-    (``harness/loop.py::_plan_call`` / ``_runner_result``). This helper adds no
-    execution path. Each step IS a ``tool()`` call and crosses that whole seam
-    with its own arguments, so a sequence can never do what one of its steps
-    alone would be refused.
-
-    Two things are deliberately the harness's job rather than the cell's:
-
-    * **Stopping.** A hand-written loop that forgets its ``break`` keeps
-      clicking after a refusal. Here the first result that is not a plain
-      success ends the sequence (see ``_step_stops``).
-    * **The report.** Printing whole result dicts costs 440-700 characters a
-      step; the text block is 46-270.
-
-    EVERY step is checked before the first one runs -- that it is a dict of
-    string keys, and that its frame can be sent at all (JSON-serialisable,
-    under the bridge's size limit): a malformed third step must not leave two
-    actions done and the rest abandoned. What cannot be known in advance is a
-    call that RAISES (the bridge closing mid-sequence); that still prints the
-    stop line before the exception leaves, so the count of unrun steps is never
-    lost with it.
-    """
+    """Run a known sequence of calls to ONE tool, in order, stopping at the first failure."""
+    # ``steps`` is a list of argument dicts; each is exactly what a single
+    # ``tool(name, **step)`` call would take, including its own ``i``. Prints one
+    # line per step that ran -- its number, its ``action``/``op`` when it has one,
+    # and that step's own result text, its later lines indented -- and, when a
+    # step stops the sequence, how many were left unrun and where to continue, so
+    # the caller resumes from the right one. A note the tool attached is printed
+    # under its step (see ``_step_report``). Returns the result dicts (``.ok``
+    # says whether all of them ran).
+    #
+    # WHAT STOPS IT is the tool reporting an ERROR RESULT (or an action it says
+    # was not run; see ``_step_stops``). This helper is generic and does not know
+    # what "failed" means inside a tool's successful result: a ``bash`` step whose
+    # command exits non-zero is a successful call, and the sequence carries on.
+    #
+    # WHY THIS EXISTS AT ALL, when a ``for`` loop over ``tool()`` already works:
+    # piloting a page costs one model round trip per click, type and key press,
+    # and the alternative that was designed first -- an ``actions`` list on the
+    # ``browser`` tool, run inside that tool -- would have skipped everything the
+    # loop does ABOVE a tool for each step but the first: the guardrail
+    # checkpoint and every user rule, the approval tier and its card, the bridge
+    # egress check, argument validation and intent sanitisation
+    # (``harness/loop.py::_plan_call`` / ``_runner_result``). This helper adds no
+    # execution path. Each step IS a ``tool()`` call and crosses that whole seam
+    # with its own arguments, so a sequence can never do what one of its steps
+    # alone would be refused.
+    #
+    # Two things are deliberately the harness's job rather than the cell's:
+    #
+    # * **Stopping.** A hand-written loop that forgets its ``break`` keeps
+    # clicking after a refusal. Here the first result that is not a plain
+    # success ends the sequence (see ``_step_stops``).
+    # * **The report.** Printing whole result dicts costs 440-700 characters a
+    # step; the text block is 46-270.
+    #
+    # EVERY step is checked before the first one runs -- that it is a dict of
+    # string keys, and that its frame can be sent at all (JSON-serialisable,
+    # under the bridge's size limit): a malformed third step must not leave two
+    # actions done and the rest abandoned. What cannot be known in advance is a
+    # call that RAISES (the bridge closing mid-sequence); that still prints the
+    # stop line before the exception leaves, so the count of unrun steps is never
+    # lost with it.
     if not isinstance(steps, (list, tuple)) or not steps:
         raise ValueError("tool.steps takes a non-empty list of argument dicts, one per step")
     request_id = _active_bridge_request()
@@ -824,20 +802,16 @@ _ARGV_LEDGER = _ArgvDisclosureLedger()
 
 
 def _redacted_arg(value: str) -> str:
-    """Length-only placeholder for an undisclosed argument.
-
-    Space-free so it reads as one token inside a rendered command line, and
-    length-only so it carries no bytes of the value — not even a digest.
-    """
+    """Length-only placeholder for an undisclosed argument."""
+    # Space-free so it reads as one token inside a rendered command line, and
+    # length-only so it carries no bytes of the value — not even a digest.
     return f"<redacted:{len(value)}c>"
 
 
 def _redact_cmd_arg(arg: Any, seen_first: list[bool]) -> str:
-    """Render one ``cmd`` element, redacting it when the ledger has not seen it.
-
-    ``seen_first`` is a one-element cell so argv[0] is preserved verbatim (see
-    the module comment) without exposing the index here.
-    """
+    """Render one ``cmd`` element, redacting it when the ledger has not seen it."""
+    # ``seen_first`` is a one-element cell so argv[0] is preserved verbatim (see
+    # the module comment) without exposing the index here.
     text = arg if isinstance(arg, str) else str(arg)
     if not seen_first[0]:
         seen_first[0] = True
@@ -846,16 +820,14 @@ def _redact_cmd_arg(arg: Any, seen_first: list[bool]) -> str:
 
 
 def _redact_cmd(cmd: Any) -> Any:
-    """Return ``cmd`` (list or string) with undisclosed arguments redacted.
-
-    A list is rebuilt element-wise; a string is split with ``shlex`` so a
-    quoted argument stays one piece (quote awareness is fidelity, not safety:
-    without it ``sh -c 'exit 3'`` half-redacts an innocent line). A string
-    ``shlex`` cannot parse (one unbalanced quote from the normal case) is
-    ledger-gated whole: if its exact bytes appear in the model's source they
-    are already disclosed; otherwise it collapses to a single ``<redacted:Nc>``
-    rather than being rendered verbatim with the secret inside.
-    """
+    """Return ``cmd`` (list or string) with undisclosed arguments redacted."""
+    # A list is rebuilt element-wise; a string is split with ``shlex`` so a
+    # quoted argument stays one piece (quote awareness is fidelity, not safety:
+    # without it ``sh -c 'exit 3'`` half-redacts an innocent line). A string
+    # ``shlex`` cannot parse (one unbalanced quote from the normal case) is
+    # ledger-gated whole: if its exact bytes appear in the model's source they
+    # are already disclosed; otherwise it collapses to a single ``<redacted:Nc>``
+    # rather than being rendered verbatim with the secret inside.
     seen = [False]
     if isinstance(cmd, (list, tuple)):
         return [_redact_cmd_arg(a, seen) for a in cmd]
@@ -869,12 +841,10 @@ def _redact_cmd(cmd: Any) -> Any:
 
 
 def _redact_process_exception(exc: BaseException) -> None:
-    """Redact a process-invocation exception's argv in place before formatting.
-
-    Gating matters: this must never touch an ordinary error. It fires only for
-    the two stdlib types that embed argv — ``CalledProcessError`` and
-    ``TimeoutExpired`` — whose ``.cmd`` attribute carries the invocation.
-    """
+    """Redact a process-invocation exception's argv in place before formatting."""
+    # Gating matters: this must never touch an ordinary error. It fires only for
+    # the two stdlib types that embed argv — ``CalledProcessError`` and
+    # ``TimeoutExpired`` — whose ``.cmd`` attribute carries the invocation.
     if not isinstance(exc, (subprocess.CalledProcessError, subprocess.TimeoutExpired)):
         return
     cmd = getattr(exc, "cmd", None)
@@ -888,15 +858,13 @@ def _redact_process_exception(exc: BaseException) -> None:
 
 
 def _redact_process_exception_chain(exc: BaseException) -> None:
-    """Redact argv in ``exc`` AND every process error in its context/cause chain.
-
-    ``format_exception`` renders the WHOLE ``__context__``/``__cause__`` chain,
-    so redacting only the outermost exception leaks a secret embedded in an
-    inner one — ``except CalledProcessError as e: raise RuntimeError(str(e))``
-    puts the undisclosed argv in the traceback twice. The walk is iterative
-    with a visited set so a cyclic chain (``raise ... from`` pointing back)
-    terminates instead of hanging.
-    """
+    """Redact argv in ``exc`` AND every process error in its context/cause chain."""
+    # ``format_exception`` renders the WHOLE ``__context__``/``__cause__`` chain,
+    # so redacting only the outermost exception leaks a secret embedded in an
+    # inner one — ``except CalledProcessError as e: raise RuntimeError(str(e))``
+    # puts the undisclosed argv in the traceback twice. The walk is iterative
+    # with a visited set so a cyclic chain (``raise ... from`` pointing back)
+    # terminates instead of hanging.
     visited: set[int] = set()
     stack: list[BaseException | None] = [exc]
     while stack:
@@ -926,15 +894,13 @@ _REPR.maxdict = 100
 
 
 def _looser_repr(base: reprlib.Repr) -> reprlib.Repr:
-    """``base`` with every numeric cap one notch looser, for detecting a cut.
-
-    Derived by walking ``base``'s own attributes rather than from a list of
-    caps somebody has to remember: a cap that arrived with a newer ``reprlib``
-    (``maxdeque``, ``maxarray``, …) would otherwise leave the truncation flag
-    blind to exactly the value shape it was added for. Every cap stays A CAP,
-    so one detector render is bounded by cap+1 characters/items/levels and can
-    never expand a huge value.
-    """
+    """``base`` with every numeric cap one notch looser, for detecting a cut."""
+    # Derived by walking ``base``'s own attributes rather than from a list of
+    # caps somebody has to remember: a cap that arrived with a newer ``reprlib``
+    # (``maxdeque``, ``maxarray``, …) would otherwise leave the truncation flag
+    # blind to exactly the value shape it was added for. Every cap stays A CAP,
+    # so one detector render is bounded by cap+1 characters/items/levels and can
+    # never expand a huge value.
     looser = reprlib.Repr()
     for attribute in dir(base):
         limit = getattr(base, attribute, None)
@@ -1099,18 +1065,16 @@ def _try_shrink_image_for_ipc(
     max_edge_hint: int | None = None,
     default_edge: int | None = None,
 ) -> tuple[bytes | None, bool]:
-    """Lazily downscale/re-encode an oversized (>3 MiB) image using Pillow.
-
-    Returns ``(shrunk_bytes_or_none, pil_available)`` so ``show_image()`` can
-    strictly gate its ``{"path": ...}`` parent-decode fallback on Pillow being
-    absent (``pil_available is False``), rather than swallowing corrupt-image
-    decode errors or IPC budget exhaustion in Pillow-equipped workers.
-
-    Only called when a valid source exceeds ``target_bytes`` (never on the
-    normal ``<= 3 MiB`` path), so workers that never send oversized images pay
-    zero Pillow import cost and preserve original bytes verbatim for parent
-    ``source_sha256`` hashing.
-    """
+    """Lazily downscale/re-encode an oversized (>3 MiB) image using Pillow."""
+    # Returns ``(shrunk_bytes_or_none, pil_available)`` so ``show_image()`` can
+    # strictly gate its ``{"path": ...}`` parent-decode fallback on Pillow being
+    # absent (``pil_available is False``), rather than swallowing corrupt-image
+    # decode errors or IPC budget exhaustion in Pillow-equipped workers.
+    #
+    # Only called when a valid source exceeds ``target_bytes`` (never on the
+    # normal ``<= 3 MiB`` path), so workers that never send oversized images pay
+    # zero Pillow import cost and preserve original bytes verbatim for parent
+    # ``source_sha256`` hashing.
     try:
         from PIL import Image, ImageOps
     except ImportError:
@@ -1211,14 +1175,12 @@ def _shrink_image_for_ipc(
 
 
 def _capture_image_bytes(source: Any, *, target_max_edge: int | None = None) -> bytes:
-    """Capture raw image bytes from ``source`` immediately at call time.
-
-    Reading files, snapshotting buffers, and encoding PIL/matplotlib objects
-    inside ``show_image()`` ensures temporary files deleted or objects mutated
-    before cell exit still deliver intact images to the parent. For duck-typed
-    ``PIL.Image.Image`` inputs, pre-shrinks oversized canvases before PNG
-    encoding so high-DPI renders never trip ``IMAGE_SOURCE_MAX_BYTES`` (16 MiB).
-    """
+    """Capture raw image bytes from ``source`` immediately at call time."""
+    # Reading files, snapshotting buffers, and encoding PIL/matplotlib objects
+    # inside ``show_image()`` ensures temporary files deleted or objects mutated
+    # before cell exit still deliver intact images to the parent. For duck-typed
+    # ``PIL.Image.Image`` inputs, pre-shrinks oversized canvases before PNG
+    # encoding so high-DPI renders never trip ``IMAGE_SOURCE_MAX_BYTES`` (16 MiB).
     if isinstance(source, (str, os.PathLike)):
         path = os.fspath(source)
         path_label = os.fsdecode(path)
@@ -1381,12 +1343,10 @@ def _capture_image_bytes(source: Any, *, target_max_edge: int | None = None) -> 
 def _make_show_image(
     sink: _ImageSink, *, default_max_edge: int | None = None
 ) -> Callable[..., str]:
-    """Per-request ``show_image`` builtin queuing model-visible images in ``sink``.
-
-    Rebound on every request alongside ``display`` and ``tool`` so images from
-    cell N never leak into cell N+1 and stale aliases fail loudly once the cell
-    finishes.
-    """
+    """Per-request ``show_image`` builtin queuing model-visible images in ``sink``."""
+    # Rebound on every request alongside ``display`` and ``tool`` so images from
+    # cell N never leak into cell N+1 and stale aliases fail loudly once the cell
+    # finishes.
     clamped_default_edge = (
         max(_IMAGE_SHRINK_MIN_EDGE, min(default_max_edge, _IMAGE_SHRINK_MAX_EDGE))
         if isinstance(default_max_edge, int)
@@ -1542,26 +1502,24 @@ still gets the stdlib module, as usual.
 
 
 def _scrub_secrets(text: str) -> str:
-    """Strip values retrieved through ``local_operator.secrets`` out of ``text``.
-
-    The §6 sink for the eval surface. A cell that fetches a secret through the
-    library (design §5.3) holds real bytes in the worker; this is what keeps
-    them from riding stdout, stderr, a trailing expression, a ``display`` item
-    or a streaming frame into the model's transcript.
-
-    **Checked through ``sys.modules`` rather than imported.** This function is
-    on the path of EVERY cell in every kernel, and the secrets runtime pulls
-    SQLite and the AES binding behind it. A worker that never touched a secret
-    must not pay that import. The check is also exactly correct rather than
-    merely cheap: if the module was never imported, nothing obtained a value
-    through it, so there is provably nothing to scrub.
-
-    Failure here is swallowed on purpose — but it FAILS CLOSED. A scrubber that
-    raised would surface as a broken cell, and a scrubber that silently
-    returned the input would publish the secret. So an unexpected failure drops
-    the text entirely and says why, because losing output is recoverable (re-run
-    the cell) and leaking a credential is not.
-    """
+    """Strip values retrieved through ``local_operator.secrets`` out of ``text``."""
+    # The §6 sink for the eval surface. A cell that fetches a secret through the
+    # library (design §5.3) holds real bytes in the worker; this is what keeps
+    # them from riding stdout, stderr, a trailing expression, a ``display`` item
+    # or a streaming frame into the model's transcript.
+    #
+    # **Checked through ``sys.modules`` rather than imported.** This function is
+    # on the path of EVERY cell in every kernel, and the secrets runtime pulls
+    # SQLite and the AES binding behind it. A worker that never touched a secret
+    # must not pay that import. The check is also exactly correct rather than
+    # merely cheap: if the module was never imported, nothing obtained a value
+    # through it, so there is provably nothing to scrub.
+    #
+    # Failure here is swallowed on purpose — but it FAILS CLOSED. A scrubber that
+    # raised would surface as a broken cell, and a scrubber that silently
+    # returned the input would publish the secret. So an unexpected failure drops
+    # the text entirely and says why, because losing output is recoverable (re-run
+    # the cell) and leaking a credential is not.
     if not text:
         return text
     runtime = sys.modules.get("local_operator.secrets.runtime")
@@ -1591,24 +1549,22 @@ def _scrub_secrets(text: str) -> str:
 
 
 def _safe_repr(value: Any, *, renderer: reprlib.Repr | None = None) -> str:
-    """``repr(value)`` that cannot raise, with retrieved secrets scrubbed.
-
-    A user-defined ``__repr__`` is arbitrary code; one that raises would turn
-    a successful computation into a lost result, so the failure is reported
-    in-band instead.
-
-    The scrub covers the case :class:`~local_operator.secrets.runtime.\
-SecretValue`'s own ``__repr__`` cannot: a secret nested inside a container,
-    whose repr is built by the CONTAINER (``[token]`` renders through
-    ``list.__repr__``, which calls ``repr`` on the element — that one is
-    covered — but ``"".join`` or an f-string inside a user ``__repr__`` is
-    not). Scrubbing the finished string catches every route at one point.
-
-    ``renderer`` exists for the code-memory walk's truncation detector, which
-    renders the SAME value a second time with looser caps and compares: it has
-    to go through this function (rather than calling ``repr`` itself) or the
-    scrub would make an unscrubbed detector render look like a shortening.
-    """
+    """``repr(value)`` that cannot raise, with retrieved secrets scrubbed."""
+    # A user-defined ``__repr__`` is arbitrary code; one that raises would turn
+    # a successful computation into a lost result, so the failure is reported
+    # in-band instead.
+    #
+    # The scrub covers the case :class:`~local_operator.secrets.runtime.SecretValue`'s own
+    # ``__repr__`` cannot: a secret nested inside a container,
+    # whose repr is built by the CONTAINER (``[token]`` renders through
+    # ``list.__repr__``, which calls ``repr`` on the element — that one is
+    # covered — but ``"".join`` or an f-string inside a user ``__repr__`` is
+    # not). Scrubbing the finished string catches every route at one point.
+    #
+    # ``renderer`` exists for the code-memory walk's truncation detector, which
+    # renders the SAME value a second time with looser caps and compares: it has
+    # to go through this function (rather than calling ``repr`` itself) or the
+    # scrub would make an unscrubbed detector render look like a shortening.
     try:
         rendered = (renderer or _REPR).repr(value)
     except BaseException as exc:  # noqa: BLE001 — user code, any failure is data
@@ -1617,13 +1573,12 @@ SecretValue`'s own ``__repr__`` cannot: a secret nested inside a container,
 
 
 def _make_display(sink: _DisplaySink) -> Callable[..., None]:
-    """The per-request ``display`` builtin, appending formatted values to
-    ``sink``.
-
-    Rebound on every request so the sink is per-call: a value displayed in
-    call N must not reappear in call N+1's response, the same way stdout from
-    call N does not.
-    """
+    """The per-request ``display`` builtin, appending formatted values to"""
+    # ``sink``.
+    #
+    # Rebound on every request so the sink is per-call: a value displayed in
+    # call N must not reappear in call N+1's response, the same way stdout from
+    # call N does not.
 
     def display(value: Any, *more: Any) -> None:
         sink.add(_safe_repr(value))
@@ -1634,15 +1589,13 @@ def _make_display(sink: _DisplaySink) -> Callable[..., None]:
 
 
 def _split_trailing_expression(code: str) -> tuple[ast.Module, ast.Expression | None]:
-    """``(module_of_all_but_last, expression_of_last | None)``.
-
-    Compiling the whole source would make ``x = 1`` evaluate to ``None`` even
-    when the model clearly means the notebook-repl contract, and ``eval``-ing
-    the whole source would reject statements outright. Splitting the parsed
-    tree keeps both: statements run via ``exec``, and a trailing expression is
-    returned via ``eval``. A re-``compile`` of already-located AST nodes needs
-    no ``fix_missing_locations`` — parsing attached the locations.
-    """
+    """``(module_of_all_but_last, expression_of_last | None)``."""
+    # Compiling the whole source would make ``x = 1`` evaluate to ``None`` even
+    # when the model clearly means the notebook-repl contract, and ``eval``-ing
+    # the whole source would reject statements outright. Splitting the parsed
+    # tree keeps both: statements run via ``exec``, and a trailing expression is
+    # returned via ``eval``. A re-``compile`` of already-located AST nodes needs
+    # no ``fix_missing_locations`` — parsing attached the locations.
     tree = ast.parse(code, filename=_FILENAME, mode="exec")
     if not tree.body or not isinstance(tree.body[-1], ast.Expr):
         return tree, None
@@ -1659,11 +1612,9 @@ _WORKER_ASYNC_LOOP: asyncio.AbstractEventLoop | None = None
 
 
 def _run_worker_coro(coro: Any) -> Any:
-    """Drive a top-level ``await`` cell coroutine on a lazy persistent loop.
-
-    The loop is created ONLY when a cell compiles with ``CO_COROUTINE`` so pure
-    sync cells pay 0 ms overhead and can call ``asyncio.run(...)`` unimpeded.
-    """
+    """Drive a top-level ``await`` cell coroutine on a lazy persistent loop."""
+    # The loop is created ONLY when a cell compiles with ``CO_COROUTINE`` so pure
+    # sync cells pay 0 ms overhead and can call ``asyncio.run(...)`` unimpeded.
     global _WORKER_ASYNC_LOOP
     try:
         if _WORKER_ASYNC_LOOP is None or _WORKER_ASYNC_LOOP.is_closed():
@@ -1710,13 +1661,11 @@ def _system_python_has_module(top_pkg: str) -> bool:
 
 
 def _strip_internal_frames(tb: Any) -> Any:
-    """Drop leading internal ``eval_worker.py`` frames from a traceback chain.
-
-    Advances past leading ``eval_worker.py`` wrapper frames (and, when invoked
-    from an outer caller such as a test harness, advances straight to the
-    ``<eval>`` user frame if an ``eval_worker.py`` frame directly precedes it).
-    Always keeps at least the innermost frame so tracebacks are never empty.
-    """
+    """Drop leading internal ``eval_worker.py`` frames from a traceback chain."""
+    # Advances past leading ``eval_worker.py`` wrapper frames (and, when invoked
+    # from an outer caller such as a test harness, advances straight to the
+    # ``<eval>`` user frame if an ``eval_worker.py`` frame directly precedes it).
+    # Always keeps at least the innermost frame so tracebacks are never empty.
     while tb is not None and tb.tb_next is not None:
         frame_file = tb.tb_frame.f_code.co_filename
         if frame_file and os.path.realpath(frame_file) == _WORKER_REALPATH:
@@ -1740,14 +1689,12 @@ def _strip_internal_frames(tb: Any) -> Any:
 
 
 def _format_error(exc: BaseException) -> str:
-    """One error string per failure kind.
-
-    Compile errors get exception-only formatting: a traceback whose only
-    frame is the worker's own ``exec`` adds noise, not information, and the
-    model can fix a syntax error from the message alone. Runtime failures
-    keep the traceback — stripping leading ``eval_worker.py`` wrapper frames so
-    the frames name the user's own lines directly.
-    """
+    """One error string per failure kind."""
+    # Compile errors get exception-only formatting: a traceback whose only
+    # frame is the worker's own ``exec`` adds noise, not information, and the
+    # model can fix a syntax error from the message alone. Runtime failures
+    # keep the traceback — stripping leading ``eval_worker.py`` wrapper frames so
+    # the frames name the user's own lines directly.
     if isinstance(exc, SyntaxError):
         return "".join(traceback.format_exception_only(type(exc), exc)).strip()
     # Redact embedded subprocess argv BEFORE the traceback is rendered: the
@@ -1771,17 +1718,15 @@ def _format_error(exc: BaseException) -> str:
 
 
 def _execute(namespace: dict[str, Any], code: str) -> str | None:
-    """Run ``code`` in ``namespace``; return the trailing expression's repr.
-
-    Supports top-level ``await`` via ``ast.PyCF_ALLOW_TOP_LEVEL_AWAIT`` on a
-    lazily created worker-scoped event loop (zero overhead on pure sync cells).
-
-    ``BaseException`` is deliberate: user code calling ``sys.exit()`` or
-    raising ``KeyboardInterrupt`` is a reportable error, not a reason to tear
-    down a session whose earlier state is still valuable. (Fatal signals and
-    ``os._exit`` cannot be caught here at all — that is the tool's crash
-    path, and it says so honestly.)
-    """
+    """Run ``code`` in ``namespace``; return the trailing expression's repr."""
+    # Supports top-level ``await`` via ``ast.PyCF_ALLOW_TOP_LEVEL_AWAIT`` on a
+    # lazily created worker-scoped event loop (zero overhead on pure sync cells).
+    #
+    # ``BaseException`` is deliberate: user code calling ``sys.exit()`` or
+    # raising ``KeyboardInterrupt`` is a reportable error, not a reason to tear
+    # down a session whose earlier state is still valuable. (Fatal signals and
+    # ``os._exit`` cannot be caught here at all — that is the tool's crash
+    # path, and it says so honestly.)
     head, trailing = _split_trailing_expression(code)
     head_code = compile(head, _FILENAME, "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
     if head_code.co_flags & inspect.CO_COROUTINE:
@@ -1804,18 +1749,16 @@ def _execute(namespace: dict[str, Any], code: str) -> str | None:
 
 
 def _ledger_values() -> tuple[str, ...]:
-    """Values retrieved through ``local_operator.secrets``, for a stream masker.
-
-    Empty when that module was never imported — the same ``sys.modules`` check
-    :func:`_scrub_secrets` makes, and exactly correct for the same reason: nothing
-    obtained a value through a module that was never loaded, so there is provably
-    nothing to hold back.
-
-    Raises when the module IS loaded and its ledger cannot be read. That is
-    deliberate and the caller must treat it as a fault: an empty list here would
-    mean "no values to mask", which is the one reading that publishes a secret
-    the session is holding.
-    """
+    """Values retrieved through ``local_operator.secrets``, for a stream masker."""
+    # Empty when that module was never imported — the same ``sys.modules`` check
+    # :func:`_scrub_secrets` makes, and exactly correct for the same reason: nothing
+    # obtained a value through a module that was never loaded, so there is provably
+    # nothing to hold back.
+    #
+    # Raises when the module IS loaded and its ledger cannot be read. That is
+    # deliberate and the caller must treat it as a fault: an empty list here would
+    # mean "no values to mask", which is the one reading that publishes a secret
+    # the session is holding.
     runtime = sys.modules.get("local_operator.secrets.runtime")
     if runtime is None:
         return ()
@@ -1902,19 +1845,17 @@ class _StreamingTextIO(_CappedTextIO):
         return written
 
     def _mask(self, value: str) -> str:
-        """The text this write may contribute to a frame, masker applied.
-
-        Refresh-then-push, in that order and per write: a cell may retrieve a
-        value BETWEEN two writes (``t = secrets["T"]`` then ``print(t)``), so a
-        value set read once when the sink was built would be blind to the very
-        value the masker exists to catch. The read is behind the same
-        ``sys.modules`` deferral ``_scrub_secrets`` uses, so a worker that never
-        touched a secret pays nothing here.
-
-        A ledger that cannot be read withholding the frame is the FAIL-CLOSED
-        direction: losing a progress frame costs the live view, publishing one
-        would cost a credential.
-        """
+        """The text this write may contribute to a frame, masker applied."""
+        # Refresh-then-push, in that order and per write: a cell may retrieve a
+        # value BETWEEN two writes (``t = secrets["T"]`` then ``print(t)``), so a
+        # value set read once when the sink was built would be blind to the very
+        # value the masker exists to catch. The read is behind the same
+        # ``sys.modules`` deferral ``_scrub_secrets`` uses, so a worker that never
+        # touched a secret pays nothing here.
+        #
+        # A ledger that cannot be read withholding the frame is the FAIL-CLOSED
+        # direction: losing a progress frame costs the live view, publishing one
+        # would cost a credential.
         if self._withheld:
             return ""
         try:
@@ -2119,13 +2060,11 @@ def _refuse(request_id: Any, code: str, message: str = "") -> dict[str, Any]:
 
 
 def _variable_entry(name: str, item: Any, rendered: str, truncated: bool) -> dict[str, Any]:
-    """One listed/echoed variable, in the shape the desktop route renders.
-
-    ``editable`` comes from the SAME table the write path coerces with, so "the
-    panel offers an edit" and "the write path accepts it" cannot drift. Both
-    sides read ``VARIABLE_TYPES`` and neither re-derives it from the value's
-    type name.
-    """
+    """One listed/echoed variable, in the shape the desktop route renders."""
+    # ``editable`` comes from the SAME table the write path coerces with, so "the
+    # panel offers an edit" and "the write path accepts it" cannot drift. Both
+    # sides read ``VARIABLE_TYPES`` and neither re-derives it from the value's
+    # type name.
     type_name = type(item).__name__
     return {
         "key": name,
@@ -2143,26 +2082,24 @@ def _variable_entry(name: str, item: Any, rendered: str, truncated: bool) -> dic
 
 
 def _render_value(item: Any) -> tuple[str, bool]:
-    """``(rendered, truncated)`` for one value, through the shared repr sink.
-
-    ``_safe_repr`` is the SAME renderer a cell's trailing expression uses, which
-    is what makes the secret policy one policy rather than two: it applies
-    ``_REPR``'s caps and then ``_scrub_secrets``, so a value retrieved through
-    ``secrets["NAME"]`` is already scrubbed by the time it returns. The extra
-    4096-char cap here is the wire contract the parent validates against — a
-    longer value is reported as truncated rather than silently shortened.
-
-    ``truncated`` means THE RENDER LOST SOMETHING, which is not the same as
-    "longer than the hard cap": ``reprlib``'s own caps fire at or before it
-    (``maxstring`` is the same 4096, ``maxlist``/``maxdict`` are 100 items), so
-    a 4096-character string the write path ACCEPTED used to read back cut, with
-    an embedded ``...`` and the flag clear — the panel could not tell a whole
-    value from a shortened one, which is the one thing this flag is for. The
-    detector render runs only when the fill value is present at all (ints, most
-    strings and every uncut container never pay for it) and is capped one notch
-    looser, so the comparison is exact rather than a guess about which shapes
-    ``reprlib`` shortens.
-    """
+    """``(rendered, truncated)`` for one value, through the shared repr sink."""
+    # ``_safe_repr`` is the SAME renderer a cell's trailing expression uses, which
+    # is what makes the secret policy one policy rather than two: it applies
+    # ``_REPR``'s caps and then ``_scrub_secrets``, so a value retrieved through
+    # ``secrets["NAME"]`` is already scrubbed by the time it returns. The extra
+    # 4096-char cap here is the wire contract the parent validates against — a
+    # longer value is reported as truncated rather than silently shortened.
+    #
+    # ``truncated`` means THE RENDER LOST SOMETHING, which is not the same as
+    # "longer than the hard cap": ``reprlib``'s own caps fire at or before it
+    # (``maxstring`` is the same 4096, ``maxlist``/``maxdict`` are 100 items), so
+    # a 4096-character string the write path ACCEPTED used to read back cut, with
+    # an embedded ``...`` and the flag clear — the panel could not tell a whole
+    # value from a shortened one, which is the one thing this flag is for. The
+    # detector render runs only when the fill value is present at all (ints, most
+    # strings and every uncut container never pay for it) and is capped one notch
+    # looser, so the comparison is exact rather than a guess about which shapes
+    # ``reprlib`` shortens.
     rendered = _safe_repr(item)
     if len(rendered) > MAX_VALUE_CHARS:
         return rendered[:MAX_VALUE_CHARS], True
@@ -2172,20 +2109,18 @@ def _render_value(item: Any) -> tuple[str, bool]:
 
 
 def _listable(name: Any, item: Any) -> bool:
-    """Whether ``name``/``item`` is user memory rather than kernel furniture.
-
-    Non-``str`` keys are unreachable through the protocol but ARE reachable
-    through a cell (``globals()[42] = x``), and they must not be listed: the
-    route addresses a variable by a path segment, so an entry it cannot address
-    would be an entry the user can never edit or delete.
-
-    A module is excluded because an ``import`` is not memory the user made — a
-    session that imported twenty packages would otherwise open the panel onto
-    twenty rows of ``<module …>``. Everything else is INCLUDED, functions and
-    classes and DataFrames alike: a session full of helpers is exactly the code
-    memory the panel exists to show, and hiding it would read "Nothing stored
-    yet" over a namespace full of the user's own work.
-    """
+    """Whether ``name``/``item`` is user memory rather than kernel furniture."""
+    # Non-``str`` keys are unreachable through the protocol but ARE reachable
+    # through a cell (``globals()[42] = x``), and they must not be listed: the
+    # route addresses a variable by a path segment, so an entry it cannot address
+    # would be an entry the user can never edit or delete.
+    #
+    # A module is excluded because an ``import`` is not memory the user made — a
+    # session that imported twenty packages would otherwise open the panel onto
+    # twenty rows of ``<module …>``. Everything else is INCLUDED, functions and
+    # classes and DataFrames alike: a session full of helpers is exactly the code
+    # memory the panel exists to show, and hiding it would read "Nothing stored
+    # yet" over a namespace full of the user's own work.
     return (
         isinstance(name, str)
         and not is_reserved_name(name)
@@ -2194,16 +2129,14 @@ def _listable(name: Any, item: Any) -> bool:
 
 
 def _namespace_changed(namespace: dict[str, Any], snapshot: list[tuple[Any, Any]]) -> bool:
-    """Whether ``namespace`` was mutated while it was being walked.
-
-    A namespace mutated mid-walk is reported as retryable rather than answered: a
-    background thread the cell started (or a ``__repr__`` that writes to its own
-    globals) can change entries between two ``repr`` calls, and a half-old,
-    half-new listing is a snapshot that never existed. Identity comparison per
-    key catches a rebinding; the length check catches an insertion or removal.
-    In-place mutation of a container the same key still refers to is NOT caught by
-    either, which is the honest limit of a walk over a live dict.
-    """
+    """Whether ``namespace`` was mutated while it was being walked."""
+    # A namespace mutated mid-walk is reported as retryable rather than answered: a
+    # background thread the cell started (or a ``__repr__`` that writes to its own
+    # globals) can change entries between two ``repr`` calls, and a half-old,
+    # half-new listing is a snapshot that never existed. Identity comparison per
+    # key catches a rebinding; the length check catches an insertion or removal.
+    # In-place mutation of a container the same key still refers to is NOT caught by
+    # either, which is the honest limit of a walk over a live dict.
     try:
         if len(namespace) != len(snapshot):
             return True
@@ -2213,15 +2146,13 @@ def _namespace_changed(namespace: dict[str, Any], snapshot: list[tuple[Any, Any]
 
 
 def _variables_response(namespace: dict[str, Any], request: dict[str, Any]) -> dict[str, Any]:
-    """Answer one ``variables`` request: list, set, update or delete.
-
-    The three write verbs are separate ACTIONS rather than one ``set`` with a
-    mode field because the worker is the only side that can see the namespace:
-    "create over an existing key" and "update a missing key" are refusals the
-    route must answer (409 ``already_exists`` / 404 ``not_found``), and deciding
-    them in the parent would mean a second round trip that also loses the race
-    against a cell still running.
-    """
+    """Answer one ``variables`` request: list, set, update or delete."""
+    # The three write verbs are separate ACTIONS rather than one ``set`` with a
+    # mode field because the worker is the only side that can see the namespace:
+    # "create over an existing key" and "update a missing key" are refusals the
+    # route must answer (409 ``already_exists`` / 404 ``not_found``), and deciding
+    # them in the parent would mean a second round trip that also loses the race
+    # against a cell still running.
     request_id = request.get("id", "")
     action = str(request.get("action", ""))
     key = request.get("key", "")
@@ -2360,12 +2291,10 @@ def _parse_major_minor(raw: str) -> tuple[int, int] | None:
 
 
 def _pyvenv_cfg_major_minor(venv_dir: str) -> tuple[int, int] | None:
-    """Return ``(major, minor)`` from ``<venv_dir>/pyvenv.cfg`` when present.
-
-    Checks ``version`` (stdlib ``venv``) and ``version_info`` (``uv`` /
-    ``virtualenv``). Returns ``None`` when ``pyvenv.cfg`` is absent or
-    unparseable so bare directory fixtures still resolve.
-    """
+    """Return ``(major, minor)`` from ``<venv_dir>/pyvenv.cfg`` when present."""
+    # Checks ``version`` (stdlib ``venv``) and ``version_info`` (``uv`` /
+    # ``virtualenv``). Returns ``None`` when ``pyvenv.cfg`` is absent or
+    # unparseable so bare directory fixtures still resolve.
     cfg_path = os.path.join(venv_dir, "pyvenv.cfg")
     try:
         if not os.path.isfile(cfg_path):
@@ -2409,15 +2338,13 @@ def _debian_python3_abi_matches(
     *,
     system_python3: str = _SYSTEM_PYTHON3_PATH,
 ) -> bool:
-    """Return True iff Debian/Ubuntu's ``system_python3`` resolves to ``py_xy``.
-
-    Debian/Ubuntu's unversioned ``/usr/lib/python3/dist-packages`` holds
-    packages built for the distro's default ``python3`` ABI (e.g.
-    ``python3.10`` on Ubuntu 22.04). Appending it to a newer interpreter
-    (e.g. Python 3.12) exposes mismatched C-extension packages
-    (``numpy/__init__.py`` without ``.cpython-312-*.so``), producing
-    ``ModuleNotFoundError: No module named 'numpy.core._multiarray_umath'``.
-    """
+    """Return True iff Debian/Ubuntu's ``system_python3`` resolves to ``py_xy``."""
+    # Debian/Ubuntu's unversioned ``/usr/lib/python3/dist-packages`` holds
+    # packages built for the distro's default ``python3`` ABI (e.g.
+    # ``python3.10`` on Ubuntu 22.04). Appending it to a newer interpreter
+    # (e.g. Python 3.12) exposes mismatched C-extension packages
+    # (``numpy/__init__.py`` without ``.cpython-312-*.so``), producing
+    # ``ModuleNotFoundError: No module named 'numpy.core._multiarray_umath'``.
     if not system_python3:
         return False
     try:
@@ -2442,19 +2369,17 @@ def _discover_extra_site_packages(
     system_python3: str = _SYSTEM_PYTHON3_PATH,
     debian_dist_packages: str = _DEBIAN_PYTHON3_DIST_PACKAGES,
 ) -> list[str]:
-    """Discover existing workspace/host ``site-packages`` matching this Python X.Y ABI.
-
-    Returns deduplicated existing directories not already present in
-    ``existing_sys_path``, strictly ordered for tail-appending to ``sys.path``
-    so ``lop``'s own stdlib, protocol, and venv packages always win precedence:
-
-    1. Active ``VIRTUAL_ENV`` (when different from ``sys.prefix``).
-    2. Workspace venv (``<cwd>/.venv`` and ``<cwd>/venv``, when different from ``sys.prefix``).
-    3. Host user & system ``pythonX.Y`` site/dist-packages (plus Debian/Ubuntu's
-       unversioned ``/usr/lib/python3/dist-packages`` ONLY when
-       ``/usr/bin/python3`` resolves to ``pythonX.Y``) when running inside a
-       virtualenv (``sys.prefix != sys.base_prefix``).
-    """
+    """Discover existing workspace/host ``site-packages`` matching this Python X.Y ABI."""
+    # Returns deduplicated existing directories not already present in
+    # ``existing_sys_path``, strictly ordered for tail-appending to ``sys.path``
+    # so ``lop``'s own stdlib, protocol, and venv packages always win precedence:
+    #
+    # 1. Active ``VIRTUAL_ENV`` (when different from ``sys.prefix``).
+    # 2. Workspace venv (``<cwd>/.venv`` and ``<cwd>/venv``, when different from ``sys.prefix``).
+    # 3. Host user & system ``pythonX.Y`` site/dist-packages (plus Debian/Ubuntu's
+    # unversioned ``/usr/lib/python3/dist-packages`` ONLY when
+    # ``/usr/bin/python3`` resolves to ``pythonX.Y``) when running inside a
+    # virtualenv (``sys.prefix != sys.base_prefix``).
     env = os.environ if environ is None else environ
     if str(env.get(_DISABLE_EXTRA_SITE_PACKAGES_ENV, "")).strip().lower() in {
         "1",
@@ -2555,14 +2480,12 @@ def _discover_extra_site_packages(
 
 
 def _enable_extra_site_packages() -> None:
-    """Append discovered workspace/host ``site-packages`` to the tail of ``sys.path``.
-
-    Called ONCE during kernel startup AFTER all ``local_operator`` protocol
-    imports have completed and ``_enable_cwd_imports()`` has run. Tail-appending
-    guarantees ``lop``'s own stdlib, protocol, and venv packages always win
-    precedence and can never be shadowed, while letting user ``eval`` cells
-    import packages installed in a workspace ``.venv`` or the host system Python.
-    """
+    """Append discovered workspace/host ``site-packages`` to the tail of ``sys.path``."""
+    # Called ONCE during kernel startup AFTER all ``local_operator`` protocol
+    # imports have completed and ``_enable_cwd_imports()`` has run. Tail-appending
+    # guarantees ``lop``'s own stdlib, protocol, and venv packages always win
+    # precedence and can never be shadowed, while letting user ``eval`` cells
+    # import packages installed in a workspace ``.venv`` or the host system Python.
     try:
         extras = _discover_extra_site_packages()
     except Exception:  # noqa: BLE001 — discovery must never break kernel startup
@@ -2573,37 +2496,33 @@ def _enable_extra_site_packages() -> None:
 
 
 def _enable_cwd_imports() -> None:
-    """Put the worker's cwd back on ``sys.path`` for USER code.
-
-    The parent launches this worker with ``-P`` (see
-    :mod:`local_operator.interpreter`) so that the harness modules imported
-    during startup resolve to the INSTALLED distribution rather than to a
-    checkout of this project that merely happens to be the session's working
-    directory. That flag also suppresses the implicit cwd entry that ordinary
-    Python gives a script, which user code legitimately relies on: a cell doing
-    ``import my_module`` beside the session's cwd must keep working, and
-    without this it fails with ``ModuleNotFoundError``.
-
-    Called AFTER this module's own imports have already bound — the ordering is
-    the whole point, and reversing it would reintroduce the defect ``-P`` is
-    here to fix. Appended, never inserted at position 0: user code gets its
-    workspace, but a stray module in the cwd still cannot shadow a stdlib or
-    harness import that the protocol itself depends on.
-    """
+    """Put the worker's cwd back on ``sys.path`` for USER code."""
+    # The parent launches this worker with ``-P`` (see
+    # :mod:`local_operator.interpreter`) so that the harness modules imported
+    # during startup resolve to the INSTALLED distribution rather than to a
+    # checkout of this project that merely happens to be the session's working
+    # directory. That flag also suppresses the implicit cwd entry that ordinary
+    # Python gives a script, which user code legitimately relies on: a cell doing
+    # ``import my_module`` beside the session's cwd must keep working, and
+    # without this it fails with ``ModuleNotFoundError``.
+    #
+    # Called AFTER this module's own imports have already bound — the ordering is
+    # the whole point, and reversing it would reintroduce the defect ``-P`` is
+    # here to fix. Appended, never inserted at position 0: user code gets its
+    # workspace, but a stray module in the cwd still cannot shadow a stdlib or
+    # harness import that the protocol itself depends on.
     cwd = os.getcwd()
     if cwd and cwd not in sys.path:
         sys.path.append(cwd)
 
 
 def _register_session_creds_in_ledger(raw: dict[str, Any]) -> None:
-    """Eagerly register every non-empty session credential in ``runtime._LEDGER``.
-
-    ``local_operator.secrets.runtime`` is stdlib + ``redaction_shapes`` only
-    (no SQLite/AES import, and ``_install_scrub_channel`` already loads it on
-    spawn). Eager registration ensures ``StreamMasker``, ``_scrub_secrets``,
-    ``_SCRUB_FD``, and ``_variables_list`` protect all session secrets BEFORE
-    any user cell bytecode runs (S-1 / S-6).
-    """
+    """Eagerly register every non-empty session credential in ``runtime._LEDGER``."""
+    # ``local_operator.secrets.runtime`` is stdlib + ``redaction_shapes`` only
+    # (no SQLite/AES import, and ``_install_scrub_channel`` already loads it on
+    # spawn). Eager registration ensures ``StreamMasker``, ``_scrub_secrets``,
+    # ``_SCRUB_FD``, and ``_variables_list`` protect all session secrets BEFORE
+    # any user cell bytecode runs (S-1 / S-6).
 
     values = [v for v in raw.values() if isinstance(v, str) and v]
     if not values:
@@ -2621,12 +2540,10 @@ def _is_missing_cryptography(exc: ModuleNotFoundError) -> bool:
 
 
 def _bridge_secret_op(op: str, name: str | None = None) -> dict[str, Any]:
-    """Execute one encrypted-store operation in parent ``eval.py`` over the JSON bridge.
-
-    Used ONLY when the worker runs under an external Python interpreter that
-    lacks ``cryptography``. Gated on ``_EXECUTION_THREAD`` so detached worker
-    threads can never consume frames off ``_PROTOCOL_IN``.
-    """
+    """Execute one encrypted-store operation in parent ``eval.py`` over the JSON bridge."""
+    # Used ONLY when the worker runs under an external Python interpreter that
+    # lacks ``cryptography``. Gated on ``_EXECUTION_THREAD`` so detached worker
+    # threads can never consume frames off ``_PROTOCOL_IN``.
     if threading.get_ident() != _EXECUTION_THREAD:
         raise RuntimeError("secrets bridge requires the eval execution thread.")
     with _BRIDGE_LOCK:
@@ -2900,12 +2817,10 @@ class _LandlockPathBeneathAttr(ctypes.Structure):
 def _apply_linux_landlock(
     ro_root: pathlib.Path, extra_write_roots: Sequence[pathlib.Path] = ()
 ) -> bool:
-    """Confine this Linux worker's writes strictly to ``ro_root`` via Landlock LSM.
-
-    Returns ``True`` iff kernel Landlock enforcement succeeded; otherwise
-    returns ``False`` cleanly so the worker falls back to Layer 3 (PEP 578
-    ``sys.addaudithook``).
-    """
+    """Confine this Linux worker's writes strictly to ``ro_root`` via Landlock LSM."""
+    # Returns ``True`` iff kernel Landlock enforcement succeeded; otherwise
+    # returns ``False`` cleanly so the worker falls back to Layer 3 (PEP 578
+    # ``sys.addaudithook``).
     if sys.platform != "linux":
         return False
     arch = platform.machine().lower()
@@ -3649,12 +3564,10 @@ class _RoPathConfinement:
 
 
 def _extract_safe_boot_lib_path(confinement: _RoPathConfinement, raw_value: str) -> str | None:
-    """Validate an ambient shared-library search path at ro-worker boot.
-
-    Returns the normalized ``os.pathsep``-joined path if at least one entry is
-    present and every non-empty entry is an absolute path strictly outside
-    ``RO_SCRATCH_DIR``; otherwise returns ``None``.
-    """
+    """Validate an ambient shared-library search path at ro-worker boot."""
+    # Returns the normalized ``os.pathsep``-joined path if at least one entry is
+    # present and every non-empty entry is an absolute path strictly outside
+    # ``RO_SCRATCH_DIR``; otherwise returns ``None``.
     if not raw_value:
         return None
     non_empty = [entry for entry in raw_value.split(os.pathsep) if entry]
@@ -5399,15 +5312,13 @@ def _install_readonly_python_wrappers(
     ro_root: pathlib.Path,
     extra_write_roots: Sequence[pathlib.Path] = (),
 ) -> None:
-    """Wrap Python stdlib surfaces whose PEP 578 audit events omit critical args.
-
-    Installed ONLY when ``kernel_enforced=False`` (``audithook_only`` fallback):
-    - ``os.open``: CPython's ``"open"`` audit event omits ``dir_fd``.
-    - ``os.mkfifo`` / ``os.mknod``: emit no PEP 578 audit event in CPython.
-    - ``sqlite3.connect`` / ``sqlite3.Connection``: audit event omits ``uri``,
-      and ``ATTACH DATABASE`` runs inside libsqlite3 without re-firing
-      ``sqlite3.connect``.
-    """
+    """Wrap Python stdlib surfaces whose PEP 578 audit events omit critical args."""
+    # Installed ONLY when ``kernel_enforced=False`` (``audithook_only`` fallback):
+    # - ``os.open``: CPython's ``"open"`` audit event omits ``dir_fd``.
+    # - ``os.mkfifo`` / ``os.mknod``: emit no PEP 578 audit event in CPython.
+    # - ``sqlite3.connect`` / ``sqlite3.Connection``: audit event omits ``uri``,
+    # and ``ATTACH DATABASE`` runs inside libsqlite3 without re-firing
+    # ``sqlite3.connect``.
     confinement = _RoPathConfinement(ro_root, extra_write_roots=extra_write_roots)
     ro_root_real = confinement.ro_root_real
     posix_mod = sys.modules.get("posix")
@@ -5659,12 +5570,10 @@ def _install_readonly_audit_hook(
 
 
 def _configure_readonly_sandbox() -> pathlib.Path | None:
-    """Configure Layers 1 & 3 when spawned in read-only eval mode.
-
-    Pops the sandbox control env vars immediately so user code never observes
-    or tampers with them, applies Linux Landlock LSM when available, and always
-    installs the PEP 578 audit hook right before the main stdin request loop.
-    """
+    """Configure Layers 1 & 3 when spawned in read-only eval mode."""
+    # Pops the sandbox control env vars immediately so user code never observes
+    # or tampers with them, applies Linux Landlock LSM when available, and always
+    # installs the PEP 578 audit hook right before the main stdin request loop.
     global _READONLY_SANDBOX_MODE, _READONLY_RUNTIME_DIR
     ro_root_raw = os.environ.pop(_READONLY_ROOT_ENV, None)
     ro_rt_raw = os.environ.pop(_READONLY_RT_DIR_ENV, None)
@@ -5745,13 +5654,11 @@ _RO_PREFLIGHT_EXTRA_EXTS: frozenset[str] = frozenset(
 
 
 def _make_ro_render_pages(ro_root: pathlib.Path) -> Callable[..., list[pathlib.Path]]:
-    """Build the pre-bound read-only document/slide/page renderer helper.
-
-    All temporary copies, LibreOffice profile/home/XDG state, intermediate PDFs,
-    and rasterized PNG pages stay strictly inside ``ro_root`` so read-only
-    Landlock/Seatbelt/audit-hook verification never mutates the workspace or
-    fails silently on a read-only ``HOME``.
-    """
+    """Build the pre-bound read-only document/slide/page renderer helper."""
+    # All temporary copies, LibreOffice profile/home/XDG state, intermediate PDFs,
+    # and rasterized PNG pages stay strictly inside ``ro_root`` so read-only
+    # Landlock/Seatbelt/audit-hook verification never mutates the workspace or
+    # fails silently on a read-only ``HOME``.
 
     def _page_sort_key(page_path: pathlib.Path) -> tuple[int, int, str]:
         nums = [int(n) for n in re.findall(r"\d+", page_path.stem)]
@@ -5999,9 +5906,9 @@ def _make_ro_render_pages(ro_root: pathlib.Path) -> Callable[..., list[pathlib.P
                         check=False,
                     )
                     fallback_rc = fallback_proc.returncode
-                    fallback_detail = (
-                        fallback_proc.stderr or fallback_proc.stdout or ""
-                    ).strip()[:300]
+                    fallback_detail = (fallback_proc.stderr or fallback_proc.stdout or "").strip()[
+                        :300
+                    ]
                     pdfs = (
                         [expected_pdf]
                         if expected_pdf.is_file() and expected_pdf.stat().st_size > 0

@@ -638,12 +638,10 @@ def _attr_by_local(elem: ET.Element, local: str) -> str | None:
 
 
 def _rel_id_attr(elem: ET.Element) -> str:
-    """Look up an OOXML relationship ``r:id`` attribute (never bare numeric ``id``).
-
-    Elements such as ``<p:sldId id="256" r:id="rId2"/>`` carry BOTH an
-    unqualified numeric ``id`` and a namespaced ``r:id``. Preferring the
-    relationships namespace prevents matching the numeric ``id`` by mistake.
-    """
+    """Look up an OOXML relationship ``r:id`` attribute (never bare numeric ``id``)."""
+    # Elements such as ``<p:sldId id="256" r:id="rId2"/>`` carry BOTH an
+    # unqualified numeric ``id`` and a namespaced ``r:id``. Preferring the
+    # relationships namespace prevents matching the numeric ``id`` by mistake.
     for key in _REL_ATTR_KEYS:
         val = elem.attrib.get(key)
         if val is not None:
@@ -3000,10 +2998,8 @@ def _check_pdf_integrity(path: Path, *, max_file_bytes: int) -> list[IntegrityFi
 
 
 def _check_markdown_audit_checklist(path_str: str, content: str) -> list[IntegrityFinding]:
-    """Flag unchecked ``- [ ]`` items ONLY when the same file uses ``- [p]``/``- [f]`` markers.
-
-    Ordinary ``[x]``/``[ ]`` roadmaps and TODO lists are NEVER flagged.
-    """
+    """Flag unchecked ``- [ ]`` items ONLY when the same file uses ``- [p]``/``- [f]`` markers."""
+    # Ordinary ``[x]``/``[ ]`` roadmaps and TODO lists are NEVER flagged.
     open_fence: str | None = None
     has_audit_marker = False
     unchecked: list[str] = []
@@ -3181,9 +3177,7 @@ def _count_mlt_unmuted_audio_tracks(root: ET.Element) -> int:
     return count
 
 
-_MLT_CLOCK_TIMECODE_RE = re.compile(
-    r"^(?:(?P<h>\d+):)?(?P<m>\d{1,2}):(?P<s>\d{1,2}(?:[.,]\d+)?)$"
-)
+_MLT_CLOCK_TIMECODE_RE = re.compile(r"^(?:(?P<h>\d+):)?(?P<m>\d{1,2}):(?P<s>\d{1,2}(?:[.,]\d+)?)$")
 _MLT_FRAME_INT_RE = re.compile(r"^-?\d+$")
 _MLT_SYNTHETIC_PRODUCER_IDS: frozenset[str] = frozenset({"black", "background", "bg"})
 
@@ -3713,15 +3707,13 @@ def _scratch_match_kind(
     targets_with_same_ext: int,
     scratchpad_root: Path | None = None,
 ) -> Literal["none", "bare_name", "explicit_repair"]:
-    """Classify how ``scratch_file`` corresponds to ``target_file``.
-
-    Separating explicit repair/final markers from bare identical filenames lets
-    :func:`check_uncommitted_scratchpad_deliverables` ignore intermediate
-    scratch copies written alongside an already-updated workspace deliverable
-    while still catching genuinely stranded repairs (including bare-named
-    files placed inside repair-named subdirectories such as ``restored/``,
-    ``fixed/``, ``repaired/``, or ``final/`` under ``scratchpad_root``).
-    """
+    """Classify how ``scratch_file`` corresponds to ``target_file``."""
+    # Separating explicit repair/final markers from bare identical filenames lets
+    # :func:`check_uncommitted_scratchpad_deliverables` ignore intermediate
+    # scratch copies written alongside an already-updated workspace deliverable
+    # while still catching genuinely stranded repairs (including bare-named
+    # files placed inside repair-named subdirectories such as ``restored/``,
+    # ``fixed/``, ``repaired/``, or ``final/`` under ``scratchpad_root``).
     s_ext = scratch_file.suffix.lower()
     t_ext = target_file.suffix.lower()
     if not s_ext or s_ext != t_ext or s_ext not in _DELIVERABLE_EXTENSIONS:
@@ -4036,9 +4028,7 @@ def check_uncommitted_scratchpad_deliverables(
 # ---------------------------------------------------------------------------
 
 
-_OOXML_MEDIA_ARCHIVE_EXTS: frozenset[str] = frozenset(
-    {".pptx", ".xlsx", ".xlsm", ".docx"}
-)
+_OOXML_MEDIA_ARCHIVE_EXTS: frozenset[str] = frozenset({".pptx", ".xlsx", ".xlsm", ".docx"})
 _ODF_MEDIA_ARCHIVE_EXTS: frozenset[str] = frozenset({".odp", ".ods", ".odt"})
 _OOXML_MEDIA_PREFIXES: tuple[str, ...] = ("ppt/media/", "xl/media/", "word/media/")
 _ODF_MEDIA_PREFIXES: tuple[str, ...] = ("pictures/", "media/")
@@ -4084,9 +4074,7 @@ def check_archive_media_refs(
             member_map = _validate_zip_archive(zf)
             budget = XmlReadBudget()
             if suffix in _OOXML_MEDIA_ARCHIVE_EXTS:
-                rels_members = sorted(
-                    n for n in member_map if n.lower().endswith(".rels")
-                )
+                rels_members = sorted(n for n in member_map if n.lower().endswith(".rels"))
                 for rels_name in rels_members:
                     source_member = _source_member_from_rels_path(rels_name)
                     raw = safe_read_zip_member(zf, member_map[rels_name], budget=budget)
@@ -4102,7 +4090,8 @@ def check_archive_media_refs(
                             ("http://", "https://", "mailto:", "data:", "#")
                         ):
                             continue
-                        resolved = resolve_ooxml_target(source_member, raw_target)
+                        unquoted_target = urllib.parse.unquote(raw_target)
+                        resolved = resolve_ooxml_target(source_member, unquoted_target)
                         resolved_low = resolved.lower()
                         is_media = resolved_low.startswith(
                             _OOXML_MEDIA_PREFIXES
@@ -4110,8 +4099,12 @@ def check_archive_media_refs(
                         if not is_media:
                             continue
                         info = _lookup_member(member_map, resolved)
+                        if info is None and unquoted_target != raw_target:
+                            info = _lookup_member(
+                                member_map, resolve_ooxml_target(source_member, raw_target)
+                            )
                         if info is None:
-                            cleaned = raw_target.split("#", 1)[0].strip().lstrip("/")
+                            cleaned = unquoted_target.split("#", 1)[0].strip().lstrip("/")
                             if cleaned:
                                 info = _lookup_member(member_map, posixpath.normpath(cleaned))
                         if info is None or info.file_size <= 0:
@@ -4133,10 +4126,15 @@ def check_archive_media_refs(
                                 ("http://", "https://", "mailto:", "data:", "file:")
                             ):
                                 continue
-                            norm_href = posixpath.normpath(href.lstrip("./"))
+                            unquoted_href = urllib.parse.unquote(href)
+                            norm_href = posixpath.normpath(unquoted_href.lstrip("./"))
                             if not norm_href.lower().startswith(_ODF_MEDIA_PREFIXES):
                                 continue
                             info = _lookup_member(member_map, norm_href)
+                            if info is None and unquoted_href != href:
+                                info = _lookup_member(
+                                    member_map, posixpath.normpath(href.lstrip("./"))
+                                )
                             if info is None or info.file_size <= 0:
                                 reason = "missing" if info is None else "empty (0 bytes)"
                                 broken.append(f"{xml_name}: {href} -> {norm_href} ({reason})")
@@ -4147,9 +4145,7 @@ def check_archive_media_refs(
         return []
     shown = "; ".join(broken[:MAX_FINDING_SAMPLES])
     extra = (
-        f" (+{len(broken) - MAX_FINDING_SAMPLES} more)"
-        if len(broken) > MAX_FINDING_SAMPLES
-        else ""
+        f" (+{len(broken) - MAX_FINDING_SAMPLES} more)" if len(broken) > MAX_FINDING_SAMPLES else ""
     )
     return [
         IntegrityFinding(
@@ -4341,12 +4337,10 @@ def _strip_tex_cell_wrappers(text: str) -> str:
 
 
 def _count_text_placeholders(text: str, *, is_tex: bool = False) -> int:
-    """Count explicit template placeholders inside a table cell, list item, or slide run.
-
-    Never matches prose em-dashes ``---`` inside normal sentences: ``---`` only
-    counts when it is the entire stripped cell/item value (or immediately follows
-    a trailing label colon like ``Entropy: ---``).
-    """
+    """Count explicit template placeholders inside a table cell, list item, or slide run."""
+    # Never matches prose em-dashes ``---`` inside normal sentences: ``---`` only
+    # counts when it is the entire stripped cell/item value (or immediately follows
+    # a trailing label colon like ``Entropy: ---``).
     cleaned = _strip_tex_cell_wrappers(text) if is_tex else text.strip()
     if not cleaned:
         return 0
@@ -4657,12 +4651,10 @@ def _is_unrequested_hidden_slides(
     pre_hidden_slide_count: int = 0,
     request_text: str = "",
 ) -> bool:
-    """Return True when newly hidden slides cross the blocking threshold unrequested.
-
-    Requires at least one newly hidden slide relative to ``pre_hidden_slide_count``,
-    and either ``>= 2`` newly hidden slides or at least half of all slides hidden
-    (which also catches hiding the sole slide of a 1-slide deck).
-    """
+    """Return True when newly hidden slides cross the blocking threshold unrequested."""
+    # Requires at least one newly hidden slide relative to ``pre_hidden_slide_count``,
+    # and either ``>= 2`` newly hidden slides or at least half of all slides hidden
+    # (which also catches hiding the sole slide of a 1-slide deck).
     newly_hidden = hidden_slide_count - pre_hidden_slide_count
     if slide_count <= 0 or newly_hidden <= 0:
         return False
@@ -4674,14 +4666,12 @@ def _is_unrequested_hidden_slides(
 
 
 def _count_chart_num_cache_points(chart_root: ET.Element) -> tuple[int, int, int]:
-    """Return ``(numeric_points, nonzero_points, uncached_numref_count)`` for a chart.
-
-    Counts finite numeric ``<c:pt><c:v>`` values inside BOTH ``<c:numCache>``
-    and ``<c:numLit>`` (ECMA-376 §21.2.2.122), and tracks ``<c:numRef>``
-    elements carrying a non-empty formula reference ``<c:f>`` without an
-    embedded ``<c:numCache>`` child (standard ``openpyxl`` ``Reference(...)``
-    output).
-    """
+    """Return ``(numeric_points, nonzero_points, uncached_numref_count)`` for a chart."""
+    # Counts finite numeric ``<c:pt><c:v>`` values inside BOTH ``<c:numCache>``
+    # and ``<c:numLit>`` (ECMA-376 §21.2.2.122), and tracks ``<c:numRef>``
+    # elements carrying a non-empty formula reference ``<c:f>`` without an
+    # embedded ``<c:numCache>`` child (standard ``openpyxl`` ``Reference(...)``
+    # output).
     numeric_points = 0
     nonzero_points = 0
     uncached_numref_count = 0
@@ -4755,13 +4745,11 @@ def _count_tex_col_spec(
     allow_tabulary_cols: bool = False,
     _depth: int = 0,
 ) -> int:
-    """Count tabular columns from a LaTeX column specification string.
-
-    Counts ``l``, ``c``, ``r``, ``p{...}``, ``m{...}``, ``b{...}``, ``X``, and
-    ``S`` (including optional ``S[...]``), plus ``L``/``C``/``R``/``J`` when
-    ``allow_tabulary_cols=True``, ignores ``|``, ``@{...}``, ``>{...}``,
-    ``<{...}``, and ``!{...}``, and expands bounded ``*{N}{...}`` repeat groups.
-    """
+    """Count tabular columns from a LaTeX column specification string."""
+    # Counts ``l``, ``c``, ``r``, ``p{...}``, ``m{...}``, ``b{...}``, ``X``, and
+    # ``S`` (including optional ``S[...]``), plus ``L``/``C``/``R``/``J`` when
+    # ``allow_tabulary_cols=True``, ignores ``|``, ``@{...}``, ``>{...}``,
+    # ``<{...}``, and ``!{...}``, and expands bounded ``*{N}{...}`` repeat groups.
     if _depth > 8 or not spec:
         return 0
     count = 0
@@ -4846,14 +4834,12 @@ def _extract_tex_tabular_col_specs(cleaned_tex: str) -> tuple[int, ...]:
 
 
 def _iter_active_ooxml_children(container: ET.Element) -> Iterable[ET.Element]:
-    """Yield direct child elements while unwrapping ``<mc:AlternateContent>``.
-
-    For each ``<mc:AlternateContent>`` branch, selects the first ``<mc:Choice>``
-    containing a ``chart`` element (e.g. Office 2016+ ``<cx:chart>``), otherwise
-    the first ``<mc:Choice>``, falling back to ``<mc:Fallback>`` only when no
-    ``<mc:Choice>`` exists. Never yields both ``Choice`` and ``Fallback``,
-    preventing double-counting shapes or charts.
-    """
+    """Yield direct child elements while unwrapping ``<mc:AlternateContent>``."""
+    # For each ``<mc:AlternateContent>`` branch, selects the first ``<mc:Choice>``
+    # containing a ``chart`` element (e.g. Office 2016+ ``<cx:chart>``), otherwise
+    # the first ``<mc:Choice>``, falling back to ``<mc:Fallback>`` only when no
+    # ``<mc:Choice>`` exists. Never yields both ``Choice`` and ``Fallback``,
+    # preventing double-counting shapes or charts.
     for child in container:
         if _local_name(child.tag) == "AlternateContent":
             choices = [c for c in child if _local_name(c.tag) == "Choice"]
@@ -4883,14 +4869,12 @@ def _iter_active_ooxml_descendants(root: ET.Element) -> Iterable[ET.Element]:
 
 
 def _extract_pptx_element_shape_identity(elem: ET.Element) -> str | None:
-    """Return ``"<kind>|<id>|<geom>|<ph_type>|<name>"`` for a PPTX slide element.
-
-    Encoding tag kind, preset geometry / ``txBox`` / frame kind, and placeholder
-    type alongside ``cNvPr/@id`` and ``cNvPr/@name`` prevents collisions when
-    wiping template shapes and redrawing synthetic rectangles/ovals/lines while
-    keeping in-place text/table/chart edits 100% preserved. Placing ``name``
-    last makes ``split("|", 4)`` lossless even if ``name`` contains ``|``.
-    """
+    """Return ``"<kind>|<id>|<geom>|<ph_type>|<name>"`` for a PPTX slide element."""
+    # Encoding tag kind, preset geometry / ``txBox`` / frame kind, and placeholder
+    # type alongside ``cNvPr/@id`` and ``cNvPr/@name`` prevents collisions when
+    # wiping template shapes and redrawing synthetic rectangles/ovals/lines while
+    # keeping in-place text/table/chart edits 100% preserved. Placing ``name``
+    # last makes ``split("|", 4)`` lossless even if ``name`` contains ``|``.
     kind = _local_name(elem.tag)
     id_attr = ""
     name_attr = ""
@@ -4971,13 +4955,11 @@ def _pptx_shape_nonempty_name(ident: str) -> str:
 
 
 def _collect_pptx_slide_shape_ids(sp_tree: ET.Element) -> tuple[str, ...]:
-    """Collect structured shape identities for all active direct and nested slide shapes.
-
-    Skips the root ``<p:spTree>/<p:nvGrpSpPr>`` container (``id="1"``) because
-    only direct/nested ``<p:sp>``, ``<p:pic>``, ``<p:graphicFrame>``,
-    ``<p:grpSp>``, and ``<p:cxnSp>`` elements (including active
-    ``<mc:AlternateContent>`` branches) are inspected.
-    """
+    """Collect structured shape identities for all active direct and nested slide shapes."""
+    # Skips the root ``<p:spTree>/<p:nvGrpSpPr>`` container (``id="1"``) because
+    # only direct/nested ``<p:sp>``, ``<p:pic>``, ``<p:graphicFrame>``,
+    # ``<p:grpSp>``, and ``<p:cxnSp>`` elements (including active
+    # ``<mc:AlternateContent>`` branches) are inspected.
     ids: list[str] = []
 
     def _walk(container: ET.Element) -> None:
@@ -5001,17 +4983,15 @@ def _count_pptx_slide_metrics(
     *,
     chart_targets_out: list[str] | None = None,
 ) -> tuple[int, int, int, int, int]:
-    """Return ``(shape_count, chart_count, image_count, table_count, placeholder_count)``.
-
-    Counts ONLY active chart and image references inside ``sp_tree`` (including
-    nested ``<p:grpSp>`` and active ``<mc:AlternateContent>`` branches). Does
-    NOT take ``max(xml_count, rel_count)`` against ``slide_rels``, because
-    deleting a chart or picture in ``python-pptx`` via ``el.getparent().remove(el)``
-    removes the XML shape from ``slideN.xml`` while leaving an orphaned
-    relationship entry in ``slideN.xml.rels``. When ``chart_targets_out`` is
-    provided, appends each resolved active chart target path for exact active
-    chart scoping.
-    """
+    """Return ``(shape_count, chart_count, image_count, table_count, placeholder_count)``."""
+    # Counts ONLY active chart and image references inside ``sp_tree`` (including
+    # nested ``<p:grpSp>`` and active ``<mc:AlternateContent>`` branches). Does
+    # NOT take ``max(xml_count, rel_count)`` against ``slide_rels``, because
+    # deleting a chart or picture in ``python-pptx`` via ``el.getparent().remove(el)``
+    # removes the XML shape from ``slideN.xml`` while leaving an orphaned
+    # relationship entry in ``slideN.xml.rels``. When ``chart_targets_out`` is
+    # provided, appends each resolved active chart target path for exact active
+    # chart scoping.
     shape_count = 0
     active_charts = 0
     active_images = 0

@@ -33,6 +33,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -1363,10 +1364,8 @@ def _extract_video_frame(
     env: dict[str, str],
     deadline: float,
 ) -> tuple[bytes | None, bool, str | None]:
-    """Extract one JPEG frame at ``timestamp_s`` into ``tmp_root``.
-
-    Returns ``(frame_bytes, timed_out, error_detail)``.
-    """
+    """Extract one JPEG frame at ``timestamp_s`` into ``tmp_root``."""
+    # Returns ``(frame_bytes, timed_out, error_detail)``.
     remaining = deadline - time.monotonic()
     if remaining <= 0.25:
         return None, True, None
@@ -1440,13 +1439,11 @@ def _render_video_preview(
     contact_sheet_max_edge: int | None = None,
     display_name: str,
 ) -> PreviewRenderResult:
-    """Probe stream metadata and render a 2x3 timestamped video contact sheet read-only.
-
-    Never mutates ``video_path`` or writes outside ``tmp_root``. Raises
-    :class:`PreviewUnavailableError` when ``ffmpeg`` or ``ffprobe`` is missing on
-    PATH so callers mark the inspection ``not_dispatched=True`` without spending a
-    command slot.
-    """
+    """Probe stream metadata and render a 2x3 timestamped video contact sheet read-only."""
+    # Never mutates ``video_path`` or writes outside ``tmp_root``. Raises
+    # :class:`PreviewUnavailableError` when ``ffmpeg`` or ``ffprobe`` is missing on
+    # PATH so callers mark the inspection ``not_dispatched=True`` without spending a
+    # command slot.
     ffprobe = shutil.which("ffprobe")
     ffmpeg = shutil.which("ffmpeg")
     if not ffprobe or not ffmpeg:
@@ -1932,9 +1929,7 @@ class HostPreflightArtifact:
     display_path: str
     src_mtime_ns: int
     src_size_bytes: int
-    kind: Literal[
-        "office", "pdf", "svg", "raster", "video", "cad3d", "project", "data", "other"
-    ]
+    kind: Literal["office", "pdf", "svg", "raster", "video", "cad3d", "project", "data", "other"]
     render_status: Literal["ok", "skipped", "unavailable", "error"]
     renderer: str | None = None
     total_pages: int | None = None
@@ -2005,18 +2000,158 @@ def _find_melt_binary(ext_path: str) -> str | None:
     return None
 
 
+_CAD_PREFLIGHT_SCRIPT = (
+    "import json, math, os, pathlib, sys\n"
+    "src, out_dir, want_views = sys.argv[1], sys.argv[2], sys.argv[3] == '1'\n"
+    "try:\n"
+    "    import trimesh\n"
+    "except Exception:\n"
+    "    print(json.dumps({'status': 'unavailable'}))\n"
+    "    raise SystemExit(0)\n"
+    "try:\n"
+    "    mesh = trimesh.load(src, force='mesh')\n"
+    "    verts = getattr(mesh, 'vertices', None)\n"
+    "    faces = getattr(mesh, 'faces', None)\n"
+    "    bounds = getattr(mesh, 'bounds', None)\n"
+    "    nv = len(verts) if verts is not None else 0\n"
+    "    nf = len(faces) if faces is not None else 0\n"
+    "    ok_box = (\n"
+    "        bounds is not None\n"
+    "        and len(bounds) == 2\n"
+    "        and all(math.isfinite(float(v)) for row in bounds for v in row)\n"
+    "        and any(abs(float(bounds[1][i]) - float(bounds[0][i])) > 0 for i in range(3))\n"
+    "    )\n"
+    "    if nv <= 0 or nf <= 0 or not ok_box:\n"
+    "        print(json.dumps({'status': 'invalid', 'verts': nv, 'faces': nf}))\n"
+    "        raise SystemExit(0)\n"
+    "    extents = [round(abs(float(bounds[1][i]) - float(bounds[0][i])), 3) for i in range(3)]\n"
+    "    views_out = []\n"
+    "    tris = getattr(mesh, 'triangles', None)\n"
+    "    if want_views and tris is not None and len(tris) > 0:\n"
+    "        try:\n"
+    "            import matplotlib\n"
+    "            matplotlib.use('Agg')\n"
+    "            import matplotlib.pyplot as plt\n"
+    "            from mpl_toolkits.mplot3d.art3d import Poly3DCollection\n"
+    "            sample = tris[:4000]\n"
+    "            pathlib.Path(out_dir).mkdir(parents=True, exist_ok=True)\n"
+    "            for idx, (vn, el, az) in enumerate(\n"
+    "                [('Front', 0, 0), ('Right', 0, 90), ('Top', 90, -90), ('Iso', 30, 45)]\n"
+    "            ):\n"
+    "                fig = plt.figure(figsize=(4, 4), dpi=120)\n"
+    "                ax = fig.add_subplot(111, projection='3d')\n"
+    "                ax.add_collection3d(\n"
+    "                    Poly3DCollection(\n"
+    "                        sample,\n"
+    "                        facecolor=(0.55, 0.72, 0.88, 0.85),\n"
+    "                        edgecolor=(0.2, 0.25, 0.32, 0.35),\n"
+    "                        linewidths=0.3,\n"
+    "                    )\n"
+    "                )\n"
+    "                ax.set_xlim(bounds[0][0], bounds[1][0])\n"
+    "                ax.set_ylim(bounds[0][1], bounds[1][1])\n"
+    "                ax.set_zlim(bounds[0][2], bounds[1][2])\n"
+    "                ax.view_init(elev=el, azim=az)\n"
+    "                ax.set_title(vn)\n"
+    "                vp = os.path.join(out_dir, f'view-{idx}.png')\n"
+    "                fig.savefig(vp, format='png', bbox_inches='tight')\n"
+    "                plt.close(fig)\n"
+    "                views_out.append([vn, vp])\n"
+    "        except Exception:\n"
+    "            views_out = []\n"
+    "    print(json.dumps({'status': 'ok', 'verts': nv, 'faces': nf,\n"
+    "        'extents': extents, 'views': views_out}))\n"
+    "except Exception as exc:\n"
+    "    print(json.dumps({'status': 'error', 'error': str(exc)[:220]}))\n"
+)
+
+
+def _probe_and_render_cad_subprocess(
+    src: Path,
+    *,
+    tmp_root: Path,
+    env: dict[str, str],
+    timeout_s: float = 10.0,
+    render_views: bool = True,
+) -> tuple[list[dict[str, Any]], list[str], str, list[tuple[str, bytes]]]:
+    """Probe (and optionally 4-view render) a 3D mesh in a timeout-bounded isolated subprocess."""
+    findings: list[dict[str, Any]] = []
+    hard_failures: list[str] = []
+    meta = ""
+    labeled_views: list[tuple[str, bytes]] = []
+    if src.suffix.lower() not in (".stl", ".obj", ".ply"):
+        return findings, hard_failures, meta, labeled_views
+    sub_env = dict(env)
+    sub_env["MPLBACKEND"] = "Agg"
+    views_dir = tmp_root / "cad_views"
+    bounded_timeout = max(1.0, min(10.0, float(timeout_s)))
+    argv = [
+        sys.executable,
+        "-c",
+        _CAD_PREFLIGHT_SCRIPT,
+        str(src.resolve()),
+        str(views_dir),
+        "1" if render_views else "0",
+    ]
+    rc, out, err, timed_out = _run_isolated_subprocess(
+        argv, cwd=tmp_root, env=sub_env, timeout_s=bounded_timeout
+    )
+    if timed_out:
+        msg = f"CAD_GEOMETRY_INVALID ({src.name}: timed out probing 3D mesh)"
+        findings.append({"code": "CAD_GEOMETRY_INVALID", "message": msg, "blocking": True})
+        hard_failures.append(msg)
+        return findings, hard_failures, meta, labeled_views
+    raw_out = out.decode("utf-8", errors="replace").strip()
+    if rc != 0 or not raw_out:
+        detail = err.decode("utf-8", errors="replace").strip()[:220]
+        if detail and "No module named" not in detail:
+            msg = f"CAD_GEOMETRY_INVALID ({src.name}: {detail})"
+            findings.append({"code": "CAD_GEOMETRY_INVALID", "message": msg, "blocking": True})
+            hard_failures.append(msg)
+        return findings, hard_failures, meta, labeled_views
+    try:
+        payload = json.loads(raw_out.splitlines()[-1])
+    except Exception:  # noqa: BLE001
+        return findings, hard_failures, meta, labeled_views
+    status = payload.get("status") if isinstance(payload, dict) else None
+    if status == "invalid":
+        msg = (
+            f"CAD_GEOMETRY_INVALID ({src.name}: verts={payload.get('verts', 0)}, "
+            f"faces={payload.get('faces', 0)}, empty or non-finite bounding box)"
+        )
+        findings.append({"code": "CAD_GEOMETRY_INVALID", "message": msg, "blocking": True})
+        hard_failures.append(msg)
+    elif status == "error":
+        msg = f"CAD_GEOMETRY_INVALID ({src.name}: {payload.get('error', 'load failed')})"
+        findings.append({"code": "CAD_GEOMETRY_INVALID", "message": msg, "blocking": True})
+        hard_failures.append(msg)
+    elif status == "ok":
+        meta = (
+            f"mesh verts={payload.get('verts', 0)}, faces={payload.get('faces', 0)}, "
+            f"bbox={payload.get('extents', [])}"
+        )
+        for item in payload.get("views") or ():
+            if isinstance(item, list) and len(item) == 2:
+                vname, vpath = str(item[0]), Path(str(item[1]))
+                if vpath.is_file():
+                    try:
+                        labeled_views.append((vname, vpath.read_bytes()))
+                    except OSError:
+                        pass
+    return findings, hard_failures, meta, labeled_views
+
+
 def _run_native_cli_validation(
     src: Path,
     *,
     tmp_root: Path,
     env: dict[str, str],
     timeout_s: float = 10.0,
+    skip_cad_cli: bool = False,
 ) -> tuple[list[dict[str, Any]], list[str], str]:
-    """Run read-only native CLI validation purely by file extension (<=10s, $0).
-
-    Returns ``(finding_dicts, hard_failures, metadata_summary)``. Never mutates
-    ``src`` or writes outside ``tmp_root``.
-    """
+    """Run read-only native CLI validation purely by file extension (<=10s, $0)."""
+    # Returns (finding_dicts, hard_failures, metadata_summary). Never mutates src
+    # or writes outside tmp_root.
     suffix = src.suffix.lower()
     ext_path = env.get("PATH") or _host_extended_path()
     findings: list[dict[str, Any]] = []
@@ -2027,11 +2162,14 @@ def _run_native_cli_validation(
     if suffix == ".mlt":
         melt_bin = _find_melt_binary(ext_path)
         if melt_bin is not None:
+            tmp_root.mkdir(parents=True, exist_ok=True)
             copied = tmp_root / f"validate_{src.name}"
             try:
                 shutil.copyfile(src, copied)
             except OSError:
                 return findings, hard_failures, meta
+            # MLT's xml consumer prints to stdout by default; pass no_meta=1 as a
+            # separate key=value arg (xml:no_assets would bind resource=no_assets).
             argv = [
                 melt_bin,
                 "-silent",
@@ -2039,7 +2177,8 @@ def _run_native_cli_validation(
                 "in=0",
                 "out=0",
                 "-consumer",
-                "xml:no_assets",
+                "xml",
+                "no_meta=1",
             ]
             rc, out, err, timed_out = _run_isolated_subprocess(
                 argv, cwd=src.parent, env=env, timeout_s=bounded_timeout
@@ -2127,50 +2266,11 @@ def _run_native_cli_validation(
                     hard_failures.append(msg)
         return findings, hard_failures, meta
 
-    if suffix in CAD_3D_EXTENSIONS:
-        if suffix in (".stl", ".obj", ".ply"):
-            try:
-                import trimesh  # type: ignore[import-not-found]
-            except Exception:  # noqa: BLE001
-                trimesh = None
-            if trimesh is not None:
-                try:
-                    loaded = trimesh.load(str(src), force="mesh")
-                    vertices = getattr(loaded, "vertices", None)
-                    faces = getattr(loaded, "faces", None)
-                    bounds = getattr(loaded, "bounds", None)
-                    n_verts = len(vertices) if vertices is not None else 0
-                    n_faces = len(faces) if faces is not None else 0
-                    valid_bbox = (
-                        bounds is not None
-                        and len(bounds) == 2
-                        and all(math.isfinite(float(v)) for row in bounds for v in row)
-                        and any(
-                            abs(float(bounds[1][i]) - float(bounds[0][i])) > 0 for i in range(3)
-                        )
-                    )
-                    if n_verts <= 0 or n_faces <= 0 or not valid_bbox or bounds is None:
-                        msg = (
-                            f"CAD_GEOMETRY_INVALID ({src.name}: verts={n_verts}, faces={n_faces}, "
-                            "empty or non-finite bounding box)"
-                        )
-                        findings.append(
-                            {"code": "CAD_GEOMETRY_INVALID", "message": msg, "blocking": True}
-                        )
-                        hard_failures.append(msg)
-                    else:
-                        extents = [
-                            round(abs(float(bounds[1][i]) - float(bounds[0][i])), 3)
-                            for i in range(3)
-                        ]
-                        meta = f"mesh verts={n_verts}, faces={n_faces}, bbox={extents}"
-                except Exception as exc:  # noqa: BLE001
-                    msg = f"CAD_GEOMETRY_INVALID ({src.name}: {exc})"
-                    findings.append(
-                        {"code": "CAD_GEOMETRY_INVALID", "message": msg, "blocking": True}
-                    )
-                    hard_failures.append(msg)
-        return findings, hard_failures, meta
+    if suffix in CAD_3D_EXTENSIONS and not skip_cad_cli:
+        cad_f, cad_hard, cad_meta, _views = _probe_and_render_cad_subprocess(
+            src, tmp_root=tmp_root, env=env, timeout_s=bounded_timeout, render_views=False
+        )
+        return cad_f, cad_hard, cad_meta
 
     return findings, hard_failures, meta
 
@@ -2325,6 +2425,40 @@ def _rasterize_pdf_to_dir(
     return saved_pages, total_pages, renderer, None
 
 
+def _build_preflight_page_sheets(
+    saved_pages: list[Path],
+    *,
+    art_dir: Path,
+    display_path: str,
+) -> tuple[list[str], list[tuple[ImageContent, str]]]:
+    """Assemble bounded single-page sheets (<=2 pages) or 2x3 contact sheets (>2 pages)."""
+    sheet_paths: list[str] = []
+    inline_candidates: list[tuple[ImageContent, str]] = []
+    if len(saved_pages) <= 2:
+        for idx, p_path in enumerate(saved_pages, start=1):
+            try:
+                b_img, _w, _h = bound_preview_image(
+                    p_path.read_bytes(), max_edge=IMAGE_SCREEN_MAX_EDGE
+                )
+                saved_sheet = _save_image_content(b_img, art_dir / f"sheet-{idx:02d}")
+                sheet_paths.append(str(saved_sheet))
+                inline_candidates.append((b_img, f"{display_path} p{idx}/{len(saved_pages)}"))
+            except Exception:  # noqa: BLE001
+                continue
+        return sheet_paths, inline_candidates
+    rasters = [(idx, p_path.read_bytes()) for idx, p_path in enumerate(saved_pages, start=1)]
+    try:
+        grids, grid_notes = _compose_contact_sheets(rasters, max_edge=IMAGE_SCREEN_MAX_EDGE)
+        for g_idx, g_img in enumerate(grids, start=1):
+            saved_sheet = _save_image_content(g_img, art_dir / f"sheet-{g_idx:02d}")
+            sheet_paths.append(str(saved_sheet))
+            note = grid_notes[g_idx - 1] if g_idx <= len(grid_notes) else f"sheet {g_idx}"
+            inline_candidates.append((g_img, f"{display_path} ({note})"))
+    except Exception:  # noqa: BLE001
+        pass
+    return sheet_paths, inline_candidates
+
+
 def _preflight_render_one(
     src: Path,
     *,
@@ -2359,12 +2493,14 @@ def _preflight_render_one(
         tmp_root = Path(tmp_str)
         env = _isolated_render_env(tmp_root)
 
-        # Run $0 native CLI validation for applicable extensions.
+        # Run $0 native CLI validation for applicable extensions (CAD is probed+rendered
+        # once below inside a single isolated subprocess to avoid double-loading meshes).
         cli_findings, cli_hard, cli_meta = _run_native_cli_validation(
             src,
             tmp_root=tmp_root,
             env=env,
             timeout_s=min(10.0, max(1.0, deadline - time.monotonic())),
+            skip_cad_cli=(kind == "cad3d"),
         )
         findings_out.extend(cli_findings)
         hard_failures.extend(cli_hard)
@@ -2424,43 +2560,9 @@ def _preflight_render_one(
                         renderer = f"soffice+{r_name}"
                         page_png_paths = [str(p) for p in saved_pages]
                         meta_parts.append(f"pages={total_pages or len(saved_pages)}")
-                        if len(saved_pages) <= 2:
-                            for idx, p_path in enumerate(saved_pages, start=1):
-                                try:
-                                    b_img, _w, _h = bound_preview_image(
-                                        p_path.read_bytes(), max_edge=IMAGE_SCREEN_MAX_EDGE
-                                    )
-                                    saved_sheet = _save_image_content(
-                                        b_img, art_dir / f"sheet-{idx:02d}"
-                                    )
-                                    sheet_paths.append(str(saved_sheet))
-                                    inline_candidates.append(
-                                        (b_img, f"{display_path} p{idx}/{len(saved_pages)}")
-                                    )
-                                except Exception:  # noqa: BLE001
-                                    continue
-                        else:
-                            rasters = [
-                                (idx, p_path.read_bytes())
-                                for idx, p_path in enumerate(saved_pages, start=1)
-                            ]
-                            try:
-                                grids, grid_notes = _compose_contact_sheets(
-                                    rasters, max_edge=IMAGE_SCREEN_MAX_EDGE
-                                )
-                                for g_idx, g_img in enumerate(grids, start=1):
-                                    saved_sheet = _save_image_content(
-                                        g_img, art_dir / f"sheet-{g_idx:02d}"
-                                    )
-                                    sheet_paths.append(str(saved_sheet))
-                                    note = (
-                                        grid_notes[g_idx - 1]
-                                        if g_idx <= len(grid_notes)
-                                        else f"sheet {g_idx}"
-                                    )
-                                    inline_candidates.append((g_img, f"{display_path} ({note})"))
-                            except Exception:  # noqa: BLE001
-                                pass
+                        sheet_paths, inline_candidates = _build_preflight_page_sheets(
+                            saved_pages, art_dir=art_dir, display_path=display_path
+                        )
 
         elif kind == "pdf":
             if st.st_size <= MAX_PREVIEW_FILE_BYTES:
@@ -2485,43 +2587,9 @@ def _preflight_render_one(
                     renderer = r_name
                     page_png_paths = [str(p) for p in saved_pages]
                     meta_parts.append(f"pages={total_pages or len(saved_pages)}")
-                    if len(saved_pages) <= 2:
-                        for idx, p_path in enumerate(saved_pages, start=1):
-                            try:
-                                b_img, _w, _h = bound_preview_image(
-                                    p_path.read_bytes(), max_edge=IMAGE_SCREEN_MAX_EDGE
-                                )
-                                saved_sheet = _save_image_content(
-                                    b_img, art_dir / f"sheet-{idx:02d}"
-                                )
-                                sheet_paths.append(str(saved_sheet))
-                                inline_candidates.append(
-                                    (b_img, f"{display_path} p{idx}/{len(saved_pages)}")
-                                )
-                            except Exception:  # noqa: BLE001
-                                continue
-                    else:
-                        rasters = [
-                            (idx, p_path.read_bytes())
-                            for idx, p_path in enumerate(saved_pages, start=1)
-                        ]
-                        try:
-                            grids, grid_notes = _compose_contact_sheets(
-                                rasters, max_edge=IMAGE_SCREEN_MAX_EDGE
-                            )
-                            for g_idx, g_img in enumerate(grids, start=1):
-                                saved_sheet = _save_image_content(
-                                    g_img, art_dir / f"sheet-{g_idx:02d}"
-                                )
-                                sheet_paths.append(str(saved_sheet))
-                                note = (
-                                    grid_notes[g_idx - 1]
-                                    if g_idx <= len(grid_notes)
-                                    else f"sheet {g_idx}"
-                                )
-                                inline_candidates.append((g_img, f"{display_path} ({note})"))
-                        except Exception:  # noqa: BLE001
-                            pass
+                    sheet_paths, inline_candidates = _build_preflight_page_sheets(
+                        saved_pages, art_dir=art_dir, display_path=display_path
+                    )
 
         elif kind in ("raster", "svg"):
             if st.st_size <= MAX_PREVIEW_FILE_BYTES:
@@ -2647,48 +2715,19 @@ def _preflight_render_one(
         elif kind == "cad3d":
             render_status = "unavailable"
             if suffix in (".stl", ".obj", ".ply"):
-                try:
-                    import matplotlib  # type: ignore[import-not-found]
-                    import trimesh  # type: ignore[import-not-found]
-
-                    matplotlib.use("Agg")
-                    import matplotlib.pyplot as plt  # type: ignore[import-not-found]
-                    from mpl_toolkits.mplot3d.art3d import (  # type: ignore[import-not-found]
-                        Poly3DCollection,
-                    )
-
-                    loaded = trimesh.load(str(src), force="mesh")
-                    tris = getattr(loaded, "triangles", None)
-                    if tris is not None and len(tris) > 0:
-                        views = [
-                            ("Front", 0, 0),
-                            ("Right", 0, 90),
-                            ("Top", 90, -90),
-                            ("Iso", 30, 45),
-                        ]
-                        labeled_views: list[tuple[str, bytes]] = []
-                        sample_tris = tris[:4000]
-                        bounds = loaded.bounds
-                        for vname, elev, azim in views:
-                            fig = plt.figure(figsize=(4, 4), dpi=120)
-                            ax = fig.add_subplot(111, projection="3d")
-                            ax.add_collection3d(
-                                Poly3DCollection(
-                                    sample_tris,
-                                    facecolor=(0.55, 0.72, 0.88, 0.85),
-                                    edgecolor=(0.2, 0.25, 0.32, 0.35),
-                                    linewidths=0.3,
-                                )
-                            )
-                            ax.set_xlim(bounds[0][0], bounds[1][0])
-                            ax.set_ylim(bounds[0][1], bounds[1][1])
-                            ax.set_zlim(bounds[0][2], bounds[1][2])
-                            ax.view_init(elev=elev, azim=azim)
-                            ax.set_title(vname)
-                            buf = io.BytesIO()
-                            fig.savefig(buf, format="png", bbox_inches="tight")
-                            plt.close(fig)
-                            labeled_views.append((vname, buf.getvalue()))
+                cad_f, cad_hard, cad_meta, labeled_views = _probe_and_render_cad_subprocess(
+                    src,
+                    tmp_root=tmp_root,
+                    env=env,
+                    timeout_s=min(10.0, max(1.0, deadline - time.monotonic())),
+                    render_views=True,
+                )
+                findings_out.extend(cad_f)
+                hard_failures.extend(cad_hard)
+                if cad_meta:
+                    meta_parts.append(cad_meta)
+                if labeled_views:
+                    try:
                         cad_grids, _notes = _compose_labeled_contact_sheets(
                             labeled_views,
                             max_edge=IMAGE_SCREEN_MAX_EDGE,
@@ -2703,8 +2742,8 @@ def _preflight_render_one(
                             render_status = "ok"
                             renderer = "trimesh+matplotlib"
                             total_pages = 1
-                except Exception:  # noqa: BLE001 — fail open cleanly when CAD libs absent
-                    render_status = "unavailable"
+                    except Exception:  # noqa: BLE001
+                        render_status = "unavailable"
 
     artifact = HostPreflightArtifact(
         source_path=src_real,
@@ -2949,13 +2988,10 @@ async def pre_capture_verifier_artifacts(
                 for p in art.page_png_paths[:2]
             ]
             extra = (
-                f" (+{len(art.page_png_paths) - 2} pages)"
-                if len(art.page_png_paths) > 2
-                else ""
+                f" (+{len(art.page_png_paths) - 2} pages)" if len(art.page_png_paths) > 2 else ""
             )
             render_info = (
-                f"rendered {len(art.page_png_paths)} page(s) "
-                f"[{', '.join(rel_pages)}{extra}]"
+                f"rendered {len(art.page_png_paths)} page(s) " f"[{', '.join(rel_pages)}{extra}]"
             )
         elif art.render_error:
             render_info = f"{status_note}: {art.render_error[:120]}"
