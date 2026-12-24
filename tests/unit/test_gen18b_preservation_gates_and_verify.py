@@ -994,7 +994,7 @@ class TestPillar2AStructuralPreservation:
 
 class TestPillar2BStep245Refinement:
     def test_budget_tightened_to_5_and_irreversible_guard_in_prompt(self) -> None:
-        assert SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS == 5
+        assert SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS == 6
         prompt = build_skipped_verification_prompt(["I haven't played or rendered the final cut."])
         assert "Never re-submit, duplicate, or cancel an already-completed order" in prompt
         assert "already-finalized external submission" in prompt
@@ -1703,14 +1703,14 @@ class TestPillar2CStep235PostMutationVerify:
                 )
             if step_b == 10:
                 return _usage_text_turn("Updated app.py and left the checkout dialog open.")
-            if step_b <= 14:
-                # Requests 1..4 of Step 2.45 (4th request receives budget refusal; 5th stops).
+            if step_b <= 15:
+                # Requests 1..5 of Step 2.45 (5th request receives budget refusal; 6th stops).
                 return _usage_tool_turn(
                     "write",
                     {"path": f"fix_{step_b}.py", "content": "ok = True\n"},
                     call_id=f"b-fix-{step_b}",
                 )
-            if step_b == 15:
+            if step_b == 16:
                 return _usage_text_turn("Stopping cleanly at verification budget.")
             raise AssertionError(
                 f"Step 2.35 must not stack after budget-exhausted Step 2.45 (step {step_b})"
@@ -1736,7 +1736,7 @@ class TestPillar2CStep235PostMutationVerify:
         assert tel_b["skipped_verification_triggered"] is True
         assert tel_b["skipped_verification_budget_hit"] is True
         assert tel_b["post_mutation_verify_triggered"] is False
-        assert step_b == 15
+        assert step_b == 16
 
     @pytest.mark.asyncio
     async def test_step235_suppressed_by_verification_bash_commands_and_fires_without_them(
@@ -2050,4 +2050,4 @@ class TestPillar2DPromptDiscipline:
         assert "concise counts/diffs" in prompt
         bullets = [line for line in prompt.splitlines() if line.startswith("- **")]
         assert len(bullets) == 5
-        assert sum(len(b.split()) for b in bullets) <= 320
+        assert sum(len(b.split()) for b in bullets) <= 480

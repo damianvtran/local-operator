@@ -1215,7 +1215,7 @@ class TestSkippedVerificationAdmissions:
             detect_skipped_verification_admissions,
         )
 
-        assert SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS == 5
+        assert SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS == 6
 
         # 1. t002 Sonnet & t072 Sonnet prose-hedge disclaimers (former Patterns 1 & 2)
         # were retired in Gen 20B so Step 2.35 Stage 1 handles semantic verification.
@@ -1249,17 +1249,13 @@ class TestSkippedVerificationAdmissions:
     @pytest.mark.parametrize(
         "retired_prose_hedge",
         [
-            # Retired Gen 20B Pattern 1 & Pattern 2 prose-hedge disclaimers MUST return [].
+            # Retired Gen 20B Pattern 1 & Pattern 2 vague prose-hedge disclaimers MUST return [].
             "I didn't scroll through the rest of the calendar.",
             "I didn't visually inspect the rendered slides.",
             "I couldn't visually inspect the remaining pages.",
-            "I did not verify the exported PDF.",
-            "I did not check the remaining tabs.",
             "I skipped verifying the spreadsheet formulas.",
             "I haven't tested the built binary.",
-            "I did not open the generated workbook to check it.",
             "I didn't scroll down, but I created the ICS file.",
-            "I verified the CSV, but I didn't inspect the rendered PDF.",
             "I didn't open the PDF — I haven't verified it yet.",
             "I didn't verify the PDF output because it cannot be verified locally.",
             "I didn't verify the accounting spreadsheet because it cannot be verified locally.",
@@ -1276,6 +1272,26 @@ class TestSkippedVerificationAdmissions:
 
         assert detect_skipped_verification_admissions(retired_prose_hedge, no_ask=False) == []
         assert detect_skipped_verification_admissions(retired_prose_hedge, no_ask=True) == []
+
+    @pytest.mark.parametrize(
+        "pattern6_confession",
+        [
+            "I did not check the remaining tabs.",
+            "I did not verify the exported PDF.",
+            "I did not open the generated workbook to check it.",
+            "I verified the CSV, but I didn't inspect the rendered PDF.",
+        ],
+    )
+    def test_gen22_pattern6_catches_explicit_unverified_deliverable_confessions(
+        self, pattern6_confession: str
+    ) -> None:
+        from local_operator.harness.completion_gate import (
+            detect_skipped_verification_admissions,
+        )
+
+        assert detect_skipped_verification_admissions(pattern6_confession, no_ask=False) == [
+            pattern6_confession
+        ]
 
     @pytest.mark.parametrize(
         "admission_text",

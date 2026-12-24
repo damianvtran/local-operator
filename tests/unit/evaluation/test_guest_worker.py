@@ -4917,11 +4917,8 @@ class TestMatchedEvaluationHooks:
 
         cfg = _base_config(tmp_path / "kickoff_guidance")
         kickoff = build_kickoff_prompt(cfg)
-        assert (
-            "Prefer direct native file/shell/Python tools (`bash`, persistent `eval`, "
-            "`read`, `edit`) whenever faster or more reliable than GUI driving"
-        ) in kickoff
-        assert "calling local app HTTP/CDP APIs" in kickoff
+        assert "Programmatic-first (`eval` + `write`/`edit`)" in kickoff
+        assert "call local app HTTP/CDP APIs" in kickoff
         assert "`pyautogui` click-loops inside `eval`" in kickoff
         assert "never proxy a local app onto another port" in kickoff
         assert "`visual=true`" in kickoff
@@ -4937,7 +4934,7 @@ class TestMatchedEvaluationHooks:
         assert "Pre-finish cross-deliverable audit" in kickoff
         assert "run one concise verification pass (1 script/turn)" in kickoff
         assert "never re-verify items already confirmed clean" in kickoff
-        assert "Isolated multi-item checks" in kickoff
+        assert "test each checklist item against clean state" in kickoff
         assert "respecting any task rule against programmatic/DOM bypasses" not in kickoff
         assert "todo" not in kickoff.lower()
         assert "Before irreversible commits" not in kickoff
@@ -4946,7 +4943,7 @@ class TestMatchedEvaluationHooks:
         rule_bullets = [line for line in kickoff.splitlines() if line.startswith("- **")]
         assert len(rule_bullets) == 5
         total_words = sum(len(line.split()) for line in rule_bullets)
-        assert 150 <= total_words <= 320
+        assert 200 <= total_words <= 480
 
     @pytest.mark.asyncio
     async def test_verifier_observation_includes_scrubbed_touched_paths_manifest(
@@ -7185,9 +7182,9 @@ class TestMatchedEvaluationHooks:
             ),
             (
                 "skipped_verification",
-                5,
+                6,
                 "skipped-verification-request-budget",
-                "Skipped-verification check request budget reached (4 of 5 requests used)",
+                "Skipped-verification check request budget reached (5 of 6 requests used)",
                 "skipped_verification_budget_hit",
                 "skipped_verification_requests",
             ),
@@ -7353,7 +7350,7 @@ class TestMatchedEvaluationHooks:
         [
             ("integrity", 12, "integrity_gate_budget_hit"),
             ("visual", 6, "visual_gate_budget_hit"),
-            ("skipped_verification", 5, "skipped_verification_budget_hit"),
+            ("skipped_verification", 6, "skipped_verification_budget_hit"),
         ],
     )
     async def test_gen16_1_terminal_error_on_gate_final_handoff_is_never_masked_as_completed(

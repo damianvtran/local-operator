@@ -495,7 +495,9 @@ def test_1b_eval_show_image_jpeg_compression_high_dpi_and_invariants() -> None:
     #    - 1280x720 ordinary landscape crop -> 1024 (EVAL_IMAGE_DEFAULT_EDGE)
     #    - Explicit max_edge=1500 preserved (<= 1568)
     from local_operator.tools.eval import (
+        EVAL_IMAGE_BATCH_DEFAULT_EDGE,
         EVAL_IMAGE_DEFAULT_EDGE,
+        EVAL_IMAGE_TALL_DOC_BATCH_EDGE,
         EVAL_IMAGE_TALL_DOC_EDGE,
     )
 
@@ -522,11 +524,28 @@ def test_1b_eval_show_image_jpeg_compression_high_dpi_and_invariants() -> None:
     for blk in blocks_dpi:
         with Image.open(io.BytesIO(base64.b64decode(blk.data))) as im:
             dims.append(im.size)
-    assert max(dims[0]) == EVAL_IMAGE_TALL_DOC_EDGE  # 1280 for 1034x1462 portrait PDF
-    assert max(dims[1]) == EVAL_IMAGE_TALL_DOC_EDGE  # 1280 for 1654x2339 portrait PDF
-    assert max(dims[2]) == EVAL_IMAGE_DEFAULT_EDGE  # 1024 for 1280x720 crop
+    # Multi-image batch (>=2): portrait PDFs -> 1024, landscape -> 768, explicit preserved.
+    assert max(dims[0]) == EVAL_IMAGE_TALL_DOC_BATCH_EDGE
+    assert max(dims[1]) == EVAL_IMAGE_TALL_DOC_BATCH_EDGE
+    assert max(dims[2]) == EVAL_IMAGE_BATCH_DEFAULT_EDGE
     assert max(dims[3]) == 1500  # explicit 1500 preserved (< 1568)
     assert IMAGE_MAX_EDGE == 1568
+
+    # Single-image calls preserve 1280px tall-doc and 896px landscape defaults.
+    single_pdf, _ = _process_eval_images(
+        [{"data_b64": base64.b64encode(portrait_1462).decode("ascii"), "caption": "pdf-single"}],
+        context=None,
+        tool_call_id="tc-dpi-s1",
+    )
+    with Image.open(io.BytesIO(base64.b64decode(single_pdf[0].data))) as im:
+        assert max(im.size) == EVAL_IMAGE_TALL_DOC_EDGE
+    single_crop, _ = _process_eval_images(
+        [{"data_b64": base64.b64encode(landscape_crop).decode("ascii"), "caption": "crop-single"}],
+        context=None,
+        tool_call_id="tc-dpi-s2",
+    )
+    with Image.open(io.BytesIO(base64.b64decode(single_crop[0].data))) as im:
+        assert max(im.size) == EVAL_IMAGE_DEFAULT_EDGE
 
 
 @pytest.mark.asyncio
