@@ -406,6 +406,23 @@ def test_pillar1_needs_visual_audit_ambient_kickoff_cad_and_thumbnails(tmp_path:
     )
 
 
+@pytest.mark.parametrize("model_id", ["claude-opus-5-6", "claude-opus-5-5"])
+def test_anthropic_setting_tool_stays_non_strict_for_untyped_value(model_id: str) -> None:
+    tool = builtin.build_setting_tool()
+    request = ChatRequest(
+        model=ModelSpec(provider="anthropic", model_id=model_id),
+        system_blocks=["sys"],
+        messages=[Message.user("Read the language setting")],
+        tools=[tool],
+    )
+    body = AnthropicClient(base_url="https://api.anthropic.com")._build_body(request)
+    (wire_tool,) = body["tools"]
+    assert wire_tool["name"] == "setting"
+    assert "strict" not in wire_tool
+    assert wire_tool["input_schema"] == tool.parameters
+    assert "value" not in wire_tool["input_schema"]["required"]
+
+
 @pytest.mark.asyncio
 async def test_pillar1_anthropic_strict_tools_schema_headers_bedrock_and_400_fallback() -> None:
     _ANTHROPIC_STRICT_TOOLS_REFUSED.clear()
@@ -450,6 +467,7 @@ async def test_pillar1_anthropic_strict_tools_schema_headers_bedrock_and_400_fal
                         "type": {"type": "string", "enum": ["click", "type", "wait"]},
                         "x": {"type": "integer", "minimum": 0, "maximum": 1920},
                         "y": {"type": "integer", "minimum": 0, "maximum": 1080},
+                        "note": {"anyOf": [{"type": "string"}, {"type": "null"}]},
                         "seconds": {
                             "type": "number",
                             "minimum": 0,
@@ -467,10 +485,11 @@ async def test_pillar1_anthropic_strict_tools_schema_headers_bedrock_and_400_fal
     converted = _strictify_anthropic_tool_schema(compact_enum_schema)
     assert converted is not None
     strict_schema, prop_count = converted
-    assert prop_count == 5
+    assert prop_count == 6
     assert strict_schema["additionalProperties"] is False
     items = strict_schema["properties"]["actions"]["items"]
     assert items["additionalProperties"] is False
+    assert items["properties"]["note"] == {"anyOf": [{"type": "string"}, {"type": "null"}]}
     assert "minimum" not in items["properties"]["seconds"]
     assert "maximum" not in items["properties"]["seconds"]
     assert "range: 0..30" in items["properties"]["seconds"]["description"]
