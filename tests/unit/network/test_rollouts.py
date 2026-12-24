@@ -866,7 +866,17 @@ def _seed_mesh(
         members=[
             types.MemberRecord(device_id=self_id, name="origin"),
             *[
-                types.MemberRecord(device_id=device, name=device, kind=kind)
+                types.MemberRecord(
+                    device_id=device,
+                    name=device,
+                    kind=kind,
+                    # A pool row with no stop is NOT a live grant: `is_expired` fails
+                    # closed on `kind="pool"` + `expires_at is None`, so a stop-less
+                    # seed falls out of `active_members()` and the rollout never names
+                    # it `skipped (unsupported_kind)`. A real pool admission always
+                    # stores the invite's stop; the future stop is that live grant.
+                    expires_at=time.time() + 3600.0 if kind == "pool" else None,
+                )
                 for device, kind in members
             ],
         ],
