@@ -5610,6 +5610,15 @@ async def prompt(session_id: str, body: Prompt, request: Request):
         announced = await host(request).announce_admission(
             session_id, request_id=body.request_id, mode=body.mode
         )
+        # Optional caller-supplied outcome tracker (used by live voice admission
+        # timeout rollback so an outer ``asyncio.wait_for`` cancellation knows
+        # whether a viewer acknowledgement was published and remains unresolved).
+        admission_outcome = getattr(request.state, "_admission_outcome", None)
+        if isinstance(admission_outcome, dict):
+            admission_outcome["announced"] = announced
+            admission_outcome["mode"] = body.mode
+            admission_outcome["admitted"] = False
+            admission_outcome["failed_announced"] = False
         #: Whether the owner ADMITTED the turn. From that moment the request is
         #: the owner's: a later failure in this same request — recording the
         #: receipt, refreshing the watch lease — is not a refusal of the
@@ -5690,6 +5699,8 @@ async def prompt(session_id: str, body: Prompt, request: Request):
                             **inline_ui_opt_in(inline_ui),
                         )
                         admitted = True
+                        if isinstance(admission_outcome, dict):
+                            admission_outcome["admitted"] = True
                         if body.mode == "steer" and not duplicate:
                             # Forward mid-turn steers directly to any live
                             # non-terminal ComputerUseWorker owned by this session
@@ -5793,6 +5804,8 @@ async def prompt(session_id: str, body: Prompt, request: Request):
                 # admitted one: publishing ``admission.failed`` would tell every
                 # viewer the text was dropped while it is in the owner's inbox.
                 admitted = True
+                if isinstance(admission_outcome, dict):
+                    admission_outcome["admitted"] = True
                 if (
                     queued.get("replayed")
                     and queued.get("status") == "queued"
@@ -5815,6 +5828,8 @@ async def prompt(session_id: str, body: Prompt, request: Request):
                     mode=body.mode,
                     detail=_admission_failure_detail(error),
                 )
+                if isinstance(admission_outcome, dict):
+                    admission_outcome["failed_announced"] = True
             raise
 
 

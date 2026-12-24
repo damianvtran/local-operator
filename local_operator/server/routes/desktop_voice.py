@@ -137,7 +137,8 @@ mirrors Hop 1's framing so the bridge forwards frames rather than re-encoding:
            "speaker_isolation":{...}}
           {"type":"transcript.refused","segment_seq","episode_id","status","code":
            approval_pending|session_syncing|invalid_voice_request|voice_not_enabled|
-           computer_ambient|admission_failed|..., "text"?: <refusal, never the words>}
+           computer_ambient|admission_failed|admission_timeout|admission_queue_full|...,
+           "text"?: <refusal, never the words>}
           {"type":"session.reconnecting","reason","close_code","attempt"}  (info)
           {"type":"pong","ts_ms"}
           {"type":"session.closed","reason","close_code","fallback":"stage_a"|null}
@@ -209,6 +210,7 @@ from local_operator.config import ConfigManager
 from local_operator.env import EnvConfig
 from local_operator.i18n.keys import wire_voice as _wv
 from local_operator.i18n.text import active_locale
+from local_operator.mobile.attach_client import ACK_TIMEOUT_S as _OWNER_ACK_TIMEOUT_S
 from local_operator.providers.auth_store import AuthStore
 from local_operator.redaction_shapes import is_credential_name
 from local_operator.server.dependencies import (
@@ -1685,7 +1687,14 @@ _LIVE_INSUFFICIENT_AUDIO_MIN_BYTES = (
     _LIVE_PCM_SAMPLE_RATE_HZ * _LIVE_PCM_BYTES_PER_SAMPLE * 160 // 1000
 )  # 160 ms = 5,120 B
 _LIVE_INSUFFICIENT_AUDIO_TIMEOUT_S = 6.0
-_LIVE_MAX_CONCURRENT_FALLBACKS = 2
+#: Outer safety cap for one live voice turn admission. Must strictly exceed
+#: ``attach_client.ACK_TIMEOUT_S`` (15 s) plus bind/spool headroom so a busy
+#: owner's ``OwnerAckTimeout`` always reaches ``desktop_sessions.prompt``'s
+#: durable inbox spooling (``_queue_or_refuse``) before this cap cancels it.
+_LIVE_ADMIT_TIMEOUT_S = _OWNER_ACK_TIMEOUT_S + 5.0
+_LIVE_ADMIT_QUEUE_MAXSIZE = 64
+_LIVE_VERIFYING_WATCHDOG_S = 8.0
+_LIVE_MAX_CONCURRENT_FALLBACKS = 4
 _LIVE_FALLBACK_SEGMENT_SEQ_BASE = 1_000_000
 
 
@@ -1700,13 +1709,45 @@ class _LiveStream:
         self.capture: _CaptureAuthority | None = None
         self.client: Any = None
         self.closed = False
+        self._desktop_disconnected = False
+        self._desktop_disconnect_event = asyncio.Event()
         self._send_lock = asyncio.Lock()
         self.live_state: str = "listening"
         self._pcm_buffer = bytearray()
         self._gap_pending_reset = False
         self._fallback_tasks: set[asyncio.Task[None]] = set()
+        self._all_tasks: set[asyncio.Task[Any]] = set()
+        # Bounded ordered FIFO admission queue so slow messages_route admissions
+        # never stall client.events() and pathological floods cannot grow memory
+        # unboundedly.
+        self._admit_queue: asyncio.Queue[tuple[WebSocket, Any, int | None]] = asyncio.Queue(
+            maxsize=_LIVE_ADMIT_QUEUE_MAXSIZE
+        )
+        self._admit_worker_task: asyncio.Task[None] | None = None
+        self._pending_admissions: int = 0
+        self._admissions_idle = asyncio.Event()
+        self._admissions_idle.set()
+        # Per-episode generation tracking so a stale verifying watchdog or late
+        # fallback/admission from an earlier episode never clobbers a newer
+        # speech_detected / verifying / reconnecting state.
+        self._episode_gen: int = 0
+        self._active_episode_id: int | None = None
+        self._client_state: str = "listening"
+        self._suppressed_listening: bool = False
+        self._suppressed_listening_episode_id: int | None = None
+        self._verifying_watchdog_task: asyncio.Task[None] | None = None
+        self._verifying_watchdog_gen: int = 0
         self._max_segment_seq: int = 0
         self._fallback_seq_counter: int = 0
+
+    def mark_desktop_disconnected(self) -> None:
+        """Record that the desktop loopback socket disconnected or erred.
+
+        Wakes any bounded ``LiveEnded`` drain wait immediately so teardown never
+        blocks waiting to send frames to a closed desktop socket.
+        """
+        self._desktop_disconnected = True
+        self._desktop_disconnect_event.set()
 
     def append_pcm_frame(self, frame: bytes) -> None:
         """Append validated Hop 1 binary frame PCM16 payload into the rolling memory buffer."""
@@ -1768,14 +1809,423 @@ class _LiveStream:
         self._max_segment_seq = seq
         return seq
 
+    def _track_task(self, task: asyncio.Task[Any]) -> None:
+        """Keep a strong reference to every stream-owned task until completion."""
+        self._all_tasks.add(task)
+        task.add_done_callback(self._all_tasks.discard)
+
     def register_fallback_task(self, task: asyncio.Task[None]) -> None:
         self._fallback_tasks.add(task)
         task.add_done_callback(self._fallback_tasks.discard)
+        self._track_task(task)
 
     def cancel_fallback_tasks(self) -> None:
+        current = asyncio.current_task()
         for task in list(self._fallback_tasks):
-            if not task.done():
+            if task is not current and not task.done():
                 task.cancel()
+
+    def _drain_admit_queue_nowait(self) -> None:
+        while True:
+            try:
+                self._admit_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            self._admit_queue.task_done()
+        self._pending_admissions = 0
+        self._admissions_idle.set()
+
+    def cancel_admit_worker(self) -> None:
+        """Drop pending queued admissions and cancel the admission worker if external.
+
+        Never self-cancels when invoked from inside ``_admit_worker`` (for
+        example when ``_admit_live`` closes the stream on ``voice_not_enabled``),
+        so ``session.closed`` and ``client.close()`` finish cleanly.
+        """
+        self._drain_admit_queue_nowait()
+        task = self._admit_worker_task
+        current = asyncio.current_task()
+        if task is not None and task is not current and not task.done():
+            task.cancel()
+
+    def cancel_background_tasks(self) -> None:
+        """Cancel all stream-owned background tasks (watchdog, fallbacks, admit worker)."""
+        self.disarm_verifying_watchdog()
+        self.cancel_fallback_tasks()
+        self.cancel_admit_worker()
+        current = asyncio.current_task()
+        for task in list(self._all_tasks):
+            if task is not current and not task.done():
+                task.cancel()
+
+    async def await_background_tasks(self, *, timeout: float | None = None) -> None:
+        """Await stream-owned background tasks (excluding caller) to avoid task leaks."""
+        current = asyncio.current_task()
+        pending = [
+            task for task in list(self._all_tasks) if task is not current and not task.done()
+        ]
+        if not pending:
+            return
+        if timeout is None:
+            for task in pending:
+                with contextlib.suppress(BaseException):
+                    await task
+            return
+        done, _ = await asyncio.wait(pending, timeout=timeout)
+        for task in done:
+            with contextlib.suppress(BaseException):
+                task.result()
+
+    def begin_speech_episode(self, episode_id: int | None) -> int:
+        """Start a new speech episode; cancels any older verifying watchdog and
+        supersedes any previously suppressed ``listening`` frame."""
+        self._episode_gen += 1
+        self._active_episode_id = episode_id
+        self._client_state = "speech_detected"
+        self._suppressed_listening = False
+        self._suppressed_listening_episode_id = None
+        self.disarm_verifying_watchdog()
+        return self._episode_gen
+
+    def begin_verifying_episode(self, episode_id: int | None) -> int:
+        """Enter verifying for an episode and arm its recovery watchdog."""
+        if not (self._client_state == "speech_detected" and self._active_episode_id == episode_id):
+            self._episode_gen += 1
+            self._active_episode_id = episode_id
+        self._client_state = "verifying"
+        self._suppressed_listening = False
+        self._suppressed_listening_episode_id = None
+        self.arm_verifying_watchdog(self._episode_gen, episode_id)
+        return self._episode_gen
+
+    def begin_fallback_episode(self, episode_id: int | None) -> int:
+        """Hold back ``insufficient_audio`` for fallback STT and arm a fresh watchdog."""
+        if not (self._client_state == "verifying" and self._active_episode_id == episode_id):
+            self._episode_gen += 1
+            self._active_episode_id = episode_id
+            self._client_state = "verifying"
+        self._suppressed_listening = False
+        self._suppressed_listening_episode_id = None
+        self.arm_verifying_watchdog(self._episode_gen, episode_id)
+        return self._episode_gen
+
+    def episode_gen_for_transcript(self, episode_id: int | None) -> int | None:
+        """Return the active verifying generation if ``episode_id`` matches it."""
+        if self._client_state != "verifying":
+            return None
+        if self._active_episode_id is None or self._active_episode_id == episode_id:
+            return self._episode_gen
+        return None
+
+    def episode_gen_for_status(self, episode_id: int | None) -> int | None:
+        """Return the active episode generation if ``episode_id`` matches it.
+
+        Prevents a stale/out-of-order ``filtered_bystander`` or ineligible
+        ``insufficient_audio`` from an older episode from disarming a newer
+        episode's active ``speech_detected`` / ``verifying`` state or watchdog.
+        """
+        if self._client_state not in {"speech_detected", "verifying"}:
+            return None
+        if self._active_episode_id is None or episode_id is None:
+            return self._episode_gen
+        if self._active_episode_id == episode_id:
+            return self._episode_gen
+        return None
+
+    def resolve_episode_if_current(self, episode_gen: int | None) -> None:
+        """Mark ``episode_gen`` resolved and disarm its watchdog unless superseded.
+
+        Sets ``_client_state`` to ``"resolved"`` (not ``"listening"``) so we
+        distinguish terminal cues like ``insufficient_audio`` /
+        ``transcript.admitted`` from an actually emitted ``status: listening``,
+        preserving ``_suppressed_listening`` replay semantics.
+        """
+        if episode_gen is None or self._episode_gen != episode_gen:
+            return
+        self.disarm_verifying_watchdog(only_gen=episode_gen)
+        self._client_state = "resolved"
+
+    def note_suppressed_listening(self, episode_id: int | None) -> None:
+        """Record a Hub ``listening`` transition suppressed while fallbacks are in flight.
+
+        Skip scheduling a replay if the client is already in ``listening`` (for
+        example, because the verifying watchdog already emitted ``listening``) or
+        currently ``reconnecting``.
+        """
+        if self._client_state in {"listening", "reconnecting"}:
+            return
+        self._suppressed_listening = True
+        self._suppressed_listening_episode_id = episode_id
+
+    def note_listening_emitted(self) -> None:
+        """Reset client state when ``status: listening`` is emitted directly to desktop."""
+        self._client_state = "listening"
+        self._suppressed_listening = False
+        self._suppressed_listening_episode_id = None
+        self.disarm_verifying_watchdog()
+
+    async def note_reconnecting(self) -> None:
+        """Transition client state to ``reconnecting`` atomically under ``_send_lock``.
+
+        Disarms any pre-disconnect verifying watchdog, bumps ``_episode_gen``, and
+        clears suppressed ``listening`` so neither a stale timer nor a finishing
+        fallback can emit ``status: listening`` over the client's ``reconnecting``
+        HUD state while the upstream hub socket is down.
+        """
+        async with self._send_lock:
+            self._episode_gen += 1
+            self._active_episode_id = None
+            self._client_state = "reconnecting"
+            self._suppressed_listening = False
+            self._suppressed_listening_episode_id = None
+            self.disarm_verifying_watchdog()
+
+    def note_ready(self) -> None:
+        """Reset client UI state on ``session.ready`` (initial or resumed).
+
+        Desktop resets its HUD cue to ``listening`` unconditionally on
+        ``session.ready``, so any stale pre-reconnect watchdog or suppressed
+        ``listening`` must be cleared even if an earlier fallback task is still
+        running in the background.
+        """
+        self._episode_gen += 1
+        self._active_episode_id = None
+        self._client_state = "listening"
+        self._suppressed_listening = False
+        self._suppressed_listening_episode_id = None
+        self.disarm_verifying_watchdog()
+
+    def arm_verifying_watchdog(self, episode_gen: int, episode_id: int | None) -> None:
+        """Arm (or re-arm) the per-episode watchdog to recover stalled ``verifying``."""
+        self.disarm_verifying_watchdog()
+        if self.closed:
+            return
+        timeout_s = _LIVE_VERIFYING_WATCHDOG_S
+        if timeout_s <= 0:
+            return
+        self._verifying_watchdog_gen = episode_gen
+        task = asyncio.create_task(
+            self._verifying_watchdog(episode_gen, episode_id, timeout_s),
+            name=f"voice-live-verifying-watchdog-{self.stream_uid}-{episode_gen}",
+        )
+        self._verifying_watchdog_task = task
+        self._track_task(task)
+
+    def disarm_verifying_watchdog(self, *, only_gen: int | None = None) -> None:
+        """Cancel the verifying watchdog (optionally only if bound to ``only_gen``)."""
+        if only_gen is not None and self._verifying_watchdog_gen != only_gen:
+            return
+        task = self._verifying_watchdog_task
+        self._verifying_watchdog_task = None
+        self._verifying_watchdog_gen = 0
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+
+    async def _verifying_watchdog(
+        self, episode_gen: int, episode_id: int | None, timeout_s: float
+    ) -> None:
+        try:
+            await asyncio.sleep(timeout_s)
+            frame: dict[str, Any] = {"type": "status", "state": "listening"}
+            if episode_id is not None:
+                frame["episode_id"] = episode_id
+            # Re-verify invariants under ``_send_lock`` so a concurrent
+            # ``speech_detected`` / ``verifying`` frame can never be overtaken by
+            # a stale recovery ``listening`` frame on the wire.
+            async with self._send_lock:
+                if (
+                    self.closed
+                    or self._verifying_watchdog_gen != episode_gen
+                    or self._episode_gen != episode_gen
+                    or self._client_state != "verifying"
+                ):
+                    return
+                self._verifying_watchdog_task = None
+                self._verifying_watchdog_gen = 0
+                self._client_state = "listening"
+                self._suppressed_listening = False
+                self._suppressed_listening_episode_id = None
+                logger.warning(
+                    "voice live: verifying watchdog fired after %.1fs (episode_id=%s); "
+                    "recovering client to listening",
+                    timeout_s,
+                    episode_id,
+                )
+                with contextlib.suppress(Exception):
+                    await self.websocket.send_text(json.dumps(frame))
+        except asyncio.CancelledError:
+            raise
+
+    async def maybe_flush_suppressed_listening(self) -> None:
+        """Deliver a suppressed ``status: listening`` once fallbacks and admissions drain.
+
+        ``_suppressed_listening`` is cleared synchronously by any newer
+        ``speech_detected`` / ``verifying`` / fallback episode, so checking it
+        under ``_send_lock`` guarantees we never clobber an active speech cue.
+        """
+        if (
+            self.closed
+            or not self._suppressed_listening
+            or self._fallback_tasks
+            or self._pending_admissions > 0
+        ):
+            return
+        async with self._send_lock:
+            if (
+                self.closed
+                or not self._suppressed_listening
+                or self._fallback_tasks
+                or self._pending_admissions > 0
+            ):
+                return
+            episode_id = self._suppressed_listening_episode_id
+            self._suppressed_listening = False
+            self._suppressed_listening_episode_id = None
+            self._client_state = "listening"
+            self.disarm_verifying_watchdog()
+            frame: dict[str, Any] = {"type": "status", "state": "listening"}
+            if episode_id is not None:
+                frame["episode_id"] = episode_id
+            with contextlib.suppress(Exception):
+                await self.websocket.send_text(json.dumps(frame))
+
+    def enqueue_admission(
+        self,
+        websocket: WebSocket,
+        event: Any,
+        *,
+        episode_gen: int | None = None,
+    ) -> bool:
+        """Enqueue a transcript for strict FIFO admission without blocking ``client.events()``.
+
+        Returns ``True`` when accepted into the queue, or ``False`` if the stream
+        is closed or the bounded queue is full.
+        """
+        if self.closed:
+            return False
+        try:
+            self._admit_queue.put_nowait((websocket, event, episode_gen))
+        except asyncio.QueueFull:
+            return False
+        self._pending_admissions += 1
+        self._admissions_idle.clear()
+        if self._admit_worker_task is None or self._admit_worker_task.done():
+            task = asyncio.create_task(
+                self._admit_worker(),
+                name=f"voice-live-admit-worker-{self.stream_uid}",
+            )
+            self._admit_worker_task = task
+            self._track_task(task)
+        return True
+
+    async def enqueue_or_refuse_admission(
+        self,
+        websocket: WebSocket,
+        event: Any,
+        *,
+        episode_gen: int | None = None,
+    ) -> bool:
+        """Enqueue synchronously on the happy path; emit 429 refusal if queue is saturated."""
+        if self.closed:
+            return False
+        if self.enqueue_admission(websocket, event, episode_gen=episode_gen):
+            return True
+        logger.warning(
+            "voice live: admission queue full (maxsize=%d); refusing segment seq=%s",
+            self._admit_queue.maxsize,
+            event.segment_seq,
+        )
+        self.resolve_episode_if_current(episode_gen)
+        await self.send(
+            {
+                "type": "transcript.refused",
+                "segment_seq": event.segment_seq,
+                "episode_id": event.episode_id,
+                "status": 429,
+                "code": "admission_queue_full",
+                "text": None,
+            }
+        )
+        return False
+
+    async def wait_admissions_idle(
+        self,
+        *,
+        timeout: float | None = None,
+        abort_on_disconnect: bool = False,
+    ) -> None:
+        """Wait until queued/in-flight admissions drain (bounded, disconnect-aware)."""
+        if self._admissions_idle.is_set() or self.closed:
+            return
+        if abort_on_disconnect and self._desktop_disconnected:
+            return
+        idle_wait = asyncio.create_task(self._admissions_idle.wait())
+        waiters: list[asyncio.Task[Any]] = [idle_wait]
+        if abort_on_disconnect:
+            waiters.append(asyncio.create_task(self._desktop_disconnect_event.wait()))
+        try:
+            await asyncio.wait(waiters, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for waiter in waiters:
+                if not waiter.done():
+                    waiter.cancel()
+                    with contextlib.suppress(BaseException):
+                        await waiter
+
+    async def wait_fallbacks_idle(
+        self,
+        *,
+        timeout: float | None = None,
+        abort_on_disconnect: bool = False,
+    ) -> None:
+        """Wait for active fallback STT tasks to finish (bounded, disconnect-aware)."""
+        if self.closed or not self._fallback_tasks:
+            return
+        if abort_on_disconnect and self._desktop_disconnected:
+            return
+        tasks = [t for t in list(self._fallback_tasks) if not t.done()]
+        if not tasks:
+            return
+
+        async def _wait_all() -> None:
+            await asyncio.wait(tasks)
+
+        all_done = asyncio.create_task(_wait_all())
+        waiters: list[asyncio.Task[Any]] = [all_done]
+        if abort_on_disconnect:
+            waiters.append(asyncio.create_task(self._desktop_disconnect_event.wait()))
+        try:
+            await asyncio.wait(waiters, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for waiter in waiters:
+                if not waiter.done():
+                    waiter.cancel()
+                    with contextlib.suppress(BaseException):
+                        await waiter
+
+    async def _admit_worker(self) -> None:
+        """Drain ``_admit_queue`` sequentially in strict FIFO order."""
+        try:
+            while not self.closed:
+                websocket, event, episode_gen = await self._admit_queue.get()
+                try:
+                    if not self.closed:
+                        await _admit_live(self, websocket, event, episode_gen=episode_gen)
+                finally:
+                    self._admit_queue.task_done()
+                    if self._pending_admissions > 0:
+                        self._pending_admissions -= 1
+                    if self._pending_admissions == 0:
+                        self._admissions_idle.set()
+                if not self.closed:
+                    await self.maybe_flush_suppressed_listening()
+        except asyncio.CancelledError:
+            raise
+        finally:
+            if self._admit_worker_task is asyncio.current_task():
+                self._admit_worker_task = None
+            if self.closed:
+                self._drain_admit_queue_nowait()
 
     async def send(self, frame: dict[str, Any]) -> None:
         if self.closed:
@@ -1794,8 +2244,11 @@ class _LiveStream:
         # neither ``send()`` nor ``_admit_live()`` can slip through while the
         # close frame is on the wire.
         self.closed = True
+        self._desktop_disconnect_event.set()
+        self._suppressed_listening = False
+        self._suppressed_listening_episode_id = None
         self.clear_pcm_buffer()
-        self.cancel_fallback_tasks()
+        self.cancel_background_tasks()
         async with self._send_lock:
             with contextlib.suppress(Exception):
                 await self.websocket.send_text(
@@ -1810,6 +2263,9 @@ class _LiveStream:
                 )
             with contextlib.suppress(Exception):
                 await self.websocket.close(code=close_code)
+        # Reap cancelled async helpers promptly without risking a deadlock if a
+        # thread-backed STT call takes longer (``_close_live`` finishes the rest).
+        await self.await_background_tasks(timeout=1.0)
 
 
 @live_router.websocket("/v1/desktop/voice/live")
@@ -1917,7 +2373,7 @@ async def voice_live(websocket: WebSocket) -> None:
         # must not depend on one; the socket teardown is handed to a task.
         pump.cancel()
         stream.clear_pcm_buffer()
-        stream.cancel_fallback_tasks()
+        stream.cancel_background_tasks()
         for event in client.stop_nowait():
             if isinstance(event, radient_live.LiveSettled):
                 _record_live_spend(config_manager, session_id, event)
@@ -1936,12 +2392,10 @@ _LIVE_CLOSERS: set[asyncio.Task[None]] = set()
 
 async def _close_live(stream: _LiveStream, client: Any, pump: asyncio.Task[None]) -> None:
     stream.clear_pcm_buffer()
-    stream.cancel_fallback_tasks()
+    stream.cancel_background_tasks()
     with contextlib.suppress(BaseException):
         await pump
-    for task in list(stream._fallback_tasks):
-        with contextlib.suppress(BaseException):
-            await task
+    await stream.await_background_tasks()
     await client.close()
     await stream.end(1000, "normal")
 
@@ -1992,19 +2446,26 @@ async def _run_insufficient_audio_fallback(
     capture: _CaptureAuthority,
     pcm_snapshot: bytearray,
     episode_id: int | None,
+    *,
+    episode_gen: int | None = None,
 ) -> None:
     """Fail open on Stage B ``insufficient_audio`` via buffered PCM -> unfiltered STT.
 
     Runs in a tracked, cancellable task so ``client.events()`` is never blocked.
     Enforces V3 (slot/capture authority), V13 (pending approval card fence), and
-    pinned provider (``only=``) before admitting through ``_admit_live``.
+    pinned provider (``only=``), then enqueues the transcript onto the stream's
+    ordered admission queue so fallback slots free immediately after STT.
     On empty text, refusal, or any error, quietly emits ``status: insufficient_audio``
-    with zero error frames and zero stream closure.
+    with zero error frames and zero stream closure, and flushes any suppressed
+    ``status: listening`` once no fallbacks or admissions remain.
     """
     from local_operator.stt.radient_live import LiveTranscript
 
+    cancelled = False
+
     async def _emit_insufficient() -> None:
         if not stream.closed:
+            stream.resolve_episode_if_current(episode_gen)
             await stream.send(
                 {"type": "status", "state": "insufficient_audio", "episode_id": episode_id}
             )
@@ -2085,8 +2546,11 @@ async def _run_insufficient_audio_fallback(
             ),
             forwarded_secs_total=None,
         )
-        await _admit_live(stream, websocket, transcript)
+        # Enqueue rather than awaiting _admit_live inline so this fallback slot
+        # frees immediately after transcription and admissions stay strictly FIFO.
+        await stream.enqueue_or_refuse_admission(websocket, transcript, episode_gen=episode_gen)
     except asyncio.CancelledError:
+        cancelled = True
         raise
     except Exception as exc:  # noqa: BLE001 - quiet fallback must never close stream
         logger.info(
@@ -2098,6 +2562,13 @@ async def _run_insufficient_audio_fallback(
         if pcm_snapshot:
             pcm_snapshot[:] = bytes(len(pcm_snapshot))
             pcm_snapshot.clear()
+        # Discard synchronously before checking suppressed listening (the
+        # task's done_callback runs only after this coroutine returns).
+        current = asyncio.current_task()
+        if current is not None:
+            stream._fallback_tasks.discard(current)
+        if not cancelled and not stream.closed:
+            await stream.maybe_flush_suppressed_listening()
 
 
 async def _pump_desktop(stream: _LiveStream, client: Any) -> None:
@@ -2139,8 +2610,10 @@ async def _pump_desktop(stream: _LiveStream, client: Any) -> None:
         pass
     finally:
         # The desktop is gone (or broke the protocol, or the server closed the
-        # socket): stop the hub stream, which ends ``events()`` and with it the
-        # handler.
+        # socket): mark desktop disconnected before stopping the hub client so
+        # ``LiveEnded`` aborts any admission drain immediately instead of
+        # waiting on a closed loopback socket.
+        stream.mark_desktop_disconnected()
         await client.close()
 
 
@@ -2152,6 +2625,7 @@ async def _on_live_event(
     if isinstance(event, rl.LiveReady):
         stream.live_session_id = event.session_id
         stream.live_state = "listening"
+        stream.note_ready()
         await stream.send(
             {
                 "type": "session.ready",
@@ -2168,12 +2642,14 @@ async def _on_live_event(
             if stream.live_state not in {"speech_detected", "verifying"}:
                 stream.trim_pre_speech_buffer()
             stream.live_state = event.state
+            stream.begin_speech_episode(event.episode_id)
             await stream.send(
                 {"type": "status", "state": event.state, "episode_id": event.episode_id}
             )
         elif event.state == "filtered_bystander":
             stream.live_state = event.state
             stream.clear_pcm_buffer()
+            stream.resolve_episode_if_current(stream.episode_gen_for_status(event.episode_id))
             await stream.send(
                 {"type": "status", "state": event.state, "episode_id": event.episode_id}
             )
@@ -2188,6 +2664,7 @@ async def _on_live_event(
             )
             if not eligible:
                 stream.clear_pcm_buffer()
+                stream.resolve_episode_if_current(stream.episode_gen_for_status(event.episode_id))
                 await stream.send(
                     {"type": "status", "state": event.state, "episode_id": event.episode_id}
                 )
@@ -2197,6 +2674,7 @@ async def _on_live_event(
                 if len(pcm_snapshot) >= _LIVE_INSUFFICIENT_AUDIO_MIN_BYTES and any(pcm_snapshot):
                     # Hold back status: insufficient_audio so Desktop stays calmly in
                     # verifying while unfiltered STT resolves the short command.
+                    ep_gen = stream.begin_fallback_episode(event.episode_id)
                     task = asyncio.create_task(
                         _run_insufficient_audio_fallback(
                             stream,
@@ -2205,6 +2683,7 @@ async def _on_live_event(
                             capture,
                             pcm_snapshot,
                             event.episode_id,
+                            episode_gen=ep_gen,
                         ),
                         name=f"voice-live-short-fallback-{event.episode_id}",
                     )
@@ -2213,6 +2692,9 @@ async def _on_live_event(
                     if pcm_snapshot:
                         pcm_snapshot[:] = bytes(len(pcm_snapshot))
                         pcm_snapshot.clear()
+                    stream.resolve_episode_if_current(
+                        stream.episode_gen_for_status(event.episode_id)
+                    )
                     await stream.send(
                         {"type": "status", "state": event.state, "episode_id": event.episode_id}
                     )
@@ -2220,11 +2702,15 @@ async def _on_live_event(
             stream.live_state = event.state
             if event.state == "verifying":
                 stream._gap_pending_reset = False
-            if event.state == "listening" and stream._fallback_tasks:
-                # Suppress premature idle listening flicker while short-utterance
-                # fallback STT is resolving so the pill stays calmly in verifying
-                # until transcript.admitted or insufficient_audio lands.
-                return
+                stream.begin_verifying_episode(event.episode_id)
+            elif event.state == "listening":
+                if stream._fallback_tasks:
+                    # Suppress premature idle listening flicker while short-utterance
+                    # fallback STT is resolving; record it so fallback/admit completion
+                    # replays listening and never strands the client in verifying.
+                    stream.note_suppressed_listening(event.episode_id)
+                    return
+                stream.note_listening_emitted()
             await stream.send(
                 {"type": "status", "state": event.state, "episode_id": event.episode_id}
             )
@@ -2235,8 +2721,21 @@ async def _on_live_event(
         stream.live_state = "listening"
         stream.clear_pcm_buffer()
         stream.record_segment_seq(event.segment_seq)
-        await _admit_live(stream, websocket, event)
+        # Enqueue asynchronously so slow messages_route admission never blocks
+        # client.events() from processing the next phrase in parallel.
+        ep_gen = stream.episode_gen_for_transcript(event.episode_id)
+        await stream.enqueue_or_refuse_admission(websocket, event, episode_gen=ep_gen)
     elif isinstance(event, rl.LiveReconnecting):
+        # Disarm any pre-disconnect verifying watchdog and clear suppressed
+        # listening BEFORE draining/sending session.reconnecting so neither can
+        # emit status: listening over the client's reconnecting HUD cue.
+        await stream.note_reconnecting()
+        # Drain already-queued transcripts from the rotating socket before
+        # emitting session.reconnecting, bounded so slow admissions never stall.
+        await stream.wait_admissions_idle(
+            timeout=min(1.0, _LIVE_ADMIT_TIMEOUT_S),
+            abort_on_disconnect=True,
+        )
         await stream.send(
             {
                 "type": "session.reconnecting",
@@ -2249,7 +2748,31 @@ async def _on_live_event(
         _record_live_spend(config_manager, stream.session_id, event)
     elif isinstance(event, rl.LiveEnded):
         stream.clear_pcm_buffer()
-        stream.cancel_fallback_tasks()
+        # Hub-initiated close (e.g., max_duration 1000, post-flush normal close,
+        # or 4402 after the last billable segment): drain already-queued/in-flight
+        # verified transcripts before closing the loopback socket so final paid
+        # utterances are never dropped. Desktop-initiated disconnects skip drain
+        # immediately (and disconnect during drain aborts via _desktop_disconnect_event).
+        if not stream.closed and not stream._desktop_disconnected:
+            stream.disarm_verifying_watchdog()
+            stream._suppressed_listening = False
+            stream._suppressed_listening_episode_id = None
+            if event.close_code == rl.CLOSE_NORMAL and stream._fallback_tasks:
+                await stream.wait_fallbacks_idle(
+                    timeout=_LIVE_INSUFFICIENT_AUDIO_TIMEOUT_S + 1.0,
+                    abort_on_disconnect=True,
+                )
+            if (
+                not stream.closed
+                and not stream._desktop_disconnected
+                and stream._pending_admissions > 0
+            ):
+                drain_budget = min(_LIVE_ADMIT_TIMEOUT_S * max(1, stream._pending_admissions), 60.0)
+                await stream.wait_admissions_idle(
+                    timeout=drain_budget,
+                    abort_on_disconnect=True,
+                )
+        stream.cancel_background_tasks()
         root = Path(config_manager.config_dir)
         capture = stream.capture
         fallback_capture: _CaptureAuthority | None = capture
@@ -2313,19 +2836,30 @@ async def _on_live_event(
         await stream.end(event.close_code, event.reason, fallback=fallback)
 
 
-async def _admit_live(stream: _LiveStream, websocket: WebSocket, event: Any) -> None:
+async def _admit_live(
+    stream: _LiveStream,
+    websocket: WebSocket,
+    event: Any,
+    *,
+    episode_gen: int | None = None,
+) -> None:
     """Admit ONE verified segment through the utterance route's own seam.
 
     V3 (``require_slot``) and V13 (``_card_pending``) are checked right before
     admission: the words are already transcribed and paid for, so a refusal
     costs nothing more, and nothing reaches the owner. V7: ``_admit`` reaches
-    only ``prompt``/``steer``, never a gate answer.
+    only ``prompt``/``steer``, never a gate answer. Bounded by
+    ``_LIVE_ADMIT_TIMEOUT_S`` so a slow or wedged admission never stalls the
+    ordered admission queue indefinitely.
     """
     if stream.closed:
         return
     request = _socket_request(websocket)
+    admission_outcome: dict[str, Any] = {}
+    request.state._admission_outcome = admission_outcome
     base = {"segment_seq": event.segment_seq, "episode_id": event.episode_id}
     config_dir = Path(request.app.state.config_manager.config_dir)
+    request_id = ""
     try:
         if (
             stream.capture is None
@@ -2336,16 +2870,22 @@ async def _admit_live(stream: _LiveStream, websocket: WebSocket, event: Any) -> 
             return
         from local_operator.stt.radient_live import live_request_id
 
-        admission = await _admit(
-            request,
-            stream.session_id,
-            live_request_id(event.dedupe_key),
-            event.text.strip(),
-            LIVE_TEXT_ORIGIN,
-            check_card=True,
-            capture=stream.capture,
+        request_id = live_request_id(event.dedupe_key)
+        admission = await asyncio.wait_for(
+            _admit(
+                request,
+                stream.session_id,
+                request_id,
+                event.text.strip(),
+                LIVE_TEXT_ORIGIN,
+                check_card=True,
+                capture=stream.capture,
+            ),
+            timeout=_LIVE_ADMIT_TIMEOUT_S,
         )
     except HTTPException as refusal:
+        if stream.closed:
+            return
         detail = refusal.detail if isinstance(refusal.detail, dict) else {}
         code = str(detail.get("code") or "admission_failed")
         logger.info(
@@ -2354,6 +2894,7 @@ async def _admit_live(stream: _LiveStream, websocket: WebSocket, event: Any) -> 
             refusal.status_code,
             code,
         )
+        stream.resolve_episode_if_current(episode_gen)
         await stream.send(
             {
                 "type": "transcript.refused",
@@ -2375,8 +2916,47 @@ async def _admit_live(stream: _LiveStream, websocket: WebSocket, event: Any) -> 
             if stream.client is not None:
                 await stream.client.close()
         return
+    except asyncio.TimeoutError:
+        if stream.closed:
+            return
+        logger.warning(
+            "voice live: segment seq=%s admission timed out after %.1fs",
+            event.segment_seq,
+            _LIVE_ADMIT_TIMEOUT_S,
+        )
+        # ``asyncio.wait_for`` cancels ``messages_route`` with ``CancelledError``,
+        # which ``_refusal_resolves_the_acknowledgement`` intentionally skips.
+        # Resolve any published ``admission.accepted`` acknowledgement now so
+        # mounted viewers are never left holding a dangling promise.
+        if (
+            request_id
+            and admission_outcome.get("announced")
+            and not admission_outcome.get("admitted")
+            and not admission_outcome.get("failed_announced")
+        ):
+            with contextlib.suppress(Exception):
+                await host(request).announce_admission_failure(
+                    stream.session_id,
+                    request_id=request_id,
+                    mode=str(admission_outcome.get("mode") or "prompt"),
+                    detail="failed; the owner did not answer in time",
+                )
+        stream.resolve_episode_if_current(episode_gen)
+        await stream.send(
+            {
+                "type": "transcript.refused",
+                **base,
+                "status": 504,
+                "code": "admission_timeout",
+                "text": None,
+            }
+        )
+        return
     except Exception as exc:  # noqa: BLE001 - one bad admission must not kill listening
+        if stream.closed:
+            return
         logger.warning("voice live: admission failed (%s)", type(exc).__name__)
+        stream.resolve_episode_if_current(episode_gen)
         await stream.send(
             {
                 "type": "transcript.refused",
@@ -2387,6 +2967,9 @@ async def _admit_live(stream: _LiveStream, websocket: WebSocket, event: Any) -> 
             }
         )
         return
+    if stream.closed:
+        return
+    stream.resolve_episode_if_current(episode_gen)
     await stream.send(
         {
             "type": "transcript.admitted",
