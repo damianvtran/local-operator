@@ -3591,7 +3591,10 @@ def _refuse_unheld_frame_rows(
     # A POOL MEMBER holds ``list`` and reaches this table through ``net_panic``: its
     # own frame could drop its pool row and install a fresh active device row, or one
     # claiming a held id with no proof. Neither may land (review round 6 BLOCKER).
-    sender_admin = sender.kind != "pool" and "admin" in sender.capabilities
+    # THE ONE PREDICATE: ``apply_epoch`` already refuses a non-admin sender outright
+    # (``_may_rotate_epoch``), and this function's own gate is the same rule read
+    # again so the guard cannot drift from it if it is ever reached another way.
+    sender_admin = _may_rotate_epoch(sender)
     kept: list[MemberRecord] = []
     for row in rows:
         if _held_member_for_frame_row(record, row) is not None:
