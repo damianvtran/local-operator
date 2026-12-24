@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from local_operator.computer_use.dual_process import ReflexActionReceipt, TurnActionLedger
+from local_operator.computer_use.dual_process import (
+    ReflexActionReceipt,
+    TurnActionLedger,
+)
 from local_operator.harness.types import ModelSpec
 from local_operator.providers import model_fast_tier
 from local_operator.providers.model_fast_tier import (
@@ -481,7 +483,11 @@ async def _fake_fork_stream(raw_reply: str) -> Any:
     """A stream_fn that answers one isolated fork call with ``raw_reply``."""
 
     async def _stream_fn(request: Any, signal: Any = None) -> Any:
-        from local_operator.harness.types import StreamEndEvent, StreamStartEvent, StreamTextDelta
+        from local_operator.harness.types import (
+            StreamEndEvent,
+            StreamStartEvent,
+            StreamTextDelta,
+        )
 
         yield StreamStartEvent()
         yield StreamTextDelta(delta=raw_reply)

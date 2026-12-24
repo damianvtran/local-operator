@@ -971,7 +971,9 @@ class ProviderModelTierResolver:
 
     def _fast_classification_cache_store(self) -> Any:
         if self._fast_classification_cache is None:
-            from local_operator.providers.model_fast_tier import FastTierClassificationCache
+            from local_operator.providers.model_fast_tier import (
+                FastTierClassificationCache,
+            )
 
             path = (
                 self._config_dir / "fast_tier_classifications.json"
