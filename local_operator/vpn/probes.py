@@ -365,7 +365,10 @@ def notify_vpn_incident(
     distinguishes a new outage with identical copy from the previous outage.
     Pass ``desktop_notification=False`` for routine reminders that belong in the
     inbox only: the pre-expiry warning is informational (the supervisor
-    reconnects on its own), so it must not pop an OS notification.
+    reconnects on its own), so no OS notification may pop for it. That skips
+    the direct ``osascript`` toast and sets ``suppress_banner`` so the
+    high-priority inbox row stays out of the banner ladder (the TUI and the
+    desktop feed raise any unread ``high`` row via ``undelivered()``).
     Best-effort: notification errors cannot disrupt supervision.
     """
     inbox_ok = False
@@ -381,6 +384,7 @@ def notify_vpn_incident(
             key=key,
             session_title="VPN keep-alive",
             episode=episode,
+            suppress_banner=not desktop_notification,
         )
         inbox_ok = True
     except Exception:  # noqa: BLE001 — best-effort inbox write
