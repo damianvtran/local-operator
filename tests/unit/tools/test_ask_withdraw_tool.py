@@ -52,9 +52,16 @@ def test_the_tool_is_present_with_the_door_and_appended_last():
     wave 4 slice A's ``setting``, V2-4's ``tags``, and ``overview`` are the
     unconditional appends since, and ``overview`` is the current last (the
     host-gated entries listed after ``ask_withdraw`` are absent in this
-    environment)."""
+    environment). ``computer`` is now unconditional (v2 always-on) and sits
+    between ``tags`` and ``overview``."""
     tools = create_tools(_context(withdraw=lambda *_a, **_k: {"ok": True}))
-    assert [tool.name for tool in tools][-4:] == ["ask_withdraw", "setting", "tags", "overview"]
+    assert [tool.name for tool in tools][-5:] == [
+        "ask_withdraw",
+        "setting",
+        "tags",
+        "computer",
+        "overview",
+    ]
 
 
 def test_the_advertised_schema_is_the_two_reasons_and_the_cells_map():
