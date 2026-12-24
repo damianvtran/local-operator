@@ -643,11 +643,15 @@ def test_the_route_decides_the_kimi_spelling() -> None:
     assert plan_login_defaults("kimi", "", None).model_name == "k3.2-flash"
     assert plan_login_defaults("kimi-wechat", "", None).model_name == "k3.2-flash"
     assert plan_login_defaults("kimi", "", None, oauth=False).model_name == "kimi-k3.1-pro"
-    assert suggested_model_for("kimi", oauth=True).id == "k3.2-flash"
-    assert suggested_model_for("kimi", oauth=False).id == "kimi-k3.1-pro"
+    oauth_suggestion = suggested_model_for("kimi", oauth=True)
+    key_suggestion = suggested_model_for("kimi", oauth=False)
+    assert oauth_suggestion is not None
+    assert key_suggestion is not None
+    assert oauth_suggestion.id == "k3.2-flash"
+    assert key_suggestion.id == "kimi-k3.1-pro"
     # OAuth and API-key suggestions also carry their route's model display name.
-    assert suggested_model_for("kimi", oauth=True).name == "Kimi K3.2 Flash"
-    assert suggested_model_for("kimi", oauth=False).name == "Kimi K3.1 Pro (Moonshot API)"
+    assert oauth_suggestion.name == "Kimi K3.2 Flash"
+    assert key_suggestion.name == "Kimi K3.1 Pro (Moonshot API)"
     # Some OAuth flavours still serve the API-key id.
     assert plan_login_defaults("xai-oauth", "", None).model_name == "grok-4.7"
     assert plan_login_defaults("zai-oauth", "", None).model_name == "glm-5.4"
