@@ -507,9 +507,9 @@ def _epoch_frame(
     return frame
 
 
-def test_a_rotation_from_an_active_member_is_applied(root: Path) -> None:
+def test_a_rotation_from_an_active_admin_is_applied(root: Path) -> None:
     record, state = _record()
-    _admit_peer(record)
+    _admit_peer(record, role="admin")
     incoming = _epoch_frame(record, state, epoch=2)
     incoming["secret"] = wire.b64u(b"n" * 32)
     outcome = relay.apply_epoch(record, state, incoming, sender_device_id=PEER, root=root)
@@ -521,11 +521,57 @@ def test_a_rotation_from_an_active_member_is_applied(root: Path) -> None:
     assert store.load(NETWORK, root).epoch == 2
 
 
+@pytest.mark.parametrize("role", ["read", "drive"])
+def test_a_non_admin_rotation_frame_is_refused_and_changes_nothing(role: str, root: Path) -> None:
+    """The admin gate on ``net_epoch`` cannot be bypassed through ``net_panic``.
+
+    ``net_panic`` is ``list``-gated so any member can raise the alarm, but the
+    alarm must not let a non-admin choose the next epoch, secret or member table.
+    A well-formed rotation frame (strictly greater epoch, matching rotation id,
+    consistent members, valid digest, secret present) from a list-capable
+    non-admin is refused before any write.
+    """
+    record, state = _record()
+    _admit_peer(record, role=role)
+    store.save(record, root)
+    store.save_secrets(state, root)
+    attacker_secret = wire.b64u(b"n" * 32)
+    incoming = _epoch_frame(record, state, epoch=2)
+    incoming["secret"] = attacker_secret
+    members_before = [row.to_json() for row in record.members]
+    outcome = relay.apply_epoch(record, state, incoming, sender_device_id=PEER, root=root)
+    assert outcome.applied is False
+    assert outcome.detail == "sender_not_admin"
+    assert record.epoch == 1
+    assert state.secret != attacker_secret
+    assert state.secret == wire.b64u(b"s" * 32)
+    assert record.rotations == {}
+    assert [row.to_json() for row in record.members] == members_before
+    assert store.load(NETWORK, root).epoch == 1
+    assert store.load_secrets(NETWORK, root).secret == wire.b64u(b"s" * 32)
+
+
+def test_a_pool_row_cannot_rotate_even_with_admin_in_its_capabilities(root: Path) -> None:
+    """A pool member is never a rotator whatever its row says (the same belt as
+    ``lowest_id_admin``)."""
+    record, state = _record()
+    peer = _admit_peer(record, role="drive")
+    peer.kind = "pool"
+    peer.capabilities = sorted({*peer.capabilities, "admin"})
+    incoming = _epoch_frame(record, state, epoch=2)
+    incoming["secret"] = wire.b64u(b"n" * 32)
+    outcome = relay.apply_epoch(record, state, incoming, sender_device_id=PEER, root=root)
+    assert outcome.applied is False
+    assert outcome.detail == "sender_not_admin"
+    assert record.epoch == 1
+    assert state.secret == wire.b64u(b"s" * 32)
+
+
 def test_an_old_epoch_is_absorbed() -> None:
     """Duplicate deliveries and the ordinary race where both sides announce the same
     rotation must be idempotent, not an error."""
     record, state = _record()
-    _admit_peer(record)
+    _admit_peer(record, role="admin")
     frame = _epoch_frame(record, state, epoch=1)
     outcome = relay.apply_epoch(record, state, frame, sender_device_id=PEER, persist=False)
     assert outcome.detail == "already_at_epoch"
@@ -534,7 +580,7 @@ def test_an_old_epoch_is_absorbed() -> None:
 
 def test_a_rotation_attributed_to_another_device_is_refused() -> None:
     record, state = _record()
-    _admit_peer(record)
+    _admit_peer(record, role="admin")
     frame = _epoch_frame(record, state, epoch=2)
     frame["rotation_id"] = SELF
     outcome = relay.apply_epoch(record, state, frame, sender_device_id=PEER, persist=False)
@@ -544,7 +590,7 @@ def test_a_rotation_attributed_to_another_device_is_refused() -> None:
 
 def test_a_member_list_that_drops_self_is_refused() -> None:
     record, state = _record()
-    _admit_peer(record)
+    _admit_peer(record, role="admin")
     frame = _epoch_frame(record, state, epoch=2)
     peer_row = record.member(PEER)
     assert peer_row is not None
@@ -560,7 +606,7 @@ def test_the_rotation_that_removes_this_device_never_awards_it_the_new_secret(
     """A removed device must not learn the key that would let it keep reading — even
     though the frame carrying the removal is the one that would have told it."""
     record, state = _record()
-    _admit_peer(record)
+    _admit_peer(record, role="admin")
     frame = _epoch_frame(record, state, epoch=2)
     frame["removed"] = [SELF, PEER]
     frame["secret"] = wire.b64u(b"n" * 32)
@@ -574,7 +620,7 @@ def test_the_rotation_that_removes_this_device_never_awards_it_the_new_secret(
 
 def test_a_digest_that_does_not_match_the_members_is_refused() -> None:
     record, state = _record()
-    _admit_peer(record)
+    _admit_peer(record, role="admin")
     frame = _epoch_frame(record, state, epoch=2)
     frame["members_digest"] = "0" * 64
     outcome = relay.apply_epoch(record, state, frame, sender_device_id=PEER, persist=False)
@@ -625,9 +671,9 @@ def test_a_received_admin_panic_adopts_the_rotation_it_carries(root: Path) -> No
     new epoch, the new secret and the member list".
     """
     record, state = _record()
-    _admit_peer(record)
+    _admit_peer(record, role="admin")
     sender_record, sender_state = _record()
-    _admit_peer(sender_record)
+    _admit_peer(sender_record, role="admin")
     frame = relay.panic(sender_record, sender_state, by=PEER, is_admin=True, persist=False)
     outcome = relay.apply_panic(record, state, frame, sender_device_id=PEER, root=root)
     assert outcome.detail == "untrusted:applied"
@@ -646,9 +692,9 @@ def test_a_received_panic_with_a_torn_rotation_still_goes_untrusted(root: Path) 
     refused.
     """
     record, state = _record()
-    _admit_peer(record)
+    _admit_peer(record, role="admin")
     sender_record, sender_state = _record()
-    _admit_peer(sender_record)
+    _admit_peer(sender_record, role="admin")
     frame = relay.panic(sender_record, sender_state, by=PEER, is_admin=True, persist=False)
     frame["members_digest"] = "0" * 64
     outcome = relay.apply_panic(record, state, frame, sender_device_id=PEER, root=root)
@@ -656,6 +702,69 @@ def test_a_received_panic_with_a_torn_rotation_still_goes_untrusted(root: Path) 
     assert record.trust == "untrusted"
     assert record.epoch == 1
     assert state.secret != sender_state.secret
+
+
+def test_a_non_admin_panic_only_raises_the_alarm(root: Path) -> None:
+    """A list-capable member's crafted panic cannot take the epoch or the secret.
+
+    The trust half still applies — every panic goes untrusted, the safe direction —
+    but the rotation the frame carries is refused: epoch, secret, rotations and the
+    member table are untouched.
+    """
+    record, state = _record()
+    _admit_peer(record, role="drive")
+    store.save(record, root)
+    store.save_secrets(state, root)
+    attacker_secret = wire.b64u(b"n" * 32)
+    frame = {
+        "op": "net_panic",
+        "epoch": 2,
+        "sequence": record.sequence,
+        "rotation_id": PEER,
+        "secret": attacker_secret,
+        "reason": "hostile",
+        "members": [row.to_json() for row in record.members],
+        "members_digest": relay.members_digest_of(record),
+    }
+    members_before = [row.to_json() for row in record.members]
+    outcome = relay.apply_panic(record, state, frame, sender_device_id=PEER, root=root)
+    assert outcome.detail == "untrusted:sender_not_admin"
+    assert record.trust == "untrusted"
+    assert record.epoch == 1
+    assert state.secret == wire.b64u(b"s" * 32)
+    assert record.rotations == {}
+    assert [row.to_json() for row in record.members] == members_before
+    assert store.load(NETWORK, root).epoch == 1
+    assert store.load_secrets(NETWORK, root).secret == wire.b64u(b"s" * 32)
+
+
+def test_a_non_admin_rotation_cannot_remove_this_device(root: Path) -> None:
+    """The removal arm is a rotation consequence and needs the same authority."""
+    record, state = _record()
+    _admit_peer(record, role="drive")
+    store.save(record, root)
+    store.save_secrets(state, root)
+    rows = [row for row in record.members if row.device_id != SELF]
+    rows_json = [row.to_json() for row in rows]
+    clone = types.NetworkRecord(network_id=NETWORK, name="home-net", epoch=1, members=rows)
+    incoming = {
+        "op": "net_panic",
+        "epoch": 2,
+        "rotation_id": PEER,
+        "secret": wire.b64u(b"n" * 32),
+        "removed": [SELF],
+        "members": rows_json,
+        "members_digest": relay.members_digest_of(clone),
+    }
+    outcome = relay.apply_epoch(record, state, incoming, sender_device_id=PEER, root=root)
+    assert outcome.applied is False
+    assert outcome.detail == "sender_not_admin"
+    assert record.epoch == 1
+    assert record.stale == ""
+    assert not record.is_burned(SELF)
+    self_row = record.member(SELF)
+    assert self_row is not None and self_row.active
+    assert store.load(NETWORK, root).epoch == 1
 
 
 def test_trust_can_be_restored_and_is_stored(root: Path) -> None:
@@ -1003,7 +1112,7 @@ def test_the_record_lock_is_not_held_across_the_epoch_rehandshake(
     it read is the rotation's.
     """
     record, state = _record()
-    _admit_peer(record)
+    _admit_peer(record, role="admin")
     relay.admit(
         record,
         device_id=_THIRD,
@@ -1347,7 +1456,7 @@ def test_a_rotation_frame_cannot_install_an_invalid_name(root: Path) -> None:
     and ``credential share --with <stale-id>`` would hand it a credential.
     """
     record, state = _record()
-    peer = _admit_peer(record)
+    peer = _admit_peer(record, role="admin")
     peer.name = ""  # a held row with NO local name: the frame's value would survive
     tombstoned = "d_" + "c" * 32
     record.removed_ids.append(tombstoned)

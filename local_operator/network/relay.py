@@ -3632,6 +3632,17 @@ class ApplyOutcome:
     detail: str
 
 
+def _may_rotate_epoch(sender: MemberRecord) -> bool:
+    """Whether this member row holds rotation authority in this network.
+
+    Rotation is an ADMIN act: ``net_epoch`` is ``admin``-gated at the authorizer,
+    and ``lowest_id_admin`` picks the admin rotator after a leave. A pool member is
+    never the rotator whatever its row says (``kind != "pool"``), the same belt
+    ``lowest_id_admin`` uses.
+    """
+    return sender.kind != "pool" and "admin" in sender.capabilities
+
+
 def apply_epoch(
     record: NetworkRecord,
     state: SecretState,
@@ -3644,13 +3655,26 @@ def apply_epoch(
 ) -> ApplyOutcome:
     """Apply a received ``net_epoch``, or refuse it with a reason.
 
-    Acceptance rules, in order: the sender is an ACTIVE member; the epoch is
+    Acceptance rules, in order: the sender is an ACTIVE member holding rotation
+    authority — the ``admin`` capability, and never a pool row; the epoch is
     strictly greater than ours (which absorbs duplicates and the ordinary race
     where both sides announce the same rotation); ``rotation_id`` matches the
     sender's own device id (a peer may announce a rotation, but not one attributed
     to somebody else); the member list is internally consistent; and the digest
     matches. Then the record and secret are written atomically and the caller
     re-handshakes.
+
+    THE ADMIN TERM IS ENFORCED HERE, NOT ONLY ON THE OP. ``net_epoch`` is
+    ``admin``-gated at the authorizer, but ``net_panic`` is ``list``-gated so any
+    member can raise the alarm and reaches this function through ``apply_panic``;
+    a non-admin panic must only make receivers untrusted and rotate nothing
+    (transport §8.2). Without this check a list-capable member (a pool row
+    included) could put a strictly-greater epoch, its own rotation id, a secret it
+    chose, a consistent member table and a matching digest into a ``net_panic``
+    frame and every receiver would adopt it — the admin gate on ``net_epoch``
+    bypassed through the alarm op. The check runs before any record or secret
+    write, so a refused frame changes no epoch, secret, member row, removed id or
+    stale marker; the trust half of panic still applies.
 
     The receiver applies the new secret ONLY IF IT IS STILL A MEMBER, because a
     newly-removed device is named in the same frame: refusing here is what stops a
@@ -3660,6 +3684,8 @@ def apply_epoch(
     sender = record.member(sender_device_id)
     if sender is None or not sender.active:
         return ApplyOutcome(False, "not_a_member")
+    if not _may_rotate_epoch(sender):
+        return ApplyOutcome(False, "sender_not_admin")
     # A rotation frame is also proof the sender is alive, so it refreshes the row's
     # liveness stamp: it is the only signal an offline-ish peer gives us, and
     # discarding it would leave `lop network show` reporting a device as unseen
@@ -4620,11 +4646,12 @@ def apply_panic(
 
     THE VALIDITY RULE IS NOT RE-IMPLEMENTED HERE: the frame goes through
     :func:`apply_epoch`, the one place that decides whether an announced epoch may be
-    adopted (an ACTIVE sender, strictly greater, the rotation attributed to that
-    sender, the member list internally consistent, the digest verified, the secret
-    present). A frame that fails any of those still leaves this device untrusted — a
-    malformed alarm is an alarm — and the returned detail names which rule refused,
-    which is what :func:`RelayServer._op_panic` writes to ``panic_received``.
+    adopted (an ACTIVE ADMIN sender, strictly greater, the rotation attributed to
+    that sender, the member list internally consistent, the digest verified, the
+    secret present). A frame that fails any of those still leaves this device
+    untrusted — a malformed alarm is an alarm — and the returned detail names which
+    rule refused, which is what :func:`RelayServer._op_panic` writes to
+    ``panic_received``.
     """
     outcome = apply_epoch(
         record, state, frame, sender_device_id=sender_device_id, root=root, persist=persist
