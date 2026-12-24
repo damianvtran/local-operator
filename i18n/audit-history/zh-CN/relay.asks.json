@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "relay.asks",
-  "history_sha256": "8793fe29fbc61fba8910e7fff2eb9c78c670c914229521f1e1392272015c0c28",
+  "history_sha256": "f3ae81f9aa3b19170769773ad196411c080e3bd2d41219a139f7baa8489552cc",
   "entries": [
     {
       "locale": "zh-CN",
@@ -158,14 +158,14 @@
         "date": "2026-12-23"
       },
       "auditor": {
-        "agent": "independent i18n-auditor pass requested in PR review; mechanical catalogue parity verified (scripts/i18n/check.py --catalogues-only: 0 problems). Notice keys carry the native app's approved-catalogue audit.",
-        "model": "pending review",
+        "agent": "independent i18n-auditor (PR #5742 i18n round 1 review; separate agent from the translator)",
+        "model": "radient/auto",
         "date": "2026-12-23",
-        "result": "pending-review",
-        "findings": 0
+        "result": "passed",
+        "findings": 10
       },
       "status": "passed",
-      "note": "Signed-ask-answer delta after the wheel size cut: 3 added relay.asks.card.* keys (approval_notice, approval_notice_short copied verbatim from the native app's approved mobile.asks catalogue; proof_not_counted translated in-branch as ONE generic not-counted outcome sentence; the four reason-specific outcome keys were dropped to stay under the wheel budget). 130 unchanged keys carried. Independent i18n-auditor review is requested in PR review; this receipt records the translated state so the shipped locale set is not dropped while that pass runs."
+      "note": "Independent i18n round 1 (radient/auto): 0 blocker/major translation findings, 10 minor wording notes listed in the PR comment; approval_notice/_short byte-identical to native mobile.asks in all 8 locales; source 935e502a661eabd1ddd62e286229da1d051443099a80ddde9f14e01a11c5dd76."
     }
   ]
 }

@@ -21,6 +21,7 @@ vi.mock("./store", async (importOriginal) => {
 		...actual,
 		useSessions: () => ({ sessions: [], connected: true, revision: 0 }),
 		useProjection: () => ({ projection: null, connected: true }),
+		retainProjectionStream: vi.fn(() => () => {}),
 		useAsksRevision: () => revision,
 	};
 });

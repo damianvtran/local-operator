@@ -295,6 +295,9 @@ export function AsksSheet({
 			/* A RECEIPT BELONGS TO ONE OPENING: reopening later must not present
 			   a dismissal from the last visit as though it just happened. */
 			setReceipt(null);
+			/* THE OUTCOME SENTENCE BELONGS TO ONE OPENING TOO (design D4): left
+			   behind, it would render above a later opening's fresh ask. */
+			setAnswerNote(null);
 			/* AND SO DOES THE REST OF THE SITTING: the pick, the view, the green
 			   line and its timers (a closed sheet says nothing), and "this opening's
 			   read has landed", so the next opening's first frame states no count. */
@@ -1009,6 +1012,7 @@ export function AsksSheet({
 						row={row}
 						sessionId={sessionOf(row)}
 						nowMs={nowMs}
+						retainProjection={crossConversation}
 						hideState
 						hideId
 						onSettled={(settledKind, outcome) => settled(row, settledKind, outcome)}
@@ -1209,6 +1213,7 @@ export function AsksSheet({
 								row={openRow}
 								sessionId={sessionOf(openRow)}
 								nowMs={nowMs}
+								retainProjection={crossConversation}
 								footerSlot={after?.phase === "sent" ? null : barEl}
 								lead={leadOf(openRow)}
 								focusQuestion={focusAsk === openRow.ask_id}

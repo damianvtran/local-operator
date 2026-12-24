@@ -409,10 +409,12 @@ export interface DeliveredAskAnswer {
 }
 
 /** A stopped session's challenge can wait 30 s for the wake; the wake itself
-    continues up to 180 s and a repeat request joins it. Bounded retries keep
-    the operator from waiting forever before the plain fallback sends. */
+ * A stopped session's challenge can wait 30 s and the wake continues up to 180 s
+ * and a repeat request joins it. This file matches the card's cold-wait copy
+ * ("This can take up to 30 s"): five attempts joined at 2, 4, 8 and 16 s span
+ * exactly 30 s before the plain fallback sends the answer. */
 export const ASK_CHALLENGE_ATTEMPTS = 5;
-export const ASK_CHALLENGE_RETRY_MS = 1500;
+export const ASK_CHALLENGE_RETRY_MS = 2000;
 
 function defaultDelay(ms: number): Promise<void> {
 	return new Promise((resolve) => setTimeout(resolve, ms));
@@ -428,9 +430,15 @@ function isRetryableWake(failure: unknown): boolean {
 }
 
 function isAskRefusal(failure: unknown): boolean {
-	// A 409 (`ask_not_answerable`, or a session that is gone) is the queue's
-	// real refusal: nothing was sent, and the card shows the daemon's sentence.
-	return failure instanceof HttpError && failure.status === 409;
+	// ONLY 409 + `ask_not_answerable` is the queue's real refusal. The challenge
+	// route also answers plain 409 (no code) for "session not connected"; that is
+	// a proof-step failure and must fall back to the plain send so the answer is
+	// never blocked.
+	return (
+		failure instanceof HttpError &&
+		failure.status === 409 &&
+		failure.code === "ask_not_answerable"
+	);
 }
 
 function challengeFailureReason(failure: unknown): string {
@@ -460,7 +468,7 @@ async function requestChallengeBounded(
 		} catch (failure) {
 			if (!isRetryableWake(failure) || attempt >= attempts) throw failure;
 			input.onWaking?.();
-			await delay(retryDelayMs);
+			await delay(retryDelayMs * 2 ** (attempt - 1));
 		}
 	}
 }

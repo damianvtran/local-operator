@@ -34,6 +34,7 @@ vi.mock("./store", async (importOriginal) => {
 		...actual,
 		useSessions: () => ({ sessions: rows, connected: true, revision: 0 }),
 		useProjection: () => slot,
+		retainProjectionStream: vi.fn(() => () => {}),
 		useAsksRevision: () => {
 			const next = actual.asksPopulationSignature(rows);
 			if (next !== lastSignature) {

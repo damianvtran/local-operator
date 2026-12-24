@@ -61,7 +61,7 @@ import {
 	recommendedRows,
 	unansweredQuestions,
 } from "../lib/asks";
-import { clearAskDraft, messageRuntime, useAskDraft, useCapabilities, useProjection } from "../store";
+import { clearAskDraft, messageRuntime, retainProjectionStream, useAskDraft, useCapabilities, useProjection } from "../store";
 import type { AskDraft } from "../store";
 import type { AskQuestion, CommandOp, PendingAsk } from "../types";
 import {
@@ -705,11 +705,17 @@ export function AskCard({
 	hideState = false,
 	hideId = false,
 	focusQuestion = false,
+	retainProjection = false,
 	onFocused,
 	onBusyChange,
 }: {
 	row: PendingAsk;
 	sessionId: string;
+	/** Retain this session's projection stream while the card is mounted. The
+	    session screen already retains its own; the cross-conversation sheet has
+	    no screen, so its card asks for the row's projection (and with it the
+	    runtime's `ask_proof` forecast) for as long as the card is up. */
+	retainProjection?: boolean;
 	/** The client's clock, for the deadline line (§5: the countdown is rendered
 	    from `expires_at` locally, never from a server-computed at-push string). */
 	nowMs: number;
@@ -789,6 +795,14 @@ export function AskCard({
 	   is not described by it); the reply is what actually happened. */
 	const capabilities = useCapabilities();
 	const projection = useProjection(sessionId).projection;
+	/* THE CROSS-CONVERSATION SHEET HAS NO SESSION SCREEN TO RETAIN ITS STREAM:
+	   without this the ask card there read an empty projection and every answer
+	   went plain. Retaining is refcounted, so a card that opts in shares a stream
+	   the session screen already holds and asks for the row's own otherwise. */
+	useEffect(() => {
+		if (!retainProjection || !sessionId) return;
+		return retainProjectionStream(sessionId);
+	}, [retainProjection, sessionId]);
 	const [pairing, setPairing] = useState<AskPairingState>(() =>
 		storedCertificate() === null ? "unpaired" : "paired",
 	);
@@ -1097,6 +1111,31 @@ export function AskCard({
 
 	const body = (
 		<>
+			{/* THE ANSWER THAT WILL NOT COUNT, SAID BEFORE THE PERSON ANSWERS.
+			    Shown only when a signature would not count here (no proof
+			    capability, older runtime, `counts: false`, or this phone not
+			    paired), and the same words the native app uses. It sits at the TOP
+			    of the card, above the state line and question, so it is visible
+			    before answering at 320 px and 200% text without growing the pinned
+			    control bar; the buttons name it through aria-describedby so a screen
+			    reader hears the full sentence with the control it qualifies. Once an
+			    outcome exists only the after-send sentence is shown. */}
+			{offered && !terminal && !lapsed && !outcome && !proofMode.counts ? (
+				<p id={noticeId} data-testid="ask-approval-notice" className="text-meta text-ink-dim">
+					{largeText || keyboardUp ? (
+						<>
+							<span aria-hidden="true">
+								{messageRuntime.t("relay.asks.card.approval_notice_short")}
+							</span>
+							<span className="sr-only">
+								{messageRuntime.t("relay.asks.card.approval_notice")}
+							</span>
+						</>
+					) : (
+						messageRuntime.t("relay.asks.card.approval_notice")
+					)}
+				</p>
+			) : null}
 			{/* THE STATE LINE STANDS DOWN WHEN THE CARD IS TERMINAL. "Queued — the
 			    agent is continuing; expires in 11 m" beside "this conversation no
 			    longer exists" is the same contradiction §5's preamble forbids — the
@@ -1225,31 +1264,6 @@ export function AskCard({
 						</p>
 					) : null}
 
-					{/* THE ANSWER THAT WILL NOT COUNT, SAID BEFORE THE PERSON ANSWERS.
-					    Shown only when a signature would not count here (no proof
-					    capability, older runtime, `counts: false`, or this phone not
-					    paired), and the same words the native app uses. It sits in the
-					    card's scrollable body rather than in the pinned control bar, so
-					    at 320 pt it never covers or pushes out Send and Decline; the
-					    buttons name it through aria-describedby so a screen reader
-					    hears the full sentence with the control it qualifies. */}
-					{!proofMode.counts ? (
-						<p id={noticeId} data-testid="ask-approval-notice" className="text-meta text-ink-dim">
-							{largeText || keyboardUp ? (
-								<>
-									<span aria-hidden="true">
-										{messageRuntime.t("relay.asks.card.approval_notice_short")}
-									</span>
-									<span className="sr-only">
-										{messageRuntime.t("relay.asks.card.approval_notice")}
-									</span>
-								</>
-							) : (
-								messageRuntime.t("relay.asks.card.approval_notice")
-							)}
-						</p>
-					) : null}
-
 					{/* THE STALE-ASK CONTEXT LINE (SA-D7 / R5), UNDER the question it
 					    refers to (design round 1, D3): it used to sit above the question,
 					    so "this was asked" pointed at a sentence the reader had not read
@@ -1344,7 +1358,7 @@ export function AskCard({
 	const hasBar = !terminal && (offered || (lapsed && dismissible));
 	/* The notice's id when the controls this card draws are the ones it qualifies
 	   (the bar is absent on terminal/settled cards, where no notice renders). */
-	const noticeForControls = !terminal && offered && !proofMode.counts ? noticeId : undefined;
+	const noticeForControls = !terminal && offered && !outcome && !proofMode.counts ? noticeId : undefined;
 	const unfilled = open_questions.filter((question) => !filled(String(question.id)));
 	/* WHY SEND IS GREY, said in words (the native panel's rule): a disabled button
 	   alone gives the reader no reason. Only while the form is incomplete and

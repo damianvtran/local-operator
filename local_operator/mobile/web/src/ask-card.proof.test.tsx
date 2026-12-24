@@ -15,6 +15,7 @@ const mocks = vi.hoisted(() => ({
 	requestOperatorChallenge: vi.fn(),
 	signAskAnswer: vi.fn(),
 	readAskPairingState: vi.fn(),
+	retainProjectionStream: vi.fn(() => () => {}),
 	slot: { capabilities: null as unknown, projection: null as unknown },
 }));
 
@@ -51,6 +52,7 @@ vi.mock("./store", async (importOriginal) => {
 		...actual,
 		useCapabilities: () => mocks.slot.capabilities,
 		useProjection: () => ({ projection: mocks.slot.projection, connected: true }),
+		retainProjectionStream: mocks.retainProjectionStream,
 	};
 });
 
@@ -95,7 +97,9 @@ function projectionWith(ask_proof: SessionProjection["ask_proof"]): SessionProje
 const CAPABLE = { ask_answer_proof: { available: true, version: 1 } };
 
 function renderCard(onSettled?: (...args: unknown[]) => void) {
-	return render(<AskCard row={ask()} sessionId="s1" nowMs={Date.now()} onSettled={onSettled} />);
+	return render(
+		<AskCard row={ask()} sessionId="s1" nowMs={Date.now()} onSettled={onSettled} retainProjection />
+	);
 }
 
 function pickYesAndSend() {
@@ -137,6 +141,7 @@ describe("AskCard signed answers", () => {
 	it("shows no notice when a signature would count, and signs the answer silently", async () => {
 		const settled = vi.fn();
 		renderCard(settled);
+		expect(mocks.retainProjectionStream).toHaveBeenCalledWith("s1");
 		expect(screen.queryByTestId("ask-approval-notice")).toBeNull();
 		const send = screen.getByRole("button", { name: /Send answer/ });
 		expect(send.getAttribute("aria-describedby")).toBeNull();
@@ -189,6 +194,8 @@ describe("AskCard signed answers", () => {
 				"doesn't count as approval to delete or move files",
 			),
 		);
+		/* D3: once the after-send outcome exists the pre-answer notice is gone. */
+		expect(screen.queryByTestId("ask-approval-notice")).toBeNull();
 	});
 
 	it("shows the notice when the projection has no ask_proof (runtime predates signed answers)", async () => {
@@ -247,7 +254,7 @@ describe("AskCard signed answers", () => {
 			await screen.findByText("Bringing the conversation up. This can take up to 30 s."),
 		).toBeTruthy();
 		await waitFor(() => expect(mocks.sendCommandWithProof).toHaveBeenCalledTimes(1), {
-			timeout: 4000,
+			timeout: 8000,
 		});
 		expect(mocks.requestOperatorChallenge).toHaveBeenCalledTimes(2);
 		expect(mocks.sendCommand).not.toHaveBeenCalled();
@@ -262,6 +269,43 @@ describe("AskCard signed answers", () => {
 		pickYesAndSend();
 		await waitFor(() => expect(mocks.sendCommand).toHaveBeenCalledTimes(1));
 		expect(mocks.sendCommandWithProof).not.toHaveBeenCalled();
+		/* No raw engine text, no ReferenceError, no fake in-flight state. */
+		expect(screen.queryByText(/HttpError is not defined/)).toBeNull();
+		expect(screen.queryByText(/bad gateway/)).toBeNull();
+		await waitFor(() =>
+			expect(screen.getByTestId("ask-answer-outcome").textContent).toContain(
+				"doesn't count as approval to delete or move files",
+			),
+		);
+	});
+
+	it("sends plain without retrying when the wake answers a non-retryable 503", async () => {
+		mocks.requestOperatorChallenge.mockRejectedValue(
+			new HttpError(503, "could not wake", "session_not_running", { retryable: false }),
+		);
+		renderCard();
+		pickYesAndSend();
+		await waitFor(() => expect(mocks.sendCommand).toHaveBeenCalledTimes(1));
+		expect(mocks.requestOperatorChallenge).toHaveBeenCalledTimes(1);
+		expect(mocks.sendCommandWithProof).not.toHaveBeenCalled();
+		expect(screen.queryByText(/could not wake/)).toBeNull();
+		await waitFor(() =>
+			expect(screen.getByTestId("ask-answer-outcome").textContent).toContain(
+				"doesn't count as approval to delete or move files",
+			),
+		);
+	});
+
+	it("falls back to the plain answer for a plain 409 challenge refusal with no code", async () => {
+		mocks.requestOperatorChallenge.mockRejectedValue(
+			new HttpError(409, "session not connected"),
+		);
+		renderCard();
+		pickYesAndSend();
+		await waitFor(() => expect(mocks.sendCommand).toHaveBeenCalledTimes(1));
+		expect(mocks.requestOperatorChallenge).toHaveBeenCalledTimes(1);
+		expect(mocks.sendCommandWithProof).not.toHaveBeenCalled();
+		expect(screen.queryByText(/session not connected/)).toBeNull();
 		await waitFor(() =>
 			expect(screen.getByTestId("ask-answer-outcome").textContent).toContain(
 				"doesn't count as approval to delete or move files",

@@ -327,6 +327,10 @@ describe("deliverAskAnswer", () => {
 		expect(requestChallenge).toHaveBeenCalledTimes(3);
 		expect(onWaking).toHaveBeenCalledTimes(2);
 		expect(s.delay).toHaveBeenCalledTimes(2);
+		expect((s.delay as ReturnType<typeof vi.fn>).mock.calls.map((call) => call[0])).toEqual([
+			ASK_CHALLENGE_RETRY_MS,
+			ASK_CHALLENGE_RETRY_MS * 2,
+		]);
 		expect(s.sign).toHaveBeenCalledTimes(1);
 		expect(s.sendWithProof).toHaveBeenCalledTimes(1);
 		expect(s.sendPlain).not.toHaveBeenCalled();
@@ -361,6 +365,24 @@ describe("deliverAskAnswer", () => {
 		expect(result.counted).toBe(false);
 	});
 
+	it("does not retry a non-retryable 503 wake and falls back to the plain answer", async () => {
+		const s = senders({
+			requestChallenge: vi.fn(async () => {
+				throw new HttpError(503, "could not wake", "session_not_running", { retryable: false });
+			}),
+		});
+		const result = await deliverAskAnswer({ ...baseInput, mode: counting, senders: s });
+		expect(s.requestChallenge).toHaveBeenCalledTimes(1);
+		expect(s.delay).not.toHaveBeenCalled();
+		expect(s.sendPlain).toHaveBeenCalledTimes(1);
+		expect(s.sendWithProof).not.toHaveBeenCalled();
+		expect(result).toMatchObject({
+			counted: false,
+			reason: "session_not_running",
+			signed: false,
+		});
+	});
+
 	it("surfaces a 409 refusal and sends nothing", async () => {
 		const s = senders({
 			requestChallenge: vi.fn(async () => {
@@ -372,6 +394,18 @@ describe("deliverAskAnswer", () => {
 		).rejects.toMatchObject({ status: 409, code: "ask_not_answerable" });
 		expect(s.sendPlain).not.toHaveBeenCalled();
 		expect(s.sendWithProof).not.toHaveBeenCalled();
+	});
+
+	it("falls back to the plain answer for a plain 409 (session not connected) without a code", async () => {
+		const s = senders({
+			requestChallenge: vi.fn(async () => {
+				throw new HttpError(409, "session not connected");
+			}),
+		});
+		const result = await deliverAskAnswer({ ...baseInput, mode: counting, senders: s });
+		expect(s.sendPlain).toHaveBeenCalledTimes(1);
+		expect(s.sendWithProof).not.toHaveBeenCalled();
+		expect(result).toMatchObject({ counted: false, reason: "proof_unavailable", signed: false });
 	});
 
 	it("falls back to the plain answer when signing fails (e.g. the key was lost)", async () => {
