@@ -280,13 +280,23 @@ def test_runtime_idle_reads_the_snapshot(tmp_path, monkeypatch):
     remote._ready_for_events = True
     assert not remote.is_cold
 
-    def store(**fields: Any) -> Any:
-        base = {"streaming": False, "pending_gate": None, "jobs": []}
-        base.update(fields)
-        return SimpleNamespace(state=SimpleNamespace(**base))
+    class Store:
+        """The canonical reference ``runtime_idle`` reads; no ``state`` attribute.
+
+        Deliberately exposes no ``state``: a regression to the whole-state clone
+        would raise here instead of passing quietly on a tiny fake roster.
+        """
+
+        def __init__(self, **fields: Any) -> None:
+            base = {"streaming": False, "pending_gate": None, "jobs": []}
+            base.update(fields)
+            self._reference = SimpleNamespace(**base)
+
+        def state_reference(self) -> Any:
+            return self._reference
 
     def with_state(**fields: Any) -> None:
-        remote._frontend_store = store(**fields)  # type: ignore[assignment]
+        remote._frontend_store = Store(**fields)  # type: ignore[assignment]
 
     with_state()
     assert remote.runtime_idle() is True
