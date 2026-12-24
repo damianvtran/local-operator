@@ -7635,6 +7635,10 @@ def _strictify_anthropic_tool_schema(
             or (isinstance(node_type, list) and "object" in node_type)
             or "properties" in node
         )
+        # Anthropic's strict grammar rejects untyped leaves; keep the original
+        # schema rather than narrowing a free-form input (such as setting.value).
+        if node_type is None and not is_object:
+            return None
         prop_count = 0
         if is_object:
             props = node.get("properties")
