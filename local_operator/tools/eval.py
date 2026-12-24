@@ -1424,7 +1424,8 @@ async def _spawn(
     # ``procstate.detached_popen_kwargs()`` answers for the host: exactly
     # ``start_new_session=True`` on POSIX (so this spawn's setsid, and the
     # group kill in ``_close_kernel`` that depends on it, are unchanged), and
-    # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP on Windows.
+    # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP on Windows (windowless spawn,
+    # #5780; DETACHED_PROCESS popped a visible console window on Windows 11).
     spawn_options.update(procstate.detached_popen_kwargs())
     # R1: a dedicated pipe the worker publishes its retrieved-secret values on,
     # so the parent can scrub the worker's REAL fd-2 tail on a crash. The

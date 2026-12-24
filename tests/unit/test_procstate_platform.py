@@ -312,8 +312,9 @@ def test_detached_popen_kwargs_really_detaches_on_windows(
     kwargs = procstate.detached_popen_kwargs()
     assert "start_new_session" not in kwargs
     flags = int(kwargs["creationflags"])  # type: ignore[arg-type]
-    assert flags & 0x00000008, "DETACHED_PROCESS: no console inherited at all"
+    assert flags & 0x08000000, "CREATE_NO_WINDOW: no visible console window (#5780)"
     assert flags & 0x00000200, "CREATE_NEW_PROCESS_GROUP: its own group"
+    assert not flags & 0x00000008, "DETACHED_PROCESS would cancel CREATE_NO_WINDOW"
 
 
 def test_detached_popen_kwargs_are_accepted_by_popen(

@@ -707,7 +707,13 @@ def verify_install_root(
                 "stderr": stderr_file,
             }
             if os.name == "nt":
-                popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                # CREATE_NO_WINDOW for the same reason as procstate.detached_popen_kwargs:
+                # the probe's stdout/stderr already go to files, and without it the
+                # console-subsystem interpreter allocates a visible console window on
+                # Windows 11 (issue #5780).
+                popen_kwargs["creationflags"] = int(
+                    getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                ) | int(getattr(subprocess, "CREATE_NO_WINDOW", 0))
             else:
                 popen_kwargs["start_new_session"] = True
             process = subprocess.Popen(argv, **popen_kwargs)  # type: ignore[call-overload]

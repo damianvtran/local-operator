@@ -1433,7 +1433,9 @@ def test_the_background_worker_detaches_through_the_shared_helper(
 
     kwargs = popen_mock.call_args[1]
     assert "start_new_session" not in kwargs, "the POSIX flag is a documented no-op on Windows"
-    assert kwargs["creationflags"] == 0x00000200 | 0x00000008
+    # CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW (#5780: DETACHED_PROCESS popped a
+    # visible console window on Windows 11 and cancels CREATE_NO_WINDOW).
+    assert kwargs["creationflags"] == 0x00000200 | 0x08000000
 
 
 def test_spawn_background_unconfigured_hosting_returns_one(

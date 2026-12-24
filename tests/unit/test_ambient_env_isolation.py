@@ -46,6 +46,7 @@ PACKAGE = ROOT / "local_operator"
 _HARMLESS: dict[str, str] = {
     # -- platform / process plumbing ---------------------------------------
     "PATH": "binary lookup; scrubbing it would break every subprocess",
+    "PYTHONIOENCODING": "explicit stdio encoding override; tests set it deliberately",
     "SHELL": "which shell to spawn for bash; a name, not a resource",
     "COMSPEC": "Windows shell name",
     "SystemRoot": "Windows system dir",

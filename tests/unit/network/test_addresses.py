@@ -497,3 +497,78 @@ def test_the_sockaddr_family_is_read_in_each_layout_and_each_byte_order() -> Non
         first, second = (2, 0) if order == "little" else (0, 2)
         assert addresses._glibc_family(first, second, order) == socket.AF_INET
         assert addresses._glibc_family(second, first, order) == 2 << 8
+
+
+# ---------------------------------------------------------------------------
+# Windows: no CDLL(None), no crash (#5783)
+# ---------------------------------------------------------------------------
+
+
+def test_windows_skips_cdll_none_and_reports_an_unreadable_table(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``ctypes.CDLL(None)`` raises TypeError on Windows; the table reads as None.
+
+    The reporter saw ``_interface_ipv4s()``, ``local_ipv4_addresses()`` and
+    ``interface_for_address()`` all raise ``TypeError`` on Windows 11. Skipping
+    the ``None`` candidate (there is no libc handle by that name) and treating a
+    failed named lookup as "no table" turns every one of them into their
+    documented unobservable answer.
+    """
+    calls: list[object] = []
+
+    def refuse(name: object, *_args: object, **_kwargs: object) -> object:
+        calls.append(name)
+        if name is None:
+            raise TypeError("argument of type 'NoneType' is not iterable")
+        raise OSError("no such library")
+
+    monkeypatch.setattr(addresses.ctypes, "CDLL", refuse)
+    monkeypatch.setattr(addresses.sys, "platform", "win32")
+    monkeypatch.setattr(addresses, "_default_route_address", lambda: None)
+
+    assert addresses._interface_ipv4s() is None
+    assert addresses.local_ipv4_addresses() == []
+    assert addresses.interface_for_address("192.168.177.2") is None
+    assert None not in calls, "win32 must not call ctypes.CDLL(None)"
+    assert calls, "named fallbacks are still tried on win32"
+
+
+def test_cdll_type_error_is_a_failed_candidate_not_a_crash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A TypeError from CDLL (what Windows raises for None) is swallowed like OSError."""
+
+    def refuse(name: object, *_args: object, **_kwargs: object) -> object:
+        if name is None:
+            raise TypeError("argument of type 'NoneType' is not iterable")
+        raise OSError("no such library")
+
+    monkeypatch.setattr(addresses.ctypes, "CDLL", refuse)
+    monkeypatch.setattr(addresses.sys, "platform", "linux")
+    monkeypatch.setattr(addresses, "_default_route_address", lambda: None)
+
+    assert addresses._interface_ipv4s() is None
+    assert addresses.local_ipv4_addresses() == []
+    assert addresses.interface_for_address("192.168.177.2") is None
+
+
+def test_cdll_type_error_falls_through_to_the_named_candidates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sentinel = object()
+    seen: list[object] = []
+
+    def load(name: object, *_args: object, **_kwargs: object) -> object:
+        seen.append(name)
+        if name is None:
+            raise TypeError("argument of type 'NoneType' is not iterable")
+        if name == "libc.so.6":
+            return sentinel
+        raise OSError("no such library")
+
+    monkeypatch.setattr(addresses.ctypes, "CDLL", load)
+    monkeypatch.setattr(addresses.sys, "platform", "linux")
+
+    assert addresses._libc() is sentinel
+    assert seen == [None, "libc.so.6"]

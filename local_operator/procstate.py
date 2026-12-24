@@ -329,19 +329,21 @@ def detached_popen_kwargs() -> DetachedPopenKwargs:
     honoured while the child keeps the parent's console: ``CTRL_C_EVENT`` in
     that console and a console close both reach it, which is precisely what
     the callers pass the flag to prevent. The platform's equivalent is
-    ``DETACHED_PROCESS`` (no console inherited at all) plus
-    ``CREATE_NEW_PROCESS_GROUP`` (a group of its own, so a targeted
-    ``CTRL_BREAK_EVENT`` can still reach only it). ``CREATE_NO_WINDOW`` is
-    deliberately NOT used here: the documented behaviour is that it is ignored
-    when combined with ``DETACHED_PROCESS``, and it says nothing about console
-    inheritance, which is the property this function is about.
+    ``CREATE_NO_WINDOW`` (the child runs with a console that has no window, so
+    no console window pops up) plus ``CREATE_NEW_PROCESS_GROUP`` (a group of its
+    own, so a targeted ``CTRL_BREAK_EVENT`` can still reach only it).
+    ``DETACHED_PROCESS`` is deliberately NOT used: on Windows 11 a child spawned
+    with ``DETACHED_PROCESS`` still allocated a visible console window (issue
+    #5780), and ``CREATE_NO_WINDOW`` is ignored when combined with it — so the
+    two cannot be mixed and the windowless flag is the one that keeps the
+    spawn silent while giving the child no console inherited from this process.
 
     Returned as kwargs rather than a boolean so a caller merges them into its
     own ``Popen``/``create_subprocess_*`` call and cannot half-apply them.
     """
     if is_windows():  # pragma: no cover - exercised on Windows hosts
         creationflags = int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)) | int(
-            getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+            getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         )
         return {"creationflags": creationflags}
     return {"start_new_session": True}

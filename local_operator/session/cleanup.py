@@ -1861,11 +1861,16 @@ _RENAME_EXCL = 0x4
 
 def _noreplace_rename_call() -> Callable[[bytes, bytes], int] | None:
     """The platform's atomic no-replace rename, or ``None`` where it has none."""
+    # Only Linux and macOS expose a kernel no-replace rename; on Windows there is
+    # none to look for and ``ctypes.CDLL(None)`` raises TypeError there, so do not
+    # even load libc (the same guard as network/addresses._libc, issue #5783).
+    if not (sys.platform.startswith("linux") or sys.platform == "darwin"):
+        return None
     try:
         import ctypes
 
         libc = ctypes.CDLL(None, use_errno=True)
-    except (OSError, ImportError, AttributeError):
+    except (OSError, ImportError, AttributeError, TypeError):
         return None
     if sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
         fn = libc.renameat2
