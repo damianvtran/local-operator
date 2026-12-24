@@ -38,10 +38,16 @@ import local_operator  # noqa: E402
 assert Path(local_operator.__file__).resolve().is_relative_to(REPO), local_operator.__file__
 
 from local_operator.harness.types import ToolContext  # noqa: E402
-from local_operator.model.configure import build_model_spec, create_stream_fn  # noqa: E402
+from local_operator.model.configure import (  # noqa: E402
+    build_model_spec,
+    create_stream_fn,
+)
 from local_operator.prompts_api import build_system_blocks  # noqa: E402
 from local_operator.providers.auth_store import AuthStore  # noqa: E402
-from local_operator.session.inline_ui_text import INLINE_UI_V1, project_inline_ui  # noqa: E402
+from local_operator.session.inline_ui_text import (  # noqa: E402
+    INLINE_UI_V1,
+    project_inline_ui,
+)
 from local_operator.session.session import Session  # noqa: E402
 from local_operator.session.transcript import Transcript  # noqa: E402
 from local_operator.tools.registry import create_tools  # noqa: E402
@@ -214,7 +220,13 @@ async def run_case(
         )
         from local_operator.harness.types import AgentTool
 
-        async def _unused_ask(**_kwargs: Any) -> Any:
+        async def _unused_ask(
+            _call_id: str,
+            _args: dict[str, Any],
+            _signal: Any,
+            _on_update: Any,
+            _context: ToolContext,
+        ) -> Any:
             raise AssertionError("benchmark prompt tools are not executable")
 
         prompt_tools = [

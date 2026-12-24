@@ -145,6 +145,7 @@ def test_highlight_fields_pass_through_and_unknown_ones_stay_dropped() -> None:
         "highlightTypo": ["Other"],
     }
     rich = project_inline_ui(_fence(bar), streaming=False, source_version=1, capabilities=_RICH)
+    assert "inline_ui" in rich
     payload = rich["inline_ui"]["widgets"][0]["payload"]
     assert payload == {
         "type": "bar",
@@ -166,6 +167,7 @@ def test_series_highlight_and_highlight_series_pass_through() -> None:
         "highlightSeries": ["S2"],
     }
     rich = project_inline_ui(_fence(series), streaming=False, source_version=1, capabilities=_RICH)
+    assert "inline_ui" in rich
     payload = rich["inline_ui"]["widgets"][0]["payload"]
     assert payload["highlight"] == ["B"]
     assert payload["highlightSeries"] == ["S2"]
@@ -240,4 +242,5 @@ def test_near_miss_highlight_labels_are_kept_not_rejected() -> None:
         "highlight": ["Kimi K3.2"],
     }
     rich = project_inline_ui(_fence(widget), streaming=False, source_version=1, capabilities=_RICH)
+    assert "inline_ui" in rich
     assert rich["inline_ui"]["widgets"][0]["payload"]["highlight"] == ["Kimi K3.2"]
