@@ -29,6 +29,7 @@ from local_operator.compaction.api import CompactionSettings
 from local_operator.compaction.tokens import estimate_wire_bytes
 from local_operator.harness.types import (
     AbortSignal,
+    AgentMessage,
     CapturedFrame,
     ChatRequest,
     CompactionEndEvent,
@@ -2194,3 +2195,41 @@ async def test_provider_8mib_413_converges_on_next_turn_in_one_shot(tmp_path) ->
     assert _request_bytes(stream.requests[-1]) <= cap
     assert session._images_rejected is False
     await session.dispose()
+
+
+def test_text_only_render_skips_the_image_and_wire_budget_passes(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A text-only render must not pay the image-only passes or the fit probe.
+
+    The image census is the single gate: when it reports no image block,
+    the passes whose only possible subject is images are no-ops and the
+    ``_fit_frames_to_budget`` estimate walk cannot change the messages. Make
+    each one fail if called, then render an ordinary two-message history.
+    """
+    import local_operator.session.session as session_mod
+
+    session = make_session(tmp_path, ScriptedOk())
+    forbidden = (
+        "_without_unresolvable_frames",
+        "_rebound_history_images",
+        "_fit_frames_to_budget",
+    )
+
+    def refused(name):
+        def fail(*args, **kwargs):
+            raise AssertionError(f"text-only render called {name}")
+
+        return fail
+
+    for name in forbidden:
+        monkeypatch.setattr(session_mod, name, refused(name))
+    monkeypatch.setattr(
+        Session,
+        "_elide_duplicate_captured_frames",
+        lambda self, messages, **kwargs: refused("_elide_duplicate_captured_frames")(),
+    )
+
+    messages: list[AgentMessage] = [Message.user("hello"), Message.assistant("hi")]
+    rendered = session._render_history(messages)
+    assert [message.text for message in rendered] == ["hello", "hi"]

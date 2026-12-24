@@ -1328,3 +1328,26 @@ def test_wire_bytes_memo_skips_the_lookup_for_a_provisional_assistant(
         assert estimate_wire_bytes([assistant]) == 870
     finally:
         tokens_module.clear_estimate_cache()
+
+
+def test_text_only_history_skips_the_wire_estimate_in_the_fit_ladder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A text-only history cannot change at any ladder rung.
+
+    The fit function's first decision used to be an unconditional
+    ``estimate_wire_bytes`` walk even though every rung only manipulates image
+    blocks. The type census makes that walk unnecessary; this pins the fast
+    path by making the estimate refuse to run.
+    """
+    from local_operator.compaction import pruning
+
+    monkeypatch.setattr(
+        pruning,
+        "estimate_wire_bytes",
+        lambda *a, **k: pytest.fail("text-only history reached estimate_wire_bytes"),
+    )
+    messages = [Message.user("hello"), Message.assistant("hi")]
+    out, downscaled, dropped, rung = fit_frames_to_wire_budget(messages, budget=1)
+    assert out == messages
+    assert (downscaled, dropped, rung) == (0, 0, None)
