@@ -96,6 +96,7 @@ _TOLD_ON_USE = frozenset(
         "refused",
         "identity_required",
         *SIGN_IN_CODES,
+        trust.UNKNOWN_ROOT_CODE,
     }
 )
 
@@ -472,6 +473,8 @@ def _set_up(
                 wait, failures = _RETRY_SECONDS, -1
             elif status == 404 or code in ("identity_unsupported", "roster_full"):
                 wait = _RETRY_MAX_SECONDS
+            elif isinstance(exc, trust.TrustError) and exc.code == trust.UNKNOWN_ROOT_CODE:
+                code = trust.UNKNOWN_ROOT_CODE
             elif is_ambiguous_transport_error(exc) or (status or 0) >= 500:
                 code = "vault_unavailable"  # An outage, whatever it was called.
             elif code == "assertion_invalid":
@@ -887,6 +890,9 @@ def _setup_refusal(config_dir: Path, exc: BaseException, sending: bool) -> Vault
 
     if isinstance(exc, VaultAgentRefusal):
         return exc  # Ours already: it says what to do.
+    if isinstance(exc, trust.TrustError) and exc.code == trust.UNKNOWN_ROOT_CODE:
+        # It has no HTTP status, so below it would read as "didn't answer, try again".
+        return VaultAgentRefusal(exc.code, _said(str(exc), sending))
     status, code, details = _code(exc)
     if code in _REVOKED_CODES:
         return VaultAgentRefusal("device_revoked", REMOVED)

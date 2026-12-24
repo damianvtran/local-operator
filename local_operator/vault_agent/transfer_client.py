@@ -18,7 +18,7 @@ from local_operator.team_bridge.client import RosterReadBinding, TeamBridgeClien
 from local_operator.team_bridge.types import OwnerSnapshot
 
 from . import crypto, transfer_wire, wire
-from .client import unique_object
+from .client import unique_object, user_agent
 from .transfer_wire import (
     REQUESTS,
     Delivery,
@@ -137,6 +137,7 @@ class TransferClient:
             roster_binding=self._binding,
             max_response_bytes=65_536,
             accept="application/json",
+            extra_headers={"User-Agent": user_agent()},
         )
         require(response.status_code == 200)
         verifier = Verifier(_object(response.content), base)
@@ -175,7 +176,11 @@ class TransferClient:
             refresh_on_401="challenge" not in body,
             max_response_bytes=wire.MAX_RESOLVE_RESPONSE_BYTES,
             accept="application/json",
-            extra_headers={"Cache-Control": "no-store", "Content-Type": "application/json"},
+            extra_headers={
+                "Cache-Control": "no-store",
+                "Content-Type": "application/json",
+                "User-Agent": user_agent(),
+            },
         )
         if response.status_code != 200:
             refused = TransferError("transfer_unavailable")

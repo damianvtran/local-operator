@@ -11,6 +11,7 @@ a tiny synthetic one built in ``tmp_path``, loaded with ``runpy.run_path`` like
 
 from __future__ import annotations
 
+import hashlib
 import json
 import runpy
 import zipfile
@@ -169,3 +170,96 @@ def test_a_catalogue_that_cannot_be_minified_losslessly_fails_closed(
 
     assert wheel.read_bytes() == original
     assert SLIM["main"]([str(wheel)]) == 1
+
+
+TCSS = "local_operator/tui/local_operator.tcss"
+_STYLESHEET = (
+    "/* A leading block comment\n"
+    " * spanning two lines, naming `Screen` and $tokens.\n"
+    " */\n"
+    "Screen {\n"
+    "    background: $surface; /* inline note */\n"
+    "    /* a whole-line note */\n"
+    "    color: $text;\n"
+    "}\n"
+)
+_STYLESHEET_STRIPPED = (
+    "\n\n\n" "Screen {\n" "    background: $surface; \n" "    \n" "    color: $text;\n" "}\n"
+)
+
+
+def test_tcss_comments_are_stripped_preserving_code_and_line_count(tmp_path: Path) -> None:
+    wheel = _build_wheel(tmp_path, {TCSS: _STYLESHEET.encode(), "demo/notes.txt": b"/* keep */\n"})
+
+    SLIM["slim_wheel"](wheel)
+
+    after = _read(wheel)
+    stripped = after[TCSS].decode()
+    assert stripped == _STYLESHEET_STRIPPED
+    assert "/*" not in stripped and "*/" not in stripped
+    # Same number of lines; each surviving code line is still on its original line.
+    assert stripped.count("\n") == _STYLESHEET.count("\n")
+    for number, (line, original) in enumerate(
+        zip(stripped.split("\n"), _STYLESHEET.split("\n")), start=1
+    ):
+        if line.strip():
+            assert original.startswith(line), number
+    # Only ``.tcss`` entries are comment-stripped.
+    assert after["demo/notes.txt"] == b"/* keep */\n"
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        pytest.param(b"Screen {\n    color: $text;\n/* never closed\n}\n", id="unclosed"),
+        pytest.param(b"Screen {\n    /* closed */ color: $text;\n*/\n", id="stray-close"),
+        pytest.param(b"Screen {\n    /* nested /* comment */\n*/\n", id="stray-close-after-nested"),
+    ],
+)
+def test_an_unbalanced_tcss_comment_fails_closed_leaving_the_wheel_untouched(
+    tmp_path: Path, data: bytes
+) -> None:
+    wheel = _build_wheel(tmp_path, {TCSS: data})
+    original = wheel.read_bytes()
+
+    with pytest.raises(SLIM["SlimError"], match="unbalanced"):
+        SLIM["slim_wheel"](wheel)
+
+    assert wheel.read_bytes() == original
+    assert SLIM["main"]([str(wheel)]) == 1
+
+
+def test_stripping_tcss_comments_is_idempotent(tmp_path: Path) -> None:
+    wheel = _build_wheel(tmp_path, {TCSS: _STYLESHEET.encode()})
+    SLIM["slim_wheel"](wheel)
+    once = wheel.read_bytes()
+
+    before, after = SLIM["slim_wheel"](wheel)
+
+    assert wheel.read_bytes() == once
+    assert before == after
+
+
+def test_stripping_tcss_comments_shrinks_the_wheel(tmp_path: Path) -> None:
+    # Comments are prose: high-entropy text deflate can barely touch, unlike the
+    # repeated selectors and declarations they sit beside.
+    notes = "\n".join(
+        f" * note {i}: {hashlib.sha256(str(i).encode()).hexdigest()} why this rule is here"
+        for i in range(256)
+    )
+    stylesheet = (
+        f"/*\n{notes}\n */\n" + "".join(f"Screen_{i} {{\n    color: $text;\n}}\n" for i in range(8))
+    ).encode("utf-8")
+    stripped = SLIM["strip_tcss_comments"](stylesheet.decode()).encode("utf-8")
+    commented = _build_wheel(tmp_path / "commented", {TCSS: stylesheet})
+    _build_wheel(tmp_path / "stripped", {TCSS: stripped})
+
+    before, after = SLIM["slim_wheel"](commented)
+
+    assert after < before
+    assert before - after >= 100
+    # The bytes recovered are exactly the comments: a wheel that shipped a
+    # comment-free stylesheet already slims to the same members.
+    plain = tmp_path / "stripped" / "demo-1.0-py3-none-any.whl"
+    SLIM["slim_wheel"](plain)
+    assert _read(commented) == _read(plain)

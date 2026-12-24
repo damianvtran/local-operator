@@ -293,7 +293,7 @@ def test_v4_root_signed_purpose_cert_exact_vector(vectors: dict[str, Any]) -> No
     )
 
     # Also verify through TrustAnchor.verify_cert directly!
-    anchor = trust.TrustAnchor(root_pk=root_pk)
+    anchor = trust.TrustAnchor(root_pks=(root_pk,))
     krl_hash = wire.krl_body_hash(
         krl_epoch=1,
         serial=1,

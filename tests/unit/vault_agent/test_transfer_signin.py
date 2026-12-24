@@ -450,7 +450,7 @@ async def test_no_partial_or_retried_activation(
     if fault == "no-pin":
         monkeypatch.setattr(transfer_wire, "BRIDGE_PIN", None)
     if fault == "no-root":
-        monkeypatch.setattr(trust, "RELEASE_ROOT_PK", None)
+        monkeypatch.setattr(trust, "RELEASE_ROOT_PKS", ())
     if fault == "other-api":
         pin = transfer_wire.BRIDGE_PIN
         assert pin is not None

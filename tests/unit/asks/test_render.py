@@ -154,8 +154,13 @@ def test_an_unproven_answer_tells_the_agent_it_is_not_consent_and_the_next_step(
         "This ask answer arrived from an unproven surface (unverified): it settled the ask,"
     )
     assert "NOT proven to be the operator's" in text and "not their consent" in text
-    assert '"Confirm and send…" in the desktop app' in text
+    assert (
+        'in the desktop app\'s ask card (press "Send answer"; older builds: "Sign and send…"'
+        in text
+    )
     assert "terminal or TUI that started this runtime" in text
+    assert "an unverified answer, an answer revised after an unverified one" in text
+    assert "an agent-recorded chat answer, or a relayed message is not proof" in text
     assert "The user answered:" in text
 
 
