@@ -10,7 +10,7 @@ Third-party plugins can define rich views for their own tool results. Two tracks
 - **Track A — declarative `lo.ui/v1`:** a `ui_views` list in the plugin manifest (camelCase `uiViews` is accepted in other manifest formats), or an inline view returned in `CallToolResult._meta["local_operator/ui"]`. No plugin code runs: the host evaluates a closed, data-only spec.
 - **Track B — sandboxed MCP Apps (`ui://`):** a validated `ui://` resource declared through MCP `_meta` or a view spec's `resource_uri`.
 
-The host resolves every result to `details["plugin_ui"]` (a bounded, host-attributed JSON payload) attached to the tool result; `render_plugin_ui_markdown` lowers a resolved view to deterministic Markdown for terminal rendering. A viewer that renders plugin views shows it with attribution. Resolution is fail-closed: invalid specs, over-budget payloads and bad URIs yield no `plugin_ui` and never disturb the model-facing tool output.
+The host resolves matching plugin tool results to `details["plugin_ui"]` (a bounded, host-attributed JSON payload) attached to the tool result. `render_plugin_ui_markdown` can lower a resolved view to deterministic Markdown, but is not yet wired into a shipped terminal or mobile viewer; a viewer that consumes `details["plugin_ui"]` can render it with attribution. Resolution is fail-closed: invalid specs, over-budget payloads and bad URIs yield no `plugin_ui` and never disturb the model-facing tool output.
 
 ## View spec fields (`PluginUiViewSpec`, `lo.ui/v1`)
 

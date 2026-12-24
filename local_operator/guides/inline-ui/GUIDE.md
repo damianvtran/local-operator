@@ -72,7 +72,7 @@ Projection, history, replay, remount, and filtering never initiate authenticatio
 
 ## Highlight the subject
 
-Every chart type accepts an optional `highlight` list so the items the question is about stand out (accent colour and bold label; others de-emphasised):
+Every chart type accepts an optional `highlight` list so the items the question is about stand out (high-contrast ink emphasis and bold label; others de-emphasised):
 
 - `bar`, `line`, `pie`, `histogram`: exact data labels to emphasise (e.g. `"highlight": ["Kimi K3.2 Flash"]`).
 - `series`: exact category labels from `labels` in `highlight`; optional `highlightSeries` names series labels.

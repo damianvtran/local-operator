@@ -15,6 +15,7 @@ import asyncio
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 import time
@@ -37,7 +38,11 @@ import local_operator  # noqa: E402
 
 assert Path(local_operator.__file__).resolve().is_relative_to(REPO), local_operator.__file__
 
-from local_operator.harness.types import ToolContext  # noqa: E402
+from local_operator.harness.types import (  # noqa: E402
+    AgentTool,
+    ToolContext,
+    ToolResult,
+)
 from local_operator.model.configure import (  # noqa: E402
     build_model_spec,
     create_stream_fn,
@@ -218,7 +223,6 @@ async def run_case(
             ),
             enabled=["read", "write", "edit", "bash", "eval", "glob", "grep"],
         )
-        from local_operator.harness.types import AgentTool
 
         async def _unused_ask(
             _call_id: str,
@@ -226,8 +230,10 @@ async def run_case(
             _signal: Any,
             _on_update: Any,
             _context: ToolContext,
-        ) -> Any:
-            raise AssertionError("benchmark prompt tools are not executable")
+        ) -> ToolResult:
+            # The system prompt advertises the real desktop ask gate; the
+            # benchmark never answers it and keeps the run unattended.
+            return ToolResult(tool_call_id=_call_id, tool_name="ask", is_error=True)
 
         prompt_tools = [
             *tools,
@@ -248,7 +254,7 @@ async def run_case(
         session = Session(
             model=model_spec,
             stream_fn=stream,
-            tools=tools,
+            tools=prompt_tools,
             transcript=Transcript(root / "transcript"),
             session_id=session_id,
             cwd=str(workspace),
@@ -297,6 +303,7 @@ async def run_case(
     }
     path = output / f"{selector.replace('/', '_')}--{prompt_id}.json"
     path.write_text(json.dumps(result, indent=2))
+    shutil.rmtree(root, ignore_errors=True)
     return result
 
 

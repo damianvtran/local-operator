@@ -58,6 +58,22 @@ from tests.unit.session.test_session import make_session
 pytestmark = pytest.mark.asyncio
 
 _REPLY = "Answer from the provider fixture."
+
+
+def _carries_inline_ui_hint(body: Any) -> bool:
+    """Whether any rendered string in a wire body contains the discovery hint.
+
+    The hint now embeds a JSON example with double quotes, so searching
+    ``json.dumps(body)`` misses it once the serializer escapes those quotes.
+    Walk the parsed body and test real string fields instead.
+    """
+    if isinstance(body, str):
+        return INSTRUCTIONS in body
+    if isinstance(body, dict):
+        return any(_carries_inline_ui_hint(item) for item in body.values())
+    if isinstance(body, list):
+        return any(_carries_inline_ui_hint(item) for item in body)
+    return False
 _CHAT = (
     sse([{"id": "wire-chat", "choices": [{"delta": {"content": _REPLY}, "finish_reason": "stop"}]}])
     + b"data: [DONE]\n\n"
@@ -115,8 +131,8 @@ async def test_chat_completions_keeps_a_strict_template_user_tail(provider: str)
     # while advertising inline UI; non-system rows stay byte-identical.
     assert hinted["messages"][1:] == plain["messages"][1:]
     assert hinted["messages"][0] != plain["messages"][0]
-    assert INSTRUCTIONS in json.dumps(hinted["messages"][0])
-    assert INSTRUCTIONS not in json.dumps(plain["messages"][0])
+    assert _carries_inline_ui_hint(hinted["messages"][0])
+    assert not _carries_inline_ui_hint(plain["messages"][0])
 
 
 @asynccontextmanager
@@ -222,7 +238,7 @@ async def test_local_http_adapter_hint_receipt_matches_posted_wire(
         assert [m["role"] for m in after[rows]] == [m["role"] for m in before[rows]]
         assert after[rows][0] == before[rows][0]
         assert after[rows][2:] == before[rows][2:]
-        assert INSTRUCTIONS in json.dumps(after[rows][1])
+        assert _carries_inline_ui_hint(after[rows][1])
         assert '"cache_control"' in json.dumps(after[rows])
     else:
         assert after == before
@@ -351,7 +367,7 @@ async def test_native_acceptance_and_private_receipts_preserve_egress(
     posts: list[tuple[str, bool]] = []
 
     def post(path: str, headers: dict[str, str], body: dict[str, Any]) -> bytes:
-        posts.append((path, INSTRUCTIONS in json.dumps(body)))
+        posts.append((path, _carries_inline_ui_hint(body)))
         if path.endswith("/messages"):
             if route == "messages":
                 return _native_reply(route, lifecycle)
@@ -730,7 +746,7 @@ async def test_failover_uses_the_serving_adapters_inline_ui_receipt(
         ]
 
     assert {converse for converse, _ in received} == {True, False}
-    assert all((INSTRUCTIONS in json.dumps(body)) is not converse for converse, body in received)
+    assert all(_carries_inline_ui_hint(body) is not converse for converse, body in received)
     boundaries = [
         (
             (event.type, event.inline_ui_source_version)
