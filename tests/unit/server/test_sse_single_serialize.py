@@ -76,6 +76,56 @@ async def test_bridge_publish_fans_out_to_ten_subscribers_with_single_wire_json_
 
 
 @pytest.mark.asyncio
+async def test_live_only_publish_with_no_subscribers_does_not_serialize(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A live-only frame nobody can observe is not encoded; replay still is."""
+    real_wire_json = row_clip.wire_json
+    calls = 0
+
+    def spy_wire_json(value: Any) -> str:
+        nonlocal calls
+        calls += 1
+        return real_wire_json(value)
+
+    monkeypatch.setattr(row_clip, "wire_json", spy_wire_json)
+    bridge = DesktopSessionBridge(tmp_path, "b" * 12, str(tmp_path))
+
+    bridge.publish("notification", {"type": "notification", "body": "unheard"}, replay=False)
+    assert calls == 0
+    assert bridge.sequence == 1
+    assert not bridge.replay
+
+    sub = bridge.subscribe()
+    bridge.publish("notification", {"type": "notification", "body": "heard"}, replay=False)
+    assert calls == 1
+    assert bridge.sequence == 2
+    item = sub.queue.get_nowait()
+    assert item is not None
+    queued, _size = item
+    assert queued["payload"]["body"] == "heard"
+
+    replay_bridge = DesktopSessionBridge(tmp_path, "d" * 12, str(tmp_path))
+    replay_bridge.publish("event", {"type": "text_delta", "delta": "kept"})
+    assert calls == 2
+    assert replay_bridge.replay
+
+
+def test_pre_encoded_frame_derives_encoded_json_without_a_second_retained_copy() -> None:
+    raw = {
+        "session_id": "c" * 12,
+        "epoch": "e1",
+        "seq": 1,
+        "type": "event",
+        "payload": {"type": "text_delta", "delta": "Ω"},
+    }
+    frame = PreEncodedFrame(raw)
+    assert frame.encoded_json == row_clip.wire_json(raw)
+    assert frame.sse_chunk == "data: " + frame.encoded_json + "\n\n"
+    assert "encoded_json" not in PreEncodedFrame.__slots__
+
+
+@pytest.mark.asyncio
 async def test_feed_publish_fans_out_to_ten_subscribers_with_single_wire_json_call(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

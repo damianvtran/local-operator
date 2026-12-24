@@ -2011,7 +2011,6 @@ class PreEncodedFrame(dict[str, Any]):
     """
 
     __slots__ = (
-        "encoded_json",
         "sse_chunk",
         "byte_len",
         "_without_inline_ui",
@@ -2022,7 +2021,6 @@ class PreEncodedFrame(dict[str, Any]):
     def __init__(self, frame: Mapping[str, Any]) -> None:
         super().__init__(frame)
         encoded = _row_clip.wire_json(frame)
-        self.encoded_json: str = encoded
         self.sse_chunk: str = "data: " + encoded + "\n\n"
         # ``wire_json`` uses ``json.dumps(..., separators=(",", ":"))`` with
         # default ``ensure_ascii=True``, so ``len(encoded)`` is the exact UTF-8
@@ -2031,6 +2029,10 @@ class PreEncodedFrame(dict[str, Any]):
         self._without_inline_ui: PreEncodedFrame | None = None
         self._without_provider_login: PreEncodedFrame | None = None
         self._with_provider_login: PreEncodedFrame | None = None
+
+    @property
+    def encoded_json(self) -> str:
+        return self.sse_chunk[6:-2]
 
     def without_inline_ui(self) -> PreEncodedFrame:
         """Return a lazily cached frame with desktop ``inline_ui`` stripped."""
@@ -4005,6 +4007,9 @@ class DesktopSessionBridge:
         receipt cursor every renderer keeps.
         """
         self.sequence += 1
+        if not replay and not self.subscribers:
+            # Nothing to observe or retain.
+            return
         frame: dict[str, Any] = PreEncodedFrame(
             {
                 "session_id": self.session_id,
