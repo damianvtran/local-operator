@@ -868,7 +868,10 @@ def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
             "  Schema: actions=[{type: click|double_click|right_click|move|drag|scroll|"
             "type|paste_text|key|hotkey|wait|screenshot, x, y, end_x, end_y, button, "
             "clicks, delta_x, delta_y, text, key, keys:[...], seconds}]. "
-            'Use type="click" (NEVER "left_click" or "*_placeholder"); '
+            'Use type="click" (NEVER "left_click" or "*_placeholder"); never pass '
+            '"zoom" (use '
+            f"`{inspect_tool}`) or compound chords like "
+            '"ctrl+a" to type="key" — use {"type":"hotkey","keys":["ctrl","a"]}; '
             "clamp |delta_x|,|delta_y|<=500. Batch predictable steps, e.g. "
             '[{"type":"click","x":400,"y":220},{"type":"type","text":"query"},'
             '{"type":"key","key":"Return"}] or '
@@ -887,41 +890,62 @@ def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
     lines.extend(
         [
             "Operating rules:",
-            (
-                "- **Native tools, batching & origins:** Prefer direct native file/shell/Python "
-                "tools (`bash`, persistent `eval`, `read`, `edit`) whenever faster or more "
-                "reliable than GUI driving — calling local app HTTP/CDP APIs/DOM instead of "
-                "`pyautogui` click-loops inside `eval`, reusing `eval` helpers or `edit` hunks "
-                "on saved scripts instead of re-emitting inline Python, printing concise "
-                "counts/diffs per phase, writing zero prose between tool calls, and never proxy "
-                "a local app onto another port."
+            (  # i18n: ignore model-facing prompt
+                "- **Programmatic-first (`eval` + `write`/`edit`) & origins:** Prefer "
+                "persistent `eval` (cached imports, PIL contact sheets/crops, direct "
+                "file/XML/HTTP/CDP API/DOM inspection) and saved scripts edited via "
+                "`write`/`edit` in `$LOCAL_OPERATOR_SCRATCHPAD` over repeated inline `bash` "
+                "heredocs or blind GUI clicking — call local app HTTP/CDP APIs/DOM instead of "
+                "`pyautogui` click-loops inside `eval`, print concise counts/diffs per phase, "
+                "write zero prose between tool calls, and never proxy a local app onto another "
+                "port."
             ),
-            (
-                "- **In-place OOXML & visual checks:** Inspect visuals via `read` (`visual=true`) "
-                "or `eval` `show_image`; update existing `.pptx`/`.xlsx`/`.docx`/`.tex` files in "
-                "place preserving native charts, template layouts, filenames, and exact source "
-                "precision — keep column positions, chart series, and native transitions (never "
-                "clear slide `spTree`, hide slides, or substitute videos for local viewer gaps); "
-                "inspect native XML schemas before hand-authoring project files."
+            (  # i18n: ignore model-facing prompt
+                "- **Exhaustive multi-source sweep & async re-check:** Before editing or "
+                "submitting, sweep ALL relevant sources (open tabs, chat channels, pinned "
+                "messages, nested threads, DMs, emails, reference files) into a concise "
+                "checklist reconciling exact definitions and rules. When a prompt or message "
+                "notes upcoming/delayed updates or periodic releases, re-check live channels "
+                "after initial work and before finalizing/pushing. Never rely on memory for "
+                "factual, citation, or data checks — verify every item against primary sources "
+                "and keep untouched baseline entries/lists unless explicitly asked to change them."
             ),
-            (
-                "- **Spatial UI & completing flows:** On spatial maps/grids, visually verify "
-                "physical adjacency on the rendered map (never assume consecutive seat numbers "
-                "are adjacent); complete requested bookings, purchases, and submissions even "
-                "when a site marks preferences best-effort (note caveats rather than abandoning "
-                "checkout), and finish requested GUI import/save/submit dialogs rather than "
-                "stopping on a preview window."
+            (  # i18n: ignore model-facing prompt
+                "- **In-place OOXML, native-app schemas & full-surface visual checks:** Inspect "
+                "visuals via `read` (`visual=true`) or `eval` `show_image`; update existing "
+                "`.pptx`/`.xlsx`/`.docx`/`.tex` files in place preserving native charts, "
+                "template layouts, filenames, and exact source precision (plus column "
+                "positions, chart series, and native transitions; never clear slide `spTree`, "
+                "hide slides, or substitute videos for local viewer gaps); inspect native XML "
+                "schemas before "
+                "hand-authoring project files (`.mlt`, `.pptx`, `.xlsx`, `.ods`, `.step`), and "
+                "render and inspect EVERY modified page, slide, sheet, and projection "
+                "(including compiler/render logs such as `output.log`, orthographic views vs "
+                "drawings, and target-app playback) — never extrapolate from page 1 and last "
+                "page only."
             ),
-            (
-                "- **Pre-finish cross-deliverable audit:** On multi-part tasks, run one concise "
-                "verification pass (1 script/turn) checking every requirement against final saved "
-                "files in the target host runtime and deliverable directory; fix real defects and "
-                "never re-verify items already confirmed clean. Before irreversible submits "
-                "(checkout, send, push), verify every stakeholder preference and message thread."
+            (  # i18n: ignore model-facing prompt
+                "- **Spatial UI, pre-submit verification & completing flows:** On spatial "
+                "maps/grids, visually verify physical adjacency on the rendered map (never "
+                "assume consecutive seat numbers are adjacent); complete requested bookings, "
+                "purchases, and submissions even when a site marks preferences best-effort "
+                "(note caveats rather than abandoning checkout), and finish requested GUI "
+                "import/save/submit dialogs rather than stopping on a preview window. Before "
+                "ANY irreversible submit (payment/checkout, booking, email/chat send, git push): "
+                "(a) verify every entered number/code/ID character-for-character and length-"
+                "checked against its source image/doc via zoom crop, and (b) visually/DOM-"
+                "confirm every selected option, toggle, recipient, date, and amount on the live "
+                "form right before clicking submit — never fire a blind coordinate click-macro "
+                "through checkout. When sanitizing secrets before `git commit`/`push`, scrub "
+                "only the git repo/staging copy so original files outside the commit stay intact."
             ),
-            (
-                "- **Isolated multi-item checks:** Test each checklist item against clean state "
-                "so one failure never contaminates unrelated items."
+            (  # i18n: ignore model-facing prompt
+                "- **Pre-finish cross-deliverable audit & isolated checks:** On multi-part "
+                "tasks, run one concise verification pass (1 script/turn) checking every "
+                "requirement against final saved files in the target host runtime and "
+                "deliverable directory; test each checklist item against clean state so one "
+                "failure never contaminates unrelated items, fix real defects, and never "
+                "re-verify items already confirmed clean."
             ),
         ]
     )
@@ -3211,6 +3235,26 @@ async def run_guest_worker(
             core_contract_verifier_script_written = bool(
                 core_cv_telemetry.get("contract_verifier_script_written", False)
             )
+            raw_cv_summary = core_cv_telemetry.get("contract_verifier_summary")
+            core_contract_verifier_summary = (
+                str(raw_cv_summary).strip()[:240]
+                if isinstance(raw_cv_summary, str) and raw_cv_summary.strip()
+                else None
+            )
+            raw_cv_defect_checks = core_cv_telemetry.get("contract_verifier_defect_checks")
+            core_contract_verifier_defect_checks = (
+                [str(item) for item in raw_cv_defect_checks[:8] if item]
+                if isinstance(raw_cv_defect_checks, Sequence)
+                and not isinstance(raw_cv_defect_checks, (str, bytes))
+                else []
+            )
+            raw_cv_tool_trace = core_cv_telemetry.get("contract_verifier_tool_trace")
+            core_contract_verifier_tool_trace = (
+                [str(item) for item in raw_cv_tool_trace[:8] if item]
+                if isinstance(raw_cv_tool_trace, Sequence)
+                and not isinstance(raw_cv_tool_trace, (str, bytes))
+                else []
+            )
             core_visual_inspector_ran = bool(core_cv_telemetry.get("visual_inspector_ran", False))
             raw_vi_verdict = core_cv_telemetry.get("visual_inspector_verdict")
             core_visual_inspector_verdict = (
@@ -3249,6 +3293,26 @@ async def run_guest_worker(
                 and not isinstance(raw_vi_cost, bool)
                 and math.isfinite(raw_vi_cost)
                 else 0.0
+            )
+            raw_vi_summary = core_cv_telemetry.get("visual_inspector_summary")
+            core_visual_inspector_summary = (
+                str(raw_vi_summary).strip()[:200]
+                if isinstance(raw_vi_summary, str) and raw_vi_summary.strip()
+                else None
+            )
+            raw_vi_defect_targets = core_cv_telemetry.get("visual_inspector_defect_targets")
+            core_visual_inspector_defect_targets = (
+                [str(item) for item in raw_vi_defect_targets[:6] if item]
+                if isinstance(raw_vi_defect_targets, Sequence)
+                and not isinstance(raw_vi_defect_targets, (str, bytes))
+                else []
+            )
+            raw_vi_tool_trace = core_cv_telemetry.get("visual_inspector_tool_trace")
+            core_visual_inspector_tool_trace = (
+                [str(item) for item in raw_vi_tool_trace[:6] if item]
+                if isinstance(raw_vi_tool_trace, Sequence)
+                and not isinstance(raw_vi_tool_trace, (str, bytes))
+                else []
             )
             core_contract_repair_triggered = bool(
                 core_cv_telemetry.get("contract_repair_triggered", False)
@@ -3423,6 +3487,9 @@ async def run_guest_worker(
                 "contract_verifier_cost_usd": core_contract_verifier_cost_usd,
                 "contract_verifier_sandbox_mode": core_contract_verifier_sandbox_mode,
                 "contract_verifier_script_written": core_contract_verifier_script_written,
+                "contract_verifier_summary": core_contract_verifier_summary,
+                "contract_verifier_defect_checks": core_contract_verifier_defect_checks,
+                "contract_verifier_tool_trace": core_contract_verifier_tool_trace,
                 "visual_inspector_ran": core_visual_inspector_ran,
                 "visual_inspector_verdict": core_visual_inspector_verdict,
                 "visual_inspector_outcome": core_visual_inspector_outcome,
@@ -3430,6 +3497,9 @@ async def run_guest_worker(
                 "visual_inspector_crops_attached": core_visual_inspector_crops_attached,
                 "visual_inspector_requests": core_visual_inspector_requests,
                 "visual_inspector_cost_usd": core_visual_inspector_cost_usd,
+                "visual_inspector_summary": core_visual_inspector_summary,
+                "visual_inspector_defect_targets": core_visual_inspector_defect_targets,
+                "visual_inspector_tool_trace": core_visual_inspector_tool_trace,
                 "contract_repair_triggered": core_contract_repair_triggered,
                 "contract_repair_requests": core_contract_repair_requests,
                 "contract_repair_budget_hit": core_contract_repair_budget_hit,

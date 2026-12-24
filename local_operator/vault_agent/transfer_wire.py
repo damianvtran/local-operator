@@ -305,7 +305,7 @@ class Verifier:
         self.deployment = self.pin.deployment
         pk = crypto.validate_ed25519_public_key(self.pin.pk)
         require(self.pin.not_before <= time.time() < self.pin.valid_until)
-        require(pk != trust.RELEASE_ROOT_PK)
+        require(pk not in trust.RELEASE_ROOT_PKS)
         self._config_dir = config_dir
         self._bootstrap = trust.TrustAnchor.default().verify_bootstrap(
             bundle, config_dir=config_dir

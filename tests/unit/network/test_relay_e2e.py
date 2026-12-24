@@ -1935,6 +1935,49 @@ def test_a_paired_device_is_dialable_from_its_record_alone(
 # ---------------------------------------------------------------------------
 
 
+_NETWORK_DIR = Path(__file__).resolve().parents[3] / "local_operator" / "network"
+
+_SESSION_OWNERS = (
+    "session.runtime.serving",
+    "session.runtime.process",
+    "session.session_factory",
+    "local_operator.session.session",
+    "session_lease",
+)
+
+#: THE ONE READ THE RELAY MAY MAKE OF THE LEASE, by exact import line.
+#: ``session_lease.lease_holder`` reads the claim file WITHOUT acquiring —
+#: that non-acquisition is its whole contract (see its docstring) — and the
+#: move's source-side retire needs it to refuse moving a session a record-less
+#: process is writing. Reading who holds a lease is not holding one. The
+#: carve-out is the literal line, so importing anything beside ``lease_holder``
+#: on it, or importing the module, is an offender again.
+_LEASE_READ = "from local_operator.session_lease import lease_holder\n"
+
+#: THE ONE TIME THE RELAY TAKES A LEASE, by exact import line, once, in this file only.
+#: Committing a move deletes each travelling subagent's folder here, and a process that
+#: passed the hand-off guard a moment earlier could still open one and lose what it
+#: writes. Taking the lease keeps that second writer OUT. The relay does not become the
+#: writer: it adds nothing to the conversation while it holds the lease, it only hands
+#: the folder away, and it releases on every exit.
+#: ``test_the_commit_fence_is_the_only_lease_the_relay_takes`` holds the code to that.
+_COMMIT_FENCE = ("tree_move.py", "from local_operator.session_lease import acquire_session_lease\n")
+
+
+def _session_owner_imports(name: str, text: str) -> list[str]:
+    """The session-owning modules ``text`` imports, beyond the two exact lines above."""
+    text = text.replace(_LEASE_READ, "")
+    if name == _COMMIT_FENCE[0]:
+        text = text.replace(_COMMIT_FENCE[1], "", 1)
+    return [
+        f"{name}: {owner}"
+        for owner in _SESSION_OWNERS
+        if f"import {owner}" in text
+        or f"import local_operator.{owner}" in text
+        or f"from local_operator.{owner}" in text
+    ]
+
+
 def test_the_relay_never_becomes_a_session_owner() -> None:
     """R1's structural half.
 
@@ -1943,29 +1986,67 @@ def test_the_relay_never_becomes_a_session_owner() -> None:
     owned on a crash. The import graph is where that is enforced, because intention
     is not a barrier.
     """
-    forbidden = (
-        "session.runtime.serving",
-        "session.runtime.process",
-        "session.session_factory",
-        "local_operator.session.session",
-        "session_lease",
-    )
-    # THE ONE READ THE RELAY MAY MAKE OF THE LEASE, by exact import line.
-    # ``session_lease.lease_holder`` reads the claim file WITHOUT acquiring —
-    # that non-acquisition is its whole contract (see its docstring) — and the
-    # move's source-side retire needs it to refuse moving a session a record-less
-    # process is writing. Reading who holds a lease is not holding one. Every
-    # OTHER name in that module (``acquire_session_lease``, the reapers) is still
-    # forbidden: the carve-out is the literal line, so importing anything beside
-    # ``lease_holder`` on it, or importing the module, is an offender again.
-    read_only = "from local_operator.session_lease import lease_holder\n"
-    offenders: list[str] = []
-    for path in Path(__file__).resolve().parents[3].joinpath("local_operator/network").glob("*.py"):
-        text = path.read_text(encoding="utf-8").replace(read_only, "")
-        for name in forbidden:
-            if f"import {name}" in text or f"from local_operator.{name}" in text:
-                offenders.append(f"{path.name}: {name}")
+    offenders = [
+        offender
+        for path in sorted(_NETWORK_DIR.glob("*.py"))
+        for offender in _session_owner_imports(path.name, path.read_text(encoding="utf-8"))
+    ]
     assert offenders == [], f"the relay imports a session owner: {offenders}"
+
+
+def test_the_commit_fence_exception_covers_one_line_in_one_file() -> None:
+    fence_file, line = _COMMIT_FENCE
+    assert _session_owner_imports(fence_file, line) == []
+    for path in _NETWORK_DIR.glob("*.py"):
+        if path.name != fence_file:
+            assert _session_owner_imports(path.name, line) == [f"{path.name}: session_lease"]
+    for wider in (
+        line * 2,
+        line.replace("\n", ", SessionLease\n"),
+        line.replace("\n", " as take\n"),
+        "from local_operator import session_lease\n",
+        "import local_operator.session_lease\n",
+    ):
+        assert _session_owner_imports(fence_file, wider), wider
+
+
+def test_the_commit_fence_is_the_only_lease_the_relay_takes() -> None:
+    """Taken in one function, with one caller, whose ``finally`` gives every lease back.
+
+    The behaviour is proved in ``test_tree_move_guarantees.py``: released after a commit,
+    a refusal, an interrupt and a failed release, with the content unchanged while held.
+    """
+    uses: dict[str, list[str]] = {}
+    functions: dict[str, ast.FunctionDef] = {}
+    for path in sorted(_NETWORK_DIR.glob("*.py")):
+        for function in ast.parse(path.read_text(encoding="utf-8")).body:
+            for node in ast.walk(function):
+                # Any mention counts, not only a call, so handing it on is seen too.
+                name = getattr(node, "id", None) or getattr(node, "attr", None)
+                if name in (
+                    "acquire_session_lease",
+                    "claim_members",
+                    "release_members",
+                    "_source_commit_claimed",
+                ):
+                    where = f"{path.name}::{getattr(function, 'name', '<module>')}"
+                    uses.setdefault(str(name), []).append(where)
+            if isinstance(function, ast.FunctionDef):
+                functions[f"{path.name}::{function.name}"] = function
+    assert uses == {
+        "acquire_session_lease": ["tree_move.py::claim_members"],
+        "claim_members": ["mobility.py::_source_commit_claimed"],
+        "_source_commit_claimed": ["mobility.py::_source_commit"],
+        "release_members": ["mobility.py::_source_commit"],
+    }
+    guarded = functions["mobility.py::_source_commit"].body[-1]
+    assert isinstance(guarded, ast.Try) and not guarded.handlers
+    assert [ast.unparse(step) for step in guarded.body] == [
+        "return _source_commit_claimed(server, link, frame, claims)"
+    ]
+    assert [ast.unparse(step) for step in guarded.finalbody] == [
+        "tree_move.release_members(claims)"
+    ]
 
 
 #: The modules the MOVE owns, exempt from the PROXIMITY heuristic below but NOT
@@ -2141,6 +2222,15 @@ _ALLOWED_WRITE_SITES: dict[str, str] = {
     # never put it into a session the relay does not own.
     "mobility.py::_destination_move::write_text:ready.json": (
         "writes the move's boot marker into its own staging directory, outside sessions/"
+    ),
+    # The same marker for each SUBAGENT that travels with the conversation, written into
+    # that child's own staging directory (``network/staging/<child>/ready.json``, the path
+    # ``tree_move._child_staging`` builds and containment-checks) before anything is
+    # promoted. ``sync.EXCLUDED_ENTRIES`` keeps it out of the copy, and the promote
+    # deletes it before the child enters ``sessions/``.
+    "tree_move.py::stage_members::write_text:ready.json": (
+        "writes each travelling subagent's boot marker into that child's own staging "
+        "directory, outside sessions/"
     ),
 }
 

@@ -1,0 +1,132 @@
+{
+  "network.move_tree.travelled": {
+    "role": "Peer session move receipt or refusal",
+    "tone": "Plain and explicit",
+    "note": "{session} and {sessions} are opaque session ids; {device} is a device name; keep --keep, --queue, --to and --to local verbatim."
+  },
+  "network.move_tree.left_id_exists": {
+    "role": "Peer session move receipt or refusal",
+    "tone": "Plain and explicit",
+    "note": "{session} and {sessions} are opaque session ids; {device} is a device name; keep --keep, --queue, --to and --to local verbatim."
+  },
+  "network.move_tree.left_missing_transcript": {
+    "role": "Peer session move receipt or refusal",
+    "tone": "Plain and explicit",
+    "note": "{session} and {sessions} are opaque session ids; {device} is a device name; keep --keep, --queue, --to and --to local verbatim."
+  },
+  "network.move_tree.left_too_large": {
+    "role": "Peer session move receipt or refusal",
+    "tone": "Plain and explicit",
+    "note": "{session} and {sessions} are opaque session ids; {device} is a device name; keep --keep, --queue, --to and --to local verbatim."
+  },
+  "network.move_tree.left_not_owned": {
+    "role": "Peer session move receipt or refusal",
+    "tone": "Plain and explicit",
+    "note": "{session} and {sessions} are opaque session ids; {device} is a device name; keep --keep, --queue, --to and --to local verbatim."
+  },
+  "network.move_tree.member_running": {
+    "role": "Peer session move receipt or refusal",
+    "tone": "Plain and explicit",
+    "note": "{session} and {sessions} are opaque session ids; {device} is a device name; keep --keep, --queue, --to and --to local verbatim."
+  },
+  "network.move_tree.member_busy": {
+    "role": "Peer session move receipt or refusal",
+    "tone": "Plain and explicit",
+    "note": "{session} and {sessions} are opaque session ids; {device} is a device name; keep --keep, --queue, --to and --to local verbatim."
+  },
+  "network.move_tree.member_changed": {
+    "role": "Peer session move receipt or refusal",
+    "tone": "Plain and explicit",
+    "note": "{session} and {sessions} are opaque session ids; {device} is a device name; keep --keep, --queue, --to and --to local verbatim."
+  },
+  "network.move_tree.member_digest": {
+    "role": "Peer session move receipt or refusal",
+    "tone": "Plain and explicit",
+    "note": "{session} and {sessions} are opaque session ids; {device} is a device name; keep --keep, --queue, --to and --to local verbatim."
+  },
+  "network.move_tree.unknown_member": {
+    "role": "Peer session move receipt or refusal",
+    "tone": "Plain and explicit",
+    "note": "{session} and {sessions} are opaque session ids; {device} is a device name; keep --keep, --queue, --to and --to local verbatim."
+  },
+  "network.move_tree.refused_destination_too_old": {
+    "role": "Peer session move receipt or refusal",
+    "tone": "Plain and explicit",
+    "note": "{session} and {sessions} are opaque session ids; {device} is a device name; keep --keep, --queue, --to and --to local verbatim."
+  },
+  "network.move_tree.refused_keep_unsupported": {
+    "role": "Peer session move receipt or refusal",
+    "tone": "Plain and explicit",
+    "note": "{session} and {sessions} are opaque session ids; {device} is a device name; keep --keep, --queue, --to and --to local verbatim."
+  },
+  "network.move_tree.refused_recall_unsupported": {
+    "role": "Peer session move receipt or refusal",
+    "tone": "Plain and explicit",
+    "note": "{session} and {sessions} are opaque session ids; {device} is a device name; keep --keep, --queue, --to and --to local verbatim."
+  },
+  "network.move_tree.missing_map": {
+    "role": "Peer session move receipt or refusal",
+    "tone": "Plain and explicit",
+    "note": "{session} and {sessions} are opaque session ids; {device} is a device name; keep --keep, --queue, --to and --to local verbatim."
+  },
+  "network.move_tree.will_travel": {
+    "role": "Peer session move receipt or refusal",
+    "tone": "Plain and explicit",
+    "note": "{session} and {sessions} are opaque session ids; {device} is a device name; keep --keep, --queue, --to and --to local verbatim."
+  },
+  "network.move_tree.not_adopted": {
+    "role": "Peer session move receipt or refusal",
+    "tone": "Plain and explicit",
+    "note": "{sessions} are opaque session ids; {device} and {source} are device names; keep network/staging, lop and `lop network restart` verbatim."
+  },
+  "network.move_tree.member_too_large": {
+    "role": "Peer session move receipt or refusal",
+    "tone": "Plain and explicit",
+    "note": "{session} and {sessions} are opaque session ids; {device} is a device name; keep --keep, --queue, --to and --to local verbatim."
+  },
+  "network.move_tree.answer_too_large": {
+    "role": "Peer session move receipt or refusal",
+    "tone": "Plain and explicit",
+    "note": "{session} and {sessions} are opaque session ids; {device} is a device name; keep --keep, --queue, --to and --to local verbatim."
+  },
+  "network.move_tree.replica_conversation_only": {
+    "role": "Peer session move receipt or refusal",
+    "tone": "Plain and explicit",
+    "note": "{session} and {sessions} are opaque session ids; {device} is a device name; keep --keep, --queue, --to and --to local verbatim."
+  },
+  "network.move_tree.left_unproven": {
+    "role": "Peer session move receipt or refusal",
+    "tone": "Plain and explicit",
+    "note": "{session} and {sessions} are opaque session ids; {device} is a device name; keep --keep, --queue, --to and --to local verbatim."
+  },
+  "network.move_tree.unlisted": {
+    "role": "Peer session move receipt or refusal",
+    "tone": "Calm and plain; this is normal, not a warning",
+    "note": "Follows a line saying how many subagents move, or moved. \"Subagent list\" is the list the user sees in the conversation. \"Id\" is the session id."
+  },
+  "network.move_tree.roster_unreadable": {
+    "role": "Peer session move receipt or refusal",
+    "tone": "Plain and explicit",
+    "note": "{session} and {sessions} are opaque session ids; {device} is a device name; keep --keep, --queue, --to and --to local verbatim."
+  },
+  "network.move_tree.records_unreadable": {
+    "role": "Peer session move receipt or refusal",
+    "tone": "Plain and explicit",
+    "note": "{line} is a line number, already formatted; {file} is a full file path. Both are shown as they are. \"Delete the line\" means only that line, not the file."
+  },
+  "network.move_tree.parent_conflict": {
+    "role": "Peer session move receipt or refusal",
+    "tone": "Plain and explicit",
+    "note": "{session} and {sessions} are opaque session ids; {device} is a device name; keep --keep, --queue, --to and --to local verbatim."
+  },
+  "network.move_tree.tree_changed": {
+    "role": "Peer session move receipt or refusal",
+    "tone": "Plain and explicit",
+    "note": "{session} and {sessions} are opaque session ids; {device} is a device name; keep --keep, --queue, --to and --to local verbatim."
+  },
+  "network.move_tree.records_unopenable": {
+    "role": "Peer session move receipt or refusal",
+    "tone": "Plain and explicit",
+    "note": "{path} is the full path of a file or a folder, shown as it is; keep the wording true for both. \"lop\" is the program name."
+  }
+}

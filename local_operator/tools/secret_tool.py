@@ -462,6 +462,11 @@ async def execute_secret(
         try:
             from local_operator.vault_agent.transfer import send
             from local_operator.vault_agent.transfer_wire import TransferError
+            from local_operator.vault_agent.trust import (
+                UNKNOWN_ROOT_CODE,
+                UNKNOWN_ROOT_MESSAGE,
+                TrustError,
+            )
 
             if context is not None:
                 try:
@@ -476,6 +481,17 @@ async def execute_secret(
                     ):
                         code = exc.args[0]
                     refused_at = getattr(exc, "refused_at", None)
+                except TrustError as exc:
+                    if exc.code != UNKNOWN_ROOT_CODE:
+                        raise
+                    # Our own fixed words. The trust files are read before anything is
+                    # uploaded, so "nothing was sent" is known here, not assumed.
+                    return _error(
+                        tool_call_id,
+                        "secret",
+                        f"{exc.code}. Nothing was sent. {UNKNOWN_ROOT_MESSAGE}",
+                        details={"op": "transfer", "code": exc.code},
+                    )
                 else:
                     # Name and label are the verified selectors, never a value.
                     return _text(

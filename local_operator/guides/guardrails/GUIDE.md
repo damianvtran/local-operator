@@ -28,9 +28,9 @@ byte-identical arguments (still guard-checked):
    approving the action, or the operator's answer to an `ask` (in this session
    or a parent or child session in its task tree) naming the exact full path —
    and only when that answer is attested or otherwise proven to be the
-   operator's: the desktop app's "Confirm and send…" confirmation sheet, or the
-   terminal/TUI that started the runtime. An `unverified` or relayed answer
-   never counts.
+   operator's: answered in the desktop app's ask card ("Send answer"; older
+   builds: "Sign and send…" in its signing sheet), or in the terminal/TUI that
+   started the runtime. An `unverified` or relayed answer never counts.
 3. **Transient busy hold.** Only when the refusal itself is marked
    `(busy hold)` (a worktree cleanup held solely because a confirmed live
    process held its cwd inside the checkout, or a git read that timed out

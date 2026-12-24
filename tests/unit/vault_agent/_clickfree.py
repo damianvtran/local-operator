@@ -125,6 +125,7 @@ class FakeRadient:
         self.issued: dict[str, dict[str, Any]] = {}
         self.calls: list[str] = []
         self.wire: list[str] = []
+        self.user_agents: list[tuple[str, str | None]] = []
         #: ``fail`` may answer in place of the server; ``change`` may alter its answer.
         self.fail: Callable[[str, dict[str, Any]], tuple[int, Any] | None] = lambda path, body: None
         self.change: Callable[[str, dict[str, Any]], dict[str, Any]] = lambda path, answer: answer
@@ -136,6 +137,7 @@ class FakeRadient:
                 path = urlsplit(self.path).path.removeprefix("/v1")
                 token = (self.headers.get("Authorization") or "").removeprefix("Bearer ")
                 person = next((name for name in ACCOUNTS if bearer(name) == token), "")
+                radient.user_agents.append((path, self.headers.get("User-Agent")))
                 status, answer = radient.answer(person, path, raw)
                 data = json.dumps(answer).encode()
                 self.send_response(status)

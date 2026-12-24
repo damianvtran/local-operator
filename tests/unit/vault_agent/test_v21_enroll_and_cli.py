@@ -693,7 +693,7 @@ def test_cli_enroll_has_zero_bypass_flags_and_ignores_bypass_env_vars(
 
     # Setting env vars has ZERO effect on production TrustAnchor.default() (stays pinned).
     auth = FixtureAuthority()
-    assert auth.root_pk != trust.RELEASE_ROOT_PK
+    assert auth.root_pk not in trust.RELEASE_ROOT_PKS
     for var in (
         "LOP_VAULT_ROOT_PK",
         "VAULT_ROOT_PK",
@@ -703,8 +703,8 @@ def test_cli_enroll_has_zero_bypass_flags_and_ignores_bypass_env_vars(
     ):
         monkeypatch.setenv(var, auth.root_pk.hex())
     default_anchor = trust.TrustAnchor.default()
-    assert default_anchor.root_pk == trust.RELEASE_ROOT_PK
-    assert default_anchor.root_pk != auth.root_pk
+    assert default_anchor.root_pks == trust.RELEASE_ROOT_PKS
+    assert auth.root_pk not in default_anchor.root_pks
 
     # Production native OAuth 2.0 public client IDs match the B-2 registrations.
     assert (

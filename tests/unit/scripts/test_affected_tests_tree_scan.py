@@ -882,7 +882,12 @@ def test_every_python_tree_scan_in_tests_unit_is_placed_or_reviewed() -> None:
 #: 516 -> 519 with the disk-bounds tests: two rglob("*") walks over the temporary
 #: quarantine/jobs fixture folders in test_forge_git.py and one over jobs.jobs_dir in
 #: test_forge_jobs.py. None scans product code.
-_UNSEEN_WALKS = 519
+#: 519 -> 525 with #5715 (2026-12-23): six test-only walks under the tests' own `tmp_path`
+#: roots: test_tree_move_destination.py, test_tree_move_e2e.py and
+#: test_tree_move_guarantees.py list `network/staging`; two sites in
+#: test_tree_move_source.py list one session folder; test_tree_move_nested.py lists a
+#: subagent folder to set its times. None scans product code.
+_UNSEEN_WALKS = 525
 
 
 def test_the_unseen_walks_in_tests_unit_are_pinned() -> None:

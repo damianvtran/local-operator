@@ -696,6 +696,9 @@ def test_the_session_move_contract_is_frozen() -> None:
         # The SIXTH optional member (UI #1978 QA Q-1): an offload's record of the
         # resume it requested, since the destination's engage outcome never returns.
         "resume_requested",
+        # The SEVENTH optional member (#5715 tree move): the destination's account of
+        # the subagents that travelled or stayed, absent outside a tree move.
+        "subagents",
     }
     assert set(mobility.MoveResumeRequested.__annotations__) == {"reason", "session_id"}
     # The queue block's own shape: a projection of the source's record, so a
@@ -743,6 +746,10 @@ def test_the_session_move_contract_is_frozen() -> None:
         # An optional wire acknowledgement. Absence on old peers must not
         # be mistaken for a verified pin (including the explicit empty pin).
         "skill_selection",
+        # #5715 tree move: how many subagents arrived, and every one that did not
+        # and why (or, on replica recovery, that none are included); absent on
+        # moves without a subagent tree.
+        "subagents_notice",
     }
     # AND IT IS OPTIONAL — asserted on a DOCUMENT rather than through
     # ``__required_keys__``, which cannot answer this module: PEP 563 stringizes every

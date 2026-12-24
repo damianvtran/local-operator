@@ -253,6 +253,8 @@ def enqueue(
     drop_session_roles: bool = False,
     session_roles: int = 0,
     session_roles_notice: str = "",
+    subagents_notice: str = "",
+    subagents: dict[str, Any] | None = None,
     working_set: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Create (or return the existing) queue record for ``session_id``.
@@ -289,6 +291,9 @@ def enqueue(
             # the record, not be recomputed where the definitions do not exist.
             "session_roles": int(session_roles),
             "session_roles_notice": str(session_roles_notice),
+            # Which subagents stay and why (``tree_move.planned``), true when accepted.
+            "subagents_notice": str(subagents_notice),
+            "subagents": subagents,
             # THE USER'S WORKING-SET CONSENT RIDES THE INTENT for the same reason as
             # ``drop_session_roles``: the resume prepare re-runs the owner's gate on
             # the then-current tree, and without the stored digest it would refuse the
@@ -435,6 +440,8 @@ def payload(record: Mapping[str, Any] | None) -> dict[str, Any] | None:
         "drop_session_roles": bool(record.get("drop_session_roles") or False),
         "session_roles": int(record.get("session_roles") or 0),
         "session_roles_notice": str(record.get("session_roles_notice") or ""),
+        "subagents_notice": str(record.get("subagents_notice") or ""),
+        "subagents": record.get("subagents") if isinstance(record.get("subagents"), dict) else None,
     }
 
 
@@ -579,6 +586,17 @@ def _lease_holder_present(root: Path, session_id: str) -> bool:
         return True
 
 
+def _subagent_writer_present(root: Path, session_id: str) -> bool:
+    """Whether a subagent child of the session holds a runtime or lease (fail closed)."""
+    try:
+        from local_operator.network import tree_move
+
+        return tree_move.writer_present(Path(root), session_id)
+    except Exception:  # noqa: BLE001 — unknown reads as held, like the lease probe
+        logger.debug("move queue: subagent writer probe failed for %s", session_id, exc_info=True)
+        return True
+
+
 def drive(server: "RelayServer", session_id: str) -> str:
     """The driver body. Returns the terminal phase it left the record in.
 
@@ -644,7 +662,9 @@ def drive(server: "RelayServer", session_id: str) -> str:
                     # The intent is installed: from here the record's own word
                     # for the state is "waiting for the safe point".
                     transition(root, session_id, QUEUE_PHASE_FINISHING, writer="relay")
-                elif _retire_if_idle(root, session_id):
+                elif _retire_if_idle(root, session_id) and not _subagent_writer_present(
+                    root, session_id
+                ):
                     # THE IDLE RUNTIME'S SAFE POINT (2026-11-13 incident: a
                     # ``--queue`` move of ce6fcb93c28a sat at ``queued`` for six
                     # minutes after its session had finished the turn and gone
@@ -665,7 +685,10 @@ def drive(server: "RelayServer", session_id: str) -> str:
             continue
 
         delivered_pid = None
-        if _lease_holder_present(root, session_id):
+        # A RUNNING SUBAGENT is a writer too: a child engaged as its own runtime
+        # (in-process children already keep the parent's runtime busy). The queue
+        # waits for it exactly as for the parent's lease, never fails over it.
+        if _lease_holder_present(root, session_id) or _subagent_writer_present(root, session_id):
             # A lease without a record is still a writer (``lop exec``, a
             # headless REPL, a runtime mid-boot). The queue waits for it — the
             # design's "refused, not drained" at its most literal.
@@ -998,6 +1021,22 @@ def _watch_for_commit(server: "RelayServer", session_id: str, *, attempt: int) -
         writer="relay",
     )
     return QUEUE_PHASE_FAILED
+
+
+def note_subagents(
+    root: Path | str, session_id: str, notice: str, block: dict[str, Any] | None
+) -> None:
+    """Replace the accepted-time subagent lines with the destination's final ones.
+
+    Not a phase change: the commit has usually made the record terminal already, and
+    terminal is write-once for the PHASE, which this leaves alone. No record, no write.
+    """
+    with lock_for(root, session_id):
+        record = _record_or_none(root, session_id)
+        if record is not None:
+            _write_record_raw(
+                root, session_id, {**record, "subagents_notice": notice, "subagents": block}
+            )
 
 
 def note_committed(root: Path | str, session_id: str) -> None:

@@ -1138,6 +1138,92 @@ depends on exactly this).
     `.rolled_back`, `.done` — one record per *semantic* event, never per chunk
     (`mesh-incident-response.md` owns retention; this document owns the vocabulary).
 
+### 6.3a The session tree: subagents move with their parent
+
+A session's subagents are separate session directories. A move carries the parent and
+every settled descendant under the SAME ids, as one transaction (`network/tree_move.py`).
+The steps of §6.3 are unchanged; each gains the members:
+
+* **prepare.** `O` decides the tree (`tree_move.read_tree`, below), then refuses or offers
+  it, and decides it again once the runtime has retired: a subagent added in between
+  refuses the move. The answer adds `members` (breadth-first, parent first, one `plan_id`
+  each), `subagents_left` (children that stay, with a reason), `subagents_unlisted` and
+  `subagent_roster`. The journal entry adds `members: {child: {plan_id}}`.
+* **copy.** `D` stages each child in its own `network/staging/<child>/` through the same
+  `net_sync` pull, id validator, containment check and team check as the parent. A child's
+  `unattended` stamp and detached-team marker are never wider than the parent's result on
+  `D`. A child keeps `origin: subagent`, and `D` checks its parent
+  (below), else it rolls back. An id `D` already holds is declined, not failed.
+* **ready.** `D` sends `member_digests: {id: content_digest}`, each derived from its own
+  staged bytes. `O` re-checks EVERY member (owned, no writer, same plan, complete, equal
+  digest) before it removes anything. One failure refuses the whole move.
+* **commit.** `O` journals `carried` and one entry per child (`tree_root` names the
+  parent), which stops new openers. It then takes every child's writer lease, which an
+  opener already past that check also needs, and reads each plan id again. A child that was
+  opened or changed rolls the move back, so none is removed under a writer. The leases are
+  released on every exit. `O` then renames the parent out of `sessions/` (the commit point for the tree), then
+  hands off and tombstones each child.
+* **promote.** `D` verifies all children, promotes them, trims the roster to what landed,
+  and promotes the parent LAST.
+
+**Who is in the tree.** Only a session whose OWN records name the parent: the guard lineage
+registry on `O` combined with the child's `origin.json`. Both are always read. A child that
+arrived from another device has no registry row (`D` never writes one from wire data), and a
+marker can be missing, in which case `O` restores it from its own registry before the copy.
+Rosters and receipts never add a session. `O` collects the whole tree first, then judges it.
+
+**Nested subagents and the next hop.** The registry does not travel, so a child whose lead was
+deleted or stayed behind would lose its link to the root on `D`. Each member row therefore
+carries `lineage`: the parent its marker names, then each ancestor up to the root. `D` accepts
+it only if it starts at the staged marker's own parent and ends at the moving session. A step
+that did not arrive must not be a session on `D`, unless `D`'s own records already put that
+session under one that is arriving (the lead that stayed on the way out, now that the
+conversation comes back). If it is, `D` declines the child: it stays on `O` and is named.
+`D` writes the marker's parent and the ancestors that arrived into the child's `mesh.json`.
+That stamp counts as one more of the child's own records, and says nothing about any other
+session, so a peer cannot use it to attach one of `D`'s sessions to a conversation it sent.
+
+| What `O` finds | Result |
+|---|---|
+| A roster that cannot be read or parsed | refuse, nothing changed |
+| A registry that cannot be read whole | refuse, nothing changed; a session with no sign of a subagent (record, roster row or receipt) still moves |
+| A child whose records name two parents, both in the tree (the root relaunched a nested subagent) | moves |
+| A child whose records also name a real session outside the tree, or whose marker is damaged | refuse, naming it |
+| A child whose lead's folder is gone (retention removes a settled one) | moves; the lead only links it to the root, and is not a member |
+| A rostered child whose named parent has no folder, registry row or stamp | stays, named (`unproven`) |
+| A rostered folder whose own records name a parent outside the tree | refuse, naming it (the root's roster also lists nested subagents, whose parent is the lead: those are members) |
+| A rostered folder with no record of a parent, or now a conversation of its own | stays, named (`unproven`) |
+| A proven child no roster in the tree lists | moves, counted as unlisted; no row is added for it |
+| A roster row with no folder | ignored: a deleted subagent |
+
+A roster can be much shorter than what is on disk. That is normal and never a refusal. An
+unlisted child opens by its id. Both ends' receipts carry
+`subagents: {carried, left, unlisted}` with every id; the text names those that stay and
+counts the unlisted ones. A queued move says the same when it is accepted (on the queue
+record), and the record is updated with the final result.
+
+**The roster.** `subagent-roster.v1.json` stays outside the sync copy set, because a
+replica, a `--keep` copy and a fork do not bring the children it names. A tree move does,
+so the roster rides the prepare answer, filtered to the children that travel; `D` rewrites
+each `session_dir`, and each job's `logical_id` (the same path), to its own store. `hub` resume
+opens the first; the second is how a resumed child continues its old job, so the old job id
+still returns the new result.
+
+**A running subagent is a turn in flight** (§6.4): refused, or waited for with `--queue`.
+A move never writes a stop receipt, cancels a job, or changes a job's recorded state.
+
+**Stays on the source, by name:** the id exists on `D`; the transcript is missing or
+unreadable; the child is over `SUBAGENT_MOVE_MAX_BYTES` (512 MiB; `D` enforces it too, and
+there it rolls the move back); the child is not owned here or has its own move under way.
+
+**Refused in this release, before anything changes, when the session has subagents:**
+`--keep` (`keep_unsupported`), a recall with `--to local` (`recall_unsupported`), a
+destination without `session-move-tree-v1` (`destination_too_old`), and a tree whose
+prepare answer exceeds one link record (`too_large`; 8 MiB less a 1 MiB reserve. The
+largest roster measured was 0.9 MB before filtering). `--from-replica` still works and
+always says it recovers only the conversation: a replica does not record whether the
+session had subagents. A session without subagents moves exactly as before on every path.
+
 ### 6.4 Busy moves are refused, not drained
 
 Spine A4 says "drain the in-flight turn (bounded, with a deterministic timeout)".
@@ -1196,6 +1282,10 @@ a single monotone state the owner answers.
 | `O` crashes after step 13 (`handing-off`), before 14 | `O`: journal `handing-off`, directory still present, no writer | Reconcile **completes** the handoff: the phase says `handing-off`, so `O` finishes steps 14–15 (tombstone → delete → clear) and answers any `D` retry with `committed`. If `O` is unreachable, `D` keeps its staging and reports waiting; nothing is lost |
 | `O` crashes after the tombstone, before the delete | `O`: tombstone + directory | Reconcile deletes the directory (the tombstone already governs the id: it is not offered, not resumable, refused with *"moved to <device>"*) |
 | `O` crashes after the delete, before `committed` reaches `D` | `O`: tombstone, no directory | `D`'s retry gets no session but **does** get the tombstone with the matching `lease_epoch` → that *is* `committed`, so `D` promotes. This is the case the epoch exists for |
+| A child fails to copy or verify before `ready` commits (§6.3a) | `O`: journal `prepared`, whole tree intact | `D` sweeps every member's staging and reports the rollback; `O` clears its entry. This covers everything up to `ready`, including the roster and marker writes. A report that is not acknowledged is sent again on `D`'s tick while the link is up; if the link closes, `O` clears the entry itself |
+| `D` dies after staging a tree and `O` keeps the session (§6.3a) | `D`: `ready.json` in every member's staging; `O`: the whole tree | `D`'s reconcile asks `O`. When `O` holds the session with no move in flight, `D` removes the children's copies; the parent's stays for a retry, as before |
+| `O` crashes with a tree at `handing-off` (§6.3a) | `O`: parent entry with `carried`, one entry per child naming `tree_root` | The parent resolves first by the rows here; each child follows it: parent committed → finish the child, parent rolled back → clear the child's entry |
+| `D` crashes with a committed tree part-promoted (§6.3a) | `D`: the parent's `ready.json` lists `members`; children in staging or already in `sessions/` | The parent's tombstone commits the tree: `D` verifies and promotes the remaining children, then the parent |
 | `D` crashes after `committed`, before promoting | `D`: `ready.json` staging, `promoted: false`; `O`: tombstone | `D`'s boot reconcile finds a staging marker, asks `O` (`move.status` → no session + tombstone for the id naming `D` with epoch E) → promotes. If `O` is unreachable, `D` retries on the next catalogue refresh and the staging is **exempt from the GC** while it holds a `ready` marker naming an unreachable-but-member device (a bounded grace, then the user is asked — see §13 Q6) |
 | `D` crashes *during* the promote rename | POSIX rename is atomic: either the old or the new name exists | Reconcile idempotently re-attempts; `os.replace` of an already-promoted staging is a no-op because the staging path no longer exists |
 | The link dies mid-copy (including eviction as `replaced` by a re-dial) | as "before `ready`" | `D`'s copy is resumable by a **new** `prepare`, not by continuing its existing transport: `LinkTransport` holds the old `PeerLink`, so its outstanding fetch and its best-effort rollback both fail when that link closes. `O` therefore records the move's `link_id` in its own-instance `prepared` journal and clears that entry on that link's close (`mobility.expire_for_peer`, on the relay's link-closed hook). Another live link to the peer does not keep the dead copy's entry, and `replaced` is not rebound to the successor — that would park the move behind a link carrying no handoff. `O` keeps its complete source bytes and the retry prepares afresh. Entries written before the binding existed are released only when no link to that peer remains. Without this the conversation is parked — the engage guard refuses it and every retry answers `in_progress` naming a phase nobody will advance — which is the state measured on 2026-09-26 and 2026-10-25 |
@@ -1326,8 +1416,9 @@ ownership stamp, rewritten by whoever adopts the copy), `sync.json` (a replica
 cursor: about the copy, not the session), the `archived-sessions.json` **index** (an
 install-level fact, not session state, and `--keep` of an archived session must not
 make the copy archived — the same reason `session/archived.py` refuses a
-per-session sidecar), `subagent-roster.v1.json` (parent-owned jobs,
-`fork.py:128-132`), the scan sentinels (`fork.py:133-136`), the two halves of the
+per-session sidecar), `subagent-roster.v1.json` (it names
+sibling sessions a copy does not bring, `fork.py:128-132`; a tree move sends it beside
+the copy set, §6.3a), the scan sentinels (`fork.py:133-136`), the two halves of the
 transcript lease (`.execution-lease` / `.execution-lease.recovery`: a claim copied
 with a session would name the SOURCE's pid as the copy's writer, and the destination
 could not open the conversation it just adopted), `.wake-write.lock` (a per-device

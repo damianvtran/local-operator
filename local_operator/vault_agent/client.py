@@ -80,6 +80,19 @@ def guided_retry_after(value: str | None) -> str | None:
     return None
 
 
+def user_agent() -> str:
+    """``local-operator/<version>``, sent on Vault calls. Nothing else may be added.
+
+    Radient has to see which versions still use Vault before it retires a signing key. The
+    version is that of the code this process loaded: an in-place update can replace the
+    files under a running session, which still trusts only the keys it started with.
+    """
+
+    from local_operator.session.runtime.build_skew import loaded_version
+
+    return f"local-operator/{loaded_version() or 'unknown'}"
+
+
 class VaultClient:
     """One person's view of the Vault routes this harness uses.
 
@@ -96,7 +109,7 @@ class VaultClient:
         request: Request | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
-        self._headers = dict(bearer_headers)
+        self._headers = {**bearer_headers, "User-Agent": user_agent()}
         self._secrets = list(secrets or [])
         if request is None:
             import requests

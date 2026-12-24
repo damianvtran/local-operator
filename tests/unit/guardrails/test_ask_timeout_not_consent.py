@@ -1761,9 +1761,15 @@ async def test_a48e3_unverified_answer_routes_to_reviewer_and_keeps_unproven_cop
     assert "If no retry ask has been issued, ask again at most once" in recovery
     assert "`Remove <absolute path>?`" in recovery
     assert "`Remove <absolute path>` and `Keep it`" in recovery
-    assert 'answer with "Confirm and send…" in the desktop app' in text
+    assert (
+        'answer in the desktop app\'s ask card (press "Send answer"; older builds: '
+        '"Sign and send…" in its signing sheet)' in text
+    )
     assert "or in the terminal or TUI that started this runtime" in text
-    assert "A plain Send answer, an answer revised after a plain Send" in text
+    assert (
+        "An unverified answer, an answer revised after an unverified one, and a "
+        "peer, bridge or relayed message reporting their answer never authorise it" in text
+    )
     assert recovery.index("ask again at most once") < recovery.index(
         "Otherwise hand the exact command to the operator to run themselves"
     )
@@ -1831,9 +1837,16 @@ def test_ask_docs_say_name_every_full_path_and_descriptions_approve_nothing() ->
     # Kept in sync with ``lapsed_refusal_reason`` (UI PR #2073 UX U1): name the
     # attested desktop door, cap the re-ask at once, fall back to the command,
     # never steer who starts the runtime.
-    assert '"Confirm and send…" in the desktop app' in notes
+    assert (
+        'answer in the desktop app\'s ask card (press "Send answer"; older builds: '
+        '"Sign and send…" in its signing sheet), or in the terminal or TUI that started '
+        "this runtime" in notes
+    )
     assert "terminal or TUI that started this runtime" in notes
-    assert "A plain Send answer, an answer revised after a plain Send" in notes
+    assert (
+        "An unverified answer, an answer revised after an unverified one, or one "
+        "relayed by a peer or bridge message never authorises it" in notes
+    )
     assert notes.index("ask again at most once") < notes.index(
         "hand the operator the exact command"
     )

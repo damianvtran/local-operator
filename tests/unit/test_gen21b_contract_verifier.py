@@ -241,10 +241,10 @@ def test_constants_step225_restored_and_ephemeral_dir_lifecycle(tmp_path: Path) 
     assert CONTRACT_VERIFY_MIN_GUI_TOOL_CALLS == 6
     assert CONTRACT_VERIFY_MIN_WALL_S == 120.0
     assert CONTRACT_VERIFY_MIN_USD == 0.25
-    assert H1_MAX_REQUESTS == 8
-    assert H1_WALL_TIMEOUT_S == 150.0
-    assert H2_MAX_REQUESTS == 5
-    assert H2_WALL_TIMEOUT_S == 120.0
+    assert H1_MAX_REQUESTS == 4
+    assert H1_WALL_TIMEOUT_S == 120.0
+    assert H2_MAX_REQUESTS == 3
+    assert H2_WALL_TIMEOUT_S == 90.0
     assert CONTRACT_REPAIR_MAX_REQUESTS == 12
     assert CONTRACT_RECHECK_FOLLOWUP_MAX_REQUESTS == 6
 
@@ -1678,14 +1678,23 @@ async def test_needs_visual_audit_predicates_mcp_only_skip_dispose_cleanup_and_b
     cases = [
         # (model, tabs, file_path, file_muts, gui_calls, expected_needs_visual)
         (VISION_MODEL, [], "with_chart.xlsx", 1, 0, True),
-        (VISION_MODEL, [], "plain.txt", 0, 6, True),
+        # Gen 22: non-visual GUI / browser-tab turns no longer fire H2 (eliminates
+        # 85% non-visual H2 bleed while keeping H1 running on open browser tabs).
+        (
+            VISION_MODEL,
+            [{"index": "0", "title": "App", "url": "http://127.0.0.1:8000"}],
+            "plain.txt",
+            0,
+            6,
+            False,
+        ),
         (
             VISION_MODEL,
             [{"index": "0", "title": "App", "url": "http://127.0.0.1:8000"}],
             "plain.txt",
             1,
             1,
-            True,
+            False,
         ),
         (VISION_MODEL, [], "plain.txt", 1, 0, False),
         (TEXT_MODEL, [], "with_chart.xlsx", 1, 6, False),
