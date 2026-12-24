@@ -307,6 +307,9 @@ def test_notify_vpn_incident_writes_notification_store(
     assert items[0]["priority"] == "high"
     assert items[0]["key"] == "vpn:needs-person:corp-prod"
     assert items[0]["title"] == "VPN sign-in needed: Corp Prod"
+    # Actionable alerts stay banner-eligible (the TUI/desktop banner ladder).
+    banner_rows = store.undelivered(priority="high")
+    assert [row["key"] for row in banner_rows] == ["vpn:needs-person:corp-prod"]
 
 
 def test_notify_vpn_incident_desktop_notification_false_stays_in_inbox_only(
@@ -332,6 +335,26 @@ def test_notify_vpn_incident_desktop_notification_false_stays_in_inbox_only(
         state="unread", session_id=VPN_SESSION_ID
     )
     assert [item["key"] for item in items] == ["vpn:expiring:corp-prod"]
+    # Not banner-eligible: the TUI and desktop feed raise every unread high row
+    # through undelivered(), so an inbox-only reminder must stay out of it.
+    assert NotificationStore(tmp_path).undelivered(priority="high") == []
+
+    # A later session's revision stays inbox-only too (suppress_banner on update).
+    ok = vpn_probes.notify_vpn_incident(
+        tmp_path,
+        "VPN expiring soon: Corp Prod",
+        "About 59 minutes left before the server session timeout.",
+        "vpn:expiring:corp-prod",
+        desktop_notification=False,
+    )
+    assert ok is True
+    assert desktop_calls == []
+    items, _cursor = NotificationStore(tmp_path).list_items(
+        state="unread", session_id=VPN_SESSION_ID
+    )
+    assert [item["key"] for item in items] == ["vpn:expiring:corp-prod"]
+    assert items[0]["revision"] == 2
+    assert NotificationStore(tmp_path).undelivered(priority="high") == []
 
 
 # ---------------------------------------------------------------------------
@@ -1690,12 +1713,14 @@ def test_pre_expiry_warning_is_inbox_only_and_sends_no_os_notification(
     rep = coord.probe(req)
     assert rep.verdict == "ready"
     assert coord.check_pre_expiry_warning(req, rep) is True
-    # The routine pre-expiry reminder stays in the inbox but never pops an OS toast.
+    # The routine pre-expiry reminder stays in the inbox but never pops an OS
+    # notification through either the direct toast or the banner ladder.
     assert desktop_calls == []
     items, _cursor = NotificationStore(tmp_path).list_items(
         state="unread", session_id=VPN_SESSION_ID
     )
     assert [item["key"] for item in items] == ["vpn:expiring:corp-prod"]
+    assert NotificationStore(tmp_path).undelivered(priority="high") == []
     assert coord.check_pre_expiry_warning(req, rep) is False
 
 
