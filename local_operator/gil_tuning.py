@@ -41,8 +41,9 @@ logger = logging.getLogger(__name__)
 
 #: 1 ms rather than the 5 ms interpreter default: one slice is enough progress
 #: for a worker's row build while bounding how long the loop can wait behind a
-#: handful of them. 0.5 ms measured only ~8% lower p50 than 1 ms and doubled
-#: the throughput cost, so 1 ms is the knee.
+#: handful of them. The benchmark matrix also measured 0.5 ms (16-thread p50
+#: 53.77 ms vs 99.33 ms at 1 ms) but that doubles slice switches again and its
+#: throughput cost was not measured, so 1 ms is the conservative choice.
 INTERACTIVE_SWITCH_INTERVAL_S = 0.001
 
 
