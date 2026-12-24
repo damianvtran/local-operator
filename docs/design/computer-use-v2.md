@@ -162,8 +162,10 @@ What not to copy: the volume (a dozen modules, bespoke storage formats, custom s
 4. **Observation is cheap by default.** Visible-first, depth- and node-bounded, deadline-bounded, cancellable, cached per (target, epoch), and diffed via notifications.
 5. **Leases express ownership, not permission.** One exclusive desktop owner; any number of parallel app/window owners; leases expire, preempt cleanly and never gate on unrelated subsystem health.
 6. **Cooperation beats exclusivity.** Do not steal focus to act; when the human uses the machine, pause (not kill) and resume.
-7. **Two loops, one brain.** A light reflex loop answers in well under a second or hands off; a full background session does the thinking and tool work; both use the same `computer` tool and the same policy.
+7. **Two loops, one brain.** A light reflex loop answers in well under a second or hands off; a full background session does the thinking and tool work; both use the same `computer` tool and the same policy, and they communicate in both directions while running in parallel.
 8. **Every stage has a clock.** Nothing waits indefinitely on another process.
+9. **Decisions come from models, not keyword lists.** Classification, routing, vetting and judging are done by the fast tier (a forked call on the cached stable prefix) or by the large tier. No regex, wordlist, locale-specific window title or app-name allowlist decides behaviour: OS configurations, languages and phrasings are unbounded.
+10. **Provider-agnostic and failover-first.** Every model call in both loops resolves through the user's provider, their chosen model and their failover cascade — including cross-provider failover when quota or auth runs out. Model tiers are derived from provider model metadata, not from a release-time table.
 
 ### 4.2 Components
 
@@ -200,7 +202,12 @@ What not to copy: the volume (a dozen modules, bespoke storage formats, custom s
 
 There is no separate allowlist, confidence gate, ledger, dedup wrapper or short-circuit race. Safety is the same policy boundary every tool call goes through.
 
-**Keeping the fast loop warm:** the reflex model call, screen context cache and TTS connection are pre-warmed on pill summon; the screen context is refreshed on a short TTL and invalidated by AX notifications.
+**Bidirectional, parallel loops.** The two loops share one per-conversation turn bus and run at the same time:
+- The reflex loop publishes `observation` and `result` events (what is on screen, what it executed, new user speech) that the background session reads as steering context.
+- The background session publishes `directive` events (the next concrete on-screen step, "wait for the dialog then fill it", "ask the user") that the reflex loop turns into immediate tool calls.
+- A directive from the brain takes precedence over the reflex model's own choice; a generation number makes superseded directives inert. An action ledger prevents the two loops from repeating the same click.
+
+**Keeping the fast loop warm:** the reflex model call, screen context cache and TTS connection are pre-warmed on pill summon; the screen context is refreshed on a short TTL and invalidated by AX notifications. The reflex system prompt is a fixed, cacheable block placed first so the provider's prompt cache serves the fork cheaply.
 
 ### 4.4 Leases and concurrency
 
@@ -307,6 +314,36 @@ One deferred `computer` tool, always present:
 
 Keep the existing flow (deep links, docked panel with draggable app tile and arrow, 250 ms read-only preflight polling, `--after-tcc-restart`). Reduce `lop computer`/settings surface to: status, open wizard, block list.
 
+### 4.12 Model routing for the two loops (provider-agnostic, failover)
+
+The existing `providers/model_tiers.py` already resolves `mini` / `mid` / `large` tiers per session and `model/discovery.py` folds each provider's live model list into the registry. v2 builds on both instead of the hard-coded rosters being the source of truth.
+
+**Tiers.**
+- `large` — the background session's model: the user's configured session model (or, for a provider that offers it, an "auto" route respecting the user's cheap-vs-capable preference).
+- `mid` — optional planner/worker tier.
+- `fast` — the reflex loop (transcript → answer/action/handoff), response vetting, classification and judging on the stable prefix. This tier must support vision + tool calling + low TTFT.
+
+**Tier derivation from provider metadata (no release-time table of truth).**
+- Primary truth is the provider's own model listing, which the registry already ingests: context window, capabilities (vision/audio/tools), reasoning-effort ladder, price, and any explicit tier/speed fields the provider publishes.
+- When a provider exposes no explicit tier, derive one **provider-relatively**: rank that provider's chat-capable models by price and any published speed data; classify model *families* by the provider's own naming convention (fast families vs large families), which is model metadata, not a keyword about the user's environment.
+- Any model the heuristics cannot place is labelled once per catalogue version by a small fork of the large-tier model on the cached prefix (`fast | mid | large`) and cached until the listing changes. A newly released model is therefore usable on the next catalogue refresh without a code release.
+- User selections always win: a chosen session model is `large`; the user's effort/cheap-vs-capable setting narrows the `fast` candidate order (e.g. a Radient `auto` route is used as-is for `fast`, with the cheap/capable knob applied); local single-tier providers (ollama/lmstudio/vllm/llamacpp) never call out — the reflex loop uses the same local model or degrades to a deterministic HUD ack.
+
+**Failover for both loops.**
+- Both loops resolve through the same cascade the session already uses: accounts within a provider first, then providers in the user's configured fallback order, then any other provider with stored credentials. Example: default Anthropic — the background loop uses Anthropic's large model and the reflex loop Anthropic's fast model; if Anthropic is exhausted, both fail over to OpenAI (large → its large model, fast → its fast model), and so on.
+- A failed candidate is benched briefly (existing cooldown) and the next candidate in the ordered list is tried with the same request; a tier call never fails because one provider's model is gone.
+- The reflex loop's candidate list is `mini` + `mini_fallbacks` built from that same order (primary provider → the user's fallback chain → providers with credentials), not a fixed provider list.
+- Failover is observable: HUD/status shows which provider/model served each loop, and the session keeps the standard failover receipts.
+
+### 4.13 Benchmark and end-to-end test harness
+
+A local, scriptable harness that proves the vision end to end and guards regressions:
+
+- **Driver:** a benchmark runner (extending the existing `scripts/bench_computer_core.py` / UI `bench-computer-slo.mjs` and the native action benchmark runner) that boots an isolated config root + companion, runs a scenario, and emits a JSON receipt of pass/fail, step count, and timings.
+- **Scenarios (deterministic fixtures first):** open app + type; cross-app (two apps, cross-app lease); locate-and-click (AX and screenshot/OCR paths); screen question answered by the reflex loop; a multi-step task handed to the background session; voice-turn playback through the real pipeline; lease contention (two sessions in parallel app leases, desktop preemption); human-interference (simulated physical input pauses and resumes); edge cases (sheet window, covered window, hung app, missing permission); provider failover (simulate 429/quota on the primary and assert the other provider serves both loops).
+- **Metrics:** hotkey→mic, speech-end→transcript, transcript→first feedback, AX observe latency, action latency, task success, total model calls and cost per tier.
+- **Tiers:** a fast smoke set in CI (fake companion / recorded fixtures) and the real-machine suite run for release QA; results stored as receipts so a change is judged on numbers, not claims.
+
 ---
 
 ## 5. Delivery plan
@@ -322,13 +359,16 @@ Keep the existing flow (deep links, docked panel with draggable app tile and arr
 **Acceptance:** a fresh session with only the shortcut enabled completes, on a real machine: "open TextEdit and type hello" (voice and text), "what's on my screen?" (reflex answer), "in Slack, reply to Bob 'on my way'" (cross-app), and a Finder AX observe in < 500 ms; a voice turn always gives a visible outcome within 1.5 s (answer, action, handoff, or retry) — never a spinner.
 
 ### Phase 2 — The two-loop redesign
-- Replace `dual_process.py` + the `ComputerSession` orchestration with the reflex loop (tool-capable, no allowlists) + background session handoff + streaming TTS.
+- Replace `dual_process.py` + the `ComputerSession` orchestration with the reflex loop (tool-capable, no allowlists) + background session handoff + streaming TTS, with the bidirectional turn bus.
+- Tier routing v2: `fast` tier derived from provider model metadata (live listing + provider-relative ranking + one cached classification fork), both loops over the user's failover cascade; remove the hard-coded roster as the source of truth.
+- Replace every keyword-based decision (routing cues, app-intent regex, ambient speech wordlist, Settings title matching) with a fast-tier fork on the cached prefix or the large tier.
 - Simplify `worker` to a normal background subagent with the full toolset.
 - Shrink `system1.py` to OCR + one vision call; delete the three-vendor cascade and route bench.
+- Build the benchmark harness (§4.13) and record baseline receipts.
 
 ### Phase 3 — Subtraction and release
 - Delete dead paths; target ~10–12k Python lines (from 25.9k) with more capability; trim the native policy/lease/voice code.
-- Independent review, real-path QA (small tree, big tree, Electron app, sheet, cross-app, user interference, locked screen), release.
+- Independent review, real-path QA (small tree, big tree, Electron app, sheet, cross-app, user interference, locked screen), benchmark receipts, release.
 
 ### Known open questions
 - Whether non-focus input via `CGEventPostToPid` is reliable enough across AppKit/SwiftUI/Electron apps for typing under an `app` lease, or whether `app` leases should stay AX-only for input and surface `needs_focus` for keyboard.
