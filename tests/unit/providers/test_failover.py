@@ -3575,6 +3575,48 @@ def test_a_text_only_model_refusing_images_is_an_image_rejection(status, message
     assert is_image_modality_rejection(str(raised))
 
 
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Media parts are supported only in user messages",
+        "media parts are only supported in user messages",
+        # Realistic surrounding text carrying field indices.
+        "Invalid argument: messages[3].parts: media parts are supported only in user messages",
+        "messages[1]: media parts are only supported in user messages",
+    ],
+)
+def test_media_parts_wording_is_both_an_image_and_modality_rejection(message: str) -> None:
+    """Issue #5784: Gemini-style gateways refuse media outside user turns.
+
+    The wording is a modality refusal (this model/endpoint takes no images),
+    so both predicates must classify it in raised and rendered forms."""
+    from local_operator.providers.failover import is_image_modality_rejection
+
+    raised = ProviderError(400, message)
+    assert is_image_rejection(raised)
+    assert is_image_rejection(str(raised))
+    assert is_image_modality_rejection(raised)
+    assert is_image_modality_rejection(str(raised))
+
+
+def test_every_modality_marker_is_recognised_as_a_modality_rejection() -> None:
+    """Every marker in the table, old and new, must classify through both
+    predicates so adding one never silently drifts from the predicates."""
+    from local_operator.providers.failover import (
+        _IMAGE_MODALITY_REJECTION_MARKERS,
+        is_image_modality_rejection,
+    )
+
+    assert "media parts are supported only in user messages" in _IMAGE_MODALITY_REJECTION_MARKERS
+    assert "media parts are only supported in user" in _IMAGE_MODALITY_REJECTION_MARKERS
+    for marker in _IMAGE_MODALITY_REJECTION_MARKERS:
+        raised = ProviderError(400, marker)
+        assert is_image_rejection(raised), marker
+        assert is_image_rejection(str(raised)), marker
+        assert is_image_modality_rejection(raised), marker
+        assert is_image_modality_rejection(str(raised)), marker
+
+
 def test_a_block_refusal_is_not_a_modality_refusal_and_5xx_is_neither() -> None:
     from local_operator.providers.failover import is_image_modality_rejection
 
