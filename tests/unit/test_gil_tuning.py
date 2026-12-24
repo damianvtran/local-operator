@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import sys
+from collections.abc import Iterator
 
 import pytest
 
@@ -14,7 +15,7 @@ from local_operator.gil_tuning import (
 
 
 @pytest.fixture(autouse=True)
-def _restore_switch_interval() -> None:
+def _restore_switch_interval() -> Iterator[None]:
     previous = sys.getswitchinterval()
     yield
     sys.setswitchinterval(previous)
