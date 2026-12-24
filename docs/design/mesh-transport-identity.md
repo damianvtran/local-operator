@@ -204,8 +204,11 @@ The relay is one process per install. It **owns**:
 It **does not own**:
 
 - any transcript. It never opens `sessions/<session_id>/transcript.jsonl` for
-  writing, never holds a session lease (`session_lease.py`), never runs a turn,
-  never constructs a `Session`;
+  writing, never runs a turn, never constructs a `Session`. It holds a session lease
+  (`session_lease.py`) in one case only: while committing a move it takes each travelling
+  subagent's, to keep a second writer out of a folder it is about to hand away. It adds
+  nothing to the conversation meanwhile and releases on every exit
+  (`mesh-session-mobility.md` §6.3a);
 - a session's control key. A peer never receives one, and the relay is the only
   party that ever dials a local control socket (spine §5.4);
 - session liveness. Its knowledge of the local session plane is a **read-through
