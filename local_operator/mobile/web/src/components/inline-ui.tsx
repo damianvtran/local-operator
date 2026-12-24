@@ -9,18 +9,75 @@ import { ReplyPanel, replyKey } from "./inline-replies";
 type Cell = string | number | null;
 
 /** Plain data grids (`table`, `spreadsheet`); charts have their own block. */
-function Preview({ title, columns, rows }: {
+function Preview({ title, columns, rows, highlight }: {
 	title: string;
 	columns: string[];
 	rows: Cell[][];
+	highlight?: string[];
 }) {
 	const captionId = useId();
 	const wide = columns.length > 3;
+	const [query, setQuery] = useState("");
+	const [sort, setSort] = useState<{ col: number; desc: boolean } | null>(null);
+	const [copied, setCopied] = useState(false);
 	const cellClass = "px-2 py-1 text-start align-top wrap-anywhere";
+	const hlSet = new Set(highlight ?? []);
+	const numeric = useMemo(
+		() => columns.map((_, j) => rows.every((row) => row[j] === null || typeof row[j] === "number")),
+		[columns, rows],
+	);
+	const shown = useMemo(() => {
+		const q = query.trim().toLowerCase();
+		const out = rows
+			.map((row, original) => ({ row, original }))
+			.filter(({ row }) => !q || row.some((cell) => cell !== null && String(cell).toLowerCase().includes(q)));
+		if (sort) {
+			const { col, desc } = sort;
+			out.sort((a, b) => {
+				const va = a.row[col];
+				const vb = b.row[col];
+				if (va === vb) return a.original - b.original;
+				if (va === null) return 1;
+				if (vb === null) return -1;
+				const cmp = numeric[col] ? Number(va) - Number(vb) : String(va).localeCompare(String(vb), undefined, { numeric: true });
+				return desc ? -cmp : cmp;
+			});
+		}
+		return out.map(({ row }) => row);
+	}, [rows, query, sort, numeric]);
+	const copyMarkdown = async () => {
+		const md = [
+			`| ${columns.map((c) => c.replace(/\\|/g, "\\\\|")).join(" | ")} |`,
+			`| ${columns.map(() => "---").join(" | ")} |`,
+			...shown.map((row) => `| ${row.map((cell) => String(cell ?? "").replace(/\\|/g, "\\\\|")).join(" | ")} |`),
+		].join("\\n");
+		try {
+			await navigator.clipboard.writeText(md);
+			setCopied(true);
+			setTimeout(() => setCopied(false), 2000);
+		} catch {
+			setCopied(false);
+		}
+	};
 	return (
-		<div className="min-w-0 rounded-md bg-surface text-body-sm text-ink">
-			<div id={captionId} className="px-2 pt-2 pb-1 text-start font-medium wrap-anywhere">
-				<bdi>{title}</bdi>
+		<div className="min-w-0 rounded-md bg-surface text-body-sm text-ink" data-inline-grid="">
+			<div className="flex flex-wrap items-center justify-between gap-2 px-2 pt-2 pb-1">
+				<span id={captionId} className="text-start font-medium wrap-anywhere">
+					<bdi>{title}</bdi>
+				</span>
+				<span className="ms-auto flex items-center gap-2">
+					<input
+						type="search"
+						value={query}
+						onChange={(e) => setQuery(e.target.value)}
+						aria-label={messageRuntime.t("relay.chrome.list.search_open")}
+						placeholder={messageRuntime.t("relay.chrome.list.search_open")}
+						className="h-8 min-w-0 max-w-36 rounded-sm border border-hairline bg-canvas px-2 text-ink text-meta focus-visible:outline-accent"
+					/>
+					<button type="button" onClick={() => void copyMarkdown()} className="h-8 shrink-0 rounded-sm px-2 text-ink-muted text-meta hover:text-ink focus-visible:outline-accent">
+						{copied ? messageRuntime.t("relay.diagram.copied") : messageRuntime.t("relay.asks.card.command.copy")}
+					</button>
+				</span>
 			</div>
 			{/* Wide data grids scroll inside the transcript, including by keyboard. */}
 			<div className={wide ? "overflow-x-auto rounded-md focus-visible:outline-accent" : undefined} {...(wide ? {
@@ -30,20 +87,34 @@ function Preview({ title, columns, rows }: {
 					{columns.some(Boolean) && (
 						<thead className="text-ink-muted">
 							<tr>
-								{columns.map((label, i) => <th key={i} scope="col" className={`${cellClass} font-medium`}><bdi>{label}</bdi></th>)}
+								{columns.map((label, i) => (
+									<th key={i} scope="col" aria-sort={sort?.col === i ? (sort.desc ? "descending" : "ascending") : "none"} className={`${cellClass} font-medium`}>
+										<button
+											type="button"
+											className={`min-h-8 w-full text-start ${numeric[i] ? "text-end" : "text-start"} hover:text-ink`}
+											onClick={() => setSort((prev) => (prev?.col === i ? (prev.desc ? null : { col: i, desc: true }) : { col: i, desc: false }))}
+										>
+											<bdi>{label}</bdi>
+											{sort?.col === i ? (sort.desc ? " ↓" : " ↑") : ""}
+										</button>
+									</th>
+								))}
 							</tr>
 						</thead>
 					)}
 					<tbody>
-						{rows.map((row, i) => (
-							<tr key={i} className="border-t border-hairline">
-								{row.map((cell, j) => (
-									<td key={j} className={`${cellClass} tabular-nums`}>
-										<bdi>{cell}</bdi>
-									</td>
-								))}
-							</tr>
-						))}
+						{shown.map((row, i) => {
+							const hl = typeof row[0] === "string" && hlSet.has(row[0]);
+							return (
+								<tr key={i} data-highlighted={hl ? "" : undefined} className={`border-t border-hairline ${hl ? "font-semibold" : ""}`}>
+									{row.map((cell, j) => (
+										<td key={j} className={`${cellClass} ${j === 0 ? "font-medium" : "tabular-nums"} ${hl && j === 0 ? "text-ink" : ""}`}>
+											<bdi>{cell}</bdi>
+										</td>
+									))}
+								</tr>
+							);
+						})}
 					</tbody>
 				</table>
 			</div>
@@ -127,7 +198,7 @@ function InlineUiPreview({ value, rowId, slot }: { value: InlineUi; rowId: strin
 			return <SeriesPlot value={value} />;
 		case "table":
 		case "spreadsheet":
-			return <Preview title={title} columns={value.columns} rows={value.rows} />;
+			return <Preview title={title} columns={value.columns} rows={value.rows} highlight={value.highlight} />;
 	}
 }
 

@@ -4,7 +4,7 @@ type Series = { label: string; values: number[]; axis?: SeriesAxis };
 export type InlineSeries = {
 	type: "series";
 	title: string;
-	mode: "grouped" | "stacked" | "percent" | "dual";
+	mode: "grouped" | "stacked" | "percent" | "dual" | "line";
 	labels: string[];
 	series: Series[];
 	unit?: string;
@@ -39,7 +39,8 @@ export function decodeInlineSeries(
 		(mode !== "grouped" &&
 			mode !== "stacked" &&
 			mode !== "percent" &&
-			mode !== "dual") ||
+			mode !== "dual" &&
+			mode !== "line") ||
 		(unit !== undefined && !isText(unit)) ||
 		(rightUnit !== undefined && !isText(rightUnit)) ||
 		!Array.isArray(labels) ||

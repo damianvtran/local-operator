@@ -435,20 +435,21 @@ function ScatterChart({ value, tableId, width }: { value: Scatter; tableId: stri
 		});
 		return best;
 	};
+	const pointName = (i: number) => value.labels?.[i];
 	const lines = (i: number) => [
 		{ value: t("relay.chart.axis_value", { label: xLabel, value: exactValue(locale, data[i][0]) }), highlight: pointHighlighted(i) },
 		{ value: t("relay.chart.axis_value", { label: yLabel, value: exactValue(locale, data[i][1]) }), highlight: pointHighlighted(i) },
 	];
 	const tip = ({ c }: Mark) => {
 		const i = order[c];
-		return { tip: { rows: lines(i) }, anchor: { x: x(data[i][0]), y: y(data[i][1]) - 6, below: y(data[i][1]) + 6 } };
+		return { tip: { heading: pointName(i), rows: lines(i) }, anchor: { x: x(data[i][0]), y: y(data[i][1]) - 6, below: y(data[i][1]) + 6 } };
 	};
 	const xs = xTicks.values.map(x);
 	return (
 		<div ref={probe} className="text-meta">
 			<ChartSurface title={title} tableId={tableId} width={width} height={bottom + MARGIN.bottom} plotBottom={bottom} kind="scatter"
 				columns={data.length} rows={1} hit={hit} tip={tip}
-				announce={({ c }) => join(...lines(order[c]).map((l) => l.value), position(c, data.length, locale))}
+				announce={({ c }) => join(pointName(order[c]) ?? "", ...lines(order[c]).map((l) => l.value), position(c, data.length, locale))}
 				header={<HeaderRow start={yLabel} end={xLabel} />}>
 				{(active) => <>
 					<YAxis ticks={yTicks} y={y} left={left} right={left + plotW} format={yFormat} />
@@ -457,9 +458,17 @@ function ScatterChart({ value, tableId, width }: { value: Scatter; tableId: stri
 					{order.map((i, c) => {
 						const on = active?.c === c;
 						const hl = pointHighlighted(i);
-						return <circle key={i} cx={x(data[i][0])} cy={y(data[i][1])} r={on ? 6 : hl ? 5 : 4} fillOpacity={0.85}
-							data-highlighted={hl ? "" : undefined}
-							className={`${hl ? HIGHLIGHT_FILL : "fill-chart-1"} ${dim((Boolean(active) && !on) || (hasHighlight && !hl))}`} />;
+						return <g key={i}>
+							<circle cx={x(data[i][0])} cy={y(data[i][1])} r={on ? 6 : hl ? 5 : 4} fillOpacity={0.85}
+								data-highlighted={hl ? "" : undefined}
+								className={`${hl ? HIGHLIGHT_FILL : "fill-chart-1"} ${dim((Boolean(active) && !on) || (hasHighlight && !hl))}`} />
+							{hl && pointName(i) && (
+								<text x={x(data[i][0]) + 7} y={y(data[i][1]) - 6} textAnchor="start"
+									className="fill-ink text-meta font-semibold pointer-events-none">
+									<bdi>{pointName(i)}</bdi>
+								</text>
+							)}
+						</g>;
 					})}
 				</>}
 			</ChartSurface>
@@ -713,8 +722,10 @@ function HeatmapChart({ value, tableId, width }: { value: Heatmap; tableId: stri
 	const hatch = `lo-hatch-${useId().replace(/[^a-zA-Z0-9]/g, "")}`;
 	const { columns, rowLabels, rows, unit, title, highlight } = value;
 	const highlightLabels = new Set(highlight ?? []);
-	const hasHighlight = highlightLabels.size > 0;
-	const rowHighlighted = (s: number) => hasHighlight && highlightLabels.has(rowLabels[s]);
+	const highlightCols = new Set(value.highlightColumns ?? []);
+	const hasHighlight = highlightLabels.size > 0 || highlightCols.size > 0;
+	const rowHighlighted = (s: number) => hasHighlight && highlightLabels.size > 0 && highlightLabels.has(rowLabels[s]);
+	const colHighlighted = (c: number) => highlightCols.has(columns[c]);
 	const numbers = rows.flat().filter((v): v is number => v !== null);
 	const lo = numbers.length ? Math.min(...numbers) : 0;
 	const hi = numbers.length ? Math.max(...numbers) : 0;
@@ -745,7 +756,7 @@ function HeatmapChart({ value, tableId, width }: { value: Heatmap; tableId: stri
 		return v === null ? t("relay.chart.no_data") : withUnit(exactValue(locale, v), unit);
 	};
 	const tip = ({ c, s }: Mark) => ({
-		tip: { heading: columns[c], rows: [{ label: rowLabels[s], value: cellText(c, s), highlight: rowHighlighted(s) }] },
+		tip: { heading: columns[c], rows: [{ label: rowLabels[s], value: cellText(c, s), highlight: rowHighlighted(s) || colHighlighted(c) }] },
 		anchor: { x: left + cellW * (c + 0.5), y: s * rowH, below: (s + 1) * rowH },
 	});
 	const legend = numbers.length > 0 && (
@@ -773,21 +784,24 @@ function HeatmapChart({ value, tableId, width }: { value: Heatmap; tableId: stri
 						return (
 							<text key={s} x={left - 8} y={s * rowH + rowH / 2} textAnchor="end" dominantBaseline="central"
 								data-highlighted={hl ? "" : undefined}
-								className={`fill-ink-muted text-meta${hl ? ` ${HIGHLIGHT_LABEL}` : ""}`}>
+								className={`${hl ? "fill-ink" : "fill-ink-muted"} text-meta${hl ? ` ${HIGHLIGHT_LABEL}` : ""}`}>
 								{truncate(axisLabel(label), measure(axisLabel(label)), left - 8, measure)}
 							</text>
 						);
 					})}
 					{rows.map((row, s) => {
-						const hl = rowHighlighted(s);
-						return row.map((v, c) => (
-							<rect key={`${s}-${c}`} x={left + c * cellW + 1} y={s * rowH + 1} width={cellW - 2} height={rowH - 2} rx={3}
-								fill={v === null ? `url(#${hatch})` : undefined} style={v === null ? undefined : { fill: mix(FLOOR + (100 - FLOOR) * fraction(v)) }}
-								data-highlighted={hl ? "" : undefined}
-								className={`${hl ? "stroke-ink stroke-2" : ""} ${dim((Boolean(active) && !(active?.c === c && active?.s === s)) || (hasHighlight && !hl))}`} />
-						));
+						const rHl = rowHighlighted(s);
+						return row.map((v, c) => {
+							const hl = rHl || colHighlighted(c);
+							return (
+								<rect key={`${s}-${c}`} x={left + c * cellW + 1} y={s * rowH + 1} width={cellW - 2} height={rowH - 2} rx={3}
+									fill={v === null ? `url(#${hatch})` : undefined} style={v === null ? undefined : { fill: mix(FLOOR + (100 - FLOOR) * fraction(v)) }}
+									data-highlighted={hl ? "" : undefined}
+									className={`${hl ? "stroke-ink stroke-2" : ""} ${dim((Boolean(active) && !(active?.c === c && active?.s === s)) || (hasHighlight && !hl))}`} />
+							);
+						});
 					})}
-					<XLabels labels={columns} xs={xs} slot={cellW} measure={measure} edge={false} top={gridH - 0} width={width} />
+					<XLabels labels={columns} xs={xs} slot={cellW} measure={measure} edge={false} top={gridH - 0} width={width} highlighted={new Set(columns.map((_, c) => (colHighlighted(c) ? c : -1)).filter((c) => c >= 0))} />
 				</>}
 			</ChartSurface>
 		</div>
@@ -829,8 +843,10 @@ export function ScatterPlot({ value }: { value: Scatter }) {
 	const { uiLocale: locale } = useLocaleSnapshot();
 	const highlightPairs = value.highlight ?? [];
 	const table: DataTable = {
+		...(value.labels ? { corner: value.title } : {}),
 		columns: [value.xLabel, value.yLabel],
-		rows: value.data.map(([a, b]) => ({
+		rows: value.data.map(([a, b], i) => ({
+			...(value.labels ? { label: value.labels[i] } : {}),
 			cells: [exactValue(locale, a), exactValue(locale, b)],
 			...(highlightPairs.some(([hx, hy]) => hx === a && hy === b) ? { highlight: true } : {}),
 		})),
@@ -843,13 +859,15 @@ export function ScatterPlot({ value }: { value: Scatter }) {
 export function HeatmapPlot({ value }: { value: Heatmap }) {
 	const { uiLocale: locale } = useLocaleSnapshot();
 	const highlightLabels = new Set(value.highlight ?? []);
+	const highlightCols = new Set(value.highlightColumns ?? []);
 	const table: DataTable = {
 		corner: value.unit,
 		columns: value.columns,
+		highlightColumns: value.columns.map((c) => highlightCols.has(c)),
 		// An empty cell is "no value", not zero: left blank in the table.
 		rows: value.rows.map((row, i) => ({
 			label: value.rowLabels[i], cells: row.map((v) => (v === null ? "" : exactValue(locale, v))),
-			...(highlightLabels.has(value.rowLabels[i]) ? { highlight: true } : {}),
+			...(highlightLabels.has(value.rowLabels[i]) || row.some((_, c) => highlightCols.has(value.columns[c])) ? { highlight: true } : {}),
 		})),
 	};
 	return <ChartBlock title={value.title} table={table}>
