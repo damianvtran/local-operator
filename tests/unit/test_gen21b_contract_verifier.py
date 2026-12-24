@@ -1180,6 +1180,16 @@ async def test_e2e_h2_parallel_visual_crop_forwarding_browser_tool_and_pass_zero
             return _tool_turn("write", {"path": "chart.png", "content": ""}, call_id="p-fix-png")
         return _text_turn("Fixed chart.png layout.")
 
+    from local_operator.harness import contract_verifier as _cv_mod
+
+    _orig_run_cv = _cv_mod.run_contract_verification
+
+    async def _legacy_cold_run_cv(**kwargs: Any) -> Any:
+        kwargs["prefer_warm"] = False
+        return await _orig_run_cv(**kwargs)
+
+    monkeypatch.setattr(_cv_mod, "run_contract_verification", _legacy_cold_run_cv)
+
     sess = Session(
         model=VISION_MODEL,
         stream_fn=ForkableBudgetStream(respond),
@@ -1188,6 +1198,7 @@ async def test_e2e_h2_parallel_visual_crop_forwarding_browser_tool_and_pass_zero
         cwd=str(ws),
         system_blocks_provider=lambda: ["stable", "env"],
     )
+    monkeypatch.setattr(sess, "_can_run_warm_prefix_verifier", lambda: False)
     sess.set_completion_verification("auto", strategy="deterministic")
     try:
         await sess.prompt("Create chart.png from data.txt.")

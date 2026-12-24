@@ -89,7 +89,7 @@ DEFAULT_MAX_CREDENTIAL_FILE_BYTES = 256 * 1024
 
 #: File extensions supported by :func:`capture_structural_fingerprint`.
 STRUCTURAL_FINGERPRINT_EXTENSIONS: frozenset[str] = frozenset(
-    {".pptx", ".xlsx", ".xlsm", ".docx", ".tex"}
+    {".pptx", ".xlsx", ".xlsm", ".docx", ".tex", ".md"}
 )
 
 #: Canonical LaTeX structural environments tracked by :class:`StructuralFingerprint`.
@@ -555,6 +555,10 @@ class StructuralFingerprint:
     sheet_formula_counts: tuple[tuple[str, int], ...] = ()
     tex_list_env_count: int = 0
     tex_tabular_col_specs: tuple[int, ...] = ()
+    tex_section_count: int = 0
+    md_heading_count: int = 0
+    md_list_block_count: int = 0
+    md_table_count: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -3730,6 +3734,19 @@ def find_staged_scratchpad_pairs(
     if not scratch_files:
         return []
 
+    # Pre-compute SHA-256 of fresh non-scratchpad workspace targets written
+    # during the current turn so a scratchpad copy whose exact bytes were
+    # already committed to a fresh workspace target is never re-flagged.
+    fresh_target_hashes: set[str] = set()
+    target_hash_cache: dict[str, str] = {}
+    for t_path, _t_real_str, st_t in valid_targets:
+        if st_t.st_size > 0 and (turn_start_ns <= 0 or st_t.st_mtime_ns >= turn_start_ns):
+            t_key_h = str(t_path)
+            h_val = _sha256_bounded(t_path)
+            if h_val:
+                target_hash_cache[t_key_h] = h_val
+                fresh_target_hashes.add(h_val)
+
     # Sort newest scratch candidates first so each target matches its latest fix.
     scratch_files.sort(key=lambda item: item[1].st_mtime_ns, reverse=True)
     pairs: list[tuple[Path, Path]] = []
@@ -3746,6 +3763,16 @@ def find_staged_scratchpad_pairs(
                 scratchpad_root=pad,
             )
             if match_kind == "none":
+                continue
+            # Skip when the matching workspace target already exists, is
+            # non-empty, and was modified during the current turn AFTER the
+            # scratchpad file (target is already fresher than the staged copy).
+            if (
+                st_t.st_size > 0
+                and turn_start_ns > 0
+                and st_t.st_mtime_ns >= turn_start_ns
+                and st_t.st_mtime_ns >= st_s.st_mtime_ns
+            ):
                 continue
             post_repair_gate_staged = (
                 repair_gate_start_ns > 0
@@ -3783,8 +3810,8 @@ def find_staged_scratchpad_pairs(
             elif st_s.st_mtime_ns <= st_t.st_mtime_ns + 1_000_000_000:
                 continue
             s_hash = _sha256_bounded(s_path)
-            t_hash = _sha256_bounded(t_path)
-            if not s_hash or not t_hash or s_hash == t_hash:
+            t_hash = target_hash_cache.get(t_key) or _sha256_bounded(t_path)
+            if not s_hash or not t_hash or s_hash == t_hash or s_hash in fresh_target_hashes:
                 continue
             flagged_targets.add(t_key)
             pairs.append((s_path, t_path))
@@ -4238,7 +4265,35 @@ _REQUEST_CHANGE_TEX_TABLE_COLS_RE = re.compile(
     r")\b",
     re.IGNORECASE,
 )
+#: Request phrasing explicitly asking to remove/drop/merge tables or figures
+#: (exempts table/figure drops in ``TEX_STRUCTURE_DROPPED`` / ``MD_STRUCTURE_DROPPED``).
+_REQUEST_REMOVE_TEX_TABLES_RE = re.compile(
+    r"\b(?:"
+    r"(?:remove|delete|drop|eliminate|strip|merge|combine|consolidate|collapse|replace|no)\s+"
+    r"(?:(?:the|all|any|existing|extra|duplicate|unused|redundant|old)\s+){0,3}"
+    r"(?:tables?|tabulars?|figures?|charts?|diagrams?)"
+    r"|(?:convert|turn|flatten)\s+(?:(?:the|all|any|existing)\s+){0,2}"
+    r"(?:tables?|tabulars?)\s+(?:in)?to\s+(?:plain\s+)?(?:prose|text|lists?|paragraphs?)"
+    r"|without\s+(?:any\s+)?(?:tables?|tabulars?|figures?)"
+    r")\b",
+    re.IGNORECASE,
+)
+#: Request phrasing explicitly asking to remove/drop/merge sections or headings
+#: (exempts ``TEX_SECTION_DROPPED`` / ``MD_STRUCTURE_DROPPED`` heading checks).
+_REQUEST_REMOVE_TEX_SECTIONS_RE = re.compile(
+    r"\b(?:"
+    r"(?:remove|delete|drop|eliminate|strip|merge|combine|consolidate|collapse|prune|trim)\s+"
+    r"(?:(?:the|all|any|existing|extra|unused|redundant|old|empty)\s+){0,3}"
+    r"(?:sections?|subsections?|headings?|headers?|chapters?|parts?)"
+    r"|(?:sections?|subsections?|headings?)\s+(?:removed|deleted|dropped|merged|combined)"
+    r")\b",
+    re.IGNORECASE,
+)
 _TEX_TABULAR_BEGIN_RE = re.compile(r"\\begin\{(tabular\*?|tabularx|tabulary|longtable)\}")
+_TEX_SECTION_HEADING_RE = re.compile(r"\\(?:sub)?section\*?\s*(?:\[[^\]]*\])?\s*\{")
+_MD_ATX_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+\S")
+_MD_LIST_ITEM_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+\S")
+_MD_TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$")
 
 
 def _is_pptx_slide_hidden(slide_root: ET.Element) -> bool:
@@ -5130,6 +5185,7 @@ def _fingerprint_tex(path: Path, *, max_file_bytes: int) -> StructuralFingerprin
         if raw_env in _TEX_ALL_LIST_ENV_NAMES:
             tex_list_env_count += 1
     tex_tabular_col_specs = _extract_tex_tabular_col_specs(cleaned)
+    tex_section_count = len(_TEX_SECTION_HEADING_RE.findall(cleaned))
     placeholder_count = _count_tex_placeholders(cleaned)
     return StructuralFingerprint(
         kind="tex",
@@ -5139,6 +5195,81 @@ def _fingerprint_tex(path: Path, *, max_file_bytes: int) -> StructuralFingerprin
         placeholder_count=placeholder_count,
         tex_list_env_count=tex_list_env_count,
         tex_tabular_col_specs=tex_tabular_col_specs,
+        tex_section_count=tex_section_count,
+    )
+
+
+def _fingerprint_markdown(path: Path, *, max_file_bytes: int) -> StructuralFingerprint | None:
+    """Capture structural counts for a Markdown file (skipping fenced code blocks)."""
+    limit = min(max_file_bytes, DEFAULT_MAX_TEXT_BYTES)
+    st = path.stat()
+    if st.st_size > limit:
+        return None
+    content = path.read_text(encoding="utf-8", errors="replace")
+    lines = content.splitlines()
+    heading_count = 0
+    list_block_count = 0
+    table_count = 0
+    in_fence_marker: str | None = None
+    in_list_block = False
+    in_table = False
+
+    for idx, line in enumerate(lines):
+        fence_match = _MD_FENCE_RE.match(line)
+        if fence_match is not None:
+            marker_char = fence_match.group("char")
+            if in_fence_marker is None:
+                in_fence_marker = marker_char
+            elif marker_char == in_fence_marker:
+                in_fence_marker = None
+            in_list_block = False
+            in_table = False
+            continue
+        if in_fence_marker is not None:
+            continue
+
+        if _MD_ATX_HEADING_RE.match(line):
+            heading_count += 1
+            in_list_block = False
+            in_table = False
+            continue
+
+        if _MD_LIST_ITEM_RE.match(line):
+            if not in_list_block:
+                list_block_count += 1
+                in_list_block = True
+            in_table = False
+            continue
+
+        if not line.strip():
+            in_list_block = False
+            in_table = False
+            continue
+
+        # Detect GFM pipe table: header row containing '|' followed by separator row.
+        if (
+            "|" in line
+            and idx + 1 < len(lines)
+            and _MD_TABLE_SEP_RE.match(lines[idx + 1]) is not None
+        ):
+            if not in_table:
+                table_count += 1
+                in_table = True
+            in_list_block = False
+            continue
+
+        if in_table and "|" not in line:
+            in_table = False
+        if not line.startswith((" ", "\t")):
+            in_list_block = False
+
+    return StructuralFingerprint(
+        kind="md",
+        heading_count=heading_count,
+        table_count=table_count,
+        md_heading_count=heading_count,
+        md_list_block_count=list_block_count,
+        md_table_count=table_count,
     )
 
 
@@ -5149,9 +5280,9 @@ def capture_structural_fingerprint(
 ) -> StructuralFingerprint | None:
     """Capture a fast, ZIP-bomb/XXE-safe structural fingerprint for structured deliverables.
 
-    Supports ``.pptx``, ``.xlsx``/``.xlsm``, ``.docx``, and ``.tex``. Returns
-    ``None`` cleanly for unsupported extensions, missing/oversized files, or
-    unreadable/corrupt inputs.
+    Supports ``.pptx``, ``.xlsx``/``.xlsm``, ``.docx``, ``.tex``, and ``.md``.
+    Returns ``None`` cleanly for unsupported extensions, missing/oversized files,
+    or unreadable/corrupt inputs.
     """
     target = Path(path)
     suffix = target.suffix.lower()
@@ -5169,6 +5300,8 @@ def capture_structural_fingerprint(
             return _fingerprint_docx(target)
         if suffix == ".tex":
             return _fingerprint_tex(target, max_file_bytes=max_file_bytes)
+        if suffix == ".md":
+            return _fingerprint_markdown(target, max_file_bytes=max_file_bytes)
     except (OSError, zipfile.BadZipFile, ET.ParseError, KeyError, OoxmlSafetyError):
         return None
     return None
@@ -5701,10 +5834,17 @@ def check_structural_preservation(
                 )
             )
 
-    # 2. TEX_STRUCTURE_DROPPED & TEX_TEMPLATE_STRUCTURE_WIPED (blocking, pre-existing .tex only).
+    # 2. TEX_STRUCTURE_DROPPED, TEX_SECTION_DROPPED & TEX_TEMPLATE_STRUCTURE_WIPED
+    #    (blocking, pre-existing .tex only).
     if pre.kind == "tex":
         list_removal_requested = bool(
             request_text and _REQUEST_REMOVE_TEX_LISTS_RE.search(request_text)
+        )
+        table_removal_requested = bool(
+            request_text and _REQUEST_REMOVE_TEX_TABLES_RE.search(request_text)
+        )
+        section_removal_requested = bool(
+            request_text and _REQUEST_REMOVE_TEX_SECTIONS_RE.search(request_text)
         )
         col_change_requested = bool(
             request_text and _REQUEST_CHANGE_TEX_TABLE_COLS_RE.search(request_text)
@@ -5716,10 +5856,14 @@ def check_structural_preservation(
             for env in _TEX_TRACKED_ENVS
             if env in _TEX_REQUIRED_STRUCTURE_ENVS
             and not (list_removal_requested and env in ("itemize", "enumerate"))
+            and not (table_removal_requested and env in ("tabular", "table", "figure"))
             and pre_env_map.get(env, 0) >= 1
-            and post_env_map.get(env, 0) == 0
+            and post_env_map.get(env, 0) < pre_env_map.get(env, 0)
         ]
-        dropped_envs = [f"\\begin{{{env}}} ({pre_env_map[env]}->0)" for env in dropped_env_names]
+        dropped_envs = [
+            f"\\begin{{{env}}} ({pre_env_map[env]}->{post_env_map.get(env, 0)})"
+            for env in dropped_env_names
+        ]
         if dropped_envs:
             findings.append(
                 IntegrityFinding(
@@ -5728,12 +5872,35 @@ def check_structural_preservation(
                     path=path_str,
                     location=", ".join(dropped_envs),
                     message=(  # i18n: ignore model-facing prompt
-                        f"Existing LaTeX structural environment(s) were completely removed: "
+                        f"Existing LaTeX structural environment(s) were dropped: "
                         f"{', '.join(dropped_envs)}."
                     ),
                     remediation_hint=(  # i18n: ignore model-facing prompt
-                        "Restore the dropped LaTeX environment(s) in place instead of flattening "
-                        "structured lists, tables, or figures into plain prose."
+                        "Restore the dropped LaTeX environment(s) in place instead of deleting "
+                        "or flattening structured lists, tables, or figures."
+                    ),
+                    blocking=True,
+                )
+            )
+
+        if (
+            pre.tex_section_count >= 2
+            and post.tex_section_count < pre.tex_section_count
+            and not section_removal_requested
+        ):
+            findings.append(
+                IntegrityFinding(
+                    code="TEX_SECTION_DROPPED",
+                    severity="error",
+                    path=path_str,
+                    location=f"sections ({pre.tex_section_count}->{post.tex_section_count})",
+                    message=(  # i18n: ignore model-facing prompt
+                        f"Existing LaTeX section/subsection heading(s) were dropped "
+                        f"({pre.tex_section_count}->{post.tex_section_count})."
+                    ),
+                    remediation_hint=(  # i18n: ignore model-facing prompt
+                        "Restore the missing \\section/\\subsection heading(s) in place unless "
+                        "section removal or merging was explicitly requested."
                     ),
                     blocking=True,
                 )
@@ -5775,6 +5942,51 @@ def check_structural_preservation(
                         "Preserve existing LaTeX list environments "
                         "(itemize/enumerate/description) and tabular column specifications "
                         "in place unless list or column restructuring was requested."
+                    ),
+                    blocking=True,
+                )
+            )
+
+    # 2b. MD_STRUCTURE_DROPPED (blocking, high-confidence wholesale drops on pre-existing .md).
+    if pre.kind == "md":
+        md_list_removal_requested = bool(
+            request_text and _REQUEST_REMOVE_TEX_LISTS_RE.search(request_text)
+        )
+        md_table_removal_requested = bool(
+            request_text and _REQUEST_REMOVE_TEX_TABLES_RE.search(request_text)
+        )
+        md_section_removal_requested = bool(
+            request_text and _REQUEST_REMOVE_TEX_SECTIONS_RE.search(request_text)
+        )
+        md_drops: list[str] = []
+        if pre.md_table_count >= 1 and post.md_table_count == 0 and not md_table_removal_requested:
+            md_drops.append(f"tables ({pre.md_table_count}->0)")
+        if (
+            pre.md_list_block_count >= 1
+            and post.md_list_block_count == 0
+            and not md_list_removal_requested
+        ):
+            md_drops.append(f"list blocks ({pre.md_list_block_count}->0)")
+        if (
+            pre.md_heading_count >= 2
+            and post.md_heading_count <= pre.md_heading_count - 2
+            and not md_section_removal_requested
+        ):
+            md_drops.append(f"headings ({pre.md_heading_count}->{post.md_heading_count})")
+        if md_drops:
+            loc = ", ".join(md_drops)
+            findings.append(
+                IntegrityFinding(
+                    code="MD_STRUCTURE_DROPPED",
+                    severity="error",
+                    path=path_str,
+                    location=loc,
+                    message=(  # i18n: ignore model-facing prompt
+                        f"Existing Markdown document structure was dropped: {loc}."
+                    ),
+                    remediation_hint=(  # i18n: ignore model-facing prompt
+                        "Restore the dropped Markdown headings, tables, or list blocks in place "
+                        "unless restructuring or removal was explicitly requested."
                     ),
                     blocking=True,
                 )

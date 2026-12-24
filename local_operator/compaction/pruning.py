@@ -430,15 +430,21 @@ STALE_FLUSH_ECONOMIC_HIGH_FREED_MAX_REWRITE_TOKENS = 44_000
 STALE_FLUSH_ECONOMIC_HIGH_FREED_MAX_BREAKEVEN_TURNS = 12.0
 
 #: Number of unpruned, unstamped ``read`` image messages in history at which
-#: excess tool-read image reclamation activates, bounding extreme visual
-#: inspection loops that read many distinct image paths without ``captured_frame``
-#: annotations while keeping typical multi-image tasks intact. User-role images
-#: are never reclaimed.
-STALE_TOOL_READ_IMAGES_TRIGGER = 48
+#: excess tool-read image reclamation activates, bounding visual inspection
+#: loops that read many distinct image paths without ``captured_frame``
+#: annotations while keeping ordinary multi-image tasks intact. User-role images
+#: without ``captured_frame`` provenance are never reclaimed.
+STALE_TOOL_READ_IMAGES_TRIGGER = 12
 
 #: Number of newest unpruned, unstamped ``read`` image messages retained when
 #: :data:`STALE_TOOL_READ_IMAGES_TRIGGER` is reached.
-STALE_TOOL_READ_IMAGES_KEEP = 8
+STALE_TOOL_READ_IMAGES_KEEP = 2
+
+#: Number of newest captures protected on the unified ``("builtin:eval",
+#: "show_image")`` stream so recent visual checks remain crisp while older
+#: ``show_image()`` frames become reclaimable instead of pinning 4-8 distinct
+#: slot streams permanently.
+SHOW_IMAGE_STREAM_KEEP = 2
 
 
 def _is_openai_provider(model: Any | None) -> bool:
@@ -1266,16 +1272,23 @@ def partition_captures(messages: Sequence[Message]) -> CapturePartition:
             else:
                 annotated.append((address, frame))
 
-    # Latest = highest arrival index per (scope, stream); computed over the
-    # annotated subset only, so an unannotated image between two captures
-    # cannot become anyone's "latest".
-    latest: dict[tuple[str, str], int] = {}
+    # Keep the newest capture per (scope, stream) — or newest
+    # SHOW_IMAGE_STREAM_KEEP (2) captures on the unified ("builtin:eval",
+    # "show_image") stream — computed over the annotated subset only, so an
+    # unannotated image between two captures cannot become anyone's "latest".
+    stream_indices: dict[tuple[str, str], list[int]] = {}
     for index, (_address, frame) in enumerate(annotated):
-        latest[(frame.producer_scope, frame.stream_id)] = index
+        key = (frame.producer_scope, frame.stream_id)
+        stream_indices.setdefault(key, []).append(index)
+
+    protected_annotated_indices: set[int] = set()
+    for key, indices in stream_indices.items():
+        keep_count = SHOW_IMAGE_STREAM_KEEP if key == ("builtin:eval", "show_image") else 1
+        protected_annotated_indices.update(indices[-keep_count:])
 
     reclaimable: list[CaptureElision] = []
     for index, (address, frame) in enumerate(annotated):
-        if latest[(frame.producer_scope, frame.stream_id)] == index:
+        if index in protected_annotated_indices:
             protected.append(address)
             continue
         reclaimable.append(
@@ -1633,13 +1646,31 @@ def _frame_victims(
         if after[index] is messages[index]:
             continue
         message = messages[index]
-        # User frames and markers are never candidates (see the sweep's
-        # docstring); the marker check is belt-and-braces — markers are
-        # user-role by construction — and keeps a future renderer that moves
-        # them out of that class from letting an archive be corrupted here.
-        if message.role != "tool" or marker_exists([message]):
+        # Markers are never candidates (a marker's frames are a snapcompact
+        # archive). Ordinary user-attached images (captured_frame=None) are
+        # NEVER in ``resolved_reclaimable`` and stay 100% protected forever.
+        # A user message carrying a harness-stamped ``CapturedFrame`` (e.g. an
+        # initial desktop kickoff frame) may be reclaimed ONLY when explicitly
+        # superseded by a newer ``CapturedFrame`` on the exact same
+        # ``(producer_scope, stream_id)``.
+        if marker_exists([message]):
             continue
-        if not _is_prunable(message) or _is_pruned(message):
+        if message.role == "user":
+            if resolved_reclaimable is None:
+                continue
+            has_superseded_capture = any(
+                isinstance(block, ImageContent)
+                and block.captured_frame is not None
+                and (index, position) in resolved_reclaimable
+                for position, block in enumerate(message.content)
+            )
+            if not has_superseded_capture:
+                continue
+        elif message.role != "tool":
+            continue
+        elif not _is_prunable(message):
+            continue
+        if _is_pruned(message):
             continue
         if estimate_tokens(message) < MIN_PRUNE_TOKENS:
             continue

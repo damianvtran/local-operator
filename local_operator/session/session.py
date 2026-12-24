@@ -575,6 +575,10 @@ _ARCHIVE_THUMBNAIL_PATH_RE = re.compile(
 )
 
 _RUNTIME_KICKOFF_PREFIX = "Direct desktop access with native tools"
+_RUNTIME_KICKOFF_PREFIXES: tuple[str, ...] = (
+    _RUNTIME_KICKOFF_PREFIX,
+    "Native tools (`read`, `write`, `edit`, `glob`, `grep`, `bash`, `eval`)",
+)
 _RUNTIME_KICKOFF_TASK_MARKER = "\n\nTask:\n"
 _RUNTIME_KICKOFF_DATE_RE = re.compile(r"(?:^|\n)(Current date:[^\n]+)$")
 
@@ -587,7 +591,7 @@ def _strip_runtime_kickoff_preamble(request_text: str) -> str:
     line immediately before ``Task:`` and everything after ``Task:`` (including
     appended clarifications). Ordinary user prompts are returned verbatim.
     """
-    if not request_text or not request_text.startswith(_RUNTIME_KICKOFF_PREFIX):
+    if not request_text or not request_text.startswith(_RUNTIME_KICKOFF_PREFIXES):
         return request_text
     marker_idx = request_text.find(_RUNTIME_KICKOFF_TASK_MARKER)
     if marker_idx < 0:
@@ -4817,7 +4821,7 @@ DUPLICATE_READ_TEXT_MIN_CHARS = 1_200
 #: fire. Tight-loop re-reads within 6 assistant turns still compress, while late
 #: re-reads after long work arrive verbatim so the model never suffers
 #: lost-in-the-middle grounding drift against an ancient spec/file in scrollback.
-DUPLICATE_READ_TEXT_MAX_AGE_ASSISTANT_TURNS = 6
+DUPLICATE_READ_TEXT_MAX_AGE_ASSISTANT_TURNS = 16
 
 #: Wire-projection notice replacing a newly arrived duplicate filesystem
 #: ``read`` / ``read_file`` text block whose ``(canonical_path, range_key,
@@ -7647,6 +7651,7 @@ class Session:
         # Host-registered teardown (see add_dispose_hook): resources the
         # composition root owns but the session's lifetime governs.
         self._dispose_hooks: list[Callable[[], Awaitable[None] | None]] = []
+        self._soft_detached_watchers: dict[int, asyncio.Task[Any]] = {}
         #: Teardown that must run after EVERY ordinary hook (see
         #: :meth:`add_dispose_hook`'s ``last``). Kept in its own list rather than
         #: appended in place because a late hook is registered EARLY — often
@@ -8351,6 +8356,7 @@ class Session:
         self._turn_contract_verify_script_path: Path | None = None
         self._turn_contract_verify_h1_had_fail: bool = False
         self._turn_contract_verify_h2_had_fail: bool = False
+        self._turn_contract_verify_h1_defects: tuple[Any, ...] = ()
         self._turn_contract_verify_h2_defects: tuple[Any, ...] = ()
         self._turn_contract_verify_h1_initial_pass_checks: tuple[str, ...] = ()
         self._turn_contract_verify_h1_reported_defect_checks: tuple[str, ...] = ()
@@ -9397,7 +9403,7 @@ class Session:
         # future one.
         seen_pixel_anchors: set[tuple[str, tuple[str, str]]] = set()
         seen_pixel_shas: set[tuple[tuple[str, str], str]] = set()
-        latest_pixel_frame: dict[tuple[str, str], tuple[str | None, str, ImageContent]] = {}
+        latest_pixel_frame: dict[tuple[str, str], tuple[str | None, str, ImageContent, int]] = {}
         raw_cache: dict[int, bytes | None] = {}
         out: list[Message] = []
         any_changed = False
@@ -9405,6 +9411,7 @@ class Session:
 
         for index, message in enumerate(messages):
             new_content: list[Content] | None = None
+            msg_updates: list[tuple[tuple[str, str], str | None, str, ImageContent]] = []
             for pos, block in enumerate(message.content):
                 if not isinstance(block, ImageContent):
                     if new_content is not None:
@@ -9467,8 +9474,9 @@ class Session:
                     and message.role == "tool"
                     and not message.is_error
                     and prior is not None
+                    and prior[3] < index
                 ):
-                    prior_sha, prior_msg_id, prior_block = prior
+                    prior_sha, prior_msg_id, prior_block, _prior_idx = prior
                     elided_notice: str | None = None
                     if sha is not None and prior_sha is not None and prior_sha == sha:
                         elided_notice = (
@@ -9532,11 +9540,14 @@ class Session:
 
                 if new_content is not None:
                     new_content.append(block)
-                if message.id:
-                    seen_pixel_anchors.add((message.id, stream_key))
-                if sha is not None:
-                    seen_pixel_shas.add((stream_key, sha))
-                latest_pixel_frame[stream_key] = (sha, message.id, block)
+                msg_updates.append((stream_key, sha, message.id, block))
+
+            for u_stream_key, u_sha, u_msg_id, u_block in msg_updates:
+                if u_msg_id:
+                    seen_pixel_anchors.add((u_msg_id, u_stream_key))
+                if u_sha is not None:
+                    seen_pixel_shas.add((u_stream_key, u_sha))
+                latest_pixel_frame[u_stream_key] = (u_sha, u_msg_id, u_block, index)
 
             if new_content is not None:
                 copied = message.model_copy(update={"content": new_content})
@@ -21865,6 +21876,7 @@ class Session:
         if self._signal is not None:
             self._signal.abort(reason)
         self._cancel_in_turn_keepalive(reason)
+        self._cancel_soft_detached_watchers()
 
     def request_graceful_cancel(self, reason: str = "cancelled") -> None:
         """Stop after the current tool call finishes, not in the middle of it.
@@ -35249,6 +35261,54 @@ class Session:
         except Exception:  # noqa: BLE001 - the in-memory flag stays set; warned
             logger.warning("community taint row write failed; flag held in memory", exc_info=True)
 
+    def _cache_ttl_fg_soft_detach_seconds(self) -> float | None:
+        """Return 220s foreground soft-detach threshold on wall-capped 5m Anthropic routes.
+
+        Strictly returns ``None`` on uncapped interactive sessions (#5622),
+        non-Anthropic routes (e.g. OpenAI), 1h cache TTL routes, or contexts
+        below ``BASH_5M_TTL_SOFT_DETACH_MIN_CONTEXT_TOKENS`` (25k).
+        """
+        if self._completion_remaining_wall_s_provider is None:
+            return None
+        from local_operator.tools.builtin import (
+            BASH_5M_TTL_SOFT_DETACH_MIN_CONTEXT_TOKENS,
+            BASH_5M_TTL_SOFT_DETACH_SECONDS,
+        )
+
+        provider = str(getattr(self._model, "provider", "") or "").strip().lower()
+        model_id = str(getattr(self._model, "model_id", "") or "").strip().lower()
+        is_anthropic = (
+            provider in {"anthropic", "anthropic-oauth", "bedrock"} or "claude" in model_id
+        )
+        if not is_anthropic:
+            return None
+        if self._idle_cache_ttl_s is not None and self._idle_cache_ttl_s > 300.0:
+            return None
+        ctx_tokens = int(self._context_tokens_hint or 0)
+        if ctx_tokens < BASH_5M_TTL_SOFT_DETACH_MIN_CONTEXT_TOKENS:
+            return None
+        return BASH_5M_TTL_SOFT_DETACH_SECONDS
+
+    def _register_soft_detached_pid(self, pid: int, watcher: Any) -> None:
+        """Track a 5m-TTL soft-detached foreground bash watcher for teardown."""
+        watchers = getattr(self, "_soft_detached_watchers", None)
+        if watchers is None:
+            self._soft_detached_watchers = {}
+            watchers = self._soft_detached_watchers
+        if isinstance(watcher, asyncio.Task):
+            watchers[pid] = watcher
+            watcher.add_done_callback(lambda _t, p=pid: watchers.pop(p, None))
+
+    def _cancel_soft_detached_watchers(self) -> None:
+        """Cancel any active 5m-TTL soft-detached foreground bash watchers."""
+        watchers = getattr(self, "_soft_detached_watchers", None)
+        if not watchers:
+            return
+        for task in list(watchers.values()):
+            if not task.done():
+                task.cancel()
+        watchers.clear()
+
     def _build_tool_context(self) -> ToolContext:
         # This context is REBUILT on every turn, so anything that must outlive
         # a turn is owned by the session and injected here. ``wake_scheduler``
@@ -35267,6 +35327,8 @@ class Session:
                 self._session_control_factory() if self._session_control_factory else None
             ),
             remaining_wall_s_provider=self._completion_remaining_wall_s_provider,
+            cache_ttl_fg_soft_detach_provider=self._cache_ttl_fg_soft_detach_seconds,
+            register_soft_detached_pid=self._register_soft_detached_pid,
             team_id=lineage[-1] if lineage else "",
             memory_config_dir=str(self._config_dir),
             plugin_setup_authority=(
@@ -41119,6 +41181,7 @@ class Session:
         self._turn_contract_verify_recheck_requests = 0
         self._turn_contract_verify_h1_had_fail = False
         self._turn_contract_verify_h2_had_fail = False
+        self._turn_contract_verify_h1_defects = ()
         self._turn_contract_verify_h2_defects = ()
         self._turn_contract_verify_h1_initial_pass_checks = ()
         self._turn_contract_verify_h1_reported_defect_checks = ()
@@ -41583,7 +41646,9 @@ class Session:
         self._turn_contract_verify_h1_dir = None
         self._turn_contract_verify_h2_dir = None
         self._turn_contract_verify_script_path = None
+        self._turn_contract_verify_h1_had_fail = False
         self._turn_contract_verify_h2_had_fail = False
+        self._turn_contract_verify_h1_defects = ()
         self._turn_contract_verify_h2_defects = ()
         self._turn_contract_verify_h1_initial_pass_checks = ()
         self._turn_contract_verify_h1_reported_defect_checks = ()
@@ -43438,6 +43503,7 @@ class Session:
         h2_dir = self._turn_contract_verify_h2_dir
         h1_had_fail = self._turn_contract_verify_h1_had_fail
         h2_had_fail = self._turn_contract_verify_h2_had_fail
+        h1_defects = self._turn_contract_verify_h1_defects
         h2_defects = self._turn_contract_verify_h2_defects
         h1_initial_pass_checks = self._turn_contract_verify_h1_initial_pass_checks
         h1_reported_defect_checks = self._turn_contract_verify_h1_reported_defect_checks
@@ -43507,7 +43573,12 @@ class Session:
             self._cleanup_turn_contract_verify_dir()
             return []
 
-        if h1_had_fail and script_path is not None and h1_dir is not None and script_path.is_file():
+        script_recheck_inconclusive = False
+        script_exists = bool(
+            script_path is not None and h1_dir is not None and script_path.is_file()
+        )
+        if h1_had_fail and script_exists:
+            assert script_path is not None and h1_dir is not None
             try:
                 recheck_res = await run_readonly_eval_script(
                     script_path,
@@ -43517,128 +43588,192 @@ class Session:
                 )
             except Exception:  # noqa: BLE001 — fail open on recheck harness error
                 logger.debug("Round-2 deterministic recheck failed; failing open", exc_info=True)
-                self._cleanup_turn_contract_verify_dir()
-                return []
-
-            self._deterministic_recheck_ran = True
-            if recheck_res.timed_out or is_recheck_script_environment_error(recheck_res):
-                # Fail open on a hanging or script-import/syntax/NameError-broken
-                # verification script instead of burning a follow-up on verifier faults.
-                self._deterministic_recheck_passed = False
+                script_recheck_inconclusive = True
             else:
-                recheck_outcome = evaluate_contract_recheck_result(
-                    recheck_res,
-                    reported_defect_checks=h1_reported_defect_checks,
-                    initial_pass_checks=h1_initial_pass_checks,
-                )
-                if recheck_outcome.status == "inconclusive":
-                    # 0-line stdout exit-0 script: neither claim passed nor burn follow-up.
+                self._deterministic_recheck_ran = True
+                if recheck_res.timed_out or is_recheck_script_environment_error(recheck_res):
+                    # Script timed out or failed with NameError/ImportError: mark
+                    # inconclusive so Path B warm delta recheck can verify the
+                    # edited repair instead of blindly assuming resolution.
                     self._deterministic_recheck_passed = False
-                elif recheck_outcome.passed:
-                    self._deterministic_recheck_passed = True
+                    script_recheck_inconclusive = True
                 else:
-                    self._deterministic_recheck_passed = False
-                    # Empirical disproof escape valve: author inspected via tool
-                    # call(s) without editing — accept and exit with zero spin.
-                    if not edited_since_repair_start and repair_tool_calls >= 1:
+                    recheck_outcome = evaluate_contract_recheck_result(
+                        recheck_res,
+                        reported_defect_checks=h1_reported_defect_checks,
+                        initial_pass_checks=h1_initial_pass_checks,
+                    )
+                    if recheck_outcome.status == "inconclusive":
+                        self._deterministic_recheck_passed = False
+                        script_recheck_inconclusive = True
+                    elif recheck_outcome.passed:
+                        self._deterministic_recheck_passed = True
+                    else:
+                        self._deterministic_recheck_passed = False
+                        # Empirical disproof escape valve: author inspected via tool
+                        # call(s) without editing — accept and exit with zero spin.
+                        if not edited_since_repair_start and repair_tool_calls >= 1:
+                            self._cleanup_turn_contract_verify_dir()
+                            return []
+                        if (
+                            not self._turn_contract_verify_recheck_attempted
+                            and not budget_hit
+                            and self._completion_turn_ended_cleanly()
+                        ):
+                            self._turn_contract_verify_recheck_attempted = True
+                            self._deterministic_recheck_followup_triggered = True
+                            recheck_budget, uninstall = self._install_completion_check_budget(
+                                CONTRACT_RECHECK_FOLLOWUP_MAX_REQUESTS,
+                                scope="contract-verify-recheck",
+                            )
+                            self._turn_contract_verify_budget = recheck_budget
+                            self._turn_contract_verify_uninstall = uninstall
+                            self._turn_in_contract_verify_recheck = True
+                            self._turn_contract_verify_recheck_requests = 0
+                            self._turn_active_repair_gate_start_ns = time.time_ns()
+                            self._turn_staged_publish_seen = {}
+                            followup_text = build_contract_recheck_followup_prompt(
+                                recheck_res,
+                                recheck_outcome.fail_lines,
+                                script_path=script_path,
+                                secrets=self._verification_secrets(),
+                            )
+                            return [
+                                Message.user(
+                                    followup_text,
+                                    provider_payload={RENDERED_INJECTION_KEY: True},
+                                )
+                            ]
                         self._cleanup_turn_contract_verify_dir()
                         return []
-                    if (
-                        not self._turn_contract_verify_recheck_attempted
-                        and not budget_hit
-                        and self._completion_turn_ended_cleanly()
-                    ):
-                        self._turn_contract_verify_recheck_attempted = True
-                        self._deterministic_recheck_followup_triggered = True
-                        recheck_budget, uninstall = self._install_completion_check_budget(
-                            CONTRACT_RECHECK_FOLLOWUP_MAX_REQUESTS,
-                            scope="contract-verify-recheck",
-                        )
-                        self._turn_contract_verify_budget = recheck_budget
-                        self._turn_contract_verify_uninstall = uninstall
-                        self._turn_in_contract_verify_recheck = True
-                        self._turn_contract_verify_recheck_requests = 0
-                        self._turn_active_repair_gate_start_ns = time.time_ns()
-                        self._turn_staged_publish_seen = {}
-                        followup_text = build_contract_recheck_followup_prompt(
-                            recheck_res,
-                            recheck_outcome.fail_lines,
-                            script_path=script_path,
-                            secrets=self._verification_secrets(),
-                        )
-                        return [
-                            Message.user(
-                                followup_text,
-                                provider_payload={RENDERED_INJECTION_KEY: True},
-                            )
-                        ]
-                    self._cleanup_turn_contract_verify_dir()
-                    return []
 
-        # Lightweight 2-request post-repair H2 re-verify when H2 reported hard
-        # visual defects and the author edited deliverables (covers H2-only
-        # repairs as well as H1+H2 repairs where H1 recheck cleared).
+        # Path B (Gen 24): Bounded 2-request warm-prefix Round-2 delta recheck
+        # when the author edited deliverables AND either:
+        #   - H1 had hard contract defects with no usable deterministic script
+        #     (``script_written=False`` or ``inconclusive``), OR
+        #   - visual defects (``h2_had_fail``) were reported.
+        # Falls back to cold ``run_h2_targeted_recheck`` only when warm-prefix
+        # verification is ineligible and visual defects were reported.
         rem_wall = self._remaining_wall_s()
         rem_usd = self._remaining_usd()
+        needs_path_b_contract = (
+            h1_had_fail and bool(h1_defects) and (not script_exists or script_recheck_inconclusive)
+        )
+        needs_path_b_visual = h2_had_fail and bool(h2_defects) and self._can_send_verifier_images()
         if (
-            h2_had_fail
-            and h2_dir is not None
-            and h2_defects
+            (needs_path_b_contract or needs_path_b_visual)
             and edited_since_repair_start
             and not budget_hit
             and not self._turn_contract_verify_recheck_attempted
             and self._completion_turn_ended_cleanly()
-            and self._can_send_verifier_images()
             and (rem_wall is None or (math.isfinite(rem_wall) and rem_wall >= 45.0))
             and (rem_usd is None or (math.isfinite(rem_usd) and rem_usd >= 0.08))
         ):
+            from local_operator.harness.contract_verifier import (
+                UNIFIED_WARM_RECHECK_MAX_REQUESTS,
+                UNIFIED_WARM_RECHECK_WALL_TIMEOUT_S,
+                cleanup_contract_dir,
+            )
+
             secrets = self._verification_secrets()
-            h2_recheck = await run_h2_targeted_recheck(
-                parent_session=self,
-                h2_dir=h2_dir,
-                request_text=saved_req_text,
-                previous_defects=h2_defects,
-                open_browser_tabs=saved_browser_tabs,
-                secrets=secrets,
-            )
-            self._visual_inspector_requests += h2_recheck.requests
-            self._visual_inspector_cost_usd = round(
-                self._visual_inspector_cost_usd + h2_recheck.cost_usd, 6
-            )
-            hard_residual = [d for d in h2_recheck.defects if d.severity == "hard_violation"]
-            if (
-                h2_recheck.verdict == "FAIL"
-                and hard_residual
-                and not self._completion_verify_forbidden()
-                and not (self._signal is not None and self._signal.aborted)
-            ):
-                self._turn_contract_verify_recheck_attempted = True
-                self._deterministic_recheck_followup_triggered = True
-                recheck_budget, uninstall = self._install_completion_check_budget(
-                    H2_RECHECK_FOLLOWUP_MAX_REQUESTS,
-                    scope="contract-verify-recheck",
+            if self._can_run_warm_prefix_verifier():
+                recheck_dir_root = h1_dir or h2_dir
+                recheck_sub_dir = (
+                    (recheck_dir_root / "recheck") if recheck_dir_root is not None else None
                 )
-                self._turn_contract_verify_budget = recheck_budget
-                self._turn_contract_verify_uninstall = uninstall
-                self._turn_in_contract_verify_recheck = True
-                self._turn_contract_verify_recheck_requests = 0
-                self._turn_active_repair_gate_start_ns = time.time_ns()
-                self._turn_staged_publish_seen = {}
-                followup_text = build_h2_recheck_followup_prompt(
-                    hard_residual,
-                    crop_labels=h2_recheck.crop_labels,
+                delta_outcome = await self._run_warm_prefix_verifier(
+                    request_text=saved_req_text,
+                    open_browser_tabs=saved_browser_tabs,
+                    needs_visual_audit=needs_path_b_visual,
+                    secrets=secrets,
+                    max_requests=UNIFIED_WARM_RECHECK_MAX_REQUESTS,
+                    max_inspection_turns=1,
+                    wall_timeout_s=UNIFIED_WARM_RECHECK_WALL_TIMEOUT_S,
+                    delta_contract_defects=h1_defects if needs_path_b_contract else (),
+                    delta_visual_defects=h2_defects if needs_path_b_visual else (),
+                    existing_verify_dir=recheck_sub_dir,
+                )
+                self._contract_verifier_requests += delta_outcome.h1.requests
+                self._contract_verifier_cost_usd = round(
+                    self._contract_verifier_cost_usd + delta_outcome.h1.cost_usd, 6
+                )
+                if recheck_sub_dir is None:
+                    cleanup_contract_dir(delta_outcome.contract_dir)
+                if (
+                    delta_outcome.merged_verdict == "FAIL"
+                    and delta_outcome.handoff_text.strip()
+                    and not self._completion_verify_forbidden()
+                    and not (self._signal is not None and self._signal.aborted)
+                ):
+                    self._turn_contract_verify_recheck_attempted = True
+                    self._deterministic_recheck_followup_triggered = True
+                    recheck_budget, uninstall = self._install_completion_check_budget(
+                        H2_RECHECK_FOLLOWUP_MAX_REQUESTS,
+                        scope="contract-verify-recheck",
+                    )
+                    self._turn_contract_verify_budget = recheck_budget
+                    self._turn_contract_verify_uninstall = uninstall
+                    self._turn_in_contract_verify_recheck = True
+                    self._turn_contract_verify_recheck_requests = 0
+                    self._turn_active_repair_gate_start_ns = time.time_ns()
+                    self._turn_staged_publish_seen = {}
+                    content_blocks: list[Content] = [TextContent(text=delta_outcome.handoff_text)]
+                    if delta_outcome.handoff_images and self._can_send_verifier_images():
+                        content_blocks.extend(delta_outcome.handoff_images)
+                    return [
+                        Message(
+                            role="user",
+                            content=content_blocks,
+                            provider_payload={RENDERED_INJECTION_KEY: True},
+                        )
+                    ]
+            elif needs_path_b_visual and h2_dir is not None:
+                h2_recheck = await run_h2_targeted_recheck(
+                    parent_session=self,
+                    h2_dir=h2_dir,
+                    request_text=saved_req_text,
+                    previous_defects=h2_defects,
+                    open_browser_tabs=saved_browser_tabs,
                     secrets=secrets,
                 )
-                content_blocks: list[Content] = [TextContent(text=followup_text)]
-                if h2_recheck.crops and self._can_send_verifier_images():
-                    content_blocks.extend(h2_recheck.crops)
-                return [
-                    Message(
-                        role="user",
-                        content=content_blocks,
-                        provider_payload={RENDERED_INJECTION_KEY: True},
+                self._visual_inspector_requests += h2_recheck.requests
+                self._visual_inspector_cost_usd = round(
+                    self._visual_inspector_cost_usd + h2_recheck.cost_usd, 6
+                )
+                hard_residual = [d for d in h2_recheck.defects if d.severity == "hard_violation"]
+                if (
+                    h2_recheck.verdict == "FAIL"
+                    and hard_residual
+                    and not self._completion_verify_forbidden()
+                    and not (self._signal is not None and self._signal.aborted)
+                ):
+                    self._turn_contract_verify_recheck_attempted = True
+                    self._deterministic_recheck_followup_triggered = True
+                    recheck_budget, uninstall = self._install_completion_check_budget(
+                        H2_RECHECK_FOLLOWUP_MAX_REQUESTS,
+                        scope="contract-verify-recheck",
                     )
-                ]
+                    self._turn_contract_verify_budget = recheck_budget
+                    self._turn_contract_verify_uninstall = uninstall
+                    self._turn_in_contract_verify_recheck = True
+                    self._turn_contract_verify_recheck_requests = 0
+                    self._turn_active_repair_gate_start_ns = time.time_ns()
+                    self._turn_staged_publish_seen = {}
+                    followup_text = build_h2_recheck_followup_prompt(
+                        hard_residual,
+                        crop_labels=h2_recheck.crop_labels,
+                        secrets=secrets,
+                    )
+                    content_blocks = [TextContent(text=followup_text)]
+                    if h2_recheck.crops and self._can_send_verifier_images():
+                        content_blocks.extend(h2_recheck.crops)
+                    return [
+                        Message(
+                            role="user",
+                            content=content_blocks,
+                            provider_payload={RENDERED_INJECTION_KEY: True},
+                        )
+                    ]
 
         self._cleanup_turn_contract_verify_dir()
         return []
@@ -43960,6 +44095,7 @@ class Session:
             pre_mutation_backups=pre_mutation_backups,
             needs_visual_audit=needs_visual_audit,
             secrets=secrets,
+            prefer_warm=True,
         )
 
         # Record H1 & H2 telemetry regardless of PASS / FAIL / fail-open.
@@ -44024,6 +44160,9 @@ class Session:
         self._turn_contract_verify_script_path = outcome.script_path
         self._turn_contract_verify_h1_had_fail = outcome.h1_had_fail_defects
         self._turn_contract_verify_h2_had_fail = outcome.h2_had_fail_defects
+        self._turn_contract_verify_h1_defects = (
+            outcome.h1.defects if outcome.h1_had_fail_defects else ()
+        )
         self._turn_contract_verify_h2_defects = (
             outcome.h2.defects if (outcome.h2 is not None and outcome.h2_had_fail_defects) else ()
         )
@@ -52479,6 +52618,430 @@ class Session:
             tool_call_refusal=clearance.CLEARANCE_TOOL_CALL_REFUSAL,
         )
 
+    def _can_run_warm_prefix_verifier(self) -> bool:
+        """Return True when the unified warm-prefix ``history[:-1]`` verifier is eligible.
+
+        Requires ``"eval"`` to be advertised in ``self._side_channel_tools()``
+        (so the verifier can execute kernel-enforced ``ro-eval`` while keeping
+        wire ``tools`` byte-identical) AND current context below 85% of the
+        serving model's ``context_window``.
+        """
+        from local_operator.harness.contract_verifier import (
+            WARM_VERIFIER_CONTEXT_SATURATION_FRAC,
+        )
+
+        side_tools = self._side_channel_tools()
+        if "eval" not in {t.name for t in side_tools}:
+            return False
+        ctx_window = max(1, int(getattr(self._model, "context_window", 200_000) or 200_000))
+        ctx_tokens = int(self._context_tokens_hint or 0)
+        if ctx_tokens <= 0:
+            try:
+                from local_operator.compaction.tokens import estimate_tokens
+
+                ctx_tokens = sum(
+                    estimate_tokens(m) for m in self._context.messages if isinstance(m, Message)
+                )
+            except Exception:  # noqa: BLE001
+                ctx_tokens = 0
+        return ctx_tokens < int(WARM_VERIFIER_CONTEXT_SATURATION_FRAC * ctx_window)
+
+    async def _run_warm_prefix_verifier(
+        self,
+        *,
+        request_text: str,
+        mutated_entries: Sequence[str] = (),
+        open_browser_tabs: Sequence[Mapping[str, str]] = (),
+        pre_mutation_backups: Mapping[str, Path] | None = None,
+        needs_visual_audit: bool = False,
+        runtime_capabilities_text: str = "",
+        secrets: Sequence[str] = (),
+        max_requests: int = 5,
+        max_inspection_turns: int = 2,
+        wall_timeout_s: float = 180.0,
+        delta_contract_defects: Sequence[Any] = (),
+        delta_visual_defects: Sequence[Any] = (),
+        existing_verify_dir: Path | None = None,
+    ) -> Any:
+        """Run the unified off-the-record warm-prefix ``history[:-1]`` verifier.
+
+        Preserves 100% wire prefix identity with the parent turn on BOTH
+        Anthropic and OpenAI Responses API:
+        - ``system_blocks`` + ``inline_ui_hint`` + ``native_replay_floor`` +
+          ``system_blocks_frozen`` + ``system_stable_head_blocks`` match the
+          main turn;
+        - ``tools=self._side_channel_tools()`` with ``tool_choice="auto"``;
+        - ``messages[:-1]`` via ``_read_only_prompt(..., exclude_trailing_assistant=True)``;
+        - ``_ephemeral=True`` choreography keeps Anthropic's tail breakpoint on
+          ``M_{k-1}`` on Turn 1 and on final verdict turns (``CW5 = 0``);
+        - Execution-time read-only isolation via ``_WarmVerifierToolRouter``
+          (``"eval"`` -> kernel-enforced ``ro-eval``, ``read``/``glob``/``grep``
+          read-only, all other tools refused without dispatch);
+        - Preserves ``StreamEndEvent.provider_payload`` (signed thinking /
+          encrypted reasoning) on multi-turn tool replay without ever mutating
+          ``self._context.messages``, ``self._context.tools``, or transcript.
+        """
+        from local_operator.harness.contract_verifier import (
+            UNIFIED_RO_EVAL_OUTPUT_LIMIT_CHARS,
+            ContractVerificationOutcome,
+            H1Verdict,
+            UnifiedValidationResult,
+            _WarmVerifierToolRouter,
+            build_unified_outcome_from_validation,
+            build_unified_warm_verifier_prompt,
+            build_warm_delta_recheck_prompt,
+            create_contract_dir,
+            parse_unified_verdict_json,
+            resolve_warm_verifier_effort_override,
+            validate_unified_submission,
+        )
+        from local_operator.harness.verifier_browser import (
+            pre_capture_browser_snapshot_to_dir,
+        )
+        from local_operator.tools.eval import probe_eval_runtime_capabilities
+
+        if existing_verify_dir is not None:
+            verify_dir = Path(existing_verify_dir).expanduser().resolve()
+            verify_dir.mkdir(parents=True, exist_ok=True)
+            contract_dir = verify_dir
+            h1_dir = verify_dir
+            h2_dir = verify_dir
+        else:
+            contract_dir, h1_dir, h2_dir = create_contract_dir()
+            verify_dir = h1_dir
+
+        is_delta_recheck = bool(delta_contract_defects or delta_visual_defects)
+
+        effective_caps_text = runtime_capabilities_text.strip()
+        if not effective_caps_text and not is_delta_recheck:
+            try:
+                caps = await asyncio.to_thread(probe_eval_runtime_capabilities, self._cwd or ".")
+                effective_caps_text = caps.format_verifier_manifest()
+            except Exception:  # noqa: BLE001
+                effective_caps_text = ""
+
+        # Host pre-captures open local browser tabs into RO_SCRATCH_DIR before
+        # Turn 1 so the verifier reads live DOM/timezone/PNGs with 0 extra wire tools.
+        _snap_path, browser_summary, _tab_pngs = await pre_capture_browser_snapshot_to_dir(
+            verify_dir,
+            open_browser_tabs=open_browser_tabs,
+            needs_visual_audit=needs_visual_audit,
+            secrets=secrets,
+        )
+
+        if is_delta_recheck:
+            kickoff_text = build_warm_delta_recheck_prompt(
+                verify_dir=verify_dir,
+                contract_defects=delta_contract_defects,
+                visual_defects=delta_visual_defects,
+                browser_summary=browser_summary,
+                secrets=secrets,
+            )
+        else:
+            kickoff_text = build_unified_warm_verifier_prompt(
+                verify_dir=verify_dir,
+                mutated_entries=mutated_entries,
+                pre_mutation_backups=pre_mutation_backups,
+                browser_summary=browser_summary,
+                needs_visual_audit=needs_visual_audit,
+                runtime_capabilities_text=effective_caps_text,
+                secrets=secrets,
+            )
+
+        verify_kickoff_msg = Message.user(kickoff_text)
+        verify_kickoff_msg._ephemeral = True
+        fork_turns: list[AgentMessage] = [verify_kickoff_msg]
+
+        router = _WarmVerifierToolRouter(
+            verify_dir=verify_dir,
+            parent_tools=self._tools,
+            cwd=self._cwd or ".",
+            needs_visual_audit=needs_visual_audit,
+            secrets=secrets,
+            output_limit_chars=UNIFIED_RO_EVAL_OUTPUT_LIMIT_CHARS,
+        )
+
+        # Clamp verifier wall timeout to remaining_wall_s - 30s when capped.
+        effective_wall_s = float(wall_timeout_s)
+        rem_wall = self._remaining_wall_s()
+        if rem_wall is not None and math.isfinite(rem_wall):
+            effective_wall_s = max(15.0, min(effective_wall_s, max(15.0, rem_wall - 30.0)))
+        deadline = time.monotonic() + effective_wall_s
+
+        resolved_effort = resolve_warm_verifier_effort_override(
+            self._model,
+            configured_effort=getattr(self, "_completion_verification_effort", None),
+            needs_visual_audit=needs_visual_audit,
+        )
+
+        requests_made = 0
+        total_cost_usd = 0.0
+        inspection_turns_used = 0
+        error_recovery_granted = False
+        retry_used = False
+        settled_validation: UnifiedValidationResult | None = None
+        settled_summary = ""
+        fail_open_reason = "fail_open_no_verdict"
+
+        def _spec_corpus() -> list[str]:
+            corpus: list[str] = []
+            if request_text.strip():
+                corpus.append(request_text)
+            corpus.extend(router.captured_outputs)
+            return corpus
+
+        def _usage_cost(usage_obj: Usage | None) -> float:
+            if usage_obj is None:
+                return 0.0
+            direct = getattr(usage_obj, "cost_usd", None)
+            if (
+                isinstance(direct, (int, float))
+                and not isinstance(direct, bool)
+                and math.isfinite(direct)
+            ):
+                return max(0.0, float(direct))
+            est = self._estimate_usage_cost_with_aggregator_fallback(self.model_label, usage_obj)
+            return max(0.0, float(est)) if isinstance(est, (int, float)) else 0.0
+
+        try:
+            for req_idx in range(max(1, int(max_requests))):
+                if self._signal is not None and self._signal.aborted:
+                    fail_open_reason = "fail_open_aborted"
+                    break
+                rem_s = deadline - time.monotonic()
+                if rem_s <= 1.0:
+                    fail_open_reason = "fail_open_timeout"
+                    break
+
+                blocks, wire_messages = await self._read_only_prompt(
+                    fork_turns, exclude_trailing_assistant=True
+                )
+                request = ChatRequest(
+                    model=self._model,
+                    purpose="contract_verify_warm",
+                    system_blocks=list(blocks),
+                    inline_ui_hint=self._inline_ui_head_hint(self._model, None),
+                    native_replay_floor=self._inline_ui_replay_floor,
+                    system_blocks_frozen=self._system_blocks_are_frozen(),
+                    system_stable_head_blocks=self._system_stable_head_blocks(),
+                    messages=wire_messages,
+                    tools=self._side_channel_tools(),
+                    tool_choice="auto",
+                    effort_override=resolved_effort,
+                    context_tokens_hint=self._context_tokens_hint,
+                    replayable=True,
+                )
+
+                text_parts: list[str] = []
+                call_deltas: dict[int, dict[str, Any]] = {}
+                provider_payload: dict[str, Any] | None = None
+                req_usage: Usage | None = None
+                saw_usage_event = False
+                stream_error: str | None = None
+
+                async def _consume_stream() -> None:
+                    nonlocal provider_payload, req_usage, saw_usage_event, stream_error
+                    async for event in self._stream_fn(request, self._signal):
+                        if isinstance(event, StreamTextDelta):
+                            text_parts.append(event.delta)
+                        elif isinstance(event, StreamToolCallDelta):
+                            _collect_tool_call_delta(call_deltas, event)
+                        elif isinstance(event, StreamUsageEvent):
+                            saw_usage_event = True
+                            req_usage = event.usage
+                        elif isinstance(event, StreamEndEvent):
+                            provider_payload = event.provider_payload
+                            if event.usage is not None and not saw_usage_event:
+                                req_usage = event.usage
+                            if event.error:
+                                stream_error = event.error
+
+                try:
+                    await asyncio.wait_for(_consume_stream(), timeout=rem_s)
+                except (TimeoutError, asyncio.TimeoutError):
+                    fail_open_reason = "fail_open_timeout"
+                    break
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001 — fail open on provider/network errors
+                    logger.debug("Warm-prefix verifier request failed; failing open", exc_info=True)
+                    fail_open_reason = "fail_open_error"
+                    break
+
+                requests_made += 1
+                total_cost_usd += _usage_cost(req_usage)
+
+                if stream_error:
+                    fail_open_reason = "fail_open_error"
+                    break
+
+                reply_text = "".join(text_parts)
+                tool_calls = _assemble_aside_tool_calls(call_deltas) if call_deltas else []
+                assistant_msg = Message(
+                    role="assistant",
+                    content=[TextContent(text=reply_text)] if reply_text else [],
+                    tool_calls=tool_calls,
+                    provider_payload=provider_payload,
+                )
+
+                if tool_calls:
+                    fork_turns.append(assistant_msg)
+                    turn_results: list[ToolResult] = []
+                    ran_real_inspection = False
+                    had_eval_error_this_turn = False
+                    had_unchecked_or_fail_this_turn = False
+                    had_truncation_this_turn = False
+                    for tc in tool_calls:
+                        res = await router.execute(tc, signal=self._signal)
+                        turn_results.append(res)
+                        details = res.details if isinstance(res.details, dict) else {}
+                        if not details.get("readonly_refused"):
+                            ran_real_inspection = True
+                        if res.is_error or details.get("cell_raised"):
+                            had_eval_error_this_turn = True
+                        if details.get("truncated"):
+                            had_truncation_this_turn = True
+                        res_txt = res.text or ""
+                        if "FAIL:" in res_txt or "UNCHECKED:" in res_txt:
+                            had_unchecked_or_fail_this_turn = True
+
+                    if ran_real_inspection:
+                        if had_eval_error_this_turn and not error_recovery_granted:
+                            error_recovery_granted = True
+                        else:
+                            inspection_turns_used += 1
+
+                    inspection_turns_remaining = max(
+                        0, int(max_inspection_turns) - inspection_turns_used
+                    )
+                    next_is_last_request = (req_idx + 1) >= (max_requests - 1)
+                    # Clean fast-PASS candidate: Turn 1 succeeded with 0 FAIL:,
+                    # 0 UNCHECKED:, 0 errors, no truncation (and visual image
+                    # inspected if visual audit active) -> Turn 2 emits JSON
+                    # directly, so mark fork delta ephemeral to keep CW5 == 0!
+                    clean_fast_pass_candidate = (
+                        ran_real_inspection
+                        and not had_eval_error_this_turn
+                        and not had_unchecked_or_fail_this_turn
+                        and not had_truncation_this_turn
+                        and (not needs_visual_audit or router.images_inspected >= 1)
+                    )
+                    keep_next_turn_ephemeral = (
+                        inspection_turns_remaining == 0
+                        or next_is_last_request
+                        or clean_fast_pass_candidate
+                    )
+                    if keep_next_turn_ephemeral:
+                        assistant_msg._ephemeral = True
+
+                    for res in turn_results:
+                        tool_msg = Message(
+                            role="tool",
+                            content=list(res.content),
+                            tool_call_id=res.tool_call_id,
+                            tool_name=res.tool_name,
+                            is_error=res.is_error,
+                        )
+                        if keep_next_turn_ephemeral:
+                            tool_msg._ephemeral = True
+                        fork_turns.append(tool_msg)
+
+                    if inspection_turns_remaining == 0 or next_is_last_request:
+                        wrap_msg = Message.user(
+                            (  # i18n: ignore model-facing prompt
+                                "Inspection turn limit reached. Stop calling tools and emit ONLY "
+                                "your final JSON verdict object now."
+                            )
+                        )
+                        wrap_msg._ephemeral = True
+                        fork_turns.append(wrap_msg)
+                    continue
+
+                # No tool calls -> parse and proof-gate the final JSON verdict.
+                payload, parse_err = parse_unified_verdict_json(reply_text)
+                if payload is None:
+                    if not retry_used and (req_idx + 1) < max_requests:
+                        retry_used = True
+                        assistant_msg._ephemeral = True
+                        fork_turns.append(assistant_msg)
+                        nudge = Message.user(
+                            (  # i18n: ignore model-facing prompt
+                                f"Invalid verdict format ({parse_err}). Return ONLY a valid JSON "
+                                'object matching {"verdict": "PASS" | "FAIL", "summary": "...", '
+                                '"passing_checks": [...], "defects": [...]}.'
+                            )
+                        )
+                        nudge._ephemeral = True
+                        fork_turns.append(nudge)
+                        continue
+                    fail_open_reason = "fail_open_no_verdict"
+                    break
+
+                validation = validate_unified_submission(
+                    payload,
+                    inspection_calls=router.inspection_calls,
+                    images_inspected=router.images_inspected,
+                    captured_outputs=router.captured_outputs,
+                    script_fail_lines=router.script_fail_lines,
+                    spec_corpus=_spec_corpus(),
+                    any_output_truncated=router.any_output_truncated,
+                    any_inspection_error=router.any_inspection_error,
+                    needs_visual_audit=needs_visual_audit,
+                    has_local_visual_targets=bool(mutated_entries),
+                    allow_retry=(not retry_used and (req_idx + 1) < max_requests),
+                )
+                if validation.needs_retry_prompt is not None:
+                    retry_used = True
+                    assistant_msg._ephemeral = True
+                    fork_turns.append(assistant_msg)
+                    nudge = Message.user(validation.needs_retry_prompt)
+                    nudge._ephemeral = True
+                    fork_turns.append(nudge)
+                    continue
+
+                settled_validation = validation
+                settled_summary = payload.summary
+                break
+        finally:
+            await router.aclose()
+
+        if settled_validation is None:
+            return ContractVerificationOutcome(
+                h1=H1Verdict(
+                    ran=True,
+                    verdict="PASS",
+                    outcome=fail_open_reason,
+                    requests=requests_made,
+                    cost_usd=round(total_cost_usd, 6),
+                    sandbox_mode=router.sandbox_mode,
+                    inspection_calls=router.inspection_calls,
+                    tool_trace=tuple(router.tool_trace),
+                ),
+                h2=None,
+                merged_verdict="PASS",
+                contract_dir=contract_dir,
+                h1_dir=h1_dir,
+                h2_dir=h2_dir,
+                script_path=None,
+                h1_had_fail_defects=False,
+                h2_had_fail_defects=False,
+                handoff_text="",
+                handoff_images=(),
+            )
+
+        return build_unified_outcome_from_validation(
+            validation=settled_validation,
+            router=router,
+            contract_dir=contract_dir,
+            h1_dir=h1_dir,
+            h2_dir=h2_dir,
+            summary_raw=settled_summary,
+            requests=requests_made,
+            cost_usd=total_cost_usd,
+            needs_visual_audit=needs_visual_audit,
+            secrets=secrets,
+        )
+
     def _uses_compact_project_sync(self) -> bool:
         """Whether Tier-2 project sync uses a compact isolated request.
 
@@ -59502,6 +60065,7 @@ class Session:
                 # Own finally: a fault in the notice flush or console cleanup must
                 # not leak this session's servers (the reap never raises itself).
                 await self._reap_session_process_groups()
+                self._cancel_soft_detached_watchers()
                 await self._cleanup_turn_pre_mutation_backups_async()
                 self._cleanup_turn_contract_verify_dir()
                 # The manager can outlive this session (a borrowed parent

@@ -410,13 +410,14 @@ def test_pillar1_needs_visual_audit_ambient_kickoff_cad_and_thumbnails(tmp_path:
 async def test_pillar1_anthropic_strict_tools_schema_headers_bedrock_and_400_fallback() -> None:
     _ANTHROPIC_STRICT_TOOLS_REFUSED.clear()
 
-    # 1. Model capability gate: 4.5+ yes, 4.0/3.7/Bedrock no.
+    # 1. Model capability gate: direct Anthropic 4.5+ yes; OpenRouter/4.0/Bedrock no.
     m_sonnet55 = ModelSpec(provider="openrouter", model_id="anthropic/claude-sonnet-5.5")
     m_sonnet45 = ModelSpec(provider="anthropic", model_id="claude-sonnet-4-5-20250929")
     m_sonnet40 = ModelSpec(provider="anthropic", model_id="claude-sonnet-4-20250514")
     m_bedrock55 = ModelSpec(provider="bedrock", model_id="us.anthropic.claude-sonnet-5-5-v1:0")
-    assert _supports_anthropic_strict_tools(m_sonnet55, "https://openrouter.ai/api") is True
+    assert _supports_anthropic_strict_tools(m_sonnet55, "https://openrouter.ai/api") is False
     assert _supports_anthropic_strict_tools(m_sonnet45, "https://api.anthropic.com") is True
+    assert _supports_anthropic_strict_tools(m_sonnet45, "http://127.0.0.1:8080") is False
     assert _supports_anthropic_strict_tools(m_sonnet40, "https://api.anthropic.com") is False
     assert _supports_anthropic_strict_tools(m_bedrock55, "bedrock-runtime:us-east-1") is False
     assert ANTHROPIC_STRUCTURED_OUTPUTS_BETA in BEDROCK_DROPPED_BETAS
@@ -529,12 +530,13 @@ async def test_pillar1_anthropic_strict_tools_schema_headers_bedrock_and_400_fal
         execute=lambda *_a, **_kw: asyncio.sleep(0),  # type: ignore[arg-type]
     )
     req = ChatRequest(
-        model=m_sonnet55,
+        model=m_sonnet45,
         system_blocks=["sys"],
         messages=[Message.user("click")],
         tools=[enum_tool, polymorphic_tool, plain_tool],
     )
-    client_det = AnthropicClient(base_url="https://openrouter.ai/api")
+    # Direct first-party Anthropic API applies wire-only strict: true cleanly.
+    client_det = AnthropicClient(base_url="https://api.anthropic.com")
     body1 = client_det._build_body(req)
     body2 = client_det._build_body(req)
     assert json.dumps(body1["tools"], sort_keys=True) == json.dumps(body2["tools"], sort_keys=True)
@@ -542,6 +544,11 @@ async def test_pillar1_anthropic_strict_tools_schema_headers_bedrock_and_400_fal
     assert by_name["mcp__compact_actions"]["strict"] is True
     assert "strict" not in by_name["mcp__desktop_actions"]
     assert "strict" not in by_name["read"]
+
+    # OpenRouter/aggregator routes NEVER emit strict: true (keeps AWS Bedrock sticky).
+    client_or = AnthropicClient(base_url="https://openrouter.ai/api")
+    body_or = client_or._build_body(req)
+    assert all("strict" not in t for t in body_or["tools"])
 
     # Total optional-property cap (<=12) across multiple compact enum tools prevents
     # exceeding Anthropic's 24-optional-parameter combined grammar limit.
@@ -569,7 +576,7 @@ async def test_pillar1_anthropic_strict_tools_schema_headers_bedrock_and_400_fal
     ]
     body_multi = client_det._build_body(
         ChatRequest(
-            model=m_sonnet55,
+            model=m_sonnet45,
             system_blocks=["sys"],
             messages=[Message.user("hi")],
             tools=multi_tools,
@@ -580,7 +587,7 @@ async def test_pillar1_anthropic_strict_tools_schema_headers_bedrock_and_400_fal
 
     # Enum-free request emits no strict tools and no structured-outputs beta header.
     req_plain = ChatRequest(
-        model=m_sonnet55,
+        model=m_sonnet45,
         system_blocks=["sys"],
         messages=[Message.user("read")],
         tools=[plain_tool],
@@ -624,7 +631,7 @@ async def test_pillar1_anthropic_strict_tools_schema_headers_bedrock_and_400_fal
             content=sse.encode("utf-8"),
         )
 
-    base_url = "https://strict-fallback-relay.example"
+    base_url = "https://api.anthropic.com"
     http_client = httpx.AsyncClient(transport=httpx.MockTransport(_mock_transport))
     try:
         client = AnthropicClient(base_url=base_url, http_client=http_client)
@@ -638,7 +645,7 @@ async def test_pillar1_anthropic_strict_tools_schema_headers_bedrock_and_400_fal
             "anthropic-beta", ""
         )
         assert all("strict" not in t for t in seen_requests[1][1]["tools"])
-        assert (base_url, m_sonnet55.model_id) in _ANTHROPIC_STRICT_TOOLS_REFUSED
+        assert (base_url, m_sonnet45.model_id) in _ANTHROPIC_STRICT_TOOLS_REFUSED
         # Subsequent turn stays latched off (1 request, never retries 400 again).
         events2 = [ev async for ev in client.stream(req, api_key="sk-test")]
         assert any(isinstance(ev, StreamEndEvent) for ev in events2)
@@ -646,7 +653,7 @@ async def test_pillar1_anthropic_strict_tools_schema_headers_bedrock_and_400_fal
         assert all("strict" not in t for t in seen_requests[2][1]["tools"])
     finally:
         await http_client.aclose()
-        _ANTHROPIC_STRICT_TOOLS_REFUSED.discard((base_url, m_sonnet55.model_id))
+        _ANTHROPIC_STRICT_TOOLS_REFUSED.discard((base_url, m_sonnet45.model_id))
 
 
 @pytest.mark.asyncio
@@ -663,10 +670,10 @@ async def test_pillar1_kickoff_positive_only_and_gui_streak_stagnation_gate(
         cwd=str(tmp_path),
     )
     kickoff = build_kickoff_prompt(cfg)
-    assert len(kickoff) < 4000
+    assert len(kickoff) < 2500
     for pink_elephant in ("left_click", "_placeholder", "ctrl+a"):
         assert pink_elephant not in kickoff
-    assert "issue parallel read-only tool calls in a single turn" in kickoff
+    assert "parallel read-only calls" in kickoff
     assert "Runtime env:" in kickoff
 
     # 20 healthy GUI steps with visually distinct screens -> ZERO streak nudge!
@@ -734,10 +741,10 @@ async def test_pillar1_kickoff_positive_only_and_gui_streak_stagnation_gate(
 
 
 def test_pillar1_eval_10kib_cap_and_adaptive_44k_stale_flush() -> None:
-    assert builtin.EVAL_OUTPUT_LIMIT_CHARS == 10 * 1024
+    assert builtin.EVAL_OUTPUT_LIMIT_CHARS == 4 * 1024
     assert builtin.EXEC_OUTPUT_LIMIT_CHARS == 4 * 1024
     assert builtin.READ_OUTPUT_LIMIT_CHARS == 8 * 1024
-    assert builtin.READ_RANGE_OUTPUT_LIMIT_CHARS == 16 * 1024
+    assert builtin.READ_RANGE_OUTPUT_LIMIT_CHARS == 8 * 1024
     assert STALE_FLUSH_ECONOMIC_MAX_REWRITE_TOKENS == 32_000
     assert STALE_FLUSH_ECONOMIC_HIGH_FREED_TOKENS == 50_000
     assert STALE_FLUSH_ECONOMIC_HIGH_FREED_MAX_REWRITE_TOKENS == 44_000
@@ -996,18 +1003,20 @@ async def test_pillar2_h1_adaptive_recovery_host_synthesized_script_and_severity
     ws.mkdir()
     (ws / "out.txt").write_text("value=10\n", encoding="utf-8")
 
-    # 1. Severity + spec_quote grounding unit checks.
+    # 1. Severity + spec_quote grounding unit checks: subjective style notes with
+    #    hallucinated spec_quote downgrade to ambiguous_boundary while grounded
+    #    objective numeric/factual contradictions remain hard_violation (Gen 24).
     bad_quote_payload = _H1VerdictPayload(
         verdict="FAIL",
         summary="Spec quote hallucinated.",
         passing_checks=[],
         defects=[
             _H1DefectPayload(
-                check_name="check_val",
+                check_name="typography_style",
                 spec_quote="must use crimson magenta typography throughout",
-                expected="42",
-                actual="value=10",
-                observed_evidence="FAIL: check_val | EXPECTED=42 | ACTUAL=value=10",
+                expected="crimson magenta prose style",
+                actual="navy prose style",
+                observed_evidence="FAIL: typography_style | navy prose style",
                 severity="hard_violation",
             )
         ],
@@ -1015,8 +1024,8 @@ async def test_pillar2_h1_adaptive_recovery_host_synthesized_script_and_severity
     v, o, defs, _ = validate_h1_submission(
         bad_quote_payload,
         inspection_calls=1,
-        captured_outputs=["FAIL: check_val | EXPECTED=42 | ACTUAL=value=10"],
-        script_fail_lines=("FAIL: check_val | EXPECTED=42 | ACTUAL=value=10",),
+        captured_outputs=["FAIL: typography_style | navy prose style"],
+        script_fail_lines=("FAIL: typography_style | navy prose style",),
         spec_corpus=("Set value=42 in out.txt.",),
     )
     assert v == "FAIL" and len(defs) == 1
@@ -1413,6 +1422,19 @@ async def test_pillar2_scoped_recheck_nameerror_crop_retry_and_h2_post_repair_re
             return _tool_turn("write", {"path": "chart.png", "content": ""}, call_id="p-fix2")
         return _text_turn("Fixed residual visual clip.")
 
+    # Force legacy cold H1+H2 child path so this regression test keeps
+    # exercising H2's crop-save retry + targeted cold post-repair H2 re-verify.
+    _orig_run_cv = run_contract_verification
+
+    async def _legacy_cold_run_cv(**kwargs: Any) -> Any:
+        kwargs["prefer_warm"] = False
+        return await _orig_run_cv(**kwargs)
+
+    monkeypatch.setattr(
+        "local_operator.harness.contract_verifier.run_contract_verification",
+        _legacy_cold_run_cv,
+    )
+
     sess = Session(
         model=VISION_MODEL,
         stream_fn=ForkableBudgetStream(_h2_e2e_stream),
@@ -1421,6 +1443,7 @@ async def test_pillar2_scoped_recheck_nameerror_crop_retry_and_h2_post_repair_re
         cwd=str(ws),
         system_blocks_provider=lambda: ["stable", "env"],
     )
+    monkeypatch.setattr(sess, "_can_run_warm_prefix_verifier", lambda: False)
     sess.set_completion_verification("auto", strategy="deterministic")
     try:
         await sess.prompt("Create chart.png from data.txt.")

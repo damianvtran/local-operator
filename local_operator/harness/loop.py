@@ -1119,8 +1119,21 @@ AUTONOMOUS_CHECKPOINT_STEPS: tuple[int, ...] = (65, 120)
 #: autonomous strategic checkpoint switches to a GUI-runaway pivot prompt.
 AUTONOMOUS_GUI_CHECKPOINT_RATIO = 0.75
 #: Repeated MCP argument/schema validation errors in one turn before emitting
-#: a single schema-compliance and programmatic-tool nudge (zero prefix wipe).
-MCP_SCHEMA_ERROR_NUDGE_THRESHOLD = 3
+#: a single schema-compliance cue (zero prefix wipe; once-per-turn latch).
+MCP_SCHEMA_ERROR_NUDGE_THRESHOLD = 1
+#: Consecutive single-tool read/glob/grep/eval/simple-bash turns before an
+#: autonomous turn receives a compact parallel-batching nudge (strictly gated
+#: on ``config.autonomous_checkpoints``).
+SEQUENTIAL_PROBE_BATCH_WARNING = 4
+MAX_SEQUENTIAL_PROBE_NUDGES = 2
+SEQUENTIAL_PROBE_COOLDOWN_STEPS = 12
+#: Cumulative fruitless passive wait duration thresholds (seconds) for the
+#: wall-capped wait-loop circuit breaker (strictly gated on
+#: ``config.remaining_wall_s_provider is not None`` and
+#: ``config.autonomous_checkpoints`` -> 100% no-op on uncapped #5622 sessions).
+WAIT_CIRCUIT_BREAKER_SOFT_S = 120.0
+WAIT_CIRCUIT_BREAKER_SINGLE_BATCH_SOFT_S = 60.0
+WAIT_CIRCUIT_BREAKER_HARD_S = 240.0
 #: Consecutive pure-GUI steps (with no programmatic tool calls) before an
 #: autonomous turn with workspace/shell tools and stalled screen progress
 #: (``visual_stagnation_streak >= 2``) receives a once-per-turn strategy nudge
@@ -1281,11 +1294,25 @@ SLEEP_POLL_PIVOT_PROMPT = (
     "background process is stuck/finished instead of polling turn-by-turn."
 )
 MCP_SCHEMA_ERROR_NUDGE_PROMPT = (  # i18n: ignore model-facing prompt
-    "Tool-schema note: 3+ MCP calls failed argument validation in this turn. "
-    "Match the tool's declared JSON schema and enum values exactly (never emit "
-    "placeholder names or compound key strings in a single-key field), and prefer "
-    "direct programmatic tools (`eval`, `write`, `edit`, `bash`) over GUI clicking "
-    "whenever faster or more reliable."
+    "Tool-schema note: an MCP call failed argument validation. Use ONLY the "
+    "exact declared schema keys and enum values shown in the schema hint "
+    "(never invent *_placeholder or alias names, and never pack multi-key "
+    "chords into a single-key field)."
+)
+SEQUENTIAL_PROBE_BATCH_NUDGE_PROMPT = (  # i18n: ignore model-facing prompt
+    "Efficiency note: 4+ consecutive single-tool turns. Batch independent "
+    "read/glob/grep calls in parallel or combine sequential shell checks with "
+    "'&&' (or one eval cell) in a single turn."
+)
+WAIT_CIRCUIT_BREAKER_SOFT_PROMPT = (  # i18n: ignore model-facing prompt
+    "Wait-loop guard: >120s cumulative spent in passive waits on unchanged "
+    "state. Stop polling this branch and explore alternative routes, options, "
+    "or parameters directly."
+)
+WAIT_CIRCUIT_BREAKER_HARD_PROMPT = (  # i18n: ignore model-facing prompt
+    "Wait-loop circuit breaker: >240s spent waiting on unchanged state under "
+    "an active wall-time cap. Switch immediately to an alternative option or "
+    "route instead of waiting."
 )
 
 
@@ -2631,6 +2658,104 @@ def _sleep_poll_signature(call: ToolCall) -> str | None:
     return _SLEEP_POLL_NUM_RE.sub("<N>", normalized_seps)
 
 
+_SIMPLE_PROBE_TOOL_NAMES = frozenset({"read", "read_file", "glob", "grep", "eval"})
+_MUTATING_WORKSPACE_TOOL_NAMES = frozenset({"write", "write_file", "edit", "edit_file"})
+
+
+def _positive_number(val: object) -> float:
+    """Return ``float(val)`` when ``val`` is a finite positive int/float (not bool)."""
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return 0.0
+    num = float(val)
+    return num if math.isfinite(num) and num > 0.0 else 0.0
+
+
+def _passive_wait_seconds(call: ToolCall) -> float:
+    """Extract total passive wait/sleep duration (seconds) from ANY tool call.
+
+    100% generic across shell commands (``sleep <N>[smhd]``), polymorphic
+    action-list tools (``actions=[{"type": "wait"|"sleep", "seconds": N}]``),
+    and direct wait/sleep tools without hardcoding any MCP server or app name.
+    """
+    cmd = _sleep_poll_command_text(call)
+    if cmd is not None:
+        total = 0.0
+        for match in _SLEEP_POLL_CMD_RE.finditer(cmd):
+            try:
+                dur = float(match.group("dur"))
+            except (TypeError, ValueError):
+                continue
+            unit = (match.group("unit") or "s").lower()
+            sec = dur * _SLEEP_UNIT_SECONDS.get(unit, 1.0)
+            if math.isfinite(sec) and sec > 0.0:
+                total += sec
+        return total
+
+    args = call.arguments
+    if not isinstance(args, Mapping):
+        return 0.0
+
+    actions = args.get("actions")
+    if isinstance(actions, list):
+        total = 0.0
+        for item in actions:
+            if not isinstance(item, Mapping):
+                continue
+            action_type = str(item.get("type") or "").strip().lower()
+            if action_type in ("wait", "sleep"):
+                dur = _positive_number(item.get("seconds"))
+                if dur <= 0.0:
+                    dur = _positive_number(item.get("duration"))
+                total += dur
+        if total > 0.0:
+            return total
+
+    norm_name = _normalize_tool_name(call.name)
+    if norm_name in ("wait", "sleep") or norm_name.endswith(("_wait", "_sleep")):
+        dur = _positive_number(args.get("seconds"))
+        if dur <= 0.0:
+            dur = _positive_number(args.get("duration"))
+        return dur
+
+    return 0.0
+
+
+def _is_pure_passive_wait_call(call: ToolCall) -> bool:
+    """Return True iff ``call`` performs passive waiting (and at most passive screenshots)."""
+    if _passive_wait_seconds(call) <= 0.0:
+        return False
+    args = call.arguments
+    if isinstance(args, Mapping) and isinstance(args.get("actions"), list):
+        actions = args["actions"]
+        saw_wait = False
+        for item in actions:
+            if not isinstance(item, Mapping):
+                return False
+            action_type = str(item.get("type") or "").strip().lower()
+            if action_type in ("wait", "sleep"):
+                saw_wait = True
+            elif action_type != "screenshot":
+                return False
+        return saw_wait
+    if _sleep_poll_command_text(call) is not None:
+        return _sleep_poll_signature(call) is not None
+    norm_name = _normalize_tool_name(call.name)
+    return norm_name in ("wait", "sleep") or norm_name.endswith(("_wait", "_sleep"))
+
+
+def _is_simple_single_probe_call(call: ToolCall) -> bool:
+    """True when ``call`` is a single non-compound probe (read/glob/grep/eval/simple bash)."""
+    norm_name = _normalize_tool_name(call.name)
+    if norm_name in _SIMPLE_PROBE_TOOL_NAMES:
+        return True
+    cmd = _sleep_poll_command_text(call)
+    if cmd is not None:
+        # Compound shell commands (chained with &&, ;, |, or multi-line) are
+        # already batched and must not trigger the sequential-probe nudge.
+        return not any(sep in cmd for sep in ("&&", ";", "|", "\n"))
+    return False
+
+
 @dataclass
 class _BatchProgress:
     error_fingerprint: str | None = None
@@ -2641,6 +2766,8 @@ class _BatchProgress:
     visual_oscillation_warn: bool = False
     sleep_poll_warn: bool = False
     gui_single_action_batch_warn: bool = False
+    sequential_probe_warn: bool = False
+    wait_circuit_soft_warn: bool = False
 
 
 def is_executed_work(result: ToolResult) -> bool:
@@ -2733,6 +2860,9 @@ class _NoProgressGuard:
     sleep_poll_streak: int = 0
     long_sleep_poll_streak: int = 0
     consecutive_single_action_gui_steps: int = 0
+    consecutive_single_probe_turns: int = 0
+    cumulative_fruitless_wait_s: float = 0.0
+    wait_circuit_soft_nudged: bool = False
 
     def observe_batch(
         self,
@@ -2814,9 +2944,10 @@ class _NoProgressGuard:
             if had_non_gui_work_call:
                 self._recent_visual_digests.clear()
                 self._recent_visual_states.clear()
+            had_prior_visual = self.last_visual_digest is not None
+            is_same_screen = False
             if batch_visual is not None:
                 cur_digest, cur_raw = batch_visual
-                is_same_screen = False
                 if self.last_visual_digest is not None:
                     if cur_digest == self.last_visual_digest:
                         is_same_screen = True
@@ -2939,6 +3070,48 @@ class _NoProgressGuard:
                     batch.gui_single_action_batch_warn = True
             else:
                 self.consecutive_single_action_gui_steps = 0
+
+            # Track consecutive single-tool non-compound probe turns (read/glob/
+            # grep/eval/simple-bash). Reset on any multi-tool batch, compound
+            # bash command, file mutation, or GUI call.
+            if len(calls) == 1 and not has_errors and _is_simple_single_probe_call(calls[0]):
+                self.consecutive_single_probe_turns += 1
+                if self.consecutive_single_probe_turns >= SEQUENTIAL_PROBE_BATCH_WARNING:
+                    batch.sequential_probe_warn = True
+            else:
+                self.consecutive_single_probe_turns = 0
+
+            # Cumulative fruitless passive wait accounting (covers BOTH shell
+            # sleep and polymorphic MCP actions[].type == "wait" / "sleep").
+            # Caller gates enforcement strictly on remaining_wall_s_provider +
+            # autonomous_checkpoints (100% #5622 no-op on uncapped sessions).
+            had_file_mutation = any(
+                _normalize_tool_name(c.name) in _MUTATING_WORKSPACE_TOOL_NAMES and not r.is_error
+                for c, r in zip(calls, results, strict=True)
+            )
+            visual_actually_changed = (
+                batch_visual is not None and had_prior_visual and not is_same_screen
+            )
+            batch_wait_s = sum(
+                _passive_wait_seconds(c)
+                for c, r in zip(calls, results, strict=True)
+                if not (r.details or {}).get("wait_circuit_breaker")
+            )
+            if batch_wait_s > 0.0:
+                if visual_actually_changed or had_file_mutation:
+                    self.cumulative_fruitless_wait_s = 0.0
+                    self.wait_circuit_soft_nudged = False
+                elif self.visual_stagnation_streak >= 1 or not had_file_mutation:
+                    self.cumulative_fruitless_wait_s += batch_wait_s
+                    if not self.wait_circuit_soft_nudged and (
+                        self.cumulative_fruitless_wait_s >= WAIT_CIRCUIT_BREAKER_SOFT_S
+                        or batch_wait_s > WAIT_CIRCUIT_BREAKER_SINGLE_BATCH_SOFT_S
+                    ):
+                        batch.wait_circuit_soft_warn = True
+                        self.wait_circuit_soft_nudged = True
+            elif visual_actually_changed or had_file_mutation:
+                self.cumulative_fruitless_wait_s = 0.0
+                self.wait_circuit_soft_nudged = False
         batch.error_fingerprint = errors.hexdigest() if errors is not None else None
         return batch
 
@@ -3024,6 +3197,9 @@ class _NoProgressGuard:
         self.sleep_poll_streak = 0
         self.long_sleep_poll_streak = 0
         self.consecutive_single_action_gui_steps = 0
+        self.consecutive_single_probe_turns = 0
+        self.cumulative_fruitless_wait_s = 0.0
+        self.wait_circuit_soft_nudged = False
 
 
 # ``AgentLoop._model_turn`` sits at pyright's code-flow complexity ceiling
@@ -4090,6 +4266,8 @@ class AgentLoop:
         visual_oscillation_nudges = 0
         sleep_poll_nudges = 0
         gui_batching_nudges = 0
+        seq_probe_nudges = 0
+        last_seq_probe_nudge_step = -SEQUENTIAL_PROBE_COOLDOWN_STEPS
         tool_steps = 0
         gui_tool_steps = 0
         consecutive_pure_gui_steps = 0
@@ -5448,6 +5626,12 @@ class AgentLoop:
                             redact=config.redact_tool_result,
                         )
                     elif assistant.tool_calls:
+                        wait_breaker_armed = (
+                            config.remaining_wall_s_provider is not None
+                            and config.autonomous_checkpoints
+                            and no_progress.cumulative_fruitless_wait_s
+                            >= WAIT_CIRCUIT_BREAKER_HARD_S
+                        )
                         async for event in self._execute_tool_calls(
                             assistant.tool_calls,
                             context,
@@ -5455,6 +5639,7 @@ class AgentLoop:
                             signal,
                             tool_results,
                             injected_intents=injected_intents,
+                            wait_circuit_breaker_active=wait_breaker_armed,
                         ):
                             yield event
                         await self._append_results(
@@ -5810,6 +5995,45 @@ class AgentLoop:
                         new_messages.append(recovery)
                         yield MessageStartEvent(message=recovery)
                         yield MessageEndEvent(message=recovery)
+                    elif (
+                        progress.sequential_probe_warn
+                        and config.autonomous_checkpoints
+                        and seq_probe_nudges < MAX_SEQUENTIAL_PROBE_NUDGES
+                        and (tool_steps - last_seq_probe_nudge_step)
+                        >= SEQUENTIAL_PROBE_COOLDOWN_STEPS
+                    ):
+                        from local_operator.compaction.cutpoint import (
+                            RENDERED_INJECTION_KEY,
+                        )
+
+                        seq_probe_nudges += 1
+                        last_seq_probe_nudge_step = tool_steps
+                        no_progress.consecutive_single_probe_turns = 0
+                        recovery = Message.user(
+                            SEQUENTIAL_PROBE_BATCH_NUDGE_PROMPT,
+                            provider_payload={RENDERED_INJECTION_KEY: True},
+                        )
+                        context.messages.append(recovery)
+                        new_messages.append(recovery)
+                        yield MessageStartEvent(message=recovery)
+                        yield MessageEndEvent(message=recovery)
+                    if (
+                        progress.wait_circuit_soft_warn
+                        and config.remaining_wall_s_provider is not None
+                        and config.autonomous_checkpoints
+                    ):
+                        from local_operator.compaction.cutpoint import (
+                            RENDERED_INJECTION_KEY,
+                        )
+
+                        wait_recovery = Message.user(
+                            WAIT_CIRCUIT_BREAKER_SOFT_PROMPT,
+                            provider_payload={RENDERED_INJECTION_KEY: True},
+                        )
+                        context.messages.append(wait_recovery)
+                        new_messages.append(wait_recovery)
+                        yield MessageStartEvent(message=wait_recovery)
+                        yield MessageEndEvent(message=wait_recovery)
 
                     # Requesting silence nominates the ordinary end boundary;
                     # it does not bypass yield hooks/input or Session-owned
@@ -7778,6 +8002,7 @@ class AgentLoop:
         signal: AbortSignal | None,
         results: list[ToolResult],
         injected_intents: list[bool] | None = None,
+        wait_circuit_breaker_active: bool = False,
     ) -> AsyncIterator[AgentEvent]:
         """Resolve, validate and schedule one batch of calls.
 
@@ -7831,6 +8056,21 @@ class AgentLoop:
                 )
                 continue
             seen_ids.add(call.id)
+            if wait_circuit_breaker_active and _is_pure_passive_wait_call(call):
+                plan.append(
+                    _PlannedCall(
+                        call=call,
+                        failure=self._synthetic_result(
+                            call,
+                            WAIT_CIRCUIT_BREAKER_HARD_PROMPT,
+                            details={
+                                "wait_circuit_breaker": True,
+                                "not_dispatched": True,
+                            },
+                        ),
+                    )
+                )
+                continue
             plan.append(await self._plan_call(call, context, config))
         for index, item in enumerate(plan):
             if injected_intents is not None:

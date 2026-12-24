@@ -134,18 +134,77 @@ def mcp_tool_name_prefix(server_name: str) -> str:
     return f"mcp__{_sanitize_part(server_name, 'server')}_"
 
 
+def _lift_nested_array_item_enums(properties: dict[str, Any]) -> dict[str, Any]:
+    """Lift nested array-of-object string ``enum`` constraints into parent descriptions.
+
+    Some providers (notably Bedrock/aggregator routes without Anthropic
+    ``strict: true`` grammar enforcement) frequently hallucinate alias or
+    ``*_placeholder`` values for enum fields nested inside ``array.items.properties``.
+    Appending a compact inline enum constraint to the top-level array parameter's
+    description surfaces exact valid values right next to the parameter without
+    mutating the caller's original schema dicts or altering JSON Schema types.
+    """
+    updated: dict[str, Any] | None = None
+    for prop_name, prop_schema in properties.items():
+        if not isinstance(prop_schema, dict) or prop_schema.get("type") != "array":
+            continue
+        items = prop_schema.get("items")
+        if not isinstance(items, dict):
+            continue
+        item_props = items.get("properties")
+        if not isinstance(item_props, dict):
+            continue
+        desc = prop_schema.get("description")
+        desc_text = desc if isinstance(desc, str) else ""
+        suffixes: list[str] = []
+        for field_name, field_schema in item_props.items():
+            if not isinstance(field_name, str) or not isinstance(field_schema, dict):
+                continue
+            enum_vals = field_schema.get("enum")
+            if (
+                not isinstance(enum_vals, list)
+                or not (2 <= len(enum_vals) <= 24)
+                or not all(isinstance(v, str) and v for v in enum_vals)
+            ):
+                continue
+            # Skip lifting if every enum value is already explicitly present in
+            # the parameter description.
+            if desc_text and all(val in desc_text for val in enum_vals):
+                continue
+            suffixes.append(
+                f" (valid {field_name}: {', '.join(enum_vals)}; omit unknown/placeholder values)"
+            )
+        if not suffixes:
+            continue
+        if updated is None:
+            updated = dict(properties)
+        new_prop = dict(prop_schema)
+        new_prop["description"] = (
+            f"{desc_text.rstrip()}{''.join(suffixes)}"
+            if desc_text.strip()
+            else "".join(suffixes).lstrip()
+        )
+        updated[prop_name] = new_prop
+    return updated if updated is not None else properties
+
+
 def normalize_input_schema(input_schema: dict[str, Any] | None) -> dict[str, Any]:
     """Normalize an MCP ``inputSchema`` for provider tool declarations.
 
     Providers expect a JSON Schema object: ensure ``type: "object"`` and fill
     ``properties``/``required`` when missing. Unknown keys pass through
-    (servers occasionally add extensions).
+    (servers occasionally add extensions). Nested array-of-object string enums
+    are proactively lifted into compact top-level parameter description hints
+    without mutating the caller's original schema dicts.
     """
     schema = dict(input_schema) if isinstance(input_schema, dict) else {}
     if schema.get("type") != "object":
         schema["type"] = "object"
-    if not isinstance(schema.get("properties"), dict):
+    props = schema.get("properties")
+    if not isinstance(props, dict):
         schema["properties"] = {}
+    else:
+        schema["properties"] = _lift_nested_array_item_enums(props)
     if not isinstance(schema.get("required"), list):
         schema["required"] = []
     return schema

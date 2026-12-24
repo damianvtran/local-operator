@@ -4917,30 +4917,22 @@ class TestMatchedEvaluationHooks:
 
         cfg = _base_config(tmp_path / "kickoff_guidance")
         kickoff = build_kickoff_prompt(cfg)
-        assert "Right-tool choice & parallel batching" in kickoff
-        assert "issue parallel read-only tool calls in a single turn" in kickoff
-        assert "wrapping GUI click-loops inside `eval` `tool(...)`" in kickoff
-        assert "keep local app ports directly bound" in kickoff
-        assert "`visual=true`" in kickoff
+        assert "Programmatic first & batching" in kickoff
+        assert "parallel read-only calls" in kickoff
+        assert "never wrap GUI click-loops in `eval` `tool()`" in kickoff
         assert "`eval` `show_image`" in kickoff
-        assert "Update existing `.pptx`/`.xlsx`/`.docx`/`.tex` files in place" in kickoff
-        assert "preserving native charts, template layouts, filenames, exact precision" in kickoff
-        assert "visually verify physical adjacency on the rendered map" in kickoff
-        assert "never clear slide `spTree`" in kickoff
-        assert "Pre-finish isolated audit" in kickoff
-        assert "Run one concise verification pass" in kickoff
-        assert "skip re-checking already clean items" in kickoff
-        assert "test each checklist item against clean isolated state" in kickoff
+        assert "preserve untouched baseline entries/template structure" in kickoff
+        assert "contact sheet" in kickoff
+        assert "do NOT take a standalone screenshot on Turn 1" in kickoff
+        assert "Pre-finish audit" in kickoff  # included when completion_verification == "off"
         assert "Runtime env:" in kickoff
-        assert "respecting any task rule against programmatic/DOM bypasses" not in kickoff
         assert "todo" not in kickoff.lower()
-        assert "Before irreversible commits" not in kickoff
         assert "converge early" not in kickoff
         assert "Avoid multi-minute brute-force" not in kickoff
         rule_bullets = [line for line in kickoff.splitlines() if line.startswith("- **")]
-        assert len(rule_bullets) == 5
+        assert len(rule_bullets) == 4
         total_words = sum(len(line.split()) for line in rule_bullets)
-        assert 200 <= total_words <= 480
+        assert 120 <= total_words <= 320
 
     @pytest.mark.asyncio
     async def test_verifier_observation_includes_scrubbed_touched_paths_manifest(
@@ -5470,11 +5462,11 @@ class TestMatchedEvaluationHooks:
         with_ask = build_kickoff_prompt(
             _base_config(tmp_path / "with_ask", ask_dir=str(tmp_path / "ask_dir"))
         )
-        assert "active user-clarification channel" not in without_ask
-        assert "active user-clarification channel" in with_ask
-        assert "via `mcp__desktop_ask_user` instead of guessing" in with_ask
+        assert "Clarification:" not in without_ask
+        assert "Clarification:" in with_ask
+        assert "`mcp__desktop_ask_user`" in with_ask
         assert "do not abandon orders over best-effort preference notices" in with_ask
-        assert "`visual=true`" in without_ask
+        assert "contact sheet" in without_ask
         assert "in place" in without_ask
 
     @pytest.mark.asyncio
@@ -7147,12 +7139,9 @@ class TestMatchedEvaluationHooks:
             prompt = build_kickoff_prompt(
                 _base_config(tmp_path / f"ko_{bool(ask_dir)}", ask_dir=ask_dir)
             )
-            assert (
-                "complete requested bookings, purchases, submissions, and import/save dialogs"
-                in prompt
-            )
+            assert "complete requested orders even if preferences are best-effort" in prompt
             assert "best-effort" in prompt
-            assert "note caveats rather than abandoning" in prompt
+            assert "note caveats" in prompt
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

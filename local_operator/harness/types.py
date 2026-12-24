@@ -2625,6 +2625,22 @@ class ToolContext(BaseModel):
     remaining_wall_s_provider: Callable[[], float | None] | None = Field(
         default=None, exclude=True, repr=False
     )
+    #: Static or dynamic foreground soft-detach threshold (seconds) for wall-capped
+    #: sessions on <=300s (5m) Anthropic cache TTL without ``jobs`` tool.
+    #: ``None`` on uncapped interactive sessions, 1h TTL routes, or OpenAI routes.
+    cache_ttl_fg_soft_detach_s: float | None = Field(default=None, exclude=True, repr=False)
+    cache_ttl_fg_soft_detach_provider: Callable[[], float | None] | None = Field(
+        default=None, exclude=True, repr=False
+    )
+    #: Callback registering a soft-detached foreground subprocess ``(pid, watcher_task)``
+    #: on the owning Session for cleanup on ``abort()`` / ``dispose()``.
+    register_soft_detached_pid: Callable[[int, Any], None] | None = Field(
+        default=None, exclude=True, repr=False
+    )
+    #: Per-turn in-memory counter of ranged ``read`` calls per canonical file path.
+    #: Rebuilt fresh on every turn by ``Session._build_tool_context()``; triggers a
+    #: 1-line grep/eval pagination tip on the 3rd+ ranged read of the same file.
+    ranged_read_counts: dict[str, int] = Field(default_factory=dict, exclude=True, repr=False)
 
     cwd: str = "."
     #: Explicit host-owned attention-turn identity. No value means the host has

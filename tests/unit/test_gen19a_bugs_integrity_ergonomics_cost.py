@@ -1462,7 +1462,7 @@ def test_1g_headless_prompt_trim_sha256_and_kickoff_schema(tmp_path: Path) -> No
         )
     )
     assert (
-        "Schema: actions=[{type, x, y, end_x, end_y, button, clicks, delta_x, delta_y, "
-        "text, key, keys, seconds}]."
-    ) in kickoff
-    assert "Valid types: click, double_click, right_click, move, drag, scroll," in kickoff
+        "actions=[{type,x,y,end_x,end_y,button,clicks,delta_x,delta_y,text,key,keys,seconds}]"
+        in kickoff
+    )
+    assert "valid types: click, double_click, right_click, move, drag, scroll" in kickoff.lower()

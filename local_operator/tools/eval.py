@@ -50,6 +50,7 @@ import base64
 import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import re
@@ -62,7 +63,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -185,11 +186,8 @@ class EvalParams(BaseModel):
     background: bool = Field(
         default=False,
         description=(
-            "Run in a DEDICATED kernel and return a job id immediately instead "
-            "of waiting. Use for long work (training, large fetches, polling "
-            "loops); follow it with jobs(op='peek') to read new output as it "
-            "prints, and jobs(op='cancel') to stop it. The background kernel is "
-            "separate, so it neither sees nor changes the session namespace."
+            "Run in a dedicated background kernel and return a job id (separate "
+            "namespace; use jobs(op='peek'|'cancel'))."
         ),
     )
 
@@ -313,17 +311,24 @@ _PROTOCOL_FRAME_LIMIT = 32 * 1024 * 1024
 #: Parent-side bounds for inline ``show_image()`` attachments. Explicit
 #: ``max_edge`` clamps to ``[EVAL_IMAGE_MIN_EDGE, IMAGE_MAX_EDGE]``
 #: (``[256, 1568]``); omitted ``max_edge`` defaults to
-#: ``EVAL_IMAGE_DEFAULT_EDGE`` (``896``) on single-image calls,
-#: ``EVAL_IMAGE_BATCH_DEFAULT_EDGE`` (``768``) on multi-image calls
-#: (``>= 2`` images), or ``EVAL_IMAGE_TALL_DOC_EDGE`` (``1280`` single /
-#: ``1024`` batch) for tall portrait text pages (``height > width`` and
-#: ``height >= 1300``).
+#: ``EVAL_IMAGE_DEFAULT_EDGE`` (``768``) on single-image calls,
+#: ``EVAL_IMAGE_BATCH_DEFAULT_EDGE`` (``640``) on multi-image calls
+#: (``2`` images), or ``EVAL_IMAGE_TALL_DOC_EDGE`` (``1280`` single /
+#: ``896`` batch) for tall portrait text pages (``height > width`` and
+#: ``height >= 1300``). When ``>= EVAL_IMAGE_CONTACT_SHEET_MIN_COUNT`` (3)
+#: images are queued in one cell without explicit ``max_edge``, up to
+#: ``EVAL_IMAGE_CONTACT_SHEET_MAX_TILES`` (6) are auto-tiled into ONE labeled
+#: 2-column contact sheet bounded to ``EVAL_IMAGE_CONTACT_SHEET_MAX_EDGE``
+#: (``1024``).
 EVAL_IMAGE_MIN_EDGE = 256
-EVAL_IMAGE_DEFAULT_EDGE = 896
-EVAL_IMAGE_BATCH_DEFAULT_EDGE = 768
+EVAL_IMAGE_DEFAULT_EDGE = 768
+EVAL_IMAGE_BATCH_DEFAULT_EDGE = 640
 EVAL_IMAGE_TALL_DOC_EDGE = 1280
-EVAL_IMAGE_TALL_DOC_BATCH_EDGE = 1024
+EVAL_IMAGE_TALL_DOC_BATCH_EDGE = 896
 EVAL_IMAGE_MAX_COUNT = 4
+EVAL_IMAGE_CONTACT_SHEET_MIN_COUNT = 3
+EVAL_IMAGE_CONTACT_SHEET_MAX_TILES = 6
+EVAL_IMAGE_CONTACT_SHEET_MAX_EDGE = 1024
 
 
 class _ResolvedPython(NamedTuple):
@@ -691,7 +696,8 @@ class RuntimeCapabilities:
         return (
             "Runtime capabilities (ro-eval):\n"
             f"- Python installed: {py_ok} | NOT installed: {py_miss}\n"
-            f"- CLI renderers/tools: {cli_ok} | Helpers: RO_SCRATCH_DIR, "
+            f"- CLI renderers/tools: {cli_ok} | Helpers: RO_SCRATCH_DIR "
+            '(pathlib.Path; join with RO_SCRATCH_DIR / "file", never + str), '
             "ro_render_pages(path, dpi=150) | Subprocesses: direct argv list ONLY "
             "(never shell=True)."
         )
@@ -1455,8 +1461,11 @@ async def _spawn(
         ro_cache = ro_root / "cache"
         ro_config = ro_root / "config"
         ro_data = ro_root / "data"
-        for subdir in (ro_tmp, ro_mpl, ro_cache, ro_config, ro_data):
+        ro_rt = ro_root / "rt"
+        for subdir in (ro_tmp, ro_mpl, ro_cache, ro_config, ro_data, ro_rt):
             subdir.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            os.chmod(ro_rt, 0o700)
         injections: dict[str, str] = {
             **session_id_env_injection(session_id),
             AGENT_SHELL_ENV: "1",
@@ -1471,14 +1480,21 @@ async def _spawn(
                         "HOME",
                         "LOCAL_OPERATOR_EVAL_READONLY_ROOT",
                         "LOCAL_OPERATOR_EVAL_KERNEL_SANDBOX",
+                        "DISPLAY",
+                        "WAYLAND_DISPLAY",
+                        "XAUTHORITY",
+                        "DBUS_SESSION_BUS_ADDRESS",
                     }
                 ):
                     injections[k] = v
-        # Confine temp/library cache/config writes inside ro_root without ever
-        # overriding HOME (so ~/Desktop and Path.home() keep resolving to the
-        # real user workspace).
+        # Confine temp/library cache/config/runtime writes inside ro_root without
+        # ever overriding HOME (so ~/Desktop and Path.home() keep resolving to
+        # the real user workspace). Redirecting XDG_RUNTIME_DIR into ro_root/rt
+        # (short path < 108B for Unix socket sun_path) and setting
+        # GSETTINGS_BACKEND=memory prevent Linux Landlock crashes in dconf/soffice.
         injections["LOCAL_OPERATOR_EVAL_READONLY_ROOT"] = str(ro_root)
         injections["LOCAL_OPERATOR_EVAL_KERNEL_SANDBOX"] = ""
+        injections["RO_SCRATCH_DIR"] = str(ro_root)
         injections["TMPDIR"] = str(ro_tmp)
         injections["TMP"] = str(ro_tmp)
         injections["TEMP"] = str(ro_tmp)
@@ -1486,6 +1502,10 @@ async def _spawn(
         injections["XDG_CACHE_HOME"] = str(ro_cache)
         injections["XDG_CONFIG_HOME"] = str(ro_config)
         injections["XDG_DATA_HOME"] = str(ro_data)
+        injections["XDG_RUNTIME_DIR"] = str(ro_rt)
+        injections["GSETTINGS_BACKEND"] = "memory"
+        injections["OOO_DISABLE_RECOVERY"] = "1"
+        injections["LIBREOFFICE_NO_SPLASH"] = "1"
         injections["LOCAL_OPERATOR_SCRATCHPAD"] = str(ro_root)
         injections["PYTHONDONTWRITEBYTECODE"] = "1"
     else:
@@ -1541,6 +1561,16 @@ async def _spawn(
         await asyncio.to_thread(forge_node_env.session_env, {**os.environ, **injections})
     )
     env = shell_env.child_environment(injections=injections)
+    if ro_root is not None:
+        # Strip ambient GUI/D-Bus vars completely so GLib/GTK/dconf inside the
+        # Landlock read-only worker never tries to reach /run/user or X11.
+        for _strip_key in (
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "XAUTHORITY",
+            "DBUS_SESSION_BUS_ADDRESS",
+        ):
+            env.pop(_strip_key, None)
     resolved = await asyncio.to_thread(_resolve_eval_python, cwd, env)
     if resolved.is_self:
         # Brand the worker on BOTH axes, together or not at all: the label is
@@ -2615,6 +2645,123 @@ def _tool_failures_notice(failures: list[dict[str, Any]], total: int) -> str:
     return "\n".join(lines)
 
 
+def _compose_eval_contact_sheet(
+    tiles: Sequence[tuple[bytes, str, int, int]],
+    *,
+    max_edge: int = EVAL_IMAGE_CONTACT_SHEET_MAX_EDGE,
+    max_pixels: int,
+    png_compress_min_bytes: int,
+) -> tuple[bytes, str, tuple[int, int]] | None:
+    """Compose 3..6 decoded images into one 2-column labeled contact sheet.
+
+    Runs strictly off the event loop (called from ``_build_render_result`` via
+    ``asyncio.to_thread``). Returns ``(payload, wire_mime, (width, height))`` or
+    ``None`` if Pillow is unavailable or any tile fails to decode.
+    """
+    if not tiles:
+        return None
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+
+        from local_operator.imaging import maybe_compress_opaque_png_to_jpeg
+    except Exception:  # noqa: BLE001 — clean fallback to individual images
+        return None
+
+    decoded: list[tuple[Any, str]] = []
+    try:
+        for raw, caption, _orig_w, _orig_h in tiles:
+            with Image.open(io.BytesIO(raw)) as opened:
+                w, h = opened.size
+                if w <= 0 or h <= 0 or w * h > max_pixels:
+                    return None
+                if opened.mode in ("RGBA", "LA", "PA", "RGBa") or (
+                    opened.mode == "P" and "transparency" in opened.info
+                ):
+                    rgba = opened.convert("RGBA")
+                    flat = Image.new("RGB", rgba.size, (255, 255, 255))
+                    flat.paste(rgba, mask=rgba.getchannel("A"))
+                    img = flat
+                elif opened.mode != "RGB":
+                    img = opened.convert("RGB")
+                else:
+                    img = opened.copy()
+                decoded.append((img, caption))
+
+        cols = 2
+        rows = (len(decoded) + cols - 1) // cols
+        pad = 10
+        header_h = 24
+        # Size each cell so the full 2-column grid lands near ``max_edge``
+        # before a final aspect-preserving clamp.
+        cell_w = max(160, (max_edge - pad * (cols + 1)) // cols)
+        cell_h = max(120, int(round(cell_w * 0.75)))
+        if rows >= 3:
+            cell_h = max(120, (max_edge - pad * (rows + 1) - rows * header_h) // rows)
+
+        sheet_w = cols * cell_w + (cols + 1) * pad
+        sheet_h = rows * (cell_h + header_h) + (rows + 1) * pad
+        sheet = Image.new("RGB", (sheet_w, sheet_h), (244, 246, 248))
+        draw = ImageDraw.Draw(sheet)
+        font = ImageFont.load_default()
+
+        for idx, (img, caption) in enumerate(decoded):
+            r = idx // cols
+            c = idx % cols
+            x0 = pad + c * (cell_w + pad)
+            y0 = pad + r * (cell_h + header_h + pad)
+            draw.rectangle(
+                [x0 - 1, y0 - 1, x0 + cell_w, y0 + header_h + cell_h],
+                fill=(255, 255, 255),
+                outline=(196, 202, 210),
+                width=1,
+            )
+            draw.rectangle(
+                [x0, y0, x0 + cell_w - 1, y0 + header_h - 1],
+                fill=(32, 39, 51),
+            )
+            label_text = f"[{idx + 1}] {caption}" if caption else f"[{idx + 1}]"
+            if len(label_text) > 52:
+                label_text = label_text[:49].rstrip() + "..."
+            draw.text((x0 + 6, y0 + 5), label_text, fill=(248, 250, 252), font=font)
+
+            scale = min(cell_w / max(1, img.width), cell_h / max(1, img.height), 1.0)
+            new_w = max(1, int(round(img.width * scale)))
+            new_h = max(1, int(round(img.height * scale)))
+            resized = (
+                img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+                if (new_w, new_h) != img.size
+                else img
+            )
+            px = x0 + (cell_w - new_w) // 2
+            py = y0 + header_h + (cell_h - new_h) // 2
+            sheet.paste(resized, (px, py))
+
+        if max(sheet.size) > max_edge:
+            scale = max_edge / max(sheet.size)
+            sheet = sheet.resize(
+                (max(1, int(round(sheet.width * scale))), max(1, int(round(sheet.height * scale)))),
+                Image.Resampling.LANCZOS,
+            )
+
+        out_w, out_h = sheet.size
+        buf = io.BytesIO()
+        sheet.save(buf, format="PNG", optimize=True)
+        payload = buf.getvalue()
+        wire_mime = "image/png"
+        if len(payload) >= png_compress_min_bytes:
+            jpeg_bytes = maybe_compress_opaque_png_to_jpeg(payload, max_pixels=max_pixels)
+            if jpeg_bytes is not None:
+                payload = jpeg_bytes
+                wire_mime = "image/jpeg"
+        return payload, wire_mime, (out_w, out_h)
+    except Exception:  # noqa: BLE001 — degrade cleanly to individual blocks
+        return None
+    finally:
+        for img, _cap in decoded:
+            with contextlib.suppress(Exception):
+                img.close()
+
+
 def _process_eval_images(
     raw_images: list[Any] | None,
     context: ToolContext | None,
@@ -2630,13 +2777,18 @@ def _process_eval_images(
     a compact text error line and NEVER produce a broken :class:`ImageContent`
     block (which would trigger an unrecoverable provider 400).
 
-    Every emitted :class:`ImageContent` is stamped with a harness-owned
+    When ``>= EVAL_IMAGE_CONTACT_SHEET_MIN_COUNT`` (3) valid images are queued
+    in one call with no explicit caller ``max_edge`` and no tool-level zoom
+    override, up to ``EVAL_IMAGE_CONTACT_SHEET_MAX_TILES`` (6) images are
+    auto-tiled into ONE labeled 2-column contact sheet (``1024px``) to cut
+    vision-token overhead while preserving individual full-resolution zoom
+    whenever ``max_edge`` is supplied.
+
+    Every emitted :class:`ImageContent` is stamped with a unified harness-owned
     :class:`CapturedFrame` (``producer_scope="builtin:eval"``,
-    ``stream_id=f"show_image:{slot_index}"``,
-    ``revision_id=f"{rev_prefix}:{slot_index}"`` for 0-based ``slot_index`` in
-    ``0..3``) so the latest ``show_image()`` renders stay crisp and protected
-    while older superseded renders across long turns participate in wire-budget
-    downscaling and stale-frame pruning rather than triggering compaction wipes.
+    ``stream_id="show_image"``, ``revision_id=f"{rev_prefix}:{slot_index}"``)
+    so stale-frame pruning retains only the newest ``2`` renders across turns
+    instead of pinning up to 8 distinct slot streams permanently.
     """
     if not raw_images:
         return [], []
@@ -2651,9 +2803,6 @@ def _process_eval_images(
     )
     from local_operator.media import sniff_image
 
-    # Explicit ``max_edge`` hints clamp up to IMAGE_MAX_EDGE (1568) so callers
-    # requesting high-res document renders get full legibility while remaining
-    # safely below Anthropic's 2000px many-image wall.
     max_allowed_edge = IMAGE_MAX_EDGE
     blocks: list[ImageContent] = []
     lines: list[str] = []
@@ -2663,15 +2812,29 @@ def _process_eval_images(
     if len(rev_prefix) > 250:
         rev_prefix = hashlib.sha256(rev_prefix.encode("utf-8")).hexdigest()
 
-    batch_items = raw_images[:EVAL_IMAGE_MAX_COUNT]
-    is_batch = len(batch_items) >= 2
     has_tool_default_edge = (
         isinstance(default_max_edge, int)
         and not isinstance(default_max_edge, bool)
         and default_max_edge > 0
     )
 
-    for slot_index, entry in enumerate(batch_items):
+    candidate_items = raw_images[:EVAL_IMAGE_CONTACT_SHEET_MAX_TILES]
+    any_explicit_edge = any(
+        isinstance(item, dict)
+        and isinstance(item.get("max_edge"), int)
+        and not isinstance(item.get("max_edge"), bool)
+        and int(item["max_edge"]) > 0
+        for item in candidate_items
+    )
+    can_auto_tile = (
+        not has_tool_default_edge
+        and not any_explicit_edge
+        and len(candidate_items) >= EVAL_IMAGE_CONTACT_SHEET_MIN_COUNT
+    )
+    selected_items = candidate_items if can_auto_tile else raw_images[:EVAL_IMAGE_MAX_COUNT]
+
+    decoded_entries: list[tuple[int, str, str, bytes, Any, int | None]] = []
+    for slot_index, entry in enumerate(selected_items):
         display_index = slot_index + 1
         if not isinstance(entry, dict):
             lines.append(  # i18n: ignore model-facing tool result
@@ -2758,6 +2921,61 @@ def _process_eval_images(
             continue
 
         raw_edge = entry.get("max_edge")
+        explicit_edge = (
+            int(raw_edge)
+            if isinstance(raw_edge, int) and not isinstance(raw_edge, bool) and raw_edge > 0
+            else None
+        )
+        decoded_entries.append((slot_index, caption, label, raw, info, explicit_edge))
+
+    if can_auto_tile and len(decoded_entries) >= EVAL_IMAGE_CONTACT_SHEET_MIN_COUNT:
+        tiles_input = [
+            (raw, caption, info.width or 0, info.height or 0)
+            for _slot, caption, _label, raw, info, _edge in decoded_entries
+        ]
+        composed = _compose_eval_contact_sheet(
+            tiles_input,
+            max_edge=EVAL_IMAGE_CONTACT_SHEET_MAX_EDGE,
+            max_pixels=IMAGE_MAX_PIXELS,
+            png_compress_min_bytes=PNG_WIRE_COMPRESS_MIN_BYTES,
+        )
+        if composed is not None:
+            sheet_payload, sheet_mime, (sheet_w, sheet_h) = composed
+            sheet_hasher = hashlib.sha256()
+            for _slot, caption, _label, raw, _info, _edge in decoded_entries:
+                sheet_hasher.update(hashlib.sha256(raw).digest())
+                sheet_hasher.update(caption.encode("utf-8", "replace"))
+            blocks.append(
+                ImageContent(
+                    data=base64.b64encode(sheet_payload).decode("ascii"),
+                    mime_type=sheet_mime,
+                    source_sha256=sheet_hasher.hexdigest(),
+                    captured_frame=CapturedFrame(
+                        producer_scope="builtin:eval",
+                        stream_id="show_image",
+                        revision_id=f"{rev_prefix}:sheet",
+                    ),
+                )
+            )
+            tile_summaries: list[str] = []
+            for idx, (_slot, caption, _label, _raw, info, _edge) in enumerate(
+                decoded_entries, start=1
+            ):
+                dims = f"{info.width}x{info.height}" if info.width and info.height else "?"
+                cap_part = f" {caption}" if caption else ""
+                tile_summaries.append(f"[{idx}]{cap_part} ({dims})")
+            lines.append(  # i18n: ignore model-facing tool result
+                f"[contact sheet: {len(decoded_entries)} images tiled ({sheet_w}x{sheet_h}, "
+                f"{sheet_mime}, {len(sheet_payload)} bytes); call show_image(img, max_edge=1280) "
+                f"to zoom any tile: {', '.join(tile_summaries)}]"
+            )
+            return blocks, lines
+
+    # Non-tiled path (1..2 images, explicit max_edge zoom crops, tool-level
+    # zoom override, or Pillow fallback): emit up to EVAL_IMAGE_MAX_COUNT blocks.
+    individual_entries = decoded_entries[:EVAL_IMAGE_MAX_COUNT]
+    is_batch = len(individual_entries) >= 2
+    for slot_index, _caption, label, raw, info, explicit_edge in individual_entries:
         if has_tool_default_edge:
             assert default_max_edge is not None
             base_default_edge = max(EVAL_IMAGE_MIN_EDGE, min(default_max_edge, max_allowed_edge))
@@ -2765,17 +2983,16 @@ def _process_eval_images(
             base_default_edge = (
                 EVAL_IMAGE_BATCH_DEFAULT_EDGE if is_batch else EVAL_IMAGE_DEFAULT_EDGE
             )
-        if isinstance(raw_edge, int) and not isinstance(raw_edge, bool) and raw_edge > 0:
-            clamped_edge = max(EVAL_IMAGE_MIN_EDGE, min(raw_edge, max_allowed_edge))
+        if explicit_edge is not None:
+            clamped_edge = max(EVAL_IMAGE_MIN_EDGE, min(explicit_edge, max_allowed_edge))
         elif (
             info.width is not None
             and info.height is not None
             and info.height > info.width
             and info.height >= 1300
         ):
-            # Preserve legibility on tall portrait document renders (e.g.
-            # 1034x1462 or 1654x2339 PDF pages): 1280px single-image (or tool
-            # override such as H2's 1280px), 1024px on multi-image batches.
+            # Preserve legibility on tall portrait document renders: 1280px
+            # single-image (or tool override), 896px on multi-image batches.
             tall_doc_edge = (
                 EVAL_IMAGE_TALL_DOC_EDGE
                 if (has_tool_default_edge or not is_batch)
@@ -2829,7 +3046,7 @@ def _process_eval_images(
                 source_sha256=source_sha256,
                 captured_frame=CapturedFrame(
                     producer_scope="builtin:eval",
-                    stream_id=f"show_image:{slot_index}",
+                    stream_id="show_image",
                     revision_id=f"{rev_prefix}:{slot_index}",
                 ),
             )
@@ -2840,38 +3057,47 @@ def _process_eval_images(
 
 
 _RO_FAIL_LINE_RE = re.compile(r"^\s*FAIL:\s*\S")
+_RO_UNCHECKED_LINE_RE = re.compile(r"^\s*UNCHECKED:\s*\S")
 _RO_PASS_LINE_RE = re.compile(r"^\s*PASS:\s*\S")
 
 
-def _priority_truncate_readonly_output(body: str, limit: int) -> str | None:
-    """Truncate verbose ``ro-eval`` output while preserving ``FAIL:``/``PASS:`` lines.
+def _priority_truncate_structured_output(body: str, limit: int) -> str | None:
+    """Truncate verbose ``eval``/``ro-eval`` output preserving ``FAIL:``/``UNCHECKED:``/``PASS:``.
 
-    Returns ``None`` when ``body`` contains no ``FAIL:`` or ``PASS:`` assertions
-    so callers fall back to standard :func:`spill_truncate`.
+    Allocates up to 60% of ``limit`` to ``FAIL:`` lines, 20% to ``UNCHECKED:``
+    lines, and the remaining ~20% to leading header, ``PASS:`` lines, and
+    head/tail diagnostic context. Returns ``None`` when ``body`` contains no
+    structured ``FAIL:``/``UNCHECKED:``/``PASS:`` assertions so callers fall
+    back cleanly to standard :func:`spill_truncate`.
     """
     if limit <= 0 or len(body) <= limit:
         return None
     lines = body.splitlines()
     fail_indices: list[int] = []
+    unchecked_indices: list[int] = []
     pass_indices: list[int] = []
     for idx, line in enumerate(lines):
         if _RO_FAIL_LINE_RE.match(line):
             fail_indices.append(idx)
+        elif _RO_UNCHECKED_LINE_RE.match(line):
+            unchecked_indices.append(idx)
         elif _RO_PASS_LINE_RE.match(line):
             pass_indices.append(idx)
-    if not fail_indices and not pass_indices:
+    if not fail_indices and not unchecked_indices and not pass_indices:
         return None
 
     fail_set = set(fail_indices)
+    unchecked_set = set(unchecked_indices)
     pass_set = set(pass_indices)
+    tagged_set = fail_set | unchecked_set | pass_set
 
-    # Preserve compact leading header lines (result:/image/error banner) up to 1 KiB.
-    header_cap = min(1024, max(256, limit // 6))
+    # Preserve compact leading header lines (result:/image/error banner) up to ~10% of limit.
+    header_cap = min(512, max(160, limit // 10))
     header_lines: list[str] = []
     header_indices: set[int] = set()
     header_used = 0
     for idx, line in enumerate(lines):
-        if idx in fail_set or idx in pass_set:
+        if idx in tagged_set:
             break
         add_len = len(line) + (1 if header_lines else 0)
         if header_lines and header_used + add_len > header_cap:
@@ -2885,7 +3111,7 @@ def _priority_truncate_readonly_output(body: str, limit: int) -> str | None:
         header_indices.add(idx)
         header_used += add_len
 
-    # Preserve FAIL: lines with highest priority (up to 60% of limit).
+    # 60% budget to FAIL: lines (highest priority).
     fail_budget = max(512, int(limit * 0.60))
     kept_fails: list[str] = []
     fail_used = 0
@@ -2903,10 +3129,31 @@ def _priority_truncate_readonly_output(body: str, limit: int) -> str | None:
         kept_fails.append(line)
         fail_used += add_len
 
-    # Preserve PASS: lines up to remaining budget minus context reserve.
-    context_reserve = min(1500, limit // 4)
-    marker_reserve = 120
-    pass_budget = max(0, limit - header_used - fail_used - context_reserve - marker_reserve)
+    # 20% budget to UNCHECKED: lines (plus any unused FAIL budget if needed).
+    unchecked_budget = max(256, int(limit * 0.20))
+    kept_unchecked: list[str] = []
+    unchecked_used = 0
+    omitted_unchecked = 0
+    for idx in unchecked_indices:
+        line = lines[idx]
+        add_len = len(line) + (1 if kept_unchecked else 0)
+        if kept_unchecked and unchecked_used + add_len > unchecked_budget:
+            omitted_unchecked += 1
+            continue
+        if not kept_unchecked and add_len > unchecked_budget:
+            kept_unchecked.append(line[:unchecked_budget])
+            unchecked_used = unchecked_budget
+            continue
+        kept_unchecked.append(line)
+        unchecked_used += add_len
+
+    # Remaining budget (~20%+) split between PASS: lines and diagnostic tail/head.
+    marker_reserve = 140
+    remaining_for_pass_and_ctx = max(
+        0, limit - header_used - fail_used - unchecked_used - marker_reserve
+    )
+    context_reserve = min(640, remaining_for_pass_and_ctx // 3)
+    pass_budget = max(0, remaining_for_pass_and_ctx - context_reserve)
     kept_passes: list[str] = []
     pass_used = 0
     omitted_passes = 0
@@ -2922,13 +3169,15 @@ def _priority_truncate_readonly_output(body: str, limit: int) -> str | None:
     other_lines = [
         line
         for idx, line in enumerate(lines)
-        if idx not in header_indices and idx not in fail_set and idx not in pass_set
+        if idx not in header_indices and idx not in tagged_set
     ]
     base_sections: list[str] = []
     if header_lines:
         base_sections.append("\n".join(header_lines))
     if kept_fails:
         base_sections.append("\n".join(kept_fails))
+    if kept_unchecked:
+        base_sections.append("\n".join(kept_unchecked))
     if kept_passes:
         base_sections.append("\n".join(kept_passes))
     base_text = "\n".join(base_sections)
@@ -2962,21 +3211,27 @@ def _priority_truncate_readonly_output(body: str, limit: int) -> str | None:
         extra_note_parts.append(f"{omitted_other} diagnostic lines omitted")
     if omitted_passes:
         extra_note_parts.append(f"{omitted_passes} PASS lines omitted")
+    if omitted_unchecked:
+        extra_note_parts.append(f"{omitted_unchecked} UNCHECKED lines omitted")
     if omitted_fails:
         extra_note_parts.append(f"{omitted_fails} FAIL lines omitted")
     else:
         extra_note_parts.append(
-            "all FAIL/PASS lines preserved" if not omitted_passes else "all FAIL lines preserved"
+            "all FAIL/UNCHECKED/PASS lines preserved"
+            if (not omitted_passes and not omitted_unchecked)
+            else "all FAIL lines preserved"
         )
     marker = f"[... {'; '.join(extra_note_parts)} ...]"
 
-    # Order: header -> FAIL -> PASS -> marker -> diagnostic context, so FAIL
-    # lines always lead and can never be sliced off by a final length clamp.
+    # Order: header -> FAIL -> UNCHECKED -> PASS -> marker -> diagnostic context,
+    # so FAIL and UNCHECKED lines always lead and can never be sliced off.
     out_parts: list[str] = []
     if header_lines:
         out_parts.append("\n".join(header_lines))
     if kept_fails:
         out_parts.append("\n".join(kept_fails))
+    if kept_unchecked:
+        out_parts.append("\n".join(kept_unchecked))
     if kept_passes:
         out_parts.append("\n".join(kept_passes))
     out_parts.append(marker)
@@ -2988,6 +3243,10 @@ def _priority_truncate_readonly_output(body: str, limit: int) -> str | None:
     if len(result) > limit:
         result = result[:limit]
     return result
+
+
+#: Backward-compatible alias used by read-only verifier paths and unit tests.
+_priority_truncate_readonly_output = _priority_truncate_structured_output
 
 
 def _build_render_result(
@@ -3089,6 +3348,30 @@ def _build_render_result(
             notice.insert(fallback_at, _stopped_sequence_notice(printed_failures))
         return "\n".join(notice + lead)
 
+    def _truncate_eval_body(body_text: str, limit: int) -> tuple[str, dict[str, Any] | None]:
+        """Truncate ``body_text`` preserving FAIL:/UNCHECKED:/PASS: lines on both eval & ro-eval."""
+        if len(body_text) <= limit:
+            return body_text, None
+        priority_text = _priority_truncate_structured_output(body_text, limit)
+        if priority_text is not None:
+            if readonly:
+                return priority_text, {"truncated": True}
+            # On regular eval, still persist the full body to the spill store so
+            # priority truncation remains 100% lossless via ``spill://`` handles.
+            _spilled, spill_details = spill_truncate(body_text, "eval", context, limit)
+            details_out: dict[str, Any] = {**(spill_details or {}), "truncated": True}
+            spill_url = details_out.get("spill_url") or details_out.get("spill")
+            if isinstance(spill_url, str) and spill_url:
+                footer = f"\n[full output: {spill_url}]"
+                trimmed = (
+                    priority_text[: max(0, limit - len(footer))] + footer
+                    if len(priority_text) + len(footer) > limit
+                    else priority_text + footer
+                )
+                return trimmed, details_out
+            return priority_text, details_out
+        return spill_truncate(body_text, "eval", context, limit)
+
     # The result leads so head-biased truncation keeps it: it is the one line
     # the call existed to produce. Compact image captions follow immediately so
     # they also survive head-biased truncation of verbose stdout.
@@ -3098,15 +3381,7 @@ def _build_render_result(
             + image_lines
             + [_bash_output_summary(stdout, stderr)]
         )
-        priority_text = (
-            _priority_truncate_readonly_output(body, ok_output_limit)
-            if readonly and len(body) > ok_output_limit
-            else None
-        )
-        if priority_text is not None:
-            text, spill_details = priority_text, {"truncated": True}
-        else:
-            text, spill_details = spill_truncate(body, "eval", context, ok_output_limit)
+        text, spill_details = _truncate_eval_body(body, ok_output_limit)
         details = spill_details
         if display:
             details = {**(details or {}), "display": display}
@@ -3137,15 +3412,7 @@ def _build_render_result(
             "— preview(s) attached below]"
         )
         body = assemble([banner, error_text, *image_lines, _bash_output_summary(stdout, stderr)])
-        priority_text = (
-            _priority_truncate_readonly_output(body, err_output_limit)
-            if readonly and len(body) > err_output_limit
-            else None
-        )
-        if priority_text is not None:
-            text, spill_details = priority_text, {"truncated": True}
-        else:
-            text, spill_details = spill_truncate(body, "eval", context, err_output_limit)
+        text, spill_details = _truncate_eval_body(body, err_output_limit)
         details = {
             **(spill_details or {}),
             "cell_raised": True,
@@ -3164,15 +3431,7 @@ def _build_render_result(
         )
 
     body = assemble([error_text, *image_lines, _bash_output_summary(stdout, stderr)])
-    priority_text = (
-        _priority_truncate_readonly_output(body, err_output_limit)
-        if readonly and len(body) > err_output_limit
-        else None
-    )
-    if priority_text is not None:
-        text, spill_details = priority_text, {"truncated": True}
-    else:
-        text, spill_details = spill_truncate(body, "eval", context, err_output_limit)
+    text, spill_details = _truncate_eval_body(body, err_output_limit)
     if failure_count:
         spill_details = {**(spill_details or {}), "tool_failures": failure_count}
     return ToolResult(
@@ -3840,12 +4099,11 @@ def build_readonly_eval_tool(
         label="Python (read-only)",
         describe_approval=_describe_eval_approval,
         description=(
-            "Run Python in a persistent read-only workspace kernel. Full read "
-            "access to workspace files; writes are strictly confined to "
-            "RO_SCRATCH_DIR (pre-bound Path, also in "
-            "os.environ['LOCAL_OPERATOR_SCRATCHPAD']). State survives across "
-            "calls. Use show_image(source, caption='', max_edge=...) to render "
-            "up to 4 inline images per call."
+            "Run Python in a persistent read-only kernel. Full workspace reads; "
+            "writes confined to RO_SCRATCH_DIR (pathlib.Path; also in "
+            "os.environ['RO_SCRATCH_DIR'] and LOCAL_OPERATOR_SCRATCHPAD). State "
+            "survives across calls. show_image(source, caption='', max_edge=...) "
+            "renders inline visuals (>=3 auto-tile)."
         ),
         parameters=ReadonlyEvalParams.model_json_schema(),
         approval_tier="read",
@@ -3873,18 +4131,14 @@ def build_eval_tool(
         label="Python",
         describe_approval=_describe_eval_approval,
         description=(
-            "Run Python in a persistent per-session kernel. State (variables, "
-            "imports, functions) survives across calls — build on it instead of "
-            "recomputing. Prefer over bash for computation, data transforms, "
-            "and library checks. Top-level await works; trailing expression is "
-            "returned. display(value) shows user-only output, excluded from your "
-            "context. show_image(source, caption='') returns images (path, bytes, "
-            "PIL, or matplotlib, up to 4/call) directly to your context. In "
-            "foreground calls, tool(name, **arguments) invokes an available tool "
-            "through normal validation/approval and returns its result dict "
-            "(failed calls are also noted in text). Compose reads/filtering "
-            "locally and print only the answer. Background kernels omit tool() "
-            "and show_image()."
+            "Run Python in a persistent per-session kernel (state survives across "
+            "calls; top-level await and trailing expression return supported). "
+            "Prefer over bash for computation, data/XML transforms, and library "
+            "checks. display(value) renders user-only output; show_image(source, "
+            "caption='', max_edge=...) returns inline images (>=3 without max_edge "
+            "auto-tile into one contact sheet); foreground tool(name, **args) "
+            "invokes another tool. Print concise answers. Background kernels omit "
+            "tool() and show_image()."
         ),
         parameters=EvalParams.model_json_schema(),
         approval_tier="exec",

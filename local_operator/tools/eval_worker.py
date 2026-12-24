@@ -179,12 +179,13 @@ STREAM_CHAR_LIMIT = 1_000_000
 DISPLAY_CHAR_LIMIT = 256_000
 TRUNCATED_MARKER = "\n[…worker output truncated before protocol serialization]"
 
-#: Per-cell ``show_image()`` caps. Four images at 3 MiB raw each encode to
-#: 16 MiB base64; keeping the serialized ``images`` JSON under 16 MiB (with a
-#: 32 KiB margin for secret-scrubbing caption expansion) guarantees the total
-#: response stays comfortably inside the parent's 32 MiB ``_PROTOCOL_FRAME_LIMIT``
-#: even alongside worst-case JSON-escaped stdout/stderr/display payloads.
-IMAGE_MAX_COUNT = 4
+#: Per-cell ``show_image()`` caps. Up to 6 images may be queued per cell (3..6
+#: images without explicit ``max_edge`` auto-tile into a single labeled contact
+#: sheet in parent ``eval.py``). Keeping the serialized ``images`` JSON under
+#: 16 MiB (with a 32 KiB margin for secret-scrubbing caption expansion)
+#: guarantees the total response stays comfortably inside the parent's 32 MiB
+#: ``_PROTOCOL_FRAME_LIMIT`` even alongside worst-case JSON-escaped output.
+IMAGE_MAX_COUNT = 6
 IMAGE_MAX_RAW_BYTES = 3 * 1024 * 1024
 IMAGE_SOURCE_MAX_BYTES = 16 * 1024 * 1024
 IMAGE_CAPTION_CHAR_LIMIT = 512
@@ -194,8 +195,8 @@ IMAGE_IPC_BUDGET_BYTES = 16 * 1024 * 1024 - 32 * 1024
 _IMAGE_SHRINK_MAX_PIXELS = 50_000_000
 #: Matches ``local_operator.tools.eval.EVAL_IMAGE_DEFAULT_EDGE`` so worker-side
 #: downscaling when ``max_edge`` is omitted lands directly at the parent's
-#: 896px default cap without a second resize / JPEG generation in ``eval.py``.
-_IMAGE_SHRINK_DEFAULT_EDGE = 896
+#: 768px default cap without a second resize / JPEG generation in ``eval.py``.
+_IMAGE_SHRINK_DEFAULT_EDGE = 768
 #: Matches ``local_operator.tools.eval.EVAL_IMAGE_TALL_DOC_EDGE`` for tall
 #: portrait document pages (height > width and height >= 1300) when ``max_edge``
 #: is omitted.
@@ -1209,12 +1210,14 @@ def _shrink_image_for_ipc(
     return shrunk
 
 
-def _capture_image_bytes(source: Any) -> bytes:
+def _capture_image_bytes(source: Any, *, target_max_edge: int | None = None) -> bytes:
     """Capture raw image bytes from ``source`` immediately at call time.
 
     Reading files, snapshotting buffers, and encoding PIL/matplotlib objects
     inside ``show_image()`` ensures temporary files deleted or objects mutated
-    before cell exit still deliver intact images to the parent.
+    before cell exit still deliver intact images to the parent. For duck-typed
+    ``PIL.Image.Image`` inputs, pre-shrinks oversized canvases before PNG
+    encoding so high-DPI renders never trip ``IMAGE_SOURCE_MAX_BYTES`` (16 MiB).
     """
     if isinstance(source, (str, os.PathLike)):
         path = os.fspath(source)
@@ -1269,19 +1272,74 @@ def _capture_image_bytes(source: Any) -> bytes:
     # Duck-typed PIL.Image.Image — checked without eagerly importing PIL.
     save = getattr(source, "save", None)
     if callable(save) and hasattr(source, "size"):
+        work = source
+        size = getattr(source, "size", None)
+        if (
+            isinstance(size, tuple)
+            and len(size) == 2
+            and isinstance(size[0], int)
+            and isinstance(size[1], int)
+        ):
+            w, h = size
+            if w <= 0 or h <= 0:
+                raise ValueError(f"show_image: invalid image dimensions {w}x{h}")
+            if w * h > _IMAGE_SHRINK_MAX_PIXELS:
+                raise ValueError(
+                    f"show_image: image pixel count {w * h:,} exceeds limit "
+                    f"{_IMAGE_SHRINK_MAX_PIXELS:,}"
+                )
+            pre_edge = (
+                min(target_max_edge, _IMAGE_SHRINK_MAX_EDGE)
+                if (
+                    isinstance(target_max_edge, int)
+                    and not isinstance(target_max_edge, bool)
+                    and target_max_edge > 0
+                )
+                else _IMAGE_SHRINK_MAX_EDGE
+            )
+            if max(w, h) > pre_edge:
+                copy_fn = getattr(source, "copy", None)
+                if callable(copy_fn):
+                    copied = copy_fn()
+                    thumb_fn = getattr(copied, "thumbnail", None)
+                    if callable(thumb_fn):
+                        thumb_fn((pre_edge, pre_edge))
+                        work = copied
+        work_save = getattr(work, "save", save)
         buf = io.BytesIO()
         try:
-            save(buf, format="PNG")
+            work_save(buf, format="PNG")
         except (OSError, ValueError):
-            convert = getattr(source, "convert", None)
+            convert = getattr(work, "convert", None)
             if not callable(convert):
                 raise
             buf = io.BytesIO()
             converted: Any = convert("RGB")
             converted.save(buf, format="PNG")
+            work = converted
         raw = buf.getvalue()
         if not raw:
             raise ValueError("show_image: image save() produced empty output")
+        if len(raw) > IMAGE_SOURCE_MAX_BYTES:
+            mode = str(getattr(work, "mode", "") or "")
+            info = getattr(work, "info", None)
+            has_alpha = mode in ("RGBA", "LA", "PA", "RGBa") or (
+                mode == "P" and isinstance(info, dict) and "transparency" in info
+            )
+            if not has_alpha:
+                jpeg_work: Any = work
+                if mode not in ("L", "RGB"):
+                    convert = getattr(work, "convert", None)
+                    if callable(convert):
+                        jpeg_work = convert("RGB")
+                jbuf = io.BytesIO()
+                try:
+                    jpeg_work.save(jbuf, format="JPEG", quality=88, optimize=True)
+                    jraw = jbuf.getvalue()
+                    if jraw:
+                        raw = jraw
+                except (OSError, ValueError):
+                    pass
         if len(raw) > IMAGE_SOURCE_MAX_BYTES:
             raise ValueError(
                 f"show_image: encoded image too large ({len(raw):,} bytes; "
@@ -1354,7 +1412,7 @@ def _make_show_image(
                 "in a follow-up call."
             )
 
-        raw = _capture_image_bytes(source)
+        raw = _capture_image_bytes(source, target_max_edge=max_edge or clamped_default_edge)
         # Keep effective_max_edge as the caller's explicit max_edge (None unless
         # specified) so parent eval.py applies its tall-portrait 1280px default
         # (EVAL_IMAGE_TALL_DOC_EDGE) when default_image_max_edge=1024; pass
@@ -4050,6 +4108,21 @@ def _make_readonly_audit_hook(
                     _deny("read-only eval: git --ext-diff is not permitted without kernel sandbox")
         if sub in _RO_GIT_PURE_READ_SUBCOMMANDS:
             return
+        if sub == "ls-remote":
+            # Read-only remote ref listing is allowed ONLY when kernel write
+            # confinement is active and no remote-command execution flags are
+            # supplied (--upload-pack / --exec / -u).
+            if not kernel_enforced:
+                _deny("read-only eval: git ls-remote requires kernel sandbox enforcement")
+            for arg in rest:
+                if arg in ("--upload-pack", "--exec", "-u") or arg.startswith(
+                    ("--upload-pack=", "--exec=", "-u")
+                ):
+                    _deny(
+                        "read-only eval: git ls-remote --upload-pack/--exec is not permitted",
+                        arg,
+                    )
+            return
         if sub == "branch":
             forbidden = {
                 "-d",
@@ -5536,7 +5609,6 @@ _RO_RASTER_EXTS: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".webp", "
 _RO_OFFICE_EXTS: frozenset[str] = frozenset(
     {".pptx", ".ppt", ".odp", ".docx", ".doc", ".odt", ".xlsx", ".xls", ".ods"}
 )
-_RO_PAGE_INDEX_RE = re.compile(r"(\d+)$")
 
 
 def _make_ro_render_pages(ro_root: pathlib.Path) -> Callable[..., list[pathlib.Path]]:
@@ -5620,34 +5692,57 @@ def _make_ro_render_pages(ro_root: pathlib.Path) -> Callable[..., list[pathlib.P
             lo_cache = ro_root / "cache"
             lo_data = ro_root / "data"
             lo_tmp = ro_root / "tmp"
-            for d in (lo_home, lo_profile, lo_config, lo_cache, lo_data, lo_tmp):
+            lo_rt = ro_root / "rt"
+            for d in (lo_home, lo_profile, lo_config, lo_cache, lo_data, lo_tmp, lo_rt):
                 d.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(lo_rt, 0o700)
+            except OSError:
+                pass
             copied_src = out_dir / src.name
             shutil.copy2(src, copied_src)
             lo_env = dict(os.environ)
+            # Strip GUI/D-Bus vars so GLib/GTK/dconf inside LibreOffice never
+            # attempts to reach /run/user/<uid>/dconf/user or X11 under Landlock.
+            for _strip_key in (
+                "DISPLAY",
+                "WAYLAND_DISPLAY",
+                "XAUTHORITY",
+                "DBUS_SESSION_BUS_ADDRESS",
+            ):
+                lo_env.pop(_strip_key, None)
             lo_env.update(
                 {
                     "HOME": str(lo_home),
                     "XDG_CONFIG_HOME": str(lo_config),
                     "XDG_CACHE_HOME": str(lo_cache),
                     "XDG_DATA_HOME": str(lo_data),
+                    "XDG_RUNTIME_DIR": str(lo_rt),
                     "TMPDIR": str(lo_tmp),
+                    "TMP": str(lo_tmp),
+                    "TEMP": str(lo_tmp),
+                    "GSETTINGS_BACKEND": "memory",
+                    "OOO_DISABLE_RECOVERY": "1",
+                    "LIBREOFFICE_NO_SPLASH": "1",
                     "SAL_USE_VCLPLUGIN": "svp",
                 }
             )
+            lo_args = [
+                "--headless",
+                "--nologo",
+                "--nodefault",
+                "--nofirststartwizard",
+                "--norestore",
+                "--nolockcheck",
+                f"-env:UserInstallation={lo_profile.as_uri()}",
+                "--convert-to",
+                "pdf",
+                "--outdir",
+                str(out_dir),
+                str(copied_src),
+            ]
             proc = subprocess.run(
-                [
-                    soffice_bin,
-                    "--headless",
-                    "--norestore",
-                    "--nofirststartwizard",
-                    f"-env:UserInstallation={lo_profile.as_uri()}",
-                    "--convert-to",
-                    "pdf",
-                    "--outdir",
-                    str(out_dir),
-                    str(copied_src),
-                ],
+                [soffice_bin, *lo_args],
                 env=lo_env,
                 capture_output=True,
                 text=True,
@@ -5660,6 +5755,37 @@ def _make_ro_render_pages(ro_root: pathlib.Path) -> Callable[..., list[pathlib.P
                 if expected_pdf.is_file() and expected_pdf.stat().st_size > 0
                 else sorted(p for p in out_dir.glob("*.pdf") if p.stat().st_size > 0)
             )
+            if proc.returncode != 0 or not pdfs:
+                # Direct soffice.bin fallback bypasses the oosplash wrapper if a
+                # distro launcher touches hardcoded paths outside RO_SCRATCH_DIR.
+                soffice_real = pathlib.Path(os.path.realpath(soffice_bin))
+                fallback_candidates = [
+                    soffice_real.parent / "soffice.bin",
+                    pathlib.Path("/usr/lib/libreoffice/program/soffice.bin"),
+                ]
+                fallback_bin: pathlib.Path | None = None
+                for cand in fallback_candidates:
+                    if (
+                        cand.is_file()
+                        and os.access(cand, os.X_OK)
+                        and pathlib.Path(os.path.realpath(str(cand))) != soffice_real
+                    ):
+                        fallback_bin = cand
+                        break
+                if fallback_bin is not None:
+                    proc = subprocess.run(
+                        [str(fallback_bin), *lo_args],
+                        env=lo_env,
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                        check=False,
+                    )
+                    pdfs = (
+                        [expected_pdf]
+                        if expected_pdf.is_file() and expected_pdf.stat().st_size > 0
+                        else sorted(p for p in out_dir.glob("*.pdf") if p.stat().st_size > 0)
+                    )
             if proc.returncode != 0 or not pdfs:
                 detail = (proc.stderr or proc.stdout or "").strip()[:400]
                 raise RuntimeError(

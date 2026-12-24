@@ -132,11 +132,10 @@ SUBAGENT_LONG_CALL_1H_THRESHOLD_S = 240.0
 AUTOMATION_LONG_GAP_1H_THRESHOLD_S = SUBAGENT_LONG_CALL_1H_THRESHOLD_S
 
 #: Minimum prompt context size at which an automation long-gap cache miss
-#: justifies latching the 1h TTL for subsequent turns. Early turns below this
-#: threshold (for instance ``< 40k`` contexts where 5m keep-alive is skipped)
-#: stay on 5m anyway on API-key billing and must not permanently poison the
-#: session once context later crosses 150k.
-AUTOMATION_LONG_GAP_MIN_CONTEXT_TOKENS = 150_000
+#: justifies latching the 1h TTL for subsequent turns. Lowered to 40k tokens so
+#: mid-size autonomous runs with >240s tool gaps (e.g. long builds/renders)
+#: upgrade subsequent turns to 1h instead of paying repeated 5m TTL wipes.
+AUTOMATION_LONG_GAP_MIN_CONTEXT_TOKENS = 40_000
 
 #: Consecutive continuous (``< AUTOMATION_LONG_GAP_1H_THRESHOLD_S``) turns
 #: observing warm cache hits (``cache_read_tokens > 0`` and ``>= 50%`` warm

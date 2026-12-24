@@ -799,10 +799,10 @@ class TestPillar4KickoffAndSystemMdGuard:
         )
         prompt = build_kickoff_prompt(cfg)
         bullets = [line for line in prompt.splitlines() if line.startswith("- **")]
-        assert len(bullets) == 5
-        assert "Before ANY irreversible submit" in bullets[3]
-        assert "character-for-character" in bullets[3]
-        assert sum(len(b.split()) for b in bullets) <= 480
+        assert len(bullets) == 3
+        assert "Before checkout/booking/send/push" in bullets[2]
+        assert "verify codes/IDs via zoom crop" in bullets[2]
+        assert sum(len(b.split()) for b in bullets) <= 320
 
         no_ws = render_template(
             "system.md",

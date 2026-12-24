@@ -169,7 +169,6 @@ from local_operator.i18n.keys import wire_sessions_files as _wsf
 from local_operator.i18n.keys import wire_sessions_remote_stop as _wrs
 from local_operator.i18n.text import tr
 from local_operator.imaging import (
-    IMAGE_INGEST_MAX_EDGE,
     IMAGE_JPEG_QUALITY,
     IMAGE_MAX_BYTES,
     IMAGE_MAX_PIXELS,
@@ -331,15 +330,27 @@ EXEC_OUTPUT_LIMIT_CHARS = 4 * 1024
 BASH_OUTPUT_LIMIT_CHARS = EXEC_OUTPUT_LIMIT_CHARS
 
 #: Inline output budget for the Python ``eval`` tool on successful execution
-#: (10 KiB). Decoupled from ``EXEC_OUTPUT_LIMIT_CHARS`` (4 KiB) to avoid
-#: costly ``read spill://`` follow-up turns on structured Python audit outputs
-#: while staying 100% lossless via ``spill://`` handles (``read`` keeps 8 KiB /
-#: 16 KiB ranged; ``bash`` keeps 4 KiB).
-EVAL_OUTPUT_LIMIT_CHARS = 10 * 1024
+#: (4 KiB, aligned with ``EXEC_OUTPUT_LIMIT_CHARS``). Structured ``FAIL:`` /
+#: ``UNCHECKED:`` / ``PASS:`` outputs are priority-preserved inside ``eval.py``
+#: while full stdout stays 100% lossless via ``spill://`` handles.
+EVAL_OUTPUT_LIMIT_CHARS = 4 * 1024
 
 #: Inline output budget for ``eval`` error/traceback results (6 KiB) so Python
 #: stack traces and assertion diffs remain generous without cutting mid-trace.
 EVAL_ERROR_OUTPUT_LIMIT_CHARS = 6 * 1024
+
+#: Non-killing foreground ``bash`` soft-detach threshold (seconds) for
+#: wall-capped sessions on <=300s (5m) Anthropic cache TTL where ``jobs`` is
+#: absent. Detaching at 220s keeps the 5m cache warm while letting long renders
+#: and builds complete undisturbed (100% no-op when uncapped / ``#5622``).
+BASH_5M_TTL_SOFT_DETACH_SECONDS = 220.0
+#: Minimum session context tokens before 5m-TTL foreground soft-detach engages.
+BASH_5M_TTL_SOFT_DETACH_MIN_CONTEXT_TOKENS = 25_000
+#: Maximum bytes written into one soft-detached foreground log file (2 MiB).
+BASH_5M_TTL_SOFT_DETACH_LOG_MAX_BYTES = 2 * 1024 * 1024
+#: Strong references to active 5m-TTL soft-detach watcher tasks so Python's GC
+#: never drops a live pipe-draining watcher prematurely.
+_SOFT_DETACHED_WATCHERS: set[asyncio.Task[Any]] = set()
 
 #: Maximum number of matches returned by grep.
 GREP_MATCH_LIMIT = 200
@@ -496,7 +507,7 @@ READ_IMAGE_LIMIT_BYTES = 16 * 1024 * 1024
 #: for both. Re-exported under the historical names because they are part of
 #: this module's tested surface.
 READ_IMAGE_MAX_PIXELS = IMAGE_MAX_PIXELS
-READ_IMAGE_MAX_EDGE = IMAGE_INGEST_MAX_EDGE
+READ_IMAGE_MAX_EDGE = 768
 READ_IMAGE_MAX_BYTES = IMAGE_MAX_BYTES
 READ_IMAGE_JPEG_QUALITY = IMAGE_JPEG_QUALITY
 #: Maximum lines read renders; larger files show the head plus a footer
@@ -509,31 +520,10 @@ READ_LINE_CAP = 2000
 #: spill handle, because spilling a copy of a file that is already on disk
 #: would double the bytes for nothing.
 READ_OUTPUT_LIMIT_CHARS = TOOL_OUTPUT_LIMIT_CHARS
-#: Char budget for a ``read`` WITH an explicit ``range``. An explicit range is
-#: an explicit request: the model already narrowed to the span it wants, so
-#: clipping that span at 8 KiB only buys a paging call (on the long-coding
-#: bench, 5/5 truncated file reads were paged on within 3 calls). Measured over
-#: the fixture repos' non-test sources rendered with line numbers: 21/49 exceed
-#: 8 KiB (p50 5.3k, p90 24.6k, max 188k), so doubling the budget returns most
-#: requested spans whole while still bounding a ``range="1-"``.
-#:
-#: DELIBERATELY 16 KiB, not 32, for two reasons that both bind:
-#:
-#: * It must fit ``harness.replay_bound.READ_REPLAY_BOUND_CHARS`` (16 KiB +
-#:   1 KiB footer room). That bound middle-elides every ``read`` result on
-#:   EVERY request, the current turn included, so a 32 KiB span arrived cut in
-#:   the middle with the clamp footer pointing past the gap (PR #4566 round 1,
-#:   M1/Q1). A unit test pins this budget plus footer under that bound.
-#: * A delivered result is re-sent on every later turn until compaction, and a
-#:   ``range`` rides in the result's details, so reads of different spans of
-#:   one file are never superseded. On a long session a 32 KiB span re-sent
-#:   per turn (~8k tokens) costs far more than the one ~2k-token paging call it
-#:   saves; 16 KiB halves that standing cost and still removes the common page.
-#:
-#: Whole-file reads keep :data:`READ_OUTPUT_LIMIT_CHARS` (and ``.py`` its
-#: structural summary); bash keeps its 8 KiB clamp, whose log-tail rationale is
-#: unchanged.
-READ_RANGE_OUTPUT_LIMIT_CHARS = 16 * 1024
+#: Char budget for a ``read`` WITH an explicit ``range`` (8 KiB). Halves
+#: standing per-turn replay bloat from multi-page dump pagination while fitting
+#: comfortably inside ``READ_REPLAY_BOUND_CHARS``.
+READ_RANGE_OUTPUT_LIMIT_CHARS = 8 * 1024
 
 #: Char budget for an internal-URL read (``skill://``, ``guide://``, ``mcp://``)
 #: before it is shaped into a map. DELIBERATELY 16 KiB rather than
@@ -4077,31 +4067,23 @@ class BashParams(BaseModel):
     # subagent. The bash-syntax claim is model-actionable (it tells the model
     # which dialect to write); the /bin/sh fallback is not — the model cannot
     # detect or change which host it runs on.
-    command: str = Field(
-        description=(
-            "Bash command to run (via `bash -c`; bash syntax such as <(...), "
-            "arrays and [[ ]] works)."
-        )
-    )
+    command: str = Field(description="Bash command to run (`bash -c`; bash syntax supported).")
     timeout: float = Field(
         default=BASH_DEFAULT_TIMEOUT_SECONDS,
         gt=0,
         le=BASH_MAX_TIMEOUT_SECONDS,
-        description="Max seconds before the command is killed.",
+        description="Max seconds before kill.",
     )
     background: bool = Field(
         default=False,
-        description=(
-            "Long work: return a job id now. jobs(op='peek') reads output; "
-            "jobs(op='cancel') stops it. Timeout applies."
-        ),
+        description="Run detached and return job id (use jobs(op='peek'|'cancel')).",
     )
     scoped: bool = Field(
         default=False,
         strict=True,
         description=(
-            "QA (macOS/Linux, background=true): hold group past shell exit until timeout or "
-            "jobs(op='cancel', job_id=<full id>). No setsid/set -m."
+            "QA (macOS/Linux, background=true): keep group alive past exit until "
+            "timeout or jobs(op='cancel', job_id=<full id>). No setsid/set -m."
         ),
     )
     # Terse on purpose, like every field here: the schema rides every request.
@@ -4111,9 +4093,8 @@ class BashParams(BaseModel):
     memory_mb: float | None = Field(
         default=None,
         description=(
-            "Process-group RAM ceiling in MB. Omit for configured budget; "
-            "0 disables this call's limit. Positive overrides the budget only when "
-            "bash.memory.enabled=true. Exceeding the limit kills the group."
+            "Process-group RAM cap (MB). Omit=default; 0=off; positive applies "
+            "when bash.memory.enabled=true. Kills group on breach."
         ),
     )
     # Highlights pin (``supplements.pins``): files to show under the final answer. Read by
@@ -7159,12 +7140,15 @@ async def _execute_bash(
     # exists on the steering-detach path: the command is already running when
     # the interrupt arrives, and re-creating the readers at that point would
     # race the drain and lose whatever is in flight.
-    live_job: dict[str, Any] = {"id": None, "jobs": None}
+    live_job: dict[str, Any] = {"id": None, "jobs": None, "log_writer": None}
     if _queued is not None and _queued.jobs is not None:
         live_job.update(id=_queued.job_id, jobs=_queued.jobs)
 
     def _mirror(chunk: bytes) -> None:
-        """Publish a freshly-read chunk to the job's peekable tail."""
+        """Publish a freshly-read chunk to the job's peekable tail or soft-detach log."""
+        log_writer = live_job.get("log_writer")
+        if log_writer is not None:
+            log_writer.write(_redact_tool_text(chunk.decode("utf-8", errors="replace"), context))
         job_id = live_job["id"]
         manager = live_job["jobs"]
         if job_id is None or manager is None:
@@ -7974,7 +7958,159 @@ async def _execute_bash(
             "its result auto-delivers when it finishes.",
         )
 
+    class _BoundedDetachLogWriter:
+        """Bounded file writer for non-killing 5m-TTL foreground soft-detach."""
+
+        def __init__(self, log_path: Path, max_bytes: int) -> None:
+            self._path = log_path
+            self._max_bytes = max_bytes
+            self._written = 0
+            self._truncated = False
+            self._fh: Any = open(log_path, "w", encoding="utf-8", errors="replace")
+
+        def write(self, text: str) -> None:
+            if self._fh is None or not text:
+                return
+            encoded_len = len(text.encode("utf-8", errors="replace"))
+            if self._written >= self._max_bytes:
+                if not self._truncated:
+                    self._truncated = True
+                    with contextlib.suppress(OSError):
+                        self._fh.write("\n[... soft-detached log truncated at 2 MiB ...]\n")
+                        self._fh.flush()
+                return
+            remaining = self._max_bytes - self._written
+            chunk = text if encoded_len <= remaining else text[:remaining]
+            with contextlib.suppress(OSError):
+                self._fh.write(chunk)
+                self._fh.flush()
+            self._written += min(encoded_len, remaining)
+
+        def close(self) -> None:
+            fh = self._fh
+            self._fh = None
+            if fh is not None:
+                with contextlib.suppress(OSError):
+                    fh.close()
+
+    def _resolve_cache_ttl_soft_detach_s() -> float | None:
+        """Return active 5m-TTL foreground soft-detach seconds, or None.
+
+        Strictly gated on ``rem_wall_fn is not None`` (wall-capped session) and
+        ``not allow_bg`` (sessions without ``jobs`` tool), so uncapped
+        interactive sessions (#5622) and standard jobs-enabled sessions are a
+        100% no-op.
+        """
+        if rem_wall_fn is None or allow_bg or context is None:
+            return None
+        if getattr(context, "monitor_check", False):
+            return None
+        provider = getattr(context, "cache_ttl_fg_soft_detach_provider", None)
+        raw_val: Any = None
+        if callable(provider):
+            try:
+                raw_val = provider()
+            except Exception:  # noqa: BLE001 — fail open
+                raw_val = None
+        else:
+            raw_val = getattr(context, "cache_ttl_fg_soft_detach_s", None)
+        if (
+            isinstance(raw_val, (int, float))
+            and not isinstance(raw_val, bool)
+            and math.isfinite(raw_val)
+            and float(raw_val) > 0.0
+        ):
+            return float(raw_val)
+        return None
+
+    def _soft_detach_for_cache_ttl(detach_s: float) -> ToolResult:
+        """Detach a long foreground command WITHOUT killing it to protect 5m cache TTL."""
+        pad_dir_raw = getattr(context, "scratchpad_dir", None) if context is not None else None
+        if isinstance(pad_dir_raw, str) and pad_dir_raw.strip():
+            log_dir = Path(pad_dir_raw)
+        else:
+            log_dir = Path(tempfile.gettempdir())
+        with contextlib.suppress(OSError):
+            log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = log_dir / f"fg_detached_{process.pid}.log"
+        writer: _BoundedDetachLogWriter | None = None
+        try:
+            writer = _BoundedDetachLogWriter(log_path, BASH_5M_TTL_SOFT_DETACH_LOG_MAX_BYTES)
+            initial_partial = _bash_partial_summary(stdout_chunks, stderr_chunks)
+            if initial_partial and initial_partial != "(no output)":
+                writer.write(_redact_tool_text(initial_partial, context) + "\n")
+            live_job["log_writer"] = writer
+        except OSError:
+            writer = None
+
+        async def _watch_soft_detached() -> None:
+            try:
+                rem_budget = max(1.0, deadline - loop.time())
+                watch_set: list[asyncio.Task[object]] = [wait_task]
+                if abort_waiter is not None and not abort_waiter.done():
+                    watch_set.append(abort_waiter)
+                done_w, _pend_w = await asyncio.wait(
+                    watch_set,
+                    timeout=rem_budget,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if wait_task not in done_w:
+                    _kill()
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(
+                        asyncio.gather(*stream_tasks, return_exceptions=True),
+                        timeout=0.5,
+                    )
+                for st_task in stream_tasks:
+                    if not st_task.done():
+                        st_task.cancel()
+                        with contextlib.suppress(BaseException):
+                            await st_task
+                if not wait_task.done():
+                    with contextlib.suppress(BaseException):
+                        await asyncio.wait_for(wait_task, timeout=1.0)
+            except asyncio.CancelledError:
+                _kill()
+                for st_task in stream_tasks:
+                    if not st_task.done():
+                        st_task.cancel()
+                raise
+            finally:
+                live_job["log_writer"] = None
+                if writer is not None:
+                    writer.close()
+                _reap_synchronously()
+
+        watcher = asyncio.create_task(_watch_soft_detached())
+        _SOFT_DETACHED_WATCHERS.add(watcher)
+        watcher.add_done_callback(_SOFT_DETACHED_WATCHERS.discard)
+        reg_cb = (
+            getattr(context, "register_soft_detached_pid", None) if context is not None else None
+        )
+        if callable(reg_cb):
+            with contextlib.suppress(Exception):
+                reg_cb(process.pid, watcher)
+
+        msg = (  # i18n: ignore model-facing tool result
+            f"[Still running after {detach_s:g}s — detached (NOT killed) to preserve "
+            f"5m prompt cache: pid={process.pid}, log={log_path}. Check progress with "
+            f"'ps -p {process.pid} && tail -n 30 {log_path}' or "
+            f"'sleep 120 && ps -p {process.pid}'.]"
+        )
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            tool_name="bash",
+            content=[TextContent(text=msg)],
+            details={
+                "soft_detached": True,
+                "pid": process.pid,
+                "log_path": str(log_path),
+            },
+            is_error=False,
+        )
+
     auto_bg_s = _auto_background_seconds() if allow_bg else 0.0
+    cache_ttl_soft_detach_s = _resolve_cache_ttl_soft_detach_s()
     started = query_started
     try:
         while True:
@@ -8047,6 +8183,12 @@ async def _execute_bash(
                     "or arm wakes; use jobs(op='peek') only if needed.",
                     detached_timeout=detached_timeout,
                 )
+            if (
+                cache_ttl_soft_detach_s is not None
+                and effective_fg_timeout > cache_ttl_soft_detach_s
+                and (loop.time() - started) >= cache_ttl_soft_detach_s
+            ):
+                return _soft_detach_for_cache_ttl(cache_ttl_soft_detach_s)
             if loop.time() >= next_update:
                 _emit_update()
                 next_update = loop.time() + 0.5
@@ -8818,29 +8960,20 @@ class ReadParams(BaseModel):
 
     path: str = Field(
         description=(
-            "File path (absolute or relative to the working directory), or an "
-            "internal URL: skill://<name> (its reference files via "
-            "skill://<name>/<relpath>, listed at the end of the skill body — "
-            "never via a raw filesystem path), spill://<id> to expand an "
-            "output that was truncated (append '?q=<regex>' to search inside "
-            "it instead of paging through it)."
+            "File path (absolute/relative) or internal URL: skill://<name>[/<relpath>], "
+            "guide://<name>, scratchpad://<name>, tool://<name>, or spill://<id>[?q=<regex>]."
         )
     )
     range: str | None = Field(
         default=None,
         description=(
-            "Optional 1-based inclusive line range 'start-end' (e.g. '10-40') "
-            "or 'start[-]' to the end. Applies to files and to "
-            "spill:// handles; on a spill search ('?q=') it selects which "
-            "MATCHES to return, not which lines. Ignored for other internal URLs."
+            "Optional 1-based line range 'start-end' or 'start[-]' (files and "
+            "spill://; on spill '?q=' selects matches)."
         ),
     )
     raw: bool = Field(
         default=False,
-        description=(
-            "Return the verbatim text even where a structural summary is the "
-            "default (Python files read without a range)."
-        ),
+        description="Return verbatim text instead of a Python structural summary.",
     )
     visual: bool = Field(
         default=False,
@@ -12826,6 +12959,18 @@ async def _read_path(
                     display=display_path,
                     limit=READ_RANGE_OUTPUT_LIMIT_CHARS,
                 )
+            if context is not None:
+                ranged_counts = getattr(context, "ranged_read_counts", None)
+                if isinstance(ranged_counts, dict):
+                    canon_key = str(path)
+                    count = int(ranged_counts.get(canon_key, 0)) + 1
+                    ranged_counts[canon_key] = count
+                    if count >= 3 and count % 3 == 0:
+                        rendered = (  # i18n: ignore model-facing tool result
+                            f"{rendered}\n"
+                            "[Tip: 3+ sequential ranged reads on this file — use grep or "
+                            "eval to extract specific sections instead of paging the full dump.]"
+                        )
             return _text(
                 tool_call_id,
                 "read",
@@ -12988,11 +13133,9 @@ def build_read_tool() -> AgentTool:
         label="Read",
         description=(
             "Read a file, line range, or internal URL (skill://, guide://, mcp://, "
-            "scratchpad://, tool://). "
-            "Images return viewable; PDF/Office/video/ICS extract text "
-            "(visual=true renders images). "
-            "Python files read whole return a structural summary; use a "
-            "range or raw=true for exact text."
+            "scratchpad://, tool://). Images viewable; PDF/Office/video/ICS extract "
+            "text (visual=true renders images). Whole .py returns summary (range/raw=true "
+            "for verbatim)."
         ),
         parameters=ReadParams.model_json_schema(),
         approval_tier="read",
@@ -13015,15 +13158,11 @@ class EditHunk(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    old_text: str = Field(
-        description="Text to find (exact match tried first, then whitespace-tolerant)."
-    )
-    new_text: str = Field(
-        description="Replacement text (re-indented to the file's level on the tolerant path)."
-    )
+    old_text: str = Field(description="Text to find (exact, then whitespace-tolerant).")
+    new_text: str = Field(description="Replacement text.")
     replace_all: bool = Field(
         default=False,
-        description="Replace every occurrence of this hunk instead of requiring exactly one.",
+        description="Replace every match instead of requiring one.",
     )
 
 
@@ -13033,20 +13172,20 @@ class EditParams(BaseModel):
     path: str = Field(description="File to edit.")
     edits: list[EditHunk] = Field(
         default_factory=list,
-        description="Ordered hunks; prefer for several changes to one file (one call).",
+        description="Ordered hunks for multi-change edits in one call.",
     )
     old_text: str | None = Field(
         default=None,
-        description="Single-edit form: exact text to find. Mutually exclusive with 'edits'.",
+        description="Single-edit text to find (exclusive with 'edits').",
     )
-    new_text: str | None = Field(default=None, description="Single-edit form: replacement text.")
+    new_text: str | None = Field(default=None, description="Single-edit replacement.")
     replace_all: bool = Field(
         default=False,
-        description="Single-edit form: replace every occurrence instead of requiring exactly one.",
+        description="Single-edit replace every match.",
     )
     anchor_line: int | None = Field(
         default=None,
-        description="Optional 1-based line to disambiguate repeated matches; its window wins.",
+        description="Optional 1-based line to disambiguate repeats.",
     )
 
     @model_validator(mode="after")
@@ -14365,12 +14504,9 @@ def build_edit_tool() -> AgentTool:
         label="Edit",
         describe_approval=_describe_path_approval("edit"),
         description=(
-            "Apply ordered SEARCH/REPLACE hunks to a file ('edits' list for "
-            "several changes in one call; exact match first, then "
-            "whitespace-tolerant; anchor_line disambiguates repeats). A hunk "
-            "that does not match writes nothing and the error names the "
-            "closest file lines — re-read those before retrying. Your own "
-            "scratch files belong in scratchpad://<name>."
+            "Apply ordered SEARCH/REPLACE hunks ('edits' list for multiple edits; "
+            "exact then whitespace-tolerant; anchor_line disambiguates). Unmatched "
+            "hunks write nothing and show closest lines. Scratch: scratchpad://<name>."
         ),
         parameters=EditParams.model_json_schema(),
         approval_tier="write",
@@ -15587,8 +15723,7 @@ def build_write_tool() -> AgentTool:
         label="Write",
         describe_approval=_describe_path_approval("write"),
         description=(
-            "Create or overwrite a file (parents are created automatically). "
-            "Your own scratch files belong in scratchpad://<name>."
+            "Create or overwrite a file (auto-creates parents). " "Scratch: scratchpad://<name>."
         ),
         parameters=WriteParams.model_json_schema(),
         approval_tier="write",
@@ -16847,10 +16982,7 @@ def build_glob_tool() -> AgentTool:
     return AgentTool(
         name="glob",
         label="Glob",
-        description=(
-            "Find files and directories by glob pattern ('**' supported); "
-            "gitignore-declared paths are excluded unless the pattern names them."
-        ),
+        description="Find files/dirs by glob ('**' supported; respects gitignore).",
         parameters=GlobParams.model_json_schema(),
         approval_tier="read",
         # Read-only listing; parallel globs are the common batch shape.
@@ -17916,9 +18048,8 @@ def build_grep_tool() -> AgentTool:
         name="grep",
         label="Grep",
         description=(
-            "Regex search across files ('path:line:text' matches; context_lines "
-            "adds surrounding lines, skip paginates; gitignore respected, "
-            "ripgrep-fast when installed)."
+            "Regex search across files ('path:line:text'; context_lines/skip paginate; "
+            "gitignore respected)."
         ),
         parameters=GrepParams.model_json_schema(),
         approval_tier="read",

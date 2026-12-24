@@ -174,11 +174,11 @@ async def test_show_image_accepts_bytes_bytearray_and_memoryview(context: ToolCo
         "import base64\n"
         f"raw = base64.b64decode({b64!r})\n"
         "ba = bytearray(raw)\n"
-        "show_image(raw, 'from bytes')\n"
-        "show_image(ba, 'from bytearray')\n"
+        "show_image(raw, 'from bytes', max_edge=512)\n"
+        "show_image(ba, 'from bytearray', max_edge=512)\n"
         "# Mutate bytearray after show_image — captured snapshot must stay intact.\n"
         "ba[:] = b'\\x00' * len(ba)\n"
-        "show_image(memoryview(raw), 'from memoryview')\n"
+        "show_image(memoryview(raw), 'from memoryview', max_edge=512)\n"
     )
     result = await _call(context, code)
     assert result.is_error is False, result.text
@@ -343,17 +343,20 @@ async def test_four_image_cap_returns_clear_message_without_failing_cell(
     code = (
         "import base64\n"
         f"raw = base64.b64decode({b64!r})\n"
-        "msgs = [show_image(raw, f'img {i}') for i in range(1, 6)]\n"
+        "msgs = [show_image(raw, f'img {i}') for i in range(1, 8)]\n"
         "msgs[-1]\n"
     )
     result = await _call(context, code)
     assert result.is_error is False, result.text
 
+    # 6 queued images without explicit max_edge auto-tile into 1 labeled contact sheet;
+    # 7th hits the 6-image sink limit cleanly without failing the cell.
     images = _image_blocks(result)
-    assert len(images) == 4
-    assert "Image limit reached (4 images per eval call)" in result.text
-    assert "[image 4: img 4 (" in result.text
-    assert "[image 5" not in result.text
+    assert len(images) == 1
+    assert "Image limit reached (6 images per eval call)" in result.text
+    assert "contact sheet: 6 images tiled" in result.text
+    assert "img 6" in result.text
+    assert "img 7" not in result.text
 
     # Next cell starts with a fresh sink — no images leak across calls.
     next_result = await _call(context, "1 + 1")
@@ -577,7 +580,9 @@ async def test_show_image_caption_scrubs_multiline_and_boundary_straddling_secre
     )
     result = await _call(ctx, code)
     assert result.is_error is False, result.text
-    assert len(_image_blocks(result)) == 3
+    # 3 queued images without explicit max_edge auto-tile into 1 contact sheet,
+    # with all captions scrubbed prior to tiling/summary emission.
+    assert len(_image_blocks(result)) == 1
 
     for leaked_fragment in (
         "MULTI_LINE_BEGIN",
@@ -591,8 +596,8 @@ async def test_show_image_caption_scrubs_multiline_and_boundary_straddling_secre
         "AABBCCDD",
     ):
         assert leaked_fragment not in result.text, f"leaked {leaked_fragment!r} in {result.text!r}"
-    assert "[image 1: hdr [redacted] (" in result.text
-    assert "Queued image 1/4" in result.text
+    assert "hdr [redacted]" in result.text
+    assert "Queued image 1/6" in result.text
     assert "[redacted]" in result.text
 
     # Also exercise worker _handle directly (independent of parent redaction) to
@@ -767,12 +772,12 @@ async def test_show_image_stamps_captured_frame_provenance_and_bounds_long_call_
     assert len(images) == 2
     assert images[0].captured_frame == CapturedFrame(
         producer_scope="builtin:eval",
-        stream_id="show_image:0",
+        stream_id="show_image",
         revision_id="tc-eval-42:0",
     )
     assert images[1].captured_frame == CapturedFrame(
         producer_scope="builtin:eval",
-        stream_id="show_image:1",
+        stream_id="show_image",
         revision_id="tc-eval-42:1",
     )
 
@@ -790,7 +795,7 @@ async def test_show_image_stamps_captured_frame_provenance_and_bounds_long_call_
     assert len(long_imgs) == 1
     assert long_imgs[0].captured_frame is not None
     assert long_imgs[0].captured_frame.producer_scope == "builtin:eval"
-    assert long_imgs[0].captured_frame.stream_id == "show_image:0"
+    assert long_imgs[0].captured_frame.stream_id == "show_image"
     assert long_imgs[0].captured_frame.revision_id.endswith(":0")
     assert len(long_imgs[0].captured_frame.revision_id) <= 256
 
@@ -860,20 +865,19 @@ async def test_eval_captured_frame_participates_in_pruning_downscaling_and_sessi
             )
         )
 
-    # 1. partition_captures marks the 3 older eval show_image:0 frames reclaimable while
-    #    protecting the user upload and the latest eval show_image:0 render.
+    # 1. partition_captures marks the 2 older eval show_image frames reclaimable while
+    #    protecting the user upload and the newest SHOW_IMAGE_STREAM_KEEP (2) renders.
     part = partition_captures(messages)
-    assert len(part.reclaimable) == 3
+    assert len(part.reclaimable) == 2
     assert all(
-        c.producer_scope == "builtin:eval" and c.stream_id == "show_image:0"
-        for c in part.reclaimable
+        c.producer_scope == "builtin:eval" and c.stream_id == "show_image" for c in part.reclaimable
     )
     assert (0, 1) in part.protected  # user upload
     assert (len(messages) - 1, 1) in part.protected  # latest eval render
 
     # 2. fit_frames_to_wire_budget downscales older eval renders while keeping the latest crisp!
     total_bytes = estimate_wire_bytes(messages)
-    tight_budget = max(1, int(total_bytes * 0.6))
+    tight_budget = max(1, int(total_bytes * 0.72))
     fitted, downscaled, _dropped, _rung = fit_frames_to_wire_budget(
         messages, budget=tight_budget, keep_recent_frames=1
     )
@@ -948,12 +952,12 @@ async def test_eval_captured_frame_participates_in_pruning_downscaling_and_sessi
     slot1_blk = _image_blocks(same_cell)[1]
     assert Session._wire_image_stream(msg_a, slot0_blk, pos=1) == (
         "builtin:eval",
-        "show_image:0",
+        "show_image",
         True,
     )
     assert Session._wire_image_stream(msg_a, slot1_blk, pos=2) == (
         "builtin:eval",
-        "show_image:1",
+        "show_image",
         True,
     )
 

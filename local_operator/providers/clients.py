@@ -7442,11 +7442,19 @@ _CLAUDE_VERSION_RE = re.compile(
 def _supports_anthropic_strict_tools(model: ModelSpec, base_url: str) -> bool:
     """Whether ``model`` on ``base_url`` supports wire-only ``strict: true`` tools.
 
-    Restricted to Claude 4.5+ on non-Bedrock Anthropic Messages routes (first-party
-    and OpenRouter ``/api/v1/messages``) and cleared for any ``(base_url, model_id)``
-    pair that returned HTTP 400 on Turn 1.
+    Restricted strictly to direct first-party Anthropic Messages routes
+    (``https://api.anthropic.com``) on Claude 4.5+, and cleared for any
+    ``(base_url, model_id)`` pair that returned HTTP 400 on Turn 1.
+
+    Aggregators (OpenRouter, loopback proxies forwarding to OpenRouter, Vertex,
+    and Bedrock) are explicitly excluded: sending
+    ``anthropic-beta: structured-outputs-2025-11-13`` + ``strict: true`` to
+    OpenRouter disqualifies AWS Bedrock and bounces traffic onto zero-cache
+    Vertex backends.
     """
     if model.provider == "bedrock":
+        return False
+    if base_url.rstrip("/").lower() != ANTHROPIC_API_URL:
         return False
     if (base_url, model.model_id) in _ANTHROPIC_STRICT_TOOLS_REFUSED:
         return False
@@ -8995,6 +9003,8 @@ class AnthropicClient:
                 # every later request (and on disk).
                 native_rows[len(messages)] = message
                 messages.append({"role": "assistant", "content": [dict(b) for b in native]})
+                if getattr(message, "_ephemeral", False):
+                    ephemeral_indices.add(len(messages) - 1)
             elif message.role == "assistant" and message.tool_calls:
                 content = self._message_blocks(message, doc_form, doc_budget, doc_text_cap)
                 for call in message.tool_calls:
@@ -9008,6 +9018,8 @@ class AnthropicClient:
                     if call.id and not _ANTHROPIC_TOOL_ID.fullmatch(call.id):
                         foreign_calls.setdefault(len(messages), []).append(block)
                 messages.append({"role": "assistant", "content": content})
+                if getattr(message, "_ephemeral", False):
+                    ephemeral_indices.add(len(messages) - 1)
             elif message.role == "tool":
                 # Anthropic groups tool results under one user message.
                 content = [
@@ -9020,14 +9032,19 @@ class AnthropicClient:
                         **({"is_error": True} if message.is_error else {}),
                     }
                 ]
+                is_ephemeral_tool = bool(getattr(message, "_ephemeral", False))
                 if (
                     messages
                     and messages[-1]["role"] == "user"
                     and isinstance(messages[-1]["content"], list)
                 ):
                     messages[-1]["content"].extend(content)
+                    if not is_ephemeral_tool:
+                        ephemeral_indices.discard(len(messages) - 1)
                 else:
                     messages.append({"role": "user", "content": content})
+                    if is_ephemeral_tool:
+                        ephemeral_indices.add(len(messages) - 1)
             else:
                 if is_first_persistent_user and request.cache_markers == "auto":
                     blocks, static_prefix_block = self._render_message_blocks(
