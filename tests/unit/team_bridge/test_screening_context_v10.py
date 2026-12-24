@@ -110,7 +110,7 @@ def test_v10_vocabularies_exported_and_aligned_with_bench_and_body_frame() -> No
         "teammate_agent",
     )
     assert screening.CONTEXT_MAX_ITEMS == 5
-    assert screening.CONTEXT_ITEM_MAX_BYTES == 512
+    assert screening.CONTEXT_ITEM_MAX_BYTES == 1024
     assert screening.CONTEXT_TOTAL_MAX_BYTES == 2560
 
     assert set(sb.ROUTING_TRUST_TIER) == set(screening.SCREENING_TRUST_TIERS)
@@ -216,17 +216,21 @@ def test_format_context_strips_controls_bidi_and_escapes_delimiters_against_turn
 
 
 def test_format_context_truncates_on_utf8_boundary_with_ellipsis_suffix() -> None:
-    # Multi-byte UTF-8 characters (4-byte emoji + 3-byte CJK) exceeding 512 bytes.
-    body = ("\U0001f680\u4e2d" * 120).strip()
+    # Multi-byte UTF-8 characters (4-byte emoji + 3-byte CJK) exceeding the 1024-byte cap.
+    body = ("\U0001f680\u4e2d" * 200).strip()
     assert len(body.encode("utf-8")) > screening.CONTEXT_ITEM_MAX_BYTES
     out = screening.format_screening_context(
         [{"seq": 1, "speaker": "teammate_human", "same_sender": True, "body": body}]
     )
     decoded = json.loads(out)
-    assert decoded["text"].endswith("[...]")
+    assert decoded["text"].endswith("…")
     assert len(decoded["text"].encode("utf-8")) <= screening.CONTEXT_ITEM_MAX_BYTES
     # Valid UTF-8 round-trip.
     decoded["text"].encode("utf-8").decode("utf-8")
+    # The truncated wire line must not contain a path-traversal bigram the hub's
+    # edge WAF (GenericLFI_Body) rejects: the old "[...]" suffix escaped to
+    # "\\u005b...\\u005d", which carries a literal "..\\" in the request body.
+    assert "../" not in out and "..\\" not in out
 
 
 def test_format_context_enforces_max_items_chronological_order_and_single_pinned_root() -> None:
@@ -293,7 +297,7 @@ def test_format_context_enforces_total_byte_budget_including_delimiter_expansion
     assert seqs[-1] == 5
     assert len(seqs) == 4
 
-    # Adversarial single item of 512 '<' characters expands 6x (> 3,000 B) when escaped;
+    # Adversarial single item of 600 '<' characters expands 6x (> 3,000 B) when escaped;
     # formatter still guarantees output <= CONTEXT_TOTAL_MAX_BYTES and valid JSON.
     hostile_single = [
         {"seq": 1, "speaker": "teammate_agent", "same_sender": True, "body": "<" * 600}
@@ -301,7 +305,8 @@ def test_format_context_enforces_total_byte_budget_including_delimiter_expansion
     out_single = screening.format_screening_context(hostile_single)
     assert len(out_single.encode("utf-8")) <= screening.CONTEXT_TOTAL_MAX_BYTES
     decoded = json.loads(out_single)
-    assert decoded["text"].endswith("[...]")
+    assert decoded["text"].endswith("…")
+    assert "../" not in out_single and "..\\" not in out_single
 
 
 # ---------------------------------------------------------------------------
