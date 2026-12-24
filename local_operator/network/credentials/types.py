@@ -55,6 +55,9 @@ LOCAL_CREDENTIAL_OPS: tuple[str, ...] = (
     "credential_grant",
     "credential_catalogue",
     "credential_report",
+    # One frame of a git or merge request operation, for the device that runs it
+    # (``credentials/forge``). Local: the link to that device lives in the relay.
+    "credential_forge",
     "credential_placement",
     # The revoke half of the mint-revoke contract (github adapter, F4): the CLI
     # asks THIS device's relay to DELETE the outstanding GitHub tokens for one
@@ -113,11 +116,29 @@ BrokerKind = Literal[
     "refresh_return",
     "renewal_claim",
     "renewal_push",
+    "forge_describe",
+    "forge_start",
+    "forge_poll",
+    "forge_chunk_put",
+    "forge_chunk_get",
+    "forge_cancel",
 ]
 #: ``renewal_claim`` / ``renewal_push`` (owner -> renewing node, design
 #: mesh-credential-renewal §B.3 R3): "are you renewing?" and "here is the pair I just
 #: renewed". Gated on ``renewal.RENEWAL_CAP_STRING`` by the sender.
-BROKER_KINDS: frozenset[str] = frozenset(
+#: The borrower → owner kinds of the forge workers (``forge/``). They run an operation on
+#: the owner and return its result; no reply ever carries a credential.
+FORGE_KINDS: frozenset[str] = frozenset(
+    {
+        "forge_describe",
+        "forge_start",
+        "forge_poll",
+        "forge_chunk_put",
+        "forge_chunk_get",
+        "forge_cancel",
+    }
+)
+BROKER_KINDS: frozenset[str] = FORGE_KINDS | frozenset(
     {
         "grant",
         "report",
@@ -202,6 +223,54 @@ def secret_name_from_key(key: str) -> str:
     return key[len(SECRET_KEY_PREFIX) :]
 
 
+#: ``forge:<worker>``: the switch for one configured forge worker (``forge/workers.py``).
+#: Its holder rows are the whole authority; nothing is lent under it.
+FORGE_KEY_PREFIX = "forge:"
+FORGE_KIND = "forge-worker"
+
+
+def credential_key_for_forge(name: str) -> str:
+    """The placement key for a forge worker. Identity, spelled once."""
+    return f"{FORGE_KEY_PREFIX}{name}"
+
+
+def is_forge_key(key: str) -> bool:
+    return key.startswith(FORGE_KEY_PREFIX)
+
+
+def forge_name_from_key(key: str) -> str:
+    """The worker name inside a ``forge:<name>`` key. Raises on any other key."""
+    if not is_forge_key(key):
+        raise ValueError(f"{key!r} is not a forge:<worker> placement key")
+    return key[len(FORGE_KEY_PREFIX) :]
+
+
+def lent_forge_key(key: str, owner_device: str) -> str:
+    """Where a borrower keeps ANOTHER device's row for ``key``.
+
+    Worker names are chosen on each lending device, so two devices can use the same one. By
+    name alone the first to send a row would shut the other out.
+    """
+    return f"{key}@{owner_device}"
+
+
+def split_lent_forge_key(key: str) -> tuple[str, str]:
+    """``(key as its owner knows it, owner device)``; the device is ``""`` for an own key."""
+    own, _, device = key.partition("@")
+    return own, device
+
+
+def is_device_scoped_key(key: str) -> bool:
+    """Whether ``key`` can only be shared with a whole device, never with one session.
+
+    True for the GitHub credential and every forge worker: neither has a session identity
+    the owner could check, so a session-scoped row would claim a limit nobody enforces.
+    """
+    from local_operator.network.credentials.github import is_github_key
+
+    return is_github_key(key) or is_forge_key(key)
+
+
 # ---------------------------------------------------------------------------
 # Device-bound providers
 # ---------------------------------------------------------------------------
@@ -239,7 +308,7 @@ def is_device_bound_provider(provider: str) -> bool:
     import boundary; MCP URLs and secret names are not provider ids and never
     reach that registry.
     """
-    if not provider or provider.startswith((MCP_KEY_PREFIX, SECRET_KEY_PREFIX)):
+    if not provider or provider.startswith((MCP_KEY_PREFIX, SECRET_KEY_PREFIX, FORGE_KEY_PREFIX)):
         return False
     if provider.startswith("plugin:"):
         # Built-in plugin OAuth accounts (Google Workspace, Microsoft 365) are
@@ -418,6 +487,20 @@ def peer_affinity(value: Any) -> tuple[int, int] | None:
 MAX_NARROWING_LIST_ENTRIES = 2000
 
 
+def _wire_lent_source(value: Any) -> str:
+    """A peer's ``lent_source``, or ``""`` for anything but the two lendable kinds."""
+    from local_operator.network.credentials.github import LENDABLE_SOURCES
+
+    return value if isinstance(value, str) and value in LENDABLE_SOURCES else ""
+
+
+def _wire_lent_expires(value: Any) -> str:
+    """A peer's ``lent_expires`` parsed to our own spelling, so no peer text is printed."""
+    from local_operator.network.credentials.github import normalise_expires
+
+    return normalise_expires(value)
+
+
 def _bounded_narrowing(value: Any) -> dict[str, Any]:
     """A ``Grant.narrowing`` map a peer sent, bounded to shapes this build reads.
 
@@ -594,7 +677,14 @@ BROKER_ERROR_TTL_MS: dict[str, int] = {
     # through to a wider one. Owner-side states no retry from the borrower can
     # change, so they cache long like the App's own codes.
     "github_token_unusable": 300_000,
+    # Only owners older than the limited-credential rule send this one.
     "github_gh_unusable": 300_000,
+    # The owner has nothing it may lend: only a gh login, or a stored token that
+    # is not fine-grained. A person repairs it there.
+    "github_limited_token_required": 300_000,
+    "github_token_not_limited": 300_000,
+    # GitHub did not settle what the token is: honour the owner's retry hint.
+    "github_token_unverified": 0,
     # The store itself could not be read, so no arm could be resolved — the
     # ladder STOPS rather than serving a wider arm (review round 1, M1).
     "github_store_unreadable": 300_000,
@@ -898,6 +988,13 @@ class Grant:
     #: gets NO extension (the hold ends at ``grant_expires_at_ms``, today's bound).
     #: Approved 2026-11-13 (C5); see ``credentials.OFFLINE_HOLD_S``.
     hold_until_ms: int = 0
+    #: ON THE WIRE, information only: which kind of GitHub credential this is
+    #: (``app`` / ``token``) and when GitHub says a token expires
+    #: (``github.normalise_expires``'s spellings). NOT ``token_expires_at_ms``: a
+    #: non-zero value there means "an App token GitHub can revoke" to every
+    #: borrower (``github.is_installation_grant``). Empty from an older owner.
+    lent_source: str = ""
+    lent_expires: str = ""
     #: PROCESS-LOCAL receipt stamps, never on the wire (``GrantCache.put`` sets
     #: them once): THIS device's wall clock and sleep-inclusive clock when the grant
     #: arrived. The borrower's own cap on the hold is measured from these, so an
@@ -959,6 +1056,10 @@ class Grant:
             detail["identity"] = dict(self.identity)
         if self.narrowing:
             detail["narrowing"] = dict(self.narrowing)
+        if self.lent_source:
+            detail["lent_source"] = self.lent_source
+        if self.lent_expires:
+            detail["lent_expires"] = self.lent_expires
         if self.hold_until_ms:
             # Only when stated, so the frame to/from an older peer is unchanged.
             detail["hold_until_ms"] = self.hold_until_ms
@@ -980,7 +1081,9 @@ class Grant:
         ref_row = ref if isinstance(ref, dict) else {}
         scope_row = scope if isinstance(scope, dict) else {}
         identity = detail.get("identity")
-        return cls(
+        from local_operator.network.credentials.github import may_be_gh_login
+
+        grant = cls(
             access_token=str(detail.get("access_token") or ""),
             kind=str(detail.get("token_kind") or "bearer"),
             # A garbled expiry reads as 0 — already expired — so ``GrantCache`` never
@@ -1010,7 +1113,15 @@ class Grant:
             latency_ms=peer_int(detail.get("latency_ms")),
             grant_id=str(detail.get("grant_id") or ""),
             narrowing=_bounded_narrowing(detail.get("narrowing")),
+            lent_source=_wire_lent_source(detail.get("lent_source")),
+            lent_expires=_wire_lent_expires(detail.get("lent_expires")),
         )
+        if may_be_gh_login(grant):
+            # No offline hold: it ends with its lease unless the owner renews it under
+            # the limited-token rule. Decided here so that a session, a subagent and the
+            # relay all read the same grant.
+            grant.hold_until_ms = 0
+        return grant
 
 
 # ---------------------------------------------------------------------------
@@ -1047,6 +1158,14 @@ class CredentialPlacementEntry:
     holders: list[Holder] = dataclasses.field(default_factory=list)
     declared_at: float = 0.0
     doc_rev: int = 1
+    #: A forge row that came from the device it belongs to (:func:`lent_forge_key`). Local to
+    #: this device's file, so it is in neither ``to_json`` nor the digest both ends compare.
+    lent: bool = False
+
+    @property
+    def slot(self) -> str:
+        """The key this row is kept under in a placement document."""
+        return lent_forge_key(self.key, self.owner_device) if self.lent else self.key
 
     def holder(self, device: str) -> Holder | None:
         for row in self.holders:

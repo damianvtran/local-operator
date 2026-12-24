@@ -39,6 +39,7 @@ from urllib.parse import quote
 
 import httpx
 
+from local_operator.async_http import tls_options
 from local_operator.code_requests.adapters.base import (
     MAX_PAGES,
     Comment,
@@ -269,7 +270,9 @@ class GitLabAdapter:
         client: httpx.AsyncClient | None = None,
     ) -> FetchOutcome:
         own_client = client is None
-        http = client or httpx.AsyncClient(timeout=_TIMEOUT_S, follow_redirects=True)
+        http = client or httpx.AsyncClient(
+            timeout=_TIMEOUT_S, follow_redirects=True, **tls_options()
+        )
         outcome = FetchOutcome()
         base = api_base(ref.host)
         try:

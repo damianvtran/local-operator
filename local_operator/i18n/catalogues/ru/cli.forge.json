@@ -1,0 +1,18 @@
+{
+  "cli.forge.refusal.access_off": "У этого устройства нет доступа к боту для этой операции. {detail}",
+  "cli.forge.refusal.wrong_org": "Этого бота нельзя использовать с этим адресом репозитория. {detail}",
+  "cli.forge.refusal.mac_only": "Это можно сделать только на устройстве, которому принадлежит бот. {detail}",
+  "cli.forge.refusal.mac_offline": "От устройства, которому принадлежит бот, не пришло ответа. Ваши коммиты в сохранности здесь, на этом устройстве. {detail}",
+  "cli.forge.refusal.protected_branch": "Боту не разрешено выполнять push в эту ветку, поэтому ничего не отправлено. {detail}",
+  "cli.forge.refusal.branches_only": "Выполнять push можно только для веток, поэтому ничего не отправлено. {detail}",
+  "cli.forge.refusal.no_delete": "Бот не удаляет ветки. {detail}",
+  "cli.forge.refusal.no_force": "Этот push привёл бы к потере коммитов, которые уже есть в ветке, поэтому ничего не отправлено. {detail}",
+  "cli.forge.refusal.author_not_bot": "Автором и коммиттером каждого нового коммита должен быть бот, поэтому ничего не отправлено. {detail}",
+  "cli.forge.refusal.branch_not_ours": "Эта ветка принадлежит кому-то другому, поэтому ничего не отправлено. {detail}",
+  "cli.forge.refusal.auto_merge_on": "Для открытого merge-реквеста включён автоматический merge, поэтому ничего не изменено. {detail}",
+  "cli.forge.refusal.workflow_file": "Один из коммитов изменяет файл workflow, поэтому ничего не отправлено. {detail}",
+  "cli.forge.refusal.quick_action": "В тексте есть строка, которую GitLab или GitHub выполнили бы как команду, поэтому ничего не отправлено. {detail}",
+  "cli.forge.refusal.not_ours": "Этот merge-реквест открыл не бот, поэтому ничего не изменено. {detail}",
+  "cli.forge.refusal.too_large": "Превышено ограничение, поэтому операция остановлена. {detail}",
+  "cli.forge.refusal.forge_error": "Операция не была завершена. {detail}"
+}

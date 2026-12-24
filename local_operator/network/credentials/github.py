@@ -22,18 +22,20 @@ first, resolved by :func:`resolve_source` on the owner at EVERY serve:
    revocable-at-the-forge arm the guide teaches (a fine-grained PAT scoped to
    the designated repositories with an expiry). Not minted here, so there is no
    server-side revoke handle and the revocation receipt says so (§3.3).
-3. The owner's own ``gh`` CLI login — the zero-setup route, resolved BY ASKING
-   ``gh`` ITSELF: ``gh auth token`` when the token lives in the OS keychain
-   (the default on macOS — ``hosts.yml`` then carries the login with no
-   ``oauth_token``), with gh's own hosts file read first when it holds one
-   (``--insecure-storage`` installs). The owner is the trusted side; the
-   borrower never reads it, and nothing new is stored — ``gh``'s tooling stays
-   the source of truth.
+   Lent only after :func:`check_limited_token` confirms with GitHub that it IS a
+   fine-grained token; every other kind, and a check that cannot be completed,
+   is refused.
 
-Not-a-token material fails closed nowhere else: with no arm at all the adapter
-refuses ``no_local_credential`` in the reader's own terms (push and PR-write are
-unavailable until one of the three is configured; public clones and non-GitHub
-work are unaffected).
+A DEVICE LENDS ONLY A LIMITED CREDENTIAL. The owner's ``gh`` CLI login is the
+account's full user token, so it is never lent: :func:`resolve_source` still
+names it (:data:`SOURCE_GH`) when it is all this device has, and the serve path
+answers with :data:`CODE_LIMITED_TOKEN_REQUIRED` and the one step that repairs
+it. The device's OWN use of ``gh`` (``code_requests``, the operator's shell) does
+not pass through here and is unchanged.
+
+With nothing at all the adapter refuses ``no_local_credential`` in the reader's
+own terms (push and PR-write are unavailable until a source is configured; public
+clones and non-GitHub work are unaffected).
 
 THE NARROWING TRAVELS WITH THE GRANT (field finding, live remote-node E2E). The
 allow-list is an owner-side designation, but its ENFORCEMENT is the borrower's
@@ -50,10 +52,10 @@ THE DEFAULT DESIGNATION IS ENUMERATED, NEVER A WILDCARD (operator decision,
 2026-11-12). An owner that sets no ``repositories`` lends for every repository
 its serving arm can PUSH to, minus ``network.credentials.github.excluded``:
 :func:`designation` asks GitHub for that list (``GET /user/repos`` keeping
-``permissions.push`` for a token or gh login, ``GET /installation/repositories``
-for the App), caches it with its timestamp, and the result is an explicit,
-enumerated list — on the share receipt, in readiness, on the wire, and as the
-App mint's ``repositories``. Nothing anywhere becomes "all repositories"; a
+``permissions.push`` for a token, ``GET /installation/repositories`` for the App),
+caches it with its timestamp, and the result is an explicit, enumerated list — on the
+share receipt, in readiness, on the wire, and as the App mint's ``repositories``.
+Nothing anywhere becomes "all repositories"; a
 failed enumeration falls back to the last good list and SAYS so, and with no
 last good list the serve is refused by name.
 
@@ -113,8 +115,8 @@ WHY THE HOLD END AND NOT THE 15-MINUTE GRANT WINDOW (operator decision
 the held serve a token this device or its owner had already killed, so both
 scheduled revokes moved to ``Grant.hold_end_ms`` — which for an installation token
 is its own 1 h ceiling, because the hold never outlives the token. Only App
-installation tokens are DELETEd: a PAT or a ``gh`` token has no revoke endpoint, so a
-DELETE at one was a 401 that only looked like a revoke.
+installation tokens are DELETEd: a PAT has no revoke endpoint, so a DELETE at one was
+a 401 that only looked like a revoke.
 
 Stdlib only at import: the relay imports the credentials package at
 construction, so ``jwt`` and ``httpx`` are imported inside the functions that
@@ -123,12 +125,14 @@ reach the wire.
 
 from __future__ import annotations
 
+import binascii
 import contextlib
 import dataclasses
 import datetime
 import json
 import logging
 import os
+import re
 import shlex
 import subprocess
 import threading
@@ -136,6 +140,7 @@ import time
 import weakref
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Sequence
+from urllib.parse import unquote_to_bytes
 
 from local_operator.i18n.keys import wire_github as _github_strings
 from local_operator.i18n.text import tr as _github_tr
@@ -155,7 +160,7 @@ GITHUB_KEY = "github"
 
 #: The placement row's kind. ``CredentialRef.kind`` on the wire carries it too.
 #: The kind names the ROW (one github placement), not the arm that served this
-#: window: the ladder can change arm between windows (a gh login today, an App
+#: window: the ladder can change arm between windows (a token today, an App
 #: tomorrow) while the share stands. Per-source wording therefore branches on
 #: ``resolve_source``, never on this string.
 GITHUB_KIND = "github-app"
@@ -238,42 +243,50 @@ GITHUB_PERMISSIONS: dict[str, str] = {"contents": "write", "pull_requests": "wri
 #: on purpose: it is the spelling a ``gh``/CI user already recognises.
 TOKEN_SECRET_NAME = "GITHUB_TOKEN"
 
-#: The ladder's arms, strongest first (§3.2). ``""`` — no arm — is
+#: What this device has, strongest first (§3.2). ``""`` — nothing — is
 #: ``no_local_credential`` at serve time. THE ONE ORDER: the lender resolves
 #: with :func:`resolve_source` and the receipts name the arm with it, so
 #: "which source serves" cannot drift between serving and the copy.
+#: ``SOURCE_GH`` is an answer, not an arm: a ``gh`` login is all there is here,
+#: and it is not in :data:`LENDABLE_SOURCES`.
 SOURCE_APP = "app"
 SOURCE_TOKEN = "token"
 SOURCE_GH = "gh"
 
+#: The sources another device may be lent from. Every "can this device lend?"
+#: question reads this one tuple, so a surface cannot promise what the serve
+#: path refuses.
+LENDABLE_SOURCES: tuple[str, ...] = (SOURCE_APP, SOURCE_TOKEN)
+
+#: GitHub's documented prefix for a fine-grained personal access token. Necessary,
+#: not sufficient: :func:`check_limited_token` also asks GitHub.
+LIMITED_TOKEN_PREFIX = "github_pat_"
+
+#: GitHub states an OAuth-scoped credential's scopes in this response header (a
+#: classic token, an OAuth login; EMPTY for one with no scopes). A fine-grained
+#: token has permissions instead of scopes, so the header's presence alone, not
+#: its value, says "not limited".
+SCOPES_HEADER = "x-oauth-scopes"
+
+#: When the authenticating token expires; absent for a token with no expiry.
+EXPIRY_HEADER = "github-authentication-token-expiration"
+
+#: From this long before expiry the surfaces ask for a replacement.
+EXPIRY_WARN_S = 14 * 86400.0
+
+#: The prefilled fine-grained token form. ``name``, ``description``,
+#: ``expires_in`` and the permission names are GitHub's documented template
+#: parameters ("Pre-filling fine-grained personal access token details using URL
+#: parameters"). Repositories have no parameter, so the person picks them there.
+LIMITED_TOKEN_FORM_URL = "https://github.com/settings/personal-access-tokens/new"
+LIMITED_TOKEN_EXPIRES_DAYS = 90
+
 #: The ladder's "we cannot tell" answer: the encrypted store EXISTS but cannot
 #: be read, so an arm may be present that must not be skipped (review round 1,
 #: M1). Deliberately distinct from ``""`` — an empty ladder falls through to
-#: ``no_local_credential``; an unreadable store REFUSES by name, because serving
-#: a wider arm than one that could not be read is exactly the silent downgrade
-#: the ladder forbids.
+#: ``no_local_credential``; an unreadable store REFUSES by name, because the
+#: repair is the store and not a new credential.
 SOURCE_UNREADABLE = "unreadable"
-
-#: What a listing SHOWS for the gh arm (lend honesty, 2026-11-19). ``GITHUB_KIND``
-#: stays the machine ``kind`` — it is the placement row's wire type, the offer
-#: table's key and the relay's grant filter, so renaming it would break those
-#: readers — but printing ``github-app`` beside a lend served from a gh login
-#: told the operator an App-scoped credential was travelling when gh's token is
-#: the account's own broad user token, fenced to the designated repositories
-#: only by the git-side checks. The App and token arms keep ``GITHUB_KIND`` as
-#: their label: that is exactly what they showed before.
-GH_SOURCE_LABEL = "gh CLI login (full account)"
-
-
-def source_label(source: str) -> str:
-    """The label a listing shows for the arm ``source`` names (never a secret).
-
-    Only the gh arm reads differently; every other answer — App, token, no arm,
-    unreadable — keeps the row's historic ``GITHUB_KIND`` so nothing that was
-    honest before changes its words.
-    """
-    return GH_SOURCE_LABEL if source == SOURCE_GH else GITHUB_KIND
-
 
 #: How much of ``gh``'s hosts file one read may take. gh writes a few hundred
 #: bytes; the bound exists so a pathological file cannot make the lender read
@@ -287,7 +300,21 @@ _GH_HOSTS_READ_LIMIT = 64 * 1024
 #: change — the operator repairs the owner — so they cache long like the
 #: App's own codes.
 CODE_TOKEN_UNUSABLE = "github_token_unusable"
-CODE_GH_UNUSABLE = "github_gh_unusable"
+#: No limited credential here: the only GitHub login is the ``gh`` CLI's.
+CODE_LIMITED_TOKEN_REQUIRED = "github_limited_token_required"
+#: A token is stored, but it is not a fine-grained one. Its own code because the
+#: repair is a different command: ``lop secret set`` refuses an existing name.
+CODE_TOKEN_NOT_LIMITED = "github_token_not_limited"
+#: GitHub could not confirm the token's kind just now. Refused like the others
+#: (fail closed), but the repair is a retry, so the borrower may ask again soon.
+CODE_TOKEN_UNVERIFIED = "github_token_unverified"
+#: The refusals a person repairs on the owner with a limited token. A borrower
+#: keeps the last of these durably, so a lend that ended says why it did.
+NOT_LENDABLE_CODES: tuple[str, ...] = (
+    CODE_LIMITED_TOKEN_REQUIRED,
+    CODE_TOKEN_NOT_LIMITED,
+    CODE_TOKEN_UNUSABLE,
+)
 #: The store itself could not be read, so no arm could be resolved. Its own
 #: code rather than a token/App one: the refusal is about the door, not an arm.
 CODE_STORE_UNREADABLE = "github_store_unreadable"
@@ -480,7 +507,7 @@ def owner_designation(root: Path | None = None) -> tuple[tuple[str, ...], bool]:
     WHY A MARKER AND NOT THE CONFIG KEY: the settings row is ``empty_unsets`` — the
     TUI, ``lop config set ... ""``, PATCH /v1/settings and the agent seam all clear
     it by DELETING the key, which :func:`designation_for` reads as "never set" and
-    the owner then delivers nothing, so PAT/gh borrowers kept the wider list after
+    the owner then delivers nothing, so token borrowers kept the wider list after
     an operator cleared it (PR #3841 review R1-1). The row's ``empty_unsets`` is
     left alone because the page, ``config get`` and reset surfaces read "unset" from
     it. Instead: an owner that has EVER delivered a non-empty list treats a missing
@@ -798,18 +825,17 @@ def listed_ago(seconds: float | None) -> str:
     return _github_text(_github_strings.age_days(count=value // 86400))
 
 
-def source_hint(source: str, root: Path | None = None, *, home: Path | None = None) -> str:
+def source_hint(source: str, root: Path | None = None) -> str:
     """Which login a cached list was fetched for, from METADATA only (no secret value).
 
     The serve keys the cache by the token's own hash (:func:`source_identity`),
     which needs the token in hand. Readiness never reads a token, so it matches
     on this instead (review M4 / QA F2: after a re-login as another account,
     readiness showed the previous account's list): the stored secret's record id
-    and update time for the App and token arms, the ``user`` gh's hosts file
-    records for the gh arm. ``""`` when it cannot be read — never a match.
+    and update time. ``""`` when it cannot be read — never a match.
     """
     try:
-        if source in (SOURCE_APP, SOURCE_TOKEN):
+        if source in LENDABLE_SOURCES:
             from local_operator.secrets import access
             from local_operator.secrets.keys import store_path
 
@@ -818,17 +844,6 @@ def source_hint(source: str, root: Path | None = None, *, home: Path | None = No
             name = APP_SECRET_NAME if source == SOURCE_APP else TOKEN_SECRET_NAME
             record = access.open_store(root).describe(name)
             return f"{source}:{record.record_id}:{record.updated_at}"
-        if source == SOURCE_GH:
-            # gh can resolve an environment credential instead of the hosts-file
-            # account. Presence alone cannot identify that login; guessing from
-            # hosts.yml would attribute another account's cache to this bearer.
-            # This display-only unknown NEVER changes source_identity's fence.
-            if os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN"):
-                return ""
-            hosts = _read_gh_hosts(home)
-            entry = hosts.get("github.com") if isinstance(hosts, dict) else None
-            user = entry.get("user") if isinstance(entry, dict) else None
-            return f"gh:{user}" if user else ""
     except Exception:  # noqa: BLE001 — an unreadable hint is "unknown", never a match
         return ""
     return ""
@@ -860,10 +875,9 @@ def _write_enumeration_cache(root: Path | None, record: dict[str, Any]) -> None:
 def source_identity(source: str, *, token: str = "", app: "GithubAppKey | None" = None) -> str:
     """Which account a cached list belongs to: an App installation, or a token's hash.
 
-    A list enumerated for one login must never be served for another (a gh
-    re-login as a different user, a rotated PAT for another account), even as a
-    "last good" fallback. The token is reduced to 16 hex of its sha256 — enough
-    to tell two logins apart, nothing a reader could use.
+    A list enumerated for one login must never be served for another (a rotated
+    PAT for another account), even as a "last good" fallback. The token is reduced to
+    16 hex of its sha256 — enough to tell two logins apart, nothing a reader could use.
     """
     import hashlib
 
@@ -872,6 +886,21 @@ def source_identity(source: str, *, token: str = "", app: "GithubAppKey | None" 
     if token:
         return f"{source}:{hashlib.sha256(token.encode('utf-8')).hexdigest()[:16]}"
     return source
+
+
+def _without_worker_owners(candidates: Sequence[str], root: Path | None) -> list[str]:
+    """``candidates`` minus every owner a GitHub bot is configured for on this device.
+
+    One repository is reached one way: through its bot, whose rules the owner checks, or
+    through this lend, which has none. Unreadable bot settings leave nothing.
+    """
+    from local_operator.network.credentials.forge import workers
+
+    owners = workers.github_owners(root)
+    if owners is None:
+        logger.warning("github: the forge workers' settings cannot be read, so nothing is lent")
+        return []
+    return [entry for entry in candidates if entry.partition("/")[0].lower() not in owners]
 
 
 def _apply_exclusions(
@@ -907,7 +936,6 @@ def designation(
     refresh: bool = False,
     allow_fetch: bool = True,
     now: float | None = None,
-    home: Path | None = None,
 ) -> Designation:
     """The effective list for ``source``: explicit, or enumerated minus opt-outs.
 
@@ -923,6 +951,7 @@ def designation(
     excluded = excluded_repositories(root)
     explicit = explicit_repositories(root)
     if explicit is not None:
+        explicit = _without_worker_owners(explicit, root)
         kept, removed = _apply_exclusions(explicit, excluded)
         return Designation(
             repositories=kept,
@@ -947,7 +976,7 @@ def designation(
     # The serve matches the token's own hash; readiness (no token in hand) matches
     # the metadata hint written beside it, so after a re-login as another account
     # neither path presents the previous account's list (review M4 / QA F2).
-    hint = source_hint(source, root, home=home)
+    hint = source_hint(source, root)
     if allow_fetch:
         account_matches = str(cache.get("identity") or "") == identity
     else:
@@ -1007,6 +1036,7 @@ def designation(
                     "error_at": 0,
                 },
             )
+            listed = _without_worker_owners(listed, root)
             kept, removed = _apply_exclusions(listed, excluded)
             return Designation(
                 repositories=kept,
@@ -1018,6 +1048,7 @@ def designation(
                 listed=tuple(listed),
             )
     if ours and cached:
+        cached = _without_worker_owners(cached, root)
         kept, removed = _apply_exclusions(cached, excluded)
         stale = not fresh or bool(allow_fetch and refresh)
         return Designation(
@@ -1069,7 +1100,7 @@ def _enumerate(
         if app is None:
             raise GithubApiError("auth", "no App key to enumerate with")
         return client.installation_repositories(app)
-    if source in (SOURCE_TOKEN, SOURCE_GH):
+    if source == SOURCE_TOKEN:
         if not token:
             raise GithubApiError("auth", "no token to enumerate with")
         return client.pushable_user_repositories(token)
@@ -1099,12 +1130,13 @@ class GithubAppKeyError(Exception):
 
 
 class GithubTokenError(Exception):
-    """The ``GITHUB_TOKEN`` secret is absent or unusable.
+    """The ``GITHUB_TOKEN`` secret is absent, unusable, or not lendable.
 
-    Same two kinds as :class:`GithubAppKeyError` on purpose: the ladder treats
-    ``absent`` as "this arm is not configured" (fall through) and ``unusable``
-    as a NAMED refusal (present, broken — fall-through would lend a wider thing
-    than a configured arm the operator believes in).
+    ``absent`` and ``unusable`` are :class:`GithubAppKeyError`'s two kinds: "this
+    arm is not configured", and a NAMED refusal for one that is present but
+    broken. :func:`check_limited_token` adds ``rejected`` (GitHub answered 401),
+    ``not_limited`` (some other kind of token) and ``unverified`` (GitHub's answer
+    did not settle it). The message never carries the token or GitHub's own text.
     """
 
     def __init__(self, kind: str, message: str) -> None:
@@ -1113,7 +1145,7 @@ class GithubTokenError(Exception):
 
 
 class GithubGhError(Exception):
-    """The ``gh`` CLI login arm: absent (no stored login) or unusable (broken)."""
+    """The ``gh`` CLI login: absent (no stored login) or unusable (broken)."""
 
     def __init__(self, kind: str, message: str) -> None:
         super().__init__(message)
@@ -1126,10 +1158,8 @@ def _secret_state(root: Path | None, name: str) -> bool | None:
     The tri-state is what the LADDER needs and a single-arm probe did not:
     ``False`` must mean "definitely not configured" so resolution may fall
     through to the next arm, while an unreadable store is ``None`` — we cannot
-    know whether a NARROWER arm is hiding there, and continuing would serve a
-    wider credential than the one the operator may have set up (review round 1,
-    M1 / QA Q2: a corrupted ``master.key`` used to read as "absent" and the
-    ladder silently served the full ``gh`` login instead).
+    know what the operator set up there, so resolution stops and says so
+    (review round 1, M1 / QA Q2) rather than answering for a different source.
 
     ``describe`` only — metadata, never value material. A store that was never
     created is a definite ``False``: opening one with ``create=True`` would
@@ -1238,8 +1268,11 @@ def token_secret_present(root: Path | None = None) -> bool:
     return _secret_state(root, TOKEN_SECRET_NAME) is True
 
 
-def read_token_secret(root: Path | None = None) -> str:
+def read_token_secret(root: Path | None = None, *, name: str = TOKEN_SECRET_NAME) -> str:
     """The ``GITHUB_TOKEN``-class secret's VALUE. Raises :class:`GithubTokenError`.
+
+    ``name`` is another spelling of that name when a copy asks for one
+    (:func:`is_token_secret_key`); lending always reads the canonical one.
 
     Read through ``access.retrieve_secret`` — the one announced path (design
     §6) — exactly like the App key: the read is attributed like every other
@@ -1251,11 +1284,9 @@ def read_token_secret(root: Path | None = None) -> str:
     from local_operator.secrets.keys import store_path
 
     if not store_path(root).exists():
-        raise GithubTokenError(
-            "absent", f"no secret store exists here, so no {TOKEN_SECRET_NAME} is configured"
-        )
+        raise GithubTokenError("absent", f"no secret store exists here, so no {name} is configured")
     try:
-        raw = access.retrieve_secret(TOKEN_SECRET_NAME, root)
+        raw = access.retrieve_secret(name, root)
     except SecretNotFound as exc:
         raise GithubTokenError("absent", str(exc)) from exc
     except SecretStoreError as exc:
@@ -1263,11 +1294,11 @@ def read_token_secret(root: Path | None = None) -> str:
         # aborting the ladder here is the whole point of the tri-state (M1).
         raise GithubTokenError(
             "unusable",
-            f"{TOKEN_SECRET_NAME} exists but could not be read ({exc.__class__.__name__})",
+            f"{name} exists but could not be read ({exc.__class__.__name__})",
         ) from exc
     except Exception as exc:  # noqa: BLE001 — a locked/hardened store cannot serve
         raise GithubTokenError(
-            "unusable", f"{TOKEN_SECRET_NAME} could not be read ({exc.__class__.__name__})"
+            "unusable", f"{name} could not be read ({exc.__class__.__name__})"
         ) from exc
     token = raw.decode("utf-8", "replace").strip()
     # A token is ONE short opaque line. A value that is empty, multi-line, or
@@ -1276,7 +1307,7 @@ def read_token_secret(root: Path | None = None) -> str:
     if not token or "\n" in token or len(token) > 512:
         raise GithubTokenError(
             "unusable",
-            f"{TOKEN_SECRET_NAME} does not look like a token (one short line expected)",
+            f"{name} does not look like a token (one short line expected)",
         )
     return token
 
@@ -1454,27 +1485,495 @@ def read_gh_token(home: Path | None = None) -> str:
     return token
 
 
+# ---------------------------------------------------------------------------
+# The limited-token check (owner side)
+# ---------------------------------------------------------------------------
+
+#: ``expires`` as it travels on a grant and rests in the check record: one of
+#: these two words, or the moment as ``YYYY-MM-DDTHH:MM:SSZ``.
+EXPIRES_NEVER = "none"
+EXPIRES_UNKNOWN = "unknown"
+
+#: What the last completed check of the stored token said: ``{hint, result,
+#: expires, checked_at}``, under the network root. No secret in it; ``hint`` is the
+#: store row's id and update time, so a replaced token never shows the old one's
+#: date. DISPLAY ONLY: the CLI and readiness run in other processes than the
+#: relay and never dial, and no lend decision reads this file.
+TOKEN_CHECK_NAME = "github-token-check.json"
+CHECK_LIMITED = "limited"
+
+
+def normalise_expires(value: Any) -> str:
+    """``value`` as one of the ``expires`` spellings, or ``""`` for anything else.
+
+    Peers and files send this, so it is parsed rather than trusted: what a
+    surface prints is always a date this function produced.
+    """
+    text = str(value or "").strip()
+    if text in (EXPIRES_NEVER, EXPIRES_UNKNOWN):
+        return text
+    moment = expires_at(text)
+    return _expires_text(moment) if moment else ""
+
+
+def _expires_text(moment: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(moment))
+
+
+def expires_at(expires: str) -> float:
+    """The epoch seconds ``expires`` names, or ``0.0`` when it names no moment."""
+    try:
+        parsed = datetime.datetime.strptime(str(expires)[:40], "%Y-%m-%dT%H:%M:%SZ")
+        return parsed.replace(tzinfo=datetime.timezone.utc).timestamp()
+    except (ValueError, OverflowError):
+        return 0.0
+
+
+def _expires_from_header(value: str | None) -> str:
+    """GitHub's expiration header in our spelling.
+
+    GitHub writes ``2027-01-05 10:00:00 UTC`` and, for some tokens, a numeric
+    offset instead of the zone name. An unreadable value is ``unknown`` rather
+    than ``none``: a token with a date must not be presented as one without.
+    """
+    if value is None:
+        return EXPIRES_NEVER
+    text = value.strip()
+    if text.endswith(" UTC"):
+        text = text[:-4] + " +0000"
+    try:
+        return _expires_text(datetime.datetime.strptime(text, "%Y-%m-%d %H:%M:%S %z").timestamp())
+    except (ValueError, OverflowError):
+        return EXPIRES_UNKNOWN
+
+
+def check_limited_token(token: str, *, minter: "GithubMinter | None" = None) -> str:
+    """Confirm with GitHub that ``token`` is fine-grained; return its ``expires``.
+
+    BOTH must hold: the documented prefix, and an authenticated answer with no
+    scopes header. The prefix alone is a spelling anyone can type; the header
+    alone would mean sending a full token over the wire to learn what its prefix
+    already says. Raises :class:`GithubTokenError` for everything else, including
+    every answer that does not settle the question (fail closed). Blocking.
+    """
+    if not token.startswith(LIMITED_TOKEN_PREFIX):
+        raise GithubTokenError("not_limited", _token_reason("not_limited"))
+    client = minter if minter is not None else default_minter()
+    try:
+        reply = client.authenticated_user(token)
+    except GithubApiError as exc:
+        logger.warning("github: the token check did not complete (%s)", exc.kind)
+        raise GithubTokenError("unverified", _token_reason("unverified")) from exc
+    if reply.status == 401:
+        raise GithubTokenError("rejected", _token_reason("rejected"))
+    login = reply.body.get("login")
+    if reply.status != 200 or not isinstance(login, str) or not login:
+        logger.warning("github: the token check got an unexpected answer (%s)", reply.status)
+        raise GithubTokenError("unverified", _token_reason("unverified"))
+    if SCOPES_HEADER in reply.headers:
+        raise GithubTokenError("not_limited", _token_reason("not_limited"))
+    return _expires_from_header(reply.headers.get(EXPIRY_HEADER))
+
+
+def check_stored_token(
+    root: Path | None,
+    token: str,
+    *,
+    hint: str,
+    minter: "GithubMinter | None" = None,
+    check: Callable[..., str] | None = None,
+) -> str:
+    """:func:`check_limited_token` for the stored token, recording what it said.
+
+    ``check`` replaces that call: the relay passes ``GithubSource.confirm``, which is
+    the same check with a time limit and shared between concurrent callers.
+
+    ``hint`` must be read BEFORE the token: if the secret is replaced in between,
+    the record then names the old row and matches nothing, instead of describing
+    the new token with the old one's date. An ``unverified`` check records
+    nothing, because it learned nothing.
+    """
+    try:
+        expires = (check or check_limited_token)(token, minter=minter)
+    except GithubTokenError as exc:
+        if exc.kind != "unverified":
+            # A token GitHub stopped accepting usually expired: keep the date the
+            # earlier check of this same token read, so the surfaces can say when.
+            known = str(token_check(root).get("expires") or "") if exc.kind == "rejected" else ""
+            _write_token_check(root, hint=hint, result=exc.kind, expires=known)
+        raise
+    _write_token_check(root, hint=hint, result=CHECK_LIMITED, expires=expires)
+    return expires
+
+
+def lendable_token(
+    root: Path | None = None,
+    *,
+    minter: "GithubMinter | None" = None,
+    check: Callable[..., str] | None = None,
+) -> tuple[str, str]:
+    """``(token, expires)`` for the stored token once GitHub confirms it. Blocking."""
+    hint = source_hint(SOURCE_TOKEN, root)
+    token = read_token_secret(root)
+    return token, check_stored_token(root, token, hint=hint, minter=minter, check=check)
+
+
+def token_error(kind: str) -> GithubTokenError:
+    """The refusal :func:`check_limited_token` raises for ``kind``."""
+    return GithubTokenError(kind, _token_reason(kind))
+
+
+def token_refusal_code(kind: str) -> str:
+    """The broker code for a :class:`GithubTokenError` ``kind``."""
+    return {
+        "not_limited": CODE_TOKEN_NOT_LIMITED,
+        "unverified": CODE_TOKEN_UNVERIFIED,
+    }.get(kind, CODE_TOKEN_UNUSABLE)
+
+
+# THE COPY ROUTE. ``secret:GITHUB_TOKEN`` can also be COPIED to a device, which is how
+# a mirrored MCP server that declares ``ref:GITHUB_TOKEN`` gets its value: the lend
+# reaches shell commands only, never an MCP server's environment. So the copy stays,
+# under the same rule as the lend, instead of being refused outright.
+
+
+def is_token_secret_key(key: str) -> bool:
+    """Whether ``key`` is the ``secret:`` row of the GitHub token, however it is spelled.
+
+    Through the store's own ``normalize_name`` (NFKC, stripped), because that is what
+    decides which record a spelling reads. Case is folded on top: the store keeps
+    ``github_token`` apart, but a GitHub token saved there is the same thing to copy.
+    """
+    from local_operator.network.credentials.types import (
+        is_secret_key,
+        secret_name_from_key,
+    )
+    from local_operator.secrets.crypto import normalize_name
+
+    text = str(key or "")
+    return is_secret_key(text) and (
+        normalize_name(secret_name_from_key(text)).upper() == TOKEN_SECRET_NAME
+    )
+
+
+#: GitHub documents ``gho_`` then ``[A-Za-z0-9_]``, 40 characters in all today and up to
+#: 255 later. Not anchored on either side: at this length a chance match does not happen,
+#: so no text around a token can hide it.
+_OAUTH_TOKEN = re.compile(rb"gho_[A-Za-z0-9_]{36}")
+#: A base64 run long enough to hold one (40 bytes are 54 characters).
+_BASE64_RUN = re.compile(rb"[A-Za-z0-9+/_-]{54,}")
+_LINE_WRAP = re.compile(rb"[ \t]*\r?\n[ \t]*")
+_JSON_ESCAPE = re.compile(rb'\\(?:u([0-9A-Fa-f]{4})|(["\\/bfnrt]))')
+_JSON_SHORT = dict(zip(b'"\\/bfnrt', b'"\\/\b\f\n\r\t'))
+#: Bounds of one scan. A value that is not fully decoded within them is not copied. A
+#: Kubernetes Secret holding a kubeconfig is four base64 layers around PEM keys, and a
+#: chance escape in decoded bytes costs a round too, so the rounds leave ample room.
+SCAN_MAX_BYTES = 16 * 1024 * 1024
+SCAN_ROUNDS = 32
+
+
+def oauth_token_scan(value: bytes) -> str:
+    """``"found"`` when a GitHub OAuth token (``gho_``) is inside a stored value, else ``""``.
+
+    That is the kind a ``gh`` login holds. Nothing here ever stores one, but a person can
+    paste one under any name and a mirrored MCP server can then declare ``ref:<that
+    name>``, so the copy route looks at the value and not only at the row's name.
+
+    Undone, in any order and nesting: percent-encoding, JSON string escapes, and base64
+    or base64url, line-wrapped or not. That is what URLs, headers and config files use;
+    a value disguised on purpose is out of scope. ``"unfinished"`` when a bound stops the
+    scan: what was not read is not vouched for, so callers refuse that as well.
+    """
+    for _ in range(SCAN_ROUNDS):
+        if len(value) > SCAN_MAX_BYTES:
+            break
+        if _OAUTH_TOKEN.search(value):
+            return "found"
+        plainer = _JSON_ESCAPE.sub(_json_character, unquote_to_bytes(value))
+        # Base64 only once the text around it is plain, so the two do not multiply.
+        value = plainer if plainer != value else _decoded_base64(value)
+        if not value:
+            return ""
+    return "unfinished"
+
+
+def _json_character(escape: "re.Match[bytes]") -> bytes:
+    if escape[1]:
+        return chr(int(escape[1], 16)).encode("utf-8", "surrogatepass")
+    return bytes([_JSON_SHORT[escape[2][0]]])
+
+
+def _decoded_base64(text: bytes) -> bytes:
+    """What the base64 runs in ``text`` decode to, or ``b""`` when it has none.
+
+    Every run from each of its four alignments, because the characters before it (a URL
+    path, the end of the previous line) can belong to the same alphabet.
+    """
+    out: list[bytes] = []
+    for run in _BASE64_RUN.findall(_LINE_WRAP.sub(b"", text)):
+        run = run.translate(bytes.maketrans(b"-_", b"+/"))
+        for start in range(4):
+            part = run[start:]
+            if len(part) % 4 == 1:  # one character left over holds no byte
+                part = part[:-1]
+            out.append(binascii.a2b_base64(part + b"=" * (-len(part) % 4)))
+    return b"\n".join(out)
+
+
+def _is_canonical_token_key(key: str) -> bool:
+    from local_operator.network.credentials.types import secret_name_from_key
+    from local_operator.secrets.crypto import normalize_name
+
+    return normalize_name(secret_name_from_key(key)) == TOKEN_SECRET_NAME
+
+
+def copy_ruled_out(key: str, token: bytes, root: Path | None = None) -> str:
+    """``not_limited`` / ``rejected`` when that is known WITHOUT a call, else ``""``.
+
+    For the sync tick, which runs often and under a file lock, so it may not ask
+    GitHub. ``""`` is not permission: :func:`check_token_copy` runs before a value
+    leaves. The last check's record describes the canonical row only.
+    """
+    if not token.strip().startswith(LIMITED_TOKEN_PREFIX.encode()):
+        return "not_limited"
+    known = token_check(root).get("result", "") if _is_canonical_token_key(key) else ""
+    return known if known in ("not_limited", "rejected") else ""
+
+
+def check_token_copy(
+    key: str,
+    root: Path | None = None,
+    *,
+    minter: "GithubMinter | None" = None,
+    check: Callable[..., str] | None = None,
+) -> bytes:
+    """The token under ``key`` once GitHub confirms it is limited. Blocking.
+
+    Raises :class:`GithubTokenError` otherwise. The caller compares the value it is
+    about to send with the one returned: the secret can be replaced in between.
+    """
+    from local_operator.network.credentials.types import secret_name_from_key
+
+    if _is_canonical_token_key(key):
+        return lendable_token(root, minter=minter, check=check)[0].encode()
+    token = read_token_secret(root, name=secret_name_from_key(key))
+    (check or check_limited_token)(token, minter=minter)
+    return token.encode()
+
+
+def _token_check_path(root: Path | None) -> Path:
+    from local_operator.network.identity import network_root
+
+    return network_root(root) / TOKEN_CHECK_NAME
+
+
+def _write_token_check(root: Path | None, *, hint: str, result: str, expires: str) -> None:
+    from local_operator.network import store
+    from local_operator.network.identity import ensure_network_root
+
+    row = {"hint": hint, "result": result, "expires": expires, "checked_at": time.time()}
+    try:
+        ensure_network_root(root)
+        store._write_private_json(_token_check_path(root), row)  # noqa: SLF001 — the ONE writer
+    except Exception:  # noqa: BLE001 — a lost display record must not change a lend
+        logger.warning("github: the token check could not be recorded", exc_info=True)
+
+
+def token_check(root: Path | None = None) -> dict[str, str]:
+    """``{result, expires}`` of the last check of the token stored NOW, or ``{}``."""
+    try:
+        row = json.loads(_token_check_path(root).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    hint = source_hint(SOURCE_TOKEN, root)
+    if not isinstance(row, dict) or not hint or row.get("hint") != hint:
+        return {}
+    return {
+        "result": str(row.get("result") or ""),
+        "expires": normalise_expires(row.get("expires")),
+    }
+
+
+# ---------------------------------------------------------------------------
+# What the surfaces say about a lend (one spelling for CLI, tool and readiness)
+# ---------------------------------------------------------------------------
+
+
+def limited_token_url() -> str:
+    """The prefilled fine-grained token form (see :data:`LIMITED_TOKEN_FORM_URL`)."""
+    from urllib.parse import urlencode
+
+    return f"{LIMITED_TOKEN_FORM_URL}?" + urlencode(
+        {
+            "name": "Local Operator",
+            "description": "Lent to your other Local Operator devices",
+            "expires_in": LIMITED_TOKEN_EXPIRES_DAYS,
+            # What a push and a pull request need: the App mint asks for the same.
+            **GITHUB_PERMISSIONS,
+        }
+    )
+
+
+#: ``set`` stores a new name and refuses an existing one; ``update`` the reverse.
+SAVE_TOKEN_COMMAND = f"lop secret set {TOKEN_SECRET_NAME}"
+REPLACE_TOKEN_COMMAND = f"lop secret update {TOKEN_SECRET_NAME}"
+
+
+def _token_reason(kind: str, name: str = TOKEN_SECRET_NAME) -> str:
+    key = {
+        "not_limited": _github_strings.reason_token_not_limited,
+        "rejected": _github_strings.reason_token_rejected,
+        "unverified": _github_strings.reason_token_unverified,
+    }[kind]
+    return _github_text(key(name=name))
+
+
+def not_lent_reason(source: str, root: Path | None = None) -> str:
+    """Why this device's own GitHub credential is known not to be lendable, or ``""``.
+
+    From metadata and the last check only, so ``""`` is not a promise to lend.
+    """
+    if source == SOURCE_GH:
+        return _github_text(_github_strings.reason_only_gh())
+    result = token_check(root).get("result", "") if source == SOURCE_TOKEN else ""
+    return _token_reason(result) if result in ("not_limited", "rejected") else ""
+
+
+def limited_token_step(source: str) -> str:
+    """The one step that makes this device able to lend, for what it has now."""
+    if source == SOURCE_TOKEN:
+        return _github_text(
+            _github_strings.step_replace(url=limited_token_url(), command=REPLACE_TOKEN_COMMAND)
+        )
+    return _github_text(
+        _github_strings.step_create(url=limited_token_url(), command=SAVE_TOKEN_COMMAND)
+    )
+
+
+def oauth_copy_refusal(name: str, scan: str) -> tuple[str, str]:
+    """``(code, why)`` the secret ``name`` is not copied, for :func:`oauth_token_scan`; no step.
+
+    An unfinished scan says nothing about what the secret is, so it is refused as a value
+    that cannot be copied and not as a token of the wrong kind.
+    """
+    if scan == "found":
+        return CODE_TOKEN_NOT_LIMITED, _token_reason("not_limited", name)
+    return "no_value", (
+        f"'{name}' could not be fully checked for a GitHub login token, because it is too "
+        "large or too deeply encoded; nothing was copied"
+    )
+
+
+def limited_token_required_message() -> str:
+    """The device-side refusal when a ``gh`` login is all there is."""
+    return f"{not_lent_reason(SOURCE_GH)} {limited_token_step(SOURCE_GH)}"
+
+
+def source_label(source: str, root: Path | None = None) -> str:
+    """What a listing calls the credential this device lends (never a secret).
+
+    The row's machine ``kind`` stays :data:`GITHUB_KIND` for every source: it is
+    the placement's wire type, the offer table's key and the relay's grant filter.
+    """
+    if source == SOURCE_GH:
+        return _github_text(_github_strings.label_gh())
+    if source == SOURCE_TOKEN:
+        result = token_check(root).get("result", "")
+        if result == CHECK_LIMITED:
+            return lent_label(source)
+        if result:
+            return _github_text(_github_strings.label_token_not_lent())
+        return _github_text(_github_strings.label_token_unchecked())
+    return lent_label(source) or GITHUB_KIND
+
+
+def expiry_words(expires: str, *, now: float | None = None) -> tuple[str, bool]:
+    """``(sentence, needs_attention)`` for a lent token's ``expires``; ``("", False)`` for none.
+
+    Attention starts :data:`EXPIRY_WARN_S` before the date. The day count is
+    rounded UP so the last day reads "1 day", never "0 days", while it still works.
+    """
+    if expires == EXPIRES_NEVER:
+        return _github_text(_github_strings.expiry_none()), False
+    if expires == EXPIRES_UNKNOWN:
+        return _github_text(_github_strings.expiry_unknown()), False
+    moment = expires_at(expires)
+    if not moment:
+        return "", False
+    date = expires[:10]
+    left = moment - (now if now is not None else time.time())
+    if left <= 0:
+        return _github_text(_github_strings.expiry_past(date=date)), True
+    if left <= EXPIRY_WARN_S:
+        days = int(-(-left // 86400))
+        return _github_text(_github_strings.expiry_soon(date=date, count=days)), True
+    return _github_text(_github_strings.expiry_on(date=date)), False
+
+
+def lend_lines(source: str, root: Path | None = None) -> list[str]:
+    """The lines under this device's own GitHub row: why it is not lent, or its expiry."""
+    if source not in (SOURCE_TOKEN, SOURCE_GH):
+        return []
+    reason = not_lent_reason(source, root)
+    words, attention = "", False
+    if source == SOURCE_TOKEN:
+        words, attention = expiry_words(token_check(root).get("expires", ""))
+    lines = [text for text in (reason, words) if text]
+    if reason or attention:
+        lines.append(limited_token_step(source))
+    return lines
+
+
+def lent_label(source: str) -> str:
+    """What a borrower calls the credential it was lent, or ``""`` when the owner did not say."""
+    if source == SOURCE_APP:
+        return _github_text(_github_strings.label_app())
+    return _github_text(_github_strings.label_token()) if source == SOURCE_TOKEN else ""
+
+
+def lent_expiry_lines(source: str, expires: str, *, owner: str) -> list[str]:
+    """A lent token's expiry as its borrower reads it, with the owner's step when due.
+
+    Nothing for the App: its tokens last an hour and are minted again on use, so a
+    date there would ask for a repair nobody needs to make.
+    """
+    words, attention = expiry_words(expires) if source == SOURCE_TOKEN else ("", False)
+    lines = [words] if words else []
+    if attention:
+        lines.append(replace_on_step(owner))
+    return lines
+
+
+def replace_on_step(owner: str) -> str:
+    """The replacement step as a borrower reads it: it happens on the owner."""
+    return _github_text(
+        _github_strings.step_replace_on(
+            owner=owner, url=limited_token_url(), command=REPLACE_TOKEN_COMMAND
+        )
+    )
+
+
 def no_source_arms() -> str:
-    """The one enumeration of the ladder's arms, shared by every refusal voice.
+    """The one enumeration of the lendable sources, shared by every refusal voice.
 
     Kept CLAUSE-level so the device-side refusal (:func:`no_source_message`),
     the share verb's refusal and the borrower's rendered sentence
-    (``messages.py``) cannot drift in WHICH arms they teach — the fact a person
+    (``messages.py``) cannot drift in WHICH sources they teach — the fact a person
     acts on. Order is remedy-first (cheapest to set up first); the network
-    guide's ladder lists the same three strongest-first, and this clause points
+    guide's ladder lists the same two strongest-first, and this clause points
     there.
     """
     return (
-        "the gh CLI's own login, a GITHUB_TOKEN-class token, or the stronger "
+        "a limited (fine-grained) token saved as GITHUB_TOKEN, or the stronger "
         "GitHub App — the network guide has the ladder"
     )
 
 
 def no_source_message() -> str:
-    """The device-side sentence for "no arm of the ladder is configured here".
+    """The device-side sentence for "nothing is configured here".
 
     This sentence (not a second literal) is what the broker refusal and the
-    share verb emit; its arms clause is :func:`no_source_arms`, shared with the
+    share verb emit; its sources clause is :func:`no_source_arms`, shared with the
     borrower's sentence in ``messages.py`` so the enumeration cannot drift.
     """
     return (
@@ -1485,28 +1984,27 @@ def no_source_message() -> str:
 
 
 def resolve_source(root: Path | None = None, *, home: Path | None = None) -> str:
-    """Which ladder arm serves github on this device right now.
+    """Which GitHub credential this device has right now, strongest first.
 
-    Answers ``SOURCE_APP`` / ``SOURCE_TOKEN`` / ``SOURCE_GH`` / ``""`` (no arm),
+    Answers ``SOURCE_APP`` / ``SOURCE_TOKEN`` / ``SOURCE_GH`` / ``""`` (nothing),
     or ``SOURCE_UNREADABLE`` when the encrypted store EXISTS but cannot be read:
-    the ladder STOPS there rather than guessing, because an unreadable store
-    may hold a narrower arm (App or token) and continuing would serve a wider
-    credential than the one the operator set up (review round 1, M1 / QA Q2).
+    the ladder STOPS there rather than guessing, because the store may hold the
+    App or token the operator set up (review round 1, M1 / QA Q2).
     Callers that only need "may this device serve at all" use
     :func:`source_present`, which folds the unknown to not-a-promise.
 
-    PRESENCE, not usability, for each arm it does resolve: a configured but
-    broken arm RESOLVES so the serve-time refusal can name it. THE ONE ORDER:
-    the lender serves with this, and the receipts name the arm with it.
+    PRESENCE, not usability: a configured but broken App or token RESOLVES so the
+    serve-time refusal can name it. THE ONE ORDER: the lender serves with this,
+    and the receipts name the source with it.
 
-    SELECTION ORDER, first match wins (narrowest credential first):
+    ORDER, first match wins:
 
     1. ``SOURCE_APP`` — the ``APP_SECRET_NAME`` entry in the encrypted store;
-    2. ``SOURCE_TOKEN`` — the ``TOKEN_SECRET_NAME`` (PAT) entry in that store;
-    3. ``SOURCE_GH`` — a ``gh`` CLI login for github.com (:func:`gh_login_present`),
-       the account's full user token: the widest arm, so the listing labels it
-       :data:`GH_SOURCE_LABEL` and ``ready`` warns about it;
-    4. ``""`` — nothing to serve.
+    2. ``SOURCE_TOKEN`` — the ``TOKEN_SECRET_NAME`` entry in that store, lent only
+       once :func:`check_limited_token` confirms it;
+    3. ``SOURCE_GH`` — only a ``gh`` CLI login (:func:`gh_login_present`). It is
+       NEVER lent; it is named so the refusal can say what to set up instead;
+    4. ``""`` — nothing.
 
     An unreadable store at step 1 or 2 answers ``SOURCE_UNREADABLE`` and stops.
     """
@@ -1525,14 +2023,14 @@ def resolve_source(root: Path | None = None, *, home: Path | None = None) -> str
     return ""
 
 
-def source_present(root: Path | None = None, *, home: Path | None = None) -> bool:
-    """Whether any arm resolves to something servable (``""``/unknown are not).
+def source_present(root: Path | None = None) -> bool:
+    """Whether this device has a credential of a kind it may lend.
 
     The closed direction for yes/no surfaces (the offer candidate gate, the
     ledger row): an unreadable store is not a promise, and neither is an empty
-    ladder.
+    ladder or a ``gh`` login.
     """
-    return resolve_source(root, home=home) in (SOURCE_APP, SOURCE_TOKEN, SOURCE_GH)
+    return resolve_source(root) in LENDABLE_SOURCES
 
 
 # ---------------------------------------------------------------------------
@@ -1568,6 +2066,8 @@ class _Reply:
     body: dict[str, Any]
     #: A JSON ARRAY reply (``GET /user/repos``); ``body`` stays the object form.
     items: list[Any] = dataclasses.field(default_factory=list)
+    #: Response headers, names lowercased: the token check reads two of them.
+    headers: dict[str, str] = dataclasses.field(default_factory=dict)
 
 
 class _HttpxTransport:
@@ -1601,7 +2101,12 @@ class _HttpxTransport:
                 items = decoded
         except Exception:  # noqa: BLE001 — a non-JSON body is empty; the status is the answer
             body = {}
-        return _Reply(status=response.status_code, body=body, items=items)
+        return _Reply(
+            status=response.status_code,
+            body=body,
+            items=items,
+            headers={name.lower(): value for name, value in response.headers.items()},
+        )
 
 
 def _full_names(rows: Iterable[dict[str, Any]]) -> list[str]:
@@ -1648,7 +2153,7 @@ def _expires_at_ms(expires_at: Any, now: float) -> int:
 
 
 class GithubMinter:
-    """The two API calls: mint one narrow token, revoke one token."""
+    """The GitHub API calls this adapter makes, over one base URL and transport."""
 
     def __init__(self, *, base_url: str = GITHUB_API_BASE, transport: Any = None) -> None:
         self.base_url = base_url.rstrip("/")
@@ -1746,6 +2251,26 @@ class GithubMinter:
             f"more than {ENUMERATION_PAGE_SIZE * ENUMERATION_MAX_PAGES} repositories — pick the "
             "ones to lend with the GitHub repositories setting (search it in /settings)",
         )
+
+    def authenticated_user(self, token: str) -> _Reply:
+        """``GET /user`` as ``token``: the whole reply, for :func:`check_limited_token`.
+
+        This endpoint needs no permission from a fine-grained token and refuses an
+        unauthenticated call, so a 200 naming a login proves GitHub looked at THIS
+        token and its headers describe it.
+        """
+        try:
+            return self._transport.request(
+                "GET",
+                f"{self.base_url}/user",
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Accept": "application/vnd.github+json",
+                    "X-GitHub-Api-Version": GITHUB_API_VERSION,
+                },
+            )
+        except Exception as exc:  # noqa: BLE001 — any transport failure is "offline"
+            raise GithubApiError("offline", f"{exc.__class__.__name__}") from exc
 
     def pushable_user_repositories(self, token: str) -> list[str]:
         """``GET /user/repos``: every repo this login can PUSH to, as ``owner/repo``.
@@ -2280,16 +2805,31 @@ def pending_self_revoke_threads() -> list[threading.Thread]:
     return alive
 
 
+def may_be_gh_login(grant: Any) -> bool:
+    """Whether ``grant`` is a GitHub token whose owner did not say which kind it lent.
+
+    Owners from before the limited-token rule never set ``lent_source``, for a ``gh``
+    login and a stored token alike. An App's installation token is told apart by its
+    expiry and is limited whoever minted it.
+    """
+    return (
+        grant.credential_ref.kind == GITHUB_KIND
+        and not grant.lent_source
+        and not is_installation_grant(grant)
+    )
+
+
 def is_installation_grant(grant: Any) -> bool:
     """Whether ``grant`` carries an App INSTALLATION token, the one arm GitHub can revoke.
 
-    All three arms travel as ``kind="github-app"`` (``owner._serve_github_app`` and
+    Both arms travel as ``kind="github-app"`` (``owner._serve_github_app`` and
     ``owner._grant_from_owner_token``), so the kind cannot tell them apart. The
     token's stated expiry can: the App arm sends the mint's ``expires_at`` (GitHub
-    caps it at 1 h), while the PAT and ``gh`` arms send ``0``, the store's encoding
-    for "no known expiry" (``_grant_from_owner_token``'s docstring). A DELETE at a
-    PAT or ``gh`` token is a 401 that revokes nothing, so those are skipped rather
-    than reported as revoked.
+    caps it at 1 h), while the token arm sends ``0``, the store's encoding
+    for "no known expiry" (``_grant_from_owner_token``'s docstring); that token's own
+    date travels as ``Grant.lent_expires`` so it cannot be read as an App's. A DELETE
+    at a PAT is a 401 that revokes nothing, so those are skipped rather than reported
+    as revoked.
     """
     ref = getattr(grant, "credential_ref", None)
     return (
@@ -2894,7 +3434,7 @@ def borrowed_git_env(
             # applied, and its token is not used either: an App token is narrowed
             # SERVER-SIDE to the old list, so it cannot reach a newly added repo
             # until it is re-minted. The cached grant is DROPPED and the owner
-            # asked again, which re-mints (App) or re-delivers (PAT/gh) — not
+            # asked again, which re-mints (App) or re-delivers (token) — not
             # ``force_refresh``, which the owner grants to admin devices only and
             # which a github serve does not need (every serve reads the list
             # fresh). If the re-ask fails the stale token is still the best bearer
@@ -2920,7 +3460,7 @@ def borrowed_git_env(
     # THE BELT FIRES AT THE HOLD END, AND ONLY FOR AN INSTALLATION TOKEN
     # (2026-11-14): the grant window is 15 min but the offline hold keeps serving
     # this token after it, so a window-end DELETE would kill the token the hold
-    # hands to the next push. A PAT or ``gh`` token has no revoke endpoint.
+    # hands to the next push. A PAT has no revoke endpoint.
     if is_installation_grant(outcome):
         _schedule_self_revoke(token, belt_revoke_at_ms(outcome, root))
     env = git_env_for_token(token)

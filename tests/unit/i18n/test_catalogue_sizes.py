@@ -127,6 +127,7 @@ def test_the_deferred_set_is_exactly_the_reviewed_one() -> None:
         "wire.settings.hub_defaults",
         "wire.settings.hub_org",
         "wire.settings.keymap",
+        "wire.settings.network_forge",
         "wire.settings.network_preauth",
         "wire.settings.recovery_probe",
         "wire.settings.transcript_display",

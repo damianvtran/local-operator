@@ -8,6 +8,7 @@ and the exact-name negative.
 from __future__ import annotations
 
 import re
+from typing import Any
 
 import pytest
 
@@ -86,3 +87,94 @@ def test_candidate_pattern_matches_spec() -> None:
     assert not pattern.match("Bash")
     assert not pattern.match("bash-x")
     assert not pattern.match("_bash")
+
+
+def _reference_near_miss_tool(name, tools):  # type: ignore[no-untyped-def]
+    """The original candidate scan, kept verbatim as a parity oracle.
+
+    ``near_miss_tool`` now walks the name's prefixes against a candidate SET
+    built once, instead of rebuilding/filtering the tool list and scanning all
+    candidates for every call. This copy makes the two answer identically over
+    the cases below, including the exact-match-wins rule.
+    """
+    if not isinstance(name, str) or not name:
+        return None
+    candidates = []
+    for tool in tools:
+        tool_name = tool if isinstance(tool, str) else getattr(tool, "name", None)
+        if not isinstance(tool_name, str):
+            continue
+        if len(tool_name) < 3 or tool_name.startswith("mcp__"):
+            continue
+        if not re.match(r"^[a-z][a-z0-9_]*$", tool_name):
+            continue
+        candidates.append(tool_name)
+    best = None
+    for candidate in candidates:
+        if name == candidate:
+            return None
+        if name.startswith(candidate):
+            remainder = name[len(candidate) :]
+            if remainder and not re.match(r"^[a-z0-9_]", remainder):
+                if best is None or len(candidate) > len(best):
+                    best = candidate
+    return best
+
+
+def test_the_prefix_walk_agrees_with_the_original_candidate_scan() -> None:
+    candidate_sets = [
+        ["bash", "read", "write", "grep"],
+        ["bash", "bash_file", "read"],
+        ["bash", "bash_file"],
+        ["Bash", "bash-tool", "bash", "mcp__linear", "ab", "bash_x"],
+        ["bash", "bash_x", "bash_x_file"],
+        ["tool_0", "tool_1", "tool_1_more", "tool_1x"],
+    ]
+    names = [
+        "",
+        "b",
+        "ba",
+        "bash",
+        "bashLecture",
+        "bashLectureLecture",
+        "bash-x",
+        "bash_file",
+        "bash_file2",
+        "bash_fileLecture",
+        "bash_filex",
+        "bash_x",
+        "bash_xLecture",
+        "bash_x_file",
+        "bash_x_fileZ",
+        "mcp__linearLecture",
+        "mcp__bashLecture",
+        "BashLecture",
+        "readFile",
+        "writeFile",
+        "grepTool",
+        "tool_0",
+        "tool_0x",
+        "tool_1_more",
+        "tool_1_moreZ",
+        "tool_1xY",
+        "tool_10",
+        "unknown_tool",
+        "ghost",
+        "bash" + "x" * 5_000,
+        "bash" + "\u00e9" * 3,
+    ]
+    for candidates in candidate_sets:
+        for name in names:
+            assert near_miss_tool(name, candidates) == _reference_near_miss_tool(
+                name, candidates
+            ), (name, candidates)
+    # Non-string names are not near-misses, as before.
+    bad_names: list[Any] = [None, 123, []]
+    for bad in bad_names:
+        assert near_miss_tool(bad, ["bash"]) is None
+
+
+def test_an_exact_candidate_wins_over_a_shorter_prefix_match() -> None:
+    """``bash_x`` is a tool, not ``bash`` + a garble, even though both are candidates."""
+    assert near_miss_tool("bash_x", ["bash", "bash_x"]) is None
+    assert near_miss_tool("bash_xLecture", ["bash", "bash_x"]) == "bash_x"

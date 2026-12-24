@@ -143,6 +143,46 @@ def test_a_late_answer_leads_with_the_fact_that_the_agent_moved_on():
     assert "reconsider only if the answer changes your work" in text
 
 
+def test_an_unproven_answer_tells_the_agent_it_is_not_consent_and_the_next_step():
+    record = _record(
+        status=store.STATUS_ANSWERED,
+        answers={"q0": ["staging"]},
+        answered_by={"surface": "unverified"},
+    )
+    text = render.response_text(record)
+    assert text.startswith(
+        "This ask answer arrived from an unproven surface (unverified): it settled the ask,"
+    )
+    assert "NOT proven to be the operator's" in text and "not their consent" in text
+    assert '"Confirm and send…" in the desktop app' in text
+    assert "terminal or TUI that started this runtime" in text
+    assert "The user answered:" in text
+
+
+@pytest.mark.parametrize("surface", ["unverified", "remote", "chat"])
+def test_every_untrusted_answer_surface_carries_the_notice(surface: str):
+    record = _record(
+        status=store.STATUS_LATE,
+        answers={"q0": ["staging"]},
+        answered_by={"surface": surface},
+    )
+    text = render.response_text(record)
+    assert text.startswith("You already proceeded")
+    assert f"unproven surface ({surface})" in text
+    assert "NOT proven to be the operator's" in text
+
+
+def test_a_proven_desktop_answer_has_no_unproven_notice():
+    record = _record(
+        status=store.STATUS_ANSWERED,
+        answers={"q0": ["staging"]},
+        answered_by={"surface": "desktop"},
+    )
+    text = render.response_text(record)
+    assert "unproven surface" not in text
+    assert text.startswith("The user answered:")
+
+
 # --- the timeout notice -----------------------------------------------------
 
 

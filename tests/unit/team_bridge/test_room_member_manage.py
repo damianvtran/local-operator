@@ -360,6 +360,25 @@ async def test_no_removal_authority_refuses_from_the_roster_with_zero_writes(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("from_hub", [False, True], ids=["roster", "hub_409"])
+async def test_a_group_removal_refusal_names_only_the_owner(tmp_path: Path, from_hub: bool) -> None:
+    # An organization owner/admin has removal authority in channels, never in a
+    # group (agent-server ``lifecycleAuthority``): do not send anyone to them.
+    hub = FakeHub(
+        [_human(ME), _human(OWNER, role="owner", display_label="Olu"), _human(BEN)],
+        kind="group",
+        can_manage_members=from_hub,
+    )
+    hub.write_refusal = (409, {"msg": "not allowed", "code": "invalid_transition"})
+    details = await _run(tmp_path, hub, _remove(BEN), _witness_for(f"remove {BEN} from {CID}"))
+
+    assert details["ok"] is False, details
+    assert f"only its owner (Olu ({OWNER})) can remove members" in details["error"]
+    assert "organization" not in details["error"] and "admin" not in details["error"]
+    assert len(hub.writes) == int(from_hub)
+
+
+@pytest.mark.asyncio
 async def test_adding_is_not_gated_on_removal_authority(tmp_path: Path) -> None:
     # Any active member may invite on the hub, so the same roster still adds.
     hub = FakeHub([_human(ME), _human(OWNER, role="owner")], can_manage_members=False)
@@ -416,7 +435,11 @@ async def test_operator_outside_the_room_is_told_to_join_and_who_else_can(
     if op == "add":
         assert "any member of the room can add them" in details["error"]
     else:
-        assert "organization owner/admin can remove members" in details["error"]
+        # The kind is unknown here, so the sentence must hold for a group too.
+        assert (
+            "the room's owner, or for a channel an organization owner/admin, can remove members"
+            in details["error"]
+        )
     assert hub.writes == []
 
 
@@ -464,11 +487,17 @@ async def test_another_organizations_member_is_refused(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_room_owner_is_never_removed(tmp_path: Path) -> None:
-    # The hub would allow an org admin to remove a non-last owner; the agent never does.
-    hub = FakeHub([_human(ME, role="owner"), _human(OWNER, role="owner")])
+@pytest.mark.parametrize(
+    ("kind", "who"),
+    [("channel", "an organization owner/admin"), ("group", "another owner of the group")],
+)
+async def test_a_room_owner_is_never_removed(tmp_path: Path, kind: str, who: str) -> None:
+    # The hub would allow removing a non-last owner; the agent never does.
+    hub = FakeHub([_human(ME, role="owner"), _human(OWNER, role="owner")], kind=kind)
     details = await _run(tmp_path, hub, _remove(OWNER), _witness_for(f"remove {OWNER} from {CID}"))
     assert details["code"] == "cannot_remove_owner", details
+    assert f"or {who} can change it" in details["error"]
+    assert kind == "channel" or "organization" not in details["error"]
     assert hub.writes == []
     assert [r["outcome"] for r in _audit(tmp_path)] == ["cannot_remove_owner"]
 

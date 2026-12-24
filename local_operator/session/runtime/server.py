@@ -615,9 +615,15 @@ def _frame_line_bytes(frame: dict[str, Any], *, payload: bytes | None = None) ->
     on the per-client repaint path — measured at 2.3 ms for a 188 KB frame on
     this host, against 1.3 us for a small one. Reusing the bytes keeps the rule
     in ONE place without paying for it twice.
+
+    Without ``payload`` the count is taken from the ``json.dumps`` string
+    itself: with its default ``ensure_ascii=True`` the serialization is pure
+    ASCII, so its character count is exactly its UTF-8 byte count and no
+    ``.encode()`` is allocated just to be measured. Do not pass
+    ``ensure_ascii=False`` without restoring the encoded-byte count.
     """
     if payload is None:
-        payload = json.dumps(frame).encode()
+        return len(json.dumps(frame)) + 1
     return len(payload) + 1
 
 
@@ -5199,6 +5205,8 @@ class RuntimeServer:
                                     and _accepts_kw(subscribe, "inline_ui_provider_login")
                                 ):
                                     subscribe_kwargs["inline_ui_provider_login"] = True
+                            if _accepts_kw(subscribe, "has_viewers"):
+                                subscribe_kwargs["has_viewers"] = self._has_order_viewers
                             self._unsubscribe_events = await _maybe_await(
                                 subscribe(self._relay_event, **subscribe_kwargs)
                             )
@@ -12144,6 +12152,18 @@ class RuntimeServer:
                 return
         await event.wait()
         conn.aside_flushed.pop(req, None)
+
+    def _has_order_viewers(self) -> bool:
+        """Whether any connection receives journal-order events.
+
+        The recipient rule of :meth:`_relay_on_loop`, minus the per-moment
+        readiness: a viewer still joining counts. Asked from the session's loop,
+        so the table is snapshotted like every other cross-loop read of it.
+        """
+        return any(
+            conn.kind == "attach" and conn.wants_events and conn.journal_order
+            for conn in list(self._clients.values())
+        )
 
     def _relay_on_loop(self, data: dict[str, Any]) -> None:
         """Fan one serialized AgentEvent out to event-subscribed attach clients.

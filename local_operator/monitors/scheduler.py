@@ -73,6 +73,8 @@ logger = logging.getLogger(__name__)
 MAX_ARM_MS = 60_000
 #: No zero-delay re-entry loop.
 MIN_ARM_MS = 25
+#: How often a due check asks whether it may run yet (the ``suspended`` gate).
+SUSPENDED_RECHECK_MS = 15_000
 #: The first check after arm/resume runs within this window, so the baseline
 #: is captured promptly and a broken spec surfaces as a health line early
 #: (§5.4).
@@ -498,8 +500,13 @@ class MonitorScheduler:
         #: construction keeps working unchanged.
         announce: Callable[[MonitorNotice], Awaitable[None] | None] | None = None,
         uniform: Callable[[float, float], float] = random.uniform,
+        #: While it answers True no check runs (``WakeScheduler``'s gate). The
+        #: baseline does not move either, so the first check afterwards reports
+        #: the whole change once.
+        suspended: Callable[[], bool] | None = None,
     ) -> None:
         self._now = now
+        self._suspended = suspended
         self._config_dir = Path(config_dir)
         self._session_id = session_id
         self._settings = settings
@@ -1046,6 +1053,9 @@ class MonitorScheduler:
             now = now_ms if now_ms is not None else self._now()
             due = [entry for entry in self._entries.values() if self._is_due(entry, now)]
             due.sort(key=lambda entry: entry.counters.get("next_due_at") or 0)
+            if due and self._suspended is not None and self._suspended():
+                self._arm(floor_ms=SUSPENDED_RECHECK_MS)
+                return 0
             loop = asyncio.get_running_loop()
             for entry in due:
                 if entry.spec.id in self._inflight:
@@ -2228,7 +2238,7 @@ class MonitorScheduler:
             return await value
         return value
 
-    def _arm(self) -> None:
+    def _arm(self, *, floor_ms: int = MIN_ARM_MS) -> None:
         self._cancel_timer()
         if self._disposed:
             return
@@ -2254,7 +2264,7 @@ class MonitorScheduler:
         next_due = min(due_values)
         delay_ms = max(0, next_due - now)
         delay_ms = min(delay_ms, MAX_ARM_MS)
-        delay_ms = max(delay_ms, MIN_ARM_MS)
+        delay_ms = max(delay_ms, floor_ms)
         self._timer = loop.call_later(delay_ms / 1000.0, self._on_timer)
 
     def _cancel_timer(self) -> None:

@@ -1378,6 +1378,14 @@ async def _spawn(
                 os.close(scrub_write)
             scrub_write = None
 
+    # A cell's ``git`` reaches a lent bot's repositories the same way a shell command does.
+    # Read once, like the rest of this environment: a worker lent later applies from the next
+    # kernel on.
+    from local_operator.network.credentials.forge import node_env as forge_node_env
+
+    injections.update(
+        await asyncio.to_thread(forge_node_env.session_env, {**os.environ, **injections})
+    )
     env = shell_env.child_environment(injections=injections)
     resolved = await asyncio.to_thread(_resolve_eval_python, cwd, env)
     if resolved.is_self:

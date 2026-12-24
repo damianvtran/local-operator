@@ -4461,15 +4461,17 @@ MEMBER_MANAGE_OPS: tuple[str, ...] = (MEMBER_ADD_OP, MEMBER_REMOVE_OP)
 
 _ENDPOINT_ID = re.compile(r"bep_[0-9a-z]{1,64}")
 #: Who else can act when the operator cannot. The two verbs differ on the hub:
-#: any active member of a room may invite, but only the room's owner or an
-#: organization owner/admin may remove (agent-server AddMembers/RemoveMember).
+#: any active member of a room may invite, but removing takes the room's owner or,
+#: in a CHANNEL only, an organization owner/admin (agent-server AddMembers /
+#: ``lifecycleAuthority``); see ``_who_can_remove``.
 _VIA_DESKTOP = "from the desktop app's members dialog or by asking their own agent"
 _WHO_CAN_ADD = f"any member of the room can add them, {_VIA_DESKTOP}"
 #: The operator must be IN the room for this tool to act: its pre-read is the
 #: operator's own GET, which a non-member (even an org admin) cannot make.
 _MUST_BE_IN_ROOM = (
     "your operator must be in this room for their agent to manage its members: "
-    "they can join it, or use the desktop app's members dialog"
+    "they can join it if it is a channel open to the organization, or a member can "
+    "invite them"
 )
 _CROSSING_MEMBERS = (
     "members of another organization join only through Crossing (op=crossing_request, "
@@ -4487,11 +4489,23 @@ def _member_label(row: Mapping[str, Any]) -> str:
 
 
 def _who_can_remove(view: Mapping[str, Any]) -> str:
-    """Who may remove members here, naming the room's owners when the roster has them."""
+    """Who may remove members here, naming the room's owners when the roster has them.
+
+    An organization owner/admin has removal authority in channels, never in a
+    group (agent-server ``lifecycleAuthority``), so a group names its owner
+    alone. An unreadable room has no known kind: say what is true for both.
+    """
 
     owners = _owner_names(view)
-    who = f"its owner ({owners})" if owners else "the room's owner"
-    return f"{who} or an organization owner/admin can remove members, {_VIA_DESKTOP}"
+    kind = view.get("kind")
+    if kind == "group":
+        who = f"only its owner ({owners})" if owners else "only the group's owner"
+    elif kind == "channel":
+        who = f"its owner ({owners})" if owners else "the room's owner"
+        who += " or an organization owner/admin"
+    else:
+        who = "the room's owner, or for a channel an organization owner/admin,"
+    return f"{who} can remove members, {_VIA_DESKTOP}"
 
 
 def _owner_names(view: Mapping[str, Any]) -> str:
@@ -4579,8 +4593,9 @@ async def _channel_member_manage(
     WHY A PRE-READ. The room's roster is read (as the operator) BEFORE any
     write so that (a) a repeat ask is a clean no-op with no write and no audit
     noise on the hub (``already_member`` / ``not_in_room``), (b) a room OWNER is
-    never removed by an agent even where the hub would allow it (an org admin
-    can remove a non-last owner; an agent acting on a one-line ask must not),
+    never removed by an agent even where the hub would allow it (another owner,
+    or an org admin in a channel, can remove a non-last owner; an agent acting on
+    a one-line ask must not),
     (c) removing the operator itself or its own agent gets the right next step
     (leave / withdraw consent) instead of a hub code, and (d) an id that is not
     in this organization is refused before anything is sent. The hub still
@@ -4791,7 +4806,7 @@ async def _channel_member_manage(
             403,
             404,
         ):
-            # An org admin may remove without being in the room on the hub, but
+            # An org admin may remove from a channel without being in it on the hub, but
             # this tool's pre-read is the operator's own GET: fail closed and say
             # what the operator can do, then who else can.
             who_else = _WHO_CAN_ADD if adding else _who_can_remove({})
@@ -4951,12 +4966,17 @@ async def _channel_member_manage(
                 "conversation_not_permitted",
             )
         if present and row is not None and row.get("role") == "owner":
-            # Never, even where the hub would allow it (an org admin can remove
-            # a non-last owner): removing an owner is a governance act a
-            # one-line ask to an agent must not perform.
+            # Never, even where the hub would allow it (another owner, or in a
+            # channel an org admin, can remove a non-last owner): removing an
+            # owner is a governance act a one-line ask to an agent must not perform.
+            who = (
+                "another owner of the group"
+                if view.get("kind") == "group"
+                else "an organization owner/admin"
+            )
             return _refuse(
                 "that member owns this room; your agent never removes a room owner. "
-                "An owner can leave themselves, or an organization owner/admin can "
+                f"An owner can leave themselves, or {who} can "
                 "change it in the desktop app. Nothing was sent",
                 "cannot_remove_owner",
             )

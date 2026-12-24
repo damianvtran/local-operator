@@ -21,12 +21,14 @@ import os
 import subprocess
 import sys
 import threading
+import zlib
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
 import pytest
 
+from local_operator.session import batched_json
 from local_operator.session import transcript_index as ti
 
 SID = "aabbccddee02"
@@ -1066,3 +1068,64 @@ def test_a_process_with_one_session_never_drops_it_for_being_quiet(
         _let_time_pass(ti._PARSED_IDLE_S * 100)
         ti._trim_parsed_when_idle()
         assert _held(tmp_path, names) == names
+
+
+def test_no_single_json_call_holds_the_gil_for_the_whole_snapshot(tmp_path, monkeypatch):
+    """One call per document froze the server's event loop for its whole length."""
+    monkeypatch.setattr(batched_json, "BATCH_BYTES", 4096)
+    _append(tmp_path, _rows(0, 600))
+    real_dumps, real_loads = json.dumps, json.loads
+    calls: list[int] = []
+
+    def dumps(value, **kwargs):
+        text = real_dumps(value, **kwargs)
+        calls.append(len(text))
+        return text
+
+    def loads(text, **kwargs):
+        calls.append(len(text))
+        return real_loads(text, **kwargs)
+
+    monkeypatch.setattr(json, "dumps", dumps)
+    ti.refresh_index(tmp_path, SID)
+    monkeypatch.setattr(json, "dumps", real_dumps)
+    store = _store_of(tmp_path)
+    assert store is not None and store["snapshot_bytes"] > 40 * 4096
+    # One batch may overshoot (items vary in size), never by much.
+    assert max(calls) < 4 * 4096
+
+    calls.clear()
+    monkeypatch.setattr(json, "loads", loads)
+    index = _cold(tmp_path)
+    monkeypatch.setattr(json, "loads", real_loads)
+    assert index is not None and max(calls) < 4 * 4096
+    assert _comparable(index) == _comparable(_full_scan(tmp_path))
+
+
+def test_a_build_without_batches_reads_the_same_snapshot(tmp_path):
+    """Sessions keep their old build across an update and share this cache."""
+    _append(tmp_path, _rows(0, 600))
+    ti.refresh_index(tmp_path, SID)
+    store = _store_of(tmp_path)
+    assert store is not None
+    snapshot, _delta = ti._store_paths(ti._index_dir(tmp_path), SID, store)
+    raw = snapshot.read_bytes()
+    text = ti._zstd_decoder.decompress(raw) if store["encoding"] == "zstd" else zlib.decompress(raw)
+    assert len(text) == store["snapshot_bytes"] and text.count(b"\n") > 1
+    document = json.loads(text)
+    # ... and what an old build wrote, one long line, reads the same here.
+    one_line = json.dumps(document, separators=(",", ":")).encode()
+    assert batched_json.decode([one_line]) == batched_json.decode([text]) == document
+    assert list(document) == [k for k in ti._document(_full_scan(tmp_path)) if k in document]
+
+
+def test_a_cold_load_shares_row_strings_between_tables_as_a_scan_does(tmp_path):
+    """Each process that opens a session holds these; JSON stores every use again."""
+    _append(tmp_path, _rows(0, 50))
+    ti.refresh_index(tmp_path, SID)
+    index = _cold(tmp_path)
+    assert index is not None
+    facts = index.source_projection_facts
+    ranges = {id_: id_ for id_ in index.journal_ranges}
+    assert len(facts) == 100 and all(ranges[fact["id"]] is fact["id"] for fact in facts)
+    assert len({id(fact["source_class"]) for fact in facts}) == 1

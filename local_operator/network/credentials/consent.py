@@ -61,8 +61,9 @@ def _selector(value: Any) -> dict[str, Any]:
         refuse("consent_invalid")
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in key):
         refuse("consent_invalid")
-    # Existing finite secret copies may be reduced, never positively inherited.
-    if not (PROVIDER.fullmatch(key) or key.startswith(("mcp:", "secret:"))):
+    # Existing finite secret copies may be reduced, never positively inherited. The same
+    # holds for a forge worker's switch: this is the path that turns it off.
+    if not (PROVIDER.fullmatch(key) or key.startswith(("mcp:", "secret:", "forge:"))):
         refuse("consent_invalid")
     if "account_ref" in row:
         _ref(row["account_ref"])
