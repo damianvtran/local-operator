@@ -1267,6 +1267,8 @@ async def test_reflex_allows_user_requested_actions_and_enforces_os_policy_walls
             action_kind=action,
             target_app_id=app_id,
             worker_goal=utterance if action == "worker_start" else None,
+            x=512 if action == "scroll" else None,
+            y=384 if action == "scroll" else None,
             scroll_dy=-240 if action == "scroll" else 0,
             confidence=0.95,
         )

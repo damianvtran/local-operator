@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -14,15 +15,16 @@ from local_operator.computer_use.dual_process import (
     FrontmostContextSnapshot,
     ReflexDecision,
     evaluate_reflex_safety,
+    execute_safe_reflex_action,
 )
-from local_operator.computer_use.policy import ComputerPolicyStore
+from local_operator.computer_use.policy import ComputerPolicyStore, normalize_app_id
 from local_operator.computer_use.tool import (
     ComputerParams,
     _OpContext,
     build_computer_tool,
 )
 from local_operator.computer_use.worker import ComputerUseWorkerController
-from local_operator.harness.types import ToolContext
+from local_operator.harness.types import ToolContext, ToolResult
 from tests.computer_use.conftest import MockComputerHostServer
 
 APP = "com.example.Notes"
@@ -375,3 +377,207 @@ async def test_single_policy_check_per_operation(env: Any, monkeypatch: pytest.M
     )
     assert batch.is_error is False, batch.text
     assert len(calls) == 3
+
+
+class _LegacyHost(MockComputerHostServer):
+    """Companion predating the ``direct_actions`` capability (0.80.14 contract)."""
+
+    @property
+    def _caps(self) -> list[str]:
+        return sorted(state_store.KNOWN_CAPABILITIES - {"direct_actions"})
+
+    def publish_state(self) -> state_store.ComputerHostState:
+        rec = state_store.ComputerHostState(
+            instance_id=self.instance_id,
+            pid=os.getpid(),
+            port=self.port,
+            session_key=self.session_key,
+            platform="darwin",
+            arch="arm64",
+            app_version="0.80.14",
+            capabilities=self._caps,
+        )
+        state_store.publish(rec, self.config_root)
+        return rec
+
+    def _dispatch(self, path: str, env: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        code, payload = super()._dispatch(path, env)
+        if path == "/status" and code == 200:
+            payload["result"]["capabilities"] = self._caps
+        return code, payload
+
+
+@pytest.mark.asyncio
+async def test_frame_less_actions_gated_on_direct_actions_capability(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A companion without ``direct_actions`` never receives a frame-less payload."""
+    root = tmp_path / "config"
+    root.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(root))
+    host = _LegacyHost(root)
+    controller = ComputerUseWorkerController(
+        session_id="sess-legacy", config_dir=root, session_dir=tmp_path
+    )
+    tool = build_computer_tool(None, controller_override=controller)
+    assert tool is not None
+    ctx = _ctx(root)
+    try:
+        typed = await tool.execute(
+            "tc-l-type",
+            {"op": "act", "app_id": APP, "action": {"kind": "type", "text": "hi"}},
+            None,
+            None,
+            ctx,
+        )
+        assert typed.is_error is True and typed.text
+        assert typed.details is not None
+        assert typed.details["code"] == "capability_unsupported"
+        assert typed.details["details"]["capability"] == "direct_actions"
+        assert typed.details["details"]["next_step"] == "observe_first_or_update_companion"
+        assert "observe" in typed.text
+
+        batched = await tool.execute(
+            "tc-l-batch",
+            {"op": "batch", "app_id": APP, "actions": [{"kind": "key", "keys": ["enter"]}]},
+            None,
+            None,
+            ctx,
+        )
+        assert batched.is_error is True and batched.details is not None
+        assert batched.details["code"] == "capability_unsupported"
+
+        unbound_pointer = await tool.execute(
+            "tc-l-click",
+            {
+                "op": "act",
+                "app_id": APP,
+                "action": {"kind": "click", "observation_id": "obs-1", "x": 10, "y": 20},
+            },
+            None,
+            None,
+            ctx,
+        )
+        assert unbound_pointer.is_error is True and unbound_pointer.details is not None
+        assert unbound_pointer.details["code"] == "capability_unsupported"
+        assert unbound_pointer.details["details"]["actions"] == ["click"]
+        assert [r for r in host.requests if r["path"] in ("/act", "/batch")] == []
+
+        obs = await tool.execute(
+            "tc-l-obs", {"op": "observe", "app_id": APP, "mode": "ax"}, None, None, ctx
+        )
+        assert obs.is_error is False, obs.text
+        assert obs.details is not None
+        obs_id = obs.details["observation_id"]
+        bound = await tool.execute(
+            "tc-l-bound",
+            {
+                "op": "act",
+                "app_id": APP,
+                "action": {"kind": "type", "observation_id": obs_id, "text": "ok"},
+            },
+            None,
+            None,
+            ctx,
+        )
+        assert bound.is_error is False, bound.text
+        sent = [r for r in host.requests if r["path"] == "/act"]
+        assert sent and sent[-1]["envelope"]["params"]["action"]["observation_id"] == obs_id
+    finally:
+        await controller.dispose()
+        host.close()
+
+
+@pytest.mark.asyncio
+async def test_read_only_ops_never_launch_the_companion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """permissions_guide and record_status stay read-only: they never launch the host."""
+    root = tmp_path / "config"
+    root.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(root))
+
+    async def _no_launch(self: Any, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("read-only op must never launch the companion")
+
+    monkeypatch.setattr(ComputerHostClient, "launch_verified_companion", _no_launch)
+    ctx = _ctx(root)
+    tool = build_computer_tool(ctx)
+    assert tool is not None
+    for call_id, params in (
+        ("tc-pg", {"op": "permissions_guide", "permission": "accessibility"}),
+        ("tc-rs", {"op": "record_status"}),
+    ):
+        result = await tool.execute(call_id, params, None, None, ctx)
+        assert result.is_error is True and result.details is not None
+        assert result.details["code"] == "host_unavailable", result.text
+
+
+@pytest.mark.asyncio
+async def test_reflex_executes_every_admitted_pointer_action_and_requires_scroll_coords(
+    tmp_path: Path,
+) -> None:
+    """Gate and executor agree: triple_click/hover/mouse_down/mouse_up run; scroll needs x/y."""
+    store = ComputerPolicyStore(tmp_path)
+    dispatched: list[dict[str, Any]] = []
+
+    async def _dispatch(args: dict[str, Any]) -> ToolResult:
+        dispatched.append(args)
+        return ToolResult(tool_call_id="tc-reflex", details={"ok": True})
+
+    for kind in ("triple_click", "hover", "mouse_down", "mouse_up", "scroll", "click"):
+        decision = ReflexDecision(
+            intent_class="safe_immediate_action",
+            action_kind=kind,  # type: ignore[arg-type]
+            x=40,
+            y=60,
+            scroll_dy=-120 if kind == "scroll" else 0,
+            target_app_id=APP,
+            confidence=0.9,
+        )
+        verdict = await evaluate_reflex_safety(
+            decision,
+            snapshot=_snapshot(),
+            policy_store=store,
+            decision_generation=1,
+            current_generation=1,
+            pending_card=False,
+            system2_computer_active=False,
+        )
+        assert verdict.allowed is True, (kind, verdict.reason)
+        ok, _worker_id, error = await execute_safe_reflex_action(
+            decision,
+            normalized_app_id=normalize_app_id(APP),
+            controller=None,
+            dispatch=_dispatch,
+        )
+        assert (ok, error) == (True, None), kind
+        assert dispatched[-1]["action"]["kind"] == kind
+        assert dispatched[-1]["action"]["x"] == 40 and dispatched[-1]["action"]["y"] == 60
+
+    # Scroll without explicit coordinates is refused, never sent at (0, 0).
+    coordless = ReflexDecision(
+        intent_class="safe_immediate_action",
+        action_kind="scroll",
+        scroll_dy=-120,
+        target_app_id=APP,
+        confidence=0.9,
+    )
+    verdict = await evaluate_reflex_safety(
+        coordless,
+        snapshot=_snapshot(),
+        policy_store=store,
+        decision_generation=1,
+        current_generation=1,
+        pending_card=False,
+        system2_computer_active=False,
+    )
+    assert verdict.allowed is False and verdict.reason == "missing_action_coordinates"
+    before = len(dispatched)
+    ok, _worker_id, error = await execute_safe_reflex_action(
+        coordless, normalized_app_id=normalize_app_id(APP), controller=None, dispatch=_dispatch
+    )
+    assert (ok, error) == (False, "missing_action_coordinates")
+    assert len(dispatched) == before

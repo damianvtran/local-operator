@@ -53,6 +53,9 @@ KNOWN_CAPABILITIES: frozenset[str] = frozenset(
         "visual_wait",
         "jpeg_observe",
         "vision_ocr",
+        # Companion accepts actions without observation_id and pointer actions
+        # without frame_id (direct screen-coordinate actions).
+        "direct_actions",
     }
 )
 

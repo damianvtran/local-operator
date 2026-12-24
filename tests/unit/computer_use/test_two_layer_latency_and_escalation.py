@@ -324,6 +324,8 @@ async def test_parallel_t0_ack_and_short_circuit(isolated_env: Path) -> None:
                     "hud_step": "Scrolled Notes",
                     "hud_text": "Scrolled down.",
                     "target_app_id": "com.apple.Notes",
+                    "x": 512,
+                    "y": 384,
                     "scroll_dy": -240,
                 }
             else:

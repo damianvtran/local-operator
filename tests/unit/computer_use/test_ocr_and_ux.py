@@ -2920,6 +2920,7 @@ async def test_desktop_scoped_cross_app_and_cross_window_observe_and_ground_with
     # 6) Negative controls STILL strictly enforce all policy & narrowing boundaries!
     # 6a. User blocklist & hard-denied apps still denied at the single live policy
     # check (the refused observation is never cached or emitted).
+    cached_before = set(controller._recent_observations)
     for denied_app, expected_code in (
         ("com.example.Blocked", ErrorCode.POLICY_DENIED.value),
         ("com.1password.1password", ErrorCode.HARD_DENIED_SURFACE.value),
@@ -2934,7 +2935,14 @@ async def test_desktop_scoped_cross_app_and_cross_window_observe_and_ground_with
         assert res_d.is_error is True and res_d.details is not None
         assert res_d.details["code"] == expected_code
         assert "observation_id" not in res_d.details
-        assert controller.get_cached_observation(str(res_d.details.get("observation_id") or "")) is None
+    # The refused observations cached nothing new: a denied surface is never
+    # stored in the controller's observation cache.
+    assert set(controller._recent_observations) == cached_before
+    denied_apps = {"com.example.Blocked", "com.1password.1password"}
+    assert all(
+        (obs.get("target") or {}).get("app_id") not in denied_apps
+        for obs in controller._recent_observations.values()
+    )
 
     # 6b. Explicit params.app_ids still narrows.
     res_app_ids = await tool.execute(

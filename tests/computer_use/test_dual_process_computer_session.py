@@ -2056,6 +2056,8 @@ async def test_wave2_computer_turn_generation_isolated_and_headstart_cancel_clea
                             "hud_step": "Scrolling Notes",
                             "hud_text": "Scrolled Notes down.",
                             "target_app_id": "com.apple.Notes",
+                            "x": 512,
+                            "y": 384,
                             "scroll_dx": 0,
                             "scroll_dy": -200,
                         }

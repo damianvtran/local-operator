@@ -54,9 +54,13 @@ from local_operator.computer_use.protocol import (
     DragAction,
     ErrorCode,
     FrameGeometry,
+    HoverAction,
     KeyAction,
+    MouseDownAction,
+    MouseUpAction,
     ScrollAction,
     Target,
+    TripleClickAction,
     TypeAction,
 )
 from local_operator.harness.types import (
@@ -171,7 +175,7 @@ REFLEX_SYSTEM_PROMPT = (
     '  target_app_id: "bundle.id" (optional)\n'
     '  target_label: "element label" (optional)\n'
     '  ax_role: "AXTab"|"AXRadioButton"|"AXDisclosureTriangle"|"AXButton" (optional)\n'
-    "  x, y: int top-left screen points for click/double_click/scroll (optional for scroll)\n"
+    "  x, y: int top-left screen points for click/double_click/scroll (required)\n"
     "  start_x, start_y, end_x, end_y: int screen points for drag (optional)\n"
     '  text_to_type: "text to type" for action_kind=type (optional)\n'
     '  keys: ["meta","k"] key chord for action_kind=key (optional)\n'
@@ -534,6 +538,8 @@ async def evaluate_reflex_safety(
     if decision.action_kind == "scroll":
         if decision.scroll_dx == 0 and decision.scroll_dy == 0:
             return SafetyVerdict(False, "zero_scroll_delta")
+        if decision.x is None or decision.y is None:
+            return SafetyVerdict(False, "missing_action_coordinates")
         return SafetyVerdict(True, "ok", normalized_app_id=normalized_app)
 
     if decision.action_kind in ("focus_app", "open_app"):
@@ -571,7 +577,7 @@ async def evaluate_reflex_safety(
         return SafetyVerdict(True, "ok", normalized_app_id=normalized_app)
 
     if decision.action_kind in _REFLEX_POINTER_KINDS:
-        if decision.action_kind != "scroll" and (decision.x is None or decision.y is None):
+        if decision.x is None or decision.y is None:
             return SafetyVerdict(False, "missing_action_coordinates")
         return SafetyVerdict(True, "ok", normalized_app_id=normalized_app)
 
@@ -1219,7 +1225,21 @@ class DesktopContextCache:
         force_refresh: bool = False,
     ) -> FrontmostContextSnapshot:
         """Return a fast desktop snapshot using sync ``status()`` + async SWR ``apps(list)``."""
+        if self._closed:
+            return self._closed_snapshot(
+                focus_epoch=focus_epoch,
+                active_worker_id=active_worker_id,
+                active_worker_goal=active_worker_goal,
+            )
         joined_prewarm = False if force_refresh else await self._join_first_prewarm()
+        if self._closed:
+            # The joined prewarm was cancelled by aclose(): the cache is closed,
+            # so report the companion as unavailable instead of a slow probe.
+            return self._closed_snapshot(
+                focus_epoch=focus_epoch,
+                active_worker_id=active_worker_id,
+                active_worker_goal=active_worker_goal,
+            )
         now_mono = time.monotonic()
         cached = self._status_snapshot
         # Age of the last successful status observation when this probe is issued.
@@ -1337,6 +1357,22 @@ class DesktopContextCache:
                 active_worker_goal=active_worker_goal,
                 aida_name=aida_name,
             )
+
+    def _closed_snapshot(
+        self,
+        *,
+        focus_epoch: int | None,
+        active_worker_id: str | None,
+        active_worker_goal: str | None,
+    ) -> FrontmostContextSnapshot:
+        """Fail-closed snapshot for a closed cache: never schedules or probes."""
+        return self._fail_closed_snapshot(
+            self._status_snapshot,
+            focus_epoch=focus_epoch,
+            active_worker_id=active_worker_id,
+            active_worker_goal=active_worker_goal,
+            aida_name=self._read_aida_name(),
+        )
 
     def _slow_probe_snapshot(
         self,
@@ -1821,21 +1857,39 @@ async def execute_safe_reflex_action(
                 op="apps", operation="focus" if decision.action_kind == "focus_app" else "launch"
             )
         elif decision.action_kind == "scroll":
+            if decision.x is None or decision.y is None:
+                return False, None, "missing_action_coordinates"
             action = ScrollAction(
                 **binding,
                 **frame_binding,
-                x=decision.x if decision.x is not None else 0,
-                y=decision.y if decision.y is not None else 0,
+                x=decision.x,
+                y=decision.y,
                 delta_x=decision.scroll_dx,
                 delta_y=decision.scroll_dy,
             )
             args["action"] = action.model_dump(mode="json", exclude_none=True)
             args["settle"] = "none"
-        elif decision.action_kind in ("click", "double_click"):
+        elif decision.action_kind in (
+            "click",
+            "double_click",
+            "triple_click",
+            "hover",
+            "mouse_down",
+            "mouse_up",
+        ):
             if decision.x is None or decision.y is None:
                 return False, None, "missing_action_coordinates"
-            click_cls = ClickAction if decision.action_kind == "click" else DoubleClickAction
-            action = click_cls(**binding, **frame_binding, x=decision.x, y=decision.y)
+            pointer_cls: dict[str, Any] = {
+                "click": ClickAction,
+                "double_click": DoubleClickAction,
+                "triple_click": TripleClickAction,
+                "hover": HoverAction,
+                "mouse_down": MouseDownAction,
+                "mouse_up": MouseUpAction,
+            }
+            action = pointer_cls[decision.action_kind](
+                **binding, **frame_binding, x=decision.x, y=decision.y
+            )
             args["action"] = action.model_dump(mode="json", exclude_none=True)
         elif decision.action_kind == "drag":
             if None in (

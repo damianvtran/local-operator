@@ -202,7 +202,13 @@ Compact 1-line action schemas for `op="act"` (`action={...}`) and `op="batch"` (
   `drag`, `scroll`) without `frame_id`/`observation_id`: x/y (or start/end) are
   top-left screen coordinates in display points (non-negative integers; finite
   floats are rounded). Pass `app_id` (or rely on the active lease/frontmost app)
-  so the target app is still policy-checked.
+  so the target app is still policy-checked. Frame-less actions require the
+  companion to advertise the `direct_actions` capability; on an older companion
+  the call is refused locally with `capability_unsupported` (details:
+  `capability`, `actions`, `next_step`) and nothing is sent. Recover by calling
+  `computer(op="observe", app_id=...)` and passing the returned
+  `observation_id` (plus `frame_id` for pointer actions), or by updating Local
+  Operator Computer.
 - **Observed coordinates (optional):** when `frame_id` IS supplied (or
   `observation_id` resolves unambiguously to one cached frame), pointer
   coordinates stay frame-relative in `0..model_visible.width-1` /

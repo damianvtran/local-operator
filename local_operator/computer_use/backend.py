@@ -113,6 +113,25 @@ DEFAULT_BATCH_TIMEOUT_S = 60.0
 ACTION_TIMEOUT_HEADROOM_S = 15.0
 LAUNCH_READY_TIMEOUT_S = 8.0
 
+#: Host capability for actions that omit observation binding: an action without
+#: ``observation_id`` and a pointer action without ``frame_id``. Companions that
+#: do not advertise it validate observation_id/frame_id as required and reject
+#: such payloads with ``invalid_params``, so they are refused client-side.
+DIRECT_ACTIONS_CAPABILITY = "direct_actions"
+#: Action kinds whose coordinates are frame-relative unless sent frame-less.
+_DIRECT_POINTER_ACTION_KINDS: frozenset[str] = frozenset(
+    {
+        "click",
+        "double_click",
+        "triple_click",
+        "hover",
+        "mouse_down",
+        "mouse_up",
+        "drag",
+        "scroll",
+    }
+)
+
 
 def compute_actions_rpc_timeout_s(
     actions: Sequence[ComputerAction],
@@ -862,6 +881,36 @@ def _cursor_intent_header(
     return base64.b64encode(intent.encode("utf-8")).decode("ascii")
 
 
+def _unbound_direct_action_kinds(
+    endpoint: str, params: Mapping[str, Any]
+) -> list[str]:
+    """Action kinds in an ``/act`` or ``/batch`` payload that need ``direct_actions``.
+
+    An action is frame-less when it omits ``observation_id``, or is a pointer
+    action that omits ``frame_id``. Only those need the capability; actions
+    bound to an observation/frame work on every proto 1 companion.
+    """
+    if endpoint == "/act":
+        raw_actions: Sequence[Any] = (params.get("action"),)
+    elif endpoint == "/batch":
+        actions = params.get("actions")
+        raw_actions = actions if isinstance(actions, (list, tuple)) else ()
+    else:
+        return []
+    unbound: list[str] = []
+    for raw in raw_actions:
+        if not isinstance(raw, Mapping):
+            continue
+        kind = str(raw.get("kind") or "")
+        observation_id = raw.get("observation_id")
+        frame_id = raw.get("frame_id")
+        has_observation = isinstance(observation_id, str) and bool(observation_id.strip())
+        has_frame = isinstance(frame_id, str) and bool(frame_id.strip())
+        if not has_observation or (kind in _DIRECT_POINTER_ACTION_KINDS and not has_frame):
+            unbound.append(kind or "unknown")
+    return unbound
+
+
 def _serialize_action_for_host(action: ComputerAction) -> dict[str, Any]:
     """Serialize a ``ComputerAction`` for ``/act`` and ``/batch`` wire delivery.
 
@@ -1374,6 +1423,31 @@ class ComputerHostClient:
                 raise ComputerHostError(
                     ErrorCode.CAPABILITY_UNSUPPORTED.value,
                     "Computer host changed during preflight.",
+                )
+            unbound_direct = _unbound_direct_action_kinds(endpoint, params)
+            if unbound_direct and DIRECT_ACTIONS_CAPABILITY not in (
+                current.capabilities or ()
+            ):
+                # Older companions (e.g. 0.80.14) require observation_id on every
+                # action and frame_id on pointer actions; refuse before sending a
+                # payload the host would reject with invalid_params, and tell the
+                # agent how to proceed.
+                raise ComputerHostError(
+                    ErrorCode.CAPABILITY_UNSUPPORTED.value,
+                    "Local Operator Computer does not advertise the 'direct_actions' "
+                    "capability, so it cannot run actions without observation binding "
+                    f"({', '.join(sorted(set(unbound_direct)))}). Call "
+                    "computer(op='observe', app_id=...) first and pass the returned "
+                    "observation_id (plus frame_id for pointer actions), or update "
+                    "Local Operator Computer to a build with 'direct_actions'.",
+                    retryable=False,
+                    details={
+                        "capability": DIRECT_ACTIONS_CAPABILITY,
+                        "actions": sorted(set(unbound_direct)),
+                        "next_step": "observe_first_or_update_companion",
+                        "app_version": current.app_version,
+                    },
+                    http_status=400,
                 )
             if not self._is_health_cached(current):
                 try:
@@ -1974,7 +2048,7 @@ class ComputerHostClient:
             session_id=session_id,
             turn_id=turn_id,
             worker_id=worker_id,
-            auto_start=True,
+            auto_start=False,
             timeout_s=timeout_s,
         )
 
@@ -2033,11 +2107,12 @@ class ComputerHostClient:
         turn_id: str | None = None,
         worker_id: str | None = None,
         timeout_s: float = 10.0,
+        auto_start: bool = True,
     ) -> str:
         """Verify live ``/status`` advertises ``screen_recording_video`` on one instance."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + max(1.0, float(min(timeout_s, 10.0)))
-        host = await self._discover_live_state(auto_start=True, deadline=deadline)
+        host = await self._discover_live_state(auto_start=auto_start, deadline=deadline)
         instance = host.instance_id
         status = await self.call(
             "/status",
@@ -2046,7 +2121,7 @@ class ComputerHostClient:
             turn_id=turn_id,
             worker_id=worker_id,
             timeout_s=min(timeout_s, 10.0),
-            auto_start=True,
+            auto_start=auto_start,
             pinned_instance=instance,
         )
         capabilities = status.get("capabilities")
@@ -2152,12 +2227,16 @@ class ComputerHostClient:
         worker_id: str | None = None,
         timeout_s: float = 10.0,
     ) -> RecordStatusResult:
-        """Query live screen recording status (``POST /record/status``)."""
+        """Query live screen recording status (``POST /record/status``).
+
+        Read-only: never launches the companion.
+        """
         instance = await self.require_screen_recording_capability(
             session_id=session_id,
             turn_id=turn_id,
             worker_id=worker_id,
             timeout_s=timeout_s,
+            auto_start=False,
         )
         raw = await self.call(
             "/record/status",
@@ -2165,7 +2244,7 @@ class ComputerHostClient:
             session_id=session_id,
             turn_id=turn_id,
             worker_id=worker_id,
-            auto_start=True,
+            auto_start=False,
             timeout_s=timeout_s,
             pinned_instance=instance,
         )
