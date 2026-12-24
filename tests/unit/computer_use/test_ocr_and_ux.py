@@ -695,8 +695,10 @@ async def test_action_normalization_autofill_validation_hints_and_host_diagnosti
     act_reqs = [r for r in host.requests if r["path"] == "/act"]
     sent_click = act_reqs[-1]["envelope"]["params"]["action"]
     assert sent_click["observation_id"] == obs_id
-    assert sent_click["x"] == 13
-    assert sent_click["y"] == 5
+    # Float (12.6, 5.2) rounds to (13, 5) in synced 16x10 space, then remaps to
+    # MockComputerHostServer's 800x500 host model_visible: (13*800)//16=650, (5*500)//10=250.
+    assert sent_click["x"] == 650
+    assert sent_click["y"] == 250
 
     # Bool coordinate still rejected with click schema hint!
     bad_bool = await tool.execute(
@@ -975,7 +977,8 @@ async def test_ocr_bounds_rescaled_when_python_downscales_model_visible(env) -> 
         "y": 586,
     }
 
-    # Executing click_action directly through op="act" passes bounds validation cleanly!
+    # Executing click_action directly through op="act" passes bounds validation
+    # and remaps once from 1024x640 model-shown space back to host's 1600x1000 space!
     act_res = await tool.execute(
         "c-act-big",
         {"op": "act", "app_id": APP_A, "action": ground_res.details["click_action"]},
@@ -984,6 +987,8 @@ async def test_ocr_bounds_rescaled_when_python_downscales_model_visible(env) -> 
         ctx,
     )
     assert act_res.is_error is False, act_res.text
+    sent_act = [r for r in host.requests if r["path"] == "/act"][-1]["envelope"]["params"]["action"]
+    assert (sent_act["x"], sent_act["y"]) == (1450, 915)
 
 
 @pytest.mark.asyncio

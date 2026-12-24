@@ -212,6 +212,7 @@ class WarmObservationSnapshot:
     image_bytes: bytes | None = None
     mime_type: str = "image/jpeg"
     frame_geometry: FrameGeometry | None = None
+    host_model_visible: tuple[int, int] | None = None
     observation_dict: Mapping[str, Any] | None = None
 
 
@@ -979,6 +980,10 @@ class DesktopContextCache:
                 _strip_frame_b64,
             )
 
+            orig_host_mv = (
+                frame.geometry.model_visible.width,
+                frame.geometry.model_visible.height,
+            )
             raw_bytes = await asyncio.to_thread(_decode_frame_raw_bytes, frame)
             img_block, _caption, synced_geo, _artifact = await asyncio.to_thread(
                 _decode_frame_to_image_content,
@@ -1007,6 +1012,7 @@ class DesktopContextCache:
                 image_bytes=raw_bytes,
                 mime_type=frame.mime_type or "image/jpeg",
                 frame_geometry=frame.geometry,
+                host_model_visible=orig_host_mv,
                 observation_dict=obs_clean,
             )
         except asyncio.CancelledError:

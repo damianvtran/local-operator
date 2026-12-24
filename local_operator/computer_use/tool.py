@@ -77,28 +77,36 @@ from local_operator.computer_use.protocol import (
     AppsOperation,
     AxAction,
     CaptureStreamConfig,
+    ClickAction,
     ComputerAction,
     CoordinateSpace,
     CursorScope,
+    DoubleClickAction,
     DragAction,
     ErrorCode,
     Frame,
     FrameGeometry,
+    HoverAction,
     LeaseInfo,
     LeaseMode,
     LeaseUpdateAction,
+    MouseDownAction,
+    MouseUpAction,
     Node,
     Observation,
     ObserveFormat,
     OcrBlock,
     RecordScope,
     Rect,
+    ScrollAction,
     StreamFrameItem,
     Target,
     Tree,
+    TripleClickAction,
     WaitAction,
     apply_tree_diff,
     has_forbidden_app_id_chars,
+    remap_action_for_host_space,
     unwrap_stream_frame,
     validate_action,
     validate_action_for_observation,
@@ -588,6 +596,69 @@ def format_ax_tree(tree: Tree, *, max_lines: int = 120) -> str:
     if tree.truncated or emitted < len(tree.nodes):
         lines.append(f"... ({len(tree.nodes) - emitted} more nodes; truncated={tree.truncated})")
     return "\n".join(lines)
+
+
+def _model_max_edge() -> int:
+    """Return the long-edge ceiling (px) Core applies to frames shown to the model."""
+    from local_operator.imaging import (
+        IMAGE_INGEST_MAX_EDGE,
+        IMAGE_MAX_EDGE,
+        IMAGE_SCREEN_MAX_EDGE,
+    )
+
+    return min(IMAGE_INGEST_MAX_EDGE, IMAGE_SCREEN_MAX_EDGE, IMAGE_MAX_EDGE)
+
+
+def _remap_action_for_dispatch(
+    controller: ComputerUseWorkerController,
+    action: ComputerAction,
+    parsed_obs: Observation | None,
+) -> ComputerAction:
+    """Remap a validated pointer action from model-shown space to companion host space.
+
+    Keeps validation, OCR/grounding, and the model's view strictly in the
+    downscaled ``model_visible`` space while ensuring the companion receives
+    coordinates matching its own cached ``frame.geometry.model_visible``.
+    """
+    if not isinstance(
+        action,
+        (
+            ClickAction,
+            DoubleClickAction,
+            TripleClickAction,
+            HoverAction,
+            MouseDownAction,
+            MouseUpAction,
+            DragAction,
+            ScrollAction,
+        ),
+    ):
+        return action
+    host_size = controller.get_host_model_visible(action.observation_id, action.frame_id)
+    if host_size is None:
+        return action
+
+    model_size: tuple[int, int] | None = None
+    if parsed_obs is not None:
+        candidate_frames = ([parsed_obs.frame] if parsed_obs.frame is not None else []) + [
+            unwrap_stream_frame(item) for item in (parsed_obs.frames or ())
+        ]
+        matched = next((f for f in candidate_frames if f.frame_id == action.frame_id), None)
+        if matched is not None:
+            model_size = (
+                matched.geometry.model_visible.width,
+                matched.geometry.model_visible.height,
+            )
+    if model_size is None:
+        cached_frame = controller.get_cached_frame(action.observation_id)
+        if cached_frame is not None and cached_frame.frame_id == action.frame_id:
+            model_size = (
+                cached_frame.geometry.model_visible.width,
+                cached_frame.geometry.model_visible.height,
+            )
+    if model_size is None:
+        return action
+    return remap_action_for_host_space(action, model_size=model_size, host_size=host_size)
 
 
 def _decode_frame_raw_bytes(frame: Frame) -> bytes | None:
@@ -2921,17 +2992,17 @@ async def _op_observe(oc: _OpContext) -> ToolResult:
 
     # Stage-0(b): pass max_edge & format='jpeg' on visual screenshot captures so
     # native /observe scales/encodes directly and Python skips PIL resize/re-encode.
+    # Cap caller-supplied max_edge to model_max_edge so Core never requests frames
+    # larger than the image bound it shows to the model.
     effective_max_edge = params.max_edge
     effective_format = params.format
     if obs_mode in ("window_screenshot", "screenshot"):
-        if effective_max_edge is None:
-            from local_operator.imaging import (
-                IMAGE_INGEST_MAX_EDGE,
-                IMAGE_MAX_EDGE,
-                IMAGE_SCREEN_MAX_EDGE,
-            )
-
-            effective_max_edge = min(IMAGE_INGEST_MAX_EDGE, IMAGE_SCREEN_MAX_EDGE, IMAGE_MAX_EDGE)
+        model_max_edge = _model_max_edge()
+        effective_max_edge = (
+            min(effective_max_edge, model_max_edge)
+            if effective_max_edge is not None
+            else model_max_edge
+        )
         if effective_format is None:
             effective_format = "jpeg"
 
@@ -3116,6 +3187,10 @@ async def _op_observe(oc: _OpContext) -> ToolResult:
             sframe = item.frame if is_wrapped else item
             seq_val = item.seq if is_wrapped else sframe.seq
             pts_val = item.pts_ns if is_wrapped else sframe.pts_ns
+            host_mv = (
+                sframe.geometry.model_visible.width,
+                sframe.geometry.model_visible.height,
+            )
             raw_bytes = await asyncio.to_thread(_decode_frame_raw_bytes, sframe)
             img_block, caption, synced_geo, artifact_ref = await asyncio.to_thread(
                 _decode_frame_to_image_content,
@@ -3129,6 +3204,11 @@ async def _op_observe(oc: _OpContext) -> ToolResult:
                 if synced_geo is not None and synced_geo != sframe.geometry
                 else sframe
             )
+            oc.controller.remember_host_model_visible(
+                observation.observation_id,
+                eff_frame.frame_id,
+                host_mv,
+            )
             orig_by_id[sframe.frame_id] = sframe.geometry
             synced_by_id[eff_frame.frame_id] = eff_frame
             synced_frames.append(
@@ -3141,6 +3221,7 @@ async def _op_observe(oc: _OpContext) -> ToolResult:
                     image_bytes=raw_bytes,
                     mime_type=eff_frame.mime_type or "image/jpeg",
                     geometry=eff_frame.geometry,
+                    host_model_visible=host_mv,
                     app_id=obs_app_id,
                     window_id=obs_window_id,
                 )
@@ -3182,6 +3263,10 @@ async def _op_observe(oc: _OpContext) -> ToolResult:
     elif observation.frame is not None:
         obs_frame = observation.frame
         orig_primary_geo = obs_frame.geometry
+        host_mv = (
+            orig_primary_geo.model_visible.width,
+            orig_primary_geo.model_visible.height,
+        )
         raw_frame_bytes = await asyncio.to_thread(_decode_frame_raw_bytes, obs_frame)
         img_block, caption, synced_geo, artifact_ref = await asyncio.to_thread(
             _decode_frame_to_image_content,
@@ -3193,6 +3278,11 @@ async def _op_observe(oc: _OpContext) -> ToolResult:
         if synced_geo is not None and synced_geo != obs_frame.geometry:
             obs_frame = obs_frame.model_copy(update={"geometry": synced_geo})
             observation = observation.model_copy(update={"frame": obs_frame})
+        oc.controller.remember_host_model_visible(
+            observation.observation_id,
+            obs_frame.frame_id,
+            host_mv,
+        )
         synced_primary_geo = obs_frame.geometry
         if raw_frame_bytes:
             oc.controller.remember_frame(
@@ -3201,6 +3291,7 @@ async def _op_observe(oc: _OpContext) -> ToolResult:
                 image_bytes=raw_frame_bytes,
                 mime_type=obs_frame.mime_type or "image/png",
                 geometry=obs_frame.geometry,
+                host_model_visible=host_mv,
                 app_id=obs_app_id,
                 window_id=obs_window_id,
             )
@@ -3501,12 +3592,25 @@ async def _resolve_post_screenshot(
         ):
             return None, None, None, None, None, False, None
 
+        prior_host_mv = (
+            oc.controller.get_host_model_visible(
+                prior_cached_frame.observation_id, prior_cached_frame.frame_id
+            )
+            or prior_cached_frame.host_model_visible
+        )
+        if prior_host_mv is not None:
+            oc.controller.remember_host_model_visible(
+                resolved_obs_id,
+                resolved_frame_id,
+                prior_host_mv,
+            )
         oc.controller.remember_frame(
             observation_id=resolved_obs_id,
             frame_id=resolved_frame_id,
             image_bytes=prior_cached_frame.image_bytes,
             mime_type=prior_cached_frame.mime_type or "image/jpeg",
             geometry=prior_cached_frame.geometry,
+            host_model_visible=prior_host_mv,
             app_id=prior_cached_frame.app_id or rpc_target.app_id,
             window_id=prior_cached_frame.window_id or rpc_target.window_id,
         )
@@ -3534,14 +3638,11 @@ async def _resolve_post_screenshot(
         )
 
     if shot_obs is None:
-        from local_operator.imaging import (
-            IMAGE_INGEST_MAX_EDGE,
-            IMAGE_MAX_EDGE,
-            IMAGE_SCREEN_MAX_EDGE,
-        )
-
-        effective_max_edge = oc.params.max_edge or min(
-            IMAGE_INGEST_MAX_EDGE, IMAGE_SCREEN_MAX_EDGE, IMAGE_MAX_EDGE
+        model_max_edge = _model_max_edge()
+        effective_max_edge = (
+            min(oc.params.max_edge, model_max_edge)
+            if oc.params.max_edge is not None
+            else model_max_edge
         )
         effective_format: ObserveFormat = oc.params.format or "jpeg"
         try:
@@ -3579,10 +3680,16 @@ async def _resolve_post_screenshot(
     if frame is None:
         return None, None, None, shot_obs.observation_id, None, False, None
 
+    orig_geo = frame.geometry
+    orig_host_mv = (
+        orig_geo.model_visible.width,
+        orig_geo.model_visible.height,
+    )
     raw_bytes = await asyncio.to_thread(_decode_frame_raw_bytes, frame)
     digest_matched = False
+    prev_obs_id: str | None = None
     if raw_bytes:
-        digest_matched, _prev_obs_id, _prev_frame_id = oc.controller.record_emitted_frame_digest(
+        digest_matched, prev_obs_id, _prev_frame_id = oc.controller.record_emitted_frame_digest(
             scope_key,
             image_bytes=raw_bytes,
             observation_id=shot_obs.observation_id,
@@ -3593,6 +3700,44 @@ async def _resolve_post_screenshot(
     is_unchanged = bool(digest_matched or (companion_unchanged and prior_cached_frame is not None))
 
     if is_unchanged:
+        # The model keeps viewing the prior emitted image (which may have been
+        # downscaled to model_max_edge), while the host cached this new frame at
+        # orig_host_mv. Sync model_visible to the prior shown image and preserve
+        # orig_host_mv so subsequent clicks remap accurately.
+        prior_model_visible: CoordinateSpace | None = None
+        ref_cached = (
+            oc.controller.get_cached_frame(prev_obs_id) if prev_obs_id else prior_cached_frame
+        )
+        if ref_cached is not None:
+            prior_model_visible = ref_cached.geometry.model_visible
+        elif prev_obs_id:
+            ref_obs = _load_existing_obs(prev_obs_id)
+            if ref_obs is not None and ref_obs.frame is not None:
+                prior_model_visible = ref_obs.frame.geometry.model_visible
+        if prior_model_visible is not None and prior_model_visible != frame.geometry.model_visible:
+            frame = frame.model_copy(
+                update={
+                    "geometry": frame.geometry.model_copy(
+                        update={"model_visible": prior_model_visible}
+                    )
+                }
+            )
+            shot_obs = shot_obs.model_copy(update={"frame": frame})
+            if shot_obs.ocr_blocks:
+                shot_obs = shot_obs.model_copy(
+                    update={
+                        "ocr_blocks": rescale_ocr_blocks(
+                            shot_obs.ocr_blocks,
+                            target_geometry=frame.geometry,
+                            source_geometry=orig_geo,
+                        )
+                    }
+                )
+        oc.controller.remember_host_model_visible(
+            shot_obs.observation_id,
+            frame.frame_id,
+            orig_host_mv,
+        )
         if raw_bytes:
             oc.controller.remember_frame(
                 observation_id=shot_obs.observation_id,
@@ -3600,6 +3745,7 @@ async def _resolve_post_screenshot(
                 image_bytes=raw_bytes,
                 mime_type=frame.mime_type or "image/jpeg",
                 geometry=frame.geometry,
+                host_model_visible=orig_host_mv,
                 app_id=rpc_target.app_id,
                 window_id=rpc_target.window_id,
             )
@@ -3625,6 +3771,21 @@ async def _resolve_post_screenshot(
     if synced_geo is not None and synced_geo != frame.geometry:
         frame = frame.model_copy(update={"geometry": synced_geo})
         shot_obs = shot_obs.model_copy(update={"frame": frame})
+        if shot_obs.ocr_blocks:
+            shot_obs = shot_obs.model_copy(
+                update={
+                    "ocr_blocks": rescale_ocr_blocks(
+                        shot_obs.ocr_blocks,
+                        target_geometry=synced_geo,
+                        source_geometry=orig_geo,
+                    )
+                }
+            )
+    oc.controller.remember_host_model_visible(
+        shot_obs.observation_id,
+        frame.frame_id,
+        orig_host_mv,
+    )
     if raw_bytes:
         oc.controller.remember_frame(
             observation_id=shot_obs.observation_id,
@@ -3632,6 +3793,7 @@ async def _resolve_post_screenshot(
             image_bytes=raw_bytes,
             mime_type=frame.mime_type or "image/jpeg",
             geometry=frame.geometry,
+            host_model_visible=orig_host_mv,
             app_id=rpc_target.app_id,
             window_id=rpc_target.window_id,
         )
@@ -3749,6 +3911,10 @@ def _load_frame_from_cached_artifact(
         image_bytes=raw_bytes,
         mime_type=info.mime_type,
         geometry=parsed_obs.frame.geometry,
+        host_model_visible=oc.controller.get_host_model_visible(
+            parsed_obs.observation_id,
+            parsed_obs.frame.frame_id,
+        ),
         app_id=parsed_obs.target.app_id if parsed_obs.target else None,
         window_id=parsed_obs.target.window_id if parsed_obs.target else None,
     )
@@ -4318,9 +4484,11 @@ async def _op_act(oc: _OpContext) -> ToolResult:
     cached_obs = oc.controller.get_cached_observation(parsed_action.observation_id)
     if refusal := _check_background_observation(oc, cached_obs):
         return refusal
+    parsed_obs: Observation | None = None
     if cached_obs is not None:
+        parsed_obs = Observation.model_validate(cached_obs)
         try:
-            validate_action_for_observation(parsed_action, Observation.model_validate(cached_obs))
+            validate_action_for_observation(parsed_action, parsed_obs)
         except ValueError as exc:
             return _error_result(ErrorCode.OUT_OF_BOUNDS.value, str(exc))
 
@@ -4366,6 +4534,11 @@ async def _op_act(oc: _OpContext) -> ToolResult:
             force=True,
         )
 
+    try:
+        dispatch_action = _remap_action_for_dispatch(oc.controller, parsed_action, parsed_obs)
+    except ValueError as exc:
+        return _error_result(ErrorCode.OUT_OF_BOUNDS.value, str(exc))
+
     cursor_intent = _cursor_intent(oc, rpc_target, [parsed_action], cached_obs)
     rpc_timeout_s = compute_actions_rpc_timeout_s(
         [parsed_action], base_timeout_s=DEFAULT_CALL_TIMEOUT_S
@@ -4374,7 +4547,7 @@ async def _op_act(oc: _OpContext) -> ToolResult:
         oc,
         rpc_target,
         lambda: oc.client.act(
-            action=parsed_action,
+            action=dispatch_action,
             cursor_intent=cursor_intent,
             target=rpc_target,
             settle=effective_settle,
@@ -4598,6 +4771,22 @@ async def _op_batch(oc: _OpContext) -> ToolResult:
             )
 
     assert rpc_target is not None
+    dispatch_actions: list[ComputerAction] = []
+    for idx, action_item in enumerate(parsed_actions):
+        try:
+            dispatch_actions.append(
+                _remap_action_for_dispatch(oc.controller, action_item, parsed_obs)
+            )
+        except ValueError as exc:
+            return _error_result(
+                ErrorCode.OUT_OF_BOUNDS.value,
+                f"batch action[{idx}] invalid for observation: {exc}",
+                details={
+                    "failed_index": idx,
+                    "completed": 0,
+                    "remaining": len(parsed_actions),
+                },
+            )
     long_ms = _long_step_duration_ms(parsed_actions)
     if long_ms >= 2_000 and oc.lease is not None and oc.lease.mode == "input":
         oc.controller.send_cursor_heartbeat_nowait(
@@ -4617,7 +4806,7 @@ async def _op_batch(oc: _OpContext) -> ToolResult:
         oc,
         batch_target,
         lambda: oc.client.batch(
-            actions=parsed_actions,
+            actions=dispatch_actions,
             cursor_intent=cursor_intent,
             target=batch_target,
             settle=params.settle,
