@@ -5995,6 +5995,20 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "outside sessions/; read_record proves the expected empty record, _file rejects "
         "symlinks/non-regular files, and the post-unlink read proves removal.",
     ),
+    (
+        "local_operator/tools/eval.py::_close_kernel",
+        "shutil.rmtree",
+        "Removes only kernel.temp_runtime_dir minted by _spawn via "
+        "tempfile.mkdtemp(prefix='lo-rt-') under /tmp (or tempdir) as a short "
+        "XDG_RUNTIME_DIR for read-only eval kernels; never accepts a session path.",
+    ),
+    (
+        "local_operator/tools/eval.py::_spawn",
+        "shutil.rmtree",
+        "Rollback cleanup on failed read-only eval spawn of temp_runtime_dir minted "
+        "in this call via tempfile.mkdtemp(prefix='lo-rt-') under /tmp (or tempdir); "
+        "never accepts a session path.",
+    ),
 )
 
 

@@ -55,6 +55,7 @@ _AMBIENT_VARS = (
     # would confine ordinary unit-test eval kernels to an unexpected scratch
     # root or misreport kernel sandbox enforcement.
     "LOCAL_OPERATOR_EVAL_READONLY_ROOT",
+    "LOCAL_OPERATOR_EVAL_READONLY_RT_DIR",
     "LOCAL_OPERATOR_EVAL_KERNEL_SANDBOX",
     # Inherited CA paths bypass Bridge's bundled trust store. Tests that
     # exercise explicit overrides must supply their own paths.

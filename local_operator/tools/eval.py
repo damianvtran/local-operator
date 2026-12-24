@@ -1458,223 +1458,228 @@ async def _spawn(
     ro_root: Path | None = None
     temp_runtime_dir: Path | None = None
     initial_sandbox_mode: str | None = None
-    if readonly_scratch_root is not None:
-        # Read-only kernels are never session-managed (no cross-process restart
-        # marker writes into session_dir, and preferred for idle eviction).
-        managed = False
-        ro_root = Path(readonly_scratch_root).expanduser().resolve()
-        ro_tmp = ro_root / "tmp"
-        ro_mpl = ro_root / "mplconfig"
-        ro_cache = ro_root / "cache"
-        ro_config = ro_root / "config"
-        ro_data = ro_root / "data"
-        ro_rt = ro_root / "rt"
-        # Unix domain sockets (e.g. LibreOffice OSL_PIPE_*) have a strict
-        # sun_path limit (104B macOS / 108B Linux). When ro_root/rt exceeds 40B
-        # (common on macOS /private/var/folders/... or long TMPDIRs), allocate a
-        # short 0o700 runtime dir under /tmp and remove it on kernel teardown.
-        if os.name == "posix" and len(str(ro_rt)) > 40:
-            short_base = Path("/tmp") if Path("/tmp").is_dir() else Path(tempfile.gettempdir())
-            try:
-                created_rt = Path(tempfile.mkdtemp(prefix="lo-rt-", dir=str(short_base))).resolve()
+    windows_job: int | None = None
+    try:
+        if readonly_scratch_root is not None:
+            # Read-only kernels are never session-managed (no cross-process restart
+            # marker writes into session_dir, and preferred for idle eviction).
+            managed = False
+            ro_root = Path(readonly_scratch_root).expanduser().resolve()
+            ro_tmp = ro_root / "tmp"
+            ro_mpl = ro_root / "mplconfig"
+            ro_cache = ro_root / "cache"
+            ro_config = ro_root / "config"
+            ro_data = ro_root / "data"
+            ro_rt = ro_root / "rt"
+            # Unix domain sockets (e.g. LibreOffice OSL_PIPE_*) have a strict
+            # sun_path limit (104B macOS / 108B Linux). When ro_root/rt exceeds 40B
+            # (common on macOS /private/var/folders/... or long TMPDIRs), allocate a
+            # short 0o700 runtime dir under /tmp and remove it on kernel teardown.
+            if os.name == "posix" and len(str(ro_rt)) > 40:
+                short_base = Path("/tmp") if Path("/tmp").is_dir() else Path(tempfile.gettempdir())
+                try:
+                    created_rt = Path(
+                        tempfile.mkdtemp(prefix="lo-rt-", dir=str(short_base))
+                    ).resolve()
+                    with contextlib.suppress(OSError):
+                        os.chmod(created_rt, 0o700)
+                    ro_rt = created_rt
+                    temp_runtime_dir = created_rt
+                except OSError:
+                    ro_rt = ro_root / "rt"
+                    temp_runtime_dir = None
+            for subdir in (ro_tmp, ro_mpl, ro_cache, ro_config, ro_data, ro_rt):
+                subdir.mkdir(parents=True, exist_ok=True)
+            with contextlib.suppress(OSError):
+                os.chmod(ro_rt, 0o700)
+            injections: dict[str, str] = {
+                **session_id_env_injection(session_id),
+                AGENT_SHELL_ENV: "1",
+            }
+            if env_extra:
+                for k, v in env_extra.items():
+                    if (
+                        isinstance(k, str)
+                        and isinstance(v, str)
+                        and k
+                        not in {
+                            "HOME",
+                            "LOCAL_OPERATOR_EVAL_READONLY_ROOT",
+                            "LOCAL_OPERATOR_EVAL_READONLY_RT_DIR",
+                            "LOCAL_OPERATOR_EVAL_KERNEL_SANDBOX",
+                            "DISPLAY",
+                            "WAYLAND_DISPLAY",
+                            "XAUTHORITY",
+                            "DBUS_SESSION_BUS_ADDRESS",
+                        }
+                    ):
+                        injections[k] = v
+            # Confine temp/library cache/config/runtime writes inside ro_root without
+            # ever overriding HOME (so ~/Desktop and Path.home() keep resolving to
+            # the real user workspace). Redirecting XDG_RUNTIME_DIR into ro_rt
+            # (short path <= 40B for Unix socket sun_path) and setting
+            # GSETTINGS_BACKEND=memory prevent Linux Landlock crashes in dconf/soffice.
+            injections["LOCAL_OPERATOR_EVAL_READONLY_ROOT"] = str(ro_root)
+            if temp_runtime_dir is not None:
+                injections["LOCAL_OPERATOR_EVAL_READONLY_RT_DIR"] = str(temp_runtime_dir)
+            injections["LOCAL_OPERATOR_EVAL_KERNEL_SANDBOX"] = ""
+            injections["RO_SCRATCH_DIR"] = str(ro_root)
+            injections["TMPDIR"] = str(ro_tmp)
+            injections["TMP"] = str(ro_tmp)
+            injections["TEMP"] = str(ro_tmp)
+            injections["MPLCONFIGDIR"] = str(ro_mpl)
+            injections["XDG_CACHE_HOME"] = str(ro_cache)
+            injections["XDG_CONFIG_HOME"] = str(ro_config)
+            injections["XDG_DATA_HOME"] = str(ro_data)
+            injections["XDG_RUNTIME_DIR"] = str(ro_rt)
+            injections["GSETTINGS_BACKEND"] = "memory"
+            injections["OOO_DISABLE_RECOVERY"] = "1"
+            injections["LIBREOFFICE_NO_SPLASH"] = "1"
+            injections["LOCAL_OPERATOR_SCRATCHPAD"] = str(ro_root)
+            injections["PYTHONDONTWRITEBYTECODE"] = "1"
+        else:
+            injections = {
+                # The scratchpad path rides the same three arms as the bash
+                # tool's (see ``scratchpad.SCRATCHPAD_PATH_ENV``): set for this
+                # session, CLEARED when the name is inherited and this session
+                # has none, omitted otherwise. The worker is long-lived and
+                # inherits the environment for its whole life, so an inherited
+                # path would outlive the session that set it.
+                **scratchpad_env_injection(ensure_scratchpad_dir(scratchpad_dir)),
+                # Audit attribution for a `lop` the cell runs, on the bash
+                # tool's three arms. The worker is per session, so the id is
+                # this kernel's own for its whole life.
+                **session_id_env_injection(session_id),
+                # The bash tool's agent-descent marker, which the worker lacked:
+                # a cell's `subprocess.run(["lop", ...])` is as much an agent's
+                # call as a bash command, so every `in_agent_shell()` consumer
+                # (the exec/interactive refusals, the human-only owner-audit
+                # gate of `lop team-bridge holds`) must see it here too
+                # (#4251 security review S-1).
+                AGENT_SHELL_ENV: "1",
+            }
+        try:
+            scrub_read, scrub_write = os.pipe()
+            os.set_inheritable(scrub_write, True)
+            # Non-blocking once, at setup, rather than per drain: the drain now
+            # runs after every exchange (R9) and a mode change per call is both
+            # wasted syscalls and a window where a failure would leave the parent
+            # reading a blocking fd inside the response path.
+            os.set_blocking(scrub_read, False)
+            injections["LOCAL_OPERATOR_EVAL_SCRUB_FD"] = str(scrub_write)
+            # ``close_fds=False`` so the worker inherits the scrub-write fd; every
+            # other fd the parent holds is already non-inheritable (PEP 446), so
+            # this widens inheritance by exactly one fd and no more.
+            spawn_options["close_fds"] = False
+        except (AttributeError, OSError):
+            if scrub_read is not None:
                 with contextlib.suppress(OSError):
-                    os.chmod(created_rt, 0o700)
-                ro_rt = created_rt
-                temp_runtime_dir = created_rt
-            except OSError:
-                ro_rt = ro_root / "rt"
-                temp_runtime_dir = None
-        for subdir in (ro_tmp, ro_mpl, ro_cache, ro_config, ro_data, ro_rt):
-            subdir.mkdir(parents=True, exist_ok=True)
-        with contextlib.suppress(OSError):
-            os.chmod(ro_rt, 0o700)
-        injections: dict[str, str] = {
-            **session_id_env_injection(session_id),
-            AGENT_SHELL_ENV: "1",
-        }
-        if env_extra:
-            for k, v in env_extra.items():
-                if (
-                    isinstance(k, str)
-                    and isinstance(v, str)
-                    and k
-                    not in {
-                        "HOME",
-                        "LOCAL_OPERATOR_EVAL_READONLY_ROOT",
-                        "LOCAL_OPERATOR_EVAL_READONLY_RT_DIR",
-                        "LOCAL_OPERATOR_EVAL_KERNEL_SANDBOX",
-                        "DISPLAY",
-                        "WAYLAND_DISPLAY",
-                        "XAUTHORITY",
-                        "DBUS_SESSION_BUS_ADDRESS",
-                    }
-                ):
-                    injections[k] = v
-        # Confine temp/library cache/config/runtime writes inside ro_root without
-        # ever overriding HOME (so ~/Desktop and Path.home() keep resolving to
-        # the real user workspace). Redirecting XDG_RUNTIME_DIR into ro_rt
-        # (short path <= 40B for Unix socket sun_path) and setting
-        # GSETTINGS_BACKEND=memory prevent Linux Landlock crashes in dconf/soffice.
-        injections["LOCAL_OPERATOR_EVAL_READONLY_ROOT"] = str(ro_root)
-        if temp_runtime_dir is not None:
-            injections["LOCAL_OPERATOR_EVAL_READONLY_RT_DIR"] = str(temp_runtime_dir)
-        injections["LOCAL_OPERATOR_EVAL_KERNEL_SANDBOX"] = ""
-        injections["RO_SCRATCH_DIR"] = str(ro_root)
-        injections["TMPDIR"] = str(ro_tmp)
-        injections["TMP"] = str(ro_tmp)
-        injections["TEMP"] = str(ro_tmp)
-        injections["MPLCONFIGDIR"] = str(ro_mpl)
-        injections["XDG_CACHE_HOME"] = str(ro_cache)
-        injections["XDG_CONFIG_HOME"] = str(ro_config)
-        injections["XDG_DATA_HOME"] = str(ro_data)
-        injections["XDG_RUNTIME_DIR"] = str(ro_rt)
-        injections["GSETTINGS_BACKEND"] = "memory"
-        injections["OOO_DISABLE_RECOVERY"] = "1"
-        injections["LIBREOFFICE_NO_SPLASH"] = "1"
-        injections["LOCAL_OPERATOR_SCRATCHPAD"] = str(ro_root)
-        injections["PYTHONDONTWRITEBYTECODE"] = "1"
-    else:
-        injections = {
-            # The scratchpad path rides the same three arms as the bash
-            # tool's (see ``scratchpad.SCRATCHPAD_PATH_ENV``): set for this
-            # session, CLEARED when the name is inherited and this session
-            # has none, omitted otherwise. The worker is long-lived and
-            # inherits the environment for its whole life, so an inherited
-            # path would outlive the session that set it.
-            **scratchpad_env_injection(ensure_scratchpad_dir(scratchpad_dir)),
-            # Audit attribution for a `lop` the cell runs, on the bash
-            # tool's three arms. The worker is per session, so the id is
-            # this kernel's own for its whole life.
-            **session_id_env_injection(session_id),
-            # The bash tool's agent-descent marker, which the worker lacked:
-            # a cell's `subprocess.run(["lop", ...])` is as much an agent's
-            # call as a bash command, so every `in_agent_shell()` consumer
-            # (the exec/interactive refusals, the human-only owner-audit
-            # gate of `lop team-bridge holds`) must see it here too
-            # (#4251 security review S-1).
-            AGENT_SHELL_ENV: "1",
-        }
-    try:
-        scrub_read, scrub_write = os.pipe()
-        os.set_inheritable(scrub_write, True)
-        # Non-blocking once, at setup, rather than per drain: the drain now
-        # runs after every exchange (R9) and a mode change per call is both
-        # wasted syscalls and a window where a failure would leave the parent
-        # reading a blocking fd inside the response path.
-        os.set_blocking(scrub_read, False)
-        injections["LOCAL_OPERATOR_EVAL_SCRUB_FD"] = str(scrub_write)
-        # ``close_fds=False`` so the worker inherits the scrub-write fd; every
-        # other fd the parent holds is already non-inheritable (PEP 446), so
-        # this widens inheritance by exactly one fd and no more.
-        spawn_options["close_fds"] = False
-    except (AttributeError, OSError):
-        if scrub_read is not None:
-            with contextlib.suppress(OSError):
-                os.close(scrub_read)
-            scrub_read = None
-        if scrub_write is not None:
-            with contextlib.suppress(OSError):
-                os.close(scrub_write)
-            scrub_write = None
+                    os.close(scrub_read)
+                scrub_read = None
+            if scrub_write is not None:
+                with contextlib.suppress(OSError):
+                    os.close(scrub_write)
+                scrub_write = None
 
-    # A cell's ``git`` reaches a lent bot's repositories the same way a shell command does.
-    # Read once, like the rest of this environment: a worker lent later applies from the next
-    # kernel on.
-    from local_operator.network.credentials.forge import node_env as forge_node_env
+        # A cell's ``git`` reaches a lent bot's repositories the same way a shell command does.
+        # Read once, like the rest of this environment: a worker lent later applies from the next
+        # kernel on.
+        from local_operator.network.credentials.forge import node_env as forge_node_env
 
-    injections.update(
-        await asyncio.to_thread(forge_node_env.session_env, {**os.environ, **injections})
-    )
-    env = shell_env.child_environment(injections=injections)
-    if ro_root is not None:
-        # Strip ambient GUI/D-Bus vars completely so GLib/GTK/dconf inside the
-        # Landlock read-only worker never tries to reach /run/user or X11.
-        for _strip_key in (
-            "DISPLAY",
-            "WAYLAND_DISPLAY",
-            "XAUTHORITY",
-            "DBUS_SESSION_BUS_ADDRESS",
-        ):
-            env.pop(_strip_key, None)
-    resolved = await asyncio.to_thread(_resolve_eval_python, cwd, env)
-    if resolved.is_self:
-        # Brand the worker on BOTH axes, together or not at all: the label is
-        # `argv[0]` (what `ps`/`top` show) exactly when `executable=` names the
-        # planted branded link, and where no link can be planted the pair is the
-        # bare interpreter with the label withheld — a labelled `argv[0]` empties
-        # the child's `sys.executable` on Linux, which is far worse than an unnamed
-        # row. See `procname.spawn_identity`.
-        from local_operator import procname
-
-        argv0, executable = procname.spawn_identity(procname.LABEL_EVAL, id=_label_id(session_key))
-        # ``SAFE_PATH_FLAG`` even though this worker is the one child that WANTS
-        # the cwd importable: this spawn passes ``cwd=`` explicitly, so without
-        # the flag a session whose directory is a checkout of this project would
-        # load the harness protocol module from that checkout and could speak a
-        # different protocol version than the parent. The worker restores its
-        # own cwd for USER code after its own imports have resolved — see
-        # ``eval_worker._enable_cwd_imports``, which is what keeps
-        # ``import my_module`` working in a cell.
-        # ``argv0`` above is the process LABEL and replaces only argv[0]; the
-        # flag must follow it, since interpreter options are recognised only
-        # before ``-m``. Both properties are required on this one spawn.
-        spawn_argv = [argv0, SAFE_PATH_FLAG, "-u", "-m", "local_operator.tools.eval_worker"]
-        spawn_options["executable"] = executable
-    else:
-        from local_operator.tools import eval_worker as _eval_worker_mod
-
-        worker_script = os.path.realpath(_eval_worker_mod.__file__)
-        lop_pkg_dir = os.path.dirname(os.path.dirname(worker_script))
-        # Pass ONLY the ``.../local_operator`` package directory (never
-        # ``site-packages/``) so ``_LopOnlyFinder`` resolves ``local_operator.*``
-        # without exposing lop's private C-extension ABI to the external Python.
-        env["LOCAL_OPERATOR_EVAL_PKG_DIR"] = lop_pkg_dir
-        # ``-P`` was introduced in Python 3.11; omit on Python 3.10 where
-        # script-path invocation never inserts ``cwd`` at ``sys.path[0]`` and
-        # ``_bootstrap_external_lop_finder`` strips ``.../local_operator/tools``.
-        flags = [SAFE_PATH_FLAG, "-u"] if resolved.version >= (3, 11) else ["-u"]
-        spawn_argv = [resolved.executable, *flags, worker_script]
-        spawn_options["executable"] = resolved.executable
-
-    # Layer 2 (macOS Seatbelt): wrap read-only eval workers with
-    # ShellWriteConfinement.at(ro_root) so kernel syscalls enforce read-everywhere /
-    # write-only-inside-ro_root across Python and any C extension or subprocess.
-    # Falls back cleanly to Layer 3 (PEP 578 audit hook) when sandbox-exec is
-    # unavailable (e.g. inside a nested sandbox).
-    if ro_root is not None and sys.platform == "darwin":
-        from local_operator.tools.confinement import (
-            SANDBOX_EXEC,
-            ShellWriteConfinement,
-            shell_sandbox_unavailable_reason_async,
+        injections.update(
+            await asyncio.to_thread(forge_node_env.session_env, {**os.environ, **injections})
         )
+        env = shell_env.child_environment(injections=injections)
+        if ro_root is not None:
+            # Strip ambient GUI/D-Bus vars completely so GLib/GTK/dconf inside the
+            # Landlock read-only worker never tries to reach /run/user or X11.
+            for _strip_key in (
+                "DISPLAY",
+                "WAYLAND_DISPLAY",
+                "XAUTHORITY",
+                "DBUS_SESSION_BUS_ADDRESS",
+            ):
+                env.pop(_strip_key, None)
+        resolved = await asyncio.to_thread(_resolve_eval_python, cwd, env)
+        if resolved.is_self:
+            # Brand the worker on BOTH axes, together or not at all: the label is
+            # `argv[0]` (what `ps`/`top` show) exactly when `executable=` names the
+            # planted branded link, and where no link can be planted the pair is the
+            # bare interpreter with the label withheld — a labelled `argv[0]` empties
+            # the child's `sys.executable` on Linux, which is far worse than an unnamed
+            # row. See `procname.spawn_identity`.
+            from local_operator import procname
 
-        if await shell_sandbox_unavailable_reason_async() is None:
-            ro_confinement = ShellWriteConfinement.at(
-                ro_root,
-                extra_write_roots=(temp_runtime_dir,) if temp_runtime_dir is not None else (),
+            argv0, executable = procname.spawn_identity(
+                procname.LABEL_EVAL, id=_label_id(session_key)
             )
-            if ro_confinement.unavailable_reason() is None:
-                # In the resolved.is_self branch, spawn_argv[0] is a branded
-                # argv0 label when spawn_options["executable"] holds the real
-                # binary path (or spawn_options["executable"] is None when no
-                # branded link was planted, in which case spawn_argv[0] IS the
-                # real binary). Under sandbox-exec, inner_argv[0] MUST be the
-                # real executable path and spawn_options["executable"] MUST be
-                # SANDBOX_EXEC.
-                real_exe = str(spawn_options.get("executable") or spawn_argv[0])
-                inner_argv = [real_exe, *spawn_argv[1:]]
-                wrapped = ro_confinement.wrap(inner_argv)
-                if wrapped is not None:
-                    spawn_argv = wrapped
-                    spawn_options["executable"] = str(SANDBOX_EXEC)
-                    env["LOCAL_OPERATOR_EVAL_KERNEL_SANDBOX"] = "seatbelt"
-                    initial_sandbox_mode = "seatbelt"
-    if ro_root is not None and initial_sandbox_mode is None:
-        initial_sandbox_mode = "audithook_only"
-    spawn_options["env"] = env
+            # ``SAFE_PATH_FLAG`` even though this worker is the one child that WANTS
+            # the cwd importable: this spawn passes ``cwd=`` explicitly, so without
+            # the flag a session whose directory is a checkout of this project would
+            # load the harness protocol module from that checkout and could speak a
+            # different protocol version than the parent. The worker restores its
+            # own cwd for USER code after its own imports have resolved — see
+            # ``eval_worker._enable_cwd_imports``, which is what keeps
+            # ``import my_module`` working in a cell.
+            # ``argv0`` above is the process LABEL and replaces only argv[0]; the
+            # flag must follow it, since interpreter options are recognised only
+            # before ``-m``. Both properties are required on this one spawn.
+            spawn_argv = [argv0, SAFE_PATH_FLAG, "-u", "-m", "local_operator.tools.eval_worker"]
+            spawn_options["executable"] = executable
+        else:
+            from local_operator.tools import eval_worker as _eval_worker_mod
 
-    # In flight until recorded (QA Q3, PR #3987): see ``spawned.spawning``.
-    try:
+            worker_script = os.path.realpath(_eval_worker_mod.__file__)
+            lop_pkg_dir = os.path.dirname(os.path.dirname(worker_script))
+            # Pass ONLY the ``.../local_operator`` package directory (never
+            # ``site-packages/``) so ``_LopOnlyFinder`` resolves ``local_operator.*``
+            # without exposing lop's private C-extension ABI to the external Python.
+            env["LOCAL_OPERATOR_EVAL_PKG_DIR"] = lop_pkg_dir
+            # ``-P`` was introduced in Python 3.11; omit on Python 3.10 where
+            # script-path invocation never inserts ``cwd`` at ``sys.path[0]`` and
+            # ``_bootstrap_external_lop_finder`` strips ``.../local_operator/tools``.
+            flags = [SAFE_PATH_FLAG, "-u"] if resolved.version >= (3, 11) else ["-u"]
+            spawn_argv = [resolved.executable, *flags, worker_script]
+            spawn_options["executable"] = resolved.executable
+
+        # Layer 2 (macOS Seatbelt): wrap read-only eval workers with
+        # ShellWriteConfinement.at(ro_root) so kernel syscalls enforce read-everywhere /
+        # write-only-inside-ro_root across Python and any C extension or subprocess.
+        # Falls back cleanly to Layer 3 (PEP 578 audit hook) when sandbox-exec is
+        # unavailable (e.g. inside a nested sandbox).
+        if ro_root is not None and sys.platform == "darwin":
+            from local_operator.tools.confinement import (
+                SANDBOX_EXEC,
+                ShellWriteConfinement,
+                shell_sandbox_unavailable_reason_async,
+            )
+
+            if await shell_sandbox_unavailable_reason_async() is None:
+                ro_confinement = ShellWriteConfinement.at(
+                    ro_root,
+                    extra_write_roots=(temp_runtime_dir,) if temp_runtime_dir is not None else (),
+                )
+                if ro_confinement.unavailable_reason() is None:
+                    # In the resolved.is_self branch, spawn_argv[0] is a branded
+                    # argv0 label when spawn_options["executable"] holds the real
+                    # binary path (or spawn_options["executable"] is None when no
+                    # branded link was planted, in which case spawn_argv[0] IS the
+                    # real binary). Under sandbox-exec, inner_argv[0] MUST be the
+                    # real executable path and spawn_options["executable"] MUST be
+                    # SANDBOX_EXEC.
+                    real_exe = str(spawn_options.get("executable") or spawn_argv[0])
+                    inner_argv = [real_exe, *spawn_argv[1:]]
+                    wrapped = ro_confinement.wrap(inner_argv)
+                    if wrapped is not None:
+                        spawn_argv = wrapped
+                        spawn_options["executable"] = str(SANDBOX_EXEC)
+                        env["LOCAL_OPERATOR_EVAL_KERNEL_SANDBOX"] = "seatbelt"
+                        initial_sandbox_mode = "seatbelt"
+        if ro_root is not None and initial_sandbox_mode is None:
+            initial_sandbox_mode = "audithook_only"
+        spawn_options["env"] = env
+
+        # In flight until recorded (QA Q3, PR #3987): see ``spawned.spawning``.
         with guard_spawned.spawning():
             process = await asyncio.create_subprocess_exec(
                 *spawn_argv,
@@ -1683,6 +1688,20 @@ async def _spawn(
             # The kernel's spawning session, for the delete guard's holder attribution
             # (review m1, PR #3987): every session's kernel shares the harness pid.
             guard_spawned.record(process.pid, session_id, process)
+        if procstate.is_windows():
+            try:
+                windows_job = _create_windows_kill_job(process.pid)
+            except OSError:
+                # No request has been sent, so the worker cannot have descendants.
+                # Reap this leader and refuse unsafe eval startup.
+                with contextlib.suppress(ProcessLookupError):
+                    process.kill()
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(process.wait(), timeout=2.0)
+                transport = getattr(process, "_transport", None)
+                if transport is not None:
+                    transport.close()
+                raise
     except BaseException:
         if scrub_read is not None:
             with contextlib.suppress(OSError):
@@ -1693,23 +1712,6 @@ async def _spawn(
         if temp_runtime_dir is not None:
             shutil.rmtree(temp_runtime_dir, ignore_errors=True)
         raise
-    windows_job: int | None = None
-    if procstate.is_windows():
-        try:
-            windows_job = _create_windows_kill_job(process.pid)
-        except OSError:
-            # No request has been sent, so the worker cannot have descendants.
-            # Reap this leader and refuse unsafe eval startup.
-            with contextlib.suppress(ProcessLookupError):
-                process.kill()
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(process.wait(), timeout=2.0)
-            transport = getattr(process, "_transport", None)
-            if transport is not None:
-                transport.close()
-            if temp_runtime_dir is not None:
-                shutil.rmtree(temp_runtime_dir, ignore_errors=True)
-            raise
     # The write end must not stay open in the parent once the child holds it:
     # the crash path drains the pipe to collect the values, and an open parent
     # write end would leave the buffer unbounded rather than drained-once.
