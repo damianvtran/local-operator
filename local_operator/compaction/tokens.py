@@ -111,6 +111,7 @@ import logging
 import sys
 import threading
 import time
+import weakref
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Callable, Sequence
@@ -969,6 +970,19 @@ def truncate_to_tokens(text: str, max_tokens: int) -> str:
 _ESTIMATE_CACHE: OrderedDict[str, int] = OrderedDict()
 _ESTIMATE_CACHE_MAX = 4096
 
+#: Memoized per-message wire sizes, keyed by ``(message.id, utf8_text)``.
+#: :func:`estimate_wire_bytes` runs at the render seam and again for budget
+#: rungs; the same messages recur across calls with only a small suffix new.
+#: One small int per message (bounded 4096); a weakref makes an entry answer
+#: only for the exact object it measured, and ``invalidate_message_cache``
+#: drops the id and its derived-copy ids (same mutation contract as the token
+#: cache). ``_WIRE_BYTES_GENERATION`` closes the compute-vs-invalidate race.
+_WIRE_BYTES_CACHE: OrderedDict[tuple[str, bool], tuple[weakref.ReferenceType[Message], int]] = (
+    OrderedDict()
+)
+_WIRE_BYTES_CACHE_MAX = 4096
+_WIRE_BYTES_GENERATION = 0
+
 #: Cross-package subscribers notified on every invalidation. Insertion-ordered
 #: dict keyed by ``id(callable)`` so registration is idempotent per callable
 #: and unsubscribe is O(1).
@@ -1119,6 +1133,82 @@ def estimate_messages_tokens(messages: Sequence[Message]) -> int:
     return sum(estimate_tokens(m) for m in messages)
 
 
+def _compute_message_wire_bytes(message: Message, *, utf8_text: bool) -> int:
+    """One message's exact wire-byte contribution (see estimate_wire_bytes)."""
+    total = 0
+    for block in message.content:
+        if isinstance(block, TextContent):
+            # The default keeps the long-standing character ruler every
+            # calibrated caller was measured against (documented under-
+            # count below). Callers that compare against a PROVIDER's byte
+            # ceiling must not under-count: ``utf8_text`` sizes the JSON
+            # string exactly — UTF-8 plus escape expansion — which is the
+            # same fast path ``_string_bytes`` already provides.
+            total += _string_bytes(block.text) if utf8_text else len(block.text)
+        elif isinstance(block, AttachmentContent):
+            # Never serialized to a provider, so it contributes nothing to
+            # the wire — the same rule as `_compute_tokens` above. Without
+            # this arm ANY history holding an artifact raised here (agent
+            # review round 1, F1): the block has no `data`, and it never
+            # will, because its bytes live in the store.
+            continue
+        elif isinstance(block, DocumentContent):
+            # By delivery class, through the same table as the token
+            # estimate: only a NATIVE PDF puts its base64 on the wire.
+            # Every other document renders text or a reference sentence,
+            # so charging ``len(block.data)`` made a 29.6 MB video measure
+            # 39 MB against a 16 MB trigger and shed screenshots for a
+            # payload that never left the machine.
+            total += document_wire_bytes(block)
+        else:
+            # Image and audio base64 IS the wire payload.
+            total += len(block.data)
+    for call in message.tool_calls or ():
+        # Prefer the provider's own rendering when we kept it: that string
+        # is literally what goes on the wire. Otherwise MEASURE the
+        # arguments structurally rather than re-serializing them — see
+        # :func:`_argument_bytes` for why that distinction is load-bearing.
+        total += _utf8_len(call.name)
+        total += (
+            # ``raw_arguments`` is ALREADY serialized JSON, so it needs the
+            # UTF-8 length and NOT the escape expansion ``_argument_bytes``
+            # applies — its quotes and backslashes are the escaping, not
+            # content to be escaped again. ``len`` was wrong here for the
+            # same reason it was wrong inside the walk: it counts
+            # characters, and this is the branch carrying essentially all
+            # LIVE traffic (``harness/loop.py`` always populates it), where
+            # 6.42% of real calls under-counted, worst -29.79% (agent
+            # review round 3, R7 residual).
+            _utf8_len(call.raw_arguments)
+            if call.raw_arguments
+            else _argument_bytes(call.arguments)
+        )
+    return total
+
+
+def _message_wire_bytes(message: Message, *, utf8_text: bool) -> int:
+    """Cached :func:`_compute_message_wire_bytes` for the exact message object."""
+    cacheable = message.role != "assistant" or _is_settled(message)
+    key = (message.id, utf8_text)
+    with _CACHE_LOCK:
+        generation = _WIRE_BYTES_GENERATION
+        entry = _WIRE_BYTES_CACHE.get(key)
+        if entry is not None:
+            reference, cached = entry
+            if reference() is message:
+                _WIRE_BYTES_CACHE.move_to_end(key)
+                return cached
+    total = _compute_message_wire_bytes(message, utf8_text=utf8_text)
+    if cacheable:
+        with _CACHE_LOCK:
+            if generation == _WIRE_BYTES_GENERATION:
+                _WIRE_BYTES_CACHE[key] = (weakref.ref(message), total)
+                _WIRE_BYTES_CACHE.move_to_end(key)
+                while len(_WIRE_BYTES_CACHE) > _WIRE_BYTES_CACHE_MAX:
+                    _WIRE_BYTES_CACHE.popitem(last=False)
+    return total
+
+
 def estimate_wire_bytes(messages: Sequence[Message], *, utf8_text: bool = False) -> int:
     """Serialized request size in BYTES — deliberately NOT a token count.
 
@@ -1183,56 +1273,18 @@ def estimate_wire_bytes(messages: Sequence[Message], *, utf8_text: bool = False)
     and it is exactly what the first remediation of :func:`_argument_bytes`
     introduced (-1.9% aggregate, -75% on CJK) before this revision corrected
     it (agent review round 2 R7 / QA Q5).
+
+    Per-message results are memoised for the exact message object in a bounded
+    4096-entry cache. The render seam and its budget rungs re-measure the same
+    history repeatedly; this turns every unchanged message into one weakref
+    identity check while an in-place mutation still follows the token cache's
+    contract: call :func:`invalidate_message_cache`, which drops this entry
+    (and its derived-copy ids) too. A rebuilt object reusing an id has a
+    different weakref identity and is measured afresh.
     """
     total = 0
     for message in messages:
-        for block in message.content:
-            if isinstance(block, TextContent):
-                # The default keeps the long-standing character ruler every
-                # calibrated caller was measured against (documented under-
-                # count below). Callers that compare against a PROVIDER's byte
-                # ceiling must not under-count: ``utf8_text`` sizes the JSON
-                # string exactly — UTF-8 plus escape expansion — which is the
-                # same fast path ``_string_bytes`` already provides.
-                total += _string_bytes(block.text) if utf8_text else len(block.text)
-            elif isinstance(block, AttachmentContent):
-                # Never serialized to a provider, so it contributes nothing to
-                # the wire — the same rule as `_compute_tokens` above. Without
-                # this arm ANY history holding an artifact raised here (agent
-                # review round 1, F1): the block has no `data`, and it never
-                # will, because its bytes live in the store.
-                continue
-            elif isinstance(block, DocumentContent):
-                # By delivery class, through the same table as the token
-                # estimate: only a NATIVE PDF puts its base64 on the wire.
-                # Every other document renders text or a reference sentence,
-                # so charging ``len(block.data)`` made a 29.6 MB video measure
-                # 39 MB against a 16 MB trigger and shed screenshots for a
-                # payload that never left the machine.
-                total += document_wire_bytes(block)
-            else:
-                # Image and audio base64 IS the wire payload.
-                total += len(block.data)
-        for call in message.tool_calls or ():
-            # Prefer the provider's own rendering when we kept it: that string
-            # is literally what goes on the wire. Otherwise MEASURE the
-            # arguments structurally rather than re-serializing them — see
-            # :func:`_argument_bytes` for why that distinction is load-bearing.
-            total += _utf8_len(call.name)
-            total += (
-                # ``raw_arguments`` is ALREADY serialized JSON, so it needs the
-                # UTF-8 length and NOT the escape expansion ``_argument_bytes``
-                # applies — its quotes and backslashes are the escaping, not
-                # content to be escaped again. ``len`` was wrong here for the
-                # same reason it was wrong inside the walk: it counts
-                # characters, and this is the branch carrying essentially all
-                # LIVE traffic (``harness/loop.py`` always populates it), where
-                # 6.42% of real calls under-counted, worst -29.79% (agent
-                # review round 3, R7 residual).
-                _utf8_len(call.raw_arguments)
-                if call.raw_arguments
-                else _argument_bytes(call.arguments)
-            )
+        total += _message_wire_bytes(message, utf8_text=utf8_text)
     return total
 
 
@@ -1584,10 +1636,16 @@ def invalidate_message_cache(message: Message) -> None:
     estimator by re-entering it.
     """
     with _CACHE_LOCK:
+        global _WIRE_BYTES_GENERATION
+        _WIRE_BYTES_GENERATION += 1
         _ESTIMATE_CACHE.pop(message.id, None)
         derived_ids = derived_copy_ids(message.id)
         for derived_id in derived_ids:
             _ESTIMATE_CACHE.pop(derived_id, None)
+            _WIRE_BYTES_CACHE.pop((derived_id, False), None)
+            _WIRE_BYTES_CACHE.pop((derived_id, True), None)
+        _WIRE_BYTES_CACHE.pop((message.id, False), None)
+        _WIRE_BYTES_CACHE.pop((message.id, True), None)
         # Flag even when nothing was cached: the entry this invalidation is
         # racing may not have been INSERTED yet (see _INFLIGHT_ESTIMATES).
         # Popping a miss and returning is exactly how the stale value used to
@@ -1621,7 +1679,10 @@ def register_invalidator(invalidator: Callable[[Message], None]) -> Callable[[],
 def clear_estimate_cache() -> None:
     """Wipe the whole estimate cache (tests, memory pressure)."""
     with _CACHE_LOCK:
+        global _WIRE_BYTES_GENERATION
+        _WIRE_BYTES_GENERATION += 1
         _ESTIMATE_CACHE.clear()
+        _WIRE_BYTES_CACHE.clear()
         # In-flight computations are flagged rather than dropped: a caller
         # that wipes the cache must not have a computation started before the
         # wipe land in the fresh one. Their tickets are still removed by the
