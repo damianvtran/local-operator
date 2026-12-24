@@ -24,7 +24,7 @@ from typing import Any
 
 import pytest
 
-from local_operator import cli
+from local_operator import cli, install_health
 from local_operator import install_transaction as tx
 from local_operator import procstate, update, windows_install
 
@@ -397,6 +397,7 @@ class PlainInstall:
             "_verify_in_place_install",
             lambda root: SimpleNamespace(ok=self._version_in(root) is not None),
         )
+        monkeypatch.setattr(install_health, "verify_install_root", self.health)
 
     def _install(self, root: Path, launchers: Path, version: str) -> None:
         for path in [*(root / name for name in self.ENVIRONMENT)] + [
@@ -438,6 +439,19 @@ class PlainInstall:
         launchers = {p.name: p.read_text() for p in self.bin.glob("*.exe")}
         return version if launchers == dict.fromkeys(self.LAUNCHERS, version) else None
 
+    def health(self, root: Path) -> install_health.InstallHealthReport:
+        """What ``verify_install_root`` would answer for this small install."""
+        version = self._version_in(root)
+        return install_health.InstallHealthReport(
+            ok=version is not None,
+            install_root=root,
+            python=None,
+            version=version or "",
+            dependency_issues=(),
+            runtime_error="" if version else "no working version at root",
+            checks=(),
+        )
+
     def assert_typing_lop_finds_something_that_works(self) -> None:
         environment = self._version_in(self.root)
         for name in self.LAUNCHERS:
@@ -471,6 +485,9 @@ class PlainInstall:
     def update(self) -> None:
         self.installs = 0
         update.replace_running_windows_install(self.root, version="2")
+
+    def restore(self) -> str | None:
+        return windows_install.restore_previous(self.root)
 
     def type_lop(self) -> None:
         """What ``lop.cmd`` runs. ``lop.exe`` itself cannot, being a text file here."""
@@ -899,3 +916,181 @@ def test_windows_services_advice_does_not_point_at_install_migrate(
     lines = services._fleet_action_lines([object()], None)
     assert lines == [services.WINDOWS_SERVICES_ADVICE]
     assert "install migrate" not in lines[0] and "Close and reopen" in lines[0]
+
+
+def _tree(folder: Path) -> dict[str, bytes]:
+    return {
+        path.relative_to(folder).as_posix(): path.read_bytes()
+        for path in folder.rglob("*")
+        if path.is_file()
+    }
+
+
+@pytest.mark.parametrize(
+    "busy", [pytest.param(True, id="lop-is-running"), pytest.param(False, id="whole-folders")]
+)
+def test_a_rollback_restores_the_previous_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, busy: bool
+) -> None:
+    install = PlainInstall(tmp_path, monkeypatch, busy=busy)
+    install.update()
+    assert install.version() == "2"
+    (attempt,) = (install.stable / "swap").iterdir()
+    assert json.loads((attempt / "swap.json").read_text())["holds"] == "done"
+
+    assert install.restore() == "1"
+    assert install.version() == "1"
+    # The journal is only let go once the restored tree passed its health check.
+    assert not (attempt / "swap.json").exists()
+    # What was replaced is moved aside, whole, for the next update to discard.
+    assert install._version_in(attempt / "rolledback/env") == "2"
+    assert not (attempt / "old/env").exists()
+    assert sorted(path.name for path in install.bin.iterdir()) == sorted(PlainInstall.LAUNCHERS)
+
+
+def test_a_rollback_without_an_accepted_update_changes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install = PlainInstall(tmp_path, monkeypatch, busy=False)
+    assert install.restore() is None
+    assert install.version() == "1"
+    assert not (install.stable / "swap").exists()
+
+    install.second_install_fails = True
+    with pytest.raises(update.UpdateError):
+        install.update()
+    assert install.version() == "1"
+    assert install.restore() is None
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "swap-damaged",
+        "journal-missing",
+        "unknown-state",
+        "wrong-root",
+        "previous-missing",
+        "receipt-mismatch",
+    ],
+)
+def test_a_damaged_rollback_record_is_refused_without_moving_anything(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str
+) -> None:
+    install = PlainInstall(tmp_path, monkeypatch, busy=False)
+    install.update()
+    (attempt,) = (install.stable / "swap").iterdir()
+    journal = attempt / "swap.json"
+    if damage == "swap-damaged":
+        journal.write_text("{damaged", encoding="utf-8")
+    elif damage == "journal-missing":
+        journal.unlink()
+        (attempt / "undo.json").unlink()
+    elif damage == "unknown-state":
+        value = json.loads(journal.read_text())
+        value["holds"] = "sideways"
+        journal.write_text(json.dumps(value))
+    elif damage == "wrong-root":
+        value = json.loads(journal.read_text())
+        value["root"] = str(tmp_path / "elsewhere")
+        journal.write_text(json.dumps(value))
+    elif damage == "previous-missing":
+        (attempt / "old/env/Scripts/python.exe").unlink()
+    elif damage == "receipt-mismatch":
+        receipt = install.root / "uv-receipt.toml"
+        other = str(install.bin) + "-other"
+        receipt.write_text(receipt.read_text().replace(str(install.bin), other))
+
+    before = _tree(tmp_path)
+    with pytest.raises(tx.InstallTransactionError, match="cannot roll back"):
+        install.restore()
+    assert _tree(tmp_path) == before
+    assert install.version() == "2"
+
+
+def test_an_unsettled_journal_is_refused_and_left_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install = PlainInstall(tmp_path, monkeypatch, busy=False)
+    install.update()
+    (attempt,) = (install.stable / "swap").iterdir()
+    journal = attempt / "swap.json"
+    value = json.loads(journal.read_text())
+    value["holds"] = "new"
+    journal.write_text(json.dumps(value))
+
+    with pytest.raises(tx.InstallTransactionError, match="stopped partway"):
+        install.restore()
+    assert install.version() == "2"
+    assert json.loads(journal.read_text())["holds"] == "new"
+    assert not (attempt / "rolledback").exists()
+
+
+def test_a_failed_health_check_keeps_the_record_and_a_whole_previous_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install = PlainInstall(tmp_path, monkeypatch, busy=False)
+    install.update()
+    (attempt,) = (install.stable / "swap").iterdir()
+
+    def unhealthy(root: Path) -> install_health.InstallHealthReport:
+        return install_health.InstallHealthReport(
+            ok=False,
+            install_root=root,
+            python=None,
+            version="",
+            dependency_issues=(),
+            runtime_error="it does not start",
+            checks=(),
+        )
+
+    monkeypatch.setattr(install_health, "verify_install_root", unhealthy)
+    with pytest.raises(tx.InstallTransactionError, match="failed its health check"):
+        install.restore()
+    # The previous tree is back whole, the journal waits for a passing check, and the
+    # version that was replaced is still there.
+    assert install.version() == "1"
+    assert json.loads((attempt / "swap.json").read_text())["holds"] == "rolled-back"
+    assert install._version_in(attempt / "rolledback/env") == "2"
+    assert sorted(path.name for path in install.bin.iterdir()) == sorted(PlainInstall.LAUNCHERS)
+
+    monkeypatch.setattr(install_health, "verify_install_root", install.health)
+    assert install.restore() == "1"
+    assert not (attempt / "swap.json").exists()
+
+
+@pytest.mark.parametrize(
+    "busy", [pytest.param(True, id="lop-is-running"), pytest.param(False, id="whole-folders")]
+)
+def test_a_kill_at_any_step_of_a_rollback_can_be_resumed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, busy: bool
+) -> None:
+    """Killed anywhere, typing lop repairs it and the next rollback still restores 1."""
+    at = 0
+    for at in range(1, 1000):
+        install = PlainInstall(tmp_path / str(at), monkeypatch, busy=busy)
+        install.update()
+        assert install.version() == "2"
+        if not install.killed(at, install.restore):
+            break
+        install.type_lop()
+        assert install.version() in ("1", "2"), f"killed at rollback step {at}"
+        assert install.restore() == "1"
+        assert install.version() == "1", f"cannot roll back after a kill at step {at}"
+        assert not [path for path in install.bin.iterdir() if path.suffix not in (".exe", ".tmp")]
+    assert 10 < at < 999
+
+
+def test_a_swap_accepted_before_the_journal_was_kept_can_still_be_rolled_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Older versions deleted the journal on acceptance; undo.json and the tree stay."""
+    install = PlainInstall(tmp_path, monkeypatch, busy=False)
+    install.update()
+    (attempt,) = (install.stable / "swap").iterdir()
+    (attempt / "swap.json").unlink()
+    assert json.loads((attempt / "undo.json").read_text())["holds"] == "old"
+
+    assert install.restore() == "1"
+    assert install.version() == "1"
+    assert install._version_in(attempt / "rolledback/env") == "2"

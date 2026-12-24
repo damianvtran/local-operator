@@ -83,6 +83,10 @@ DESKTOP_ONLY_FEATURES = frozenset(
         # Team auto-import is a local preference on the desktop Radient route.
         "org_team_subscription",
         "org_auto_sync",
+        # The phone relay serves no server update: the desktop app updates the server it
+        # owns, so a phone told it could update a server would be offered an action the
+        # relay cannot carry out.
+        "update",
     }
 )
 
@@ -116,6 +120,12 @@ def static_feature_flags() -> dict[str, Any]:
     """
     return {
         "auth": 1,
+        # The desktop app may drive this core's update flow (check, run `lop update`,
+        # restart its own server), including the managed Windows uv-tool path: there
+        # the update swaps the environment in place and keeps the tree it replaced, so
+        # `lop install rollback` can restore and verify that previous version. A
+        # renderer gates the managed route on `update >= 1`; absent on older cores.
+        "update": 1,
         "org_team_subscription": 1,
         "org_auto_sync": 1,
         # Multipart image staging via `POST /v1/desktop/attachments` (`kind="image"`)

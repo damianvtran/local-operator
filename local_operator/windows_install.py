@@ -25,6 +25,11 @@ named plainly ``lop`` stands there too; npm leaves the same pair for the same re
 
 POSIX never comes here: it installs beside the running build and moves a pointer
 (:func:`local_operator.update.install_into_generation`).
+
+An accepted swap keeps its journal and the tree it replaced, so `lop install rollback`
+can put that tree back and verify it (:func:`restore_previous`). The same rules hold:
+the new launchers and environment are moved aside into `swap/<id>/rolledback` first,
+and a kill anywhere in a rollback is settled by the same stand-ins.
 """
 
 from __future__ import annotations
@@ -64,6 +69,26 @@ WORK_DIRNAME = "swap"
 _JOURNAL = "swap.json"
 #: The journal as undoing needs it, written while there was still room on the disk.
 _UNDO_JOURNAL = "undo.json"
+#: ``holds`` while a swap is accepted: the new version is whole and its previous tree
+#: is kept under ``old`` for a rollback. Unlike the earlier states this journal outlives
+#: the update, until a rollback restores the tree or the next update discards it.
+_ACCEPTED = "done"
+#: Where a rollback moves the tree it replaces, under the attempt folder.
+_ROLLED_BACK_DIR = "rolledback"
+#: The phases a rollback passes through, each saved BEFORE its moves begin so a kill
+#: leaves a journal the next run resumes from the folders alone: move the new launchers
+#: aside, move the new environment aside, restore the previous tree, await the health
+#: check (the journal is only dropped once that check passes).
+_ROLLBACK_LAUNCHERS = "rollback-launchers"
+_ROLLBACK_ENV = "rollback-env"
+_ROLLBACK_RESTORE = "rollback-restore"
+_ROLLED_BACK = "rolled-back"
+_ROLLBACK_PHASES = (
+    _ROLLBACK_LAUNCHERS,
+    _ROLLBACK_ENV,
+    _ROLLBACK_RESTORE,
+    _ROLLED_BACK,
+)
 #: Says a ``lop.cmd`` is ours. ``scripts/install.ps1`` looks for it too.
 STUB_MARK = "lop-update-recovery"
 #: How long settling waits for a scanner or a closing process to let go of a file.
@@ -190,6 +215,53 @@ def replace_running_install(
     _discard(attempt / "new")
 
 
+def restore_previous(root: Path, *, stable_root: Path | None = None) -> str | None:
+    """Put the tree the last accepted update replaced back at ``root`` and verify it.
+
+    Returns the restored version, or ``None`` when there is no accepted swap to restore.
+    A record that is damaged, names another root, or belongs to an update that stopped
+    partway is refused before anything moves.
+
+    The moves are :meth:`_Swap._undo`'s without its ``"new"`` precondition: the new
+    environment and launchers are moved aside into ``swap/<id>/rolledback`` and the
+    previous tree is put back. Every phase is saved in the journal before its moves,
+    so a kill during a rollback is settled by :func:`recover` (or resumed by calling
+    this again) exactly like a killed update. The journal and the tree it replaced are
+    kept until the restored environment passes
+    :func:`local_operator.install_health.verify_install_root`; only then is the journal
+    dropped.
+    """
+    from local_operator import install_health
+
+    root = Path(root)
+    work = _stable_root_path(stable_root) / WORK_DIRNAME
+    swap = _accepted_swap(work, root) if work.is_dir() else None
+    if swap is None:
+        return None
+    try:
+        with _uninterrupted():
+            with swap._uv_idle():
+                swap._rollback()
+    except InstallTransactionError:
+        raise
+    except (OSError, ValueError) as exc:
+        raise InstallTransactionError(
+            f"could not roll back to the previous version: {exc}\nNothing is lost: close "
+            "every other lop window and background service, then run `lop install rollback` "
+            "again."
+        ) from exc
+    swap._remove_stubs()
+    report = install_health.verify_install_root(root)
+    if not report.ok:
+        raise InstallTransactionError(
+            "the previous version was put back but failed its health check: "
+            f"{report.summary()}\nThe record is kept in {swap.attempt}; run "
+            "`lop install rollback` to check it again, or `lop install repair` to rebuild."
+        )
+    Path(swap.attempt, _JOURNAL).unlink(missing_ok=True)
+    return report.version or "unknown"
+
+
 @contextmanager
 def _uninterrupted() -> Iterator[None]:
     """Keep Ctrl-C from landing between two moves.
@@ -226,26 +298,43 @@ class _Swap:
     @classmethod
     def load(cls, attempt: Path) -> _Swap | None:
         """The swap in ``attempt``, or ``None`` if its journal is gone or damaged."""
-        try:
-            return cls(**json.loads((attempt / _JOURNAL).read_text(encoding="utf-8")))
-        except (OSError, ValueError, TypeError) as exc:
-            logger.debug("no usable journal in %s: %s", attempt, exc)
-            return None
+        return _read_swap(attempt / _JOURNAL)
 
     def _save(self, holds: str, name: str = _JOURNAL) -> None:
         data = json.dumps({**asdict(self), "holds": holds}).encode()
         atomic_write_bytes(Path(self.attempt, name), data, fsync=True)
         self.holds = holds  # only now: a full disk may have refused it
 
-    def _stubs(self) -> Iterator[tuple[Path, str]]:
+    def _check_stubs(self, pythons: Sequence[Path] | None = None) -> None:
+        for path, _text in self._stubs(pythons):
+            if path.exists() and not _is_stub(path):
+                raise InstallTransactionError(f"{path} is in the way; move or rename it")
+
+    def _write_stubs(self, pythons: Sequence[Path] | None = None) -> None:
+        for path, text in self._stubs(pythons):
+            atomic_write_bytes(path, text.encode("utf-8"), mode=0o755, fsync=True)
+
+    def _remove_stubs(self, pythons: Sequence[Path] | None = None) -> None:
+        for path, _text in self._stubs(pythons):
+            if path.exists() and _is_stub(path):
+                with contextlib.suppress(OSError):  # harmless beside its .exe
+                    path.unlink()
+
+    def _stubs(self, pythons: Sequence[Path] | None = None) -> Iterator[tuple[Path, str]]:
         """``lop.cmd`` and ``lop`` (for Git Bash), and the same for ``local-operator``.
 
         They say what to run by hand before they start the repair, because nothing after
         that can be relied on to: its Python, its code or its journal may be damaged.
+
+        ``pythons`` are the interpreters that may run the repair code, tried in order.
+        An update names the rehearsed copy in ``new``; a rollback names the environment
+        it moves aside, which answers at one of two paths while it moves.
         """
         folder = Path(self.launchers)
-        python = Path(self.attempt, "new/tools/local-operator/Scripts/python.exe")
-        in_cmd, in_shell = _from_beside(folder, python)
+        candidates = list(
+            pythons or [Path(self.attempt, "new/tools/local-operator/Scripts/python.exe")]
+        )
+        found = [_from_beside(folder, python) for python in candidates]
         code_in_cmd, code_in_shell = _from_beside(folder, Path(self.attempt, "code"))
         notice = "An update of lop has not finished. Please wait. If lop does not start, run:"
         by_hand = manual_command(self.version)
@@ -257,11 +346,7 @@ class _Swap:
                 f'@if exist "%~dp0{launcher}" "%~dp0{launcher}" %* & exit /b\r\n'
                 f"@echo {notice} 1>&2\r\n"
                 f"@echo   {by_hand} 1>&2\r\n"
-                f'@if not exist "{in_cmd}" exit /b 1\r\n'
-                # ``(goto)`` ends the batch file, not the line. This file is deleted on the
-                # way, and cmd would come back for it: "The batch file cannot be found."
-                f'@(goto) 2>nul & "{in_cmd}" "{code_in_cmd}" "%~dp0." {name} '
-                f'"{self.version}" %*\r\n'
+                + _cmd_stub_tail([cmd for cmd, _ in found], code_in_cmd, name, self.version)
             )
             yield folder / name, (
                 f"#!/bin/sh\n# {STUB_MARK}\n"
@@ -269,20 +354,16 @@ class _Swap:
                 f'[ -e "$here/{launcher}" ] && exec "$here/{launcher}" "$@"\n'
                 f'echo "{notice}" >&2\n'
                 f'echo "  {by_hand}" >&2\n'
-                f'[ -e "{in_shell}" ] || exit 1\n'
-                f'exec "{in_shell}" "{code_in_shell}" "$here" {name} "{self.version}" "$@"\n'
+                + _shell_stub_tail([shell for _, shell in found], code_in_shell, name, self.version)
             )
 
     def begin(self) -> None:
         """Write the journal and the stand-ins, while lop is still whole."""
-        for path, _text in self._stubs():
-            if path.exists() and not _is_stub(path):
-                raise InstallTransactionError(f"{path} is in the way; move or rename it")
+        self._check_stubs()
         _copy_code(Path(self.attempt, "code"))
         self._save("old", _UNDO_JOURNAL)
         self._save("old")
-        for path, text in self._stubs():
-            atomic_write_bytes(path, text.encode("utf-8"), mode=0o755, fsync=True)
+        self._write_stubs()
 
     def take_out_old(self) -> None:
         old, root = Path(self.attempt, "old"), Path(self.root)
@@ -305,8 +386,11 @@ class _Swap:
         """Finish or undo whatever is left, from any state a kill can leave behind."""
         folder = Path(self.launchers)
         try:
-            if self.holds == "done":
+            if self.holds == _ACCEPTED:
                 _insist(lambda: _move(Path(self.attempt, "bin"), folder))
+            elif self.holds in _ROLLBACK_PHASES:
+                with self._uv_idle():
+                    self._rollback()
             elif not all((folder / name).exists() for name in self.names):
                 with self._uv_idle():
                     self._undo()
@@ -320,23 +404,73 @@ class _Swap:
                 f"the update stopped partway and could not be settled: {exc}\nNothing is lost. "
                 f"{remedy}, then type lop again."
             ) from exc
-        for path, _text in self._stubs():
-            if path.exists() and _is_stub(path):
-                with contextlib.suppress(OSError):  # harmless beside its .exe
-                    path.unlink()
-        Path(self.attempt, _JOURNAL).unlink(missing_ok=True)
+        self._remove_stubs()
+        # An accepted swap, a rollback awaiting its health check, keeps its journal:
+        # the tree it moved aside is what `lop install rollback` puts back.
+        if self.holds not in (_ACCEPTED, *_ROLLBACK_PHASES):
+            Path(self.attempt, _JOURNAL).unlink(missing_ok=True)
+
+    def _restore_old(self) -> None:
+        """Move the previous environment and its launchers back where they belong."""
+        old, root = Path(self.attempt, "old"), Path(self.root)
+        _insist(lambda: _move(old / "env", root))
+        _import_from(old / "env", root)
+        _insist(lambda: _move(old / "bin", Path(self.launchers)))
+
+    def _rollback_pythons(self) -> tuple[Path, Path]:
+        """The interpreters a rollback's stand-ins may run the repair code with.
+
+        The running environment answers at ``root`` until it is moved aside; from then
+        on the same interpreter answers under ``rolledback``. Both paths are listed
+        because the move is file by file while something holds a file open.
+        """
+        return (
+            Path(self.root, "Scripts/python.exe"),
+            Path(self.attempt, _ROLLED_BACK_DIR, "env/Scripts/python.exe"),
+        )
+
+    def _rollback(self) -> None:
+        """Restore the previous tree of an accepted swap, one recorded phase at a time.
+
+        The same moves as :meth:`_undo` without its ``"new"`` precondition: the new
+        version at ``root`` and in the launcher folder is whole, so it is moved to
+        ``rolledback`` rather than ``failed`` and the old tree is put back. Every phase
+        can be run again from its start, so a kill at any move is recoverable.
+        """
+        root = Path(self.root)
+        rolled, folder = Path(self.attempt, _ROLLED_BACK_DIR), Path(self.launchers)
+        if self.holds == _ROLLED_BACK:
+            return
+        pythons = self._rollback_pythons()
+        self._check_stubs(pythons)
+        self._write_stubs(pythons)
+        if self.holds == _ACCEPTED:
+            self._save(_ROLLBACK_LAUNCHERS)
+        if self.holds == _ROLLBACK_LAUNCHERS:
+            # Without the new launchers the folder shows the environment is not whole,
+            # and the running ``lop.exe`` is free to be renamed back in the old one's
+            # place (a running image can be moved, not overwritten).
+            for name in self.names:
+                _insist(lambda name=name: _move(folder / name, rolled / "bin" / name))
+            self._save(_ROLLBACK_ENV)
+        if self.holds == _ROLLBACK_ENV:
+            _insist(lambda: _move(root, rolled / "env"))
+            # Keep this process on the files it started from, as take_out_old does.
+            _import_from(root, rolled / "env")
+            self._save(_ROLLBACK_RESTORE)
+        if self.holds == _ROLLBACK_RESTORE:
+            self._restore_old()
+            self._save(_ROLLED_BACK)
 
     def _undo(self) -> None:
-        old, root = Path(self.attempt, "old"), Path(self.root)
+        root = Path(self.root)
         if self.holds == "new":
             # Out of the way first: mixed with the old files it would be neither version.
             _insist(lambda: _move(root, Path(self.attempt, "failed")))
             # Renamed and not written: a full disk may be why the update failed.
             _insist(lambda: replace_file(*self._undo_journal()))
             self.holds = "old"
-        _insist(lambda: _move(old / "env", root))
-        _import_from(old / "env", root)
-        _insist(lambda: _move(old / "bin", Path(self.launchers)))
+        self._restore_old()
 
     def _undo_journal(self) -> tuple[Path, Path]:
         return Path(self.attempt, _UNDO_JOURNAL), Path(self.attempt, _JOURNAL)
@@ -399,6 +533,41 @@ def _copy_code(folder: Path) -> None:
     atomic_write_bytes(folder / "__main__.py", _RECOVERY_MAIN.encode(), fsync=True)
 
 
+#: The variable a rollback's stand-ins keep the interpreter they found in.
+_RECOVERY_PY_VAR = "LOP_RECOVERY_PY"
+
+
+def _cmd_stub_tail(candidates: Sequence[str], code: str, name: str, version: str) -> str:
+    """Batch lines that run ``code`` with the first interpreter path that exists."""
+    if len(candidates) == 1:
+        choose = f'@if not exist "{candidates[0]}" exit /b 1\r\n'
+        run = f'"{candidates[0]}"'
+    else:
+        first, *rest = candidates
+        choose = f'@set "{_RECOVERY_PY_VAR}={first}"\r\n' + "".join(
+            f'@if not exist "%{_RECOVERY_PY_VAR}%" set "{_RECOVERY_PY_VAR}={other}"\r\n'
+            for other in rest
+        )
+        choose += f'@if not exist "%{_RECOVERY_PY_VAR}%" exit /b 1\r\n'
+        run = f'"%{_RECOVERY_PY_VAR}%"'
+    # ``(goto)`` ends the batch file, not the line. This file is deleted on the
+    # way, and cmd would come back for it: "The batch file cannot be found."
+    return choose + f'@(goto) 2>nul & {run} "{code}" "%~dp0." {name} "{version}" %*\r\n'
+
+
+def _shell_stub_tail(candidates: Sequence[str], code: str, name: str, version: str) -> str:
+    """Shell lines that run ``code`` with the first interpreter path that exists."""
+    if len(candidates) == 1:
+        choose = f'[ -e "{candidates[0]}" ] || exit 1\n'
+        run = f'"{candidates[0]}"'
+    else:
+        first, *rest = candidates
+        choose = f'py="{first}"\n' + "".join(f'[ -e "$py" ] || py="{other}"\n' for other in rest)
+        choose += '[ -e "$py" ] || exit 1\n'
+        run = '"$py"'
+    return choose + f'exec {run} "{code}" "$here" {name} "{version}" "$@"\n'
+
+
 def _from_beside(folder: Path, target: Path) -> tuple[str, str]:
     """``target`` as a script in ``folder`` can spell it, in ``cmd`` and in ``sh``.
 
@@ -449,6 +618,163 @@ def _unsettleable(attempt: Path, version: str) -> InstallTransactionError:
         f"an update stopped partway and its record in {attempt} is missing or damaged.\n"
         f"{_advice(version)}"
     )
+
+
+def _read_swap(path: Path) -> _Swap | None:
+    """The swap a journal file describes, or ``None`` if it cannot be read."""
+    try:
+        return _Swap(**json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, ValueError, TypeError) as exc:
+        logger.debug("no usable journal in %s: %s", path, exc)
+        return None
+
+
+def _damaged(attempt: Path, reason: str) -> InstallTransactionError:
+    return InstallTransactionError(
+        f"cannot roll back: the update record in {attempt} is not usable ({reason}).\n"
+        "Nothing was changed. Run `lop update` or `lop install repair` to refresh the install."
+    )
+
+
+def _previous_tree(attempt: Path, names: Sequence[str]) -> bool:
+    """Whether the previous tree an accepted swap kept is all still there."""
+    old = attempt / "old"
+    env, launchers = old / "env", old / "bin"
+    try:
+        return (
+            (env / "uv-receipt.toml").is_file()
+            and (env / "Scripts/python.exe").is_file()
+            and all((launchers / name).is_file() for name in names)
+        )
+    except OSError:
+        return False
+
+
+def _matches_receipt(swap: _Swap) -> bool:
+    """Whether the receipt at ``root`` still names the recorded launchers."""
+    try:
+        launchers = _launchers(Path(swap.root))
+    except (OSError, ValueError):
+        return False
+    return launchers == [Path(swap.launchers, name) for name in swap.names]
+
+
+def _validate_swap(swap: _Swap, attempt: Path, root: Path) -> None:
+    """Refuse a record whose fields would send the moves somewhere they do not belong."""
+    names_ok = (
+        isinstance(swap.names, list)
+        and bool(swap.names)
+        and all(
+            isinstance(name, str)
+            and name
+            and name not in (".", "..")
+            and "/" not in name
+            and "\\" not in name
+            and Path(name).name == name
+            for name in swap.names
+        )
+    )
+    if not (
+        isinstance(swap.holds, str)
+        and isinstance(swap.version, str)
+        and isinstance(swap.launchers, str)
+        and isinstance(swap.attempt, str)
+        and isinstance(swap.root, str)
+        and names_ok
+    ):
+        raise _damaged(attempt, "its journal does not describe a swap")
+    launchers = Path(swap.launchers)
+    if (
+        Path(swap.attempt) != attempt
+        or Path(swap.root) != root
+        or not launchers.is_absolute()
+        or launchers == root
+        or root in launchers.parents
+        or launchers in root.parents
+        or launchers == attempt
+        or attempt in launchers.parents
+        or launchers in attempt.parents
+    ):
+        raise _damaged(attempt, "its journal names folders that do not match this install")
+
+
+def _swap_in(attempt: Path, root: Path) -> _Swap | None:
+    """The swap recorded in ``attempt`` if a rollback may act on it.
+
+    ``None`` means the folder holds no usable record at all (an attempt still being
+    rehearsed, or one killed before anything moved). A record that cannot be read,
+    names another root, or belongs to an update that stopped partway is refused, never
+    guessed at, so a damaged journal cannot move a single file.
+    """
+    journal, undo = attempt / _JOURNAL, attempt / _UNDO_JOURNAL
+    legacy = False
+    if journal.exists():
+        swap = _Swap.load(attempt)
+        if swap is None:
+            raise _damaged(attempt, "its swap journal is damaged")
+    elif undo.exists():
+        # A version that deleted its journal once the swap was accepted still left the
+        # undo journal and the tree it replaced: accepted, in the older format.
+        swap = _read_swap(undo)
+        if swap is None:
+            raise _damaged(attempt, "its undo journal is damaged")
+        legacy = True
+    elif (attempt / "old").exists():
+        raise _damaged(attempt, "its journal is missing")
+    else:
+        return None
+    _validate_swap(swap, attempt, root)
+    if legacy:
+        if not _previous_tree(attempt, swap.names):
+            return None  # killed between writing the journals, before anything moved
+        swap.holds = _ACCEPTED
+    if swap.holds in ("old", "new"):
+        raise InstallTransactionError(
+            f"an earlier update stopped partway and its record in {attempt} still needs "
+            "settling; type `lop` to finish it, then run `lop install rollback` again.\n"
+            "Nothing was changed."
+        )
+    if swap.holds not in (_ACCEPTED, *_ROLLBACK_PHASES):
+        raise _damaged(attempt, f"its journal names an unknown state {swap.holds!r}")
+    if swap.holds == _ACCEPTED:
+        if not _previous_tree(attempt, swap.names):
+            raise _damaged(attempt, "the previous version's files are missing or incomplete")
+        if not _matches_receipt(swap):
+            raise _damaged(attempt, "the uv receipt no longer matches the recorded launchers")
+    return swap
+
+
+def _accepted_swap(work: Path, root: Path) -> _Swap | None:
+    """The swap a rollback should restore, or ``None`` when there is none to restore.
+
+    A swap whose rollback already began (or is waiting for its health check) comes
+    first: finishing it is the only safe next move. Otherwise the most recently
+    accepted swap wins, read from the time its journal was written.
+    """
+    resuming: list[tuple[float, _Swap]] = []
+    accepted: list[tuple[float, _Swap]] = []
+    for attempt in sorted(work.iterdir()):
+        if not attempt.is_dir():
+            continue
+        swap = _swap_in(attempt, root)
+        if swap is None:
+            continue
+        journal = attempt / _JOURNAL
+        record = journal if journal.exists() else attempt / _UNDO_JOURNAL
+        found = (record.stat().st_mtime, swap)
+        (resuming if swap.holds in _ROLLBACK_PHASES else accepted).append(found)
+    for candidates in (resuming, accepted):
+        if candidates:
+            return max(candidates, key=lambda item: item[0])[1]
+    return None
+
+
+def _stable_root_path(stable_root: Path | None) -> Path:
+    if stable_root is not None:
+        return Path(stable_root)
+    from local_operator import update
+
+    return update.stable_root()
 
 
 def _is_stub(path: Path) -> bool:

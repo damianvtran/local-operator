@@ -7918,8 +7918,55 @@ def _rollback_to_healthy_generation(
         return old, old_version, target, report
 
 
+def _rollback_windows_uv_tool(*, generation: str | None, services: bool) -> int:
+    """``lop install rollback`` for a Windows uv-tool install.
+
+    There is no generation layout off POSIX: the previous version is the tree the last
+    accepted update moved aside, and rolling back is putting that tree back under the
+    same lock an update takes, then letting :func:`windows_install.restore_previous`
+    verify it before the record is dropped.
+    """
+    from local_operator import windows_install
+
+    if generation is not None:
+        print(
+            "this Windows install has no generations to choose from — `lop install rollback` "
+            "restores the version the last update replaced, in place",
+            file=sys.stderr,
+        )
+        return 1
+    root = Path(sys.prefix)
+    try:
+        with install_transaction.transaction(stable_root(), operation="rollback install"):
+            _admit_install()
+            previous = installed_version() or "unknown"
+            restored = windows_install.restore_previous(root, stable_root=stable_root())
+    except (UpdateError, install_transaction.InstallTransactionError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    if restored is None:
+        print(
+            "no previous version to restore on this machine — `lop install rollback` needs "
+            "an accepted `lop update` that kept one",
+            file=sys.stderr,
+        )
+        return 1
+    print(_field("status:", "rolled back"))
+    print(_field("previous:", previous))
+    print(_field("restored:", restored))
+    if services:
+        _run_services_tail(services=True)
+    return 0
+
+
 def install_rollback_command(*, generation: str | None = None, services: bool = True) -> int:
-    """``lop install rollback [GENERATION]``: switch ``current`` to a healthy generation."""
+    """``lop install rollback [GENERATION]``: switch ``current`` to a healthy generation.
+
+    On a Windows uv-tool install there are no generations: the same command restores
+    the tree the last accepted `lop update` replaced, in place.
+    """
+    if procstate.is_windows() and install_kind() is InstallKind.UV_TOOL:
+        return _rollback_windows_uv_tool(generation=generation, services=services)
     if not generation_layout_supported():
         print(generation_layout_refusal(), file=sys.stderr)
         return 1

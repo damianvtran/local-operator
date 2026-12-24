@@ -7214,3 +7214,124 @@ class TestDiskBuildInPlace:
         run_as_pipx(monkeypatch, tmp_path, tree)
         other = make_pipx_tree(tmp_path / "other", "0.99.0")
         assert update_mod.disk_build(other) == update_mod.BuildStamp(version="0.99.0")
+
+
+class TestWindowsRollbackCommand:
+    """`lop install rollback` on a Windows uv-tool install restores the replaced tree."""
+
+    def _wire(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        restore: Any,
+        *,
+        windows: bool = True,
+    ) -> list[Any]:
+        from local_operator import windows_install
+
+        calls: list[Any] = []
+
+        def fake_restore(root: Path, *, stable_root: Path) -> Any:
+            calls.append(("restore", root, stable_root))
+            return restore(root, stable_root)
+
+        monkeypatch.setattr(windows_install, "restore_previous", fake_restore)
+        monkeypatch.setattr(update_mod, "install_kind", lambda *a, **k: InstallKind.UV_TOOL)
+        monkeypatch.setattr(update_mod.procstate, "is_windows", lambda: windows)
+        monkeypatch.setattr(update_mod, "_STABLE_ROOT", str(tmp_path / "stable"))
+        monkeypatch.setattr(update_mod, "_admit_install", lambda: None)
+        monkeypatch.setattr(update_mod, "installed_version", lambda: "0.132.10")
+        monkeypatch.setattr(sys, "prefix", str(tmp_path / "tools/local-operator"))
+        return calls
+
+    def test_rolls_back_the_previous_tree_under_the_install_lock(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from local_operator import install_transaction
+
+        real = install_transaction.transaction
+        depth = {"locks": 0}
+        events: list[Any] = []
+
+        @contextmanager
+        def tracking(root: Path, *, operation: str, timeout: float = 10.0):
+            depth["locks"] += 1
+            events.append(("enter", Path(root), operation))
+            try:
+                with real(root, operation=operation, timeout=timeout):
+                    yield
+            finally:
+                events.append(("exit", operation))
+                depth["locks"] -= 1
+
+        def restore(root: Path, stable_root: Path) -> str:
+            assert depth["locks"] == 1, "restore_previous must run inside the install lock"
+            events.append(("restore", root, stable_root))
+            return "0.132.9"
+
+        monkeypatch.setattr(install_transaction, "transaction", tracking)
+        calls = self._wire(monkeypatch, tmp_path, restore)
+
+        assert update_mod.install_rollback_command(generation=None, services=False) == 0
+        out = capsys.readouterr().out
+        fields = dict(line.split(":", 1) for line in out.splitlines() if ":" in line)
+        assert fields["status"].strip() == "rolled back"
+        assert fields["previous"].strip() == "0.132.10"
+        assert fields["restored"].strip() == "0.132.9"
+        root = tmp_path / "tools/local-operator"
+        stable = tmp_path / "stable"
+        assert calls == [("restore", root, stable)]
+        assert events == [
+            ("enter", stable, "rollback install"),
+            ("restore", root, stable),
+            ("exit", "rollback install"),
+        ]
+
+    def test_no_previous_version_is_reported_cleanly(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        self._wire(monkeypatch, tmp_path, lambda root, stable: None)
+        assert update_mod.install_rollback_command(generation=None, services=False) == 1
+        captured = capsys.readouterr()
+        assert "no previous version" in captured.err
+        assert "rolled back" not in captured.out
+
+    def test_a_damaged_record_is_reported_on_stderr(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from local_operator import install_transaction
+
+        def restore(root: Path, stable: Path) -> str:
+            raise install_transaction.InstallTransactionError("the update record is damaged")
+
+        self._wire(monkeypatch, tmp_path, restore)
+        assert update_mod.install_rollback_command(generation=None, services=False) == 1
+        captured = capsys.readouterr()
+        assert "the update record is damaged" in captured.err
+        assert captured.out == ""
+
+    def test_a_generation_name_is_refused_on_windows(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        calls = self._wire(monkeypatch, tmp_path, lambda root, stable: "unreachable")
+        assert update_mod.install_rollback_command(generation="old-generation", services=False) == 1
+        assert calls == []
+        assert "generation" in capsys.readouterr().err
+
+    def test_the_services_tail_runs_after_a_rollback(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        tails: list[dict[str, Any]] = []
+        monkeypatch.setattr(update_mod, "_run_services_tail", lambda **kw: tails.append(kw))
+        self._wire(monkeypatch, tmp_path, lambda root, stable: "0.132.9")
+        assert update_mod.install_rollback_command(generation=None, services=True) == 0
+        assert tails == [{"services": True}]
+
+    def test_posix_keeps_the_generation_layout_refusal(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        calls = self._wire(monkeypatch, tmp_path, lambda root, stable: "unreachable", windows=False)
+        monkeypatch.setattr(update_mod, "generation_layout_supported", lambda: False)
+        assert update_mod.install_rollback_command(generation=None, services=False) == 1
+        assert calls == []
+        assert "generation layout" in capsys.readouterr().err
