@@ -23,7 +23,8 @@ router = APIRouter(tags=["Health"])
 #: are a few dozen filesystem calls -- ``direct_url.json``, dist-info metadata,
 #: ``realpath`` walks -- and each call releases and re-takes the GIL. While a
 #: worker thread is busy building a large snapshot, every re-take waits up to
-#: ``sys.getswitchinterval()`` (5 ms), so the probe's OWN reads stretched
+#: ``sys.getswitchinterval()`` (5 ms default; 1 ms in a serving loop — see
+#: :mod:`local_operator.gil_tuning`), so the probe's OWN reads stretched
 #: ``/health`` and held the loop: a real-path sampler with two stream clients on
 #: a 33 MB session attributed ~40% of the loop's busy samples to these reads.
 #: Five seconds keeps the freshness the comment below asks for (an in-place
