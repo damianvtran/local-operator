@@ -7615,6 +7615,18 @@ class AgentLoop:
             )
         if config.file_provenance is not None:
             await config.file_provenance("assistant", assistant, None)
+        # THE FINALIZE INVALIDATION RUNS LAST. The earlier drop (before secret
+        # finalization) is followed by in-place mutations: secret scrubbing,
+        # retained redaction, the awaited cited-photo append and host file
+        # provenance. Any estimator reading this message during those awaits
+        # could cache an intermediate size; drop it again after every mutation
+        # so no pre-photo/pre-provenance wire estimate survives.
+        try:
+            from local_operator.compaction import tokens as _compaction_tokens
+
+            _compaction_tokens.invalidate_message_cache(assistant)
+        except ImportError:
+            pass
         suppress_reflex_placeholder = (
             stop_reason == "reflex_resolved"
             and not message_start_emitted
@@ -11115,6 +11127,16 @@ async def _attach_cited_photos(
     if verdict is None or verdict[1].ok:
         assistant.content = [*assistant.content, *photos]
         executing.content = assistant.content  # also cover the private execution copy
+        # This append happens AFTER the finalize invalidation and after an
+        # await: another thread's estimator could have cached the pre-photo
+        # size in the meantime. Drop the message's wire-byte memo again so the
+        # next reader measures the photos too.
+        try:
+            from local_operator.compaction import tokens as _compaction_tokens
+
+            _compaction_tokens.invalidate_message_cache(assistant)
+        except ImportError:
+            pass
     return verdict
 
 

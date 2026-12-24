@@ -1209,3 +1209,122 @@ def test_a_pdf_still_counts_its_base64_toward_the_wire() -> None:
         data="A" * 5_000_000, mime_type="application/pdf", filename="a.pdf", bytes=3_750_000
     )
     assert estimate_wire_bytes([Message(role="user", content=[block])]) == 5_000_000
+
+
+def test_wire_bytes_memoises_per_message_but_not_across_a_new_object(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from local_operator.compaction import tokens as tokens_module
+
+    tokens_module.clear_estimate_cache()
+    calls: list[str] = []
+    real = tokens_module._compute_message_wire_bytes
+
+    def counting(message: Message, *, utf8_text: bool) -> int:
+        calls.append(message.id)
+        return real(message, utf8_text=utf8_text)
+
+    monkeypatch.setattr(tokens_module, "_compute_message_wire_bytes", counting)
+    first = Message.user("a" * 100, id="wire-memo-1")
+    try:
+        assert estimate_wire_bytes([first]) == 100
+        assert estimate_wire_bytes([first]) == 100
+        assert calls == ["wire-memo-1"]
+        # A rebuilt object reusing the id is a DIFFERENT message: the weakref
+        # guard must miss and measure it, never serve the old length.
+        second = Message.user("b" * 300, id="wire-memo-1")
+        assert estimate_wire_bytes([second]) == 300
+        assert calls == ["wire-memo-1", "wire-memo-1"]
+    finally:
+        tokens_module.clear_estimate_cache()
+
+
+def test_wire_bytes_memo_drops_on_the_documented_invalidation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from local_operator.compaction import tokens as tokens_module
+
+    tokens_module.clear_estimate_cache()
+    calls: list[str] = []
+    real = tokens_module._compute_message_wire_bytes
+
+    def counting(message: Message, *, utf8_text: bool) -> int:
+        calls.append(message.id)
+        return real(message, utf8_text=utf8_text)
+
+    monkeypatch.setattr(tokens_module, "_compute_message_wire_bytes", counting)
+    message = Message.user("a" * 100, id="wire-memo-invalidate")
+    try:
+        assert estimate_wire_bytes([message]) == 100
+        message.content = [TextContent(text="b" * 300)]
+        tokens_module.invalidate_message_cache(message)
+        assert estimate_wire_bytes([message]) == 300
+        assert len(calls) == 2
+    finally:
+        tokens_module.clear_estimate_cache()
+
+
+def test_wire_bytes_memo_does_not_cache_an_unsettled_assistant(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from local_operator.compaction import tokens as tokens_module
+
+    tokens_module.clear_estimate_cache()
+    calls: list[str] = []
+    real = tokens_module._compute_message_wire_bytes
+
+    def counting(message: Message, *, utf8_text: bool) -> int:
+        calls.append(message.id)
+        return real(message, utf8_text=utf8_text)
+
+    monkeypatch.setattr(tokens_module, "_compute_message_wire_bytes", counting)
+    streaming = Message(
+        role="assistant",
+        content=[TextContent(text="partial " * 20)],
+        id="wire-memo-streaming",
+    )
+    try:
+        estimate_wire_bytes([streaming])
+        estimate_wire_bytes([streaming])
+        assert len(calls) == 2, "a provisional assistant must not be cached"
+    finally:
+        tokens_module.clear_estimate_cache()
+
+
+def test_wire_bytes_memo_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    from local_operator.compaction import tokens as tokens_module
+
+    tokens_module.clear_estimate_cache()
+    monkeypatch.setattr(tokens_module, "_WIRE_BYTES_CACHE_MAX", 4)
+    try:
+        for index in range(10):
+            estimate_wire_bytes([Message.user("x", id=f"wire-memo-bound-{index}")])
+        assert len(tokens_module._WIRE_BYTES_CACHE) == 4
+    finally:
+        tokens_module.clear_estimate_cache()
+
+
+def test_wire_bytes_memo_skips_the_lookup_for_a_provisional_assistant(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A settled->provisional transition must not serve the old final size."""
+    from local_operator.compaction import tokens as tokens_module
+    from local_operator.harness.types import Usage
+
+    tokens_module.clear_estimate_cache()
+    assistant = Message(
+        role="assistant",
+        content=[TextContent(text="x" * 11)],
+        id="wire-memo-settled-to-streaming",
+        stop_reason="stop",
+        usage=Usage(input_tokens=1, output_tokens=1),
+    )
+    try:
+        assert estimate_wire_bytes([assistant]) == 11
+
+        assistant.usage = None
+        assistant.stop_reason = None
+        assistant.content = [TextContent(text="y" * 870)]
+        assert estimate_wire_bytes([assistant]) == 870
+    finally:
+        tokens_module.clear_estimate_cache()
