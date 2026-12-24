@@ -498,6 +498,11 @@ def test_thumbnail_liveness_never_hashes_the_source(tmp_path, monkeypatch) -> No
 def test_two_widths_are_cached_and_served_separately(tmp_path, monkeypatch) -> None:
     """A single slot per asset could only serve the width generated last."""
     pytest.importorskip("PIL")
+    # No background `library-thumbs` worker: its startup sweep generates the 480
+    # width on its own schedule and races this explicit interleave (see
+    # `_thumb_asset`). Without it the 480 write can collide mid-swap and
+    # `ensure_thumbnail` returns None on CI shards.
+    monkeypatch.setattr(service, "ensure_started", lambda _root: None)
     root = config_root(monkeypatch, tmp_path)
     image = root.parent / "photo.png"
     image.write_bytes(png())
