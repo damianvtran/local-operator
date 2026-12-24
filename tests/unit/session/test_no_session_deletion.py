@@ -1738,6 +1738,20 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         3,
     ),
     (
+        "local_operator/network/credentials/forge/jobs.py::ForgeJob._finish",
+        "<path>.unlink",
+        "Drops a waiting download's own pack FILE in <config>/network/forge/jobs/<id>/, where "
+        "the id is a token this module drew; the handler rebuilds it on its next turn.",
+        1,
+    ),
+    (
+        "local_operator/network/credentials/forge/jobs.py::ForgeJobs.chunk_get",
+        "<path>.unlink",
+        "The finished download's own pack FILE in <config>/network/forge/jobs/<id>/ after its "
+        "last chunk is read; the id is this module's token, never a borrower path.",
+        1,
+    ),
+    (
         "local_operator/network/credentials/forge/mirror.py::open_mirror",
         "shutil.rmtree",
         "A git mirror whose creation was cut short: "

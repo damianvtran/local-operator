@@ -4159,6 +4159,12 @@ class SubagentStartEvent(AgentEvent[Literal["subagent_start"]]):
     #: fact that was missing when a pinned reviewer silently ran on the
     #: author's model and nothing on the stream said so.
     model: str | None = None
+    #: Mirrors ``run_subagent(announce=...)``. ``False`` marks a harness-internal
+    #: child whose result is consumed by its launcher and never injected into the
+    #: parent conversation, so surfaces must not paint its lifecycle as a
+    #: user-facing completion/notice. ``True`` is the default so older emitters
+    #: and consumers stay compatible (additive wire field: no PROTOCOL_VERSION bump).
+    announced: bool = True
 
 
 class SubagentProgressEvent(AgentEvent[Literal["subagent_progress"]]):
@@ -4174,6 +4180,9 @@ class SubagentProgressEvent(AgentEvent[Literal["subagent_progress"]]):
     job_id: str
     label: str
     progress: str
+    #: Mirrors ``run_subagent(announce=...)``; ``False`` for a harness-internal
+    #: child that is never shown as a user-facing conversational notice.
+    announced: bool = True
 
 
 class SubagentEndEvent(AgentEvent[Literal["subagent_end"]]):
@@ -4198,6 +4207,10 @@ class SubagentEndEvent(AgentEvent[Literal["subagent_end"]]):
     last_step: str = ""
     wip_ref: str = ""
     death_cause: str = ""
+    #: Mirrors ``run_subagent(announce=...)``; ``False`` for a harness-internal
+    #: child whose result the launcher consumes itself, so a surface must not
+    #: render this end as a user-facing conversational completion/notice.
+    announced: bool = True
 
 
 class CompactionStartEvent(AgentEvent[Literal["compaction_start"]]):
