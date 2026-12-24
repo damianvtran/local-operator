@@ -522,9 +522,7 @@ def test_a_rotation_from_an_active_admin_is_applied(root: Path) -> None:
 
 
 @pytest.mark.parametrize("role", ["read", "drive"])
-def test_a_non_admin_rotation_frame_is_refused_and_changes_nothing(
-    role: str, root: Path
-) -> None:
+def test_a_non_admin_rotation_frame_is_refused_and_changes_nothing(role: str, root: Path) -> None:
     """The admin gate on ``net_epoch`` cannot be bypassed through ``net_panic``.
 
     ``net_panic`` is ``list``-gated so any member can raise the alarm, but the
