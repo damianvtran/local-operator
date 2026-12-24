@@ -157,16 +157,15 @@ def host_supports_capability(client: Any, capability: str) -> bool:
 
 
 def requests_pointer_history(endpoint: str, params: Mapping[str, Any]) -> bool:
-    """True when an ``/observe`` payload asks for a passive pointer trail."""
+    """True when an ``/observe`` payload carries ``pointer_history_s`` (any value, 0 included).
+
+    The parameter is gated on presence rather than ``> 0``: a caller that names the
+    field expects the companion to understand it, so a host without the
+    ``user_pointer`` capability must refuse instead of silently ignoring the key.
+    """
     if endpoint != "/observe":
         return False
-    requested = params.get("pointer_history_s")
-    if requested is None or isinstance(requested, bool):
-        return False
-    try:
-        return float(requested) > 0
-    except (TypeError, ValueError):
-        return False
+    return params.get("pointer_history_s") is not None
 
 
 def compute_actions_rpc_timeout_s(
@@ -1484,9 +1483,10 @@ class ComputerHostClient:
             if requests_pointer_history(endpoint, params) and USER_POINTER_CAPABILITY not in (
                 current.capabilities or ()
             ):
-                # The companion only records/returns the passive pointer trail when
-                # it advertises 'user_pointer'; refuse before sending a field an
-                # older host would reject with invalid_params.
+                # The companion only understands and returns the passive pointer
+                # context when it advertises 'user_pointer'. Older companions drop
+                # unknown params silently, so the request would succeed with no
+                # trail; refuse loudly instead and tell the caller to omit the field.
                 raise ComputerHostError(
                     ErrorCode.CAPABILITY_UNSUPPORTED.value,
                     "Local Operator Computer does not advertise the 'user_pointer' "

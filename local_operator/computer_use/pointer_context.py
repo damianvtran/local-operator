@@ -190,12 +190,14 @@ def summarize_pointer_trail(
     """Compact JSON-safe summary of a pointer trail.
 
     The raw trail stays in the structured tool details; this summary bounds the
-    polyline (down-sampled, oldest -> newest) and keeps the bounding box, counts,
-    first/last sample, click markers and dwell anchors.
+    polyline and the click markers (both down-sampled oldest -> newest to at most
+    ``max_points``; the totals stay in ``point_count``/``click_count``) and keeps
+    the bounding box, counts, first/last sample, click markers and dwell anchors.
     """
     clipped = clip_pointer_trail(trail, max_age_ms=max_age_ms)
     points = clipped.points
     waypoints = downsample_waypoints(points, max_points)
+    clicks = downsample_waypoints(clipped.clicks, max_points)
     bbox = clipped.bbox
     return {
         "span_s": _number(clipped.span_s),
@@ -215,7 +217,7 @@ def summarize_pointer_trail(
         "first": _waypoint_tuple(points[0]) if points else None,
         "last": _waypoint_tuple(points[-1]) if points else None,
         "waypoints": [_waypoint_tuple(point) for point in waypoints],
-        "clicks": [_waypoint_tuple(click) for click in clipped.clicks],
+        "clicks": [_waypoint_tuple(click) for click in clicks],
         "dwells": [
             [
                 _number(dwell.x),

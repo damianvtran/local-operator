@@ -752,6 +752,10 @@ class DesktopContextCache:
             running_apps=(),
             companion_available=False,
             apps_age_ms=None,
+            # Pointer context is a desktop fact from the same probe: a stale snapshot
+            # must never present it as the current pointer.
+            user_pointer=None,
+            pointer_trail=None,
         )
 
     def seed(self, snapshot: FrontmostContextSnapshot) -> None:
@@ -841,7 +845,7 @@ class DesktopContextCache:
         re-based from capture time to now (ages are ms *before* the snapshot).
         """
         warm = self.peek_warm_observation()
-        if warm is None:
+        if warm is None or not snapshot.companion_available:
             return snapshot
         trail = warm.pointer_trail
         if trail is not None:
@@ -1270,6 +1274,10 @@ class DesktopContextCache:
                 active_worker_goal=active_worker_goal,
                 aida_name=aida_name or cached.aida_name,
                 companion_available=False,
+                # Fail closed: the pointer context came from the same probe that just
+                # failed, so a downgraded snapshot never carries it.
+                user_pointer=None,
+                pointer_trail=None,
             )
             self._status_snapshot = downgraded
             return downgraded
@@ -1813,23 +1821,26 @@ def build_reflex_user_prompt(utterance: str, snapshot: FrontmostContextSnapshot)
     parts.append(f"SecureInput: {'true' if snapshot.secure_input else 'false'}")
     # Passive user-pointer context (design §4.14): the pointer position + element
     # under it and the recent bounded trail let the fast model resolve deictic
-    # references ("this", "here", "the one I'm circling"). Omitted when the
-    # companion reports none; never invented.
-    if snapshot.user_pointer is not None:
-        parts.append(f"User pointer: {format_user_pointer(snapshot.user_pointer)}")
-    if snapshot.pointer_trail is not None:
-        trail_summary = summarize_pointer_trail(
-            snapshot.pointer_trail,
-            max_points=REFLEX_TRAIL_SUMMARY_POINTS,
-            max_age_ms=POINTER_TRAIL_WINDOW_MS,
-        )
-        if trail_summary["point_count"] or trail_summary["click_count"]:
-            parts.append(
-                f"Pointer trail (last {trail_summary['span_s']}s; ages ms before now, "
-                "oldest→newest; bbox x,y,width,height; waypoints/clicks/dwells are "
-                "[x,y,age_ms] / [x,y,start_ms,end_ms,duration_ms]): "
-                + json.dumps(trail_summary, separators=(",", ":"), ensure_ascii=False)
+    # references ("this", "here", "the one I'm circling"). Gated on the same
+    # grounding as the desktop facts: a fail-closed or stale snapshot says "not
+    # observed yet" and must not present a cached pointer/trail (whose ages are
+    # relative to the capture instant) as current. Never invented.
+    if grounding["frontmost"]:
+        if snapshot.user_pointer is not None:
+            parts.append(f"User pointer: {format_user_pointer(snapshot.user_pointer)}")
+        if snapshot.pointer_trail is not None:
+            trail_summary = summarize_pointer_trail(
+                snapshot.pointer_trail,
+                max_points=REFLEX_TRAIL_SUMMARY_POINTS,
+                max_age_ms=POINTER_TRAIL_WINDOW_MS,
             )
+            if trail_summary["point_count"] or trail_summary["click_count"]:
+                parts.append(
+                    f"Pointer trail (last {trail_summary['span_s']}s; ages ms before now, "
+                    "oldest→newest; bbox x,y,width,height; waypoints/clicks/dwells are "
+                    "[x,y,age_ms] / [x,y,start_ms,end_ms,duration_ms]): "
+                    + json.dumps(trail_summary, separators=(",", ":"), ensure_ascii=False)
+                )
     if grounding["roster"]:
         shown = snapshot.running_apps[:8]
         running = ", ".join(f"{name}({aid})" for aid, name in shown)

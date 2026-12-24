@@ -18,7 +18,12 @@ from typing import Any
 import pytest
 
 from local_operator.computer_use import state as state_store
-from local_operator.computer_use.backend import USER_POINTER_CAPABILITY, ComputerHostClient
+from local_operator.computer_use.backend import (
+    USER_POINTER_CAPABILITY,
+    ComputerHostClient,
+    ComputerHostUnreachable,
+    requests_pointer_history,
+)
 from local_operator.computer_use.dual_process import (
     REFLEX_POINTER_HISTORY_S,
     DesktopContextCache,
@@ -190,6 +195,28 @@ def test_pointer_summaries_downsample_clip_shift_and_coerce() -> None:
         format_user_pointer(UserPointer.model_validate(_USER_POINTER))
         == '(412, 233) display=main element=com.example.Notes AXButton "Save"'
     )
+
+
+def test_pointer_summary_caps_clicks_and_requests_gate_on_presence() -> None:
+    # A rapid clicker cannot grow the summary: clicks are down-sampled like points.
+    trail = _trail(10, span_s=5.0)
+    trail["clicks"] = [{"x": 10.0 + i, "y": 20.0, "t_ms": 4000 - i} for i in range(100)]
+    summary = summarize_pointer_trail(PointerTrail.model_validate(trail))
+    assert summary["click_count"] == 100
+    assert len(summary["clicks"]) == MAX_TRAIL_SUMMARY_POINTS
+    assert summary["clicks"][0] == [10, 20, 4000]
+    assert summary["clicks"][-1] == [109, 20, 3901]
+    reflex = summarize_pointer_trail(
+        PointerTrail.model_validate(trail), max_points=REFLEX_TRAIL_SUMMARY_POINTS
+    )
+    assert len(reflex["clicks"]) == REFLEX_TRAIL_SUMMARY_POINTS
+
+    # The capability gate triggers on the parameter's presence, 0 included.
+    assert requests_pointer_history("/observe", {"pointer_history_s": 0}) is True
+    assert requests_pointer_history("/observe", {"pointer_history_s": 5.0}) is True
+    assert requests_pointer_history("/observe", {"pointer_history_s": None}) is False
+    assert requests_pointer_history("/observe", {}) is False
+    assert requests_pointer_history("/act", {"pointer_history_s": 5}) is False
 
 
 # ---------------------------------------------------------------------------
@@ -376,6 +403,22 @@ async def test_pointer_history_s_gated_on_user_pointer_capability(
             "tc-pointer-legacy-ok", {"op": "observe", "app_id": APP, "mode": "ax"}, None, None, ctx
         )
         assert ok.is_error is False, ok.text
+        # A zero request names the field too, so it gates the same way.
+        zero = await tool.execute(
+            "tc-pointer-legacy-zero",
+            {"op": "observe", "app_id": APP, "mode": "ax", "pointer_history_s": 0},
+            None,
+            None,
+            ctx,
+        )
+        assert zero.is_error is True and zero.details is not None
+        assert zero.details["code"] == "capability_unsupported"
+        assert zero.details["details"]["capability"] == USER_POINTER_CAPABILITY
+        assert all(
+            "pointer_history_s" not in r["envelope"]["params"]
+            for r in host.requests
+            if r["path"] == "/observe"
+        )
         status = await tool.execute("tc-pointer-legacy-status", {"op": "status"}, None, None, ctx)
         assert status.is_error is False, status.text
         assert "user_pointer" not in status.text
@@ -460,6 +503,91 @@ def test_reflex_prompt_omits_pointer_lines_when_absent() -> None:
     rendered = build_reflex_user_prompt("What app is currently open?", _reflex_snapshot())
     assert "User pointer" not in rendered
     assert "Pointer trail" not in rendered
+
+
+def test_reflex_prompt_omits_pointer_lines_when_snapshot_ungrounded() -> None:
+    """A fail-closed snapshot says "not observed yet" and never shows a stale pointer."""
+    stale = _reflex_snapshot(
+        companion_available=False,
+        user_pointer=UserPointer.model_validate(_USER_POINTER),
+        pointer_trail=PointerTrail.model_validate(_trail(20)),
+    )
+    rendered = build_reflex_user_prompt("switch this one", stale)
+    assert "not observed yet" in rendered
+    assert "User pointer" not in rendered
+    assert "Pointer trail" not in rendered
+    # Companion reachable but frontmost never observed: still ungrounded.
+    unobserved = replace(
+        stale,
+        companion_available=True,
+        app_id=None,
+        app_name=None,
+        window_title=None,
+        running_apps=(),
+    )
+    rendered_unobserved = build_reflex_user_prompt("switch this one", unobserved)
+    assert "not observed yet" in rendered_unobserved
+    assert "User pointer" not in rendered_unobserved
+    assert "Pointer trail" not in rendered_unobserved
+
+
+class _FailingStatusCompanion:
+    """Companion whose status probe fails (not a timeout): fail-closed path."""
+
+    async def status(self, **_kw: Any) -> Any:
+        raise ComputerHostUnreachable("companion went away")
+
+    async def apps(self, **_kw: Any) -> dict[str, Any]:
+        return {"apps": []}
+
+    async def aclose(self) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_fail_closed_snapshot_drops_cached_pointer_context(tmp_path: Path) -> None:
+    """Repro: seed(cached pointer+trail) + snapshot(force_refresh) with status() failing."""
+    cache = DesktopContextCache(
+        config_dir=tmp_path,
+        session_id="pointer-stale",
+        client=_FailingStatusCompanion(),  # type: ignore[arg-type]
+    )
+    pointer = UserPointer.model_validate(_USER_POINTER)
+    trail = PointerTrail.model_validate(_trail(30))
+    cache.seed(_reflex_snapshot(user_pointer=pointer, pointer_trail=trail))
+    try:
+        snap = await cache.snapshot(force_refresh=True)
+        assert snap.companion_available is False
+        assert snap.user_pointer is None and snap.pointer_trail is None
+        rendered = build_reflex_user_prompt("switch this one", snap)
+        assert "not observed yet" in rendered
+        assert "User pointer" not in rendered
+        assert "Pointer trail" not in rendered
+        # The cached snapshot itself was downgraded too (an immediate TTL read is safe).
+        cached = cache.peek()
+        assert cached is not None and cached.user_pointer is None
+        assert cached.pointer_trail is None
+    finally:
+        await cache.aclose()
+
+
+def test_peek_stale_snapshot_drops_pointer_context(tmp_path: Path) -> None:
+    cache = DesktopContextCache(config_dir=tmp_path, session_id="pointer-peek")
+    cache.seed(
+        _reflex_snapshot(
+            user_pointer=UserPointer.model_validate(_USER_POINTER),
+            pointer_trail=PointerTrail.model_validate(_trail(10)),
+        )
+    )
+    fresh = cache.peek()
+    assert fresh is not None and fresh.user_pointer is not None and fresh.pointer_trail is not None
+    cache._status_mono -= 10.0
+    stale = cache.peek(max_age_s=1.0)
+    assert stale is not None
+    assert stale.companion_available is False
+    assert stale.user_pointer is None and stale.pointer_trail is None
+    rendered = build_reflex_user_prompt("switch this one", stale)
+    assert "User pointer" not in rendered and "Pointer trail" not in rendered
 
 
 @pytest.mark.asyncio
