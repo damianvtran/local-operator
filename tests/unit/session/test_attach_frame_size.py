@@ -6642,6 +6642,46 @@ def test_a_fitting_frame_is_returned_unchanged() -> None:
     assert fit_frame_for_wire(frame, _MAX_LINE_BYTES) is frame
 
 
+def test_a_fitting_frame_keeps_its_encoded_payload_for_the_send(
+    monkeypatch: Any,
+) -> None:
+    """The fit pass encodes the frame; ``_send_to`` must not encode it again."""
+    import local_operator.session.runtime.server as server_module
+
+    server_module._WIRE_PAYLOAD_CACHE.clear()
+    frame = {"op": "event", "data": {"type": "notice", "text": "x" * 4096}}
+    real_dumps = server_module.json.dumps
+    calls: list[Any] = []
+
+    def counting_dumps(value: Any, *args: Any, **kwargs: Any) -> Any:
+        if value is frame:
+            calls.append(value)
+        return real_dumps(value, *args, **kwargs)
+
+    monkeypatch.setattr(server_module.json, "dumps", counting_dumps)
+    try:
+        assert server_module.fit_frame_for_wire(frame, server_module._MAX_LINE_BYTES) is frame
+        assert len(calls) == 1
+        assert server_module._cached_wire_payload(frame) == real_dumps(frame).encode()
+        assert len(calls) == 1, "_cached_wire_payload re-encoded the fitted frame"
+        assert server_module._cached_wire_payload({"op": "event", "data": {}}) is None
+    finally:
+        server_module._WIRE_PAYLOAD_CACHE.clear()
+
+
+def test_the_fitted_payload_cache_is_bounded() -> None:
+    import local_operator.session.runtime.server as server_module
+
+    server_module._WIRE_PAYLOAD_CACHE.clear()
+    try:
+        for index in range(server_module._WIRE_PAYLOAD_CACHE_MAX + 4):
+            frame = {"op": "event", "data": {"index": index}}
+            server_module.fit_frame_for_wire(frame, server_module._MAX_LINE_BYTES)
+        assert len(server_module._WIRE_PAYLOAD_CACHE) == server_module._WIRE_PAYLOAD_CACHE_MAX
+    finally:
+        server_module._WIRE_PAYLOAD_CACHE.clear()
+
+
 def test_a_store_write_failure_falls_back_to_the_notice(monkeypatch: Any) -> None:
     """A store that cannot be written must never produce a PARTIAL reference.
 

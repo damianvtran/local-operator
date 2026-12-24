@@ -52,6 +52,7 @@ import secrets
 import threading
 import time
 import weakref
+from collections import OrderedDict
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from typing import (
@@ -639,6 +640,41 @@ def _frame_line_bytes(frame: dict[str, Any], *, payload: bytes | None = None) ->
     return len(payload) + 1
 
 
+#: Fitted frames waiting for ``_send_to``. The relay fit pass serialises each
+#: frame once to prove it fits, then ``_send_to`` used to serialise the SAME
+#: frame again to write it — measured 0.5 ms at 188 KB, 1.3 ms at 500 KB per
+#: recipient per event. ``fit_frame_for_wire`` stores the exact bytes its
+#: fast-path encode produced; ``_send_to`` writes those bytes instead of
+#: dumping a second time. Bounded LRU of 8 frames; an entry retains BOTH the
+#: frame and its payload, so worst case is ~16 MiB traced at the 1 MiB line
+#: ceiling (8 + 8 MiB), not ~8 MB. Evicted entries fall back to a normal encode.
+_WIRE_PAYLOAD_CACHE_MAX = 8
+_WIRE_PAYLOAD_CACHE: "OrderedDict[int, tuple[dict[str, Any], bytes]]" = OrderedDict()
+#: ``_send_to`` and ``fit_frame_for_wire`` can run on different runtime loops
+#: in one process (tests, multi-runtime hosts). The cache is global, so its
+#: read/evict pair needs a lock: without it ``move_to_end`` after an eviction
+#: can raise ``KeyError`` under concurrent fits.
+_WIRE_PAYLOAD_LOCK = threading.Lock()
+
+
+def _remember_wire_payload(frame: dict[str, Any], payload: bytes) -> None:
+    key = id(frame)
+    with _WIRE_PAYLOAD_LOCK:
+        _WIRE_PAYLOAD_CACHE[key] = (frame, payload)
+        _WIRE_PAYLOAD_CACHE.move_to_end(key)
+        while len(_WIRE_PAYLOAD_CACHE) > _WIRE_PAYLOAD_CACHE_MAX:
+            _WIRE_PAYLOAD_CACHE.popitem(last=False)
+
+
+def _cached_wire_payload(frame: dict[str, Any]) -> bytes | None:
+    with _WIRE_PAYLOAD_LOCK:
+        entry = _WIRE_PAYLOAD_CACHE.get(id(frame))
+        if entry is not None and entry[0] is frame:
+            _WIRE_PAYLOAD_CACHE.move_to_end(id(frame))
+            return entry[1]
+    return None
+
+
 def _frame_size_without_delta(frame: dict[str, Any]) -> int:
     """Encoded size of ``frame`` counting its ``delta`` as empty (plus the "\\n").
 
@@ -997,8 +1033,10 @@ def fit_frame_for_wire(frame: dict[str, Any], cap_bytes: int) -> dict[str, Any]:
        residual share cannot buy down — reaches it, and it still says so at
        ERROR because that is now an alarm rather than the normal path.
     """
-    original = _frame_line_bytes(frame)
+    encoded = json.dumps(frame).encode()
+    original = _frame_line_bytes(frame, payload=encoded)
     if original <= cap_bytes:
+        _remember_wire_payload(frame, encoded)
         return frame
     op = frame.get("op", "frame")
     data = frame.get("data")
@@ -13307,7 +13345,9 @@ class RuntimeServer:
         )
         async with conn.send_lock:
             try:
-                payload = json.dumps(frame).encode()
+                payload = _cached_wire_payload(frame)
+                if payload is None:
+                    payload = json.dumps(frame).encode()
                 close_reason: str | None = None
                 size = _frame_line_bytes(frame, payload=payload)
                 if size > _MAX_LINE_BYTES:
