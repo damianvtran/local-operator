@@ -142,6 +142,7 @@ from local_operator.session.frontend_state import (
     attach_frame_attention,
     bound_ask_snapshot_in_place,
     bound_delta_rows_in_place,
+    bound_usage_delta_in_place,
     job_trajectory_wire_value,
     sync_wire_payload,
 )
@@ -4746,11 +4747,25 @@ class DesktopSessionBridge:
             for job_id in (payload.get("job_trajectory_replacements") or [])
             if watched(job_id)
         ]
-        if {"jobs", "usage_components"} & update.changes.keys():
+        if "jobs" in update.changes:
             bounded = self.state()["snapshot"]
             for key in ("jobs", "usage_components"):
                 if key in payload["changes"]:
                     payload["changes"][key] = bounded[key]
+        elif "usage_components" in update.changes:
+            # A usage-only delta needs the same two bounds the snapshot applies
+            # to ``usage_components`` — capping and (only when the complete
+            # frame is over the line) dropping the oldest receipts. It does NOT
+            # need ``self.state()``'s clone/slim/serialize of the entire roster:
+            # that costs 17-95 ms at 100-600 jobs for the same ~22 KB delta. The
+            # helper handles the list; a non-list value falls back to the
+            # snapshot exactly as before.
+            if isinstance(payload["changes"].get("usage_components"), list):
+                bound_usage_delta_in_place(payload)
+            else:
+                payload["changes"]["usage_components"] = self.state()["snapshot"][
+                    "usage_components"
+                ]
         # A PER-ROW DELTA IS NOT RE-INFLATED. This used to replace
         # ``changes["jobs"]`` with the bridge's full bounded snapshot, because
         # the runtime's delta carried the whole roster and the snapshot's bounds

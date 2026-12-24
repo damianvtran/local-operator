@@ -300,6 +300,87 @@ def test_a_full_roster_replacement_frame_is_slim(tmp_path: Path, monkeypatch) ->
     assert all(set(row) <= module.DESKTOP_JOB_ROW_KEYS for row in rows)
 
 
+def test_a_usage_delta_does_not_rebuild_the_roster_snapshot(tmp_path: Path, monkeypatch) -> None:
+    """A usage-only delta bounds its own receipts instead of cloning ``state()``.
+
+    ``_frontend`` used to call ``self.state()["snapshot"]`` whenever
+    ``usage_components`` moved, then keep only that snapshot's bounded usage
+    list for the same ~22 KB delta (measured 17-95 ms at 100-600 jobs). The
+    snapshot's two usage bounds are reproduced on the delta itself.
+    """
+    state = _state(20, cwd=str(tmp_path))
+    bridge = _bridge(tmp_path, state)
+    frames: list[dict[str, Any]] = []
+    monkeypatch.setattr(bridge, "publish", lambda kind, payload, **kw: frames.append(payload))
+
+    def snapshot_would_be_a_regression() -> dict[str, Any]:
+        raise AssertionError("usage-only delta rebuilt the whole state snapshot")
+
+    monkeypatch.setattr(bridge, "state", snapshot_would_be_a_regression)
+    usage = [_usage(i, 1) for i in range(250)]
+    bridge._frontend(
+        FrontendUpdate(
+            epoch="e1",
+            sequence=state.sequence + 1,
+            changes={"usage_components": usage},
+        )
+    )
+
+    assert frames[-1]["changes"]["usage_components"] == usage[-200:]
+
+
+def test_a_usage_delta_matches_the_snapshots_capped_tail(tmp_path: Path, monkeypatch) -> None:
+    """The fast path carries the same capped usage list a snapshot would."""
+    base = _state(12, cwd=str(tmp_path))
+    data = base.model_dump(mode="json")
+    data["usage_components"] = [_usage(i, 1) for i in range(205)]
+    state = FrontendSessionState.model_validate(data)
+    bridge = _bridge(tmp_path, state)
+    frames: list[dict[str, Any]] = []
+    monkeypatch.setattr(bridge, "publish", lambda kind, payload, **kw: frames.append(payload))
+    expected = _desktop_frontend(state)["snapshot"]["usage_components"]
+
+    bridge._frontend(
+        FrontendUpdate(
+            epoch=state.epoch,
+            sequence=state.sequence + 1,
+            changes={
+                "usage_components": [
+                    item.model_dump(mode="json") for item in state.usage_components
+                ]
+            },
+        )
+    )
+
+    assert frames[-1]["changes"]["usage_components"] == expected
+
+
+def test_a_usage_delta_yields_oldest_receipts_when_its_own_frame_is_over_the_line(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The over-limit trim measures the delta frame, not a full state snapshot."""
+    from local_operator.session import frontend_state
+
+    state = _state(5, cwd=str(tmp_path))
+    bridge = _bridge(tmp_path, state)
+    frames: list[dict[str, Any]] = []
+    monkeypatch.setattr(bridge, "publish", lambda kind, payload, **kw: frames.append(payload))
+    usage = [_usage(i, 1) for i in range(20)]
+
+    monkeypatch.setattr(frontend_state, "_MODEL_CATALOGUE_LINE_LIMIT", 5_000)
+    bridge._frontend(
+        FrontendUpdate(
+            epoch="e1",
+            sequence=state.sequence + 1,
+            changes={"usage_components": usage},
+        )
+    )
+
+    kept = frames[-1]["changes"]["usage_components"]
+    assert 0 < len(kept) < len(usage)
+    assert kept == usage[-len(kept) :]
+
+
 @pytest.mark.parametrize(
     ("overrides", "keeps_details"),
     [
