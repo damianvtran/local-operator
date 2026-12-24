@@ -876,6 +876,7 @@ class CachedFrame:
     image_bytes: bytes
     mime_type: str
     geometry: FrameGeometry
+    host_model_visible: tuple[int, int] | None = None
     app_id: str | None = None
     window_id: str | None = None
 
@@ -931,9 +932,14 @@ class ComputerUseWorkerController:
         self._recent_observations: dict[str, dict[str, Any]] = {}
         #: Bounded in-memory frame cache for ``op="ground"`` (`observation_id -> CachedFrame`).
         self._recent_frames: dict[str, CachedFrame] = {}
+        #: Companion's original ``frame.geometry.model_visible`` per ``(observation_id, frame_id)``
+        #: so pointer actions in downscaled model space remap back to host space on dispatch.
+        self._host_model_visible: dict[tuple[str, str], tuple[int, int]] = {}
         #: Per-lease/target last emitted screenshot digest for unchanged-frame dedup:
-        #: ``scope_key -> (sha256_hex, observation_id, frame_id)``.
-        self._last_emitted_frame_digests: dict[str, tuple[str, str, str]] = {}
+        #: ``scope_key -> (sha256_hex, observation_id, frame_id, model_visible_size)``.
+        self._last_emitted_frame_digests: dict[
+            str, tuple[str, str, str, tuple[int, int] | None]
+        ] = {}
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._cursor_heartbeat_interval_s: float = CURSOR_HEARTBEAT_INTERVAL_S
         self._cursor_heartbeat_tasks: dict[str, asyncio.Task[None]] = {}
@@ -1035,6 +1041,52 @@ class ComputerUseWorkerController:
                 titles.add(title)
         return titles
 
+    def remember_host_model_visible(
+        self,
+        observation_id: str,
+        frame_id: str,
+        size: tuple[int, int],
+    ) -> None:
+        """Record the companion's original ``model_visible`` size for a frame."""
+        if not observation_id or not frame_id:
+            return
+        host_w, host_h = size
+        if (
+            isinstance(host_w, bool)
+            or not isinstance(host_w, int)
+            or host_w < 1
+            or isinstance(host_h, bool)
+            or not isinstance(host_h, int)
+            or host_h < 1
+        ):
+            return
+        key = (observation_id, frame_id)
+        self._host_model_visible.pop(key, None)
+        self._host_model_visible[key] = (host_w, host_h)
+        while len(self._host_model_visible) > 128:
+            oldest = next(iter(self._host_model_visible))
+            self._host_model_visible.pop(oldest, None)
+
+    def get_host_model_visible(
+        self,
+        observation_id: str,
+        frame_id: str,
+    ) -> tuple[int, int] | None:
+        """Return the companion's original ``model_visible`` size for a frame."""
+        if not observation_id or not frame_id:
+            return None
+        size = self._host_model_visible.get((observation_id, frame_id))
+        if size is not None:
+            return size
+        cached = self._recent_frames.get(observation_id)
+        if (
+            cached is not None
+            and cached.frame_id == frame_id
+            and cached.host_model_visible is not None
+        ):
+            return cached.host_model_visible
+        return None
+
     def remember_frame(
         self,
         *,
@@ -1043,10 +1095,13 @@ class ComputerUseWorkerController:
         image_bytes: bytes,
         mime_type: str,
         geometry: FrameGeometry,
+        host_model_visible: tuple[int, int] | None = None,
         app_id: str | None = None,
         window_id: str | None = None,
     ) -> None:
         """Cache raw screenshot bytes in memory (bounded to 8 entries) for ``op='ground'``."""
+        if host_model_visible is not None and observation_id and frame_id:
+            self.remember_host_model_visible(observation_id, frame_id, host_model_visible)
         if not observation_id or not image_bytes:
             return
         self._recent_frames.pop(observation_id, None)
@@ -1056,6 +1111,7 @@ class ComputerUseWorkerController:
             image_bytes=image_bytes,
             mime_type=mime_type,
             geometry=geometry,
+            host_model_visible=host_model_visible,
             app_id=app_id,
             window_id=window_id,
         )
@@ -1103,6 +1159,26 @@ class ComputerUseWorkerController:
                 return st_inst
         return None
 
+    def match_emitted_frame_digest(
+        self,
+        scope_key: str,
+        *,
+        image_bytes: bytes,
+    ) -> tuple[bool, str | None, str | None, tuple[int, int] | None]:
+        """Check whether ``image_bytes`` matches the last emitted digest without mutating state.
+
+        Returns ``(matched, prior_observation_id, prior_frame_id, prior_model_visible)``.
+        """
+        if not scope_key or not image_bytes:
+            return False, None, None, None
+        prev = self._last_emitted_frame_digests.get(scope_key)
+        if prev is None:
+            return False, None, None, None
+        digest = hashlib.sha256(image_bytes).hexdigest()
+        if prev[0] != digest:
+            return False, None, None, None
+        return True, prev[1], prev[2], prev[3]
+
     def record_emitted_frame_digest(
         self,
         scope_key: str,
@@ -1110,12 +1186,14 @@ class ComputerUseWorkerController:
         image_bytes: bytes,
         observation_id: str,
         frame_id: str,
+        model_visible: tuple[int, int] | None = None,
     ) -> tuple[bool, str | None, str | None]:
         """Track the latest emitted screenshot digest for ``scope_key``.
 
         Returns ``(matched_prior, prior_observation_id, prior_frame_id)``.
         Always updates the stored entry to the newest valid ``observation_id`` /
-        ``frame_id`` while keeping the map bounded to 32 active scopes.
+        ``frame_id`` (and ``model_visible`` size when provided) while keeping
+        the map bounded to 32 active scopes.
         """
         if not scope_key or not image_bytes:
             return False, None, None
@@ -1124,8 +1202,27 @@ class ComputerUseWorkerController:
         matched = prev is not None and prev[0] == digest
         prior_obs_id = prev[1] if prev is not None else None
         prior_frame_id = prev[2] if prev is not None else None
+        stored_mv: tuple[int, int] | None = None
+        if model_visible is not None:
+            mv_w, mv_h = model_visible
+            if (
+                not isinstance(mv_w, bool)
+                and isinstance(mv_w, int)
+                and mv_w >= 1
+                and not isinstance(mv_h, bool)
+                and isinstance(mv_h, int)
+                and mv_h >= 1
+            ):
+                stored_mv = (mv_w, mv_h)
+        elif matched and prev is not None:
+            stored_mv = prev[3]
         self._last_emitted_frame_digests.pop(scope_key, None)
-        self._last_emitted_frame_digests[scope_key] = (digest, observation_id, frame_id)
+        self._last_emitted_frame_digests[scope_key] = (
+            digest,
+            observation_id,
+            frame_id,
+            stored_mv,
+        )
         while len(self._last_emitted_frame_digests) > 32:
             oldest = next(iter(self._last_emitted_frame_digests))
             self._last_emitted_frame_digests.pop(oldest, None)
@@ -1343,6 +1440,14 @@ class ComputerUseWorkerController:
         frame_id = getattr(warm_obs, "frame_id", None)
         image_bytes = getattr(warm_obs, "image_bytes", None)
         frame_geo = getattr(warm_obs, "frame_geometry", None)
+        host_mv = getattr(warm_obs, "host_model_visible", None)
+        if (
+            isinstance(frame_id, str)
+            and frame_id
+            and isinstance(host_mv, tuple)
+            and len(host_mv) == 2
+        ):
+            self.remember_host_model_visible(obs_id, frame_id, host_mv)
         if (
             isinstance(frame_id, str)
             and frame_id
@@ -1356,6 +1461,9 @@ class ComputerUseWorkerController:
                 image_bytes=image_bytes,
                 mime_type=str(getattr(warm_obs, "mime_type", None) or "image/jpeg"),
                 geometry=frame_geo,
+                host_model_visible=(
+                    host_mv if (isinstance(host_mv, tuple) and len(host_mv) == 2) else None
+                ),
                 app_id=getattr(warm_obs, "app_id", None),
                 window_id=getattr(warm_obs, "window_id", None),
             )
@@ -3108,6 +3216,10 @@ class ComputerUseWorkerController:
             shot_frame = getattr(shot_obs, "frame", None)
             if shot_frame is None:
                 return False
+            orig_host_mv = (
+                shot_frame.geometry.model_visible.width,
+                shot_frame.geometry.model_visible.height,
+            )
             raw_bytes = await asyncio.to_thread(_decode_frame_raw_bytes, shot_frame)
             img_block, caption, synced_geo, _artifact_ref = await asyncio.to_thread(
                 _decode_frame_to_image_content,
@@ -3121,6 +3233,11 @@ class ComputerUseWorkerController:
             if synced_geo is not None and synced_geo != shot_frame.geometry:
                 shot_frame = shot_frame.model_copy(update={"geometry": synced_geo})
                 shot_obs = shot_obs.model_copy(update={"frame": shot_frame})
+            self.remember_host_model_visible(
+                shot_obs.observation_id,
+                shot_frame.frame_id,
+                orig_host_mv,
+            )
             if raw_bytes:
                 self.remember_frame(
                     observation_id=shot_obs.observation_id,
@@ -3128,6 +3245,7 @@ class ComputerUseWorkerController:
                     image_bytes=raw_bytes,
                     mime_type=shot_frame.mime_type or "image/jpeg",
                     geometry=shot_frame.geometry,
+                    host_model_visible=orig_host_mv,
                     app_id=shot_app,
                     window_id=shot_win,
                 )
@@ -3868,6 +3986,8 @@ class ComputerUseWorkerController:
             self._runner_factory = None
             self._recent_observations.clear()
             self._recent_frames.clear()
+            self._host_model_visible.clear()
+            self._last_emitted_frame_digests.clear()
             try:
                 await self._client.aclose()
             except Exception:  # noqa: BLE001

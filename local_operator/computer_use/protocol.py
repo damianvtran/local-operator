@@ -1084,6 +1084,83 @@ def validate_action(data: Any) -> ComputerAction:
     return ACTION_ADAPTER.validate_python(data)
 
 
+_POINTER_XY_ACTIONS = (
+    ClickAction,
+    DoubleClickAction,
+    TripleClickAction,
+    HoverAction,
+    MouseDownAction,
+    MouseUpAction,
+    ScrollAction,
+)
+
+
+def remap_action_for_host_space(
+    action: ComputerAction,
+    *,
+    model_size: tuple[int, int],
+    host_size: tuple[int, int],
+) -> ComputerAction:
+    """Remap pointer coordinates from model-shown space back to host frame space.
+
+    When Core downscales a companion screenshot before showing it to the model
+    (e.g. ``1280x827`` -> ``1024x662``), the companion still projects pointer
+    coordinates using its original ``host_size``. Remapping pointer axes via
+    :func:`map_model_visible_axis` right before RPC dispatch keeps the model's
+    view, OCR/grounding outputs, and validation strictly in ``model_size`` while
+    sending exact host-space coordinates to the companion.
+
+    Non-pointer actions and identity mappings (``model_size == host_size``) are
+    returned unchanged.
+    """
+    if not isinstance(action, (*_POINTER_XY_ACTIONS, DragAction)):
+        return action
+    mv_w, mv_h = model_size
+    host_w, host_h = host_size
+    if (
+        isinstance(mv_w, bool)
+        or not isinstance(mv_w, int)
+        or mv_w < 1
+        or isinstance(mv_h, bool)
+        or not isinstance(mv_h, int)
+        or mv_h < 1
+    ):
+        raise ValueError(f"model_size must be positive integers, got {model_size!r}")
+    if (
+        isinstance(host_w, bool)
+        or not isinstance(host_w, int)
+        or host_w < 1
+        or isinstance(host_h, bool)
+        or not isinstance(host_h, int)
+        or host_h < 1
+    ):
+        raise ValueError(f"host_size must be positive integers, got {host_size!r}")
+    if (mv_w, mv_h) == (host_w, host_h):
+        return action
+    if isinstance(action, DragAction):
+        updates: dict[str, Any] = {
+            "start_x": map_model_visible_axis(action.start_x, mv_w, host_w, axis="start_x"),
+            "start_y": map_model_visible_axis(action.start_y, mv_h, host_h, axis="start_y"),
+            "end_x": map_model_visible_axis(action.end_x, mv_w, host_w, axis="end_x"),
+            "end_y": map_model_visible_axis(action.end_y, mv_h, host_h, axis="end_y"),
+        }
+        if action.waypoints is not None:
+            updates["waypoints"] = [
+                Point(
+                    x=map_model_visible_axis(wp.x, mv_w, host_w, axis=f"waypoints[{idx}].x"),
+                    y=map_model_visible_axis(wp.y, mv_h, host_h, axis=f"waypoints[{idx}].y"),
+                )
+                for idx, wp in enumerate(action.waypoints)
+            ]
+        return action.model_copy(update=updates)
+    return action.model_copy(
+        update={
+            "x": map_model_visible_axis(action.x, mv_w, host_w, axis="x"),
+            "y": map_model_visible_axis(action.y, mv_h, host_h, axis="y"),
+        }
+    )
+
+
 def validate_action_for_observation(
     action: ComputerAction, observation: Observation | None
 ) -> None:
@@ -1450,6 +1527,7 @@ __all__ = [
     "parse_health_bytes",
     "parse_request_bytes",
     "parse_response_bytes",
+    "remap_action_for_host_space",
     "validate_action",
     "validate_action_for_observation",
 ]

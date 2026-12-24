@@ -57,6 +57,7 @@ if TYPE_CHECKING:
         VoiceLatencyMetrics,
         canonical_computer_key,
         map_model_visible_axis,
+        remap_action_for_host_space,
     )
     from local_operator.computer_use.state import (  # noqa: F401
         ComputerHostState,
@@ -131,6 +132,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "VoiceLatencyMetrics": ("local_operator.computer_use.protocol", "VoiceLatencyMetrics"),
     "canonical_computer_key": ("local_operator.computer_use.protocol", "canonical_computer_key"),
     "map_model_visible_axis": ("local_operator.computer_use.protocol", "map_model_visible_axis"),
+    "remap_action_for_host_space": (
+        "local_operator.computer_use.protocol",
+        "remap_action_for_host_space",
+    ),
     "ActionVetResult": ("local_operator.computer_use.system1", "ActionVetResult"),
     "NormalizedBox": ("local_operator.computer_use.system1", "NormalizedBox"),
     "System1VisualAdapter": ("local_operator.computer_use.system1", "System1VisualAdapter"),
@@ -202,6 +207,7 @@ __all__ = [
     "publish",
     "read",
     "release_session_lease_best_effort",
+    "remap_action_for_host_space",
     "remove",
     "state_path",
     "verify_staged_companion",
