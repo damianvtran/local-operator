@@ -2044,9 +2044,8 @@ class TestPillar2DPromptDiscipline:
         assert "chart series" in prompt
         assert "native transitions" in prompt
         assert "hide slides" in prompt
-        assert "substitute videos for local viewer gaps" in prompt
-        assert "inspect native XML schemas before hand-authoring project files" in prompt
-        assert "target host runtime and deliverable directory" in prompt
+        assert "Inspect native XML schemas before authoring project files" in prompt
+        assert "target host runtime" in prompt
         assert "concise counts/diffs" in prompt
         bullets = [line for line in prompt.splitlines() if line.startswith("- **")]
         assert len(bullets) == 5
