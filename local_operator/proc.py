@@ -13,7 +13,7 @@ else entirely:
   ``unused_start_new_session``), so the child kept this console and both
   Ctrl-C and a console close reached the very process the flag exists to
   protect. :func:`local_operator.procstate.detached_popen_kwargs` is the one
-  home for "really detached on this platform" — ``DETACHED_PROCESS`` and a new
+  home for "really detached on this platform" — ``CREATE_NO_WINDOW`` and a new
   process group there — and this function merges its result rather than
   passing a flag that only looks honoured.
 - stdio fully redirected to ``DEVNULL``. A child that inherits this process's

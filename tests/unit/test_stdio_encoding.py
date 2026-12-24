@@ -11,6 +11,12 @@ import pytest
 from local_operator import stdio_encoding
 
 
+@pytest.fixture(autouse=True)
+def _clean_pythonioencoding(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tests that expect reconfiguration must not inherit an explicit override."""
+    monkeypatch.delenv("PYTHONIOENCODING", raising=False)
+
+
 class _RecordingStream:
     def __init__(self, *, error: BaseException | None = None) -> None:
         self.calls: list[dict[str, Any]] = []
@@ -66,6 +72,42 @@ def test_a_real_cp1252_stream_stops_raising_on_an_arrow(
     out.flush()
 
     assert raw.getvalue() == "\u2192".encode("utf-8")
+
+
+@pytest.mark.parametrize("override", ["cp1252", "utf-8", "cp1252:replace"])
+def test_explicit_pythonioencoding_override_is_respected(
+    monkeypatch: pytest.MonkeyPatch, override: str
+) -> None:
+    """An explicit PYTHONIOENCODING decides the encoding and is never overridden.
+
+    A test/user forcing cp1252 (the ASCII-border fallback test) relies on the
+    streams staying cp1252, so reconfigure must not run when the variable is set.
+    """
+    out, err = _RecordingStream(), _RecordingStream()
+    monkeypatch.setattr(stdio_encoding.os, "name", "nt")
+    monkeypatch.setenv("PYTHONIOENCODING", override)
+    monkeypatch.setattr(sys, "stdout", out)
+    monkeypatch.setattr(sys, "stderr", err)
+
+    stdio_encoding.ensure_utf8_stdio()
+
+    assert out.calls == []
+    assert err.calls == []
+
+
+def test_empty_pythonioencoding_does_not_disable_the_fix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    out, err = _RecordingStream(), _RecordingStream()
+    monkeypatch.setattr(stdio_encoding.os, "name", "nt")
+    monkeypatch.setenv("PYTHONIOENCODING", "")
+    monkeypatch.setattr(sys, "stdout", out)
+    monkeypatch.setattr(sys, "stderr", err)
+
+    stdio_encoding.ensure_utf8_stdio()
+
+    assert out.calls == [{"encoding": "utf-8", "errors": "replace"}]
+    assert err.calls == [{"encoding": "utf-8", "errors": "replace"}]
 
 
 def test_is_a_noop_off_windows(monkeypatch: pytest.MonkeyPatch) -> None:
