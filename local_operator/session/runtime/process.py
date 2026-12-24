@@ -6820,6 +6820,17 @@ async def amain(operator_cap: bytes | None = None) -> int:
 
     loop = asyncio.get_running_loop()
     raw_goal_wake_due = os.environ.pop("LOP_RUNTIME_GOAL_WAKE_DUE", "")
+    # FREEZE THE BOOT HEAP BEFORE THE SESSION GRAPH EXISTS. This runtime's
+    # imported module/route graph is process-lifetime; the session built below
+    # stays in the ordinary generations so its own collectable state is never
+    # pinned. See `local_operator.gc_policy` for the measured GC pause this
+    # bounds on CPython 3.14.0-3.14.4's incremental collector.
+    try:
+        from local_operator.gc_policy import freeze_startup_heap
+
+        freeze_startup_heap()
+    except Exception:  # noqa: BLE001 — collector policy must never fail boot
+        logger.debug("startup GC freeze unavailable", exc_info=True)
     try:
         goal_wake_kwargs = {"goal_wake_due": int(raw_goal_wake_due)} if raw_goal_wake_due else {}
         handle: ServingSessionHandle = await spawn_owned_session(

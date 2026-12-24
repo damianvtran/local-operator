@@ -897,6 +897,22 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     bind_hub_pool()
     remember_missing_sniffio()
 
+    # RETIRE THE BOOT HEAP TO CPYTHON'S PERMANENT GENERATION. The imported
+    # module/route/model graph and the long-lived application state built above
+    # are process-lifetime objects; on CPython 3.14.0-3.14.4 the incremental
+    # collector's mark pass is not incremental and otherwise walks the whole
+    # reachable heap under the GIL on every automatic collection (see
+    # `local_operator.gc_policy` for the measured serve pause). One collect
+    # first frees dead boot cycles so the freeze cannot pin them; anything
+    # allocated after this line (session graphs, transcript indexes, requests)
+    # stays collectable.
+    try:
+        from local_operator.gc_policy import freeze_startup_heap
+
+        freeze_startup_heap()
+    except Exception:  # noqa: BLE001 — collector policy must never fail startup
+        logger.debug("startup GC freeze unavailable", exc_info=True)
+
     # TWO-WAVE PAINT-AWARE BOOT WARMUP COORDINATOR.
     # On an announced daemon (real ``lop serve`` / desktop backend / reload
     # child), all five warmers stagger behind initial yield + active paint holds
