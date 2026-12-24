@@ -24,12 +24,14 @@ from typing import Any
 
 import pytest
 
+from local_operator.mobile import attach_client
 from local_operator.server.routes import desktop_voice
-from local_operator.stt.radient_live import LiveTranscript
+from local_operator.stt.radient_live import LiveReady, LiveTranscript, live_request_id
 from local_operator.stt.voice_lock import SpeakerIsolationResult
 from tests.unit.server.test_desktop_voice import SESSION_A, _choose
 from tests.unit.server.test_desktop_voice_live import (
     AUTH,
+    _closed,
     _url,
     _voiced_pcm_frames,
     _wait_for,
@@ -133,7 +135,8 @@ def test_bounded_admission_timeout_refuses_504_and_drains_next_utterance(
     live: Any, monkeypatch: pytest.MonkeyPatch  # noqa: F811
 ) -> None:
     """An _admit exceeding _LIVE_ADMIT_TIMEOUT_S emits 504 admission_timeout
-    and immediately drains the next queued utterance."""
+    (with text=None) and immediately drains the next queued utterance."""
+    assert desktop_voice._LIVE_ADMIT_TIMEOUT_S > attach_client.ACK_TIMEOUT_S
     orig_admit = desktop_voice._admit
     # Warm the SQLite receipt store once so slow CI disk fsync never eats into
     # utterance #2's timeout budget under heavy host load.
@@ -183,8 +186,8 @@ def test_bounded_admission_timeout_refuses_504_and_drains_next_utterance(
     assert refused["episode_id"] == 1
     assert refused["status"] == 504
     assert refused["code"] == "admission_timeout"
-    assert refused["detail"] == "Voice turn admission timed out"
-    assert refused["text"] == "Voice turn admission timed out"
+    assert "detail" not in refused
+    assert "text" in refused and refused["text"] is None
     assert "wedged first phrase" not in json.dumps(refused)
 
     assert admitted["type"] == "transcript.admitted"
@@ -192,6 +195,79 @@ def test_bounded_admission_timeout_refuses_504_and_drains_next_utterance(
     assert admitted["episode_id"] == 2
     assert admitted["text"] == "queued second phrase"
     assert [row["text"] for row in live.pool.remote.admissions] == ["queued second phrase"]
+
+
+def test_admit_timeout_resolves_dangling_viewer_acknowledgement(
+    live: Any, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    """When outer _LIVE_ADMIT_TIMEOUT_S cancels messages_route after it published
+    admission.accepted, _admit_live resolves the viewer ack via
+    announce_admission_failure so mounted viewers never hang."""
+    assert desktop_voice._LIVE_ADMIT_TIMEOUT_S > attach_client.ACK_TIMEOUT_S
+    desktop_voice.receipts(SimpleNamespace(app=live.app))  # type: ignore[arg-type]
+    monkeypatch.setattr(desktop_voice, "_LIVE_ADMIT_TIMEOUT_S", 0.35)
+
+    announced_calls: list[dict[str, Any]] = []
+    failed_calls: list[dict[str, Any]] = []
+
+    async def fake_announce(session_id: str, *, request_id: str, mode: str) -> bool:
+        announced_calls.append({"session_id": session_id, "request_id": request_id, "mode": mode})
+        return True
+
+    async def fake_announce_failure(
+        session_id: str, *, request_id: str, mode: str, detail: str
+    ) -> bool:
+        failed_calls.append(
+            {"session_id": session_id, "request_id": request_id, "mode": mode, "detail": detail}
+        )
+        return True
+
+    orig_admit_prompt = live.pool.remote.admit_prompt
+
+    async def hanging_first_prompt(text: str, **kwargs: Any) -> tuple[str, bool]:
+        if text == "hang inside owner":
+            await asyncio.sleep(5.0)
+        return await orig_admit_prompt(text, **kwargs)
+
+    monkeypatch.setattr(live.pool, "announce_admission", fake_announce)
+    monkeypatch.setattr(live.pool, "announce_admission_failure", fake_announce_failure)
+    monkeypatch.setattr(live.pool.remote, "admit_prompt", hanging_first_prompt)
+
+    async def script(conn: FakeConn) -> None:
+        await conn.ready()
+        await conn.receive_until(lambda item: isinstance(item, bytes))
+        await conn.send(verified(conn.session_id, 1, "hang inside owner", episode_id=1))
+        await conn.send(verified(conn.session_id, 2, "next healthy turn", episode_id=2))
+        await conn.drain()
+
+    live.hub.scripts.append(script)
+    with live.client.websocket_connect(_url(), headers=AUTH) as ws:
+        ready = ws.receive_json()
+        ws.send_bytes(audio(0))
+        refused = ws.receive_json()
+        admitted = ws.receive_json()
+
+    expected_req_1 = live_request_id(f"{ready['live_session_id']}:1")
+    assert refused == {
+        "type": "transcript.refused",
+        "segment_seq": 1,
+        "episode_id": 1,
+        "status": 504,
+        "code": "admission_timeout",
+        "text": None,
+    }
+    assert admitted["type"] == "transcript.admitted"
+    assert admitted["text"] == "next healthy turn"
+    assert any(c["request_id"] == expected_req_1 for c in announced_calls)
+    assert failed_calls == [
+        {
+            "session_id": SESSION_A,
+            "request_id": expected_req_1,
+            "mode": "prompt",
+            "detail": "failed; the owner did not answer in time",
+        }
+    ]
+    assert [row["text"] for row in live.pool.remote.admissions] == ["next healthy turn"]
 
 
 def test_verifying_watchdog_recovers_stalled_episode_to_listening(
@@ -718,3 +794,298 @@ async def test_live_stream_end_reaps_admit_worker_and_watchdog_directly(
     assert stream._pending_admissions == 0
     assert sent[-1]["type"] == "session.closed"
     assert sent[-1]["close_code"] == 1000
+
+
+def test_hub_live_ended_drains_queued_verified_transcript_before_session_closed(
+    live: Any, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    """BLOCKER-1: Hub sending LiveTranscript immediately followed by
+    session.closed(max_duration) + close 1000 must drain pending admissions
+    and deliver transcript.admitted BEFORE session.closed."""
+    orig_admit = desktop_voice._admit
+
+    async def delayed_admit(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        await asyncio.sleep(0.06)
+        return await orig_admit(*args, **kwargs)
+
+    monkeypatch.setattr(desktop_voice, "_admit", delayed_admit)
+
+    async def script(conn: FakeConn) -> None:
+        await conn.ready()
+        await conn.receive_until(lambda item: isinstance(item, bytes))
+        await conn.send(verified(conn.session_id, 1, "final paid utterance", episode_id=1))
+        await conn.close(1000, reason="max_duration")
+
+    live.hub.scripts.append(script)
+    with live.client.websocket_connect(_url(), headers=AUTH) as ws:
+        assert ws.receive_json()["type"] == "session.ready"
+        ws.send_bytes(audio(0))
+        admitted = ws.receive_json()
+        closed_frame, closed_code = _closed(ws)
+
+    assert admitted["type"] == "transcript.admitted"
+    assert admitted["text"] == "final paid utterance"
+    assert closed_frame == {
+        "type": "session.closed",
+        "reason": "max_duration",
+        "close_code": 1000,
+        "fallback": None,
+    }
+    assert closed_code == 1000
+    assert [row["text"] for row in live.pool.remote.admissions] == ["final paid utterance"]
+
+
+def test_desktop_disconnect_during_hub_live_ended_drain_aborts_immediately(
+    live: Any, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    """BLOCKER-1 abort path: if desktop disconnects while LiveEnded is draining
+    a slow admission, drain aborts immediately via _desktop_disconnect_event."""
+    admit_started = threading.Event()
+    admit_cancelled = threading.Event()
+    captured_stream: list[desktop_voice._LiveStream] = []
+
+    async def wedged_admit(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        del args, kwargs
+        admit_started.set()
+        try:
+            await asyncio.sleep(30.0)
+        except asyncio.CancelledError:
+            admit_cancelled.set()
+            raise
+        return {}
+
+    monkeypatch.setattr(desktop_voice, "_admit", wedged_admit)
+
+    async def script(conn: FakeConn) -> None:
+        await conn.ready()
+        await conn.receive_until(lambda item: isinstance(item, bytes))
+        await conn.send(verified(conn.session_id, 1, "slow final utterance", episode_id=1))
+        await conn.close(1000, reason="max_duration")
+
+    live.hub.scripts.append(script)
+    started_close = 0.0
+    with live.client.websocket_connect(_url(), headers=AUTH) as ws:
+        assert ws.receive_json()["type"] == "session.ready"
+        stream = getattr(live.app.state, desktop_voice._LIVE_STREAM_ATTR)
+        captured_stream.append(stream)
+        ws.send_bytes(audio(0))
+        assert admit_started.wait(5.0)
+        # Allow LiveEnded to enter its admission drain wait, then close desktop WS.
+        time.sleep(0.05)
+        started_close = time.monotonic()
+
+    elapsed = time.monotonic() - started_close
+    assert admit_cancelled.wait(5.0), "slow admission was not cancelled on desktop disconnect"
+    assert elapsed < 5.0, f"disconnect hung during LiveEnded drain ({elapsed:.2f}s)"
+    [stream] = captured_stream
+    assert _wait_for(
+        lambda: stream.closed
+        and len(stream._all_tasks) == 0
+        and len(desktop_voice._LIVE_CLOSERS) == 0,
+        timeout=5.0,
+    )
+    assert live.pool.remote.admissions == []
+
+
+def test_reconnecting_disarms_verifying_watchdog_without_emitting_listening(
+    live: Any, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    """MAJOR-1: verifying followed by 1012 LiveReconnecting disarms the stale
+    watchdog so status: listening never clobbers session.reconnecting."""
+    monkeypatch.setattr(desktop_voice, "_LIVE_VERIFYING_WATCHDOG_S", 0.12)
+
+    async def first(conn: FakeConn) -> None:
+        await conn.ready()
+        await conn.receive_until(lambda item: isinstance(item, bytes))
+        await conn.send({"type": "status", "state": "speech_detected", "episode_id": 1})
+        await conn.send({"type": "status", "state": "verifying", "episode_id": 1})
+        # Reconnect delay (300ms) deliberately exceeds the 120ms watchdog window.
+        await conn.close(1012, reason="server_shutdown", reconnect_after_ms=300)
+
+    async def second(conn: FakeConn) -> None:
+        await conn.ready()
+        await conn.drain()
+
+    live.hub.scripts.extend([first, second])
+    with live.client.websocket_connect(_url(), headers=AUTH) as ws:
+        assert ws.receive_json()["type"] == "session.ready"
+        ws.send_bytes(audio(0))
+        assert ws.receive_json() == {"type": "status", "state": "speech_detected", "episode_id": 1}
+        assert ws.receive_json() == {"type": "status", "state": "verifying", "episode_id": 1}
+        reconnecting = ws.receive_json()
+        assert reconnecting["type"] == "session.reconnecting"
+        resumed_ready = ws.receive_json()
+        assert resumed_ready["type"] == "session.ready"
+        assert resumed_ready["resumed"] is True
+        # Even after resumed session.ready + another watchdog period, no stale listening.
+        time.sleep(0.18)
+        ws.send_text(json.dumps({"type": "ping", "ts_ms": 88}))
+        assert ws.receive_json() == {"type": "pong", "ts_ms": 88}
+
+
+@pytest.mark.asyncio
+async def test_live_ready_disarms_stale_watchdog_even_when_fallback_is_active(
+    live: Any, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    """MAJOR-1: LiveReady unconditionally disarms any stale pre-reconnect
+    verifying watchdog even when an earlier fallback task is still in flight."""
+    monkeypatch.setattr(desktop_voice, "_LIVE_VERIFYING_WATCHDOG_S", 0.10)
+    sent: list[dict[str, Any]] = []
+
+    class _FakeWs:
+        def __init__(self, app: Any) -> None:
+            self.app = app
+            self.scope = {"type": "websocket", "headers": [], "path_params": {}, "app": app}
+
+        async def send_text(self, payload: str) -> None:
+            sent.append(json.loads(payload))
+
+        async def close(self, code: int = 1000) -> None:
+            del code
+
+    fake_ws = _FakeWs(live.app)
+    stream = desktop_voice._LiveStream(fake_ws, SESSION_A)  # type: ignore[arg-type]
+    fallback_gate = asyncio.Event()
+
+    async def _wait_fallback() -> None:
+        await fallback_gate.wait()
+
+    fallback_task = asyncio.create_task(_wait_fallback())
+    stream.register_fallback_task(fallback_task)
+    stream.begin_fallback_episode(7)
+    watchdog = stream._verifying_watchdog_task
+    assert watchdog is not None and not watchdog.done()
+
+    await desktop_voice._on_live_event(
+        stream,
+        fake_ws,  # type: ignore[arg-type]
+        live.app.state.config_manager,
+        LiveReady(
+            session_id="vls_resumed",
+            profile_id="vp_test",
+            model_id="campp",
+            sensitivity="standard",
+            heartbeat_interval_ms=25000,
+            max_duration_secs=3600,
+            resumed=True,
+        ),
+    )
+    await asyncio.sleep(0.16)
+    assert watchdog.done()
+    assert stream._client_state == "listening"
+    assert fallback_task in stream._fallback_tasks
+    assert [f["type"] for f in sent] == ["session.ready"]
+
+    fallback_gate.set()
+    await stream.end(1000, "normal")
+
+
+def test_stale_filtered_bystander_and_insufficient_audio_do_not_disarm_newer_verifying(
+    live: Any, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    """MINOR-1: stale filtered_bystander / ineligible insufficient_audio for an
+    older episode_id must not disarm a newer active verifying episode's watchdog."""
+    monkeypatch.setattr(desktop_voice, "_LIVE_VERIFYING_WATCHDOG_S", 0.18)
+
+    async def script(conn: FakeConn) -> None:
+        await conn.ready()
+        await conn.receive_until(lambda item: isinstance(item, bytes))
+        await conn.send({"type": "status", "state": "speech_detected", "episode_id": 2})
+        await conn.send({"type": "status", "state": "verifying", "episode_id": 2})
+        # Stale cues for older episode 1 arrive while episode 2 is verifying.
+        await conn.send({"type": "status", "state": "filtered_bystander", "episode_id": 1})
+        await conn.send({"type": "status", "state": "insufficient_audio", "episode_id": 1})
+        await conn.drain()
+
+    live.hub.scripts.append(script)
+    with live.client.websocket_connect(_url(), headers=AUTH) as ws:
+        assert ws.receive_json()["type"] == "session.ready"
+        ws.send_bytes(audio(0))
+        assert ws.receive_json() == {"type": "status", "state": "speech_detected", "episode_id": 2}
+        assert ws.receive_json() == {"type": "status", "state": "verifying", "episode_id": 2}
+        assert ws.receive_json() == {
+            "type": "status",
+            "state": "filtered_bystander",
+            "episode_id": 1,
+        }
+        assert ws.receive_json() == {
+            "type": "status",
+            "state": "insufficient_audio",
+            "episode_id": 1,
+        }
+        # Episode 2's watchdog was NOT disarmed by stale ep=1 cues and still recovers ep=2.
+        assert ws.receive_json() == {"type": "status", "state": "listening", "episode_id": 2}
+
+
+def test_admit_queue_saturation_emits_429_refusal_without_crashing(
+    live: Any, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    """MINOR-2: saturating the bounded _admit_queue refuses excess segments cleanly
+    with 429 admission_queue_full (text=None) while draining queued turns in FIFO order."""
+    orig_admit = desktop_voice._admit
+    monkeypatch.setattr(desktop_voice, "_LIVE_ADMIT_QUEUE_MAXSIZE", 2)
+    first_entered = threading.Event()
+    release_first = threading.Event()
+
+    async def gated_admit(
+        request: Any,
+        session_id: str,
+        request_id: str,
+        text: str,
+        path: str | None,
+        *,
+        check_card: bool = False,
+        capture: Any = None,
+    ) -> dict[str, Any]:
+        if text == "phrase 1":
+            first_entered.set()
+            while not release_first.is_set():
+                await asyncio.sleep(0.01)
+        return await orig_admit(
+            request,
+            session_id,
+            request_id,
+            text,
+            path,
+            check_card=check_card,
+            capture=capture,
+        )
+
+    monkeypatch.setattr(desktop_voice, "_admit", gated_admit)
+
+    async def script(conn: FakeConn) -> None:
+        await conn.ready()
+        await conn.receive_until(lambda item: isinstance(item, bytes))
+        # Segment 1 enters the worker and blocks on the gate.
+        await conn.send(verified(conn.session_id, 1, "phrase 1", episode_id=1))
+        assert await asyncio.to_thread(first_entered.wait, 5.0)
+        # Segments 2 and 3 fill the maxsize=2 queue; segment 4 overflows cleanly.
+        await conn.send(verified(conn.session_id, 2, "phrase 2", episode_id=2))
+        await conn.send(verified(conn.session_id, 3, "phrase 3", episode_id=3))
+        await conn.send(verified(conn.session_id, 4, "phrase 4", episode_id=4))
+        await conn.drain()
+
+    live.hub.scripts.append(script)
+    with live.client.websocket_connect(_url(), headers=AUTH) as ws:
+        assert ws.receive_json()["type"] == "session.ready"
+        ws.send_bytes(audio(0))
+        # Overflow refusal arrives immediately while segment 1 is still gated.
+        overflow = ws.receive_json()
+        assert overflow == {
+            "type": "transcript.refused",
+            "segment_seq": 4,
+            "episode_id": 4,
+            "status": 429,
+            "code": "admission_queue_full",
+            "text": None,
+        }
+        release_first.set()
+        admitted = [ws.receive_json() for _ in range(3)]
+
+    assert [f["type"] for f in admitted] == ["transcript.admitted"] * 3
+    assert [f["text"] for f in admitted] == ["phrase 1", "phrase 2", "phrase 3"]
+    assert [row["text"] for row in live.pool.remote.admissions] == [
+        "phrase 1",
+        "phrase 2",
+        "phrase 3",
+    ]
