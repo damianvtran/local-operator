@@ -150,7 +150,10 @@ DESKTOP_WARM_OBS_TTL_S: float = 10.0
 DESKTOP_WARM_OBS_TIMEOUT_S: float = 0.8
 HEAD_START_CAP_S: float = 0.220
 HEAD_START_MAX_CHARS: int = 60
-REFLEX_OUTER_TIMEOUT_S: float = 2.0
+#: Reflex stage deadline (design §4.8: reflex 1.5 s). The fast lane either
+#: answers within this budget or hands off to the background session; it never
+#: leaves the turn on a spinner.
+REFLEX_OUTER_TIMEOUT_S: float = 1.5
 REFLEX_BENCH_COOLDOWN_S: float = 60.0
 DEDUP_ACTION_WINDOW_MS: int = 5_000
 MAX_LEDGER_CONTEXT_CHARS: int = 1_400

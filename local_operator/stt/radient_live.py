@@ -66,6 +66,17 @@ from local_operator.stt.voice_lock import (
     extract_radient_error_code,
 )
 
+#: ``_on_verified`` verdicts. Verification is advisory (design §4.8): a segment
+#: is admitted with its isolation recorded, or — only on a POSITIVE mismatch
+#: (the enrolled voice was rejected) — refused; only a frame that is not a
+#: transcript at all is ``malformed`` (fail-closed, the stream ends).
+VERDICT_ADMITTED = "admitted"
+VERDICT_REFUSED = "refused"
+VERDICT_MALFORMED = "malformed"
+#: The one voiceprint outcome that is a positive MISMATCH: applied, not
+#: degraded, and the enrolled voice was not among the speakers heard.
+MISMATCH_OUTCOME = "no_target_speech"
+
 __all__ = [
     "AUDIO_HEADER_BYTES",
     "LIVE_TICKET_PATH",
@@ -251,7 +262,13 @@ class LiveStatus:
 
 @dataclass(frozen=True)
 class LiveTranscript:
-    """One ``transcript.verified`` segment: the ONLY executable text."""
+    """One verified segment: the ONLY executable text, with its advisory verdict.
+
+    ``speaker_isolation`` is the verdict that rode with the frame, or ``None``
+    when none did (missing, degraded or unparseable metadata): such a segment is
+    admitted UNVERIFIED (design §4.8: verification is advisory, a timeout or
+    error never blocks the turn) and the daemon records the unverified marker.
+    """
 
     session_id: str
     segment_seq: int
@@ -259,7 +276,7 @@ class LiveTranscript:
     segment_index: int
     dedupe_key: str
     text: str = field(repr=False)
-    speaker_isolation: SpeakerIsolationResult
+    speaker_isolation: SpeakerIsolationResult | None
     forwarded_secs_total: float | None
 
 
@@ -897,9 +914,10 @@ class RadientLiveClient:
                     else:
                         self._transport_only = False
                 elif kind == "transcript.verified":
-                    if not self._on_verified(frame):
-                        # A "verified" frame that does not acknowledge a voiceprint
-                        # match is never surfaced; the stream ends fail-closed.
+                    verdict = self._on_verified(frame)
+                    if verdict == VERDICT_MALFORMED:
+                        # Not a transcript frame at all: never surfaced, the
+                        # stream ends fail-closed.
                         await ws.close(CLOSE_NORMAL)
                         raise _Ended(
                             LiveEnded(
@@ -908,6 +926,8 @@ class RadientLiveClient:
                                 last_settled_seq=self._last_settled_seq,
                             )
                         )
+                    # VERDICT_REFUSED (a positive mismatch) drops just this
+                    # segment; the stream stays up (design §4.8).
                 elif kind in ("session.draining", "session.closed"):
                     self._transport_only = False
                     seq = _int_or_none(frame.get("last_settled_seq"))
@@ -967,18 +987,36 @@ class RadientLiveClient:
         # Audio flows only once the hub has its gate up; queued frames go now.
         self._socket_ready.set()
 
-    def _on_verified(self, frame: dict[str, Any]) -> bool:
-        """Surface one verified segment; ``False`` = contradictory, fail closed."""
+    def _on_verified(self, frame: dict[str, Any]) -> str:
+        """Surface one transcript frame; Voice Lock verification is advisory.
+
+        Design §4.8 (finding §2.3 #8: verification is a speaker filter, not an
+        admission gate). A matching voiceprint rides the segment; degraded,
+        non-voiceprint, missing or unparseable ``speaker_isolation`` metadata
+        rides nothing and the segment is admitted UNVERIFIED (``None``); only a
+        POSITIVE mismatch — applied, not degraded, and the enrolled voice was
+        not heard (``no_target_speech``) — refuses the segment. No verdict ever
+        closes the socket: ``VERDICT_MALFORMED`` is reserved for a frame that is
+        not a transcript at all.
+        """
         isolation = SpeakerIsolationResult.from_mapping(frame.get("speaker_isolation"))
         if (
-            isolation is None
-            or isolation.applied is not True
-            or isolation.degraded is not False
-            or isolation.mode != "voiceprint"
-            or isolation.outcome != "matched"
+            isolation is not None
+            and isolation.mode == "voiceprint"
+            and isolation.applied is True
+            and isolation.degraded is False
+            and isolation.outcome == MISMATCH_OUTCOME
         ):
-            logger.warning("voice lock live: transcript.verified without a voiceprint match")
-            return False
+            logger.warning("voice lock live: voiceprint mismatch; segment refused")
+            return VERDICT_REFUSED
+        if isolation is not None and not (
+            isolation.mode == "voiceprint"
+            and isolation.applied is True
+            and isolation.degraded is False
+            and isolation.outcome == "matched"
+        ):
+            # Anything short of a clean match is recorded as unverified.
+            isolation = None
         dedupe_key = frame.get("dedupe_key")
         text = frame.get("text")
         seq = _int_or_none(frame.get("segment_seq"))
@@ -991,7 +1029,7 @@ class RadientLiveClient:
             or frame.get("session_id") != self._session_id
         ):
             logger.warning("voice lock live: malformed transcript.verified")
-            return False
+            return VERDICT_MALFORMED
         forwarded = _finite_or_none(frame.get("forwarded_secs_total"))
         if forwarded is not None:
             self._conn_forwarded_secs = forwarded
@@ -999,12 +1037,12 @@ class RadientLiveClient:
             self._seen.move_to_end(dedupe_key)
             self.duplicates_dropped += 1
             logger.info("voice lock live: duplicate segment seq=%s dropped", seq)
-            return True
+            return VERDICT_ADMITTED
         self._seen[dedupe_key] = None
         if len(self._seen) > DEDUPE_LRU_SIZE:
             self._seen.popitem(last=False)
         if not text.strip():
-            return True
+            return VERDICT_ADMITTED
         self._emit(
             LiveTranscript(
                 session_id=self._session_id or "",
@@ -1017,7 +1055,7 @@ class RadientLiveClient:
                 forwarded_secs_total=forwarded,
             )
         )
-        return True
+        return VERDICT_ADMITTED
 
     def _settle(self, cost: RadientCost | None) -> None:
         session_id = self._session_id

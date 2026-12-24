@@ -278,28 +278,33 @@ def test_verified_text_is_admitted_as_a_dictated_prompt_and_spend_recorded(live:
     )
 
 
-def test_ambient_verified_segment_is_quiet_without_losing_next_command(live: Any) -> None:
+def test_ambient_wordlist_is_gone_and_its_phrases_are_admitted(live: Any) -> None:
+    """Design §4.8: the ambient wordlist is removed. Phrases it used to drop
+    ("Hey Siri, ...", "[chatter] ...", "thanks for watching") are admitted as
+    spoken, in order, on the same seam as any other verified segment."""
     _computer(live)
     live.pool.remote.is_streaming = True
+    phrases = [
+        "Hey Siri, play music.",
+        "[chatter] (typing) [door closes]",
+        "[cough] [music playing]",
+        "thanks for watching",
+    ]
 
     async def script(conn: FakeConn) -> None:
         await conn.ready()
-        await conn.send(verified(conn.session_id, 1, "Hey Siri, play music."))
-        await conn.send(verified(conn.session_id, 2, "[chatter] (typing) [door closes]"))
-        await conn.send(verified(conn.session_id, 3, "[cough] [music playing]"))
-        await conn.send(verified(conn.session_id, 4, "[chatter] Stop!"))
+        for seq, text in enumerate(phrases, start=1):
+            await conn.send(verified(conn.session_id, seq, text, episode_id=seq))
         await conn.drain()
 
     live.hub.scripts.append(script)
     with live.client.websocket_connect(_url(), headers=AUTH) as ws:
         assert ws.receive_json()["type"] == "session.ready"
-        for _ in range(3):
-            refused = ws.receive_json()
-            assert refused["type"] == "transcript.refused" and refused["status"] == 422
-            assert refused["code"] == "computer_ambient" and "text" not in refused
-        assert ws.receive_json()["text"] == "[chatter] Stop!"
-    [command] = live.pool.remote.admissions
-    assert command["steer"] and command["text"] == "[chatter] Stop!"
+        admitted = [ws.receive_json() for _ in phrases]
+    assert [frame["type"] for frame in admitted] == ["transcript.admitted"] * len(phrases)
+    assert [frame["text"] for frame in admitted] == phrases
+    assert [row["text"] for row in live.pool.remote.admissions] == phrases
+    assert all(row["steer"] for row in live.pool.remote.admissions)
 
 
 def test_reenabled_same_session_refuses_old_live_audio(live: Any) -> None:
@@ -330,6 +335,119 @@ def test_pending_approval_card_refuses_the_segment_and_answers_nothing(live: Any
     assert "yes approve it" not in json.dumps(refused)
     assert live.pool.remote.admissions == []
     assert live.pool.remote.gate_answers == []
+
+
+def test_pending_approval_card_admits_a_spoken_stop(live: Any) -> None:
+    """Design §4.8: stopping must always work. With a card parked, ordinary
+    speech is refused (V13); a bare stop/cancel segment is admitted."""
+    live.pool.remote.pending_gate = SimpleNamespace(kind="approval")
+
+    async def script(conn: FakeConn) -> None:
+        await conn.ready()
+        await conn.receive_until(lambda item: isinstance(item, bytes))
+        await conn.send({"type": "status", "state": "verifying", "episode_id": 1})
+        await conn.send(verified(conn.session_id, 1, "yes approve it", episode_id=1))
+        await conn.send({"type": "status", "state": "verifying", "episode_id": 2})
+        await conn.send(verified(conn.session_id, 2, "stop", episode_id=2))
+        await conn.drain()
+
+    live.hub.scripts.append(script)
+    frames: list[dict[str, Any]] = []
+    with live.client.websocket_connect(_url(), headers=AUTH) as ws:
+        assert ws.receive_json()["type"] == "session.ready"
+        ws.send_bytes(audio(0))
+        while not any(frame["type"] == "transcript.admitted" for frame in frames):
+            frames.append(ws.receive_json())
+    refused = [frame for frame in frames if frame["type"] == "transcript.refused"]
+    admitted = [frame for frame in frames if frame["type"] == "transcript.admitted"]
+    assert len(refused) == 1 and refused[0]["code"] == "approval_pending"
+    assert refused[0]["episode_id"] == 1 and refused[0]["status"] == 409
+    assert len(admitted) == 1 and admitted[0]["text"] == "stop"
+    assert admitted[0]["episode_id"] == 2
+    assert [row["text"] for row in live.pool.remote.admissions] == ["stop"]
+
+
+def test_verify_budget_timeout_yields_visible_outcome_and_late_transcript_admits_unverified(
+    live: Any, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    """Design §4.8: Voice Lock verification gets a hard budget (<= 500 ms) and is
+    advisory. Past the budget the turn yields the visible outcome instead of
+    holding the client in ``verifying``; the transcript that lands later is still
+    admitted, and the degraded verdict that rode with it is recorded as
+    unverified (never awaited, never a spinner)."""
+    monkeypatch.setattr(desktop_voice, "_LIVE_VERIFY_BUDGET_S", 0.05)
+
+    async def script(conn: FakeConn) -> None:
+        await conn.ready()
+        await conn.receive_until(lambda item: isinstance(item, bytes))
+        await conn.send({"type": "status", "state": "speech_detected", "episode_id": 1})
+        await conn.send({"type": "status", "state": "verifying", "episode_id": 1})
+        # The verdict lands well past the verification budget.
+        await asyncio.sleep(0.25)
+        late = verified(conn.session_id, 1, "open notes", episode_id=1)
+        late["speaker_isolation"] = {
+            **late["speaker_isolation"],
+            "applied": False,
+            "degraded": True,
+            "outcome": "degraded_passthrough",
+            "degraded_reason": "verifier_unavailable",
+        }
+        await conn.send(late)
+        await conn.drain()
+
+    live.hub.scripts.append(script)
+    with live.client.websocket_connect(_url(), headers=AUTH) as ws:
+        assert ws.receive_json()["type"] == "session.ready"
+        ws.send_bytes(audio(0))
+        assert ws.receive_json() == {"type": "status", "state": "speech_detected", "episode_id": 1}
+        assert ws.receive_json() == {"type": "status", "state": "verifying", "episode_id": 1}
+        assert ws.receive_json() == {
+            "type": "status",
+            "state": "listening",
+            "episode_id": 1,
+            "reason": "verify_timeout",
+        }
+        admitted = ws.receive_json()
+    assert admitted["type"] == "transcript.admitted"
+    assert admitted["text"] == "open notes"
+    isolation = admitted["speaker_isolation"]
+    assert isolation["applied"] is False and isolation["degraded"] is True
+    assert isolation["outcome"] == "degraded_passthrough"
+    assert isolation["degraded_reason"] == "verifier_unavailable"
+    assert [row["text"] for row in live.pool.remote.admissions] == ["open notes"]
+
+
+def test_admitted_without_a_clean_verdict_is_recorded_unverified(live: Any) -> None:
+    """A segment whose speaker_isolation is not a clean voiceprint match (here an
+    old hub that ignored voiceprint) is admitted — verification is advisory — and
+    the daemon records the unverified marker on the admission."""
+    live.hub.scripts.append(_advisory_verdict_script("open notes"))
+    with live.client.websocket_connect(_url(), headers=AUTH) as ws:
+        assert ws.receive_json()["type"] == "session.ready"
+        ws.send_bytes(audio(0))
+        assert ws.receive_json() == {"type": "status", "state": "verifying", "episode_id": 1}
+        admitted = ws.receive_json()
+    assert admitted["type"] == "transcript.admitted"
+    assert admitted["text"] == "open notes"
+    isolation = admitted["speaker_isolation"]
+    assert isolation["applied"] is False and isolation["degraded"] is True
+    assert isolation["mode"] == "voiceprint"
+    assert isolation["outcome"] == "degraded_passthrough"
+    assert isolation["degraded_reason"] == "verifier_unavailable"
+    assert [row["text"] for row in live.pool.remote.admissions] == ["open notes"]
+
+
+def _advisory_verdict_script(text: str):
+    async def script(conn: FakeConn) -> None:
+        await conn.ready()
+        await conn.receive_until(lambda item: isinstance(item, bytes))
+        await conn.send({"type": "status", "state": "verifying", "episode_id": 1})
+        frame = verified(conn.session_id, 1, text)
+        frame["speaker_isolation"] = {"mode": "first_speaker"}
+        await conn.send(frame)
+        await conn.drain()
+
+    return script
 
 
 # -- fail closed -------------------------------------------------------------------

@@ -20,7 +20,7 @@ The frozen contract, which both repositories build against:
         voice_rate_limited; 402 stt_unavailable (an out-of-credit provider, the
         cascade's own status under this one code); 502 stt_unavailable (every
         rung failed); 422 invalid_voice_request | empty_transcript |
-        voice_lock_filtered | voice_lock_insufficient_audio | computer_ambient
+        voice_lock_filtered | voice_lock_insufficient_audio
     POST /v1/desktop/voice/text        body {session_id, source}
         source {kind: message, message_id} | {kind: gate, request_id}
         200 {text, spoken_chars, truncated, segments, full_text, spoken_source};
@@ -81,8 +81,10 @@ not harmless either: an INTERRUPTIBLE tool's card (``bash``'s approval, and a
 BLOCKING ask under ``LOP_ASK_NONBLOCKING=0``) is cancelled by a steer ("Tool call
 skipped: interrupted by steering."), so a word heard at the card would make it
 vanish. The utterance route therefore refuses with 409 ``approval_pending``
-while the slot session has ANY pending card. A queued ask (the default) parks
-no card, so it never refuses.
+while the slot session has ANY pending card — EXCEPT a bare stop/cancel command
+(design §4.8: stopping must always work; ``_is_stop_command``), which is
+admitted so it can withdraw the card and stop the turn instead of being refused
+by it. A queued ask (the default) parks no card, so it never refuses.
 
 KNOWN RACE, ACCEPTED: the check reads the facade, and the steer is a separate
 owner op. A card that parks between the two (milliseconds; reproduced at 1-4 ms)
@@ -131,13 +133,16 @@ mirrors Hop 1's framing so the bridge forwards frames rather than re-encoding:
           {"type":"session.ready","session_id","live_session_id","sensitivity",
            "heartbeat_interval_ms","max_duration_secs","resumed"}
           {"type":"status","state":listening|speech_detected|verifying|
-           filtered_bystander|insufficient_audio,"episode_id"}   (UI cue, zero words)
+           filtered_bystander|insufficient_audio,"episode_id","reason"?}
+           (UI cue, zero words; ``reason`` rides only the watchdog's visible
+           outcome: ``verify_timeout`` past the 500 ms verification budget,
+           ``turn_timeout`` past the 1.5 s turn watchdog, design §4.8)
           {"type":"transcript.admitted","segment_seq","episode_id","text","path":
            "radient_voice_lock_live","admission":{...MessageAdmission},
-           "speaker_isolation":{...}}
+           "speaker_isolation":{...}}   (unverified when no verdict rode with it)
           {"type":"transcript.refused","segment_seq","episode_id","status","code":
            approval_pending|session_syncing|invalid_voice_request|voice_not_enabled|
-           computer_ambient|admission_failed|admission_timeout|admission_queue_full|...,
+           admission_failed|admission_timeout|admission_queue_full|...,
            "text"?: <refusal, never the words>}
           {"type":"session.reconnecting","reason","close_code","attempt"}  (info)
           {"type":"pong","ts_ms"}
@@ -160,8 +165,9 @@ mirrors Hop 1's framing so the bridge forwards frames rather than re-encoding:
           ``live_transport_unavailable`` eligible for Stage A fallback.
 
 Only ``transcript.verified`` text is ever admitted, and through the SAME seam as
-the utterance route: ``require_slot`` (V3), ``_card_pending`` (V7/V13), and
-``_admit`` (receipt journal + ``admit_receipt_request``'s steer rule) with
+the utterance route: ``require_slot`` (V3), ``_card_pending`` (V7/V13, except a
+bare stop/cancel command), and ``_admit`` (receipt journal +
+``admit_receipt_request``'s steer rule) with
 ``request_id = uuid5(VOICE_LOCK_LIVE_NS, dedupe_key)`` so a re-delivered segment
 replays its receipt instead of being admitted twice. One live stream per
 daemon: a new connection supersedes the old (4409 ``superseded``), so two
@@ -811,188 +817,10 @@ def _computer_session(root: Path, session_id: str) -> bool:
         return False
 
 
-_SOUND_MODIFIERS = frozenset(
-    {
-        "ambient",
-        "background",
-        "distant",
-        "faint",
-        "gentle",
-        "indistinct",
-        "instrumental",
-        "keyboard",
-        "light",
-        "loud",
-        "mic",
-        "microphone",
-        "muffled",
-        "quiet",
-        "soft",
-        "upbeat",
-        "white",
-    }
-)
-_SOUND_NOUNS = frozenset(
-    {
-        "applause",
-        "audio",
-        "barking",
-        "beep",
-        "beeping",
-        "beeps",
-        "breath",
-        "breathing",
-        "buzz",
-        "buzzing",
-        "chatter",
-        "cheering",
-        "chuckle",
-        "chuckling",
-        "clapping",
-        "click",
-        "clicking",
-        "clicks",
-        "cough",
-        "coughing",
-        "coughs",
-        "crosstalk",
-        "crying",
-        "footsteps",
-        "gasp",
-        "gasping",
-        "giggle",
-        "giggling",
-        "groan",
-        "groaning",
-        "hum",
-        "humming",
-        "knock",
-        "knocking",
-        "knocks",
-        "laugh",
-        "laughing",
-        "laughs",
-        "laughter",
-        "mumbling",
-        "music",
-        "noise",
-        "noises",
-        "panting",
-        "pause",
-        "ringing",
-        "rustling",
-        "shuffling",
-        "sigh",
-        "sighing",
-        "sighs",
-        "silence",
-        "siren",
-        "sneeze",
-        "sneezing",
-        "sniff",
-        "sniffing",
-        "sniffle",
-        "sniffles",
-        "sniffling",
-        "snoring",
-        "snort",
-        "snorting",
-        "sounds",
-        "static",
-        "talking",
-        "tapping",
-        "thud",
-        "typing",
-        "voices",
-        "whispering",
-        "whistle",
-        "whistles",
-        "whistling",
-        "yawn",
-        "yawning",
-    }
-)
-_SOUND_EVENT_RE = re.compile(
-    r"^(?:"
-    r"blank[ _]audio|no (?:audio|speech)|muted|inaudible|unintelligible|indistinct"
-    r"|foreign language|speaking (?:in )?(?:a )?foreign language"
-    r"|clears? throat|throat clearing|lip smack(?:ing)?|audio cuts out"
-    r"|(?:[a-z]+ )?music (?:playing|plays|fades|fading|stops|stopping|continues|continuing)"
-    r"|(?:door|window|chair|phone|bell|alarm|dog|car|keyboard|mouse|mic|microphone) "
-    r"(?:opens?|opening|closes?|closing|slams?|slamming|creaks?|creaking|"
-    r"rings?|ringing|beeps?|beeping|barks?|barking|clicks?|clicking|typing|tapping|noise)"
-    r")$"
-)
-
-
-def _is_sound_cue(label: str) -> bool:
-    """True only for unambiguous non-speech audio annotations inside brackets/parens."""
-    from local_operator.stt.cleanup import CUE_LABELS
-
-    normalized = " ".join(label.split()).strip(" .,!?:;-—…♪♫")
-    if not normalized:
-        return True
-    if (
-        normalized in CUE_LABELS
-        or normalized in _SOUND_NOUNS
-        or _SOUND_EVENT_RE.fullmatch(normalized) is not None
-    ):
-        return True
-    words = normalized.split()
-    if len(words) == 2 and words[0] in _SOUND_MODIFIERS and words[1] in _SOUND_NOUNS:
-        return True
-    return (
-        len(words) == 3
-        and words[0] in _SOUND_MODIFIERS
-        and words[1] == "music"
-        and words[2] in {"playing", "fading", "stops", "continues"}
-    )
-
-
-def _ambient_speech(text: str) -> bool:
-    """Reject only unambiguous cues, filler-only takes and obvious side speech.
-
-    No volume, length, wake word or active-turn requirement: even an idle
-    Computer can be answering a follow-up. Never rewrite the original words.
-    """
-
-    def cue(match: re.Match[str]) -> str:
-        # Only whole sound annotations are cues. Keep bare words ("typing"),
-        # unknown labels and any surrounding speech available as replies.
-        label = match[1] if match[1] is not None else match[2]
-        return " " if _is_sound_cue(label) else match[0]
-
-    heard = re.sub(
-        r"\[([^\[\]()]+)\]|\(([^\[\]()]+)\)",
-        cue,
-        text.casefold().replace("’", "'"),
-    )
-    heard = " ".join(heard.split()).strip(" .,!?:;-—…♪♫")
-    if not heard or all(
-        re.fullmatch(r"u+h*m+|u+h+|er+m*|a+h+|h*m{2,}|heh+|(?:ha){2,}", token)
-        for token in re.split(r"[\s.,!?:;—…-]+", heard)
-    ):
-        return True
-    # Match whole asides or an explicit *other* addressee, not the same
-    # words quoted inside a command, a single "yes/no", or a correction.
-    return heard in {
-        "thanks for watching",
-        "thank you for watching",
-        "like and subscribe",
-        "i'll call you back",
-        "i'll call you later",
-        "i'll be right back",
-        "i'm on the phone",
-        "see you later",
-        "background noise",
-        "background chatter",
-    } or bool(
-        re.match(
-            r"(?:(?:hey|ok|okay)[ ,]+(?:siri|alexa|google|mom|dad|honey|babe|guys)\b"
-            r"|(?:siri|alexa|mom|dad|honey|babe), )",
-            heard,
-        )
-    )
+# Design §4.8 (voice pipeline v2): the ambient wordlist (``_SOUND_MODIFIERS``,
+# ``_SOUND_NOUNS``, ``_SOUND_EVENT_RE``, ``_is_sound_cue`` and ``_ambient_speech``)
+# is gone. It dropped plausible utterances on a canned-phrase/filler list; the
+# words are admitted as spoken until a model fork replaces the decision.
 
 
 @dataclass(frozen=True)
@@ -1021,6 +849,26 @@ class _CaptureAuthority:
             # voice_not_enabled authorizes some hosts to restore the slot and
             # resend the SAME audio. A paid take must never cross this boundary.
             raise HTTPException(409, {"code": "voice_capture_stale"})
+
+
+def _unverified_isolation(capture: _CaptureAuthority | None) -> SpeakerIsolationResult:
+    """The recorded outcome when a transcript is admitted without a verdict.
+
+    Design §4.8: Voice Lock verification is advisory. A segment admitted after
+    the verify budget (or carrying no verdict at all) is recorded on the
+    transcript as degraded passthrough with ``degraded_reason="verifier_unavailable"``
+    — the same marker the Stage A fail-open path uses — never as verified.
+    """
+    policy = capture.policy if capture is not None else VoiceLockConfig()
+    return SpeakerIsolationResult(
+        applied=False,
+        mode=policy.mode,
+        outcome=DEGRADED_PASSTHROUGH_OUTCOME,
+        degraded=True,
+        profile_id=policy.profile_id,
+        sensitivity=policy.sensitivity,
+        degraded_reason="verifier_unavailable",
+    )
 
 
 def _live_fallback_stt_only(capture: _CaptureAuthority) -> AudioPath:
@@ -1326,7 +1174,13 @@ async def voice_utterance(
             or not capture.policy.is_voiceprint
         ):
             raise HTTPException(409, {"code": "voice_capture_stale"})
-    if await _card_pending(request, session_id):
+    if await _card_pending(request, session_id) and not (
+        text is not None and _is_stop_command(text)
+    ):
+        # V13 refuses ordinary speech at a parked card before paying for STT; a
+        # spoken stop/cancel command is admitted (design §4.8: stopping must
+        # always work). A recording's words are unknown until transcribed, so the
+        # post-STT check below applies to it.
         raise _refuse(409, "approval_pending", _wv.approval_pending())
 
     speaker_isolation: SpeakerIsolationResult | None = None
@@ -1358,9 +1212,9 @@ async def voice_utterance(
         )
         pending = await _card_pending(request, session_id)
         capture.require_current(root)
-        if pending:
-            raise _refuse(409, "approval_pending", _wv.approval_pending())
         spoken, path, speaker_isolation = transcription
+        if pending and not _is_stop_command(spoken):
+            raise _refuse(409, "approval_pending", _wv.approval_pending())
     else:
         spoken, path = text or "", text_origin
     if (
@@ -1454,6 +1308,30 @@ async def _card_pending(request: Request, session_id: str) -> bool:
         )
         async with session_cm as bridge:
             return _bridge_card_pending(bridge.remote)
+
+
+#: A bare stop/cancel utterance (design §4.8: stopping must always work).
+#: Deliberately narrow: fullmatch only, so a sentence that merely contains
+#: "stop" is still governed by V13. The Phase 2 model fork replaces this.
+_STOP_COMMAND_RE = re.compile(
+    r"^(?:please\s+)?(?:(?:stop|cancel|abort)(?:\s+(?:it|that|this|now|please|thanks|"
+    r"everything|all|the\s+(?:turn|task|run|job)))*|never\s*mind)$"
+)
+
+
+def _is_stop_command(text: str) -> bool:
+    """True when ``text`` is a bare stop/cancel command.
+
+    Design §4.8: stopping must always work. V13 refuses an ordinary utterance
+    while a card is parked, because a steer withdraws an interruptible tool's
+    card ("Tool call skipped: interrupted by steering."); a spoken stop/cancel is
+    the one utterance whose whole purpose is to end the turn, so it is admitted
+    and stops the card instead of being refused by it.
+    """
+    normalized = " ".join(
+        re.sub(r"[.,!?;:\u2014\u2026-]", " ", text.casefold().replace("\u2019", "'")).split()
+    )
+    return bool(_STOP_COMMAND_RE.fullmatch(normalized))
 
 
 async def _streaming(request: Request, session_id: str) -> bool:
@@ -1578,12 +1456,11 @@ async def _admit(
             else pool.session(session_id)
         )
         async with session_cm as bridge:
-            if check_card and _bridge_card_pending(bridge.remote):
+            if check_card and _bridge_card_pending(bridge.remote) and not _is_stop_command(text):
+                # V13 refuses an ordinary utterance while a card is parked, but a
+                # spoken stop/cancel command is always admitted (design §4.8:
+                # stopping must always work) so it can withdraw the card.
                 raise _refuse(409, "approval_pending", _wv.approval_pending())
-            # Filter both transports before even probing worker/steer state.
-            # Ordinary speech pays no marker I/O unless it looks ambient.
-            if _ambient_speech(text) and _computer_session(_config_dir(request), session_id):
-                raise HTTPException(422, {"code": "computer_ambient"})
             streaming = bool(getattr(bridge.remote, "is_streaming", False))
             body = await _with_recorded_or_current_mode(
                 request,
@@ -1686,14 +1563,26 @@ _LIVE_PCM_PRE_SPEECH_MARGIN_BYTES = (
 _LIVE_INSUFFICIENT_AUDIO_MIN_BYTES = (
     _LIVE_PCM_SAMPLE_RATE_HZ * _LIVE_PCM_BYTES_PER_SAMPLE * 160 // 1000
 )  # 160 ms = 5,120 B
-_LIVE_INSUFFICIENT_AUDIO_TIMEOUT_S = 6.0
+#: Speech-end -> transcript deadline (design §4.8: STT 8 s). Bounds the
+#: unfiltered fallback transcription of buffered live PCM so a stalled STT
+#: stage yields the visible ``insufficient_audio`` outcome instead of a spinner.
+_LIVE_INSUFFICIENT_AUDIO_TIMEOUT_S = 8.0
 #: Outer safety cap for one live voice turn admission. Must strictly exceed
 #: ``attach_client.ACK_TIMEOUT_S`` (15 s) plus bind/spool headroom so a busy
 #: owner's ``OwnerAckTimeout`` always reaches ``desktop_sessions.prompt``'s
 #: durable inbox spooling (``_queue_or_refuse``) before this cap cancels it.
 _LIVE_ADMIT_TIMEOUT_S = _OWNER_ACK_TIMEOUT_S + 5.0
 _LIVE_ADMIT_QUEUE_MAXSIZE = 64
-_LIVE_VERIFYING_WATCHDOG_S = 8.0
+#: Voice Lock verification budget (design §4.8: verify <= 500 ms). The verdict
+#: that annotates an utterance must never hold the turn: past this budget the
+#: watchdog hands the client a visible outcome, verification is advisory, and
+#: the transcript is admitted when it arrives (recorded unverified when no
+#: verdict rode with it) instead of waiting for a verdict that may never come.
+_LIVE_VERIFY_BUDGET_S = 0.5
+#: Turn watchdog (design §4.8): a turn held by a slower stage (the
+#: ``insufficient_audio`` fallback transcribing buffered PCM) yields a visible
+#: outcome after this long so no stage can leave the client on a spinner.
+_LIVE_TURN_WATCHDOG_S = 1.5
 _LIVE_MAX_CONCURRENT_FALLBACKS = 4
 _LIVE_FALLBACK_SEGMENT_SEQ_BASE = 1_000_000
 
@@ -1888,25 +1777,41 @@ class _LiveStream:
         return self._episode_gen
 
     def begin_verifying_episode(self, episode_id: int | None) -> int:
-        """Enter verifying for an episode and arm its recovery watchdog."""
+        """Enter verifying for an episode and arm its verification budget.
+
+        Design §4.8: the Voice Lock verdict gets ``_LIVE_VERIFY_BUDGET_S``, not
+        the old 8 s hold. Past the budget the watchdog yields the visible
+        outcome; verification is advisory and the transcript is still admitted
+        whenever it arrives.
+        """
         if not (self._client_state == "speech_detected" and self._active_episode_id == episode_id):
             self._episode_gen += 1
             self._active_episode_id = episode_id
         self._client_state = "verifying"
         self._suppressed_listening = False
         self._suppressed_listening_episode_id = None
-        self.arm_verifying_watchdog(self._episode_gen, episode_id)
+        self.arm_verifying_watchdog(
+            self._episode_gen,
+            episode_id,
+            deadline_s=_LIVE_VERIFY_BUDGET_S,
+            reason="verify_timeout",
+        )
         return self._episode_gen
 
     def begin_fallback_episode(self, episode_id: int | None) -> int:
-        """Hold back ``insufficient_audio`` for fallback STT and arm a fresh watchdog."""
+        """Hold back ``insufficient_audio`` for fallback STT and arm the turn watchdog."""
         if not (self._client_state == "verifying" and self._active_episode_id == episode_id):
             self._episode_gen += 1
             self._active_episode_id = episode_id
             self._client_state = "verifying"
         self._suppressed_listening = False
         self._suppressed_listening_episode_id = None
-        self.arm_verifying_watchdog(self._episode_gen, episode_id)
+        self.arm_verifying_watchdog(
+            self._episode_gen,
+            episode_id,
+            deadline_s=_LIVE_TURN_WATCHDOG_S,
+            reason="turn_timeout",
+        )
         return self._episode_gen
 
     def episode_gen_for_transcript(self, episode_id: int | None) -> int | None:
@@ -1995,17 +1900,30 @@ class _LiveStream:
         self._suppressed_listening_episode_id = None
         self.disarm_verifying_watchdog()
 
-    def arm_verifying_watchdog(self, episode_gen: int, episode_id: int | None) -> None:
-        """Arm (or re-arm) the per-episode watchdog to recover stalled ``verifying``."""
+    def arm_verifying_watchdog(
+        self,
+        episode_gen: int,
+        episode_id: int | None,
+        *,
+        deadline_s: float | None = None,
+        reason: str = "turn_timeout",
+    ) -> None:
+        """Arm (or re-arm) the per-episode watchdog for a held stage.
+
+        ``deadline_s`` is the stage's own budget (the verification budget for
+        ``verifying``, the turn watchdog for a held fallback); ``reason`` rides
+        the visible outcome frame so the pill can tell a timeout from an idle
+        return to ``listening`` (design §4.8: every stage has a deadline).
+        """
         self.disarm_verifying_watchdog()
         if self.closed:
             return
-        timeout_s = _LIVE_VERIFYING_WATCHDOG_S
+        timeout_s = _LIVE_TURN_WATCHDOG_S if deadline_s is None else deadline_s
         if timeout_s <= 0:
             return
         self._verifying_watchdog_gen = episode_gen
         task = asyncio.create_task(
-            self._verifying_watchdog(episode_gen, episode_id, timeout_s),
+            self._verifying_watchdog(episode_gen, episode_id, timeout_s, reason),
             name=f"voice-live-verifying-watchdog-{self.stream_uid}-{episode_gen}",
         )
         self._verifying_watchdog_task = task
@@ -2022,11 +1940,18 @@ class _LiveStream:
             task.cancel()
 
     async def _verifying_watchdog(
-        self, episode_gen: int, episode_id: int | None, timeout_s: float
+        self, episode_gen: int, episode_id: int | None, timeout_s: float, reason: str
     ) -> None:
         try:
             await asyncio.sleep(timeout_s)
-            frame: dict[str, Any] = {"type": "status", "state": "listening"}
+            # The visible outcome: the client returns to ``listening`` carrying
+            # ``reason`` (additive; older clients ignore it) so the pill can
+            # show retry / "didn't catch that" instead of a spinner.
+            frame: dict[str, Any] = {
+                "type": "status",
+                "state": "listening",
+                "reason": reason,
+            }
             if episode_id is not None:
                 frame["episode_id"] = episode_id
             # Re-verify invariants under ``_send_lock`` so a concurrent
@@ -2046,10 +1971,11 @@ class _LiveStream:
                 self._suppressed_listening = False
                 self._suppressed_listening_episode_id = None
                 logger.warning(
-                    "voice live: verifying watchdog fired after %.1fs (episode_id=%s); "
-                    "recovering client to listening",
+                    "voice live: turn watchdog fired after %.2fs (episode_id=%s, reason=%s); "
+                    "returning client to listening with a visible outcome",
                     timeout_s,
                     episode_id,
+                    reason,
                 )
                 with contextlib.suppress(Exception):
                     await self.websocket.send_text(json.dumps(frame))
@@ -2901,11 +2827,7 @@ async def _admit_live(
                 **base,
                 "status": refusal.status_code,
                 "code": code,
-                **(
-                    {}
-                    if code in {"computer_ambient", "voice_capture_stale"}
-                    else {"text": detail.get("text")}
-                ),
+                **({} if code in {"voice_capture_stale"} else {"text": detail.get("text")}),
             }
         )
         if code in {"voice_not_enabled", "voice_capture_stale"}:
@@ -2970,6 +2892,11 @@ async def _admit_live(
     if stream.closed:
         return
     stream.resolve_episode_if_current(episode_gen)
+    isolation = event.speaker_isolation
+    if isolation is None:
+        # Verification is advisory (design §4.8): admitted without a verdict is
+        # recorded unverified, never as voiceprint-verified.
+        isolation = _unverified_isolation(stream.capture)
     await stream.send(
         {
             "type": "transcript.admitted",
@@ -2977,7 +2904,7 @@ async def _admit_live(
             "text": event.text.strip(),
             "path": LIVE_TEXT_ORIGIN,
             "admission": MessageAdmission.model_validate(admission).model_dump(mode="json"),
-            "speaker_isolation": event.speaker_isolation.to_dict(),
+            "speaker_isolation": isolation.to_dict(),
         }
     )
 

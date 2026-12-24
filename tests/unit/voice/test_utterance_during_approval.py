@@ -253,6 +253,32 @@ async def test_an_utterance_at_a_parked_bash_card_is_refused_and_the_card_surviv
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("words", ["stop", "Stop!", "cancel that", "never mind"])
+async def test_a_spoken_stop_at_a_parked_bash_card_is_admitted_and_stops_the_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, words: str
+) -> None:
+    """Design §4.8: stopping must always work. A bare stop/cancel command is
+    admitted past the V13 approval_pending gate; as a steer it withdraws the card
+    and ends the turn — it never answers the card and bash never runs."""
+    async with _parked_bash_card(tmp_path, monkeypatch) as rig:
+        client, handle, session = rig.client, rig.handle, rig.session
+        directory, gate_future = rig.directory, rig.gate_future
+        response = await client.post(
+            "/v1/desktop/voice/utterance",
+            data={"session_id": SESSION, "request_id": str(uuid.uuid4()), "text": words},
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["result"]["admission"]["status"] == "admitted"
+        await _until(lambda: not session.is_streaming)
+        transcript = (directory / "transcript.jsonl").read_text(encoding="utf-8")
+        assert gate_future.done()
+        assert gate_future.cancelled() or gate_future.result() is not True
+        assert "exit code: 0" not in transcript
+        assert _user_rows(directory) == ["[bash:1] list files", words]
+        assert handle._fold.projection.pending is None
+
+
+@pytest.mark.asyncio
 async def test_the_known_race_admits_a_steer_but_never_approves(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
