@@ -1896,8 +1896,8 @@ def test_economic_and_tool_read_constants_exported_across_compaction_surface():
         "STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS": 8.0,
         "STALE_FLUSH_ECONOMIC_LARGE_WINDOW_MAX_BREAKEVEN_TURNS": 10.0,
         "STALE_FLUSH_ECONOMIC_MAX_REWRITE_TOKENS": 32_000,
-        "STALE_TOOL_READ_IMAGES_TRIGGER": 48,
-        "STALE_TOOL_READ_IMAGES_KEEP": 8,
+        "STALE_TOOL_READ_IMAGES_TRIGGER": 12,
+        "STALE_TOOL_READ_IMAGES_KEEP": 2,
     }
     for name, value in expected.items():
         assert getattr(pruning_mod, name) == value
@@ -2008,7 +2008,7 @@ def test_excess_tool_read_images_reclaim_above_trigger_and_protect_below_and_use
         assert any(isinstance(b, ImageContent) for b in survivor.content)
 
     # Regression for mixed desktop-capture + unstamped read-image loops: once
-    # unstamped reads cross STALE_TOOL_READ_IMAGES_TRIGGER (48, keeping 8),
+    # unstamped reads cross STALE_TOOL_READ_IMAGES_TRIGGER (12, keeping 2),
     # their excess images contribute to freed_image_tokens instead of inflating
     # surviving_rewrite_tokens, allowing stale_frames_economic to fire cleanly.
     from local_operator.compaction.pruning import stale_flush_reason
@@ -2016,10 +2016,13 @@ def test_excess_tool_read_images_reclaim_above_trigger_and_protect_below_and_use
     mixed_long_reads = [
         _frame(f"/docs/slide-{i}.png") for i in range(STALE_TOOL_READ_IMAGES_TRIGGER)
     ]
-    mixed_long_caps_below = [_mcp_capture(f"cap-long-{i}", revision_id=f"r-{i}") for i in range(11)]
+    # 10 excess reads (12 - 2) + 39 stale captures (41 - 2) = 49 < 50 stays quiet;
+    # 10 excess reads + 40 stale captures (42 - 2) = 50 >= 50 triggers cleanly.
+    need_caps_for_49 = 50 - expected_reclaim_count + 1
+    mixed_long_caps_below = [
+        _mcp_capture(f"cap-long-{i}", revision_id=f"r-{i}") for i in range(need_caps_for_49)
+    ]
     mixed_long_below = [user_paste, *mixed_long_reads, *mixed_long_caps_below]
-    # 40 excess reads + 9 stale captures = 49 frames: stays quiet on 1M high-discount
-    # (floor 50), while 40 excess reads + 10 stale captures = 50 frames triggers cleanly.
     assert (
         stale_flush_reason(
             mixed_long_below,
@@ -2030,9 +2033,10 @@ def test_excess_tool_read_images_reclaim_above_trigger_and_protect_below_and_use
         )
         is None
     )
-    mixed_long_caps = [_mcp_capture(f"cap-long-{i}", revision_id=f"r-{i}") for i in range(12)]
+    mixed_long_caps = [
+        _mcp_capture(f"cap-long-{i}", revision_id=f"r-{i}") for i in range(need_caps_for_49 + 1)
+    ]
     mixed_long = [user_paste, *mixed_long_reads, *mixed_long_caps]
-    # 40 excess reads (48 - 8) + 10 stale captures (12 - 2) = 50 >= 50 frames.
     assert (
         stale_flush_reason(
             mixed_long,

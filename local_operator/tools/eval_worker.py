@@ -179,12 +179,13 @@ STREAM_CHAR_LIMIT = 1_000_000
 DISPLAY_CHAR_LIMIT = 256_000
 TRUNCATED_MARKER = "\n[…worker output truncated before protocol serialization]"
 
-#: Per-cell ``show_image()`` caps. Four images at 3 MiB raw each encode to
-#: 16 MiB base64; keeping the serialized ``images`` JSON under 16 MiB (with a
-#: 32 KiB margin for secret-scrubbing caption expansion) guarantees the total
-#: response stays comfortably inside the parent's 32 MiB ``_PROTOCOL_FRAME_LIMIT``
-#: even alongside worst-case JSON-escaped stdout/stderr/display payloads.
-IMAGE_MAX_COUNT = 4
+#: Per-cell ``show_image()`` caps. Up to 6 images may be queued per cell (3..6
+#: images without explicit ``max_edge`` auto-tile into a single labeled contact
+#: sheet in parent ``eval.py``). Keeping the serialized ``images`` JSON under
+#: 16 MiB (with a 32 KiB margin for secret-scrubbing caption expansion)
+#: guarantees the total response stays comfortably inside the parent's 32 MiB
+#: ``_PROTOCOL_FRAME_LIMIT`` even alongside worst-case JSON-escaped output.
+IMAGE_MAX_COUNT = 6
 IMAGE_MAX_RAW_BYTES = 3 * 1024 * 1024
 IMAGE_SOURCE_MAX_BYTES = 16 * 1024 * 1024
 IMAGE_CAPTION_CHAR_LIMIT = 512
@@ -194,8 +195,8 @@ IMAGE_IPC_BUDGET_BYTES = 16 * 1024 * 1024 - 32 * 1024
 _IMAGE_SHRINK_MAX_PIXELS = 50_000_000
 #: Matches ``local_operator.tools.eval.EVAL_IMAGE_DEFAULT_EDGE`` so worker-side
 #: downscaling when ``max_edge`` is omitted lands directly at the parent's
-#: 896px default cap without a second resize / JPEG generation in ``eval.py``.
-_IMAGE_SHRINK_DEFAULT_EDGE = 896
+#: 768px default cap without a second resize / JPEG generation in ``eval.py``.
+_IMAGE_SHRINK_DEFAULT_EDGE = 768
 #: Matches ``local_operator.tools.eval.EVAL_IMAGE_TALL_DOC_EDGE`` for tall
 #: portrait document pages (height > width and height >= 1300) when ``max_edge``
 #: is omitted.
@@ -1209,12 +1210,14 @@ def _shrink_image_for_ipc(
     return shrunk
 
 
-def _capture_image_bytes(source: Any) -> bytes:
+def _capture_image_bytes(source: Any, *, target_max_edge: int | None = None) -> bytes:
     """Capture raw image bytes from ``source`` immediately at call time.
 
     Reading files, snapshotting buffers, and encoding PIL/matplotlib objects
     inside ``show_image()`` ensures temporary files deleted or objects mutated
-    before cell exit still deliver intact images to the parent.
+    before cell exit still deliver intact images to the parent. For duck-typed
+    ``PIL.Image.Image`` inputs, pre-shrinks oversized canvases before PNG
+    encoding so high-DPI renders never trip ``IMAGE_SOURCE_MAX_BYTES`` (16 MiB).
     """
     if isinstance(source, (str, os.PathLike)):
         path = os.fspath(source)
@@ -1269,19 +1272,99 @@ def _capture_image_bytes(source: Any) -> bytes:
     # Duck-typed PIL.Image.Image — checked without eagerly importing PIL.
     save = getattr(source, "save", None)
     if callable(save) and hasattr(source, "size"):
+        work = source
+        size = getattr(source, "size", None)
+        if (
+            isinstance(size, tuple)
+            and len(size) == 2
+            and isinstance(size[0], int)
+            and isinstance(size[1], int)
+        ):
+            w, h = size
+            if w <= 0 or h <= 0:
+                raise ValueError(f"show_image: invalid image dimensions {w}x{h}")
+            if w * h > _IMAGE_SHRINK_MAX_PIXELS:
+                raise ValueError(
+                    f"show_image: image pixel count {w * h:,} exceeds limit "
+                    f"{_IMAGE_SHRINK_MAX_PIXELS:,}"
+                )
+            # Keep pre-encode PIL cap at _IMAGE_SHRINK_MAX_EDGE (1568px) rather
+            # than downscaling early to 1024px so tall portrait documents (e.g.
+            # 1654x2339) keep height >= 1300 for parent eval.py's 1280px
+            # tall-doc resize while >16 MiB raw rasters stay under budget.
+            del target_max_edge
+            pre_edge = _IMAGE_SHRINK_MAX_EDGE
+            if max(w, h) > pre_edge:
+                copy_fn = getattr(source, "copy", None)
+                if callable(copy_fn):
+                    copied = copy_fn()
+                    thumb_fn = getattr(copied, "thumbnail", None)
+                    if callable(thumb_fn):
+                        thumb_fn((pre_edge, pre_edge))
+                        work = copied
+        work_save = getattr(work, "save", save)
         buf = io.BytesIO()
         try:
-            save(buf, format="PNG")
+            work_save(buf, format="PNG")
         except (OSError, ValueError):
-            convert = getattr(source, "convert", None)
+            convert = getattr(work, "convert", None)
             if not callable(convert):
                 raise
             buf = io.BytesIO()
             converted: Any = convert("RGB")
             converted.save(buf, format="PNG")
+            work = converted
         raw = buf.getvalue()
         if not raw:
             raise ValueError("show_image: image save() produced empty output")
+        if len(raw) > IMAGE_SOURCE_MAX_BYTES:
+            # Shrink further only if the encoded PNG still exceeds the source cap.
+            for step_edge in (1280, 1024, 768):
+                cur_size = getattr(work, "size", None)
+                copy_fn = getattr(work, "copy", None)
+                if (
+                    isinstance(cur_size, tuple)
+                    and len(cur_size) == 2
+                    and isinstance(cur_size[0], int)
+                    and isinstance(cur_size[1], int)
+                    and max(cur_size[0], cur_size[1]) > step_edge
+                    and callable(copy_fn)
+                ):
+                    shrunk_img: Any = copy_fn()
+                    thumb_fn = getattr(shrunk_img, "thumbnail", None)
+                    if callable(thumb_fn):
+                        thumb_fn((step_edge, step_edge))
+                        sbuf = io.BytesIO()
+                        try:
+                            shrunk_img.save(sbuf, format="PNG")
+                            sraw = sbuf.getvalue()
+                            if sraw:
+                                raw = sraw
+                                work = shrunk_img
+                        except (OSError, ValueError):
+                            pass
+                if len(raw) <= IMAGE_SOURCE_MAX_BYTES:
+                    break
+        if len(raw) > IMAGE_SOURCE_MAX_BYTES:
+            mode = str(getattr(work, "mode", "") or "")
+            info = getattr(work, "info", None)
+            has_alpha = mode in ("RGBA", "LA", "PA", "RGBa") or (
+                mode == "P" and isinstance(info, dict) and "transparency" in info
+            )
+            if not has_alpha:
+                jpeg_work: Any = work
+                if mode not in ("L", "RGB"):
+                    convert = getattr(work, "convert", None)
+                    if callable(convert):
+                        jpeg_work = convert("RGB")
+                jbuf = io.BytesIO()
+                try:
+                    jpeg_work.save(jbuf, format="JPEG", quality=88, optimize=True)
+                    jraw = jbuf.getvalue()
+                    if jraw:
+                        raw = jraw
+                except (OSError, ValueError):
+                    pass
         if len(raw) > IMAGE_SOURCE_MAX_BYTES:
             raise ValueError(
                 f"show_image: encoded image too large ({len(raw):,} bytes; "
@@ -1354,7 +1437,7 @@ def _make_show_image(
                 "in a follow-up call."
             )
 
-        raw = _capture_image_bytes(source)
+        raw = _capture_image_bytes(source, target_max_edge=max_edge)
         # Keep effective_max_edge as the caller's explicit max_edge (None unless
         # specified) so parent eval.py applies its tall-portrait 1280px default
         # (EVAL_IMAGE_TALL_DOC_EDGE) when default_image_max_edge=1024; pass
@@ -2748,8 +2831,10 @@ class _LazySecrets:
 # zero unguarded POSIX module attributes).
 
 _READONLY_ROOT_ENV = "LOCAL_OPERATOR_EVAL_READONLY_ROOT"
+_READONLY_RT_DIR_ENV = "LOCAL_OPERATOR_EVAL_READONLY_RT_DIR"
 _KERNEL_SANDBOX_ENV = "LOCAL_OPERATOR_EVAL_KERNEL_SANDBOX"
 _READONLY_SANDBOX_MODE: str | None = None
+_READONLY_RUNTIME_DIR: pathlib.Path | None = None
 
 # Linux Landlock LSM syscall numbers verified against torvalds/linux
 # (arch/x86/entry/syscalls/syscall_64.tbl & include/uapi/asm-generic/unistd.h):
@@ -2812,7 +2897,9 @@ class _LandlockPathBeneathAttr(ctypes.Structure):
     ]
 
 
-def _apply_linux_landlock(ro_root: pathlib.Path) -> bool:
+def _apply_linux_landlock(
+    ro_root: pathlib.Path, extra_write_roots: Sequence[pathlib.Path] = ()
+) -> bool:
     """Confine this Linux worker's writes strictly to ``ro_root`` via Landlock LSM.
 
     Returns ``True`` iff kernel Landlock enforcement succeeded; otherwise
@@ -2892,9 +2979,16 @@ def _apply_linux_landlock(ro_root: pathlib.Path) -> bool:
         # Rule A: read + execute everywhere under /.
         if not _add_path_rule("/", _LL_FS_READ_EXEC & handled_fs, required=True):
             return False
-        # Rule B: full read/write/create/remove inside ro_root.
+        # Rule B: full read/write/create/remove inside ro_root (and any short
+        # runtime directory allocated for XDG_RUNTIME_DIR Unix sockets).
         if not _add_path_rule(str(ro_root), handled_fs, required=True):
             return False
+        all_extra_roots: list[pathlib.Path] = list(extra_write_roots)
+        if _READONLY_RUNTIME_DIR is not None and _READONLY_RUNTIME_DIR not in all_extra_roots:
+            all_extra_roots.append(_READONLY_RUNTIME_DIR)
+        for extra_root in all_extra_roots:
+            if not _add_path_rule(str(extra_root), handled_fs, required=True):
+                return False
         # Rule C: /dev/null is a character device, not a directory; passing
         # directory flags returns EINVAL. Grant file-only read/write/truncate.
         dev_flags = (_LL_FS_DEV_FILE_RW | (_LL_FS_TRUNCATE if abi >= 3 else 0)) & handled_fs
@@ -3409,9 +3503,19 @@ def _decode_sqlite_file_uri(db_str: str) -> tuple[str, list[str]] | None:
 class _RoPathConfinement:
     """Shared path-resolution and RO_SCRATCH_DIR containment helpers."""
 
-    def __init__(self, ro_root: pathlib.Path) -> None:
+    def __init__(
+        self,
+        ro_root: pathlib.Path,
+        extra_write_roots: Sequence[pathlib.Path] = (),
+    ) -> None:
         self.ro_root_real = os.path.realpath(str(ro_root))
         self.ro_root_prefix = self.ro_root_real.rstrip(os.sep) + os.sep
+        extra_pairs: list[tuple[str, str]] = []
+        for extra in extra_write_roots:
+            real_extra = os.path.realpath(str(extra))
+            if real_extra != self.ro_root_real:
+                extra_pairs.append((real_extra, real_extra.rstrip(os.sep) + os.sep))
+        self._extra_write_roots: tuple[tuple[str, str], ...] = tuple(extra_pairs)
         self.devnull_real = os.path.realpath(os.devnull)
 
     @staticmethod
@@ -3489,7 +3593,12 @@ class _RoPathConfinement:
             return True
         if allow_root_itself and resolved == self.ro_root_real:
             return True
-        return resolved.startswith(self.ro_root_prefix)
+        if resolved.startswith(self.ro_root_prefix):
+            return True
+        for extra_real, extra_prefix in self._extra_write_roots:
+            if (allow_root_itself and resolved == extra_real) or resolved.startswith(extra_prefix):
+                return True
+        return False
 
     def check_sqlite_target(self, raw_db: Any, *, uri: bool | None) -> str:
         """Validate a SQLite database target; returns ``'confined_rw'`` or ``'outside_ro'``.
@@ -3565,10 +3674,13 @@ def _extract_safe_boot_lib_path(confinement: _RoPathConfinement, raw_value: str)
 
 
 def _make_readonly_audit_hook(
-    ro_root: pathlib.Path, *, kernel_enforced: bool
+    ro_root: pathlib.Path,
+    *,
+    kernel_enforced: bool,
+    extra_write_roots: Sequence[pathlib.Path] = (),
 ) -> Callable[[str, tuple[Any, ...]], None]:
     """Build the Layer 3 PEP 578 audit hook confining writes to ``ro_root``."""
-    confinement = _RoPathConfinement(ro_root)
+    confinement = _RoPathConfinement(ro_root, extra_write_roots=extra_write_roots)
     ro_root_real = confinement.ro_root_real
     _deny = confinement.deny
     _resolve_target = confinement.resolve_target
@@ -4049,6 +4161,57 @@ def _make_readonly_audit_hook(
                 elif arg == "--ext-diff":
                     _deny("read-only eval: git --ext-diff is not permitted without kernel sandbox")
         if sub in _RO_GIT_PURE_READ_SUBCOMMANDS:
+            return
+        if sub == "ls-remote":
+            # Read-only remote ref listing is allowed ONLY when kernel write
+            # confinement is active and every option before `--` is on a strict
+            # allowlist of pure read-only flags (blocking `--upload-pack`,
+            # `--exec`, `-u`, Git's abbreviated long options such as
+            # `--upload-p=`, `--exe=`, `--u=`, and any unrecognized `-*` option).
+            if not kernel_enforced:
+                _deny("read-only eval: git ls-remote requires kernel sandbox enforcement")
+            ls_remote_safe_flags = {
+                "-h",
+                "--heads",
+                "-b",
+                "--branches",
+                "-t",
+                "--tags",
+                "--refs",
+                "-q",
+                "--quiet",
+                "--exit-code",
+                "--get-url",
+                "--symref",
+            }
+            arg_idx = 0
+            while arg_idx < len(rest):
+                arg = rest[arg_idx]
+                if arg == "--":
+                    break
+                if arg == "--sort":
+                    if arg_idx + 1 >= len(rest):
+                        _deny("read-only eval: git ls-remote --sort requires a sort key", arg)
+                    sort_key = rest[arg_idx + 1]
+                    if sort_key.startswith("--"):
+                        _deny(
+                            "read-only eval: disallowed git ls-remote --sort value",
+                            sort_key,
+                        )
+                    arg_idx += 2
+                    continue
+                if arg.startswith("--sort="):
+                    arg_idx += 1
+                    continue
+                if arg in ls_remote_safe_flags:
+                    arg_idx += 1
+                    continue
+                if arg.startswith("-"):
+                    _deny(
+                        "read-only eval: disallowed git ls-remote option",
+                        arg,
+                    )
+                arg_idx += 1
             return
         if sub == "branch":
             forbidden = {
@@ -5232,7 +5395,10 @@ def _make_readonly_audit_hook(
     return _audit_hook
 
 
-def _install_readonly_python_wrappers(ro_root: pathlib.Path) -> None:
+def _install_readonly_python_wrappers(
+    ro_root: pathlib.Path,
+    extra_write_roots: Sequence[pathlib.Path] = (),
+) -> None:
     """Wrap Python stdlib surfaces whose PEP 578 audit events omit critical args.
 
     Installed ONLY when ``kernel_enforced=False`` (``audithook_only`` fallback):
@@ -5242,7 +5408,7 @@ def _install_readonly_python_wrappers(ro_root: pathlib.Path) -> None:
       and ``ATTACH DATABASE`` runs inside libsqlite3 without re-firing
       ``sqlite3.connect``.
     """
-    confinement = _RoPathConfinement(ro_root)
+    confinement = _RoPathConfinement(ro_root, extra_write_roots=extra_write_roots)
     ro_root_real = confinement.ro_root_real
     posix_mod = sys.modules.get("posix")
     nt_mod = sys.modules.get("nt")
@@ -5474,11 +5640,22 @@ def _install_readonly_python_wrappers(ro_root: pathlib.Path) -> None:
         setattr(_sqlite_c_mod, "Connection", _ReadOnlyGuardedConnection)
 
 
-def _install_readonly_audit_hook(ro_root: pathlib.Path, *, kernel_enforced: bool) -> None:
+def _install_readonly_audit_hook(
+    ro_root: pathlib.Path,
+    *,
+    kernel_enforced: bool,
+    extra_write_roots: Sequence[pathlib.Path] = (),
+) -> None:
     """Install the Layer 3 PEP 578 audit hook unconditionally for read-only workers."""
     if not kernel_enforced:
-        _install_readonly_python_wrappers(ro_root)
-    sys.addaudithook(_make_readonly_audit_hook(ro_root, kernel_enforced=kernel_enforced))
+        _install_readonly_python_wrappers(ro_root, extra_write_roots=extra_write_roots)
+    sys.addaudithook(
+        _make_readonly_audit_hook(
+            ro_root,
+            kernel_enforced=kernel_enforced,
+            extra_write_roots=extra_write_roots,
+        )
+    )
 
 
 def _configure_readonly_sandbox() -> pathlib.Path | None:
@@ -5488,13 +5665,22 @@ def _configure_readonly_sandbox() -> pathlib.Path | None:
     or tampers with them, applies Linux Landlock LSM when available, and always
     installs the PEP 578 audit hook right before the main stdin request loop.
     """
-    global _READONLY_SANDBOX_MODE
+    global _READONLY_SANDBOX_MODE, _READONLY_RUNTIME_DIR
     ro_root_raw = os.environ.pop(_READONLY_ROOT_ENV, None)
+    ro_rt_raw = os.environ.pop(_READONLY_RT_DIR_ENV, None)
     kernel_sandbox_env = os.environ.pop(_KERNEL_SANDBOX_ENV, "")
     if not ro_root_raw:
         _READONLY_SANDBOX_MODE = None
+        _READONLY_RUNTIME_DIR = None
         return None
     ro_root = pathlib.Path(ro_root_raw).expanduser().resolve()
+    extra_write_roots: tuple[pathlib.Path, ...] = ()
+    if ro_rt_raw:
+        rt_resolved = pathlib.Path(ro_rt_raw).expanduser().resolve()
+        _READONLY_RUNTIME_DIR = rt_resolved
+        extra_write_roots = (rt_resolved,)
+    else:
+        _READONLY_RUNTIME_DIR = None
     landlock_active = _apply_linux_landlock(ro_root)
     kernel_enforced = bool(landlock_active or kernel_sandbox_env == "seatbelt")
     if landlock_active:
@@ -5507,7 +5693,7 @@ def _configure_readonly_sandbox() -> pathlib.Path | None:
     # keep validated absolute paths outside RO_SCRATCH_DIR (stripping empty
     # cwd-searching segments) and drop any relative or RO_SCRATCH_DIR value so
     # it is never snapshotted or inherited by child processes.
-    boot_confinement = _RoPathConfinement(ro_root)
+    boot_confinement = _RoPathConfinement(ro_root, extra_write_roots=extra_write_roots)
     for key, val in list(os.environ.items()):
         if key.upper() in _RO_BOOT_SNAPSHOTTED_LIB_PATH_ENV_KEYS and val:
             safe_val = _extract_safe_boot_lib_path(boot_confinement, val)
@@ -5528,7 +5714,11 @@ def _configure_readonly_sandbox() -> pathlib.Path | None:
                 or ku in _RO_TOOL_OPTION_ENV_KEYS
             ):
                 os.environ.pop(key, None)
-    _install_readonly_audit_hook(ro_root, kernel_enforced=kernel_enforced)
+    _install_readonly_audit_hook(
+        ro_root,
+        kernel_enforced=kernel_enforced,
+        extra_write_roots=extra_write_roots,
+    )
     return ro_root
 
 
@@ -5536,7 +5726,6 @@ _RO_RASTER_EXTS: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".webp", "
 _RO_OFFICE_EXTS: frozenset[str] = frozenset(
     {".pptx", ".ppt", ".odp", ".docx", ".doc", ".odt", ".xlsx", ".xls", ".ods"}
 )
-_RO_PAGE_INDEX_RE = re.compile(r"(\d+)$")
 
 
 def _make_ro_render_pages(ro_root: pathlib.Path) -> Callable[..., list[pathlib.Path]]:
@@ -5620,34 +5809,61 @@ def _make_ro_render_pages(ro_root: pathlib.Path) -> Callable[..., list[pathlib.P
             lo_cache = ro_root / "cache"
             lo_data = ro_root / "data"
             lo_tmp = ro_root / "tmp"
-            for d in (lo_home, lo_profile, lo_config, lo_cache, lo_data, lo_tmp):
+            lo_rt = (
+                _READONLY_RUNTIME_DIR
+                if (_READONLY_RUNTIME_DIR is not None and _READONLY_RUNTIME_DIR.is_dir())
+                else (ro_root / "rt")
+            )
+            for d in (lo_home, lo_profile, lo_config, lo_cache, lo_data, lo_tmp, lo_rt):
                 d.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(lo_rt, 0o700)
+            except OSError:
+                pass
             copied_src = out_dir / src.name
             shutil.copy2(src, copied_src)
             lo_env = dict(os.environ)
+            # Strip GUI/D-Bus vars so GLib/GTK/dconf inside LibreOffice never
+            # attempts to reach /run/user/<uid>/dconf/user or X11 under Landlock.
+            for _strip_key in (
+                "DISPLAY",
+                "WAYLAND_DISPLAY",
+                "XAUTHORITY",
+                "DBUS_SESSION_BUS_ADDRESS",
+            ):
+                lo_env.pop(_strip_key, None)
             lo_env.update(
                 {
                     "HOME": str(lo_home),
                     "XDG_CONFIG_HOME": str(lo_config),
                     "XDG_CACHE_HOME": str(lo_cache),
                     "XDG_DATA_HOME": str(lo_data),
+                    "XDG_RUNTIME_DIR": str(lo_rt),
                     "TMPDIR": str(lo_tmp),
+                    "TMP": str(lo_tmp),
+                    "TEMP": str(lo_tmp),
+                    "GSETTINGS_BACKEND": "memory",
+                    "OOO_DISABLE_RECOVERY": "1",
+                    "LIBREOFFICE_NO_SPLASH": "1",
                     "SAL_USE_VCLPLUGIN": "svp",
                 }
             )
+            lo_args = [
+                "--headless",
+                "--nologo",
+                "--nodefault",
+                "--nofirststartwizard",
+                "--norestore",
+                "--nolockcheck",
+                f"-env:UserInstallation={lo_profile.as_uri()}",
+                "--convert-to",
+                "pdf",
+                "--outdir",
+                str(out_dir),
+                str(copied_src),
+            ]
             proc = subprocess.run(
-                [
-                    soffice_bin,
-                    "--headless",
-                    "--norestore",
-                    "--nofirststartwizard",
-                    f"-env:UserInstallation={lo_profile.as_uri()}",
-                    "--convert-to",
-                    "pdf",
-                    "--outdir",
-                    str(out_dir),
-                    str(copied_src),
-                ],
+                [soffice_bin, *lo_args],
                 env=lo_env,
                 capture_output=True,
                 text=True,
@@ -5660,6 +5876,37 @@ def _make_ro_render_pages(ro_root: pathlib.Path) -> Callable[..., list[pathlib.P
                 if expected_pdf.is_file() and expected_pdf.stat().st_size > 0
                 else sorted(p for p in out_dir.glob("*.pdf") if p.stat().st_size > 0)
             )
+            if proc.returncode != 0 or not pdfs:
+                # Direct soffice.bin fallback bypasses the oosplash wrapper if a
+                # distro launcher touches hardcoded paths outside RO_SCRATCH_DIR.
+                soffice_real = pathlib.Path(os.path.realpath(soffice_bin))
+                fallback_candidates = [
+                    soffice_real.parent / "soffice.bin",
+                    pathlib.Path("/usr/lib/libreoffice/program/soffice.bin"),
+                ]
+                fallback_bin: pathlib.Path | None = None
+                for cand in fallback_candidates:
+                    if (
+                        cand.is_file()
+                        and os.access(cand, os.X_OK)
+                        and pathlib.Path(os.path.realpath(str(cand))) != soffice_real
+                    ):
+                        fallback_bin = cand
+                        break
+                if fallback_bin is not None:
+                    proc = subprocess.run(
+                        [str(fallback_bin), *lo_args],
+                        env=lo_env,
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                        check=False,
+                    )
+                    pdfs = (
+                        [expected_pdf]
+                        if expected_pdf.is_file() and expected_pdf.stat().st_size > 0
+                        else sorted(p for p in out_dir.glob("*.pdf") if p.stat().st_size > 0)
+                    )
             if proc.returncode != 0 or not pdfs:
                 detail = (proc.stderr or proc.stdout or "").strip()[:400]
                 raise RuntimeError(

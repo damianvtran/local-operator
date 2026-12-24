@@ -329,7 +329,7 @@ print("SQLITE_OK")
         img_blocks = [b for b in res4.content if isinstance(b, ImageContent)]
         assert len(img_blocks) == 1
         with Image.open(io.BytesIO(base64.b64decode(img_blocks[0].data))) as wire_im:
-            assert max(wire_im.size) == eval_tool.EVAL_IMAGE_DEFAULT_EDGE == 896
+            assert max(wire_im.size) == eval_tool.EVAL_IMAGE_DEFAULT_EDGE == 768
 
         # 5. Allowed read-only subprocesses pass; mutating/shell ones fail with PermissionError.
         subproc_code = f"""
@@ -794,12 +794,12 @@ print("PY310_AUDITHOOK_OK")
 async def test_21b_output_limits_and_per_tool_image_default_edge(
     tmp_path: Path, _cleanup_ro_kernels: Any
 ) -> None:
-    assert builtin.EVAL_OUTPUT_LIMIT_CHARS == 10 * 1024
+    assert builtin.EVAL_OUTPUT_LIMIT_CHARS == 4 * 1024
     assert builtin.EVAL_ERROR_OUTPUT_LIMIT_CHARS == 6 * 1024
     assert builtin.TOOL_OUTPUT_LIMIT_CHARS == 8 * 1024
     assert builtin.BASH_OUTPUT_LIMIT_CHARS == builtin.EXEC_OUTPUT_LIMIT_CHARS == 4 * 1024
-    assert eval_tool.EVAL_IMAGE_DEFAULT_EDGE == 896
-    assert eval_tool.EVAL_IMAGE_BATCH_DEFAULT_EDGE == 768
+    assert eval_tool.EVAL_IMAGE_DEFAULT_EDGE == 768
+    assert eval_tool.EVAL_IMAGE_BATCH_DEFAULT_EDGE == 640
     assert eval_tool.EVAL_IMAGE_TALL_DOC_EDGE == 1280
     assert IMAGE_INGEST_MAX_EDGE == 1024
 

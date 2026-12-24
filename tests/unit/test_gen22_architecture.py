@@ -452,7 +452,7 @@ async def test_mcp_manager_call_tool_appends_schema_hint_and_respects_machine_re
 
 @pytest.mark.asyncio
 async def test_loop_mcp_schema_error_and_autonomous_gui_streak_nudges() -> None:
-    assert MCP_SCHEMA_ERROR_NUDGE_THRESHOLD == 3
+    assert MCP_SCHEMA_ERROR_NUDGE_THRESHOLD == 1
     assert AUTONOMOUS_GUI_STREAK_NUDGE_STEPS == 20
     assert AUTONOMOUS_GUI_EARLY_CHECKPOINT_STEP == 25
     assert AUTONOMOUS_GUI_EARLY_MIN_STEPS == 20
@@ -594,13 +594,13 @@ def test_kickoff_prompt_gen22_generalizable_rules(tmp_path: Path) -> None:
     # Zero benchmark/app-specific identifiers.
     for forbidden in ("osworld", "trippza", "nippets", "overleaf", "wandb", "todo"):
         assert forbidden not in lowered
-    # Key generalizable Gen 23 kickoff guidance present.
-    assert "Right-tool choice & parallel batching" in prompt
-    assert 'hotkey (keys list e.g. ["ctrl","s"])' in prompt
-    assert "Multi-source sweep & async re-check" in prompt
-    assert "character-for-character" in prompt
-    assert "scrub only the repo/staging copy" in prompt
-    assert "never extrapolate from first and last page only" in prompt
+    # Key generalizable Gen 24 lean kickoff guidance present.
+    assert "Programmatic first & batching" in prompt
+    assert 'hotkey (keys=["ctrl","s"])' in prompt
+    assert "Sources, structure & visuals" in prompt
+    assert "verify codes/IDs via zoom crop" in prompt
+    assert "Scrub secrets only in repo copies" in prompt
+    assert "contact sheet" in prompt
     assert "Runtime env:" in prompt
 
 
@@ -1495,30 +1495,31 @@ def test_pruning_dimension_aware_image_tokens_and_32k_rewrite_cap() -> None:
 
 @pytest.mark.asyncio
 async def test_eval_output_caps_and_smart_single_vs_batch_image_scaling(tmp_path: Path) -> None:
-    assert builtin.EVAL_OUTPUT_LIMIT_CHARS == 10 * 1024
+    assert builtin.EVAL_OUTPUT_LIMIT_CHARS == 4 * 1024
     assert builtin.EVAL_ERROR_OUTPUT_LIMIT_CHARS == 6 * 1024
     assert builtin.TOOL_OUTPUT_LIMIT_CHARS == 8 * 1024
     assert builtin.READ_OUTPUT_LIMIT_CHARS == 8 * 1024
     assert builtin.READ_RANGE_OUTPUT_LIMIT_CHARS == 16 * 1024
-    assert eval_tool.EVAL_IMAGE_DEFAULT_EDGE == 896
-    assert eval_tool.EVAL_IMAGE_BATCH_DEFAULT_EDGE == 768
+    assert eval_tool.EVAL_IMAGE_DEFAULT_EDGE == 768
+    assert eval_tool.EVAL_IMAGE_BATCH_DEFAULT_EDGE == 640
     assert eval_tool.EVAL_IMAGE_TALL_DOC_EDGE == 1280
+    assert eval_tool.EVAL_IMAGE_TALL_DOC_BATCH_EDGE == 896
 
-    # 1. Ok eval output of 5 KiB stays inline (<= 10 KiB), 11 KiB spills at 10 KiB;
+    # 1. Ok eval output of 3 KiB stays inline (<= 4 KiB), 5 KiB spills at 4 KiB;
     #    error traceback of 5 KiB stays inline (<= 6 KiB)!
     ctx = ToolContext(cwd=str(tmp_path), session_id="gen22-eval-caps")
     try:
+        ok_3k = await eval_tool.execute_eval(
+            "tc-ok-3k", {"code": "print('A' * 3000)"}, None, None, ctx
+        )
+        assert ok_3k.is_error is False
+        assert "spill://" not in ok_3k.text
+
         ok_5k = await eval_tool.execute_eval(
             "tc-ok-5k", {"code": "print('A' * 5200)"}, None, None, ctx
         )
         assert ok_5k.is_error is False
-        assert "spill://" not in ok_5k.text
-
-        ok_11k = await eval_tool.execute_eval(
-            "tc-ok-11k", {"code": "print('A' * 11200)"}, None, None, ctx
-        )
-        assert ok_11k.is_error is False
-        assert "spill://" in ok_11k.text
+        assert "spill://" in ok_5k.text
 
         err_res = await eval_tool.execute_eval(
             "tc-err-5k",
@@ -1537,14 +1538,14 @@ async def test_eval_output_caps_and_smart_single_vs_batch_image_scaling(tmp_path
     slide_b64 = base64.b64encode(_make_photo_bytes(1920, 1080)).decode("ascii")
     tall_b64 = base64.b64encode(_make_photo_bytes(1034, 1462)).decode("ascii")
 
-    # Single landscape -> 896px.
+    # Single landscape -> 768px.
     single_blk, _ = eval_tool._process_eval_images(
         [{"data_b64": slide_b64, "caption": "single"}],
         context=None,
         tool_call_id="tc-s1",
     )
     with Image.open(io.BytesIO(base64.b64decode(single_blk[0].data))) as im:
-        assert max(im.size) == 896
+        assert max(im.size) == 768
 
     # Single tall portrait doc -> 1280px.
     single_tall, _ = eval_tool._process_eval_images(
@@ -1555,7 +1556,8 @@ async def test_eval_output_caps_and_smart_single_vs_batch_image_scaling(tmp_path
     with Image.open(io.BytesIO(base64.b64decode(single_tall[0].data))) as im:
         assert max(im.size) == 1280
 
-    # Multi-image batch (>=2) -> landscape 768px, tall portrait 1024px, explicit 1280 preserved!
+    # Multi-image batch (>=2 with explicit zoom present): landscape 640px,
+    # tall portrait 896px, explicit 1280 preserved!
     batch_blks, _ = eval_tool._process_eval_images(
         [
             {"data_b64": slide_b64, "caption": "slide"},
@@ -1569,7 +1571,7 @@ async def test_eval_output_caps_and_smart_single_vs_batch_image_scaling(tmp_path
     for blk in batch_blks:
         with Image.open(io.BytesIO(base64.b64decode(blk.data))) as im:
             batch_dims.append(max(im.size))
-    assert batch_dims == [768, 1024, 1280]
+    assert batch_dims == [640, 896, 1280]
 
     # H2 tool-level default_max_edge=1280 overrides batch downscaling cleanly!
     h2_blks, _ = eval_tool._process_eval_images(

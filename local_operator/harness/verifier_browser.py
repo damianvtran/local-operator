@@ -34,7 +34,7 @@ import re
 import subprocess
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -62,6 +62,14 @@ DEFAULT_CDP_DOM_TIMEOUT_S = 4.0
 DEFAULT_CDP_SCREENSHOT_TIMEOUT_S = 2.5
 #: Upper bound on formatted DOM text summary returned to the verifier.
 MAX_BROWSER_TEXT_CHARS = 14_000
+#: Maximum non-blank tabs snapshotted concurrently in ``target="all"`` mode.
+MAX_MULTI_TAB_SNAPSHOTS = 4
+#: Maximum formatted characters per tab in ``target="all"`` multi-tab mode.
+MULTI_TAB_PER_TAB_TEXT_CHARS = 1_500
+#: Overall wall timeout for ``target="all"`` multi-tab batch snapshots.
+DEFAULT_MULTI_TAB_TIMEOUT_S = 5.0
+#: Maximum tab PNG screenshots pre-captured into ``RO_SCRATCH_DIR`` for visual audit.
+MAX_PRECATURED_BROWSER_SCREENSHOTS = 2
 #: Upper bound on CDP WebSocket frame size (handles crisp desktop PNGs safely).
 MAX_CDP_WS_FRAME_BYTES = 25 * 1024 * 1024
 
@@ -497,9 +505,18 @@ _READ_ONLY_DOM_SNAPSHOT_JS = r"""
     bodyText = bodyText.slice(0, MAX_TEXT) + "\n[...DOM text truncated...]";
   }
 
+  let timezone = "";
+  let tzOffsetMinutes = null;
+  try {
+    timezone = String(Intl.DateTimeFormat().resolvedOptions().timeZone || "");
+    tzOffsetMinutes = -new Date().getTimezoneOffset();
+  } catch (_e) {}
+
   return {
     title: clean(document.title || "", 300),
     url: String(window.location && window.location.href ? window.location.href : ""),
+    timezone,
+    tzOffsetMinutes,
     headings,
     forms,
     tables,
@@ -529,6 +546,7 @@ class BrowserInspectResult:
     tabs: tuple[CdpTabInfo, ...] = ()
     error: str | None = None
     not_dispatched: bool = False
+    snapshot_data: dict[str, Any] | None = None
 
     @property
     def ok(self) -> bool:
@@ -881,11 +899,112 @@ async def _cdp_request(ws: Any, msg_id: int, method: str, params: dict[str, Any]
             return payload
 
 
+def _format_utc_offset(tz_offset_minutes: Any) -> str:
+    """Format minutes-east-of-UTC (e.g. ``-420``) as ``UTC-07:00``."""
+    if isinstance(tz_offset_minutes, bool) or not isinstance(tz_offset_minutes, (int, float)):
+        return ""
+    total_min = int(round(float(tz_offset_minutes)))
+    sign = "+" if total_min >= 0 else "-"
+    abs_min = abs(total_min)
+    hours, mins = divmod(abs_min, 60)
+    return f"UTC{sign}{hours:02d}:{mins:02d}"
+
+
+def _format_browser_timezone_line(snapshot: Mapping[str, Any]) -> str:
+    """Format ``Browser timezone: <tz> (UTC±HH:MM)`` from a DOM snapshot dict, or ``""``."""
+    tz_name = str(snapshot.get("timezone") or "").strip()
+    offset_str = _format_utc_offset(snapshot.get("tzOffsetMinutes"))
+    if tz_name and offset_str:
+        return f"Browser timezone: {tz_name} ({offset_str})"
+    if tz_name:
+        return f"Browser timezone: {tz_name}"
+    if offset_str:
+        return f"Browser timezone: {offset_str}"
+    return ""
+
+
+def _scrub_snapshot_tab_payload(
+    snapshot: Mapping[str, Any],
+    *,
+    tab: CdpTabInfo,
+    secrets: Sequence[str] = (),
+    max_body_chars: int = MAX_BROWSER_TEXT_CHARS,
+) -> dict[str, Any]:
+    """Build a secret-scrubbed structured JSON dictionary for one browser tab."""
+    title = scrub_secrets(str(snapshot.get("title") or tab.title or "(untitled)"), secrets)
+    url = scrub_url(str(snapshot.get("url") or tab.url or ""), secrets)
+    tz_name = scrub_secrets(str(snapshot.get("timezone") or "").strip(), secrets)
+    raw_offset = snapshot.get("tzOffsetMinutes")
+    tz_offset = (
+        int(round(float(raw_offset)))
+        if isinstance(raw_offset, (int, float)) and not isinstance(raw_offset, bool)
+        else None
+    )
+
+    headings_out: list[dict[str, str]] = []
+    raw_headings = snapshot.get("headings")
+    if isinstance(raw_headings, list):
+        for row in raw_headings[:30]:
+            if isinstance(row, dict):
+                txt = scrub_secrets(str(row.get("text") or "").strip(), secrets)
+                if txt:
+                    headings_out.append({"level": str(row.get("level") or "h"), "text": txt})
+
+    forms_out: list[dict[str, Any]] = []
+    raw_forms = snapshot.get("forms")
+    if isinstance(raw_forms, list):
+        for row in raw_forms[:60]:
+            if not isinstance(row, dict):
+                continue
+            forms_out.append(
+                {
+                    "tag": str(row.get("tag") or ""),
+                    "type": str(row.get("type") or ""),
+                    "name": scrub_secrets(str(row.get("name") or ""), secrets),
+                    "label": scrub_secrets(str(row.get("label") or ""), secrets),
+                    "value": scrub_secrets(str(row.get("value") or ""), secrets),
+                    "checked": row.get("checked") if isinstance(row.get("checked"), bool) else None,
+                    "disabled": bool(row.get("disabled")),
+                }
+            )
+
+    tables_out: list[list[list[str]]] = []
+    raw_tables = snapshot.get("tables")
+    if isinstance(raw_tables, list):
+        for tbl in raw_tables[:6]:
+            if not isinstance(tbl, list):
+                continue
+            cleaned_rows: list[list[str]] = []
+            for row in tbl[:20]:
+                if isinstance(row, list):
+                    cleaned_rows.append([scrub_secrets(str(c), secrets) for c in row[:12]])
+            if cleaned_rows:
+                tables_out.append(cleaned_rows)
+
+    body_text = scrub_secrets(str(snapshot.get("text") or "").strip(), secrets)
+    if len(body_text) > max_body_chars:
+        body_text = body_text[:max_body_chars] + "\n[...DOM text truncated...]"
+
+    return {
+        "index": tab.index,
+        "title": title,
+        "url": url,
+        "timezone": tz_name,
+        "tz_offset_minutes": tz_offset,
+        "tz_offset_label": _format_utc_offset(tz_offset),
+        "headings": headings_out,
+        "forms": forms_out,
+        "tables": tables_out,
+        "body_text": body_text,
+    }
+
+
 def _format_dom_snapshot(
     snapshot: dict[str, Any],
     *,
     tab: CdpTabInfo,
     secrets: Sequence[str] = (),
+    max_chars: int = MAX_BROWSER_TEXT_CHARS,
 ) -> str:
     """Format a compact, secret-scrubbed read-only DOM text summary."""
     title = scrub_secrets(str(snapshot.get("title") or tab.title or "(untitled)"), secrets)
@@ -895,6 +1014,9 @@ def _format_dom_snapshot(
         f"Title: {title}",
         f"URL: {url}",
     ]
+    tz_line = _format_browser_timezone_line(snapshot)
+    if tz_line:
+        parts.append(scrub_secrets(tz_line, secrets))
 
     headings = snapshot.get("headings")
     if isinstance(headings, list) and headings:
@@ -948,9 +1070,9 @@ def _format_dom_snapshot(
         parts.append("Visible text:\n" + body_text)
 
     combined = "\n\n".join(parts)
-    if len(combined) > MAX_BROWSER_TEXT_CHARS:
+    if len(combined) > max_chars:
         combined = (
-            combined[:MAX_BROWSER_TEXT_CHARS]
+            combined[:max_chars]
             + f"\n[... browser snapshot truncated: {len(combined)} chars total]"
         )
     return combined
@@ -970,6 +1092,8 @@ async def _inspect_tab_via_cdp(
     dom_timeout_s: float = DEFAULT_CDP_DOM_TIMEOUT_S,
     screenshot_timeout_s: float = DEFAULT_CDP_SCREENSHOT_TIMEOUT_S,
     secrets: Sequence[str] = (),
+    capture_screenshot: bool = True,
+    max_text_chars: int = MAX_BROWSER_TEXT_CHARS,
 ) -> BrowserInspectResult:
     """Connect to a loopback CDP WebSocket and capture read-only DOM + screenshot.
 
@@ -1049,47 +1173,50 @@ async def _inspect_tab_via_cdp(
                     snapshot = inner["value"]
             dom_captured = True
 
-            # Step 2 (Bounded screenshot): inactive/background Chromium tabs may
-            # hang on Page.captureScreenshot indefinitely. Bound it tightly and
-            # preserve the already-captured DOM snapshot on timeout or failure.
-            shot_remaining = overall_deadline - time.monotonic()
-            if shot_remaining <= 0.05:
-                screenshot_note = (
-                    "Screenshot omitted (inspection time budget exhausted before screenshot); "
-                    "read-only DOM text captured above."
-                )
+            # Step 2 (Bounded screenshot): skipped in multi-tab batch mode
+            # (``capture_screenshot=False``) so inactive background tabs never
+            # stall. Otherwise bounded tightly and degrades cleanly on timeout.
+            if not capture_screenshot:
+                screenshot_note = None
             else:
-                shot_budget = min(effective_shot_timeout, shot_remaining)
-                try:
-                    shot_resp = await asyncio.wait_for(
-                        _cdp_request(
-                            ws,
-                            2,
-                            "Page.captureScreenshot",
-                            {"format": "png"},
-                        ),
-                        timeout=shot_budget,
-                    )
-                except (TimeoutError, asyncio.TimeoutError):
-                    screenshot_note = _screenshot_omitted_timeout_note(shot_budget)
-                except Exception:  # noqa: BLE001 — preserve DOM text if screenshot call errors
+                shot_remaining = overall_deadline - time.monotonic()
+                if shot_remaining <= 0.05:
                     screenshot_note = (
-                        "Screenshot omitted (screenshot capture failed on tab); "
+                        "Screenshot omitted (inspection time budget exhausted before screenshot); "
                         "read-only DOM text captured above."
                     )
                 else:
-                    shot_res = shot_resp.get("result")
-                    if (
-                        isinstance(shot_res, dict)
-                        and isinstance(shot_res.get("data"), str)
-                        and shot_res["data"]
-                    ):
-                        raw_b64 = shot_res["data"]
-                    else:
+                    shot_budget = min(effective_shot_timeout, shot_remaining)
+                    try:
+                        shot_resp = await asyncio.wait_for(
+                            _cdp_request(
+                                ws,
+                                2,
+                                "Page.captureScreenshot",
+                                {"format": "png"},
+                            ),
+                            timeout=shot_budget,
+                        )
+                    except (TimeoutError, asyncio.TimeoutError):
+                        screenshot_note = _screenshot_omitted_timeout_note(shot_budget)
+                    except Exception:  # noqa: BLE001 — preserve DOM text if screenshot call errors
                         screenshot_note = (
-                            "Screenshot omitted (tab returned no screenshot image); "
+                            "Screenshot omitted (screenshot capture failed on tab); "
                             "read-only DOM text captured above."
                         )
+                    else:
+                        shot_res = shot_resp.get("result")
+                        if (
+                            isinstance(shot_res, dict)
+                            and isinstance(shot_res.get("data"), str)
+                            and shot_res["data"]
+                        ):
+                            raw_b64 = shot_res["data"]
+                        else:
+                            screenshot_note = (
+                                "Screenshot omitted (tab returned no screenshot image); "
+                                "read-only DOM text captured above."
+                            )
     except (TimeoutError, asyncio.TimeoutError):
         if not dom_captured:
             msg = (
@@ -1129,13 +1256,20 @@ async def _inspect_tab_via_cdp(
                 "read-only DOM text captured above."
             )
 
-    summary = _format_dom_snapshot(snapshot, tab=tab, secrets=secrets)
+    summary = _format_dom_snapshot(snapshot, tab=tab, secrets=secrets, max_chars=max_text_chars)
     if screenshot_note and not images:
         summary = f"{summary}\n\n{screenshot_note}"
+    tab_payload = _scrub_snapshot_tab_payload(
+        snapshot,
+        tab=tab,
+        secrets=secrets,
+        max_body_chars=max_text_chars,
+    )
     return BrowserInspectResult(
         images=images,
         summary=summary,
         tabs=(tab,),
+        snapshot_data=tab_payload,
     )
 
 
@@ -1151,13 +1285,20 @@ async def inspect_local_browser(
 ) -> BrowserInspectResult:
     """Strictly read-only loopback CDP browser inspection.
 
-    ``target="list"`` returns open page tabs; any other non-empty string selects
-    a tab by 0-based index or case-insensitive title/URL substring and returns
-    its read-only DOM text/form/table snapshot plus a bounded PNG screenshot.
+    ``target="list"`` returns open page tabs; ``target="all"`` concurrently
+    snapshots up to :data:`MAX_MULTI_TAB_SNAPSHOTS` (4) non-blank tabs without
+    screenshots (bounded to :data:`MULTI_TAB_PER_TAB_TEXT_CHARS` per tab and
+    :data:`DEFAULT_MULTI_TAB_TIMEOUT_S` total); any other non-empty string
+    selects a tab by 0-based index or case-insensitive title/URL substring and
+    returns its read-only DOM text/form/table snapshot plus a bounded PNG
+    screenshot.
     """
     cleaned = (target or "").strip()
     if not cleaned:
-        msg = "'browser_inspect' must be 'list', a tab index (e.g. '0'), or a title/URL substring."
+        msg = (
+            "'browser_inspect' must be 'list', 'all', a tab index (e.g. '0'), "
+            "or a title/URL substring."
+        )
         return BrowserInspectResult(images=[], summary=msg, error=msg, not_dispatched=True)
 
     tabs, probed_ports, security_error = await asyncio.to_thread(
@@ -1185,6 +1326,95 @@ async def inspect_local_browser(
             images=[],
             summary=_format_tab_list(tabs, secrets=secrets),
             tabs=tabs,
+        )
+
+    if cleaned.lower() == "all":
+        non_blank = [tab for tab in tabs if tab.ws_url and not _is_blank_browser_tab_url(tab.url)][
+            :MAX_MULTI_TAB_SNAPSHOTS
+        ]
+        if not non_blank:
+            return BrowserInspectResult(
+                images=[],
+                summary=_format_tab_list(tabs, secrets=secrets),
+                tabs=tabs,
+                snapshot_data={"timezone": "", "tz_offset_minutes": None, "tabs": []},
+            )
+        batch_timeout = max(0.5, min(float(inspect_timeout_s), DEFAULT_MULTI_TAB_TIMEOUT_S))
+        per_tab_dom_timeout = max(0.5, min(float(dom_timeout_s), batch_timeout))
+        tasks = [
+            _inspect_tab_via_cdp(
+                tab,
+                timeout_s=batch_timeout,
+                dom_timeout_s=per_tab_dom_timeout,
+                screenshot_timeout_s=0.5,
+                secrets=secrets,
+                capture_screenshot=False,
+                max_text_chars=MULTI_TAB_PER_TAB_TEXT_CHARS,
+            )
+            for tab in non_blank
+        ]
+        try:
+            raw_results = await asyncio.wait_for(
+                asyncio.gather(*tasks, return_exceptions=True),
+                timeout=batch_timeout + 0.25,
+            )
+        except (TimeoutError, asyncio.TimeoutError):
+            raw_results = []
+
+        tab_payloads: list[dict[str, Any]] = []
+        summary_chunks: list[str] = []
+        detected_tz = ""
+        detected_offset: int | None = None
+        for tab, res in zip(non_blank, raw_results):
+            if isinstance(res, BrowserInspectResult) and res.ok:
+                summary_chunks.append(res.summary)
+                if isinstance(res.snapshot_data, dict):
+                    tab_payloads.append(res.snapshot_data)
+                    if not detected_tz and res.snapshot_data.get("timezone"):
+                        detected_tz = str(res.snapshot_data["timezone"])
+                    if (
+                        detected_offset is None
+                        and res.snapshot_data.get("tz_offset_minutes") is not None
+                    ):
+                        detected_offset = int(res.snapshot_data["tz_offset_minutes"])
+            else:
+                safe_title = scrub_secrets(tab.title or "(untitled)", secrets)
+                safe_url = scrub_url(tab.url or "", secrets)
+                err_msg = (
+                    res.error
+                    if isinstance(res, BrowserInspectResult) and res.error
+                    else "snapshot timed out or failed"
+                )
+                summary_chunks.append(
+                    f"Browser tab [{tab.index}] ({safe_title} — {safe_url}): {err_msg}"
+                )
+                tab_payloads.append(
+                    {
+                        "index": tab.index,
+                        "title": safe_title,
+                        "url": safe_url,
+                        "error": scrub_secrets(str(err_msg), secrets),
+                    }
+                )
+        tz_header = _format_browser_timezone_line(
+            {"timezone": detected_tz, "tzOffsetMinutes": detected_offset}
+        )
+        header_lines = [
+            f"Multi-tab browser snapshot ({len(tab_payloads)}/{len(tabs)} page tab(s)):"
+        ]
+        if tz_header:
+            header_lines.append(scrub_secrets(tz_header, secrets))
+        combined_summary = "\n".join(header_lines) + "\n\n" + "\n\n---\n\n".join(summary_chunks)
+        return BrowserInspectResult(
+            images=[],
+            summary=combined_summary,
+            tabs=tuple(non_blank),
+            snapshot_data={
+                "timezone": detected_tz,
+                "tz_offset_minutes": detected_offset,
+                "tz_offset_label": _format_utc_offset(detected_offset),
+                "tabs": tab_payloads,
+            },
         )
 
     matched = _select_tab(tabs, cleaned)
@@ -1218,3 +1448,103 @@ async def inspect_local_browser(
         screenshot_timeout_s=screenshot_timeout_s,
         secrets=secrets,
     )
+
+
+async def pre_capture_browser_snapshot_to_dir(
+    verify_dir: Path,
+    *,
+    open_browser_tabs: Sequence[dict[str, str]] | Sequence[Any] = (),
+    needs_visual_audit: bool = False,
+    secrets: Sequence[str] = (),
+    ports: Sequence[int] | None = None,
+) -> tuple[Path | None, str, list[Path]]:
+    """Host-side pre-capture of open local browser tabs into ``verify_dir``.
+
+    Materializes ``verify_dir / "browser_snapshot.json"`` (multi-tab scrubbed
+    DOM + timezone) and, when ``needs_visual_audit=True``, up to 2 bounded PNG
+    screenshots (``browser_tab_<idx>.png``) before Turn 1 of the warm-prefix
+    verifier so Turn 1 ``ro-eval`` can inspect live browser state with ZERO
+    extra wire tool schemas and ZERO extra LLM round-trips.
+
+    Returns ``(snapshot_json_path, compact_summary_text, screenshot_paths)``.
+    Degrades cleanly to ``(None, "", [])`` whenever no CDP browser is active.
+    """
+    if not open_browser_tabs:
+        return None, "", []
+    try:
+        batch = await inspect_local_browser(
+            "all",
+            secrets=secrets,
+            ports=ports,
+            discovery_timeout_s=1.5,
+            inspect_timeout_s=DEFAULT_MULTI_TAB_TIMEOUT_S,
+        )
+    except Exception:  # noqa: BLE001 — browser pre-capture degrades silently
+        return None, "", []
+
+    if not batch.ok or not isinstance(batch.snapshot_data, dict):
+        return None, "", []
+
+    snapshot_path = verify_dir / "browser_snapshot.json"
+    try:
+        snapshot_path.write_text(
+            json.dumps(batch.snapshot_data, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except OSError:
+        snapshot_path = None
+
+    tz_line = _format_browser_timezone_line(
+        {
+            "timezone": batch.snapshot_data.get("timezone", ""),
+            "tzOffsetMinutes": batch.snapshot_data.get("tz_offset_minutes"),
+        }
+    )
+    summary_lines: list[str] = []
+    if tz_line:
+        summary_lines.append(scrub_secrets(tz_line, secrets))
+    if snapshot_path is not None:
+        summary_lines.append(
+            f"Pre-captured multi-tab DOM JSON: RO_SCRATCH_DIR / {snapshot_path.name!r}"
+        )
+    raw_tabs = batch.snapshot_data.get("tabs")
+    if isinstance(raw_tabs, list):
+        for tab_row in raw_tabs[:MAX_MULTI_TAB_SNAPSHOTS]:
+            if not isinstance(tab_row, dict):
+                continue
+            t_idx = tab_row.get("index", "?")
+            t_title = scrub_secrets(str(tab_row.get("title") or "(untitled)"), secrets)[:80]
+            t_url = scrub_url(str(tab_row.get("url") or ""), secrets)[:120]
+            summary_lines.append(f"- tab[{t_idx}] {t_title} — {t_url}")
+
+    saved_pngs: list[Path] = []
+    if needs_visual_audit and batch.tabs:
+        for tab in batch.tabs[:MAX_PRECATURED_BROWSER_SCREENSHOTS]:
+            try:
+                shot_res = await _inspect_tab_via_cdp(
+                    tab,
+                    timeout_s=3.5,
+                    dom_timeout_s=1.5,
+                    screenshot_timeout_s=2.0,
+                    secrets=secrets,
+                    capture_screenshot=True,
+                )
+            except Exception:  # noqa: BLE001 — best-effort visual pre-capture
+                continue
+            if shot_res.images:
+                try:
+                    raw_img = base64.b64decode(shot_res.images[0].data)
+                    ext = ".jpg" if "jpeg" in (shot_res.images[0].mime_type or "") else ".png"
+                    png_path = verify_dir / f"browser_tab_{tab.index}{ext}"
+                    png_path.write_bytes(raw_img)
+                    saved_pngs.append(png_path)
+                except Exception:  # noqa: BLE001
+                    continue
+        if saved_pngs:
+            names = ", ".join(f"RO_SCRATCH_DIR / {p.name!r}" for p in saved_pngs)
+            summary_lines.append(f"Pre-captured tab screenshots: {names}")
+
+    compact = "\n".join(summary_lines)
+    if len(compact) > 1_000:
+        compact = compact[:997].rstrip() + "..."
+    return snapshot_path, compact, saved_pngs

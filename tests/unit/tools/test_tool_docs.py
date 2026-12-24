@@ -393,7 +393,9 @@ MEASURED_TOKENS: dict[str, int] = {
     # Measured with render_tool_doc/count_text_tokens on build_real_tools.
     # 318 -> 320 (+2, Gen 19A PR #5634): char-neutral bash description update
     # adding `edit` over `cat<<EOF` and batching guidance (offset by `eval` -2).
-    "bash": 320,
+    # 320 -> 295 (-25, Gen 24 PR #5776): built-in wire schema diet (keeping
+    # memory_mb master-switch clauses intact); measured via this test's table.
+    "bash": 295,
     # NEW (H5d, Team Bridge): the ``bridge`` doc — take-up's hash rule, the
     # claim lifecycle, and why "decide" is not an op. First measured at 572
     # tokens DELIBERATELY in the canonical (hermetic, tiktoken-exact) arm; every
@@ -685,7 +687,8 @@ MEASURED_TOKENS: dict[str, int] = {
     "console": 1228,
     # The ordered-hunks and anchor-line descriptions were shortened without
     # changing their contract; this is the measured tool://edit cost (347 -> 326).
-    "edit": 326,
+    # 326 -> 253 (-73, Gen 24 PR #5776): built-in wire schema diet.
+    "edit": 253,
     # 372 -> 763 (+391, `tool.steps`): the helper's whole contract — the call
     # shape, one gated call per step, the per-step line and which lines are the
     # harness's, notes and their repeat, what stops a sequence (and that a
@@ -699,7 +702,8 @@ MEASURED_TOKENS: dict[str, int] = {
     # 768 -> 766 (-2, Gen 19A PR #5634): tightened wire eval description
     # (-2 chars) to document top-level `await` upfront instead of prepending
     # a first-cell banner to eval output.
-    "eval": 766,
+    # 766 -> 663 (-103, Gen 24 PR #5776): built-in wire schema diet.
+    "eval": 663,
     #: Media wave-2 edit lane (2026-10-10): the source paragraph now names
     #: the by-reference input (``source_attachment``) and the edit rungs;
     #: +63 tokens over the 730 the slimming wave measured — re-measured
@@ -788,8 +792,9 @@ MEASURED_TOKENS: dict[str, int] = {
     # printed table; no other entry moved. Round-1 remediation: 215 -> 224 /
     # 445 -> 472 — the wire descriptions were cut to fit the start-context
     # ratchet and their detail moved here, to the on-demand doc.
-    "glob": 224,
-    "grep": 472,
+    # 224 -> 214 / 472 -> 459 (-10 / -13, Gen 24 PR #5776): built-in schema diet.
+    "glob": 214,
+    "grep": 459,
     # Guard Q1-Q4 insights & bounded report metadata (PR #4786): adds member
     # ``my_insights``, optional closed-enum ``detection_category``/``rule_source``,
     # and admin-only ``security_events``/``usage_adoption``/``diagnostics``/
@@ -955,7 +960,8 @@ MEASURED_TOKENS: dict[str, int] = {
     # 344 -> 369 (Gen 14 PR 1): adds ``ReadParams.visual`` and updates the
     # description for native rich-document reading. Re-measured via this test's
     # canonical isolated renderer; no other entry moved.
-    "read": 369,
+    # 369 -> 285 (-84, Gen 24 PR #5776): built-in wire schema diet.
+    "read": 285,
     # NEW (redaction policy, PR #2796): the sanctioned public-copy reader.
     # 237 tokens measured through this test's own table; deliberately small —
     # it exists to avoid a bypass, not to be a second file browser.
@@ -1141,7 +1147,8 @@ MEASURED_TOKENS: dict[str, int] = {
     # Keenable adds one enum entry; the shorter provider override description
     # offsets it without changing the measured total.
     "web_search": 201,
-    "write": 137,
+    # 137 -> 133 (-4, Gen 24 PR #5776): built-in wire schema diet.
+    "write": 133,
 }
 
 #: The SAME ledger's other arm: ``agent``/``task`` rendered against a

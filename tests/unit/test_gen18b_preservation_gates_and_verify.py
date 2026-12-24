@@ -2041,12 +2041,11 @@ class TestPillar2DPromptDiscipline:
         )
         prompt = build_kickoff_prompt(cfg)
         assert "column positions" in prompt
-        assert "chart series" in prompt
-        assert "native transitions" in prompt
-        assert "hide slides" in prompt
-        assert "Inspect native XML schemas before authoring project files" in prompt
-        assert "target host runtime" in prompt
-        assert "concise counts/diffs" in prompt
+        assert "native charts" in prompt
+        assert "transitions" in prompt
+        assert "contact sheet" in prompt
+        assert "3D/CAD" in prompt
+        assert "primary sources" in prompt
         bullets = [line for line in prompt.splitlines() if line.startswith("- **")]
-        assert len(bullets) == 5
-        assert sum(len(b.split()) for b in bullets) <= 480
+        assert len(bullets) == 3
+        assert sum(len(b.split()) for b in bullets) <= 320

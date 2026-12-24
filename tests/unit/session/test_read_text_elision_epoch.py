@@ -847,18 +847,19 @@ async def test_reconcile_prunes_superseded_duplicates_across_normalized_paths_an
 async def test_duplicate_read_text_recency_window_refreshes_anchor_and_preserves_frozen_cache(
     tmp_path,
 ) -> None:
-    """Gen 14 Pillar 3C: duplicate ``read`` text elision applies only within
-    ``DUPLICATE_READ_TEXT_MAX_AGE_ASSISTANT_TURNS`` (6 assistant turns).
+    """Gen 14 Pillar 3C / Gen 24: duplicate ``read`` text elision applies only
+    within ``DUPLICATE_READ_TEXT_MAX_AGE_ASSISTANT_TURNS`` (16 assistant turns).
 
-    - Re-read <= 6 assistant turns after live anchor -> elided & frozen.
-    - Re-read > 6 assistant turns after live anchor -> arrives verbatim AND
+    - Re-read <= 16 assistant turns after live anchor -> elided & frozen.
+    - Re-read > 16 assistant turns after live anchor -> arrives verbatim AND
       refreshes ``latest_live_read[read_key]`` to the new turn.
     - Immediate follow-up re-read (1 turn after the refreshed verbatim read) ->
       elides again against the refreshed anchor.
     - Previously frozen elisions remain byte-identical across all later turns
       (zero prompt-cache breaks).
     """
-    assert DUPLICATE_READ_TEXT_MAX_AGE_ASSISTANT_TURNS == 6
+    window = DUPLICATE_READ_TEXT_MAX_AGE_ASSISTANT_TURNS
+    assert window == 16
     spec_text = "\n".join(
         f"requirement {i:03d}: alpha beta gamma delta epsilon zeta" for i in range(60)
     )
@@ -875,7 +876,7 @@ async def test_duplicate_read_text_recency_window_refreshes_anchor_and_preserves
         out_t1 = session._render_history(hist)
         assert out_t1[2].text == spec_text
 
-        # Turn 2 (delta = 1 <= 6): elided and frozen.
+        # Turn 2 (delta = 1 <= window): elided and frozen.
         r2 = _read_msg("r2", path="/work/spec.md", text=spec_text)
         hist.extend([Message.assistant("a2"), r2])
         out_t2 = session._render_history(hist)
@@ -883,53 +884,65 @@ async def test_duplicate_read_text_recency_window_refreshes_anchor_and_preserves
         assert out_t2[-1].text == expected_notice
         idx_r2 = len(hist) - 1
 
-        # Turns 3..6: intervening work (no reads of spec.md).
-        for t in range(3, 7):
+        # Turns 3..window: intervening work (no reads of spec.md).
+        for t in range(3, window + 1):
             hist.extend([Message.assistant(f"a{t}"), Message.user(f"step {t}")])
 
-        # Turn 7 (delta = 7 - 1 = 6 <= 6): exact boundary -> STILL elided & frozen!
-        r_at_6 = _read_msg("r-at-6", path="/work/spec.md", text=spec_text)
-        hist.extend([Message.assistant("a7"), r_at_6])
-        out_t7 = session._render_history(hist)
-        assert [m.model_dump() for m in out_t7[: len(out_t2)]] == [m.model_dump() for m in out_t2]
-        assert out_t7[idx_r2].text == expected_notice
-        assert out_t7[-1].text == expected_notice
-        idx_r_at_6 = len(hist) - 1
+        # Turn 1 + window (delta = window <= window): exact boundary -> STILL elided & frozen!
+        boundary_turn = 1 + window
+        r_at_boundary = _read_msg("r-at-boundary", path="/work/spec.md", text=spec_text)
+        hist.extend([Message.assistant(f"a{boundary_turn}"), r_at_boundary])
+        out_t_boundary = session._render_history(hist)
+        assert [m.model_dump() for m in out_t_boundary[: len(out_t2)]] == [
+            m.model_dump() for m in out_t2
+        ]
+        assert out_t_boundary[idx_r2].text == expected_notice
+        assert out_t_boundary[-1].text == expected_notice
+        idx_r_at_boundary = len(hist) - 1
 
-        # Turn 8 (delta = 8 - 1 = 7 > 6): late re-read -> MUST arrive verbatim!
-        # Frozen r2 and r_at_6 stay elided (100% prefix-cache invariant!).
+        # Turn 2 + window (delta = window + 1 > window): late re-read -> MUST arrive verbatim!
+        # Frozen r2 and r_at_boundary stay elided (100% prefix-cache invariant!).
+        late_turn = 2 + window
         r_late = _read_msg("r-late", path="/work/spec.md", text=spec_text)
-        hist.extend([Message.assistant("a8"), r_late])
-        out_t8 = session._render_history(hist)
-        assert [m.model_dump() for m in out_t8[: len(out_t7)]] == [m.model_dump() for m in out_t7]
-        assert out_t8[idx_r2].text == expected_notice
-        assert out_t8[idx_r_at_6].text == expected_notice
-        assert out_t8[-1].text == spec_text
+        hist.extend([Message.assistant(f"a{late_turn}"), r_late])
+        out_t_late = session._render_history(hist)
+        assert [m.model_dump() for m in out_t_late[: len(out_t_boundary)]] == [
+            m.model_dump() for m in out_t_boundary
+        ]
+        assert out_t_late[idx_r2].text == expected_notice
+        assert out_t_late[idx_r_at_boundary].text == expected_notice
+        assert out_t_late[-1].text == spec_text
         assert ("r-late", 0) not in session._duplicate_read_text_wire_elisions
 
-        # Turn 9 (delta from r_late = 9 - 8 = 1 <= 6): tight duplicate right after
+        # Turn 3 + window (delta from r_late = 1 <= window): tight duplicate right after
         # the verbatim late re-read MUST elide and anchor to r_late!
+        after_late_turn = late_turn + 1
         r_after_late = _read_msg("r-after-late", path="/work/spec.md", text=spec_text)
-        hist.extend([Message.assistant("a9"), r_after_late])
-        out_t9 = session._render_history(hist)
-        assert [m.model_dump() for m in out_t9[: len(out_t8)]] == [m.model_dump() for m in out_t8]
-        assert out_t9[idx_r2].text == expected_notice
-        assert out_t9[idx_r_at_6].text == expected_notice
-        assert out_t9[-1].text == expected_notice
+        hist.extend([Message.assistant(f"a{after_late_turn}"), r_after_late])
+        out_t_after = session._render_history(hist)
+        assert [m.model_dump() for m in out_t_after[: len(out_t_late)]] == [
+            m.model_dump() for m in out_t_late
+        ]
+        assert out_t_after[idx_r2].text == expected_notice
+        assert out_t_after[idx_r_at_boundary].text == expected_notice
+        assert out_t_after[-1].text == expected_notice
         assert session._duplicate_read_text_wire_elisions[("r-after-late", 0)][2] == "r-late"
         idx_r_after_late = len(hist) - 1
 
-        # Advance to Turn 15 (delta from r_late = 15 - 8 = 7 > 6): expires again,
-        # while all 3 earlier frozen elisions stay immutable in the prefix!
-        for t in range(10, 15):
+        # Advance to late_turn + window + 1 (delta from r_late = window + 1 > window):
+        # expires again, while all 3 earlier frozen elisions stay immutable in the prefix!
+        late_turn_2 = late_turn + window + 1
+        for t in range(after_late_turn + 1, late_turn_2):
             hist.extend([Message.assistant(f"a{t}"), Message.user(f"step {t}")])
         r_late_2 = _read_msg("r-late-2", path="/work/spec.md", text=spec_text)
-        hist.extend([Message.assistant("a15"), r_late_2])
-        out_t15 = session._render_history(hist)
-        assert [m.model_dump() for m in out_t15[: len(out_t9)]] == [m.model_dump() for m in out_t9]
-        assert out_t15[idx_r2].text == expected_notice
-        assert out_t15[idx_r_at_6].text == expected_notice
-        assert out_t15[idx_r_after_late].text == expected_notice
-        assert out_t15[-1].text == spec_text
+        hist.extend([Message.assistant(f"a{late_turn_2}"), r_late_2])
+        out_t_late_2 = session._render_history(hist)
+        assert [m.model_dump() for m in out_t_late_2[: len(out_t_after)]] == [
+            m.model_dump() for m in out_t_after
+        ]
+        assert out_t_late_2[idx_r2].text == expected_notice
+        assert out_t_late_2[idx_r_at_boundary].text == expected_notice
+        assert out_t_late_2[idx_r_after_late].text == expected_notice
+        assert out_t_late_2[-1].text == spec_text
     finally:
         await session.dispose()

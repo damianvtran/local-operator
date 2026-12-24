@@ -969,12 +969,12 @@ async def test_20d_exec_output_cap_4kib_while_read_stays_8kib(
 ) -> None:
     assert builtin.EXEC_OUTPUT_LIMIT_CHARS == 4 * 1024
     assert builtin.BASH_OUTPUT_LIMIT_CHARS == 4 * 1024
-    assert builtin.EVAL_OUTPUT_LIMIT_CHARS == 10 * 1024
+    assert builtin.EVAL_OUTPUT_LIMIT_CHARS == 4 * 1024
     assert builtin.EVAL_ERROR_OUTPUT_LIMIT_CHARS == 6 * 1024
     assert builtin.READ_OUTPUT_LIMIT_CHARS == 8 * 1024
     assert builtin.TOOL_OUTPUT_LIMIT_CHARS == 8 * 1024
 
-    # ~6 KiB file: read (8 KiB) and ok eval (10 KiB) stay inline; bash spills at 4 KiB.
+    # ~6 KiB file: read (8 KiB) stays inline; bash and ok eval spill at 4 KiB.
     sample = tmp_path / "six_kib.txt"
     sample.write_text(
         "\n".join(f"line-{i:04d}-" + ("x" * 50) for i in range(100)), encoding="utf-8"
@@ -997,25 +997,26 @@ async def test_20d_exec_output_cap_4kib_while_read_stays_8kib(
         "tc-eval", {"code": f"print(open({str(sample)!r}).read())"}, None, None, ctx
     )
     assert eval_res.is_error is False
-    assert "spill://" not in eval_res.text
-    assert "line-0099-" in eval_res.text
+    assert "spill://" in eval_res.text
 
-    eval_big = await eval_tool.execute_eval(
-        "tc-eval-big", {"code": "print('Z' * 11500)"}, None, None, ctx
+    eval_small = await eval_tool.execute_eval(
+        "tc-eval-small", {"code": "print('Z' * 2500)"}, None, None, ctx
     )
-    assert eval_big.is_error is False
-    assert "spill://" in eval_big.text
+    assert eval_small.is_error is False
+    assert "spill://" not in eval_small.text
 
 
 def test_20d_eval_show_image_896_default_and_1024_tall_doc_only() -> None:
     assert IMAGE_INGEST_MAX_EDGE == 1024
-    assert eval_tool.EVAL_IMAGE_DEFAULT_EDGE == 896
-    assert eval_tool.EVAL_IMAGE_BATCH_DEFAULT_EDGE == 768
+    assert eval_tool.EVAL_IMAGE_DEFAULT_EDGE == 768
+    assert eval_tool.EVAL_IMAGE_BATCH_DEFAULT_EDGE == 640
     assert eval_tool.EVAL_IMAGE_TALL_DOC_EDGE == 1280
+    assert eval_tool.EVAL_IMAGE_TALL_DOC_BATCH_EDGE == 896
 
     slide_1080p = _make_photo_png(1920, 1080)
     tall_doc = _make_photo_png(1034, 1462)
-    # Multi-image batch (>=2): landscape 768px, tall portrait 1024px, explicit preserved.
+    # Multi-image batch (>=2 with explicit zoom): landscape 640px, tall portrait
+    # 896px, explicit preserved.
     blocks, _ = eval_tool._process_eval_images(
         [
             {"data_b64": base64.b64encode(slide_1080p).decode("ascii"), "caption": "slide"},
@@ -1033,18 +1034,18 @@ def test_20d_eval_show_image_896_default_and_1024_tall_doc_only() -> None:
     for blk in blocks:
         with Image.open(io.BytesIO(base64.b64decode(blk.data))) as im:
             dims.append(im.size)
-    assert max(dims[0]) == 768  # 1920x1080 slide at 768px batch default
-    assert max(dims[1]) == 1024  # tall portrait document gets 1024px in batch
+    assert max(dims[0]) == 640  # 1920x1080 slide at 640px batch default
+    assert max(dims[1]) == 896  # tall portrait document gets 896px in batch
     assert max(dims[2]) == 1500  # explicit max_edge preserved
 
-    # Single-image calls: 896px landscape, 1280px tall portrait.
+    # Single-image calls: 768px landscape, 1280px tall portrait.
     s_slide, _ = eval_tool._process_eval_images(
         [{"data_b64": base64.b64encode(slide_1080p).decode("ascii"), "caption": "slide"}],
         context=None,
         tool_call_id="tc-20d-s1",
     )
     with Image.open(io.BytesIO(base64.b64decode(s_slide[0].data))) as im:
-        assert max(im.size) == 896
+        assert max(im.size) == 768
     s_tall, _ = eval_tool._process_eval_images(
         [{"data_b64": base64.b64encode(tall_doc).decode("ascii"), "caption": "doc"}],
         context=None,
@@ -1170,18 +1171,18 @@ def test_20d_kickoff_prompt_schema_traps_examples_and_system_md_sha(tmp_path: Pa
         model="anthropic/claude-sonnet-5.5",
     )
     prompt = build_kickoff_prompt(cfg)
-    # Gen 23 positive-only schema: zero Pink Elephant negative examples.
-    assert "Valid types: click, double_click, right_click" in prompt
+    # Gen 24 lean positive-only schema: zero Pink Elephant negative examples.
+    assert "valid types: click, double_click, right_click" in prompt.lower()
     assert "left_click" not in prompt
     assert "_placeholder" not in prompt
     assert "ctrl+a" not in prompt
-    assert "Clamp |delta_x|,|delta_y| <= 500" in prompt
-    assert 'hotkey (keys list e.g. ["ctrl","s"])' in prompt
-    assert "Batch predictable UI sequences in one call." in prompt
+    assert "|delta|<=500" in prompt
+    assert 'hotkey (keys=["ctrl","s"])' in prompt
+    assert "Batch UI sequences." in prompt
     bullets = [line for line in prompt.splitlines() if line.startswith("- **")]
-    assert len(bullets) == 5
-    assert sum(len(b.split()) for b in bullets) <= 480
-    assert len(prompt) < 4000
+    assert len(bullets) == 3
+    assert sum(len(b.split()) for b in bullets) <= 320
+    assert len(prompt) < 2500
 
     # system.md updates + exact no_workspace SHA-256 invariance.
     ws_md = render_template(
