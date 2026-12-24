@@ -3707,8 +3707,21 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
     (
         "local_operator/windows_install.py::_Swap.settle",
         "<path>.unlink",
-        "FILES: the lop.cmd stand-ins this swap wrote beside lop.exe, and its journal",
-        2,
+        "FILES: the journal of a swap it just settled, under INSTALLROOT/swap/<attempt>",
+        1,
+    ),
+    (
+        "local_operator/windows_install.py::_Swap._remove_stubs",
+        "<path>.unlink",
+        "FILES: the lop.cmd stand-ins this swap wrote beside lop.exe",
+        1,
+    ),
+    (
+        "local_operator/windows_install.py::restore_previous",
+        "<path>.unlink",
+        "FILE: the accepted swap's journal under INSTALLROOT/swap/<attempt>, only after the "
+        "restored tree passed its health check",
+        1,
     ),
     (
         "local_operator/windows_install.py::_discard",

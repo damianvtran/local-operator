@@ -999,9 +999,11 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "~/Library/LaunchAgents, never a session entry",
     ),
     "local_operator/windows_install.py": (
-        1,
+        2,
         "``swap``: a directory under this machine's INSTALLROOT where a Windows update "
-        "keeps the files it replaced; build files of one install, never a session entry",
+        "keeps the files it replaced, and ``_ROLLED_BACK_DIR`` ('rolledback'): the folder "
+        "a rollback moves the replaced version into beside it; build files of one install, "
+        "never a session entry",
     ),
     "local_operator/install_transaction.py": (
         7,

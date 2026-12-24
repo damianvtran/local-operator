@@ -998,8 +998,9 @@ def test_a_damaged_rollback_record_is_refused_without_moving_anything(
         (attempt / "old/env/Scripts/python.exe").unlink()
     elif damage == "receipt-mismatch":
         receipt = install.root / "uv-receipt.toml"
-        other = str(install.bin) + "-other"
-        receipt.write_text(receipt.read_text().replace(str(install.bin), other))
+        # The receipt spells install-paths posix-style on every platform.
+        old = install.bin.as_posix()
+        receipt.write_text(receipt.read_text().replace(old, old + "-other"))
 
     before = _tree(tmp_path)
     with pytest.raises(tx.InstallTransactionError, match="cannot roll back"):
