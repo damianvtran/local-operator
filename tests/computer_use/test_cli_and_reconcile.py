@@ -16,6 +16,7 @@ from local_operator import permissions_cli
 from local_operator.computer_use import backend as computer_backend
 from local_operator.computer_use import cli as computer_cli
 from local_operator.computer_use import state as computer_state
+from local_operator.computer_use.tool import build_computer_tool
 from local_operator.harness.types import ModelSpec
 from local_operator.session.session import Session
 from local_operator.session.transcript import Transcript
@@ -506,51 +507,44 @@ def test_cli_status_zero_fd_leak(
 
 
 @pytest.mark.asyncio
-async def test_session_reconcile_computer_tool_at_turn_boundary(
+async def test_session_reconcile_keeps_computer_tool_without_host_record(
     isolated_config_root: Path,
     tmp_path: Path,
 ) -> None:
-    """Turn-boundary reconciliation adds `computer` when host.json appears and drops when gone."""
+    """The `computer` tool is always advertised: no host.json required and never dropped."""
     transcript_dir = tmp_path / "sess-reconcile"
     transcript = Transcript(transcript_dir)
     model = ModelSpec(provider="test", model_id="m", context_window=4096)
 
-    # Start with NO host.json -> `computer` tool absent
+    # Start with NO host.json -> `computer` is advertised and stays in the inventory
+    # (the builder returns a tool on supported platforms; the first call auto-starts).
+    assert build_computer_tool(None) is not None
     session = Session(
         model=model,
         stream_fn=_never_streams,
-        tools=[],
+        tools=[build_computer_tool(None)],
         transcript=transcript,
         system_blocks_provider=lambda: [],
         cwd=str(tmp_path),
     )
     try:
-        assert all(t.name != "computer" for t in session._tools)
-        assert session._computer_host_advertisable is False
+        assert session._computer_host_advertisable is True
+        assert any(t.name == "computer" for t in session._tools)
+        ctx = session._build_tool_context()
+        assert ctx.computer_worker is not None
 
-        # Companion starts mid-session -> publishes host.json
+        # Companion starts mid-session: reconciliation keeps the tool in place
         server = MockComputerHostServer(isolated_config_root)
         try:
             session._reconcile_computer_tool()
             assert session._computer_host_advertisable is True
             assert any(t.name == "computer" for t in session._tools)
-            ctx = session._build_tool_context()
-            assert ctx.computer_worker is not None
-
-            # Unchanged liveness preserves a caller's explicit refresh_tools replacement
-            custom_tools = [t for t in session._tools if t.name != "computer"]
-            session.refresh_tools(custom_tools, republish=False)
-            session._reconcile_computer_tool()
-            assert all(t.name != "computer" for t in session._tools)
-
-            # Put it back, then stop companion -> transition removes `computer`
-            session._merge_capability_tools(("computer",))
-            assert any(t.name == "computer" for t in session._tools)
         finally:
             server.close()
 
+        # Companion stops: the tool stays advertised for the next auto-start
         session._reconcile_computer_tool()
-        assert session._computer_host_advertisable is False
-        assert all(t.name != "computer" for t in session._tools)
+        assert session._computer_host_advertisable is True
+        assert any(t.name == "computer" for t in session._tools)
     finally:
         await session.dispose()

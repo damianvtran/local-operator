@@ -412,10 +412,11 @@ async def test_act_op_succeeds_and_reports_failure_without_crashing(
 
 
 @pytest.mark.asyncio
-async def test_act_and_batch_reject_target_app_spoofing_and_secure_input(
+async def test_act_and_batch_reject_stale_observation_and_secure_input(
     mock_computer_host: MockComputerHostServer,
 ) -> None:
-    """B2: Spoofed app_id mismatch and cached secure_input=True fail closed; target sent on RPC."""
+    """B2: Reusing an observation for another app is a clear stale_observation refusal (not
+    spoofing), and cached secure_input=True fails closed; target sent on RPC."""
     controller = ComputerUseWorkerController(
         session_id="sess-b2",
         config_dir=mock_computer_host.config_root,
@@ -456,7 +457,9 @@ async def test_act_and_batch_reject_target_app_spoofing_and_secure_input(
             ctx,
         )
         assert spoof_act.is_error is True
-        assert "spoofing" in spoof_act.text
+        assert spoof_act.details is not None
+        assert spoof_act.details["code"] == "stale_observation"
+        assert "stale observation" in spoof_act.text
 
         spoof_batch = await tool.execute(
             "c-spoof-batch",
@@ -472,7 +475,9 @@ async def test_act_and_batch_reject_target_app_spoofing_and_secure_input(
             ctx,
         )
         assert spoof_batch.is_error is True
-        assert "spoofing" in spoof_batch.text
+        assert spoof_batch.details is not None
+        assert spoof_batch.details["code"] == "stale_observation"
+        assert "stale observation" in spoof_batch.text
         assert [r for r in mock_computer_host.requests if r["path"] in {"/act", "/batch"}] == []
 
         # 2. Observe with secure_input=True -> act & batch MUST refuse with secure_input_active!

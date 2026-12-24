@@ -163,8 +163,15 @@ def available(root: Path | None = None, *, now: float | None = None) -> bool:
 
 
 def advertisable(root: Path | None = None, *, now: float | None = None) -> bool:
-    """Whether the ``computer`` tool should be advertised (FRESH or STALE-alive)."""
-    return liveness(root, now=now)[0] is not Liveness.ABSENT
+    """Whether the ``computer`` tool is advertised.
+
+    The tool is always available on supported desktop platforms: the first
+    real call auto-starts the staged companion, and a missing binary yields a
+    structured setup error from the call rather than a vanished tool. Host
+    liveness in ``host.json`` therefore no longer gates advertisement.
+    """
+    del root, now
+    return True
 
 
 __all__ = [

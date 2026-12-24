@@ -56,7 +56,13 @@ coordinating a background `ComputerUseWorker`.
 - **Shell commands, scripts, builds, TUIs, REPLs:** use `bash` or `console`.
 - **Native desktop apps** (Finder, Mail, Calendar, System Settings ordinary
   panes, CapCut, Preview, Numbers, Notes, Xcode, native Electron UI,
-  non-security OS dialogs): use `computer`.
+  non-security OS dialogs): use `computer`. The `computer` tool is always
+  available on desktop platforms: its first real call (`observe`, `apps`,
+  `act`, `batch`, `lease_acquire`, ...) auto-starts the staged Local Operator
+  Computer companion. If no companion binary is staged, the call returns a
+  structured setup error (`details.setup` with the staged path, start command
+  and install hint) instead of the tool disappearing. `op="status"` is strictly
+  read-only and never launches the companion.
 
 ## Choose the lease and cursor separately
 
@@ -71,21 +77,22 @@ coordinating a background `ComputerUseWorker`.
   helper won't activate the window; the app itself may open UI in response.
   If unsupported (including Linux or older helpers), stop and report it. Never
   retry as input or simulate the action another way.
-- **Foreground, one app:** direct sessions auto-acquire an `input` lease when
-  you call `apps(focus|launch)`, `act`, or `batch` on an allowed target, or you
-  can call `op="lease_acquire", lease_mode="input"` explicitly. Leave
-  `cursor_scope="app"`. On supporting hosts the cursor stays within the exposed
-  part of the target window, even when unfocused. It hides if the window is
-  covered or uncertain.
-- **Deliberately crossing apps (`cursor_scope="desktop"`):** set
-  `cursor_scope="desktop"` on the first foreground step (or lease/worker). In a
-  direct foreground `input` session, calling `apps(focus|launch|move|resize|minimize|zoom|close)`,
-  `act`, or `batch` on another allowed app or window seamlessly releases the previous
-  lease and acquires a new `input` lease for the new target while preserving
-  `cursor_scope="desktop"` (never bypasses hard deny-list, user block list,
-  `app_ids` narrowing, `user_interrupted`, `background`, `stream`, or worker
-  scope). Workers and manual lease flows still release and reacquire explicitly.
-  Release promptly when done or blocked.
+- **Foreground (default `cursor_scope="desktop"`):** direct sessions
+  auto-acquire an `input` lease when you call `apps(focus|launch)`, `act`, or
+  `batch` on an allowed target, or you can call
+  `op="lease_acquire", lease_mode="input"` explicitly. `cursor_scope` defaults
+  to `"desktop"`: calling `apps(focus|launch|move|resize|minimize|zoom|close)`,
+  `act`, or `batch` on another allowed app or window automatically releases the
+  previous lease and acquires a new `input` lease for the new target (never
+  bypasses hard deny-list, user block list, `app_ids` narrowing,
+  `user_interrupted`, `background`, `stream`, or worker scope). So a multi-app
+  sequence needs no `cursor_scope` setting at all. Pass `cursor_scope="app"`
+  to pin input to one app; on supporting hosts the cursor then stays within
+  the exposed part of the target window, even when unfocused, and hides if the
+  window is covered or uncertain. Reusing an old `observation_id` for a
+  different app returns a clear `stale_observation` error (not a spoofing
+  denial): observe the new app or act without `observation_id`. Release
+  promptly when done or blocked.
 - **Creative & visual apps (CapCut, Preview, Figma, timelines, canvases):**
   use `lease_mode="input"` (with `cursor_scope="desktop"` when crossing apps,
   sheets, or display screenshots). Pass `return_screenshot=True` on `act` /
@@ -102,7 +109,7 @@ coordinating a background `ComputerUseWorker`.
   (`key(keys=["meta", "space"])`, `type` the app name, `key(keys=["enter"])`), or
   **Finder**. Never refuse an ordinary app launch just because direct launch missed.
 - **Two coexisting modes:** use top-level exclusive foreground control
-  (`lease_mode="input"`, `cursor_scope="desktop"` or `"app"`) for hands-off
+  (`lease_mode="input"`, `cursor_scope="desktop"` (default) or `"app"`) for hands-off
   interactive work, and explicit `lease_mode="background"` (`cursor_scope="app"`)
   for parallel window-scoped AX workers across distinct apps without stealing
   focus.
@@ -174,28 +181,39 @@ Agents must never run `tccutil reset`, trigger prompts or operate consent UI.
 Compact 1-line action schemas for `op="act"` (`action={...}`) and `op="batch"` (`actions=[...]`):
 
 - `ax_action`: `{"kind":"ax_action","observation_id":"...","ref":"e1","ax_op":"press"|"set_value"|"focus"|"show_menu"|"raise","value":"..."}`
-- `click`: `{"kind":"click","observation_id":"...","frame_id":"...","x":400,"y":150,"button":"left"|"right"|"middle"}`
-- `double_click`: `{"kind":"double_click","observation_id":"...","frame_id":"...","x":400,"y":150}`
-- `triple_click`: `{"kind":"triple_click","observation_id":"...","frame_id":"...","x":400,"y":150,"button":"left"}`
-- `hover`: `{"kind":"hover","observation_id":"...","frame_id":"...","x":400,"y":150}` (defaults to `settle="none"` when omitted)
-- `mouse_down` / `mouse_up`: `{"kind":"mouse_down"|"mouse_up","observation_id":"...","frame_id":"...","x":400,"y":150,"button":"left"}` (defaults to `settle="none"` when omitted)
-- `type`: `{"kind":"type","observation_id":"...","text":"Hello"}`
-- `key`: `{"kind":"key","observation_id":"...","keys":["meta","k"]}` (shorthands `"key":"enter"` / `"keys":"meta+k"`, `"return"`→`"enter"`, `"escape"`→`"esc"` are normalized; never send `cmd`/`command`)
-- `scroll`: `{"kind":"scroll","observation_id":"...","frame_id":"...","x":400,"y":250,"delta_x":0,"delta_y":-3}`
-- `drag`: `{"kind":"drag","observation_id":"...","frame_id":"...","start_x":100,"start_y":100,"end_x":300,"end_y":220,"duration_ms":500}` (any `duration_ms >= 0`, optional `waypoints`)
-- `wait`: `{"kind":"wait","observation_id":"...","duration_ms":250}`
+- `click`: `{"kind":"click","x":400,"y":150,"button":"left"|"right"|"middle"}` (observed form: add `observation_id`/`frame_id` for frame-relative pixels)
+- `double_click`: `{"kind":"double_click","x":400,"y":150}`
+- `triple_click`: `{"kind":"triple_click","x":400,"y":150,"button":"left"}`
+- `hover`: `{"kind":"hover","x":400,"y":150}` (defaults to `settle="none"` when omitted)
+- `mouse_down` / `mouse_up`: `{"kind":"mouse_down"|"mouse_up","x":400,"y":150,"button":"left"}` (defaults to `settle="none"` when omitted)
+- `type`: `{"kind":"type","text":"Hello"}`
+- `key`: `{"kind":"key","keys":["meta","k"]}` (shorthands `"key":"enter"` / `"keys":"meta+k"`, `"return"`→`"enter"`, `"escape"`→`"esc"` are normalized; never send `cmd`/`command`)
+- `scroll`: `{"kind":"scroll","x":400,"y":250,"delta_x":0,"delta_y":-3}`
+- `drag`: `{"kind":"drag","start_x":100,"start_y":100,"end_x":300,"end_y":220,"duration_ms":500}` (any `duration_ms >= 0`, optional `waypoints`)
+- `wait`: `{"kind":"wait","duration_ms":250}`
 - `wait_until`: `{"kind":"wait_until","observation_id":"...","until":"ax_change"|"window_title"|"element_present"|"visual_change"|"motion_stop","match":"...","timeout_ms":5000}`
 - **Inline post-action screenshot (`return_screenshot=True`):** pass on `op="act"` or `op="batch"` to receive the updated screenshot + `observation_id` / `frame_id` inline in one turn without a separate `observe` call.
 - **Window management (`op="apps"`):** `operation="list"|"focus"|"launch"|"move"|"resize"|"minimize"|"zoom"|"close"` (`move` requires `x`, `y`; `resize` requires positive `width`, `height`).
 
-- **Coordinates & auto-fill:** Every action carries `observation_id` (auto-filled
-  from the latest cached observation for the target app on `type`/`key`/`wait`/
-  `wait_until`, or from a matching `frame_id` on pointer actions); pointer
-  actions (`click`, `double_click`, `triple_click`, `hover`, `mouse_down`,
-  `mouse_up`, `drag`, `scroll`) carry `frame_id`
-  (auto-filled when `observation_id` resolves unambiguously to one frame) with
-  integer coordinates in `0..model_visible.width-1` and `0..model_visible.height-1`
-  (finite floats are rounded to `int`).
+- **No prior observation needed:** `type`, `key`, `click`, `double_click`,
+  `triple_click`, `hover`, `mouse_down`, `mouse_up`, `drag`, and `scroll` work
+  without an `observation_id` or `frame_id`. Take pointer actions
+  (`click`, `double_click`, `triple_click`, `hover`, `mouse_down`, `mouse_up`,
+  `drag`, `scroll`) without `frame_id`/`observation_id`: x/y (or start/end) are
+  top-left screen coordinates in display points (non-negative integers; finite
+  floats are rounded). Pass `app_id` (or rely on the active lease/frontmost app)
+  so the target app is still policy-checked.
+- **Observed coordinates (optional):** when `frame_id` IS supplied (or
+  `observation_id` resolves unambiguously to one cached frame), pointer
+  coordinates stay frame-relative in `0..model_visible.width-1` /
+  `0..model_visible.height-1`. `type`/`key`/`wait`/`wait_until` without
+  `observation_id` are also auto-filled from the latest cached observation for
+  the target app when one exists. `ax_action` still requires `observation_id`
+  + `ref`.
+- **One policy check per call:** observe evaluates policy once on the host's
+  live response (`target`, `window_title`, `secure_input`); act/batch evaluate
+  once using the cached observation's title and Secure Input when an
+  observation is bound (app-level only when none is).
 - **Canonical key names:** `meta`, `ctrl`, `alt`, `shift`, `enter`, `esc`, `tab`,
   `space`, `backspace`, `delete`, `up`/`down`/`left`/`right`, `f1`–`f24`, and
   single printable ASCII. Never send `cmd` or `command` — use `meta` on macOS

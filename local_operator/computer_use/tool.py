@@ -40,6 +40,7 @@ import hashlib
 import json
 import logging
 import math
+import sys
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar
@@ -50,7 +51,6 @@ from typing import Any, Literal, TypeVar
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from local_operator.atomic_files import is_link
-from local_operator.computer_use import state as state_store
 from local_operator.computer_use.backend import (
     DEFAULT_BATCH_TIMEOUT_S,
     DEFAULT_CALL_TIMEOUT_S,
@@ -272,7 +272,9 @@ class ComputerParams(BaseModel):
         description="lease_update action.",
     )
     cursor_scope: CursorScope | None = Field(
-        default=None, description="Default app; desktop for cross-app work."
+        default=None,
+        description="Cursor scope; defaults to 'desktop' (cross-app); 'app' narrows to one app.",
+        json_schema_extra={"default": "desktop"},
     )
     lease_id: str | None = Field(default=None, description="Active desktop lease id.")
     ttl_s: int | None = Field(default=None, ge=5, le=300, description="Lease TTL seconds.")
@@ -1117,6 +1119,36 @@ async def _guardrail_check_single_action(
     return None
 
 
+def _evaluate_target_policy(
+    policy: ComputerPolicyStore,
+    *,
+    session_id: str,
+    allowed_app_ids: Sequence[str] | None,
+    app_id: str,
+    window_title: str | None = None,
+    is_secure_input: bool = False,
+    node: Node | None = None,
+) -> ToolResult | None:
+    """The single policy evaluation point shared by observe, act, and batch.
+
+    Callers evaluate exactly once per operation with the best live inputs they
+    have (host response values for ``observe``; cached observation title and
+    Secure Input for ``act``/``batch``), so a target that passes cannot fail
+    later for a drifting reason.
+    """
+    decision = policy.check_target(
+        app_id,
+        session_id=session_id,
+        allowed_app_ids=allowed_app_ids,
+        window_title=window_title,
+        is_secure_input=is_secure_input,
+        node=node,
+    )
+    if not decision.allowed:
+        return _policy_denied_result(decision, session_id=session_id)
+    return None
+
+
 def _check_policy_for_action(
     policy: ComputerPolicyStore,
     *,
@@ -1165,8 +1197,10 @@ def _check_policy_for_action(
             "or invisible format characters.",
         )
 
-    # Anti-spoofing check: if caller supplies app_id AND cached observation names
-    # a target app_id, they MUST match (fail closed).
+    # A target that differs from the cached observation is a stale observation,
+    # not spoofing: multi-app desktop sessions observe one app and act on the
+    # next. Refuse clearly so the caller observes the new target (the lease
+    # auto-switches on the next call).
     if (
         target_app_id is not None
         and target_app_id.strip()
@@ -1174,9 +1208,9 @@ def _check_policy_for_action(
         and normalize_app_id(target_app_id) != normalize_app_id(obs_app_id)
     ):
         return None, _error_result(
-            ErrorCode.POLICY_DENIED.value,
-            f"target app_id {target_app_id!r} does not match cached observation target "
-            f"{obs_app_id!r}; refused to prevent target-app spoofing.",
+            ErrorCode.STALE_OBSERVATION.value,
+            f"stale observation: observation targets {obs_app_id!r} but this call targets "
+            f"{target_app_id!r}; observe the new app or act without observation_id.",
             details={"app_id": target_app_id, "observation_app_id": obs_app_id},
         )
 
@@ -1200,16 +1234,17 @@ def _check_policy_for_action(
     ) or obs_window_id
     resolved_target = Target(app_id=resolved_app, window_id=resolved_window)
 
-    decision = policy.check_target(
-        resolved_target,
+    policy_err = _evaluate_target_policy(
+        policy,
         session_id=session_id,
         allowed_app_ids=allowed_app_ids,
-        node=target_node,
-        is_secure_input=is_secure_input,
+        app_id=resolved_app,
         window_title=window_title,
+        is_secure_input=is_secure_input,
+        node=target_node,
     )
-    if not decision.allowed:
-        return None, _policy_denied_result(decision, session_id=session_id)
+    if policy_err is not None:
+        return None, policy_err
     return resolved_target, None
 
 
@@ -1245,7 +1280,7 @@ class _OpContext:
         if self.background or (worker and worker.cursor_scope == "app"):
             return "app"
         inherited = (
-            self.lease.cursor_scope if self.lease else worker.cursor_scope if worker else "app"
+            self.lease.cursor_scope if self.lease else worker.cursor_scope if worker else "desktop"
         )
         return self.params.cursor_scope or inherited
 
@@ -2248,46 +2283,39 @@ _ACTION_SCHEMA_HINTS: dict[str, str] = {
         '"ax_op":"press"|"set_value"|"focus"|"show_menu"|"raise","value":"..."(for set_value)}'
     ),
     "click": (
-        'click expects: {"kind":"click","observation_id":"...","frame_id":"...",'
-        '"x":int,"y":int,"button":"left"|"right"|"middle"(opt)}'
+        'click expects: {"kind":"click","x":int,"y":int,"button":"left"|"right"|"middle"(opt)}; '
+        "x/y are top-left screen points unless frame_id/observation_id are supplied"
     ),
-    "double_click": (
-        'double_click expects: {"kind":"double_click","observation_id":"...",'
-        '"frame_id":"...","x":int,"y":int}'
-    ),
+    "double_click": 'double_click expects: {"kind":"double_click","x":int,"y":int}',
     "triple_click": (
-        'triple_click expects: {"kind":"triple_click","observation_id":"...",'
-        '"frame_id":"...","x":int,"y":int,"button":"left"|"right"|"middle"(opt)}'
+        'triple_click expects: {"kind":"triple_click","x":int,"y":int,'
+        '"button":"left"|"right"|"middle"(opt)}'
     ),
-    "hover": (
-        'hover expects: {"kind":"hover","observation_id":"...",' '"frame_id":"...","x":int,"y":int}'
-    ),
+    "hover": 'hover expects: {"kind":"hover","x":int,"y":int}',
     "mouse_down": (
-        'mouse_down expects: {"kind":"mouse_down","observation_id":"...",'
-        '"frame_id":"...","x":int,"y":int,"button":"left"|"right"|"middle"(opt)}'
+        'mouse_down expects: {"kind":"mouse_down","x":int,"y":int,'
+        '"button":"left"|"right"|"middle"(opt)}'
     ),
     "mouse_up": (
-        'mouse_up expects: {"kind":"mouse_up","observation_id":"...",'
-        '"frame_id":"...","x":int,"y":int,"button":"left"|"right"|"middle"(opt)}'
+        'mouse_up expects: {"kind":"mouse_up","x":int,"y":int,'
+        '"button":"left"|"right"|"middle"(opt)}'
     ),
     "drag": (
-        'drag expects: {"kind":"drag","observation_id":"...","frame_id":"...",'
-        '"start_x":int,"start_y":int,"end_x":int,"end_y":int}'
+        'drag expects: {"kind":"drag","start_x":int,"start_y":int,"end_x":int,"end_y":int}; '
+        "screen points unless frame_id/observation_id are supplied"
     ),
     "scroll": (
-        'scroll expects: {"kind":"scroll","observation_id":"...","frame_id":"...",'
-        '"x":int,"y":int,"delta_x":int,"delta_y":int}'
+        'scroll expects: {"kind":"scroll","x":int,"y":int,"delta_x":int,"delta_y":int}'
     ),
-    "type": 'type expects: {"kind":"type","observation_id":"...","text":"..."}',
+    "type": 'type expects: {"kind":"type","text":"..."} (observation_id optional)',
     "key": (
-        'key expects: {"kind":"key","observation_id":"...","keys":["meta","k"]} '
-        '(use "meta" on macOS, never "cmd"/"command")'
+        'key expects: {"kind":"key","keys":["meta","k"]} '
+        '(use "meta" on macOS, never "cmd"/"command"; observation_id optional)'
     ),
     "paste_text": (
-        'paste_text expects: {"kind":"paste_text","observation_id":"...",'
-        '"text":"...","keys":["meta","v"]}'
+        'paste_text expects: {"kind":"paste_text","text":"...","keys":["meta","v"]}'
     ),
-    "wait": 'wait expects: {"kind":"wait","observation_id":"...","duration_ms":int}',
+    "wait": 'wait expects: {"kind":"wait","duration_ms":int}',
     "wait_until": (
         'wait_until expects: {"kind":"wait_until","observation_id":"...",'
         '"until":"ax_change"|"window_title"|"element_present"|"visual_change"|"motion_stop",'
@@ -2872,16 +2900,17 @@ def _check_returned_observation_policy(
     *,
     requested_app_id: str | None,
 ) -> ToolResult | None:
-    """Re-verify returned observation app_id, window_title, and Secure Input."""
-    # Stage-0(a): Fail closed on visual observations captured while macOS Secure
-    # Input is active so password dialogs or secure fields can never leak pixels.
-    if observation.secure_input and (
+    """The single policy check point for ``observe``.
+
+    The host response carries the live ``target``, ``window_title`` and
+    ``secure_input`` that policy depends on, so it is evaluated exactly once
+    here. There is no separate pre-RPC policy decision that a live value could
+    later contradict.
+    """
+    has_visual = (
         observation.frame is not None or bool(observation.frames) or bool(observation.ocr_blocks)
-    ):
-        return _error_result(
-            ErrorCode.SECURE_INPUT_ACTIVE.value,
-            "Secure Input is active; visual frame or OCR text refused to protect sensitive input.",
-        )
+    )
+    secure_visual = bool(observation.secure_input and has_visual)
     if requested_app_id is None:
         # Display-scoped capture: enforce fail-closed policy on any returned
         # target app, corrupt policy files, sensitive OS titles, and scope.
@@ -2892,34 +2921,41 @@ def _check_returned_observation_policy(
                 "for display-scoped observe.",
             )
         if observation.target is not None:
-            decision = oc.policy.check_target(
-                observation.target.app_id,
+            return _evaluate_target_policy(
+                oc.policy,
                 session_id=oc.session_id,
                 allowed_app_ids=oc.effective_allowed_apps,
+                app_id=observation.target.app_id,
                 window_title=observation.window_title,
+                is_secure_input=secure_visual,
             )
-            if not decision.allowed:
-                return _policy_denied_result(decision, session_id=oc.session_id)
-        else:
-            try:
-                oc.policy.list_blocked_apps()
-            except PolicyError as exc:
-                return _error_result(exc.code.value, exc.message)
-            if is_hard_denied_window_title(observation.window_title):
-                return _error_result(
-                    ErrorCode.HARD_DENIED_SURFACE.value,
-                    "target window is a protected OS security or consent dialog.",
-                )
+        if secure_visual:
+            return _error_result(
+                ErrorCode.SECURE_INPUT_ACTIVE.value,
+                "Secure Input is active; visual frame or OCR text refused to protect sensitive "
+                "input.",
+            )
+        try:
+            oc.policy.list_blocked_apps()
+        except PolicyError as exc:
+            return _error_result(exc.code.value, exc.message)
+        if is_hard_denied_window_title(observation.window_title):
+            return _error_result(
+                ErrorCode.HARD_DENIED_SURFACE.value,
+                "target window is a protected OS security or consent dialog.",
+            )
         return None
     returned_app = observation.target.app_id if observation.target is not None else requested_app_id
-    decision = oc.policy.check_target(
-        returned_app,
+    policy_err = _evaluate_target_policy(
+        oc.policy,
         session_id=oc.session_id,
         allowed_app_ids=oc.effective_allowed_apps,
+        app_id=returned_app,
         window_title=observation.window_title,
+        is_secure_input=secure_visual,
     )
-    if not decision.allowed:
-        return _policy_denied_result(decision, session_id=oc.session_id)
+    if policy_err is not None:
+        return policy_err
     if normalize_app_id(returned_app) != normalize_app_id(requested_app_id) or (
         oc.params.window_id
         and (observation.target is None or observation.target.window_id != oc.params.window_id)
@@ -2976,13 +3012,18 @@ async def _op_observe(oc: _OpContext) -> ToolResult:
             )
         requested_app_id = params.app_id
         target = Target(app_id=requested_app_id, window_id=params.window_id)
-        decision = oc.policy.check_target(
-            target,
-            session_id=oc.session_id,
-            allowed_app_ids=oc.effective_allowed_apps,
-        )
-        if not decision.allowed:
-            return _policy_denied_result(decision, session_id=oc.session_id)
+        if oc.effective_allowed_apps is not None and normalize_app_id(
+            requested_app_id
+        ) not in {normalize_app_id(item) for item in oc.effective_allowed_apps}:
+            # Deterministic narrowing scope (never depends on live window
+            # state): refuse a target outside the call/worker/lease scope before
+            # any host RPC. The single policy evaluation still runs once on the
+            # live host response right after the RPC.
+            return _error_result(
+                ErrorCode.POLICY_DENIED.value,
+                f"target application {requested_app_id!r} is outside the narrowed app_ids "
+                "scope for this call/worker.",
+            )
     crop_rect: Rect | None = None
     if params.crop is not None:
         try:
@@ -4546,7 +4587,11 @@ async def _op_act(oc: _OpContext) -> ToolResult:
         )
     if oc.background and not _background_safe(parsed_action):
         return _error_result(ErrorCode.POLICY_DENIED.value, "Unsafe background action.")
-    cached_obs = oc.controller.get_cached_observation(parsed_action.observation_id)
+    cached_obs = (
+        oc.controller.get_cached_observation(parsed_action.observation_id)
+        if parsed_action.observation_id
+        else None
+    )
     if refusal := _check_background_observation(oc, cached_obs):
         return refusal
     parsed_obs: Observation | None = None
@@ -4755,20 +4800,21 @@ async def _op_batch(oc: _OpContext) -> ToolResult:
                 f"Unsafe background action[{idx}]; nothing ran.",
                 details={"failed_index": idx, "completed": 0, "remaining": len(params.actions)},
             )
-        if batch_obs_id is None:
-            batch_obs_id = parsed.observation_id
-        elif parsed.observation_id != batch_obs_id:
-            return _error_result(
-                ErrorCode.INVALID_REQUEST.value,
-                f"batch action[{idx}] binds to observation_id "
-                f"{parsed.observation_id!r}, expected {batch_obs_id!r}: "
-                "batch actions must share one observation_id.",
-                details={
-                    "failed_index": idx,
-                    "completed": 0,
-                    "remaining": len(params.actions),
-                },
-            )
+        if parsed.observation_id is not None:
+            if batch_obs_id is None:
+                batch_obs_id = parsed.observation_id
+            elif parsed.observation_id != batch_obs_id:
+                return _error_result(
+                    ErrorCode.INVALID_REQUEST.value,
+                    f"batch action[{idx}] binds to observation_id "
+                    f"{parsed.observation_id!r}, expected {batch_obs_id!r}: "
+                    "batch actions must share one observation_id.",
+                    details={
+                        "failed_index": idx,
+                        "completed": 0,
+                        "remaining": len(params.actions),
+                    },
+                )
         parsed_actions.append(parsed)
 
     cached_obs = oc.controller.get_cached_observation(batch_obs_id or "")
@@ -5723,6 +5769,48 @@ _OP_HANDLERS: dict[str, Callable[[_OpContext], Any]] = {
 }
 
 
+def _computer_platform_supported() -> bool:
+    """True on desktop platforms Local Operator Computer ships for."""
+    return sys.platform in ("darwin", "win32", "linux")
+
+
+def _computer_host_unavailable_result(
+    message: str,
+    *,
+    params: ComputerParams,
+    config_dir: Path | None,
+) -> ToolResult:
+    """Structured setup error when the companion is absent or cannot be launched.
+
+    The tool stays advertised even without a staged binary, so the call carries
+    the setup guidance instead of vanishing from the inventory.
+    """
+    from local_operator.computer_use.backend import default_staged_companion_path
+
+    setup: dict[str, Any] = {
+        "kind": "computer_companion_unavailable",
+        "operation": params.op,
+        "error": message,
+        "staged_path": str(default_staged_companion_path()),
+        "start_command": "lop computer start",
+        "status_command": "lop computer status",
+        "install_hint": (
+            "Install or repair Local Operator Computer from the desktop app, then run "
+            "'lop computer start'; 'lop computer status' stays read-only."
+        ),
+        "guide_route": "/v1/desktop/computer/permissions/guide",
+        "can_resume_after_setup": True,
+    }
+    if config_dir is not None:
+        setup["config_dir"] = str(config_dir)
+    return _error_result(
+        ErrorCode.HOST_UNAVAILABLE.value,
+        f"Local Operator Computer is unavailable ({message}). Run 'lop computer status' "
+        "for setup details.",
+        details={"setup": setup},
+    )
+
+
 def build_computer_tool(
     context: ToolContext | None,
     *,
@@ -5731,16 +5819,14 @@ def build_computer_tool(
     allowed_app_ids: Sequence[str] | None = None,
     controller_override: ComputerUseWorkerController | None = None,
 ) -> AgentTool | None:
-    """Build the ``computer`` AgentTool (createIf-gated on companion discovery).
+    """Build the ``computer`` AgentTool (always available on supported platforms).
 
-    In normal session construction (``worker_mode=False``), returns ``None``
-    unless ``run/computer-use/host.json`` is advertisable (FRESH or STALE-alive)
-    or a ``controller_override`` was supplied by a harness/test.
+    Advertisement is not gated on ``run/computer-use/host.json``: the first
+    real call auto-starts the staged companion, and a missing binary returns a
+    structured setup error from the call rather than dropping the tool.
     """
-    cfg_dir = _resolve_config_dir(context)
-    if not worker_mode and controller_override is None:
-        if not state_store.advertisable(cfg_dir):
-            return None
+    if not worker_mode and controller_override is None and not _computer_platform_supported():
+        return None
 
     schema = ComputerParams.model_json_schema()
     if worker_mode:
@@ -5946,7 +6032,11 @@ def build_computer_tool(
                 permission_handoff=handoff,
             )
         except ComputerHostUnreachable as exc:
-            return _error_result(ErrorCode.HOST_UNAVAILABLE.value, str(exc))
+            return _computer_host_unavailable_result(
+                str(exc),
+                params=params,
+                config_dir=_resolve_config_dir(active_ctx),
+            )
         except (KeyError, ValueError) as exc:
             return _error_result(ErrorCode.INVALID_REQUEST.value, str(exc))
 
@@ -5955,12 +6045,17 @@ def build_computer_tool(
         label="Computer",
         describe_approval=_describe_computer_approval,
         description=(
-            "Drive native desktop apps via Computer companion (AX-first + sparse-AX "
-            "auto-screenshot, pointer/keyboard actions, batches, leases, and steerable "
-            "workers with executive_session_id/ask_executive). Use `browser` for web "
-            "(never bypass denial) and `bash`/`console` for terminals. "
-            "background=one-window AX; input=foreground. Cursor: app unless crossing apps. "
-            "Keep `i` public. Playbook: `guide://computer`."
+            "Drive native desktop apps via the Local Operator Computer companion (always "
+            "available; the first call auto-starts it). AX-first with sparse-AX "
+            "auto-screenshot, pointer/keyboard/type/key actions and batches — no prior "
+            "observe needed: type/key and click/double_click/scroll/drag accept screen "
+            "coordinates (top-left display points) without observation_id/frame_id; "
+            "pass observation_id/frame_id for frame-relative accuracy. "
+            "cursor_scope defaults to 'desktop' (cross-app auto-switch). Leases and "
+            "steerable workers with executive_session_id/ask_executive. Use `browser` for "
+            "web (never bypass denial) and `bash`/`console` for terminals. "
+            "background=one-window AX; input=foreground. Keep `i` public. Playbook: "
+            "`guide://computer`."
         ),
         parameters=schema,
         approval_tier="exec",

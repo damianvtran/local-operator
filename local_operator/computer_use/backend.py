@@ -1577,7 +1577,7 @@ class ComputerHostClient:
         turn_id: str | None = None,
         worker_id: str | None = None,
         lease_id: str | None = None,
-        auto_start: bool = False,
+        auto_start: bool = True,
         timeout_s: float = DEFAULT_CALL_TIMEOUT_S,
     ) -> dict[str, Any]:
         validated = AppsParams(
@@ -1628,7 +1628,7 @@ class ComputerHostClient:
         turn_id: str | None = None,
         worker_id: str | None = None,
         lease_id: str | None = None,
-        auto_start: bool = False,
+        auto_start: bool = True,
         timeout_s: float = DEFAULT_CALL_TIMEOUT_S,
     ) -> Observation:
         crop_obj = crop if (crop is None or isinstance(crop, Rect)) else Rect.model_validate(crop)
@@ -1687,7 +1687,7 @@ class ComputerHostClient:
         turn_id: str | None = None,
         worker_id: str | None = None,
         lease_id: str | None = None,
-        auto_start: bool = False,
+        auto_start: bool = True,
         timeout_s: float | None = None,
     ) -> Receipt:
         self._validate_actions_for_host([action])
@@ -1734,7 +1734,7 @@ class ComputerHostClient:
         turn_id: str | None = None,
         worker_id: str | None = None,
         lease_id: str | None = None,
-        auto_start: bool = False,
+        auto_start: bool = True,
         timeout_s: float | None = None,
     ) -> dict[str, Any]:
         self._validate_actions_for_host(actions)
@@ -1777,7 +1777,7 @@ class ComputerHostClient:
         capture_stream: CaptureStreamConfig | Mapping[str, Any] | None = None,
         turn_id: str | None = None,
         worker_id: str | None = None,
-        auto_start: bool = False,
+        auto_start: bool = True,
         timeout_s: float = 15.0,
     ) -> dict[str, Any]:
         if mode not in ("input", "stream", "background"):
@@ -1974,7 +1974,7 @@ class ComputerHostClient:
             session_id=session_id,
             turn_id=turn_id,
             worker_id=worker_id,
-            auto_start=False,
+            auto_start=True,
             timeout_s=timeout_s,
         )
 
@@ -2035,9 +2035,9 @@ class ComputerHostClient:
         timeout_s: float = 10.0,
     ) -> str:
         """Verify live ``/status`` advertises ``screen_recording_video`` on one instance."""
-        host = self._read_state()
-        if host is None:
-            raise ComputerHostUnreachable("Local Operator Computer is not running.")
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(1.0, float(min(timeout_s, 10.0)))
+        host = await self._discover_live_state(auto_start=True, deadline=deadline)
         instance = host.instance_id
         status = await self.call(
             "/status",
@@ -2046,7 +2046,7 @@ class ComputerHostClient:
             turn_id=turn_id,
             worker_id=worker_id,
             timeout_s=min(timeout_s, 10.0),
-            auto_start=False,
+            auto_start=True,
             pinned_instance=instance,
         )
         capabilities = status.get("capabilities")
@@ -2108,7 +2108,7 @@ class ComputerHostClient:
             session_id=session_id,
             turn_id=turn_id,
             worker_id=worker_id,
-            auto_start=False,
+            auto_start=True,
             timeout_s=rpc_timeout_s,
             pinned_instance=instance,
         )
@@ -2138,7 +2138,7 @@ class ComputerHostClient:
             session_id=session_id,
             turn_id=turn_id,
             worker_id=worker_id,
-            auto_start=False,
+            auto_start=True,
             timeout_s=effective_timeout,
             pinned_instance=instance,
         )
@@ -2165,7 +2165,7 @@ class ComputerHostClient:
             session_id=session_id,
             turn_id=turn_id,
             worker_id=worker_id,
-            auto_start=False,
+            auto_start=True,
             timeout_s=timeout_s,
             pinned_instance=instance,
         )
@@ -2275,7 +2275,7 @@ async def release_session_lease_best_effort(
     lease_id: str | None = None,
 ) -> bool:
     """Release any active companion lease held by ``session_id`` without raising."""
-    if not session_id or not state_store.advertisable(root):
+    if not session_id or not state_store.available(root):
         return False
     client = ComputerHostClient(root)
     try:
