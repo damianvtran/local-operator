@@ -309,6 +309,31 @@ def test_notify_vpn_incident_writes_notification_store(
     assert items[0]["title"] == "VPN sign-in needed: Corp Prod"
 
 
+def test_notify_vpn_incident_desktop_notification_false_stays_in_inbox_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    desktop_calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        vpn_probes,
+        "send_desktop_notification",
+        lambda title, msg, subtitle="lop vpn": desktop_calls.append((title, msg)) or True,
+    )
+    ok = vpn_probes.notify_vpn_incident(
+        tmp_path,
+        "VPN expiring soon: Corp Prod",
+        "About 60 minutes left before the server session timeout.",
+        "vpn:expiring:corp-prod",
+        desktop_notification=False,
+    )
+    assert ok is True
+    assert desktop_calls == []
+
+    items, _cursor = NotificationStore(tmp_path).list_items(
+        state="unread", session_id=VPN_SESSION_ID
+    )
+    assert [item["key"] for item in items] == ["vpn:expiring:corp-prod"]
+
+
 # ---------------------------------------------------------------------------
 # 4. Provider Adapters
 # ---------------------------------------------------------------------------
@@ -1639,6 +1664,39 @@ def test_coordinator_pre_expiry_warning_fires_once_per_session(tmp_path: Path) -
     assert coord.check_pre_expiry_warning(req, rep) is False
     assert len(alerts) == 1
     assert alerts[0][2] == "vpn:expiring:corp-prod"
+
+
+def test_pre_expiry_warning_is_inbox_only_and_sends_no_os_notification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    desktop_calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        vpn_probes,
+        "send_desktop_notification",
+        lambda title, msg, subtitle="lop vpn": desktop_calls.append((title, msg)) or True,
+    )
+    connected_at = "2026-11-30T00:30:00+00:00"
+    now = dt.datetime(2026, 11, 30, 12, 0, tzinfo=dt.timezone.utc)  # 11h30m of 12h cap
+    req = _make_req(session_timeout_hours=12.0, warn_before_expiry_minutes=60.0)
+    adapter = FakeAdapter([{"status": "Connected", "updated_at": connected_at}])
+    coord = VpnCoordinator(
+        store=StateStore(tmp_path),
+        adapters={"aws-vpn-client": adapter},
+        routes_fn=lambda: [("10.100/16", "utun5")],
+        resolvers_fn=lambda: ["10.100.0.2"],
+        dns_probe_fn=lambda *_: True,
+        now_fn=lambda: now,
+    )
+    rep = coord.probe(req)
+    assert rep.verdict == "ready"
+    assert coord.check_pre_expiry_warning(req, rep) is True
+    # The routine pre-expiry reminder stays in the inbox but never pops an OS toast.
+    assert desktop_calls == []
+    items, _cursor = NotificationStore(tmp_path).list_items(
+        state="unread", session_id=VPN_SESSION_ID
+    )
+    assert [item["key"] for item in items] == ["vpn:expiring:corp-prod"]
+    assert coord.check_pre_expiry_warning(req, rep) is False
 
 
 def test_coordinator_pause_never_reconnects_and_single_flight_skips(tmp_path: Path) -> None:

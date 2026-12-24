@@ -355,6 +355,7 @@ def notify_vpn_incident(
     *,
     priority: str = "high",
     episode: str = "",
+    desktop_notification: bool = True,
 ) -> bool:
     """Deliver a VPN alert to Local Operator's inbox store AND macOS notification fallback.
 
@@ -362,6 +363,9 @@ def notify_vpn_incident(
     under ``VPN_SESSION_ID`` lets the desktop app, TUI notifications view, and
     mobile relay surface the alert once without spamming. The breaker episode
     distinguishes a new outage with identical copy from the previous outage.
+    Pass ``desktop_notification=False`` for routine reminders that belong in the
+    inbox only: the pre-expiry warning is informational (the supervisor
+    reconnects on its own), so it must not pop an OS notification.
     Best-effort: notification errors cannot disrupt supervision.
     """
     inbox_ok = False
@@ -382,5 +386,5 @@ def notify_vpn_incident(
     except Exception:  # noqa: BLE001 — best-effort inbox write
         logger.debug("vpn: notification store write failed for key=%s", key, exc_info=True)
 
-    desktop_ok = send_desktop_notification(title, body)
+    desktop_ok = send_desktop_notification(title, body) if desktop_notification else False
     return inbox_ok or desktop_ok
