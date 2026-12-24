@@ -2993,6 +2993,72 @@ def test_a_panic_reaches_a_real_peer_and_the_receipt_says_what_it_did(
     again.close("test")
 
 
+def test_a_list_capable_members_crafted_panic_cannot_take_the_epoch(
+    devices: tuple[relay.RelayServer, relay.RelayServer, str, int],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The §8.2 promise — a non-admin panicker rotates nothing — holds on the wire.
+
+    ``net_panic`` is ``list``-gated, so a drive member's crafted frame reaches
+    ``_op_panic`` through the real authorizer. It still marks the receiver
+    untrusted (every panic is an alarm), but the rotation it carries — a strictly
+    higher epoch, its own rotation id, a secret it chose, a consistent table with
+    a forged admin row and a matching digest — must not be adopted. Before the
+    fix the receiver moved to epoch 2, held the sender's chosen secret, and
+    installed the forged member row.
+    """
+    server_a, server_b, _host, _port = devices
+    record, link = _live_link(devices, monkeypatch)  # B is admitted as drive; A is admin
+    try:
+        receiver = store.load(record.network_id, server_a.root)
+        original_secret = store.load_secrets(record.network_id, server_a.root).secret
+        attacker_secret = wire.b64u(b"x" * 32)
+        forged_id = "d_" + "e" * 32
+        forged = types.MemberRecord(
+            device_id=forged_id,
+            public_key=wire.b64u(b"e" * 32),
+            name="forged-admin",
+            role="admin",
+            capabilities=sorted(types.capabilities_for_role("admin")),
+        )
+        rows = [*receiver.members, forged]
+        clone = types.NetworkRecord(
+            network_id=record.network_id,
+            name=receiver.name,
+            epoch=receiver.epoch,
+            members=rows,
+        )
+        reply = link.request(
+            {
+                "op": "net_panic",
+                "req": 9911,
+                "epoch": receiver.epoch + 1,
+                "sequence": receiver.sequence + 1,
+                "rotation_id": server_b.identity.device_id,
+                "secret": attacker_secret,
+                "reason": "hostile",
+                "members": [row.to_json() for row in rows],
+                "members_digest": relay.members_digest_of(clone),
+            },
+            timeout=30.0,
+        )
+    finally:
+        link.close("test")
+
+    assert reply is not None, "the receiver closed the link without its panic report"
+    detail = reply.get("detail") or {}
+    assert detail.get("applied") == "untrusted", reply
+    assert detail.get("epoch_after") == 1, reply
+    assert detail.get("rotation") == "untrusted:sender_not_admin", reply
+
+    after = store.load(record.network_id, server_a.root)
+    assert after.trust == "untrusted"
+    assert after.epoch == 1
+    assert "2" not in after.rotations
+    assert after.member(forged_id) is None
+    assert store.load_secrets(record.network_id, server_a.root).secret == original_secret
+
+
 def test_a_panic_receipt_reports_a_member_it_could_not_ask(
     devices: tuple[relay.RelayServer, relay.RelayServer, str, int],
     monkeypatch: pytest.MonkeyPatch,

@@ -866,7 +866,9 @@ OP_CAPABILITY: dict[str, str | None] = {
     # must be able to raise the alarm. The DoS that enables is bounded (it forces
     # a re-admit, it leaks and destroys nothing) and it is audited with the
     # sender's id; a suppressed alarm costs the network, a false one costs an
-    # operator action.
+    # operator action. The rotation an ADMIN panic carries is adopted only from a
+    # sender holding rotation authority (``relay.apply_epoch``), so a non-admin
+    # frame can alarm but cannot choose a new epoch or secret.
     "net_panic": "list",
     # ``net_trust`` is ``admin``: the convergence round's one capability
     # vocabulary has no ``trust`` member, so re-admitting a network after a panic

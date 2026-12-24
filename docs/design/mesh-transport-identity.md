@@ -1702,7 +1702,10 @@ it is `net_epoch`, §8.4):
    in-place rekey — v1 closes and redials, because "one way to change keys" is
    worth more than the round trip).
 
-A receiver applies `net_epoch` only if: it came from an active member; the epoch
+A receiver applies `net_epoch` only if: it came from an active member holding
+rotation authority (the `admin` capability, never a pool row — the same rule the
+authorizer applies to `net_epoch`, repeated at the adoption path so a list-gated
+`net_panic` cannot carry a rotation); the epoch
 is strictly greater than its own; `rotation_id` matches the sender's device id;
 the `members` list is internally consistent (`self_device_id` present and active,
 no duplicate ids, every `capabilities` set a subset of a known role's ∪ explicit
