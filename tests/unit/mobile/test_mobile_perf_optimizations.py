@@ -1229,6 +1229,8 @@ def _legacy_projection_to_json(proj: SessionProjection) -> dict[str, Any]:
         data.pop("asks", None)
     if proj.asks_open is None:
         data.pop("asks_open", None)
+    if proj.ask_proof is None:
+        data.pop("ask_proof", None)
     if proj.heartbeat_stale is None:
         data.pop("heartbeat_stale", None)
     if proj.spend_channels is None:
@@ -1340,6 +1342,9 @@ def test_session_projection_to_json_matches_legacy_asdict_byte_for_byte() -> Non
         supplements={"a-1": {"version": 1, "kind": "document"}},
         settings_results={"model": {"request_id": "r1", "ok": True}},
         effective_identity={"speaker": "coder", "team": "lop", "role_of_speaker": "coder"},
+        # asdict copies this dict on the legacy path, as to_json copies it on the
+        # real one; both must emit the same bytes.
+        ask_proof={"counts": True, "reason": "ok"},
     )
     expected = _legacy_projection_to_json(populated)
     original = json.dumps(expected)
