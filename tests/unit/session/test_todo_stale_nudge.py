@@ -50,6 +50,7 @@ def _clean_todo_store_and_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]
     monkeypatch.delenv("LOP_TODO_STALE_NUDGE", raising=False)
     # Swap the module table itself so no test can touch another file's slots.
     monkeypatch.setattr(builtin, "TODO_STORE", {})
+    yield
 
 
 class ScriptStream:
@@ -62,7 +63,7 @@ class ScriptStream:
     def __call__(self, request: ChatRequest, signal: AbortSignal | None):
         self.requests.append(request)
         index = len(self.requests) - 1
-        events = (
+        events: list[StreamEvent] = (
             list(self.turns[index])
             if index < len(self.turns)
             else [StreamTextDelta(delta="unscripted")]

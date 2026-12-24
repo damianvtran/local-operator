@@ -31404,8 +31404,10 @@ class Session:
         self._turn_tool_args.clear()
         self._turn_work_signals = 0
         # Fresh per-turn todo staleness window: idle time between user turns must
-        # never count toward mid-turn staleness on the first tool batch.
+        # never count toward mid-turn staleness on the first tool batch, and a new
+        # user turn opens a fresh nudge cadence (cooldown reset with the rest).
         self._todo_last_touch_monotonic = time.monotonic()
+        self._todo_last_stale_nudge_monotonic = 0.0
         self._todo_work_since_touch = 0
         self._todo_stale_nudges_this_turn = 0
         self._turn_todos_completed.clear()

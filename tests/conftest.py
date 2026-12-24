@@ -236,6 +236,13 @@ _AMBIENT_VARS = (
     # kill value from the developer's shell must not silently skip it in unit
     # tests; kill-switch tests set it explicitly through ``monkeypatch``.
     "LOP_PROJECT_SYNC_CHECK",
+    # The mid-turn stale-todo nudge kill switch (``session/session.py``, read
+    # from ``LOP_TODO_STALE_NUDGE``). Same ESCAPE-HATCH class as
+    # ``LOP_PROJECT_SYNC_CHECK`` above: the nudge is ON by default, so an
+    # inherited kill value from the developer's shell must not silently disable
+    # it in unit tests; kill-switch tests set it explicitly through
+    # ``monkeypatch``.
+    "LOP_TODO_STALE_NUDGE",
     # The quiet turn's kill switch (``tools/builtin.no_reply_enabled``, read
     # once at import from ``LOP_NO_REPLY``). Same ESCAPE-HATCH class as the two
     # above: silence is the shipped default, and an operator or a QA rig that
