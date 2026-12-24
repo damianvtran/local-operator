@@ -1,25 +1,33 @@
 ---
 name: inline-ui
-description: Choose an inline chart, scatter plot, heatmap, table, spreadsheet, or interactive action/preference card for an answer. Read for schemas and JSON shapes.
+description: Prefer inline charts, scatter plot and tables for comparisons, benchmarks, options, trends, rankings or data; read for when to use, schemas, JSON shapes and highlighting.
 ---
 
 # Inline UI catalog
 
-Use this only when the current request advertises inline UI. Discovery is automatic for eligible turns in a compatible viewer on Anthropic Messages, Gemini, OpenAI/Codex Responses, and Radient. Other OpenAI-compatible Chat Completions gateways do not advertise widgets because downstream models can require strict chat templates. Amazon Bedrock Converse also uses normal prose so signed reasoning can replay against the same conversation.
+Inline visuals let a data answer render as a chart, table or card in the viewer. Discovery is automatic for eligible turns in a compatible viewer on Anthropic Messages, Gemini, OpenAI/Codex Responses, OpenAI-compatible Chat Completions gateways (folded into the system message), and Radient. Amazon Bedrock Converse still uses normal prose so signed reasoning can replay against the same conversation.
 
-Choose the view that answers the question, not the most elaborate one. Keep the main finding in normal prose so it survives in viewers without widgets. Use real data only; retain units, use a consistent scale, and label any aggregation. Don't use HTML, executable formulas, or a separate rendering call.
+## When to reach for it
+
+Prefer a compact visual whenever the answer compares or ranks numbers, models, options, prices or scores (including "is X better than Y", benchmarks, before/after), shows a trend, distribution, composition, correlation or 2-D pattern, or presents multi-row exact values. Use `table` or `spreadsheet` instead of a Markdown table whenever inline UI is available; add a chart beside an exact table when the comparison is the point. Put the main finding and key numbers in one or two prose sentences so the answer survives without widgets. Skip widgets for a single value or a couple of unrelated numbers.
+
+Chart choice: `bar` for discrete comparisons (sort descending when ranking), `line` or `series` for trends over ordered categories, `pie` only for a few parts of one whole, `scatter` for relationships, `histogram` for distributions, `heatmap` for matrices.
+
+Never use a widget to replace `ask`: use `ask` for decisions and approvals. `actions` (including `settings:*` targets) fits lightweight navigation or updating settings, `preferences` structured preference capture, `computer_setup` enabling Local Operator Computer, `provider-login` connecting a provider — keep suggested actions sparing.
+
+Choose the view that answers the question, not the most elaborate one. Use real data only; retain units, use a consistent scale, and label any aggregation. Don't use HTML, executable formulas, or a separate rendering call.
 
 Place a single JSON object inside a top-level fenced block tagged `lop-ui`; put the closing backticks on their own line. Use `type` and a nonempty `title` on every component except the closed, titleless `provider-login` schema below. Data components allow at most 32 rows or points and 8 columns; keep labels short. Use a CSV or workbook deliverable for a full dataset or editable spreadsheet, and put a small read-only preview inline. Do not silently truncate data.
 
 | Choose | Best for | Fields beyond `type` and `title` |
 | --- | --- | --- |
-| `bar` | Rank or compare discrete categories | `data`: `[label, value]` pairs; optional `unit` |
-| `series` | Compare multiple series across common categories or periods | See modes below |
-| `line` | Trend over an ordered sequence with evenly spaced observations | Same as `bar`; keep records in chronological order |
-| `pie` | Parts of one whole; use a bar for precise comparisons | Same as `bar`, with positive, mutually exclusive parts; use few categories |
-| `scatter` | Relationship, clustering or outliers between two numeric variables | `xLabel`, `yLabel`, `data`: `[x, y]` numeric pairs |
-| `histogram` | Distribution of one numeric variable | Same as `bar`, but use ordered, nonoverlapping, equal-width bin labels and nonnegative counts |
-| `heatmap` | Two-dimensional patterns, such as weekday by hour or a correlation matrix | `columns`, `rowLabels`, `rows`: rectangular numeric matrix, `null` if missing; optional `unit` |
+| `bar` | Rank or compare discrete categories | `data`: `[label, value]` pairs; optional `unit`; optional `highlight` |
+| `series` | Compare multiple series across common categories or periods | See modes below; optional `highlight`, `highlightSeries` |
+| `line` | Trend over an ordered sequence with evenly spaced observations | Same as `bar`; keep records in chronological order; optional `highlight` |
+| `pie` | Parts of one whole; use a bar for precise comparisons | Same as `bar`, with positive, mutually exclusive parts; use few categories; optional `highlight` |
+| `scatter` | Relationship, clustering or outliers between two numeric variables | `xLabel`, `yLabel`, `data`: `[x, y]` numeric pairs; optional `highlight` |
+| `histogram` | Distribution of one numeric variable | Same as `bar`, but use ordered, nonoverlapping, equal-width bin labels and nonnegative counts; optional `highlight` |
+| `heatmap` | Two-dimensional patterns, such as weekday by hour or a correlation matrix | `columns`, `rowLabels`, `rows`: rectangular numeric matrix, `null` if missing; optional `unit`; optional `highlight` |
 | `table` | Exact values or mixed details for comparison | `columns`: labels; `rows`: rectangular strings/numbers |
 | `spreadsheet` | A read-only grid preview for tabular data | Like `table`, but `null` for blank cells; formula-like strings are literal text |
 | `actions` | Direct the user to an app section or offer clickable follow-up replies | Optional `description`; `items` (1–8): `{label, description?, target \| prompt}` |
@@ -62,7 +70,34 @@ Always include the ordinary-prose takeaway and the action the user can take with
 
 Projection, history, replay, remount, and filtering never initiate authentication. Any browser login and logged-in state are handled separately by the Desktop auth adapter after an explicit click.
 
+## Highlight the subject
+
+Every chart type accepts an optional `highlight` list so the items the question is about stand out (accent colour and bold label; others de-emphasised):
+
+- `bar`, `line`, `pie`, `histogram`: exact data labels to emphasise (e.g. `"highlight": ["Kimi K3.2 Flash"]`).
+- `series`: exact category labels from `labels` in `highlight`; optional `highlightSeries` names series labels.
+- `scatter`: `[x, y]` numeric pairs matching points in `data`.
+- `heatmap`: exact `rowLabels` to emphasise.
+
+Highlight only the one to three items asked about, omit `highlight` when nothing is singled out, and name them in the prose. Terminal output bolds highlighted labels and spells out highlighted points.
+
+## Plugin-defined views
+
+Plugins may declare their own views: a manifest `ui_views` entry in the `lo.ui/v1` schema, or a sandboxed MCP App `ui://` resource. Their tool results render as attributed views automatically, so use the plugin tool normally and don't re-type its data as a `lop-ui` table unless a different cut is needed. Authors read `guide://plugin-ui` for the schema, fields and limits.
+
 Examples:
+
+```lop-ui
+{"type":"bar","title":"Coding benchmark pass rate","data":[["Kimi K3.2 Flash",82],["Model B",74],["Model C",68]],"unit":"%","highlight":["Kimi K3.2 Flash"]}
+```
+
+```lop-ui
+{"type":"series","title":"Monthly latency by region","mode":"grouped","labels":["Jul","Aug","Sep"],"series":[{"label":"US","values":[120,112,101]},{"label":"EU","values":[132,124,118]}],"unit":"ms","highlight":["Sep"],"highlightSeries":["US"]}
+```
+
+```lop-ui
+{"type":"table","title":"Invoice line items","columns":["Item","Qty","Unit price","Total"],"rows":[["Design retainer",1,"$4,000","$4,000"],["Support hours",12,"$150","$1,800"]]}
+```
 
 ```lop-ui
 {"type":"heatmap","title":"Requests by shift","columns":["Early","Late"],"rowLabels":["Mon","Tue"],"rows":[[18,50],[12,null]],"unit":"requests"}

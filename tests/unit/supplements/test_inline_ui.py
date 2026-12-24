@@ -163,7 +163,11 @@ def test_component_schemas_are_discovered_on_demand() -> None:
         "computer_setup",
     ):
         assert f"`{component}`" in body
-        assert component not in INSTRUCTIONS
+    # The turn hint names the component families so models reach for them, but
+    # the schemas themselves stay on demand in the guide (never in the prompt).
+    for schema_detail in ("rowLabels", "xLabel", "yLabel", "grouped", "submitLabel", "ctaLabel"):
+        assert schema_detail not in INSTRUCTIONS
+        assert schema_detail in body
     for mode in ("grouped", "stacked", "percent", "dual"):
         assert f"`{mode}`" in body
     assert len(INSTRUCTIONS) < len(body) // 10

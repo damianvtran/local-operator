@@ -20,6 +20,8 @@ _MAX_COLUMNS = 8
 _MAX_TEXT = 256
 _MAX_SHORT_TEXT = 64
 _MAX_SERIES = 4
+_MAX_HIGHLIGHT = 8
+_MAX_HIGHLIGHT_SERIES = 4
 _MAX_ACTION_ITEMS = 8
 _MAX_PREFERENCE_FIELDS = 6
 _MIN_PREFERENCE_OPTIONS = 2
@@ -162,9 +164,44 @@ def _safe(value: object) -> str:
     return "".join(pieces).strip()
 
 
-def _table(title: str, columns: Sequence[object], rows: Sequence[Sequence[object]]) -> str:
-    def row(values: Sequence[object]) -> str:
-        return "| " + " | ".join(_safe(cell) for cell in values) + " |"
+def _highlight_labels(value: object, limit: int) -> bool:
+    return isinstance(value, list) and 0 < len(value) <= limit and all(map(_label, value))
+
+
+def _highlight_points(value: object) -> bool:
+    return (
+        isinstance(value, list)
+        and 0 < len(value) <= _MAX_HIGHLIGHT
+        and all(
+            isinstance(point, list) and len(point) == 2 and all(map(_number, point))
+            for point in value
+        )
+    )
+
+
+def _table(
+    title: str,
+    columns: Sequence[object],
+    rows: Sequence[Sequence[object]],
+    *,
+    bold_labels: frozenset[str] = frozenset(),
+    bold_headers: frozenset[str] = frozenset(),
+) -> str:
+    def row(
+        values: Sequence[object],
+        *,
+        labels: frozenset[str] = frozenset(),
+        headers: frozenset[str] = frozenset(),
+    ) -> str:
+        cells = []
+        for index, cell in enumerate(values):
+            safe = _safe(cell)
+            if isinstance(cell, str) and (
+                (index == 0 and cell in labels) or (index > 0 and cell in headers)
+            ):
+                safe = f"**{safe}**"
+            cells.append(safe)
+        return "| " + " | ".join(cells) + " |"
 
     heading = f"**{_safe(title)}**"
     widths = [
@@ -182,10 +219,20 @@ def _table(title: str, columns: Sequence[object], rows: Sequence[Sequence[object
             out.extend(f"- **{_safe(label)}:** {_safe(cell)}" for label, cell in other)
         return "\n".join(out)
     rule = "| " + " | ".join(["---"] * len(columns)) + " |"
-    return "\n".join([heading, "", row(columns), rule, *(row(values) for values in rows)])
+    return "\n".join(
+        [
+            heading,
+            "",
+            row(columns, headers=bold_headers),
+            rule,
+            *(row(values, labels=bold_labels) for values in rows),
+        ]
+    )
 
 
-def _series(value: dict[str, Any]) -> tuple[list[str], list[list[object]]] | None:
+def _series(
+    value: dict[str, Any],
+) -> tuple[list[str], list[list[object]], list[str]] | None:
     mode, labels, series = (value.get(key) for key in ("mode", "labels", "series"))
     if (
         mode not in ("grouped", "stacked", "percent", "dual")
@@ -233,7 +280,9 @@ def _series(value: dict[str, Any]) -> tuple[list[str], list[list[object]]] | Non
         ]
     if mode != "dual" and value.get("unit"):
         headers = [f"{header} ({value['unit']})" for header in headers]
-    return ["x", *headers], [[label, *row] for label, row in zip(labels, rows, strict=True)]
+    return ["x", *headers], [[label, *row] for label, row in zip(labels, rows, strict=True)], [
+        item["label"] for item in series
+    ]
 
 
 def _invalid_constant(token: str) -> None:
@@ -512,22 +561,51 @@ def _validate_widget(value: object) -> _Widget | None:
             if (kind == "pie" and point[1] <= 0) or (kind == "histogram" and point[1] < 0):
                 return None
         if kind == "scatter":
+            if "highlight" in value and not _highlight_points(value["highlight"]):
+                return None
             columns = [value.get("xLabel"), value.get("yLabel")]
             if not all(map(_label, columns)):
                 return None
         else:
+            if "highlight" in value and not _highlight_labels(value["highlight"], _MAX_HIGHLIGHT):
+                return None
             columns = ["x", unit or "y"]
         fields = ("xLabel", "yLabel") if kind == "scatter" else ("unit",)
-        return _widget(value, columns, data, "data", *fields)
+        highlight_fields = ("highlight",) if "highlight" in value else ()
+        return _widget(value, columns, data, "data", *fields, *highlight_fields)
     if kind == "series":
         grid = _series(value)
         if grid is None:
+            return None
+        if "highlight" in value and not _highlight_labels(value["highlight"], _MAX_HIGHLIGHT):
+            return None
+        if "highlightSeries" in value and not _highlight_labels(
+            value["highlightSeries"], _MAX_HIGHLIGHT_SERIES
+        ):
             return None
         series = [
             {key: item[key] for key in ("label", "values", "axis") if key in item}
             for item in value["series"]
         ]
-        widget = _widget(value, *grid, "mode", "labels", "unit", "rightUnit")
+        columns, rows, series_labels = grid
+        highlighted_series = value.get("highlightSeries", ())
+        bold_headers = frozenset(
+            header
+            for header, label in zip(columns[1:], series_labels, strict=True)
+            if label in highlighted_series
+        )
+        extra = tuple(key for key in ("highlight", "highlightSeries") if key in value)
+        widget = _widget(
+            value,
+            columns,
+            rows,
+            "mode",
+            "labels",
+            "unit",
+            "rightUnit",
+            *extra,
+            bold_headers=bold_headers,
+        )
         widget["payload"]["series"] = series
         return widget
     if kind not in _GRID_TYPES:
@@ -560,19 +638,49 @@ def _validate_widget(value: object) -> _Widget | None:
         labels = value.get("rowLabels")
         if not isinstance(labels, list) or len(labels) != len(rows) or not all(map(_label, labels)):
             return None
+        if "highlight" in value and not _highlight_labels(value["highlight"], _MAX_HIGHLIGHT):
+            return None
         columns = [unit or "#", *columns]
         rows = [[label, *row] for label, row in zip(labels, rows, strict=True)]
-        return _widget(value, columns, rows, "columns", "rows", "rowLabels", "unit")
+        highlight_fields = ("highlight",) if "highlight" in value else ()
+        return _widget(
+            value,
+            columns,
+            rows,
+            "columns",
+            "rows",
+            "rowLabels",
+            "unit",
+            *highlight_fields,
+        )
     return _widget({**value, "rows": exact_rows}, columns, exact_rows, "columns", "rows")
 
 
 def _widget(
-    value: dict[str, Any], columns: Sequence[object], rows: Sequence[Sequence[object]], *fields: str
+    value: dict[str, Any],
+    columns: Sequence[object],
+    rows: Sequence[Sequence[object]],
+    *fields: str,
+    bold_headers: frozenset[str] = frozenset(),
 ) -> _Widget:
     # Only schema fields cross the wire. In particular, unknown plugin URLs,
     # options and nested styling data never accompany a validated widget.
     payload = {key: value[key] for key in ("type", "title", *fields) if key in value}
-    return {"payload": payload, "terminal": _table(value["title"], columns, rows)}
+    highlight = payload.get("highlight", ())
+    if payload["type"] == "scatter":
+        terminal = _table(value["title"], columns, rows)
+        if highlight:
+            points = ", ".join(f"({_safe(point[0])}, {_safe(point[1])})" for point in highlight)
+            terminal = f"{terminal}\n\nHighlighted: {points}"
+    else:
+        terminal = _table(
+            value["title"],
+            columns,
+            rows,
+            bold_labels=frozenset(highlight),
+            bold_headers=bold_headers,
+        )
+    return {"payload": payload, "terminal": terminal}
 
 
 def _parts(source: str, *, streaming: bool) -> Iterator[str | _Widget]:

@@ -134,3 +134,110 @@ def test_unsafe_json_numbers_use_exact_table_text_and_never_plot() -> None:
     assert "inline_ui" in project("bar", '"data":[["A",9007199254740991]]')
     for unsafe in ("9007199254740992", "9007199254740993.0", "1e30", "1e-9999"):
         assert "inline_ui" not in project("bar", f'"data":[["A",{unsafe}]]')
+
+
+def test_highlight_fields_pass_through_and_unknown_ones_stay_dropped() -> None:
+    bar = {
+        "type": "bar",
+        "title": "Speed",
+        "data": [["Kimi", 10], ["Other", 5]],
+        "highlight": ["Kimi"],
+        "highlightTypo": ["Other"],
+    }
+    rich = project_inline_ui(_fence(bar), streaming=False, source_version=1, capabilities=_RICH)
+    payload = rich["inline_ui"]["widgets"][0]["payload"]
+    assert payload == {
+        "type": "bar",
+        "title": "Speed",
+        "data": [["Kimi", 10], ["Other", 5]],
+        "highlight": ["Kimi"],
+    }
+    assert "highlightTypo" not in payload
+
+
+def test_series_highlight_and_highlight_series_pass_through() -> None:
+    series = {
+        "type": "series",
+        "title": "Trend",
+        "mode": "grouped",
+        "labels": ["A", "B"],
+        "series": [{"label": "S1", "values": [1, 2]}, {"label": "S2", "values": [3, 4]}],
+        "highlight": ["B"],
+        "highlightSeries": ["S2"],
+    }
+    rich = project_inline_ui(_fence(series), streaming=False, source_version=1, capabilities=_RICH)
+    payload = rich["inline_ui"]["widgets"][0]["payload"]
+    assert payload["highlight"] == ["B"]
+    assert payload["highlightSeries"] == ["S2"]
+
+
+@pytest.mark.parametrize(
+    "widget",
+    [
+        {"type": "bar", "title": "T", "data": [["A", 1]], "highlight": []},
+        {"type": "bar", "title": "T", "data": [["A", 1]], "highlight": "A"},
+        {"type": "bar", "title": "T", "data": [["A", 1]], "highlight": [1]},
+        {
+            "type": "bar",
+            "title": "T",
+            "data": [["A", 1]],
+            "highlight": ["A", "B", "C", "D", "E", "F", "G", "H", "I"],
+        },
+        {"type": "pie", "title": "T", "data": [["A", 1]], "highlight": [" "]},
+        {"type": "line", "title": "T", "data": [["A", 1]], "highlight": [None]},
+        {
+            "type": "scatter",
+            "title": "T",
+            "xLabel": "x",
+            "yLabel": "y",
+            "data": [[1, 2]],
+            "highlight": [[1, "two"]],
+        },
+        {
+            "type": "scatter",
+            "title": "T",
+            "xLabel": "x",
+            "yLabel": "y",
+            "data": [[1, 2]],
+            "highlight": [1, 2],
+        },
+        {
+            "type": "heatmap",
+            "title": "T",
+            "columns": ["A"],
+            "rowLabels": ["r"],
+            "rows": [[1]],
+            "highlight": {"r": True},
+        },
+        {
+            "type": "series",
+            "title": "T",
+            "mode": "grouped",
+            "labels": ["A"],
+            "series": [{"label": "S", "values": [1]}],
+            "highlightSeries": ["S1", "S2", "S3", "S4", "S5"],
+        },
+        {
+            "type": "series",
+            "title": "T",
+            "mode": "grouped",
+            "labels": ["A"],
+            "series": [{"label": "S", "values": [1]}],
+            "highlight": [["A"]],
+        },
+    ],
+)
+def test_invalid_highlight_shapes_drop_the_widget(widget: dict[str, Any]) -> None:
+    rich = project_inline_ui(_fence(widget), streaming=False, source_version=1, capabilities=_RICH)
+    assert "inline_ui" not in rich
+
+
+def test_near_miss_highlight_labels_are_kept_not_rejected() -> None:
+    widget = {
+        "type": "bar",
+        "title": "Speed",
+        "data": [["Kimi", 10]],
+        "highlight": ["Kimi K3.2"],
+    }
+    rich = project_inline_ui(_fence(widget), streaming=False, source_version=1, capabilities=_RICH)
+    assert rich["inline_ui"]["widgets"][0]["payload"]["highlight"] == ["Kimi K3.2"]

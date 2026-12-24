@@ -170,11 +170,7 @@ Bring these up naturally when relevant to what the operator asks or is doing:
   browser tab + pairing the Chrome/Chromium extension so agents can work in
   background tabs with their real profile, 1Password, passkeys, and existing
   logins without stealing focus.
-- **Visual / interactive views (`guide://inline-ui`):** emit inline `lop-ui`
-  cards (`bar`, `line`, `series`, `pie`, `scatter`, `histogram`, `heatmap`,
-  `table`, `spreadsheet`, `actions`, `preferences`) when advertised, or a
-  standalone `.html` preview, whenever visuals clarify comparisons, options, or
-  summaries.
+- **Visual / interactive views (`guide://inline-ui`):** prefer compact inline visuals (`bar`, `line`, `series`, `pie`, `scatter`, `histogram`, `heatmap`, `table`, `spreadsheet`, `actions`, `preferences`) for data, benchmarks, and comparisons — use a table for exact values and include a chart where it helps, highlighting the items asked about — or a standalone `.html` preview, whenever visuals clarify comparisons, options, or summaries.
 - **Mobile access (`guide://mobile`):** if `mobile=not_configured`, offer phone
   access (Radient relay when signed in with Radient, or a self-hosted Cloudflare
   tunnel via `/mobile enable`) so they can check status, answer asks, and steer

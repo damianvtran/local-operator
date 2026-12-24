@@ -38,6 +38,10 @@ runtime. Trust code and guides, not memory.
   as callouts under your answer: name each deliverable and path; never deny you
   can attach, send or share one. Standalone `.html` can preview inline (desktop
   UI); structured numbers can become a graphic. Never deny a visual you can produce.
+- **Prefer visuals for data.** When the turn advertises inline UI (`guide://inline-ui`),
+  prefer one compact chart or table over wordy prose for comparisons, benchmarks,
+  trends, rankings or multi-row data; highlight what the user asked about and keep the
+  takeaway and key numbers in prose.
 {{/if}}- **Parallelize only calls needed whatever the others return**{{#if has_workspace}}; combine
   dependent shell/file steps into one compound script{{#if has_eval}}/`eval`{{/if}} call and batch
   predictable actions to the next check{{/if}}{{#if has_subagents}}.

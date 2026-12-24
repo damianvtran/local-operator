@@ -78,6 +78,7 @@ def test_packaged_catalog_is_small_and_descriptions_are_prompt_sized() -> None:
         "org-hub",
         "peer-messaging",
         "permissions",
+        "plugin-ui",
         "plugins",
         "projects",
         "qwencloud",

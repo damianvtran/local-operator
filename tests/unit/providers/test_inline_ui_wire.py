@@ -96,7 +96,9 @@ def _tool_request(provider: str, model: str) -> ChatRequest:
     )
 
 
-@pytest.mark.parametrize("provider", ["vllm", "openai", "radient"])
+@pytest.mark.parametrize(
+    "provider", ["vllm", "openai", "radient", "openrouter", "deepseek"]
+)
 async def test_chat_completions_keeps_a_strict_template_user_tail(provider: str) -> None:
     request = ChatRequest(
         model=ModelSpec(provider=provider, model_id="mistralai/Mistral-7B-Instruct-v0.3"),
@@ -110,13 +112,13 @@ async def test_chat_completions_keeps_a_strict_template_user_tail(provider: str)
     # Strict templates (e.g. Mistral Instruct) reject another user row after
     # the ordinary user turn, even if the client speaks Chat Completions.
     assert [message["role"] for message in hinted["messages"]] == ["system", "user"]
-    if provider == "radient":
-        # Radient folds the inline-UI hint into the leading system message so
-        # strict role alternation stays intact while advertising inline UI.
-        assert hinted["messages"][1:] == plain["messages"][1:]
-        assert INSTRUCTIONS in json.dumps(hinted["messages"][0])
-    else:
-        assert hinted == plain
+    # Every OpenAI-compatible Chat Completions gateway folds the inline-UI hint
+    # into the leading system message so strict role alternation stays intact
+    # while advertising inline UI; non-system rows stay byte-identical.
+    assert hinted["messages"][1:] == plain["messages"][1:]
+    assert hinted["messages"][0] != plain["messages"][0]
+    assert INSTRUCTIONS in json.dumps(hinted["messages"][0])
+    assert INSTRUCTIONS not in json.dumps(plain["messages"][0])
 
 
 @asynccontextmanager
@@ -332,7 +334,10 @@ def _native_reply(route: str, lifecycle: str, *, native_id: str | None = None) -
         ("responses", "tail", None, True),
         ("responses", "missing", None, False),
         ("responses", "missing", "anthropic", False),
-        ("chat/completions", "early", "anthropic", False),
+        # The Anthropic primary fails and falls back to OpenRouter Chat
+        # Completions, which now folds the inline-UI hint into its system block
+        # and records the wire receipt, so the served answer projects widgets.
+        ("chat/completions", "early", "anthropic", True),
         ("responses", "late", "anthropic", True),
         ("messages", "late", "openai", True),
     ],
@@ -494,12 +499,19 @@ async def test_native_acceptance_and_private_receipts_preserve_egress(
     deltas = [update["delta"] for update in updates]
     widgets = [
         widget["payload"]
-        for message in updates[1].get("inline_ui", {}).get("messages", {}).values()
+        for message in updates[-1].get("inline_ui", {}).get("messages", {}).values()
         for widget in message["widgets"]
     ]
     assert "inline_ui" not in updates[0]
     if hinted:
-        assert deltas == ["Result: 42.\n\n\n", ""]
+        # Chat Completions streams the two text chunks as separate deltas, so
+        # its settled projection emits one extra empty-delta update.
+        expected_deltas = (
+            ["Result: 42.\n\n\n", "", ""]
+            if route == "chat/completions"
+            else ["Result: 42.\n\n\n", ""]
+        )
+        assert deltas == expected_deltas
         assert widgets == [_WIDGET]
     else:
         assert "".join(deltas) == _OPENER + _CLOSER
