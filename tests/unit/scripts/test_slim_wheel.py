@@ -184,12 +184,7 @@ _STYLESHEET = (
     "}\n"
 )
 _STYLESHEET_STRIPPED = (
-    "\n\n\n"
-    "Screen {\n"
-    "    background: $surface; \n"
-    "    \n"
-    "    color: $text;\n"
-    "}\n"
+    "\n\n\n" "Screen {\n" "    background: $surface; \n" "    \n" "    color: $text;\n" "}\n"
 )
 
 
