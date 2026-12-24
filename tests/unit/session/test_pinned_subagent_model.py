@@ -1394,6 +1394,49 @@ def test_a_role_pinning_the_session_model_runs_on_it_even_when_the_launch_passes
     assert source == "role_inherit"
 
 
+def test_an_operator_override_moves_the_inherit_sentinel_but_a_delegating_pick_cannot(
+    tmp_path, monkeypatch
+):
+    """The sentinel is the session's default for delegations, not a wall the
+    OPERATOR cannot cross.
+
+    ``SubagentComms.operator_set_model`` resolves the picked model with
+    ``operator_override=True`` so ``/model`` on an inherit-pinned role (the
+    packaged ``coder`` seed is one) lands on the pick instead of the session's
+    own model; a delegating model's pick still cannot move it.
+    """
+    from local_operator.agents import AgentRegistry
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "config"))
+    write_model_choice_config(
+        tmp_path / "config", {"hi": "deepseek/deepseek-flash"}, choice="model"
+    )
+    registry = AgentRegistry(tmp_path / "agents")
+    install_coder_seed(registry)
+    session = make_session(tmp_path)
+    session.agent_registry = registry
+    picked = ModelSpec(provider="deepseek", model_id="deepseek-flash")
+    monkeypatch.setattr(
+        "local_operator.mobile.peer_model.validate_peer_selection", lambda p, m: picked
+    )
+
+    # A delegating model's pick stays pinned to the session's model.
+    spec, source = session._resolve_subagent_selection(
+        "coder", None, strict=True, model="deepseek/deepseek-flash"
+    )
+    assert spec is not None
+    assert (spec.provider, spec.model_id) == (MODEL.provider, MODEL.model_id)
+    assert source == "role_inherit"
+
+    # The operator naming a model directly moves even the sentinel.
+    spec, source = session._resolve_subagent_selection(
+        "coder", None, strict=True, model="deepseek/deepseek-flash", operator_override=True
+    )
+    assert spec is not None
+    assert (spec.provider, spec.model_id) == (picked.provider, picked.model_id)
+    assert source == "explicit_model"
+
+
 @pytest.mark.asyncio
 async def test_a_role_pinning_the_session_model_launches_on_it_and_is_never_refused(
     tmp_path, monkeypatch

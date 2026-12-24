@@ -425,6 +425,60 @@ async def test_operator_set_model_bypasses_the_models_choice_gate(tmp_path, monk
 
 
 @pytest.mark.asyncio
+async def test_operator_set_model_switches_an_inherit_pinned_coder_to_the_pick(
+    tmp_path, monkeypatch
+):
+    """BUG 2: the packaged ``coder`` seed pins the inherit sentinel
+    (``effort: default``), so the resolver's ``role_pins_inherit`` short-circuit
+    used to swallow the operator's pick and re-apply the session's own model —
+    a no-op on the child that already inherited it. ``operator_set_model`` is
+    the top session naming the model directly, which may move the sentinel.
+    """
+    import yaml
+
+    from local_operator.agent_profiles import install_seed
+    from local_operator.agents import AgentRegistry
+    from local_operator.session.session import Session
+    from local_operator.session.transcript import Transcript
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "config"))
+    (tmp_path / "config").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "config" / "config.yml").write_text(
+        yaml.safe_dump({"values": {"subagents": {"model_choice": "model", "models": {}}}})
+    )
+    registry = AgentRegistry(tmp_path / "agents")
+    assert install_seed("coder", registry=registry, scope="global") is not None
+    picked = ModelSpec(provider="deepseek", model_id="deepseek-flash")
+    monkeypatch.setattr(
+        "local_operator.mobile.peer_model.validate_peer_selection", lambda p, m: picked
+    )
+
+    comms, _jobs, child, parent = wire(tmp_path)
+    # The REAL resolver, bound to a real Session: the child inherited the
+    # session's model, so a bug that re-applies the parent reads as no-op.
+    session = Session(
+        model=FABLE,
+        stream_fn=cast(Any, lambda *a, **k: None),
+        tools=[],
+        transcript=Transcript(tmp_path / "parent-session"),
+        system_blocks_provider=lambda: ["stable"],
+    )
+    session.agent_registry = registry
+    parent._resolve_subagent_selection = (  # type: ignore[attr-defined]
+        session._resolve_subagent_selection
+    )
+    record = comms._records["j1"]
+    record.agent_role = "coder"
+    record.model_selection_source = "role_inherit"
+    try:
+        out = await comms.operator_set_model("j1", provider="deepseek", model_id="deepseek-flash")
+        assert child.model == picked
+        assert out["model_label"] == "deepseek/deepseek-flash"
+    finally:
+        session._transcript.close()
+
+
+@pytest.mark.asyncio
 async def test_set_model_on_a_settled_child_is_child_not_live(tmp_path):
     comms, jobs, _child, _parent = wire(tmp_path)
     _settle(comms, jobs, tmp_path)
@@ -490,29 +544,47 @@ def test_composer_facts_and_child_status_read_the_live_child(tmp_path):
 
 def test_child_status_names_the_selected_model_without_changing_its_selector(tmp_path, monkeypatch):
     comms, jobs, child, parent = wire(tmp_path)
-    child.model = ModelSpec(
+    selected = ModelSpec(
         provider="google-vertex",
         model_id="gemini-4-neon",
         display_name="Gemini 4 Neon",
         reasoning_effort="high",
         reasoning_efforts=("low", "high"),
     )
+    child.model = selected
+    # What is actually SERVING while a pinned fallback holds the route: the
+    # strip paints this spec and its rungs, not the selected one's.
+    serving = ModelSpec(
+        provider="deepseek",
+        model_id="deepseek-flash",
+        display_name="DeepSeek Flash",
+        reasoning_effort="low",
+        reasoning_efforts=("low", "medium"),
+    )
+    monkeypatch.setattr(child, "effective_model", serving, raising=False)
     # A launch pin, a serving fallback and the parent's own model can all differ.
     monkeypatch.setattr(jobs.jobs["j1"], "requested_model_label", "pool/fast", raising=False)
-    monkeypatch.setattr(child, "effective_model_label", "test/fallback", raising=False)
     parent_model = FABLE.model_copy(update={"display_name": "Claude Fable 5.2"})
     monkeypatch.setattr(parent, "model", parent_model, raising=False)
 
     status = comms.child_status("j1")
 
     assert status["model"] == {
+        "provider": "deepseek",
+        "model_id": "deepseek-flash",
+        "label": "deepseek/deepseek-flash",
+        "requested_label": "pool/fast",
+        "display_name": "DeepSeek Flash",
+    }
+    assert status["effort"] == "low" and status["effort_choices"] == ["low", "medium"]
+    assert status["selected_model"] == {
         "provider": "google-vertex",
         "model_id": "gemini-4-neon",
         "label": "google-vertex/gemini-4-neon",
-        "requested_label": "pool/fast",
         "display_name": "Gemini 4 Neon",
     }
-    assert status["effort"] == "high" and status["effort_choices"] == ["low", "high"]
+    # The strip moved; the SELECTOR did not — ``/model`` still reads ``model``.
+    assert child.model == selected
 
 
 def test_child_status_keeps_the_settled_selector_without_guessing_a_name(tmp_path, monkeypatch):
@@ -533,6 +605,56 @@ def test_child_status_keeps_the_settled_selector_without_guessing_a_name(tmp_pat
         "label": "openrouter/community/unknown-model",
         "requested_label": "",
     }
+    # No live child to read a selection from: the last selector mirrors into
+    # ``selected_model``, and no display name is guessed for it.
+    assert status["selected_model"] == {
+        "provider": "openrouter",
+        "model_id": "community/unknown-model",
+        "label": "openrouter/community/unknown-model",
+    }
+
+
+def test_child_status_reads_a_real_sessions_serving_fallback(tmp_path):
+    """A real ``Session`` holds the serving spec where doubles cannot: while a
+    pinned fallback serves (``_active_fallback``), the roster header names the
+    fallback, so the composer strip must paint the SERVING spec and its rungs
+    while ``selected_model`` keeps what ``/model`` changes."""
+    from local_operator.session.session import Session
+    from local_operator.session.transcript import Transcript
+
+    comms, _jobs, _child, _parent = wire(tmp_path)
+    selected = ModelSpec(provider="anthropic", model_id="fable-5.2", context_window=200_000)
+    serving = ModelSpec(
+        provider="deepseek",
+        model_id="deepseek-flash",
+        reasoning_effort="low",
+        reasoning_efforts=("low", "high"),
+    )
+    session = Session(
+        model=selected,
+        stream_fn=cast(Any, lambda *a, **k: None),
+        tools=[],
+        transcript=Transcript(tmp_path / "child-session"),
+        system_blocks_provider=lambda: ["stable"],
+    )
+    session._active_fallback = serving
+    comms._records["j1"].child = session  # type: ignore[assignment]
+    try:
+        status = comms.child_status("j1")
+        assert status["model"] == {
+            "provider": "deepseek",
+            "model_id": "deepseek-flash",
+            "label": "deepseek/deepseek-flash",
+            "requested_label": "",
+        }
+        assert status["effort"] == "low" and status["effort_choices"] == ["low", "high"]
+        assert status["selected_model"] == {
+            "provider": "anthropic",
+            "model_id": "fable-5.2",
+            "label": "anthropic/fable-5.2",
+        }
+    finally:
+        session._transcript.close()
 
 
 def test_composer_facts_read_a_real_sessions_streaming_property(tmp_path):

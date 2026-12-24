@@ -4745,6 +4745,7 @@ class ChildStatus(BaseModel):
     queued_steers: int
     input_ready: bool
     model: dict[str, Any]
+    selected_model: dict[str, Any] = Field(default_factory=dict)
     effort: str
     effort_choices: list[str]
     audio_capable: bool

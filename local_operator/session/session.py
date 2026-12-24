@@ -37422,8 +37422,18 @@ class Session:
         slot_role: str | None = None,
         authority: Any = None,
         notes: list[str] | None = None,
+        operator_override: bool = False,
     ) -> tuple[ModelSpec | None, str]:
         """``(spec, model_selection_source)`` for one delegated role.
+
+        ``operator_override`` is the OPERATOR naming a model directly — the top
+        session's override of a role pin (``set_model`` with ``scope is None``).
+        That pick may move even the inherit sentinel, because the sentinel is
+        the session's default for delegations, not a wall the human cannot
+        cross; a DELEGATING model's pick still cannot (the default, False),
+        and every other caller keeps leaving it False. With it True and a
+        concrete ``model``, the role's sentinel pin is skipped and the pick is
+        validated and returned as ``explicit_model``.
 
         ``authority`` is the LAUNCHING session's ``/team`` snapshot
         (``LaunchTarget.authority``; a resume's launch parent need not be this
@@ -37540,7 +37550,8 @@ class Session:
             role_resolution = _role_resolution()
             if notes is not None:
                 notes.extend(role_resolution.held_back)
-            if role_resolution.role_pins_inherit:
+            moves_sentinel = operator_override and model != "inherit"
+            if role_resolution.role_pins_inherit and not moves_sentinel:
                 requested = role_resolution.effort if apply_tier_effort else None
                 return (
                     _with_tier_effort(self.model, _member_reasoning_effort(self.model, requested)),

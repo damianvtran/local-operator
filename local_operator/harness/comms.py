@@ -3059,7 +3059,14 @@ class SubagentComms:
                     "this session cannot resolve models",
                 )
             try:
-                outcome = resolve(role, tier, strict=True, model=model, **kwargs)
+                outcome = resolve(
+                    role,
+                    tier,
+                    strict=True,
+                    model=model,
+                    operator_override=override,
+                    **kwargs,
+                )
                 # ``getattr`` erases the ``(spec, source)`` pair; named as resume does.
                 resolved, new_source = cast("tuple[ModelSpec | None, str]", outcome)
             except (SubagentModelUnavailable, ValueError) as exc:
@@ -3935,26 +3942,35 @@ class SubagentComms:
             raise ChildInputRefused(state + "_job", job_id=job_id)
         facts = self.composer_facts(record.job_id)
         child = record.child if state == "live" else None
-        spec = getattr(child, "model", None) if child is not None else None
+        selected = getattr(child, "model", None) if child is not None else None
+        # The EFFECTIVE (serving) spec feeds the strip, effort rungs and audio
+        # flag, the same spec the parent's desktop snapshot paints: while a
+        # pinned fallback serves, the SELECTED spec would assert a model that
+        # is not answering. A reduced double without ``effective_model`` (or
+        # one that is not a spec) reads as serving its selected spec.
+        serving = getattr(child, "effective_model", None) if child is not None else None
+        if not isinstance(serving, ModelSpec):
+            serving = selected
         model: dict[str, Any] = {"provider": "", "model_id": "", "label": "", "requested_label": ""}
+        selected_model: dict[str, Any] = {}
         effort = ""
         choices: list[str] = []
         audio_capable = False
-        if isinstance(spec, ModelSpec):
+        if isinstance(serving, ModelSpec):
             model = {
-                "provider": spec.provider,
-                "model_id": spec.model_id,
-                "label": f"{spec.provider}/{spec.model_id}",
+                "provider": serving.provider,
+                "model_id": serving.model_id,
+                "label": f"{serving.provider}/{serving.model_id}",
                 "requested_label": "",
             }
             # Like the parent snapshot, use the name already resolved for this
             # spec. Keep the selector for routing, and don't guess a name for
             # settled children whose retained selector may be a different route.
-            if spec.display_name.strip():
-                model["display_name"] = spec.display_name
-            effort = str(spec.reasoning_effort or "")
-            choices = [str(rung) for rung in (spec.reasoning_efforts or ())]
-            audio_capable = bool(getattr(spec, "supports_audio_input", False))
+            if serving.display_name.strip():
+                model["display_name"] = serving.display_name
+            effort = str(serving.reasoning_effort or "")
+            choices = [str(rung) for rung in (serving.reasoning_efforts or ())]
+            audio_capable = bool(getattr(serving, "supports_audio_input", False))
         else:
             label = self.last_model_label(record.job_id)
             if label:
@@ -3965,6 +3981,20 @@ class SubagentComms:
                     "label": label,
                     "requested_label": "",
                 }
+        if isinstance(selected, ModelSpec):
+            # What ``/model`` changes; ``model`` above may be a fallback serving
+            # in its place, so the picker reads THIS one.
+            selected_model = {
+                "provider": selected.provider,
+                "model_id": selected.model_id,
+                "label": f"{selected.provider}/{selected.model_id}",
+            }
+            if selected.display_name.strip():
+                selected_model["display_name"] = selected.display_name
+        elif model["label"]:
+            # A settled child has no live selection left to read; the selector
+            # that last served is the best answer, and no name is guessed.
+            selected_model = {key: model[key] for key in ("provider", "model_id", "label")}
         job = record.job_ref or self.job(record.job_id)
         requested = getattr(job, "requested_model_label", None)
         if requested:
@@ -3982,6 +4012,7 @@ class SubagentComms:
             "queued_steers": facts["queued_steers"],
             "input_ready": facts["input_ready"],
             "model": model,
+            "selected_model": selected_model,
             "effort": effort,
             "effort_choices": choices,
             "audio_capable": audio_capable,
