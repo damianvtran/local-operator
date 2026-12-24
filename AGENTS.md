@@ -1618,16 +1618,25 @@ outage or malformed JSON only warns.
 
 **The per-wheel line is a jump tripwire** derived from the cap: on 2026-11-16
 (19,249,689,996 B remaining, 6.43 releases/day) a 23.78 MiB wheel gives exactly
-60 days of linear runway, so a wheel over **23.5 MiB** fails and over
+60 days of linear runway. Re-derived on 2026-12-24 (22,457,916,926 B remaining,
+7.20 releases/day): the 60-day per-wheel size is 24.79 MiB, so a wheel over
+**24.0 MiB** fails (~61.9 days of runway at a pure + macOS release) and over
 **21.5 MiB** warns. `--wheels-only` runs on both artifacts `pypi-publish`
 downloads (in `release-build` and `keyagent-macos`); the publisher itself runs
 no repo code and only shell-checks for exactly two wheels. PR CI (`ci.yml`,
-`release-gate.yml`) passes `--budget-mib 23.39`. Since 2026-11-16 both build
+`release-gate.yml`) passes `--budget-mib 23.89`. Since 2026-11-16 both build
 the phone bundle before `python -m build`, as `publish.yml` does, so the PR
 wheel is the release shape and the old ~0.37 MiB proxy gap (bundle plus
 helper) is now just the macOS key-agent helper (~0.07 MiB); the plain line
 would still first go red in the release's `keyagent-macos` job, after the tag
 exists.
+
+**2026-12-24 measurement.** The 0.132.16 pure wheel was 24,525,990 B; the
+0.132.17 bump-head build was 24,526,958 B, +968 B of legitimate code growth
+(#5808) over only 202 B of PR-line headroom. That tripped the then 23.39 MiB
+PR line by 766 B while the 23.5 MiB release budget still had ~0.5 MiB
+headroom, so the line was re-derived from the cap to 24.0 MiB (PR line
+23.89 MiB). `WARN_AT` is unchanged.
 
 **Growth, measured.** The pure wheel grew 12.62 MiB (0.65.0, 10-01) to
 19.07 MiB (0.90.18, 10-27) unslimmed: ~0.25 MiB/day, ~0.18 MiB/day slim.
