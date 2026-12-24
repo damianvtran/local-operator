@@ -349,7 +349,14 @@ def test_default_set_drops_sessions_without_a_launcher_and_appends_it_with_one()
     # appends may follow, and the unconditional tail since is wave 4 slice A's
     # `setting`, V2-4's `tags`, and `overview` (the current last; the
     # host-gated entries between them are absent in this environment).
-    assert with_launcher[-4:] == ["sessions", "setting", "tags", "overview"]
+    # `computer` is now always on (v2) and sits between `tags` and `overview`.
+    assert with_launcher[-5:] == [
+        "sessions",
+        "setting",
+        "tags",
+        "computer",
+        "overview",
+    ]
 
 
 # --- 2/3. spawn: argv + environment, asserted at the executor seam ----------
