@@ -2046,6 +2046,12 @@ def _cmd_show(args: argparse.Namespace) -> int:
             "role": member.role,
             "capabilities": list(member.capabilities),
             "active": member.active,
+            # The same facts the relay's own ``net_show`` carries, so the local
+            # fallback renders the same table: a pool grant's hard stop, the lifecycle
+            # the sweep writes, and whether a person removed the row.
+            "lifecycle": member.lifecycle,
+            "expires_at": member.expires_at,
+            "removed_at": member.removed_at,
             "endpoints": list(member.endpoints),
             "suspect": member.suspect,
         }
@@ -2061,10 +2067,26 @@ def _cmd_show(args: argparse.Namespace) -> int:
             "state": invite.state,
             "listed_state": invite.listed_state(time.time()),
             "role": invite.role,
+            # A pool invite's ``expires_at`` IS the admitted member's hard stop, so the
+            # fallback listing carries it the way the relay's table does.
+            "expires_at": invite.expires_at,
         }
         for invite in record.invites
     ]
     return _emit(args, {"ok": True, **payload}, _show_lines(payload, show_removed=show_removed))
+
+
+def _expires_suffix(value: Any) -> str:
+    """The ``  expires=<UTC ISO-8601>`` tail a table row wears when it carries an expiry.
+
+    A LABEL AND A VALUE, not a sentence: the member and invite tables already speak
+    this shorthand (``epoch``, ``trust``, ``active``), so a grant's stop needs no new
+    localized sentence. A row without one (every device member) prints nothing extra,
+    which also keeps an older payload's bytes unchanged.
+    """
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return ""
+    return "  expires=" + time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(value)))
 
 
 def _show_lines(payload: dict[str, Any], *, show_removed: bool = False) -> list[str]:
@@ -2089,8 +2111,23 @@ def _show_lines(payload: dict[str, Any], *, show_removed: bool = False) -> list[
     lines.extend(membership_lines(payload))
     removed_hidden = 0
     for member in payload.get("members_detail") or []:
-        mark = "active" if member["active"] else "REMOVED"
-        if mark == "REMOVED" and not show_removed:
+        if member["active"]:
+            mark = "active"
+        elif (
+            member.get("lifecycle") == "expired"
+            and member.get("expires_at") is not None
+            # ``removed_at`` must be PRESENT and null: a removal by a person writes
+            # ``lifecycle = "expired"`` to the tombstone too, and a payload from an
+            # older build does not carry the mark — both fall back to REMOVED rather
+            # than calling a revocation an expiry.
+            and "removed_at" in member
+            and member["removed_at"] is None
+        ):
+            # A RETIRED POOL GRANT: the hard stop it was admitted with is what ended it.
+            mark = "EXPIRED"
+        else:
+            mark = "REMOVED"
+        if mark != "active" and not show_removed:
             # Counted, never dropped: the pointer line below is what stops a table
             # that omits rows from reading as a complete one.
             removed_hidden += 1
@@ -2110,6 +2147,7 @@ def _show_lines(payload: dict[str, Any], *, show_removed: bool = False) -> list[
         lines.append(
             f"  {mark:7} {member['device_id']}  {name}  {member['role']:5}  "
             f"{', '.join(member['capabilities'])}{suspect}"
+            f"{_expires_suffix(member.get('expires_at'))}"
         )
     if removed_hidden:
         lines.append(f"  {removed_hidden} removed device(s) not shown — add --all to list them")
@@ -2117,7 +2155,10 @@ def _show_lines(payload: dict[str, Any], *, show_removed: bool = False) -> list[
         # ``listed_state`` when the payload carries it; a relay on an older build
         # sends only ``state``.
         shown = invite.get("listed_state") or invite["state"]
-        lines.append(f"  invite {invite['invite_id']}  {invite['role']}  {shown}")
+        lines.append(
+            f"  invite {invite['invite_id']}  {invite['role']}  {shown}"
+            f"{_expires_suffix(invite.get('expires_at'))}"
+        )
     return lines
 
 

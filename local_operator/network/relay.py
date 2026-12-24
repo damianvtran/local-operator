@@ -2785,6 +2785,10 @@ SYNC_DIGEST_LOCAL_FIELDS = frozenset(
         "rotated_at",
         "removed_at",
         "removed_by",
+        # A POOL member's hard stop: local because it was fixed by the SAVED pool
+        # invite on THIS device at admission, and a peer's table must not be able to
+        # move or clear it (adopt_members never touches it on a row already held).
+        "expires_at",
     }
 )
 
@@ -2902,6 +2906,7 @@ def admit(
     added_via: str = "invite",
     endpoints: list[str] | None = None,
     kind: str = "device",
+    expires_at: float | None = None,
     root: Path | None = None,
     now: float | None = None,
     persist: bool = True,
@@ -2940,6 +2945,12 @@ def admit(
     existing.endpoints = list(endpoints or existing.endpoints)
     existing.removed_at = None
     existing.removed_by = None
+    # THE HARD STOP IS STORED, NEVER RE-DERIVED (``mesh-compute-pool.md`` §3.3): a pool
+    # member is admitted without a person at its end (A8.1), so the lifetime its grant
+    # was minted with is the one bound on what that admission means. The admission path
+    # passes the SAVED pool invite's own ``expires_at``; a device admission passes
+    # ``None`` and clears any stale value rather than inheriting one.
+    existing.expires_at = expires_at
     if persist:
         store.save(record, root)
     return existing
@@ -8679,14 +8690,110 @@ class RelayServer:
         store.publish_peer_record(self.peer_record(), self.root)
 
     def _heartbeat_loop(self) -> None:
-        """Re-publish the record and flush the audit tail, on the session
-        runtime's own heartbeat interval so a reader needs ONE freshness rule."""
+        """Re-publish the record, retire expired pool grants and flush the audit
+        tail, on the session runtime's own heartbeat interval so a reader needs ONE
+        freshness rule."""
         while not self._stop.wait(HEARTBEAT_S):
             try:
                 self.publish()
+                self._expire_pool_members()
                 self.audit.flush()
             except OSError:
                 continue
+
+    def _expire_pool_members(self, now: float | None = None) -> list[str]:
+        """Retire pool members whose hard stop has passed and cut their live links.
+
+        A POOL MEMBER IS ADMITTED WITHOUT A PERSON AT ITS END (A8.1), so the lifetime
+        its grant was minted with is the only bound on what that admission means.
+        :attr:`MemberRecord.active` already answers False once the stop passes — every
+        authorisation reads it — but a link that is ALREADY OPEN was authorised at
+        handshake time and nothing re-asks while it holds, so without this sweep the
+        stop would only refuse the next call on a connection that never closed. The row
+        is moved to the ``expired`` lifecycle pool drain already writes, so a listing
+        reads it as retired rather than merely inactive.
+
+        The record is RE-READ INSIDE THE LOCK and the row re-checked, the same rule the
+        admission path follows: a drain, a removal or a peer's rotation may have written
+        it since the listing. That re-check is also what makes the sweep idempotent — a
+        row already ``expired`` (by this sweep or by a drain's own
+        ``pool_member_expired``) is never audited a second time. One row, one audit
+        event, one cut.
+
+        Never raises: it runs in the heartbeat loop, and one unreadable or unwritable
+        record is that network's problem, not a reason to stop every loop on the relay.
+        ``now`` is for a caller that already read the clock; the default is this
+        device's own wall clock, the only clock an absolute stop is compared against.
+        """
+        moment = time.time() if now is None else now
+        retired: list[str] = []
+        try:
+            records = store.list_networks(self.root)
+        except OSError:
+            logger.debug("pool expiry sweep could not list networks", exc_info=True)
+            return retired
+        for record in records:
+            due = [
+                member.device_id
+                for member in record.members
+                if member.kind == "pool"
+                and member.expires_at is not None
+                and member.expires_at <= moment
+                and member.lifecycle != "expired"
+                and member.removed_at is None
+            ]
+            for device_id in due:
+                try:
+                    with store.mutate(record.network_id, self.root) as fresh:
+                        row = fresh.member(device_id)
+                        if (
+                            row is None
+                            or row.kind != "pool"
+                            or row.expires_at is None
+                            or row.expires_at > moment
+                            or row.lifecycle == "expired"
+                            or row.removed_at is not None
+                        ):
+                            continue
+                        row.lifecycle = "expired"
+                        store.save(fresh, self.root)
+                        actor = fresh.self_device_id
+                        epoch = fresh.epoch
+                except (OSError, ValueError, TypeError):
+                    # A record that vanished, is unreadable, or could not be written:
+                    # skipped, never fatal here — the next heartbeat tries again.
+                    logger.debug(
+                        "pool expiry sweep could not retire %s in %s",
+                        device_id,
+                        record.network_id,
+                        exc_info=True,
+                    )
+                    continue
+                # THE CUT IS WHAT MAKES THE STOP REAL FOR A LINK ALREADY OPEN: it was
+                # authorised at handshake time, so the same shape ``_rehandshake_network``
+                # uses applies here — tell the peer why, then close with that reason.
+                # Only THIS network's links to THIS device: the same device may hold a
+                # link in another network, and another device's link here is not its own.
+                for link in list(self.links.values()):
+                    if link.network_id == record.network_id and link.device_id == device_id:
+                        link.send({"op": "net_bye", "reason": "member_expired"})
+                        link.close("member_expired")
+                self.audit.record(
+                    AuditEvent(
+                        event="pool_member_expired",
+                        actor=actor,
+                        subject=device_id,
+                        network_id=record.network_id,
+                        epoch=epoch,
+                        # The drain's own detail keys (``DETAIL_KEYS``): no session was
+                        # placed on this member by the sweep, so ``sessions`` and ``cut``
+                        # are empty lists — the same shape whether a drain or a stop
+                        # retired the row.
+                        detail={"member": device_id, "sessions": [], "cut": []},
+                    )
+                )
+                retired.append(device_id)
+        return retired
 
     # -- accepting links ----------------------------------------------------
 
@@ -16147,6 +16254,11 @@ class RelayServer:
                         else sorted(_invite_capabilities(record, invite_id))
                     ),
                     kind="pool" if pool_join else "device",
+                    # THE HARD STOP IS THE SAVED INVITE'S OWN ``expires_at`` — the row
+                    # this device minted and timed, re-read inside the lock like the role
+                    # and capabilities above it, never the token's claim. A device
+                    # admission carries none: a person confirmed it with a code.
+                    expires_at=_invite_expires_at(record, invite_id) if pool_join else None,
                     added_by=record.self_device_id,
                     added_via="invite:pool" if pool_join else "invite",
                     # ONLY WHAT THE JOINER DECLARED. The observed source address
@@ -16245,6 +16357,10 @@ class RelayServer:
                         # share was dropped, which is the case the audit exists to
                         # make answerable.
                         "grants": len(granted_keys),
+                        # THE HARD STOP, recorded where admission is: a pool member's
+                        # grant is bounded by this instant (``None`` for a device), and
+                        # the row this value lands on is the one the expiry sweep reads.
+                        "expires_at": member_row.expires_at,
                     },
                 )
             )
@@ -17639,6 +17755,10 @@ class RelayServer:
             "network_id": record.network_id,
             "network_name": record.name,
             "credential_offers": minted.record.credential_offers,
+            # THE GRANT'S OWN STOP, named separately so a mint receipt says what the
+            # admitted member will keep until: the invite's expiry IS the grant's
+            # (one clock, no second one), and ``None`` is a device invite's answer.
+            "member_expires_at": minted.record.expires_at if member_kind == "pool" else None,
         }
 
     def _ctl_attestation_key_add(self, frame: dict[str, Any]) -> dict[str, Any]:
@@ -20200,6 +20320,11 @@ class RelayServer:
                 "capabilities": list(member.capabilities),
                 "endpoints": list(member.endpoints),
                 "added_via": member.added_via,
+                # The hard stop and the removal mark together: a tombstone also reads
+                # ``lifecycle = "expired"``, so a listing needs both to say whether a
+                # pool grant ran out or a person revoked it.
+                "expires_at": member.expires_at,
+                "removed_at": member.removed_at,
                 "active": member.active,
                 "suspect": member.suspect,
                 "duplicate_count": member.duplicate_count,
@@ -21481,6 +21606,19 @@ def _remaining_of(record: NetworkRecord | None, invite_id: str) -> float:
 def _invite_role(record: NetworkRecord, invite_id: str) -> str:
     invite = record.invite(invite_id)
     return invite.role if invite else "read"
+
+
+def _invite_expires_at(record: NetworkRecord, invite_id: str) -> float | None:
+    """The hard stop a POOL joiner is admitted with: the SAVED invite row's own expiry.
+
+    Read off the record on disk, inside the admission lock — the same source as the
+    role and the capability set — because the token's payload can be re-tagged by any
+    holder of the network secret and only the saved row is what this device minted and
+    timed. ``None`` when the row is gone; the caller has already refused an invite that
+    does not exist, so that branch is a torn read, not a way to admit an unbounded member.
+    """
+    invite = record.invite(invite_id)
+    return invite.expires_at if invite is not None else None
 
 
 def _pool_admitted_role(record: NetworkRecord, invite_id: str) -> str:

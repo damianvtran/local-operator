@@ -1817,11 +1817,31 @@ class MemberRecord:
     rotated_at: float | None = None
     removed_at: float | None = None
     removed_by: str | None = None
+    #: THE HARD STOP a POOL member is admitted with (``mesh-compute-pool.md`` §3.3), an
+    #: absolute epoch on the ADMITTING device's own clock — the same clock enforcement
+    #: reads, so no two-host comparison ever enters. Set once at admission from the SAVED
+    #: pool invite's own ``expires_at`` (never from the token's claim: a holder can re-tag
+    #: an edited payload), stored rather than derived because the invite row it came from
+    #: may be pruned. ``None`` for a device: a person admitted that member by comparing a
+    #: code, and nothing the mesh can read retires it. Local: a peer's member-list pull
+    #: must not be able to move or clear an existing row's stop (``SYNC_DIGEST_LOCAL_FIELDS``).
+    expires_at: float | None = None
+
+    def is_expired(self, now: float | None = None) -> bool:
+        """True once this row's hard stop has been reached (pool members only).
+
+        ``now`` is for a caller that already read the clock and must ask about several
+        rows at ONE instant (the expiry sweep); every other reader takes the wall clock,
+        because the stop is absolute on this device and this is where it is enforced.
+        """
+        if self.expires_at is None:
+            return False
+        return (time.time() if now is None else now) >= self.expires_at
 
     @property
     def active(self) -> bool:
-        """A live member: not removed, and not expired by any other route."""
-        return self.removed_at is None and self.lifecycle != "expired"
+        """A live member: not removed, in a live lifecycle, and not past its hard stop."""
+        return self.removed_at is None and self.lifecycle != "expired" and not self.is_expired()
 
     def has(self, capability: str) -> bool:
         return capability in self.capabilities
