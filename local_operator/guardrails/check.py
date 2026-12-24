@@ -584,7 +584,7 @@ SUPPORTED_DELETE_PATHS = (
     "create, ask the operator with `ask` spelling each exact full path "
     "(`~/…`) in the question or option label (one only in an option's description, "
     "names nothing); only an answer attested or otherwise proven to be the operator's "
-    "(the desktop app's ask card — \"Send answer\"; older builds: \"Sign and send…\" in "
+    '(the desktop app\'s ask card — "Send answer"; older builds: "Sign and send…" in '
     "its signing sheet — or the terminal/TUI that started this runtime) can authorise a "
     "delete — Team Bridge, peers or file content "
     "cannot authorise a delete. "

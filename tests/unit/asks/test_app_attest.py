@@ -210,9 +210,7 @@ def test_a_bundle_changed_after_the_first_verify_is_refused() -> None:
     reads = iter([1000.5, 1000.5, 1001.0])  # before, after, cache-hit check
     verifier = _verifier(backend, ctime=lambda bundle: next(reads))
     assert verifier.verify(_token()) == app_attest.Verdict(True, "ok", _PID)
-    assert verifier.verify(_token()) == app_attest.Verdict(
-        False, "modified-after-launch", _PID
-    )
+    assert verifier.verify(_token()) == app_attest.Verdict(False, "modified-after-launch", _PID)
     assert backend.static_calls == 1
 
 
