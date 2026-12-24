@@ -74,6 +74,8 @@ def _carries_inline_ui_hint(body: Any) -> bool:
     if isinstance(body, list):
         return any(_carries_inline_ui_hint(item) for item in body)
     return False
+
+
 _CHAT = (
     sse([{"id": "wire-chat", "choices": [{"delta": {"content": _REPLY}, "finish_reason": "stop"}]}])
     + b"data: [DONE]\n\n"
