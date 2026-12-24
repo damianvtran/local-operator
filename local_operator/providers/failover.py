@@ -1491,6 +1491,12 @@ _IMAGE_MODALITY_REJECTION_MARKERS = (
     # supported".
     "image_url is only supported",
     "image_url is not supported",
+    # Gemini-style gateways that accept media parts only on user turns:
+    # "media parts are supported only in user messages" and the terser
+    # "media parts are only supported in user messages". Both are stable
+    # substrings because the surrounding text carries field indices.
+    "media parts are supported only in user messages",
+    "media parts are only supported in user",
 )
 
 #: Provider wordings that mean "an image block in this request is unusable".
