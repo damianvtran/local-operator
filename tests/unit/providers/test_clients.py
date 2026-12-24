@@ -8632,6 +8632,35 @@ def test_fast_mode_on_openrouter_uses_the_aggregator_dialect() -> None:
     assert "speed" not in body
 
 
+@pytest.mark.parametrize("provider", ["radient", "radient-key"])
+def test_radient_auto_fast_mode_sends_priority_and_drops_it_when_unsupported(
+    provider: str,
+) -> None:
+    """Radient's ``auto`` router takes OpenAI's existing ``service_tier`` shape.
+
+    Built through ``build_model_spec`` (not a hand-set flag) so the capability
+    comes from the real table. The sender re-checks support: `auto` sends
+    `priority` while fast is on, omits the key when off, and omits it for an
+    explicit Radient model even if a stale dial says fast.
+    """
+    from local_operator.model.configure import build_model_spec
+
+    spec = build_model_spec(provider, "auto")
+    assert spec.supports_fast_mode is True
+    client = OpenAICompatClient("https://api.radienthq.com/v1")
+
+    def body(model: ModelSpec) -> dict[str, Any]:
+        return client._build_body(ChatRequest(model=model, messages=[Message.user("hi")]))
+
+    assert body(spec.model_copy(update={"fast_mode": True}))["service_tier"] == "priority"
+    assert "service_tier" not in body(spec.model_copy(update={"fast_mode": False}))
+
+    explicit = build_model_spec(provider, "deepseek/deepseek-v4.1-flash")
+    assert explicit.supports_fast_mode is False
+    stale = explicit.model_copy(update={"fast_mode": True})
+    assert "service_tier" not in body(stale)
+
+
 async def test_router_model_request_carries_the_sticky_routing_key_and_cache_marker():
     """The router route must reach the wire with both cache emissions, built from
     the real registry rather than a hand-set spec.

@@ -127,6 +127,43 @@ class TestServiceTierRoutes:
         assert fast_mode_support("openrouter", model) is None
 
 
+class TestRadientRouter:
+    """Radient's fast tier belongs to the ``auto`` ROUTER, not to a model.
+
+    Radient decides per organization whether the router has a fast route, so
+    capability is static and the 4xx refusal is the feedback path.
+    """
+
+    @pytest.mark.parametrize("provider", ["radient", "radient-key"])
+    def test_auto_takes_the_service_tier_dial(self, provider: str) -> None:
+        support = fast_mode_support(provider, "auto")
+        assert support is not None
+        assert support.dialect == DIALECT_SERVICE_TIER
+        assert support.value == SERVICE_TIER_FAST == "priority"
+        assert support.beta_header is None
+
+    @pytest.mark.parametrize("provider", ["radient", "radient-key"])
+    @pytest.mark.parametrize("model", ["Auto", "  auto  ", "AUTO"])
+    def test_the_router_id_is_normalised_like_the_rest(self, provider: str, model: str) -> None:
+        assert fast_mode_support(provider, model) == fast_mode_support(provider, "auto")
+
+    @pytest.mark.parametrize("provider", ["radient", "radient-key"])
+    @pytest.mark.parametrize(
+        "model",
+        [
+            "deepseek/deepseek-v4.1-flash",
+            "openai/gpt-5.4",
+            "anthropic/claude-opus-5",
+            "openrouter/auto",
+        ],
+    )
+    def test_explicit_models_and_other_routers_get_nothing(self, provider: str, model: str) -> None:
+        """Do not broaden the contract to explicit Radient models (or to the
+        other aggregator's router id, which is not Radient's ``auto``)."""
+        assert fast_mode_support(provider, model) is None
+        assert supports_fast_mode(provider, model) is False
+
+
 class TestRouteOwnsTheDialect:
     """The dialect belongs to the ROUTE, which is why the key is a pair."""
 

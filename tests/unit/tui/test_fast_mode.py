@@ -151,6 +151,34 @@ async def test_a_route_without_a_fast_tier_says_so_and_changes_nothing() -> None
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["radient", "radient-key"])
+async def test_the_radient_router_can_turn_fast_on_from_the_app(provider: str) -> None:
+    """The app reads ``supports_fast_mode`` off the built spec, not a model list.
+
+    ``FastSession`` builds its spec through ``build_model_spec``, so this is the
+    path from ``model.speed`` to the ``/fast`` capability gate for Radient's
+    ``auto`` router.
+    """
+    app = OperatorApp(lambda: _factory(FastSession(provider, "auto")))
+    async with app.run_test(size=(120, 40)) as pilot:
+        await _boot(pilot, app)
+        await _submit(pilot, app, "/fast")
+        assert _fast(app) is True
+        assert app._fast_choice is True
+
+
+@pytest.mark.asyncio
+async def test_an_explicit_radient_model_still_has_no_fast_dial() -> None:
+    """The Radient entry is scoped to ``auto``; explicit ids stay standard."""
+    app = OperatorApp(lambda: _factory(FastSession("radient", "deepseek/deepseek-v4.1-flash")))
+    async with app.run_test(size=(120, 40)) as pilot:
+        await _boot(pilot, app)
+        await _submit(pilot, app, "/fast")
+        assert _fast(app) is False
+        assert "not available" in _notices(app)[-1].lower()
+
+
+@pytest.mark.asyncio
 async def test_status_reports_without_changing_anything() -> None:
     """The read-only question belongs beside the toggle, not behind another command."""
     app = OperatorApp(lambda: _factory(FastSession()))
