@@ -220,6 +220,7 @@ class OwnerGit:
         what: str = "",
         repo: bool = True,
         timeout: float | None = None,
+        file_bytes: int | None = None,
     ) -> Any:
         env = git_environment(
             self.worker,
@@ -237,6 +238,7 @@ class OwnerGit:
             stdout=stdout,
             timeout=timeout or (NETWORK_TIMEOUT_S if token else LOCAL_TIMEOUT_S),
             limited=self.quarantine is not None,
+            file_bytes=file_bytes,
         )
         if done.returncode not in ok:
             stderr = done.stderr.replace(token, "[redacted]") if token else done.stderr

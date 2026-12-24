@@ -31,6 +31,7 @@ from local_operator.harness.types import (
     StreamTextDelta,
     StreamToolCallDelta,
     SubagentEndEvent,
+    SubagentProgressEvent,
     SubagentStartEvent,
     Usage,
 )
@@ -145,8 +146,10 @@ async def test_launch_subagent_runs_child_and_emits_lifecycle(tmp_path, monkeypa
     assert len(ends) == 1
     assert starts[0].job_id == job_id
     assert starts[0].label == "sub"
+    assert starts[0].announced is True
     assert ends[0].job_id == job_id
     assert ends[0].status == "completed"
+    assert ends[0].announced is True
     assert "child did the work" in (ends[0].result_text or "")
     await wait_for(lambda: job.status == "completed")
     assert job.child_jobs is None
@@ -191,6 +194,52 @@ async def test_launch_subagent_runs_child_and_emits_lifecycle(tmp_path, monkeypa
     await wait_for(lambda: len(stream.requests) >= 2)
     assert any("background job 'sub' completed" in m.text for m in stream.requests[1].messages)
 
+    await parent.dispose()
+
+
+@pytest.mark.asyncio
+async def test_unannounced_subagent_events_carry_announced_false(tmp_path, monkeypatch):
+    """``run_subagent(announce=False)`` marks every lifecycle event it emits.
+
+    Harness-internal children (contract verification, completion checks) are
+    consumed by their launcher and never injected into the parent conversation,
+    so ``announced=False`` must ride every event a surface could paint as a
+    completion notice — start, progress and end — while the child still
+    settles normally.
+    """
+    from local_operator.harness.subagent import run_subagent
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "config"))
+    parent = make_session(tmp_path, OneShotStream())
+
+    events: list[AgentEvent] = []
+    parent.subscribe(events.append)
+
+    job_id = run_subagent(
+        "internal-sub",
+        "go do a thing",
+        parent_session=parent,
+        jobs_manager=parent.jobs,
+        announce=False,
+    )
+
+    await wait_for(lambda: any(isinstance(e, SubagentEndEvent) for e in events))
+
+    starts = [e for e in events if isinstance(e, SubagentStartEvent)]
+    progress = [e for e in events if isinstance(e, SubagentProgressEvent)]
+    ends = [e for e in events if isinstance(e, SubagentEndEvent)]
+    assert [e.job_id for e in starts] == [job_id]
+    assert progress, "expected the relay to report child progress"
+    assert all(e.job_id == job_id for e in progress)
+    assert [e.job_id for e in ends] == [job_id]
+    assert starts[0].announced is False
+    assert all(e.announced is False for e in progress)
+    assert ends[0].announced is False
+    assert ends[0].status == "completed"
+    assert "child did the work" in (ends[0].result_text or "")
+    await wait_for(
+        lambda: (job := parent.jobs.get(job_id)) is not None and job.status == "completed"
+    )
     await parent.dispose()
 
 

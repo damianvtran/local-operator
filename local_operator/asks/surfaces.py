@@ -41,30 +41,44 @@ socket (``asks/app_attest``), and a frame carrying that content is stamped
 vouches only for asks THIS runtime process minted (:data:`_MINTED_HERE`), so
 a cold-starter cannot answer asks inherited from an earlier runtime.
 
-WHO PRESENTS THE PROOF. ``AttachClient`` attaches it to an ask frame only when
+A PAIRED PHONE'S SIGNATURE is the third proof (``asks/answer_proof``). The phone
+answers through this machine's own relay, a non-local hop that proves nothing, so
+its answer earns :data:`PHONE` only when it is signed over the exact question, the
+exact answer and a single-use challenge by the key an operator-signed certificate
+names, AND this computer's operator key needs a person present to sign. On a
+file-only operator key any same-uid process could certify a phone of its own, so
+there the signature is ignored and the answer stays ``remote``. The certificate is
+signed once, at pairing, which is why this costs no prompt per answer. ``PHONE`` is
+its own word rather than ``desktop`` because the readers differ on it: private Hub
+writes still require someone at this computer.
+
+WHO PRESENTS THE CAPABILITY PROOF. ``AttachClient`` attaches it to an ask frame only when
 the CALLER opts in (``operator_ask=True``): the desktop facade, the attached
 pane and the TUI dock do; the phone daemon never does, although it can hold a
 capability for a runtime it engaged, because what it relays is the portal's
 (remote) answer. A relayed (non-local) or non-``attach`` connection is never
-trusted, proof or not.
+trusted on a capability or an attestation, whatever it carries; the phone
+signature above is the one exception, and only on the phone relay's own
+connection. An answer relayed over the mesh stays ``remote`` even if a valid phone
+signature is attached to it.
 
 CONSTRAINTS.
 
 * stdlib-only and import-light: the runtime dispatch, both serving handles and
   the session's profile classifier import it.
-* Operator/device SIGNATURES are not accepted for asks here: a signature costs an
-  OS prompt per action, and asking for one on every ask answer would be a UX
-  change on every surface. A surface without the capability (a desktop or pane
-  attached to a runtime it did not start, the phone) therefore records a
-  non-consent label; its answer still reaches the agent, and a dangerous delete
-  it was meant to authorise goes to the judge (or the card) like any other.
+* The OPERATOR key's own signature is not accepted for asks: it costs an OS prompt
+  per action, and asking for one on every ask answer would be a UX change on every
+  surface. A surface with none of the proofs above (a pane attached to a runtime it
+  did not start, an unpaired phone) therefore records a non-consent label; its
+  answer still reaches the agent, and a dangerous delete it was meant to authorise
+  goes to the judge (or the card) like any other.
 * Direct writes to ``asks.jsonl`` by a same-uid script are a separate,
   store-integrity problem this label cannot fix.
 """
 
 from __future__ import annotations
 
-from typing import Callable
+from typing import Any, Callable
 
 #: An unproven answer that arrived over a relayed hop (mesh peer, phone daemon).
 REMOTE = "remote"
@@ -72,17 +86,21 @@ REMOTE = "remote"
 UNVERIFIED = "unverified"
 #: The legacy per-question card op (``ask_answer`` on ``"<ask_id>.<qidx>"``).
 MIRROR = "mirror"
+#: An answer carrying a verified signature from a paired phone (``asks/answer_proof``).
+PHONE = "phone"
 
 #: Labels the profile-trust classifier counts as a person's consent. ``tui`` and
 #: ``desktop`` are sound ONLY because :func:`stamp_answer_surface` is the sole
 #: writer of a wire answer's label (and the in-process TUI writes ``tui``/
 #: ``terminal`` without crossing the socket). ``chat`` is unchanged pre-existing
 #: behaviour (the agent's ``ask_withdraw answered_in_chat``) and out of scope here.
-PROFILE_CONSENT_SURFACES = frozenset({"tui", "desktop", "chat"})
+PROFILE_CONSENT_SURFACES = frozenset({"tui", "desktop", "chat", PHONE})
 
 #: Private Hub writes require a local human, including the in-process terminal
 #: callback. Neither the agent's chat settlement nor a per-question mirror
-#: carries that authority. Keep this independent of the legacy readers.
+#: carries that authority, and neither does a phone: a verified phone answer proves
+#: the operator, not that they are at this computer. Keep this independent of the
+#: legacy readers.
 HUB_CONSENT_SURFACES = frozenset({"terminal", "tui", "desktop"})
 
 
@@ -90,7 +108,7 @@ HUB_CONSENT_SURFACES = frozenset({"terminal", "tui", "desktop"})
 #: ``guardrails.provenance.TRUSTED_ASK_SURFACES`` (that module is too heavy to
 #: import from here); ``test_ask_answer_surface_stamp`` pins the two equal, so a
 #: drift fails a test rather than weakening :func:`weakest_surface`.
-GUARD_TRUSTED_SURFACES = frozenset({"terminal", "tui", "desktop", "mirror"})
+GUARD_TRUSTED_SURFACES = frozenset({"terminal", "tui", "desktop", "mirror", PHONE})
 
 
 def weakest_surface(*surfaces: str) -> str:
@@ -159,10 +177,19 @@ class StampedReceipt(str):
     """
 
     surface: str | None
+    #: ``answer_proof.reply_block`` for an answer that came through the phone relay,
+    #: ``None`` for every other caller (whose ack is therefore unchanged).
+    answer_proof: dict[str, Any] | None
 
-    def __new__(cls, detail: str, surface: str | None = None) -> "StampedReceipt":
+    def __new__(
+        cls,
+        detail: str,
+        surface: str | None = None,
+        answer_proof: dict[str, Any] | None = None,
+    ) -> "StampedReceipt":
         obj = super().__new__(cls, detail)
         obj.surface = surface
+        obj.answer_proof = answer_proof
         return obj
 
 
@@ -175,6 +202,8 @@ def consent_bearing(surface: str | None) -> bool | None:
 
 #: The ``by.proof`` audit value written beside a signature-attested answer.
 APP_SIGNATURE_PROOF = "app-signature"
+#: The ``by.proof`` value beside an answer signed by a paired phone's certified key.
+DEVICE_SIGNATURE_PROOF = "device-signature"
 
 
 class ProvenSurface(str):
@@ -221,6 +250,7 @@ def stamp_answer_surface(
     mirror: bool = False,
     minted: bool = True,
     attested: Callable[[], bool] | None = None,
+    phone_signed: bool = False,
 ) -> str:
     """The ``answered_by.surface`` the runtime records for one wire answer.
 
@@ -235,7 +265,18 @@ def stamp_answer_surface(
     the operator's attestation (design row N15). ``minted`` is the Part C rule:
     a capability proof counts only for an ask this process minted; the
     attestation is exempt (a verified surface answers any ask).
+
+    ``phone_signed`` is the runtime's verdict that THIS frame came over the phone
+    relay's own connection with a valid device signature over this very answer
+    (``RuntimeServer._phone_answer_proof``). It is weighed before the locality rule
+    because the phone relay is always a non-local hop, and it is the only thing that
+    is: the connection shape is re-checked here so a caller's mistake cannot turn it
+    into trust for another kind of relayed frame. Like the attestation it is exempt
+    from minted-here, since it proves who answered rather than who started the
+    runtime. The legacy mirror op is never signed.
     """
+    if phone_signed and not mirror and kind == "daemon" and locality == "remote":
+        return PHONE
     if locality != "local":
         # A RELAYED frame (mesh ``net_forward``/``stream_send``) is another
         # device's answer whatever it carries: the relaying runtime may itself
