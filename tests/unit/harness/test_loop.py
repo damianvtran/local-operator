@@ -7440,9 +7440,7 @@ async def test_attaching_cited_photos_invalidates_the_wire_byte_memo(monkeypatch
         source_photos, "cited_photos", lambda text, candidates: [TextContent(text="p" * 700)]
     )
     try:
-        verdict = await loop_module._attach_cited_photos(
-            assistant, assistant, {"photo": object()}, None
-        )
+        verdict = await loop_module._attach_cited_photos(assistant, assistant, {}, None)
         assert verdict is None
         after = estimate_wire_bytes([assistant])
         assert after > before
