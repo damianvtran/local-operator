@@ -37,13 +37,14 @@ describe("AskDock", () => {
 	});
 
 	it("counts the QUESTIONS waiting and names the head ask's question", () => {
+		const deadline = Date.now() + 600_000;
 		render(
 			<AskDock
 				rows={[
-					ask({ ask_id: "new", created_at: 900, questions: [
+					ask({ ask_id: "new", created_at: 900, expires_at: deadline, questions: [
 						{ id: "q1", question: "second?", options: [], multi: false, secret: false, persist: false },
 					] }),
-					ask({ ask_id: "old", created_at: 100 }),
+					ask({ ask_id: "old", created_at: 100, expires_at: deadline }),
 				]}
 				onOpen={() => {}}
 			/>,
