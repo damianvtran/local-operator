@@ -1877,6 +1877,14 @@ class MemberRecord:
         # an unusable proof degrades to "no proof", never to a raise.
         if not isinstance(fields.get("rotation_proof"), dict):
             fields["rotation_proof"] = {}
+        # ``previous_ids`` IS NORMALISED TOO: a peer's row can carry ``null``, which the
+        # unpack in ``_rotation_retirements`` raised on and skipped a panic's trust half.
+        previous = fields.get("previous_ids")
+        fields["previous_ids"] = (
+            [item for item in previous if isinstance(item, str)]
+            if isinstance(previous, (list, tuple))
+            else []
+        )
         # ``expires_at`` IS NORMALISED ONCE HERE, at the parse seam: a peer's row can
         # carry anything in the field (a string, a list, a bool, NaN/inf), and left
         # as-is it raised out of ``is_expired``/``active`` for every later reader — one

@@ -2237,7 +2237,9 @@ def _rotation_retirements(
     hop whose statement is missing or does not verify stops the walk: everything past
     it is unproven, so the row is refused rather than partly applied.
     """
-    claimed = {str(text) for text in (*incoming.previous_ids, _proof_old_id(incoming)) if text}
+    # A PEER'S JSON CAN CARRY ANYTHING HERE; a raise would skip a panic's trust half.
+    carried = incoming.previous_ids if isinstance(incoming.previous_ids, (list, tuple)) else ()
+    claimed = {str(text) for text in (*carried, _proof_old_id(incoming)) if text}
     if not claimed:
         return True, []
     known: set[str] = set()
@@ -3564,6 +3566,8 @@ def _held_member_for_frame_row(record: NetworkRecord, row: MemberRecord) -> Memb
     # An EXPIRY-RETIRED row is inactive, so that walk stops on it; a statement that
     # verifies against it still names the grant this device admitted, and
     # ``_keep_local_authority`` keeps the successor retired rather than resurrected.
+    # A LEGACY POOL ROW WITH ``expires_at is None`` reads expired, so the walk stops on
+    # it and ``_expiry_retired`` (which requires a stop) refuses the hop: fail-closed.
     for member in record.members:
         if (
             member.device_id in row.previous_ids
@@ -3625,8 +3629,10 @@ def _keep_local_authority(record: NetworkRecord, rows: list[MemberRecord]) -> No
     AN EXPIRY-RETIRED POOL ROW IS NOT RESURRECTED: the sweep wrote ``lifecycle =
     "expired"`` (``removed_at is None``, the mark of an expiry, not a removal) and the
     row is inactive, so it takes the else branch — where a frame's ``lifecycle:
-    "active"`` would otherwise put a finished grant back into service. Locally removed
-    rows are left to the pre-existing handling, unchanged.
+    "active"`` would otherwise put a finished grant back into service. A LOCALLY
+    REMOVED row is not revived either, and keeps its own lifecycle and standing: a
+    tombstoned device's key must not be admitted again (round 7 R2). An exact-id row's
+    key and ids are local, and a proven successor's aliases are the verified chain (R1).
 
     A ROTATION SUCCESSOR INHERITS ALL OF THAT FROM THE ROW IT CLAIMS AS ITS
     PREDECESSOR (code review round 5 M1 = security review N1). The held row is
@@ -3650,7 +3656,23 @@ def _keep_local_authority(record: NetworkRecord, rows: list[MemberRecord]) -> No
         local = _held_member_for_frame_row(record, row)
         if local is not None:
             _keep_admission_fixed(local, row)
-        if local is not None and local.active:
+            # WHO A HELD DEVICE WAS, AND ITS KEY, ARE LOCAL TOO: the expiry sweep closes
+            # links by these aliases, and a proven successor's are the verified chain.
+            if local.device_id == row.device_id:
+                row.public_key = local.public_key
+                row.previous_ids = list(local.previous_ids)
+            else:
+                row.previous_ids = [local.device_id, *local.previous_ids]
+        if local is not None and (
+            local.removed_at is not None or local.device_id in record.removed_ids
+        ):
+            # A TOMBSTONE IS NOT A FRAME'S TO UNDO: its key must not be admitted again.
+            row.lifecycle = local.lifecycle
+            row.removed_at = local.removed_at
+            row.removed_by = local.removed_by
+            row.role = local.role
+            row.capabilities = list(local.capabilities)
+        elif local is not None and local.active:
             row.role = local.role
             row.capabilities = list(local.capabilities)
             row.name = local.name or row.name
@@ -3872,11 +3894,10 @@ def apply_epoch(
         # learn the new secret: it is not a member any more, and the design says so
         # explicitly ("a removed device does not learn the new secret").
         #
-        # THE INSTALL IS SANITISED HERE TOO: this branch does not call
-        # ``_keep_local_authority``, and the table it stores is still a peer's — a
-        # label planted in it would outlive the frame that carried it.
+        # THE SAME RESTORE AS THE APPLIED PATH (round 7 R4): a held row keeps its
+        # standing, kind, stop, ids and key, and the frame's labels are sanitised.
         _refuse_unheld_frame_rows(record, rows, sender=sender)
-        _sanitise_frame_names(rows, source="a rotation frame that removed this device")
+        _keep_local_authority(record, rows)
         record.members = rows
         record.epoch = incoming_epoch
         record.rotations[str(incoming_epoch)] = sender_device_id
@@ -8995,6 +9016,9 @@ class RelayServer:
                             if isinstance(previous, (list, tuple))
                             else []
                         )
+                        # AN ALIAS MAY NEVER NAME ANOTHER HELD ROW'S OWN ID.
+                        live = {other.device_id for other in fresh.members} - {device_id}
+                        aliases = [text for text in aliases if text not in live]
                 except Exception:  # noqa: BLE001 — one record's failure is skipped, not fatal
                     # A record that vanished, is unreadable, or could not be written:
                     # skipped, never fatal here — the next heartbeat tries again.

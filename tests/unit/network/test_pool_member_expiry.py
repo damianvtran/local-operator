@@ -1473,3 +1473,248 @@ def test_the_heartbeat_loop_warns_once_a_minute_while_beats_keep_failing(
         "flush",
         "publish6",
     ]
+
+
+# ---------------------------------------------------------------------------
+# Round-7 independent review: identity, tombstone, malformed field, removal branch
+# ---------------------------------------------------------------------------
+
+
+def test_a_pool_members_frame_cannot_rewrite_a_held_rows_ids_or_key(
+    pool_devices: tuple[relay.RelayServer, relay.RelayServer, str, int],
+    tmp_path: Path,
+) -> None:
+    """Round 7 R1: ``_keep_local_authority`` restored role/capabilities/stop but not
+    ``previous_ids``/``public_key``, so a pool member's own frame wrote another held
+    member's id into its aliases — and the expiry sweep cut that member's live link."""
+    server_a, server_b, host, port = pool_devices
+    record, pod, invite = _admit_pool_member(server_a, server_b, host, port, tmp_path)
+    deadline = invite.expires_at
+    assert deadline is not None
+    owner = record.member(server_a.identity.device_id)
+    assert owner is not None and owner.role == "admin"
+    rows = [row.to_json() for row in record.members]
+    _rewrite_pod_row(rows, pod.device_id, previous_ids=[owner.device_id], public_key="k" + "9" * 43)
+    state = store.load_secrets(_NETWORK_ID, server_a.root)
+    outcome = relay.apply_epoch(
+        record,
+        state,
+        _rotation_frame(epoch=record.epoch + 1, rotation_id=pod.device_id, rows=rows),
+        sender_device_id=pod.device_id,
+        root=server_a.root,
+    )
+    assert outcome.applied, outcome
+    held = store.load(_NETWORK_ID, server_a.root).member(pod.device_id)
+    assert held is not None
+    assert held.previous_ids == pod.previous_ids == []
+    assert held.public_key == pod.public_key
+    pod_link = _RecordingLink("l_pod", _NETWORK_ID, pod.device_id)
+    owner_link = _RecordingLink("l_owner", _NETWORK_ID, owner.device_id)
+    sweeper: Any = SimpleNamespace(
+        root=server_a.root,
+        links={pod_link.link_id: pod_link, owner_link.link_id: owner_link},
+        audit=server_a.audit,
+    )
+    retired = relay.RelayServer._expire_pool_members(sweeper, now=deadline + 1.0)  # noqa: SLF001
+    assert retired == [pod.device_id]
+    assert net_fixtures.wait_for(lambda: pod_link.closed == ["member_expired"])
+    assert owner_link.closed == [] and owner_link.sent == [], "the sweep cut an innocent link"
+
+
+def test_a_verified_successor_takes_only_the_proven_alias_chain(
+    pool_devices: tuple[relay.RelayServer, relay.RelayServer, str, int],
+    tmp_path: Path,
+) -> None:
+    """Round 7 R1: a row matched as a VERIFIED predecessor kept the frame's whole
+    ``previous_ids``, so an id the frame invented resolved ``record.member()`` to it."""
+    server_a, server_b, host, port = pool_devices
+    record, pod, _invite = _admit_pool_member(server_a, server_b, host, port, tmp_path)
+    new, old = identity.rotate(server_b.root, name="pod")
+    assert old.device_id == pod.device_id
+    statement = identity.rotation_statement(old, new, _NETWORK_ID)
+    extra_id = "d_" + "e" * 32
+    rows = [
+        (
+            _successor_claim(
+                pod,
+                new.device_id,
+                public_key=new.public_key,
+                rotation_proof=statement,
+                previous_ids=[pod.device_id, extra_id],
+            )
+            if row.device_id == pod.device_id
+            else row.to_json()
+        )
+        for row in record.members
+    ]
+    state = store.load_secrets(_NETWORK_ID, server_a.root)
+    outcome = relay.apply_epoch(
+        record,
+        state,
+        _rotation_frame(epoch=record.epoch + 1, rotation_id=pod.device_id, rows=rows),
+        sender_device_id=pod.device_id,
+        root=server_a.root,
+    )
+    assert outcome.applied, outcome
+    after = store.load(_NETWORK_ID, server_a.root)
+    moved = after.member(new.device_id)
+    assert moved is not None
+    assert moved.previous_ids == [pod.device_id], "the successor carried an unproven alias"
+    assert after.member(extra_id) is None
+
+
+def test_a_frame_cannot_revive_a_tombstoned_held_device(
+    pool_devices: tuple[relay.RelayServer, relay.RelayServer, str, int],
+    tmp_path: Path,
+) -> None:
+    """Round 7 R2: a held row with ``removed_at`` set took the else branch, so a pool
+    member's frame turned the removed device back into an active admin."""
+    server_a, server_b, host, port = pool_devices
+    _record, pod, _invite = _admit_pool_member(server_a, server_b, host, port, tmp_path)
+    gone_id = "d_" + "e" * 32
+    with store.mutate(_NETWORK_ID, server_a.root) as record:
+        record.members.append(
+            types.MemberRecord(
+                device_id=gone_id,
+                public_key="k" + "7" * 43,
+                name="gone",
+                role="drive",
+                capabilities=sorted(types.capabilities_for_role("drive")),
+                added_by=server_a.identity.device_id,
+                lifecycle="expired",
+                removed_at=1.0,
+                removed_by=server_a.identity.device_id,
+            )
+        )
+        record.removed_ids = sorted(set(record.removed_ids) | {gone_id})
+        store.save(record, server_a.root)
+    record = store.load(_NETWORK_ID, server_a.root)
+    rows = [row.to_json() for row in record.members]
+    _rewrite_pod_row(
+        rows,
+        gone_id,
+        lifecycle="active",
+        removed_at=None,
+        removed_by=None,
+        role="admin",
+        capabilities=sorted(types.capabilities_for_role("admin")),
+    )
+    state = store.load_secrets(_NETWORK_ID, server_a.root)
+    outcome = relay.apply_epoch(
+        record,
+        state,
+        _rotation_frame(epoch=record.epoch + 1, rotation_id=pod.device_id, rows=rows),
+        sender_device_id=pod.device_id,
+        root=server_a.root,
+    )
+    assert outcome.applied, outcome
+    after = store.load(_NETWORK_ID, server_a.root)
+    gone = after.member(gone_id)
+    assert gone is not None
+    assert gone.removed_at is not None and gone.removed_by == server_a.identity.device_id
+    assert gone.lifecycle == "expired" and not gone.active
+    assert gone.role == "drive" and "admin" not in gone.capabilities
+    assert gone_id in after.removed_ids
+
+
+def test_a_previous_ids_null_row_does_not_skip_the_panic_trust_half(
+    pool_devices: tuple[relay.RelayServer, relay.RelayServer, str, int],
+    tmp_path: Path,
+) -> None:
+    """Round 7 R3: a row carrying ``previous_ids: null`` raised ``TypeError`` out of
+    ``_rotation_retirements``; in ``apply_panic`` that skipped ``set_trust(untrusted)``."""
+    server_a, server_b, host, port = pool_devices
+    record, pod, _invite = _admit_pool_member(server_a, server_b, host, port, tmp_path)
+    fresh_id = "d_" + "c" * 32
+    rows = [row.to_json() for row in record.members]
+    rows.append(_successor_claim(pod, fresh_id, previous_ids=None))
+    state = store.load_secrets(_NETWORK_ID, server_a.root)
+    frame = _rotation_frame(
+        epoch=record.epoch + 1, rotation_id=server_a.identity.device_id, rows=rows
+    )
+    outcome = relay.apply_epoch(
+        record, state, frame, sender_device_id=server_a.identity.device_id, root=server_a.root
+    )
+    assert outcome.applied, outcome
+    landed = store.load(_NETWORK_ID, server_a.root).member(fresh_id)
+    assert landed is not None and landed.previous_ids == []
+    record = store.load(_NETWORK_ID, server_a.root)
+    state = store.load_secrets(_NETWORK_ID, server_a.root)
+    panicked = relay.apply_panic(
+        record,
+        state,
+        _rotation_frame(epoch=record.epoch + 1, rotation_id=server_a.identity.device_id, rows=rows),
+        sender_device_id=server_a.identity.device_id,
+        root=server_a.root,
+    )
+    assert panicked.detail.startswith("untrusted:"), panicked
+    assert store.load(_NETWORK_ID, server_a.root).trust == "untrusted"
+
+
+def test_a_removal_frame_keeps_a_held_rows_standing_and_kind(
+    pool_devices: tuple[relay.RelayServer, relay.RelayServer, str, int],
+    tmp_path: Path,
+) -> None:
+    """Round 7 R4: the ``removing_us`` branch never called ``_keep_local_authority``,
+    so a verified-rotation successor row there landed with the frame's role and kind."""
+    server_a, server_b, host, port = pool_devices
+    record, pod, invite = _admit_pool_member(server_a, server_b, host, port, tmp_path)
+    deadline = invite.expires_at
+    assert deadline is not None
+    new, old = identity.rotate(server_b.root, name="pod")
+    statement = identity.rotation_statement(old, new, _NETWORK_ID)
+    rows = [
+        (
+            _successor_claim(
+                pod,
+                new.device_id,
+                public_key=new.public_key,
+                rotation_proof=statement,
+                role="admin",
+                capabilities=sorted(types.capabilities_for_role("admin")),
+            )
+            if row.device_id == pod.device_id
+            else row.to_json()
+        )
+        for row in record.members
+    ]
+    state = store.load_secrets(_NETWORK_ID, server_a.root)
+    frame = _rotation_frame(epoch=record.epoch + 1, rotation_id=pod.device_id, rows=rows)
+    frame["removed"] = [server_a.identity.device_id]
+    outcome = relay.apply_epoch(
+        record, state, frame, sender_device_id=pod.device_id, root=server_a.root
+    )
+    assert outcome.detail == "removed_by_this_rotation", outcome
+    moved = store.load(_NETWORK_ID, server_a.root).member(new.device_id)
+    assert moved is not None
+    assert moved.kind == "pool" and moved.expires_at == deadline
+    assert moved.role == pod.role and sorted(moved.capabilities) == sorted(pod.capabilities)
+
+
+def test_an_admin_frame_introduces_a_claimless_row_and_refuses_a_claim_on_a_held_id(
+    pool_devices: tuple[relay.RelayServer, relay.RelayServer, str, int],
+    tmp_path: Path,
+) -> None:
+    """Round 7: the admin-sender branch of ``_refuse_unheld_frame_rows`` is the one
+    route a never-held row may land by, and an unproven claim is refused there too."""
+    server_a, server_b, host, port = pool_devices
+    record, pod, _invite = _admit_pool_member(server_a, server_b, host, port, tmp_path)
+    owner = record.member(server_a.identity.device_id)
+    assert owner is not None
+    claim_id = "d_" + "b" * 32
+    fresh_id = "d_" + "c" * 32
+    rows = [row.to_json() for row in record.members]
+    rows.append(_successor_claim(pod, claim_id, previous_ids=[owner.device_id]))
+    rows.append(_successor_claim(pod, fresh_id, previous_ids=[], rotation_proof={}))
+    state = store.load_secrets(_NETWORK_ID, server_a.root)
+    outcome = relay.apply_epoch(
+        record,
+        state,
+        _rotation_frame(epoch=record.epoch + 1, rotation_id=server_a.identity.device_id, rows=rows),
+        sender_device_id=server_a.identity.device_id,
+        root=server_a.root,
+    )
+    assert outcome.applied, outcome
+    after = store.load(_NETWORK_ID, server_a.root)
+    assert after.member(claim_id) is None, "an admin frame landed an unproven claim on a held id"
+    assert after.member(fresh_id) is not None, "an admin frame could not introduce a member"
