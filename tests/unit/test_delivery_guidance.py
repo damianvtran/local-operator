@@ -4,6 +4,7 @@ These are structural guards, not claims that a model obeys prose. Fresh-agent
 pilots must still discriminate routing, failed preflight and approval behavior.
 """
 
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -12,6 +13,7 @@ import pytest
 from local_operator.agent_profiles import (
     DELIVERY_POINTER,
     install_seed,
+    list_seeds,
     load_seed,
     resolve_profile,
     sync_installed_seeds,
@@ -773,3 +775,47 @@ def test_seeds_and_guides_eliminate_owner_permission_gates_and_keep_release_batc
     assert "Release batching only — not a feature-ownership or permission gate." in agents_md
     assert "never hunt for feature/service/domain/security/platform owners" in agents_md
     assert "chore(release): claim release window" in agents_md
+
+
+def test_builtin_prompts_never_encourage_cross_model_review() -> None:
+    """Review independence is a fresh context, not a different model vendor.
+
+    Pinning reviewers onto another provider spends money and routing the
+    operator never asked for. Built-in seeds and guides must inherit the
+    session model by default and never recommend switching model/provider/
+    vendor for reviewer diversity or shared-blind-spot reasons.
+    """
+    forbidden = re.compile(
+        "|".join(
+            (
+                r"prefer\s+(?:a\s+)?(?:reviewer[^\n]{0,40}?from\s+)?"
+                r"(?:an?|another)\s+different\s+(?:model|provider|vendor)",
+                r"prefer\s+a\s+different\s+(?:model|provider|vendor)",
+                r"different\s+model\s+provider\s+for\s+review",
+                r"reviewer\s+on\s+another\s+vendor\s+for\s+independence",
+                r"from\s+a\s+different\s+model\s+provider\s+than\s+the\s+author",
+                r"\*\*Model diversity:\*\*",
+                r"catch\s+shared\s+blind\s+spots",
+            )
+        ),
+        re.IGNORECASE,
+    )
+    texts: dict[str, str] = {}
+    for name in list_seeds():
+        seed = load_seed(name)
+        assert seed is not None
+        texts[f"seed:{name}"] = seed.instructions
+    for guide_path in sorted((ROOT / "local_operator" / "guides").rglob("GUIDE.md")):
+        texts[f"guide:{guide_path.parent.name}"] = guide_path.read_text()
+
+    for label, text in texts.items():
+        match = forbidden.search(text)
+        assert match is None, f"{label} encourages cross-model review: {match.group(0)!r}"
+
+    manager_seed = load_seed("manager")
+    assert manager_seed is not None
+    manager_flat = " ".join(manager_seed.instructions.split())
+    assert "Reviewers and subagents inherit the session model" in manager_flat
+    assert 'model="inherit"' in manager_flat
+    agents_flat = " ".join(texts["guide:agents"].split())
+    assert "Reviewers and subagents inherit the session model" in agents_flat
