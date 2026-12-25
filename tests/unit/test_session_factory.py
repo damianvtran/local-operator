@@ -7342,6 +7342,10 @@ async def test_resource_cues_and_read_results_across_wait_and_steer(
 
     stream = _ScriptedChatStream([])
     session = await _composition_root_session(tmp_config_dir, monkeypatch, stream)
+    # This test scripts an exact six-request wait/steer sequence to check the
+    # resource cues. The Gen 26 auto completion verifier adds its own requests
+    # after a clean tool-using turn; keep it out of this request-count contract.
+    session.set_completion_verification("off")
     parked, release, idle_wake_done = asyncio.Event(), asyncio.Event(), asyncio.Event()
     ends = 0
 
