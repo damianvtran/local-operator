@@ -1,0 +1,329 @@
+{
+  "schema": "computer_v2_bench/1",
+  "generated_at": "2026-12-25T14:00:37Z",
+  "tier": "full",
+  "driver": {
+    "name": "bench_computer_v2",
+    "companion": "fake",
+    "model": "fake",
+    "voice": "real-router-fake-pool",
+    "python": "3.12.13"
+  },
+  "scenarios": [
+    {
+      "name": "open_app_and_type",
+      "status": "passed",
+      "summary": "apps -> ax observe -> type into the frontmost document",
+      "smoke": true,
+      "steps": 3,
+      "elapsed_ms": 212.947,
+      "notes": "apps -> ax observe -> type delivered to the companion",
+      "skip_reason": null,
+      "metrics": {},
+      "requires_any": [
+        "fake_companion",
+        "real_host"
+      ]
+    },
+    {
+      "name": "cross_app_sequence",
+      "status": "passed",
+      "summary": "one desktop lease, two apps typed in sequence",
+      "smoke": true,
+      "steps": 6,
+      "elapsed_ms": 17.274,
+      "notes": "one desktop lease, types landed in two apps, lease released",
+      "skip_reason": null,
+      "metrics": {},
+      "requires_any": [
+        "fake_companion",
+        "real_host"
+      ]
+    },
+    {
+      "name": "locate_and_click",
+      "status": "passed",
+      "summary": "AX-ref press of a located control plus a framed coordinate click",
+      "smoke": true,
+      "steps": 4,
+      "elapsed_ms": 20.788,
+      "notes": "AX ref press + framed coordinate click both landed",
+      "skip_reason": null,
+      "metrics": {},
+      "requires_any": [
+        "fake_companion",
+        "real_host"
+      ]
+    },
+    {
+      "name": "screen_question_reflex",
+      "status": "passed",
+      "summary": "screen question answered by the fast-tier reflex (fake model)",
+      "smoke": true,
+      "steps": 1,
+      "elapsed_ms": 97.279,
+      "notes": "fast-tier reflex answered the screen question",
+      "skip_reason": null,
+      "metrics": {
+        "transcript_to_first_feedback_ms": 74.737
+      },
+      "requires_any": [
+        "fake_companion",
+        "real_host"
+      ]
+    },
+    {
+      "name": "background_handoff",
+      "status": "passed",
+      "summary": "multi-step task handed to a background worker session",
+      "smoke": true,
+      "steps": 5,
+      "elapsed_ms": 16.163,
+      "notes": "worker_start -> completed -> stopped",
+      "skip_reason": null,
+      "metrics": {},
+      "requires_any": [
+        "fake_companion",
+        "real_host"
+      ]
+    },
+    {
+      "name": "voice_turn_ingress",
+      "status": "passed",
+      "summary": "voice turn admitted through the real /v1/desktop/voice ingress",
+      "smoke": true,
+      "steps": 1,
+      "elapsed_ms": 9.182,
+      "notes": "real /v1/desktop/voice ingress admitted the dictated turn",
+      "skip_reason": null,
+      "metrics": {
+        "transcript_to_first_feedback_ms": 9.152
+      },
+      "requires_any": [
+        "desktop_voice_ingress",
+        "real_host"
+      ]
+    },
+    {
+      "name": "lease_contention",
+      "status": "passed",
+      "summary": "two sessions hold app leases; a desktop lease preempts them",
+      "smoke": true,
+      "steps": 5,
+      "elapsed_ms": 27.232,
+      "notes": "two app leases in parallel; the desktop lease preempted them",
+      "skip_reason": null,
+      "metrics": {},
+      "requires_any": [
+        "fake_companion",
+        "real_host"
+      ]
+    },
+    {
+      "name": "human_interference",
+      "status": "passed",
+      "summary": "physical input pauses the session and it resumes after the quiet period",
+      "smoke": true,
+      "steps": 5,
+      "elapsed_ms": 21.608,
+      "notes": "physical input paused the session; a fresh instruction resumed work",
+      "skip_reason": null,
+      "metrics": {},
+      "requires_any": [
+        "human_interference",
+        "real_host"
+      ]
+    },
+    {
+      "name": "edge_sheet_window",
+      "status": "passed",
+      "summary": "sheet window is surfaced in the AX tree",
+      "smoke": true,
+      "steps": 1,
+      "elapsed_ms": 8.221,
+      "notes": "sheet window observed with its AXSheet node",
+      "skip_reason": null,
+      "metrics": {},
+      "requires_any": [
+        "sheet_window",
+        "real_host"
+      ]
+    },
+    {
+      "name": "edge_covered_window",
+      "status": "passed",
+      "summary": "covered window refusal names the occluder",
+      "smoke": true,
+      "steps": 1,
+      "elapsed_ms": 9.777,
+      "notes": "covered window refused with the occluding window named",
+      "skip_reason": null,
+      "metrics": {
+        "error_code": "action_failed"
+      },
+      "requires_any": [
+        "covered_window",
+        "real_host"
+      ]
+    },
+    {
+      "name": "edge_hung_app",
+      "status": "passed",
+      "summary": "hung app surfaces as a bounded timeout",
+      "smoke": true,
+      "steps": 1,
+      "elapsed_ms": 10.612,
+      "notes": "hung app surfaced as a timeout",
+      "skip_reason": null,
+      "metrics": {
+        "error_code": "timeout"
+      },
+      "requires_any": [
+        "hung_app",
+        "real_host"
+      ]
+    },
+    {
+      "name": "edge_missing_permission",
+      "status": "passed",
+      "summary": "missing accessibility permission refused with the guide handoff",
+      "smoke": true,
+      "steps": 3,
+      "elapsed_ms": 11.344,
+      "notes": "missing accessibility permission refused with a guide handoff",
+      "skip_reason": null,
+      "metrics": {},
+      "requires_any": [
+        "missing_permission",
+        "real_host"
+      ]
+    },
+    {
+      "name": "provider_failover",
+      "status": "passed",
+      "summary": "primary 429/quota: secondary serves the reflex and background loops",
+      "smoke": true,
+      "steps": 1,
+      "elapsed_ms": 1849.246,
+      "notes": "primary answered 429/quota; secondary served both loops",
+      "skip_reason": null,
+      "metrics": {
+        "primary_attempts": 4,
+        "secondary_attempts": 2,
+        "reflex_served_by": "openai/gpt-5.4",
+        "background_served_by": "openai/gpt-5.4",
+        "route_after": "openai/gpt-5.4"
+      },
+      "requires_any": [
+        "provider_failover",
+        "real_host"
+      ]
+    },
+    {
+      "name": "pointer_resolves_element",
+      "status": "passed",
+      "summary": "user_pointer resolves to the element under the pointer",
+      "smoke": false,
+      "steps": 1,
+      "elapsed_ms": 10.142,
+      "notes": "user_pointer resolved to the element under the pointer",
+      "skip_reason": null,
+      "metrics": {},
+      "requires_any": [
+        "user_pointer"
+      ]
+    },
+    {
+      "name": "pointer_trail_in_reflex_context",
+      "status": "passed",
+      "summary": "reflex prompt carries the pointer trail window",
+      "smoke": false,
+      "steps": 1,
+      "elapsed_ms": 15.846,
+      "notes": "reflex prompt carries the pointer trail window",
+      "skip_reason": null,
+      "metrics": {},
+      "requires_any": [
+        "user_pointer"
+      ]
+    },
+    {
+      "name": "pointer_history_on_demand",
+      "status": "passed",
+      "summary": "observe(pointer_history_s) returns the pointer trail and crop",
+      "smoke": false,
+      "steps": 1,
+      "elapsed_ms": 9.581,
+      "notes": "on-demand pointer history returned with the observation",
+      "skip_reason": null,
+      "metrics": {},
+      "requires_any": [
+        "user_pointer"
+      ]
+    }
+  ],
+  "totals": {
+    "scenarios": 16,
+    "passed": 16,
+    "failed": 0,
+    "skipped": 0,
+    "steps": 40,
+    "elapsed_ms": 3944.659
+  },
+  "timings_ms": {
+    "hotkey_to_mic": {
+      "n": 0
+    },
+    "speech_end_to_transcript": {
+      "n": 0
+    },
+    "transcript_to_first_feedback": {
+      "n": 3,
+      "p50_ms": 9.152,
+      "max_ms": 74.737
+    },
+    "ax_observe": {
+      "n": 11,
+      "p50_ms": 6.264,
+      "max_ms": 7.801
+    },
+    "action": {
+      "n": 9,
+      "p50_ms": 3.316,
+      "max_ms": 118.208
+    }
+  },
+  "model_calls": {
+    "cost_basis": "fixture_rates",
+    "calls": 4,
+    "cost_usd": 0.000935,
+    "by_tier": {
+      "fast": {
+        "calls": 3,
+        "prompt_tokens": 423,
+        "completion_tokens": 99,
+        "cost_usd": 0.000734
+      },
+      "large": {
+        "calls": 1,
+        "prompt_tokens": 17,
+        "completion_tokens": 10,
+        "cost_usd": 0.000201
+      }
+    },
+    "by_purpose": {
+      "computer_reflex": {
+        "calls": 3,
+        "prompt_tokens": 423,
+        "completion_tokens": 99,
+        "cost_usd": 0.000734
+      },
+      "bench_background": {
+        "calls": 1,
+        "prompt_tokens": 17,
+        "completion_tokens": 10,
+        "cost_usd": 0.000201
+      }
+    }
+  }
+}
