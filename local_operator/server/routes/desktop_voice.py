@@ -1490,7 +1490,25 @@ async def _admit(
     V7: the owner op this reaches is ``prompt``/``steer``. Neither settles a
     gate: gate futures are resolved only by the owner's answer ops, which the
     ``/answers`` route reaches and this module does not.
+
+    ON-SCREEN TURN: an utterance admitted into Local Operator Computer's own
+    voice slot is a computer-surface request — the operator spoke to the
+    Option+Space HUD and is watching the screen — so the ``Prompt`` carries
+    ``on_screen=True`` and the turn is carried out on screen with the
+    ``computer`` tool (the session adds its on-screen directive and withholds
+    the off-screen surfaces for that turn only). The witness is the durable
+    Computer shape of the voice slot's session (``capture.computer`` — the same
+    witness ``_CaptureAuthority`` already records; for the text door, where no
+    capture authority is built, ``_computer_session``): ``lop_input_surface``
+    cannot say this, because the HUD and the desktop composer both arrive on
+    the ``desktop`` connection. A voice turn in an ordinary chat session keeps
+    ``on_screen=False`` and is untouched.
     """
+    on_screen = (
+        capture.computer
+        if capture is not None
+        else _computer_session(_config_dir(request), session_id)
+    )
     try:
         body = Prompt(
             request_id=request_id,
@@ -1498,6 +1516,7 @@ async def _admit(
             mode="prompt",
             input_mode="dictated",
             input_path=path,
+            on_screen=on_screen,
         )
     except ValidationError as exc:
         # A fixed, keyed sentence: the validator's own text is English prose, and

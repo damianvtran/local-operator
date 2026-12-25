@@ -354,6 +354,28 @@ async def test_the_utterance_is_admitted_as_a_dictated_prompt(rig: Any) -> None:
     assert admitted["input_path"] is None
 
 
+@pytest.mark.asyncio
+async def test_a_computer_session_utterance_is_admitted_as_an_on_screen_turn(rig: Any) -> None:
+    """Local Operator Computer's own voice slot (the Option+Space HUD): on_screen."""
+    await _enable(rig, SESSION_A)
+    _computer(rig)
+    response = await _utter(rig, SESSION_A, "go to the browser")
+    assert response.status_code == 200, response.text
+    (admitted,) = rig.pool.remote.admissions
+    assert admitted["on_screen"] is True
+    assert admitted["input_mode"] == "dictated"
+
+
+@pytest.mark.asyncio
+async def test_an_ordinary_session_utterance_is_not_an_on_screen_turn(rig: Any) -> None:
+    """A desktop chat session's voice send is untouched: no on_screen mark."""
+    await _enable(rig, SESSION_B)
+    response = await _utter(rig, SESSION_B, "go to the browser")
+    assert response.status_code == 200, response.text
+    (admitted,) = rig.pool.remote.admissions
+    assert admitted["on_screen"] is False
+
+
 async def _utter_with_id(rig: Any, request_id: str, text: str) -> Any:
     return await rig.client.post(
         "/v1/desktop/voice/utterance",

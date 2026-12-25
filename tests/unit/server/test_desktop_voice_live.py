@@ -269,6 +269,8 @@ def test_verified_text_is_admitted_as_a_dictated_prompt_and_spend_recorded(live:
     assert row["input_path"] == "radient_voice_lock_live"
     assert row["command_id"] == live_request_id(f"{ready['live_session_id']}:1")
     assert live.pool.remote.gate_answers == []
+    # An ordinary session's live segment is NOT an on-screen turn.
+    assert row["on_screen"] is False
     # The hub received the desktop's frame verbatim.
     assert live.hub.conns[0].received[0] == audio(0)
     # One spend record for the hub session, against the slot's local session.
@@ -276,6 +278,22 @@ def test_verified_text_is_admitted_as_a_dictated_prompt_and_spend_recorded(live:
     assert _wait_for(
         lambda: any(ready["live_session_id"] in p.read_text() for p in pending.glob("*.jsonl"))
     )
+
+
+def test_a_computer_session_live_segment_is_admitted_as_an_on_screen_turn(live: Any) -> None:
+    """The Option+Space HUD's live loopback into a Computer session: on_screen."""
+    _computer(live)  # makes SESSION_A a Computer-shaped session
+    live.hub.scripts.append(_verified_then_drain("buy a gift card"))
+    with live.client.websocket_connect(_url(), headers=AUTH) as ws:
+        assert ws.receive_json()["type"] == "session.ready"
+        ws.send_bytes(audio(0))
+        ws.receive_json()  # status: verifying
+        admitted = ws.receive_json()
+    assert admitted["type"] == "transcript.admitted"
+    [row] = live.pool.remote.admissions
+    assert row["text"] == "buy a gift card"
+    assert row["input_path"] == "radient_voice_lock_live"
+    assert row["on_screen"] is True
 
 
 def test_ambient_wordlist_is_gone_and_its_phrases_are_admitted(live: Any) -> None:
