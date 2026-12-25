@@ -110,7 +110,6 @@ def test_gateway_namespaced_spellings_resolve_to_the_catalogue_id(raw: str, cano
         "global.amazon.ergo-1.0",
         "global.openai.gpt-6.1-terra",
         "mock-test",
-        "auto",
         # Non-strings and the empty id.
         "",
         None,
@@ -279,11 +278,6 @@ def test_public_models_dev_listing_ids_reach_both_upload_paths(
 #: this list only shrinks; adding to it is a reviewed decision, never a way to
 #: make the drift test green.
 _NOT_UPLOADED: dict[str, str] = {
-    "auto": (
-        "Radient's router alias (SUGGESTED_MODELS['radient']). It names no model, so uploading "
-        "it would label a session with a word that is not a catalogue entry and says nothing "
-        "about the model that actually served it."
-    ),
     "claude-mythos-5": (
         "Only listed by the repo's transcription of the AWS prompt-caching table; no first-party "
         "catalogue (models.dev anthropic / amazon-bedrock) lists it and no session has used it. "
@@ -308,6 +302,19 @@ def _product_known_ids() -> dict[str, str]:
     for model_id in registry.BEDROCK_ANTHROPIC_MODEL_IDS:
         known.setdefault(model_id, "BEDROCK_ANTHROPIC_MODEL_IDS")
     return known
+
+
+def test_radient_auto_router_alias_is_uploaded() -> None:
+    """``auto`` names the Radient gateway's automatic router, not a blank model id.
+
+    The server label catalogue admits ``auto`` and ``radient/auto`` as synthetic
+    router ids (guard_label_catalog.go, step 1). Sessions on ``radient/auto``
+    select model_id ``auto``; dropping it client-side left them reading
+    ``radient/unknown`` (130 of 861 sessions on 2026-12-25).
+    """
+
+    assert ingest.canonical_observability_model("auto") == "auto"
+    assert _uploaded_trace_model("auto") == "auto"
 
 
 def test_every_product_known_model_is_uploaded_or_explicitly_excluded() -> None:
