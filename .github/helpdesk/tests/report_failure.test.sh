@@ -8,8 +8,8 @@
 # GitHub: the first failure posts, later failures PATCH the same comment with
 # an incremented count, other headings are left alone, an install failure is
 # marked, and a failed PATCH falls back to posting. The workflow guards at the
-# end pin both harness installs to one version and both failure steps to the
-# script (HELPDESK_WORKFLOW re-points them for a RED demonstration).
+# end pin all three harness installs to one version and all three failure steps
+# to the script (HELPDESK_WORKFLOW re-points them for a RED demonstration).
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -107,12 +107,17 @@ check "non-install failure carries no install marker" "0" "$(grep -c 'Cause: har
 
 # --- workflow wiring ---------------------------------------------------------
 pins="$(grep -o 'local-operator==[0-9][0-9.]*' "$workflow_file" | sort -u)"
-check "workflow: both harness installs share one pin" "1" "$(printf '%s\n' "$pins" | grep -c .)"
+check "workflow: all three harness installs share one pin" "1" "$(printf '%s\n' "$pins" | grep -c .)"
 check "workflow: harness pin is installable from PyPI (not the pruned 0.62.38)" "0" "$(grep -c 'local-operator==0\.62\.38' "$workflow_file" || true)"
+check "workflow: harness pin is installable from PyPI (not the pruned 0.94.22)" "0" "$(grep -c 'local-operator==0\.94\.22' "$workflow_file" || true)"
 # shellcheck disable=SC2016  # literal $RUNNER_TEMP is what the workflow carries
-check "workflow: both failure steps go through report_failure.sh" "2" "$(grep -c 'bash "\$RUNNER_TEMP/report_failure.sh"' "$workflow_file")"
+check "workflow: all three failure steps go through report_failure.sh" "3" "$(grep -c 'bash "\$RUNNER_TEMP/report_failure.sh"' "$workflow_file")"
 check "workflow: no direct failure-notice comment remains" "0" "$(grep -cE 'gh (pr|issue) comment .*helpdesk-notice' "$workflow_file" || true)"
-check "workflow: both installs expose an outcome to the reporter" "2" "$(grep -c 'id: install$' "$workflow_file")"
+check "workflow: all three installs expose an outcome to the reporter" "3" "$(grep -c 'id: install$' "$workflow_file")"
+# shellcheck disable=SC2016  # literal GitHub expression is what the workflow carries
+check "workflow: all three failure steps read the install outcome" "3" "$(grep -cF 'INSTALL_OUTCOME: ${{ steps.install.outcome }}' "$workflow_file")"
+check "workflow: every model run pins the 1214 checkpoint (no --model auto)" "3" "$(grep -c -- '--model deepseek/deepseek-v4.1-flash-1214' "$workflow_file")"
+check "workflow: no --model auto or --effort flag remains" "0" "$(grep -cE -- '--model auto|--effort' "$workflow_file" || true)"
 
 echo
 if [ "$fails" -eq 0 ]; then echo "report_failure.test.sh: all ${total} checks passed"; else
