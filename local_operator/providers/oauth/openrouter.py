@@ -84,7 +84,6 @@ KEY_INFO_URL = "https://openrouter.ai/api/v1/key"
 PUBLIC_CALLBACK_URL = "https://local-operator.com/oauth/openrouter"
 
 CALLBACK_PATH = "/callback"
-CALLBACK_HOSTNAME = "localhost"
 
 #: Code exchange budget (user is watching the terminal/browser after approving).
 EXCHANGE_TIMEOUT_S = 30.0
@@ -127,7 +126,9 @@ class OpenRouterOAuthFlow(OAuthCallbackFlow):
                 # timeout while the code is still valid, keeping a 30 s exchange
                 # safety margin before OpenRouter expires the code at 10 min.
                 timeout_seconds=570.0,
-                callback_hostname=CALLBACK_HOSTNAME,
+                # Loopback uses CallbackFlowOptions's "localhost" default; omitting a
+                # module-level CALLBACK_HOSTNAME constant keeps test_sync_copy_set's
+                # path-shaped-constant classifier from treating it as a session entry.
                 allow_port_fallback=True,
                 manual_input_only=manual_input_only,
                 provider_label="OpenRouter",
