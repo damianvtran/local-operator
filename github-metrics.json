@@ -1,0 +1,186 @@
+{
+  "referrers": [
+    {
+      "count": 17,
+      "referrer": "Google",
+      "uniques": 15,
+      "views": 17
+    },
+    {
+      "count": 14,
+      "referrer": "github.com",
+      "uniques": 10,
+      "views": 14
+    },
+    {
+      "count": 2,
+      "referrer": "aitinkerers.org",
+      "uniques": 1,
+      "views": 2
+    },
+    {
+      "count": 1,
+      "referrer": "Bing",
+      "uniques": 1,
+      "views": 1
+    },
+    {
+      "count": 1,
+      "referrer": "local-operator.com",
+      "uniques": 1,
+      "views": 1
+    }
+  ],
+  "schema_version": 1,
+  "stars_by_repo": {
+    "damianvtran/local-operator": 234,
+    "damianvtran/local-operator-docs": 0,
+    "damianvtran/local-operator-ui": 26
+  },
+  "stars_total": 234,
+  "traffic_clones": [
+    {
+      "count": 4024,
+      "date": "2026-12-11",
+      "uniques": 697
+    },
+    {
+      "count": 2004,
+      "date": "2026-12-12",
+      "uniques": 365
+    },
+    {
+      "count": 3463,
+      "date": "2026-12-13",
+      "uniques": 518
+    },
+    {
+      "count": 3103,
+      "date": "2026-12-14",
+      "uniques": 448
+    },
+    {
+      "count": 4294,
+      "date": "2026-12-15",
+      "uniques": 728
+    },
+    {
+      "count": 5615,
+      "date": "2026-12-16",
+      "uniques": 535
+    },
+    {
+      "count": 2858,
+      "date": "2026-12-17",
+      "uniques": 490
+    },
+    {
+      "count": 3399,
+      "date": "2026-12-18",
+      "uniques": 397
+    },
+    {
+      "count": 4396,
+      "date": "2026-12-19",
+      "uniques": 476
+    },
+    {
+      "count": 2935,
+      "date": "2026-12-20",
+      "uniques": 471
+    },
+    {
+      "count": 2697,
+      "date": "2026-12-21",
+      "uniques": 429
+    },
+    {
+      "count": 4570,
+      "date": "2026-12-22",
+      "uniques": 428
+    },
+    {
+      "count": 5407,
+      "date": "2026-12-23",
+      "uniques": 669
+    },
+    {
+      "count": 5450,
+      "date": "2026-12-24",
+      "uniques": 572
+    }
+  ],
+  "traffic_views": [
+    {
+      "count": 18,
+      "date": "2026-12-11",
+      "uniques": 13
+    },
+    {
+      "count": 13,
+      "date": "2026-12-12",
+      "uniques": 9
+    },
+    {
+      "count": 16,
+      "date": "2026-12-13",
+      "uniques": 14
+    },
+    {
+      "count": 28,
+      "date": "2026-12-14",
+      "uniques": 20
+    },
+    {
+      "count": 19,
+      "date": "2026-12-15",
+      "uniques": 14
+    },
+    {
+      "count": 13,
+      "date": "2026-12-16",
+      "uniques": 10
+    },
+    {
+      "count": 24,
+      "date": "2026-12-17",
+      "uniques": 14
+    },
+    {
+      "count": 15,
+      "date": "2026-12-18",
+      "uniques": 9
+    },
+    {
+      "count": 23,
+      "date": "2026-12-19",
+      "uniques": 15
+    },
+    {
+      "count": 22,
+      "date": "2026-12-20",
+      "uniques": 11
+    },
+    {
+      "count": 38,
+      "date": "2026-12-21",
+      "uniques": 15
+    },
+    {
+      "count": 11,
+      "date": "2026-12-22",
+      "uniques": 11
+    },
+    {
+      "count": 25,
+      "date": "2026-12-23",
+      "uniques": 11
+    },
+    {
+      "count": 38,
+      "date": "2026-12-24",
+      "uniques": 21
+    }
+  ],
+  "updated_at": "2026-12-25T21:30:44Z"
+}
