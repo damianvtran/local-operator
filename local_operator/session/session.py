@@ -43474,7 +43474,29 @@ class Session:
             return False
         if not self._completion_turn_ended_cleanly():
             return False
-        if self._turn_artifact_ledger is None:
+        ledger = self._turn_artifact_ledger
+        if ledger is None:
+            return False
+
+        # Cold contract verification needs a verifiable work surface produced by
+        # this session: file mutations, GUI/desktop/browser actions, shell/eval
+        # execution, or git activity. Pure coordination turns (``task``/``jobs``/
+        # ``wait``) and read-only Q&A turns with >=3 tool calls have none of these;
+        # launching a blind verifier child on them makes post-answer model requests
+        # with nothing of the session's own to audit (Gen 25 required file/GUI
+        # mutations for this reason; Gen 26 Cat-0 still covers GUI/bash attempts).
+        git_act = getattr(ledger, "git_activity", None)
+        has_work_surface = (
+            int(getattr(ledger, "file_mutation_count", 0) or 0) > 0
+            or bool(getattr(ledger, "explicit_mutated_files", ()) or ())
+            or bool(getattr(ledger, "mutated_files", ()) or ())
+            or int(getattr(ledger, "gui_tool_calls", 0) or 0) > 0
+            or bool(getattr(ledger, "has_gui_app_launch", False))
+            or int(getattr(ledger, "programmatic_tool_calls", 0) or 0) > 0
+            or bool(getattr(ledger, "has_git_write_activity", False))
+            or bool(getattr(git_act, "has_activity", False) if git_act is not None else False)
+        )
+        if not has_work_surface:
             return False
 
         from local_operator.harness.contract_verifier import (
@@ -44610,6 +44632,12 @@ class Session:
         # ``contract-verify-repair`` budget via ``_install_completion_check_budget``
         # (preserving PR ``#5622`` uncapped safety) and injects the surgical repair
         # handoff (with up to 2 H2 crop images when present).
+        # Unconditional zero-work abort short-circuit BEFORE eligibility probes,
+        # workspace delta snapshots, git/CDP/inventory reads, or child launches.
+        if self._completion_verify_forbidden() or (
+            self._signal is not None and self._signal.aborted
+        ):
+            return []
         if not self._can_run_contract_verification():
             return []
         ledger = self._turn_artifact_ledger

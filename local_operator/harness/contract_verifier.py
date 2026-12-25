@@ -2424,7 +2424,58 @@ def _extract_observation_model_label(observation: Any, obs_usage: Any) -> str | 
     return None
 
 
-async def _wait_first_of(events: tuple[asyncio.Event, ...], timeout_s: float) -> None:
+def _is_parent_aborted(parent_session: Any) -> bool:
+    """Return True when the parent session's turn has been aborted or disposed.
+
+    Cold verifier children run as independent subagent jobs whose own job signals
+    are NOT linked to ``parent_session._signal``; without observing the parent
+    explicitly, a cancelled turn leaves verifier children issuing model requests.
+    Identity checks against ``True`` avoid truthy MagicMock attributes on doubles.
+    """
+    signal = getattr(parent_session, "_signal", None)
+    if signal is not None and getattr(signal, "aborted", False) is True:
+        return True
+    if getattr(parent_session, "_abort_requested", False) is True:
+        return True
+    if getattr(parent_session, "_disposed", False) is True:
+        return True
+    return False
+
+
+def _aborted_verification_outcome(
+    *,
+    contract_dir: Path | None = None,
+    h1_dir: Path | None = None,
+    h2_dir: Path | None = None,
+) -> ContractVerificationOutcome:
+    """Build a fail-open PASS outcome when parent abort suppresses verification.
+
+    With no ``contract_dir`` given, returns unallocated paths (never created on
+    disk) that ``cleanup_contract_dir`` safely ignores via its prefix/tempdir guard.
+    """
+    if contract_dir is None:
+        contract_dir = (
+            Path(tempfile.gettempdir()).resolve()
+            / f"{CONTRACT_DIR_PREFIX}aborted-{uuid.uuid4().hex}"
+        )
+        h1_dir = contract_dir / "h1"
+        h2_dir = contract_dir / "h2"
+    elif h1_dir is None or h2_dir is None:
+        h1_dir = contract_dir / "h1"
+        h2_dir = contract_dir / "h2"
+    return ContractVerificationOutcome(
+        h1=H1Verdict(ran=False, verdict="PASS", outcome="fail_open_aborted"),
+        h2=None,
+        merged_verdict="PASS",
+        contract_dir=contract_dir,
+        h1_dir=h1_dir,
+        h2_dir=h2_dir,
+        script_path=None,
+        h1_had_fail_defects=False,
+    )
+
+
+async def _wait_first_of(events: tuple[asyncio.Event | AbortSignal, ...], timeout_s: float) -> None:
     waiters = [asyncio.ensure_future(ev.wait()) for ev in events]
     try:
         await asyncio.wait(
@@ -2471,6 +2522,8 @@ async def _run_single_verifier_child(
     if getattr(parent_session, "_disposed", False) or getattr(
         parent_session, "_owned_work_closing", False
     ):
+        return {"ended_by": "refused", "requests": 0, "cost_usd": 0.0}
+    if _is_parent_aborted(parent_session):
         return {"ended_by": "refused", "requests": 0, "cost_usd": 0.0}
 
     admission = memory_guard.admission_check(f"a {agent_role} child")
@@ -2785,6 +2838,8 @@ async def _run_single_verifier_child(
         return check_budget(tool_name, arguments)
 
     def maybe_follow_up(_answer_text: str) -> str | None:
+        if _is_parent_aborted(parent_session):
+            return None
         if state["follow_up_used"] or holder.get("submitted"):
             return None
         used = max(state["requests"], state["assistant_messages"])
@@ -2822,6 +2877,13 @@ async def _run_single_verifier_child(
     except RuntimeError:
         unsubscribe = None
 
+    # Combine the parent turn's signal via the shared helper so parent abort wakes
+    # the child wait immediately; combined.cancel() reaps watchers without aborting.
+    parent_abort_signal: AbortSignal | None = None
+    parent_signal = getattr(parent_session, "_signal", None)
+    if isinstance(parent_signal, AbortSignal):
+        parent_abort_signal = AbortSignal.any_of(parent_signal)
+
     job_id: str | None = None
     settled: asyncio.Event | None = None
     child_model_spec = (
@@ -2852,11 +2914,33 @@ async def _run_single_verifier_child(
         state["job_id"] = job_id
         settled_ev: asyncio.Event | None = parent_session.jobs.settled_event(job_id)
         settled = settled_ev
+        parent_aborted_now = _is_parent_aborted(parent_session) or (
+            parent_abort_signal is not None and parent_abort_signal.aborted
+        )
+        if parent_aborted_now and (settled_ev is None or not settled_ev.is_set()):
+            ended_by = "aborted"
+            await parent_session.jobs.cancel(job_id)
         if settled_ev is not None:
             deadline = started + float(wall_timeout_s)
-            await _wait_first_of((settled_ev, overshoot), deadline - time.monotonic())
+            if parent_abort_signal is not None:
+                wait_events: tuple[asyncio.Event | AbortSignal, ...] = (
+                    settled_ev,
+                    overshoot,
+                    parent_abort_signal,
+                )
+            else:
+                wait_events = (settled_ev, overshoot)
+            await _wait_first_of(wait_events, deadline - time.monotonic())
             if not settled_ev.is_set():
-                ended_by = "requests" if overshoot.is_set() else "wall"
+                parent_aborted_now = (
+                    parent_aborted_now
+                    or (parent_abort_signal is not None and parent_abort_signal.aborted)
+                    or _is_parent_aborted(parent_session)
+                )
+                if parent_aborted_now:
+                    ended_by = "aborted"
+                else:
+                    ended_by = "requests" if overshoot.is_set() else "wall"
                 await parent_session.jobs.cancel(job_id)
                 with contextlib.suppress(asyncio.TimeoutError):
                     await asyncio.wait_for(settled_ev.wait(), timeout=CANCEL_JOIN_S)
@@ -2917,6 +3001,8 @@ async def _run_single_verifier_child(
                 except BaseException:  # noqa: BLE001 — never skip unsubscribe/kernel teardown
                     pass
         finally:
+            if parent_abort_signal is not None:
+                parent_abort_signal.cancel()
             try:
                 if callable(unsubscribe):
                     with contextlib.suppress(Exception):
@@ -3098,6 +3184,8 @@ async def _run_h1_verifier(
             outcome = "fail_open_timeout"
         elif ended_by == "refused":
             outcome = "fail_open_refused"
+        elif ended_by == "aborted":
+            outcome = "fail_open_aborted"
         else:
             outcome = "fail_open_no_verdict"
         defects = ()
@@ -3265,6 +3353,8 @@ async def _run_h2_visual_inspector(
             outcome = "fail_open_timeout"
         elif ended_by == "refused":
             outcome = "fail_open_refused"
+        elif ended_by == "aborted":
+            outcome = "fail_open_aborted"
         else:
             outcome = "fail_open_no_verdict"
         defects = ()
@@ -3440,6 +3530,8 @@ async def run_contract_verification(
     Always fail-open on unexpected exceptions so an auxiliary verification
     fault never aborts or blocks the parent session.
     """
+    if _is_parent_aborted(parent_session):
+        return _aborted_verification_outcome()
     effective_mode = mode if mode is not None else ("warm_prefix" if prefer_warm else "legacy_dual")
     if effective_mode == "cold_adversarial":
         return await run_cold_adversarial_verification(
@@ -5290,11 +5382,14 @@ def _assemble_cold_unified_outcome(
         raw_outcome = str(holder.get("outcome") or "pass")
     else:
         ended_by = str(meta.get("ended_by") or "")
-        raw_outcome = (
-            "fail_open_timeout"
-            if ended_by == "wall"
-            else ("fail_open_refused" if ended_by == "refused" else "fail_open_no_verdict")
-        )
+        if ended_by == "wall":
+            raw_outcome = "fail_open_timeout"
+        elif ended_by == "refused":
+            raw_outcome = "fail_open_refused"
+        elif ended_by == "aborted":
+            raw_outcome = "fail_open_aborted"
+        else:
+            raw_outcome = "fail_open_no_verdict"
         contract_defects = ()
         visual_defects = ()
         passing = ()
@@ -5449,6 +5544,8 @@ async def run_cold_adversarial_verification(
     # h1_dir, then spawns ONE compact blind cold child (history=[], effort="high",
     # <=3 Turn-1 contact sheets, 4 base eval turns + up to 2 browser_inspect bonus
     # turns, 8 KiB stdout cap, ro-eval + browser_inspect + unified submit_verdict).
+    if _is_parent_aborted(parent_session):
+        return _aborted_verification_outcome()
     from local_operator.harness.verifier_preview import pre_capture_verifier_artifacts
 
     contract_dir, h1_dir, h2_dir = create_contract_dir()
@@ -5515,6 +5612,14 @@ async def run_cold_adversarial_verification(
     except Exception:  # noqa: BLE001 — preflight degrades cleanly
         logger.debug("Host preflight raised; continuing without preflight bundle", exc_info=True)
         preflight = None
+
+    if _is_parent_aborted(parent_session):
+        cleanup_contract_dir(contract_dir)
+        return _aborted_verification_outcome(
+            contract_dir=contract_dir,
+            h1_dir=h1_dir,
+            h2_dir=h2_dir,
+        )
 
     can_send_images_fn = getattr(parent_session, "_can_send_verifier_images", None)
     can_send_images = bool(can_send_images_fn()) if callable(can_send_images_fn) else True
@@ -5613,6 +5718,8 @@ async def run_cold_delta_recheck(
     # Re-renders ONLY normalized defect targets (plus mutated repair fallbacks) via
     # host preflight into verify_dir / 'recheck', then runs ONE compact cold delta
     # child checking ONLY whether the prior defects were resolved.
+    if _is_parent_aborted(parent_session):
+        return _aborted_verification_outcome()
     from local_operator.harness.verifier_preview import pre_capture_verifier_artifacts
 
     owns_dir = verify_dir is None
@@ -5660,6 +5767,15 @@ async def run_cold_delta_recheck(
         raise
     except Exception:  # noqa: BLE001
         preflight = None
+
+    if _is_parent_aborted(parent_session):
+        if owns_dir:
+            cleanup_contract_dir(contract_dir)
+        return _aborted_verification_outcome(
+            contract_dir=contract_dir,
+            h1_dir=recheck_dir,
+            h2_dir=recheck_dir,
+        )
 
     can_send_images_fn = getattr(parent_session, "_can_send_verifier_images", None)
     can_send_images = bool(can_send_images_fn()) if callable(can_send_images_fn) else True
