@@ -1878,6 +1878,140 @@ async def test_collapsed_preview_keeps_failed_children_over_completed_ones() -> 
         assert str(panel._affordance.content) == "+2 earlier · ctrl+g to expand"
 
 
+def _slice_panel(jobs: list[Any], *, paused: set[str] | None = None) -> SubagentPanel:
+    panel = SubagentPanel(lambda _job_id: None)
+    panel._jobs_by_id = {str(job.id): job for job in jobs}
+    panel._paused_ids = set(paused or ())
+    # Stale paint flags on purpose: aged failures claim ``running=True`` from a
+    # last paint while live rows claim ``False``. The slice must read ledger facts.
+    for job in jobs:
+        row = SubagentRow(str(job.id), lambda _job_id: None)
+        row._job_running = getattr(job, "status", "") == "failed"
+        panel._rows[str(job.id)] = row
+    return panel
+
+
+def test_priority_slice_keeps_recent_failure_after_live_and_ages_old_failures_last() -> None:
+    """Recent failures rank right after running/queued and above paused/done;
+    failures past ``SUBAGENT_FAILURE_ATTENTION_S`` drop below quietly settled rows.
+    """
+    now = time.time()
+    running = [_Job(f"run-{i}", f"run {i}", status="running") for i in range(4)]
+    queued = _Job("q-1", "queued child", status="running")
+    queued.queued = True
+    recent = _Job("fail-recent", "recent failure", status="failed")
+    recent.settled_at = now - 60.0
+    # Aged failures sit LATER in start order than ``fail-recent`` so the old
+    # ``(rank 1, -index)`` rule would prefer them over the fresh failure.
+    aged = []
+    for n in range(3):
+        job = _Job(f"fail-aged-{n}", f"aged failure {n}", status="failed")
+        job.settled_at = now - 2 * 3600.0
+        aged.append(job)
+    paused = _Job("held", "paused child", status="cancelled")
+    paused.settled_at = now - 120.0
+    interrupted = _Job("cut", "interrupted child", status="interrupted")
+    done = _Job("done-1", "completed child", status="completed")
+    done.settled_at = now - 300.0
+    cancelled = _Job("cancel-1", "cancelled child", status="cancelled")
+    cancelled.settled_at = now - 300.0
+
+    ordered = [*running, queued, recent, *aged, paused, interrupted, done, cancelled]
+    panel = _slice_panel(ordered, paused={"held"})
+    ids = [str(job.id) for job in ordered]
+
+    # 5 live (4 running + 1 queued) + 1 recent failed fill six slots.
+    picked6 = panel._priority_slice(ids, 6)
+    assert picked6 == {f"run-{i}" for i in range(4)} | {"q-1", "fail-recent"}, picked6
+
+    # Paused (overriding its ``cancelled`` job status) and interrupted follow
+    # recent failures and precede quietly settled and aged-failed rows.
+    picked8 = panel._priority_slice(ids, 8)
+    assert picked8 >= {f"run-{i}" for i in range(4)} | {"q-1", "fail-recent", "held"}
+    assert "cut" in picked8 and not ({j.id for j in aged} & picked8), picked8
+
+    # Aged failures rank below quietly settled rows: BOTH rank-3 rows beat every
+    # aged failure regardless of start order (within rank 3 `-index` breaks ties).
+    settled_mix = [*aged, done, cancelled]
+    quiet_first = _slice_panel(settled_mix)
+    assert quiet_first._priority_slice([j.id for j in settled_mix], 2) == {"done-1", "cancel-1"}
+    done_only = _slice_panel([*aged, done])
+    assert done_only._priority_slice([j.id for j in [*aged, done]], 1) == {"done-1"}
+    # ``paused`` on a cancelled row still beats both done and aged failures.
+    assert _slice_panel([*aged, done, paused], paused={"held"})._priority_slice(
+        [j.id for j in [*aged, done, paused]], 1
+    ) == {"held"}
+
+
+def test_priority_slice_missing_settle_stamp_treated_as_recent_failure() -> None:
+    """Reduced hosts omitting ``settled_at`` must not have failures buried."""
+    recentish = _Job("fail-nostamp", "no stamp", status="failed")
+    done = _Job("done", "done", status="completed")
+    done.settled_at = time.time() - 10.0
+    panel = _slice_panel([done, recentish])
+    assert panel._priority_slice(["done", "fail-nostamp"], 1) == {"fail-nostamp"}
+
+
+@pytest.mark.asyncio
+async def test_collapsed_preview_ages_failed_out_and_keeps_affordance_truthful() -> None:
+    """Operator's report: 7 failures settled 45m ago crowd the collapsed preview
+    so paused (and on denser rosters running) work needs 'show more'. Aged
+    failures float out of the priority slice; a fresh failure stays in it."""
+    session = FakeSession()
+    now = time.time()
+    jobs = [_Job(f"fail-{i}", f"failed child {i}", status="failed") for i in range(1, 8)]
+    for job in jobs:
+        job.settled_at = now - 45 * 60.0
+    for i in range(1, 5):
+        jobs.append(_Job(f"running-{i}", f"running child {i}", status="running"))
+    for i in range(1, 3):
+        job = _Job(f"paused-{i}", f"paused child {i}", status="cancelled")
+        job.settled_at = now - 600.0
+        jobs.append(job)
+    paused_ids = {"paused-1", "paused-2"}
+    session.owns_runtime = False  # keep the panel test off the mobile runtime-server bridge
+    session.jobs = _fake_jobs(*jobs)
+    session._subagent_comms = _GraphComms(jobs, paused=paused_ids)
+
+    app = OperatorApp(_async_factory(session))
+    async with app.run_test(size=(100, 30)) as pilot:
+        panel = await _boot_with_jobs(app, pilot)
+        assert panel._preview_job_rows() == 6
+        assert set(panel._rows) == {str(j.id) for j in jobs}
+        dom_before = list(panel._rows)
+        visible = [row.job_id for row in panel.query(SubagentRow) if row.display]
+        assert visible == [
+            "running-1",
+            "running-2",
+            "running-3",
+            "running-4",
+            "paused-1",
+            "paused-2",
+        ], visible
+        # Hidden ids ARE the start-order prefix, so the affordance says 'earlier'.
+        assert str(panel._affordance.content) == "+7 earlier · ctrl+g to expand"
+        # DOM order was not re-sorted and aged failures stay in the roster.
+        assert list(panel._rows) == dom_before
+        assert len(app._subagent_roster()[0]) == 13
+
+        # Ageing the newest failure back inside the window promotes just that row.
+        jobs[6].settled_at = time.time() - 30.0
+        app._refresh_band()
+        await pilot.pause()
+        await pilot.pause()
+        visible = [row.job_id for row in panel.query(SubagentRow) if row.display]
+        assert visible == [
+            "fail-7",
+            "running-1",
+            "running-2",
+            "running-3",
+            "running-4",
+            "paused-2",
+        ], visible
+        assert str(panel._affordance.content) == "+7 more · ctrl+g to expand"
+        assert list(panel._rows) == dom_before
+
+
 @pytest.mark.asyncio
 async def test_display_dock_seeds_the_initial_density_and_live_applies_unless_pinned(
     tmp_path: Any, monkeypatch: pytest.MonkeyPatch

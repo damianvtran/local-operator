@@ -57,6 +57,7 @@ from local_operator.harness.hub_receipts import (
 from local_operator.harness.jobs import (
     JOB_RESULT_MESSAGE_TYPE,
     JOB_RESULT_STATUSES,
+    failure_in_attention_window,
     model_fallback_badge,
 )
 from local_operator.harness.message_types import (
@@ -3879,6 +3880,13 @@ class ProjectionFold:
         # (SubagentProgressEvent is never per-delta by contract).
         self._subagents: dict[str, SubagentRow] = {}
         self._subagent_started_at: dict[str, float] = {}
+        # Wall-clock epoch seconds when each child settled, read ONLY by the
+        # subagent priority sort so failures past ``SUBAGENT_FAILURE_ATTENTION_S``
+        # drop to the bottom of the wire roster. Never overload ``elapsed_s``:
+        # graph sync stores seconds-since-settle there for settled children while
+        # ``SubagentEndEvent`` stores run duration. Never placed on the wire; kept
+        # bounded by pruning keys for jobs no longer in ``nodes()``.
+        self._subagent_settled_at: dict[str, float] = {}
         # Hold each source object strongly so an identity match cannot be fooled
         # by id reuse, and replace the slot when that field's source changes.
         # Identity avoids an O(L) equality/hash walk over long previews on every
@@ -4827,6 +4835,8 @@ class ProjectionFold:
                 job_id=event.job_id, label=event.label, status="running"
             )
             self._subagent_started_at[event.job_id] = time.monotonic()
+            # A fresh start (or resume) has not settled in its current run.
+            self._subagent_settled_at.pop(event.job_id, None)
         elif isinstance(event, SubagentProgressEvent):
             row = self._subagents.get(event.job_id)
             if row is not None:
@@ -4840,6 +4850,7 @@ class ProjectionFold:
                 row = SubagentRow(job_id=event.job_id, label=event.label)
                 self._subagents[event.job_id] = row
             row.status = event.status  # type: ignore[assignment] — Literal matches
+            self._subagent_settled_at[event.job_id] = time.time()
             row.progress = ""
             # result_text is a preview (recoverable via the child transcript);
             # error_text is carried generously because it is NOT in the
@@ -5647,6 +5658,32 @@ class ProjectionFold:
             return lineage
 
         live_job_ids = {node.job_id for node in nodes}
+        # Comms ``record.settled_at`` outlives a manager sweep and backs up
+        # ``job.settled_at`` when a reduced pass cannot supply the job row.
+        # Built off the pass's already-snapshotted tuples — no extra manager walk.
+        record_settled: dict[str, float] = {}
+        try:
+            records = getattr(read, "records", None)
+            keys = getattr(read, "keys", None)
+            if records is not None:
+                for idx, record in enumerate(records):
+                    rec_stamp = getattr(record, "settled_at", None)
+                    if rec_stamp is None:
+                        continue
+                    try:
+                        value = float(rec_stamp)
+                    except (TypeError, ValueError, OverflowError):
+                        # One corrupt restored stamp must not wipe valid
+                        # record stamps for every other settled row.
+                        continue
+                    for key in (
+                        getattr(record, "job_id", None),
+                        keys[idx] if keys is not None and idx < len(keys) else None,
+                    ):
+                        if key:
+                            record_settled[str(key)] = value
+        except Exception:  # noqa: BLE001 — pass doubles without record snapshots use job stamps
+            record_settled = {}
         for node in nodes:
             job = read.job(node.job_id)
             lifecycle = roster.get(node.job_id)
@@ -5779,6 +5816,16 @@ class ProjectionFold:
                 # existing row fields, which this legacy path leaves untouched.
                 self._subagent_compact_cache.pop((node.job_id, "result_text"), None)
                 self._subagent_compact_cache.pop((node.job_id, "error_text"), None)
+            stamp = getattr(job, "settled_at", None) if job is not None else None
+            settled_at = stamp if stamp is not None else record_settled.get(node.job_id)
+            if row.status in ("running", "queued", "parked"):
+                # Live or resumed child: no settle stamp for the current run.
+                self._subagent_settled_at.pop(node.job_id, None)
+            elif settled_at is not None:
+                try:
+                    self._subagent_settled_at[node.job_id] = float(settled_at)
+                except (TypeError, ValueError):
+                    pass
             details = getattr(job, "latest_details", None)
             progress = str(details.get("progress") or "") if isinstance(details, Mapping) else ""
             row.progress = progress if row.status == "running" else ""
@@ -6617,10 +6664,37 @@ class ProjectionFold:
             self._open_message_id = None
 
     def _sync_subagents(self) -> None:
-        self.projection.subagents = sorted(
-            self._subagents.values(),
-            key=lambda row: (row.status != "running", row.job_id),
-        )
+        # Wire order IS the painted order on both mobile relay web and the native
+        # mobile app (native explicitly documents that the daemon ranks its own
+        # children). Shared cross-surface ranks (see ``SUBAGENT_FAILURE_ATTENTION_S``):
+        #   0 = running/queued, 1 = recent failed, 2 = parked,
+        #   3 = quietly settled (completed/cancelled/unknown), 4 = aged-out failed.
+        # Python's sort is stable, so ties keep ``self._subagents`` insertion
+        # (launch) order — deterministic, and never scrambling running lanes by
+        # lexical ``job_id`` as the old ``(status != 'running', job_id)`` key did.
+        # Prune against ``self._subagents`` (what this sort orders), NOT graph
+        # ``nodes()``: ``_subagents`` retains rows after they leave comms (resume
+        # fold, overflow eviction, event-only rows), and dropping a retained
+        # row's stamp here would make ``None`` read as fresh and jump it back to
+        # rank 1 permanently. Keeping keys a subset of ``_subagents`` bounds the
+        # memo to rows the fold still holds.
+        settled = self._subagent_settled_at
+        for job_id in tuple(settled):
+            if job_id not in self._subagents:
+                del settled[job_id]
+        now = time.time()  # one clock reading per sort pass
+
+        def rank(row: SubagentRow) -> int:
+            status = row.status
+            if status == "failed":
+                return 1 if failure_in_attention_window(settled.get(row.job_id), now=now) else 4
+            if status in ("running", "queued"):
+                return 0
+            if status == "parked":
+                return 2
+            return 3
+
+        self.projection.subagents = sorted(self._subagents.values(), key=rank)
 
     def set_effective_identity(self, identity: dict[str, str] | None) -> bool:
         if self.projection.effective_identity == identity:
