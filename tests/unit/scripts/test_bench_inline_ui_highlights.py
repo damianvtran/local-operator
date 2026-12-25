@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 
 from scripts import bench_inline_ui_highlights as bench
@@ -70,3 +71,45 @@ def test_case_payload_keeps_attempt_out_of_the_scenario_id(tmp_path) -> None:
     assert repeat_two["result"].endswith("kimi_k3.2-flash--pareto_scatter-r2.json")
     single = bench.case_payload("kimi/k3.2-flash", "pareto_scatter", {}, tmp_path, 30.0, 1, 1)
     assert single["result"].endswith("kimi_k3.2-flash--pareto_scatter.json")
+
+
+def test_spawn_case_hands_the_child_the_notification_gate(tmp_path, monkeypatch) -> None:
+    """The bench drives real sessions, so its child must be a gated harness child.
+
+    ``harness_child_env`` is the product's carrier: it sets the notification gate
+    and the nested-session allowance while keeping the per-case config dir this
+    call builds; without it the benchmark's mock turn can reach the operator's
+    lock screen (see tests/unit/test_notification_isolation.py).
+    """
+    from local_operator.agent_shell import ALLOW_NESTED_SESSION_ENV
+    from local_operator.tui.notify import ENV_DISABLE, ENV_DISABLE_VALUE
+
+    captured: dict[str, str] = {}
+
+    class _FakeProc:
+        returncode = 1
+
+        async def communicate(self):
+            return b"", None
+
+    async def _fake_exec(*args, **kwargs):
+        captured.update(kwargs["env"])
+        return _FakeProc()
+
+    monkeypatch.setattr(bench.asyncio, "create_subprocess_exec", _fake_exec)
+    result = asyncio.run(
+        bench.spawn_case(
+            tmp_path,
+            tmp_path,
+            "kimi/k3.2-flash",
+            "pareto_scatter",
+            {},
+            30.0,
+            1,
+            1,
+        )
+    )
+    assert captured[ENV_DISABLE] == ENV_DISABLE_VALUE
+    assert captured[ALLOW_NESTED_SESSION_ENV] == "1"
+    assert captured["LOCAL_OPERATOR_CONFIG_DIR"].endswith("config")
+    assert result["score"]["ok"] is False

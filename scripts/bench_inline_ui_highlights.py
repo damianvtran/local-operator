@@ -471,7 +471,15 @@ async def spawn_case(
     case = case_payload(selector, sid, spec, output, timeout, attempt, repeat)
     case_file = root / "case.json"
     case_file.write_text(json.dumps(case))
-    env = {**os.environ, "LOCAL_OPERATOR_CONFIG_DIR": str(root / "config")}
+    # The child is a real local-operator session nobody is watching, so the
+    # product's carrier declares this script a harness and attaches the
+    # notification gate: a mock turn here must never reach the operator's lock
+    # screen (`local_operator.agent_shell.harness_child_env`). Imported here
+    # rather than at module level because `bootstrap` has to put `--repo` first
+    # on the import path before any `local_operator` import resolves.
+    from local_operator.agent_shell import harness_child_env
+
+    env = harness_child_env({**os.environ, "LOCAL_OPERATOR_CONFIG_DIR": str(root / "config")})
     proc = None
     stdout = b""
     try:
