@@ -42109,6 +42109,11 @@ class Session:
         )
         try:
             ledger = self._ensure_turn_artifact_ledger()
+            mcp_read_only = False
+            if tool_name.startswith("mcp__"):
+                from local_operator.harness.loop import _is_explicitly_read_only
+
+                mcp_read_only = _is_explicitly_read_only(self._resolve_monitor_tool(tool_name))
             ledger.record_tool_execution(
                 tool_name,
                 tool_args,
@@ -42118,6 +42123,7 @@ class Session:
                 has_image_content=has_image_content,
                 pre_step_stats=pre_step_stats,
                 prompt_paths=self._turn_prompt_paths,
+                mcp_read_only=mcp_read_only,
             )
         except Exception:  # noqa: BLE001 — ledger tracking must never fail a tool step
             logger.debug("artifact ledger tool tracking failed", exc_info=True)
@@ -43632,6 +43638,61 @@ class Session:
             )
         ]
 
+    def _has_outstanding_or_changed_prompt_path(self) -> bool:
+        """Return True when a prompt-named deliverable is missing or changed vs baseline.
+
+        Pure local orchestration (``task``/``jobs``/``wait``) has no parent ledger
+        mutations, yet a delegated ``task`` child may have written the requested
+        file (and child sessions cannot self-verify under ``_job_id``), or the
+        model may have only read files and falsely claimed it wrote them. Both
+        leave a trace on the prompt-named path itself: still absent at turn end,
+        or different from the turn-start stat baseline. Unchanged pre-existing
+        paths ("How does src/app.py work?") match baseline and stay skipped.
+        Bounded to the <=16 extracted prompt paths with plain ``stat`` probes.
+        """
+        prompt_paths = self._turn_prompt_paths or ()
+        if not prompt_paths or not self._cwd:
+            return False
+        cwd = Path(self._cwd).expanduser()
+        baseline: Mapping[str, Any] = self._turn_baseline_stats or {}
+        from local_operator.harness.artifact_ledger import _normalize_path_str
+
+        for raw_path in prompt_paths[:32]:
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                continue
+            expanded = Path(raw_path).expanduser()
+            candidate = expanded if expanded.is_absolute() else (cwd / expanded)
+            # Only probe paths contained in our own workspace; never treat
+            # external system paths as outstanding local deliverables.
+            if not _is_non_explicit_gate_path_contained(
+                candidate, cwd=self._cwd, scratchpad_dir=None
+            ):
+                continue
+            if not candidate.exists():
+                return True
+            if not candidate.is_file():
+                continue
+            try:
+                st = candidate.stat()
+            except OSError:
+                return True
+            norm = _normalize_path_str(str(candidate), cwd)
+            baseline_entry = (
+                baseline.get(norm) or baseline.get(raw_path) or baseline.get(str(candidate))
+            )
+            if isinstance(baseline_entry, (tuple, list)) and len(baseline_entry) == 2:
+                if (st.st_mtime_ns, st.st_size) != tuple(baseline_entry):
+                    return True
+            elif (
+                self._turn_baseline_complete
+                and self._turn_start_ns > 0
+                and st.st_mtime_ns >= self._turn_start_ns
+            ):
+                # Absent from a complete turn-start snapshot and modified since
+                # turn start: newly created during this turn (e.g. by a child).
+                return True
+        return False
+
     def _can_run_contract_verification(self) -> bool:
         """Return True when Step 2.35 cold adversarial verification is eligible to run."""
         if self._completion_verification_mode == "off":
@@ -43662,7 +43723,31 @@ class Session:
             return False
         if not self._completion_turn_ended_cleanly():
             return False
-        if self._turn_artifact_ledger is None:
+        ledger = self._turn_artifact_ledger
+        if ledger is None:
+            return False
+
+        # Cold contract verification needs a verifiable work surface: direct
+        # file/GUI/shell/eval/git activity, non-read-only external MCP mutations,
+        # or a prompt-named deliverable that is still missing at turn end or
+        # changed since baseline (including writes made by ``task`` children,
+        # which cannot self-verify). Pure local orchestration (``task``/``jobs``/
+        # ``wait``) and unchanged-path read-only Q&A still lack a work surface
+        # and stay skipped, avoiding blind post-answer verifier requests.
+        git_act = getattr(ledger, "git_activity", None)
+        has_work_surface = (
+            int(getattr(ledger, "file_mutation_count", 0) or 0) > 0
+            or bool(getattr(ledger, "explicit_mutated_files", ()) or ())
+            or bool(getattr(ledger, "mutated_files", ()) or ())
+            or int(getattr(ledger, "gui_tool_calls", 0) or 0) > 0
+            or bool(getattr(ledger, "has_gui_app_launch", False))
+            or int(getattr(ledger, "programmatic_tool_calls", 0) or 0) > 0
+            or bool(getattr(ledger, "has_git_write_activity", False))
+            or bool(getattr(git_act, "has_activity", False) if git_act is not None else False)
+            or int(getattr(ledger, "mcp_mutation_count", 0) or 0) > 0
+            or self._has_outstanding_or_changed_prompt_path()
+        )
+        if not has_work_surface:
             return False
 
         from local_operator.harness.contract_verifier import (
@@ -44798,6 +44883,12 @@ class Session:
         # ``contract-verify-repair`` budget via ``_install_completion_check_budget``
         # (preserving PR ``#5622`` uncapped safety) and injects the surgical repair
         # handoff (with up to 2 H2 crop images when present).
+        # Unconditional zero-work abort short-circuit BEFORE eligibility probes,
+        # workspace delta snapshots, git/CDP/inventory reads, or child launches.
+        if self._completion_verify_forbidden() or (
+            self._signal is not None and self._signal.aborted
+        ):
+            return []
         if not self._can_run_contract_verification():
             return []
         ledger = self._turn_artifact_ledger
@@ -45016,9 +45107,10 @@ class Session:
             if self._can_send_verifier_images():
                 fallback_screen_image = self._latest_captured_screen_image()
             # Only fast-skip on an uncapped empty sandbox with zero GUI calls,
-            # zero captured screen frames, and zero workspace files; otherwise
-            # proceed into Step 2.35 so Cat-0 early exits with missing/unsaved
-            # deliverables cannot slip past cold adversarial verification.
+            # zero captured screen frames, and zero workspace files. Turns that
+            # reach here already passed ``_can_run_contract_verification``'s
+            # work-surface gate, so GUI Cat-0 early exits and missing-deliverable
+            # turns in non-empty workspaces still reach cold verification.
             if (
                 gui_tool_calls < 1
                 and fallback_screen_image is None
