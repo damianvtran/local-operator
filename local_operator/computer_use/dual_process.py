@@ -76,6 +76,7 @@ from local_operator.computer_use.protocol import (
     TypeAction,
     UserPointer,
 )
+from local_operator.computer_use.turn_bus import TurnEvent
 from local_operator.harness.types import (
     AbortSignal,
     ChatRequest,
@@ -165,7 +166,6 @@ DESKTOP_WARM_OBS_TIMEOUT_S: float = 0.8
 #: reflex prompt carries the recent trail (companion max span is 30 s).
 REFLEX_POINTER_HISTORY_S: float = 10.0
 HEAD_START_CAP_S: float = 0.220
-HEAD_START_MAX_CHARS: int = 60
 #: Reflex stage deadline (design §4.8: reflex 1.5 s). The fast lane either
 #: answers within this budget or hands off to the background session; it never
 #: leaves the turn on a spinner.
@@ -224,6 +224,9 @@ REFLEX_SYSTEM_PROMPT = (
     "mouse (screen points), the element under it, and recent waypoints/clicks/dwells with "
     "ages in ms before now: use it to resolve 'this', 'here', or 'the one I mean'. Never "
     "state pointer facts that are absent."
+    "- A 'Current directive from the background session' line is the authoritative next "
+    "on-screen step: carry it out instead of inventing a different action. Setting "
+    "needs_system2=true (or delegate_or_plan) hands the utterance to the background session."
 )
 
 
@@ -373,15 +376,14 @@ class SafetyVerdict:
 
 
 def deterministic_ack_step(utterance: str, aida_name: str | None = None) -> str:
-    """Produce a calm 0 ms HUD progress label when no ``mini`` tier is available."""
-    folded = utterance.strip().lower()
-    display = (aida_name or "Aida").strip() or "Aida"
-    if (
-        "chief of staff" in folded
-        or "aida" in folded
-        or (display.lower() != "aida" and display.lower() in folded)
-    ):
-        return f"Checking with {display}…"
+    """Produce a calm 0 ms HUD progress label when no ``mini`` tier is available.
+
+    A neutral progress cue only: routing and classification are the fast-tier
+    model's decision (``needs_system2`` / ``intent_class``), never an utterance
+    keyword scan. ``utterance``/``aida_name`` stay in the signature for callers
+    and are deliberately not inspected.
+    """
+    del utterance, aida_name
     return "Thinking…"
 
 
@@ -392,19 +394,12 @@ def initial_ack_step(
 ) -> str:
     """Return a calm 0 ms deterministic HUD ack label before any LLM call runs.
 
-    Strictly a progress cue (never a deterministic answer or OS action):
-    - Chief of Staff / Aida named -> ``"Checking with {Aida}…"``
-    - Frontmost app name known    -> ``"Checking {app_name}…"``
-    - Otherwise                   -> ``"On it…"``
+    Strictly a progress cue (never a deterministic answer or OS action) built
+    from observed desktop facts only — no utterance keyword matching:
+    - Frontmost app name known -> ``"Checking {app_name}…"``
+    - Otherwise                -> ``"On it…"``
     """
-    folded = utterance.strip().lower()
-    display = (aida_name or "Aida").strip() or "Aida"
-    if (
-        "chief of staff" in folded
-        or "aida" in folded
-        or (display.lower() != "aida" and display.lower() in folded)
-    ):
-        return f"Checking with {display}…"
+    del utterance, aida_name
     clean_app = (app_name or "").strip()
     if clean_app:
         return f"Checking {clean_app}…"
@@ -418,24 +413,22 @@ def classify_launch_track(
     aida_name: str | None = None,
     serial_headstart: bool = False,
 ) -> tuple[LaunchTrack, str | None]:
-    """Deterministic <1 ms pre-router selecting the dual-process launch track."""
+    """Deterministic <1 ms pre-router selecting the dual-process launch track.
+
+    No utterance heuristics (length, punctuation or name cues): when a fast tier
+    exists the default is the true parallel t=0 launch, and the legacy serial
+    headstart (explicit ``computer.serial_headstart`` opt-in only) always tries
+    its headstart — the 220 ms deadline is the only gate, not a keyword match.
+    Classification of the utterance itself is the fast-tier model's decision.
+    """
+    del utterance, aida_name
     if not has_mini:
-        return "no_mini_ack", deterministic_ack_step(utterance, aida_name)
+        return "no_mini_ack", deterministic_ack_step("")
     if not serial_headstart:
         # Default (Fix #5): launch Lane 1 and System 2 concurrently at t=0 with
         # zero 220 ms headstart stall; trivial reflex turns short-circuit System 2
         # cleanly before visible output.
         return "parallel_t0", None
-    clean = " ".join(utterance.strip().split())
-    if not clean or len(clean) > HEAD_START_MAX_CHARS:
-        return "parallel_t0", None
-    if any(sep in utterance for sep in ("\n", ";", "?", "—", " -- ")):
-        if "\n" in utterance or ";" in utterance:
-            return "parallel_t0", None
-    if aida_name:
-        lower_aida = aida_name.strip().lower()
-        if lower_aida and re.search(rf"\b{re.escape(lower_aida)}\b", clean.lower()):
-            return "parallel_t0", None
     return "headstart_220ms", None
 
 
@@ -457,6 +450,88 @@ def parse_reflex_decision(raw_text: str) -> ReflexDecision | None:
         return ReflexDecision.model_validate(payload)
     except ValidationError:
         return None
+
+
+def decision_from_directive(
+    event: TurnEvent | None,
+    *,
+    current_generation: int | None = None,
+) -> ReflexDecision | None:
+    """Turn the background brain's current ``directive`` into Lane 1's next decision.
+
+    A directive ("click Send", ...) takes precedence over the reflex model's own
+    choice. Generation numbers fence it: when ``current_generation`` is given and
+    the event's generation is not it, the directive is superseded and inert
+    (``TurnEvent.is_current``). Directives carrying only ``text`` are prompt
+    context, not a concrete action, and return ``None``.
+    """
+    if not isinstance(event, TurnEvent) or event.kind != "directive":
+        return None
+    if current_generation is not None and not event.is_current(int(current_generation)):
+        return None
+    action = event.payload.get("action")
+    if not isinstance(action, Mapping):
+        return None
+    fields = {str(k): v for k, v in action.items() if str(k) in ReflexDecision.model_fields}
+    kind = fields.get("action_kind")
+    if not isinstance(kind, str) or kind not in REFLEX_DESKTOP_ACTIONS | {"hud_answer"}:
+        return None
+    fields.setdefault(
+        "intent_class", "instant_answer" if kind == "hud_answer" else "safe_immediate_action"
+    )
+    fields.setdefault("needs_system2", False)
+    fields.setdefault("confidence", 1.0)
+    text = event.text().strip()
+    if text:
+        fields.setdefault("hud_text", text[:2000])
+    hint = " ".join(event.plan_hint().split())
+    fields.setdefault("hud_step", hint[:60] if hint else "Following plan")
+    try:
+        return ReflexDecision.model_validate(fields)
+    except ValidationError:
+        return None
+
+
+@dataclass(frozen=True)
+class ReflexHandoff:
+    """An utterance Lane 1 hands over to the background ComputerSession brain."""
+
+    utterance: str
+    plan_hint: str
+    turn_id: str
+    generation: int
+    intent_class: IntentClass
+    hud_step: str | None = None
+    hud_text: str | None = None
+
+
+def reflex_handoff(
+    decision: ReflexDecision,
+    *,
+    utterance: str,
+    turn_id: str,
+    generation: int,
+) -> ReflexHandoff | None:
+    """Return the handoff when the reflex decision leaves the turn to the background loop.
+
+    The decision object is the single source of routing truth: the model's
+    ``needs_system2=true`` or ``intent_class="delegate_or_plan"`` hand the
+    utterance to the background session; no utterance keyword is consulted.
+    """
+    if not (decision.needs_system2 or decision.intent_class == "delegate_or_plan"):
+        return None
+    step = (decision.hud_step or "").strip() or None
+    text = (decision.hud_text or "").strip() or None
+    hint = step or (text[:60] if text else "background")
+    return ReflexHandoff(
+        utterance=utterance,
+        plan_hint=hint,
+        turn_id=turn_id,
+        generation=generation,
+        intent_class=decision.intent_class,
+        hud_step=step,
+        hud_text=text,
+    )
 
 
 async def evaluate_reflex_safety(
@@ -1808,7 +1883,12 @@ class ReflexRouteBench:
         )
 
 
-def build_reflex_user_prompt(utterance: str, snapshot: FrontmostContextSnapshot) -> str:
+def build_reflex_user_prompt(
+    utterance: str,
+    snapshot: FrontmostContextSnapshot,
+    *,
+    directive: TurnEvent | None = None,
+) -> str:
     """Build compact (~250 tok) user prompt for Lane 1 ``mini`` classification.
 
     Unobserved desktop facts are rendered as explicitly *unknown*. The previous
@@ -1818,6 +1898,13 @@ def build_reflex_user_prompt(utterance: str, snapshot: FrontmostContextSnapshot)
     """
     grounding = snapshot_grounding(snapshot)
     parts = [f"Utterance: {utterance.strip()}"]
+    if directive is not None and directive.kind == "directive":
+        directive_text = " ".join(directive.text().split())
+        if directive_text:
+            parts.append(
+                "Current directive from the background session (authoritative next step): "
+                f"{directive_text[:240]}"
+            )
     if grounding["frontmost"]:
         app_id = (snapshot.app_id or "").strip()
         name = (snapshot.app_name or "").strip()
@@ -1881,6 +1968,7 @@ async def invoke_reflex_model(
     snapshot: FrontmostContextSnapshot,
     abort: AbortSignal,
     timeout_s: float = REFLEX_OUTER_TIMEOUT_S,
+    directive: TurnEvent | None = None,
 ) -> ReflexDecision | None:
     """Run one isolated ``purpose='computer_reflex'`` call on ``tier``.
 
@@ -1895,7 +1983,7 @@ async def invoke_reflex_model(
     request = ChatRequest(
         model=tier.to_model_spec(),
         system_blocks=[REFLEX_SYSTEM_PROMPT],
-        messages=[Message.user(build_reflex_user_prompt(utterance, snapshot))],
+        messages=[Message.user(build_reflex_user_prompt(utterance, snapshot, directive=directive))],
         tools=[],
         max_tokens=384,
         temperature=None,
@@ -2099,7 +2187,6 @@ __all__ = [
     "DesktopContextCache",
     "FrontmostContextSnapshot",
     "HEAD_START_CAP_S",
-    "HEAD_START_MAX_CHARS",
     "IntentClass",
     "LaunchTrack",
     "REFLEX_OUTER_TIMEOUT_S",
@@ -2109,6 +2196,7 @@ __all__ = [
     "ReflexActionKind",
     "ReflexActionReceipt",
     "ReflexDecision",
+    "ReflexHandoff",
     "ReflexRouteBench",
     "SafetyVerdict",
     "SnapshotGrounding",
@@ -2116,6 +2204,7 @@ __all__ = [
     "WarmObservationSnapshot",
     "build_reflex_user_prompt",
     "classify_launch_track",
+    "decision_from_directive",
     "deterministic_ack_step",
     "evaluate_reflex_safety",
     "execute_safe_reflex_action",
@@ -2123,5 +2212,6 @@ __all__ = [
     "invoke_reflex_model",
     "mint_receipt_id",
     "parse_reflex_decision",
+    "reflex_handoff",
     "snapshot_grounding",
 ]
