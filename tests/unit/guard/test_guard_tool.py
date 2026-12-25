@@ -1175,3 +1175,77 @@ def test_diagnose_asks_confinement_relative_repo_path_and_team_filter(
     assert "stale_manual_deploy_gate" in txt_team
     assert "micro_sliced_per_step_ask" not in txt_team
     assert no_network == []
+
+
+def test_my_insights_harness_shows_five_newest_client_versions() -> None:
+    """Server `client_versions` is sorted ascending strings; [:5] showed the oldest five."""
+
+    versions = [
+        "0.127.10",
+        "0.127.11",
+        "0.127.12",
+        "0.127.13",
+        "0.127.14",
+        # Older than 0.127.x numerically, but a naive string sort would rank it
+        # first and push 0.132.x out of the five newest slots.
+        "0.99.0",
+        "0.132.34",
+        "0.132.35",
+        "0.132.36",
+    ]
+    data = {
+        "by_harness": [
+            {
+                "harness": "local-operator",
+                "sessions": 40,
+                "client_versions": versions,
+            }
+        ]
+    }
+    # Run through the real sanitizer as `execute_guard` does before formatting.
+    clean = guard_tool._sanitize_data(data)
+    text = guard_tool._format_my_insights("Acme", clean)
+    assert "versions=[0.132.36,0.132.35,0.132.34,0.127.14,0.127.13]" in text
+    for hidden in ("0.127.10", "0.127.11", "0.127.12", "0.99.0"):
+        assert hidden not in text
+
+
+def test_my_insights_harness_version_fallback_for_non_numeric_labels() -> None:
+    data = {
+        "by_harness": [
+            {"harness": "local-operator", "sessions": 3, "client_versions": ["dev", "custom"]},
+            {"harness": "other", "sessions": 1, "client_versions": []},
+        ]
+    }
+    text = guard_tool._format_my_insights("Acme", data)
+    assert "- local-operator: sessions=3, versions=[dev,custom]" in text
+    assert "- other: sessions=1, versions=[n/a]" in text
+
+
+@pytest.mark.parametrize(
+    ("trace", "expected", "forbidden"),
+    [
+        (
+            {"provider": "kimi", "harness": "local-operator", "outcome": "done"},
+            "model=kimi/unknown,",
+            "model=kimi,",
+        ),
+        (
+            {"provider": "anthropic", "model_id": "", "outcome": "done"},
+            "model=anthropic/unknown,",
+            "model=anthropic,",
+        ),
+        ({"outcome": "done"}, "model=unknown/unknown,", "model=n/a"),
+        (
+            {"provider": "kimi", "model_id": "k3.2-flash", "outcome": "done"},
+            "model=kimi/k3.2-flash,",
+            "model=kimi/unknown",
+        ),
+    ],
+)
+def test_traces_missing_model_id_renders_provider_unknown_bucket(
+    trace: dict[str, Any], expected: str, forbidden: str
+) -> None:
+    text = guard_tool._format_traces("Acme", {"traces": [trace]})
+    assert expected in text
+    assert forbidden not in text

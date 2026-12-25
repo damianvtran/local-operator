@@ -1200,6 +1200,21 @@ def _fmt_ms(value: Any) -> str:
     return "n/a"
 
 
+def _client_version_sort_key(version: Any) -> tuple[int, tuple[int, ...], str]:
+    """Sort key ranking numeric dot-segment versions newest-first.
+
+    String sorting puts ``0.99.0`` above ``0.132.36``; numeric tuples do not.
+    Non-numeric labels sort after numeric versions with a text tiebreak so
+    malformed server values never raise.
+    """
+
+    text = version if isinstance(version, str) else str(version or "")
+    parts = text.strip().split(".")
+    if parts and all(p.isascii() and p.isdigit() for p in parts):
+        return (1, tuple(int(p) for p in parts), text)
+    return (0, (), text)
+
+
 def _fmt_usd(value: Any) -> str:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         val = float(value)
@@ -2643,8 +2658,13 @@ def _format_my_insights(org_name: str, data: Mapping[str, Any]) -> str:
                 continue
             harness = _safe_text(row.get("harness") or "unknown", cap=32)
             versions = row.get("client_versions")
+            # client_versions arrives sorted ascending as strings; surface the
+            # 5 newest so a long tail of old versions cannot hide current ones.
             ver_str = (
-                ",".join(_safe_text(v, cap=32) for v in versions[:5])
+                ",".join(
+                    _safe_text(v, cap=32)
+                    for v in sorted(versions, key=_client_version_sort_key, reverse=True)[:5]
+                )
                 if isinstance(versions, list) and versions
                 else "n/a"
             )
@@ -3420,7 +3440,9 @@ def _format_traces(org_name: str, data: Mapping[str, Any]) -> str:
                     else raw_model
                 )
             else:
-                model = prov or "n/a"
+                # Match the server `By model` bucket (`<provider>/unknown`) so
+                # a provider-only label cannot read as a model named `kimi`.
+                model = f"{prov}/unknown" if prov else "unknown/unknown"
             effort = _safe_text(tr.get("effort") or "", cap=16)
             outcome = _safe_text(tr.get("outcome") or "", cap=24)
             member = _member_label_from_row(tr, fallback="")
