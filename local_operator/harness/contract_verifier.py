@@ -85,9 +85,9 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 #: Trigger thresholds for Step 2.35 contract verification.
-CONTRACT_VERIFY_MIN_TOOL_CALLS = 6
+CONTRACT_VERIFY_MIN_TOOL_CALLS = 3
 CONTRACT_VERIFY_MIN_FILE_MUTATIONS = 1
-CONTRACT_VERIFY_MIN_GUI_TOOL_CALLS = 6
+CONTRACT_VERIFY_MIN_GUI_TOOL_CALLS = 3
 CONTRACT_VERIFY_MIN_WALL_S = 120.0
 CONTRACT_VERIFY_MIN_USD = 0.25
 
@@ -113,17 +113,19 @@ H1_RO_EVAL_OUTPUT_LIMIT_CHARS = 10 * 1024
 #: inheriting ``M_0..M_{k-1}`` at Cache Read pricing.
 UNIFIED_VERIFIER_MAX_REQUESTS = 5
 UNIFIED_VERIFIER_WALL_TIMEOUT_S = 180.0
-UNIFIED_RO_EVAL_OUTPUT_LIMIT_CHARS = 4 * 1024
+UNIFIED_RO_EVAL_OUTPUT_LIMIT_CHARS = 8 * 1024
 UNIFIED_WARM_RECHECK_MAX_REQUESTS = 2
 UNIFIED_WARM_RECHECK_WALL_TIMEOUT_S = 60.0
 #: Context-window saturation fraction above which Step 2.35 falls back to a
 #: single cold unified verifier instead of appending a warm fork.
 WARM_VERIFIER_CONTEXT_SATURATION_FRAC = 0.85
 
-#: Gen 25 Compact Cold Adversarial Verifier budgets & defaults.
-COLD_VERIFIER_MAX_REQUESTS = 5
-COLD_VERIFIER_WALL_TIMEOUT_S = 150.0
-COLD_DELTA_RECHECK_MAX_REQUESTS = 3
+#: Gen 26 Cold Adversarial Verifier budgets & defaults.
+COLD_VERIFIER_MAX_REQUESTS = 8
+COLD_VERIFIER_MAX_INSPECTION_TURNS = 4
+MAX_BROWSER_INSPECT_BONUS_TURNS = 2
+COLD_VERIFIER_WALL_TIMEOUT_S = 180.0
+COLD_DELTA_RECHECK_MAX_REQUESTS = 4
 COLD_DELTA_RECHECK_WALL_TIMEOUT_S = 60.0
 COLD_VERIFIER_SUMMARY_MAX_CHARS = 1_000
 COLD_VERIFIER_TARGET_EFFORT = "medium"
@@ -149,6 +151,67 @@ _VISIBLE_VISUAL_DEFECT_RE = re.compile(
 _SMALL_NUMERIC_PIXEL_DIFF_RE = re.compile(
     r"\b(?P<rgb>\d+(?:\.\d+)?)\s*/\s*255\b|"
     r"\b(?P<pct>\d+(?:\.\d+)?)\s*%\s*(?:pixel|rgb|diff|mismatch|difference|color)\b",
+    re.IGNORECASE,
+)
+_SPREADSHEET_EXT_RE = re.compile(r"\.(?:xlsx|xlsm|xls|ods)\b", re.IGNORECASE)
+_SPREADSHEET_PRINT_PAGINATION_RE = re.compile(
+    r"\b(?:page[\s-]*break|print[\s-]*(?:area|paginat\w*|scal\w*|split|layout|margin)|"
+    r"split\s+across\s+(?:pdf\s+)?pages?|pdf\s+paginat\w*|landscape\s+print|"
+    r"fit[\s-]*to[\s-]*page)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_PRINT_LAYOUT_REQUEST_RE = re.compile(
+    r"\b(?:print[\s-]*(?:area|layout|ready|scal\w*|setup|preview|fit|pdf)|"
+    r"fit\s+(?:all\s+)?(?:(?:columns?|rows?|sheet|content|table|workbook)\s+)?"
+    r"(?:to|on)\s+(?:a\s+single|one|\d+)\s*pages?|"
+    r"fit\s+to\s+\d*\s*pages?|"
+    r"page[\s-]*breaks?|"
+    r"export\s+(?:to|as)\s+pdf|"
+    r"landscape\s+(?:print|orientation|mode|layout|page))\b",
+    re.IGNORECASE,
+)
+_REAL_SPREADSHEET_DEFECT_RE = re.compile(
+    r"(?:#ref!|#div/0!|#value!|#name\?|#n/a|#num!|#null!|###+)|"
+    r"\b(?:formula|wrong\s+(?:value|total|sum|count|number|result|calculation)|"
+    r"missing\s+(?:sheet|chart|column|row|data|series|title|label|legend|axis|total|header)|"
+    r"blank\s+(?:sheet|chart|cell|column|row)|"
+    r"(?:truncat\w*|clip(?:ped|ping)?|cut[\s-]*off)|"
+    r"overlap\w*(?:\s+(?:text|label|legend|title|table|cell|data|chart))?)\b",
+    re.IGNORECASE,
+)
+_THIRD_PARTY_ENCODING_NOISE_KEYWORDS_RE = re.compile(
+    r"\b(?:mojibake|utf-?8\s+(?:encoding|garbl\w*|artifact)|"
+    r"garbled\s+(?:character|bullet|symbol|glyph)s?)\b",
+    re.IGNORECASE,
+)
+# Strictly case-sensitive UTF-8-as-Latin-1/Windows-1252 mojibake byte sequences
+# (e.g. "â€¢", "â€”", "â€“", "â€™", "â€œ", "â€\x9d", "Ã©", "Ã¨", "Ã¢", "Ã¼",
+# "Ã¶", "Ã±", "Â ", "\ufffd"). Never case-folded so legitimate accented words
+# such as "São Paulo", "João", "não", or "SÃO PAULO" never match.
+_THIRD_PARTY_ENCODING_MOJIBAKE_BYTES_RE = re.compile(
+    r"â€[\x80-\xbf\u2013-\u203a\u2122\u0152\u0153\u0160\u0161\u0178\u017d\u017e\u0192]?"
+    r"|Ã[\x80-\xff\u0152\u0153\u0160\u0161\u0178\u017d\u017e\u0192\u2013-\u203a\u2122]"
+    r"|Â[\x20\u00a0-\u00bf]"
+    r"|\ufffd"
+)
+_REMOTE_BROWSER_TARGET_RE = re.compile(
+    r"(?:https?://|\b(?:browser(?:_tab(?:_\d+)?)?|web\s*(?:page|site|app|ui|tab)|"
+    r"live\s*(?:site|page|browser|tab)|tab[_\s]*\d+|third[\s-]*party\s*(?:site|page|web))\b)",
+    re.IGNORECASE,
+)
+_LOCAL_ARTIFACT_TARGET_RE = re.compile(
+    r"(?:^|[\s/\\])renders[/\\]|"
+    r"contact[_\s-]*sheet|"
+    r"\.(?:pptx|ppt|odp|docx|doc|odt|xlsx|xlsm|xls|ods|pdf|png|jpe?g|webp|svg|"
+    r"md|txt|csv|json|xml|yaml|yml|py|js|ts|tex|rtf|epub|mp4|mkv|mov)\b",
+    re.IGNORECASE,
+)
+_AGENT_ACTION_FAILURE_RE = re.compile(
+    r"\b(?:wrong|incorrect|mismatch\w*|missing|unpaid|failed|blank|empty|"
+    r"overlap\w*|clip(?:ped|ping)?|cut[\s-]*off|truncat\w*|http\s+[45]\d\d|"
+    r"not\s+(?:booked|submitted|saved|created|updated|sent|applied|selected|"
+    r"checked|found|shown|displayed|added|deleted|removed))\b|"
+    r"(?<!encoding\s)(?<!character\s)(?<!unicode\s)(?<!utf-8\s)(?<!utf8\s)\berror\b",
     re.IGNORECASE,
 )
 _PREFLIGHT_VERDICT_DISPROOF_RE = re.compile(
@@ -197,6 +260,65 @@ def _is_cosmetic_pixel_noise_defect(
     if has_small_numeric:
         return True
     return _COSMETIC_PIXEL_DIFF_RE.search(combined) is not None
+
+
+def _is_non_deliverable_visual_noise_defect(
+    *,
+    target: str,
+    target_path: str = "",
+    check_name: str = "",
+    issue: str,
+    expected: str = "",
+    request_text: str = "",
+    mutated_paths: Sequence[str] = (),
+) -> str | None:
+    """Return downgrade tag when a visual defect is unrequested print pagination or 3P encoding."""
+    target_text = f"{target} {target_path}"
+    combined = f"{check_name} {issue} {expected}"
+
+    # 1. Default LibreOffice spreadsheet-to-PDF print pagination when the user
+    # did not ask for print layout/PDF export and no real content/chart bug exists.
+    if (
+        _SPREADSHEET_EXT_RE.search(target_text) is not None
+        and _SPREADSHEET_PRINT_PAGINATION_RE.search(combined) is not None
+        and _EXPLICIT_PRINT_LAYOUT_REQUEST_RE.search(request_text or "") is None
+        and _REAL_SPREADSHEET_DEFECT_RE.search(combined) is None
+    ):
+        return "spreadsheet_print_pagination"
+
+    # 2. Third-party website encoding/mojibake artifacts ONLY when the target
+    # explicitly identifies a live browser / remote web page (excluding local
+    # workspace files and renders/ preflight artifacts), with no underlying
+    # agent action/state failure.
+    target_lower = target_text.lower()
+    is_local_authored = False
+    for raw_mp in mutated_paths:
+        mp = str(raw_mp or "").strip()
+        if not mp:
+            continue
+        mp_name = Path(mp).name.lower()
+        if mp.lower() in target_lower or (mp_name and mp_name in target_lower):
+            is_local_authored = True
+            break
+    has_http_url = re.search(r"https?://", target_text, re.IGNORECASE) is not None
+    is_remote_browser_target = _REMOTE_BROWSER_TARGET_RE.search(target_text) is not None
+    is_local_artifact_path = (not has_http_url) and (
+        _LOCAL_ARTIFACT_TARGET_RE.search(target_text) is not None
+    )
+    has_encoding_noise = (
+        _THIRD_PARTY_ENCODING_NOISE_KEYWORDS_RE.search(combined) is not None
+        or _THIRD_PARTY_ENCODING_MOJIBAKE_BYTES_RE.search(combined) is not None
+    )
+    if (
+        not is_local_authored
+        and is_remote_browser_target
+        and not is_local_artifact_path
+        and has_encoding_noise
+        and _AGENT_ACTION_FAILURE_RE.search(combined) is None
+    ):
+        return "third_party_encoding_noise"
+
+    return None
 
 
 def _preflight_failure_addressed(
@@ -1862,9 +1984,11 @@ def build_h1_blind_prompt(
         [
             "",
             (
-                "Run ONE direct Python `eval` cell printing concise `PASS:` / `FAIL:` lines "
-                "against every explicit requirement on the persisted deliverables. If all "
-                "requirements pass, immediately call `submit_verdict('PASS')` ALONE on Turn 2."
+                "Run concise Python `eval` check(s) printing structured `R<k> PASS:` / "
+                "`R<k> FAIL:` / `R<k> UNVERIFIED:` lines against every explicit requirement "
+                "on the persisted deliverables. Call `submit_verdict('PASS')` ALONE as soon "
+                "as all requirements are directly verified; use follow-up turns if any item "
+                "remains UNVERIFIED or truncated."
             ),  # i18n: ignore model-facing prompt
         ]
     )
@@ -2035,6 +2159,12 @@ def build_contract_repair_handoff(
                 "raw primary source text proving your deliverable already complies, and "
                 "leave the passing deliverable untouched."
             ),  # i18n: ignore model-facing prompt
+            (
+                "3. External sync / re-publish: if you modify any artifact that was "
+                "previously committed, pushed to a remote repository, exported, uploaded, "
+                "or published to a live service, re-save, re-export, re-commit, and "
+                "re-push/re-sync so persisted local and remote states match."
+            ),  # i18n: ignore model-facing prompt
         ]
     )
 
@@ -2063,6 +2193,11 @@ def build_h2_recheck_followup_prompt(
         lines.append(  # i18n: ignore model-facing prompt
             "Attached residual defect crop image(s): " + ", ".join(crop_labels)
         )
+    lines.append(  # i18n: ignore model-facing prompt
+        "External sync / re-publish: if any modified artifact was previously committed, "
+        "pushed to a remote repository, exported, uploaded, or published to a live service, "
+        "re-save, re-export, re-commit, and re-push/re-sync so local and remote states match."
+    )
     return scrub_secrets("\n".join(lines), secrets)
 
 
@@ -2251,10 +2386,11 @@ async def _run_single_verifier_child(
         else max(1, int(max_requests) - 1)
     )
     reserved_verdict_slots = 2 if agent_role == CONTRACT_VERIFIER_ROLE else 1
-    max_recovery_turns = min(
-        2,
-        max(0, int(max_requests) - base_inspection_turns - reserved_verdict_slots),
+    max_extra_inspection = max(
+        0,
+        (int(max_requests) - reserved_verdict_slots) - base_inspection_turns,
     )
+    max_recovery_turns = min(2, max_extra_inspection)
 
     state: dict[str, Any] = {
         "job_id": None,
@@ -2265,6 +2401,9 @@ async def _run_single_verifier_child(
         "follow_up_used": False,
         "recovery_turns_granted": 0,
         "extra_inspection_turns": 0,
+        "browser_bonus_turns_granted": 0,
+        "turn_browser_only": False,
+        "turn_extra_granted_turn": -1,
     }
     overshoot = asyncio.Event()
 
@@ -2311,6 +2450,9 @@ async def _run_single_verifier_child(
         state["assistant_messages"] += 1
         non_verdict_tools = tuple(n for n in tool_names if n != SUBMIT_VERDICT_TOOL_NAME)
         on_parallel_flag(bool(non_verdict_tools and SUBMIT_VERDICT_TOOL_NAME in tool_names))
+        state["turn_browser_only"] = bool(
+            non_verdict_tools and all(n == BROWSER_INSPECT_TOOL_NAME for n in non_verdict_tools)
+        )
         used = _used_turns()
         # Allow ``_refusal_turn()`` (``effective_inspection_turns + 1``) to
         # receive the non-error budget refusal cue so the next turn can still
@@ -2400,26 +2542,43 @@ async def _run_single_verifier_child(
             if (texts and tool_name == READONLY_EVAL_TOOL_NAME)
             else ()
         )
-        # Adaptive setup-error recovery: a pure setup/import/sandbox/syntax
-        # failure yielding 0 images and 0 PASS/FAIL lines grants +1 extra
-        # inspection turn (up to max_recovery_turns <= 2, clamped strictly to
-        # max_extra so _refusal_turn() never exceeds max_requests) and does not
-        # consume an inspection slot. Clean runs never use recovery turns ($0 overhead).
+        # Adaptive setup-error recovery and clean browser_inspect bonus turns:
+        # at most ONE extra inspection turn is granted per assistant turn
+        # (never stacking browser_bonus + recovery on an errored turn), and
+        # total extra turns are strictly clamped to max_extra_inspection so
+        # reserved_verdict_slots is always preserved.
+        current_turn = int(state["assistant_messages"])
+        turn_already_granted = int(state["turn_extra_granted_turn"]) == current_turn
         is_pure_setup_error = (
             bool(result.is_error) and img_count == 0 and not fail_lines and not pass_lines
         )
-        max_extra = max(0, (int(max_requests) - 1) - base_inspection_turns)
         if (
             is_pure_setup_error
+            and not turn_already_granted
             and int(state["recovery_turns_granted"]) < max_recovery_turns
-            and int(state["extra_inspection_turns"]) < max_extra
+            and int(state["extra_inspection_turns"]) < max_extra_inspection
         ):
             state["recovery_turns_granted"] = int(state["recovery_turns_granted"]) + 1
             state["extra_inspection_turns"] = min(
-                max_extra, int(state["extra_inspection_turns"]) + 1
+                max_extra_inspection, int(state["extra_inspection_turns"]) + 1
             )
+            state["turn_extra_granted_turn"] = current_turn
         else:
             holder["inspection_calls"] = int(holder.get("inspection_calls", 0) or 0) + 1
+            if (
+                bool(state["turn_browser_only"])
+                and tool_name == BROWSER_INSPECT_TOOL_NAME
+                and not bool(result.is_error)
+                and not cell_raised
+                and not turn_already_granted
+                and int(state["browser_bonus_turns_granted"]) < MAX_BROWSER_INSPECT_BONUS_TURNS
+                and int(state["extra_inspection_turns"]) < max_extra_inspection
+            ):
+                state["browser_bonus_turns_granted"] = int(state["browser_bonus_turns_granted"]) + 1
+                state["extra_inspection_turns"] = min(
+                    max_extra_inspection, int(state["extra_inspection_turns"]) + 1
+                )
+                state["turn_extra_granted_turn"] = current_turn
         _record_tool_trace(
             tool_name,
             joined,
@@ -3129,6 +3288,7 @@ async def run_contract_verification(
     h2_wall_timeout_s: float = H2_WALL_TIMEOUT_S,
     prefer_warm: bool = False,
     mode: Literal["cold_adversarial", "warm_prefix", "legacy_dual"] | None = None,
+    fallback_screen_image: ImageContent | None = None,
 ) -> ContractVerificationOutcome:
     """Run contract verification inside an ephemeral ``contract_dir``.
 
@@ -3167,6 +3327,7 @@ async def run_contract_verification(
             secrets=secrets,
             max_requests=COLD_VERIFIER_MAX_REQUESTS,
             wall_timeout_s=COLD_VERIFIER_WALL_TIMEOUT_S,
+            fallback_screen_image=fallback_screen_image,
         )
     if effective_mode == "warm_prefix":
         can_warm_fn = getattr(parent_session, "_can_run_warm_prefix_verifier", None)
@@ -3513,6 +3674,8 @@ def validate_unified_submission(
     allow_retry: bool = False,
     initial_images_count: int = 0,
     preflight_hard_failures: Sequence[str] = (),
+    request_text: str = "",
+    mutated_paths: Sequence[str] = (),
 ) -> UnifiedValidationResult:
     """Apply unified Proof Gate, Visual Proportionality Gate, and severity calibration."""
     passing = tuple(
@@ -3646,8 +3809,10 @@ def validate_unified_submission(
             target = raw.target_path.strip() or check_name
             crop_clean = raw.crop_path.strip() if isinstance(raw.crop_path, str) else None
             # Visual Proportionality Gate: downgrade microscopic pixel/RGB/codec
-            # noise claims to ambiguous_boundary while keeping every genuine
-            # human-visible semantic/layout defect as hard_violation.
+            # noise, unrequested spreadsheet print-pagination splits, and
+            # third-party web encoding/mojibake chrome noise to ambiguous_boundary
+            # while keeping every genuine human-visible semantic/layout defect as
+            # hard_violation.
             if severity == "hard_violation" and _is_cosmetic_pixel_noise_defect(
                 target=target,
                 issue=observed,
@@ -3655,6 +3820,19 @@ def validate_unified_submission(
             ):
                 severity = "ambiguous_boundary"
                 rejected_reasons.append(f"cosmetic_pixel_diff:{target}")
+            elif severity == "hard_violation":
+                noise_tag = _is_non_deliverable_visual_noise_defect(
+                    target=target,
+                    target_path=raw.target_path.strip(),
+                    check_name=check_name,
+                    issue=observed,
+                    expected=expected,
+                    request_text=request_text,
+                    mutated_paths=mutated_paths,
+                )
+                if noise_tag is not None:
+                    severity = "ambiguous_boundary"
+                    rejected_reasons.append(f"{noise_tag}:{target}")
             visual_defects.append(
                 VisualDefect(
                     target=target,
@@ -4129,6 +4307,7 @@ def _assemble_unified_outcome(
         and not is_delta_recheck
         and h1_verdict_val == "FAIL"
         and hard_contract
+        and bool(raw_fail_lines)
         and not script_candidate.is_file()
         and clean_eval_cells
     ):
@@ -4433,10 +4612,11 @@ COLD_VERIFIER_SYSTEM_INSTRUCTIONS = (  # i18n: ignore model-facing prompt
     "(explicitly expanding sets/groups into member lists, verifying exact duration/"
     "count/formula arithmetic, checking every listed rule, checking spatial/visual "
     "layout correspondence, and checking untouched-file preservation).\n"
-    "   - Run ONE comprehensive read-only Python `eval` cell verifying every R1..Rn "
-    "directly against persisted files on disk, `RO_SCRATCH_DIR / 'preflight_manifest.json'`, "
+    "   - Run a concise read-only Python `eval` cell verifying R1..Rn directly "
+    "against persisted files on disk, `RO_SCRATCH_DIR / 'preflight_manifest.json'`, "
     "and `RO_SCRATCH_DIR / 'browser_snapshot.json'` (plus `browser_inspect` for live "
-    "web tabs if attached). Print one concise line per requirement:\n"
+    "web tabs if attached). Print compact structured `R<k> PASS/FAIL/UNVERIFIED` "
+    "summaries instead of dumping raw file bodies or verbose scripts:\n"
     "       R1 PASS: <observed value>\n"
     "       R2 FAIL: <short check name> | EXPECTED=<exact expected> | ACTUAL=<exact observed>\n"
     "       R3 UNVERIFIED: <reason>\n"
@@ -4445,13 +4625,14 @@ COLD_VERIFIER_SYSTEM_INSTRUCTIONS = (  # i18n: ignore model-facing prompt
     "if a contact-sheet tile looks clipped, overlapping, misaligned, blank, or "
     "suspect — and save 1-2 zoomed PNG crops in `RO_SCRATCH_DIR` for any real "
     "visual defect (`crop_path`).\n"
-    "2. Turn 2 (Fast Verdict or Targeted Follow-Up):\n"
-    "   - Call `submit_verdict` ALONE on Turn 2 ONLY when every R1..Rn printed "
-    "`PASS:` via direct primary-source verification (zero `FAIL:`, zero `UNVERIFIED:`, "
-    "no output truncation, and zero unresolved host preflight failures).\n"
-    "   - Otherwise run ONE focused follow-up `eval` or `browser_inspect` to resolve "
-    "UNVERIFIED items or save defect crop PNGs, then call `submit_verdict` ALONE "
-    "on Turn 3.\n"
+    "2. Fast Verdict or Deep Multi-Turn Follow-Up:\n"
+    "   - Call `submit_verdict` ALONE immediately once EVERY R1..Rn has been "
+    "directly verified (`0` FAIL, `0` UNVERIFIED, no output truncation, `0` "
+    "unresolved preflight failures). Otherwise use up to 4 read-only `eval` turns "
+    "(plus separate `browser_inspect` turns for live tabs) to finish checking "
+    "every slide, sheet, formula, XML/project property, or checklist item before "
+    "calling `submit_verdict` — NEVER submit `PASS` while admitting checks were "
+    "skipped or truncated.\n"
     "3. Structural Priority, Visual Proportionality & Evidence Rules:\n"
     "   - Structural/schema/native-CLI failures reported in `HOST PRE-FLIGHT FAILURES` "
     "ALWAYS outrank cosmetic details — verify them first and report unresolved "
@@ -4462,6 +4643,20 @@ COLD_VERIFIER_SYSTEM_INSTRUCTIONS = (  # i18n: ignore model-facing prompt
     "ratio, wrong spatial alignment/orientation, visible compositing seams, or "
     "unedited artifacts. NEVER emit visual `FAIL` for microscopic <2% pixel/RGB/"
     "codec/re-encoding/anti-aliasing differences or subjective style nitpicks.\n"
+    "   - NEVER flag third-party website UI chrome, server-rendered template/encoding "
+    "artifacts (e.g., mojibake in a remote site's static UI), or host OS chrome as "
+    "agent defects — verify ONLY the agent's own submitted inputs, created/edited "
+    "records, and final committed state.\n"
+    "   - NEVER flag default spreadsheet-to-PDF print pagination (charts or wide "
+    "sheets split across auto-generated LibreOffice PDF page breaks during preview "
+    "rendering) as a visual `hard_violation` unless the user request explicitly "
+    "specifies print scaling, page breaks, or PDF export layout. Judge spreadsheets "
+    "by their cell values, formulas, number formats, sheet structure, and unclipped "
+    "native chart geometry.\n"
+    "   - Never treat pre-existing backup/snapshot files (e.g. `*_backup.*`, "
+    "`*.orig`, `(unchanged, ...)` entries) as live state. Never demand unrequested "
+    "stylistic or geometric additions (extra chamfers, reformatting, decorative edits) "
+    "absent from the user request or primary spec.\n"
     "   - NEVER claim an option is suboptimal/avoidable unless your `eval` stdout "
     "empirically proves a concrete feasible better alternative satisfying all hard "
     "constraints.\n"
@@ -4666,6 +4861,8 @@ def _build_unified_cold_submit_verdict_tool(
     has_local_visual_targets: bool = False,
     initial_images_count: int = 0,
     preflight_hard_failures: Sequence[str] = (),
+    request_text: str = "",
+    mutated_paths: Sequence[str] = (),
 ) -> AgentTool:
     """Build the unified cold adversarial ``submit_verdict`` terminal host tool."""
 
@@ -4726,6 +4923,8 @@ def _build_unified_cold_submit_verdict_tool(
             allow_retry=allow_retry,
             initial_images_count=initial_images_count,
             preflight_hard_failures=preflight_hard_failures,
+            request_text=request_text,
+            mutated_paths=mutated_paths,
         )
         if validation.needs_retry_prompt and allow_retry:
             holder["grounding_retry_used"] = True
@@ -4834,6 +5033,7 @@ def _assemble_cold_unified_outcome(
         job_id=str(meta["job_id"]) if meta.get("job_id") else None,
         transcript_dir=str(meta["transcript_dir"]) if meta.get("transcript_dir") else None,
         is_delta_recheck=is_delta_recheck,
+        allow_script_synthesis=False,
         preserve_cold_outcomes=True,
     )
 
@@ -4859,6 +5059,7 @@ async def _execute_cold_verifier_round(
     wall_timeout_s: float,
     target_effort: str,
     is_delta_recheck: bool,
+    mutated_paths: Sequence[str] = (),
 ) -> ContractVerificationOutcome:
     """Run one compact cold verifier child and assemble its outcome."""
     holder = _new_cold_verdict_holder()
@@ -4878,6 +5079,8 @@ async def _execute_cold_verifier_round(
         has_local_visual_targets=has_local_visual_targets,
         initial_images_count=len(attached_images),
         preflight_hard_failures=preflight_hard_failures,
+        request_text=request_text,
+        mutated_paths=mutated_paths,
     )
 
     def set_parallel(val: bool) -> None:
@@ -4947,11 +5150,13 @@ async def run_cold_adversarial_verification(
     max_requests: int = COLD_VERIFIER_MAX_REQUESTS,
     wall_timeout_s: float = COLD_VERIFIER_WALL_TIMEOUT_S,
     target_effort: str = COLD_VERIFIER_TARGET_EFFORT,
+    fallback_screen_image: ImageContent | None = None,
 ) -> ContractVerificationOutcome:
-    """Gen 25 Pillar 1+2 unified cold adversarial verifier."""
+    """Gen 26 Pillar 2 unshackled cold adversarial verifier."""
     # Runs host-side pre-rendering + $0 native validation outside Landlock into
     # h1_dir, then spawns ONE compact blind cold child (history=[], effort="medium",
-    # <=3 Turn-1 contact sheets, ro-eval + browser_inspect + unified submit_verdict).
+    # <=3 Turn-1 contact sheets, 4 base eval turns + up to 2 browser_inspect bonus
+    # turns, 8 KiB stdout cap, ro-eval + browser_inspect + unified submit_verdict).
     from local_operator.harness.verifier_preview import pre_capture_verifier_artifacts
 
     contract_dir, h1_dir, h2_dir = create_contract_dir()
@@ -4983,6 +5188,16 @@ async def run_cold_adversarial_verification(
         except Exception:  # noqa: BLE001
             effective_caps_text = ""
 
+    # Prioritize newly created/modified deliverables over "(unchanged, ...)"
+    # originals so Turn-1 preflight contact sheets always inspect the actual
+    # mutated outputs first, while preserving unchanged deliverables behind
+    # them when MAX_PREFLIGHT_DELIVERABLES has spare slots.
+    modified_entries = [e for e in mutated_entries if "(unchanged," not in str(e)]
+    unchanged_entries = [e for e in mutated_entries if "(unchanged," in str(e)]
+    ordered_preflight_entries = [*modified_entries, *unchanged_entries]
+    preflight_paths = _extract_deliverable_paths_from_entries(
+        ordered_preflight_entries, cwd=cwd_path
+    )
     candidate_paths = _extract_deliverable_paths_from_entries(mutated_entries, cwd=cwd_path)
     tab_labels = [
         f"{t.get('title', '')} {t.get('url', '')}".strip()
@@ -4993,14 +5208,14 @@ async def run_cold_adversarial_verification(
     try:
         preflight = await pre_capture_verifier_artifacts(
             h1_dir,
-            candidate_paths=candidate_paths,
+            candidate_paths=preflight_paths,
             cwd=cwd_path,
             request_text=request_text,
             pre_mutation_backups=pre_mutation_backups,
             open_browser_tabs=tab_labels,
             needs_visual_audit=needs_visual_audit,
             secrets=secrets,
-            total_budget_s=min(30.0, max(10.0, effective_wall_s * 0.25)),
+            total_budget_s=min(45.0, max(15.0, effective_wall_s * 0.30)),
         )
     except asyncio.CancelledError:
         cleanup_contract_dir(contract_dir)
@@ -5014,6 +5229,10 @@ async def run_cold_adversarial_verification(
     attached_images: tuple[ImageContent, ...] = (
         preflight.initial_images if (preflight is not None and can_send_images) else ()
     )
+    used_fallback_screen = False
+    if not attached_images and fallback_screen_image is not None and can_send_images:
+        attached_images = (fallback_screen_image,)
+        used_fallback_screen = True
     preflight_hard = preflight.hard_preflight_failures if preflight is not None else ()
 
     prompt_parts = [
@@ -5032,6 +5251,20 @@ async def run_cold_adversarial_verification(
             secrets=secrets,
         )
     ]
+    if used_fallback_screen:
+        prompt_parts.append(
+            "No disk deliverables, git commits, or CDP browser tabs were recorded in "
+            "this turn. Inspect the attached final screen state and workspace inventory "
+            "(cwd/Desktop/Documents) to verify whether requested deliverables are "
+            "missing, unsaved, or incomplete."
+        )
+    elif not mutated_entries and not git_summary and not git_diff_stat and not open_browser_tabs:
+        prompt_parts.append(
+            "No disk deliverables, git commits, or CDP browser tabs were recorded in "
+            "this turn. Inspect the workspace inventory (cwd/Desktop/Documents) directly "
+            "via read-only eval to verify whether requested deliverables are missing, "
+            "unsaved, or incomplete."
+        )
     if preflight is not None and preflight.digest_text.strip():
         prompt_parts.append("=== HOST PRE-FLIGHT ARTIFACTS & VALIDATION ($0) ===")
         prompt_parts.append(preflight.digest_text)
@@ -5062,10 +5295,11 @@ async def run_cold_adversarial_verification(
         open_browser_tabs=open_browser_tabs,
         secrets=secrets,
         max_requests=max_requests,
-        max_inspection_turns=min(2, max(1, int(max_requests) - 2)),
+        max_inspection_turns=min(COLD_VERIFIER_MAX_INSPECTION_TURNS, max(1, int(max_requests) - 2)),
         wall_timeout_s=effective_wall_s,
         target_effort=target_effort,
         is_delta_recheck=False,
+        mutated_paths=candidate_paths,
     )
 
 
@@ -5179,9 +5413,9 @@ async def run_cold_delta_recheck(
             sections.append(f"- [{idx}] {title} — {url}")
     sections.append(
         "Verify ONLY whether the previously reported defect(s) above are now resolved "
-        "in the freshly repaired artifact(s) in ONE concise `eval` (and/or `browser_inspect`) "
-        "call, checking attached fresh preflight sheet(s) directly, then call `submit_verdict` "
-        "ALONE on Turn 2."
+        "in the freshly repaired artifact(s) in 1-2 concise `eval` (and/or `browser_inspect`) "
+        "calls, checking attached fresh preflight sheet(s) directly, then call `submit_verdict` "
+        "ALONE."
     )
     prompt = "\n".join(sections)
 
@@ -5202,8 +5436,9 @@ async def run_cold_delta_recheck(
         open_browser_tabs=open_browser_tabs,
         secrets=secrets,
         max_requests=max_requests,
-        max_inspection_turns=1,
+        max_inspection_turns=min(2, max(1, int(max_requests) - 2)),
         wall_timeout_s=wall_timeout_s,
         target_effort=target_effort,
         is_delta_recheck=True,
+        mutated_paths=target_paths,
     )

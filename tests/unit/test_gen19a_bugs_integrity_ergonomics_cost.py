@@ -1465,4 +1465,7 @@ def test_1g_headless_prompt_trim_sha256_and_kickoff_schema(tmp_path: Path) -> No
         "actions=[{type,x,y,end_x,end_y,button,clicks,delta_x,delta_y,text,key,keys,seconds}]"
         in kickoff
     )
-    assert "valid types: click, double_click, right_click, move, drag, scroll" in kickoff.lower()
+    assert (
+        "valid types only: click (not left_click), double_click, right_click, move,"
+        " drag(x,y,end_x,end_y), scroll"
+    ) in kickoff.lower()

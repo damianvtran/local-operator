@@ -133,7 +133,6 @@ from local_operator.redaction_shapes import is_credential_name, scrub_secrets
 from local_operator.session.compression import ArchiveError, has_transcript, iter_lines
 from local_operator.session.request_observation import RequestFinalObservation
 from local_operator.session.spec import ApprovalPolicy, SessionRoots, SessionSpec
-from local_operator.tools.eval import probe_eval_runtime_capabilities
 from local_operator.tools.shell_env import (
     MODE_ALLOWLIST,
     is_credential_shaped,
@@ -146,9 +145,9 @@ from local_operator.tools.shell_env import (
 #: ``task``, ``jobs``, ``wait``, ``agent``, ``hub``, ``team``,
 #: ``web_search``, ``web_read``, ``web_fetch``, ``browser``, ``bridge``,
 #: ``network``, ``sessions``, ``send``, ``wake``, ``monitor``, ``notify``,
-#: ``ask``, ``ask_withdraw``, and ``todo`` (headless single-task workers have
-#: no interactive todo panel, and omitting ``todo`` strips both its JSON schema
-#: and system-prompt todo block while preventing solo ``todo`` turn churn).
+#: ``ask``, and ``ask_withdraw``. Includes ``todo`` for lightweight
+#: multi-requirement tracking (which arms ``Session._todo_continuation()`` on
+#: complex tasks while adding zero turns for models that omit it).
 #: Persistent daemons use ``mcp__desktop_start_service`` and long commands run
 #: synchronously via ``bash(timeout=...)``.
 GUEST_WORKER_NATIVE_TOOLS: tuple[str, ...] = (
@@ -159,6 +158,7 @@ GUEST_WORKER_NATIVE_TOOLS: tuple[str, ...] = (
     "grep",
     "bash",
     "eval",
+    "todo",
 )
 
 #: Per-server MCP client request timeout (milliseconds). Sized above the 300 s
@@ -862,20 +862,22 @@ def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
 
     lines = [
         (  # i18n: ignore model-facing prompt
-            "Native tools (`read`, `write`, `edit`, `glob`, `grep`, `bash`, `eval`) "
-            "+ GUI MCP tools:"
+            "Native tools (`read`, `write`, `edit`, `glob`, `grep`, `bash`, `eval`, "
+            "`todo`) + GUI MCP tools:"
         ),
         (  # i18n: ignore model-facing prompt
             f"- `{actions_tool}`: actions=[{{type,x,y,end_x,end_y,button,clicks,"
-            "delta_x,delta_y,text,key,keys,seconds}]; valid types: click, "
-            "double_click, right_click, move, drag, scroll(|delta|<=500), type, "
-            'paste_text, key (1 key), hotkey (keys=["ctrl","s"]), wait(<=30), '
-            "screenshot. Batch UI sequences."
+            "delta_x,delta_y,text,key,keys,seconds}]; valid types ONLY: click "
+            "(NOT left_click), double_click, right_click, move, "
+            "drag(x,y,end_x,end_y), scroll(|delta|<=500), type, paste_text, "
+            'key (1 key), hotkey (keys=["ctrl","s"]), wait(<=30), screenshot. '
+            "Keep x,y strictly inside screenshot bounds (0<=x<W, 0<=y<H). Batch UI sequences."
         ),
         (  # i18n: ignore model-facing prompt
-            f"- `{inspect_tool}` (1:1 pixel zoom), `{ui_tree_tool}` (a11y coords), "
-            f"`{service_tool}` (persistent daemons)."
+            f"- `{inspect_tool}`: read-only 1:1 native-pixel zoom of a screen region "
+            "for sharp text, icons, or dense controls."
         ),
+        (f"- `{ui_tree_tool}` (a11y coords), `{service_tool}` (persistent daemons)."),
     ]
     if config.ask_dir:
         lines.append(  # i18n: ignore model-facing prompt
@@ -891,7 +893,9 @@ def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
                 "(respecting any task rule against API/DOM bypasses). Keep unavoidable "
                 f"GUI clicks in batched `{actions_tool}` calls (never wrap GUI click-loops "
                 "in `eval` `tool()`). Keep `eval` cells concise and guard exploratory "
-                "lookups against exceptions; reserve `write`/`edit` for deliverables. "
+                "lookups against exceptions; for multi-step or iterative scripts, save "
+                "via `write`/`edit` in `$LOCAL_OPERATOR_SCRATCHPAD` and patch with `edit` "
+                "hunks instead of re-emitting large inline `eval` cells. "
                 "Batch parallel read-only calls, skip filler prose, and do NOT take a "
                 "standalone screenshot on Turn 1 (initial screenshot attached)."
             ),
@@ -903,9 +907,10 @@ def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
                 "structure (native charts, layouts, precision, column positions, "
                 "transitions) in place. Check standard system tool paths (`/snap/bin`, "
                 "`/usr/local/bin`) before downloading tools; for app-specific project "
-                "files, validate or save via the installed native app or CLI. Tile >=3 "
-                "visual pages/slides/views into ONE contact sheet via `eval` `show_image` "
-                "and zoom-crop only suspect regions; visually render 3D/CAD exports."
+                "files, validate or save via the installed native app or CLI. Inspect "
+                "visual outputs via `read` (`visual=true`) or `eval` `show_image` (for "
+                "5+ pages/slides, stitch a labeled contact sheet and zoom-crop suspect "
+                "regions); visually render 3D/CAD exports."
             ),
             (  # i18n: ignore model-facing prompt
                 "- **Multi-leg & irreversible commits:** Verify end-to-end feasibility "
@@ -920,22 +925,16 @@ def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
             ),
         ]
     )
-    if str(config.completion_verification or "off").strip().lower() == "off":
-        lines.append(  # i18n: ignore model-facing prompt
-            "- **Pre-finish audit:** Run one concise verification pass checking every "
-            "requirement against final saved files on disk before answering."
-        )
+    lines.append(  # i18n: ignore model-facing prompt
+        "- **Pre-finish audit:** Before answering, verify every explicit requirement "
+        "directly against final persisted files or live state on disk (re-checking "
+        "untouched baselines and re-syncing/re-pushing any externally published artifact)."
+    )
     if config.ask_dir:
         lines.append(  # i18n: ignore model-facing prompt
             f"- **Clarification:** Use `{ask_tool}` for ambiguous/missing requirements "
             "instead of guessing; do not abandon orders over best-effort preference notices."
         )
-    try:
-        runtime_summary = probe_eval_runtime_capabilities(config.cwd).format_kickoff_summary()
-        if runtime_summary:
-            lines.append(runtime_summary)
-    except Exception:  # noqa: BLE001 — never fail kickoff prompt if probe errors
-        pass
     if config.current_date and config.current_date.strip():
         lines.append(f"Current date: {config.current_date.strip()}")
     lines.extend(["", "Task:", config.instruction])

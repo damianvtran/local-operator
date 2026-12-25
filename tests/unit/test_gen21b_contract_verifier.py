@@ -236,9 +236,9 @@ def test_constants_step225_restored_and_ephemeral_dir_lifecycle(tmp_path: Path) 
     assert INTEGRITY_GATE_BUDGET_MAX_REQUESTS == 16
     assert "contract-verify-repair" in _SAVE_COMMIT_GRACE_SCOPES
     assert "contract-verify-recheck" in _SAVE_COMMIT_GRACE_SCOPES
-    assert CONTRACT_VERIFY_MIN_TOOL_CALLS == 6
+    assert CONTRACT_VERIFY_MIN_TOOL_CALLS == 3
     assert CONTRACT_VERIFY_MIN_FILE_MUTATIONS == 1
-    assert CONTRACT_VERIFY_MIN_GUI_TOOL_CALLS == 6
+    assert CONTRACT_VERIFY_MIN_GUI_TOOL_CALLS == 3
     assert CONTRACT_VERIFY_MIN_WALL_S == 120.0
     assert CONTRACT_VERIFY_MIN_USD == 0.25
     assert H1_MAX_REQUESTS == 6
@@ -1335,8 +1335,13 @@ async def test_trigger_gate_boundaries_clean_pass_and_step245_fallback(
     finally:
         await s_def.dispose()
 
-    # 2. < 6 tool calls skips Step 2.35; 6 tool calls + 0 mutations + 0 GUI also skips.
-    for label, count, do_write in (("5_tools_with_write", 5, True), ("6_reads_no_mut", 6, False)):
+    # 2. < 3 tool calls skips Step 2.35; uncapped empty sandbox with 0 mutations/0 GUI also skips.
+    empty_ws = tmp_path / "ws_gates_empty"
+    empty_ws.mkdir()
+    for label, count, do_write, target_ws in (
+        ("2_tools_with_write", 2, True, ws),
+        ("3_reads_empty_sandbox", 3, False, empty_ws),
+    ):
         st = 0
 
         def reply_skip(_r: ChatRequest, c: int = count, w: bool = do_write) -> list[Any]:
@@ -1353,9 +1358,9 @@ async def test_trigger_gate_boundaries_clean_pass_and_step245_fallback(
         s = Session(
             model=TEXT_MODEL,
             stream_fn=ForkableBudgetStream(reply_skip),
-            tools=_make_workspace_tools(ws),
+            tools=_make_workspace_tools(target_ws),
             transcript=Transcript(tmp_path / f"t_{label}"),
-            cwd=str(ws),
+            cwd=str(target_ws),
             system_blocks_provider=lambda: ["stable", "env"],
         )
         s.set_completion_verification("auto", strategy="deterministic")

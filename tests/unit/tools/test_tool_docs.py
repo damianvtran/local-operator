@@ -707,7 +707,9 @@ MEASURED_TOKENS: dict[str, int] = {
     # (-2 chars) to document top-level `await` upfront instead of prepending
     # a first-cell banner to eval output.
     # 766 -> 663 (-103, Gen 24 PR #5776): built-in wire schema diet.
-    "eval": 663,
+    # 663 -> 662 (-1, Gen 26): neutralized "Prefer over bash" -> "Use for Python"
+    # and updated show_image auto-tile threshold >=3 -> >=5 in eval wire description.
+    "eval": 662,
     #: Media wave-2 edit lane (2026-10-10): the source paragraph now names
     #: the by-reference input (``source_attachment``) and the edit rungs;
     #: +63 tokens over the 730 the slimming wave measured — re-measured

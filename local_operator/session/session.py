@@ -577,6 +577,7 @@ _ARCHIVE_THUMBNAIL_PATH_RE = re.compile(
 _RUNTIME_KICKOFF_PREFIX = "Direct desktop access with native tools"
 _RUNTIME_KICKOFF_PREFIXES: tuple[str, ...] = (
     _RUNTIME_KICKOFF_PREFIX,
+    "Native tools (`read`, `write`, `edit`, `glob`, `grep`, `bash`, `eval`, `todo`)",
     "Native tools (`read`, `write`, `edit`, `glob`, `grep`, `bash`, `eval`)",
 )
 _RUNTIME_KICKOFF_TASK_MARKER = "\n\nTask:\n"
@@ -4923,7 +4924,7 @@ DUPLICATE_READ_TEXT_MIN_CHARS = 1_200
 #: fire. Tight-loop re-reads within 6 assistant turns still compress, while late
 #: re-reads after long work arrive verbatim so the model never suffers
 #: lost-in-the-middle grounding drift against an ancient spec/file in scrollback.
-DUPLICATE_READ_TEXT_MAX_AGE_ASSISTANT_TURNS = 16
+DUPLICATE_READ_TEXT_MAX_AGE_ASSISTANT_TURNS = 6
 
 #: Wire-projection notice replacing a newly arrived duplicate filesystem
 #: ``read`` / ``read_file`` text block whose ``(canonical_path, range_key,
@@ -8458,6 +8459,7 @@ class Session:
         self._turn_post_mutation_verify_nudge_sent: bool = False
         self._turn_post_mutation_verify_targets: tuple[str, ...] = ()
         self._turn_contract_verify_attempted: bool = False
+        self._turn_contract_verify_outcome: str | None = None
         self._turn_contract_verify_triggered: bool = False
         self._turn_contract_repair_triggered: bool = False
         self._turn_in_contract_verify_repair: bool = False
@@ -35499,7 +35501,7 @@ class Session:
             logger.warning("community taint row write failed; flag held in memory", exc_info=True)
 
     def _cache_ttl_fg_soft_detach_seconds(self) -> float | None:
-        """Return 220s foreground soft-detach threshold on wall-capped 5m Anthropic routes.
+        """Return 260s foreground soft-detach threshold on wall-capped 5m Anthropic routes.
 
         Strictly returns ``None`` on uncapped interactive sessions (#5622),
         non-Anthropic routes (e.g. OpenAI), 1h cache TTL routes, or contexts
@@ -41541,6 +41543,7 @@ class Session:
         self._post_mutation_verify_budget_hit = False
         self._cleanup_turn_contract_verify_dir()
         self._turn_contract_verify_attempted = False
+        self._turn_contract_verify_outcome = None
         self._turn_contract_verify_triggered = False
         self._turn_contract_repair_triggered = False
         self._turn_in_contract_verify_repair = False
@@ -42709,6 +42712,47 @@ class Session:
         )
         return self._estimate_usage_cost_with_aggregator_fallback(model_label, usage_obj)
 
+    def _latest_captured_screen_image(self) -> ImageContent | None:
+        """Return the newest non-error tool screenshot from context without an MCP round-trip."""
+        screen_img: ImageContent | None = None
+        fallback_img: ImageContent | None = None
+        for msg in reversed(self._context.messages):
+            role = getattr(msg, "role", None)
+            # Stop at the current turn's non-synthetic user prompt so stale
+            # screenshots from earlier user turns are never attached.
+            if role == "user":
+                payload = getattr(msg, "provider_payload", None)
+                if not (isinstance(payload, Mapping) and payload.get(RENDERED_INJECTION_KEY)):
+                    break
+                continue
+            if role != "tool" or getattr(msg, "is_error", False):
+                continue
+            for block in reversed(getattr(msg, "content", ()) or ()):
+                if not isinstance(block, ImageContent) or not block.data:
+                    continue
+                cf = getattr(block, "captured_frame", None)
+                if cf is not None and getattr(cf, "stream_id", None) != "show_image":
+                    screen_img = block
+                    break
+                if fallback_img is None:
+                    fallback_img = block
+            if screen_img is not None:
+                break
+        chosen = screen_img or fallback_img
+        if chosen is None:
+            return None
+        raw = _captured_block_raw_bytes(chosen)
+        if not raw:
+            return None
+        try:
+            from local_operator.harness.verifier_preview import bound_preview_image
+            from local_operator.imaging import IMAGE_SCREEN_MAX_EDGE
+
+            bounded, _w, _h = bound_preview_image(raw, max_edge=IMAGE_SCREEN_MAX_EDGE)
+            return bounded
+        except Exception:  # noqa: BLE001 — fallback to existing bounded ImageContent
+            return chosen
+
     async def _invoke_completion_screenshot_provider(self) -> ImageContent | None:
         """Call ``_completion_screenshot_provider`` lazily and coerce to ``ImageContent``."""
         provider = self._completion_screenshot_provider
@@ -43238,6 +43282,59 @@ class Session:
             )
         ]
 
+    def _can_run_contract_verification(self) -> bool:
+        """Return True when Step 2.35 cold adversarial verification is eligible to run."""
+        if self._completion_verification_mode == "off":
+            return False
+        if self._completion_verification_strategy != "deterministic":
+            return False
+        if not self.has_workspace_tools():
+            return False
+        if self._turn_contract_verify_attempted:
+            return False
+        if (
+            self._job_id is not None
+            or bool(self._parent_session_id)
+            or self._confinement_root is not None
+            or self._completion_verify_forbidden()
+            or (self._signal is not None and self._signal.aborted)
+            or self._turn_skipped_verification_attempted
+            or self._turn_self_confession_fix_attempted
+            or self._turn_warm_verify_ran
+            or self._turn_completion_verified
+            or self._turn_completion_rounds > 0
+            or self._turn_in_completion_repair
+            or self._visual_gate_budget_hit
+            or self._skipped_verification_budget_hit
+            or self._warm_verify_budget_hit
+            or self._has_active_scoped_request_budget()
+        ):
+            return False
+        if not self._completion_turn_ended_cleanly():
+            return False
+        if self._turn_artifact_ledger is None:
+            return False
+
+        from local_operator.harness.contract_verifier import (
+            CONTRACT_VERIFY_MIN_TOOL_CALLS,
+            CONTRACT_VERIFY_MIN_USD,
+            CONTRACT_VERIFY_MIN_WALL_S,
+        )
+
+        if self._turn_executed_tool_calls < CONTRACT_VERIFY_MIN_TOOL_CALLS:
+            return False
+        remaining_wall_s = self._remaining_wall_s()
+        if remaining_wall_s is not None and (
+            not math.isfinite(remaining_wall_s) or remaining_wall_s < CONTRACT_VERIFY_MIN_WALL_S
+        ):
+            return False
+        remaining_usd = self._remaining_usd()
+        if remaining_usd is not None and (
+            not math.isfinite(remaining_usd) or remaining_usd < CONTRACT_VERIFY_MIN_USD
+        ):
+            return False
+        return True
+
     async def _visual_inspection_continuation(self) -> list[AgentMessage]:
         """Step 2.30 of ``_guardrail_continuations``: post-mutation visual inspection gate."""
         # Nudges vision-capable models at most once per turn (``ScopedRequestBudget(6,
@@ -43245,6 +43342,15 @@ class Session:
         # deliverable (or chart-bearing ``.xlsx``/``.xlsm``) was modified AFTER the
         # most recent successful image-returning tool call.
         if self._completion_verification_mode == "off":
+            return []
+        # When Step 2.35 cold adversarial verification is actually eligible to
+        # audit this turn right after Step 2.30 (carrying host preflight renders,
+        # Turn-1 visual contact sheets, and Round-2 delta recheck), skip the
+        # legacy mutating Step 2.30 visual gate to avoid double-gating and
+        # un-synced post-push local edits. Gate strictly on the full Step 2.35
+        # eligibility predicate so wall [30s, 120s), USD [$0.08, $0.25), child/
+        # confined sessions, and latched turns still receive Step 2.30 coverage.
+        if self._can_run_contract_verification():
             return []
         if not self.has_workspace_tools():
             return []
@@ -44298,34 +44404,7 @@ class Session:
         # ``contract-verify-repair`` budget via ``_install_completion_check_budget``
         # (preserving PR ``#5622`` uncapped safety) and injects the surgical repair
         # handoff (with up to 2 H2 crop images when present).
-        if self._completion_verification_mode == "off":
-            return []
-        if self._completion_verification_strategy != "deterministic":
-            return []
-        if not self.has_workspace_tools():
-            return []
-        if self._turn_contract_verify_attempted:
-            return []
-        if (
-            self._job_id is not None
-            or bool(self._parent_session_id)
-            or self._confinement_root is not None
-            or self._completion_verify_forbidden()
-            or (self._signal is not None and self._signal.aborted)
-            or self._turn_skipped_verification_attempted
-            or self._turn_self_confession_fix_attempted
-            or self._turn_warm_verify_ran
-            or self._turn_completion_verified
-            or self._turn_completion_rounds > 0
-            or self._turn_in_completion_repair
-            or self._integrity_gate_budget_hit
-            or self._visual_gate_budget_hit
-            or self._skipped_verification_budget_hit
-            or self._warm_verify_budget_hit
-            or self._has_active_scoped_request_budget()
-        ):
-            return []
-        if not self._completion_turn_ended_cleanly():
+        if not self._can_run_contract_verification():
             return []
         ledger = self._turn_artifact_ledger
         if ledger is None:
@@ -44341,11 +44420,6 @@ class Session:
             format_evidence_audit_git_summary,
         )
         from local_operator.harness.contract_verifier import (
-            CONTRACT_VERIFY_MIN_FILE_MUTATIONS,
-            CONTRACT_VERIFY_MIN_GUI_TOOL_CALLS,
-            CONTRACT_VERIFY_MIN_TOOL_CALLS,
-            CONTRACT_VERIFY_MIN_USD,
-            CONTRACT_VERIFY_MIN_WALL_S,
             CONTRACT_VERIFY_REQUEST_MAX_CHARS,
             H1_MAX_DEFECTS,
             H1_MAX_GUARDRAIL_BLOCKS,
@@ -44362,27 +44436,7 @@ class Session:
         from local_operator.harness.verifier_browser import fetch_loopback_cdp_tabs
         from local_operator.redaction_shapes import scrub_secrets
 
-        file_mutation_count = int(getattr(ledger, "file_mutation_count", 0) or 0)
         gui_tool_calls = int(getattr(ledger, "gui_tool_calls", 0) or 0)
-        if not (
-            self._turn_executed_tool_calls >= CONTRACT_VERIFY_MIN_TOOL_CALLS
-            and (
-                file_mutation_count >= CONTRACT_VERIFY_MIN_FILE_MUTATIONS
-                or gui_tool_calls >= CONTRACT_VERIFY_MIN_GUI_TOOL_CALLS
-            )
-        ):
-            return []
-
-        remaining_wall_s = self._remaining_wall_s()
-        if remaining_wall_s is not None and (
-            not math.isfinite(remaining_wall_s) or remaining_wall_s < CONTRACT_VERIFY_MIN_WALL_S
-        ):
-            return []
-        remaining_usd = self._remaining_usd()
-        if remaining_usd is not None and (
-            not math.isfinite(remaining_usd) or remaining_usd < CONTRACT_VERIFY_MIN_USD
-        ):
-            return []
 
         secrets = self._verification_secrets()
         raw_explicit: Any = getattr(ledger, "explicit_mutated_files", ()) or ()
@@ -44547,12 +44601,6 @@ class Session:
         ):
             return []
 
-        # Fast-skip Step 2.35 when zero disk deliverables, zero git activity,
-        # and zero open browser tabs exist (no verifiable target surface).
-        if not mutated_entries and not git_summary and not git_diff_stat and not open_browser_tabs:
-            self._turn_contract_verify_attempted = True
-            return []
-
         workspace_inventory: tuple[str, ...] = ()
         if self._cwd:
             try:
@@ -44568,6 +44616,23 @@ class Session:
             self._signal is not None and self._signal.aborted
         ):
             return []
+
+        fallback_screen_image: ImageContent | None = None
+        if not mutated_entries and not git_summary and not git_diff_stat and not open_browser_tabs:
+            if self._can_send_verifier_images():
+                fallback_screen_image = self._latest_captured_screen_image()
+            # Only fast-skip on an uncapped empty sandbox with zero GUI calls,
+            # zero captured screen frames, and zero workspace files; otherwise
+            # proceed into Step 2.35 so Cat-0 early exits with missing/unsaved
+            # deliverables cannot slip past cold adversarial verification.
+            if (
+                gui_tool_calls < 1
+                and fallback_screen_image is None
+                and not self._run_explicitly_capped()
+                and not workspace_inventory
+            ):
+                self._turn_contract_verify_attempted = True
+                return []
 
         raw_blocks = getattr(ledger, "guardrail_blocks", ()) or ()
         guardrail_blocks = [str(b) for b in list(raw_blocks)[:H1_MAX_GUARDRAIL_BLOCKS] if b]
@@ -44608,12 +44673,14 @@ class Session:
             needs_visual_audit=needs_visual_audit,
             secrets=secrets,
             mode="cold_adversarial",
+            fallback_screen_image=fallback_screen_image,
         )
 
         # Record H1 & H2 telemetry regardless of PASS / FAIL / fail-open.
         self._contract_verifier_ran = outcome.h1.ran
         self._contract_verifier_verdict = outcome.h1.verdict
         self._contract_verifier_outcome = outcome.h1.outcome
+        self._turn_contract_verify_outcome = outcome.h1.outcome
         self._contract_verifier_defect_count = len(outcome.h1.defects)
         self._contract_verifier_requests += outcome.h1.requests
         self._contract_verifier_cost_usd = round(
@@ -45920,12 +45987,29 @@ class Session:
         integrity_fix = await self._artifact_integrity_continuation()
         if integrity_fix:
             return integrity_fix
+        visual_deferred_to_contract = self._can_run_contract_verification()
         visual_check = await self._visual_inspection_continuation()
         if visual_check:
             return visual_check
         contract_verify = await self._contract_verification_continuation()
         if contract_verify:
             return contract_verify
+        if (
+            visual_deferred_to_contract
+            and self._turn_contract_verify_attempted
+            and not self._completion_verify_forbidden()
+            and not (self._signal is not None and self._signal.aborted)
+            and (
+                not self._turn_contract_verify_outcome
+                or self._turn_contract_verify_outcome.startswith("fail_open")
+            )
+        ):
+            # Step 2.35 failed open (timeout/API error/refused) without a clean
+            # PASS/FAIL verdict after Step 2.30 deferred to it; run Step 2.30
+            # as a fallback visual check now that Step 2.35 is latched.
+            visual_fallback = await self._visual_inspection_continuation()
+            if visual_fallback:
+                return visual_fallback
         skipped_check = await self._skipped_verification_continuation()
         if skipped_check:
             return skipped_check

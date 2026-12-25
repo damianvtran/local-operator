@@ -967,19 +967,25 @@ async def test_20d_exec_output_cap_4kib_while_read_stays_8kib(
     tmp_path: Path,
     _isolated_eval_kernels: Any,
 ) -> None:
-    assert builtin.EXEC_OUTPUT_LIMIT_CHARS == 4 * 1024
-    assert builtin.BASH_OUTPUT_LIMIT_CHARS == 4 * 1024
+    assert builtin.EXEC_OUTPUT_LIMIT_CHARS == 8 * 1024
+    assert builtin.BASH_OUTPUT_LIMIT_CHARS == 8 * 1024
     assert builtin.EVAL_OUTPUT_LIMIT_CHARS == 8 * 1024
     assert builtin.EVAL_ERROR_OUTPUT_LIMIT_CHARS == 6 * 1024
     assert builtin.READ_OUTPUT_LIMIT_CHARS == 8 * 1024
     assert builtin.TOOL_OUTPUT_LIMIT_CHARS == 8 * 1024
 
-    # ~6 KiB file: read (8 KiB) stays inline; bash and ok eval spill at 4 KiB.
+    # ~6 KiB file stays inline in read, bash, and eval (symmetric 8 KiB cap);
+    # ~10 KiB spills cleanly on bash and eval.
     sample = tmp_path / "six_kib.txt"
     sample.write_text(
         "\n".join(f"line-{i:04d}-" + ("x" * 50) for i in range(100)), encoding="utf-8"
     )
     assert 5000 < len(sample.read_text(encoding="utf-8")) < 7000
+    big_sample = tmp_path / "ten_kib.txt"
+    big_sample.write_text(
+        "\n".join(f"line-{i:04d}-" + ("x" * 50) for i in range(180)), encoding="utf-8"
+    )
+    assert len(big_sample.read_text(encoding="utf-8")) > 9000
 
     ctx = ToolContext(cwd=str(tmp_path), session_id="gen20d-cap-test")
     read_res = await builtin.execute_read("tc-read", {"path": str(sample)}, None, None, ctx)
@@ -991,9 +997,15 @@ async def test_20d_exec_output_cap_4kib_while_read_stays_8kib(
         "tc-bash", {"command": f"cat {str(sample)!r}"}, None, None, ctx
     )
     assert bash_res.is_error is False
-    assert "spill://" in bash_res.text
+    assert "spill://" not in bash_res.text
 
-    # 6 KiB stays inline in eval (8 KiB cap under Gen 25); 9.6 KiB spills cleanly.
+    bash_big = await builtin.execute_bash(
+        "tc-bash-big", {"command": f"cat {str(big_sample)!r}"}, None, None, ctx
+    )
+    assert bash_big.is_error is False
+    assert "spill://" in bash_big.text
+
+    # 6 KiB stays inline in eval (8 KiB cap); 9.6 KiB spills cleanly.
     eval_res = await eval_tool.execute_eval(
         "tc-eval", {"code": f"print(open({str(sample)!r}).read())"}, None, None, ctx
     )
@@ -1009,8 +1021,8 @@ async def test_20d_exec_output_cap_4kib_while_read_stays_8kib(
 
 def test_20d_eval_show_image_896_default_and_1024_tall_doc_only() -> None:
     assert IMAGE_INGEST_MAX_EDGE == 1024
-    assert eval_tool.EVAL_IMAGE_DEFAULT_EDGE == 768
-    assert eval_tool.EVAL_IMAGE_BATCH_DEFAULT_EDGE == 640
+    assert eval_tool.EVAL_IMAGE_DEFAULT_EDGE == 896
+    assert eval_tool.EVAL_IMAGE_BATCH_DEFAULT_EDGE == 896
     assert eval_tool.EVAL_IMAGE_TALL_DOC_EDGE == 1280
     assert eval_tool.EVAL_IMAGE_TALL_DOC_BATCH_EDGE == 896
 
@@ -1029,7 +1041,7 @@ def test_20d_eval_show_image_896_default_and_1024_tall_doc_only() -> None:
     for blk in blocks:
         with Image.open(io.BytesIO(base64.b64decode(blk.data))) as im:
             dims.append(im.size)
-    assert max(dims[0]) == 640  # 1920x1080 slide at 640px batch default
+    assert max(dims[0]) == 896  # 1920x1080 slide at 896px batch default
     assert max(dims[1]) == 896  # tall portrait document gets 896px in batch
 
     # Single explicit zoom preserves max_edge=1500.
@@ -1047,14 +1059,14 @@ def test_20d_eval_show_image_896_default_and_1024_tall_doc_only() -> None:
     with Image.open(io.BytesIO(base64.b64decode(z_blocks[0].data))) as im:
         assert max(im.size) == 1500
 
-    # Single-image calls: 768px landscape, 1280px tall portrait.
+    # Single-image calls: 896px landscape, 1280px tall portrait.
     s_slide, _ = eval_tool._process_eval_images(
         [{"data_b64": base64.b64encode(slide_1080p).decode("ascii"), "caption": "slide"}],
         context=None,
         tool_call_id="tc-20d-s1",
     )
     with Image.open(io.BytesIO(base64.b64decode(s_slide[0].data))) as im:
-        assert max(im.size) == 768
+        assert max(im.size) == 896
     s_tall, _ = eval_tool._process_eval_images(
         [{"data_b64": base64.b64encode(tall_doc).decode("ascii"), "caption": "doc"}],
         context=None,
@@ -1180,18 +1192,17 @@ def test_20d_kickoff_prompt_schema_traps_examples_and_system_md_sha(tmp_path: Pa
         model="anthropic/claude-sonnet-5.5",
     )
     prompt = build_kickoff_prompt(cfg)
-    # Gen 24 lean positive-only schema: zero Pink Elephant negative examples.
-    assert "valid types: click, double_click, right_click" in prompt.lower()
-    assert "left_click" not in prompt
+    # Gen 26 lean kickoff schema: explicit click (NOT left_click) + coordinate bounds.
+    assert "valid types only: click (not left_click), double_click, right_click" in prompt.lower()
     assert "_placeholder" not in prompt
     assert "ctrl+a" not in prompt
     assert "|delta|<=500" in prompt
     assert 'hotkey (keys=["ctrl","s"])' in prompt
     assert "Batch UI sequences." in prompt
     bullets = [line for line in prompt.splitlines() if line.startswith("- **")]
-    assert len(bullets) == 3
+    assert len(bullets) == 4
     assert sum(len(b.split()) for b in bullets) <= 360
-    assert len(prompt) < 2950
+    assert len(prompt) < 3300
 
     # system.md updates + exact no_workspace SHA-256 invariance.
     ws_md = render_template(

@@ -311,24 +311,24 @@ _PROTOCOL_FRAME_LIMIT = 32 * 1024 * 1024
 #: Parent-side bounds for inline ``show_image()`` attachments. Explicit
 #: ``max_edge`` clamps to ``[EVAL_IMAGE_MIN_EDGE, IMAGE_MAX_EDGE]``
 #: (``[256, 1568]``); omitted ``max_edge`` defaults to
-#: ``EVAL_IMAGE_DEFAULT_EDGE`` (``768``) on single-image calls,
-#: ``EVAL_IMAGE_BATCH_DEFAULT_EDGE`` (``640``) on multi-image calls
-#: (``2`` images), or ``EVAL_IMAGE_TALL_DOC_EDGE`` (``1280`` single /
+#: ``EVAL_IMAGE_DEFAULT_EDGE`` (``896``) on single-image calls,
+#: ``EVAL_IMAGE_BATCH_DEFAULT_EDGE`` (``896``) on multi-image calls
+#: (``2-4`` images), or ``EVAL_IMAGE_TALL_DOC_EDGE`` (``1280`` single /
 #: ``896`` batch) for tall portrait text pages (``height > width`` and
-#: ``height >= 1300``). When ``>= EVAL_IMAGE_CONTACT_SHEET_MIN_COUNT`` (3)
+#: ``height >= 1300``). When ``>= EVAL_IMAGE_CONTACT_SHEET_MIN_COUNT`` (5)
 #: images are queued in one cell without explicit ``max_edge``, up to
 #: ``EVAL_IMAGE_CONTACT_SHEET_MAX_TILES`` (6) are auto-tiled into ONE labeled
 #: 2-column contact sheet bounded to ``EVAL_IMAGE_CONTACT_SHEET_MAX_EDGE``
-#: (``1024``).
+#: (``1568``).
 EVAL_IMAGE_MIN_EDGE = 256
-EVAL_IMAGE_DEFAULT_EDGE = 768
-EVAL_IMAGE_BATCH_DEFAULT_EDGE = 640
+EVAL_IMAGE_DEFAULT_EDGE = 896
+EVAL_IMAGE_BATCH_DEFAULT_EDGE = 896
 EVAL_IMAGE_TALL_DOC_EDGE = 1280
 EVAL_IMAGE_TALL_DOC_BATCH_EDGE = 896
 EVAL_IMAGE_MAX_COUNT = 4
-EVAL_IMAGE_CONTACT_SHEET_MIN_COUNT = 3
+EVAL_IMAGE_CONTACT_SHEET_MIN_COUNT = 5
 EVAL_IMAGE_CONTACT_SHEET_MAX_TILES = 6
-EVAL_IMAGE_CONTACT_SHEET_MAX_EDGE = 1024
+EVAL_IMAGE_CONTACT_SHEET_MAX_EDGE = 1568
 EVAL_IMAGE_FULL_FRAME_MIN_SHORT_EDGE = 500
 EVAL_IMAGE_FULL_FRAME_MIN_LONG_EDGE = 900
 EVAL_IMAGE_ULTRA_HIGH_RES_EDGE = 1600
@@ -705,7 +705,8 @@ class RuntimeCapabilities:
             f"- CLI renderers/tools: {cli_ok} | Helpers: RO_SCRATCH_DIR "
             '(pathlib.Path; join with RO_SCRATCH_DIR / "file", never + str), '
             "ro_render_pages(path, dpi=150) | Subprocesses: direct argv list ONLY "
-            "(never shell=True)."
+            "(never shell=True). Write temp files ONLY in RO_SCRATCH_DIR or "
+            "tempfile.gettempdir() (never '/tmp/...')."
         )
 
     def format_kickoff_summary(self) -> str:
@@ -2857,17 +2858,12 @@ def _process_eval_images(
             and max(w, h) >= EVAL_IMAGE_FULL_FRAME_MIN_LONG_EDGE
         )
 
-    # Auto-tile >=3 valid images when no explicit max_edge was supplied OR when
-    # all images are full-frame renders with caller max_edge < 1600 (preventing
-    # full-frame batches from defeating contact-sheet tiling while preserving
-    # small zoom crops and explicit ultra-high-res inspections).
+    # Auto-tile >=5 valid images only when no explicit max_edge was supplied,
+    # respecting explicit zoom/resolution requests.
     can_auto_tile = (
         might_auto_tile
         and len(decoded_entries) >= EVAL_IMAGE_CONTACT_SHEET_MIN_COUNT
-        and (
-            not any_explicit_edge
-            or all(_is_full_frame(info) for _s, _c, _l, _r, info, _e in decoded_entries)
-        )
+        and not any_explicit_edge
     )
 
     if can_auto_tile:
@@ -4044,10 +4040,11 @@ def build_readonly_eval_tool(
         describe_approval=_describe_eval_approval,
         description=(
             "Run Python in a persistent read-only kernel. Full workspace reads; "
-            "writes confined to RO_SCRATCH_DIR (pathlib.Path; also in "
-            "os.environ['RO_SCRATCH_DIR'] and LOCAL_OPERATOR_SCRATCHPAD). State "
-            "survives across calls. show_image(source, caption='', max_edge=...) "
-            "renders inline visuals (>=3 auto-tile)."
+            "writes confined to RO_SCRATCH_DIR (pathlib.Path; also "
+            "os.environ['RO_SCRATCH_DIR']) or tempfile.gettempdir() (never "
+            "'/tmp/...'). Subprocesses: argv list only (never shell=True). "
+            "State survives across calls; show_image(source, caption='', "
+            "max_edge=...) renders visuals (>=5 auto-tile)."
         ),
         parameters=ReadonlyEvalParams.model_json_schema(),
         approval_tier="read",
@@ -4077,9 +4074,9 @@ def build_eval_tool(
         description=(
             "Run Python in a persistent per-session kernel (state survives across "
             "calls; top-level await and trailing expression return supported). "
-            "Prefer over bash for computation, data/XML transforms, and library "
+            "Use for Python computation, data/XML transforms, and library "
             "checks. display(value) renders user-only output; show_image(source, "
-            "caption='', max_edge=...) returns inline images (>=3 without max_edge "
+            "caption='', max_edge=...) returns inline images (>=5 without max_edge "
             "auto-tile into one contact sheet); foreground tool(name, **args) "
             "invokes another tool. Print concise answers. Background kernels omit "
             "tool() and show_image()."

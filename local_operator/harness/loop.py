@@ -117,7 +117,6 @@ from local_operator.harness.types import (
     Aside,
     AttachmentContent,
     AudioContent,
-    CapturedFrame,
     ChatRequest,
     ConsumerCut,
     Content,
@@ -1102,26 +1101,22 @@ AUTONOMOUS_CHECKPOINT_STEPS: tuple[int, ...] = (65, 120)
 AUTONOMOUS_GUI_CHECKPOINT_RATIO = 0.75
 #: Repeated MCP argument/schema validation errors in one turn before emitting
 #: a schema-compliance cue (zero prefix wipe; allows up to 2 nudges per turn
-#: with a 2-step cooldown when a second schema error occurs).
-MCP_SCHEMA_ERROR_NUDGE_THRESHOLD = 1
+#: with a 2-step cooldown when repeated schema errors occur). Inline schema
+#: hints on Error #1 resolve single typos without injecting a synthetic user turn.
+MCP_SCHEMA_ERROR_NUDGE_THRESHOLD = 2
 MAX_MCP_SCHEMA_ERROR_NUDGES = 2
 MCP_SCHEMA_ERROR_NUDGE_COOLDOWN_STEPS = 2
-#: Consecutive single-tool read/glob/grep/eval/simple-bash turns before an
-#: autonomous turn receives a compact parallel-batching nudge (strictly gated
-#: on ``config.autonomous_checkpoints``).
-SEQUENTIAL_PROBE_BATCH_WARNING = 3
-MAX_SEQUENTIAL_PROBE_NUDGES = 3
-SEQUENTIAL_PROBE_COOLDOWN_STEPS = 10
+#: Consecutive single-tool read/glob/grep turns before an autonomous turn
+#: receives a compact parallel-batching nudge (strictly gated on
+#: ``config.autonomous_checkpoints``).
+SEQUENTIAL_PROBE_BATCH_WARNING = 6
+MAX_SEQUENTIAL_PROBE_NUDGES = 1
+SEQUENTIAL_PROBE_COOLDOWN_STEPS = 20
 #: Remaining wall-clock threshold (seconds) for the once-per-run baseline-first
 #: final advisory (strictly gated on ``config.remaining_wall_s_provider is not
 #: None`` and ``config.autonomous_checkpoints`` -> 100% no-op on uncapped
 #: #5622 sessions).
 WALL_BASELINE_FINAL_ADVISORY_S = 300.0
-#: Minimum count of un-zoomed ``read`` image results in one parallel turn
-#: before auto-tiling them into a 1024px 2-column labeled contact sheet.
-READ_BATCH_CONTACT_SHEET_MIN_COUNT = 3
-READ_BATCH_CONTACT_SHEET_MAX_TILES = 6
-READ_BATCH_CONTACT_SHEET_MAX_EDGE = 1024
 _FILE_MUTATION_TOOL_NAMES = frozenset({"write", "write_file", "edit", "edit_file"})
 _COMPUTE_LOOP_TOOL_NAMES = frozenset({"bash", "shell", "eval"})
 #: Cumulative fruitless passive wait duration thresholds (seconds) for the
@@ -1135,13 +1130,13 @@ WAIT_CIRCUIT_BREAKER_HARD_S = 240.0
 #: autonomous turn with workspace/shell tools and stalled screen progress
 #: (``visual_stagnation_streak >= 2``) receives a once-per-turn strategy nudge
 #: (strictly gated on ``config.autonomous_checkpoints``).
-AUTONOMOUS_GUI_STREAK_NUDGE_STEPS = 20
-#: Early pure-GUI runaway checkpoint step and minimum GUI-step count (20+/25).
+AUTONOMOUS_GUI_STREAK_NUDGE_STEPS = 35
+#: Early pure-GUI runaway checkpoint step and minimum GUI-step count (32+/40).
 #: Fires at most once per run when ``config.autonomous_checkpoints`` is enabled
 #: and workspace/shell tools are available so click-heavy loops batch or pivot
 #: before burning 65 screenshots.
-AUTONOMOUS_GUI_EARLY_CHECKPOINT_STEP = 25
-AUTONOMOUS_GUI_EARLY_MIN_STEPS = 20
+AUTONOMOUS_GUI_EARLY_CHECKPOINT_STEP = 40
+AUTONOMOUS_GUI_EARLY_MIN_STEPS = 32
 #: Lowercase workspace/shell tool names that make a GUI-to-shell pivot viable.
 _WORKSPACE_OR_SHELL_TOOL_NAMES = frozenset(
     {"bash", "shell", "eval", "read", "read_file", "write", "write_file", "edit", "edit_file"}
@@ -1293,9 +1288,8 @@ MCP_SCHEMA_ERROR_NUDGE_PROMPT = (  # i18n: ignore model-facing prompt
     "chords into a single-key field)."
 )
 SEQUENTIAL_PROBE_BATCH_NUDGE_PROMPT = (  # i18n: ignore model-facing prompt
-    "Efficiency note: 3+ consecutive single-tool turns. Batch independent "
-    "read/glob/grep calls in parallel, combine sequential shell probes with "
-    "'&&', or merge adjacent Python checks into ONE eval cell."
+    "Efficiency note: 6+ consecutive single-file read/glob/grep turns. "
+    "When inspecting independent files, batch read/glob/grep calls in parallel."
 )
 WAIT_CIRCUIT_BREAKER_SOFT_PROMPT = (  # i18n: ignore model-facing prompt
     "Wait-loop guard: >120s cumulative spent in passive waits on unchanged "
@@ -1334,7 +1328,7 @@ def autonomous_gui_early_checkpoint_prompt(
     *,
     gui_steps: int = AUTONOMOUS_GUI_EARLY_MIN_STEPS,
 ) -> str:
-    """Compact (~55-token) early GUI-runaway efficiency nudge injected at step 25."""
+    """Compact (~55-token) early GUI-runaway efficiency nudge injected at step 40."""
     return (
         f"GUI efficiency check (step {step}): {gui_steps}/{step} steps were GUI clicks. "
         "Batch predictable UI actions per call instead of single-clicking turn-by-turn, "
@@ -2640,7 +2634,7 @@ def _sleep_poll_signature(call: ToolCall) -> str | None:
     return _SLEEP_POLL_NUM_RE.sub("<N>", normalized_seps)
 
 
-_SIMPLE_PROBE_TOOL_NAMES = frozenset({"read", "read_file", "glob", "grep", "eval"})
+_SIMPLE_PROBE_TOOL_NAMES = frozenset({"read", "read_file", "glob", "grep"})
 
 
 def _positive_number(val: object) -> float:
@@ -2882,16 +2876,9 @@ def _is_pure_passive_wait_call(call: ToolCall) -> bool:
 
 
 def _is_simple_single_probe_call(call: ToolCall) -> bool:
-    """True when ``call`` is a single non-compound probe (read/glob/grep/eval/simple bash)."""
+    """True when ``call`` is a single read-only file probe (read/glob/grep)."""
     norm_name = _normalize_tool_name(call.name)
-    if norm_name in _SIMPLE_PROBE_TOOL_NAMES:
-        return True
-    cmd = _sleep_poll_command_text(call)
-    if cmd is not None:
-        # Compound shell commands (chained with &&, ;, |, or multi-line) are
-        # already batched and must not trigger the sequential-probe nudge.
-        return not any(sep in cmd for sep in ("&&", ";", "|", "\n"))
-    return False
+    return norm_name in _SIMPLE_PROBE_TOOL_NAMES
 
 
 @dataclass
@@ -3219,9 +3206,9 @@ class _NoProgressGuard:
             else:
                 self.consecutive_single_action_gui_steps = 0
 
-            # Track consecutive single-tool non-compound probe turns (read/glob/
-            # grep/eval/simple-bash). Reset on any multi-tool batch, compound
-            # bash command, file mutation, or GUI call.
+            # Track consecutive single-tool non-compound probe turns (read/
+            # read_file/glob/grep). Reset on any multi-tool batch, file
+            # mutation, eval/bash execution, or GUI call.
             if len(calls) == 1 and not has_errors and _is_simple_single_probe_call(calls[0]):
                 self.consecutive_single_probe_turns += 1
                 if self.consecutive_single_probe_turns >= SEQUENTIAL_PROBE_BATCH_WARNING:
@@ -6393,34 +6380,23 @@ class AgentLoop:
                                 elapsed_frac = 1.0 - (
                                     float(rem_wall_val) / float(config.wall_budget_s)
                                 )
-                                wall_pct: int | None = None
-                                if elapsed_frac >= 0.80 and 80 not in wall_checkpoints_fired:
-                                    wall_pct = 80
-                                elif elapsed_frac >= 0.50 and 50 not in wall_checkpoints_fired:
-                                    wall_pct = 50
-                                if wall_pct is not None and not has_deliverable:
+                                if (
+                                    elapsed_frac >= 0.80
+                                    and 80 not in wall_checkpoints_fired
+                                    and not has_deliverable
+                                ):
                                     from local_operator.compaction.cutpoint import (
                                         RENDERED_INJECTION_KEY,
                                     )
 
-                                    wall_checkpoints_fired.add(wall_pct)
-                                    if wall_pct == 80:
-                                        wall_checkpoints_fired.add(50)
-                                        rem_min = max(1, int(round(float(rem_wall_val) / 60.0)))
-                                        wall_text = (  # i18n: ignore model-facing prompt
-                                            f"[Wall-time checkpoint (80% elapsed, ~{rem_min}m "
-                                            "left): prioritize exporting/saving the complete "
-                                            "requested deliverable to its final path and "
-                                            "verifying it on disk NOW.]"
-                                        )
-                                    else:
-                                        wall_text = (  # i18n: ignore model-facing prompt
-                                            "[Wall-time checkpoint (50% elapsed): no final "
-                                            "deliverable or completed target state recorded "
-                                            "yet. Export/save a complete working baseline to "
-                                            "the requested output path before continuing "
-                                            "iterative refinement.]"
-                                        )
+                                    wall_checkpoints_fired.add(80)
+                                    rem_min = max(1, int(round(float(rem_wall_val) / 60.0)))
+                                    wall_text = (  # i18n: ignore model-facing prompt
+                                        f"[Wall-time checkpoint (80% elapsed, ~{rem_min}m "
+                                        "left): prioritize exporting/saving the complete "
+                                        "requested deliverable to its final path and "
+                                        "verifying it on disk NOW.]"
+                                    )
                                     wall_msg = Message.user(
                                         wall_text,
                                         provider_payload={RENDERED_INJECTION_KEY: True},
@@ -10850,152 +10826,6 @@ class AgentLoop:
             details={**(details or {}), "__synthetic": True},
         )
 
-    @staticmethod
-    def _compose_read_image_chunk(
-        chunk_items: Sequence[tuple[str, str, str]],
-        *,
-        revision_id: str,
-    ) -> tuple[ImageContent, tuple[int, int], list[tuple[str, str]]] | None:
-        """Decode and tile one chunk of ``read`` image results off the event loop."""
-        from local_operator.imaging import compose_contact_sheet
-        from local_operator.media import sniff_image
-
-        tiles: list[tuple[bytes, str, int, int]] = []
-        meta: list[tuple[str, str]] = []
-        hasher = hashlib.sha256()
-        for data_b64, basename, _call_id in chunk_items:
-            try:
-                raw = base64.b64decode(data_b64.encode("ascii"), validate=True)
-            except (ValueError, UnicodeEncodeError):
-                return None
-            info = sniff_image(raw)
-            if info is None:
-                return None
-            w = info.width or 0
-            h = info.height or 0
-            dims = f"{w}x{h}" if w and h else "?"
-            tiles.append((raw, basename, w, h))
-            meta.append((basename, dims))
-            hasher.update(hashlib.sha256(raw).digest())
-            hasher.update(basename.encode("utf-8", "replace"))
-
-        composed = compose_contact_sheet(
-            tiles,
-            max_edge=READ_BATCH_CONTACT_SHEET_MAX_EDGE,
-        )
-        if composed is None:
-            return None
-        payload, mime_type, sheet_dims = composed
-        rev = revision_id
-        if len(rev) > 256:
-            rev = hashlib.sha256(rev.encode("utf-8")).hexdigest()
-        block = ImageContent(
-            data=base64.b64encode(payload).decode("ascii"),
-            mime_type=mime_type,
-            source_sha256=hasher.hexdigest(),
-            captured_frame=CapturedFrame(
-                producer_scope="builtin:read",
-                stream_id="batch_sheet",
-                revision_id=rev,
-            ),
-        )
-        return block, sheet_dims, meta
-
-    async def _maybe_tile_read_image_batch(
-        self,
-        context: LoopContext,
-        results: list[ToolResult],
-    ) -> list[ToolResult]:
-        """Auto-tile >=3 parallel ``read`` image results into 1024px contact sheets."""
-        # Preserves every ``tool_call_id`` pairing and keeps 1-2 image reads (and
-        # any ranged/zoomed reads) completely untouched at full ``read`` resolution.
-        eligible_indices: list[int] = []
-        for idx, res in enumerate(results):
-            if res.tool_name != "read" or res.is_error:
-                continue
-            img_blocks = [b for b in res.content if isinstance(b, ImageContent)]
-            if len(img_blocks) != 1:
-                continue
-            args = _call_arguments(context, res.tool_call_id)
-            details = res.details if isinstance(res.details, Mapping) else {}
-            if any(
-                (isinstance(args, Mapping) and args.get(k) is not None)
-                or details.get(k) is not None
-                for k in ("range", "offset", "limit", "pages", "zoom", "crop")
-            ):
-                continue
-            eligible_indices.append(idx)
-
-        if len(eligible_indices) < READ_BATCH_CONTACT_SHEET_MIN_COUNT:
-            return results
-
-        tiled = list(results)
-        for chunk_idx, start in enumerate(
-            range(0, len(eligible_indices), READ_BATCH_CONTACT_SHEET_MAX_TILES)
-        ):
-            chunk = eligible_indices[start : start + READ_BATCH_CONTACT_SHEET_MAX_TILES]
-            if len(chunk) < READ_BATCH_CONTACT_SHEET_MIN_COUNT:
-                continue
-            chunk_items: list[tuple[str, str, str]] = []
-            for slot_num, res_idx in enumerate(chunk, start=1):
-                res = tiled[res_idx]
-                img_block = next(b for b in res.content if isinstance(b, ImageContent))
-                args = _call_arguments(context, res.tool_call_id)
-                details = res.details if isinstance(res.details, Mapping) else {}
-                raw_path = (
-                    details.get("path")
-                    or (args.get("path") if isinstance(args, Mapping) else None)
-                    or ""
-                )
-                basename = os.path.basename(str(raw_path).strip()) if raw_path else ""
-                if not basename:
-                    basename = f"image_{slot_num}"
-                chunk_items.append((img_block.data, basename, res.tool_call_id))
-
-            first_call_id = tiled[chunk[0]].tool_call_id or "read"
-            composed = await asyncio.to_thread(
-                self._compose_read_image_chunk,
-                chunk_items,
-                revision_id=f"{first_call_id}:{chunk_idx}",
-            )
-            if composed is None:
-                continue
-            sheet_block, (sheet_w, sheet_h), meta = composed
-
-            for slot_idx, res_idx in enumerate(chunk[:-1]):
-                res = tiled[res_idx]
-                basename, dims = meta[slot_idx]
-                placeholder = TextContent(
-                    text=(
-                        f"\n[Image tiled at slot [{slot_idx + 1}] in this turn's "
-                        f"contact sheet: {basename} ({dims})]"
-                    )
-                )
-                new_content: list[Content] = [
-                    placeholder if isinstance(b, ImageContent) else b for b in res.content
-                ]
-                tiled[res_idx] = res.model_copy(update={"content": new_content})
-
-            last_idx = chunk[-1]
-            last_res = tiled[last_idx]
-            legend = ", ".join(
-                f"[{i}] {basename} ({dims})" for i, (basename, dims) in enumerate(meta, start=1)
-            )
-            legend_block = TextContent(
-                text=(
-                    f"\n[contact sheet: {len(chunk)} read images tiled "
-                    f"({sheet_w}x{sheet_h}): {legend}; call read(path=...) "
-                    "on 1 file alone for full 1024px zoom]"
-                )
-            )
-            last_content: list[Content] = [
-                sheet_block if isinstance(b, ImageContent) else b for b in last_res.content
-            ]
-            last_content.append(legend_block)
-            tiled[last_idx] = last_res.model_copy(update={"content": last_content})
-
-        return tiled
-
     async def _append_results(
         self,
         context: LoopContext,
@@ -11007,7 +10837,6 @@ class AgentLoop:
         evidence_signal: AbortSignal | None = None,
         condition_evidence: bool = False,
     ) -> None:
-        results = await self._maybe_tile_read_image_batch(context, results)
         for index, result in enumerate(results):
             # Idempotent backstop for a path that skipped the runner's step:
             # consumes any source evidence still attached BEFORE the row persists.

@@ -360,15 +360,15 @@ STALE_FLUSH_HIGH_DISCOUNT_MAX_REQUEST_IMAGES = 90
 
 #: Large-window stale-frame batch-flush ceiling on verified >=10x
 #: cache-discount routes with >=1M context (Anthropic/Gemini/etc., 600-image
-#: provider cap) or >=400k OpenAI context (500-image provider cap). Lowered from
-#: 180 to 110 so heavy visual episodes cannot silently accumulate >110 stale
-#: frames before flushing.
-STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_FRAMES = 110
+#: provider cap) or >=400k OpenAI context (500-image provider cap). Keeps visual
+#: runs from prematurely rewriting warm prefixes while staying well below
+#: provider caps.
+STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_FRAMES = 150
 
 #: Large-window per-request image cap on verified >=10x cache-discount routes.
 #: Strictly below OpenAI's 500-image limit and Anthropic's 600-image 1M limit
 #: (with headroom for parallel tool batches).
-STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_REQUEST_IMAGES = 125
+STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_REQUEST_IMAGES = 165
 
 #: Large-window stale text-byte batch-flush ceiling (~128k tokens) on verified
 #: >=10x cache-discount large-window routes. Carrying 128 KB (~32k cached
@@ -440,21 +440,19 @@ STALE_FLUSH_HIGH_CONTEXT_MAX_REWRITE_TOKENS = 72_000
 STALE_FLUSH_HIGH_CONTEXT_MAX_BREAKEVEN_TURNS = 15.0
 
 #: Number of unpruned, unstamped ``read`` image messages in history at which
-#: excess tool-read image reclamation activates, bounding visual inspection
-#: loops that read many distinct image paths without ``captured_frame``
-#: annotations while keeping ordinary multi-image tasks intact. User-role images
-#: without ``captured_frame`` provenance are never reclaimed.
-STALE_TOOL_READ_IMAGES_TRIGGER = 8
+#: excess tool-read image reclamation activates, preserving multi-page visual
+#: working memory while still bounding long visual inspection loops. User-role
+#: images without ``captured_frame`` provenance are never reclaimed.
+STALE_TOOL_READ_IMAGES_TRIGGER = 24
 
 #: Number of newest unpruned, unstamped ``read`` image messages retained when
 #: :data:`STALE_TOOL_READ_IMAGES_TRIGGER` is reached.
-STALE_TOOL_READ_IMAGES_KEEP = 2
+STALE_TOOL_READ_IMAGES_KEEP = 6
 
 #: Number of newest captures protected on the unified ``("builtin:eval",
-#: "show_image")`` stream so recent visual checks remain crisp while older
-#: ``show_image()`` frames become reclaimable instead of pinning 4-8 distinct
-#: slot streams permanently.
-SHOW_IMAGE_STREAM_KEEP = 2
+#: "show_image")`` stream so a 4-image visual working set stays crisp while
+#: older ``show_image()`` frames become reclaimable.
+SHOW_IMAGE_STREAM_KEEP = 4
 
 
 def _is_openai_provider(model: Any | None) -> bool:

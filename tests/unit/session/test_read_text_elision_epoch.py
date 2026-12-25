@@ -859,7 +859,7 @@ async def test_duplicate_read_text_recency_window_refreshes_anchor_and_preserves
       (zero prompt-cache breaks).
     """
     window = DUPLICATE_READ_TEXT_MAX_AGE_ASSISTANT_TURNS
-    assert window == 16
+    assert window == 6
     spec_text = "\n".join(
         f"requirement {i:03d}: alpha beta gamma delta epsilon zeta" for i in range(60)
     )

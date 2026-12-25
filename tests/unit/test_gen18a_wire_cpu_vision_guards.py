@@ -476,7 +476,7 @@ def test_1b_eval_show_image_jpeg_compression_high_dpi_and_invariants() -> None:
     wire_bytes = base64.b64decode(blocks[0].data)
     assert len(wire_bytes) * 2 <= len(photo_png)
     with Image.open(io.BytesIO(wire_bytes)) as wire_img:
-        assert wire_img.size == (768, 576)
+        assert wire_img.size == (800, 600)
     assert "image/jpeg" in lines[0]
 
     # 2) Crisp 2-color line-art PNG stays lossless image/png.
@@ -503,7 +503,7 @@ def test_1b_eval_show_image_jpeg_compression_high_dpi_and_invariants() -> None:
 
     portrait_1462 = _make_photo_png(1034, 1462)
     portrait_2339 = _make_photo_png(1654, 2339)
-    landscape_crop = _make_photo_png(800, 450)
+    landscape_crop = _make_photo_png(1280, 720)
     hi_explicit = _make_photo_png(1800, 1200)
     blocks_dpi, _ = _process_eval_images(
         [
