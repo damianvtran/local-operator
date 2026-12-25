@@ -9255,9 +9255,25 @@ class Session:
         # text-only success. Ordinary sessions keep their existing degradation.
         # A text-only history makes the image-only passes below no-ops; one
         # type census also lets the fit ladder skip its unconditional estimate.
-        has_images = any(
-            isinstance(block, ImageContent) for message in rendered for block in message.content
-        )
+        # One block walk for the two block-type candidates that gate the next
+        # steps: images (above) and audio (its strip sits after the image
+        # payload repair). ``_without_unresolvable_frames`` is image-only, so
+        # the audio answer cannot change across it. Checking both types in the
+        # same pass replaces a second whole-block scan on every text-only
+        # render (905 messages: measured ~0.14 ms for that second scan when it
+        # also carried the read-message check this split removes).
+        has_images = False
+        has_audio = False
+        for message in rendered:
+            for block in message.content:
+                if not has_images and isinstance(block, ImageContent):
+                    has_images = True
+                elif not has_audio and isinstance(block, AudioContent):
+                    has_audio = True
+                if has_images and has_audio:
+                    break
+            if has_images and has_audio:
+                break
         required_media = getattr(self, "_required_image_evidence", False) and not keep_images
         required_count = (
             sum(
@@ -9283,34 +9299,25 @@ class Session:
             raise ValueError("required image evidence is missing or corrupt")
         if missing_media:
             self._announce_missing_media_once(missing_media)
-        # ONE CANDIDATE CENSUS for the two passes that follow. ``_without_
-        # uncarryable_audio`` and ``_elide_duplicate_read_texts`` each open with
-        # a full-history candidate scan, so an ordinary text-only history with
-        # no audio and no filesystem read paid both scans to get the same list
-        # back (905 messages: measured ~0.11 + ~0.07 ms CPU). The census reuses
-        # neither cache nor retained state: it returns the same booleans the
-        # existing guards would, and when a candidate IS present the flags let
-        # the original pass skip only its own opening scan. It runs after the
-        # image payload repair above because that pass can turn an image-bearing
-        # read message into an eligible read candidate (``_wire_read_text_target``
-        # returns None while the message still carries an ImageContent).
-        has_audio = False
+        # The read-text candidate is the one check that must stay AFTER the
+        # image payload repair above: ``_wire_read_text_target`` returns None
+        # while its message still carries an ImageContent, and that repair can
+        # turn such a message into an eligible read candidate. It is a cheap
+        # message-shape check (role/tool name) before the real predicate, and
+        # when neither audio nor read is present the two corresponding passes
+        # below are skipped without re-entering their own full-history scans.
+        # No cache and no retained state: these are the same booleans the
+        # original guards would compute when a candidate IS present, the flags
+        # let each original pass skip only its own opening scan.
         has_read_text = False
-        if not keep_images:
+        if not keep_images and not required_media:
             for message in rendered:
                 if (
-                    not has_read_text
-                    and not required_media
-                    and message.role == "tool"
+                    message.role == "tool"
                     and message.tool_name in {"read", "read_file"}
+                    and self._wire_read_text_target(message) is not None
                 ):
-                    has_read_text = self._wire_read_text_target(message) is not None
-                if not has_audio:
-                    for block in message.content:
-                        if isinstance(block, AudioContent):
-                            has_audio = True
-                            break
-                if has_audio and (has_read_text or required_media):
+                    has_read_text = True
                     break
         # THE AUDIO STRIP, ABOVE THE IMAGE EARLY RETURNS for the same reason
         # the payload-less pass is: the branches below RETURN, and every one of
