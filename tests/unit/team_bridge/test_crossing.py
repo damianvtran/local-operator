@@ -624,7 +624,7 @@ def test_guidance_and_screening_versions_unchanged() -> None:
     # CRITICAL ROLLBACK INVARIANT: never bump GuidanceVersion or ScreeningVersion!
     assert conv_connector.GUIDANCE_VERSION == "bridge-guidance-v2"
     assert screening.SCREENING_VERSION_V10 == "bridge-screen-v10"
-    assert screening.SCREENING_ENGINE_VERSION == "bridge-screen-engine-5"
+    assert screening.SCREENING_ENGINE_VERSION == "bridge-screen-engine-6"
 
 
 def test_external_organization_slot_and_owner_principal_isolation(tmp_path: Path) -> None:

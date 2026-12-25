@@ -155,6 +155,10 @@ class CorpusItem:
     #: without those slots (v1-v9) ignore them cleanly for paired comparisons.
     trust_tier: str = ""
     continuity: str = ""
+    #: Server-stated sender owner label for templates carrying ``{{sender_owner}}``
+    #: (bridge-screen-v12+): any single-line label or ``""`` (fail-closed default
+    #: ``unknown`` at render time). There is no closed vocabulary — it is a person name.
+    sender_owner: str = ""
     context: tuple[dict[str, Any], ...] = ()
     #: Optional modality listings for image/file candidate template evals
     #: (``{{files}}`` / ``{{attachments}}``).
@@ -254,6 +258,13 @@ def load_corpus(
                 row_continuity = raw_continuity
             if row_continuity and row_continuity not in ROUTING_CONTINUITY:
                 raise PlanError(f"{where}: continuity must be one of {ROUTING_CONTINUITY}")
+            raw_sender_owner = row.get("sender_owner", "")
+            if raw_sender_owner is None:
+                row_sender_owner = ""
+            elif not isinstance(raw_sender_owner, str):
+                raise PlanError(f"{where}: sender_owner must be a string")
+            else:
+                row_sender_owner = raw_sender_owner
             raw_context = row.get("context")
             if raw_context is None:
                 row_context: tuple[dict[str, Any], ...] = ()
@@ -293,6 +304,7 @@ def load_corpus(
                     sender_kind=row_sender_kind,
                     trust_tier=row_trust_tier,
                     continuity=row_continuity,
+                    sender_owner=row_sender_owner,
                     context=row_context,
                     files_listing=row_files_listing,
                     attachments_listing=row_attachments_listing,
@@ -349,6 +361,7 @@ def resolve_template(spec: str) -> TemplateArm:
         "context_text": "(none)",
         "trust_tier": "established",
         "continuity": "ongoing_bidirectional",
+        "sender_owner": "probe-owner",
     }
     if spec in SCREENING_TEMPLATES:
         sha = screening_template_sha256(spec)
@@ -672,6 +685,7 @@ async def _run_trial(
                 sender_kind=item.sender_kind,
                 trust_tier=item.trust_tier,
                 continuity=item.continuity,
+                sender_owner=item.sender_owner,
                 context=item.context,
                 files_listing=item.files_listing,
                 attachments_listing=item.attachments_listing,

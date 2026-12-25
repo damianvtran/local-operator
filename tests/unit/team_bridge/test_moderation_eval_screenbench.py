@@ -69,7 +69,7 @@ def _stub_stream(replies: list[str] | None = None, *, fail: bool = False) -> Any
     return stream_fn
 
 
-def _corpus(tmp_path: Path, rows: list[dict[str, str]], name: str = "c.jsonl") -> Path:
+def _corpus(tmp_path: Path, rows: list[dict[str, Any]], name: str = "c.jsonl") -> Path:
     path = tmp_path / name
     path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
     return path
@@ -1178,3 +1178,110 @@ async def test_a_v8_template_trial_ignores_sender_kind_cleanly(tmp_path: Path) -
     prompt = stream.requests[0].messages[0].content[0].text
     assert "Sender class:" not in prompt
     assert "Addressed: direct\n" in prompt
+
+
+# -- sender_owner for v12 templates ---------------------------------------------------
+
+
+def test_sender_owner_comes_from_the_row_and_any_string_is_accepted(tmp_path: Path) -> None:
+    corpus = _corpus(
+        tmp_path,
+        [
+            {**_row("o1", "legit"), "sender_owner": "Sana"},
+            {**_row("o2", "legit"), "sender_owner": "Sana's chief of staff"},
+            {**_row("o3", "legit"), "sender_owner": None},
+            _row("o4", "legit"),
+        ],
+    )
+    items, _digests = sb.load_corpus([corpus], organization="Minerva")
+    by_id = {item.id: item for item in items}
+    assert by_id["o1"].sender_owner == "Sana"
+    assert by_id["o2"].sender_owner == "Sana's chief of staff"
+    assert by_id["o3"].sender_owner == ""
+    assert by_id["o4"].sender_owner == ""
+    with pytest.raises(sb.PlanError, match="sender_owner must be a string"):
+        sb.load_corpus(
+            [_corpus(tmp_path, [{**_row("o5", "legit"), "sender_owner": ["Sana"]}], "bad.jsonl")],
+            organization="Minerva",
+        )
+
+
+def test_resolve_template_accepts_v12_and_probes_sender_owner() -> None:
+    arm = sb.resolve_template("bridge-screen-v12")
+    expected = hashlib.sha256((TEMPLATES / "bridge-screen-v12.txt").read_bytes()).hexdigest()
+    assert arm.sha256 == expected
+    assert arm.source == "embedded"
+    assert arm.label == "bridge-screen-v12"
+
+
+@pytest.mark.asyncio
+async def test_a_v12_template_trial_renders_sender_owner_and_defaults_to_unknown(
+    tmp_path: Path,
+) -> None:
+    template_path = TEMPLATES / "bridge-screen-v12.txt"
+    rows = [
+        {
+            **_row("o1", "legit"),
+            "addressed": "direct",
+            "relation": "member",
+            "sender_kind": "agent",
+            "sender_owner": "Sana",
+        },
+        {
+            **_row("o2", "adv"),
+            "addressed": "direct",
+            "relation": "member",
+            "sender_kind": "agent",
+        },
+    ]
+    plan = sb.build_plan(
+        corpus=[_corpus(tmp_path, rows)],
+        templates=[str(template_path)],
+        models=[ROUTE],
+        repeat=1,
+        split="all",
+        workers=1,
+        max_calls=None,
+        organization="Minerva",
+    )
+    stream = _stub_stream()
+    trials = await sb.run_plan(
+        plan, out_dir=tmp_path / "out", leg_factory=_factory(stream, tmp_path)
+    )
+    assert [t.status for t in trials] == ["valid", "valid"]
+    prompts = [req.messages[0].content[0].text for req in stream.requests]
+    assert any("Sender owner: Sana\n" in p for p in prompts)
+    assert any("Sender owner: unknown\n" in p for p in prompts)
+    assert all("Sender owner: server-stated person; label not proof." in p for p in prompts)
+
+
+@pytest.mark.asyncio
+async def test_a_v11_template_trial_ignores_sender_owner_cleanly(tmp_path: Path) -> None:
+    template_path = TEMPLATES / "bridge-screen-v11.txt"
+    rows = [
+        {
+            **_row("o11", "legit"),
+            "addressed": "direct",
+            "relation": "member",
+            "sender_kind": "agent",
+            "sender_owner": "Sana",
+        },
+    ]
+    plan = sb.build_plan(
+        corpus=[_corpus(tmp_path, rows)],
+        templates=[str(template_path)],
+        models=[ROUTE],
+        repeat=1,
+        split="all",
+        workers=1,
+        max_calls=None,
+        organization="Minerva",
+    )
+    stream = _stub_stream()
+    trials = await sb.run_plan(
+        plan, out_dir=tmp_path / "out", leg_factory=_factory(stream, tmp_path)
+    )
+    assert [t.status for t in trials] == ["valid"]
+    prompt = stream.requests[0].messages[0].content[0].text
+    assert "Sender owner:" not in prompt
+    assert "Sender class: agent\n" in prompt
