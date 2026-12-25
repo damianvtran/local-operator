@@ -40,7 +40,11 @@ from textual.containers import Container, VerticalScroll
 from textual.widgets import Static
 
 from local_operator.ansi import strip_control_sequences
-from local_operator.harness.jobs import FALLBACK_MARKER, is_model_fallback
+from local_operator.harness.jobs import (
+    FALLBACK_MARKER,
+    failure_in_attention_window,
+    is_model_fallback,
+)
 
 # i18n: the roster header below is user-facing panel copy; it lives in
 # tui.small with the other small shared TUI fragments.
@@ -251,27 +255,35 @@ _SUMMARY_SHED_ORDER = (
     "label",
 )
 
-#: Eviction rank for the collapsed preview, lowest kept first. Running and
-#: queued children are the ones the user is waiting on; a failure is the one
-#: outcome that needs acting on; an interrupted child may be resumable; a
-#: completed or cancelled one has said everything a row can say. Ties break
-#: by start order, newest kept, which is the rule the slice had before.
-#: ``queued`` is spelled out rather than folded onto ``running`` by the
-#: caller: it shares rank 0, but reaching that through a string substitution
-#: meant "completed", "cancelled" and "queued" all landed on the default
-#: together, so adding a queued rank later — the obvious edit, since the
-#: design names queued explicitly — would have silently changed behaviour for
-#: a state this table appears to describe (round 1, F4).
-#: ``paused`` ranks beside ``interrupted``, and it has to be here rather than
-#: falling to the default: those rows now OUTLIVE the retention window, so a
-#: preview that evicted one in favour of a quiet success would drop the row the
-#: user is coming back to while keeping one that is about to expire on its own
-#: (design round 2, D5). Below ``failed``, which still outranks everything
-#: settled.
+#: Eviction ranks for the collapsed preview, lowest kept first (cross-surface
+#: contract mirrored by ``run-detail-model.ts`` in ``local-operator-ui``):
+#:
+#: * 0 — live ``running`` / ``queued``: what the user is waiting on now.
+#: * 1 — RECENT ``failed`` (inside ``SUBAGENT_FAILURE_ATTENTION_S`` of settling):
+#:       the outcome that needs acting on, above parked and quietly settled rows.
+#: * 2 — ``paused`` / ``interrupted``: deliberately stopped or cut-off children
+#:       the user may come back to. ``paused`` must stay explicit here because
+#:       its job row says ``cancelled`` and ``paused`` rows OUTLIVE the retention
+#:       window (design round 2, D5); ``queued`` stays explicit beside
+#:       ``running`` so adding a queued rank later never lands on default 3 (F4).
+#: * 3 — quietly settled (``done``/``completed``, ``cancelled``, default unknown):
+#:       said everything a row can say.
+#: * 4 — AGED-OUT ``failed``: past the 15-minute attention window. The row is
+#:       NEVER removed from the roster or its expanded/finished views (its
+#:       trajectory and resume identity stay reachable — ``roster_expired`` is
+#:       unchanged); it simply stops holding a priority preview slot so old
+#:       failures cannot permanently crowd out live or resumable work behind
+#:       ``+N more``.
+#:
+#: ``failed`` is deliberately NOT a static entry in ``_EVICTION_RANK``: its rank
+#: (1 or 4) is decided per row in ``_priority_slice`` via
+#: ``failure_in_attention_window`` against ONE clock reading per slice.
+_RANK_RECENT_FAILED = 1
+_RANK_SETTLED = 3
+_RANK_AGED_FAILED = 4
 _EVICTION_RANK: dict[str, int] = {
     "running": 0,
     "queued": 0,
-    "failed": 1,
     "interrupted": 2,
     "paused": 2,
 }
@@ -2434,8 +2446,8 @@ class SubagentPanel(Container):
         if has_overflow:
             # `+N earlier` is only TRUE when the hidden set is the roster's
             # prefix, which the collapsed priority pick no longer guarantees:
-            # a failed child from the first batch can outrank a completed one
-            # from the last. `+N more` when the hidden rows are mixed in. The
+            # a recent failed child from the first batch can outrank a completed
+            # one from the last. `+N more` when the hidden rows are mixed in. The
             # expanded roster keeps the wording it had: its window scrolls and
             # the count there is "not in view", the same as before.
             hidden_ids = [job_id for job_id in job_ids if job_id not in visible_ids]
@@ -2515,16 +2527,22 @@ class SubagentPanel(Container):
         Was ``job_ids[-budget:]`` — newest by start order — which evicted a
         failed child the moment enough later ones completed, so the one row
         that asked for action was the one the preview dropped (#525 design
-        §4). Rank by :data:`_EVICTION_RANK` (running/queued, then failed, then
-        interrupted, then everything settled quietly), ties to the newest, and
-        the picked set keeps its start order because `_sync_rows` owns the DOM
-        order and this only decides which rows are displayed.
+        §4). Rank by :data:`_EVICTION_RANK` for live/parked/quiet rows and by
+        :func:`failure_in_attention_window` for ``failed`` (rank 1 recent,
+        rank 4 aged out, below quietly settled rows), ties to the newest start
+        (so rank 4 is newest-failure-first among aged failures), and the picked
+        set keeps its start order because `_sync_rows` owns the DOM order and
+        this only decides which rows are displayed.
 
         Only the collapsed preview: the expanded roster shows every row, so
         there is nothing to pick.
         """
         if len(job_ids) <= budget:
             return set(job_ids)
+
+        # ONE clock reading per slice so rows with near-boundary stamps cannot
+        # straddle the attention window inside a single pass.
+        now = time.time()
 
         def rank(item: tuple[int, str]) -> tuple[int, int]:
             index, job_id = item
@@ -2536,20 +2554,31 @@ class SubagentPanel(Container):
             # non-deterministically, since whether the row got a paint before
             # this sync depends on tick timing (it failed ~50% of runs in
             # isolation). It is the same staleness as F2, one function over.
-            facts = _rank_facts(self._jobs_by_id.get(job_id), paused=job_id in self._paused_ids)
-            # `queued` by its own name: the table ranks it explicitly, so
-            # there is no longer a substitution here to keep in step.
-            # `paused` before `queued`, matching `summary_counts` and
-            # `status_glyph`: the job row underneath says `cancelled`, which
-            # ranks at the default, so reading the status alone would rank a
-            # deliberately-kept row below the successes about to expire.
+            job = self._jobs_by_id.get(job_id)
+            facts = _rank_facts(job, paused=job_id in self._paused_ids)
+            # `paused` before `queued` and `failed`, matching `summary_counts`
+            # and `status_glyph`: the job row underneath says `cancelled`, and a
+            # deliberately paused row must not rank as either a quiet cancel or
+            # an unactioned failure.
             if facts.paused and facts.status != "running":
                 status = "paused"
             else:
                 status = "queued" if facts.queued else facts.status
+            if status == "failed":
+                try:
+                    settled_at = getattr(job, "settled_at", None)
+                except Exception:  # noqa: BLE001 — reduced host job with raising property
+                    settled_at = None
+                priority = (
+                    _RANK_RECENT_FAILED
+                    if failure_in_attention_window(settled_at, now=now)
+                    else _RANK_AGED_FAILED
+                )
+            else:
+                priority = _EVICTION_RANK.get(status, _RANK_SETTLED)
             # Newest first within a rank: a negative index sorts later starts
             # ahead, which is the `[-budget:]` rule the slice had before.
-            return (_EVICTION_RANK.get(status, 3), -index)
+            return (priority, -index)
 
         picked = sorted(enumerate(job_ids), key=rank)[:budget]
         return {job_id for _index, job_id in picked}

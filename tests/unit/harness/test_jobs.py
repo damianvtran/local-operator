@@ -12,9 +12,11 @@ from local_operator.harness.jobs import (
     CANCELLED_BEFORE_START,
     DEFAULT_MAX_RUNNING_JOBS,
     OUTPUT_TAIL_CHARS,
+    SUBAGENT_FAILURE_ATTENTION_S,
     AsyncJob,
     AsyncJobManager,
     JobStatus,
+    failure_in_attention_window,
     retention_expired,
     roster_expired,
 )
@@ -1273,6 +1275,43 @@ def test_the_roster_window_keeps_rows_the_user_has_unfinished_business_with():
         label="fresh",
     )
     assert roster_expired(inside, 300_000) is False
+
+
+def test_failure_attention_window_boundary_fallbacks_and_skew() -> None:
+    """The 15-minute attention window is a PRIORITY clock, not roster membership.
+
+    Boundary is inclusive (age == 900s still in window, > 900s aged out); a
+    missing or non-positive stamp falls back to in-window so reduced hosts that
+    omit the settle clock never silently bury a fresh failure; a future stamp
+    (clock skew) has negative age and therefore stays recent. Roster retention
+    exemptions are untouched.
+    """
+    assert SUBAGENT_FAILURE_ATTENTION_S == 15 * 60 == 900
+    now = 1_800_000_000.0
+    assert failure_in_attention_window(now - 899.999, now=now) is True
+    assert failure_in_attention_window(now - 900.0, now=now) is True
+    assert failure_in_attention_window(now - 900.001, now=now) is False
+    assert failure_in_attention_window(None, now=now) is True
+    assert failure_in_attention_window(0.0, now=now) is True
+    assert failure_in_attention_window(-12.5, now=now) is True
+    # Clock skew: a settle stamp slightly ahead of this host's clock is recent.
+    assert failure_in_attention_window(now + 30.0, now=now) is True
+
+    # Default ``now`` reads the wall clock.
+    assert failure_in_attention_window(time.time() - 5.0) is True
+    assert failure_in_attention_window(time.time() - 3600.0) is False
+
+    # Aging out of the attention window never removes a failure from the roster.
+    aged = AsyncJob(
+        id="old-fail",
+        type="task",
+        status="failed",
+        start_time=1.0,
+        settled_at=now - 4 * SUBAGENT_FAILURE_ATTENTION_S,
+        label="old-fail",
+    )
+    assert failure_in_attention_window(aged.settled_at, now=now) is False
+    assert roster_expired(aged, 300_000, now=now) is False
 
 
 def test_an_exempt_row_is_still_swept_from_the_ledger():

@@ -38,6 +38,15 @@ logger = logging.getLogger(__name__)
 DEFAULT_MAX_RUNNING_JOBS = 15
 DEFAULT_RETENTION_MS = 5 * 60_000
 
+#: How long a failed child keeps PRIORITY placement in roster previews after it
+#: settles. Separate from :data:`DEFAULT_RETENTION_MS` (the ledger's sweep timer)
+#: and :func:`roster_expired` (roster membership): a failure stays in the roster
+#: with its child page and resume identity intact, but once 15 minutes have
+#: elapsed since it settled it stops holding a preview slot ahead of live or
+#: resumable work. Mirrored on desktop as ``SUBAGENT_FAILURE_ATTENTION_S`` in
+#: ``local-operator-ui`` ``run-detail-model.ts``.
+SUBAGENT_FAILURE_ATTENTION_S = 15 * 60
+
 
 #: Terminal statuses that leave the USER with something still to do. They are
 #: the reason :func:`roster_expired` exists as a separate question from
@@ -45,12 +54,12 @@ DEFAULT_RETENTION_MS = 5 * 60_000
 #: stopped, which cannot express whether anyone still needs the row.
 #:
 #: * ``failed`` — a failure asks for action, and its child page (the
-#:   trajectory that says WHY) is reachable only from a roster row. The panel
-#:   already holds this law everywhere else: ``_EVICTION_RANK`` ranks failures
-#:   above quietly-settled rows so the collapsed preview never drops the row
-#:   asking for attention, and ``note_child_failed`` re-opens a panel the user
-#:   deliberately hid for a single failure. Expiring a failure on the
-#:   quiet-success timer inverted both (design round 1, D1).
+#:   trajectory that says WHY) is reachable only from a roster row. A recent
+#:   failure ranks above paused/quiet rows in priority views (see
+#:   :func:`failure_in_attention_window`), an aged failure stays reachable in
+#:   the roster and expanded/finished views, and ``note_child_failed`` re-opens
+#:   a panel the user deliberately hid for a single failure. Expiring a failure
+#:   on the quiet-success timer inverted this (design round 1, D1).
 #: * ``interrupted`` — a run cut off mid-flight, which is resumable and
 #:   therefore unfinished. In practice these rows also carry ``restored`` (the
 #:   only producer is :meth:`AsyncJobManager.restore`) and are exempt twice
@@ -154,14 +163,52 @@ def roster_expired(
     and the dock keeps rendering it through ``_ChildRecord.job_ref``, the same
     surviving reference the whole two-layer fix rests on. So an unbounded pile
     of failures cannot grow the ledger, and what the panel DRAWS is bounded by
-    its own density controls (``_EVICTION_RANK``, ``+N more``, ``ctrl+g``),
-    which already rank failures first.
+    its own density controls (``_priority_slice``, ``+N more``, ``ctrl+g``),
+    which rank recent failures ahead of quiet rows and let aged failures yield
+    priority slots (see :func:`failure_in_attention_window`) without dropping
+    them from the roster.
     """
     if paused:
         return False
     if str(getattr(job, "status", "") or "") in UNRESOLVED_TERMINAL_STATUSES:
         return False
     return retention_expired(job, retention_ms, now=now, settled_at=settled_at)
+
+
+def failure_in_attention_window(
+    settled_at: float | None,
+    *,
+    now: float | None = None,
+) -> bool:
+    """Is a failed child's settle still inside its priority attention window?
+
+    Shared by the TUI collapsed preview slice and the mobile daemon's subagent
+    wire sort (and mirrored by ``SUBAGENT_FAILURE_ATTENTION_S`` and its window
+    predicate in ``local-operator-ui`` ``run-detail-model.ts``). This answers a
+    PROMINENCE question only — callers keep aged-out failures reachable in the
+    roster / expanded views rather than removing them.
+
+    * Missing, ``None``, non-numeric or ``<= 0`` ``settled_at`` -> ``True``.
+      Hosts and test doubles that omit the settle clock treat a failure as fresh
+      rather than silently burying the row asking for attention.
+    * Otherwise recent iff ``(now or time.time()) - settled_at <=
+      SUBAGENT_FAILURE_ATTENTION_S`` — INCLUSIVE at exactly 900s, aged out above
+      900s. ``now`` is a parameter so a sort or slice can evaluate the clock ONCE
+      per pass and never straddle the boundary between two rows.
+    * Clock skew: a stamp in the future relative to ``now`` yields a negative
+      age and is therefore recent (``age <= 900``), never aged out early by a
+      clock running slightly fast on the settling host.
+    """
+    if settled_at is None:
+        return True
+    try:
+        stamp = float(settled_at)
+    except (TypeError, ValueError):
+        return True
+    if stamp <= 0:
+        return True
+    reference = time.time() if now is None else now
+    return reference - stamp <= SUBAGENT_FAILURE_ATTENTION_S
 
 
 #: Cap on a job's retained live-output tail (``AsyncJob.output_tail``). Sized
