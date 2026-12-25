@@ -35,6 +35,10 @@ from dataclasses import dataclass
 
 import httpx
 
+from local_operator.clients.radient_attribution import (
+    is_radient_url,
+    radient_client_headers,
+)
 from local_operator.providers.registry import (
     ProviderDefinition,
     credential_provider_id,
@@ -132,7 +136,11 @@ def _request(definition: ProviderDefinition, key: str) -> tuple[str, dict[str, s
         # saves UNVERIFIED rather than being refused (see ``_PERMISSION_MARKERS``;
         # the invalid spelling -- "Invalid API key" -- still refuses).
         return f"{base}/models", {"xi-api-key": key}
-    return f"{base}/models", {"Authorization": f"Bearer {key}"}
+    url = f"{base}/models"
+    headers = {"Authorization": f"Bearer {key}"}
+    if definition.id in ("radient", "radient-key") or is_radient_url(url):
+        headers.update(radient_client_headers())
+    return url, headers
 
 
 def _mentions_key(body: str) -> bool:

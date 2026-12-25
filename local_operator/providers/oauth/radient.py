@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any, Callable, SupportsIndex
 import httpx
 
 from local_operator.async_http import tls_options
+from local_operator.clients.radient_attribution import radient_client_headers
 from local_operator.env import DEFAULT_RADIENT_API_BASE_URL
 from local_operator.harness.types import AbortSignal
 from local_operator.providers.oauth.callback_server import (
@@ -285,7 +286,7 @@ class RadientOAuthFlow(OAuthCallbackFlow):
             return await client.post(
                 token_url,
                 json=payload,
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", **radient_client_headers()},
                 timeout=30.0,
                 follow_redirects=False,
             )
@@ -420,7 +421,7 @@ async def verify_canonical_account(
     async def _profile(client: httpx.AsyncClient) -> httpx.Response:
         return await client.get(
             hub + "/me",
-            headers={"Authorization": f"Bearer {access_token}"},
+            headers={"Authorization": f"Bearer {access_token}", **radient_client_headers()},
             timeout=_IDENTITY_TIMEOUT,
             follow_redirects=False,
         )
@@ -527,7 +528,7 @@ async def refresh_radient_token(
         return await client.post(
             token_url,
             json=payload,
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", **radient_client_headers()},
             timeout=30.0,
             follow_redirects=False,
         )

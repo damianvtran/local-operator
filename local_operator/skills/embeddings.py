@@ -33,6 +33,10 @@ from typing import Any, Callable, Protocol, runtime_checkable
 
 import httpx
 
+from local_operator.clients.radient_attribution import (
+    is_radient_url,
+    radient_client_headers,
+)
 from local_operator.providers.clients import raise_for_status
 from local_operator.providers.failover import (
     ProviderError,
@@ -360,6 +364,10 @@ class ApiEmbedder:
             # attribution headers so requests are properly identified and ranked.
             if is_openrouter_url(self.base_url):
                 headers.update(openrouter_attribution_headers())
+            # Radient-hosted embeddings likewise carry harness attribution, gated
+            # on exact host so other OpenAI-compatible roots never see it.
+            if is_radient_url(self.base_url):
+                headers.update(radient_client_headers())
             try:
                 post_coro = self._client.post(
                     f"{self.base_url}/embeddings",
