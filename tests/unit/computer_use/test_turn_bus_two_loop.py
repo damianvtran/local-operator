@@ -406,12 +406,14 @@ def _session(
     reflex_body: dict[str, Any] | list[dict[str, Any]],
     s2_delay_s: float = 0.05,
     s2_gate: asyncio.Event | None = None,
+    reflex_gate: asyncio.Event | None = None,
 ) -> tuple[ComputerSession, dict[str, Any]]:
     """Real ComputerSession with a scripted reflex/S2 stream and a grounded snapshot.
 
     ``reflex_body`` may be a list: each fast-tier call consumes the next body
     (the last one repeats). When ``s2_gate`` is given, the background stream
-    stays live until the gate is set (bounded to 5 s).
+    stays live until the gate is set (bounded to 5 s); ``reflex_gate`` holds the
+    first fast-tier call pending until the gate is set.
     """
     sdir = isolated_env / "sessions" / name
     sdir.mkdir(parents=True)
@@ -420,12 +422,20 @@ def _session(
         "reflex_prompts": [],
         "s2_calls": 0,
         "s2_started": asyncio.Event(),
+        "reflex_started": asyncio.Event(),
     }
 
     async def _stream_fn(request: Any, signal: Any = None) -> Any:
         if getattr(request, "purpose", "") == "computer_reflex":
             seen["reflex_prompts"].append(request.messages[-1].content[0].text)
             body = bodies[min(len(seen["reflex_prompts"]) - 1, len(bodies) - 1)]
+            seen["reflex_started"].set()
+            if reflex_gate is not None and len(seen["reflex_prompts"]) == 1:
+                deadline = time.perf_counter() + 5.0
+                while not reflex_gate.is_set() and time.perf_counter() < deadline:
+                    if signal is not None and signal.aborted:
+                        return
+                    await asyncio.sleep(0.005)
             yield StreamStartEvent()
             yield StreamTextDelta(delta=json.dumps(body))
             yield StreamEndEvent(stop_reason="stop")
@@ -1002,4 +1012,59 @@ async def test_next_utterance_does_not_swallow_a_current_directive(
         assert "Current directive" not in seen["reflex_prompts"][1]
     finally:
         gate.set()
+        await cs.dispose()
+
+
+@pytest.mark.asyncio()
+async def test_directive_during_lane_model_call_executes_exactly_one_action(
+    isolated_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A directive landing while Lane 1's model call is pending wins; one action only."""
+    gate = asyncio.Event()
+    reflex_gate = asyncio.Event()
+    cs, seen = _session(
+        isolated_env,
+        "mid_model_call",
+        reflex_body=[_click_reflex_body(), _click_reflex_body()],
+        s2_gate=gate,
+        reflex_gate=reflex_gate,
+    )
+    calls: list[Any] = []
+    _recording_exec(monkeypatch, calls)
+    await _install_cache(cs, _ScriptedDesktopCache(_SNAP))
+    task = asyncio.create_task(cs.prompt("click the button"))
+    try:
+        await asyncio.wait_for(seen["reflex_started"].wait(), timeout=3.0)
+        # The lane's model call is pending; the bounded listener is already waiting.
+        directive = publish_directive(
+            cs._session_id,
+            "click Send",
+            "Send reply",
+            action={
+                "action_kind": "click",
+                "x": 300,
+                "y": 420,
+                "target_app_id": "com.apple.Notes",
+            },
+        )
+        assert directive is not None and directive.generation == 1
+        await _wait_until(lambda: len(calls) == 1)
+        assert (calls[0].x, calls[0].y) == (300, 420)
+        # Let Lane 1's own model decision (click 120,240) arrive: the directive
+        # already claimed by the listener supersedes it — the lane yields and
+        # never runs the model's click.
+        reflex_gate.set()
+        await asyncio.sleep(0.15)
+        assert [(d.x, d.y) for d in calls] == [(300, 420)]
+        gate.set()
+        await asyncio.wait_for(task, timeout=5.0)
+        assert [(d.x, d.y) for d in calls] == [(300, 420)]
+        assert len(calls) == 1
+    finally:
+        reflex_gate.set()
+        gate.set()
+        if not task.done():
+            task.cancel()
+        with suppress(asyncio.CancelledError, Exception):
+            await task
         await cs.dispose()

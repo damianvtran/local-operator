@@ -61,11 +61,7 @@ from local_operator.computer_use.hud_tool import (
     plain_hud_text,
 )
 from local_operator.computer_use.policy import ComputerPolicyStore
-from local_operator.computer_use.turn_bus import (
-    ACTION_OWNER_REFLEX,
-    TurnBus,
-    TurnEvent,
-)
+from local_operator.computer_use.turn_bus import ACTION_OWNER_REFLEX, TurnBus, TurnEvent
 from local_operator.computer_use.turn_bus import close as close_turn_bus
 from local_operator.computer_use.turn_bus import current_directive
 from local_operator.computer_use.turn_bus import get_or_create as get_turn_bus
@@ -1942,11 +1938,15 @@ class ComputerSession(Session):
                 # A directive the brain published while the model call ran takes
                 # precedence over the model's own choice (fenced by generation).
                 late_directive = current_directive(bus, generation)
-                if (
-                    late_directive is not None
-                    and (directive_event is None or late_directive.seq > directive_event.seq)
-                    and self._claim_turn_directive(late_directive)
+                if late_directive is not None and (
+                    directive_event is None or late_directive.seq > directive_event.seq
                 ):
+                    if not self._claim_turn_directive(late_directive):
+                        # Another caller (the bounded turn listener) already owns
+                        # this directive and is executing it: a directive from the
+                        # brain supersedes the model's own choice, so the lane must
+                        # not also run it — one action per directive.
+                        return
                     late_decision = decision_from_directive(
                         late_directive, current_generation=bus.generation
                     )
