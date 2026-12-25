@@ -168,6 +168,9 @@ def _make_controller(
         trajectory=traj,
         state="running",
         generation=1,
+        # The fixture is a running worker that has already acted at generation 1,
+        # so the steering-generation fence is not the refusal under test here.
+        observed_generation=1,
     )
     ctx = ToolContext(
         cwd=str(tmp_path),

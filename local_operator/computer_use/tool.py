@@ -5834,13 +5834,18 @@ def _computer_host_unavailable_result(
     )
 
 
-def _worker_state_refusal(record: ComputerUseWorkerRecord, op: str) -> ToolResult | None:
+def _worker_call_refusal(
+    controller: ComputerUseWorkerController,
+    record: ComputerUseWorkerRecord,
+    op: str,
+) -> ToolResult | None:
     """Refuse a worker's ``computer`` op while its record cannot act.
 
     The worker child is an ordinary background subagent with the standard
-    ``computer`` tool, so this is the ONE place its record's state and step
-    budget gate desktop work (the deleted restricted surface used to).
-    ``ask_executive`` is exempt: it is how a waiting worker speaks.
+    ``computer`` tool, so this is the ONE place a worker record's state, step
+    budget and steering-generation fence gate desktop work (the deleted
+    restricted surface used to gate every tool call). ``ask_executive`` is
+    exempt: it is how a waiting worker speaks.
     """
     if op == "ask_executive":
         return None
@@ -5879,6 +5884,9 @@ def _worker_state_refusal(record: ComputerUseWorkerRecord, op: str) -> ToolResul
             f"Worker reached max_steps ({record.max_steps}). "
             "Release the lease and summarize current progress.",
         )
+    stale_notice = controller.consume_stale_generation(record)
+    if stale_notice is not None:
+        return _error_result(ErrorCode.STALE_OBSERVATION.value, stale_notice)
     return None
 
 
@@ -5976,7 +5984,7 @@ def build_computer_tool(
                 if found is not None:
                     controller, resolved_worker = found
         if resolved_worker is not None:
-            refusal = _worker_state_refusal(resolved_worker, params.op)
+            refusal = _worker_call_refusal(controller, resolved_worker, params.op)
             if refusal is not None:
                 return refusal
         session_id = (

@@ -1250,7 +1250,13 @@ class ComputerUseWorkerController:
         record: ComputerUseWorkerRecord,
         expected_generation: int,
     ) -> str | None:
-        """Return a stale-plan notice when steering has advanced ``record.generation``."""
+        """Return a stale-plan notice when steering has advanced ``record.generation``.
+
+        Controller-side helper for custom runners (``runner_factory``): the
+        runner compares the generation it planned under against the live one.
+        The standard worker child needs no such call — its ``computer`` tool
+        runs :meth:`consume_stale_generation` at the tool boundary.
+        """
         if record.generation > expected_generation:
             gen = record.generation
             record.observed_generation = max(record.observed_generation, gen)
@@ -1260,6 +1266,33 @@ class ComputerUseWorkerController:
                 "Re-observe the target before issuing the next action."
             )
         return None
+
+    def consume_stale_generation(self, record: ComputerUseWorkerRecord) -> str | None:
+        """Generation fence at the worker tool boundary: refuse the first op after a steer.
+
+        A worker action planned under an instruction that steering has since
+        superseded must not land. The tool boundary calls this before a
+        worker's ``computer`` op: when ``record.generation`` is ahead of the
+        last generation a tool call saw, it records ``stale_plan_dropped``,
+        advances ``observed_generation`` and returns the refusal notice; the
+        very next call proceeds under the new instruction.
+        """
+        if record.generation <= record.observed_generation:
+            return None
+        gen = record.generation
+        record.observed_generation = gen
+        note = record.latest_instruction or "Follow the updated steering direction."
+        record.trajectory.append(
+            "stale_plan_dropped",
+            generation=gen,
+            target_app_id=record.target.app_id if record.target else None,
+            summary=f"Dropped stale action plan before generation {gen}",
+            data={"instruction": note},
+        )
+        return (
+            f"Stale plan dropped (new steering generation {gen}): {note}. "
+            "Re-observe the target before issuing the next action."
+        )
 
     async def wait_if_paused(self, record: ComputerUseWorkerRecord) -> None:
         """Block while ``record`` is paused; wakes immediately on resume or cancel."""

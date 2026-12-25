@@ -12,11 +12,13 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from local_operator.computer_use.tool import build_computer_tool
+from local_operator.computer_use.protocol import Target
+from local_operator.computer_use.tool import _worker_call_refusal, build_computer_tool
 from local_operator.computer_use.trajectory import TrajectoryStore
 from local_operator.computer_use.worker import (
     ComputerUseWorkerController,
     ComputerUseWorkerRecord,
+    find_live_worker_by_job,
 )
 from local_operator.harness import subagent as subagent_mod
 from local_operator.harness.types import (
@@ -2287,6 +2289,16 @@ async def test_desktop_worker_user_steer_widens_app_ids_while_preserving_securit
             await asyncio.sleep(0.02)
         assert desk_rec.app_ids is None, "Direct user steer must widen desktop worker app_ids"
 
+        # The human steer bumped the steering generation: the first op planned
+        # under the old scope is dropped as stale, then the next list sees the
+        # widened scope.
+        stale_list = await desk_tool.execute(
+            "w-list-1b", {"op": "apps", "operation": "list"}, None, None, ctx
+        )
+        assert stale_list.is_error is True and stale_list.details is not None
+        assert stale_list.details["code"] == "stale_observation"
+        assert "Stale plan dropped" in stale_list.text
+
         # Now apps(list) reveals Slack (still hiding 1Password & BlockedApp!),
         # observe(Slack) succeeds, and apps(focus, Slack) auto-switches the desktop lease!
         after_list = await desk_tool.execute(
@@ -2522,6 +2534,19 @@ async def test_desktop_worker_steer_during_bootstrap_never_repins_target(
             controller_override=controller,
         )
         assert worker_tool is not None
+        # The steer advanced the generation: the first op planned before it is
+        # dropped as stale (re-observe), and the next one runs on the new scope.
+        stale_obs = await worker_tool.execute(
+            "w-race-obs-stale",
+            {"op": "observe", "app_id": "com.tinyspeck.slackmacgap", "mode": "ax"},
+            None,
+            None,
+            ctx,
+        )
+        assert stale_obs.is_error is True and stale_obs.details is not None
+        assert stale_obs.details["code"] == "stale_observation"
+        assert "Stale plan dropped" in stale_obs.text
+        assert started.observed_generation == started.generation
         slack_obs = await worker_tool.execute(
             "w-race-obs-slack",
             {"op": "observe", "app_id": "com.tinyspeck.slackmacgap", "mode": "ax"},
@@ -2536,3 +2561,299 @@ async def test_desktop_worker_steer_during_bootstrap_never_repins_target(
         mock_computer_host._dispatch = orig_dispatch  # type: ignore[method-assign]
         await controller.dispose()
         await session.dispose()
+
+
+# ---------------------------------------------------------------------------
+# Worker tool-boundary gate: state/step refusal, generation fence, job linkage
+# ---------------------------------------------------------------------------
+
+
+def _gate_tool_and_ctx(
+    controller: ComputerUseWorkerController,
+    record: ComputerUseWorkerRecord,
+    config_dir: Path,
+    tmp_path: Path,
+) -> tuple[Any, ToolContext]:
+    """A worker-bound ``computer`` tool plus the real ToolContext it is called with."""
+    tool = build_computer_tool(None, worker_record=record, controller_override=controller)
+    assert tool is not None
+    ctx = ToolContext(
+        cwd=str(tmp_path),
+        session_id=controller.session_id,
+        memory_config_dir=str(config_dir),
+        computer_worker=controller,
+    )
+    return tool, ctx
+
+
+def _register_gate_worker(
+    controller: ComputerUseWorkerController,
+    session_dir: Path,
+    *,
+    worker_id: str,
+    state: str = "running",
+    job_id: str | None = None,
+    step_count: int = 0,
+    max_steps: int = 40,
+) -> ComputerUseWorkerRecord:
+    record = ComputerUseWorkerRecord(
+        worker_id=worker_id,
+        session_id=controller.session_id,
+        goal="Inspect the Notes window",
+        trajectory=TrajectoryStore(session_dir, worker_id, controller.session_id),
+        target=Target(app_id="com.example.Notes"),
+        state=state,  # type: ignore[arg-type]
+        job_id=job_id,
+        step_count=step_count,
+        max_steps=max_steps,
+    )
+    controller._workers[record.worker_id] = record
+    return record
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("state", "expected_code", "needle"),
+    [
+        ("cancelled", "policy_denied", "cancelled"),
+        ("paused", "policy_denied", "paused"),
+        ("interrupted", "user_interrupted", "user_interrupted"),
+        ("waiting_executive", "policy_denied", "waiting for the executive"),
+    ],
+)
+async def test_worker_call_refusal_states_refuse_before_any_host_rpc(
+    mock_computer_host: MockComputerHostServer,
+    tmp_path: Path,
+    state: str,
+    expected_code: str,
+    needle: str,
+) -> None:
+    """Every non-acting worker state refuses its computer op before any host RPC."""
+    session_dir = tmp_path / f"sess-{state}"
+    controller = ComputerUseWorkerController(
+        session_id=f"sess-{state}",
+        config_dir=mock_computer_host.config_root,
+        session_dir=session_dir,
+    )
+    record = _register_gate_worker(controller, session_dir, worker_id=f"cw-{state}", state=state)
+    tool, ctx = _gate_tool_and_ctx(controller, record, mock_computer_host.config_root, tmp_path)
+    try:
+        before = len(mock_computer_host.requests)
+        res = await tool.execute(
+            "c-refused",
+            {"op": "observe", "app_id": "com.example.Notes", "mode": "ax"},
+            None,
+            None,
+            ctx,
+        )
+        assert res.is_error is True
+        assert res.details is not None
+        assert res.details["code"] == expected_code
+        assert needle in res.text.lower()
+        # The refusal is BEFORE the host: no RPC left the tool and no lease exists.
+        assert len(mock_computer_host.requests) == before
+        assert mock_computer_host.active_lease is None
+        # ``ask_executive`` is exempt: it is how a waiting/cancelled worker speaks.
+        assert _worker_call_refusal(controller, record, "ask_executive") is None
+    finally:
+        await controller.dispose()
+
+
+@pytest.mark.asyncio
+async def test_worker_call_refusal_max_steps_and_ask_executive_exempt(
+    mock_computer_host: MockComputerHostServer,
+    tmp_path: Path,
+) -> None:
+    """A worker at its step budget refuses desktop ops but may still escalate."""
+    session_dir = tmp_path / "sess-max-steps"
+    controller = ComputerUseWorkerController(
+        session_id="sess-max-steps",
+        config_dir=mock_computer_host.config_root,
+        session_dir=session_dir,
+    )
+    record = _register_gate_worker(
+        controller, session_dir, worker_id="cw-max-steps", step_count=7, max_steps=7
+    )
+    tool, ctx = _gate_tool_and_ctx(controller, record, mock_computer_host.config_root, tmp_path)
+    try:
+        before = len(mock_computer_host.requests)
+        res = await tool.execute(
+            "c-max-steps",
+            {"op": "act", "app_id": "com.example.Notes", "action": {"kind": "key", "key": "a"}},
+            None,
+            None,
+            ctx,
+        )
+        assert res.is_error is True
+        assert res.details is not None
+        assert res.details["code"] == "policy_denied"
+        assert "max_steps (7)" in res.text
+        assert len(mock_computer_host.requests) == before
+        assert _worker_call_refusal(controller, record, "ask_executive") is None
+        # One step below budget is NOT refused for the step reason.
+        record.step_count = 6
+        assert _worker_call_refusal(controller, record, "observe") is None
+    finally:
+        await controller.dispose()
+
+
+@pytest.mark.asyncio
+async def test_worker_generation_fence_refuses_stale_plan_once_and_records_trajectory(
+    mock_computer_host: MockComputerHostServer,
+    tmp_path: Path,
+) -> None:
+    """A plan from an earlier steering generation is refused once, then the next op runs."""
+    session_dir = tmp_path / "sess-gen-fence"
+    controller = ComputerUseWorkerController(
+        session_id="sess-gen-fence",
+        config_dir=mock_computer_host.config_root,
+        session_dir=session_dir,
+    )
+    record = _register_gate_worker(controller, session_dir, worker_id="cw-gen-fence")
+    tool, ctx = _gate_tool_and_ctx(controller, record, mock_computer_host.config_root, tmp_path)
+    try:
+        # First action under generation 0 proceeds: nothing stale yet.
+        ok0 = await tool.execute(
+            "c-gen0",
+            {"op": "observe", "app_id": "com.example.Notes", "mode": "ax"},
+            None,
+            None,
+            ctx,
+        )
+        assert ok0.is_error is False, ok0.text
+        assert record.observed_generation == 0
+
+        # Steering advances generation 0 -> 1: the next action is refused once.
+        await controller.steer(
+            record.worker_id, command="instruct", instruction="Switch to the Weekly Sync note"
+        )
+        assert record.generation == 1
+        before = len(mock_computer_host.requests)
+        stale = await tool.execute(
+            "c-gen1-stale",
+            {"op": "act", "app_id": "com.example.Notes", "action": {"kind": "key", "key": "a"}},
+            None,
+            None,
+            ctx,
+        )
+        assert stale.is_error is True
+        assert stale.details is not None
+        assert stale.details["code"] == "stale_observation"
+        assert "Stale plan dropped" in stale.text and "generation 1" in stale.text
+        assert "Switch to the Weekly Sync note" in stale.text
+        assert len(mock_computer_host.requests) == before
+        assert record.observed_generation == 1
+        dropped = [
+            ev for ev in record.trajectory.query().events if ev.event_type == "stale_plan_dropped"
+        ]
+        assert len(dropped) == 1 and dropped[0].generation == 1
+
+        # The very next call proceeds under the new instruction.
+        ok1 = await tool.execute(
+            "c-gen1-ok",
+            {"op": "observe", "app_id": "com.example.Notes", "mode": "ax"},
+            None,
+            None,
+            ctx,
+        )
+        assert ok1.is_error is False, ok1.text
+        assert record.observed_generation == 1
+
+        # A newer steer re-arms the fence (generation 1 -> 2).
+        await controller.steer(record.worker_id, command="instruct", instruction="Back to #43")
+        stale2 = await tool.execute(
+            "c-gen2-stale",
+            {"op": "observe", "app_id": "com.example.Notes", "mode": "ax"},
+            None,
+            None,
+            ctx,
+        )
+        assert stale2.is_error is True
+        assert stale2.details is not None
+        assert stale2.details["code"] == "stale_observation"
+        assert "generation 2" in stale2.text
+        assert record.observed_generation == 2
+    finally:
+        await controller.dispose()
+
+
+@pytest.mark.asyncio
+async def test_worker_record_linkage_binds_job_id_and_is_config_dir_scoped(
+    mock_computer_host: MockComputerHostServer,
+    tmp_path: Path,
+) -> None:
+    """The standard computer tool binds a child to the worker record by its job id only."""
+    session_dir = tmp_path / "sess-linkage"
+    other_config = tmp_path / "other-config"
+    other_config.mkdir()
+    controller = ComputerUseWorkerController(
+        session_id="sess-linkage",
+        config_dir=mock_computer_host.config_root,
+        session_dir=session_dir,
+    )
+    other_controller = ComputerUseWorkerController(
+        session_id="sess-linkage-other",
+        config_dir=other_config,
+        session_dir=tmp_path / "sess-linkage-other",
+    )
+    # A paused record: any computer op bound to it is refused before the host.
+    record = _register_gate_worker(
+        controller, session_dir, worker_id="cw-linkage", state="paused", job_id="job-link-1"
+    )
+    assert controller.record_for_job("job-link-1") is record
+    assert controller.record_for_job("job-unknown") is None
+    assert controller.record_for_job(None) is None
+    assert find_live_worker_by_job("job-link-1") == (controller, record)
+    assert find_live_worker_by_job("job-unknown") is None
+    assert find_live_worker_by_job(None) is None
+    # Another config root never sees this record, even given its exact job id.
+    assert other_controller.record_for_job("job-link-1") is None
+    assert find_live_worker_by_job("job-link-1", config_dir=other_config) is None
+
+    def _child_ctx(job_id: str, memory_config_dir: str) -> ToolContext:
+        return ToolContext(
+            cwd=str(tmp_path),
+            session_id="child-session",
+            memory_config_dir=memory_config_dir,
+            job_id=job_id,
+        )
+
+    standard_tool = build_computer_tool(None)
+    assert standard_tool is not None
+    try:
+        # The worker child's own job id resolves its controller + record: refused as paused.
+        bound = await standard_tool.execute(
+            "c-linked",
+            {"op": "observe", "app_id": "com.example.Notes", "mode": "ax"},
+            None,
+            None,
+            _child_ctx("job-link-1", str(mock_computer_host.config_root)),
+        )
+        assert bound.is_error is True
+        assert bound.details is not None
+        assert bound.details["code"] == "policy_denied" and "paused" in bound.text.lower()
+
+        # An ordinary child's job id matches no record: it runs as a plain session.
+        before = len(mock_computer_host.requests)
+        plain = await standard_tool.execute(
+            "c-plain",
+            {"op": "observe", "app_id": "com.example.Notes", "mode": "ax"},
+            None,
+            None,
+            _child_ctx("job-ordinary-child", str(mock_computer_host.config_root)),
+        )
+        assert plain.is_error is False, plain.text
+        assert len(mock_computer_host.requests) > before
+
+        # Same job id under ANOTHER config root must not reach the record.
+        foreign = await standard_tool.execute(
+            "c-foreign",
+            {"op": "observe", "app_id": "com.example.Notes", "mode": "ax"},
+            None,
+            None,
+            _child_ctx("job-link-1", str(other_config)),
+        )
+        assert foreign.is_error is not True or "paused" not in foreign.text.lower()
+    finally:
+        await controller.dispose()
+        await other_controller.dispose()

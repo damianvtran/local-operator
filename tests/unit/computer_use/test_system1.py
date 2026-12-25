@@ -22,6 +22,8 @@ from local_operator.computer_use.protocol import (
     validate_action_for_observation,
 )
 from local_operator.computer_use.system1 import (
+    _GROUNDING_SYSTEM_PROMPT,
+    _VET_SYSTEM_PROMPT,
     NormalizedBox,
     System1VisualAdapter,
     _finite_unit_float,
@@ -400,3 +402,286 @@ def test_system1_has_no_vendor_cascade_or_route_bench() -> None:
     source = Path(system1_mod.__file__).read_text()
     for vendor in ("typesafe", "openrouter", "radient"):
         assert vendor not in source.lower(), vendor
+
+
+# ---------------------------------------------------------------------------
+# The REAL vision call path: configured fast tier + scripted provider stream
+# ---------------------------------------------------------------------------
+
+_PROVIDER_ENV_VARS = (
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_OAUTH_TOKEN",
+    "OPENAI_API_KEY",
+    "GOOGLE_AI_STUDIO_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GOOGLE_VERTEX_API_KEY",
+    "VERTEX_API_KEY",
+    "RADIENT_API_KEY",
+    "OPENROUTER_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "XAI_API_KEY",
+    "MISTRAL_API_KEY",
+    "TOGETHER_API_KEY",
+    "META_API_KEY",
+    "MODEL_API_KEY",
+    "ZAI_API_KEY",
+    "ALIBABA_CLOUD_API_KEY",
+    "ALIBABA_TOKEN_PLAN_API_KEY",
+    "DASHSCOPE_API_KEY",
+)
+
+
+def _configured_vision_adapter(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    script: Any,
+) -> tuple[System1VisualAdapter, list[Any]]:
+    """A real adapter whose model tier resolves from an isolated config.
+
+    Only the provider WIRE is scripted: ``_get_stream_fn`` returns a stream
+    function yielding ``script(request)`` events, exactly the seam
+    ``create_stream_fn`` fills in production. ``_vision_model_spec`` and
+    ``_run_vision_json(_inner)`` are the REAL implementations.
+    """
+    for var in _PROVIDER_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
+    cfg = tmp_path / "system1-config"
+    cfg.mkdir(parents=True, exist_ok=True)
+    from local_operator.config import ConfigManager
+    from local_operator.providers.auth_store import AuthStore
+
+    manager = ConfigManager(config_dir=cfg)
+    manager.set_config_value("hosting", "google-vertex")
+    manager.set_config_value("model_name", "gemini-4-neon")
+    store = AuthStore(cfg / "auth.db", config_dir=cfg)
+    store.upsert_credential(
+        "google-vertex",
+        {
+            "type": "oauth",
+            "access": "test-access-token",
+            "refresh": "test-refresh-token",
+            "project_id": "demo-proj",
+        },
+    )
+    store.close()
+    adapter = System1VisualAdapter(config_dir=cfg, session_id="system1-stream-test")
+    requests: list[Any] = []
+
+    async def _scripted_stream_fn(request: Any, signal: Any = None) -> Any:
+        del signal
+        requests.append(request)
+        for event in script(request):
+            yield event
+
+    monkeypatch.setattr(adapter, "_get_stream_fn", lambda: _scripted_stream_fn)
+    return adapter, requests
+
+
+def _text_reply(text: str) -> Any:
+    from local_operator.harness.types import StreamEndEvent, StreamTextDelta
+
+    def _script(request: Any) -> list[Any]:
+        del request
+        return [StreamTextDelta(delta=text), StreamEndEvent(stop_reason="stop")]
+
+    return _script
+
+
+@pytest.mark.asyncio
+async def test_vision_model_spec_resolves_the_configured_fast_tier_locally(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The one vision call's model resolves through the normal tier resolver, zero network."""
+    adapter, _requests = _configured_vision_adapter(monkeypatch, tmp_path, _text_reply("{}"))
+    try:
+        spec = adapter._vision_model_spec()
+        assert spec is not None
+        assert spec.provider == "google-vertex"
+        assert spec.model_id == "gemini-3.8-flash"
+        status = await adapter.route_status()
+        assert status["system1_available"] is True
+        assert status["preferred_system1_route"] == "google-vertex:gemini-3.8-flash"
+        # The real stream machinery constructs for the same config (no network here).
+        stream_fn = adapter._get_stream_fn()
+        assert stream_fn is not None
+    finally:
+        await adapter.aclose()
+
+
+@pytest.mark.asyncio
+async def test_real_vision_call_builds_one_request_and_maps_the_parsed_box(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """ground_target drives _run_vision_json_inner over a scripted provider stream."""
+    body = json.dumps(
+        {
+            "present": 0.95,
+            "box": {"top": 0.2, "bottom": 0.4, "left": 0.25, "right": 0.75},
+            "box_confidence": 0.9,
+        }
+    )
+    # The model streams its JSON across deltas, as providers do.
+    adapter, requests = _configured_vision_adapter(
+        monkeypatch,
+        tmp_path,
+        lambda request: _split_reply(request, body),
+    )
+    geom = FrameGeometry(
+        native=CoordinateSpace(width=1600, height=1000),
+        model_visible=CoordinateSpace(width=800, height=500),
+    )
+    try:
+        res = await adapter.ground_target(
+            _png_bytes(), "image/png", "Save button", frame_geometry=geom, min_confidence=0.75
+        )
+        assert res.found is True
+        assert res.screen_point == (400, 150)
+        assert res.frame_point == (400, 150)
+        assert res.vendor == "google-vertex"
+        assert res.model == "gemini-3.8-flash"
+        assert res.mode == "vision"
+        assert len(requests) == 1
+        request = requests[0]
+        assert (request.model.provider, request.model.model_id) == (
+            "google-vertex",
+            "gemini-3.8-flash",
+        )
+        assert request.system_blocks == [_GROUNDING_SYSTEM_PROMPT]
+        assert request.tools == [] and request.tool_choice == "none"
+        assert request.purpose == "computer_system1"
+        assert request.isolated is True
+        assert request.temperature == 0.0
+        assert len(request.messages) == 1
+        content = request.messages[0].content
+        assert any(getattr(block, "type", None) == "image" for block in content)
+        assert any("Save button" in getattr(block, "text", "") for block in content)
+    finally:
+        await adapter.aclose()
+
+
+def _split_reply(request: Any, body: str) -> list[Any]:
+    del request
+    from local_operator.harness.types import StreamEndEvent, StreamTextDelta
+
+    return [
+        StreamTextDelta(delta=body[:10]),
+        StreamTextDelta(delta=body[10:]),
+        StreamEndEvent(stop_reason="stop"),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reply", "expect_found"),
+    [
+        (
+            json.dumps(
+                {"present": 0.4, "box": {"top": 0.2, "bottom": 0.4, "left": 0.2, "right": 0.4}}
+            ),
+            False,
+        ),
+        (
+            json.dumps(
+                {"present": 0.95, "box": {"top": 0.9, "bottom": 0.1, "left": 0.2, "right": 0.4}}
+            ),
+            False,
+        ),
+        (json.dumps({"present": 0.95, "box": "not-a-box"}), False),
+        ("this is not json", False),
+        (
+            json.dumps(
+                {"present": 0.95, "box": {"top": 0.2, "bottom": 0.4, "left": 0.2, "right": 0.4}}
+            ),
+            True,
+        ),
+    ],
+)
+async def test_real_vision_call_below_threshold_and_malformed_never_returns_coordinates(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    reply: str,
+    expect_found: bool,
+) -> None:
+    adapter, requests = _configured_vision_adapter(monkeypatch, tmp_path, _text_reply(reply))
+    try:
+        res = await adapter.ground_target(_png_bytes(), "image/png", "Send", min_confidence=0.75)
+        assert len(requests) == 1
+        assert res.found is expect_found
+        if not expect_found:
+            assert res.screen_point is None
+            assert res.frame_point is None
+            assert res.normalized_box is None
+            assert res.screen_box is None
+    finally:
+        await adapter.aclose()
+
+
+@pytest.mark.asyncio
+async def test_real_vision_call_vet_destructive_never_auto_approves(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    adapter, requests = _configured_vision_adapter(
+        monkeypatch,
+        tmp_path,
+        _text_reply(json.dumps({"safe": 1.0, "kind": "destructive"})),
+    )
+    try:
+        res = await adapter.vet_action(
+            "Delete everything in Documents", screen_context="app=finder"
+        )
+        assert len(requests) == 1
+        assert requests[0].system_blocks == [_VET_SYSTEM_PROMPT]
+        assert res.action_kind == "destructive"
+        assert res.allow_auto is False
+        assert res.mode == "vision"
+    finally:
+        await adapter.aclose()
+
+
+@pytest.mark.asyncio
+async def test_real_vision_call_scrubs_provider_errors_and_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from local_operator.harness.types import StreamEndEvent
+
+    leaked_shape = "sk" + "-" + "proj-" + "abcdefghijklmnop0123456789"
+
+    def _failing(request: Any) -> list[Any]:
+        del request
+        return [StreamEndEvent(stop_reason="error", error=f"401 invalid api key: {leaked_shape}")]
+
+    adapter, requests = _configured_vision_adapter(monkeypatch, tmp_path, _failing)
+    try:
+        res = await adapter.ground_target(_png_bytes(), "image/png", "Send")
+        assert len(requests) == 1
+        assert res.found is False
+        assert res.screen_point is None
+        assert res.error is not None and "Vision call failed" in res.error
+        assert leaked_shape not in res.error
+        assert leaked_shape not in (res.fallback_trace[0].get("error") or "")
+    finally:
+        await adapter.aclose()
+
+
+@pytest.mark.asyncio
+async def test_real_vision_call_times_out_closed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    async def _slow_stream_fn(request: Any, signal: Any = None) -> Any:
+        del request, signal
+        import asyncio
+
+        await asyncio.sleep(5.0)
+        if False:  # pragma: no cover - async-generator marker
+            yield None
+
+    adapter, _requests = _configured_vision_adapter(monkeypatch, tmp_path, _text_reply("{}"))
+    monkeypatch.setattr(adapter, "_get_stream_fn", lambda: _slow_stream_fn)
+    try:
+        res = await adapter.ground_target(_png_bytes(), "image/png", "Send", timeout_s=0.1)
+        assert res.found is False
+        assert res.screen_point is None
+        assert res.error is not None and "timed out" in res.error
+    finally:
+        await adapter.aclose()
