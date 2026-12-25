@@ -451,6 +451,52 @@ def test_renderer_keeps_only_the_newest_reminder() -> None:
     assert [message.text for message in rendered] == ["go", "working", "open: b"]
 
 
+def test_render_skips_both_reminder_expiry_scans_when_no_reminder_exists(
+    tmp_path, monkeypatch
+) -> None:
+    """A plain history must not enter either whole-history expiry scan."""
+    session = make_session(tmp_path, ScriptedStream([]))
+    calls: list[str] = []
+    monkeypatch.setattr(
+        session,
+        "_live_todo_reminders",
+        lambda messages, **kwargs: calls.append("todo") or messages,
+    )
+    monkeypatch.setattr(
+        session,
+        "_live_project_reminders",
+        lambda messages, **kwargs: calls.append("project") or messages,
+    )
+
+    rendered = session._render_history([Message.user("go"), Message.assistant("ok")])
+
+    assert [message.text for message in rendered] == ["go", "ok"]
+    assert calls == []
+
+
+def test_render_still_runs_both_reminder_expiry_stages_when_one_exists(
+    tmp_path, monkeypatch
+) -> None:
+    """The single candidate check must not skip expiry when either type exists."""
+    session = make_session(tmp_path, ScriptedStream([]))
+    calls: list[str] = []
+    monkeypatch.setattr(
+        session,
+        "_live_todo_reminders",
+        lambda messages, **kwargs: calls.append("todo") or messages,
+    )
+    monkeypatch.setattr(
+        session,
+        "_live_project_reminders",
+        lambda messages, **kwargs: calls.append("project") or messages,
+    )
+
+    rendered = session._render_history([Message.user("go"), _reminder("open: ship it")])
+
+    assert rendered[-1].text == "open: ship it"
+    assert calls == ["todo", "project"]
+
+
 @pytest.mark.asyncio
 async def test_reminder_expires_when_the_list_moves(tmp_path) -> None:
     """A reminder is a point-in-time assertion, and the ONE reminder case is the
