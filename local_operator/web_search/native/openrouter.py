@@ -27,7 +27,9 @@ from typing import Any
 import httpx
 
 from local_operator.i18n.keys import web_search as web_search_copy
-from local_operator.providers.openrouter_attribution import openrouter_attribution_headers
+from local_operator.providers.openrouter_attribution import (
+    openrouter_attribution_headers,
+)
 from local_operator.web_search.models import (
     SearchCost,
     SearchResponse,

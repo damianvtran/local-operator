@@ -112,8 +112,8 @@ from local_operator.providers.failover import (
     is_successful_terminal,
 )
 from local_operator.providers.image_rejection import stream_with_rejected_image_retry
+from local_operator.providers.openrouter_attribution import is_openrouter_url
 from local_operator.providers.openrouter_attribution import (
-    is_openrouter_url,
     openrouter_attribution_headers as openrouter_attribution_headers,
 )
 from local_operator.providers.replay import (

@@ -23,8 +23,9 @@ Scope and safety:
   headers — hence ``is_openrouter_url`` matches the parsed hostname exactly.
 - ``X-OpenRouter-Categories`` carries at most 2 categories per request. OpenRouter
   merges categories server-side (up to 10 across an app), and apps with multiple
-  callers stop taking header updates cleanly once consistent — so every caller
-  sends the same canonical pair rather than drifting per surface.
+  callers stop taking header-based title/category updates once another account
+  calls them — so every caller sends the same canonical pair rather than
+  drifting per surface.
 - ``X-OpenRouter-App-Visibility`` is deliberately NOT sent: OpenRouter's default
   (public) visibility is what we want.
 """
@@ -82,5 +83,11 @@ def is_openrouter_url(url: str | None) -> bool:
         return False
     if not hostname:
         return False
-    host = hostname.lower()
-    return host == "openrouter.ai" or host.endswith(".openrouter.ai")
+    # Strip a single DNS root dot (FQDN form ``openrouter.ai.`` is the same host),
+    # then require a non-empty label boundary so ``.openrouter.ai`` cannot match.
+    host = hostname.lower().rstrip(".")
+    if not host:
+        return False
+    return host == "openrouter.ai" or (
+        host.endswith(".openrouter.ai") and len(host) > len(".openrouter.ai")
+    )

@@ -65,7 +65,9 @@ from local_operator.artifacts.rung import RungResult, RungSkipped
 from local_operator.artifacts.walk import PauseFn
 from local_operator.clients._http import APIError
 from local_operator.imagegen import MediaAsset
-from local_operator.providers.openrouter_attribution import openrouter_attribution_headers
+from local_operator.providers.openrouter_attribution import (
+    openrouter_attribution_headers,
+)
 
 __all__ = ["run_openrouter"]
 

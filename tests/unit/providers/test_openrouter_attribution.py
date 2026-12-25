@@ -12,10 +12,7 @@ from pydantic import SecretStr
 
 from local_operator.harness.types import ChatRequest, Message, ModelSpec
 from local_operator.providers import clients as clients_mod
-from local_operator.providers.clients import (
-    OpenAICompatClient,
-    client_for_spec,
-)
+from local_operator.providers.clients import OpenAICompatClient, client_for_spec
 from local_operator.providers.openrouter_attribution import (
     OPENROUTER_APP_TITLE,
     OPENROUTER_CATEGORIES,
@@ -102,6 +99,8 @@ def test_constants_and_fresh_header_dicts() -> None:
         "https://OPENROUTER.AI/api/v1",
         "http://openrouter.ai:80/api/v1",
         "https://api.openrouter.ai/v1",
+        "https://openrouter.ai./api/v1",
+        "https://api.openrouter.ai./v1",
     ],
 )
 def test_is_openrouter_url_accepts_openrouter_http_urls(url: str) -> None:
@@ -129,6 +128,9 @@ def test_is_openrouter_url_accepts_openrouter_http_urls(url: str) -> None:
         "https://[::1/v1",
         "https://openrouter.ai:badport/v1",
         "https://",
+        "https://.openrouter.ai/v1",
+        "https://./v1",
+        "https://user@openrouter.ai@evil.com/v1",
     ],
 )
 def test_is_openrouter_url_rejects_non_openrouter_and_malformed(url: str | None) -> None:
@@ -298,8 +300,8 @@ async def test_client_for_spec_radient_wire_has_no_openrouter_attribution(provid
 
 
 def test_list_models_and_validation_endpoint_share_attribution() -> None:
-    from local_operator.clients.openrouter import OpenRouterClient
     from local_operator.clients._http import MODEL_LIST_TIMEOUT
+    from local_operator.clients.openrouter import OpenRouterClient
     from local_operator.model.configure import VALIDATION_ENDPOINTS
 
     client = OpenRouterClient(SecretStr("sk-or-list"), base_url="https://openrouter.ai/api/v1")

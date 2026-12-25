@@ -266,21 +266,17 @@ async def post_responses(
     auth header, the error shape and the request-id capture cannot drift
     between them. The bearer is never part of an error: the HTTP error carries
     the vendor's own (bounded) body only. Optional ``extra_headers`` (for vendor
-    app attribution) merge underneath auth/content headers and can never
-    override them.
+    app attribution) merge case-insensitively underneath auth/content headers
+    and can never override them (HTTP header names are case-insensitive, so a
+    plain dict merge would let ``authorization`` ride alongside ``Authorization``).
     """
     from local_operator.web_search.native.base import error_text
 
-    response = await client.post(
-        url,
-        headers={
-            **(extra_headers or {}),
-            "Authorization": f"Bearer {bearer}",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-        },
-        json=body,
-    )
+    headers = httpx.Headers(extra_headers) if extra_headers else httpx.Headers()
+    headers["Authorization"] = f"Bearer {bearer}"
+    headers["Content-Type"] = "application/json"
+    headers["Accept"] = "application/json"
+    response = await client.post(url, headers=headers, json=body)
     if not response.is_success:
         raise error_text(label, response)
     try:

@@ -186,11 +186,73 @@ async def test_post_responses_merges_extra_headers_without_overriding_auth() -> 
 
     assert payload == {"id": "r1"} and request_id == "req-1"
     headers = seen[0].headers
-    assert headers["HTTP-Referer"] == "https://local-operator.com"
-    assert headers["X-OpenRouter-Title"] == "Local Operator"
-    assert headers["Authorization"] == "Bearer " + "real-bearer"
-    assert headers["Content-Type"] == "application/json"
-    assert headers["Accept"] == "application/json"
+    assert headers.get_list("HTTP-Referer") == ["https://local-operator.com"]
+    assert headers.get_list("X-OpenRouter-Title") == ["Local Operator"]
+    assert headers.get_list("Authorization") == ["Bearer real-bearer"]
+    assert headers.get_list("Content-Type") == ["application/json"]
+    assert headers.get_list("Accept") == ["application/json"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "collisions",
+    [
+        {
+            "authorization": "Bearer decoy-lower",
+            "content-type": "text/plain",
+            "accept": "text/plain",
+        },
+        {
+            "AUTHORIZATION": "Bearer decoy-upper",
+            "CONTENT-TYPE": "text/plain",
+            "ACCEPT": "text/plain",
+        },
+        {
+            "Authorization": "Bearer decoy-exact",
+            "authorization": "Bearer decoy-lower",
+            "AUTHORIZATION": "Bearer decoy-upper",
+            "Content-Type": "text/plain",
+            "content-type": "text/csv",
+            "Accept": "text/plain",
+            "accept": "text/csv",
+        },
+    ],
+)
+async def test_post_responses_case_variant_extra_headers_cannot_override_auth(
+    collisions: dict[str, str],
+) -> None:
+    from local_operator.providers.openrouter_attribution import (
+        openrouter_attribution_headers,
+    )
+
+    bearer = "sk-or-real-bearer"
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"id": "r-collision"}, headers={"x-request-id": "req-c"})
+
+    extra_headers = {**collisions, **openrouter_attribution_headers()}
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        payload, request_id = await responses_wire.post_responses(
+            http,
+            url="https://openrouter.ai/api/v1/responses",
+            bearer=bearer,
+            body={"model": "openai/gpt-4.1-nano"},
+            label="OpenRouter",
+            extra_headers=extra_headers,
+        )
+
+    assert payload == {"id": "r-collision"} and request_id == "req-c"
+    assert len(seen) == 1
+    headers = seen[0].headers
+    assert headers.get_list("authorization") == [f"Bearer {bearer}"]
+    assert headers.get_list("content-type") == ["application/json"]
+    assert headers.get_list("accept") == ["application/json"]
+    assert headers.get_list("HTTP-Referer") == ["https://local-operator.com"]
+    assert headers.get_list("X-OpenRouter-Title") == ["Local Operator"]
+    assert headers.get_list("X-Title") == ["Local Operator"]
+    assert headers.get_list("X-OpenRouter-Categories") == ["cli-agent,personal-agent"]
 
 
 @pytest.mark.asyncio

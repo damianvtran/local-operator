@@ -106,7 +106,9 @@ from local_operator.model.registry import (
     unknown_model_info,
 )
 from local_operator.model.speed import supports_fast_mode
-from local_operator.providers.openrouter_attribution import openrouter_attribution_headers
+from local_operator.providers.openrouter_attribution import (
+    openrouter_attribution_headers,
+)
 from local_operator.providers.registry import (
     env_secret_is_oauth as _env_secret_is_oauth,
 )
