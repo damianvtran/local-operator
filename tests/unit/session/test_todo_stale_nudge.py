@@ -446,7 +446,10 @@ async def test_failed_tool_calls_do_not_count_or_reset_and_view_resets(tmp_path)
 async def test_cooldown_and_per_turn_cap(tmp_path) -> None:
     session = _prime_stale_open_session(tmp_path)
     try:
-        base = time.monotonic() - 5000.0
+        # Fixed NEGATIVE synthetic clock (Linux container uptime is small, and
+        # `time.monotonic() - 5000.0` lands below zero): the cooldown state
+        # must never rely on the clock being positive.
+        base = -5000.0
         session._todo_last_touch_monotonic = base - 700.0
         session._todo_work_since_touch = 20
 

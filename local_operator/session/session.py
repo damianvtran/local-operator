@@ -8291,8 +8291,12 @@ class Session:
         self._todo_projections: dict[str, tuple[_TodoPending, dict[_TodoKey, _TodoBlock]]] = {}
         self._todo_offer_id = ""
         # Mid-turn stale-todo nudge clocks (monotonic; reset per user turn).
+        # The cooldown clock is `None` until the first nudge fires this
+        # session/turn: an explicit sentinel, not `0.0` — a small container
+        # monotonic clock can legitimately be negative (Linux uptime < 0 after
+        # offset), so a `> 0.0` "never nudged" test silently skips the cooldown.
         self._todo_last_touch_monotonic: float = time.monotonic()
-        self._todo_last_stale_nudge_monotonic: float = 0.0
+        self._todo_last_stale_nudge_monotonic: float | None = None
         self._todo_work_since_touch: int = 0
         self._todo_stale_nudges_this_turn: int = 0
         # Wire-immutability map for Gemini 4+: once a continuation reminder
@@ -31407,7 +31411,7 @@ class Session:
         # never count toward mid-turn staleness on the first tool batch, and a new
         # user turn opens a fresh nudge cadence (cooldown reset with the rest).
         self._todo_last_touch_monotonic = time.monotonic()
-        self._todo_last_stale_nudge_monotonic = 0.0
+        self._todo_last_stale_nudge_monotonic = None
         self._todo_work_since_touch = 0
         self._todo_stale_nudges_this_turn = 0
         self._turn_todos_completed.clear()
@@ -40974,7 +40978,7 @@ class Session:
         if self._todo_work_since_touch < _TODO_STALE_NUDGE_MIN_WORK_CALLS:
             return None
         if (
-            self._todo_last_stale_nudge_monotonic > 0.0
+            self._todo_last_stale_nudge_monotonic is not None
             and now - self._todo_last_stale_nudge_monotonic < _TODO_STALE_NUDGE_COOLDOWN_S
         ):
             return None
