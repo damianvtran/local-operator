@@ -5,9 +5,9 @@ Provides:
 * :mod:`protocol`: Strict ``proto: 1`` wire envelopes, actions, and exact
   ``FrameGeometry`` coordinate mapping.
 * :mod:`backend`: Authenticated loopback HTTP/1.1 client with no-replay safety.
-* :mod:`policy`: Blanket app access with user-managed app block list, hard
-  non-overridable security deny-list, and V7 voice-never-modifies-policy
-  enforcement.
+* :mod:`policy`: Blanket app access with user-managed app block list,
+  companion self-protection, secure-field redaction, and V7
+  voice-never-modifies-policy enforcement.
 * :mod:`trajectory`: Append-only redacted JSONL trajectory store without base64.
 * :mod:`worker`: ``run_subagent``-backed steerable ``ComputerUseWorkerController``.
 * :mod:`tool`: Builtin ``computer`` tool with per-action Guardrails verification.

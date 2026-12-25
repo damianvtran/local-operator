@@ -1,23 +1,30 @@
-"""Blanket computer-use access with user block list and hard security deny-list.
+"""Blanket computer-use access with user block list and companion self-protection.
 
-Enforces three security layers before any desktop observation or input action
+Enforces the Python-side layers before any desktop observation or input action
 reaches the companion host:
 
-1. **Hard non-overridable deny-list:** System security prompts, credential
-   stores, OS consent sheets, password managers, the companion's own controls,
-   and password/secure input fields are ALWAYS refused — they can never be
-   unblocked or bypassed via ``app_ids`` filters or auto modes.
-2. **Blanket access + optional user app block list:** Once the user has granted
+1. **Companion self-protection:** the companion's own app and helper controls
+   are ALWAYS refused (no self-driving) — they can never be unblocked or
+   bypassed via ``app_ids`` filters or auto modes.
+2. **Secure Input / secure fields:** typing is refused while Secure Input is
+   active, and secure/password fields and redacted values are never surfaced.
+3. **Blanket access + optional user app block list:** Once the user has granted
    OS permissions to Local Operator Computer, all non-restricted desktop apps
    are allowed without per-app approvals unless listed in
    ``<config_dir>/computer-use-policy.json`` (mode ``0600``). Corrupt or
    symlinked policy files fail closed (``policy_denied``) so disk corruption
    can never silently bypass a user's block list.
-3. **Narrowing-only ``app_ids`` & V7 voice-never-modifies-policy:** Passing
+4. **Narrowing-only ``app_ids`` & V7 voice-never-modifies-policy:** Passing
    ``app_ids`` to a worker or tool call can only NARROW the set of targetable
-   apps — it never overrides the user block list or hard deny-list. Any attempt
-   to modify computer-use policy from ``voice`` authority is unconditionally
-   refused (V7 invariant).
+   apps — it never overrides the user block list or companion self-protection.
+   Any attempt to modify computer-use policy from ``voice`` authority is
+   unconditionally refused (V7 invariant).
+
+OS consent and security surfaces, credential apps and Settings panes are
+enforced once, in the native engine, which refuses them at the boundary.
+This module deliberately keeps no app-name, role or window-title keyword
+lists: window titles are locale-dependent and never decide policy (design
+§4.1 principle 9, §4.6).
 """
 
 from __future__ import annotations
@@ -25,7 +32,6 @@ from __future__ import annotations
 import errno
 import json
 import os
-import re
 import stat
 import tempfile
 from collections.abc import Collection, Mapping
@@ -49,154 +55,32 @@ POLICY_FILENAME = "computer-use-policy.json"
 #: Maximum allowed length for a normalized application identifier.
 MAX_APP_ID_LENGTH = 256
 
-#: Hard non-overridable exact bundle/process identifiers (lowercased).
-#:
-#: Each desktop companion names an app differently, so every credential surface
-#: needs an entry in the vocabulary of every platform it ships on: macOS reports
-#: a bundle id (``com.1password.1password``), Windows the executable image name
-#: (``1password.exe``, from ``GetModuleBaseNameW``) and Linux the X11
-#: ``WM_CLASS`` (``1password``). Blanket access makes anything missing here
-#: reachable by default, so a bundle-id-only entry protects macOS alone.
-#: Matching is spelling-tolerant (see :func:`_app_id_match_forms`); entries stay
-#: literal so this list can be diffed against the companions' own deny-lists.
-HARD_DENIED_APP_IDS: frozenset[str] = frozenset(
+#: Bundle / process identifiers of Local Operator Computer's own controls (the
+#: main app, its hotkey helper and permission/approval prompts). This is pure
+#: self-protection — the companion can never drive its own controls — and is
+#: the only app-name list Python still enforces. OS consent/security surfaces,
+#: credential apps and Settings panes are refused by the native engine, not
+#: guessed here by name or title.
+COMPANION_OWN_APP_IDS: frozenset[str] = frozenset(
     {
-        # --- macOS (bundle ids) ---
-        # Security / TCC / Keychain / LocalAuthentication / Passwords
-        "com.apple.securityagent",
-        "com.apple.keychainaccess",
-        "com.apple.authorizationhost",
-        "com.apple.ctkahp",  # CryptoTokenKit "Smartcard Agent" (token PIN prompt)
-        "com.apple.tcc",
-        "com.apple.usernotificationcenter",
-        "com.apple.localauthentication.uiagent",
-        "com.apple.localauthenticationremoteservice",
-        "com.apple.coreauthui",
-        "com.apple.passwords",
-        # Password & credential managers (non-overridable secret vaults); the
-        # vendor prefixes in HARD_DENIED_APP_PREFIXES cover their helper apps.
-        "com.1password.1password",
-        "com.agilebits.onepassword7",
-        "com.agilebits.onepassword-osx",
-        "com.bitwarden.desktop",
-        "com.lastpass.lastpass",
-        "com.dashlane.dashlane",
-        "com.dashlane.dashlanephonefinal",
-        "org.keepassxc.keepassxc",
-        "com.nordpass.macos",
-        "ch.protonmail.pass",
-        "me.proton.pass",
-        # --- All platforms: the companion's own permission/approval controls ---
         "com.local-operator.computer",
         "com.local-operator.computer.hotkey-helper",
         "local-operator-computer",
         "local-operator-computer.exe",
         "localoperatorcomputer",
         "local operator computer",
-        # --- Windows + Linux (process / executable names) ---
-        # Password managers and authenticators. The macOS bundle ids above never
-        # match here: Windows reports ``<name>.exe`` and Linux ``<name>``, so
-        # both spellings are listed for each vault.
-        "1password",
-        "1password.exe",
-        "bitwarden",
-        "bitwarden.exe",
-        "keepassxc",
-        "keepassxc.exe",
-        "keepass",
-        "keepass.exe",
-        "keepass2",
-        "keepass2.exe",
-        "lastpass",
-        "lastpass.exe",
-        "dashlane",
-        "dashlane.exe",
-        "nordpass",
-        "nordpass.exe",
-        "protonpass",
-        "protonpass.exe",
-        "proton pass",
-        "proton pass.exe",
-        "authy",
-        "authy.exe",
-        "yubico authenticator",
-        "yubico authenticator.exe",
-        "yubioath-desktop",
-        "yubioath-desktop.exe",
-        # Image names these two actually ship under, which their product names
-        # above do not match: Authy Desktop installs ``Authy Desktop.exe`` and
-        # Yubico Authenticator installs ``authenticator.exe`` (per the Yubico
-        # Authenticator User Guide).
-        "authy desktop",
-        "authy desktop.exe",
-        "authenticator",
-        "authenticator.exe",
-        # --- Windows: UAC / Secure Desktop / Credential UI / lock screen ---
-        "consent.exe",
-        "credentialuibroker.exe",
-        "winlogon.exe",
-        "logonui.exe",
-        "lockapp.exe",
-        "securesystem",
-        "microsoft.windows.secureassessmentbrowser",
-        "microsoft.windows.sechealthui",  # Windows Security (Defender) app
-        # --- Linux: polkit / pinentry / keyrings / secret prompters ---
-        "polkit-gnome-authentication-agent-1",
-        "polkit-mate-authentication-agent-1",
-        "polkit-kde-authentication-agent-1",
-        "cinnamon-polkit-agent",
-        "xfce-polkit",
-        "lxpolkit",
-        "org.freedesktop.policykit",
-        "pinentry",
-        "pinentry-gtk",
-        "pinentry-gtk-2",
-        "pinentry-gnome3",
-        "pinentry-qt",
-        "pinentry-curses",
-        "gcr-prompter",
-        "ssh-askpass",
-        "gnome-keyring-daemon",
-        "seahorse",  # GNOME "Passwords and Keys"
-        "kwalletmanager5",
-        "kwalletd5",
-        "kwalletd6",
     }
 )
 
-#: Hard non-overridable app-ID prefixes (lowercased).
-#:
-#: Prefixes are reserved for namespaced identifiers (reverse-DNS bundle ids and
-#: the ``pinentry-<toolkit>`` family). Bare process names such as ``keepassxc``
-#: are deliberately exact-only above: a ``keepass`` prefix would also swallow
-#: unrelated apps that merely share the leading letters.
-HARD_DENIED_APP_PREFIXES: tuple[str, ...] = (
-    # macOS system security surfaces
-    "com.apple.localauthentication.",
-    "com.apple.security.",
-    "com.apple.tcc.",
-    # macOS password managers / authenticators (main app plus helpers, browser
-    # bridges and per-channel variants published under the vendor namespace)
-    "com.1password.",
-    "com.agilebits.onepassword",
-    "com.bitwarden.",
-    "org.keepassxc.",
-    "com.lastpass.",
-    "com.dashlane.",
-    "com.nordpass.",
-    "ch.protonmail.pass.",
-    "me.proton.pass.",
-    "com.authy.",
-    "com.yubico.",
-    # Companion self-protection (main app plus any bundled helpers)
-    "com.local-operator.computer.",
-    # Linux polkit / pinentry
-    "org.freedesktop.policykit.",
-    "pinentry-",
-)
+#: Namespaced prefixes covering helpers bundled under the companion's own
+#: reverse-DNS namespace.
+COMPANION_OWN_APP_PREFIXES: tuple[str, ...] = ("com.local-operator.computer.",)
 
-#: AX / UIA / AT-SPI2 roles representing password / secure entry controls.
-HARD_DENIED_ROLES: frozenset[str] = frozenset(
+#: AX / UIA / AT-SPI2 structural roles that identify a password / secure entry
+#: field. These are platform role identifiers (not English app or window
+#: names), kept because secure-field refusal and secure-value redaction stay
+#: in Python (§4.6).
+SECURE_FIELD_ROLES: frozenset[str] = frozenset(
     {
         "axsecuretextfield",
         "securetextfield",
@@ -205,59 +89,6 @@ HARD_DENIED_ROLES: frozenset[str] = frozenset(
         "password_text",
         "passwordbox",
     }
-)
-
-#: macOS System Settings / System Preferences bundle identifiers (lowercased).
-#:
-#: Ordinary System Settings panes (Appearance, Displays, Desktop & Dock, Sound,
-#: Wi-Fi, Bluetooth, Keyboard, Trackpad, Notifications, Wallpaper, Battery,
-#: Focus, General, Date & Time, Language & Region, etc.) are allowed through
-#: normal computer control. Only security/TCC/credential panes listed in
-#: :data:`SENSITIVE_SYSTEM_SETTINGS_PANES` remain hard-denied, and operators
-#: can still voluntarily block System Settings via the user block list.
-SYSTEM_SETTINGS_APP_IDS: frozenset[str] = frozenset(
-    {
-        "com.apple.systempreferences",
-        "com.apple.systemsettings",
-    }
-)
-
-#: Case-insensitive window/pane title substrings for security, TCC, and
-#: credential panes inside macOS System Settings that remain non-overridable.
-SENSITIVE_SYSTEM_SETTINGS_PANES: tuple[str, ...] = (
-    "privacy & security",
-    "privacy and security",
-    "security & privacy",
-    "security and privacy",
-    "accessibility",
-    "screen & system audio recording",
-    "screen and system audio recording",
-    "screen recording",
-    "input monitoring",
-    "full disk access",
-    "touch id & password",
-    "touch id and password",
-    "touch id",
-    "passwords",
-    "filevault",
-    "lock screen",
-    "login password",
-    "users & groups",
-    "users and groups",
-)
-
-#: Window titles indicating OS consent / credential sheets that must never be
-#: automated even when hosted inside another process.
-_HARD_DENIED_TITLE_RE = re.compile(
-    r"(?i)\b("
-    r"keychain\s+access|"
-    r"wants\s+to\s+use\s+your\s+confidential\s+information|"
-    r"would\s+like\s+to\s+(control\s+this\s+computer|"
-    r"record\s+this\s+computer|access\s+the\s+microphone)|"
-    r"user\s+account\s+control|"
-    r"authentication\s+required|"
-    r"enter\s+your\s+password\s+to\s+allow"
-    r")\b"
 )
 
 
@@ -304,7 +135,7 @@ def _app_id_match_forms(app_id: str) -> tuple[str, ...]:
     """Return the distinct spellings under which ``app_id`` is deny/block matched.
 
     The same application reaches policy under different names depending on who
-    reports it: ``1password.exe`` (Windows image name), ``1password`` (Linux
+    reports it: ``<name>.exe`` (Windows image name), ``<name>`` (Linux
     ``WM_CLASS``), or a full executable path. Comparing only the normalized
     string would let any of those spellings bypass an entry written in another,
     so every id is tested in up to three forms:
@@ -322,8 +153,8 @@ def _app_id_match_forms(app_id: str) -> tuple[str, ...]:
     """
     norm = normalize_app_id(app_id)
     # Ignore trailing separators (and whitespace between them) before taking the
-    # basename, as ``pathlib`` does, so ``keepassxc/`` cannot reduce to an empty
-    # basename and slip past the process-name entries. Plain index scans keep
+    # basename, as ``pathlib`` does, so ``slack/`` cannot reduce to an empty
+    # basename and slip past a stored block-list entry. Plain index scans keep
     # this linear on any input; callers do not all bound the length first.
     end = len(norm)
     while end and (norm[end - 1] in _APP_ID_PATH_SEPARATORS or norm[end - 1].isspace()):
@@ -338,12 +169,13 @@ def _app_id_match_forms(app_id: str) -> tuple[str, ...]:
     return tuple(forms)
 
 
-#: Every spelling of every exact hard-deny entry. Entries are expanded with the
-#: same forms as the ids tested against them so matching is symmetric: an entry
-#: written ``consent.exe`` also refuses an id reported as ``consent``, and the
-#: list cannot be bypassed by whichever spelling it happens not to carry.
-_HARD_DENIED_MATCH_IDS: frozenset[str] = frozenset(
-    form for entry in HARD_DENIED_APP_IDS for form in _app_id_match_forms(entry)
+#: Every spelling of every companion self-protection entry. Entries are
+#: expanded with the same forms as the ids tested against them so matching is
+#: symmetric: an entry written ``local-operator-computer.exe`` also refuses an
+#: id reported as ``local-operator-computer``, and the set cannot be bypassed
+#: by whichever spelling it happens not to carry.
+_COMPANION_OWN_MATCH_IDS: frozenset[str] = frozenset(
+    form for entry in COMPANION_OWN_APP_IDS for form in _app_id_match_forms(entry)
 )
 
 
@@ -416,16 +248,19 @@ _validate_app_id = validate_app_id
 
 
 def is_hard_denied_app(app_id: str) -> bool:
-    """Return True if ``app_id`` is on the non-overridable security deny-list.
+    """Return True if ``app_id`` is the companion's own controls (self-protection).
 
     Fails closed (returns ``True``) for non-strings, empty/oversized IDs, or
     identifiers containing control characters, NUL bytes, or invisible format
-    characters so malformed inputs can never bypass deny-list matching.
+    characters so malformed inputs can never bypass the check.
 
     The id is matched in every :func:`_app_id_match_forms` spelling, so
-    ``1Password.exe``, ``1password`` and
-    ``C:\\Program Files\\1Password\\1Password.exe`` are all refused by the same
-    entry.
+    ``local-operator-computer.exe``, ``local-operator-computer`` and a full
+    executable path are all refused by the same entry.
+
+    Credential apps, OS security agents and Settings panes are NOT matched
+    here: the native engine refuses those surfaces at the boundary, and Python
+    keeps no name-based deny list for them.
     """
     if (
         not isinstance(app_id, str)
@@ -439,13 +274,18 @@ def is_hard_denied_app(app_id: str) -> bool:
     # Test every spelling (normalized id, path basename, basename without
     # ``.exe``) so a process name or executable path cannot dodge an entry.
     return any(
-        form in _HARD_DENIED_MATCH_IDS or form.startswith(HARD_DENIED_APP_PREFIXES)
+        form in _COMPANION_OWN_MATCH_IDS or form.startswith(COMPANION_OWN_APP_PREFIXES)
         for form in forms
     )
 
 
 def is_hard_denied_node(node: Node | Mapping[str, Any] | None) -> bool:
-    """Return True if an AX/UIA/AT-SPI2 node represents a secure/password field."""
+    """Return True if an AX/UIA/AT-SPI2 node represents a secure/password field.
+
+    Secure values are redacted and secure fields refused (§4.6); ``redacted``
+    is the host's own secure-value marker and the roles are structural
+    platform identifiers.
+    """
     if node is None:
         return False
     if isinstance(node, Node):
@@ -456,35 +296,7 @@ def is_hard_denied_node(node: Node | Mapping[str, Any] | None) -> bool:
         redacted = bool(node.get("redacted", False))
     if redacted:
         return True
-    return role.strip().lower() in HARD_DENIED_ROLES
-
-
-def is_hard_denied_window_title(window_title: str | None) -> bool:
-    """Return True if a window title indicates an OS security/consent sheet."""
-    if not window_title:
-        return False
-    return _HARD_DENIED_TITLE_RE.search(window_title) is not None
-
-
-def is_sensitive_system_settings_pane(app_id: str, window_title: str | None) -> bool:
-    """Return True if ``app_id`` is System Settings showing a security/TCC/credential pane.
-
-    Ordinary panes (Desktop & Dock, Appearance, Displays, Sound, Wi-Fi,
-    Bluetooth, Keyboard, Trackpad, Notifications, Wallpaper, Battery, Focus,
-    General, Date & Time, Language & Region, etc.) return ``False`` so models
-    can automate them normally without task-specific overrides.
-    """
-    if not isinstance(app_id, str) or not window_title:
-        return False
-    if has_forbidden_app_id_chars(app_id) or len(app_id) > MAX_APP_ID_LENGTH:
-        return False
-    forms = _app_id_match_forms(app_id)
-    if not any(form in SYSTEM_SETTINGS_APP_IDS for form in forms):
-        return False
-    normalized_title = " ".join(window_title.strip().lower().split())
-    if not normalized_title:
-        return False
-    return any(pane in normalized_title for pane in SENSITIVE_SYSTEM_SETTINGS_PANES)
+    return role.strip().lower() in SECURE_FIELD_ROLES
 
 
 class PolicyFile(BaseModel):
@@ -576,7 +388,7 @@ class ComputerPolicyStore:
         """Read ``computer-use-policy.json`` fail-closed on corruption or symlinks.
 
         A missing policy file yields an empty v2 policy (blanket allow for all
-        non-hard-denied apps). Any symlink, non-regular file, unreadable file,
+        non-restricted apps). Any symlink, non-regular file, unreadable file,
         or unparseable/invalid JSON raises :class:`PolicyError` with
         ``ErrorCode.POLICY_DENIED`` so corruption can never silently drop a
         user-configured block list.
@@ -678,9 +490,10 @@ class ComputerPolicyStore:
         merged: set[str] = set()
         for item in (*policy.blocked_apps, *policy.denied_apps):
             norm = normalize_app_id(item)
-            # Filter out built-in hard-denied entries (e.g. from legacy v1
-            # denied_apps) so they cannot stay trapped in the user-removable
-            # block list; hard-denied apps remain unconditionally enforced.
+            # Filter out companion self-protection entries (e.g. from legacy
+            # v1 denied_apps) so they cannot stay trapped in the user-removable
+            # block list; the companion's own controls stay unconditionally
+            # refused.
             if norm and not is_hard_denied_app(norm):
                 merged.add(norm)
         return sorted(merged)
@@ -702,8 +515,8 @@ class ComputerPolicyStore:
         if is_hard_denied_app(norm):
             raise PolicyError(
                 ErrorCode.HARD_DENIED_SURFACE,
-                f"application {app_id!r} is already blocked by the non-overridable "
-                "security deny-list.",
+                f"application {app_id!r} is Local Operator Computer's own control "
+                "surface and cannot be added to the block list.",
             )
         current = self.list_blocked_apps()
         updated = sorted(set(current) | {norm})
@@ -714,7 +527,7 @@ class ComputerPolicyStore:
         """Remove ``app_id`` from the user-configured block list.
 
         Raises :class:`PolicyError` with ``ErrorCode.HARD_DENIED_SURFACE`` if
-        ``app_id`` is on the built-in non-overridable security deny-list.
+        ``app_id`` is the companion's own control surface.
         Returns ``True`` if an entry was removed, else ``False``.
         """
         _validate_operator_authority(authority)
@@ -722,8 +535,8 @@ class ComputerPolicyStore:
         if is_hard_denied_app(norm):
             raise PolicyError(
                 ErrorCode.HARD_DENIED_SURFACE,
-                f"application {app_id!r} is on the non-overridable security deny-list "
-                "and cannot be unblocked.",
+                f"application {app_id!r} is Local Operator Computer's own control "
+                "surface and cannot be unblocked.",
             )
         current = self.list_blocked_apps()
         if norm not in current:
@@ -749,15 +562,19 @@ class ComputerPolicyStore:
         1. Active Secure Input -> ``SECURE_INPUT_ACTIVE``
         2. Malformed target ``app_id`` (control/NUL/invisible chars, empty,
            oversized) -> ``POLICY_DENIED``
-        3. Built-in hard security deny-list app -> ``HARD_DENIED_SURFACE``
-        4. Protected OS security/consent window title -> ``HARD_DENIED_SURFACE``
-        5. Password / redacted AX node -> ``HARD_DENIED_SURFACE``
-        6. Corrupt or symlinked policy file -> ``POLICY_DENIED``
-        7. User-configured block list -> ``POLICY_DENIED`` (``blocked_by_user=True``)
-        8. Narrowing ``allowed_app_ids`` scope -> ``POLICY_DENIED``
-        9. Otherwise -> allowed (blanket access once OS permissions are granted)
+        3. Companion's own controls -> ``HARD_DENIED_SURFACE``
+        4. Password / redacted AX node -> ``HARD_DENIED_SURFACE``
+        5. Corrupt or symlinked policy file -> ``POLICY_DENIED``
+        6. User-configured block list -> ``POLICY_DENIED`` (``blocked_by_user=True``)
+        7. Narrowing ``allowed_app_ids`` scope -> ``POLICY_DENIED``
+        8. Otherwise -> allowed (blanket access once OS permissions are granted)
+
+        ``window_title`` is accepted for call-site compatibility and ignored:
+        titles are locale-dependent and never a policy input in Python. OS
+        consent/security surfaces and credential apps are refused by the native
+        engine, and Secure Input / secure fields by steps 1 and 4 above.
         """
-        del session_id, now
+        del session_id, now, window_title
         raw_app_id = target.app_id if isinstance(target, Target) else str(target)
         norm_app = normalize_app_id(raw_app_id)
 
@@ -787,27 +604,8 @@ class ComputerPolicyStore:
                 allowed=False,
                 code=ErrorCode.HARD_DENIED_SURFACE,
                 reason=(
-                    f"target application {raw_app_id!r} is on the non-overridable security "
-                    "deny-list and cannot be automated."
-                ),
-                app_id=norm_app,
-            )
-
-        if is_hard_denied_window_title(window_title):
-            return PolicyDecision(
-                allowed=False,
-                code=ErrorCode.HARD_DENIED_SURFACE,
-                reason="target window is a protected OS security or consent dialog.",
-                app_id=norm_app,
-            )
-
-        if is_sensitive_system_settings_pane(norm_app, window_title):
-            return PolicyDecision(
-                allowed=False,
-                code=ErrorCode.HARD_DENIED_SURFACE,
-                reason=(
-                    f"target System Settings pane {window_title!r} is a protected "
-                    "security, privacy, or credential surface and cannot be automated."
+                    f"target application {raw_app_id!r} is Local Operator Computer's own "
+                    "control surface and cannot be self-driven."
                 ),
                 app_id=norm_app,
             )
@@ -884,13 +682,11 @@ class ComputerPolicyStore:
 
 
 __all__ = [
-    "HARD_DENIED_APP_IDS",
-    "HARD_DENIED_APP_PREFIXES",
-    "HARD_DENIED_ROLES",
+    "COMPANION_OWN_APP_IDS",
+    "COMPANION_OWN_APP_PREFIXES",
     "MAX_APP_ID_LENGTH",
     "POLICY_FILENAME",
-    "SENSITIVE_SYSTEM_SETTINGS_PANES",
-    "SYSTEM_SETTINGS_APP_IDS",
+    "SECURE_FIELD_ROLES",
     "ComputerPolicyStore",
     "PolicyDecision",
     "PolicyError",
@@ -899,8 +695,6 @@ __all__ = [
     "VoicePolicyForbiddenError",
     "is_hard_denied_app",
     "is_hard_denied_node",
-    "is_hard_denied_window_title",
-    "is_sensitive_system_settings_pane",
     "normalize_app_id",
     "validate_app_id",
 ]

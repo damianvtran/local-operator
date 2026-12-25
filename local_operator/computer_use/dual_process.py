@@ -9,7 +9,8 @@ full ``Session``):
 * :class:`ReflexDecision`: strict ``extra="forbid"`` JSON model output from Lane 1.
 * :func:`evaluate_reflex_safety`: **code-enforced, non-overridable safety gate**
   blocking Secure Input, pending approval cards (V7/V13), active System-2
-  ownership, hard-denied/user-blocked apps (fail-closed on corrupt policy), and
+  ownership, the companion's own controls / user-blocked apps (fail-closed on
+  corrupt policy), and
   actions outside the computer tool's own action vocabulary. Policy is enforced
   identically to a normal tool call; Lane 1 may type, press keys, and click.
 * :class:`TurnActionLedger` & :class:`ReflexActionReceipt`: append-only receipt
@@ -54,7 +55,6 @@ from local_operator.computer_use.policy import (
     ComputerPolicyStore,
     PolicyError,
     is_hard_denied_app,
-    is_hard_denied_window_title,
     normalize_app_id,
     validate_app_id,
 )
@@ -549,8 +549,8 @@ async def evaluate_reflex_safety(
 
     Every real boundary runs in Python code — never trusted to the prompt:
     stale generations, pending approval cards (V7/V13), System-2 ownership,
-    unavailable companion, Secure Input, corrupt policy stores, hard-denied or
-    user-blocked frontmost/target apps, and sensitive OS security/TCC surfaces.
+    unavailable companion, Secure Input, corrupt policy stores, the companion's
+    own controls, and user-blocked frontmost/target apps.
 
     Lane 1 dispatches the full action vocabulary the computer tool allows
     (type, key, pointer clicks, drag, scroll, focus/open, worker_start, AX
@@ -1143,8 +1143,7 @@ class DesktopContextCache:
             if getattr(obs, "mode", None) == "screenshot":
                 self._warm_observation = None
                 return
-            obs_window_title = getattr(obs, "window_title", None)
-            if obs.secure_input or is_hard_denied_window_title(obs_window_title):
+            if obs.secure_input:
                 self._warm_observation = None
                 return
             obs_target = getattr(obs, "target", None)
@@ -1156,7 +1155,6 @@ class DesktopContextCache:
             post_decision = policy_store.evaluate_target(
                 obs_app_id,
                 is_secure_input=obs.secure_input,
-                window_title=obs_window_title,
             )
             if not post_decision.allowed:
                 self._warm_observation = None
@@ -1188,6 +1186,7 @@ class DesktopContextCache:
             if self._closed or self._status_secure_input:
                 return
             obs_clean = _strip_frame_b64(obs.model_dump(mode="json"))
+            obs_window_title = getattr(obs, "window_title", None)
             self._warm_observation = WarmObservationSnapshot(
                 observation_id=obs.observation_id,
                 frame_id=frame.frame_id,

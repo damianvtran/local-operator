@@ -362,8 +362,11 @@ async def test_worker_live_peering_mid_flight_steer_pause_resume_cancel_and_turn
             bl_data = r_bl_get.json()["result"]
             assert bl_data["blocked_apps"] == ["com.example.mail"]
             assert bl_data["count"] == 1
-            assert "com.1password.1password" in bl_data["hard_denied_apps"]
-            r_unblock_hard = http.delete("/v1/desktop/computer/blocklist/com.apple.SecurityAgent")
+            assert "com.local-operator.computer" in bl_data["hard_denied_apps"]
+            assert "com.1password.1password" not in bl_data["hard_denied_apps"]
+            r_unblock_hard = http.delete(
+                "/v1/desktop/computer/blocklist/com.local-operator.computer"
+            )
             assert r_unblock_hard.status_code == 403
             assert r_unblock_hard.json()["detail"]["code"] == "hard_denied_surface"
             r_unblock = http.delete("/v1/desktop/computer/blocklist/com.example.Mail")
@@ -1200,25 +1203,26 @@ async def test_worker_fast_bootstrap_preacquires_lease_cursor_and_attaches_spars
         assert any(cs.get("mode") == "thinking" for cs in mock_computer_host.cursor_states)
         assert mock_computer_host.active_lease is None
 
-        # Policy fail-closed check: hard-denied window title must NEVER pre-acquire or attach!
+        # Policy fail-closed check: the companion's own controls must NEVER pre-acquire
+        # or attach! (A Keychain-looking window title is not a Python policy input.)
         orig_dispatch = mock_computer_host._dispatch
 
-        def keychain_window_dispatch(path: str, env: dict[str, Any]):
+        def self_control_dispatch(path: str, env: dict[str, Any]):
             if path == "/apps" and (env.get("params") or {}).get("operation", "list") == "list":
                 return mock_computer_host._ok(
                     str(env.get("request_id", "req")),
                     {
                         "apps": [
                             {
-                                "app_id": "com.example.Notes",
-                                "name": "Notes",
+                                "app_id": "com.local-operator.computer",
+                                "name": "Local Operator Computer",
                                 "pid": 4242,
                                 "active": True,
                                 "windows": [
                                     {
-                                        "window_id": "w-sec",
-                                        "app_id": "com.example.Notes",
-                                        "title": "Keychain Access wants to sign",
+                                        "window_id": "w-self",
+                                        "app_id": "com.local-operator.computer",
+                                        "title": "Local Operator Computer",
                                         "bounds": {"x": 0, "y": 0, "width": 500, "height": 300},
                                         "focused": True,
                                         "onscreen": True,
@@ -1226,16 +1230,16 @@ async def test_worker_fast_bootstrap_preacquires_lease_cursor_and_attaches_spars
                                 ],
                             }
                         ],
-                        "focused_window_id": "w-sec",
+                        "focused_window_id": "w-self",
                     },
                 )
             return orig_dispatch(path, env)
 
-        mock_computer_host._dispatch = keychain_window_dispatch  # type: ignore[method-assign]
+        mock_computer_host._dispatch = self_control_dispatch  # type: ignore[method-assign]
         try:
             seen_turn1_images.clear()
             rec_sec = await controller.start(
-                goal="Inspect secure window",
+                goal="Inspect protected surface",
                 app_ids=["com.example.Notes"],
                 lease_mode="input",
                 max_steps=5,
@@ -1402,7 +1406,7 @@ async def test_worker_bootstrap_fails_closed_when_denied_app_frontmost_or_onscre
 
     orig_dispatch = mock_computer_host._dispatch
     apps_payload: list[dict[str, Any]] = []
-    focused_win = "w-1p"
+    focused_win = "w-self"
 
     def custom_dispatch(path: str, env: dict[str, Any]):
         if path == "/apps" and (env.get("params") or {}).get("operation", "list") == "list":
@@ -1414,19 +1418,20 @@ async def test_worker_bootstrap_fails_closed_when_denied_app_frontmost_or_onscre
 
     mock_computer_host._dispatch = custom_dispatch  # type: ignore[method-assign]
     try:
-        # Case A: 1Password frontmost with Notes in background -> zero lease, zero screenshot.
+        # Case A: companion's own controls frontmost with Notes in background -> zero lease,
+        # zero screenshot.
         apps_payload[:] = [
             {
-                "app_id": "com.1password.1password",
-                "name": "1Password",
+                "app_id": "com.local-operator.computer",
+                "name": "Local Operator Computer",
                 "pid": 1111,
                 "active": True,
                 "frontmost": True,
                 "windows": [
                     {
-                        "window_id": "w-1p",
-                        "app_id": "com.1password.1password",
-                        "title": "1Password",
+                        "window_id": "w-self",
+                        "app_id": "com.local-operator.computer",
+                        "title": "Local Operator Computer",
                         "bounds": {"x": 0, "y": 0, "width": 800, "height": 500},
                         "focused": True,
                         "onscreen": True,
@@ -1482,8 +1487,9 @@ async def test_worker_bootstrap_fails_closed_when_denied_app_frontmost_or_onscre
         assert seen_turn1_images == []
         assert not any(r["path"] in ("/lease", "/observe") for r in mock_computer_host.requests)
 
-        # Case B: Safari frontmost, but 1Password has an on-screen background window ->
-        # targetless desktop worker MUST NOT capture a full-display screenshot!
+        # Case B: Safari frontmost, but the companion's own controls have an on-screen
+        # background window -> targetless desktop worker MUST NOT capture a full-display
+        # screenshot!
         focused_win = "w-safari"
         apps_payload[:] = [
             {
@@ -1504,16 +1510,16 @@ async def test_worker_bootstrap_fails_closed_when_denied_app_frontmost_or_onscre
                 ],
             },
             {
-                "app_id": "com.1password.1password",
-                "name": "1Password",
+                "app_id": "com.local-operator.computer",
+                "name": "Local Operator Computer",
                 "pid": 1111,
                 "active": False,
                 "frontmost": False,
                 "windows": [
                     {
-                        "window_id": "w-1p",
-                        "app_id": "com.1password.1password",
-                        "title": "1Password",
+                        "window_id": "w-self",
+                        "app_id": "com.local-operator.computer",
+                        "title": "Local Operator Computer",
                         "bounds": {"x": 50, "y": 50, "width": 600, "height": 400},
                         "focused": False,
                         "onscreen": True,
@@ -1522,9 +1528,10 @@ async def test_worker_bootstrap_fails_closed_when_denied_app_frontmost_or_onscre
                 ],
             },
         ]
-        # Case B: Safari frontmost, but 1Password has an on-screen background window ->
-        # targetless desktop worker still pre-acquires a safe desktop lease on Safari
-        # for t=0 cursor visibility, while NEVER capturing any /observe or screenshot!
+        # Case B: Safari frontmost, but the companion's own controls have an on-screen
+        # background window -> targetless desktop worker still pre-acquires a safe
+        # desktop lease on Safari for t=0 cursor visibility, while NEVER capturing any
+        # /observe or screenshot!
         mock_computer_host.requests.clear()
         seen_turn1_images.clear()
         rec_bg_denied = await controller.start(
@@ -2299,15 +2306,16 @@ async def test_desktop_worker_user_steer_widens_app_ids_while_preserving_securit
         assert stale_list.details["code"] == "stale_observation"
         assert "Stale plan dropped" in stale_list.text
 
-        # Now apps(list) reveals Slack (still hiding 1Password & BlockedApp!),
-        # observe(Slack) succeeds, and apps(focus, Slack) auto-switches the desktop lease!
+        # Now apps(list) reveals Slack and 1Password (credential apps are the native
+        # engine's boundary, not a Python name list), still hiding user-blocked apps;
+        # observe(Slack) succeeds, and apps(focus, Slack) auto-switches the lease!
         after_list = await desk_tool.execute(
             "w-list-2", {"op": "apps", "operation": "list"}, None, None, ctx
         )
         assert after_list.is_error is False and after_list.details is not None
         listed_ids = [a["app_id"] for a in after_list.details["apps"]]
         assert "com.tinyspeck.slackmacgap" in listed_ids
-        assert "com.1password.1password" not in listed_ids
+        assert "com.1password.1password" in listed_ids
         assert "com.example.BlockedApp" not in listed_ids
 
         after_slack = await desk_tool.execute(
@@ -2330,8 +2338,8 @@ async def test_desktop_worker_user_steer_widens_app_ids_while_preserving_securit
         assert desk_rec.lease is not None
         assert desk_rec.lease.target.app_id == "com.tinyspeck.slackmacgap"
 
-        # Hard-denied and user-blocked apps STAY strictly denied!
-        for denied_aid in ("com.1password.1password", "com.example.BlockedApp"):
+        # Companion self-protection and user-blocked apps STAY strictly denied!
+        for denied_aid in ("com.local-operator.computer", "com.example.BlockedApp"):
             denied_res = await desk_tool.execute(
                 f"w-denied-{denied_aid}",
                 {"op": "observe", "app_id": denied_aid, "mode": "ax"},

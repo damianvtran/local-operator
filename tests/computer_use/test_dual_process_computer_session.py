@@ -890,17 +890,18 @@ async def test_slice5_reflex_safety_gate_refusals(isolated_env: Path) -> None:
     )
     assert v.allowed is False and "secure_input" in v.reason
 
-    # 2. Hard deny-list app (1Password) -> unconditional refusal!
-    dec_1p = ReflexDecision(
+    # 2. Companion self-protection app -> unconditional refusal! (Credential apps
+    # like 1Password are the native engine's boundary, not a Python name list.)
+    dec_self = ReflexDecision(
         intent_class="safe_immediate_action",
         action_kind="open_app",
         confidence=0.99,
         needs_system2=False,
-        target_app_id="com.1password.1password",
+        target_app_id="com.local-operator.computer",
     )
-    v_1p = await evaluate_reflex_safety(
-        dec_1p,
-        utterance="open 1password",
+    v_self = await evaluate_reflex_safety(
+        dec_self,
+        utterance="open local operator computer",
         snapshot=snap_ok,
         policy_store=policy,
         decision_generation=1,
@@ -908,7 +909,7 @@ async def test_slice5_reflex_safety_gate_refusals(isolated_env: Path) -> None:
         pending_card=False,
         system2_computer_active=False,
     )
-    assert v_1p.allowed is False and "hard_denied" in v_1p.reason
+    assert v_self.allowed is False and "hard_denied" in v_self.reason
 
     # 3. Ordinary click_ax buttons (including Send/Reply/Post/Delete) are allowed in
     #    policy-allowed apps; unsafe AX roles (e.g. AXSecureTextField) remain refused!
@@ -998,7 +999,9 @@ async def test_slice5_reflex_safety_gate_refusals(isolated_env: Path) -> None:
     )
     assert v_no_coords.allowed is False and v_no_coords.reason == "missing_action_coordinates"
 
-    # 4. Sensitive System Settings panes & OS consent titles remain strictly refused!
+    # 4. System Settings panes and OS consent-looking titles are NOT a Python
+    #    policy input (locale-dependent titles never decide policy; the native
+    #    engine refuses OS consent/security surfaces at the boundary).
     snap_tcc = FrontmostContextSnapshot(
         **{
             **snap_ok.__dict__,
@@ -1027,7 +1030,7 @@ async def test_slice5_reflex_safety_gate_refusals(isolated_env: Path) -> None:
         pending_card=False,
         system2_computer_active=False,
     )
-    assert v_tcc.allowed is False and "frontmost_app_blocked" in v_tcc.reason
+    assert v_tcc.allowed is True, v_tcc
 
     # 5. type_text / text_to_type / send / bash -> unconditional refusal!
     for bad_dec in (
@@ -1410,16 +1413,17 @@ async def test_wave1_b1_b2_m4_safety_vet_action_media_keys_and_exact_dedup(
     )
     assert v_offline.allowed is False and v_offline.reason == "companion_unavailable"
 
-    # B1b: Spoofed target_app_id="com.apple.Safari" while 1Password is frontmost fails closed!
+    # B1b: Spoofed target_app_id="com.apple.Safari" while the companion's own
+    # controls are frontmost fails closed!
     snap_1p = FrontmostContextSnapshot(
         captured_at_ms=int(time.time() * 1000),
         focus_epoch=2,
-        app_id="com.1password.1password",
-        app_name="1Password",
-        window_title="Vault",
+        app_id="com.local-operator.computer",
+        app_name="Local Operator Computer",
+        window_title="Local Operator Computer",
         secure_input=False,
         running_apps=(
-            ("com.1password.1password", "1Password"),
+            ("com.local-operator.computer", "Local Operator Computer"),
             ("com.apple.Safari", "Safari"),
         ),
         active_worker_id=None,
