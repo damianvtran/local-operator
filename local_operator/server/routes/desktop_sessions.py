@@ -10,6 +10,7 @@ import json
 import logging
 import pathlib
 import sqlite3
+import stat
 import sys
 import time
 from collections.abc import AsyncIterator, Awaitable, Mapping
@@ -217,6 +218,7 @@ if TYPE_CHECKING:
 
     # Type-only: the ``cast`` on each ``diff_bindings`` unpack names it as a string, so
     # this route module keeps its lazy ``tools.diff_archive`` import at runtime.
+    from local_operator.session.runtime.inbox import InboxLine
     from local_operator.tools.diff_archive import DiffBindingReadOptions
 
     class _AnswerSessionOptions(TypedDict, total=False):
@@ -2281,6 +2283,314 @@ def _owner_busy(error: BaseException) -> bool:
     return isinstance(error, RuntimeUnresponsiveError) or bool(getattr(error, "owner_alive", False))
 
 
+#: The image MIME types a desktop image attachment may carry into an inbox row.
+#: ONE set for both spool doors (the busy-owner queue and the cold first-prompt
+#: queue) so the two cannot disagree about which stored bytes are stageable.
+_INBOX_IMAGE_MIMES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
+
+
+def _stage_inbox_refs(
+    root: pathlib.Path, body: "Prompt"
+) -> tuple[tuple[dict[str, Any], ...], tuple[dict[str, Any], ...]] | None:
+    """Stage a prompt's images and files as store refs for an ``InboxLine``.
+
+    THE ONE STAGING IMPLEMENTATION for both desktop spool writers — the
+    busy-owner queue (:func:`_queue_or_refuse`) and the cold first-prompt queue
+    (:func:`_queue_cold_first_prompt`). The refs are exactly what the runtime's
+    boot/live drain hands to ``Session.prompt``, so a queued message carries the
+    same attachment bytes an admitted one would.
+
+    Returns ``None`` when an image cannot be staged: the digest is not in this
+    store, its stored MIME is not an allowed image type, or the store write
+    failed. Both callers treat that as "do not promise this message queued" —
+    a row without its picture would answer a different message than the user
+    sent. Files are references already stored by the upload route and travel
+    verbatim, as they do on the ordinary admission frame.
+    """
+    if not body.images and not body.files:
+        return (), ()
+    from local_operator.session.attachments import AttachmentStore
+
+    store = AttachmentStore(root / "attachments")
+    staged_images: list[dict[str, Any]] = []
+    for img in body.images:
+        if img.digest is not None:
+            if not store.has(img.digest):
+                return None
+            stored_mime = (store.mime_type_for(img.digest) or "").strip().lower()
+            if stored_mime not in _INBOX_IMAGE_MIMES:
+                return None
+            entry: dict[str, Any] = {
+                "digest": img.digest,
+                "mime_type": stored_mime,
+            }
+            size = img.bytes or store.size_for(img.digest)
+            if size is not None:
+                entry["bytes"] = size
+            if img.origin_path:
+                entry["origin_path"] = img.origin_path
+            staged_images.append(entry)
+        elif img.data_b64 is not None:
+            ref = store.put(img.data_b64, img.mime_type)
+            if ref is None:
+                return None
+            entry = {
+                "digest": ref.digest,
+                "mime_type": ref.mime_type,
+                "bytes": ref.bytes,
+            }
+            if img.origin_path:
+                entry["origin_path"] = img.origin_path
+            staged_images.append(entry)
+    staged_files = [f.model_dump() for f in body.files]
+    return tuple(staged_images), tuple(staged_files)
+
+
+def _prompt_inbox_line(
+    body: "Prompt",
+    *,
+    inline_ui: bool,
+    image_refs: tuple[dict[str, Any], ...] = (),
+    file_refs: tuple[dict[str, Any], ...] = (),
+) -> "InboxLine":
+    """Build the ONE ``InboxLine`` shape both desktop spool doors write."""
+    from local_operator.session.runtime.inbox import SOURCE_USER, InboxLine
+
+    return InboxLine(
+        text=body.text,
+        sender={"input_surface": "desktop"},
+        mode="steer" if body.mode == "steer" else "mailbox",
+        written_at=time.time(),
+        # ``wake`` + ``SOURCE_USER`` is what makes ``append_for_successor``
+        # record the turn as OWED, so if the owner dies before its live drain
+        # runs, the wake supervisor raises a successor whose boot drain runs it
+        # (``local_operator.wakes.spooled``). The live drain settles it.
+        wake=True,
+        source=SOURCE_USER,
+        command_id=body.request_id,
+        inline_ui=inline_ui,
+        image_refs=image_refs,
+        file_refs=file_refs,
+    )
+
+
+def _conversation_is_empty(directory: pathlib.Path) -> bool:
+    """Whether this session has no durable conversation content yet.
+
+    The cold-queue incident left zero-message directories with no
+    ``transcript.jsonl`` at all, and a zero-byte plain file is the same empty
+    conversation (``compression.transcript_state`` counts it present, hence the
+    explicit size check). Any compressed archive, any non-empty plain file and
+    an unreadable directory are NOT empty, so an existing conversation keeps
+    taking the blocking admission path.
+    """
+    try:
+        state = compression.transcript_state(directory)
+        if state == compression.TRANSCRIPT_ABSENT:
+            return True
+        if state != compression.TRANSCRIPT_PRESENT:
+            return False
+        if compression.archive_path(directory) is not None:
+            return False
+        info = compression.plain_path(directory).stat()
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and info.st_size == 0
+
+
+def _cold_queue_body_eligible(body: "Prompt") -> bool:
+    """Whether this prompt body is the narrow shape a cold inbox row can carry.
+
+    A steer and a pinned ``queue``/``both`` delivery describe work on a RUNNING
+    owner (the inbox row has no delivery field, and the boot drain deliberately
+    ignores ``mode``); a recording has no row field; an STT receipt claim has
+    its own binding protocol; and ``on_screen`` is the Computer directive the
+    row cannot carry. All of them keep today's blocking admission.
+
+    The row carries the same field set as the busy-owner spool, which has no
+    ``input_mode``/``input_path``. Only the ordinary typed (or unset) input
+    provenance is queued: a dictated/mixed prompt can trigger a voice summary
+    note in ``Session.prompt`` and must not lose its provenance on the boot
+    drain, so those keep blocking admission.
+    """
+    return (
+        body.mode == "prompt"
+        and not body.audio
+        and not body.stt_receipt_ids
+        and body.delivery not in ("queue", "both")
+        and not body.on_screen
+        and body.input_mode in (None, "typed")
+        and body.input_path is None
+    )
+
+
+async def _queue_cold_first_prompt(
+    request: Request,
+    session_id: str,
+    body: "Prompt",
+    bridge: DesktopSessionBridge,
+    *,
+    inline_ui: bool,
+) -> dict[str, Any] | None:
+    """Queue a NEW conversation's first prompt instead of awaiting its cold boot.
+
+    THE INCIDENT THIS EXISTS FOR (2026-12-25 ~13:44-13:46 ET). A new desktop
+    chat's first send held its HTTP request across the cold runtime boot
+    (``admit_prompt`` -> ``_ensure_bound``: 30 s engage plus foreground sync,
+    behind a 20 s client deadline). On a loaded host the boot outlasted the
+    client, which reported that it could not confirm the send; the retry no
+    longer carried the screenshot, and empty zero-message conversations were
+    left behind. Nothing was wrong with the conversation: a brand-new chat has
+    no transcript and no turn in flight, so the first prompt can be made
+    durable BEFORE the runtime exists and the runtime can boot off the request
+    path.
+
+    THE SAME QUEUE THE BUSY OWNER USES. A row written to ``inbox.jsonl`` by
+    ``append_for_successor`` is delivered by the runtime's BOOT drain
+    (``process.amain`` -> ``_drain_inbox_into``) before the control socket
+    listens, through the same admission the request would have had. ``wake=True``
+    + ``source=SOURCE_USER`` record the turn as OWED, so the wake supervisor can
+    raise a successor when the bridge-bound fire-and-forget ``warm()`` cannot
+    outlive the request or the daemon retires; the owner row also makes the
+    drain deliver the user's own words through the ordinary prompt path rather
+    than as a peer card. Images and files are staged as the same store refs the
+    busy queue writes, never dropped.
+
+    ONLY the narrow unambiguous shape takes this path: local non-peer bridge,
+    cold facade, an empty conversation (no transcript or a zero-byte plain
+    one, no archive), no live inbox owner and no live runtime record, an
+    ordinary prompt (no steer), no audio, no STT receipt claims, no pinned
+    ``queue``/``both`` delivery, no on-screen Computer directive, no
+    dictated/mixed input provenance (the row cannot carry those fields), and
+    not a stopped session. Anything else — and a staging or spool failure, so
+    a picture can never vanish behind a "queued" — returns ``None`` and the
+    caller runs today's blocking admission. A live inbox owner in particular
+    reaches the existing busy path unchanged.
+
+    RETRY SEMANTICS. The caller invokes this inside
+    ``receipts(request).run_prompt(...)``, so the queued receipt is journalled
+    under the request id and a retry replays it without reaching here; the row
+    carries the id as ``command_id`` for the owner's durable dedupe if a crash
+    lands between the append and the receipt commit.
+
+    Returns the ``queued`` receipt (the busy path's shape, with
+    ``SPOOL_RECEIPT_PROMPT``'s honest "the next runtime will run it" detail) or
+    ``None`` when the request must take the ordinary blocking path.
+    """
+    if not _cold_queue_body_eligible(body):
+        return None
+    remote = getattr(bridge, "remote", None)
+    if remote is None or getattr(bridge, "remote_row", None) is not None:
+        return None
+    # ``is_cold`` is "no synchronized runtime attached", which is ALSO true for
+    # a connected facade mid-resync and for a recovering/released one. Neither
+    # is a conversation with no runtime yet: both keep the ordinary path.
+    if getattr(remote, "owner_reachable", False) or getattr(remote, "recovering", False):
+        return None
+    # Default ``False``: an object that never states "I am cold" is not evidence
+    # of a cold start (a stub/older remote keeps the ordinary path).
+    if not getattr(remote, "is_cold", False) or not getattr(remote, "can_ever_bind", True):
+        return None
+
+    root = store_root(request)
+    directory = root / "sessions" / session_id
+    if not await asyncio.to_thread(_conversation_is_empty, directory):
+        return None
+
+    from local_operator.mobile.attach_client import find_runtime_record
+    from local_operator.session.runtime.inbox import (
+        SPOOL_RECEIPT_PROMPT,
+        append_for_successor,
+        live_inbox_owner,
+    )
+    from local_operator.wakes.spooled import await_spool_write
+
+    # A live owner means this is not a cold start: the ordinary admission (or
+    # its busy-owner queue) owns the request. ``live_inbox_owner`` covers a
+    # wedged live-inbox owner ``find_runtime_record`` (live only) would miss;
+    # the latter covers a live owner with no live-inbox capability, whose
+    # existing runtime the boot drain would never reach.
+    if await asyncio.to_thread(live_inbox_owner, root, session_id) is not None:
+        return None
+    record, owner_pid = await asyncio.to_thread(find_runtime_record, root, session_id)
+    if record is not None or owner_pid is not None:
+        return None
+    try:
+        if await remote.session_was_stopped():
+            return None
+    except Exception:  # noqa: BLE001 — an unreadable stop fact is not permission to queue
+        return None
+    if not getattr(remote, "is_cold", False):
+        # A warm landed while the lookups above ran: this is an ordinary
+        # admission to a live runtime now, not a cold start.
+        return None
+
+    staged = await asyncio.to_thread(_stage_inbox_refs, root, body)
+    if staged is None:
+        # A missing/invalid image or an unwritable store is the ordinary
+        # admission's refusal to make. Queueing the text alone would answer a
+        # different message; never drop the attachment.
+        return None
+    if not getattr(remote, "is_cold", False):
+        # Staging awaits a worker thread; a concurrent warm can land inside it.
+        return None
+    image_refs, file_refs = staged
+    line = _prompt_inbox_line(body, inline_ui=inline_ui, image_refs=image_refs, file_refs=file_refs)
+    try:
+        written = await await_spool_write(
+            append_for_successor,
+            root,
+            directory,
+            line,
+            # The supervisor's raise is the fallback for exactly the case the
+            # bridge-bound warm cannot cover (this route is the bridge's last
+            # holder, or the daemon latches): the obligation record is what
+            # makes ``wake=True`` a promise rather than a comment. The cwd
+            # rides the record so that fallback spawns in the conversation's
+            # own directory.
+            cwd=str(getattr(remote, "cwd", "") or getattr(bridge, "cwd", "") or ""),
+            raise_reader=True,
+        )
+    except Exception:  # noqa: BLE001 — an unwritable spool falls back, never a crash
+        logger.warning(
+            "could not queue the first prompt for cold session %s", session_id, exc_info=True
+        )
+        written = False
+    if not written:
+        return None
+
+    # Start the runtime off the request path: ``warm()`` schedules the engage
+    # and returns "warming" without awaiting it (fire-and-forget), and the boot
+    # drain reads the row written above. A bridge-holding event subscription
+    # keeps that task alive; the ``wake=True`` obligation covers the case where
+    # nothing does.
+    if getattr(remote, "is_cold", False):
+        try:
+            await bridge.warm()
+        except Exception:  # noqa: BLE001 — the row + obligation are already durable
+            # Most importantly DaemonRetiring: the daemon latched after the door
+            # let this request in. The message IS queued, so the honest receipt
+            # is still "queued for the next runtime" — the successor daemon's
+            # wake supervisor raises the runtime from the obligation.
+            logger.info(
+                "desktop message %s queued for cold session %s; warm not started",
+                body.request_id,
+                session_id,
+                exc_info=True,
+            )
+    logger.info(
+        "desktop message %s queued for cold-empty session %s",
+        body.request_id,
+        session_id,
+    )
+    return {
+        "status": "queued",
+        "command_id": body.request_id,
+        "duplicate": False,
+        "detail": SPOOL_RECEIPT_PROMPT,
+    }
+
+
 async def _queue_or_refuse(
     request: Request, session_id: str, body: "Prompt", error: BaseException
 ) -> dict[str, Any]:
@@ -2333,9 +2643,7 @@ async def _queue_or_refuse(
         # Audio stays unspooled (see attached.py contract).
         raise error
     from local_operator.session.runtime.inbox import (
-        SOURCE_USER,
         SPOOL_RECEIPT_LIVE,
-        InboxLine,
         append_for_successor,
         live_inbox_owner,
     )
@@ -2352,64 +2660,12 @@ async def _queue_or_refuse(
         owner_caps = getattr(owner, "capabilities", ()) or ()
         if INBOX_IMAGE_REFS_CAPABILITY not in owner_caps:
             raise error
-
-        def _stage_refs() -> tuple[tuple[dict[str, Any], ...], tuple[dict[str, Any], ...]] | None:
-            from local_operator.session.attachments import AttachmentStore
-
-            allowed_image_mimes = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
-            store = AttachmentStore(root / "attachments")
-            staged_images: list[dict[str, Any]] = []
-            for img in body.images:
-                if img.digest is not None:
-                    if not store.has(img.digest):
-                        return None
-                    stored_mime = (store.mime_type_for(img.digest) or "").strip().lower()
-                    if stored_mime not in allowed_image_mimes:
-                        return None
-                    entry: dict[str, Any] = {
-                        "digest": img.digest,
-                        "mime_type": stored_mime,
-                    }
-                    size = img.bytes or store.size_for(img.digest)
-                    if size is not None:
-                        entry["bytes"] = size
-                    if img.origin_path:
-                        entry["origin_path"] = img.origin_path
-                    staged_images.append(entry)
-                elif img.data_b64 is not None:
-                    ref = store.put(img.data_b64, img.mime_type)
-                    if ref is None:
-                        return None
-                    entry = {
-                        "digest": ref.digest,
-                        "mime_type": ref.mime_type,
-                        "bytes": ref.bytes,
-                    }
-                    if img.origin_path:
-                        entry["origin_path"] = img.origin_path
-                    staged_images.append(entry)
-            staged_files = [f.model_dump() for f in body.files]
-            return tuple(staged_images), tuple(staged_files)
-
-        staged = await asyncio.to_thread(_stage_refs)
+        staged = await asyncio.to_thread(_stage_inbox_refs, root, body)
         if staged is None:
             raise error
         image_refs, file_refs = staged
-    line = InboxLine(
-        text=body.text,
-        sender={"input_surface": "desktop"},
-        mode="steer" if body.mode == "steer" else "mailbox",
-        written_at=time.time(),
-        # ``wake`` + ``SOURCE_USER`` is what makes ``append_for_successor``
-        # record the turn as OWED, so if the owner dies before its live drain
-        # runs, the wake supervisor raises a successor whose boot drain runs it
-        # (``local_operator.wakes.spooled``). The live drain settles it.
-        wake=True,
-        source=SOURCE_USER,
-        command_id=body.request_id,
-        inline_ui=body.inline_ui,
-        image_refs=image_refs,
-        file_refs=file_refs,
+    line = _prompt_inbox_line(
+        body, inline_ui=body.inline_ui, image_refs=image_refs, file_refs=file_refs
     )
     try:
         written = await await_spool_write(
@@ -5657,6 +5913,31 @@ async def prompt(session_id: str, body: Prompt, request: Request):
                     async def admit(inline_ui: bool):
                         nonlocal admitted
                         assert bridge.remote is not None
+                        # A BRAND-NEW EMPTY LOCAL CHAT'S FIRST PROMPT IS MADE
+                        # DURABLE HERE, NOT HELD ACROSS THE COLD BOOT. The
+                        # blocking admit below awaits the full engage/sync
+                        # envelope; on a loaded host that outlasts the client's
+                        # deadline and loses the message (and its screenshot).
+                        # This narrow path writes the same inbox row the busy
+                        # path writes, warms in the background and answers
+                        # "queued" immediately. Anything not exactly this shape
+                        # — and any staging/spool failure — returns None and
+                        # falls through to today's admission unchanged.
+                        cold_queued = await _queue_cold_first_prompt(
+                            request,
+                            session_id,
+                            body,
+                            bridge,
+                            inline_ui=inline_ui,
+                        )
+                        if cold_queued is not None:
+                            # A durable row + owed turn is the owner's from here,
+                            # exactly like an admitted/queued busy message: do
+                            # not publish ``admission.failed`` for it.
+                            admitted = True
+                            if isinstance(admission_outcome, dict):
+                                admission_outcome["admitted"] = True
+                            return cold_queued
                         # A PEER'S CONVERSATION KEEPS ITS PICTURES VISIBLE HERE: the
                         # owner externalises the payload into ITS store, so the row
                         # carries a digest this device could not resolve (§§2.2).
