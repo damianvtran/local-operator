@@ -166,6 +166,23 @@ def test_written_html_and_charts_are_never_denied(queued: str) -> None:
     assert "Never deny a visual you can produce" in queued
 
 
+def test_user_visible_work_shows_its_images(queued: str) -> None:
+    """Sessions finished with prose after building UI: the visual work must be
+    read into the session as it lands, a child's image read by path, attached
+    when closing a milestone, and named in the final reply."""
+    assert "Show the visual work" in queued
+    assert "`read` the screenshot, chart or frame in this session as it lands" in queued
+    assert (
+        "a subagent's image reaches you only when you `read` its file (`hub peek` names the path)"
+        in queued
+    )
+    assert "Attach the visual when closing the project milestone" in queued
+    assert "name key image paths in the final reply so they surface under it" in queued
+    # Only the desktop-deliverables arm carries it.
+    without_desktop = _flat({**_FULL, "has_workspace": False, "has_ask": False})
+    assert "Show the visual work" not in without_desktop
+
+
 def test_peer_messaging_never_shells_out(queued: str) -> None:
     assert "never shell out to `lop send`, cmux, or another multiplexer" in queued
 
