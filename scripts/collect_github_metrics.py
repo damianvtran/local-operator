@@ -3,19 +3,22 @@
 
 WHY THIS EXISTS
 ---------------
-GitHub's Traffic API only exposes a rolling 14-day window and requires push
-credentials, while ``agent-server`` needs long-lived views/clones history and
-current star counts without holding a personal token. This script runs inside
-GitHub Actions under the workflow's ephemeral ``GITHUB_TOKEN``, merges each
-14-day fetch into an accumulated history (capped at ``MAX_HISTORY_DAYS``), and
-publishes ``github-metrics.json`` to the orphan ``metrics-data`` branch for
-public ``raw.githubusercontent.com`` reads.
+GitHub's Traffic API only exposes a rolling 14-day window and requires
+``Administration: read`` — a scope Actions' installation ``GITHUB_TOKEN``
+cannot hold — while ``agent-server`` needs long-lived views/clones history and
+current star counts from public ``raw.githubusercontent.com`` without tokens.
+Traffic reads therefore use ``METRICS_TRAFFIC_TOKEN`` (falling back to
+``GITHUB_TOKEN``) and merge into a rolling ``MAX_HISTORY_DAYS`` history, while
+star counts use ``GITHUB_TOKEN``. On HTTP 403 from Traffic (without
+``--require-traffic``), prior traffic/referrer series are preserved so stars
+still update and stored history is never wiped by an unauthorized token.
 
 Stdlib only so it runs on a bare ``ubuntu-latest`` ``python3`` with no install.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import sys
@@ -178,11 +181,22 @@ def build_snapshot(
     }
 
 
+class GitHubHTTPError(RuntimeError):
+    """HTTP failure from the GitHub API carrying status and path, never secrets."""
+
+    def __init__(self, status: int, path: str) -> None:
+        self.status = status
+        self.path = path
+        super().__init__(f"GitHub API request failed with HTTP {status} for {path}")
+
+
 def fetch_json(url: str, token: str | None = None) -> Any:
     """GET JSON from GitHub with bounded retries and secret-safe errors.
 
-    Only the HTTP status code and URL path are reported on failure — never the
-    token, Authorization header, or request object repr.
+    Raises ``GitHubHTTPError`` (a ``RuntimeError`` subclass) on HTTP status
+    errors so callers can branch on ``status`` (e.g. 403 vs 401) without parsing
+    strings. Only status code and URL path are reported — never the token,
+    Authorization header, response body, or request object repr.
     """
     headers = {
         "Accept": "application/vnd.github+json",
@@ -208,7 +222,7 @@ def fetch_json(url: str, token: str | None = None) -> Any:
             if (status == 429 or 500 <= status < 600) and attempt < len(RETRY_BACKOFF_S):
                 time.sleep(RETRY_BACKOFF_S[attempt])
                 continue
-            raise RuntimeError(f"GitHub API request failed with HTTP {status} for {path}") from None
+            raise GitHubHTTPError(status, path) from None
         except (urllib.error.URLError, TimeoutError) as exc:
             # URLError covers connection resets; never include exc.reason verbatim in
             # case a custom handler embedded request metadata in it.
@@ -233,27 +247,78 @@ def _load_existing(path: str | None) -> dict[str, Any]:
     return data if isinstance(data, dict) else fallback
 
 
-def main() -> int:
-    token = os.environ.get("GITHUB_TOKEN", "").strip()
-    if not token:
+def _fetch_traffic(
+    traffic_token: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[Any]]:
+    views_payload = fetch_json(f"{API_BASE}/repos/{CORE_REPO}/traffic/views", token=traffic_token)
+    clones_payload = fetch_json(f"{API_BASE}/repos/{CORE_REPO}/traffic/clones", token=traffic_token)
+    referrers_payload = fetch_json(
+        f"{API_BASE}/repos/{CORE_REPO}/traffic/popular/referrers", token=traffic_token
+    )
+    if not isinstance(referrers_payload, list):
+        raise RuntimeError("GitHub referrers response was not a JSON array")
+    return (
+        normalize_traffic_days(views_payload, "views"),
+        normalize_traffic_days(clones_payload, "clones"),
+        referrers_payload,
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Collect GitHub traffic and stars into a JSON snapshot."
+    )
+    parser.add_argument(
+        "--require-traffic",
+        action="store_true",
+        help="Exit non-zero without writing a snapshot if Traffic API returns HTTP 403.",
+    )
+    args = parser.parse_args(argv)
+
+    github_token = os.environ.get("GITHUB_TOKEN", "").strip()
+    if not github_token:
         print(
-            "Error: GITHUB_TOKEN environment variable is required for GitHub Traffic API.",
+            "Error: GITHUB_TOKEN environment variable is required for repository metadata.",
             file=sys.stderr,
         )
         return 2
+    traffic_token = os.environ.get("METRICS_TRAFFIC_TOKEN", "").strip() or github_token
 
     output_path = os.environ.get("GITHUB_TRAFFIC_OUTPUT") or "github-metrics.json"
     existing = _load_existing(os.environ.get("METRICS_EXISTING_PATH"))
 
-    views_payload = fetch_json(f"{API_BASE}/repos/{CORE_REPO}/traffic/views", token=token)
-    clones_payload = fetch_json(f"{API_BASE}/repos/{CORE_REPO}/traffic/clones", token=token)
-    referrers_payload = fetch_json(
-        f"{API_BASE}/repos/{CORE_REPO}/traffic/popular/referrers", token=token
-    )
+    traffic_forbidden = False
+    try:
+        traffic_views, traffic_clones, referrers = _fetch_traffic(traffic_token)
+    except GitHubHTTPError as exc:
+        # 401 (bad/revoked token) and other statuses stay fatal. Only 403 means
+        # the token type lacks Administration: read on Traffic endpoints.
+        if exc.status != 403:
+            print(
+                f"Error: Traffic API request failed with HTTP {exc.status} for {exc.path}.",
+                file=sys.stderr,
+            )
+            return 1
+        if args.require_traffic:
+            print(
+                "Error: GitHub Traffic API returned HTTP 403 (token lacks Administration: read) "
+                f"for {exc.path} and --require-traffic is set; snapshot not written.",
+                file=sys.stderr,
+            )
+            return 3
+        print(
+            "::warning::GitHub Traffic API returned HTTP 403: GITHUB_TOKEN / "
+            "METRICS_TRAFFIC_TOKEN (Actions installation token) lacks Traffic API "
+            "Administration: read; preserving prior traffic_views, traffic_clones and "
+            "referrers series and refreshing stars only.",
+            file=sys.stderr,
+        )
+        traffic_forbidden = True
+        traffic_views, traffic_clones, referrers = [], [], []
 
     stars_by_repo: dict[str, int] = {}
     for repo in STAR_REPOS:
-        repo_info = fetch_json(f"{API_BASE}/repos/{repo}", token=token)
+        repo_info = fetch_json(f"{API_BASE}/repos/{repo}", token=github_token)
         if not isinstance(repo_info, dict):
             raise RuntimeError(f"Repository metadata response for {repo} was not an object")
         stars_by_repo[repo] = _non_negative_int(
@@ -263,12 +328,19 @@ def main() -> int:
     now_iso = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
     snapshot = build_snapshot(
         existing=existing,
-        traffic_views=normalize_traffic_days(views_payload, "views"),
-        traffic_clones=normalize_traffic_days(clones_payload, "clones"),
-        referrers=referrers_payload if isinstance(referrers_payload, list) else [],
+        traffic_views=traffic_views,
+        traffic_clones=traffic_clones,
+        referrers=referrers,
         stars_by_repo=stars_by_repo,
         now_iso=now_iso,
     )
+    if traffic_forbidden:
+        # Preserve prior traffic/referrer payloads verbatim (never rebuild them
+        # from the empty [] placeholders above, which would wipe stored history).
+        for key in ("traffic_views", "traffic_clones", "referrers"):
+            prior_value = existing.get(key)
+            if prior_value is not None and isinstance(prior_value, list):
+                snapshot[key] = prior_value
 
     # Atomic replace in the destination directory avoids readers ever seeing a
     # half-written JSON file (and keeps os.replace on the same filesystem).
