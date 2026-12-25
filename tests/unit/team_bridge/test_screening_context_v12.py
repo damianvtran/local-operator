@@ -1094,16 +1094,15 @@ def test_v12_connector_owner_label_round_trip(rig) -> None:  # noqa: F811
     env, err = screening.validate_envelope(owner, item)
     assert err is None and env is not None
     assert env.prompt_sender_owner == "Sana Corp"
-    assert (
-        env.envelope_digest
-        == screening.validate_envelope(
-            owner,
-            {
-                **item,
-                "sender": {k: v for k, v in item["sender"].items() if k != "owner_label"},
-            },
-        )[0].envelope_digest
-    )  # type: ignore[union-attr]
+    env_no_owner, err_no_owner = screening.validate_envelope(
+        owner,
+        {
+            **item,
+            "sender": {k: v for k, v in item["sender"].items() if k != "owner_label"},
+        },
+    )
+    assert err_no_owner is None and env_no_owner is not None
+    assert env.envelope_digest == env_no_owner.envelope_digest
 
 
 def test_v12_sender_name_and_owner_label_control_chars_are_stripped(
