@@ -12,6 +12,7 @@ from local_operator.hub_sync.skill_adoption import (
     AdoptionError,
     build_proposal,
     durable_snapshot,
+    local_projection,
     read_tree,
 )
 from local_operator.hub_sync.skill_storage import ManagedSkillStorage
@@ -61,6 +62,132 @@ def test_keep_raw_no_content_write_and_binary_survives_update(tmp_path):
     )
     assert (tree.root / "assets/local.bin").read_bytes() == b"\x00\xfforiginal"
     assert storage.snapshot(identity.local_id).document == changed
+
+
+def test_projected_link_ignores_runtime_bytecode_caches(tmp_path):
+    """Running a script in an adopted (projected) link must not trip local-concurrent-edit."""
+    import py_compile
+
+    from local_operator.hub_sync import check as chk
+    from local_operator.hub_sync.adapters import SkillAdapter
+
+    identity, document, baseline, storage, tree, snapshot = _setup(tmp_path)
+    transaction = storage.adopt(
+        identity,
+        document.name,
+        None,
+        baseline,
+        expected_tree_hash=tree.tree_hash,
+        snapshot=snapshot,
+        carried_paths=("assets/local.bin",),
+    )
+    assert transaction.phase == "complete"
+    assert storage._projection(document.name) is not None
+
+    # Real bytecode compilation writes scripts/__pycache__/*.pyc at runtime.
+    folder = storage.path(document.name)
+    script = folder / "scripts" / "inert.py"
+    py_compile.compile(str(script), doraise=True)
+    pyc_files = list((folder / "scripts" / "__pycache__").glob("*.pyc"))
+    assert pyc_files and b"\x00" in pyc_files[0].read_bytes()
+    (folder / "scripts" / "legacy.pyc").write_bytes(b"\x00\xff\xfe")
+    (folder / "assets" / "legacy.pyo").write_bytes(b"\x00\xff")
+    (folder / "__pycache__").mkdir()
+    (folder / "__pycache__" / "top.cpython-312.pyc").write_bytes(b"\x00\xff")
+
+    snap = storage.snapshot(identity.local_id)
+    assert snap.document == document
+    assert snap.fingerprint == document.fingerprint
+    adapter_snap = SkillAdapter().snapshot(storage.config_dir, identity.local_id)
+    assert adapter_snap.fingerprint == document.fingerprint
+    # Raw CAS tree reads stay byte-exact: only the document projection skips caches.
+    raw_paths = {entry.path for entry in read_tree(folder).entries}
+    assert "scripts/legacy.pyc" in raw_paths
+
+    def _fetch(_client, _hub_id, **_kw):
+        return document.to_json()
+
+    checks = chk.check_hub_skills(
+        config_dir=storage.config_dir,
+        client_for_tenant=lambda _t: object(),
+        fetch=_fetch,
+    )
+    assert len(checks) == 1
+    assert checks[0].verdict == "up-to-date"
+    assert checks[0].reason == ""
+    assert checks[0].local_fp == document.fingerprint
+
+    # A Hub pull/update on the projected link stages and commits cleanly with caches present.
+    changed = document.with_description("Updated description")
+    changed_baseline = replace(baseline, fields=changed.to_json(), fingerprint=changed.fingerprint)
+    storage.apply(
+        identity,
+        document.name,
+        changed,
+        changed_baseline,
+        expected_fingerprint=document.fingerprint,
+    )
+    assert (folder / "assets/local.bin").read_bytes() == b"\x00\xfforiginal"
+    after = storage.snapshot(identity.local_id)
+    assert after.document == changed
+    assert after.fingerprint == changed.fingerprint
+
+
+@pytest.mark.parametrize(
+    "relative",
+    [
+        "scripts/unrecorded_notes.txt",
+        "agents/openai.yaml",
+        "assets/unrecorded.bin",
+    ],
+)
+def test_projected_link_still_refuses_unrecorded_non_cache_assets(tmp_path, relative):
+    """Only bytecode caches are exempt: unrecorded non-cache assets still refuse strictly."""
+    from local_operator.hub_sync import check as chk
+
+    identity, document, baseline, storage, tree, snapshot = _setup(tmp_path)
+    storage.adopt(
+        identity,
+        document.name,
+        None,
+        baseline,
+        expected_tree_hash=tree.tree_hash,
+        snapshot=snapshot,
+        carried_paths=("assets/local.bin",),
+    )
+    folder = storage.path(document.name)
+    cache = folder / "scripts" / "__pycache__" / "inert.cpython-312.pyc"
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_bytes(b"\x00\xffcache")
+    assert storage.snapshot(identity.local_id).document == document
+
+    target = folder / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # Binary bytes for an allowed path prove the non-UTF8 asset refusal; a valid
+    # UTF-8 YAML under agents/ proves disallowed non-cache paths still refuse.
+    target.write_bytes(b"interface: {}\n" if relative.endswith(".yaml") else b"\x00\xffunrecorded")
+
+    with pytest.raises(AdoptionError) as refusal:
+        storage.snapshot(identity.local_id)
+    assert refusal.value.code == "skill-validation"
+
+    projection = storage._projection(document.name)
+    assert projection is not None
+    with pytest.raises(AdoptionError) as direct_refusal:
+        local_projection(read_tree(folder), carried_paths=projection["carried_paths"])
+    assert direct_refusal.value.code == "skill-validation"
+
+    def _fetch(_client, _hub_id, **_kw):
+        return document.to_json()
+
+    checks = chk.check_hub_skills(
+        config_dir=storage.config_dir,
+        client_for_tenant=lambda _t: object(),
+        fetch=_fetch,
+    )
+    assert len(checks) == 1
+    assert checks[0].verdict == "unavailable"
+    assert checks[0].reason == "local-concurrent-edit"
 
 
 def test_raw_tree_cas_includes_asset_and_chmod(tmp_path):
