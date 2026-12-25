@@ -48,6 +48,16 @@ MODEL = ModelSpec(provider="test", model_id="test-model", context_window=200_000
 BOUND = 2048
 
 
+@pytest.fixture(autouse=True)
+def _clear_replay_bound_memo():
+    """The within-bound memo is process-global; isolate every test in this file."""
+    from local_operator.harness import replay_bound as module
+
+    module._clear_unchanged_cache()
+    yield
+    module._clear_unchanged_cache()
+
+
 def lines(count: int, prefix: str = "output line") -> str:
     """``count`` newline-terminated lines — the shape real tool output has."""
     return "".join(f"{prefix} {index}: value-{index}\n" for index in range(count))
