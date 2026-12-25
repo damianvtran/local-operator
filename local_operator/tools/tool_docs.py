@@ -1739,11 +1739,11 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             '- wait/wait_until: {"kind":"wait","duration_ms":250} | '
             '{"kind":"wait_until","until":"ax_change"|"window_title"|"element_present"'
             '|"visual_change"|"motion_stop"}\n'
-            "Rules: Never bypass browser denials. Foreground auto-acquires input lease; "
-            "cursor_scope='desktop' crosses apps; return_screenshot=True returns updated frame "
-            "(deduped). hover/mouse_down/mouse_up default settle='none'. "
-            "Background needs background_ax (AX press/set_value & waits). Sensitive System "
-            "Settings panes, credential prompts, password vaults and secure fields denied; "
+            "Rules: Never bypass browser denials. Foreground auto-acquires lease; "
+            "cursor_scope='desktop' crosses apps; return_screenshot=True returns updated frame. "
+            "hover/mouse_down/mouse_up default settle='none'. "
+            "Background needs background_ax (AX press/set_value & waits). Sensitive "
+            "Settings panes, credential prompts, vaults and secure fields denied; "
             "`app_ids` narrows."
         ),
     ),

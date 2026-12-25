@@ -683,7 +683,11 @@ MEASURED_TOKENS: dict[str, int] = {
     # RE-MEASURED 2026-12-22 via this ledger (worker_status wait_s + sparse-AX
     # auto-screenshot + prose trim): 2130 -> 2101 (-29 deferred tokens; 7,901 chars,
     # comfortably under the 8,192-char soft cap; no other tool moved).
-    "computer": 2157,
+    # RE-MEASURED 2026-12-25 via this ledger (pointer-context feature pushed the
+    # rendered doc to 8,341 chars, over the soft cap): trimmed the purpose line,
+    # the pointer_history_s description and the computer notes back to 8,171
+    # chars; 2157 -> 2161 deferred tokens; no other tool moved.
+    "computer": 2161,
     "console": 1228,
     # The ordered-hunks and anchor-line descriptions were shortened without
     # changing their contract; this is the measured tool://edit cost (347 -> 326).
