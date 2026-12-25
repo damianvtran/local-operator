@@ -5133,7 +5133,9 @@ def _audio_refusal_for_model(model: ModelSpec, mime: str) -> str | None:
     return audio_format_refusal(model, mime)
 
 
-def _without_uncarryable_audio(messages: list[Message], model: ModelSpec) -> list[Message]:
+def _without_uncarryable_audio(
+    messages: list[Message], model: ModelSpec, *, has_candidate: bool | None = None
+) -> list[Message]:
     """Every message with its audio blocks replaced by a one-line notice when
     the ACTIVE model cannot be sent them.
 
@@ -5159,9 +5161,11 @@ def _without_uncarryable_audio(messages: list[Message], model: ModelSpec) -> lis
     session replayed with a hundred recordings should not carry a hundred
     identical apology lines.
     """
-    if not any(
-        isinstance(block, AudioContent) for message in messages for block in message.content
-    ):
+    if has_candidate is None:
+        has_candidate = any(
+            isinstance(block, AudioContent) for message in messages for block in message.content
+        )
+    if not has_candidate:
         # The overwhelmingly common case (no recordings at all) pays one scan
         # and no repair copies.
         return messages
@@ -9247,6 +9251,35 @@ class Session:
             raise ValueError("required image evidence is missing or corrupt")
         if missing_media:
             self._announce_missing_media_once(missing_media)
+        # ONE CANDIDATE CENSUS for the two passes that follow. ``_without_
+        # uncarryable_audio`` and ``_elide_duplicate_read_texts`` each open with
+        # a full-history candidate scan, so an ordinary text-only history with
+        # no audio and no filesystem read paid both scans to get the same list
+        # back (905 messages: measured ~0.11 + ~0.07 ms CPU). The census reuses
+        # neither cache nor retained state: it returns the same booleans the
+        # existing guards would, and when a candidate IS present the flags let
+        # the original pass skip only its own opening scan. It runs after the
+        # image payload repair above because that pass can turn an image-bearing
+        # read message into an eligible read candidate (``_wire_read_text_target``
+        # returns None while the message still carries an ImageContent).
+        has_audio = False
+        has_read_text = False
+        if not keep_images:
+            for message in rendered:
+                if (
+                    not has_read_text
+                    and not required_media
+                    and message.role == "tool"
+                    and message.tool_name in {"read", "read_file"}
+                ):
+                    has_read_text = self._wire_read_text_target(message) is not None
+                if not has_audio:
+                    for block in message.content:
+                        if isinstance(block, AudioContent):
+                            has_audio = True
+                            break
+                if has_audio and (has_read_text or required_media):
+                    break
         # THE AUDIO STRIP, ABOVE THE IMAGE EARLY RETURNS for the same reason
         # the payload-less pass is: the branches below RETURN, and every one of
         # them feeds a request that would wedge the same way, so a strip that
@@ -9257,14 +9290,16 @@ class Session:
         # not bake THIS model's omission into ``_context.messages``, because
         # the next request re-renders (this method, ``keep_images=False``) and
         # strips then.
-        if not keep_images:
-            rendered = _without_uncarryable_audio(rendered, self._model)
-        if not keep_images and not required_media:
+        if not keep_images and has_audio:
+            rendered = _without_uncarryable_audio(rendered, self._model, has_candidate=True)
+        if not keep_images and not required_media and has_read_text:
             # Elide newly arrived duplicate filesystem ``read`` / ``read_file``
             # text blocks on the wire (for both text-only and vision models)
             # while keeping canonical durable history and the already-sent
             # prefix byte-identical.
-            rendered = self._elide_duplicate_read_texts(rendered, read_only=read_only)
+            rendered = self._elide_duplicate_read_texts(
+                rendered, read_only=read_only, has_candidate=True
+            )
         if self._images_rejected:
             # Nothing to rebound once images are being dropped outright, and
             # dropping first saves decoding a block that is about to become a
@@ -9694,7 +9729,11 @@ class Session:
         return canonical_path, "full", "full"
 
     def _elide_duplicate_read_texts(
-        self, messages: list[Message], *, read_only: bool = False
+        self,
+        messages: list[Message],
+        *,
+        read_only: bool = False,
+        has_candidate: bool | None = None,
     ) -> list[Message]:
         """Replace newly arrived duplicate filesystem ``read`` text blocks on the wire.
 
@@ -9722,7 +9761,8 @@ class Session:
         """
         _wire_read_text_target = self._wire_read_text_target
 
-        has_candidate = any(_wire_read_text_target(message) is not None for message in messages)
+        if has_candidate is None:
+            has_candidate = any(_wire_read_text_target(message) is not None for message in messages)
         if not has_candidate:
             return messages
 

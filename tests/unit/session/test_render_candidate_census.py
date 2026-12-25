@@ -1,0 +1,111 @@
+"""Census guards for the audio strip and duplicate-read elision.
+
+A history with neither audio nor a filesystem-read candidate must not enter
+either full-history pass. When a candidate exists, the pass must still run and
+receive ``has_candidate=True`` so it skips only its own opening scan.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from local_operator.harness.types import AudioContent, Message, ModelSpec, TextContent
+from local_operator.session import session as session_mod
+from tests.unit.session.test_wire_budget import ScriptedOk, make_session
+
+
+def _read_message() -> Message:
+    return Message(
+        id="read-1",
+        role="tool",
+        tool_call_id="tc-read-1",
+        tool_name="read",
+        content=[TextContent(text="file contents")],
+        provider_payload={"details": {"path": "/work/report.txt"}},
+    )
+
+
+def _audio_message() -> Message:
+    return Message(
+        role="user",
+        content=[
+            TextContent(text="listen to this"),
+            AudioContent(data="UklGRg==", mime_type="audio/wav"),
+        ],
+    )
+
+
+def test_render_skips_audio_and_read_passes_when_neither_candidate_exists(
+    tmp_path, monkeypatch
+) -> None:
+    session = make_session(tmp_path, ScriptedOk())
+    calls: list[str] = []
+    monkeypatch.setattr(
+        session_mod,
+        "_without_uncarryable_audio",
+        lambda messages, model, **kwargs: calls.append("audio") or messages,
+    )
+    monkeypatch.setattr(
+        session,
+        "_elide_duplicate_read_texts",
+        lambda messages, **kwargs: calls.append("read") or messages,
+    )
+
+    rendered = session._render_history([Message.user("go"), Message.assistant("ok")])
+
+    assert [message.text for message in rendered] == ["go", "ok"]
+    assert calls == []
+
+
+def test_audio_candidate_runs_the_audio_pass_with_its_flag(tmp_path, monkeypatch) -> None:
+    session = make_session(tmp_path, ScriptedOk())
+    audio_calls: list[dict[str, Any]] = []
+    read_calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        session_mod,
+        "_without_uncarryable_audio",
+        lambda messages, model, **kwargs: audio_calls.append(kwargs) or messages,
+    )
+    monkeypatch.setattr(
+        session,
+        "_elide_duplicate_read_texts",
+        lambda messages, **kwargs: read_calls.append(kwargs) or messages,
+    )
+
+    rendered = session._render_history([Message.user("go"), _audio_message()])
+
+    assert any(isinstance(block, AudioContent) for message in rendered for block in message.content)
+    assert audio_calls == [{"has_candidate": True}]
+    assert read_calls == []
+
+
+def test_read_candidate_runs_the_read_pass_with_its_flag(tmp_path, monkeypatch) -> None:
+    session = make_session(tmp_path, ScriptedOk())
+    audio_calls: list[dict[str, Any]] = []
+    read_calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        session_mod,
+        "_without_uncarryable_audio",
+        lambda messages, model, **kwargs: audio_calls.append(kwargs) or messages,
+    )
+    monkeypatch.setattr(
+        session,
+        "_elide_duplicate_read_texts",
+        lambda messages, **kwargs: read_calls.append(kwargs) or messages,
+    )
+
+    session._render_history([Message.user("go"), _read_message()])
+
+    assert audio_calls == []
+    assert len(read_calls) == 1
+    assert read_calls[0]["has_candidate"] is True and read_calls[0]["read_only"] is False
+
+
+def test_audio_pass_default_candidate_scan_still_runs_when_kwarg_is_omitted() -> None:
+    """Direct callers without the new keyword keep the old scan behavior."""
+    audio = _audio_message()
+    out = session_mod._without_uncarryable_audio([audio], ModelSpec(provider="test", model_id="m"))
+
+    assert len(out) == 1
+    assert not any(isinstance(block, AudioContent) for block in out[0].content)
+    assert any(isinstance(block, TextContent) for block in out[0].content)
