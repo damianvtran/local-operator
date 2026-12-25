@@ -1013,3 +1013,62 @@ async def test_decide_profile_proposal_unknown_action_and_missing_id_refused(sto
         assert _get(stores["agents"].config_dir, pid)["state"] == "pending"
     finally:
         await session.dispose()
+
+
+@pytest.mark.parametrize("text_template", ["withdraw {pid}", "please withdraw {pid}"])
+async def test_withdraw_owner_words_grant_dismissal_never_apply(stores, text_template):
+    """``withdraw <id>`` in a clean untainted root run is explicit consent to
+    dismiss, NEVER to apply: ``apply`` must keep its exact base ladder."""
+    filer = _session(stores)
+    gate = Gate(answer=False)
+    session = _session(stores, gate=gate)
+    try:
+        root = stores["agents"].config_dir
+        t_root = stores["teams"].config_dir
+        prompt_before = _fresh_reviewer_prompt(root)
+        brief_before = _fresh_team_instructions(t_root)
+
+        # Clean untainted root run (no peer/external input in `session`).
+        # Separate proposals target different profiles so filing pid2/pid3
+        # never supersedes pid as a store side effect.
+        pid = await _propose_agent(filer, stores, body="Withdraw must not apply this.")
+        start(session, Message.user(text_template.format(pid=pid)))
+        assert session._profile_owner_consent()
+        assert session.profile_lineage() == (True, False)
+
+        # Same result as base e99de1993c: not granted; card is drawn and declined.
+        decision = await session.decide_profile_proposal(pid, "apply")
+        assert decision != "granted"
+        assert decision == "refused"
+        assert gate.cards  # untrusted proposal reached the card rung, not silent accept
+
+        applied = await execute_profile_proposal(
+            "w-apply", {"op": "apply", "id": pid}, None, None, _ctx(session, stores)
+        )
+        assert applied.is_error and "Not applied" in str(applied.content)
+        assert _get(root, pid)["state"] == "pending"
+        assert _fresh_reviewer_prompt(root) == prompt_before
+
+        # A separate fresh proposal: the same owner words DO grant withdraw.
+        pid2 = await _propose_team(filer, stores, body="Withdraw explicitly this brief.")
+        start(session, Message.user(text_template.format(pid=pid2)))
+        assert session._profile_owner_consent()
+        assert await session.decide_profile_proposal(pid2, "withdraw") == "granted"
+        withdrawn = await execute_profile_proposal(
+            "w-withdraw", {"op": "withdraw", "id": pid2}, None, None, _ctx(session, stores)
+        )
+        assert not withdrawn.is_error, withdrawn.content
+        assert _get(t_root, pid2)["state"] == "rejected"
+        assert _get(t_root, pid2)["decided_by"] == f"conversation:{session.session_id}"
+        assert _fresh_team_instructions(t_root) == brief_before
+        assert _fresh_reviewer_prompt(root) == prompt_before
+        assert _get(root, pid)["state"] == "pending"
+
+        # Positive control: this same clean session CAN grant apply with an
+        # explicit apply verb on another fresh untrusted proposal.
+        pid3 = await _propose_team(filer, stores, body="Explicit apply applies this brief.")
+        start(session, Message.user(f"apply {pid3}"))
+        assert await session.decide_profile_proposal(pid3, "apply") == "granted"
+    finally:
+        await filer.dispose()
+        await session.dispose()

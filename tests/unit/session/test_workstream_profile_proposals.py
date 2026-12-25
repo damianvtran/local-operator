@@ -36,7 +36,7 @@ from tests.unit.session.test_profile_autonomy import (
     _revision,
     _stored,
 )
-from tests.unit.session.test_profile_proposal_consent import PEER, start
+from tests.unit.session.test_profile_proposal_consent import PEER, _get, start
 from tests.unit.session.test_session import ScriptedStream
 from tests.unit.session.test_skill_proposals import BEFORE, _disk, _seed
 
@@ -262,7 +262,7 @@ async def test_workstream_cannot_apply_but_can_withdraw(stores, monkeypatch):
         ]
         assert len(apply_results) == 1 and apply_results[0].is_error
         assert "Not applied: owner confirmation is required" in _text(apply_results[0])
-        assert P.get(root, own_plan["id"])["state"] == "pending"
+        assert _get(root, own_plan["id"])["state"] == "pending"
         assert _stored(stores) == "Ship."
 
         # Clear the "apply <id>" owner words from the apply-refusal turn above,
@@ -278,8 +278,8 @@ async def test_workstream_cannot_apply_but_can_withdraw(stores, monkeypatch):
             session._build_tool_context(),
         )
         assert not own_withdraw.is_error, _text(own_withdraw)
-        assert P.get(root, own_plan["id"])["state"] == "rejected"
-        assert P.get(root, own_plan["id"])["decided_by"] == f"agent:{session.session_id}"
+        assert _get(root, own_plan["id"])["state"] == "rejected"
+        assert _get(root, own_plan["id"])["decided_by"] == f"agent:{session.session_id}"
         assert _stored(stores) == "Ship."
 
         # 3. Trusted pre-file from ANOTHER session id: reject also works.
@@ -297,7 +297,7 @@ async def test_workstream_cannot_apply_but_can_withdraw(stores, monkeypatch):
             session._build_tool_context(),
         )
         assert not foreign_reject.is_error, _text(foreign_reject)
-        assert P.get(root, foreign_plan["id"])["state"] == "rejected"
+        assert _get(root, foreign_plan["id"])["state"] == "rejected"
         assert _stored(stores) == "Ship."
 
         start(session, PEER)
@@ -316,7 +316,7 @@ async def test_workstream_cannot_apply_but_can_withdraw(stores, monkeypatch):
         ]
         assert len(team_results) == 1 and not team_results[0].is_error
         draft_pid = team_results[0].details["proposal_id"]
-        assert P.get(root, draft_pid)["state"] == "pending"
+        assert _get(root, draft_pid)["state"] == "pending"
         assert await session.decide_profile_proposal(draft_pid, "apply") == "refused"
         assert await session.decide_profile_proposal(draft_pid, "withdraw") in {
             "granted",
@@ -330,7 +330,7 @@ async def test_workstream_cannot_apply_but_can_withdraw(stores, monkeypatch):
             session._build_tool_context(),
         )
         assert not draft_withdraw.is_error, _text(draft_withdraw)
-        assert P.get(root, draft_pid)["state"] == "rejected"
+        assert _get(root, draft_pid)["state"] == "rejected"
         assert P.list_proposals(root) == []
         assert _stored(stores) == "Ship."
     finally:

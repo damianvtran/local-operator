@@ -137,7 +137,8 @@ async def execute_profile_proposal(tool_call_id, args, signal=None, on_update=No
         # trusted proposal or withdrew on its own, ``conversation:`` when clean
         # explicit owner words granted it.
         prefix = "agent" if decision == "autonomous" else "conversation"
-        actor = f"{prefix}:{context.session_id}"
+        sid = context.session_id or "hostless"
+        actor = f"{prefix}:{sid}"
         if dismissing:
             # Both ``reject`` and ``withdraw`` use the store's terminal
             # ``rejected`` state: no new state value and no profile write.

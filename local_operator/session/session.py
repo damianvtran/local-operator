@@ -25289,7 +25289,9 @@ class Session:
         input or inside a review-only workstream. Explicit clean owner words
         (including ``withdraw <id>``) still return ``granted`` so the audit
         records ``decided_by=conversation:<id>``; otherwise ``autonomous`` so
-        the audit honestly records ``agent:<id>``.
+        the audit honestly records ``agent:<id>``. Explicit verbs are
+        action-specific: ``withdraw`` counts only for dismissal, never as an
+        apply instruction on the ``apply`` ladder below.
 
         For ``apply`` (which DOES write a profile, and keeps the full consent
         ladder below unchanged), first match:
@@ -25337,10 +25339,39 @@ class Session:
         # A generic owner input is not approval. A contextual assent binds only
         # to the proposal that was displayed BEFORE that owner text arrived
         # (snapshotted per text in ``_note_run_input``), and an explicit
-        # apply/reject instruction must name this exact proposal ID. Model
-        # parameters and model-run ``show`` calls never manufacture consent.
-        # A reply naming a DIFFERENT proposal id is about that one, never a
-        # bound yes to this one ("apply pp_other" after this was displayed).
+        # instruction must name this exact proposal ID. Model parameters and
+        # model-run ``show`` calls never manufacture consent. A reply naming a
+        # DIFFERENT proposal id is about that one, never a bound yes to this one
+        # ("apply pp_other" after this was displayed). The imperative verb set
+        # is action-specific: dismissal accepts ``withdraw`` alongside the
+        # original verbs, while ``apply`` keeps the exact base verb regex so a
+        # ``withdraw <id>`` instruction can never authorize a profile write.
+        if action in {"reject", "withdraw"}:
+            dismiss_explicit = any(
+                (
+                    binding == proposal_id
+                    and owner_text_assents(text)
+                    and all(
+                        named == proposal_id
+                        for named in re.findall(r"\bpp_[0-9a-z]+", text)
+                    )
+                )
+                or (
+                    proposal_id in text
+                    and re.match(
+                        r"^\s*(?:please\s+)?(?:apply|accept|approve|reject|withdraw)\b",
+                        text,
+                        re.I,
+                    )
+                )
+                for text, binding in zip(
+                    self._run_owner_texts, self._run_owner_text_bindings, strict=False
+                )
+            )
+            # FAIL CLOSED on ask answers: ``_run_owner_consent`` (a person
+            # answered an ask) is not bound to any proposal here either.
+            dismiss_consent = self._profile_owner_consent() and dismiss_explicit
+            return "granted" if dismiss_consent else "autonomous"
         explicit = any(
             (
                 binding == proposal_id
@@ -25349,11 +25380,7 @@ class Session:
             )
             or (
                 proposal_id in text
-                and re.match(
-                    r"^\s*(?:please\s+)?(?:apply|accept|approve|reject|withdraw)\b",
-                    text,
-                    re.I,
-                )
+                and re.match(r"^\s*(?:please\s+)?(?:apply|accept|approve|reject)\b", text, re.I)
             )
             for text, binding in zip(
                 self._run_owner_texts, self._run_owner_text_bindings, strict=False
@@ -25363,8 +25390,6 @@ class Session:
         # an ask) is not bound to any proposal, so it never grants one here;
         # the exact-proposal card below remains the route for that case.
         consent = self._profile_owner_consent() and explicit
-        if action in {"reject", "withdraw"}:
-            return "granted" if consent else "autonomous"
         if consent:
             return "granted"
         origin = proposal.get("origin") or {}
