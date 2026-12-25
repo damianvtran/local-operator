@@ -233,7 +233,9 @@ def _ask_response_images(message: CustomMessage) -> list[ImageContent]:
     return out
 
 
-def _default_convert_to_llm(messages: list[AgentMessage]) -> list[Message]:
+def _default_convert_to_llm(
+    messages: list[AgentMessage], *, has_custom_hint: bool | None = None
+) -> list[Message]:
     """Default transcript→LLM rendering.
 
     ``compaction_summary`` markers become a user message carrying the summary;
@@ -273,16 +275,22 @@ def _default_convert_to_llm(messages: list[AgentMessage]) -> list[Message]:
     newest_reminder = -1
     newest_project_reminder = -1
     has_custom = False
-    for index in range(len(messages) - 1, -1, -1):
-        message = messages[index]
-        if isinstance(message, CustomMessage):
-            has_custom = True
-            if newest_reminder < 0 and _is_todo_reminder(message):
-                newest_reminder = index
-            if newest_project_reminder < 0 and _is_project_reminder(message):
-                newest_project_reminder = index
-        if newest_reminder >= 0 and newest_project_reminder >= 0:
-            break
+    if has_custom_hint is not False:
+        for index in range(len(messages) - 1, -1, -1):
+            message = messages[index]
+            if isinstance(message, CustomMessage):
+                has_custom = True
+                if newest_reminder < 0 and _is_todo_reminder(message):
+                    newest_reminder = index
+                if newest_project_reminder < 0 and _is_project_reminder(message):
+                    newest_project_reminder = index
+            if newest_reminder >= 0 and newest_project_reminder >= 0:
+                break
+    # ``has_custom_hint=False`` comes only from ``Session._live_reminders``'s
+    # full scan proving there is no CustomMessage in this list; the backward
+    # scan above (0.055 ms at 905 messages) is then pure repetition. The
+    # finisher-candidate loop below still runs, because "no custom rows" does
+    # not prove "no QA finisher update".
     # Plain-history fast path. The pass below exists for custom rows (reminders,
     # incidents, injected deliveries) and the QA finisher merge. A history
     # with no CustomMessage and no finisher update renders to the SAME plain

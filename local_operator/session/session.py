@@ -9234,7 +9234,7 @@ class Session:
         the same reason: every path that reaches a provider has to be free of
         them.
         """
-        rendered = self._convert_to_llm(self._live_reminders(messages))
+        rendered = self._live_messages_for_llm(messages)
         # Immediately after the conversion and before any other pass, so EVERY
         # caller of this method is covered by one application: the turn path,
         # compaction, `_wire_legal_snapshot` and the token counter. Repairing at
@@ -10146,7 +10146,7 @@ class Session:
             # (and a Pillow re-encode for any oversized block) on a question
             # the header sniff cannot answer. ``set_model`` calls this on the
             # TUI event loop; a paste-heavy history must not stall a keypress.
-            rendered = self._convert_to_llm(self._live_reminders(list(self._context.messages)))
+            rendered = self._live_messages_for_llm(list(self._context.messages))
         if not any(
             isinstance(block, ImageContent) for message in rendered for block in message.content
         ):
@@ -10211,7 +10211,9 @@ class Session:
         if origins is not None:
             origins.clear()
 
-    def _live_reminders(self, messages: list[AgentMessage]) -> list[AgentMessage]:
+    def _live_reminders(
+        self, messages: list[AgentMessage]
+    ) -> tuple[list[AgentMessage], bool | None]:
         """Apply both reminder expiries behind one candidate census.
 
         :meth:`_live_todo_reminders` and :meth:`_live_project_reminders` each
@@ -10224,11 +10226,19 @@ class Session:
         ``any`` sweep. Expiry, wire-pinning and fingerprint rules remain in the
         original methods and run in their original order. No cache and no
         retained state.
+
+        The second value is a hint for the default renderer: ``False`` only
+        when the scan covered every row and proved there is no CustomMessage
+        at all, so ``_default_convert_to_llm`` can skip its backward custom
+        scan (~0.055 ms at 905 messages) while its finisher-candidate loop
+        still runs unchanged. ``None`` means "unknown / do not hint".
         """
         has_todo = False
         has_project = False
+        has_any_custom = False
         for message in messages:
             if isinstance(message, CustomMessage):
+                has_any_custom = True
                 if message.custom_type == TODO_REMINDER_MESSAGE_TYPE:
                     has_todo = True
                 elif message.custom_type == PROJECT_REMINDER_MESSAGE_TYPE:
@@ -10236,11 +10246,27 @@ class Session:
                 if has_todo and has_project:
                     break
         if not (has_todo or has_project):
-            return messages
-        return self._live_project_reminders(
-            self._live_todo_reminders(messages, has_candidate=has_todo),
-            has_candidate=has_project,
+            # The full list was scanned. Only a proven absence may skip the
+            # renderer's backward scan; any CustomMessage keeps the full path.
+            return messages, (None if has_any_custom else False)
+        return (
+            self._live_project_reminders(
+                self._live_todo_reminders(messages, has_candidate=has_todo),
+                has_candidate=has_project,
+            ),
+            None,
         )
+
+    def _live_messages_for_llm(self, messages: list[AgentMessage]) -> list[Message]:
+        """Run the live-reminder census, then the configured renderer.
+
+        Only the built-in ``_default_convert_to_llm`` accepts the no-custom
+        hint; a custom renderer keeps its one-argument contract exactly.
+        """
+        live_messages, custom_hint = self._live_reminders(messages)
+        if custom_hint is False and self._convert_to_llm is _default_convert_to_llm:
+            return _default_convert_to_llm(live_messages, has_custom_hint=False)
+        return self._convert_to_llm(live_messages)
 
     def _live_todo_reminders(
         self, messages: list[AgentMessage], *, has_candidate: bool | None = None

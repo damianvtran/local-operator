@@ -10,8 +10,10 @@ from __future__ import annotations
 from typing import Any
 
 from local_operator.harness.types import (
+    AgentMessage,
     AttachmentContent,
     AudioContent,
+    CustomMessage,
     DocumentContent,
     ImageContent,
     Message,
@@ -186,3 +188,60 @@ def test_content_type_literals_are_the_census_keys() -> None:
     }
     for cls, kind in expected.items():
         assert cls.model_fields["type"].default == kind
+
+
+def test_live_reminders_returns_no_custom_hint_only_for_a_plain_history(tmp_path) -> None:
+    session = make_session(tmp_path, ScriptedOk())
+    plain: list[AgentMessage] = [Message.user("go"), Message.assistant("ok")]
+
+    live, custom_hint = session._live_reminders(plain)
+
+    assert live is plain and custom_hint is False
+    custom: list[AgentMessage] = [
+        Message.user("go"),
+        CustomMessage(custom_type="session_incident", details={"text": "note"}),
+    ]
+    live, custom_hint = session._live_reminders(custom)
+    assert len(live) == 2 and custom_hint is None
+
+
+def test_default_convert_hint_still_runs_the_finisher_candidate_loop(monkeypatch) -> None:
+    from local_operator.harness import render as render_mod
+
+    monkeypatch.setattr(render_mod, "_is_qa_finisher_update", lambda message: True)
+    monkeypatch.setattr(render_mod, "_merge_assistant_finisher_update", lambda old, new: old)
+    first = Message(role="assistant", content=[TextContent(text="first")])
+    second = Message(
+        role="assistant",
+        content=[TextContent(text="second")],
+        provider_payload={"details": {"verification": "passed"}},
+    )
+
+    out = session_mod._default_convert_to_llm([first, second], has_custom_hint=False)
+
+    assert out == [first], "the no-custom hint must not skip the finisher merge"
+
+
+def test_custom_renderer_keeps_its_one_argument_contract(tmp_path) -> None:
+    session = make_session(tmp_path, ScriptedOk())
+    seen: list[list[Any]] = []
+
+    def custom_renderer(messages):
+        seen.append(messages)
+        return [Message.user("custom-rendered")]
+
+    session._convert_to_llm = custom_renderer
+
+    rendered = session._render_history([Message.user("go")])
+
+    assert seen and len(seen[0]) == 1
+    assert [message.text for message in rendered] == ["custom-rendered"]
+
+
+def test_default_convert_no_custom_hint_matches_plain_result_and_returns_a_new_list() -> None:
+    plain: list[AgentMessage] = [Message.user("go"), Message.assistant("ok")]
+
+    hinted = session_mod._default_convert_to_llm(plain, has_custom_hint=False)
+
+    assert hinted == plain
+    assert hinted is not plain
