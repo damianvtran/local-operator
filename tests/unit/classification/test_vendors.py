@@ -34,6 +34,7 @@ from local_operator.classification.vendors import (
     questions_payload,
     request_body,
 )
+from local_operator.clients.radient_attribution import radient_client_headers
 from tests.unit.classification.support import TEST_KEY, store_row
 
 pytestmark = pytest.mark.asyncio
@@ -167,7 +168,13 @@ async def test_the_model_override_replaces_the_vendors_own_id(manager) -> None:
 async def test_only_openrouter_decision_vendor_headers_carry_attribution(manager) -> None:
     secret = "synthetic-header-secret"
     base = {"Authorization": "Bearer " + secret, "Content-Type": "application/json"}
-    assert RadientVendor(manager)._headers(secret) == base
+    # OpenRouter app-attribution headers (HTTP-Referer / X-OpenRouter-*) stay
+    # exclusive to OpenRouter; Radient carries its own X-Radient-* harness
+    # attribution and TypeSafe native carries neither.
+    assert RadientVendor(manager)._headers(secret) == {
+        **base,
+        **radient_client_headers(),
+    }
     assert TypeSafeVendor(manager)._headers(secret) == base
 
     or_headers = OpenRouterVendor(manager)._headers(secret)

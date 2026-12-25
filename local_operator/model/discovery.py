@@ -47,6 +47,10 @@ from typing import Any, Literal
 
 import httpx
 
+from local_operator.clients.radient_attribution import (
+    is_radient_url,
+    radient_client_headers,
+)
 from local_operator.model.catalogue import (
     DEFAULT_TTL_S,
     MISS_REFETCH_MIN_AGE_S,
@@ -1457,6 +1461,8 @@ def _fetch_openai_compat(ctx: _FetchContext) -> list[DiscoveredModel] | None:
         # Bearer serves both API keys and OAuth access tokens on this wire, so
         # ``is_oauth`` needs no branch here; Anthropic is the wire that differs.
         headers["Authorization"] = f"Bearer {ctx.api_key}"
+    if ctx.provider_id in ("radient", "radient-key") or is_radient_url(ctx.base_url):
+        headers.update(radient_client_headers())
     body = _get_json(ctx, f"{ctx.base_url}/models", headers=headers, params={})
     if body is None:
         return None

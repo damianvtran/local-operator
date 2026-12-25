@@ -39,6 +39,7 @@ from local_operator.clients.radient import (
     build_instruction_set_document,
     validate_document_overrides,
 )
+from local_operator.clients.radient_attribution import radient_client_headers
 
 
 @pytest.fixture
@@ -200,6 +201,7 @@ def test_list_models_success(
             "Content-Type": "application/json",
             "X-Title": "Local Operator",
             "HTTP-Referer": "https://local-operator.com",
+            **radient_client_headers(),
         },
         timeout=MODEL_LIST_TIMEOUT,
     )
@@ -366,6 +368,7 @@ def test_download_agent_from_marketplace_success(
         headers={
             "X-Title": "Local Operator",
             "HTTP-Referer": "https://local-operator.com",
+            **radient_client_headers(),
         },
         stream=True,
     )
@@ -406,6 +409,7 @@ def test_delete_agent_from_marketplace_success(radient_client: RadientClient, ba
             "Authorization": "Bearer test_api_key",
             "X-Title": "Local Operator",
             "HTTP-Referer": "https://local-operator.com",
+            **radient_client_headers(),
         },
     )
 
@@ -556,6 +560,7 @@ def test_generate_image_success(
             "Content-Type": "application/json",
             "X-Title": "Local Operator",
             "HTTP-Referer": "https://local-operator.com",
+            **radient_client_headers(),
         },
         json={
             "prompt": "test prompt",
@@ -607,6 +612,7 @@ def test_generate_image_with_provider(
             "Content-Type": "application/json",
             "X-Title": "Local Operator",
             "HTTP-Referer": "https://local-operator.com",
+            **radient_client_headers(),
         },
         json={
             "prompt": "test prompt",
@@ -652,6 +658,7 @@ def test_generate_image_with_source_url(
             "Content-Type": "application/json",
             "X-Title": "Local Operator",
             "HTTP-Referer": "https://local-operator.com",
+            **radient_client_headers(),
         },
         json={
             "prompt": "test prompt",
@@ -759,6 +766,7 @@ def test_get_image_generation_status_success(
             "Content-Type": "application/json",
             "X-Title": "Local Operator",
             "HTTP-Referer": "https://local-operator.com",
+            **radient_client_headers(),
         },
         params={
             "request_id": "test-request-id",
@@ -801,6 +809,7 @@ def test_get_image_generation_status_with_provider(
             "Content-Type": "application/json",
             "X-Title": "Local Operator",
             "HTTP-Referer": "https://local-operator.com",
+            **radient_client_headers(),
         },
         params={
             "request_id": "test-request-id",
@@ -839,6 +848,7 @@ def test_list_image_generation_providers_success(
             "Content-Type": "application/json",
             "X-Title": "Local Operator",
             "HTTP-Referer": "https://local-operator.com",
+            **radient_client_headers(),
         },
     )
 
@@ -885,6 +895,7 @@ def test_search_success(
             "Content-Type": "application/json",
             "X-Title": "Local Operator",
             "HTTP-Referer": "https://local-operator.com",
+            **radient_client_headers(),
         },
         params={
             "query": "test query",
@@ -938,6 +949,7 @@ def test_search_with_options(
             "Content-Type": "application/json",
             "X-Title": "Local Operator",
             "HTTP-Referer": "https://local-operator.com",
+            **radient_client_headers(),
         },
         params={
             "query": "test query",
@@ -1001,6 +1013,7 @@ def test_list_search_providers_success(
             "Content-Type": "application/json",
             "X-Title": "Local Operator",
             "HTTP-Referer": "https://local-operator.com",
+            **radient_client_headers(),
         },
     )
 

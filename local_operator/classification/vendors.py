@@ -120,6 +120,7 @@ from local_operator.classification.types import (
     Question,
 )
 from local_operator.clients._http import scrub_secrets
+from local_operator.clients.radient_attribution import radient_client_headers
 from local_operator.clients.radient_cost import RadientCost, cost_from_payload
 from local_operator.decision_models import (
     OPENROUTER_DECISIONS_MODEL,
@@ -1110,6 +1111,11 @@ class RadientVendor(_HttpDecisionVendor):
     default_model = RADIENT_MODEL
     provider_id = "radient"
     env_key_names = ("RADIENT_API_KEY",)
+
+    def _headers(self, secret: str) -> dict[str, str]:
+        # Only the Radient leg carries harness attribution; TypeSafe native and
+        # OpenRouter alpha must never see X-Radient-* or our User-Agent.
+        return {**super()._headers(secret), **radient_client_headers()}
 
 
 class TypeSafeVendor(_HttpDecisionVendor):
