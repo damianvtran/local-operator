@@ -437,7 +437,7 @@ jobs:
       - name: Install the pinned harness
         id: install
         if: steps.key.outputs.enabled == 'true' && steps.guard.outputs.skip != 'true' && steps.engaged.outputs.skip != 'true'
-        run: python -m pip install --disable-pip-version-check "local-operator==0.94.22"
+        run: python -m pip install --disable-pip-version-check "local-operator==0.132.16"
       - name: Install the helpdesk team and roles into the runner's lop config
         if: steps.key.outputs.enabled == 'true' && steps.guard.outputs.skip != 'true' && steps.engaged.outputs.skip != 'true'
         run: bash "$RUNNER_TEMP/surface/.github/helpdesk/setup.sh"
@@ -705,7 +705,7 @@ jobs:
       - name: Install the pinned harness
         id: install
         if: steps.key.outputs.enabled == 'true' && steps.guard.outputs.skip != 'true'
-        run: python -m pip install --disable-pip-version-check "local-operator==0.94.22"
+        run: python -m pip install --disable-pip-version-check "local-operator==0.132.16"
       - name: Install the helpdesk team and roles into the runner's lop config
         if: steps.key.outputs.enabled == 'true' && steps.guard.outputs.skip != 'true'
         run: bash .github/helpdesk/setup.sh

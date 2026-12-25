@@ -278,7 +278,7 @@ one place in `.github/helpdesk/reconcile.sh`):
 - **Harness pin**: the workflow pins `local-operator==<version>` from PyPI in
   both jobs (one version; `tests/report_failure.test.sh` checks they match).
   The pin must be a version STILL ON PyPI: old releases get pruned, and a
-  pruned pin (0.62.38, until 0.94.22) makes every run fail at install. Bump it
+  pruned pin (0.62.38, then 0.94.22) makes every run fail at install. Bump it
   with releases by editing `.github/workflows/helpdesk.yml`; an install
   failure is labelled as such in the failure notice.
 - **Failure notices**: `report_failure.sh` keeps ONE `— <mode> run failed`
