@@ -87,9 +87,11 @@ wrong sentence went unnoticed rather than why it was right.
 from __future__ import annotations
 
 import json
+import threading
+import weakref
 from typing import Any
 
-from local_operator.harness.derived_ids import ELIDED_ID_SUFFIX
+from local_operator.harness.derived_ids import ELIDED_ID_SUFFIX, derived_copy_ids
 from local_operator.harness.types import Content, Message, TextContent
 from local_operator.text_bounds import clip_head_tail
 
@@ -186,6 +188,98 @@ _MEMORY_WRITE_RECOVERY = (
 )
 
 
+#: Per-message "this row is within the bound" memo, beside the token and
+#: request-key caches that use the same invalidation handshake. Keyed by the
+#: message's string id -> effective bound, so invalidation is one dict pop per
+#: id (plus its derived-copy ids), never a scan of the cache: a full-cache
+#: invalidation used to cost 0.38 ms, and the loop invalidates each finalized
+#: assistant twice. Each entry holds the message's weakref (a rebuilt object
+#: that reuses an id never inherits a stale answer), role and tool_name.
+#: Only the common unchanged answer is stored; an elided row is recomputed
+#: every call (rare, and it is where the elision/warning semantics live).
+#:
+#: 16384 entries is the RAM bound (a weakref + id/role/tool-name and an int,
+#: never text; measured 4.2 MB retained at full). A pass only uses the memo
+#: while the
+#: history is at most 16384/2 messages, so a single pass can never fill the
+#: cache and evict rows it still needs (the FIFO capacity cliff measured at
+#: 4096 entries / 6005 messages: every row re-inserted and evicted the next
+#: row, 3.2x slower than no memo). Larger histories take the plain uncached
+#: path (base speed); the 8192-message threshold is checked on the whole
+#: message list, which upper-bounds the memoizable rows. Eviction is FIFO by
+#: message id and always a safe miss. Lookup is a plain dict get with no lock
+#: (CPython dict reads are atomic under the GIL); only stores and invalidations
+#: take the lock. A per-row lock and LRU move was measured at 0.19 ms for 639
+#: rows and cancelled the saving.
+_UNCHANGED_CACHE_MAX = 16384
+_UNCHANGED_MEMO_MAX_MESSAGES = 8192
+_UnchangedEntry = tuple[weakref.ReferenceType[Message], str, str | None]
+_UNCHANGED_CACHE: dict[str, dict[int, _UnchangedEntry]] = {}
+_UNCHANGED_CACHE_SIZE = 0
+_UNCHANGED_CACHE_LOCK = threading.Lock()
+_UNCHANGED_CACHE_GENERATION = 0
+_INVALIDATOR_REGISTERED = False
+
+
+def _ensure_invalidator_registered() -> None:
+    """Register the edit invalidation on first use, not at import time.
+
+    ``compaction.tokens`` is the registry's owner and imports ``compaction.api``
+    -> pruning -> ``replay_bound.MEMORY_RECOVERY_KEY``; a module-level import
+    here is a fresh-process circular import. By the time a replay bound runs,
+    the compaction package is loaded, so the same registration is safe here.
+    """
+    global _INVALIDATOR_REGISTERED
+    if _INVALIDATOR_REGISTERED:
+        return
+    from local_operator.compaction.tokens import register_invalidator
+
+    with _UNCHANGED_CACHE_LOCK:
+        if not _INVALIDATOR_REGISTERED:
+            register_invalidator(_drop_cached_unchanged)
+            _INVALIDATOR_REGISTERED = True
+
+
+def _remember_unchanged(message: Message, bound: int, generation: int) -> None:
+    """Memoise an unchanged answer, unless an invalidation raced the compute."""
+    global _UNCHANGED_CACHE_SIZE
+    with _UNCHANGED_CACHE_LOCK:
+        if generation != _UNCHANGED_CACHE_GENERATION:
+            return
+        entries = _UNCHANGED_CACHE.get(message.id)
+        if entries is None:
+            entries = {}
+            _UNCHANGED_CACHE[message.id] = entries
+        if bound not in entries:
+            _UNCHANGED_CACHE_SIZE += 1
+        entries[bound] = (weakref.ref(message), message.role, message.tool_name)
+        while _UNCHANGED_CACHE_SIZE > _UNCHANGED_CACHE_MAX:
+            oldest_id = next(iter(_UNCHANGED_CACHE))
+            removed = _UNCHANGED_CACHE.pop(oldest_id)
+            _UNCHANGED_CACHE_SIZE -= len(removed)
+
+
+def _drop_cached_unchanged(message: Message) -> None:
+    """Forget a row (and its derived copies) after an in-place edit."""
+    global _UNCHANGED_CACHE_GENERATION, _UNCHANGED_CACHE_SIZE
+    ids = (message.id, *derived_copy_ids(message.id))
+    with _UNCHANGED_CACHE_LOCK:
+        _UNCHANGED_CACHE_GENERATION += 1
+        for message_id in ids:
+            removed = _UNCHANGED_CACHE.pop(message_id, None)
+            if removed is not None:
+                _UNCHANGED_CACHE_SIZE -= len(removed)
+
+
+def _clear_unchanged_cache() -> None:
+    """Drop all memo entries (tests and memory-pressure callers)."""
+    global _UNCHANGED_CACHE_GENERATION, _UNCHANGED_CACHE_SIZE
+    with _UNCHANGED_CACHE_LOCK:
+        _UNCHANGED_CACHE_GENERATION += 1
+        _UNCHANGED_CACHE.clear()
+        _UNCHANGED_CACHE_SIZE = 0
+
+
 def bound_replay_payloads(
     messages: list[Message],
     *,
@@ -204,6 +298,16 @@ def bound_replay_payloads(
     character from each end: the marker is the part that may not be elided, so
     such a bound is served by the smallest result that still states the loss.
 
+    A within-bound row is memoised per live message object and effective bound
+    in a 16384-entry, message-id-keyed cache that participates in the same
+    ``invalidate_message_cache`` handshake as the token and request-key caches:
+    content, tool-call and role edits must invalidate (as the repository's
+    message-edit paths already do). A history longer than 8192 messages takes
+    the plain uncached path, so a cache can never fill and evict rows a pass
+    still needs. An elided row is never memoised, and the memory-recovery
+    insertion after a tool row is re-read from the live ``provider_payload`` on
+    every pass, so a warm hit cannot suppress either.
+
     ``bound_chars=None`` (the production default) bounds tool-call arguments at
     :data:`DEFAULT_REPLAY_BOUND_CHARS` and tool RESULTS at the tools layer's own
     caps plus footer room (:data:`DEFAULT_REPLAY_RESULT_BOUND_CHARS`,
@@ -216,15 +320,43 @@ def bound_replay_payloads(
     """
     if bound_chars is not None and bound_chars <= 0:
         return list(messages)
+    _ensure_invalidator_registered()
 
     out: list[Message] = []
+    cache = _UNCHANGED_CACHE
+    memo = len(messages) <= _UNCHANGED_MEMO_MAX_MESSAGES
+    generation = _UNCHANGED_CACHE_GENERATION
     for message in messages:
         if message.role == "tool":
-            bounded = _bound_result(message, _result_bound(message, bound_chars))
+            effective = _result_bound(message, bound_chars)
+            entries = cache.get(message.id) if memo else None
+            entry = entries.get(effective) if entries is not None else None
+            if (
+                entry is not None
+                and entry[0]() is message
+                and entry[1] == message.role
+                and entry[2] == message.tool_name
+            ):
+                bounded = message
+            else:
+                bounded = _bound_result(message, effective)
+                if bounded is message and memo:
+                    _remember_unchanged(message, effective, generation)
         elif message.role == "assistant" and message.tool_calls:
-            bounded = _bound_calls(
-                message, DEFAULT_REPLAY_BOUND_CHARS if bound_chars is None else bound_chars
-            )
+            effective = DEFAULT_REPLAY_BOUND_CHARS if bound_chars is None else bound_chars
+            entries = cache.get(message.id) if memo else None
+            entry = entries.get(effective) if entries is not None else None
+            if (
+                entry is not None
+                and entry[0]() is message
+                and entry[1] == message.role
+                and entry[2] is None
+            ):
+                bounded = message
+            else:
+                bounded = _bound_calls(message, effective)
+                if bounded is message and memo:
+                    _remember_unchanged(message, effective, generation)
         else:
             bounded = message
         out.append(bounded)
