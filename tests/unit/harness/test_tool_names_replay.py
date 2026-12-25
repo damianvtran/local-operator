@@ -354,3 +354,86 @@ def test_the_candidate_set_is_built_once_for_the_whole_history(monkeypatch) -> N
         for message in out
         if message.role == "assistant" and message.tool_calls
     )
+
+
+def _clean_history(calls: int) -> list[Message]:
+    history: list[Message] = [Message.user("go")]
+    for index in range(calls):
+        name = TOOLS[index % len(TOOLS)]
+        history.append(
+            Message(
+                role="assistant",
+                content=[TextContent(text="a")],
+                tool_calls=[ToolCall(id=f"clean-{index}", name=name, arguments={})],
+            )
+        )
+        history.append(
+            Message(
+                role="tool",
+                content=[TextContent(text=f"result {index}")],
+                tool_call_id=f"clean-{index}",
+                tool_name=name,
+            )
+        )
+    return history
+
+
+def test_a_clean_history_returns_a_fresh_list_after_one_scan_per_name(monkeypatch):
+    """No near-miss: one name memo, a NEW list, identical items, no rewrite pass."""
+    import local_operator.harness.tool_names as tool_names_module
+
+    checks: list[str] = []
+    real = tool_names_module._near_miss_from_candidates
+
+    def counting_check(name, candidates, longest):
+        checks.append(name)
+        return real(name, candidates, longest)
+
+    monkeypatch.setattr(tool_names_module, "_near_miss_from_candidates", counting_check)
+    history = _clean_history(40)  # 40 calls over three distinct names
+
+    out = normalise_replay_tool_names(history, TOOLS)
+
+    assert out is not history
+    assert out == history
+    assert all(a is b for a, b in zip(out, history, strict=True))
+    assert checks == ["bash", "read", "write"], "one lookup per distinct call name"
+
+
+def test_the_near_miss_lookup_is_memoised_per_distinct_name_in_the_rewrite_pass(monkeypatch):
+    """A garbled name repeated across the history is classified once."""
+    import local_operator.harness.tool_names as tool_names_module
+
+    checks: list[str] = []
+    real = tool_names_module._near_miss_from_candidates
+
+    def counting_check(name, candidates, longest):
+        checks.append(name)
+        return real(name, candidates, longest)
+
+    monkeypatch.setattr(tool_names_module, "_near_miss_from_candidates", counting_check)
+    history: list[Message] = [Message.user("go")]
+    for index in range(30):
+        history.extend(garbled_pair(call_id=f"c{index}", name="bashLecture"))
+
+    out = normalise_replay_tool_names(history, ["bash", "read", "write"])
+
+    assert checks == ["bashLecture"], "the repeated garbled name is classified once"
+    assert all(
+        message.tool_calls[0].name == "bash"
+        for message in out
+        if message.role == "assistant" and message.tool_calls
+    )
+
+
+def test_a_garbled_call_late_in_the_history_still_takes_the_rewrite_path():
+    """The clean fast path cannot stop at the first valid calls."""
+    history = _clean_history(20)
+    history.extend(garbled_pair(call_id="late"))
+
+    out = normalise_replay_tool_names(history, TOOLS)
+
+    late = [m for m in out if m.role == "assistant" and m.tool_calls][-1]
+    assert late.tool_calls[0].name == "bash"
+    assert late.id.endswith("~nm")
+    assert history[-2].tool_calls[0].name == "bashLecture", "input untouched"
