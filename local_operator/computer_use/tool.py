@@ -271,9 +271,7 @@ class ComputerParams(BaseModel):
         default=None,
         ge=0.0,
         le=MAX_POINTER_HISTORY_S,
-        description=(
-            "Passive pointer trail seconds (observe, 0-30; needs user_pointer)."
-        ),
+        description=("Passive pointer trail seconds (observe, 0-30; needs user_pointer)."),
     )
     lease_mode: LeaseMode | None = Field(
         default=None,
