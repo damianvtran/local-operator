@@ -568,3 +568,179 @@ def test_main_worker_relative_snippet_uses_startup_cwd(
     )
     bench.main()
     assert seen["snippets"] == {"ex": "custom bullet"}
+
+
+# ---------------------------------------------------------------------------
+# Provider stream errors, abort signals, score versioning and legacy resume
+# ---------------------------------------------------------------------------
+
+
+def _assistant_msg(text: str, stop_reason: str) -> Any:
+    from local_operator.harness.types import Message, TextContent
+
+    content = [TextContent(text=text)] if text else []
+    return Message(role="assistant", content=content, stop_reason=stop_reason)
+
+
+def test_score_events_flags_error_stop_and_agent_end_error(tmp_path: Path) -> None:
+    from local_operator.harness.types import (
+        AgentEndEvent,
+        MessageEndEvent,
+        TurnEndEvent,
+    )
+
+    msg = _assistant_msg("", "error")
+    events = [
+        MessageEndEvent(message=msg),
+        TurnEndEvent(message=msg),
+        AgentEndEvent(
+            messages=[msg],
+            error="No API key configured for provider 'openrouter'",
+        ),
+    ]
+    # exc=None, no message error_message: pre-fix scorer returned ok=True here.
+    score = bench.score_events(events, str(tmp_path))
+    assert score["ok"] is False
+    assert score["score_version"] == bench.SCORE_VERSION
+    assert score["errors"]
+    assert score["stream_errors"]
+    assert any("No API key configured for provider 'openrouter'" in e for e in score["errors"])
+    # One failure must not emit 3 duplicate strings from Message/Turn/AgentEnd events.
+    assert len(score["stream_errors"]) == len(set(score["stream_errors"]))
+    assert sum("stop_reason='error'" in e for e in score["stream_errors"]) == 1
+    assert bench.classify_run_status(None, score) == "error"
+
+    # Explicit prompt timeout exception still wins over mid-prompt abort signals.
+    abort_score = bench.score_events(
+        [
+            MessageEndEvent(message=_assistant_msg("partial", "aborted")),
+            AgentEndEvent(aborted=True),
+        ],
+        str(tmp_path),
+    )
+    assert abort_score["stream_errors"]
+    assert bench.classify_run_status("TimeoutError: ", abort_score) == "timeout"
+    assert bench.classify_run_status(None, abort_score) == "error"
+
+
+@pytest.mark.parametrize("stop_reason", ["stop", "end_turn"])
+def test_score_events_empty_or_short_text_alone_is_not_error(
+    tmp_path: Path, stop_reason: str
+) -> None:
+    from local_operator.harness.types import (
+        AgentEndEvent,
+        MessageEndEvent,
+        TurnEndEvent,
+    )
+
+    for text in ("", "ok"):
+        msg = _assistant_msg(text, stop_reason)
+        events = [
+            MessageEndEvent(message=msg),
+            TurnEndEvent(message=msg),
+            AgentEndEvent(messages=[msg], error=None),
+        ]
+        score = bench.score_events(events, str(tmp_path))
+        assert score["stream_errors"] == []
+        assert score["errors"] == []
+        assert score["ok"] is True
+        assert score["score_version"] == bench.SCORE_VERSION
+        assert bench.classify_run_status(None, score) == "ok"
+        assert bench.is_valid_result(
+            {
+                "model": "deepseek/deepseek-flash",
+                "arm": "base",
+                "scenario": "control",
+                "run_status": "ok",
+                "exception": None,
+                "score": score,
+            }
+        )
+
+
+@pytest.mark.usefixtures("fast_driver")
+def test_driver_resume_reruns_legacy_unversioned_ok_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = tmp_path / "out"
+    out.mkdir()
+    mkey = "openrouter/openai/gpt-6.3-astra"
+    out_json = _out_json_for(out, mkey, "ex", "control", 0)
+
+    # Pre-fix misclassified record: claims ok with no score_version and empty text.
+    legacy = {
+        "model": mkey,
+        "arm": "ex",
+        "scenario": "control",
+        "run_status": "ok",
+        "exception": None,
+        "finished_at": "2026-01-01T00:00:00+00:00",
+        "score": {"ok": True, "errors": [], "final_text": ""},
+    }
+    bench.write_json_atomic(out_json, legacy)
+    assert bench.is_valid_result(legacy) is False
+
+    from local_operator.harness.types import AgentEndEvent
+
+    state = {"mode": "provider_error"}
+
+    def behavior(cmd: list[str], kwargs: dict[str, Any]) -> _FakeProc:
+        out_path = Path(cmd[cmd.index("--out-path") + 1])
+        model_sel = cmd[cmd.index("--model") + 1]
+        arm = cmd[cmd.index("--arm") + 1]
+        scen = cmd[cmd.index("--scenario") + 1]
+        if state["mode"] == "provider_error":
+            row = _result_row(model_sel, arm, scen, run_status="error")
+            row["score"] = bench.score_events(
+                [AgentEndEvent(error="No API key configured for provider 'openrouter'")],
+                str(tmp_path),
+            )
+            bench.write_json_atomic(out_path, row)
+            return _FakeProc(None, returncode=1)
+        bench.write_json_atomic(out_path, _result_row(model_sel, arm, scen))
+        return _FakeProc(None, returncode=0)
+
+    calls = _install_fake_exec(monkeypatch, behavior)
+    common = dict(
+        worktree=tmp_path,
+        out=out,
+        auth_db=tmp_path / "auth.db",
+        jobs=1,
+        arms=["ex"],
+        models=[mkey],
+        scenarios=["control"],
+        repeats=1,
+        snippets={"ex": "custom bullet"},
+        snippet_args=[],
+        keep_workspaces=False,
+        prompt_timeout=10.0,
+    )
+
+    # 1) Legacy record is deleted and re-run, not skipped on resume.
+    summary = asyncio.run(bench.run_driver(**common))
+    assert len(calls) == 1
+    assert summary["exit_code"] == 1
+    assert summary["totals"] == {"attempted": 1, "valid": 0, "failed": 1, "missing": 0}
+    first = json.loads(out_json.read_text(encoding="utf-8"))
+    assert first["run_status"] == "error"
+    assert first["score"]["ok"] is False
+    assert first["score"]["score_version"] == bench.SCORE_VERSION
+    assert first["finished_at"] != legacy["finished_at"]
+    assert first["attempt"] == 2
+
+    # 2) Failed record is retried on next invocation and rewritten with fresh stamp.
+    state["mode"] = "ok"
+    summary2 = asyncio.run(bench.run_driver(**common))
+    assert len(calls) == 2
+    assert summary2["exit_code"] == 0
+    assert summary2["totals"]["valid"] == 1
+    second = json.loads(out_json.read_text(encoding="utf-8"))
+    assert second["run_status"] == "ok"
+    assert second["score"]["score_version"] == bench.SCORE_VERSION
+    assert second["attempt"] == 3
+    assert second["finished_at"] > first["finished_at"]
+
+    # 3) Current-version valid record is now reused on resume.
+    summary3 = asyncio.run(bench.run_driver(**common))
+    assert len(calls) == 2
+    assert summary3["exit_code"] == 0

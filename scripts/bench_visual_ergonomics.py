@@ -42,10 +42,15 @@ import tempfile
 import time
 import uuid
 from collections.abc import Iterable
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+# Bump whenever terminal run-failure signals change so pre-fix JSONs that
+# misclassified provider stream errors as "ok" are re-run rather than resumed.
+SCORE_VERSION = 2
 
 # Source commit 78b634e37154 (PR #5868), kept verbatim so `legacy-paths` compares
 # against that exact bullet on any later checkout without needing git history.
@@ -500,6 +505,10 @@ def score_events(events: list[Any], cwd: str) -> dict[str, Any]:
     input_tokens = 0
     output_tokens = 0
     errors: list[str] = []
+    # Provider pre-dispatch/stream failures often end the turn with
+    # stop_reason="error" and AgentEndEvent.error while leaving error_message
+    # unset. Empty text alone is NOT an error (short/empty replies are valid).
+    stream_errors: list[str] = []
 
     for ev in events:
         kind = type(ev).__name__
@@ -523,10 +532,21 @@ def score_events(events: list[Any], cwd: str) -> dict[str, Any]:
                     and path not in read_image_paths
                 ):
                     read_image_paths.append(path)
-        elif kind == "MessageEndEvent":
+        elif kind in ("MessageEndEvent", "TurnEndEvent"):
             msg = getattr(ev, "message", None)
             if msg is None or getattr(msg, "role", None) != "assistant":
                 continue
+            err = getattr(msg, "error_message", None) or getattr(msg, "error", None)
+            msg_err = err.strip()[:160] if isinstance(err, str) and err.strip() else ""
+            stop_reason = getattr(msg, "stop_reason", None)
+            if stop_reason == "error":
+                stream_errors.append(msg_err or "assistant message ended with stop_reason='error'")
+            elif stop_reason == "aborted":
+                stream_errors.append("assistant message aborted (stop_reason='aborted')")
+            if kind != "MessageEndEvent":
+                continue
+            if msg_err:
+                errors.append(msg_err)
             usage = getattr(msg, "usage", None)
             if usage is not None:
                 input_tokens += _usage_value(usage, "input", "input_tokens", "prompt_tokens")
@@ -537,12 +557,15 @@ def score_events(events: list[Any], cwd: str) -> dict[str, Any]:
                 if isinstance((text := getattr(b, "text", None)), str)
             ]
             text = "".join(parts)
-            err = getattr(msg, "error_message", None) or getattr(msg, "error", None)
-            if isinstance(err, str) and err:
-                errors.append(err[:160])
             assistant_msgs.append(
                 {"text": text, "calls_tools": bool(getattr(msg, "tool_calls", None))}
             )
+        elif kind == "AgentEndEvent":
+            agent_err = getattr(ev, "error", None)
+            if isinstance(agent_err, str) and agent_err.strip():
+                stream_errors.append(agent_err.strip()[:200])
+            if getattr(ev, "aborted", False):
+                stream_errors.append("agent run aborted before completion")
 
     non_empty = [m for m in assistant_msgs if m["text"].strip()]
     final_idx = len(non_empty) - 1 if non_empty else -1
@@ -607,12 +630,14 @@ def score_events(events: list[Any], cwd: str) -> dict[str, Any]:
         }
     )
     chart_types = {"bar", "line", "series", "scatter", "pie", "histogram", "heatmap"}
+    dedup_stream_errors = list(dict.fromkeys(stream_errors))
     return {
-        # ``ok`` means scoring itself ran; turn validity lives in the result's
-        # ``run_status`` (see ``classify_run_status``) because provider stream
-        # errors land in ``errors`` while ``score_events`` still returns here.
-        "ok": True,
-        "errors": errors[:2],
+        "score_version": SCORE_VERSION,
+        # ``ok`` reflects scoring without terminal error signals; run_status
+        # additionally separates timeouts from other errors (classify_run_status).
+        "ok": not (dedup_stream_errors or errors),
+        "errors": list(dict.fromkeys([*errors, *dedup_stream_errors]))[:5],
+        "stream_errors": dedup_stream_errors,
         "final_chars": len(final_text),
         "assistant_text_msgs": len(non_empty),
         "tool_calls": len(tool_calls),
@@ -650,16 +675,19 @@ def classify_run_status(exception: str | None, score: dict[str, Any] | None) -> 
     """Return ``"ok"``, ``"timeout"`` or ``"error"`` for one turn's outcome.
 
     A turn that raised (e.g. ``asyncio.wait_for`` raising ``TimeoutError`` with
-    an empty message) or ended with provider stream errors on an assistant
-    message did not finish cleanly. Counting its partial/empty text as a 0-image
-    model result is the failure mode this benchmark exists to measure away.
+    an empty message) or ended with provider stream errors, error stop_reason or
+    abort signals did not finish cleanly. An explicit timeout ``exception`` wins
+    over abort events emitted while cancelling the prompt, so timeouts stay
+    ``"timeout"``.
     """
-    errors = [str(e) for e in ((score or {}).get("errors") or []) if e]
     if exception:
         return "timeout" if _is_timeout_text(exception) else "error"
-    if score is None or score.get("ok") is False:
-        return "timeout" if any(_is_timeout_text(e) for e in errors) else "error"
-    if errors:
+    if score is None:
+        return "error"
+    errors = [
+        str(e) for e in (*(score.get("errors") or []), *(score.get("stream_errors") or [])) if e
+    ]
+    if score.get("ok") is False or score.get("stream_errors") or errors:
         return "timeout" if any(_is_timeout_text(e) for e in errors) else "error"
     return "ok"
 
@@ -693,8 +721,10 @@ def block_chars(blocks: list[Any] | tuple[Any, ...]) -> dict[str, int]:
 def empty_score(errors: list[str] | None = None) -> dict[str, Any]:
     """Zero-valued score shape for attempts whose worker never scored a turn."""
     return {
+        "score_version": SCORE_VERSION,
         "ok": False,
         "errors": list(errors or []),
+        "stream_errors": [],
         "final_chars": 0,
         "assistant_text_msgs": 0,
         "tool_calls": 0,
@@ -741,6 +771,8 @@ def _failure_record(
         "exception": exception,
         "returncode": returncode,
         "worker_stderr_tail": detail[-400:],
+        "finished_at": datetime.now(timezone.utc).isoformat(),
+        "attempt": 1,
         "system_block0_chars": 0,
         "system_blocks_total_chars": 0,
         "score": empty_score([exception]),
@@ -748,11 +780,12 @@ def _failure_record(
 
 
 def is_valid_result(data: Any) -> bool:
-    """True only for a completed ``run_status == 'ok'`` record (never legacy)."""
+    """True only for a current-version ``run_status == 'ok'`` record (never legacy)."""
     return (
         isinstance(data, dict)
         and data.get("run_status") == "ok"
         and isinstance(data.get("score"), dict)
+        and data["score"].get("score_version") == SCORE_VERSION
         and classify_run_status(data.get("exception"), data["score"]) == "ok"
     )
 
@@ -935,7 +968,7 @@ async def run_worker(
         if score is None:
             score = empty_score([exc] if exc else None)
         if exc and exc not in score.get("errors", []):
-            score["errors"] = [exc, *(score.get("errors") or [])][:2]
+            score["errors"] = [exc, *(score.get("errors") or [])][:5]
         score["ok"] = run_status == "ok"
         elapsed = round(time.monotonic() - started, 2)
         result = {
@@ -945,6 +978,8 @@ async def run_worker(
             "elapsed_s": elapsed,
             "run_status": run_status,
             "exception": exc,
+            "finished_at": datetime.now(timezone.utc).isoformat(),
+            "attempt": 1,
             **block_chars(new_blocks),
             "score": score,
         }
@@ -1017,7 +1052,7 @@ def _cell_metrics(
     rs: list[dict[str, Any]], repeats: int, expected: int | None = None
 ) -> dict[str, Any]:
     target = repeats if expected is None else expected
-    valid_rs = [x for x in rs if x.get("run_status") == "ok" and isinstance(x.get("score"), dict)]
+    valid_rs = [x for x in rs if is_valid_result(x)]
     n_att = len(rs)
     nv = len(valid_rs)
     missing = max(0, target - n_att)
@@ -1169,7 +1204,8 @@ async def run_driver(
 ) -> dict[str, Any]:
     """Run missing/failed cells once per invocation; return summary + exit_code.
 
-    Resume skips only ``run_status == 'ok'`` JSONs. One attempt is made per
+    Resume skips only current-version valid ``run_status == 'ok'`` JSONs; legacy
+    or failed records are unlinked and re-run. One attempt is made per
     missing/failed cell per invocation (no silent retry storms inside a run);
     re-invoking the driver retries failed cells.
     """
@@ -1201,8 +1237,13 @@ async def run_driver(
         tag = f"{fs_tag(mkey)}__{fs_tag(arm)}__{fs_tag(scen)}__r{rep}"
         out_json = out / f"{tag}.json"
         expected_jsons.append(out_json)
+        prior = _read_json(out_json) if out_json.exists() else None
+        prior_attempts = 0
+        if isinstance(prior, dict):
+            prev_att = prior.get("attempt")
+            prior_attempts = prev_att if isinstance(prev_att, int) and prev_att > 0 else 1
         if out_json.exists():
-            if is_valid_result(_read_json(out_json)):
+            if is_valid_result(prior):
                 return
             try:
                 out_json.unlink()
@@ -1302,9 +1343,12 @@ async def run_driver(
                         returncode=rc,
                         detail=err_tail,
                     )
+            if isinstance(record, dict):
+                record["attempt"] = prior_attempts + 1
+                record["finished_at"] = datetime.now(timezone.utc).isoformat()
                 write_json_atomic(out_json, record)
 
-            if record.get("run_status") != "ok":
+            if not isinstance(record, dict) or record.get("run_status") != "ok":
                 print(
                     f"FAILED {tag} rc={rc} status={record.get('run_status')} "
                     f"exc={record.get('exception')} stderr={err_tail[-300:]}",
