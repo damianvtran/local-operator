@@ -13190,9 +13190,9 @@ def build_read_tool() -> AgentTool:
         label="Read",
         description=(
             "Read a file, line range, or internal URL (skill://, guide://, mcp://, "
-            "scratchpad://, tool://). Images viewable; PDF/Office/video/ICS extract "
-            "text (visual=true renders images). Whole .py returns summary (range/raw=true "
-            "for verbatim)."
+            "scratchpad://, tool://). Images viewable — shown to the user in this "
+            "session; PDF/Office/video/ICS extract text (visual=true renders images). "
+            "Whole .py returns summary (range/raw=true for verbatim)."
         ),
         parameters=ReadParams.model_json_schema(),
         approval_tier="read",
@@ -42690,17 +42690,27 @@ async def _hub_peek(tool_call_id: str, comms: Any, params: Any, ids: list[str]) 
             lines.append("(" + "; ".join(hints) + ")")
     else:
         lines.append("(the transcript is empty so far)")
+    if window.image_paths:
+        extra = max(window.image_paths_total, len(window.image_paths)) - len(
+            window.image_paths
+        )
+        shown = ", ".join(window.image_paths) + (f" (+{extra} more)" if extra > 0 else "")
+        lines.append(f"images in this window: {shown}")
+        lines.append("`read` one of these paths here to display the image in this session.")
+    details: dict[str, Any] = {
+        "op": "peek",
+        "job_id": window.job_id,
+        "status": window.status,
+        "total": window.total,
+        "shown": [step.index for step in window.steps],
+    }
+    if window.image_paths:
+        details["image_paths"] = window.image_paths
     return _text(
         tool_call_id,
         "hub",
         "\n".join(lines),
-        details={
-            "op": "peek",
-            "job_id": window.job_id,
-            "status": window.status,
-            "total": window.total,
-            "shown": [step.index for step in window.steps],
-        },
+        details=details,
     )
 
 

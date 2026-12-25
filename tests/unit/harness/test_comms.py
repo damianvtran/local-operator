@@ -2937,6 +2937,206 @@ async def test_peek_never_renders_an_account_change_notice_as_a_step(tmp_path):
     assert "session credential" not in rendered
 
 
+async def _image_peek_comms(directory: Path):
+    """A settled child whose transcript is ``directory``."""
+    jobs = FakeJobs()
+    comms = SubagentComms(FakeParent(jobs))  # type: ignore[arg-type]
+    jobs.add("job-img", status="completed")
+    comms.record_launch("job-img", "designer")
+    comms._records["job-img"].session_dir = directory
+    comms._records["job-img"].settled = True
+    return comms
+
+
+@pytest.mark.asyncio
+async def test_peek_names_the_image_path_a_child_read(tmp_path):
+    """A parent peeking an image-bearing child step must get the file path.
+
+    The step body renders the image block as ``[image]``; without the path the
+    parent cannot `read` the child's screenshot into its own session, so the
+    image never reaches the user.
+    """
+    from local_operator.harness.types import ImageContent
+
+    directory = tmp_path / "child"
+    directory.mkdir()
+    (directory / "created_at.json").write_text("1700000000.0", encoding="utf-8")
+    journal = Transcript(directory)
+    await journal.append_message(Message.user("check the screenshot"))
+    call = ToolCall(id="call-shot", name="read", arguments={"path": "/tmp/shots/home.png"})
+    await journal.append_message(Message.assistant("", tool_calls=[call]))
+    await journal.append_message(
+        Message(
+            role="tool",
+            tool_name="read",
+            tool_call_id="call-shot",
+            content=[
+                TextContent(text="Image /tmp/shots/home.png (1440x900 PNG, 24 KB)"),
+                ImageContent(data="aGVsbG8=", mime_type="image/png"),
+            ],
+        )
+    )
+    await journal.append_message(Message.assistant("The layout looks right."))
+    comms = await _image_peek_comms(directory)
+
+    window = await comms.peek("job-img", steps=10)
+    assert window.error is None, window.error
+    assert window.image_paths == ["/tmp/shots/home.png"]
+    assert window.image_paths_total == 1
+
+    result = await execute_hub(
+        "call-peek",
+        {"op": "peek", "to": ["job-img"], "steps": 10},
+        None,
+        None,
+        ToolContext(cwd=str(tmp_path), subagent_comms=comms),
+    )
+    rendered = body(result)
+    assert result.is_error is False, rendered
+    assert "images in this window: /tmp/shots/home.png" in rendered
+    assert "`read` one of these paths here to display the image in this session." in rendered
+    assert result.details is not None and result.details["image_paths"] == ["/tmp/shots/home.png"]
+
+
+@pytest.mark.asyncio
+async def test_peek_without_images_leaves_the_window_unchanged(tmp_path):
+    """A text-only window gets no image footer, and a non-image "saved to" in
+    shell output is not mistaken for an image path."""
+    directory = tmp_path / "child"
+    directory.mkdir()
+    (directory / "created_at.json").write_text("1700000000.0", encoding="utf-8")
+    journal = Transcript(directory)
+    await journal.append_message(Message.user("write config"))
+    await journal.append_message(
+        Message(
+            role="tool",
+            tool_name="bash",
+            tool_call_id="call-bash",
+            content=[TextContent(text="wrote config: saved to /tmp/config.json (12 bytes)")],
+        )
+    )
+    await journal.append_message(Message.assistant("Done."))
+    comms = await _image_peek_comms(directory)
+
+    window = await comms.peek("job-img", steps=10)
+    assert window.error is None, window.error
+    assert window.image_paths == []
+    assert window.image_paths_total == 0
+
+    result = await execute_hub(
+        "call-peek",
+        {"op": "peek", "to": ["job-img"], "steps": 10},
+        None,
+        None,
+        ToolContext(cwd=str(tmp_path), subagent_comms=comms),
+    )
+    rendered = body(result)
+    assert result.is_error is False, rendered
+    assert "images in this window" not in rendered
+    assert "display the image" not in rendered
+    assert "image_paths" not in (result.details or {})
+
+
+def test_peek_image_paths_dedupe_cap_and_tolerate_odd_rows():
+    """Dedupe call-path and caption, fall back to a caption path with no call
+    match, cap at 5 with the total kept, and never raise on odd rows."""
+    from types import SimpleNamespace as NS
+
+    entries: list[Any] = [
+        NS(type="message", payload={"kind": "message", "role": "user", "content": [{"text": "hi"}]}),
+        NS(
+            type="message",
+            payload={
+                "kind": "message",
+                "role": "assistant",
+                "tool_calls": [
+                    {"id": f"c{i}", "name": "read", "arguments": {"path": f"/tmp/img/{i}.png"}}
+                    for i in range(6)
+                ]
+                + ["junk", {"id": 7, "arguments": ["bad"]}],
+            },
+        ),
+        NS(
+            type="message",
+            payload={"kind": "message", "role": "tool", "tool_call_id": "junk", "content": "text"},
+        ),
+        NS(
+            type="message",
+            payload={
+                "kind": "message",
+                "role": "tool",
+                "tool_call_id": "no-such-call",
+                "content": [{"text": "Image /tmp/img/extra.png (10x10 PNG)"}, "odd-block"],
+            },
+        ),
+    ]
+    for i in range(6):
+        entries.append(
+            NS(
+                type="message",
+                payload={
+                    "kind": "message",
+                    "role": "tool",
+                    "tool_call_id": f"c{i}",
+                    "content": [
+                        {"text": f"Image /tmp/img/{i}.png (10x10 PNG)"},
+                        {"data": "aGk="},
+                    ],
+                },
+            )
+        )
+    paths, total = comms_module._peek_image_paths(entries, 1, 50)
+    assert paths == [
+        "/tmp/img/extra.png",
+        "/tmp/img/0.png",
+        "/tmp/img/1.png",
+        "/tmp/img/2.png",
+        "/tmp/img/3.png",
+    ]
+    assert total == 7, "six read images + the caption-only path, deduped per image"
+
+
+@pytest.mark.asyncio
+async def test_peek_footer_bounds_many_image_paths(tmp_path):
+    from local_operator.harness.types import ImageContent
+
+    directory = tmp_path / "child"
+    directory.mkdir()
+    (directory / "created_at.json").write_text("1700000000.0", encoding="utf-8")
+    journal = Transcript(directory)
+    await journal.append_message(Message.user("check six shots"))
+    calls = [
+        ToolCall(id=f"call-{i}", name="read", arguments={"path": f"/tmp/shots/{i}.png"})
+        for i in range(6)
+    ]
+    await journal.append_message(Message.assistant("", tool_calls=calls))
+    for i in range(6):
+        await journal.append_message(
+            Message(
+                role="tool",
+                tool_name="read",
+                tool_call_id=f"call-{i}",
+                content=[
+                    TextContent(text=f"Image /tmp/shots/{i}.png (800x600 PNG, 8 KB)"),
+                    ImageContent(data="aGVsbG8=", mime_type="image/png"),
+                ],
+            )
+        )
+    comms = await _image_peek_comms(directory)
+    result = await execute_hub(
+        "call-peek",
+        {"op": "peek", "to": ["job-img"], "steps": 50},
+        None,
+        None,
+        ToolContext(cwd=str(tmp_path), subagent_comms=comms),
+    )
+    rendered = body(result)
+    assert result.is_error is False, rendered
+    assert "images in this window: " in rendered
+    assert "(+1 more)" in rendered
+    assert "/tmp/shots/5.png" not in rendered.split("images in this window:")[1]
+
+
 @pytest.mark.asyncio
 async def test_peek_refuses_an_unknown_child():
     comms, _jobs, _child, _parent = wire()

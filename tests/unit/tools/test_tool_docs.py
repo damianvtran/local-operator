@@ -861,7 +861,11 @@ MEASURED_TOKENS: dict[str, int] = {
     # ``'start[-]'`` form the parser accepts. Re-measured via this test's print.
     # 876 -> 759 (lean wire schemas): terse ``hub`` description and field
     # blurbs; per-op reference prose stays in ``tool://hub`` ops/notes.
-    "hub": 759,
+    # 759 -> 815 (visual-evidence ergonomics): ``TOOL_NOTES["hub"]`` gains one
+    # note that a peek window with image results names the child's image paths
+    # and `read` shows them in the parent's session (+56 on-demand doc tokens;
+    # the wire schema is unchanged). Re-measured via this test's print.
+    "hub": 815,
     # 501 -> 532 (PR #4716): the ``scopes`` description documents read-only
     # ``chat:history`` and the default scope. Canonical render: only this entry moved.
     # 532 -> 558 (integrations hook control): adds ``get_app``, ``enable_hook``
@@ -967,7 +971,10 @@ MEASURED_TOKENS: dict[str, int] = {
     # description for native rich-document reading. Re-measured via this test's
     # canonical isolated renderer; no other entry moved.
     # 369 -> 285 (-84, Gen 24 PR #5776): built-in wire schema diet.
-    "read": 285,
+    # 285 -> 293 (+8, visual-evidence ergonomics): the description now says a
+    # read image is shown to the user in this session. Re-measured via this
+    # test's print; no other entry moved.
+    "read": 293,
     # NEW (redaction policy, PR #2796): the sanctioned public-copy reader.
     # 237 tokens measured through this test's own table; deliberately small —
     # it exists to avoid a bypass, not to be a second file browser.
