@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -91,7 +92,8 @@ def test_every_scenario_case_payload_survives_the_json_round_trip(tmp_path, scen
 
 def test_spawn_case_writes_a_case_file_it_can_json_dump(tmp_path, monkeypatch) -> None:
     """Regression: the parent crashed on the set in spec before spawning a child."""
-    captured: dict[str, object] = {}
+    # Holds the reloaded case JSON, so its values are arbitrary JSON shapes.
+    captured: dict[str, Any] = {}
 
     class _FakeProc:
         returncode = 1
