@@ -496,16 +496,15 @@ def test_gen26_pillar1_nested_mcp_schema_lifting_and_first_error_hint() -> None:
 async def test_gen26_pillar2_unshackled_4turn_8k_and_browser_bonus_turns(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert cv.COLD_VERIFIER_MAX_REQUESTS == 9
-    assert cv.COLD_VERIFIER_MAX_INSPECTION_TURNS == 4
-    assert cv.MAX_BROWSER_INSPECT_BONUS_TURNS == 2
+    assert cv.COLD_VERIFIER_MAX_REQUESTS == 6
+    assert cv.COLD_VERIFIER_MAX_INSPECTION_TURNS == 2
+    assert cv.MAX_BROWSER_INSPECT_BONUS_TURNS == 0
     assert cv.COLD_VERIFIER_WALL_TIMEOUT_S == 180.0
     assert cv.UNIFIED_RO_EVAL_OUTPUT_LIMIT_CHARS == 8 * 1024
-    assert cv.COLD_DELTA_RECHECK_MAX_REQUESTS == 5
-    assert cv.COLD_VERIFIER_TARGET_EFFORT == "high"
+    assert cv.COLD_DELTA_RECHECK_MAX_REQUESTS == 4
+    assert cv.COLD_VERIFIER_TARGET_EFFORT == "medium"
 
-    # Simulate 2 clean browser_inspect turns + 4 eval turns + 1 submit_verdict = 7 requests <= 8:
-    # clean browser_inspect bonus turns must NEVER steal eval inspection turns!
+    # Gen 28 lean cold verifier: 1 browser_inspect + 1 eval + 1 submit_verdict = 3 requests <= 6.
     def _fake_browser_ok(**_kw: Any) -> AgentTool:
         async def _exec(call_id: str, _args: dict[str, Any], *_r: Any) -> ToolResult:
             return ToolResult(
@@ -525,30 +524,30 @@ async def test_gen26_pillar2_unshackled_4turn_8k_and_browser_bonus_turns(
     turn = 0
     seen_refusal = False
 
-    def _seven_turn_handler(req: ChatRequest) -> list[Any]:
+    def _lean_three_turn_handler(req: ChatRequest) -> list[Any]:
         nonlocal turn, seen_refusal
         for m in req.messages:
             if isinstance(m, Message) and "budget reached" in (m.text or "").lower():
                 seen_refusal = True
         turn += 1
-        if turn in (1, 2):
-            return _tool_turn("browser_inspect", {"target": "0"}, call_id=f"bi-{turn}")
-        if turn in (3, 4, 5, 6):
+        if turn == 1:
+            return _tool_turn("browser_inspect", {"target": "0"}, call_id="bi-1")
+        if turn == 2:
             return _tool_turn(
                 "eval",
-                {"code": f"print('R{turn - 2} PASS: checked step {turn}')"},
-                call_id=f"ev-{turn}",
+                {"code": "print('R1 PASS: checked out.txt and live tab')"},
+                call_id="ev-2",
             )
         return _tool_turn(
             "submit_verdict",
             {
                 "verdict": "PASS",
-                "summary": "All 4 checks verified after 2 browser_inspect turns.",
-                "requirements_checked": ["R1", "R2", "R3", "R4"],
-                "passing_checks": ["R1", "R2", "R3", "R4"],
+                "summary": "All checks verified in lean 3-turn pass.",
+                "requirements_checked": ["R1"],
+                "passing_checks": ["R1"],
                 "defects": [],
             },
-            call_id="sv-7",
+            call_id="sv-3",
         )
 
     model = ModelSpec(
@@ -561,7 +560,7 @@ async def test_gen26_pillar2_unshackled_4turn_8k_and_browser_bonus_turns(
     )
     sess = Session(
         model=model,
-        stream_fn=_ForkableStream(_seven_turn_handler),
+        stream_fn=_ForkableStream(_lean_three_turn_handler),
         tools=[],
         transcript=Transcript(tmp_path / "sess_bonus"),
         cwd=str(ws),
@@ -576,7 +575,8 @@ async def test_gen26_pillar2_unshackled_4turn_8k_and_browser_bonus_turns(
             needs_visual_audit=False,
         )
         assert outcome.merged_verdict == "PASS"
-        assert outcome.h1.requests == 7
+        assert outcome.h1.requests == 3
+        assert outcome.h1.requests <= cv.COLD_VERIFIER_MAX_REQUESTS
         assert seen_refusal is False
         assert outcome.h1.script_written is False
         assert outcome.script_path is None
@@ -1777,13 +1777,15 @@ async def test_gen26_wave1_m3_browser_bonus_no_double_grant_and_preserves_verdic
             needs_visual_audit=False,
         )
         assert out_a.merged_verdict == "PASS"
-        # Turn 6 MUST be refused (effective_inspection_turns == 5, NOT 6 from double-grant!).
-        assert refused_turn_a == 6
+        # Gen 28: base=2, max_requests=6, reserved=2 -> errored browser_inspect
+        # grants +1 recovery => effective=3, so Turn 4 MUST be refused!
+        assert refused_turn_a == 4
         cv.cleanup_contract_dir(out_a.contract_dir)
     finally:
         await sess_a.dispose()
 
-    # Case B: 2 clean browser_inspect turns + 1 errored eval NEVER erodes reserved_verdict_slots=2.
+    # Case B: clean browser_inspect grants 0 bonus + 1 errored eval grants +1 recovery
+    # (effective=3, Turn 4 refused, NEVER erodes reserved_verdict_slots=2).
     def _fake_browser_ok(**_kw: Any) -> AgentTool:
         async def _exec(call_id: str, _args: dict[str, Any], *_r: Any) -> ToolResult:
             return ToolResult(
@@ -1820,13 +1822,13 @@ async def test_gen26_wave1_m3_browser_bonus_no_double_grant_and_preserves_verdic
                 },
                 call_id=f"sv-b-{turn_b}",
             )
-        if turn_b in (1, 2):
-            return _tool_turn("browser_inspect", {"target": "0"}, call_id=f"bi-b-{turn_b}")
-        if turn_b == 3:
+        if turn_b == 1:
+            return _tool_turn("browser_inspect", {"target": "0"}, call_id="bi-b-1")
+        if turn_b == 2:
             return _tool_turn(
-                "eval", {"code": "raise ImportError('missing dep')"}, call_id="ev-b-3"
+                "eval", {"code": "raise ImportError('missing dep')"}, call_id="ev-b-2"
             )
-        if turn_b <= 8:
+        if turn_b <= 5:
             return _tool_turn(
                 "eval", {"code": f"print('R{turn_b} PASS: ok')"}, call_id=f"ev-b-{turn_b}"
             )
@@ -1853,14 +1855,14 @@ async def test_gen26_wave1_m3_browser_bonus_no_double_grant_and_preserves_verdic
             needs_visual_audit=False,
         )
         assert out_b.merged_verdict == "PASS"
-        # max_extra_inspection = (9 - 2) - 4 = 3 -> effective=7 -> Turn 8 MUST be refused!
-        assert refused_turn_b == 8
+        # base=2 + 0 browser bonus + 1 recovery = effective=3 -> Turn 4 MUST be refused!
+        assert refused_turn_b == 4
         assert out_b.h1.requests <= cv.COLD_VERIFIER_MAX_REQUESTS
         cv.cleanup_contract_dir(out_b.contract_dir)
     finally:
         await sess_b.dispose()
 
-    # Case C: run_cold_delta_recheck (max_requests=5, base=2, reserved=2) -> max_extra=1.
+    # Case C: run_cold_delta_recheck (Gen 28: max_requests=4, base=1, reserved=2) -> max_extra=1.
     turn_c = 0
     refused_turn_c: int | None = None
 
@@ -1881,8 +1883,8 @@ async def test_gen26_wave1_m3_browser_bonus_no_double_grant_and_preserves_verdic
                 call_id=f"sv-c-{turn_c}",
             )
         if turn_c == 1:
-            return _tool_turn("browser_inspect", {"target": "0"}, call_id="bi-c-1")
-        if turn_c <= 4:
+            return _tool_turn("eval", {"code": "raise ImportError('missing')"}, call_id="ev-c-1")
+        if turn_c <= 3:
             return _tool_turn(
                 "eval", {"code": f"print('R{turn_c} PASS: ok')"}, call_id=f"ev-c-{turn_c}"
             )
@@ -1922,8 +1924,9 @@ async def test_gen26_wave1_m3_browser_bonus_no_double_grant_and_preserves_verdic
             open_browser_tabs=[{"index": "0", "title": "App", "url": "http://127.0.0.1:8080/"}],
         )
         assert out_c.merged_verdict == "PASS"
-        # base=2, max_extra=1 -> effective=3 (after Turn 1 browser bonus) -> Turn 4 MUST be refused!
-        assert refused_turn_c == 4
+        # base=1, max_extra=1 -> effective=2 (after Turn 1 setup error) -> Turn 3 refused!
+        assert refused_turn_c == 3
+        assert out_c.h1.requests <= cv.COLD_DELTA_RECHECK_MAX_REQUESTS
     finally:
         await sess_c.dispose()
 

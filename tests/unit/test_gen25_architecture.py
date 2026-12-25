@@ -721,14 +721,14 @@ async def test_pillar2_cold_verifier_effort_medium_initial_images_transcripts_an
         assert outcome.h1.job_id is not None
         assert outcome.h1.transcript_dir is not None
 
-        # Verify child stream used effort="high" (Gen 27 matched parity),
+        # Verify child stream used effort="medium" (Gen 28 precision-calibrated),
         # disabled auto_effort, had initial image & browser_inspect!
         assert len(stream.child_streams) >= 1
         first_child_stream = stream.child_streams[0]
         assert first_child_stream._use_auto_effort is False
         assert first_child_stream.requests
         first_req = first_child_stream.requests[0]
-        assert first_req.model.reasoning_effort == "high"
+        assert first_req.model.reasoning_effort == cv.COLD_VERIFIER_TARGET_EFFORT == "medium"
         assert any(
             isinstance(blk, ImageContent) for msg in first_req.messages for blk in msg.content
         )
@@ -737,7 +737,7 @@ async def test_pillar2_cold_verifier_effort_medium_initial_images_transcripts_an
         assert "submit_verdict" in tool_names
         assert "browser_inspect" in tool_names
 
-        # Run scoped cold Round-2 delta recheck and verify transcript + effort="high".
+        # Run scoped cold Round-2 delta recheck and verify transcript + effort="medium".
         delta = await cv.run_cold_delta_recheck(
             parent_session=sess,
             verify_dir=outcome.h1_dir,
@@ -748,7 +748,11 @@ async def test_pillar2_cold_verifier_effort_medium_initial_images_transcripts_an
         assert delta.h1.job_id is not None
         assert delta.h1.transcript_dir is not None
         second_child_stream = stream.child_streams[1]
-        assert second_child_stream.requests[0].model.reasoning_effort == "high"
+        assert (
+            second_child_stream.requests[0].model.reasoning_effort
+            == cv.COLD_VERIFIER_TARGET_EFFORT
+            == "medium"
+        )
         cv.cleanup_contract_dir(outcome.contract_dir)
     finally:
         await sess.dispose()

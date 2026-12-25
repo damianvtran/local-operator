@@ -3090,6 +3090,23 @@ _RO_LDD_ALLOWED_SHORT_FLAGS: frozenset[str] = frozenset({"v", "u", "V"})
 _RO_WHICH_ALLOWED_LONG_FLAGS: frozenset[str] = frozenset({"--all", "--version", "--help"})
 _RO_WHICH_ALLOWED_SHORT_FLAGS: frozenset[str] = frozenset({"a", "s"})
 
+# Tight read-only flag allowlist for ``pdfinfo`` (zero write or password flags).
+_RO_PDFINFO_ALLOWED_BOOL_FLAGS: frozenset[str] = frozenset(
+    {
+        "-box",
+        "-meta",
+        "-rawdates",
+        "-isodates",
+        "-custom",
+        "-listenc",
+        "-v",
+        "-h",
+        "-help",
+        "--help",
+    }
+)
+_RO_PDFINFO_ALLOWED_VAL_FLAGS: frozenset[str] = frozenset({"-f", "-l", "-enc"})
+
 # Headless 3D/CAD renderers permitted ONLY when kernel filesystem confinement
 # (Linux Landlock or macOS Seatbelt) enforces zero writes outside
 # ``RO_SCRATCH_DIR``, and only with explicit headless flags so they cannot open
@@ -4874,6 +4891,27 @@ def _make_readonly_audit_hook(
                     "(allowed: -a, -s, --all, --version, --help)"
                 )
 
+    def _validate_pdfinfo_argv(argv: list[str]) -> None:
+        # Allowlist strictly read-only inspection flags so ``pdfinfo`` cannot
+        # accept password/unknown/mutating flags across poppler versions.
+        i = 1
+        while i < len(argv):
+            arg = argv[i]
+            if arg == "--":
+                break
+            if not arg.startswith("-") or arg == "-":
+                i += 1
+                continue
+            if arg in _RO_PDFINFO_ALLOWED_BOOL_FLAGS:
+                i += 1
+                continue
+            if arg in _RO_PDFINFO_ALLOWED_VAL_FLAGS:
+                if i + 1 >= len(argv):
+                    _deny(f"read-only eval: malformed pdfinfo {arg!r} option (missing value)")
+                i += 2
+                continue
+            _deny(f"read-only eval: pdfinfo flag {arg!r} is not permitted (read-only flags only)")
+
     def _validate_output_tool_argv(base: str, argv: list[str], proc_cwd: str | None) -> None:
         if kernel_enforced:
             return
@@ -5452,6 +5490,8 @@ def _make_readonly_audit_hook(
             _validate_ldd_argv(argv)
         elif effective_base == "which":
             _validate_which_argv(argv)
+        elif effective_base == "pdfinfo":
+            _validate_pdfinfo_argv(argv)
         elif effective_base in (
             "tshark",
             "ffmpeg",

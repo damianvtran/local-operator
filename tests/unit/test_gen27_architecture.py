@@ -693,8 +693,8 @@ async def test_gen27_a2_xlsx_recalc_formula_errors_broken_chart_refs_and_labels(
 async def test_gen27_a3_incomplete_coverage_pass_rejection_and_r_prefixed_grounding(
     tmp_path: Path,
 ) -> None:
-    assert cv.COLD_VERIFIER_TARGET_EFFORT == "high"
-    assert cv.COLD_VERIFIER_MAX_REQUESTS == 9
+    assert cv.COLD_VERIFIER_TARGET_EFFORT == "medium"
+    assert cv.COLD_VERIFIER_MAX_REQUESTS == 6
     assert "unverified_requirements" in cv._UNIFIED_COLD_SUBMIT_VERDICT_PARAMETERS["properties"]
 
     # 1. R<k> PASS: and R<k> FAIL: parsing & check-name extraction.
@@ -723,7 +723,7 @@ async def test_gen27_a3_incomplete_coverage_pass_rejection_and_r_prefixed_ground
     assert cv._admits_incomplete_audit("Ran out of turns before checking sheet 3") is not None
 
     # 3. Direct validate_unified_submission checks:
-    #    - unverified_requirements -> needs_complete_coverage
+    #    - Gen 28: unverified_requirements stays accepted optional metadata (PASS not rejected)
     #    - preflight_hard_failures included in grounding once inspection_calls >= 1
     #    - ambiguous_boundary matching unresolved preflight hard code -> promoted to hard_violation
     #    - "optional" no longer false-dropped; recovered setup error no longer
@@ -743,9 +743,9 @@ async def test_gen27_a3_incomplete_coverage_pass_rejection_and_r_prefixed_ground
         script_fail_lines=(),
         allow_coverage_retry=True,
     )
-    assert v_unv.outcome == "needs_complete_coverage"
-    assert v_unv.needs_retry_prompt is not None
-    assert "Slide 6 layout" in v_unv.needs_retry_prompt
+    assert v_unv.verdict == "PASS"
+    assert v_unv.outcome == "pass"
+    assert v_unv.needs_retry_prompt is None
 
     p_amb_pf = cv._UnifiedVerdictPayload(
         verdict="FAIL",
@@ -793,48 +793,28 @@ async def test_gen27_a3_incomplete_coverage_pass_rejection_and_r_prefixed_ground
         is False
     )
 
-    # 4. End-to-end cold verifier child: Turn 2 submits PASS admitting skipped slides ->
-    #    rejected ONCE with needs_complete_coverage (+2 completion turns), Turn 3 checks Slide 6
-    #    and prints R2 FAIL:, Turn 4 submits FAIL (grounded via R2 FAIL:!) -> merged FAIL!
+    # 4. End-to-end cold verifier child: Turn 1 checks slides.txt and emits R2 FAIL:,
+    #    Turn 2 submits FAIL grounded via R2 FAIL: -> merged FAIL!
     ws = tmp_path / "ws_a3"
     ws.mkdir()
     (ws / "slides.txt").write_text("slide6=BROKEN\n", encoding="utf-8")
 
     child_turn = 0
-    saw_coverage_rejection = False
 
-    def _handler(req: ChatRequest) -> list[Any]:
-        nonlocal child_turn, saw_coverage_rejection
+    def _handler(_req: ChatRequest) -> list[Any]:
+        nonlocal child_turn
         child_turn += 1
-        for m in req.messages:
-            if isinstance(m, Message) and m.role == "tool":
-                for b in m.content:
-                    if isinstance(b, TextContent) and "incomplete verification coverage" in b.text:
-                        saw_coverage_rejection = True
         if child_turn == 1:
-            return _tool_turn("eval", {"code": "print('R1 PASS: slides 1-3 ok')"}, call_id="a3-e1")
-        if child_turn == 2:
-            return _tool_turn(
-                "submit_verdict",
-                {
-                    "verdict": "PASS",
-                    "summary": "Verified slides 1-3; skipped slides 4-6.",
-                    "unverified_requirements": ["Slide 6"],
-                    "passing_checks": ["R1"],
-                    "defects": [],
-                },
-                call_id="a3-sv1",
-            )
-        if child_turn == 3:
             return _tool_turn(
                 "eval",
                 {
                     "code": (
+                        "print('R1 PASS: slides 1-3 ok')\n"
                         "txt = open('slides.txt').read().strip()\n"
                         "print('R2 FAIL: slide_6 | EXPECTED=slide6=OK | ACTUAL=' + txt)\n"
                     )
                 },
-                call_id="a3-e2",
+                call_id="a3-e1",
             )
         return _tool_turn(
             "submit_verdict",
@@ -875,7 +855,6 @@ async def test_gen27_a3_incomplete_coverage_pass_rejection_and_r_prefixed_ground
             mutated_entries=["slides.txt (14 B, created)"],
             needs_visual_audit=False,
         )
-        assert saw_coverage_rejection is True
         assert out.merged_verdict == "FAIL"
         assert len(out.h1.defects) == 1
         assert out.h1.defects[0].check_name == "slide_6"
@@ -900,7 +879,7 @@ async def test_gen27_a4_ro_eval_which_allowed_command_denied_r2_recovery_and_zer
     ast.parse(worker_src, feature_version=(3, 10))
     assert "which" in eval_worker._RO_SUBPROCESS_ALLOWLIST
     assert "command" not in eval_worker._RO_SUBPROCESS_ALLOWLIST
-    assert cv.COLD_DELTA_RECHECK_MAX_REQUESTS == 5
+    assert cv.COLD_DELTA_RECHECK_MAX_REQUESTS == 4
 
     # 2. Real ro-eval execution: which allowed (-a, -s), unknown flags denied, command denied,
     #    and OS-level /tmp/systemd-private-* PermissionError gets diagnostic note!
@@ -969,8 +948,8 @@ async def test_gen27_a4_ro_eval_which_allowed_command_denied_r2_recovery_and_zer
             await eval_tool._close_kernel(eval_tool._KERNELS[key])
         eval_tool._KERNELS.clear()
 
-    # 3. Round-2 cold delta recheck (max_requests=5 -> max_recovery_turns=1):
-    #    Turn 1 hits transient CalledProcessError after R1 PASS -> recovers cleanly!
+    # 3. Round-2 cold delta recheck (Gen 28: max_requests=4, base=1 -> max_recovery_turns=1):
+    #    Turn 1 hits transient CalledProcessError after R1 PASS -> Turn 2 eval + Turn 3 verdict!
     ws_r2 = tmp_path / "ws_r2"
     ws_r2.mkdir()
     (ws_r2 / "clip.txt").write_text("duration=10.0\n", encoding="utf-8")
@@ -991,18 +970,18 @@ async def test_gen27_a4_ro_eval_which_allowed_command_denied_r2_recovery_and_zer
                 },
                 call_id="r2-e1",
             )
-        if r2_turn in (2, 3):
+        if r2_turn == 2:
             return _tool_turn(
                 "eval",
-                {"code": f"print('R{r2_turn} PASS:', open('clip.txt').read().strip())"},
-                call_id=f"r2-e{r2_turn}",
+                {"code": "print('R2 PASS:', open('clip.txt').read().strip())"},
+                call_id="r2-e2",
             )
         return _tool_turn(
             "submit_verdict",
             {
                 "verdict": "PASS",
                 "summary": "Recovered and verified all checks cleanly.",
-                "passing_checks": ["R1", "R2", "R3"],
+                "passing_checks": ["R1", "R2"],
                 "defects": [],
             },
             call_id="r2-sv",
@@ -1036,8 +1015,8 @@ async def test_gen27_a4_ro_eval_which_allowed_command_denied_r2_recovery_and_zer
             mutated_paths=("clip.txt",),
         )
         assert delta.merged_verdict == "PASS"
-        assert r2_turn == 4  # Turn 1 crash + Turn 2 + Turn 3 (recovered!) + Turn 4 verdict <= 5!
-        assert delta.h1.requests <= 5
+        assert r2_turn == 3  # Turn 1 crash + Turn 2 recovered eval + Turn 3 verdict <= 4!
+        assert delta.h1.requests <= 4
     finally:
         await sess_r2.dispose()
 
@@ -1251,7 +1230,9 @@ async def test_gen27_a4_browser_inspect_readonly_css_selector_and_same_origin_ge
         assert "Same-origin GET (/api/orders) -> HTTP 200" in ok_res.text
         assert "SECRET_API_XYZ" not in ok_res.text
         assert "live_tok_999" not in ok_res.text
-        assert "[truncated to 8000 chars]" in ok_res.text
+        assert "[truncated to 3000 chars]" in ok_res.text
+        assert ok_res.details and ok_res.details.get("image_count") == 0
+        assert "Visible page text" not in ok_res.text
         assert any('method: "GET"' in e and 'redirect: "manual"' in e for e in seen_expressions)
 
         # Unsafe same_origin_get rejected without dispatching over WS!

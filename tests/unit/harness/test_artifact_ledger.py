@@ -2136,7 +2136,9 @@ def test_pre_mutation_backups_excluded_from_home_delta_scan_dangling_symlink_rea
     )
 
     assert PRE_MUTATION_BACKUP_DIRNAME in SKIP_DIR_NAMES
-    assert PRE_MUTATION_BACKUP_EXTENSIONS == frozenset({".pptx", ".xlsx", ".xlsm"})
+    assert PRE_MUTATION_BACKUP_EXTENSIONS == frozenset(
+        {".pptx", ".xlsx", ".xlsm", ".docx", ".odp", ".ods", ".odt"}
+    )
 
     # 1. $HOME-cwd layout: .pre_mutation_backups with in-turn mtime never leaks
     #    into snapshot_workspace_delta or ledger.mutated_files.
@@ -2192,8 +2194,8 @@ def test_pre_mutation_backups_excluded_from_home_delta_scan_dangling_symlink_rea
     finally:
         ro_deck.chmod(0o644)
 
-    # 3. .docx files are fingerprinted for structural tracking but NOT backed up
-    #    (so they never consume the 4-file per-turn OOXML backup cap).
+    # 3. Gen 28: .docx files ARE backed up for differential integrity subtraction
+    #    (while non-archive text files like .md are still excluded from backups).
     docx_path = ws2 / "Documents" / "memo.docx"
     docx_path.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(docx_path, "w") as zf:
@@ -2206,7 +2208,15 @@ def test_pre_mutation_backups_excluded_from_home_delta_scan_dangling_symlink_rea
     docx_ledger = ExecutionArtifactLedger(cwd=ws2, scratchpad_dir=pad2)
     docx_fp = docx_ledger.capture_pre_mutation_fingerprint("Documents/memo.docx")
     assert docx_fp is not None and docx_fp.kind == "docx"
-    assert docx_ledger.pre_mutation_backups == {}
+    assert len(docx_ledger.pre_mutation_backups) == 1
+    docx_ledger.clear()
+    assert not backup_dir2.exists()
+
+    md_path = ws2 / "Documents" / "notes.md"
+    md_path.write_text("# Notes\n", encoding="utf-8")
+    md_ledger = ExecutionArtifactLedger(cwd=ws2, scratchpad_dir=pad2)
+    assert md_ledger.capture_pre_mutation_fingerprint("Documents/notes.md") is not None
+    assert md_ledger.pre_mutation_backups == {}
     assert not backup_dir2.exists()
 
 
