@@ -94,6 +94,26 @@
     "tone": "Plain, operator-facing error; keep lowercase-sheet style where the language allows.",
     "note": "Owned relay SPA session copy. The session refused a model/effort pick the phone made (e.g. no credential for that provider). {model} is a provider/model label or an effort rung; {reason} is the session's own sentence and may stay English. Shown until dismissed."
   },
+  "relay.session.model.recents": {
+    "role": "model sheet recent-models section heading",
+    "tone": "Preserve current copy and casing, lowercase.",
+    "note": "Owned relay SPA session copy. Sticky heading above the top 5 recently used models in the model sheet's browse view; no final full stop, lowercase to match adjacent provider slug headings."
+  },
+  "relay.session.model.empty_catalogue": {
+    "role": "model sheet empty catalogue message",
+    "tone": "Preserve current copy and casing, lowercase.",
+    "note": "Owned relay SPA session copy. Shown inside the model sheet when the runtime returns zero models; em dash U+2014 with spaces and straight apostrophe, no final full stop."
+  },
+  "relay.session.model.no_matches": {
+    "role": "model sheet no-filter-matches message",
+    "tone": "Preserve current copy and casing, lowercase.",
+    "note": "Owned relay SPA session copy. Shown inside the model sheet when a non-empty filter matches no models; provider and model examples in parentheses stay lowercase, em dash U+2014, no final full stop."
+  },
+  "relay.session.model.needs_sign_in": {
+    "role": "model row needs-sign-in caveat",
+    "tone": "Preserve current copy and casing, lowercase.",
+    "note": "Owned relay SPA session copy. Quiet subtitle caveat on a model row whose provider is not connected; no final full stop, hyphenated sign-in."
+  },
   "relay.session.temporary_toggle": {
     "role": "accessible name of the session header's dashed-bubble toggle and label of the ⋮ menu's temporary row",
     "tone": "Sentence case. 'Temporary chat' is the feature name; one term on every surface; never 'ephemeral' or 'incognito'.",

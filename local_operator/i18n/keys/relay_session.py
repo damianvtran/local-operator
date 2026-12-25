@@ -49,6 +49,10 @@ def list_start_idle() -> Msg:
     return Msg("relay.session.list.start_idle", {})
 
 
+def model_empty_catalogue() -> Msg:
+    return Msg("relay.session.model.empty_catalogue", {})
+
+
 def model_filter_placeholder() -> Msg:
     return Msg("relay.session.model.filter_placeholder", {})
 
@@ -57,8 +61,20 @@ def model_loading() -> Msg:
     return Msg("relay.session.model.loading", {})
 
 
+def model_needs_sign_in() -> Msg:
+    return Msg("relay.session.model.needs_sign_in", {})
+
+
+def model_no_matches() -> Msg:
+    return Msg("relay.session.model.no_matches", {})
+
+
 def model_queued() -> Msg:
     return Msg("relay.session.model.queued", {})
+
+
+def model_recents() -> Msg:
+    return Msg("relay.session.model.recents", {})
 
 
 def model_refused(*, model: str, reason: str) -> Msg:
