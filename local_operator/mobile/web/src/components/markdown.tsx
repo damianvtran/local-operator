@@ -33,10 +33,12 @@ import { allowsReveal, revealText, settleReveals } from "../lib/stream-reveal";
 /**
  * Inline parsing is a longest-match-first token walk. Order matters: code
  * spans first (nothing nests inside them), then links, then bold, then
- * strike, then italic.
+ * strike, then italic. The image alternative sits last on purpose: it is the
+ * only branch that can match at a leading `!`, so it wins `![alt](src)` at
+ * that index without shifting the capture-group numbers of branches 1–8.
  */
 const INLINE_RE =
-	/(`[^`]+`)|\[([^\]]+)\]\(([^)\s]+)\)|\*\*([^*]+)\*\*|__([^_]+)__|~~([^~]+)~~|\*([^*\n]+)\*|_([^_\n]+)_/g;
+	/(`[^`]+`)|\[([^\]]+)\]\(([^)\s]+)\)|\*\*([^*]+)\*\*|__([^_]+)__|~~([^~]+)~~|\*([^*\n]+)\*|_([^_\n]+)_|!\[([^\]]*)\]\(([^)\s]+)\)/g;
 
 type ProseReveal = { node: HTMLSpanElement | null; settled: boolean; attach: (node: HTMLSpanElement | null) => void };
 type ProsePart = { start: number; reveal?: ProseReveal };
@@ -178,7 +180,7 @@ function renderInline(
 			   detach their leading "/" or trailing punctuation (QA Q-6). */
 			out.push(prose(last, idx, true));
 		}
-		const [full, code, linkText, href, bold1, bold2, strike, italic1, italic2] = m;
+		const [full, code, linkText, href, bold1, bold2, strike, italic1, italic2, imgAlt, imgSrc] = m;
 		const ref = from !== undefined && idx >= from ? revealText : undefined;
 		if (code !== undefined) {
 			const inner = code.slice(1, -1);
@@ -194,6 +196,28 @@ function renderInline(
 					{inner}
 				</code>,
 			);
+		} else if (imgSrc !== undefined) {
+			/* Phone web has no local-file-by-path route: remote http(s) images link
+			   out like ordinary links, while local paths show their caption text
+			   (never a broken <img>, and never the literal leading `!`). `alt`
+			   begins at `![` + 2 in the source string, so `prose` keeps reveal
+			   offsets and optional ask chips on that exact span. */
+			const alt = imgAlt ?? "";
+			if (/^https?:\/\//i.test(imgSrc)) {
+				out.push(
+					<a
+						key={idx} ref={ref}
+						href={imgSrc}
+						target="_blank"
+						rel="noopener noreferrer"
+						className="text-info underline underline-offset-2"
+					>
+						{alt || imgSrc || "image"}
+					</a>,
+				);
+			} else if (alt) {
+				out.push(prose(idx + 2, idx + 2 + alt.length, true));
+			}
 		} else if (linkText !== undefined && href !== undefined) {
 			const sessionId = sessionChips ? parseSessionHref(href) : null;
 			if (sessionId !== null) {
@@ -481,7 +505,7 @@ function tableContext(): CanvasRenderingContext2D | null {
 /** A cell's VISIBLE text: inline-markdown markers are syntax, not content. */
 export function markdownTableText(cell: string): string {
 	return cell
-		.replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
+		.replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
 		.replace(/[*_~`]/g, "")
 		.trim();
 }

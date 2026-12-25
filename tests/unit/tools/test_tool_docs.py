@@ -867,7 +867,10 @@ MEASURED_TOKENS: dict[str, int] = {
     # the wire schema is unchanged). Re-measured via this test's print.
     # 815 -> 822 (review round 1 NIT): the note names the `read` hint line the
     # image footer also appends. Re-measured via this test's print.
-    "hub": 822,
+    # 822 -> 859 (inline-image ergonomics): the peek image-path note distinguishes
+    # `read` (tool trace) from embedding `![caption](/abs/path.png)` inline on
+    # desktop (+37 on-demand doc tokens; wire schema unchanged). Re-measured.
+    "hub": 859,
     # 501 -> 532 (PR #4716): the ``scopes`` description documents read-only
     # ``chat:history`` and the default scope. Canonical render: only this entry moved.
     # 532 -> 558 (integrations hook control): adds ``get_app``, ``enable_hook``

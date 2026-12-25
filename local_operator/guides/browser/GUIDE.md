@@ -719,7 +719,7 @@ Same `browser` tool. Actions:
 - `copy` (write ONE element's text to the clipboard — desktop app host only, and
   the result is a receipt, never the text; use it for a value the page shows
   once. See "Copying a value the page shows once" below)
-- `screenshot` (writes a PNG; works on the background tab — `read` the file to show it in the session)
+- `screenshot` (writes a PNG; works on the background tab — `read` the file to show it in the session, or embed `![caption](/abs/path.png)` with the absolute path in your reply to show it inline on desktop)
 - `click` / `type` (by CSS selector or a snapshot ref; trusted input events)
 - `press key="Control+K"` (ONE key chord to the owned page; desktop app only).
   `key` = optional modifiers (`Shift`, `Control`, `Alt`, `Meta`; `Ctrl`, `Cmd`,

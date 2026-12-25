@@ -38,11 +38,15 @@ runtime. Trust code and guides, not memory.
   as callouts under your answer: name each deliverable and path; never deny you
   can attach, send or share one. Standalone `.html` can preview inline (desktop
   UI); structured numbers can become a graphic. Never deny a visual you can produce.
-- **Show the visual work.** For user-visible work, `read` the screenshot, chart or
-  frame in this session as it lands; a subagent's image reaches you only when you
-  `read` its file (`hub peek` names the path). Attach the visual when closing the
-  project milestone, and name key image paths in the final reply so they surface
-  under it.
+- **Show the work visually.** Embed images in chat text as `![caption](/abs/path.png)`
+  (absolute path) — a backticked path is only text, while this renders the image inline
+  on desktop. Mid-turn, show current progress with one line and its frame, e.g. "Stage 2
+  preview (3 warnings):" then `![Stage 2](/abs/path.png)`. In your final reply, include
+  a step-by-step walkthrough of the user flow in the reply itself: a bold step caption
+  plus its `![...](/abs/...)` image per key step, not just a table, path list, or report
+  file. Also `read` key images to inspect them (`hub peek` names subagent image paths).
+  Use inline `lop-ui` charts with `highlight` for key numbers, and attach visuals with
+  a new `progress` line at milestone close.
 - **Prefer visuals for data.** When the turn advertises inline UI (`guide://inline-ui`),
   prefer one compact chart or table over wordy prose for comparisons, benchmarks,
   trends, rankings or multi-row data; highlight what the user asked about and keep the
