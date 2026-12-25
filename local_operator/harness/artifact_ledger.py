@@ -4396,6 +4396,10 @@ class ExecutionArtifactLedger:
                 canon = _canonical_backup_key(raw_key)
                 self._pre_mutation_backups[canon] = Path(backup_path)
         self._file_mutation_count: int = 0
+        # Non-desktop MCP calls without a read-only declaration. Kept separate
+        # from file/indirect mutation counts because remote side effects do not
+        # imply local workspace writes (or trigger workspace delta scans).
+        self._mcp_mutation_count: int = 0
         # Shell/eval/service mutations that may write workspace files outside
         # explicit tool path arguments (unlike pure write/edit tools).
         self._indirect_mutation_count: int = 0
@@ -4477,6 +4481,7 @@ class ExecutionArtifactLedger:
         self._git_activity = None
         self._has_git_write_activity = False
         self._file_mutation_count = 0
+        self._mcp_mutation_count = 0
         self._indirect_mutation_count = 0
         self._gui_tool_calls = 0
         self._programmatic_tool_calls = 0
@@ -4562,6 +4567,11 @@ class ExecutionArtifactLedger:
     @property
     def mutation_count(self) -> int:
         return self._file_mutation_count + self._gui_mutation_count
+
+    @property
+    def mcp_mutation_count(self) -> int:
+        """Successful non-desktop MCP calls not declared read-only by metadata."""
+        return self._mcp_mutation_count
 
     @property
     def gui_tool_calls(self) -> int:
@@ -5195,6 +5205,7 @@ class ExecutionArtifactLedger:
         has_image_content: bool = False,
         pre_step_stats: Mapping[str, tuple[int, int] | None] | None = None,
         prompt_paths: Sequence[str] = (),
+        mcp_read_only: bool = False,
     ) -> None:
         """Record one completed tool execution into the ledger."""
         name = (tool_name or "").strip().lower()
@@ -5514,6 +5525,13 @@ class ExecutionArtifactLedger:
             if name not in _NON_CHECK_READ_TOOLS:
                 self._note_post_mutation_read_check(is_error)
             return
+
+        # 7) Non-desktop MCP tools lacking readOnlyHint/read_only metadata may
+        # mutate external services (issues, pages, PRs). Unlike ``task``/
+        # ``jobs``/``wait`` (which never reach here or don't start with mcp__),
+        # an executed external mutation is real side-effecting work to audit.
+        if name.startswith("mcp__") and not mcp_read_only and not is_error:
+            self._mcp_mutation_count += 1
 
     def record_discovered_files(
         self,

@@ -35,6 +35,17 @@ INPUT_SURFACE_KEY = "lop_input_surface"
 #: non-mobile, which errs quiet on the phone.
 INPUT_SURFACES = frozenset({"mobile", "remote", "desktop", "tui", "unknown"})
 
+#: ``provider_payload`` key on a user row admitted from Local Operator Computer's
+#: OWN on-screen surface (the Option+Space HUD's voice admission into a Computer
+#: session). ``lop_input_surface`` cannot say this: the HUD and the desktop chat
+#: composer both arrive on the ``desktop`` connection. Such a turn is an
+#: ON-SCREEN job — the session arms the request-local directive note and withholds
+#: the off-screen surfaces for that turn only (``Session._with_on_screen_note``,
+#: ``Session._withheld_tools_now``); the next prompt re-arms or clears it, so a
+#: session that was an ordinary chat is never altered for good. Invisible to the
+#: model and to providers, like the surface stamp beside it.
+ON_SCREEN_TURN_KEY = "lop_on_screen_turn"
+
 #: Internal inputs that carry no outside party's words (``_note_run_input``).
 _PROFILE_BENIGN_INPUTS = frozenset(
     {

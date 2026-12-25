@@ -397,6 +397,10 @@ PEEK_MAX_STEPS = 50
 #: command, the start of an answer) and the tail (the verdict, the error).
 PEEK_STEP_CHARS = 600
 
+#: Cap on the distinct image file paths one peek window reports. A parent only
+#: needs enough to pick which image to `read`; the rest collapse to "+N more".
+PEEK_IMAGE_PATH_LIMIT = 5
+
 
 @dataclass(frozen=True)
 class Delivery:
@@ -459,6 +463,12 @@ class PeekWindow:
     total: int
     steps: list[PeekStep] = field(default_factory=list)
     error: str | None = None
+    #: Distinct image file paths named by image-bearing tool results inside the
+    #: shown steps, in step order, capped at :data:`PEEK_IMAGE_PATH_LIMIT`.
+    image_paths: list[str] = field(default_factory=list)
+    #: Total distinct image paths in the window before the cap, so a renderer
+    #: can say "+N more".
+    image_paths_total: int = 0
 
 
 @dataclass(frozen=True)
@@ -2756,12 +2766,15 @@ class SubagentComms:
         lo, hi, error = _resolve_peek_range(total, start=start, end=end, steps=steps)
         if error is not None:
             return PeekWindow(job_id, record.label, info.status, total, error=error)
+        image_paths, image_paths_total = _peek_image_paths(entries, lo, hi)
         return PeekWindow(
             job_id,
             record.label,
             info.status,
             total,
             steps=rendered[lo - 1 : hi],
+            image_paths=image_paths,
+            image_paths_total=image_paths_total,
         )
 
     def _describe(self, record: _ChildRecord, now: float) -> ChildInfo:
@@ -5518,6 +5531,152 @@ def _blocks_text(blocks: Any) -> str:
         elif hasattr(block, "text"):
             parts.append(block.text)
     return "\n".join(part for part in parts if part)
+
+
+#: Extensions that mark a caption path as an image when the result carries no
+#: image block (a browser screenshot result is text-only: "Screenshot ... saved
+#: to <path> (...)"). An image-bearing result needs no extension check — its
+#: tool call already says which file it was.
+_IMAGE_PATH_SUFFIXES = frozenset(
+    {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".svg", ".avif", ".heic"}
+)
+
+
+def _block_is_image(block: Any) -> bool:
+    """Whether one content block is an image — the durable shapes peek reads.
+
+    Durable rows drop pydantic defaults, so an inline image can be just
+    ``{"data": ...}`` and a large one externalized to the attachment store is
+    ``{"attachment": <digest>, "mime_type": "image/png"}``. Audio/video and
+    document blocks share the ``data`` key and are excluded, and so are
+    generated ``AttachmentContent`` artifacts (``kind`` plus a store digest —
+    a blob that carries no file path a ``read`` could take). Typed objects are
+    accepted for live rows. Never raises on an odd block.
+    """
+    if isinstance(block, dict):
+        block_type = block.get("type")
+        if block_type == "image":
+            return True
+        if block_type in ("text", "document", "audio", "video"):
+            return False
+        if "kind" in block:
+            return False
+        if "filename" in block or "content_type" in block:
+            return False
+        mime = str(block.get("mime_type") or "")
+        if mime.startswith(("audio/", "video/")):
+            return False
+        return "data" in block or "attachment" in block
+    return type(block).__name__ == "ImageContent" or getattr(block, "type", None) == "image"
+
+
+def _text_block_text(block: Any) -> str:
+    if isinstance(block, dict):
+        text = block.get("text")
+    else:
+        text = getattr(block, "text", None)
+    return text if isinstance(text, str) else ""
+
+
+def _caption_image_path(line: str) -> str | None:
+    """The file path an image caption line names, or ``None``.
+
+    Covers the two captions the harness writes: the ``read`` tool's
+    ``Image <path> (<summary>)`` and a capture's ``... saved to <path> (<n>
+    bytes).``. Parsed from the right so parentheses inside a title or a path
+    do not cut it short.
+    """
+    text = line.strip()
+    if text.startswith("Image "):
+        head, sep, _rest = text[6:].rpartition(" (")
+        if sep and head.strip():
+            return head.strip()
+    marker = "saved to "
+    if marker in text:
+        tail = text.rsplit(marker, 1)[1].strip()
+        head, sep, _rest = tail.rpartition(" (")
+        if sep:
+            tail = head
+        tail = tail.strip().rstrip(".").strip()
+        if tail:
+            return tail
+    return None
+
+
+def _looks_like_image_file(path: str) -> bool:
+    return Path(path).suffix.lower() in _IMAGE_PATH_SUFFIXES
+
+
+def _peek_image_paths(entries: list[Any], first: int, last: int) -> tuple[list[str], int]:
+    """Image file paths named by tool results in peek steps ``first..last``.
+
+    Derived generically from the transcript rows, not from a tool allowlist:
+    a tool result carrying an image block is paired by ``tool_call_id`` with
+    its assistant tool call for that call's ``path`` argument, and every
+    result text is scanned for an image caption (``Image <path> (...)`` or
+    ``... saved to <path> (...)``). A text-only result contributes a caption
+    path only when it names an image file extension, so a stray "saved to"
+    line in shell output stays out. Assistant rows are read from the whole
+    transcript (a window can start after the call that produced its result).
+    Returns the deduped paths in step order, capped at
+    :data:`PEEK_IMAGE_PATH_LIMIT`, plus the total distinct count.
+    """
+    call_paths: dict[str, str] = {}
+    ordered: list[str] = []
+    seen: set[str] = set()
+    index = 0
+    for entry in entries:
+        if not is_peek_step_entry(entry):
+            continue
+        index += 1
+        payload = getattr(entry, "payload", None)
+        if not isinstance(payload, dict):
+            continue
+        role = payload.get("role")
+        if role == "assistant":
+            calls = payload.get("tool_calls")
+            if isinstance(calls, list):
+                for call in calls:
+                    try:
+                        if not isinstance(call, dict):
+                            continue
+                        call_id = call.get("id")
+                        args = call.get("arguments")
+                        path = args.get("path") if isinstance(args, dict) else None
+                        if isinstance(call_id, str) and isinstance(path, str) and path.strip():
+                            call_paths.setdefault(call_id, path.strip())
+                    except Exception:  # odd rows never fail a peek
+                        continue
+            continue
+        if role != "tool" or index < first or index > last:
+            continue
+        try:
+            content = payload.get("content")
+            blocks = content if isinstance(content, list) else []
+            has_image = any(_block_is_image(block) for block in blocks)
+            candidates: list[str] = []
+            if has_image:
+                call_id = payload.get("tool_call_id")
+                if isinstance(call_id, str):
+                    call_path = call_paths.get(call_id)
+                    if call_path:
+                        candidates.append(call_path)
+            for block in blocks:
+                text = _text_block_text(block)
+                for line in text.splitlines():
+                    path = _caption_image_path(line)
+                    if path is None:
+                        continue
+                    if has_image or _looks_like_image_file(path):
+                        candidates.append(path)
+            for path in candidates:
+                if path not in seen:
+                    seen.add(path)
+                    ordered.append(path)
+        except Exception:  # odd rows never fail a peek
+            continue
+    total = len(ordered)
+    return ordered[:PEEK_IMAGE_PATH_LIMIT], total
 
 
 def _call_line(call: Any) -> str:

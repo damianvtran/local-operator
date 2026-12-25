@@ -695,7 +695,11 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             "- ``peek`` is usually the last few steps when neither `range` nor "
             "`steps` is given; `range` step numbers are 1-based and stable across "
             "peeks (`steps` overrides `range`). `message` is required for "
-            "send/ask/steer/resume and recorded as the stop reason for pause/cancel."
+            "send/ask/steer/resume and recorded as the stop reason for pause/cancel.\n"
+            "- A peek window with image results ends with an `images in this "
+            "window:` line naming the child's image file paths (up to 5, then "
+            "`+N more`) plus a `read` hint line; `read` one of those paths in "
+            "your own session to show the image to the user."
         ),
     ),
     # -- network ------------------------------------------------------------

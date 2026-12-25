@@ -9,9 +9,11 @@ body and its attempt seam run (agent review round 2, major-1).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from collections import deque
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import AsyncExitStack
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -2158,6 +2160,216 @@ class TestTeardownLatency:
         await asyncio.wait_for(manager.disconnect_all(), timeout=2.0)
         assert cancelled.is_set(), "the wedged close was never cancelled"
         assert manager._connections == {}
+
+
+class TestCallerTaskTeardown:
+    """Stacks opened in the caller's task must close in that task, cleanly.
+
+    ``connect_configured_server`` (``lop mcp login``) enters transport and
+    session anyio cancel scopes in the task that later calls ``disconnect_all``.
+    Closing them from ``gather`` child tasks runs ``cancel_scope.cancel()`` on a
+    scope whose host task is the caller, which cancels the caller with
+    ``CancelledError`` and keeps re-cancelling it on later loop ticks.
+    """
+
+    @staticmethod
+    async def _enter_caller_stack(
+        label: str,
+        close_order: list[str],
+        *,
+        wedge: bool = False,
+        raise_exc: BaseException | None = None,
+    ) -> AsyncExitStack:
+        import anyio
+
+        @contextlib.asynccontextmanager
+        async def transport_cm() -> AsyncIterator[None]:
+            with anyio.CancelScope() as scope:
+                try:
+                    yield None
+                finally:
+                    close_order.append(label)
+                    # Mirrors streamable_http_client: the session-terminate
+                    # network round trip runs BEFORE the transport scope is
+                    # cancelled, so a wedged network hangs here first.
+                    if wedge:
+                        await asyncio.sleep(3600)
+                    if raise_exc is not None:
+                        raise raise_exc
+                    scope.cancel()
+                    await asyncio.sleep(0)
+
+        stack = AsyncExitStack()
+        await stack.enter_async_context(transport_cm())
+        return stack
+
+    @pytest.mark.asyncio
+    async def test_disconnect_all_default_from_owning_task_does_not_cancel_caller(
+        self, project: Path
+    ) -> None:
+        manager = McpManager(str(project))
+        close_order: list[str] = []
+        # Insertion order is a then b, so LIFO teardown must close b then a.
+        # Pass stack_task explicitly on one pair so production's recorded-owner
+        # branch (conn.stack_task is current_task) is exercised, not only the
+        # unrecorded-stack fallback.
+        current = asyncio.current_task()
+        assert current is not None
+        for label in ("a", "b"):
+            stack = await self._enter_caller_stack(label, close_order)
+            manager._connections[label] = ServerConnection(
+                name=label,
+                config=cast(Any, None),
+                stack=stack,
+                stack_task=current,
+            )
+
+        task = asyncio.current_task()
+        assert task is not None
+        await asyncio.wait_for(manager.disconnect_all(), timeout=2.0)
+
+        assert close_order == ["b", "a"]
+        assert manager._connections == {}
+        assert task.cancelling() == 0
+        # Later loop ticks must not deliver leftover scope cancellations either.
+        await asyncio.sleep(0)
+        await asyncio.sleep(0.05)
+        assert task.cancelling() == 0
+
+    @pytest.mark.asyncio
+    async def test_wedged_caller_close_is_bounded_and_finishes_cleanup(
+        self, project: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import local_operator.mcp.manager as manager_mod
+
+        monkeypatch.setattr(manager_mod, "CONNECTION_TEARDOWN_TIMEOUT_S", 0.05)
+        manager = McpManager(str(project))
+        close_order: list[str] = []
+        # "wedged" is inserted last so LIFO closes it FIRST; "healthy" proves
+        # teardown continued past the timed-out close.
+        current = asyncio.current_task()
+        assert current is not None
+        for label, is_wedged in (("healthy", False), ("wedged", True)):
+            stack = await self._enter_caller_stack(label, close_order, wedge=is_wedged)
+            manager._connections[label] = ServerConnection(
+                name=label,
+                config=cast(Any, None),
+                stack=stack,
+                stack_task=current,
+            )
+
+        manager._tools_by_server["healthy"] = cast(Any, [_tool("search")])
+        watcher = asyncio.get_running_loop().create_task(asyncio.sleep(3600))
+        manager._watchers.add(watcher)
+        events: list[str] = []
+
+        async def fake_drain() -> None:
+            events.append("drain")
+
+        class FakeStore:
+            def close(self) -> None:
+                events.append("store.close")
+
+        monkeypatch.setattr("local_operator.mcp.auth.drain_refresh_exchanges", fake_drain)
+        manager._owns_auth_store = True
+        manager.auth_store = cast(Any, FakeStore())
+
+        task = asyncio.current_task()
+        assert task is not None
+        try:
+            await asyncio.wait_for(manager.disconnect_all(), timeout=2.0)
+
+            assert close_order == ["wedged", "healthy"]
+            assert manager._connections == {}
+            assert manager._tools_by_server == {}
+            assert events == ["drain", "store.close"]
+            assert manager.auth_store is None
+            await asyncio.sleep(0)
+            assert watcher.cancelled()
+            assert task.cancelling() == 0
+            await asyncio.sleep(0.05)
+            assert task.cancelling() == 0
+        finally:
+            if not watcher.done():
+                watcher.cancel()
+            while task.cancelling():
+                task.uncancel()
+
+    @pytest.mark.asyncio
+    async def test_close_errors_and_transport_cancel_do_not_skip_cleanup(
+        self, project: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        manager = McpManager(str(project))
+        close_order: list[str] = []
+        stacks = [
+            (
+                "broken",
+                await self._enter_caller_stack("broken", close_order, raise_exc=RuntimeError("x")),
+            ),
+            (
+                "cancelled",
+                await self._enter_caller_stack(
+                    "cancelled", close_order, raise_exc=asyncio.CancelledError()
+                ),
+            ),
+        ]
+        for label, stack in stacks:
+            manager._connections[label] = ServerConnection(
+                name=label, config=cast(Any, None), stack=stack
+            )
+
+        drained = False
+
+        async def fake_drain() -> None:
+            nonlocal drained
+            drained = True
+
+        monkeypatch.setattr("local_operator.mcp.auth.drain_refresh_exchanges", fake_drain)
+        task = asyncio.current_task()
+        assert task is not None
+        try:
+            await asyncio.wait_for(manager.disconnect_all(), timeout=2.0)
+            assert sorted(close_order) == ["broken", "cancelled"]
+            assert manager._connections == {}
+            assert drained is True
+            assert task.cancelling() == 0
+            await asyncio.sleep(0.05)
+            assert task.cancelling() == 0
+        finally:
+            while task.cancelling():
+                task.uncancel()
+
+    @pytest.mark.asyncio
+    async def test_external_caller_cancellation_still_propagates(
+        self, project: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import local_operator.mcp.manager as manager_mod
+
+        monkeypatch.setattr(manager_mod, "CONNECTION_TEARDOWN_TIMEOUT_S", 5.0)
+        manager = McpManager(str(project))
+        # A plain hung close with no scope of its own cancelling first, so the
+        # ONLY cancel delivered during close is the external one.
+        stack = AsyncExitStack()
+
+        async def hang_forever() -> None:
+            await asyncio.sleep(3600)
+
+        stack.push_async_callback(hang_forever)
+        manager._connections["slow"] = ServerConnection(
+            name="slow", config=cast(Any, None), stack=stack
+        )
+
+        task = asyncio.current_task()
+        assert task is not None
+        loop = asyncio.get_running_loop()
+        handle = loop.call_later(0.05, task.cancel)
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                await manager.disconnect_all()
+        finally:
+            handle.cancel()
+            while task.cancelling():
+                task.uncancel()
 
 
 async def _pid_from_stderr(stderr_log: Any) -> int:

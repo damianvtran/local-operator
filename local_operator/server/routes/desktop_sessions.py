@@ -1505,6 +1505,14 @@ class Prompt(Input):
     # owns this vocabulary and the carriage must not fork it behind an enum.
     # Absent/null = the classic server-transcription path.
     input_path: str | None = None
+    # ON-SCREEN TURN: True when the admitting surface is Local Operator
+    # Computer's own (the Option+Space HUD's voice admission into a Computer
+    # session) — the request must be carried out on screen with the ``computer``
+    # tool, so the session stamps the row and, for that turn only, carries the
+    # on-screen directive and withholds the off-screen surfaces. Absent/False is
+    # every ordinary send, and is OMITTED from the dump (below) so a retry body
+    # claimed before this field existed stays byte-identical.
+    on_screen: StrictBool = False
 
     @model_serializer(mode="wrap")
     def _omit_absent_delivery(self, handler: Any, info: Any) -> Any:
@@ -1522,6 +1530,9 @@ class Prompt(Input):
         #   missing key as ``False`` (``frame.get("inline_ui") is True``), so
         #   omitting the default changes no behaviour. ``True`` stays in the
         #   dump: it is part of the retry identity, like ``input_mode``.
+        # * ``on_screen``: ``False`` is absent, by the same rule — every reader
+        #   downstream treats a missing key as ``False``, and ``True`` stays in
+        #   the dump as part of the retry identity.
         data = handler(self)
         if isinstance(data, dict):
             if not data.get("stt_receipt_ids"):
@@ -1530,6 +1541,8 @@ class Prompt(Input):
                 data.pop("delivery", None)
             if data.get("inline_ui") is False:
                 data.pop("inline_ui", None)
+            if data.get("on_screen") is False:
+                data.pop("on_screen", None)
         return data
 
     @model_validator(mode="after")
@@ -5692,6 +5705,11 @@ async def prompt(session_id: str, body: Prompt, request: Request):
                             # owner from before the carriage never sees the keys.
                             input_mode=body.input_mode,
                             input_path=body.input_path,
+                            # On-screen turn: True only for an admission from
+                            # Local Operator Computer's own surface (the
+                            # Option+Space HUD's live voice loopback); omitted
+                            # from the frame when False like the keys above.
+                            on_screen=body.on_screen,
                             # Busy-send delivery mode, omitted from the attach frame
                             # when absent/``steer`` (``admit_prompt`` drops it), so a
                             # legacy-sender frame stays byte-identical and an owner

@@ -10733,6 +10733,12 @@ class RuntimeServer:
                 fields["input_mode"] = frame.get("input_mode")
             if "input_path" in parameters:
                 fields["input_path"] = frame.get("input_path")
+            # ON-SCREEN TURN: True only when the admitting surface marked the
+            # send so (Local Operator Computer's own voice admission). A frame
+            # without the key answers False — an ordinary turn — and a handle
+            # that predates the keyword keeps its exact old call shape.
+            if "on_screen" in parameters:
+                fields["on_screen"] = frame.get("on_screen") is True
             # The busy-send delivery mode rides the same probe: absent is the
             # legacy steer, and a handle that predates the keyword keeps its
             # exact old call shape (the client that sent a mode has already
@@ -10814,6 +10820,9 @@ class RuntimeServer:
                 fields["input_mode"] = frame.get("input_mode")
             if "input_path" in parameters:
                 fields["input_path"] = frame.get("input_path")
+            # Same probe and same meaning as the prompt op above.
+            if "on_screen" in parameters:
+                fields["on_screen"] = frame.get("on_screen") is True
             # The busy-send delivery mode rides the same probe: absent is the
             # legacy steer, and a handle that predates the keyword keeps its
             # exact old call shape.
