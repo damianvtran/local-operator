@@ -1,0 +1,300 @@
+"""Real-path wiring: the reflex lane walks the resolver's fast-tier cascade.
+
+Builds a ``ComputerSession`` whose resolved tiers carry a provider-relative
+``fast`` tier plus a cross-provider fallback, fails the primary candidate and
+asserts the next candidate serves the same request and is recorded on the
+reflex receipt (design §4.12).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from local_operator.computer_use.dual_process import (
+    FrontmostContextSnapshot,
+    ReflexActionReceipt,
+    TurnActionLedger,
+)
+from local_operator.computer_use.session import ComputerSession
+from local_operator.harness.types import (
+    StreamEndEvent,
+    StreamStartEvent,
+    StreamTextDelta,
+)
+from local_operator.model.configure import build_model_spec
+from local_operator.providers.model_tiers import ResolvedModelTiers, TierTarget
+from local_operator.session.transcript import Transcript
+
+
+@pytest.fixture(autouse=True)
+def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    home = tmp_path / "home"
+    home.mkdir()
+    root = tmp_path / "config"
+    root.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(root))
+    for name in list(os.environ):
+        if name.startswith(("CMUX_", "LOP_")) or name.endswith("_API_KEY"):
+            monkeypatch.delenv(name, raising=False)
+    return root
+
+
+class _ScriptedDesktopCache:
+    def __init__(self, snap: FrontmostContextSnapshot) -> None:
+        self.snap = snap
+
+    def peek(self, **_kw: Any) -> FrontmostContextSnapshot | None:
+        return self.snap
+
+    async def snapshot(self, **_kw: Any) -> FrontmostContextSnapshot:
+        return self.snap
+
+    def start_prewarm(self, **_kw: Any) -> None:
+        return None
+
+    async def aclose(self) -> None:
+        return None
+
+
+def _snap() -> FrontmostContextSnapshot:
+    return FrontmostContextSnapshot(
+        captured_at_ms=int(time.time() * 1000),
+        focus_epoch=1,
+        app_id="com.google.Chrome",
+        app_name="Google Chrome",
+        window_title=None,
+        secure_input=False,
+        running_apps=(("com.google.Chrome", "Google Chrome"), ("com.apple.finder", "Finder")),
+        active_worker_id=None,
+        active_worker_goal=None,
+        aida_name=None,
+        companion_available=True,
+        apps_age_ms=120,
+    )
+
+
+_TIERS = ResolvedModelTiers(
+    large=TierTarget("anthropic", "claude-opus-5-5", source="session_default"),
+    mid=TierTarget("anthropic", "claude-sonnet-5-5", source="same_provider"),
+    mini=None,
+    fast=TierTarget("anthropic", "claude-fast", source="same_provider"),
+    fast_fallbacks=(TierTarget("openai", "gpt-fast", source="cross_provider_fallback"),),
+)
+
+
+def _install_cache(cs: ComputerSession, cache: Any) -> None:
+    cs._desktop_context_cache = cache
+
+
+_REFLEX_ANSWER = {
+    "intent_class": "instant_answer",
+    "action_kind": "hud_answer",
+    "confidence": 0.95,
+    "needs_system2": False,
+    "hud_step": "Answered",
+    "hud_text": "Google Chrome is frontmost.",
+}
+
+
+async def _run_reflex_session(
+    isolated_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    name: str,
+    tiers: ResolvedModelTiers,
+    failing_models: set[str],
+) -> tuple[dict[str, Any], list[ReflexActionReceipt]]:
+    """Drive one real reflex turn; return seen models and captured receipts."""
+    sdir = isolated_env / "sessions" / name
+    sdir.mkdir(parents=True)
+    seen: dict[str, Any] = {"reflex_models": [], "s2_calls": 0}
+
+    async def _stream_fn(request: Any, signal: Any = None):
+        if getattr(request, "purpose", "") == "computer_reflex":
+            model_id = request.model.model_id
+            seen["reflex_models"].append(model_id)
+            if model_id in failing_models:
+                raise RuntimeError(f"{model_id} unavailable")
+            yield StreamStartEvent()
+            yield StreamTextDelta(delta=json.dumps(_REFLEX_ANSWER))
+            yield StreamEndEvent(stop_reason="stop")
+            return
+        seen["s2_calls"] += 1
+        await asyncio.sleep(0.01)
+        yield StreamStartEvent()
+        yield StreamTextDelta(delta="Google Chrome is frontmost.")
+        yield StreamEndEvent(stop_reason="stop")
+
+    captured: list[ReflexActionReceipt] = []
+    original_record = TurnActionLedger.record
+
+    def _record(self: TurnActionLedger, receipt: ReflexActionReceipt) -> ReflexActionReceipt:
+        stored = original_record(self, receipt)
+        captured.append(stored)
+        return stored
+
+    monkeypatch.setattr(TurnActionLedger, "record", _record)
+
+    cs = ComputerSession(
+        transcript=Transcript(sdir),
+        model=build_model_spec("anthropic", "claude-opus-5-5"),
+        stream_fn=_stream_fn,
+        tools=[],
+        system_blocks_provider=lambda _m=None: ["Head0", "Head1", "Tail"],
+        cwd=str(isolated_env),
+    )
+    cs._tier_resolver.resolve = lambda *a, **kw: tiers  # type: ignore[method-assign]
+    real_cache = cs._desktop_context_cache
+    _install_cache(cs, _ScriptedDesktopCache(_snap()))
+    try:
+        await asyncio.wait_for(cs.prompt("What app is currently open?"), timeout=5.0)
+    finally:
+        if real_cache is not None:
+            await real_cache.aclose()
+    return seen, captured
+
+
+@pytest.mark.asyncio()
+async def test_reflex_fails_over_to_next_fast_candidate_on_same_request(
+    isolated_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen, captured = await _run_reflex_session(
+        isolated_env,
+        monkeypatch,
+        name="fast_failover",
+        tiers=_TIERS,
+        failing_models={"claude-fast"},
+    )
+    # The primary fast candidate failed; the same request went to the fallback.
+    assert seen["reflex_models"] == ["claude-fast", "gpt-fast"]
+    assert captured, "reflex lane recorded no receipt"
+    assert captured[0].served_by == "openai/gpt-fast"
+
+
+@pytest.mark.asyncio()
+async def test_reflex_falls_back_to_legacy_mini_when_every_fast_candidate_fails(
+    isolated_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tiers = ResolvedModelTiers(
+        large=TierTarget("anthropic", "claude-opus-5-5", source="session_default"),
+        mid=TierTarget("anthropic", "claude-sonnet-5-5", source="same_provider"),
+        mini=TierTarget("anthropic", "claude-mini", source="same_provider"),
+        fast=TierTarget("anthropic", "claude-fast", source="same_provider"),
+        fast_fallbacks=(TierTarget("openai", "gpt-fast", source="cross_provider_fallback"),),
+    )
+    seen, captured = await _run_reflex_session(
+        isolated_env,
+        monkeypatch,
+        name="fast_all_bad",
+        tiers=tiers,
+        failing_models={"claude-fast", "gpt-fast"},
+    )
+    # An all-bad fast tier never leaves the lane empty: legacy mini serves it.
+    assert seen["reflex_models"] == ["claude-fast", "gpt-fast", "claude-mini"]
+    assert captured, "reflex lane recorded no receipt"
+    assert captured[0].served_by == "anthropic/claude-mini"
+
+
+@pytest.mark.asyncio()
+async def test_reflex_forks_large_model_for_unplaceable_candidate_and_uses_it(
+    isolated_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Session wiring: the real resolver forks the large model once, then orders it."""
+    from local_operator.providers import model_fast_tier as fast_tier_mod
+    from local_operator.providers.model_fast_tier import ModelMetadata
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-anthropic-key")
+    metadata = {
+        "anthropic": (
+            ModelMetadata(
+                provider="anthropic",
+                model_id="claude-chat",
+                supports_vision=True,
+                supports_tools=True,
+                input_price=0.2,
+                output_price=1.0,
+            ),
+            ModelMetadata(
+                provider="anthropic",
+                model_id="claude-new",
+                supports_vision=None,
+                supports_tools=True,
+                input_price=0.05,
+                output_price=0.1,
+            ),
+        )
+    }
+    monkeypatch.setattr(
+        fast_tier_mod,
+        "provider_model_metadata",
+        lambda provider, **kw: metadata.get(provider, ()),
+    )
+
+    sdir = isolated_env / "sessions" / "fast_classified"
+    sdir.mkdir(parents=True)
+    seen: dict[str, Any] = {"fork_models": [], "reflex_models": [], "s2_calls": 0}
+
+    async def _stream_fn(request: Any, signal: Any = None):
+        purpose = getattr(request, "purpose", "")
+        if purpose == "tier_classification":
+            seen["fork_models"].append(request.model.model_id)
+            yield StreamStartEvent()
+            yield StreamTextDelta(delta=json.dumps({"claude-new": "fast"}))
+            yield StreamEndEvent(stop_reason="stop")
+            return
+        if purpose == "computer_reflex":
+            model_id = request.model.model_id
+            seen["reflex_models"].append(model_id)
+            if model_id != "claude-new":
+                raise RuntimeError(f"{model_id} unavailable")
+            yield StreamStartEvent()
+            yield StreamTextDelta(delta=json.dumps(_REFLEX_ANSWER))
+            yield StreamEndEvent(stop_reason="stop")
+            return
+        seen["s2_calls"] += 1
+        await asyncio.sleep(0.01)
+        yield StreamStartEvent()
+        yield StreamTextDelta(delta="Google Chrome is frontmost.")
+        yield StreamEndEvent(stop_reason="stop")
+
+    captured: list[ReflexActionReceipt] = []
+    original_record = TurnActionLedger.record
+
+    def _record(self: TurnActionLedger, receipt: ReflexActionReceipt) -> ReflexActionReceipt:
+        stored = original_record(self, receipt)
+        captured.append(stored)
+        return stored
+
+    monkeypatch.setattr(TurnActionLedger, "record", _record)
+
+    cs = ComputerSession(
+        transcript=Transcript(sdir),
+        model=build_model_spec("anthropic", "claude-opus-5-5"),
+        stream_fn=_stream_fn,
+        tools=[],
+        system_blocks_provider=lambda _m=None: ["Head0", "Head1", "Tail"],
+        cwd=str(isolated_env),
+    )
+    real_cache = cs._desktop_context_cache
+    _install_cache(cs, _ScriptedDesktopCache(_snap()))
+    try:
+        await asyncio.wait_for(cs.prompt("What app is currently open?"), timeout=5.0)
+        # Second turn: the verdict is cached, so the fork never runs again.
+        await asyncio.wait_for(cs.prompt("Still there?"), timeout=5.0)
+    finally:
+        if real_cache is not None:
+            await real_cache.aclose()
+
+    assert seen["fork_models"] == ["claude-opus-5-5"]
+    # claude-chat (metadata-ranked) failed; the classified model served the lane.
+    assert seen["reflex_models"][:2] == ["claude-chat", "claude-new"]
+    assert captured, "reflex lane recorded no receipt"
+    assert captured[0].served_by == "anthropic/claude-new"

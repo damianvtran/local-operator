@@ -43,6 +43,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import os
 import re
 import shlex
@@ -57,6 +58,7 @@ from local_operator.i18n.cli_help import help_text
 from local_operator.i18n.keys import cli_group_help as _gg
 from local_operator.i18n.keys import cli_network_join as _network_join
 from local_operator.i18n.keys import cli_network_member as _network_member
+from local_operator.i18n.keys import cli_network_pool as _network_pool
 from local_operator.i18n.keys import cli_network_send as _network_send
 from local_operator.i18n.keys import cli_network_sessions as _network_sessions
 from local_operator.i18n.keys import wire_github as _github_strings
@@ -111,6 +113,7 @@ _ACTIONS = (
     # `--resume`) is S3's and is absent here on purpose.
     "update",
     "identity",
+    "attestation-key",
     "install",
     "uninstall",
     # The credential broker's surfaces (mesh-credentials.md; build plan §2.2).
@@ -218,6 +221,11 @@ def add_parser(
             "Pair without credentials: this device never lists its logins, sends an "
             "empty share list and grants nothing (recommended for read-only rigs)"
         ),
+    )
+    invite.add_argument(
+        "--pool",
+        action="store_true",
+        help=help_text(_network_pool.flag_invite_pool(), help_locale),
     )
     invite.add_argument(
         "--print",
@@ -1424,6 +1432,44 @@ def add_parser(
     )
     cred_github.add_argument("--json", action="store_true")
 
+    att_key = actions.add_parser(
+        "attestation-key",
+        help=help_text(_network_pool.cmd_attestation_key_help(), help_locale),
+    )
+    att_key_actions = att_key.add_subparsers(dest="attestation_key_command")
+    att_key_ls = att_key_actions.add_parser(
+        "ls", help=help_text(_network_pool.cmd_attestation_key_ls_help(), help_locale)
+    )
+    att_key_ls.add_argument("network", nargs="?", default="")
+    att_key_ls.add_argument("--json", action="store_true")
+
+    att_key_add = att_key_actions.add_parser(
+        "add", help=help_text(_network_pool.cmd_attestation_key_add_help(), help_locale)
+    )
+    att_key_add.add_argument("network")
+    att_key_add.add_argument("key_id", nargs="?", default="")
+    att_key_add.add_argument("public_key", nargs="?", default="")
+    att_key_add.add_argument(
+        "--from-file",
+        metavar="PATH",
+        default="",
+        dest="from_file",
+        help=help_text(_network_pool.flag_attestation_key_from_file(), help_locale),
+    )
+    att_key_add.add_argument(
+        "--replace",
+        action="store_true",
+        help=help_text(_network_pool.flag_attestation_key_replace(), help_locale),
+    )
+    att_key_add.add_argument("--json", action="store_true")
+
+    att_key_rm = att_key_actions.add_parser(
+        "rm", help=help_text(_network_pool.cmd_attestation_key_rm_help(), help_locale)
+    )
+    att_key_rm.add_argument("network")
+    att_key_rm.add_argument("key_id")
+    att_key_rm.add_argument("--json", action="store_true")
+
     install = actions.add_parser("install", help="Install the relay's restart-on-boot service")
     install.add_argument("--json", action="store_true")
 
@@ -2001,6 +2047,12 @@ def _cmd_show(args: argparse.Namespace) -> int:
             "role": member.role,
             "capabilities": list(member.capabilities),
             "active": member.active,
+            # The same facts the relay's own ``net_show`` carries, so the local
+            # fallback renders the same table: a pool grant's hard stop, the lifecycle
+            # the sweep writes, and whether a person removed the row.
+            "lifecycle": member.lifecycle,
+            "expires_at": member.expires_at,
+            "removed_at": member.removed_at,
             "endpoints": list(member.endpoints),
             "suspect": member.suspect,
         }
@@ -2016,10 +2068,36 @@ def _cmd_show(args: argparse.Namespace) -> int:
             "state": invite.state,
             "listed_state": invite.listed_state(time.time()),
             "role": invite.role,
+            # A pool invite's ``expires_at`` IS the admitted member's hard stop, so the
+            # fallback listing carries it the way the relay's table does.
+            "expires_at": invite.expires_at,
         }
         for invite in record.invites
     ]
     return _emit(args, {"ok": True, **payload}, _show_lines(payload, show_removed=show_removed))
+
+
+def _expires_suffix(value: Any) -> str:
+    """The ``  expires=<UTC ISO-8601>`` tail a table row wears when it carries an expiry.
+
+    A LABEL AND A VALUE, not a sentence: the member and invite tables already speak
+    this shorthand (``epoch``, ``trust``, ``active``), so a grant's stop needs no new
+    localized sentence. A row without one (every device member) prints nothing extra,
+    which also keeps an older payload's bytes unchanged.
+    """
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return ""
+    # A crafted or corrupt value must not turn a listing into a traceback: ``inf`` and
+    # ``NaN`` fail ``gmtime``, and so does a finite number past the platform's time_t
+    # (``1e30``) — the same class ``_age_words`` fixed. No stop is shown rather than
+    # an unprintable one.
+    try:
+        if not math.isfinite(value):
+            return ""
+        shown = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(value)))
+    except (OverflowError, OSError, ValueError):
+        return ""
+    return "  expires=" + shown
 
 
 def _show_lines(payload: dict[str, Any], *, show_removed: bool = False) -> list[str]:
@@ -2044,8 +2122,23 @@ def _show_lines(payload: dict[str, Any], *, show_removed: bool = False) -> list[
     lines.extend(membership_lines(payload))
     removed_hidden = 0
     for member in payload.get("members_detail") or []:
-        mark = "active" if member["active"] else "REMOVED"
-        if mark == "REMOVED" and not show_removed:
+        if member["active"]:
+            mark = "active"
+        elif (
+            member.get("lifecycle") == "expired"
+            and member.get("expires_at") is not None
+            # ``removed_at`` must be PRESENT and null: a removal by a person writes
+            # ``lifecycle = "expired"`` to the tombstone too, and a payload from an
+            # older build does not carry the mark — both fall back to REMOVED rather
+            # than calling a revocation an expiry.
+            and "removed_at" in member
+            and member["removed_at"] is None
+        ):
+            # A RETIRED POOL GRANT: the hard stop it was admitted with is what ended it.
+            mark = "EXPIRED"
+        else:
+            mark = "REMOVED"
+        if mark != "active" and not show_removed:
             # Counted, never dropped: the pointer line below is what stops a table
             # that omits rows from reading as a complete one.
             removed_hidden += 1
@@ -2065,6 +2158,7 @@ def _show_lines(payload: dict[str, Any], *, show_removed: bool = False) -> list[
         lines.append(
             f"  {mark:7} {member['device_id']}  {name}  {member['role']:5}  "
             f"{', '.join(member['capabilities'])}{suspect}"
+            f"{_expires_suffix(member.get('expires_at'))}"
         )
     if removed_hidden:
         lines.append(f"  {removed_hidden} removed device(s) not shown — add --all to list them")
@@ -2072,7 +2166,10 @@ def _show_lines(payload: dict[str, Any], *, show_removed: bool = False) -> list[
         # ``listed_state`` when the payload carries it; a relay on an older build
         # sends only ``state``.
         shown = invite.get("listed_state") or invite["state"]
-        lines.append(f"  invite {invite['invite_id']}  {invite['role']}  {shown}")
+        lines.append(
+            f"  invite {invite['invite_id']}  {invite['role']}  {shown}"
+            f"{_expires_suffix(invite.get('expires_at'))}"
+        )
     return lines
 
 
@@ -5494,10 +5591,19 @@ def _cmd_invite(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
-    from local_operator.network.types import CREDENTIAL_OFFERS_NONE
+    from local_operator.i18n.text import tr
+    from local_operator.network.types import CREDENTIAL_OFFERS_NONE, POOL_MEMBER_ROLES
 
+    _pool_t = tr("cli.network_pool")
     hosts = [host for host in (args.hosts or "").split(",") if host]
     no_offers = bool(getattr(args, "no_credential_offers", False))
+    pool = bool(getattr(args, "pool", False))
+    if pool and args.role not in POOL_MEMBER_ROLES:
+        print(
+            _pool_t(_network_pool.invite_pool_role_refused(role=str(args.role))),
+            file=sys.stderr,
+        )
+        return 2
     # ADOPT BEFORE MINTING (mesh-mcp-credentials §3): the offer built at admission
     # reads the needs-list, and a literal in ``mcp.json`` is invisible to it until
     # it becomes a ``${NAME}`` reference. Best-effort by design — a mint must not
@@ -5516,7 +5622,54 @@ def _cmd_invite(args: argparse.Namespace) -> int:
             adoption = adopt_literal_credentials(config_dir())
         except Exception:  # noqa: BLE001 — an invite is not blocked by adoption
             adoption = {}
-    if no_offers:
+    if pool:
+        from local_operator.network.types import MeshRefusal
+
+        try:
+            live = _relay_call(
+                "net_invite_pool",
+                network=args.network,
+                role=args.role,
+                ttl_s=float(args.expires),
+                hosts=hosts,
+                device_id=args.device,
+                credential_offers=CREDENTIAL_OFFERS_NONE if no_offers else "",
+                allow_no_relay=True,
+                no_answer_message=_pool_t(_network_pool.invite_pool_relay_no_answer()),
+            )
+        except MeshRefusal as refusal:
+            if refusal.code == "relay_control_failed":
+                print(str(refusal), file=sys.stderr)
+                return 2
+            if refusal.code not in _UNSERVED_OP_CODES:
+                raise
+            print(
+                _pool_t(_network_pool.invite_pool_relay_predates()),
+                file=sys.stderr,
+            )
+            return 2
+        if live is not None and live.get("member_kind") != "pool":
+            print(
+                _pool_t(
+                    _network_pool.invite_pool_relay_unconfirmed(
+                        invite_id=str(live.get("invite_id") or "?")
+                    )
+                ),
+                file=sys.stderr,
+            )
+            return 2
+        if (
+            live is not None
+            and no_offers
+            and live.get("credential_offers") != CREDENTIAL_OFFERS_NONE
+        ):
+            print(
+                "refusing: the running relay did not confirm --no-credential-offers for "
+                f"invite {live.get('invite_id') or '?'}; do not hand out its token",
+                file=sys.stderr,
+            )
+            return 2
+    elif no_offers:
         # A SEPARATE, VERSIONED OP, NOT A FIELD ON ``net_invite`` (review round 1,
         # S2/R1-2): a relay that predates the policy ignores an unknown field and
         # mints, and writes the token of, an ordinary credential-offering invite
@@ -5626,9 +5779,12 @@ def _cmd_invite(args: argparse.Namespace) -> int:
     # command describes ONE step where the trip is TWO. The clause rides on top of the
     # placeholder rather than reverting it; the two fixes answer different halves of the
     # same sentence.
-    command = (
-        "then, on the other device: carry that file over and run lop network join @<token-file>"
-    )
+    if pool:
+        command = _pool_t(_network_pool.invite_pool_join_hint())
+    else:
+        command = (
+            "then, on the other device: carry that file over and run lop network join @<token-file>"
+        )
     if not payload.get("hosts"):
         command += " --host <this device's address:port>"
     adopted = len(adoption.get("adopted") or [])
@@ -5643,15 +5799,39 @@ def _cmd_invite(args: argparse.Namespace) -> int:
             "reused": reused,
             "conflicts": conflicts,
         }
+    seconds = str(int(float(payload.get("expires_in_s") or 0)))
+    if pool:
+        summary_line = (
+            _pool_t(
+                _network_pool.invite_pool_summary_no_offers(
+                    invite_id=str(payload["invite_id"]),
+                    role=str(payload["role"]),
+                    seconds=seconds,
+                )
+            )
+            if no_offers
+            else _pool_t(
+                _network_pool.invite_pool_summary(
+                    invite_id=str(payload["invite_id"]),
+                    role=str(payload["role"]),
+                    seconds=seconds,
+                )
+            )
+        )
+    else:
+        summary_line = (
+            f"invite {payload['invite_id']} for role {payload['role']}, "
+            f"expires in {seconds}s" + (", no credential offers" if no_offers else "")
+        )
     lines = [
-        f"invite {payload['invite_id']} for role {payload['role']}, "
-        f"expires in {int(float(payload.get('expires_in_s') or 0))}s"
-        + (", no credential offers" if no_offers else ""),
+        summary_line,
         f"token written to {path}",
         "it is single use and is not printed: read that file, or run this with a TTY "
         "and --print",
         command,
     ]
+    if pool and int(payload.get("attestation_keys_pinned") or 0) == 0:
+        lines.append(_pool_t(_network_pool.invite_pool_no_keys_warning()))
     if adopted or reused or conflicts:
         # ONE bounded line when anything needs saying — a reuse rewrote the
         # config to references, and a conflict is the case where the value will
@@ -5669,8 +5849,9 @@ def _invite_locally(args: argparse.Namespace, hosts: list[str]) -> tuple[dict[st
     from local_operator.network import relay as relay_mod
     from local_operator.network import store
     from local_operator.network.invite import mint as mint_invite
-    from local_operator.network.types import CREDENTIAL_OFFERS_NONE
+    from local_operator.network.types import CREDENTIAL_OFFERS_NONE, MemberKind
 
+    member_kind: MemberKind = "pool" if getattr(args, "pool", False) else "device"
     record = _resolve(args.network)
     state = store.require_secrets(record.network_id)
     minted = mint_invite(
@@ -5689,6 +5870,7 @@ def _invite_locally(args: argparse.Namespace, hosts: list[str]) -> tuple[dict[st
         credential_offers=(
             CREDENTIAL_OFFERS_NONE if getattr(args, "no_credential_offers", False) else ""
         ),
+        member_kind=member_kind,
     )
     # Same rule as the relay's mint: dead entries go with the write that adds one.
     expired = store.prune_invites(record, keep=store.binding_invite_ids())
@@ -5706,6 +5888,7 @@ def _invite_locally(args: argparse.Namespace, hosts: list[str]) -> tuple[dict[st
             "expires_at": minted.record.expires_at,
             "bound_device": minted.record.device_id,
             "credential_offers": minted.record.credential_offers,
+            "member_kind": minted.record.member_kind,
         },
     )
     return (
@@ -5717,6 +5900,8 @@ def _invite_locally(args: argparse.Namespace, hosts: list[str]) -> tuple[dict[st
             "expires_at": minted.record.expires_at,
             "expires_in_s": minted.record.ttl_s,
             "role": minted.record.role,
+            "member_kind": minted.record.member_kind,
+            "attestation_keys_pinned": len(record.attestation_keys),
             "hosts": list(minted.record.hosts),
             "network_id": record.network_id,
             "network_name": record.name,
@@ -15068,6 +15253,260 @@ def _guard_member_subcommand(args: argparse.Namespace) -> int:
     return _cmd_member_rm(args)
 
 
+#: Cap on the discovery JSON file read by ``lop network attestation-key add --from-file``.
+_ATTESTATION_KEY_FILE_MAX_BYTES = 65_536
+
+
+def _read_attestation_keys_file(path: str) -> dict[str, str]:
+    """Read a control-plane discovery JSON file into ``{key_id: b64u_public_key}``.
+
+    Accepts either the raw discovery ``result`` (``{"keys": [...]}``) or the
+    full ``agent-server`` HTTP response envelope (``{"msg": ..., "result":
+    {"keys": [...]}}``), validating every entry strictly through
+    :func:`local_operator.remote_compute.attestation.parse_attestation_keys`.
+    """
+    from local_operator.i18n.text import tr
+    from local_operator.network import wire
+    from local_operator.network.types import MeshRefusal
+    from local_operator.remote_compute import attestation as attestation_mod
+
+    _t = tr("cli.network_pool")
+    try:
+        with Path(path).open("rb") as handle:
+            raw = handle.read(_ATTESTATION_KEY_FILE_MAX_BYTES + 1)
+    except OSError as exc:
+        raise MeshRefusal(
+            "attestation_key_file_unreadable",
+            _t(
+                _network_pool.attestation_key_file_unreadable(
+                    path=path, error=exc.__class__.__name__
+                )
+            ),
+        ) from exc
+    if len(raw) > _ATTESTATION_KEY_FILE_MAX_BYTES:
+        raise MeshRefusal(
+            "attestation_key_file_too_large",
+            _t(
+                _network_pool.attestation_key_file_too_large(
+                    path=path, limit=str(_ATTESTATION_KEY_FILE_MAX_BYTES)
+                )
+            ),
+        )
+    try:
+        body = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+        raise MeshRefusal(
+            attestation_mod.CODE_MALFORMED_KEY_SET,
+            _t(_network_pool.attestation_key_file_not_json(path=path)),
+        ) from exc
+    candidate: Any = body
+    if isinstance(body, Mapping) and "keys" not in body and isinstance(body.get("result"), Mapping):
+        candidate = body["result"]
+    try:
+        parsed = attestation_mod.parse_attestation_keys(candidate)
+    except attestation_mod.AttestationRefusal as exc:
+        raise MeshRefusal(exc.code, exc.sentence) from exc
+    return {key_id: wire.b64u(entry.public_key) for key_id, entry in parsed.items()}
+
+
+def _cmd_attestation_key_ls(args: argparse.Namespace) -> int:
+    from local_operator.i18n.text import tr
+
+    _t = tr("cli.network_pool")
+    record = _resolve(args.network)
+    keys = [
+        {"key_id": key_id, "public_key": record.attestation_keys[key_id]}
+        for key_id in sorted(record.attestation_keys)
+    ]
+    payload = {
+        "ok": True,
+        "network_id": record.network_id,
+        "network": record.name,
+        "count": len(keys),
+        "keys": keys,
+    }
+    if not keys:
+        lines = [_t(_network_pool.attestation_key_ls_empty(network=record.name))]
+    else:
+        lines = [
+            _t(
+                _network_pool.attestation_key_ls_header(
+                    network=record.name, network_id=record.network_id, count=len(keys)
+                )
+            )
+        ]
+        for row in keys:
+            lines.append(f"  {row['key_id']}  {row['public_key']}")
+    return _emit(args, payload, lines)
+
+
+def _cmd_attestation_key_add(args: argparse.Namespace) -> int:
+    from local_operator.i18n.text import tr
+    from local_operator.network import relay as relay_mod
+    from local_operator.network import store
+    from local_operator.network.types import MeshRefusal
+    from local_operator.remote_compute import attestation as attestation_mod
+
+    _t = tr("cli.network_pool")
+    from_file = str(getattr(args, "from_file", "") or "")
+    key_id = str(getattr(args, "key_id", "") or "")
+    public_key = str(getattr(args, "public_key", "") or "")
+    replace = bool(getattr(args, "replace", False))
+
+    if bool(from_file) == bool(key_id or public_key) or (
+        not from_file and not (key_id and public_key)
+    ):
+        print(_t(_network_pool.attestation_key_add_usage()), file=sys.stderr)
+        return 2
+
+    if from_file:
+        updates = _read_attestation_keys_file(from_file)
+    else:
+        updates = {key_id: public_key}
+        try:
+            attestation_mod.parse_pinned_keys(updates)
+        except attestation_mod.AttestationRefusal as exc:
+            raise MeshRefusal(exc.code, exc.sentence) from exc
+
+    try:
+        live = _relay_call(
+            "net_attestation_key_add",
+            network=args.network,
+            keys=updates,
+            replace=replace,
+            allow_no_relay=True,
+            no_answer_message=_t(_network_pool.attestation_key_relay_no_answer()),
+        )
+    except MeshRefusal as refusal:
+        if refusal.code == "relay_control_failed":
+            print(str(refusal), file=sys.stderr)
+            return 2
+        if refusal.code not in _UNSERVED_OP_CODES:
+            raise
+        print(_t(_network_pool.attestation_key_relay_predates()), file=sys.stderr)
+        return 2
+
+    if live is not None:
+        payload = {"ok": True, **live}
+    else:
+        resolved = _resolve(args.network)
+        with store.mutate(resolved.network_id) as record:
+            receipt = relay_mod.apply_attestation_keys(record, updates, replace=replace)
+            if receipt["added"] or receipt["updated"]:
+                store.save(record)
+                _audit(
+                    "attestation_keys_changed",
+                    network_id=record.network_id,
+                    epoch=record.epoch,
+                    actor=record.self_device_id,
+                    subject=record.network_id,
+                    detail={
+                        "added": list(receipt["added"]),
+                        "updated": list(receipt["updated"]),
+                        "removed": [],
+                        "count": receipt["count"],
+                    },
+                )
+        payload = {
+            "ok": True,
+            "network_id": record.network_id,
+            "network": record.name,
+            **receipt,
+            "relay": "not running — updated locally",
+        }
+    lines = [
+        _t(
+            _network_pool.attestation_key_added(
+                network=str(payload["network"]),
+                added=str(len(payload.get("added") or [])),
+                updated=str(len(payload.get("updated") or [])),
+                unchanged=str(len(payload.get("unchanged") or [])),
+                count=str(int(payload.get("count") or 0)),
+            )
+        )
+    ]
+    return _emit(args, payload, lines)
+
+
+def _cmd_attestation_key_rm(args: argparse.Namespace) -> int:
+    from local_operator.i18n.text import tr
+    from local_operator.network import relay as relay_mod
+    from local_operator.network import store
+    from local_operator.network.types import MeshRefusal
+
+    _t = tr("cli.network_pool")
+    key_id = str(getattr(args, "key_id", "") or "")
+    try:
+        live = _relay_call(
+            "net_attestation_key_rm",
+            network=args.network,
+            key_id=key_id,
+            allow_no_relay=True,
+            no_answer_message=_t(_network_pool.attestation_key_relay_no_answer()),
+        )
+    except MeshRefusal as refusal:
+        if refusal.code == "relay_control_failed":
+            print(str(refusal), file=sys.stderr)
+            return 2
+        if refusal.code not in _UNSERVED_OP_CODES:
+            raise
+        print(_t(_network_pool.attestation_key_relay_predates()), file=sys.stderr)
+        return 2
+
+    if live is not None:
+        payload = {"ok": True, **live}
+    else:
+        resolved = _resolve(args.network)
+        with store.mutate(resolved.network_id) as record:
+            remaining = relay_mod.remove_attestation_key(record, key_id)
+            store.save(record)
+            _audit(
+                "attestation_keys_changed",
+                network_id=record.network_id,
+                epoch=record.epoch,
+                actor=record.self_device_id,
+                subject=record.network_id,
+                detail={
+                    "added": [],
+                    "updated": [],
+                    "removed": [key_id],
+                    "count": remaining,
+                },
+            )
+        payload = {
+            "ok": True,
+            "network_id": record.network_id,
+            "network": record.name,
+            "removed": key_id,
+            "count": remaining,
+            "relay": "not running — updated locally",
+        }
+    lines = [
+        _t(
+            _network_pool.attestation_key_removed(
+                key_id=str(payload["removed"]),
+                network=str(payload["network"]),
+                count=str(int(payload.get("count") or 0)),
+            )
+        )
+    ]
+    return _emit(args, payload, lines)
+
+
+def _guard_attestation_key_subcommand(args: argparse.Namespace) -> int:
+    from local_operator.i18n.text import tr
+
+    sub = getattr(args, "attestation_key_command", None)
+    if sub == "ls":
+        return _cmd_attestation_key_ls(args)
+    if sub == "add":
+        return _cmd_attestation_key_add(args)
+    if sub == "rm":
+        return _cmd_attestation_key_rm(args)
+    print(tr("cli.network_pool")(_network_pool.attestation_key_subcommand_usage()), file=sys.stderr)
+    return 2
+
+
 def _guard_identity_subcommand(args: argparse.Namespace) -> int:
     """``lop network identity`` defaults to showing the device, never to rotating it.
 
@@ -16439,6 +16878,7 @@ _HANDLERS: dict[str, Callable[[argparse.Namespace], int]] = {
     # The single-peer update: the asking half only (meshupdate.py).
     "update": _cmd_update,
     "identity": _guard_identity_subcommand,
+    "attestation-key": _guard_attestation_key_subcommand,
     "install": _cmd_install,
     "uninstall": _cmd_uninstall,
     # ``credential`` has a sub-verb, so it needs the same "tell me what you meant"

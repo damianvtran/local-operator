@@ -88,6 +88,7 @@ from local_operator.providers.model_tiers import (
     ProviderModelTierResolver,
     ResolvedModelTiers,
     TierTarget,
+    reflex_candidates,
 )
 from local_operator.redaction_shapes import (
     REDACTION_MARKER,
@@ -1463,15 +1464,17 @@ class ComputerSession(Session):
         escalation_gate: _EscalationGate | None = None,
         parallel_short_circuit: bool = False,
     ) -> None:
-        """Execute Lane 1 (System-1 fast reflex on ``mini``, ``isolated=True``)."""
+        """Execute Lane 1 (System-1 fast reflex on the ``fast`` tier, ``isolated=True``)."""
         try:
-            if tiers.mini is None:
+            # Fast tier first (metadata-ranked + one-time classified), legacy
+            # mini roster deduped behind it as a backstop.
+            candidates = await self._tier_resolver.resolve_reflex_candidates(tiers)
+            if not candidates:
                 return
 
             controller = getattr(self, "_computer_worker", None)
 
             decision: ReflexDecision | None = None
-            candidates = [cand for cand in (tiers.mini, *tiers.mini_fallbacks) if cand is not None]
             for cand in candidates:
                 if self._reflex_bench.is_benched(cand):
                     continue
@@ -1489,6 +1492,8 @@ class ComputerSession(Session):
                     self._reflex_bench.bench(cand)
                     continue
                 if decision is not None:
+                    # Surface which provider/model served the reflex loop.
+                    ledger.reflex_route = f"{cand.provider}/{cand.model_id}"
                     break
                 if abort.aborted or generation != self._computer_turn_generation:
                     return
@@ -2021,7 +2026,7 @@ class ComputerSession(Session):
 
             track, _ack_step = classify_launch_track(
                 text,
-                has_mini=tiers.mini is not None,
+                has_mini=bool(reflex_candidates(tiers)),
                 aida_name=snapshot.aida_name,
                 serial_headstart=self._read_serial_headstart_flag(),
             )
