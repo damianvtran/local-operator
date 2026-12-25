@@ -64,9 +64,37 @@ KEY_MODE = "api-key"
 
 
 def _modes(config_dir: Path | None, _settings: WebSearchSettings) -> list[tuple[str, NativeClass]]:
-    if credentials.has_api_key(NAMESPACE, config_dir, ENV_KEY):
+    # An OpenRouter OAuth login mints a standard OpenRouter API key (`access`),
+    # so it funds native web search the same way a pasted key does. Both probes
+    # go through `credentials` so hosts/tests pin them at one seam.
+    if credentials.has_api_key(NAMESPACE, config_dir, ENV_KEY) or credentials.has_oauth_row(
+        NAMESPACE
+    ):
         return [(KEY_MODE, "key")]
     return []
+
+
+async def _search_bearer(config_dir: Path | None) -> str:
+    """The OpenRouter key for `/responses`: pasted/store/env key, then OAuth key.
+
+    Always sent ONLY to `RESPONSES_URL` on official `openrouter.ai` (never to a
+    custom `OPENROUTER_API_BASE` gateway), so OAuth-minted `sk-or-v1-...` keys
+    cannot leak to third-party hosts. `get_persisted_api_key(kinds={"oauth"})`
+    runs the store's OAuth tier (`_oauth_key_fn` -> `creds["access"]`) without
+    touching runtime overrides or ambient env.
+    """
+    key = await credentials.api_key(NAMESPACE, config_dir, ENV_KEY)
+    if key:
+        return key
+    try:
+        from local_operator.providers.auth_store import shared_auth_store
+
+        oauth_key = await shared_auth_store().get_persisted_api_key(
+            NAMESPACE, None, kinds={"oauth"}
+        )
+    except Exception:  # noqa: BLE001 - missing/unreadable store means no OAuth key
+        oauth_key = None
+    return oauth_key or ""
 
 
 def _billed_cost(payload: dict[str, Any]) -> SearchCost | None:
@@ -88,7 +116,7 @@ async def search(
     from local_operator.i18n.text import tr
 
     leg_mode(LABEL, _modes(config_dir, settings))
-    key = await credentials.api_key(NAMESPACE, config_dir, ENV_KEY)
+    key = await _search_bearer(config_dir)
     if not key:
         raise RuntimeError(tr("web_search")(web_search_copy.native_no_credential(vendor=LABEL)))
     payload, request_id = await responses_wire.post_responses(

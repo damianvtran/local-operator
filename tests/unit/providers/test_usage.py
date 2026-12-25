@@ -606,12 +606,13 @@ async def test_openrouter_credits_parse() -> None:
     async with client:
         report = await fetch_usage(client, "openrouter", api_key="sk-or-test")
     assert report is not None
-    assert len(report.limits) == 1
-    limit = report.limits[0]
+    by_id = {limit.id: limit for limit in report.limits}
+    limit = by_id["openrouter:credits"]
     assert limit.amount.used == pytest.approx(12.5)
     assert limit.amount.limit == pytest.approx(100.0)
     assert limit.amount.fraction() == pytest.approx(0.125)
     assert limit.effective_status() == "ok"
+    assert by_id["openrouter:spend"].amount.used == pytest.approx(12.5)
 
 
 @pytest.mark.asyncio
@@ -2424,7 +2425,7 @@ def test_usage_kinds_distinguishes_no_endpoint_from_no_credential() -> None:
     from local_operator.providers.usage import usage_kinds
 
     assert usage_kinds("anthropic") == (True, False)  # OAuth only
-    assert usage_kinds("openrouter") == (False, True)  # API key only
+    assert usage_kinds("openrouter") == (True, True)  # OAuth-minted key and API key share route
     assert usage_kinds("kimi") == (True, True)  # both routes
     assert usage_kinds("google") == (False, False)  # no endpoint at all
 

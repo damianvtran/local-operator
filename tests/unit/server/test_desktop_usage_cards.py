@@ -170,3 +170,99 @@ async def test_the_cached_route_fills_only_data_and_derives_a_missing_cards_ref(
     else:
         assert (b["credential_ref"], b["fetched_at"]) == (refs[1], now - HOUR_MS)
         assert b["limits"][0]["amount"]["used"] == 70.0
+
+
+async def test_openrouter_two_oauth_accounts_render_distinct_cards_over_real_route(
+    tmp_path, monkeypatch
+) -> None:
+    """Multi-login OpenRouter usage cards keep per-user identity and balances."""
+    from local_operator.i18n.keys import providers_openrouter as k
+    from local_operator.i18n.messages import render_resolved
+
+    monkeypatch.setenv("LOCAL_OPERATOR_DESKTOP_TOKEN", TOKEN)
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    store = AuthStore(tmp_path / "auth.db")
+    cache = UsageCacheStore(tmp_path / "usage_cache.db")
+    rows = [
+        store.upsert_credential(
+            "openrouter",
+            {
+                "type": "oauth",
+                "access": "sk-or-v1-" + letter * 64,
+                "expires": None,
+                "account_id": f"user_{name}",
+            },
+        )
+        for name, letter in (("a", "a"), ("b", "b"))
+    ]
+    monkeypatch.setattr(
+        DesktopAuth,
+        "controller",
+        lambda self: ProviderController(store, login_callbacks=None, usage_cache=cache),
+    )
+    app = FastAPI()
+    app.include_router(desktop_catalogues.router)
+    app.state.config_manager = ConfigManager(tmp_path)
+    controller = ProviderController(store, login_callbacks=None, usage_cache=cache)
+    now = int(time.time() * 1000)
+
+    def _or_report(user_id: str, remaining: float) -> UsageReport:
+        unavailable = render_resolved(k.usage_credits_unavailable())
+        return UsageReport(
+            provider="openrouter",
+            fetched_at=now,
+            identity=user_id,
+            limits=[
+                UsageLimit(
+                    id="openrouter:balance",
+                    label="Credits balance",
+                    amount=UsageAmount(
+                        used=100.0 - remaining,
+                        limit=100.0,
+                        remaining=remaining,
+                        unit="usd",
+                    ),
+                    window="lifetime",
+                    detail=f"${remaining:.2f} available",
+                ),
+                UsageLimit(
+                    id="openrouter:spend",
+                    label="Spend (no limit set)",
+                    amount=UsageAmount(used=5.0, unit="usd"),
+                    window="lifetime",
+                    detail="$1.00 today · $2.00 this week · $5.00 this month",
+                ),
+            ],
+            notes=unavailable if user_id == "user_b" else None,
+        )
+
+    try:
+        cache.set(
+            controller._usage_cache_key("openrouter"),
+            "openrouter",
+            [_or_report("user_a", 90.0), _or_report("user_b", 40.0)],
+            expires_at_ms=now + 60_000,
+        )
+        async with AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://localhost",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+        ) as client:
+            response = await client.get("/v1/desktop/usage", params={"provider": "openrouter"})
+        assert response.status_code == 200, response.text
+        reports = response.json()["result"]["reports"]
+        by_id = {row["identity"]: row for row in reports}
+        assert set(by_id) == {"user_a", "user_b"}
+        assert by_id["user_a"]["limits"][0]["amount"]["remaining"] == pytest.approx(90.0)
+        assert by_id["user_b"]["limits"][0]["amount"]["remaining"] == pytest.approx(40.0)
+        assert by_id["user_b"]["limits"][1]["detail"].startswith("$1.00 today")
+        # Allowlisted local partial-failure note survives desktop projection.
+        assert by_id["user_b"]["notes"] == render_resolved(k.usage_credits_unavailable())
+        assert by_id["user_a"]["notes"] is None
+        # Pasting via the flavour never creates a second openrouter-key namespace.
+        assert all(not r["provider"].startswith("openrouter-key") for r in reports)
+        _ = rows
+    finally:
+        cache.close()
+        store.close()

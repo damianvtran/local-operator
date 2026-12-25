@@ -747,3 +747,49 @@ def test_new_paid_wire_preserves_amount_health(used, expected) -> None:
     decoded = report_from_dict(report_to_dict(report))
     assert decoded is not None
     assert usage_health(decoded, "claude-opus").state == expected
+
+
+def test_openrouter_credits_cache_roundtrip_and_last_good_on_failure(
+    cache: UsageCacheStore,
+) -> None:
+    now = int(time.time() * 1000)
+    report = UsageReport(
+        provider="openrouter",
+        fetched_at=now,
+        identity="user_123",
+        limits=[
+            UsageLimit(
+                id="openrouter:balance",
+                label="Credits balance",
+                amount=UsageAmount(used=25.75, limit=100.5, remaining=74.75, unit="usd"),
+                window="lifetime",
+                detail="$74.75 available · $10.00 grant credit left",
+            ),
+            UsageLimit(
+                id="openrouter:credits",
+                label="Key limit",
+                amount=UsageAmount(used=12.0, limit=50.0, remaining=38.0, unit="usd"),
+                window="weekly",
+                resets_at_ms=now + 3 * 86_400_000,
+            ),
+        ],
+    )
+    key = "openrouter-cache-roundtrip-test"
+    cache.set(key, "openrouter", [report], expires_at_ms=now + 60_000)
+
+    cached = cache.get(key)
+    assert cached is not None and len(cached) == 1
+    got = cached[0]
+    assert got.identity == "user_123"
+    assert [lim.id for lim in got.limits] == ["openrouter:balance", "openrouter:credits"]
+    assert got.limits[0].amount.remaining == pytest.approx(74.75)
+    assert got.limits[0].detail == report.limits[0].detail
+    assert got.limits[1].window == "weekly"
+    assert got.limits[1].resets_at_ms == report.limits[1].resets_at_ms
+
+    # A transient /key outage (write_failure) keeps serving last-good numbers.
+    cache.set(key, "openrouter", [report], expires_at_ms=now - 1)
+    last_good = cache.write_failure(key, "openrouter")
+    assert last_good is not None
+    assert last_good[0].limits[0].amount.remaining == pytest.approx(74.75)
+    assert cache.get(key) is not None

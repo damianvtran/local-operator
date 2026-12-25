@@ -133,3 +133,32 @@ async def test_a_product_named_api_is_not_asked_for_an_api_api_key() -> None:
         other = await app.open_prompt("Alibaba Cloud")
         await pilot.pause()
         assert "Paste your Alibaba Cloud API key" in _rendered(other)
+
+
+@pytest.mark.asyncio
+async def test_first_run_login_picker_exposes_openrouter_and_kimi_code_search(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real OperatorApp login choices over an empty store (first-run parity)."""
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("KIMI_API_KEY", raising=False)
+    with _track_controllers():
+        controller = _controller(tmp_path)
+        app = OperatorApp(lambda: _factory(_LoginSession()), provider_controller=controller)
+        async with app.run_test(size=(100, 30)) as pilot:
+            await _boot(pilot, app)
+            choices = app._login_choices()
+    names = {c.name for c in choices}
+    assert "openrouter" in names and "openrouter-key" in names
+
+    or_matches = [name for name, _ in match_choices("open router", choices)]
+    assert or_matches[0] == "openrouter"
+    assert "openrouter-key" in or_matches
+    assert match_choices("openrouter", choices)[0][0] == "openrouter"
+    assert match_choices("kimi code", choices)[0][0] == "kimi"
+    assert match_choices("kimi-code", choices)[0][0] == "kimi"
+
+    # Typing `/login openrouter` + Enter launches OpenRouter's browser OAuth flow
+    # (`openrouter`), never its API-key paste flavour (`openrouter-key`).
+    started, notices = await _login_via_picker(tmp_path, monkeypatch, "/login openrouter")
+    assert started == ["openrouter"], notices

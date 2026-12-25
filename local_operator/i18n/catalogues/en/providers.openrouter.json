@@ -1,0 +1,19 @@
+{
+  "providers.openrouter.login.manual_instructions": "Approve in your browser, then paste the code shown on the OpenRouter page (or the full address-bar URL) at the prompt below. Press Ctrl+C to cancel.",
+  "providers.openrouter.oauth.exchange_invalid_code": "OpenRouter sign-in code is invalid, already used, or expired (codes last 10 minutes). Run the login again to get a new code.",
+  "providers.openrouter.oauth.exchange_failed": "OpenRouter sign-in failed (HTTP {status}). Run the login again to get a fresh code.",
+  "providers.openrouter.oauth.exchange_unreachable": "Could not complete sign-in with OpenRouter. Check your network connection and run the login again.",
+  "providers.openrouter.oauth.manual_prompt_required": "OpenRouter sign-in needs a prompt to paste the authorization code. Run the login in an interactive terminal or use lop login openrouter-key to paste an API key.",
+  "providers.openrouter.usage.credits_balance": "Credits balance",
+  "providers.openrouter.usage.key_limit": "Key limit",
+  "providers.openrouter.usage.key_spend": "Key spend",
+  "providers.openrouter.usage.available": "{amount} available",
+  "providers.openrouter.usage.grant_remaining": "{amount} grant credit left (may expire)",
+  "providers.openrouter.usage.spend_periods": "{daily} today · {weekly} this week · {monthly} this month",
+  "providers.openrouter.usage.workspace_budget": "Workspace budget",
+  "providers.openrouter.usage.member_budget": "Member budget",
+  "providers.openrouter.usage.guardrail_budget": "Key guardrail budget",
+  "providers.openrouter.usage.budget_fallback": "Budget",
+  "providers.openrouter.usage.free_tier_note": "free tier — no credit limit (rate-limited)",
+  "providers.openrouter.usage.credits_unavailable": "Account credit balance unavailable for this key; key spend and budget shown are current."
+}

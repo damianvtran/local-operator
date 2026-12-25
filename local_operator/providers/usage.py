@@ -73,6 +73,7 @@ code path here owns a client.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import re
@@ -114,6 +115,15 @@ UNIT_LABELS = {
 #: the kind of thing that keeps working right up until it does not, in a fetcher
 #: whose failure mode is a silently empty table.
 OPENROUTER_KEY_URL = "https://openrouter.ai/api/v1/key"
+
+#: Account-wide purchased credits and lifetime usage, plus active grant totals.
+#: Like `OPENROUTER_KEY_URL`, pinned to the official OpenRouter host — NEVER
+#: derived from `OPENROUTER_API_BASE`, so an OAuth-minted OpenRouter bearer is
+#: never disclosed to a third-party gateway override. Organization-managed or
+#: non-admin keys can receive 403 here ("Only management keys can perform this
+#: operation" / org-admin requirement); callers must degrade to key-scoped
+#: spend rather than treating that as $0 balance.
+OPENROUTER_CREDITS_URL = "https://openrouter.ai/api/v1/credits"
 
 #: Anthropic OAuth usage (subscription plan). OAuth-only; server unreachable
 #: with a raw API key.
@@ -258,7 +268,10 @@ _FETCHERS: dict[str, tuple[FetcherKind | None, FetcherKind | None]] = {
     # from normal inference rather than a public quota API. Register it here so
     # enumeration, usage_kinds, and dispatch stay in lockstep without probing Google.
     "google-ai-ultra": ("google-ai-ultra-observation", None),
-    "openrouter": (None, "openrouter"),
+    # Both slots run the SAME fetcher: OpenRouter OAuth mints an ordinary
+    # durable `sk-or-v1-...` API key stored in `access`, identical in shape and
+    # permissions to a pasted key (`zai` precedent below).
+    "openrouter": ("openrouter", "openrouter"),
     "anthropic": ("anthropic-oauth", None),
     "openai": ("openai-oauth", None),
     "openai-device": ("openai-oauth", None),
@@ -806,52 +819,291 @@ async def _get_json(
     return payload if isinstance(payload, dict) else None
 
 
-async def fetch_openrouter(client: httpx.AsyncClient, api_key: str) -> UsageReport | None:
-    """OpenRouter credit statement from ``/api/v1/key``.
+def _or_usd(value: float) -> str:
+    """Preformatted USD string for ICU message params (`$74.75`)."""
+    return f"${value:.2f}"
 
-    The response carries the key's own usage so it is the closest thing to a
-    "how much have I spent / how much is left" without a separate billing
-    API. ``is_free_tier`` (unlimited, rate-limited) is surfaced as a note
-    rather than a 0/0 budget.
+
+def _or_window(value: Any) -> str:
+    """Normalize OpenRouter reset interval to `UsageLimit.window` vocabulary."""
+    return value if value in ("daily", "weekly", "monthly") else "lifetime"
+
+
+def _or_budget_label(scope: str, k: Any) -> str:
+    from local_operator.i18n.messages import render_resolved
+
+    if scope == "workspace":
+        return render_resolved(k.usage_workspace_budget())
+    if scope in ("member", "workspace_default_member", "workspace_default_key"):
+        return render_resolved(k.usage_member_budget())
+    if scope == "api_key":
+        return render_resolved(k.usage_guardrail_budget())
+    if scope == "key_limit":
+        return render_resolved(k.usage_key_limit())
+    return render_resolved(k.usage_budget_fallback())
+
+
+async def fetch_openrouter(client: httpx.AsyncClient, api_key: str) -> UsageReport | None:
+    """OpenRouter credit balance, key budget, and consumption statement.
+
+    Reads BOTH official OpenRouter endpoints concurrently (8s timeout each):
+
+    - ``GET /api/v1/key`` (required): per-key consumption (`usage`, `usage_daily`,
+      `usage_weekly`, `usage_monthly`), per-key spending cap (`limit`,
+      `limit_remaining`, `limit_reset`), free-tier flag, and the enforced
+      `effective_budget` layer (workspace/member/guardrail budgets that can
+      block requests BEFORE account credit balance or the key's own limit).
+      Any failure here returns ``None`` so `UsageCacheStore.write_failure`
+      preserves last-good numbers and applies normal probe backoff.
+    - ``GET /api/v1/credits`` (best-effort): account-wide purchased credits
+      (`total_credits`) and lifetime usage (`total_usage`), so remaining
+      purchased balance is `total_credits - total_usage`. Active grant pools
+      (`grant_credits`, `grant_usage`) are SEPARATE from `total_credits` per
+      OpenRouter's OpenAPI schema (never double-counted into `total_credits`;
+      surfaced in `detail` because grants can expire or be restricted).
+      Organization-managed / non-admin keys can get 403 here: we still return
+      the key report and state in `notes` (allowlisted for desktop too) that
+      account credit balance is unavailable — NEVER a fake `$0 remaining`.
+
+    Usage rows deliberately carry no `limit` or `remaining` on `openrouter:spend`
+    (only `used`), so `UsageAmount.fraction()` is None and the spend summary
+    never feeds `usage_health` a fabricated quota meter. A binding budget row
+    (`effective_budget`) or an exhausted key/account cap DOES carry its real
+    fraction, matching OpenRouter's actual 402/403 enforcement.
     """
-    payload = await _get_json(client, OPENROUTER_KEY_URL, _bearer(api_key))
+    from local_operator.i18n.keys import providers_openrouter as k
+    from local_operator.i18n.messages import render_resolved
+
+    if not api_key:
+        return None
+    key_res, credits_res = await asyncio.gather(
+        _get_json(client, OPENROUTER_KEY_URL, _bearer(api_key), timeout=8.0),
+        _get_json(client, OPENROUTER_CREDITS_URL, _bearer(api_key), timeout=8.0),
+        return_exceptions=True,
+    )
+    payload = key_res if isinstance(key_res, dict) else None
     if payload is None:
         return None
     data = payload.get("data")
     if not isinstance(data, dict):
         return None
-    try:
-        usage = float(data.get("usage") or 0.0)
-        limit = float(data.get("limit") or 0.0)
-    except (TypeError, ValueError):
-        return None
-    is_free_tier = bool(data.get("is_free_tier"))
+
+    # Upstream numeric fields are USD floats; clamp tiny negative rounding noise
+    # on spend and reject negative caps rather than rendering negative meters.
+    usage = max(0.0, _num(data.get("usage"), 0.0) or 0.0)
+    usage_daily = max(0.0, _num(data.get("usage_daily"), 0.0) or 0.0)
+    usage_weekly = max(0.0, _num(data.get("usage_weekly"), 0.0) or 0.0)
+    usage_monthly = max(0.0, _num(data.get("usage_monthly"), 0.0) or 0.0)
+    limit = _num(data.get("limit"))
+    if limit is not None and limit < 0:
+        limit = None
+    limit_remaining = _num(data.get("limit_remaining"))
+    limit_reset = data.get("limit_reset") if isinstance(data.get("limit_reset"), str) else None
+    is_free_tier = data.get("is_free_tier") is True
+    effective_budget = (
+        data.get("effective_budget") if isinstance(data.get("effective_budget"), dict) else None
+    )
+
+    credits_payload = credits_res if isinstance(credits_res, dict) else None
+    credits_data = (
+        credits_payload.get("data")
+        if isinstance(credits_payload, dict) and isinstance(credits_payload.get("data"), dict)
+        else None
+    )
+    total_credits = _num(credits_data.get("total_credits")) if credits_data else None
+    total_usage = _num(credits_data.get("total_usage")) if credits_data else None
+    credits_valid = total_credits is not None and total_usage is not None and total_credits >= 0
+    grant_credits = _num(credits_data.get("grant_credits")) if credits_data else None
+    grant_usage = _num(credits_data.get("grant_usage")) if credits_data else None
+    grant_remaining: float | None = None
+    if grant_credits is not None and grant_usage is not None and grant_credits > 0:
+        grant_remaining = max(0.0, grant_credits - grant_usage)
+
     limits: list[UsageLimit] = []
-    notes: str | None = None
-    if is_free_tier:
-        # Free tier: no credit budget, rate-limited. Don't fabricate a 0/0
-        # budget that would read as "spent everything".
-        notes = "free tier — no credit limit (rate-limited)"
-    elif limit > 0:
+    note_parts: list[str] = []
+
+    # 1. Account-wide credits balance (purchased lifetime pool) when /credits answered.
+    if credits_valid and total_credits is not None and total_usage is not None:
+        remaining_purchased = max(0.0, total_credits - total_usage)
+        detail_parts = [render_resolved(k.usage_available(amount=_or_usd(remaining_purchased)))]
+        if grant_remaining is not None and grant_remaining > 0:
+            detail_parts.append(
+                render_resolved(k.usage_grant_remaining(amount=_or_usd(grant_remaining)))
+            )
+        detail = " · ".join(detail_parts)
+        if total_credits > 0:
+            if remaining_purchased <= 0 and grant_remaining and grant_remaining > 0:
+                # Purchased pool is empty but active grants still pay: report a
+                # denominator-less remaining amount so `usage_health` sees positive
+                # remaining funds instead of a 100%-used fraction that would
+                # falsely mark the account depleted.
+                amount = UsageAmount(remaining=grant_remaining, unit="usd")
+            else:
+                amount = UsageAmount(
+                    used=total_usage,
+                    limit=total_credits,
+                    remaining=remaining_purchased,
+                    unit="usd",
+                )
+            limits.append(
+                UsageLimit(
+                    id="openrouter:balance",
+                    label=render_resolved(k.usage_credits_balance()),
+                    amount=amount,
+                    window="lifetime",
+                    detail=detail,
+                )
+            )
+        elif grant_remaining and grant_remaining > 0:
+            # Free-only purchased balance ($0) with live grants: show grant headroom
+            # rather than a 0/0 meter or a false $0-available claim.
+            limits.append(
+                UsageLimit(
+                    id="openrouter:balance",
+                    label=render_resolved(k.usage_credits_balance()),
+                    amount=UsageAmount(remaining=grant_remaining, unit="usd"),
+                    window="lifetime",
+                    detail=detail,
+                )
+            )
+        elif not is_free_tier:
+            # $0 purchased credits and no active grants on a non-free-tier key:
+            # explicit 0 remaining, no division-by-zero / limit=0 fraction.
+            limits.append(
+                UsageLimit(
+                    id="openrouter:balance",
+                    label=render_resolved(k.usage_credits_balance()),
+                    # used_fraction=1.0 makes the exact-zero verdict visible to
+                    # `usage_health` even when another window (e.g. an unused key
+                    # cap) has a measurable fraction, without inventing a limit.
+                    amount=UsageAmount(remaining=0.0, unit="usd", used_fraction=1.0),
+                    window="lifetime",
+                    status="exhausted",
+                    detail=detail,
+                )
+            )
+
+    # 2. Enforced effective budget gate when it can bind before the key's own cap
+    #    (or there is no key cap at all). OpenRouter docs: remaining_usd <= 0
+    #    rejects requests with 403 until reset.
+    if effective_budget is not None:
+        eb_scope = (
+            effective_budget.get("scope") if isinstance(effective_budget.get("scope"), str) else ""
+        )
+        if eb_scope != "key_limit" or limit is None:
+            limit_usd = _num(effective_budget.get("limit_usd"))
+            spend_usd = _num(effective_budget.get("spend_usd"))
+            remaining_usd = _num(effective_budget.get("remaining_usd"))
+            label = _or_budget_label(eb_scope, k)
+            reset_interval = effective_budget.get("reset_interval")
+            if limit_usd is not None and limit_usd > 0:
+                used_b = (
+                    spend_usd
+                    if spend_usd is not None
+                    else (
+                        max(0.0, limit_usd - remaining_usd) if remaining_usd is not None else None
+                    )
+                )
+                rem_b = (
+                    remaining_usd
+                    if remaining_usd is not None
+                    else (max(0.0, limit_usd - used_b) if used_b is not None else None)
+                )
+                limits.append(
+                    UsageLimit(
+                        id="openrouter:effective-budget",
+                        label=label,
+                        amount=UsageAmount(
+                            used=used_b, limit=limit_usd, remaining=rem_b, unit="usd"
+                        ),
+                        window=_or_window(reset_interval),
+                        resets_at_ms=_parse_iso_ms(effective_budget.get("resets_at")),
+                        shared=True,
+                    )
+                )
+            elif limit_usd == 0 and (remaining_usd is None or remaining_usd <= 0):
+                # Explicit zero-dollar budget gate: denominator-less exact-zero
+                # remaining so usage_health recognizes it as depleted.
+                limits.append(
+                    UsageLimit(
+                        id="openrouter:effective-budget",
+                        label=label,
+                        amount=UsageAmount(remaining=0.0, unit="usd", used_fraction=1.0),
+                        window=_or_window(reset_interval),
+                        resets_at_ms=_parse_iso_ms(effective_budget.get("resets_at")),
+                        status="exhausted",
+                        shared=True,
+                    )
+                )
+
+    # 3. Key's own budget cap (`limit_reset` window). Use `limit - limit_remaining`
+    #    when OpenRouter sends `limit_remaining` — `usage` is LIFETIME key spend and
+    #    would overstate consumption on a daily/weekly/monthly resetting cap.
+    #    `limit=0` without `limit_remaining` is legacy/unset mock shape (spend-only).
+    if limit is not None and (limit > 0 or limit_remaining is not None):
+        window = _or_window(limit_reset)
+        if limit_remaining is not None:
+            used_for_window = max(0.0, limit - limit_remaining)
+        else:
+            # Fall back to the spend matching the cap's reset window rather than
+            # lifetime `usage` when upstream omits `limit_remaining`.
+            period_fallback = {
+                "daily": usage_daily,
+                "weekly": usage_weekly,
+                "monthly": usage_monthly,
+            }
+            used_for_window = period_fallback.get(window, usage)
+        resets_at_ms: int | None = None
+        if effective_budget is not None and effective_budget.get("scope") == "key_limit":
+            resets_at_ms = _parse_iso_ms(effective_budget.get("resets_at"))
+            if window == "lifetime":
+                window = _or_window(effective_budget.get("reset_interval"))
         limits.append(
             UsageLimit(
                 id="openrouter:credits",
-                label="Credits",
-                amount=UsageAmount(used=usage, limit=limit, unit="usd"),
-                window="lifetime",
+                label=render_resolved(k.usage_key_limit()),
+                amount=UsageAmount(
+                    used=used_for_window,
+                    limit=limit,
+                    remaining=max(0.0, limit - used_for_window),
+                    unit="usd",
+                ),
+                window=window,
+                resets_at_ms=resets_at_ms,
             )
         )
-    else:
-        # A key with no limit set on the dashboard: report spend only.
+
+    # 4. Key consumption summary (all-time `used` on the meter, period spend in
+    #    `detail`). No `limit`/`remaining` so it is informational, never a gate.
+    if not is_free_tier or usage > 0:
         limits.append(
             UsageLimit(
                 id="openrouter:spend",
-                label="Spend (no limit set)",
+                label=render_resolved(k.usage_key_spend()),
                 amount=UsageAmount(used=usage, unit="usd"),
                 window="lifetime",
+                detail=render_resolved(
+                    k.usage_spend_periods(
+                        daily=_or_usd(usage_daily),
+                        weekly=_or_usd(usage_weekly),
+                        monthly=_or_usd(usage_monthly),
+                    )
+                ),
             )
         )
-    return UsageReport(provider="openrouter", limits=limits, notes=notes)
+
+    if is_free_tier:
+        note_parts.append(render_resolved(k.usage_free_tier_note()))
+    elif not credits_valid:
+        # Partial-failure honesty: /key succeeded, /credits did not. Tell the
+        # user balance is unknown — never invent `$0 remaining`.
+        note_parts.append(render_resolved(k.usage_credits_unavailable()))
+
+    return UsageReport(
+        provider="openrouter",
+        limits=limits,
+        notes=" · ".join(note_parts) if note_parts else None,
+    )
 
 
 def moonshot_balance_target(base_url: str | None = None) -> tuple[str, str, str]:
@@ -2576,7 +2828,8 @@ def _num(value: Any, default: float | None = None) -> float | None:
     already handles.
     """
     try:
-        if value is None:
+        if value is None or isinstance(value, bool):
+            # bool is an int subclass: `True` must never coerce to 1.0 spend.
             return default
         parsed = float(value)
     except (TypeError, ValueError, OverflowError):
@@ -3060,6 +3313,20 @@ def passive_usage_note(report: UsageReport) -> str | None:
             render_resolved(k.usage_allowance_unknown()),
             render_resolved(k.usage_exhaustion_observed()),
         ):
+            return report.notes
+    if report.provider == "openrouter":
+        # fetch_openrouter's `notes` are built ONLY from two fixed local
+        # catalogue strings joined by " · " (never upstream response text).
+        # Allowlisting each segment lets desktop `_usage_result` retain the
+        # free-tier / balance-unavailable explanation instead of nulling notes.
+        from local_operator.i18n.keys import providers_openrouter as k
+        from local_operator.i18n.messages import render_resolved
+
+        allowed = {
+            render_resolved(k.usage_free_tier_note()),
+            render_resolved(k.usage_credits_unavailable()),
+        }
+        if report.notes and all(part in allowed for part in report.notes.split(" · ")):
             return report.notes
     return None
 
