@@ -8,20 +8,164 @@ import { ReplyPanel, replyKey } from "./inline-replies";
 
 type Cell = string | number | null;
 
+/** Sort affordance for a column header: always drawn (aria-hidden), accent ink
+ * only on the active column. Three states mirror the button's cycle. */
+function SortGlyph({ state }: { state: "asc" | "desc" | "none" }) {
+	const d = state === "asc" ? "M6 9.5V3M6 3 3 6M6 3l3 3"
+		: state === "desc" ? "M6 2.5V9M6 9 3 6M6 9l3-3"
+			: "M4 3 1.75 5.25M4 3l2.25 2.25M4 3v6.5M8 9l-2.25-2.25M8 9l2.25-2.25M8 9V2.5";
+	return (
+		<svg aria-hidden="true" viewBox="0 0 12 12" className={`size-3 shrink-0 ${state === "none" ? "text-ink-dim" : ""}`}>
+			<path d={d} className="fill-none stroke-current" strokeWidth={1.5} strokeLinecap="round" strokeLinejoin="round" />
+		</svg>
+	);
+}
+
+/** Search icon for the toggle and the borderless search row. */
+function SearchGlyph({ className }: { className: string }) {
+	return (
+		<svg aria-hidden="true" viewBox="0 0 12 12" className={className}>
+			<circle cx={5} cy={5} r={3.25} className="fill-none stroke-current" strokeWidth={1.5} />
+			<path d="m7.5 7.5 2.5 2.5" className="fill-none stroke-current" strokeWidth={1.5} strokeLinecap="round" />
+		</svg>
+	);
+}
+
 /** Plain data grids (`table`, `spreadsheet`); charts have their own block. */
-function Preview({ title, columns, rows }: {
+function Preview({ title, columns, rows, highlight }: {
 	title: string;
 	columns: string[];
 	rows: Cell[][];
+	highlight?: string[];
 }) {
 	const captionId = useId();
+	const searchId = useId();
 	const wide = columns.length > 3;
-	const cellClass = "px-2 py-1 text-start align-top wrap-anywhere";
+	const [query, setQuery] = useState("");
+	const [sort, setSort] = useState<{ col: number; desc: boolean } | null>(null);
+	const [searchOpen, setSearchOpen] = useState(false);
+	const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
+	const cellClass = "px-2 py-1 align-top wrap-anywhere";
+	const hlSet = new Set(highlight ?? []);
+	const numeric = useMemo(
+		() => columns.map((_, j) => rows.every((row) => row[j] === null || typeof row[j] === "number")),
+		[columns, rows],
+	);
+	const shown = useMemo(() => {
+		const q = query.trim().toLowerCase();
+		const out = rows
+			.map((row, original) => ({ row, original }))
+			.filter(({ row }) => !q || row.some((cell) => cell !== null && String(cell).toLowerCase().includes(q)));
+		if (sort) {
+			const { col, desc } = sort;
+			out.sort((a, b) => {
+				const va = a.row[col];
+				const vb = b.row[col];
+				if (va === vb) return a.original - b.original;
+				if (va === null) return 1;
+				if (vb === null) return -1;
+				const cmp = numeric[col] ? Number(va) - Number(vb) : String(va).localeCompare(String(vb), undefined, { numeric: true });
+				return desc ? -cmp : cmp;
+			});
+		}
+		return out.map(({ row }) => row);
+	}, [rows, query, sort, numeric]);
+	const searching = query.trim().length > 0;
+	const closeSearch = () => {
+		setSearchOpen(false);
+		setQuery("");
+	};
+	// GFM table of the CURRENT visible rows (sorted/filtered order, authored
+	// order when neither is active), with escaped pipes and numeric-column
+	// alignment — the desktop export's exact shape.
+	const copyMarkdown = async () => {
+		const md = [
+			`| ${columns.map((c) => c.replace(/\|/g, "\\|")).join(" | ")} |`,
+			`| ${numeric.map((right) => (right ? "---:" : "---")).join(" | ")} |`,
+			...shown.map((row) => `| ${row.map((cell) => String(cell ?? "").replace(/\|/g, "\\|")).join(" | ")} |`),
+		].join("\n");
+		try {
+			await navigator.clipboard.writeText(md);
+			setCopyState("copied");
+		} catch {
+			setCopyState("failed");
+		}
+		setTimeout(() => setCopyState("idle"), 2000);
+	};
+	const copyLabel = copyState === "copied"
+		? messageRuntime.t("relay.diagram.copied")
+		: copyState === "failed"
+			? messageRuntime.t("relay.diagram.copy_failed")
+			: messageRuntime.t("relay.asks.card.command.copy");
 	return (
-		<div className="min-w-0 rounded-md bg-surface text-body-sm text-ink">
-			<div id={captionId} className="px-2 pt-2 pb-1 text-start font-medium wrap-anywhere">
-				<bdi>{title}</bdi>
+		<div className="min-w-0 rounded-md bg-surface text-body-sm text-ink" data-inline-grid="">
+			<div className="flex items-center gap-1 px-2 pt-1">
+				<span id={captionId} className="min-w-0 text-start font-medium wrap-anywhere">
+					<bdi>{title}</bdi>
+				</span>
+				<span className="ms-auto flex shrink-0 items-center">
+					{/* "Clear search" appears only while a query is active and
+					    clears only the query (design D3): the sort owns its own
+					    reset through the header's three-state cycle. */}
+					{searching && (
+						<button
+							type="button"
+							onClick={() => setQuery("")}
+							className="min-h-11 shrink-0 rounded-sm px-1.5 text-ink-muted text-meta hover:text-ink focus-visible:outline-accent"
+						>
+							{messageRuntime.t("relay.chrome.list.clear_search")}
+						</button>
+					)}
+					<button
+						type="button"
+						aria-expanded={searchOpen}
+						aria-controls={searchId}
+						aria-label={messageRuntime.t(searchOpen ? "relay.chrome.list.search_close" : "relay.chrome.list.search_open")}
+						onClick={() => (searchOpen ? closeSearch() : setSearchOpen(true))}
+						className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-sm text-ink-muted hover:text-ink focus-visible:outline-accent"
+					>
+						<SearchGlyph className="size-4" />
+					</button>
+					<button
+						type="button"
+						onClick={() => void copyMarkdown()}
+						aria-live="polite"
+						className="min-h-11 shrink-0 rounded-sm px-2 text-ink-muted text-meta hover:text-ink focus-visible:outline-accent"
+					>
+						{copyLabel}
+					</button>
+				</span>
 			</div>
+			{/* Borderless search row: opens under the title and pushes the table
+			    down, so the field never overlays a value. The ring sits on the
+			    wrapper; the input itself is chrome-free (desktop pattern). */}
+			{searchOpen && (
+				<div id={searchId} className="flex min-w-0 items-center gap-2 px-3 py-1">
+					<div className="flex min-h-11 min-w-0 flex-1 items-center gap-2 rounded-sm has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-offset-2 has-[:focus-visible]:outline-accent">
+						<SearchGlyph className="size-3.5 shrink-0 text-ink-dim" />
+						<input
+							autoFocus
+							type="search"
+							value={query}
+							onChange={(e) => setQuery(e.target.value)}
+							onKeyDown={(e) => {
+								if (e.key === "Escape") {
+									e.preventDefault();
+									closeSearch();
+								}
+							}}
+							aria-label={messageRuntime.t("relay.chrome.list.search_open")}
+							placeholder={messageRuntime.t("relay.chrome.list.search_open")}
+							className="min-h-11 min-w-0 flex-1 border-0 bg-transparent p-0 text-ink text-meta outline-none placeholder:text-ink-dim"
+						/>
+					</div>
+					{searching && (
+						<span aria-live="polite" className="shrink-0 text-ink-muted text-meta tabular-nums">
+							{messageRuntime.t("relay.chart.position", { index: String(shown.length), count: String(rows.length) })}
+						</span>
+					)}
+				</div>
+			)}
 			{/* Wide data grids scroll inside the transcript, including by keyboard. */}
 			<div className={wide ? "overflow-x-auto rounded-md focus-visible:outline-accent" : undefined} {...(wide ? {
 				role: "region", "aria-labelledby": captionId, tabIndex: 0,
@@ -30,20 +174,42 @@ function Preview({ title, columns, rows }: {
 					{columns.some(Boolean) && (
 						<thead className="text-ink-muted">
 							<tr>
-								{columns.map((label, i) => <th key={i} scope="col" className={`${cellClass} font-medium`}><bdi>{label}</bdi></th>)}
+								{columns.map((label, i) => (
+									<th key={i} scope="col" aria-sort={sort?.col === i ? (sort.desc ? "descending" : "ascending") : "none"} className={`${cellClass} font-medium ${numeric[i] ? "text-end" : "text-start"}`}>
+										<button
+											type="button"
+											className={`flex min-h-11 w-full items-center gap-1 font-medium hover:text-ink focus-visible:outline-accent ${numeric[i] ? "justify-end" : "justify-start"}`}
+											onClick={() => setSort((prev) => (prev?.col === i ? (prev.desc ? null : { col: i, desc: true }) : { col: i, desc: false }))}
+										>
+											<bdi>{label}</bdi>
+											<SortGlyph state={sort?.col === i ? (sort.desc ? "desc" : "asc") : "none"} />
+										</button>
+									</th>
+								))}
 							</tr>
 						</thead>
 					)}
 					<tbody>
-						{rows.map((row, i) => (
-							<tr key={i} className="border-t border-hairline">
-								{row.map((cell, j) => (
-									<td key={j} className={`${cellClass} tabular-nums`}>
-										<bdi>{cell}</bdi>
-									</td>
-								))}
+						{shown.length === 0 && searching ? (
+							<tr className="border-t border-hairline">
+								<td colSpan={columns.length} className="px-2 py-3 text-center text-ink-muted">
+									{messageRuntime.t("relay.chart.no_data")}
+								</td>
 							</tr>
-						))}
+						) : shown.map((row, i) => {
+							// Desktop coerces the first column to text, so a numeric
+							// key ("1", 1) highlights the same row it does there.
+							const hl = row[0] !== null && hlSet.has(String(row[0]));
+							return (
+								<tr key={i} data-highlighted={hl ? "" : undefined} className={`border-t border-hairline ${hl ? "bg-accent-wash font-semibold text-ink" : ""}`}>
+									{row.map((cell, j) => (
+										<td key={j} className={`${cellClass} ${numeric[j] ? "text-end tabular-nums" : "text-start"} ${j === 0 ? (hl ? "font-semibold text-ink" : "font-medium") : ""}`}>
+											<bdi>{cell}</bdi>
+										</td>
+									))}
+								</tr>
+							);
+						})}
 					</tbody>
 				</table>
 			</div>
@@ -127,7 +293,7 @@ function InlineUiPreview({ value, rowId, slot }: { value: InlineUi; rowId: strin
 			return <SeriesPlot value={value} />;
 		case "table":
 		case "spreadsheet":
-			return <Preview title={title} columns={value.columns} rows={value.rows} />;
+			return <Preview title={title} columns={value.columns} rows={value.rows} highlight={value.highlight} />;
 	}
 }
 

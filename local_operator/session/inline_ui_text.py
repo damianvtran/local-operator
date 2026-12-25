@@ -164,19 +164,53 @@ def _safe(value: object) -> str:
     return "".join(pieces).strip()
 
 
+def _highlight_label(value: object) -> TypeGuard[str]:
+    # Desktop trims each highlight entry and caps the trimmed text at 64 UTF-16
+    # units; a padded entry (" Kimi ") names the same row as the trimmed label,
+    # so accept it and normalise it to the trimmed text in the payload.
+    if not isinstance(value, str):
+        return False
+    trimmed = value.strip()
+    return 0 < _utf16_length(trimmed) <= _MAX_SHORT_TEXT
+
+
 def _highlight_labels(value: object, limit: int) -> bool:
-    return isinstance(value, list) and 0 < len(value) <= limit and all(map(_label, value))
+    return isinstance(value, list) and 0 < len(value) <= limit and all(map(_highlight_label, value))
 
 
-def _highlight_points(value: object) -> bool:
-    return (
-        isinstance(value, list)
-        and 0 < len(value) <= _MAX_HIGHLIGHT
-        and all(
-            isinstance(point, list) and len(point) == 2 and all(map(_number, point))
-            for point in value
-        )
-    )
+def _scatter_highlight(
+    value: object, data: list[Any], labels: list[str] | None
+) -> list[list[Any]] | None:
+    """Resolve scatter highlight names (from ``labels``) and ``[x, y]`` pairs to pairs.
+
+    Viewers that predate point names match only pairs, so resolving names here
+    highlights the right points everywhere; an unmatched name is skipped rather
+    than dropping the chart.
+    """
+    if not isinstance(value, list) or not 0 < len(value) <= _MAX_HIGHLIGHT:
+        return None
+    pairs: list[list[Any]] = []
+    for entry in value:
+        if isinstance(entry, list) and len(entry) == 2 and all(map(_number, entry)):
+            pair: list[Any] = [entry[0], entry[1]]
+        elif isinstance(entry, str) and _highlight_label(entry) and labels is not None:
+            name = entry.strip()
+            found = next(
+                (
+                    [point[0], point[1]]
+                    for label, point in zip(labels, data, strict=True)
+                    if label.strip() == name
+                ),
+                None,
+            )
+            if found is None:
+                continue
+            pair = found
+        else:
+            return None
+        if pair not in pairs:
+            pairs.append(pair)
+    return pairs[:_MAX_HIGHLIGHT]
 
 
 def _table(
@@ -196,8 +230,15 @@ def _table(
         cells = []
         for index, cell in enumerate(values):
             safe = _safe(cell)
-            if isinstance(cell, str) and (
-                (index == 0 and cell in labels) or (index > 0 and cell in headers)
+            # Desktop coerces the first column to text, so a numeric key
+            # ("1", 1) emphasises the same row in every viewer.
+            if (
+                index == 0
+                and cell is not None
+                and str(cell) in labels
+                or index > 0
+                and isinstance(cell, str)
+                and cell in headers
             ):
                 safe = f"**{safe}**"
             cells.append(safe)
@@ -235,7 +276,7 @@ def _series(
 ) -> tuple[list[str], list[list[object]], list[str]] | None:
     mode, labels, series = (value.get(key) for key in ("mode", "labels", "series"))
     if (
-        mode not in ("grouped", "stacked", "percent", "dual")
+        mode not in ("grouped", "stacked", "percent", "dual", "line")
         or not isinstance(labels, list)
         or not 0 < len(labels) <= _MAX_ROWS
         or not all(map(_label, labels))
@@ -563,18 +604,33 @@ def _validate_widget(value: object) -> _Widget | None:
             if (kind == "pie" and point[1] <= 0) or (kind == "histogram" and point[1] < 0):
                 return None
         if kind == "scatter":
-            if "highlight" in value and not _highlight_points(value["highlight"]):
+            point_labels = value.get("labels")
+            if point_labels is not None and (
+                not isinstance(point_labels, list)
+                or len(point_labels) != len(data)
+                or not all(map(_short_label, point_labels))
+            ):
                 return None
+            scatter_fields = ["xLabel", "yLabel"]
+            source = value
+            if point_labels is not None:
+                scatter_fields.append("labels")
+            if "highlight" in value:
+                highlight = _scatter_highlight(value["highlight"], data, point_labels)
+                if highlight is None:
+                    return None
+                if highlight:
+                    source = {**value, "highlight": highlight}
+                    scatter_fields.append("highlight")
             columns = [value.get("xLabel"), value.get("yLabel")]
             if not all(map(_label, columns)):
                 return None
-        else:
-            if "highlight" in value and not _highlight_labels(value["highlight"], _MAX_HIGHLIGHT):
-                return None
-            columns = ["x", unit or "y"]
-        fields = ("xLabel", "yLabel") if kind == "scatter" else ("unit",)
+            return _widget(source, columns, data, "data", *scatter_fields)
+        if "highlight" in value and not _highlight_labels(value["highlight"], _MAX_HIGHLIGHT):
+            return None
+        columns = ["x", unit or "y"]
         highlight_fields = ("highlight",) if "highlight" in value else ()
-        return _widget(value, columns, data, "data", *fields, *highlight_fields)
+        return _widget(value, columns, data, "data", "unit", *highlight_fields)
     if kind == "series":
         grid = _series(value)
         if grid is None:
@@ -590,7 +646,9 @@ def _validate_widget(value: object) -> _Widget | None:
             for item in value["series"]
         ]
         columns, rows, series_labels = grid
-        highlighted_series = value.get("highlightSeries", ())
+        highlighted_series = [
+            item.strip() for item in value.get("highlightSeries", ()) if isinstance(item, str)
+        ]
         bold_headers = frozenset(
             header
             for header, label in zip(columns[1:], series_labels, strict=True)
@@ -648,11 +706,11 @@ def _validate_widget(value: object) -> _Widget | None:
         labels = value.get("rowLabels")
         if not isinstance(labels, list) or len(labels) != len(rows) or not all(map(_label, labels)):
             return None
-        if "highlight" in value and not _highlight_labels(value["highlight"], _MAX_HIGHLIGHT):
+        highlight_fields = tuple(k for k in ("highlight", "highlightColumns") if k in value)
+        if any(not _highlight_labels(value[k], _MAX_HIGHLIGHT) for k in highlight_fields):
             return None
         columns = [unit or "#", *columns]
         rows = [[label, *row] for label, row in zip(labels, rows, strict=True)]
-        highlight_fields = ("highlight",) if "highlight" in value else ()
         return _widget(
             value,
             columns,
@@ -663,12 +721,16 @@ def _validate_widget(value: object) -> _Widget | None:
             "unit",
             *highlight_fields,
         )
+    table_highlight = ("highlight",) if "highlight" in value else ()
+    if "highlight" in value and not _highlight_labels(value["highlight"], _MAX_HIGHLIGHT):
+        return None
     return _widget(
         {**value, "columns": columns, "rows": exact_rows},
         columns,
         exact_rows,
         "columns",
         "rows",
+        *table_highlight,
     )
 
 
@@ -682,9 +744,23 @@ def _widget(
     # Only schema fields cross the wire. In particular, unknown plugin URLs,
     # options and nested styling data never accompany a validated widget.
     payload = {key: value[key] for key in ("type", "title", *fields) if key in value}
+    # Desktop trims highlight entries before matching rows; carry the trimmed
+    # text so every viewer compares the same names.
+    for field in ("highlight", "highlightSeries", "highlightColumns"):
+        entries = payload.get(field)
+        if isinstance(entries, list):
+            payload[field] = [e.strip() if isinstance(e, str) else e for e in entries]
     highlight = payload.get("highlight", ())
     if payload["type"] == "scatter":
-        terminal = _table(value["title"], columns, rows)
+        labels = payload.get("labels")
+        if isinstance(labels, list) and len(labels) == len(rows):
+            t_columns = ["Label", *columns]
+            t_rows = [[labels[i], *rows[i]] for i in range(len(rows))]
+            hl_keys = {(point[0], point[1]) for point in highlight}
+            bold = frozenset(labels[i] for i, row in enumerate(rows) if (row[0], row[1]) in hl_keys)
+            terminal = _table(value["title"], t_columns, t_rows, bold_labels=bold)
+        else:
+            terminal = _table(value["title"], columns, rows)
         if highlight:
             points = ", ".join(f"({_safe(point[0])}, {_safe(point[1])})" for point in highlight)
             terminal = f"{terminal}\n\nHighlighted: {points}"

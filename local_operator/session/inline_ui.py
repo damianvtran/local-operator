@@ -11,7 +11,8 @@ INSTRUCTIONS = (
     "Inline visuals are available: a top-level lop-ui fenced JSON block renders charts "
     "(bar, line, pie, scatter, histogram, heatmap, series), tables, spreadsheets and cards. "
     "Prefer a visual over a Markdown table or long numeric prose for comparisons, benchmarks, "
-    "options, trends, rankings or multi-row data; highlight asked-about items. "
+    "options, trends, rankings or multi-row data; highlight the items the user asked about "
+    "and name scatter points. "
     "Read guide://inline-ui for the closed schema before your first block. Shapes: "
     'chart {"type":"bar","title":"...","data":[["A",1],["B",2]],"highlight":["A"]}; '
     'table {"type":"table","title":"...","columns":["Name","Score"],"rows":[["A",1]]}. '

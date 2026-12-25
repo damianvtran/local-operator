@@ -23,6 +23,8 @@ describe("inline chart interaction", () => {
 		show(spend);
 		const toggle = screen.getByRole("button", { name: "Chart data" });
 		expect(toggle.getAttribute("aria-expanded")).toBe("false");
+		// D8: the disclosure is a 44px touch target (min-h-11), not a 17px line.
+		expect(toggle.className).toContain("min-h-11");
 		expect(screen.queryByRole("table")).toBeNull();
 		const chart = screen.getByRole("group", { name: "Spend" });
 		// The hidden table still describes the chart for screen readers.

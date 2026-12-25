@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 from rich.console import Console
@@ -742,8 +743,164 @@ def test_highlight_validation_rejects_bad_shapes_and_keeps_near_misses() -> None
                 "title": "T",
                 "columns": ["A"],
                 "rows": [["x"]],
-                "highlight": ["A"],
+                "highlight": ["x"],
             }
         )
     )
-    assert table is not None and "highlight" not in table["payload"]
+    assert table is not None and table["payload"]["highlight"] == ["x"]
+    assert "**x**" in table["terminal"]
+
+
+def _decode_widget(payload: dict[str, Any]) -> dict[str, Any] | None:
+    projected = project_inline_ui(
+        f"```lop-ui\n{json.dumps(payload)}\n```",
+        streaming=False,
+        source_version=1,
+        capabilities=frozenset({INLINE_UI_V1}),
+    )
+    widgets = projected.get("inline_ui", {}).get("widgets", [])
+    return widgets[0]["payload"] if widgets else None
+
+
+def test_scatter_highlight_resolves_labels_to_pairs_for_all_viewers() -> None:
+    base = {
+        "type": "scatter",
+        "title": "Cost vs intelligence",
+        "xLabel": "$/M",
+        "yLabel": "IQ",
+        "data": [[5, 78.4], [1.5, 44], [1.5, 44]],
+        "labels": ["Opus", "K3.2 Flash", "K3.2 Flash"],
+    }
+    payload = _decode_widget({**base, "highlight": ["K3.2 Flash", "Opus", "Typo name"]})
+    assert payload is not None
+    assert payload["labels"] == base["labels"]
+    assert payload["highlight"] == [[1.5, 44], [5, 78.4]]
+    # Padded names are trimmed before lookup, the way desktop matches them.
+    padded = _decode_widget({**base, "highlight": [" K3.2 Flash "]})
+    assert padded is not None and padded["highlight"] == [[1.5, 44]]
+    # Pairs still work without labels, and labels never cross the wire unvalidated.
+    pair_only = _decode_widget({**base, "highlight": [[5, 78.4]]})
+    assert pair_only is not None and pair_only["highlight"] == [[5, 78.4]]
+    # Only unmatched names -> omit highlight but keep the chart.
+    unmatched = _decode_widget({**base, "highlight": ["Missing"]})
+    assert unmatched is not None and "highlight" not in unmatched
+    # Bad shapes, wrong-length labels or oversized names reject cleanly.
+    assert _decode_widget({**base, "labels": ["Only one"]}) is None
+    assert _decode_widget({**base, "labels": ["", "K3.2", "Dup"]}) is None
+    assert _decode_widget({**base, "labels": ["x" * 65, "B", "C"]}) is None
+    assert (
+        _decode_widget(
+            {
+                "type": "scatter",
+                "title": "T",
+                "xLabel": "x",
+                "yLabel": "y",
+                "data": [[1, 2]],
+                "highlight": ["A"],
+            }
+        )
+        is None
+    )
+    assert _decode_widget({**base, "highlight": [[1, "bad"]]}) is None
+
+
+def test_highlight_labels_align_with_viewer_64_char_limit() -> None:
+    assert (
+        _decode_widget({"type": "bar", "title": "T", "data": [["A", 1]], "highlight": ["x" * 65]})
+        is None
+    )
+    # Desktop trims an entry before the 64-unit cap: " Kimi " names "Kimi", and
+    # the payload carries the trimmed text every viewer matches against.
+    padded = _decode_widget(
+        {"type": "bar", "title": "T", "data": [["A", 1]], "highlight": [" Kimi "]}
+    )
+    assert padded is not None and padded["highlight"] == ["Kimi"]
+    # Padding does not count toward the cap: 64 units trimmed pass, 65 do not.
+    edge = _decode_widget(
+        {"type": "bar", "title": "T", "data": [["A", 1]], "highlight": [" " + "x" * 64 + " "]}
+    )
+    assert edge is not None and edge["highlight"] == ["x" * 64]
+    assert (
+        _decode_widget(
+            {
+                "type": "bar",
+                "title": "T",
+                "data": [["A", 1]],
+                "highlight": [" " + "x" * 65 + " "],
+            }
+        )
+        is None
+    )
+    assert (
+        _decode_widget({"type": "bar", "title": "T", "data": [["A", 1]], "highlight": ["   "]})
+        is None
+    )
+    assert (
+        _decode_widget({"type": "bar", "title": "T", "data": [["A", 1]], "highlight": ["x" * 64]})
+        is not None
+    )
+
+
+def test_table_highlight_matches_a_numeric_first_column_like_desktop() -> None:
+    widget = _decode(
+        json.dumps(
+            {
+                "type": "table",
+                "title": "Ranks",
+                "columns": ["#", "Name"],
+                "rows": [[1, "A"], [2, "B"]],
+                "highlight": [" 1 "],
+            }
+        )
+    )
+    assert widget is not None
+    assert widget["payload"]["highlight"] == ["1"]
+    assert "| **1** | A |" in widget["terminal"]
+    assert "**2**" not in widget["terminal"]
+
+
+def test_series_line_mode_and_heatmap_and_table_highlights() -> None:
+    line = _decode_widget(
+        {
+            "type": "series",
+            "title": "Trend",
+            "mode": "line",
+            "labels": ["Q1", "Q2"],
+            "series": [
+                {"label": "Kimi", "values": [30, 44]},
+                {"label": "GPT", "values": [60, 72]},
+            ],
+            "unit": "pts",
+            "highlight": ["Q2"],
+            "highlightSeries": ["Kimi"],
+        }
+    )
+    assert line is not None and line["mode"] == "line"
+    assert line["highlight"] == ["Q2"] and line["highlightSeries"] == ["Kimi"]
+
+    heat = _decode_widget(
+        {
+            "type": "heatmap",
+            "title": "Scores",
+            "columns": ["Coding", "Math"],
+            "rowLabels": ["Kimi", "GPT"],
+            "rows": [[80, 60], [75, 90]],
+            "highlight": ["Kimi"],
+            "highlightColumns": ["Coding"],
+        }
+    )
+    assert heat is not None
+    assert heat["highlight"] == ["Kimi"] and heat["highlightColumns"] == ["Coding"]
+    assert (
+        _decode_widget(
+            {
+                "type": "heatmap",
+                "title": "Scores",
+                "columns": ["Coding"],
+                "rowLabels": ["Kimi"],
+                "rows": [[80]],
+                "highlightColumns": [""],
+            }
+        )
+        is None
+    )

@@ -49,6 +49,9 @@ export const HIGHLIGHT_FILL = "fill-ink";
 export const HIGHLIGHT_STROKE = "stroke-ink";
 export const HIGHLIGHT_SWATCH = "bg-ink";
 export const HIGHLIGHT_LABEL = "font-semibold";
+/** The weight `HIGHLIGHT_LABEL` paints at: placement measures highlighted text
+ * at this weight so its box matches the glyphs that render. */
+export const HIGHLIGHT_WEIGHT = "600";
 
 /** Highlight: everything but the active mark drops to 35% (spec §5). */
 export const dim = (on: boolean) =>
@@ -123,8 +126,14 @@ export function textMeasurer(font: string | null, context: CanvasRenderingContex
  * estimate) overlapped. The effect runs after the ref attaches and before
  * paint, so the first painted frame already uses canvas widths; it bumps again
  * when web fonts finish loading, since a fallback face measures differently.
+ *
+ * `weight` measures that same face at another weight. Placement must use the
+ * weight the text actually paints: on-plot callouts are `font-semibold` (600)
+ * while the probe is regular (400), and a semibold name is ~2–4% wider — a
+ * box sized at 400 lets the glyphs overrun it into a neighbour or past the
+ * plot edge. Axis labels keep the probe's own weight.
  */
-export function useMeasure(ref: React.RefObject<HTMLElement | null>, width: number) {
+export function useMeasure(ref: React.RefObject<HTMLElement | null>, width: number, weight?: string) {
 	const [font, setFont] = useState<string | null>(null);
 	const [fontsVersion, setFontsVersion] = useState(0);
 	useLayoutEffect(() => {
@@ -141,9 +150,12 @@ export function useMeasure(ref: React.RefObject<HTMLElement | null>, width: numb
 		void fonts.ready.then(() => { if (live) setFontsVersion((v) => v + 1); });
 		return () => { live = false; };
 	}, []);
+	// The shorthand is "<weight> 12px <family>": swap only the leading weight
+	// token, keeping the probe's size and face.
+	const face = weight && font ? font.replace(/^\S+/, weight) : font;
 	// A new measurer per font (and per fonts-ready pass) drops widths cached
 	// against the fallback face.
-	return useMemo(() => textMeasurer(font), [font, fontsVersion]);
+	return useMemo(() => textMeasurer(face), [face, fontsVersion]);
 }
 
 export type DataTable = {
@@ -189,11 +201,13 @@ export function ChartBlock({ title, table, children }: {
 		const next = node.offsetWidth > node.parentElement.clientWidth + 0.5;
 		setWide((prev) => (prev === next ? prev : next));
 	}, [open, width, table]);
-	// Name the emphasised rows in the description the chart root points at, so a
-	// screen-reader user hears which items a `highlight` payload singled out.
+	// Name the emphasised rows AND columns in the description the chart root
+	// points at, so a screen-reader user hears which items a `highlight` or
+	// `highlightColumns` payload singled out.
 	const emphasised = table.rows.filter((row) => row.highlight)
 		.map((row) => row.label ?? row.cells.join(", "));
-	const emphasisedText = emphasised.join(", ");
+	const emphasisedColumns = table.columns.filter((_, i) => table.highlightColumns?.[i]);
+	const emphasisedText = [...emphasised, ...emphasisedColumns].join(", ");
 	return (
 		// 16px margin + the transcript's 8px gap = the 24px block rhythm. No card,
 		// border or fill: the chart sits on the message ground (spec §1), so the
@@ -202,7 +216,7 @@ export function ChartBlock({ title, table, children }: {
 			<div id={titleId} className="text-start text-body-sm font-medium wrap-anywhere"><bdi>{title}</bdi></div>
 			<div ref={ref} className="mt-1 min-w-0">{width > 0 && children({ width, titleId, tableId })}</div>
 			<button type="button" aria-expanded={open} aria-controls={tableId} onClick={() => setOpen(!open)}
-				className="mt-3 inline-flex items-center gap-1 rounded-sm text-meta text-ink-muted">
+				className="mt-3 inline-flex min-h-11 items-center gap-1 rounded-sm text-meta text-ink-muted focus-visible:outline-accent">
 				{messageRuntime.t("relay.chart.data_toggle")}
 				<svg aria-hidden="true" viewBox="0 0 12 12" className={`size-3 transition-transform duration-120 motion-reduce:transition-none ${open ? "rotate-180" : ""}`}>
 					<path d="M3 4.5 6 7.5 9 4.5" className="fill-none stroke-current" strokeWidth={1.5} strokeLinecap="round" strokeLinejoin="round" />
@@ -214,7 +228,7 @@ export function ChartBlock({ title, table, children }: {
 				role: "region", "aria-labelledby": titleId, tabIndex: 0,
 			} : {})}>
 				<table ref={tableRef} aria-labelledby={titleId} className={`${wide ? "w-max min-w-full" : "w-full"} border-collapse text-meta`}>
-					{emphasised.length > 0 && <caption className="sr-only">{emphasisedText}</caption>}
+					{emphasisedText && <caption className="sr-only">{emphasisedText}</caption>}
 					<thead className="text-ink-muted">
 						<tr className="h-7">
 							{table.rows.some((row) => row.label !== undefined) && <th scope="col" className="px-2 text-start font-medium wrap-anywhere"><bdi>{table.corner ?? ""}</bdi></th>}
