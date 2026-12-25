@@ -2,7 +2,7 @@
   "providers.openrouter.login.manual_instructions": {
     "role": "instruction",
     "tone": "plain",
-    "note": "Shown under the OpenRouter authorization URL in headless/SSH screen-code sign-in (no loopback redirect). The code is a single-use OAuth authorization code, not an API key. Ctrl+C is the cancel key; keep the shortcut token unchanged."
+    "note": "Shown under the OpenRouter authorization URL in headless/SSH screen-code sign-in (no loopback redirect). User pastes either the code or the full redirect URL. OpenRouter codes expire after 600 seconds (10 minutes); our local prompt timeout is 570 seconds (9.5 minutes) to leave a 30-second token-exchange safety margin. Ctrl+C is the cancel key; keep the shortcut token unchanged."
   },
   "providers.openrouter.oauth.exchange_invalid_code": {
     "role": "error message",

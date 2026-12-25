@@ -122,6 +122,11 @@ class OpenRouterOAuthFlow(OAuthCallbackFlow):
                 # bridge page bounces the browser to whatever port we bound.
                 preferred_port=0,
                 callback_path=CALLBACK_PATH,
+                # OpenRouter authorization codes live 10 minutes (600 s). 570 s
+                # (9.5 min) lets a slow phone/2FA approval finish without a local
+                # timeout while the code is still valid, keeping a 30 s exchange
+                # safety margin before OpenRouter expires the code at 10 min.
+                timeout_seconds=570.0,
                 callback_hostname=CALLBACK_HOSTNAME,
                 allow_port_fallback=True,
                 manual_input_only=manual_input_only,

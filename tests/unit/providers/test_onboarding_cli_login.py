@@ -91,21 +91,23 @@ async def test_api_key_login_rejects_definitive_401_and_does_not_store(
         tmp_path,
         login_callbacks=lambda _d: LoginCallbacks(on_manual_code_input=lambda: "sk-invalid"),
     )
-    openrouter = get_provider_definition("openrouter")
-    assert openrouter is not None
+    # `openrouter` is browser OAuth now; `openrouter-key` is its API-key paste
+    # flavour (stored under `openrouter` via store_credentials_as).
+    openrouter_key = get_provider_definition("openrouter-key")
+    assert openrouter_key is not None
 
     async def reject(_provider: str, _key: str, **_kwargs: Any) -> key_check.KeyCheck:
-        return key_check.classify(openrouter, 401, "")
+        return key_check.classify(openrouter_key, 401, "")
 
     monkeypatch.setattr(key_check, "check_api_key", reject)
     try:
         with pytest.raises(LoginError) as exc:
-            await controller.login("openrouter")
+            await controller.login("openrouter-key")
         msg = str(exc.value)
         assert exc.value.has_cta is True
         assert "OpenRouter rejected this API key." in msg
         assert "Check it and try again" not in msg
-        assert msg.count("/login openrouter") == 1
+        assert msg.count("/login openrouter-key") == 1
         assert store.list_credentials("openrouter") == []
     finally:
         store.close()
@@ -261,7 +263,7 @@ async def test_api_key_login_fails_open_with_warning_on_inconclusive_network_err
 
     monkeypatch.setattr(key_check, "check_api_key", offline)
     try:
-        msg = await controller.login("openrouter")
+        msg = await controller.login("openrouter-key")
         assert "openrouter" in msg.lower()
         creds = store.list_credentials("openrouter")
         assert len(creds) == 1

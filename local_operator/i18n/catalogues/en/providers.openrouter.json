@@ -1,5 +1,5 @@
 {
-  "providers.openrouter.login.manual_instructions": "Approve in your browser, then paste the code shown on the OpenRouter page (or the full address-bar URL) at the prompt below. Press Ctrl+C to cancel.",
+  "providers.openrouter.login.manual_instructions": "Approve in your browser, then paste the code or full redirect URL below. Codes last 10 minutes; this prompt waits 9.5 minutes. Press Ctrl+C to cancel.",
   "providers.openrouter.oauth.exchange_invalid_code": "OpenRouter sign-in code is invalid, already used, or expired (codes last 10 minutes). Run the login again to get a new code.",
   "providers.openrouter.oauth.exchange_failed": "OpenRouter sign-in failed (HTTP {status}). Run the login again to get a fresh code.",
   "providers.openrouter.oauth.exchange_unreachable": "Could not complete sign-in with OpenRouter. Check your network connection and run the login again.",

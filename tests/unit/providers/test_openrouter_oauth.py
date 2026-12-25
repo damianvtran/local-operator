@@ -135,6 +135,7 @@ async def _tcp_get(port: int, path_and_query: str) -> tuple[int, str]:
 @pytest.mark.asyncio
 async def test_loopback_authorize_url_bridge_port_pkce_and_no_limit() -> None:
     flow = OpenRouterOAuthFlow(LoginCallbacks(), manual_input_only=False)
+    assert flow.options.timeout_seconds == 570.0
     url = await flow.generate_auth_url("state-xyz", "http://localhost:54321/callback")
     assert url.startswith(AUTHORIZE_URL + "?")
     q = _query(url)
@@ -158,6 +159,7 @@ async def test_loopback_authorize_url_bridge_port_pkce_and_no_limit() -> None:
 async def test_manual_authorize_url_never_omits_callback_and_has_no_port() -> None:
     flow = OpenRouterOAuthFlow(LoginCallbacks(), manual_input_only=True)
     assert flow.options.manual_input_only is True
+    assert flow.options.timeout_seconds == 570.0
     assert flow.options.preferred_port == 0
     assert flow.options.allow_port_fallback is True
     assert flow.options.callback_hostname == "localhost"
