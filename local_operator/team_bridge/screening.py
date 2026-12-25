@@ -856,7 +856,7 @@ def validate_envelope(
     if sender_name is None or sender_name == "":
         sender_display = sender_account
     elif isinstance(sender_name, str) and len(sender_name) <= _ENVELOPE_LABEL_MAX:
-        sender_display = sender_name
+        sender_display = _normalize_envelope_label(sender_name) or sender_account
     else:
         return None, "envelope_malformed"
 
@@ -1045,7 +1045,7 @@ def validate_envelope(
     elif not isinstance(raw_owner_label, str):
         return None, "envelope_malformed"
     else:
-        normalized_owner = " ".join(raw_owner_label.split())
+        normalized_owner = _normalize_envelope_label(raw_owner_label)
         if len(normalized_owner) > _ENVELOPE_LABEL_MAX:
             return None, "envelope_malformed"
         prompt_sender_owner = normalized_owner or "unknown"
@@ -1233,6 +1233,26 @@ def _normalize_context_body(raw_body: str, max_bytes: int = CONTEXT_ITEM_MAX_BYT
     if not collapsed:
         return ""
     return _truncate_utf8_bytes(collapsed, max_bytes)
+
+
+def _normalize_envelope_label(raw: str) -> str:
+    """One-line, control/bidi-stripped envelope display label (v12 security review).
+
+    ``Sender: {{sender}}`` is untrusted display text spliced two lines above the
+    server-stated ``Sender owner:`` line (v12). A newline or line separator in it
+    would start a forged routing line, and bidi/zero-width controls can make a
+    name read as another. Line breaks become spaces (never a silent glue), Cc/Cf
+    are dropped, and whitespace collapses to one line.
+    """
+    cleaned_chars: list[str] = []
+    for ch in raw:
+        if ch in _CONTEXT_WHITESPACE_CONTROLS:
+            cleaned_chars.append(" ")
+            continue
+        if unicodedata.category(ch) in ("Cc", "Cf"):
+            continue
+        cleaned_chars.append(ch)
+    return " ".join("".join(cleaned_chars).split())
 
 
 def _escape_context_json_string(value: str) -> str:
@@ -1951,9 +1971,7 @@ def _cache_prompt_context_digest(
 ) -> str:
     """Return the v10/v11/v12 prompt context digest for cache isolation, or ``""`` for v1-v9."""
 
-    batch_context = (
-        batch and envelope.private_images() is None and envelope.private_files() is None
-    )
+    batch_context = batch and envelope.private_images() is None and envelope.private_files() is None
     if rendered_version in SCREENING_CONTEXT_VERSIONS or (
         batch_context
         and addressed_version
@@ -4212,9 +4230,7 @@ def _render_single(
                     envelope.prompt_continuity if text_version in SCREENING_CONTEXT_VERSIONS else ""
                 ),
                 sender_owner=(
-                    envelope.prompt_sender_owner
-                    if text_version == SCREENING_VERSION_V12
-                    else ""
+                    envelope.prompt_sender_owner if text_version == SCREENING_VERSION_V12 else ""
                 ),
             )
             break

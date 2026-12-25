@@ -731,7 +731,7 @@ def _allocation_sender(display: Mapping[str, Any]) -> dict[str, str]:
     # module is the connector's leaf, and this cap must be ITS cap — a 201-256
     # char account used to pass here and then hold ``envelope_malformed``
     # downstream (round 1 S-5).
-    from ..screening import _ENVELOPE_LABEL_MAX
+    from ..screening import _ENVELOPE_LABEL_MAX, _normalize_envelope_label
     from ..types import INTEGRATION_SENDER_KIND, MEMBER_KINDS
 
     if (
@@ -742,7 +742,7 @@ def _allocation_sender(display: Mapping[str, Any]) -> dict[str, str]:
         raise ValueError("invalid classification sender")
     if not isinstance(owner_label, str):
         raise ValueError("invalid classification sender")
-    owner_label = " ".join(owner_label.split())
+    owner_label = _normalize_envelope_label(owner_label)
     if len(owner_label) > _ENVELOPE_LABEL_MAX:
         raise ValueError("invalid classification sender")
     if kind == INTEGRATION_SENDER_KIND:
