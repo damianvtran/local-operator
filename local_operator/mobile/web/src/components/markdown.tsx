@@ -505,7 +505,7 @@ function tableContext(): CanvasRenderingContext2D | null {
 /** A cell's VISIBLE text: inline-markdown markers are syntax, not content. */
 export function markdownTableText(cell: string): string {
 	return cell
-		.replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
+		.replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
 		.replace(/[*_~`]/g, "")
 		.trim();
 }

@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import csv
+import hashlib
 import json
 import os
 import re
@@ -40,6 +41,7 @@ import sys
 import tempfile
 import time
 import uuid
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -160,6 +162,30 @@ def bullet_for_arm(arm: str, custom_bullets: dict[str, str]) -> str | None:
         return BUILTIN_ARMS[arm]
     known = ", ".join(sorted(["base", *BUILTIN_ARMS.keys(), *custom_bullets.keys()]))
     raise ValueError(f"unknown arm {arm!r}; known arms: {known}")
+
+
+def fs_tag(label: str) -> str:
+    """Filesystem-safe, collision-free component for an external label.
+
+    Full model ids like ``openrouter/openai/gpt-6.3-astra`` contain ``/`` and
+    would create nested directories in mkdtemp prefixes and output filenames.
+    A short SHA-256 suffix keeps ``a/b`` distinct from ``a-b``.
+    """
+    clean = re.sub(r"[^A-Za-z0-9._-]+", "-", label).strip("-")[:40] or "item"
+    digest = hashlib.sha256(label.encode("utf-8")).hexdigest()[:8]
+    return f"{clean}-{digest}"
+
+
+def split_model(model_sel: str) -> tuple[str, str]:
+    """Split ``provider/model_id`` on the FIRST slash only.
+
+    Selectors like ``openrouter/openai/gpt-6.3-astra`` nest a vendor prefix
+    inside ``model_id``; ``build_model_spec`` expects ``openai/gpt-6.3-astra``.
+    """
+    provider, sep, model_id = model_sel.partition("/")
+    if not sep or not provider or not model_id:
+        raise ValueError(f"model selector must be provider/model_id, got {model_sel!r}")
+    return provider, model_id
 
 
 # ---------------------------------------------------------------------------
@@ -582,6 +608,9 @@ def score_events(events: list[Any], cwd: str) -> dict[str, Any]:
     )
     chart_types = {"bar", "line", "series", "scatter", "pie", "histogram", "heatmap"}
     return {
+        # ``ok`` means scoring itself ran; turn validity lives in the result's
+        # ``run_status`` (see ``classify_run_status``) because provider stream
+        # errors land in ``errors`` while ``score_events`` still returns here.
         "ok": True,
         "errors": errors[:2],
         "final_chars": len(final_text),
@@ -612,6 +641,145 @@ def score_events(events: list[Any], cwd: str) -> dict[str, Any]:
     }
 
 
+def _is_timeout_text(text: str) -> bool:
+    compact = text.lower().replace(" ", "").replace("_", "")
+    return "timeouterror" in compact or "timeout" in compact or "timedout" in compact
+
+
+def classify_run_status(exception: str | None, score: dict[str, Any] | None) -> str:
+    """Return ``"ok"``, ``"timeout"`` or ``"error"`` for one turn's outcome.
+
+    A turn that raised (e.g. ``asyncio.wait_for`` raising ``TimeoutError`` with
+    an empty message) or ended with provider stream errors on an assistant
+    message did not finish cleanly. Counting its partial/empty text as a 0-image
+    model result is the failure mode this benchmark exists to measure away.
+    """
+    errors = [str(e) for e in ((score or {}).get("errors") or []) if e]
+    if exception:
+        return "timeout" if _is_timeout_text(exception) else "error"
+    if score is None or score.get("ok") is False:
+        return "timeout" if any(_is_timeout_text(e) for e in errors) else "error"
+    if errors:
+        return "timeout" if any(_is_timeout_text(e) for e in errors) else "error"
+    return "ok"
+
+
+def _block_text_len(block: Any) -> int:
+    if isinstance(block, str):
+        return len(block)
+    if isinstance(block, dict):
+        text = block.get("text")
+        return len(text) if isinstance(text, str) else len(json.dumps(block, default=str))
+    if isinstance(block, (list, tuple)):
+        return sum(_block_text_len(part) for part in block)
+    text = getattr(block, "text", None)
+    return len(text) if isinstance(text, str) else len(str(block))
+
+
+def block_chars(blocks: list[Any] | tuple[Any, ...]) -> dict[str, int]:
+    """Measure block 0 alone and all blocks combined.
+
+    ``build_system_blocks`` returns ``list[str]`` where block 0 is only the
+    first system block; summing every block reported ~14k chars for a 12.1k
+    block 0.
+    """
+    items = list(blocks or [])
+    return {
+        "system_block0_chars": _block_text_len(items[0]) if items else 0,
+        "system_blocks_total_chars": sum(_block_text_len(b) for b in items),
+    }
+
+
+def empty_score(errors: list[str] | None = None) -> dict[str, Any]:
+    """Zero-valued score shape for attempts whose worker never scored a turn."""
+    return {
+        "ok": False,
+        "errors": list(errors or []),
+        "final_chars": 0,
+        "assistant_text_msgs": 0,
+        "tool_calls": 0,
+        "tool_names": [],
+        "guide_reads": 0,
+        "input_tokens_sum": 0,
+        "output_tokens_sum": 0,
+        "md_images": [],
+        "md_images_total": 0,
+        "md_images_desktop_ok": 0,
+        "md_images_midturn_ok": 0,
+        "md_images_final_ok": 0,
+        "md_images_rel_path": 0,
+        "md_images_rel_cwd_resolves": 0,
+        "lopui_widgets": 0,
+        "lopui_types": [],
+        "lopui_chart_widgets": 0,
+        "lopui_table_widgets": 0,
+        "lopui_highlights": [],
+        "read_image_files": [],
+        "read_images_count": 0,
+        "code_span_img_paths_final": [],
+        "md_files_written": [],
+        "final_text": "",
+        "all_texts": [],
+    }
+
+
+def _failure_record(
+    model: str,
+    arm: str,
+    scenario: str,
+    run_status: str,
+    exception: str,
+    returncode: int | None = None,
+    detail: str = "",
+) -> dict[str, Any]:
+    return {
+        "model": model,
+        "arm": arm,
+        "scenario": scenario,
+        "elapsed_s": 0.0,
+        "run_status": run_status if run_status in ("timeout", "error") else "error",
+        "exception": exception,
+        "returncode": returncode,
+        "worker_stderr_tail": detail[-400:],
+        "system_block0_chars": 0,
+        "system_blocks_total_chars": 0,
+        "score": empty_score([exception]),
+    }
+
+
+def is_valid_result(data: Any) -> bool:
+    """True only for a completed ``run_status == 'ok'`` record (never legacy)."""
+    return (
+        isinstance(data, dict)
+        and data.get("run_status") == "ok"
+        and isinstance(data.get("score"), dict)
+        and classify_run_status(data.get("exception"), data["score"]) == "ok"
+    )
+
+
+def _read_json(path: Path) -> dict[str, Any] | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def write_json_atomic(path: Path, payload: Any) -> None:
+    """Write JSON via a pid-unique sibling + ``os.replace`` (never half-read)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}")
+    try:
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
 # ---------------------------------------------------------------------------
 # Worker: one isolated Session turn
 # ---------------------------------------------------------------------------
@@ -628,152 +796,177 @@ async def run_worker(
     keep_workspaces: bool,
     temp_root: Path,
     prompt_timeout: float,
-) -> None:
+) -> dict[str, Any]:
     started = time.monotonic()
-    result: dict[str, Any] | None = None
     exc: str | None = None
+    score: dict[str, Any] | None = None
+    new_blocks: list[Any] = []
     try:
-        import local_operator
-
-        if not Path(local_operator.__file__).resolve().is_relative_to(worktree):
-            raise RuntimeError(
-                f"local_operator imported from {local_operator.__file__}, expected {worktree}"
-            )
-
-        from local_operator.guides.discovery import (
-            discover_guides,
-            guides_available,
-            make_guide_resolver,
-        )
-        from local_operator.harness.types import AgentTool, ToolContext, ToolResult
-        from local_operator.model.configure import build_model_spec, create_stream_fn
-        from local_operator.prompts_api import build_system_blocks
-        from local_operator.providers.auth_store import AuthStore
-        from local_operator.session.session import Session
-        from local_operator.session.transcript import Transcript
-        from local_operator.tools.registry import create_tools
-
-        workspace = temp_root / "workspace"
-        config = temp_root / "config"
-        workspace.mkdir(parents=True, exist_ok=True)
-        config.mkdir(parents=True, exist_ok=True)
-        scen_src = Path(os.environ["BENCH_FIXTURES"]) / scenario
-        if scenario != "control":
-            for item in scen_src.iterdir():
-                dest = workspace / item.name
-                if item.is_dir():
-                    shutil.copytree(item, dest, dirs_exist_ok=True)
-                else:
-                    shutil.copy2(item, dest)
-
-        sid = f"bench-{arm}-{scenario}-{uuid.uuid4().hex[:8]}"
-        auth = AuthStore(auth_db)
-        settings = {
-            "retry": {
-                "enabled": False,
-                "usageAwareFallback": False,
-                "usageAwareAccountPick": False,
-            },
-            "providers": {},
-            "effort": {"auto": False},
-        }
-        stream = create_stream_fn(auth, settings, session_id=sid)
-        provider, model_id = model_sel.split("/", 1)
-        model_spec = build_model_spec(provider, model_id).model_copy(
-            update={"max_output_tokens": 6000}
-        )
-
-        guides = guides_available(discover_guides(), None)
-        guide_resolver = make_guide_resolver({g.name: g for g in guides})
-        tools = create_tools(
-            ToolContext(cwd=str(workspace), session_id=sid, resolve_internal_url=guide_resolver),
-            enabled=["read", "write", "edit", "bash", "eval", "glob", "grep"],
-        )
-
-        # Desktop deliverables prose is gated on `has_workspace and has_ask`, so
-        # advertise a non-interactive `ask` stub to match a desktop session's
-        # system prompt without blocking on a human answer.
-        async def _stub_ask(_cid, _args, _sig, _on_upd, _ctx):
-            return ToolResult(tool_call_id=_cid, tool_name="ask", is_error=True)
-
-        prompt_tools = [
-            *tools,
-            AgentTool(
-                name="ask",
-                description="Ask the operator to decide.",
-                parameters={"type": "object", "properties": {}},
-                execute=_stub_ask,
-            ),
-        ]
-        blocks = build_system_blocks(
-            prompt_tools,
-            "",
-            "Operate only inside the current workspace directory.",
-            time.strftime("%Y-%m-%d"),
-            interactive=True,
-        )
-        replacement = bullet_for_arm(arm, custom_bullets)
-        new_blocks: list[Any] = []
-        for block in blocks:
-            if isinstance(block, str) and VISUAL_BULLET_SEARCH_RE.search(block):
-                block = replace_visual_bullet(block, replacement)
-            new_blocks.append(block)
-
-        events: list[Any] = []
-        session = Session(
-            model=model_spec,
-            stream_fn=stream,
-            tools=prompt_tools,
-            transcript=Transcript(temp_root / "transcript"),
-            session_id=sid,
-            cwd=str(workspace),
-            yolo=True,
-            system_blocks_provider=lambda: new_blocks,
-            skill_resolver=guide_resolver,
-        )
-        session.subscribe(events.append)
         try:
-            await asyncio.wait_for(
-                session.prompt(
-                    SCENARIOS[scenario]["text"],
-                    input_surface="desktop",
-                    inline_ui=True,
-                ),
-                timeout=prompt_timeout,
+            import local_operator
+
+            if not Path(local_operator.__file__).resolve().is_relative_to(worktree):
+                raise RuntimeError(
+                    f"local_operator imported from {local_operator.__file__}, expected {worktree}"
+                )
+
+            from local_operator.guides.discovery import (
+                discover_guides,
+                guides_available,
+                make_guide_resolver,
             )
-        except Exception as err:  # noqa: BLE001 - recorded in benchmark result JSON
-            exc = f"{type(err).__name__}: {str(err)[:200]}"
-        finally:
+            from local_operator.harness.types import AgentTool, ToolContext, ToolResult
+            from local_operator.model.configure import (
+                build_model_spec,
+                create_stream_fn,
+            )
+            from local_operator.prompts_api import build_system_blocks
+            from local_operator.providers.auth_store import AuthStore
+            from local_operator.session.session import Session
+            from local_operator.session.transcript import Transcript
+            from local_operator.tools.registry import create_tools
+
+            workspace = temp_root / "workspace"
+            config = temp_root / "config"
+            workspace.mkdir(parents=True, exist_ok=True)
+            config.mkdir(parents=True, exist_ok=True)
+            scen_src = Path(os.environ["BENCH_FIXTURES"]) / scenario
+            if scenario != "control":
+                for item in scen_src.iterdir():
+                    dest = workspace / item.name
+                    if item.is_dir():
+                        shutil.copytree(item, dest, dirs_exist_ok=True)
+                    else:
+                        shutil.copy2(item, dest)
+
+            sid = f"bench-{fs_tag(arm)}-{fs_tag(scenario)}-{uuid.uuid4().hex[:8]}"
+            auth = AuthStore(auth_db)
+            settings = {
+                "retry": {
+                    "enabled": False,
+                    "usageAwareFallback": False,
+                    "usageAwareAccountPick": False,
+                },
+                "providers": {},
+                "effort": {"auto": False},
+            }
+            stream = create_stream_fn(auth, settings, session_id=sid)
+            provider, model_id = split_model(model_sel)
+            model_spec = build_model_spec(provider, model_id).model_copy(
+                update={"max_output_tokens": 6000}
+            )
+
+            guides = guides_available(discover_guides(), None)
+            guide_resolver = make_guide_resolver({g.name: g for g in guides})
+            tools = create_tools(
+                ToolContext(
+                    cwd=str(workspace), session_id=sid, resolve_internal_url=guide_resolver
+                ),
+                enabled=["read", "write", "edit", "bash", "eval", "glob", "grep"],
+            )
+
+            # Desktop deliverables prose is gated on `has_workspace and has_ask`, so
+            # advertise a non-interactive `ask` stub to match a desktop session's
+            # system prompt without blocking on a human answer.
+            async def _stub_ask(_cid, _args, _sig, _on_upd, _ctx):
+                return ToolResult(tool_call_id=_cid, tool_name="ask", is_error=True)
+
+            prompt_tools = [
+                *tools,
+                AgentTool(
+                    name="ask",
+                    description="Ask the operator to decide.",
+                    parameters={"type": "object", "properties": {}},
+                    execute=_stub_ask,
+                ),
+            ]
+            blocks = build_system_blocks(
+                prompt_tools,
+                "",
+                "Operate only inside the current workspace directory.",
+                time.strftime("%Y-%m-%d"),
+                interactive=True,
+            )
+            replacement = bullet_for_arm(arm, custom_bullets)
+            for block in blocks:
+                if isinstance(block, str) and VISUAL_BULLET_SEARCH_RE.search(block):
+                    block = replace_visual_bullet(block, replacement)
+                new_blocks.append(block)
+
+            events: list[Any] = []
+            session = Session(
+                model=model_spec,
+                stream_fn=stream,
+                tools=prompt_tools,
+                transcript=Transcript(temp_root / "transcript"),
+                session_id=sid,
+                cwd=str(workspace),
+                yolo=True,
+                system_blocks_provider=lambda: new_blocks,
+                skill_resolver=guide_resolver,
+            )
+            session.subscribe(events.append)
             try:
-                await asyncio.wait_for(session.dispose(), timeout=10)
-            except Exception:  # noqa: BLE001
-                pass
-            try:
-                await stream.close()
-            except Exception:  # noqa: BLE001
-                pass
-            auth.close()
+                await asyncio.wait_for(
+                    session.prompt(
+                        SCENARIOS[scenario]["text"],
+                        input_surface="desktop",
+                        inline_ui=True,
+                    ),
+                    timeout=prompt_timeout,
+                )
+            except Exception as err:  # noqa: BLE001 - recorded in benchmark result JSON
+                exc = f"{type(err).__name__}: {str(err)[:200]}"
+            finally:
+                try:
+                    await asyncio.wait_for(session.dispose(), timeout=10)
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    await stream.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                auth.close()
+            score = score_events(events, str(workspace))
+        except Exception as err:  # noqa: BLE001 - setup failures must land in JSON too
+            exc = exc or f"{type(err).__name__}: {str(err)[:200]}"
+
+        run_status = classify_run_status(exc, score)
+        if score is None:
+            score = empty_score([exc] if exc else None)
+        if exc and exc not in score.get("errors", []):
+            score["errors"] = [exc, *(score.get("errors") or [])][:2]
+        score["ok"] = run_status == "ok"
         elapsed = round(time.monotonic() - started, 2)
-        score = score_events(events, str(workspace))
         result = {
             "model": model_sel,
             "arm": arm,
             "scenario": scenario,
             "elapsed_s": elapsed,
+            "run_status": run_status,
             "exception": exc,
-            "system_block0_chars": sum(len(b) for b in new_blocks if isinstance(b, str)),
+            **block_chars(new_blocks),
             "score": score,
         }
-        out_path.write_text(json.dumps(result, indent=2))
-        print(
-            f"DONE {model_sel} | {arm} | {scenario} | "
-            f"ok_imgs={score['md_images_desktop_ok']} "
-            f"(mid={score['md_images_midturn_ok']}, final={score['md_images_final_ok']}) "
-            f"rel={score['md_images_rel_path']} lopui={score['lopui_widgets']}"
-            f"{score['lopui_types']} read_imgs={score['read_images_count']} "
-            f"({elapsed}s) exc={exc}",
-            flush=True,
-        )
+        write_json_atomic(out_path, result)
+        if run_status == "ok":
+            print(
+                f"DONE {model_sel} | {arm} | {scenario} | "
+                f"ok_imgs={score['md_images_desktop_ok']} "
+                f"(mid={score['md_images_midturn_ok']}, final={score['md_images_final_ok']}) "
+                f"rel={score['md_images_rel_path']} lopui={score['lopui_widgets']}"
+                f"{score['lopui_types']} read_imgs={score['read_images_count']} "
+                f"({elapsed}s) exc={exc}",
+                flush=True,
+            )
+        else:
+            print(
+                f"FAILED {fs_tag(model_sel)} | {fs_tag(arm)} | {fs_tag(scenario)} | "
+                f"status={run_status} ({elapsed}s) exc={exc} errors={score.get('errors')}",
+                file=sys.stderr,
+                flush=True,
+            )
+        return result
     finally:
         # Remove the worker-owned temp root only after its result JSON is
         # written (or on failure), unless the caller asked to keep workspaces.
@@ -791,15 +984,172 @@ def _csv_list(raw: str) -> list[str]:
     return [part.strip() for part in raw.split(",") if part.strip()]
 
 
-def _parse_snippets(pairs: list[str]) -> dict[str, str]:
-    snippets: dict[str, str] = {}
+def resolve_snippet_args(pairs: list[str], base_cwd: Path | None = None) -> list[str]:
+    """Resolve ``NAME=PATH`` pairs to absolute ``NAME=/abs/PATH`` strings.
+
+    Workers run with ``cwd=temp_root``, so a relative snippet path from the
+    launch directory must be made absolute before workers spawn (and for
+    direct ``--worker`` runs, resolved against the startup cwd).
+    """
+    base = (base_cwd or Path.cwd()).resolve()
+    resolved: list[str] = []
     for pair in pairs:
         name, sep, path_str = pair.partition("=")
         name = name.strip()
-        if not sep or not name or not path_str:
+        if not sep or not name or not path_str.strip():
             raise ValueError(f"--arm-snippet expects NAME=PATH, got {pair!r}")
-        snippets[name] = Path(path_str).expanduser().read_text().strip()
+        path = Path(path_str.strip()).expanduser()
+        if not path.is_absolute():
+            path = base / path
+        resolved.append(f"{name}={path.resolve()}")
+    return resolved
+
+
+def _parse_snippets(pairs: list[str], base_cwd: Path | None = None) -> dict[str, str]:
+    snippets: dict[str, str] = {}
+    for pair in resolve_snippet_args(pairs, base_cwd):
+        name, _, abs_path = pair.partition("=")
+        snippets[name] = Path(abs_path).read_text(encoding="utf-8").strip()
     return snippets
+
+
+def _cell_metrics(
+    rs: list[dict[str, Any]], repeats: int, expected: int | None = None
+) -> dict[str, Any]:
+    target = repeats if expected is None else expected
+    valid_rs = [x for x in rs if x.get("run_status") == "ok" and isinstance(x.get("score"), dict)]
+    n_att = len(rs)
+    nv = len(valid_rs)
+    missing = max(0, target - n_att)
+    fin_runs = sum(1 for x in valid_rs if x["score"].get("md_images_final_ok", 0) > 0)
+    mid_runs = sum(1 for x in valid_rs if x["score"].get("md_images_midturn_ok", 0) > 0)
+    ch = sum(1 for x in valid_rs if x["score"].get("lopui_chart_widgets", 0) > 0)
+    tb = sum(1 for x in valid_rs if x["score"].get("lopui_table_widgets", 0) > 0)
+    return {
+        "attempted": n_att,
+        "valid": nv,
+        "failed": n_att - nv,
+        "missing": missing,
+        "expected": target,
+        "complete": nv >= target,
+        "final_inline_runs": fin_runs,
+        "final_inline_rate": (fin_runs / nv) if nv else None,
+        "final_images": sum(int(x["score"].get("md_images_final_ok", 0)) for x in valid_rs),
+        "midturn_runs": mid_runs,
+        "midturn_rate": (mid_runs / nv) if nv else None,
+        "rel_path_broken": sum(int(x["score"].get("md_images_rel_path", 0)) for x in valid_rs),
+        "lopui_chart_runs": ch,
+        "lopui_chart_rate": (ch / nv) if nv else None,
+        "lopui_table_runs": tb,
+        "lopui_table_rate": (tb / nv) if nv else None,
+        "read_images_avg": (
+            sum(int(x["score"].get("read_images_count", 0)) for x in valid_rs) / nv if nv else None
+        ),
+        "code_span_img_paths": sum(
+            len(x["score"].get("code_span_img_paths_final") or []) for x in valid_rs
+        ),
+        "output_tokens_avg": (
+            sum(int(x["score"].get("output_tokens_sum", 0)) for x in valid_rs) / nv if nv else None
+        ),
+    }
+
+
+def summarize_results(
+    rows: list[dict[str, Any]],
+    repeats: int = 1,
+    expected_groups: Iterable[tuple[str, str, str]] | None = None,
+) -> dict[str, Any]:
+    """Aggregate model-behavior metrics over valid runs only, with failure counts."""
+    mlabel = {v: k for k, v in MODELS.items()}
+    groups: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    for key in expected_groups or ():
+        groups.setdefault(key, [])
+    for row in rows:
+        model = row.get("model", "")
+        key = (mlabel.get(model, model), str(row.get("arm", "")), str(row.get("scenario", "")))
+        groups.setdefault(key, []).append(row)
+
+    cells: list[dict[str, Any]] = []
+    for (model, arm, scen), rs in sorted(groups.items()):
+        cells.append({"model": model, "arm": arm, "scenario": scen, **_cell_metrics(rs, repeats)})
+
+    agg_rows: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for row in rows:
+        agg_rows.setdefault((str(row.get("arm", "")), str(row.get("scenario", ""))), []).append(row)
+    arm_scenarios: list[dict[str, Any]] = []
+    for (arm, scen), rs in sorted(agg_rows.items()):
+        # Across models each arm x scenario has repeats * (# models in group) expected runs.
+        models_in_agg = len({r.get("model") for r in rs})
+        target = max(repeats, repeats * models_in_agg) if repeats else repeats
+        arm_scenarios.append(
+            {"arm": arm, "scenario": scen, **_cell_metrics(rs, target, expected=target)}
+        )
+
+    incomplete_cells = [
+        {"model": c["model"], "arm": c["arm"], "scenario": c["scenario"], "valid": c["valid"]}
+        for c in cells
+        if not c["complete"]
+    ]
+    totals = {k: sum(c[k] for c in cells) for k in ("attempted", "valid", "failed", "missing")}
+    return {
+        "repeats": repeats,
+        "incomplete": bool(incomplete_cells),
+        "incomplete_cells": incomplete_cells,
+        "totals": totals,
+        "cells": cells,
+        "arm_scenarios": arm_scenarios,
+    }
+
+
+def _ratio(num: int, den: int) -> str:
+    return f"{num}/{den}" if den else "0/0 (no valid runs)"
+
+
+def _mean_text(val: float | None, digits: int) -> str:
+    return f"{val:.{digits}f}" if val is not None else "-"
+
+
+def print_summary(
+    rows: list[dict[str, Any]],
+    repeats: int = 1,
+    expected_groups: Iterable[tuple[str, str, str]] | None = None,
+) -> None:
+    summary = summarize_results(rows, repeats, expected_groups)
+    print(
+        "\n| Model | Arm | Scenario | Valid/Attempted | Failed | Missing | Final inline runs | "
+        "Final imgs | Mid-turn runs | Rel-path broken | lop-ui chart | lop-ui table | "
+        "Read imgs (avg) | Code-span img paths | Out tok (avg) |"
+    )
+    print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+    for c in summary["cells"]:
+        nv, na = c["valid"], c["attempted"]
+        print(
+            f"| {c['model']} | {c['arm']} | {c['scenario']} | {nv}/{na} | {c['failed']} | "
+            f"{c['missing']} | {_ratio(c['final_inline_runs'], nv)} | {c['final_images']} | "
+            f"{_ratio(c['midturn_runs'], nv)} | {c['rel_path_broken']} | "
+            f"{_ratio(c['lopui_chart_runs'], nv)} | {_ratio(c['lopui_table_runs'], nv)} | "
+            f"{_mean_text(c['read_images_avg'], 1)} | {c['code_span_img_paths']} | "
+            f"{_mean_text(c['output_tokens_avg'], 0)} |"
+        )
+
+    print(
+        "\n| Arm | Scenario | Valid/Attempted | Failed | Final inline runs | Mid-turn runs "
+        "| Rel-path broken | Out tok (avg) |"
+    )
+    print("|---|---|---|---|---|---|---|---|")
+    for c in summary["arm_scenarios"]:
+        nv, na = c["valid"], c["attempted"]
+        print(
+            f"| {c['arm']} | {c['scenario']} | {nv}/{na} | {c['failed']} | "
+            f"{_ratio(c['final_inline_runs'], nv)} | {_ratio(c['midturn_runs'], nv)} | "
+            f"{c['rel_path_broken']} | {_mean_text(c['output_tokens_avg'], 0)} |"
+        )
+    print(
+        f"\n(Target: {repeats} valid run(s) per cell; model-behavior rates and token "
+        f"means are computed over run_status == 'ok' runs only. Totals: "
+        f"valid={summary['totals']['valid']}, failed={summary['totals']['failed']}, "
+        f"missing={summary['totals']['missing']}, attempted={summary['totals']['attempted']}.)"
+    )
 
 
 async def run_driver(
@@ -815,147 +1165,180 @@ async def run_driver(
     snippet_args: list[str],
     keep_workspaces: bool,
     prompt_timeout: float,
-) -> None:
+    allow_incomplete: bool = False,
+) -> dict[str, Any]:
+    """Run missing/failed cells once per invocation; return summary + exit_code.
+
+    Resume skips only ``run_status == 'ok'`` JSONs. One attempt is made per
+    missing/failed cell per invocation (no silent retry storms inside a run);
+    re-invoking the driver retries failed cells.
+    """
     out.mkdir(parents=True, exist_ok=True)
     fixtures = out / "fixtures"
     prepare_fixtures(fixtures)
+    abs_snippet_args = resolve_snippet_args(snippet_args)
     sem = asyncio.Semaphore(jobs)
-    tasks = []
+    mlabel = {v: k for k, v in MODELS.items()}
+
+    expected_groups: set[tuple[str, str, str]] = set()
+    specs: list[tuple[str, str, str, int]] = []
+    seen_tags: set[str] = set()
+    for rep in range(repeats):
+        for mkey in models:
+            model_sel = MODELS.get(mkey, mkey)
+            for arm in arms:
+                for scen in scenarios:
+                    expected_groups.add((mlabel.get(model_sel, model_sel), arm, scen))
+                    tag = f"{fs_tag(mkey)}__{fs_tag(arm)}__{fs_tag(scen)}__r{rep}"
+                    if tag not in seen_tags:
+                        seen_tags.add(tag)
+                        specs.append((mkey, arm, scen, rep))
+
     expected_jsons: list[Path] = []
 
     async def one(mkey: str, arm: str, scen: str, rep: int) -> None:
         model_sel = MODELS.get(mkey, mkey)
-        tag = f"{mkey}__{arm}__{scen}__r{rep}"
+        tag = f"{fs_tag(mkey)}__{fs_tag(arm)}__{fs_tag(scen)}__r{rep}"
         out_json = out / f"{tag}.json"
         expected_jsons.append(out_json)
         if out_json.exists():
-            return
-        async with sem:
-            root = Path(tempfile.mkdtemp(prefix=f"lop-vbench-{mkey}-{arm}-{scen}-"))
-            env = dict(os.environ)
-            env["LOCAL_OPERATOR_CONFIG_DIR"] = str(root / "config")
-            env["BENCH_FIXTURES"] = str(fixtures)
-            env["PYTHONPATH"] = str(worktree)
-            env.pop("NO_COLOR", None)
-            cmd = [
-                sys.executable,
-                str(Path(__file__).resolve()),
-                "--worker",
-                "--worktree",
-                str(worktree),
-                "--model",
-                model_sel,
-                "--arm",
-                arm,
-                "--scenario",
-                scen,
-                "--out-path",
-                str(out_json),
-                "--auth-db",
-                str(auth_db),
-                "--temp-root",
-                str(root),
-                "--prompt-timeout",
-                str(prompt_timeout),
-            ]
-            for pair in snippet_args:
-                cmd.extend(["--arm-snippet", pair])
-            if keep_workspaces:
-                cmd.append("--keep-workspaces")
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                cwd=str(root),
-                env=env,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                start_new_session=True,
-            )
+            if is_valid_result(_read_json(out_json)):
+                return
             try:
-                _, stderr = await asyncio.wait_for(
-                    proc.communicate(), timeout=max(prompt_timeout + 50.0, 330.0)
+                out_json.unlink()
+            except FileNotFoundError:
+                pass
+        async with sem:
+            root = Path(tempfile.mkdtemp(prefix=f"lop-vbench-{fs_tag(mkey)}-"))
+            stderr = b""
+            rc: int | None = None
+            timed_out = False
+            wall_timeout = max(prompt_timeout + 50.0, 330.0)
+            spawn_exc: Exception | None = None
+            try:
+                env = dict(os.environ)
+                env["LOCAL_OPERATOR_CONFIG_DIR"] = str(root / "config")
+                env["BENCH_FIXTURES"] = str(fixtures)
+                env["PYTHONPATH"] = str(worktree)
+                env.pop("NO_COLOR", None)
+                cmd = [
+                    sys.executable,
+                    str(Path(__file__).resolve()),
+                    "--worker",
+                    "--worktree",
+                    str(worktree),
+                    "--model",
+                    model_sel,
+                    "--arm",
+                    arm,
+                    "--scenario",
+                    scen,
+                    "--out-path",
+                    str(out_json),
+                    "--auth-db",
+                    str(auth_db),
+                    "--temp-root",
+                    str(root),
+                    "--prompt-timeout",
+                    str(prompt_timeout),
+                ]
+                for pair in abs_snippet_args:
+                    cmd.extend(["--arm-snippet", pair])
+                if keep_workspaces:
+                    cmd.append("--keep-workspaces")
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    cwd=str(root),
+                    env=env,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    start_new_session=True,
                 )
-                if not out_json.exists():
-                    print(
-                        f"NO-RESULT {tag} rc={proc.returncode} "
-                        f"stderr={stderr.decode(errors='replace')[-400:]}",
-                        flush=True,
-                    )
-            except asyncio.TimeoutError:
                 try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                await proc.communicate()
-                print(f"TIMEOUT {tag}", flush=True)
-            finally:
-                if not keep_workspaces:
-                    shutil.rmtree(root, ignore_errors=True)
+                    _, stderr = await asyncio.wait_for(proc.communicate(), timeout=wall_timeout)
+                except asyncio.TimeoutError:
+                    timed_out = True
+                    if isinstance(proc, asyncio.subprocess.Process):
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        except (ProcessLookupError, PermissionError):
+                            pass
+                    elif hasattr(proc, "kill"):
+                        proc.kill()
+                    try:
+                        await asyncio.wait_for(proc.communicate(), timeout=10.0)
+                    except Exception:  # noqa: BLE001 - best-effort reap after SIGKILL
+                        pass
+                rc = getattr(proc, "returncode", None)
+            except Exception as err:  # noqa: BLE001 - spawn failure must be accounted
+                spawn_exc = err
 
+            record = _read_json(out_json)
+            err_tail = (
+                stderr.decode(errors="replace")[-400:]
+                if isinstance(stderr, (bytes, bytearray))
+                else str(stderr or "")[-400:]
+            )
+            if not is_valid_result(record):
+                if isinstance(record, dict) and record.get("run_status") in ("timeout", "error"):
+                    record["returncode"] = rc
+                    record.setdefault("worker_stderr_tail", err_tail)
+                else:
+                    if timed_out:
+                        status = "timeout"
+                        exc_text = f"WorkerTimeout: exceeded {wall_timeout:.0f}s"
+                    elif spawn_exc is not None:
+                        status = "error"
+                        exc_text = f"{type(spawn_exc).__name__}: {str(spawn_exc)[:200]}"
+                    else:
+                        status = "error"
+                        exc_text = f"WorkerExit: rc={rc} without valid result JSON"
+                    record = _failure_record(
+                        model=model_sel,
+                        arm=arm,
+                        scenario=scen,
+                        run_status=status,
+                        exception=exc_text,
+                        returncode=rc,
+                        detail=err_tail,
+                    )
+                write_json_atomic(out_json, record)
+
+            if record.get("run_status") != "ok":
+                print(
+                    f"FAILED {tag} rc={rc} status={record.get('run_status')} "
+                    f"exc={record.get('exception')} stderr={err_tail[-300:]}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            if not keep_workspaces:
+                shutil.rmtree(root, ignore_errors=True)
+
+    summary: dict[str, Any] = {}
     try:
-        for rep in range(repeats):
-            for mkey in models:
-                for arm in arms:
-                    for scen in scenarios:
-                        tasks.append(one(mkey, arm, scen, rep))
-        await asyncio.gather(*tasks)
+        await asyncio.gather(*(one(*spec) for spec in specs))
     finally:
-        rows = [
-            json.loads(path.read_text()) for path in sorted(set(expected_jsons)) if path.is_file()
-        ]
-        (out / "summary.json").write_text(json.dumps(rows, indent=2))
-        print_summary(rows, repeats)
+        rows = []
+        for path in sorted(set(expected_jsons)):
+            data = _read_json(path)
+            if isinstance(data, dict):
+                rows.append(data)
+        write_json_atomic(out / "summary.json", rows)
+        summary = summarize_results(rows, repeats=repeats, expected_groups=expected_groups)
+        summary["allow_incomplete"] = bool(allow_incomplete)
+        summary["exit_code"] = 1 if (summary["incomplete"] and not allow_incomplete) else 0
+        write_json_atomic(out / "cell_summary.json", summary)
+        print_summary(rows, repeats, expected_groups=expected_groups)
 
-
-def print_summary(rows: list[dict[str, Any]], repeats: int = 1) -> None:
-    groups: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
-    mlabel = {v: k for k, v in MODELS.items()}
-    for row in rows:
-        key = (
-            mlabel.get(row["model"], row["model"]),
-            row["arm"],
-            row["scenario"],
-        )
-        groups.setdefault(key, []).append(row)
-    print(
-        "\n| Model | Arm | Scenario | n | Final inline runs | Final imgs | "
-        "Mid-turn runs | Rel-path broken | lop-ui chart | lop-ui table | "
-        "Read imgs (avg) | Code-span img paths | Out tok (avg) |"
-    )
-    print("|---|---|---|---|---|---|---|---|---|---|---|---|---|")
-    for (model, arm, scen), rs in sorted(groups.items()):
-        n = len(rs)
-        fin_runs = sum(1 for x in rs if x["score"]["md_images_final_ok"] > 0)
-        mid_runs = sum(1 for x in rs if x["score"]["md_images_midturn_ok"] > 0)
-        fin_imgs = sum(x["score"]["md_images_final_ok"] for x in rs)
-        rel = sum(x["score"]["md_images_rel_path"] for x in rs)
-        ch = sum(1 for x in rs if x["score"]["lopui_chart_widgets"] > 0)
-        tb = sum(1 for x in rs if x["score"]["lopui_table_widgets"] > 0)
-        rd = sum(x["score"]["read_images_count"] for x in rs) / n
-        cs = sum(len(x["score"]["code_span_img_paths_final"]) for x in rs)
-        ot = sum(x["score"]["output_tokens_sum"] for x in rs) / n
+    if summary["incomplete"]:
         print(
-            f"| {model} | {arm} | {scen} | {n} | {fin_runs}/{n} | {fin_imgs} | "
-            f"{mid_runs}/{n} | {rel} | {ch}/{n} | {tb}/{n} | {rd:.1f} | {cs} | {ot:.0f} |"
+            f"INCOMPLETE: {len(summary['incomplete_cells'])} cell group(s) have fewer than "
+            f"{repeats} valid run(s) (exit_code={summary['exit_code']}; "
+            f"--allow-incomplete={'on' if allow_incomplete else 'off'})",
+            file=sys.stderr,
+            flush=True,
         )
-
-    # Arm x scenario aggregates across models; most useful for multi-repeat runs.
-    agg: dict[tuple[str, str], list[dict[str, Any]]] = {}
-    for row in rows:
-        agg.setdefault((row["arm"], row["scenario"]), []).append(row)
-    print(
-        "\n| Arm | Scenario | Runs | Final inline runs | Mid-turn runs "
-        "| Rel-path broken | Out tok (avg) |"
-    )
-    print("|---|---|---|---|---|---|---|")
-    for (arm, scen), rs in sorted(agg.items()):
-        n = len(rs)
-        fin_runs = sum(1 for x in rs if x["score"]["md_images_final_ok"] > 0)
-        mid_runs = sum(1 for x in rs if x["score"]["md_images_midturn_ok"] > 0)
-        rel = sum(x["score"]["md_images_rel_path"] for x in rs)
-        ot = sum(x["score"]["output_tokens_sum"] for x in rs) / n
-        print(f"| {arm} | {scen} | {n} | {fin_runs}/{n} | {mid_runs}/{n} | {rel} | {ot:.0f} |")
-    if repeats > 1:
-        print(f"\n(Aggregated over up to {repeats} repeat(s) per cell.)")
+    return summary
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -984,12 +1367,19 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="NAME=PATH",
-        help="Add a custom arm using the bullet text in PATH (repeatable)",
+        help=(
+            "Add a custom arm using the bullet text in PATH (repeatable). Relative PATH "
+            "is resolved against the launch directory before spawning workers."
+        ),
     )
     parser.add_argument(
         "--models",
         default="deepseek,kimi,gpt,opus",
-        help="Comma-separated model keys (deepseek,kimi,gpt,opus) or provider/model ids",
+        help=(
+            "Comma-separated model keys (deepseek,kimi,gpt,opus) or full provider/model "
+            "ids such as deepseek/deepseek-flash or openrouter/openai/gpt-6.3-astra "
+            "(split on the first '/'; output filenames use collision-safe tags)"
+        ),
     )
     parser.add_argument(
         "--scenarios",
@@ -1010,6 +1400,16 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Keep per-worker temp workspaces (lop-vbench-*) for debugging",
     )
+    parser.add_argument(
+        "--allow-incomplete",
+        action="store_true",
+        help=(
+            "Exit 0 even if some cells have fewer than --repeats valid runs. "
+            "Default is strict exit 1 on incomplete runs so benchmark automation "
+            "never mistakes timeouts, crashes or provider errors for model 0s. "
+            "Failed/missing cells are retried on the next invocation (resume)."
+        ),
+    )
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--model", default="", help=argparse.SUPPRESS)
     parser.add_argument("--arm", default="", help=argparse.SUPPRESS)
@@ -1019,27 +1419,35 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _abs_from(path_str: str, base: Path) -> Path:
+    p = Path(path_str).expanduser()
+    return (p if p.is_absolute() else base / p).resolve()
+
+
 def main() -> None:
+    initial_cwd = Path.cwd()
     args = build_parser().parse_args()
-    worktree = Path(args.worktree).expanduser().resolve()
-    out = Path(args.out).expanduser().resolve()
-    auth_db = Path(args.auth_db).expanduser().resolve()
+    worktree = _abs_from(args.worktree, initial_cwd)
+    out = _abs_from(args.out, initial_cwd)
+    auth_db = _abs_from(args.auth_db, initial_cwd)
     sys.path.insert(0, str(worktree))
-    snippets = _parse_snippets(args.arm_snippet)
+    snippet_args = resolve_snippet_args(args.arm_snippet, initial_cwd)
+    snippets = _parse_snippets(snippet_args, initial_cwd)
 
     if args.worker:
         if not (args.model and args.arm and args.scenario and args.out_path and args.temp_root):
             raise SystemExit(
                 "--worker requires --model, --arm, --scenario, --out-path and --temp-root"
             )
-        temp_root = Path(args.temp_root).resolve()
-        asyncio.run(
+        temp_root = _abs_from(args.temp_root, initial_cwd)
+        out_path = _abs_from(args.out_path, initial_cwd)
+        result = asyncio.run(
             run_worker(
                 worktree,
                 args.model,
                 args.arm,
                 args.scenario,
-                Path(args.out_path),
+                out_path,
                 auth_db,
                 snippets,
                 args.keep_workspaces,
@@ -1047,6 +1455,8 @@ def main() -> None:
                 args.prompt_timeout,
             )
         )
+        if result.get("run_status") != "ok":
+            raise SystemExit(1)
         return
 
     arms = _csv_list(args.arms)
@@ -1056,7 +1466,7 @@ def main() -> None:
     unknown_scen = [s for s in scenarios if s not in SCENARIOS]
     if unknown_scen:
         raise SystemExit(f"unknown scenarios: {', '.join(unknown_scen)}")
-    asyncio.run(
+    summary = asyncio.run(
         run_driver(
             worktree,
             out,
@@ -1067,11 +1477,14 @@ def main() -> None:
             scenarios,
             args.repeats,
             snippets,
-            args.arm_snippet,
+            snippet_args,
             args.keep_workspaces,
             args.prompt_timeout,
+            allow_incomplete=args.allow_incomplete,
         )
     )
+    if summary.get("exit_code"):
+        raise SystemExit(int(summary["exit_code"]))
 
 
 if __name__ == "__main__":

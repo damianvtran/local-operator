@@ -53,6 +53,9 @@ describe("markdownTableText", () => {
 		expect(md.markdownTableText("`code`")).toBe("code");
 		expect(md.markdownTableText("~~gone~~")).toBe("gone");
 		expect(md.markdownTableText("[label](https://example.invalid/x)")).toBe("label");
+		expect(md.markdownTableText("![Flow](/abs/a.png)")).toBe("Flow");
+		expect(md.markdownTableText("![Alt text](https://example.invalid/i.png)")).toBe("Alt text");
+		expect(md.markdownTableText("step: ![Flow](/abs/a.png) end")).toBe("step: Flow end");
 		expect(md.markdownTableText("  spaced  ")).toBe("spaced");
 	});
 });
