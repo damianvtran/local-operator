@@ -946,7 +946,9 @@ def resolve_hosting_model_with_source(
     return hosting, model_name, model_source
 
 
-def default_convert_to_llm(messages: list[AgentMessage]) -> list[Message]:
+def default_convert_to_llm(
+    messages: list[AgentMessage], *, has_custom_hint: bool | None = None
+) -> list[Message]:
     """Render transcript entries into the LLM-visible message list.
 
     Thin alias over the engine's single converter
@@ -957,10 +959,21 @@ def default_convert_to_llm(messages: list[AgentMessage]) -> list[Message]:
     dropping the frames, so a compaction pass reduced nothing. One renderer,
     imported, keeps the frame replay and the entry-id passthrough in the
     request path.
+
+    ``has_custom_hint`` is forwarded unchanged for
+    ``Session._live_messages_for_llm``: production sessions are constructed
+    with THIS wrapper as ``convert_to_llm``, so without the forwarding the
+    no-custom hint would never reach the engine converter. Direct hosts calling
+    ``default_convert_to_llm(messages)`` keep the previous behaviour.
     """
     from local_operator.session.session import _default_convert_to_llm
 
-    return _default_convert_to_llm(list(messages))
+    return _default_convert_to_llm(list(messages), has_custom_hint=has_custom_hint)
+
+
+# See ``_default_convert_to_llm``: advertise the keyword to
+# ``Session._live_messages_for_llm`` so the production wrapper takes the hint.
+setattr(default_convert_to_llm, "_accepts_has_custom_hint", True)
 
 
 def _fullscreen_app_owns_terminal() -> bool:

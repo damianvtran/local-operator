@@ -233,8 +233,14 @@ def _ask_response_images(message: CustomMessage) -> list[ImageContent]:
     return out
 
 
-def _default_convert_to_llm(messages: list[AgentMessage]) -> list[Message]:
+def _default_convert_to_llm(
+    messages: list[AgentMessage], *, has_custom_hint: bool | None = None
+) -> list[Message]:
     """Default transcript→LLM rendering.
+
+    ``has_custom_hint=False`` is the caller's proof that ``messages`` contains
+    no ``CustomMessage`` at all; it skips only the backward custom scan while
+    the QA-finisher candidate loop still runs. ``None`` means unknown.
 
     ``compaction_summary`` markers become a user message carrying the summary;
     a snapcompact archive in ``preserve_data`` is rendered back into
@@ -273,16 +279,22 @@ def _default_convert_to_llm(messages: list[AgentMessage]) -> list[Message]:
     newest_reminder = -1
     newest_project_reminder = -1
     has_custom = False
-    for index in range(len(messages) - 1, -1, -1):
-        message = messages[index]
-        if isinstance(message, CustomMessage):
-            has_custom = True
-            if newest_reminder < 0 and _is_todo_reminder(message):
-                newest_reminder = index
-            if newest_project_reminder < 0 and _is_project_reminder(message):
-                newest_project_reminder = index
-        if newest_reminder >= 0 and newest_project_reminder >= 0:
-            break
+    if has_custom_hint is not False:
+        for index in range(len(messages) - 1, -1, -1):
+            message = messages[index]
+            if isinstance(message, CustomMessage):
+                has_custom = True
+                if newest_reminder < 0 and _is_todo_reminder(message):
+                    newest_reminder = index
+                if newest_project_reminder < 0 and _is_project_reminder(message):
+                    newest_project_reminder = index
+            if newest_reminder >= 0 and newest_project_reminder >= 0:
+                break
+    # ``has_custom_hint=False`` comes only from ``Session._live_reminders``'s
+    # full scan proving there is no CustomMessage in this list; the backward
+    # scan above (0.055 ms at 905 messages) is then pure repetition. The
+    # finisher-candidate loop below still runs, because "no custom rows" does
+    # not prove "no QA finisher update".
     # Plain-history fast path. The pass below exists for custom rows (reminders,
     # incidents, injected deliveries) and the QA finisher merge. A history
     # with no CustomMessage and no finisher update renders to the SAME plain
@@ -615,6 +627,14 @@ def _default_convert_to_llm(messages: list[AgentMessage]) -> list[Message]:
                 rendered._ephemeral = True
             out.append(rendered)
     return out
+
+
+# Opt-in capability marker for ``Session._live_messages_for_llm``: only a
+# renderer carrying it is called with the ``has_custom_hint`` keyword. Hosts
+# wrapping this function (notably ``session_factory.default_convert_to_llm``)
+# must opt in and forward the keyword themselves; a custom renderer is never
+# handed an unexpected argument.
+setattr(_default_convert_to_llm, "_accepts_has_custom_hint", True)
 
 
 def _is_todo_reminder(message: AgentMessage) -> TypeGuard[CustomMessage]:
