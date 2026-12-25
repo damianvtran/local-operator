@@ -891,6 +891,115 @@ def _is_non_explicit_gate_path_contained(
     return False
 
 
+#: Intermediate workspace staging/render subdirectories excluded from Step 2.25
+#: and Step 2.35 target lists when a primary non-staging deliverable of the same
+#: extension exists and the staging path is not explicitly named in the request.
+_INTERMEDIATE_STAGING_DIR_NAMES: frozenset[str] = frozenset(
+    {
+        "work",
+        "_work",
+        "tmp",
+        "_tmp",
+        "temp",
+        "_temp",
+        "staging",
+        "_staging",
+        "preview",
+        "_preview",
+        "previews",
+        "render",
+        "renders",
+        "_renders",
+        "scratch",
+        "_scratch",
+    }
+)
+
+
+def _filter_intermediate_staging_candidates(
+    entries: Sequence[tuple[str, Path]],
+    *,
+    cwd: Path | None,
+    request_text: str = "",
+) -> list[tuple[str, Path]]:
+    """Drop intermediate staging-subdir files ONLY when a primary same-extension sibling exists.
+
+    Zero-FP 3-part conjunction: a candidate ``(raw, resolved)`` is dropped iff:
+    1. Its ``cwd``-relative parent path traverses an intermediate staging directory
+       (``work/``, ``tmp/``, ``staging/``, ``preview/``, ``render*/``, etc.);
+    2. At least one non-staging candidate in ``entries`` has the exact same
+       lowercased extension; AND
+    3. Neither the candidate's relative path nor its staging-folder + filename
+       is explicitly named in ``request_text``.
+    """
+    if len(entries) <= 1:
+        return list(entries)
+
+    real_cwd: Path | None = None
+    if cwd is not None:
+        try:
+            real_cwd = Path(os.path.realpath(str(cwd)))
+        except OSError:
+            real_cwd = cwd
+
+    annotated: list[tuple[str, Path, bool, str, str]] = []
+    primary_exts: set[str] = set()
+    for raw, resolved in entries:
+        try:
+            real_cand = Path(os.path.realpath(str(resolved)))
+        except OSError:
+            real_cand = resolved
+        rel_posix = ""
+        if real_cwd is not None:
+            try:
+                rel = real_cand.relative_to(real_cwd)
+                rel_parent_parts = rel.parts[:-1]
+                rel_posix = rel.as_posix()
+            except ValueError:
+                rel_parent_parts = real_cand.parts[:-1]
+                rel_posix = raw.replace("\\", "/")
+        else:
+            rel_parent_parts = real_cand.parts[:-1]
+            rel_posix = raw.replace("\\", "/")
+
+        staging_seg = next(
+            (part for part in rel_parent_parts if part.lower() in _INTERMEDIATE_STAGING_DIR_NAMES),
+            None,
+        )
+        in_staging = staging_seg is not None
+        if not in_staging and resolved.suffix:
+            primary_exts.add(resolved.suffix.lower())
+        staging_folder_and_name = (
+            f"{staging_seg}/{resolved.name}" if staging_seg is not None else ""
+        )
+        annotated.append((raw, resolved, in_staging, rel_posix, staging_folder_and_name))
+
+    if not primary_exts:
+        return list(entries)
+
+    filtered: list[tuple[str, Path]] = []
+    for raw, resolved, in_staging, rel_posix, staging_folder_and_name in annotated:
+        if in_staging and resolved.suffix.lower() in primary_exts:
+            parent_and_name = f"{resolved.parent.name}/{resolved.name}"
+            named_candidates = [
+                cand
+                for cand in (
+                    raw.replace("\\", "/") if ("/" in raw or "\\" in raw) else "",
+                    rel_posix if "/" in rel_posix else "",
+                    staging_folder_and_name,
+                    parent_and_name,
+                )
+                if cand
+            ]
+            if not any(
+                _is_path_explicitly_named_in_request(cand, "", request_text)
+                for cand in named_candidates
+            ):
+                continue
+        filtered.append((raw, resolved))
+    return filtered
+
+
 def _resolve_deterministic_gate_path(
     raw_path: str,
     *,
@@ -939,9 +1048,15 @@ def _resolve_deterministic_gate_path(
     if _is_ephemeral_or_lock_filename(resolved.name):
         return None
 
+    scratchpad_roots: list[str | Path] = []
     if scratchpad_dir:
+        scratchpad_roots.append(scratchpad_dir)
+    env_scratchpad = (os.environ.get("LOCAL_OPERATOR_SCRATCHPAD") or "").strip()
+    if env_scratchpad:
+        scratchpad_roots.append(env_scratchpad)
+    for raw_pad in scratchpad_roots:
         try:
-            real_pad = Path(os.path.realpath(str(Path(scratchpad_dir).expanduser())))
+            real_pad = Path(os.path.realpath(str(Path(raw_pad).expanduser())))
             real_cand = Path(os.path.realpath(str(resolved)))
             real_cand.relative_to(real_pad)
             return None
@@ -1387,6 +1502,22 @@ def _run_step225_checks_sync(
             baseline_stats=baseline_stats,
         )
         for finding in orphan_findings:
+            if getattr(finding, "blocking", False):
+                struct_blocking.append(finding)
+
+    if request_text and baseline_stats:
+        from local_operator.harness.verifier_preview import (
+            check_unmodified_named_target_integrity_findings,
+        )
+
+        unmodified_findings = check_unmodified_named_target_integrity_findings(
+            request_text=request_text,
+            candidate_paths=candidate_paths,
+            cwd=cwd,
+            baseline_stats=baseline_stats,
+            existing_orphan_findings=struct_blocking,
+        )
+        for finding in unmodified_findings:
             if getattr(finding, "blocking", False):
                 struct_blocking.append(finding)
 
@@ -8488,6 +8619,9 @@ class Session:
         self._turn_contract_verify_repair_start_gui_mutations: int = 0
         self._turn_contract_verify_repair_start_step_seq: int = 0
         self._turn_contract_verify_repair_start_tool_calls: int = 0
+        self._turn_contract_verify_repair_start_explicit_writes: dict[str, int] = {}
+        self._turn_contract_verify_repair_start_target_stats: dict[str, tuple[int, int] | None] = {}
+        self._turn_contract_verify_repair_start_git_writes: int = 0
         self._turn_active_repair_gate_start_ns: int = 0
         self._turn_staged_publish_seen: dict[str, int] = {}
         self._turn_integrity_gate_recheck_ctx: dict[str, Any] | None = None
@@ -41640,6 +41774,9 @@ class Session:
         self._turn_contract_verify_repair_start_gui_mutations = 0
         self._turn_contract_verify_repair_start_step_seq = 0
         self._turn_contract_verify_repair_start_tool_calls = 0
+        self._turn_contract_verify_repair_start_explicit_writes = {}
+        self._turn_contract_verify_repair_start_target_stats = {}
+        self._turn_contract_verify_repair_start_git_writes = 0
         self._turn_active_repair_gate_start_ns = 0
         self._turn_staged_publish_seen = {}
         self._turn_integrity_gate_recheck_ctx = None
@@ -42742,6 +42879,10 @@ class Session:
             or getattr(self, "model_label", "")
             or f"{self._model.provider}/{self._model.model_id}"
         )
+        is_openrouter = (
+            str(getattr(getattr(self, "_model", None), "provider", "") or "").strip().lower()
+            == "openrouter"
+        )
 
         def _coerce_usage(raw: Any) -> Usage | None:
             if isinstance(raw, Usage):
@@ -42753,6 +42894,24 @@ class Session:
                     return None
             return None
 
+        def _price_row(raw_label: str | None, usage_obj: Usage) -> float | None:
+            eff_label = str(raw_label or default_label).strip()
+            # Preserve OpenRouter pricing overrides (e.g. $0.10/M cache reads)
+            # when an observe() row lacks a wire usd_cost receipt and dropped
+            # the ``openrouter/`` prefix in its served provider/model label.
+            if (
+                is_openrouter
+                and getattr(usage_obj, "usd_cost", None) is None
+                and eff_label
+                and not eff_label.lower().startswith("openrouter/")
+            ):
+                or_cost = self._estimate_usage_cost_with_aggregator_fallback(
+                    f"openrouter/{eff_label}", usage_obj
+                )
+                if or_cost is not None:
+                    return or_cost
+            return self._estimate_usage_cost_with_aggregator_fallback(eff_label, usage_obj)
+
         if request_usages:
             total = 0.0
             priced_any = False
@@ -42760,9 +42919,7 @@ class Session:
                 usage_obj = _coerce_usage(raw_usage)
                 if usage_obj is None:
                     continue
-                row_cost = self._estimate_usage_cost_with_aggregator_fallback(
-                    row_label or default_label, usage_obj
-                )
+                row_cost = _price_row(row_label, usage_obj)
                 if row_cost is not None:
                     total += row_cost
                     priced_any = True
@@ -42772,7 +42929,7 @@ class Session:
         if fallback_usage is not None:
             usage_obj = _coerce_usage(fallback_usage)
             if usage_obj is not None:
-                return self._estimate_usage_cost_with_aggregator_fallback(default_label, usage_obj)
+                return _price_row(default_label, usage_obj)
         return None
 
     def _verdict_cost_usd(self, verdict: Any) -> float | None:
@@ -43268,11 +43425,17 @@ class Session:
             seen_real.add(key)
             candidate_entries.append((raw_path, resolved))
 
+        cwd_path = Path(self._cwd).expanduser() if self._cwd else None
+        candidate_entries = _filter_intermediate_staging_candidates(
+            candidate_entries,
+            cwd=cwd_path,
+            request_text=request_text,
+        )
+
         if not candidate_entries and not has_git_write_activity and not has_scratchpad_check:
             self._turn_integrity_gate_checked_watermark = watermark
             return []
 
-        cwd_path = Path(self._cwd).expanduser() if self._cwd else None
         raw_pre_fps = getattr(ledger, "pre_mutation_fingerprints", None)
         pre_fingerprints: dict[str, Any] = (
             dict(raw_pre_fps) if isinstance(raw_pre_fps, Mapping) else {}
@@ -44291,6 +44454,99 @@ class Session:
             )
         ]
 
+    def _snapshot_contract_repair_target_stats(
+        self,
+        h1_defects: Sequence[Any],
+        h2_defects: Sequence[Any],
+        ledger: Any,
+    ) -> dict[str, tuple[int, int] | None]:
+        """Snapshot bounded ``(mtime_ns, size)`` stats of repair targets at repair entry."""
+        from local_operator.harness.contract_verifier import (
+            _normalize_deliverable_target_path,
+        )
+
+        cwd_path = Path(self._cwd).expanduser() if self._cwd else None
+        scratchpad_dir = self._scratchpad_dir()
+        raw_paths: list[str] = []
+        for d in h1_defects:
+            tp = str(getattr(d, "target_path", "") or "").strip()
+            if tp:
+                raw_paths.append(tp)
+        for vd in h2_defects:
+            vt = str(getattr(vd, "target", "") or "").strip()
+            if vt:
+                raw_paths.append(vt)
+        if ledger is not None:
+            for seq_attr in ("explicit_mutated_files", "mutated_files"):
+                for rp in getattr(ledger, seq_attr, ()) or ():
+                    sp = str(rp or "").strip()
+                    if sp:
+                        raw_paths.append(sp)
+
+        stats: dict[str, tuple[int, int] | None] = {}
+        for raw_p in raw_paths:
+            if len(stats) >= 24:
+                break
+            low = raw_p.lower()
+            if (
+                low.startswith(("http://", "https://", "scratchpad://", "browser_tab"))
+                or "browser tab" in low
+            ):
+                continue
+            norm = _normalize_deliverable_target_path(raw_p, cwd=cwd_path)
+            if not norm:
+                continue
+            p = Path(norm).expanduser()
+            if not p.is_absolute() and cwd_path is not None:
+                p = cwd_path / p
+            if not p.is_absolute():
+                continue
+            # Exclude scratchpad and system temp files from target tracking.
+            resolved_gate = _resolve_deterministic_gate_path(
+                str(p), cwd=self._cwd or None, scratchpad_dir=scratchpad_dir
+            )
+            if resolved_gate is not None:
+                try:
+                    real_key = os.path.realpath(str(resolved_gate))
+                    st = resolved_gate.stat()
+                    stats[real_key] = (st.st_mtime_ns, st.st_size)
+                except OSError:
+                    continue
+            else:
+                # Track missing defect target paths (e.g. deliverable not yet
+                # created) so creating them during repair flips None -> stat.
+                if p.suffix:
+                    try:
+                        real_parent = Path(os.path.realpath(str(p.parent)))
+                        in_cwd = cwd_path is not None and real_parent.is_relative_to(
+                            Path(os.path.realpath(str(cwd_path)))
+                        )
+                        in_pad = bool(
+                            scratchpad_dir
+                            and real_parent.is_relative_to(
+                                Path(os.path.realpath(str(Path(scratchpad_dir).expanduser())))
+                            )
+                        )
+                        real_key = os.path.realpath(str(p))
+                        if (
+                            not in_pad
+                            and (in_cwd or not real_key.startswith(("/tmp/", "/private/tmp/")))
+                            and not Path(real_key).exists()
+                        ):
+                            stats[real_key] = None
+                    except OSError:
+                        continue
+        return stats
+
+    @staticmethod
+    def _count_ledger_git_writes(ledger: Any) -> int:
+        if ledger is None:
+            return 0
+        git_act = getattr(ledger, "git_activity", None)
+        commits = len(getattr(git_act, "commits", ()) or ()) if git_act is not None else 0
+        pushed = len(getattr(ledger, "git_pushed_refs", ()) or ())
+        return commits + pushed + int(bool(getattr(ledger, "has_git_write_activity", False)))
+
     async def _handle_active_contract_verify_yield(self) -> list[AgentMessage]:
         """Handle turn yield after Step 2.35 warm repair or Round-2 recheck follow-up."""
         # * After ``contract-verify-repair``: uninstalls the repair budget, records
@@ -44339,12 +44595,114 @@ class Session:
         )
         cur_step_seq = int(getattr(ledger, "step_seq", 0) or 0) if ledger is not None else 0
 
-        # Count only actual file or GUI mutations (never read-only GUI screenshots
-        # or browser inspections) so read-only empirical disproof stays intact.
-        edited_since_repair_start = (
-            cur_file_mut > self._turn_contract_verify_repair_start_file_mutations
-            or cur_gui_mut > self._turn_contract_verify_repair_start_gui_mutations
+        # Verify whether repair ACTUALLY edited any persisted deliverable on disk
+        # (via explicit_write_file_seqs advancement, target (mtime_ns, size)
+        # change, or new workspace delta) so conservative read-only eval / GUI
+        # inspection calls never falsely trigger a wasted Round-2 recheck.
+        start_target_stats = dict(self._turn_contract_verify_repair_start_target_stats)
+        start_explicit_writes = dict(self._turn_contract_verify_repair_start_explicit_writes)
+        start_step_seq = self._turn_contract_verify_repair_start_step_seq
+        raw_cur_explicit_writes = (
+            getattr(ledger, "explicit_write_file_seqs", None) if ledger is not None else None
         )
+        explicit_write_advanced = False
+        if isinstance(raw_cur_explicit_writes, Mapping):
+            for w_path, w_seq in raw_cur_explicit_writes.items():
+                if not isinstance(w_seq, int):
+                    continue
+                prev_seq = start_explicit_writes.get(str(w_path), -1)
+                if w_seq > start_step_seq and w_seq > prev_seq:
+                    explicit_write_advanced = True
+                    break
+
+        target_stat_changed = False
+        for target_real, prev_stat in start_target_stats.items():
+            try:
+                tp = Path(target_real)
+                cur_stat: tuple[int, int] | None = None
+                if tp.is_file():
+                    st_now = tp.stat()
+                    cur_stat = (st_now.st_mtime_ns, st_now.st_size)
+                if cur_stat != prev_stat:
+                    target_stat_changed = True
+                    break
+            except OSError:
+                if prev_stat is not None:
+                    target_stat_changed = True
+                    break
+
+        git_writes_advanced = (
+            self._count_ledger_git_writes(ledger)
+            > self._turn_contract_verify_repair_start_git_writes
+        )
+
+        # Check whether ALL reported defects target local filesystem deliverables
+        # (no remote browser tabs, no URL/browser-tab defects, no git writes).
+        def _defect_targets_remote_or_gui(defects_seq: Sequence[Any], attr: str) -> bool:
+            for item in defects_seq:
+                t_val = str(getattr(item, attr, "") or "").strip().lower()
+                if (
+                    t_val.startswith(("http://", "https://", "browser_tab"))
+                    or "browser tab" in t_val
+                ):
+                    return True
+            return False
+
+        is_pure_local_file_repair = (
+            bool(start_target_stats)
+            and not saved_browser_tabs
+            and not git_writes_advanced
+            and not _defect_targets_remote_or_gui(h1_defects, "target_path")
+            and not _defect_targets_remote_or_gui(h2_defects, "target")
+        )
+        file_mut_increased = cur_file_mut > self._turn_contract_verify_repair_start_file_mutations
+        gui_mut_increased = cur_gui_mut > self._turn_contract_verify_repair_start_gui_mutations
+
+        if explicit_write_advanced or target_stat_changed or git_writes_advanced:
+            edited_since_repair_start = True
+        elif is_pure_local_file_repair:
+            # Pure local-file repair where no tracked target changed and no
+            # explicit write advanced: confirm via bounded workspace delta ONLY
+            # if an indirect mutation ran (e.g. bash/GUI wrote a brand-new file),
+            # rejecting conservative read-only eval / GUI inspection false hits.
+            edited_since_repair_start = False
+            if (
+                (file_mut_increased or gui_mut_increased)
+                and ledger is not None
+                and self._ledger_has_indirect_mutations(ledger)
+                and self._cwd
+            ):
+                delta_chk = await self._snapshot_turn_workspace_delta_cached(
+                    ledger, secrets=self._verification_secrets()
+                )
+                if delta_chk is not None:
+                    pad_dir = self._scratchpad_dir()
+                    for raw_df in getattr(delta_chk, "discovered_files", ()) or ():
+                        resolved_df = _resolve_deterministic_gate_path(
+                            str(raw_df),
+                            cwd=self._cwd or None,
+                            scratchpad_dir=pad_dir,
+                        )
+                        if resolved_df is None:
+                            continue
+                        try:
+                            df_real = os.path.realpath(str(resolved_df))
+                            st_df = resolved_df.stat()
+                        except OSError:
+                            continue
+                        if df_real in start_target_stats:
+                            if (st_df.st_mtime_ns, st_df.st_size) != start_target_stats[df_real]:
+                                edited_since_repair_start = True
+                                break
+                        elif (
+                            self._turn_active_repair_gate_start_ns > 0
+                            and st_df.st_mtime_ns >= self._turn_active_repair_gate_start_ns
+                        ):
+                            edited_since_repair_start = True
+                            break
+        else:
+            edited_since_repair_start = file_mut_increased or gui_mut_increased
+
         if edited_since_repair_start:
             self._contract_repair_edited = True
 
@@ -44494,15 +44852,40 @@ class Session:
 
             secrets = self._verification_secrets()
             recheck_dir_root = h1_dir or h2_dir
-            recheck_mutated_paths: list[str] = []
+            pad_dir = self._scratchpad_dir()
+            cwd_path_r2 = Path(self._cwd).expanduser() if self._cwd else None
+            recheck_candidates: list[tuple[str, Path]] = []
             if ledger is not None:
                 seen_recheck: set[str] = set()
                 for seq_attr in ("explicit_mutated_files", "mutated_files"):
                     for raw_p in getattr(ledger, seq_attr, ()) or ():
                         sp = str(raw_p).strip()
-                        if sp and sp not in seen_recheck:
-                            seen_recheck.add(sp)
-                            recheck_mutated_paths.append(sp)
+                        if not sp:
+                            continue
+                        resolved_r2 = _resolve_deterministic_gate_path(
+                            sp,
+                            cwd=self._cwd or None,
+                            scratchpad_dir=pad_dir,
+                        )
+                        if resolved_r2 is None:
+                            continue
+                        try:
+                            rk = os.path.realpath(str(resolved_r2))
+                        except OSError:
+                            rk = str(resolved_r2)
+                        if rk in seen_recheck:
+                            continue
+                        seen_recheck.add(rk)
+                        recheck_candidates.append((sp, resolved_r2))
+            filtered_r2 = _filter_intermediate_staging_candidates(
+                recheck_candidates,
+                cwd=cwd_path_r2,
+                request_text=saved_req_text,
+            )
+            recheck_mutated_paths = [
+                _relative_gate_display_path(res_p, cwd=self._cwd or None)
+                for _raw_p, res_p in filtered_r2
+            ]
             delta_outcome = await run_cold_delta_recheck(
                 parent_session=self,
                 verify_dir=recheck_dir_root,
@@ -44675,9 +45058,8 @@ class Session:
         any_visual_deliverable = False
         any_xlsx_has_charts = False
         seen_real: set[str] = set()
+        resolved_candidates: list[tuple[str, Path]] = []
         for raw_path in candidate_files:
-            if len(mutated_entries) >= H1_MAX_MUTATED_FILES:
-                break
             is_explicit = raw_path in explicit_set
             resolved = _resolve_deterministic_gate_path(
                 raw_path,
@@ -44711,6 +45093,17 @@ class Session:
             if real_key in seen_real:
                 continue
             seen_real.add(real_key)
+            resolved_candidates.append((raw_path, resolved))
+
+        cwd_path_cv = Path(self._cwd).expanduser() if self._cwd else None
+        filtered_cv_candidates = _filter_intermediate_staging_candidates(
+            resolved_candidates,
+            cwd=cwd_path_cv,
+            request_text=clean_request_text,
+        )
+        for raw_path, resolved in filtered_cv_candidates:
+            if len(mutated_entries) >= H1_MAX_MUTATED_FILES:
+                break
             rel_norm = _relative_gate_display_path(resolved, cwd=self._cwd or None)
             try:
                 st = resolved.stat()
@@ -44967,6 +45360,20 @@ class Session:
         )
         self._turn_contract_verify_repair_start_step_seq = int(getattr(ledger, "step_seq", 0) or 0)
         self._turn_contract_verify_repair_start_tool_calls = self._turn_executed_tool_calls
+        raw_start_explicit_writes = getattr(ledger, "explicit_write_file_seqs", None)
+        self._turn_contract_verify_repair_start_explicit_writes = (
+            {str(k): int(v) for k, v in raw_start_explicit_writes.items() if isinstance(v, int)}
+            if isinstance(raw_start_explicit_writes, Mapping)
+            else {}
+        )
+        self._turn_contract_verify_repair_start_target_stats = (
+            self._snapshot_contract_repair_target_stats(
+                self._turn_contract_verify_h1_defects,
+                self._turn_contract_verify_h2_defects,
+                ledger,
+            )
+        )
+        self._turn_contract_verify_repair_start_git_writes = self._count_ledger_git_writes(ledger)
 
         total_defects = sum(
             1

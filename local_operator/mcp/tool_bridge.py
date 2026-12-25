@@ -16,6 +16,7 @@ import copy
 import difflib
 import hashlib
 import json
+import math
 import re
 import threading
 import unicodedata
@@ -257,16 +258,19 @@ MAX_NOTE_DECLARED_NAMES = 24
 MAX_NOTE_NAME_CHARS = 48
 
 
-#: Generic click-alias map applied ONLY when the target field's JSON Schema
-#: explicitly declares ``"click"`` in its ``enum`` list.
-_SCHEMA_ENUM_CLICK_ALIASES: dict[str, str] = {
+#: Generic action-alias map applied ONLY when the canonical target is
+#: explicitly declared in the field's JSON Schema ``enum`` list.
+_SCHEMA_ENUM_ACTION_ALIASES: dict[str, str] = {
     "left_click": "click",
     "primary_click": "click",
     "single_click": "click",
+    "mouse_move": "move",
 }
+#: Backward-compatible alias for existing imports.
+_SCHEMA_ENUM_CLICK_ALIASES = _SCHEMA_ENUM_ACTION_ALIASES
 
-#: Generic trailing placeholder/no-op enum value matcher stripped ONLY from the
-#: tail of an array when at least one valid preceding item exists.
+#: Generic placeholder/no-op enum value matcher stripped at ANY array index
+#: when at least one valid non-placeholder item remains.
 _SCHEMA_TRAILING_PLACEHOLDER_ENUM_RE = re.compile(
     r"(?:"
     r"(?:^|[_-])(?:placeholder\w*|noop|no[_-]?op|dummy)(?:$|[_-]|\d+)"
@@ -274,6 +278,109 @@ _SCHEMA_TRAILING_PLACEHOLDER_ENUM_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+_SCHEMA_PLACEHOLDER_ENUM_RE = _SCHEMA_TRAILING_PLACEHOLDER_ENUM_RE
+
+#: Modifier prefixes recognized for generic compound-key chord coercion
+#: (e.g. ``{"type": "key", "key": "ctrl+l"}`` -> ``{"type": "hotkey", "keys": ["ctrl", "l"]}``)
+#: when the item schema explicitly declares both ``"hotkey"`` and array ``"keys"``.
+_SCHEMA_COMPOUND_KEY_MODIFIERS: frozenset[str] = frozenset(
+    {"ctrl", "control", "alt", "shift", "super", "meta", "cmd", "command", "win"}
+)
+
+
+def _split_compound_chord(raw_key: str) -> list[str] | None:
+    """Split a modifier-prefixed chord like ``'ctrl+l'`` or ``'ctrl++'`` into keys."""
+    cleaned = raw_key.strip()
+    if "+" not in cleaned or cleaned == "+":
+        return None
+    # Preserve trailing '+' as the literal plus key (e.g. "ctrl++", "ctrl+shift++").
+    trailing_plus = cleaned.endswith("++")
+    body = cleaned[:-1] if trailing_plus else cleaned
+    parts = [p.strip() for p in body.split("+")]
+    if trailing_plus:
+        parts[-1] = "+"
+    if len(parts) < 2 or not all(parts):
+        return None
+    if parts[0].lower() not in _SCHEMA_COMPOUND_KEY_MODIFIERS:
+        return None
+    return [p.lower() if p.lower() in _SCHEMA_COMPOUND_KEY_MODIFIERS else p for p in parts]
+
+
+def _unwrap_nullable_subschema(field_schema: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Return the sole non-null subschema from nullable ``anyOf``/``oneOf`` if present."""
+    if (
+        field_schema.get("type") is not None
+        or "minimum" in field_schema
+        or "maximum" in field_schema
+    ):
+        return field_schema
+    for union_key in ("anyOf", "oneOf"):
+        variants = field_schema.get(union_key)
+        if not isinstance(variants, list):
+            continue
+        non_null = [v for v in variants if isinstance(v, Mapping) and v.get("type") != "null"]
+        if len(non_null) == 1:
+            return non_null[0]
+    return field_schema
+
+
+def _symmetric_numeric_bounds(
+    field_schema: Mapping[str, Any],
+) -> tuple[int | float, int | float, bool] | None:
+    """Return ``(min, max, is_int)`` ONLY when schema defines ``minimum < 0 < maximum``.
+
+    Mathematically excludes non-negative coordinates, widths/heights, counts,
+    timeouts, and indices (``minimum >= 0``), applying strictly to signed
+    symmetric deltas/offsets such as scroll or pan deltas.
+    """
+    eff = _unwrap_nullable_subschema(field_schema)
+    low = eff.get("minimum")
+    high = eff.get("maximum")
+    if (
+        isinstance(low, bool)
+        or isinstance(high, bool)
+        or not isinstance(low, (int, float))
+        or not isinstance(high, (int, float))
+    ):
+        return None
+    if not (math.isfinite(low) and math.isfinite(high)):
+        return None
+    if low < 0 and high > 0:
+        return low, high, eff.get("type") == "integer"
+    return None
+
+
+def _clamp_symmetric_numeric_bound(
+    val: Any,
+    field_schema: Mapping[str, Any],
+) -> tuple[int | float | None, str | None]:
+    """Clamp an out-of-range signed symmetric numeric value, or return ``(None, None)``."""
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+        return None, None
+    bounds = _symmetric_numeric_bounds(field_schema)
+    if bounds is None:
+        return None, None
+    low, high, is_int = bounds
+    if val < low:
+        clamped: int | float = int(low) if is_int else low
+        return clamped, f"clamped {val} -> {clamped} ({low}..{high})"
+    if val > high:
+        clamped = int(high) if is_int else high
+        return clamped, f"clamped {val} -> {clamped} ({low}..{high})"
+    return None, None
+
+
+def _schema_declares_string_array(field_schema: Any) -> bool:
+    """Return True when ``field_schema`` declares an array of strings (or untyped items)."""
+    if not isinstance(field_schema, Mapping):
+        return False
+    eff = _unwrap_nullable_subschema(field_schema)
+    if eff.get("type") != "array":
+        return False
+    items = eff.get("items")
+    if items is None:
+        return True
+    return isinstance(items, Mapping) and items.get("type") in (None, "string")
 
 
 @dataclass(frozen=True)
@@ -300,7 +407,7 @@ def _normalize_schema_array_arg(
     value: list[Any],
     prop_schema: Mapping[str, Any],
 ) -> tuple[list[Any], list[str]]:
-    """Apply generic JSON-Schema-guided enum alias & trailing-placeholder fixes.
+    """Apply generic JSON-Schema-guided alias, chord, clamping, and placeholder fixes.
 
     Zero allocations/copies on clean calls; caller-owned lists/dicts are never
     mutated in place.
@@ -315,9 +422,12 @@ def _normalize_schema_array_arg(
         return value, []
 
     enum_fields: dict[str, tuple[frozenset[str], dict[str, list[str]]]] = {}
+    symmetric_num_fields: dict[str, Mapping[str, Any]] = {}
     for field_name, field_schema in item_props.items():
         if not isinstance(field_schema, Mapping):
             continue
+        if _symmetric_numeric_bounds(field_schema) is not None:
+            symmetric_num_fields[str(field_name)] = field_schema
         raw_enum = field_schema.get("enum")
         if not isinstance(raw_enum, list) or not raw_enum:
             continue
@@ -328,13 +438,15 @@ def _normalize_schema_array_arg(
         for v in str_vals:
             by_lower.setdefault(v.lower(), []).append(v)
         enum_fields[str(field_name)] = (frozenset(str_vals), by_lower)
-    if not enum_fields:
+    if not enum_fields and not symmetric_num_fields:
         return value, []
 
+    has_keys_array = _schema_declares_string_array(item_props.get("keys"))
     copied_list: list[Any] | None = None
     notes: list[str] = []
 
-    # Pass 1: Alias & unambiguous case-only normalization for item enum fields.
+    # Pass 1: Alias/case enum normalization, compound-key chord coercion, and
+    # symmetric numeric delta bound clamping.
     for idx, item in enumerate(value):
         if not isinstance(item, dict):
             continue
@@ -345,8 +457,9 @@ def _normalize_schema_array_arg(
                 continue
             low = raw_val.strip().lower()
             replacement: str | None = None
-            if "click" in enum_set and low in _SCHEMA_ENUM_CLICK_ALIASES:
-                replacement = "click"
+            alias_target = _SCHEMA_ENUM_ACTION_ALIASES.get(low)
+            if alias_target is not None and alias_target in enum_set:
+                replacement = alias_target
             elif low in by_lower and len(by_lower[low]) == 1:
                 replacement = by_lower[low][0]
             if replacement is None:
@@ -355,37 +468,73 @@ def _normalize_schema_array_arg(
                 copied_item = dict(item)
             copied_item[field_name] = replacement
             notes.append(f"{key}[{idx}].{field_name}: {raw_val!r} -> {replacement!r}")
+
+        if has_keys_array and enum_fields:
+            cur_item = copied_item if copied_item is not None else item
+            for field_name, (enum_set, _by_lower) in enum_fields.items():
+                if "key" in enum_set and "hotkey" in enum_set and cur_item.get(field_name) == "key":
+                    existing_keys = cur_item.get("keys")
+                    raw_key = cur_item.get("key")
+                    if not (isinstance(existing_keys, list) and existing_keys) and isinstance(
+                        raw_key, str
+                    ):
+                        chord = _split_compound_chord(raw_key)
+                        if chord is not None:
+                            if copied_item is None:
+                                copied_item = dict(item)
+                            copied_item[field_name] = "hotkey"
+                            copied_item["keys"] = chord
+                            copied_item.pop("key", None)
+                            notes.append(
+                                f"{key}[{idx}]: coerced compound key "
+                                f"{raw_key!r} -> hotkey {chord!r}"
+                            )
+                            break
+
+        if symmetric_num_fields:
+            cur_item = copied_item if copied_item is not None else item
+            for num_field, num_schema in symmetric_num_fields.items():
+                if num_field not in cur_item:
+                    continue
+                clamped, clamp_note = _clamp_symmetric_numeric_bound(
+                    cur_item[num_field], num_schema
+                )
+                if clamped is not None and clamp_note is not None:
+                    if copied_item is None:
+                        copied_item = dict(item)
+                    copied_item[num_field] = clamped
+                    notes.append(f"{key}[{idx}].{num_field}: {clamp_note}")
+
         if copied_item is not None:
             if copied_list is None:
                 copied_list = list(value)
             copied_list[idx] = copied_item
 
-    # Pass 2: Drop trailing placeholder/noop/skip enum filler items ONLY when
-    # at least one valid non-placeholder preceding item exists.
-    def _is_placeholder_item(entry: Any) -> bool:
-        if not isinstance(entry, dict):
-            return False
-        for field_name, (enum_set, _by_lower) in enum_fields.items():
-            raw_val = entry.get(field_name)
-            if (
-                isinstance(raw_val, str)
-                and raw_val not in enum_set
-                and _SCHEMA_TRAILING_PLACEHOLDER_ENUM_RE.search(raw_val.strip()) is not None
-            ):
-                return True
-        return False
-
+    # Pass 2: Drop placeholder/noop/skip enum filler items at ANY index
+    # (leading, middle, or trailing) ONLY when at least one valid non-placeholder
+    # item remains (never empties an array).
     working = copied_list if copied_list is not None else value
-    dropped_trailing = 0
-    end_idx = len(working)
-    while end_idx > 1 and _is_placeholder_item(working[end_idx - 1]):
-        if not any(not _is_placeholder_item(prev) for prev in working[: end_idx - 1]):
-            break
-        end_idx -= 1
-        dropped_trailing += 1
-    if dropped_trailing > 0:
-        working = list(working[:end_idx])
-        notes.append(f"{key}: dropped {dropped_trailing} trailing placeholder item(s)")
+    if enum_fields:
+
+        def _is_placeholder_item(entry: Any) -> bool:
+            if not isinstance(entry, dict):
+                return False
+            for field_name, (enum_set, _by_lower) in enum_fields.items():
+                raw_val = entry.get(field_name)
+                if (
+                    isinstance(raw_val, str)
+                    and raw_val not in enum_set
+                    and _SCHEMA_PLACEHOLDER_ENUM_RE.search(raw_val.strip()) is not None
+                ):
+                    return True
+            return False
+
+        if any(not _is_placeholder_item(entry) for entry in working):
+            kept = [entry for entry in working if not _is_placeholder_item(entry)]
+            dropped = len(working) - len(kept)
+            if dropped > 0:
+                working = kept
+                notes.append(f"{key}: dropped {dropped} placeholder item(s)")
     return working, notes
 
 
@@ -450,6 +599,16 @@ def clean_outbound_args(
             value, arg_notes = _normalize_schema_array_arg(key, value, properties[key])
             if arg_notes:
                 normalizations.extend(arg_notes)
+        elif (
+            declared
+            and not isinstance(value, bool)
+            and isinstance(value, (int, float))
+            and isinstance(properties.get(key), Mapping)
+        ):
+            clamped, clamp_note = _clamp_symmetric_numeric_bound(value, properties[key])
+            if clamped is not None and clamp_note is not None:
+                value = clamped
+                normalizations.append(f"{key}: {clamp_note}")
         cleaned[key] = value
     return OutboundArgs(cleaned, tuple(rejected), tuple(normalizations))
 
