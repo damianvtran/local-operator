@@ -116,7 +116,7 @@ def test_refs_are_bound_to_their_session() -> None:
     # Separator ambiguity cannot make two pairs share a tag.
     assert resolve_ref("a", row_ref("a\x00b", "c")) is None
     parts = ref.split(".")
-    # 16-byte tag has 4 pad bits in last b64 char (ref[:-2]+"AA" can equal ref); flip first tag char.
+    # Flip first tag b64 char: last char has 4 pad bits so ref[:-2]+"AA" could equal ref.
     bad_tag = ("A" if parts[2][0] != "A" else "B") + parts[2][1:]
     for bad in ("row-1", "r1.x", "r1.!!.!!", "r2." + ref[3:], f"{parts[0]}.{parts[1]}.{bad_tag}"):
         assert resolve_ref("session-a", bad) is None
