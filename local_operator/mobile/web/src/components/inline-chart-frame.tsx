@@ -49,6 +49,9 @@ export const HIGHLIGHT_FILL = "fill-ink";
 export const HIGHLIGHT_STROKE = "stroke-ink";
 export const HIGHLIGHT_SWATCH = "bg-ink";
 export const HIGHLIGHT_LABEL = "font-semibold";
+/** The weight `HIGHLIGHT_LABEL` paints at: placement measures highlighted text
+ * at this weight so its box matches the glyphs that render. */
+export const HIGHLIGHT_WEIGHT = "600";
 
 /** Highlight: everything but the active mark drops to 35% (spec §5). */
 export const dim = (on: boolean) =>
@@ -123,8 +126,14 @@ export function textMeasurer(font: string | null, context: CanvasRenderingContex
  * estimate) overlapped. The effect runs after the ref attaches and before
  * paint, so the first painted frame already uses canvas widths; it bumps again
  * when web fonts finish loading, since a fallback face measures differently.
+ *
+ * `weight` measures that same face at another weight. Placement must use the
+ * weight the text actually paints: on-plot callouts are `font-semibold` (600)
+ * while the probe is regular (400), and a semibold name is ~2–4% wider — a
+ * box sized at 400 lets the glyphs overrun it into a neighbour or past the
+ * plot edge. Axis labels keep the probe's own weight.
  */
-export function useMeasure(ref: React.RefObject<HTMLElement | null>, width: number) {
+export function useMeasure(ref: React.RefObject<HTMLElement | null>, width: number, weight?: string) {
 	const [font, setFont] = useState<string | null>(null);
 	const [fontsVersion, setFontsVersion] = useState(0);
 	useLayoutEffect(() => {
@@ -141,9 +150,12 @@ export function useMeasure(ref: React.RefObject<HTMLElement | null>, width: numb
 		void fonts.ready.then(() => { if (live) setFontsVersion((v) => v + 1); });
 		return () => { live = false; };
 	}, []);
+	// The shorthand is "<weight> 12px <family>": swap only the leading weight
+	// token, keeping the probe's size and face.
+	const face = weight && font ? font.replace(/^\S+/, weight) : font;
 	// A new measurer per font (and per fonts-ready pass) drops widths cached
 	// against the fallback face.
-	return useMemo(() => textMeasurer(font), [font, fontsVersion]);
+	return useMemo(() => textMeasurer(face), [face, fontsVersion]);
 }
 
 export type DataTable = {

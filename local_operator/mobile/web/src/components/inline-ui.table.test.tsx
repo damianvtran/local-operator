@@ -266,6 +266,68 @@ describe("mobile inline visual emphasis", () => {
 		expect(Math.abs(bottomYs[0] - bottomYs[1])).toBeGreaterThanOrEqual(14);
 	});
 
+	it("measures scatter callouts at their semibold weight so boxes never overlap or leave the plot", () => {
+		// happy-dom has no canvas, so measure() would fall back to the flat
+		// 6.6px/char estimate — wider than a real face and blind to weight.
+		// Stub the shared measuring context with a weight-aware one: the 400
+		// width stays the estimate every other test already sees, and 600 (what
+		// font-semibold paints) is 3% wider, as semibold glyphs really are.
+		const semiboldScale = 1.03;
+		const canvas = {
+			font: "400 12px sans-serif",
+			measureText(this: { font: string }, text: string) {
+				return { width: estimateWidth(text) * (Number.parseInt(this.font, 10) >= 600 ? semiboldScale : 1) };
+			},
+		};
+		const getContext = vi.spyOn(HTMLCanvasElement.prototype, "getContext")
+			.mockReturnValue(canvas as unknown as CanvasRenderingContext2D);
+		try {
+			// At the 360px phone width the first two names sit 1.4px apart at
+			// regular weight — no collision at 400, 2.4px of joined glyphs at
+			// 600 — and the third name's regular-width box ends 3.3px inside
+			// the plot while its semibold glyphs run 1.1px past the edge.
+			const scatter: InlineUi = {
+				type: "scatter",
+				title: "Pareto",
+				xLabel: "Cost",
+				yLabel: "Score",
+				data: [[10, 50], [11.62, 50], [12, 50], [14, 50]],
+				labels: ["DeepSeek V4.1 Flash", "Qwen 4 Max", "GPT-6.2 Sol preview v2", "Other point"],
+				highlight: [[10, 50], [11.62, 50], [12, 50]],
+			};
+			const { container } = show(scatter);
+			const plot = container.querySelector('[data-inline-plot="scatter"]')!;
+			const callouts = [...plot.querySelectorAll("[data-scatter-callout]")];
+			expect(callouts).toHaveLength(3);
+			const width = Number(plot.getAttribute("width"));
+			const tick = plot.querySelector('text[text-anchor="end"][dominant-baseline="central"]')!;
+			const plotLeft = Number(tick.getAttribute("x")) + 8;
+			const plotRight = width - 12;
+			const boxes = callouts.map((node) => {
+				const x = Number(node.getAttribute("x"));
+				const y = Number(node.getAttribute("y"));
+				const w = estimateWidth(node.textContent ?? "") * semiboldScale;
+				const left = node.getAttribute("text-anchor") === "end" ? x - w : x;
+				return { left, right: left + w, top: y - 11, bottom: y + 4, y, text: node.textContent };
+			});
+			for (const box of boxes) {
+				expect(box.left, `${box.text} left`).toBeGreaterThanOrEqual(plotLeft - 0.5);
+				expect(box.right, `${box.text} right`).toBeLessThanOrEqual(plotRight + 0.5);
+			}
+			for (let a = 0; a < boxes.length; a++) {
+				for (let b = a + 1; b < boxes.length; b++) {
+					const vertical = boxes[a].top < boxes[b].bottom - 0.5 && boxes[b].top < boxes[a].bottom - 0.5;
+					const horizontal = boxes[a].left < boxes[b].right - 0.5 && boxes[b].left < boxes[a].right - 0.5;
+					expect(vertical && horizontal, `${boxes[a].text} overprints ${boxes[b].text}`).toBe(false);
+				}
+			}
+			// The third name flips to the left of its point instead of overrunning the plot.
+			expect(plot.querySelector('[data-scatter-callout="GPT-6.2 Sol preview v2"]')!.getAttribute("text-anchor")).toBe("end");
+		} finally {
+			getContext.mockRestore();
+		}
+	});
+
 	it("names highlighted heatmap columns in ink and in the chart description", () => {
 		const heat: InlineUi = {
 			type: "heatmap",

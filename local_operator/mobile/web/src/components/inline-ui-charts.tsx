@@ -26,7 +26,7 @@ import {
 import { messageRuntime, useLocaleSnapshot } from "../store";
 import {
 	type Anchor, ChartBlock, ChartSurface, type DataTable, FILL, HIGHLIGHT_FILL, HIGHLIGHT_LABEL, HIGHLIGHT_STROKE,
-	HIGHLIGHT_SWATCH, HeaderRow, LegendItem, type Mark, OTHER_FILL, OTHER_SWATCH, STROKE, SWATCH, type Tip, type TipRow,
+	HIGHLIGHT_SWATCH, HIGHLIGHT_WEIGHT, HeaderRow, LegendItem, type Mark, OTHER_FILL, OTHER_SWATCH, STROKE, SWATCH, type Tip, type TipRow,
 	dim, useMeasure,
 } from "./inline-chart-frame";
 
@@ -409,6 +409,10 @@ function ScatterChart({ value, tableId, width }: { value: Scatter; tableId: stri
 	const { uiLocale: locale } = useLocaleSnapshot();
 	const probe = useRef<HTMLDivElement>(null);
 	const measure = useMeasure(probe, width);
+	// Callouts paint HIGHLIGHT_LABEL (HIGHLIGHT_WEIGHT) while the probe is
+	// regular weight: a semibold name is ~2–4% wider, so placement boxes must
+	// be sized from the semibold measure or the glyphs overrun them.
+	const calloutMeasure = useMeasure(probe, width, HIGHLIGHT_WEIGHT);
 	const { data, xLabel, yLabel, title, highlight } = value;
 	const highlightPairs = highlight ?? [];
 	const hasHighlight = highlightPairs.length > 0;
@@ -467,7 +471,7 @@ function ScatterChart({ value, tableId, width }: { value: Scatter; tableId: stri
 		const name = pointName(i);
 		if (!name || !pointHighlighted(i)) return;
 		const px = x(data[i][0]);
-		const w = measure(name);
+		const w = calloutMeasure(name);
 		// Right of the point unless the name would leave the plot (the
 		// desktop's right-edge flip); the other side is the fallback when the
 		// preferred side has no free row.
@@ -522,7 +526,7 @@ function ScatterChart({ value, tableId, width }: { value: Scatter; tableId: stri
 					})}
 					{callouts.map((callout) => (
 						<text key={`callout-${callout.i}`} data-scatter-callout={callout.text} x={callout.x} y={callout.y} textAnchor={callout.anchor}
-							className="fill-ink text-meta font-semibold pointer-events-none">{callout.text}</text>
+							className={`fill-ink text-meta ${HIGHLIGHT_LABEL} pointer-events-none`}>{callout.text}</text>
 					))}
 				</>}
 			</ChartSurface>
