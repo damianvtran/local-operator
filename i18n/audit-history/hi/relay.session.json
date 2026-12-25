@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "hi",
   "namespace": "relay.session",
-  "history_sha256": "7ce310bdacfef789787e15ea688a686e2aac69f6476d8bb80e7b4604d4bf7690",
+  "history_sha256": "b8a55ec7928d620d89b8ae76fe227ddb46f260672c15e80f62b301b3b1a025e3",
   "entries": [
     {
       "locale": "hi",
@@ -101,6 +101,29 @@
       },
       "status": "passed",
       "note": "Round 3 evidence binding 2026-11-12, reviewer 5c6cf4252f37 (anthropic/claude-opus-5-5, no fallback): same audit and verdict as the preceding row, re-appended so the cg1 byte pin moves to a committed record. Source 90e29dc8182a6b910f47ff18c8695495d865e060d002facbe57dc958ba72c5fc and target 31d327695646d94463c44df27ed8e76e5863bffe1861e732f1c7951610c0ca43 recomputed from the shipped files at 4f6f57986. Evidence: i18n/audits/evidence/hi/relay.session/temporary-r3-5c6cf4252f37/record.json"
+    },
+    {
+      "locale": "hi",
+      "namespace": "relay.session",
+      "source_sha256": "5e924d3e2b95df14148ff2b2718b19255a1ac852690fffe935c4c92a9d3a56f9",
+      "target_sha256": "9c56d61ef067f880725747894a2c7ba8b466084caabf3d9a49e2f781c4663a57",
+      "status": "passed",
+      "translator": {
+        "agent": "i18n-translator role subagent launched from manager session 8ad2b73c3e79 (Phase 2A relay.session model picker translation)",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "fallback": "none",
+        "date": "2026-12-25"
+      },
+      "auditor": {
+        "agent": "independent i18n-auditor role subagent launched from manager session 8ad2b73c3e79 (distinct fresh-context agent from translator; did not read translator rationale notes)",
+        "model": "deepseek/deepseek-flash",
+        "fallback": "none observed — serving model set to deepseek/deepseek-flash by harness model switch; no provider fallback notice",
+        "date": "2026-12-25",
+        "result": "passed",
+        "findings": 1,
+        "unresolved_blocker_major": 0
+      },
+      "note": "target_sha256=9c56d61ef067f880725747894a2c7ba8b466084caabf3d9a49e2f781c4663a57; 36 keys (32 byte-identical to HEAD + 4 new audited); read i18n/glossary.md, i18n/style-guides/hi.md, en context, model-sheet.tsx; आप imperative; sign-in term matched; 1 MINOR literal 'से'."
     }
   ]
 }

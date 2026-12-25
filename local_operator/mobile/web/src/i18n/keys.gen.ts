@@ -520,9 +520,13 @@ export type MessageParams = {
   "relay.session.list.search_placeholder": undefined;
   "relay.session.list.start_busy": undefined;
   "relay.session.list.start_idle": undefined;
+  "relay.session.model.empty_catalogue": undefined;
   "relay.session.model.filter_placeholder": undefined;
   "relay.session.model.loading": undefined;
+  "relay.session.model.needs_sign_in": undefined;
+  "relay.session.model.no_matches": undefined;
   "relay.session.model.queued": undefined;
+  "relay.session.model.recents": undefined;
   "relay.session.model.refused": { "model": string; "reason": string };
   "relay.session.model.sheet_title": undefined;
   "relay.session.past.back": undefined;

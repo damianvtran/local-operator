@@ -1,0 +1,53 @@
+{
+ "schema": 1,
+ "round": 1,
+ "locale": "hi",
+ "namespace": "relay.session",
+ "worktree": "/Users/damian/local-operator/.worktrees/model-picker-ux",
+ "head": "ddc793c17422c47070b0ebc4a9489751099083e5",
+ "catalogue_state": "working tree on top of HEAD (32 pre-existing lines byte-identical to HEAD; 4 new keys inserted after relay.session.model.refused)",
+ "source_sha256": "5e924d3e2b95df14148ff2b2718b19255a1ac852690fffe935c4c92a9d3a56f9",
+ "target_sha256": "9c56d61ef067f880725747894a2c7ba8b466084caabf3d9a49e2f781c4663a57",
+ "translator": {
+  "agent": "i18n-translator role subagent launched from manager session 8ad2b73c3e79 (Phase 2A relay.session model picker translation)",
+  "model": "openrouter/moonshotai/kimi-k3.2-flash",
+  "fallback": "none",
+  "date": "2026-12-25"
+ },
+ "auditor": {
+  "agent": "independent i18n-auditor role subagent launched from manager session 8ad2b73c3e79 (distinct fresh-context agent from translator; did not read translator rationale notes)",
+  "model": "deepseek/deepseek-flash",
+  "fallback": "none observed — serving model set to deepseek/deepseek-flash by harness model switch; no provider fallback notice",
+  "date": "2026-12-25",
+  "result": "passed",
+  "findings": 1,
+  "unresolved_blocker_major": 0
+ },
+ "status": "passed",
+ "audit_kind": "delta audit: 4 added keys read in full across all 7 non-en locales; 32 pre-existing keys carried by byte-identical proof against HEAD",
+ "keys_total": 36,
+ "new_keys_audited": {
+  "relay.session.model.recents": "हालिया",
+  "relay.session.model.empty_catalogue": "इस कंप्यूटर से कोई मॉडल उपलब्ध नहीं — रनटाइम के प्रोवाइडर जाँचें",
+  "relay.session.model.no_matches": "कोई मेल खाता मॉडल नहीं — कोई प्रोवाइडर (anthropic, xai) या मॉडल का नाम (opus, glm) आज़माएँ",
+  "relay.session.model.needs_sign_in": "साइन इन ज़रूरी"
+ },
+ "findings": [
+  {
+   "severity": "MINOR",
+   "key": "relay.session.model.empty_catalogue",
+   "detail": "'इस कंप्यूटर से कोई मॉडल उपलब्ध नहीं' mirrors 'from' with 'से'; more idiomatic Hindi is 'इस कंप्यूटर पर कोई मॉडल उपलब्ध नहीं'. Meaning is clear."
+  }
+ ],
+ "verified": [
+  "key set equals en (36 keys), same key order as en",
+  "32 pre-existing values byte-identical to git HEAD",
+  "placeholder-free new keys (no stray braces)",
+  "no manual bidi control characters",
+  "scripts/i18n/check.py --catalogues-only rc=0 (0 problems)",
+  "evidence record written at this path before ledger append"
+ ],
+ "date": "2026-12-25",
+ "verdict": "passed",
+ "post_audit_disclosure": "After all receipts were appended and verified, the harness emitted a provider quota HTTP 402 fallback: serving model switched from deepseek/deepseek-flash to openrouter/deepseek/deepseek-v4.1-flash-1214. The audit was performed and recorded under deepseek/deepseek-flash; verdict unchanged."
+}

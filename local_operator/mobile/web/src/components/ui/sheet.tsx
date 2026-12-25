@@ -40,6 +40,7 @@ export function Sheet({
 	closeFocusSignal,
 	fixedHeight,
 	holdHeight,
+	stickySections,
 }: {
 	open: boolean;
 	onClose: () => void;
@@ -55,8 +56,9 @@ export function Sheet({
 	/** One line under the title row, also outside the scroller: the usage
 	    sheet's refresh status, which must stay visible beside the button that
 	    caused it however far the content is scrolled (UX round 1, U2). A
-	    sticky line inside the scroller would sit under `lo-fade-y`'s top mask.
-	    Absent on every other sheet. */
+	    sticky line inside the scroller would sit under `lo-fade-y`'s top mask
+	    unless the caller opts into `stickySections` (below). Absent on every
+	    other sheet. */
 	headerDetail?: ReactNode;
 	/** A PINNED BOTTOM BAR, outside the scroller: the control that answers the
 	    sheet's content may not scroll away with it (the asks sheet's send and
@@ -85,6 +87,11 @@ export function Sheet({
 	    "Sent" hold) and must not resize the sheet under the reader. Ignored when
 	    `fixedHeight` is set. */
 	holdHeight?: boolean;
+	/** Swap the scroller's edge fade from `lo-fade-y` (top + bottom) to
+	    `lo-fade-sticky-bottom` (bottom only): sticky `top-0` section headers
+	    stick to the scroller's top edge, where a top mask would fade/dim the
+	    stuck header itself. Default false keeps `lo-fade-y` byte-identical. */
+	stickySections?: boolean;
 	children: ReactNode;
 	returnFocusRef?: RefObject<HTMLElement | null>;
 	/** Where focus lands when the sheet opens. Defaults to the ✕; the slash
@@ -258,7 +265,7 @@ export function Sheet({
 				    or open reasons cannot squeeze the reading area to nothing. */}
 				<div
 					ref={scrollRef}
-					className="lo-scroll lo-fade-y min-h-0 flex-1 overflow-y-auto"
+					className={cn("lo-scroll", stickySections ? "lo-fade-sticky-bottom" : "lo-fade-y", "min-h-0 flex-1 overflow-y-auto")}
 					style={footer ? columnFloor(SHEET_READING_MIN_FRACTION) : undefined}
 				>
 					{children}

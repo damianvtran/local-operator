@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ur",
   "namespace": "relay.session",
-  "history_sha256": "cca8e5ca07d0c44935b0560c3402c78e6d5276c5e338fe72da0cf698816ab478",
+  "history_sha256": "14f4d2df8befa2df72660bd38b51c55aa985025eba9228cf94dd0d10f76cf026",
   "entries": [
     {
       "locale": "ur",
@@ -101,6 +101,29 @@
       },
       "status": "passed",
       "note": "Round 3 evidence binding 2026-11-12, reviewer 5c6cf4252f37 (anthropic/claude-opus-5-5, no fallback): same audit and verdict as the preceding row, re-appended so the cg1 byte pin moves to a committed record. Source 90e29dc8182a6b910f47ff18c8695495d865e060d002facbe57dc958ba72c5fc and target 6ea373f33b75410b21a1f57a78862c0dc215f21c184ea2a165d30d7e2dbd94b9 recomputed from the shipped files at 4f6f57986. Evidence: i18n/audits/evidence/ur/relay.session/temporary-r3-5c6cf4252f37/record.json"
+    },
+    {
+      "locale": "ur",
+      "namespace": "relay.session",
+      "source_sha256": "5e924d3e2b95df14148ff2b2718b19255a1ac852690fffe935c4c92a9d3a56f9",
+      "target_sha256": "e4b29ebf40be7455ac28486270e300dd43bce67c3df926c49a3c49a52b57395e",
+      "status": "passed",
+      "translator": {
+        "agent": "i18n-translator role subagent launched from manager session 8ad2b73c3e79 (Phase 2A relay.session model picker translation)",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "fallback": "none",
+        "date": "2026-12-25"
+      },
+      "auditor": {
+        "agent": "independent i18n-auditor role subagent launched from manager session 8ad2b73c3e79 (distinct fresh-context agent from translator; did not read translator rationale notes)",
+        "model": "deepseek/deepseek-flash",
+        "fallback": "none observed — serving model set to deepseek/deepseek-flash by harness model switch; no provider fallback notice",
+        "date": "2026-12-25",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "note": "target_sha256=e4b29ebf40be7455ac28486270e300dd43bce67c3df926c49a3c49a52b57395e; 36 keys (32 byte-identical to HEAD + 4 new audited); read i18n/glossary.md, i18n/style-guides/ur.md, en context, model-sheet.tsx; no manual bidi; حالیہ/سائن ان match shipped terms; 0 findings."
     }
   ]
 }

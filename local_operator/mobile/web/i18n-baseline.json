@@ -74,12 +74,7 @@
       "[\"jsx:expression\",\"moving…\"]": 1,
       "[\"jsx:expression\",\"change\"]": 1
     },
-    "src/components/model-sheet.tsx": {
-      "[\"jsx:expression\",\"no models available from this machine — check the runtime's\\n\\t\\t\\t\\t\\t\\tproviders\"]": 1,
-      "[\"jsx:expression\",\"no matching models — try a provider (anthropic, xai) or a\\n\\t\\t\\t\\t\\t\\tmodel name (opus, glm)\"]": 1,
-      "[\"jsx:text\",\"no models available from this machine — check the runtime's\\n\\t\\t\\t\\t\\t\\tproviders\"]": 1,
-      "[\"jsx:text\",\"no matching models — try a provider (anthropic, xai) or a\\n\\t\\t\\t\\t\\t\\tmodel name (opus, glm)\"]": 1
-    },
+    "src/components/model-sheet.tsx": {},
     "src/components/ask-card.tsx": {},
     "src/components/ask-dock.tsx": {},
     "src/components/ask-row.tsx": {},

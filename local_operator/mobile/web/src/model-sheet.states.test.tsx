@@ -83,6 +83,7 @@ function renderSheet() {
 beforeEach(() => {
 	vi.clearAllMocks();
 	document.body.innerHTML = "";
+	localStorage.clear();
 });
 
 describe("the in-session sheet", () => {
