@@ -8410,6 +8410,7 @@ class Session:
         self._turn_baseline_stats: dict[str, tuple[int, int]] = {}
         self._turn_baseline_complete: bool = False
         self._turn_pre_step_file_stats: dict[str, dict[str, tuple[int, int] | None]] = {}
+        self._turn_prompt_paths: tuple[str, ...] = ()
         self._turn_passive_discovery_allowed: bool | None = None
         self._turn_initial_fingerprints: dict[str, Any] = {}
         self._turn_initial_backups: dict[str, Path] = {}
@@ -31572,6 +31573,29 @@ class Session:
             # zero I/O.
             self._turn_start_ns = time.time_ns()
             self._turn_start_monotonic = time.monotonic()
+            try:
+                from local_operator.harness.artifact_ledger import (
+                    extract_prompt_mentioned_paths,
+                )
+
+                raw_prompt_parts = [
+                    str(getattr(msg, "text", "") or "").strip()
+                    for msg in initial
+                    if isinstance(msg, Message) and msg.role == "user"
+                ]
+                clean_prompt = _strip_runtime_kickoff_preamble(
+                    "\n".join(part for part in raw_prompt_parts if part)
+                )
+                self._turn_prompt_paths = (
+                    extract_prompt_mentioned_paths(
+                        clean_prompt,
+                        cwd=Path(self._cwd).expanduser(),
+                    )
+                    if clean_prompt
+                    else ()
+                )
+            except Exception:  # noqa: BLE001 — prompt path extraction is best-effort
+                self._turn_prompt_paths = ()
             (
                 self._turn_git_start_head,
                 self._turn_baseline_stats,
@@ -41499,6 +41523,7 @@ class Session:
         self._turn_baseline_stats = {}
         self._turn_baseline_complete = False
         self._turn_pre_step_file_stats = {}
+        self._turn_prompt_paths = ()
         self._turn_passive_discovery_allowed = None
         self._turn_initial_fingerprints = {}
         self._turn_initial_backups = {}
@@ -41746,7 +41771,12 @@ class Session:
         on tool end (and cleared on turn reset).
         """
         try:
-            if tool_name not in ("bash", "shell", "eval"):
+            norm_tool = (tool_name or "").strip().lower()
+            is_exec_tool = norm_tool in ("bash", "shell", "eval")
+            is_gui_tool = norm_tool in ("browser", "computer") or norm_tool.startswith(
+                ("mcp__desktop_", "desktop_")
+            )
+            if not (is_exec_tool or is_gui_tool):
                 return
             if self._completion_verification_mode == "off" or not self._cwd:
                 return
@@ -41759,15 +41789,39 @@ class Session:
             from local_operator.harness import artifact_ledger as al_mod
 
             arg_map = args if isinstance(args, Mapping) else {}
+            if is_gui_tool:
+                # Pure read-only desktop/browser observations never mutate disk;
+                # skip stat capture so they pay zero extra I/O.
+                if norm_tool in al_mod._PURE_READ_TOOLS:
+                    return
+                action = str(arg_map.get("action") or "").strip().lower()
+                if action and action in al_mod._READ_ONLY_BROWSER_ACTIONS:
+                    return
+                if (
+                    not action
+                    and (
+                        norm_tool in {"mcp__desktop_actions", "desktop_actions"}
+                        or norm_tool.endswith("__desktop_actions")
+                    )
+                    and al_mod._is_readonly_desktop_actions(arg_map)
+                ):
+                    return
+
             raw_candidates: list[str] = []
-            if tool_name in ("bash", "shell"):
+            if norm_tool in ("bash", "shell"):
                 cmd = arg_map.get("command") or arg_map.get("cmd")
                 if isinstance(cmd, str) and cmd.strip():
                     raw_candidates = [p for p, _w in al_mod._extract_bash_path_candidates(cmd)]
-            else:
+            elif norm_tool == "eval":
                 code = arg_map.get("code") or arg_map.get("script") or arg_map.get("expression")
                 if isinstance(code, str) and code.strip():
                     raw_candidates = [p for p, _w in al_mod._extract_quoted_paths_from_code(code)]
+            if self._turn_prompt_paths:
+                seen_candidates = set(raw_candidates)
+                for prompt_path in self._turn_prompt_paths:
+                    if prompt_path not in seen_candidates:
+                        seen_candidates.add(prompt_path)
+                        raw_candidates.append(prompt_path)
             stats_map: dict[str, tuple[int, int] | None] = {}
             if raw_candidates:
                 stats_map = await asyncio.to_thread(
@@ -41835,6 +41889,7 @@ class Session:
                 details=details,
                 has_image_content=has_image_content,
                 pre_step_stats=pre_step_stats,
+                prompt_paths=self._turn_prompt_paths,
             )
         except Exception:  # noqa: BLE001 — ledger tracking must never fail a tool step
             logger.debug("artifact ledger tool tracking failed", exc_info=True)
@@ -42828,12 +42883,16 @@ class Session:
         )
 
     def _allow_passive_workspace_discovery_sync(self) -> bool:
-        """Return True only when ``self._cwd`` is an exclusive, non-home workspace.
+        """Return True when ``self._cwd`` is exclusive (or sole-session home-scoped).
 
         Passive mtime-vs-turn-start discovery relies on filesystem correlation,
-        not write provenance. It is sound ONLY inside a non-home project directory
-        that is not ``$HOME`` itself, not runtime state under ``.local-operator``,
-        and not overlapping any other live local session's ``cwd`` tree.
+        not write provenance. It is sound ONLY when:
+        - ``cwd`` is not filesystem root or runtime state under ``.local-operator``;
+        - for ``cwd == $HOME``: bounded deliverable subdirs exist under ``$HOME``
+          AND zero other live sessions exist on disk (in ``sessions_root``) or
+          in-process (in ``_LIVE_SESSIONS``, excluding own child sessions);
+        - for non-home project directories: no other live local session's ``cwd``
+          or git root overlaps ours.
         """
         try:
             raw_cwd = self._cwd
@@ -42843,7 +42902,7 @@ class Session:
             if not cwd.is_dir():
                 return False
             home = Path.home().resolve()
-            if cwd == home or cwd == Path(cwd.anchor):
+            if cwd == Path(cwd.anchor):
                 return False
             if cwd.is_relative_to(home / ".local-operator"):
                 return False
@@ -42856,8 +42915,55 @@ class Session:
             t_dir = Path(self._transcript.directory)
 
             from local_operator import resume as resume_mod
-            from local_operator.harness.artifact_ledger import _find_git_root
+            from local_operator.harness.artifact_ledger import (
+                _find_git_root,
+                resolve_workspace_walk_roots,
+            )
             from local_operator.session import creation as creation_mod
+
+            if cwd == home:
+                # Sole-session home-CWD discovery is allowed ONLY when at least
+                # one bounded user-deliverable folder (Desktop/Documents/...)
+                # exists and zero live peer sessions exist on disk or in-process.
+                walk_roots, _ = resolve_workspace_walk_roots(cwd, home_dir=home)
+                if not walk_roots:
+                    return False
+                try:
+                    with os.scandir(sessions_root) as it:
+                        home_entries = list(it)
+                except FileNotFoundError:
+                    home_entries = []
+                except OSError:
+                    return False
+                for entry in home_entries:
+                    try:
+                        if not entry.is_dir(follow_symlinks=False):
+                            continue
+                        sid = entry.name
+                        if sid == self.session_id or (
+                            t_dir.parent == sessions_root and sid == t_dir.name
+                        ):
+                            continue
+                        if not os.path.exists(os.path.join(entry.path, ".session.pid")):
+                            continue
+                        if resume_mod.live_runtime_pid(config_dir, sid) is not None:
+                            return False
+                    except (OSError, RuntimeError, ValueError):
+                        return False
+                with _LIVE_SESSIONS_LOCK:
+                    live_refs = list(_LIVE_SESSIONS.values())
+                for ref in live_refs:
+                    peer = ref()
+                    if peer is None or peer is self:
+                        continue
+                    if getattr(peer, "_disposed", False) or getattr(
+                        peer, "_side_conversation", False
+                    ):
+                        continue
+                    if getattr(peer, "_parent_session_id", None) == self._session_id:
+                        continue
+                    return False
+                return True
 
             try:
                 with os.scandir(sessions_root) as it:
@@ -44154,6 +44260,7 @@ class Session:
             CONTRACT_RECHECK_TIMEOUT_S,
             H2_RECHECK_FOLLOWUP_MAX_REQUESTS,
             build_contract_recheck_followup_prompt,
+            build_contract_zero_tool_refusal_nudge,
             evaluate_contract_recheck_result,
             is_recheck_script_environment_error,
         )
@@ -44398,6 +44505,47 @@ class Session:
                         provider_payload={RENDERED_INJECTION_KEY: True},
                     )
                 ]
+
+        # Gen 27 Zero-Tool Prose-Refusal Gate: when the repair pass answered
+        # solely in prose (0 tool calls, no edits) after proof-backed hard
+        # defects without a passing Path A script, issue ONE bounded follow-up
+        # requiring either an actual fix or >=1 fresh read-only disproof check.
+        # Empirical disproof escape valve (``repair_tool_calls >= 1``) exits
+        # cleanly with zero spin.
+        has_unaddressed_hard_defects = (
+            h1_had_fail and bool(h1_defects) and (not script_exists or script_recheck_inconclusive)
+        ) or (h2_had_fail and bool(h2_defects))
+        if (
+            has_unaddressed_hard_defects
+            and not edited_since_repair_start
+            and repair_tool_calls == 0
+            and not budget_hit
+            and not self._turn_contract_verify_recheck_attempted
+            and self._completion_turn_ended_cleanly()
+        ):
+            self._turn_contract_verify_recheck_attempted = True
+            self._deterministic_recheck_followup_triggered = True
+            recheck_budget, uninstall = self._install_completion_check_budget(
+                CONTRACT_RECHECK_FOLLOWUP_MAX_REQUESTS,
+                scope="contract-verify-recheck",
+            )
+            self._turn_contract_verify_budget = recheck_budget
+            self._turn_contract_verify_uninstall = uninstall
+            self._turn_in_contract_verify_recheck = True
+            self._turn_contract_verify_recheck_requests = 0
+            self._turn_active_repair_gate_start_ns = time.time_ns()
+            self._turn_staged_publish_seen = {}
+            nudge_text = build_contract_zero_tool_refusal_nudge(
+                h1_defects if h1_had_fail else (),
+                h2_defects if h2_had_fail else (),
+                secrets=self._verification_secrets(),
+            )
+            return [
+                Message.user(
+                    nudge_text,
+                    provider_payload={RENDERED_INJECTION_KEY: True},
+                )
+            ]
 
         self._cleanup_turn_contract_verify_dir()
         return []

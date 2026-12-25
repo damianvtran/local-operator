@@ -5473,7 +5473,15 @@ class McpManager:
         # acted on there -- it could only corrupt what is parsed. The drop
         # itself is unchanged on every path.
         machine_read = context.monitor_check or context.result_parsed_by_harness
-        dropped_note = None if machine_read else outbound_args_note(prepared.rejected, properties)
+        dropped_note = (
+            None
+            if machine_read
+            else outbound_args_note(
+                prepared.rejected,
+                properties,
+                normalizations=prepared.normalizations,
+            )
+        )
 
         def noted(result: ToolResult, *, allow_schema_hint: bool = True) -> ToolResult:
             # Appended as its own block, after the tool's content: the

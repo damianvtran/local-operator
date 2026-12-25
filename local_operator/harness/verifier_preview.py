@@ -36,6 +36,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -94,7 +95,20 @@ CROP_PREVIEW_DPI = 200
 RASTER_EXTENSIONS: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"})
 PDF_EXTENSIONS: frozenset[str] = frozenset({".pdf"})
 OFFICE_EXTENSIONS: frozenset[str] = frozenset(
-    {".pptx", ".ppt", ".docx", ".doc", ".xlsx", ".xls", ".odp", ".odt", ".ods"}
+    {
+        ".pptx",
+        ".ppt",
+        ".pptm",
+        ".docx",
+        ".doc",
+        ".docm",
+        ".xlsx",
+        ".xls",
+        ".xlsm",
+        ".odp",
+        ".odt",
+        ".ods",
+    }
 )
 SVG_EXTENSIONS: frozenset[str] = frozenset({".svg"})
 VIDEO_EXTENSIONS: frozenset[str] = frozenset({".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v"})
@@ -2474,6 +2488,522 @@ def _build_preflight_page_sheets(
     return sheet_paths, inline_candidates
 
 
+_EXPLICIT_CHART_LABELS_REQUEST_RE = re.compile(
+    r"\b(?:data[\s-]+labels?|value[\s-]+labels?|chart[\s-]+labels?|"
+    r"percent(?:age)?[\s-]+labels?|bar[\s-]+labels?|slice[\s-]+labels?|"
+    r"point[\s-]+labels?|"
+    r"(?:show|with|add|display|include|enable|retain|keep|preserve)\s+"
+    r"(?:the\s+)?(?:data\s+|value\s+|percent(?:age)?\s+|numeric\s+)?labels?|"
+    r"label(?:s|ed|ing)?\s+(?:on|above|inside|for|each)\s+"
+    r"(?:the\s+)?(?:bars?|slices?|points?|chart|series|data|columns?|pie))\b",
+    re.IGNORECASE,
+)
+
+
+def _ooxml_bool_val(elem: Any, *, default: bool = True) -> bool:
+    """Parse an OOXML ``CT_Boolean`` ``val`` attribute (omitted defaults to True)."""
+    raw = elem.attrib.get("val")
+    if raw is None:
+        return default
+    norm = str(raw).strip().lower()
+    if norm in ("0", "false", "off", "no"):
+        return False
+    if norm in ("1", "true", "on", "yes", ""):
+        return True
+    return default
+
+
+def _extract_xlsx_formula_error_cells(path: Path) -> set[tuple[str, str, str]]:
+    """Collect exact ``(sheet_name, cell_ref, error_val)`` formula error cells (bomb-safe)."""
+    from local_operator.harness.artifact_integrity import (
+        EXCEL_ERROR_VALUES,
+        OOXML_MAX_ENTRIES,
+        OoxmlSafetyError,
+        XmlReadBudget,
+        _local_name,
+        _lookup_member,
+        _parse_rels,
+        safe_parse_xml_bytes,
+        safe_read_zip_member,
+    )
+
+    errors: set[tuple[str, str, str]] = set()
+    budget = XmlReadBudget()
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            infos = zf.infolist()
+            if len(infos) > OOXML_MAX_ENTRIES:
+                return errors
+            member_map = {info.filename: info for info in infos}
+            wb_info = _lookup_member(member_map, "xl/workbook.xml")
+            if wb_info is None:
+                return errors
+            wb_root = safe_parse_xml_bytes(
+                safe_read_zip_member(zf, wb_info, budget=budget),
+                context="xl/workbook.xml",
+            )
+            rels = _parse_rels(zf, member_map, wb_info.filename, budget)
+            rel_by_id = {r.rel_id: r.resolved_target for r in rels if not r.external}
+
+            sheet_entries: list[tuple[str, str]] = []
+            for elem in wb_root.iter():
+                if _local_name(elem.tag) != "sheet":
+                    continue
+                s_name = elem.attrib.get("name", "Sheet")
+                rid = ""
+                for attr_k, attr_v in elem.attrib.items():
+                    if attr_k.endswith("}id") or attr_k == "id":
+                        rid = attr_v
+                        break
+                target = rel_by_id.get(rid, "")
+                if target:
+                    sheet_entries.append((s_name, target))
+
+            for sheet_name, sheet_target in sheet_entries:
+                s_info = _lookup_member(member_map, sheet_target)
+                if s_info is None:
+                    continue
+                s_root = safe_parse_xml_bytes(
+                    safe_read_zip_member(zf, s_info, budget=budget),
+                    context=sheet_target,
+                )
+                for cell in s_root.iter():
+                    if _local_name(cell.tag) != "c":
+                        continue
+                    cell_type = cell.attrib.get("t", "")
+                    has_formula = False
+                    v_stripped = ""
+                    for child in cell:
+                        local = _local_name(child.tag)
+                        if local == "f":
+                            has_formula = True
+                        elif local == "v":
+                            v_stripped = (child.text or "").strip()
+                    if cell_type == "e" or (has_formula and v_stripped in EXCEL_ERROR_VALUES):
+                        ref = cell.attrib.get("r", "?")
+                        errors.add((sheet_name, ref, v_stripped or "#ERROR!"))
+    except (OSError, zipfile.BadZipFile, OoxmlSafetyError, ValueError):
+        return errors
+    return errors
+
+
+def _validate_chart_formula_ref(formula: str, valid_sheets: frozenset[str]) -> str | None:
+    """Validate one OOXML chart ``<c:f>`` reference against workbook sheets."""
+    cleaned = (formula or "").strip()
+    if not cleaned:
+        return "empty <c:f>"
+    if "#ref!" in cleaned.lower():
+        return f"contains #REF!: {cleaned[:80]}"
+
+    # Split union expressions such as ``(Sheet1!$A$1:$A$3,Sheet1!$B$1:$B$3)``
+    # while respecting single-quoted sheet names that may contain commas.
+    inner = cleaned[1:-1].strip() if cleaned.startswith("(") and cleaned.endswith(")") else cleaned
+    parts: list[str] = []
+    cur: list[str] = []
+    in_sq = False
+    i = 0
+    while i < len(inner):
+        ch = inner[i]
+        if ch == "'":
+            if in_sq and i + 1 < len(inner) and inner[i + 1] == "'":
+                cur.append("''")
+                i += 2
+                continue
+            in_sq = not in_sq
+            cur.append(ch)
+        elif ch == "," and not in_sq:
+            parts.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    if cur:
+        parts.append("".join(cur).strip())
+
+    for part in parts:
+        if not part:
+            return f"empty range in {cleaned[:80]}"
+        if "#ref!" in part.lower():
+            return f"contains #REF!: {part[:80]}"
+        if "!" in part:
+            raw_sheet, _cell_range = part.rsplit("!", 1)
+            raw_sheet = raw_sheet.strip()
+            if raw_sheet.startswith("'") and raw_sheet.endswith("'") and len(raw_sheet) >= 2:
+                sheet_name = raw_sheet[1:-1].replace("''", "'")
+            else:
+                sheet_name = raw_sheet
+            # Skip external workbook references like ``[1]Sheet1`` (cannot validate locally).
+            if sheet_name.startswith("[") and "]" in sheet_name:
+                continue
+            if not sheet_name or sheet_name.casefold() not in valid_sheets:
+                return f"missing sheet {sheet_name!r} in {part[:80]}"
+    return None
+
+
+def _inspect_xlsx_charts_xml(
+    path: Path,
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]], bool, int]:
+    """Pure-Python OOXML chart series & data-label inspection (bomb-safe, <20ms).
+
+    Returns ``(broken_series_refs, hidden_label_charts, has_visible_labels, chart_count)``.
+    """
+    from local_operator.harness.artifact_integrity import (
+        OOXML_MAX_ENTRIES,
+        OoxmlSafetyError,
+        XmlReadBudget,
+        _local_name,
+        _lookup_member,
+        _natural_sort_key,
+        _XLSX_CHART_RE,
+        safe_parse_xml_bytes,
+        safe_read_zip_member,
+    )
+
+    broken_refs: list[tuple[str, str]] = []
+    hidden_labels: list[tuple[str, str]] = []
+    has_visible_labels = False
+    chart_count = 0
+    budget = XmlReadBudget()
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            infos = zf.infolist()
+            if len(infos) > OOXML_MAX_ENTRIES:
+                return broken_refs, hidden_labels, has_visible_labels, chart_count
+            member_map = {info.filename: info for info in infos}
+            wb_info = _lookup_member(member_map, "xl/workbook.xml")
+            if wb_info is None:
+                return broken_refs, hidden_labels, has_visible_labels, chart_count
+            wb_root = safe_parse_xml_bytes(
+                safe_read_zip_member(zf, wb_info, budget=budget),
+                context="xl/workbook.xml",
+            )
+            valid_sheets = frozenset(
+                str(elem.attrib.get("name", "")).strip().casefold()
+                for elem in wb_root.iter()
+                if _local_name(elem.tag) == "sheet" and elem.attrib.get("name")
+            )
+            chart_members = sorted(
+                (name for name in member_map if _XLSX_CHART_RE.match(name)),
+                key=_natural_sort_key,
+            )
+            chart_count = len(chart_members)
+            for chart_name in chart_members:
+                c_root = safe_parse_xml_bytes(
+                    safe_read_zip_member(zf, member_map[chart_name], budget=budget),
+                    context=chart_name,
+                )
+                ser_idx = 0
+                chart_hidden_recorded = False
+                for elem in c_root.iter():
+                    local = _local_name(elem.tag)
+                    if local == "ser":
+                        ser_idx += 1
+                        val_elem = next(
+                            (c for c in elem if _local_name(c.tag) in ("val", "yVal")),
+                            None,
+                        )
+                        if val_elem is None:
+                            broken_refs.append((chart_name, f"ser#{ser_idx}: missing val/yVal"))
+                        else:
+                            ref_elem = next(
+                                (
+                                    c
+                                    for c in val_elem
+                                    if _local_name(c.tag) in ("numRef", "strRef", "multiLvlStrRef")
+                                ),
+                                None,
+                            )
+                            lit_elem = next(
+                                (c for c in val_elem if _local_name(c.tag) in ("numLit", "strLit")),
+                                None,
+                            )
+                            if ref_elem is not None:
+                                f_elem = next(
+                                    (c for c in ref_elem if _local_name(c.tag) == "f"),
+                                    None,
+                                )
+                                f_text = (f_elem.text or "") if f_elem is not None else ""
+                                reason = _validate_chart_formula_ref(f_text, valid_sheets)
+                                if reason is not None:
+                                    broken_refs.append((chart_name, f"ser#{ser_idx} val: {reason}"))
+                            elif lit_elem is not None:
+                                has_pt = any(_local_name(c.tag) == "pt" for c in lit_elem)
+                                if not has_pt:
+                                    broken_refs.append(
+                                        (chart_name, f"ser#{ser_idx} val: empty literal")
+                                    )
+                            else:
+                                broken_refs.append(
+                                    (chart_name, f"ser#{ser_idx}: no value ref or literal")
+                                )
+
+                        cat_elem = next(
+                            (c for c in elem if _local_name(c.tag) in ("cat", "xVal")),
+                            None,
+                        )
+                        if cat_elem is not None:
+                            cat_ref = next(
+                                (
+                                    c
+                                    for c in cat_elem
+                                    if _local_name(c.tag) in ("numRef", "strRef", "multiLvlStrRef")
+                                ),
+                                None,
+                            )
+                            if cat_ref is not None:
+                                f_elem = next(
+                                    (c for c in cat_ref if _local_name(c.tag) == "f"),
+                                    None,
+                                )
+                                f_text = (f_elem.text or "") if f_elem is not None else ""
+                                reason = _validate_chart_formula_ref(f_text, valid_sheets)
+                                if reason is not None:
+                                    broken_refs.append((chart_name, f"ser#{ser_idx} cat: {reason}"))
+
+                    elif local == "dLbls":
+                        is_deleted = False
+                        show_flags: dict[str, bool] = {}
+                        for child in elem:
+                            c_local = _local_name(child.tag)
+                            if c_local == "delete" and _ooxml_bool_val(child, default=True):
+                                is_deleted = True
+                            elif c_local in (
+                                "showVal",
+                                "showCatName",
+                                "showSerName",
+                                "showPercent",
+                            ):
+                                show_flags[c_local] = _ooxml_bool_val(child, default=True)
+                        if any(
+                            show_flags.get(k) is True
+                            for k in ("showVal", "showPercent", "showCatName")
+                        ):
+                            has_visible_labels = True
+                        all_four_explicitly_hidden = all(
+                            show_flags.get(k) is False
+                            for k in ("showVal", "showCatName", "showSerName", "showPercent")
+                        )
+                        if (is_deleted or all_four_explicitly_hidden) and not chart_hidden_recorded:
+                            chart_hidden_recorded = True
+                            reason = (
+                                "deleted (<c:delete val='1'/>)"
+                                if is_deleted
+                                else "all show* flags set to 0"
+                            )
+                            hidden_labels.append((chart_name, reason))
+    except (OSError, zipfile.BadZipFile, OoxmlSafetyError, ValueError):
+        return broken_refs, hidden_labels, has_visible_labels, chart_count
+    return broken_refs, hidden_labels, has_visible_labels, chart_count
+
+
+def _preflight_validate_xlsx(
+    src: Path,
+    *,
+    display_path: str,
+    tmp_root: Path,
+    env: dict[str, str],
+    backup_path: Path | None,
+    request_text: str,
+    run_soffice_recalc: bool,
+    timeout_s: float,
+) -> tuple[list[dict[str, Any]], list[str], str]:
+    """Run $0 isolated LibreOffice recalc and OOXML chart checks on ``.xlsx``/``.xlsm``.
+
+    Runs AFTER ``_convert_office_to_pdf`` so it reuses the already-warmed
+    ``tmp_root / 'lo_profile'`` and skips redundant doomed recalc calls on
+    corrupt/timed-out workbooks. Pure-Python OOXML chart checks always run even
+    when LibreOffice is unavailable.
+    """
+    from local_operator.harness.artifact_integrity import inspect_xlsx
+
+    findings: list[dict[str, Any]] = []
+    hard_failures: list[str] = []
+    meta_notes: list[str] = []
+
+    # Pre-check ZIP + xl/workbook.xml before spawning soffice so truncated/fake
+    # fixtures fail fast without invoking LibreOffice unnecessarily.
+    try:
+        if not zipfile.is_zipfile(src):
+            return findings, hard_failures, ""
+        with zipfile.ZipFile(src, "r") as zf:
+            if not any(name.lower() == "xl/workbook.xml" for name in zf.namelist()):
+                return findings, hard_failures, ""
+    except (OSError, zipfile.BadZipFile):
+        return findings, hard_failures, ""
+
+    # Subcheck 1: Isolated LibreOffice recalculation -> differential formula error check.
+    soffice = _find_soffice() if run_soffice_recalc else None
+    if soffice is not None and timeout_s > 0.5:
+        recalc_timeout = min(15.0, max(2.0, float(timeout_s)))
+        recalc_in = tmp_root / f"recalc_in{src.suffix.lower()}"
+        recalc_out = tmp_root / "recalc_out"
+        recalc_out.mkdir(exist_ok=True)
+        profile_dir = tmp_root / "lo_profile"
+        profile_dir.mkdir(exist_ok=True)
+        try:
+            shutil.copyfile(src, recalc_in)
+        except OSError:
+            recalc_in = None
+        if recalc_in is not None:
+            argv = [
+                soffice,
+                "--headless",
+                "--nologo",
+                "--nodefault",
+                "--nofirststartwizard",
+                "--norestore",
+                "--nolockcheck",
+                f"-env:UserInstallation={profile_dir.resolve().as_uri()}",
+                "--convert-to",
+                "xlsx",
+                "--outdir",
+                str(recalc_out),
+                str(recalc_in),
+            ]
+            short_rt_ctx: tempfile.TemporaryDirectory[str] | None = None
+            run_env = env
+            if not is_windows() and len(env.get("XDG_RUNTIME_DIR", "")) > 40:
+                short_rt_ctx = tempfile.TemporaryDirectory(prefix="lo-rt-")
+                rt_path = Path(short_rt_ctx.name)
+                try:
+                    os.chmod(rt_path, 0o700)
+                except OSError:
+                    pass
+                run_env = {**env, "XDG_RUNTIME_DIR": str(rt_path)}
+            try:
+                rc, out, err, timed_out = _run_isolated_subprocess(
+                    argv, cwd=tmp_root, env=run_env, timeout_s=recalc_timeout
+                )
+            finally:
+                if short_rt_ctx is not None:
+                    short_rt_ctx.cleanup()
+
+            if timed_out:
+                msg = f"LibreOffice recalculation timed out after {recalc_timeout:.1f}s."
+                findings.append(
+                    {
+                        "code": "XLSX_RECALC_TIMEOUT",
+                        "severity": "warning",
+                        "location": display_path,
+                        "message": msg,
+                        "blocking": False,
+                    }
+                )
+                meta_notes.append("xlsx recalc timed out")
+            else:
+                recalc_candidates = sorted(
+                    p for p in recalc_out.glob("*.xlsx") if p.is_file() and p.stat().st_size > 0
+                )
+                if rc != 0 or not recalc_candidates:
+                    detail = (
+                        err.decode("utf-8", errors="replace").strip()
+                        or out.decode("utf-8", errors="replace").strip()
+                        or "no recalculated xlsx produced"
+                    )[:200]
+                    msg = f"LibreOffice failed recalculating {display_path!r} (exit {rc}): {detail}"
+                    findings.append(
+                        {
+                            "code": "OFFICE_NATIVE_LOAD_FAILED",
+                            "severity": "error",
+                            "location": display_path,
+                            "message": msg[:200],
+                            "blocking": True,
+                        }
+                    )
+                    hard_failures.append(f"OFFICE_NATIVE_LOAD_FAILED ({display_path}): {msg[:200]}")
+                else:
+                    recalc_xlsx = recalc_candidates[0]
+                    recalc_insp = inspect_xlsx(recalc_xlsx, collect_preview_rows=False)
+                    has_formula_errors = any(
+                        f.code == "XLSX_FORMULA_ERRORS" for f in recalc_insp.findings
+                    ) or any(s.error_count > 0 for s in recalc_insp.sheets)
+                    if has_formula_errors:
+                        recalc_errors = _extract_xlsx_formula_error_cells(recalc_xlsx)
+                        backup_errors: set[tuple[str, str, str]] = (
+                            _extract_xlsx_formula_error_cells(backup_path)
+                            if (backup_path is not None and backup_path.is_file())
+                            else set()
+                        )
+                        new_errors = sorted(recalc_errors - backup_errors)
+                        if new_errors:
+                            samples = [f"{sh}!{ref}={val}" for sh, ref, val in new_errors[:6]]
+                            msg = (
+                                f"{len(new_errors)} post-recalc formula error(s): "
+                                + "; ".join(samples)
+                            )
+                            findings.append(
+                                {
+                                    "code": "XLSX_RECALC_FORMULA_ERRORS",
+                                    "severity": "error",
+                                    "location": display_path,
+                                    "message": msg,
+                                    "blocking": True,
+                                }
+                            )
+                            hard_failures.append(
+                                f"XLSX_RECALC_FORMULA_ERRORS ({display_path}): {msg[:200]}"
+                            )
+                            meta_notes.append(f"recalc_errors={len(new_errors)}")
+                    else:
+                        meta_notes.append("recalc=ok")
+
+    # Subcheck 2: Pure-Python OOXML chart series & data-label check.
+    broken_refs, hidden_labels, has_visible_labels, chart_count = _inspect_xlsx_charts_xml(src)
+    backup_broken_set: set[tuple[str, str]] = set()
+    backup_had_visible_labels = False
+    if backup_path is not None and backup_path.is_file():
+        b_broken, _b_hidden, b_visible, _b_charts = _inspect_xlsx_charts_xml(backup_path)
+        backup_broken_set = set(b_broken)
+        backup_had_visible_labels = b_visible
+
+    new_broken_refs = [item for item in broken_refs if item not in backup_broken_set]
+    if new_broken_refs:
+        samples = [f"{cname} ({reason})" for cname, reason in new_broken_refs[:4]]
+        msg = f"{len(new_broken_refs)} broken chart series reference(s): " + "; ".join(samples)
+        findings.append(
+            {
+                "code": "XLSX_CHART_BROKEN_SERIES_REF",
+                "severity": "error",
+                "location": display_path,
+                "message": msg,
+                "blocking": True,
+            }
+        )
+        hard_failures.append(f"XLSX_CHART_BROKEN_SERIES_REF ({display_path}): {msg[:200]}")
+        meta_notes.append(f"broken_chart_refs={len(new_broken_refs)}")
+
+    effective_hidden_labels = list(hidden_labels)
+    if (
+        not effective_hidden_labels
+        and backup_had_visible_labels
+        and not has_visible_labels
+        and chart_count > 0
+    ):
+        effective_hidden_labels.append(("charts", "previously visible data labels removed"))
+
+    if effective_hidden_labels:
+        labels_requested = bool(_EXPLICIT_CHART_LABELS_REQUEST_RE.search(request_text or ""))
+        labels_blocking = labels_requested or backup_had_visible_labels
+        samples = [f"{cname} ({reason})" for cname, reason in effective_hidden_labels[:4]]
+        msg = "Chart data labels hidden/deleted: " + "; ".join(samples)
+        findings.append(
+            {
+                "code": "XLSX_CHART_LABELS_HIDDEN",
+                "severity": "error" if labels_blocking else "warning",
+                "location": display_path,
+                "message": msg,
+                "blocking": labels_blocking,
+            }
+        )
+        meta_notes.append(
+            "chart_labels=hidden(blocking)" if labels_blocking else "chart_labels=hidden"
+        )
+        if labels_blocking:
+            hard_failures.append(f"XLSX_CHART_LABELS_HIDDEN ({display_path}): {msg[:200]}")
+
+    return findings, hard_failures, "; ".join(meta_notes)
+
+
 def _preflight_render_one(
     src: Path,
     *,
@@ -2485,6 +3015,7 @@ def _preflight_render_one(
     per_file_budget_s: float,
     max_pages: int,
     render_dpi: int,
+    request_text: str = "",
 ) -> tuple[HostPreflightArtifact, list[str], list[tuple[ImageContent, str]]]:
     """Synchronously pre-render & run $0 native validation for one deliverable."""
     st = src.stat()
@@ -2530,6 +3061,8 @@ def _preflight_render_one(
         render_error: str | None = None
 
         if kind == "office":
+            office_load_failed = False
+            office_unavailable = False
             if st.st_size <= MAX_PREVIEW_FILE_BYTES:
                 copied = tmp_root / f"deliverable{suffix}"
                 shutil.copyfile(src, copied)
@@ -2544,6 +3077,7 @@ def _preflight_render_one(
                     display_name=display_path,
                 )
                 if unavailable:
+                    office_unavailable = True
                     render_status = "unavailable"
                     render_error = err_msg
                 elif conv_timed_out:
@@ -2554,9 +3088,19 @@ def _preflight_render_one(
                     render_error = err_msg
                     meta_parts.append("soffice conversion timed out")
                 elif err_msg is not None or pdf_path is None:
+                    office_load_failed = True
                     render_status = "error"
                     renderer = "soffice"
                     render_error = err_msg or f"LibreOffice failed on {display_path}"
+                    findings_out.append(
+                        {
+                            "code": "OFFICE_NATIVE_LOAD_FAILED",
+                            "severity": "error",
+                            "location": display_path,
+                            "message": render_error[:200],
+                            "blocking": True,
+                        }
+                    )
                     hard_failures.append(
                         f"OFFICE_NATIVE_LOAD_FAILED ({display_path}): {render_error[:200]}"
                     )
@@ -2598,6 +3142,25 @@ def _preflight_render_one(
                         sheet_paths, inline_candidates = _build_preflight_page_sheets(
                             saved_pages, art_dir=art_dir, display_path=display_path
                         )
+
+            if suffix in (".xlsx", ".xlsm") and st.st_size <= MAX_PREVIEW_FILE_BYTES:
+                run_recalc = (
+                    render_status != "timeout" and not office_load_failed and not office_unavailable
+                )
+                xlsx_findings, xlsx_hard, xlsx_meta = _preflight_validate_xlsx(
+                    src,
+                    display_path=display_path,
+                    tmp_root=tmp_root,
+                    env=env,
+                    backup_path=backup_path,
+                    request_text=request_text,
+                    run_soffice_recalc=run_recalc,
+                    timeout_s=min(15.0, max(1.0, deadline - time.monotonic())),
+                )
+                findings_out.extend(xlsx_findings)
+                hard_failures.extend(xlsx_hard)
+                if xlsx_meta:
+                    meta_parts.append(xlsx_meta)
 
         elif kind == "pdf":
             if st.st_size <= MAX_PREVIEW_FILE_BYTES:
@@ -2945,6 +3508,7 @@ async def pre_capture_verifier_artifacts(
                 per_file_budget_s=min(float(per_file_budget_s), rem),
                 max_pages=max_pages,
                 render_dpi=render_dpi,
+                request_text=request_text,
             )
             artifacts.append(art)
             hard_failures.extend(art_hard)

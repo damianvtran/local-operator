@@ -831,7 +831,7 @@ async def test_e2e_h1_real_ro_eval_catches_defect_warm_repair_fixes_and_round2_p
     assert BROWSER_INSPECT_TOOL_NAME not in seen_h1_tools[0]
     assert {"eval", SUBMIT_VERDICT_TOOL_NAME} == seen_h1_tools[0]
     assert "write" not in seen_h1_tools[0]
-    assert seen_h1_efforts == ["medium", "medium"]
+    assert seen_h1_efforts == ["high", "high"]
 
     # 2. Repair budget was 12 requests, enforced on capped run; Round-2 passed at $0.000!
     assert len(installed_budgets) == 1

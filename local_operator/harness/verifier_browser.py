@@ -38,7 +38,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+from urllib.parse import parse_qsl, unquote, urlencode, urlparse, urlunparse
 
 from local_operator.harness.types import ImageContent
 from local_operator.redaction_shapes import scrub_secrets
@@ -62,6 +62,28 @@ DEFAULT_CDP_DOM_TIMEOUT_S = 4.0
 DEFAULT_CDP_SCREENSHOT_TIMEOUT_S = 2.5
 #: Upper bound on formatted DOM text summary returned to the verifier.
 MAX_BROWSER_TEXT_CHARS = 14_000
+#: Maximum length of a read-only ``css_selector`` argument passed to ``browser_inspect``.
+MAX_CSS_SELECTOR_CHARS = 256
+#: Maximum matched elements returned by read-only ``css_selector`` DOM queries.
+MAX_CSS_SELECTOR_MATCHES = 40
+#: Maximum length of a read-only ``same_origin_get`` URL/path argument.
+MAX_SAME_ORIGIN_GET_URL_CHARS = 512
+#: Maximum characters retained from a read-only ``same_origin_get`` response body.
+MAX_SAME_ORIGIN_GET_BODY_CHARS = 8_000
+#: Denylist of state-mutating URL path segments strictly forbidden in ``same_origin_get``.
+_UNSAFE_GET_PATH_RE = re.compile(
+    r"(?:^|/)(?:logout|signout|sign-out|delete|remove|destroy|cancel|"
+    r"revoke|submit|pay|checkout|confirm|approve|reset|clear|purge|"
+    r"drop|kill|stop|restart|shutdown)(?:$|/|[?#])",
+    re.IGNORECASE,
+)
+_INLINE_AUTH_TOKEN_RE = re.compile(
+    r"(?i)(\b(?:authorization|auth[_-]?token|access[_-]?token|refresh[_-]?token|"
+    r"id[_-]?token|session[_-]?token|token|api[_-]?key|client[_-]?secret|"
+    r"password|passwd|secret)\b"
+    r"""["']?\s*[:=]\s*["']?(?:Bearer\s+)?)([^"'\s,;}\]]+)"""
+)
+_INLINE_BEARER_RE = re.compile(r"(?i)(\bBearer\s+)([A-Za-z0-9._~+/=-]{6,})")
 #: Maximum non-blank tabs snapshotted concurrently in ``target="all"`` mode.
 MAX_MULTI_TAB_SNAPSHOTS = 4
 #: Maximum formatted characters per tab in ``target="all"`` multi-tab mode.
@@ -524,6 +546,443 @@ _READ_ONLY_DOM_SNAPSHOT_JS = r"""
   };
 })()
 """
+
+#: Fixed, non-caller-editable read-only DOM query script for ``css_selector``.
+#: Receives the CSS selector strictly as a JSON-encoded string argument — never
+#: executes caller JS, never reads cookies/storage, never mutates the DOM, and
+#: redacts password/secret inputs before values leave the browser.
+_READ_ONLY_DOM_QUERY_JS_TEMPLATE = r"""
+((selector) => {
+  const MAX_MATCHES = 40;
+  const MAX_SHADOW_DEPTH = 4;
+  const MAX_IFRAME_DEPTH = 2;
+  const MAX_ROOTS = 40;
+  const SENSITIVE_RE = /passw|pwd|secret|token|api[\s_-]?key|cvv|cvc|card[\s_-]?num|ssn/i;
+
+  const isVisible = (el, viewWin) => {
+    if (!el || el.nodeType !== 1) return false;
+    try {
+      const w = viewWin || window;
+      const style = w.getComputedStyle ? w.getComputedStyle(el) : window.getComputedStyle(el);
+      if (!style || style.display === "none" || style.visibility === "hidden") return false;
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 || rect.height > 0 || el.tagName === "INPUT";
+    } catch (_e) {
+      return true;
+    }
+  };
+
+  const clean = (s, cap = 300) => {
+    const t = String(s == null ? "" : s).replace(/\s+/g, " ").trim();
+    return t.length > cap ? t.slice(0, cap - 3) + "..." : t;
+  };
+
+  const roots = [];
+  const visitedRoots = new Set();
+  const collectRoots = (root, shadowDepth, iframeDepth, viewWin) => {
+    if (!root || visitedRoots.has(root) || roots.length >= MAX_ROOTS) return;
+    visitedRoots.add(root);
+    roots.push({ root, win: viewWin || window });
+    let all = [];
+    try {
+      all = root.querySelectorAll ? root.querySelectorAll("*") : [];
+    } catch (_e) {
+      return;
+    }
+    for (const el of all) {
+      if (roots.length >= MAX_ROOTS) break;
+      if (shadowDepth < MAX_SHADOW_DEPTH && el.shadowRoot) {
+        collectRoots(el.shadowRoot, shadowDepth + 1, iframeDepth, viewWin);
+      }
+      if (iframeDepth < MAX_IFRAME_DEPTH && el.tagName === "IFRAME") {
+        try {
+          const doc = el.contentDocument;
+          const cw = el.contentWindow || viewWin || window;
+          if (doc) collectRoots(doc, 0, iframeDepth + 1, cw);
+        } catch (_e) {}
+      }
+    }
+  };
+  collectRoots(document, 0, 0, window);
+
+  const matches = [];
+  const seen = new Set();
+  let totalMatches = 0;
+  for (const { root, win } of roots) {
+    let nodes;
+    try {
+      nodes = root.querySelectorAll ? root.querySelectorAll(selector) : [];
+    } catch (err) {
+      return { error: "Invalid CSS selector: " + String(err && err.message ? err.message : err) };
+    }
+    for (const el of nodes) {
+      if (seen.has(el)) continue;
+      seen.add(el);
+      totalMatches += 1;
+      if (matches.length >= MAX_MATCHES) continue;
+      const tag = String(el.tagName || "").toLowerCase();
+      const elId = clean(el.id || "", 120);
+      const cls = clean(
+        typeof el.className === "string"
+          ? el.className
+          : (el.getAttribute && el.getAttribute("class")) || "",
+        160
+      );
+      const ariaLabel = clean((el.getAttribute && el.getAttribute("aria-label")) || "", 160);
+      const nameAttr = clean((el.getAttribute && el.getAttribute("name")) || "", 120);
+      const placeholderAttr = clean((el.getAttribute && el.getAttribute("placeholder")) || "", 120);
+      const inputType = tag === "input" ? String(el.type || "text").toLowerCase() : "";
+      const auto = String((el.getAttribute && el.getAttribute("autocomplete")) || "").toLowerCase();
+      const isSensitive =
+        inputType === "password" ||
+        auto.includes("password") ||
+        auto.includes("cc-") ||
+        SENSITIVE_RE.test(nameAttr) ||
+        SENSITIVE_RE.test(elId) ||
+        SENSITIVE_RE.test(ariaLabel) ||
+        SENSITIVE_RE.test(placeholderAttr);
+
+      let value = "";
+      if (tag === "input" || tag === "textarea" || tag === "select") {
+        if (isSensitive) {
+          value = el.value ? "[REDACTED]" : "";
+        } else if (tag === "select") {
+          value = Array.from(el.selectedOptions || [])
+            .map((opt) => clean(opt.textContent || opt.value || "", 120))
+            .filter(Boolean)
+            .join(", ");
+        } else {
+          value = clean(el.value || "", 240);
+        }
+      }
+      const rawText = isSensitive ? "" : clean(el.innerText || el.textContent || "", 300);
+      const href = clean((el.getAttribute && el.getAttribute("href")) || "", 240);
+      matches.push({
+        tag,
+        id: elId,
+        className: cls,
+        text: rawText,
+        value,
+        href,
+        ariaLabel,
+        visible: isVisible(el, win),
+      });
+    }
+  }
+  return { total: totalMatches, matches };
+})(__SELECTOR_JSON__)
+"""
+
+#: Fixed, non-caller-editable read-only same-origin GET script.
+#: Enforces GET-only, same-origin-only, ``redirect: "manual"``, 3s timeout,
+#: path-segment denylist, and 8,000-char body cap inside the page in addition
+#: to host-side validation.
+_READ_ONLY_SAME_ORIGIN_GET_JS_TEMPLATE = r"""
+(async (rawTarget) => {
+  const MAX_BODY = 8000;
+  const UNSAFE_PATH_RE =
+    /(?:^|\/)(?:logout|signout|sign-out|delete|remove|destroy|cancel|revoke|submit|pay|checkout|confirm|approve|reset|clear|purge|drop|kill|stop|restart|shutdown)(?:$|\/|[?#])/i;
+  let targetUrl;
+  try {
+    targetUrl = new URL(rawTarget, window.location.href);
+  } catch (err) {
+    return { error: "Invalid URL: " + String(err && err.message ? err.message : err) };
+  }
+  if (targetUrl.protocol !== "http:" && targetUrl.protocol !== "https:") {
+    return { error: "Only http/https same-origin GET URLs are allowed." };
+  }
+  if (targetUrl.username || targetUrl.password) {
+    return { error: "Credentials in URL are forbidden." };
+  }
+  if (targetUrl.origin !== window.location.origin) {
+    return {
+      error:
+        "Refused cross-origin GET (" + targetUrl.origin + " != " + window.location.origin + ").",
+    };
+  }
+  let decodedPath = targetUrl.pathname;
+  try {
+    decodedPath = decodeURIComponent(targetUrl.pathname);
+  } catch (_e) {}
+  if (UNSAFE_PATH_RE.test(targetUrl.pathname) || UNSAFE_PATH_RE.test(decodedPath)) {
+    return { error: "Refused potentially mutating GET path: " + targetUrl.pathname };
+  }
+  try {
+    const resp = await fetch(targetUrl.href, {
+      method: "GET",
+      credentials: "same-origin",
+      redirect: "manual",
+      signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout
+        ? AbortSignal.timeout(3000)
+        : undefined,
+    });
+    const contentType = resp.headers ? String(resp.headers.get("content-type") || "") : "";
+    if (resp.type === "opaqueredirect" || (resp.status >= 300 && resp.status < 400)) {
+      const loc = resp.headers ? String(resp.headers.get("location") || "") : "";
+      return {
+        status: resp.status,
+        contentType,
+        redirected: true,
+        location: loc.slice(0, 240),
+        body: "",
+        truncated: false,
+      };
+    }
+    const text = await resp.text();
+    const truncated = text.length > MAX_BODY;
+    return {
+      status: resp.status,
+      contentType,
+      redirected: false,
+      body: truncated ? text.slice(0, MAX_BODY) : text,
+      truncated,
+    };
+  } catch (err) {
+    const msg = String(err && err.message ? err.message : err);
+    return { error: "same_origin_get fetch failed: " + msg };
+  }
+})(__URL_JSON__)
+"""
+
+
+def _origin_tuple(url: str) -> tuple[str, str, int] | None:
+    """Return canonical ``(scheme, hostname, port)`` for an http(s) URL, or ``None``."""
+    try:
+        parsed = urlparse(url.strip())
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        return None
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return (scheme, host, port)
+
+
+def validate_css_selector(raw: str | None) -> tuple[str | None, str | None]:
+    """Validate optional read-only ``css_selector``; return ``(cleaned, error)``."""
+    if raw is None:
+        return None, None
+    if not isinstance(raw, str):
+        return None, "css_selector must be a string."
+    cleaned = raw.strip()
+    if not cleaned:
+        return None, None
+    if len(cleaned) > MAX_CSS_SELECTOR_CHARS:
+        return None, f"css_selector exceeds {MAX_CSS_SELECTOR_CHARS} character limit."
+    if any(ch in cleaned for ch in ("\n", "\r", "\x00")):
+        return None, "css_selector must not contain control characters."
+    return cleaned, None
+
+
+def validate_same_origin_get_url(
+    raw: str | None,
+    *,
+    page_url: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Host-side validation for strictly read-only ``same_origin_get`` targets.
+
+    Allows ONLY relative ``/...`` paths (rejecting ``//...``) OR absolute
+    ``http(s)`` URLs matching ``page_url``'s exact origin, and rejects
+    credentials-in-URL, non-http(s) schemes, and mutating path segments in
+    :data:`_UNSAFE_GET_PATH_RE`.
+    """
+    if raw is None:
+        return None, None
+    if not isinstance(raw, str):
+        return None, "same_origin_get must be a string."
+    cleaned = raw.strip()
+    if not cleaned:
+        return None, None
+    if len(cleaned) > MAX_SAME_ORIGIN_GET_URL_CHARS:
+        return None, f"same_origin_get exceeds {MAX_SAME_ORIGIN_GET_URL_CHARS} character limit."
+    if any(ch in cleaned for ch in ("\n", "\r", "\x00", "\t")):
+        return None, "same_origin_get must not contain control characters."
+    if cleaned.startswith("//"):
+        return None, "Refused protocol-relative URL in same_origin_get."
+    if cleaned.startswith("/"):
+        try:
+            parsed_rel = urlparse(cleaned)
+        except ValueError:
+            return None, "Malformed relative path in same_origin_get."
+        if parsed_rel.scheme or parsed_rel.netloc:
+            return None, "Refused non-relative URL in same_origin_get."
+        path_to_check = parsed_rel.path or cleaned
+    else:
+        try:
+            parsed = urlparse(cleaned)
+        except ValueError:
+            return None, "Malformed URL in same_origin_get."
+        scheme = parsed.scheme.lower()
+        if scheme not in ("http", "https"):
+            bad_scheme = scheme or "(relative without leading /)"
+            return (
+                None,
+                f"Refused non-http(s) scheme {bad_scheme!r} in same_origin_get.",
+            )
+        if parsed.username is not None or parsed.password is not None:
+            return None, "Refused credentials in same_origin_get URL."
+        target_origin = _origin_tuple(cleaned)
+        if target_origin is None:
+            return None, "Invalid host/port in same_origin_get URL."
+        if page_url:
+            page_origin = _origin_tuple(page_url)
+            if page_origin is None or target_origin != page_origin:
+                return (
+                    None,
+                    "Refused cross-origin URL in same_origin_get (must match active tab origin).",
+                )
+        path_to_check = parsed.path or "/"
+
+    decoded_path = unquote(path_to_check)
+    if _UNSAFE_GET_PATH_RE.search(path_to_check) or _UNSAFE_GET_PATH_RE.search(decoded_path):
+        return (
+            None,
+            f"Refused potentially state-mutating path in same_origin_get: {path_to_check!r}.",
+        )
+    return cleaned, None
+
+
+def _build_readonly_dom_query_js(selector: str) -> str:
+    return _READ_ONLY_DOM_QUERY_JS_TEMPLATE.replace(
+        "__SELECTOR_JSON__", json.dumps(selector, ensure_ascii=True)
+    )
+
+
+def _build_readonly_same_origin_get_js(url: str) -> str:
+    return _READ_ONLY_SAME_ORIGIN_GET_JS_TEMPLATE.replace(
+        "__URL_JSON__", json.dumps(url, ensure_ascii=True)
+    )
+
+
+def _scrub_same_origin_body(text: str, *, secrets: Sequence[str] = ()) -> str:
+    capped = text[:MAX_SAME_ORIGIN_GET_BODY_CHARS]
+    scrubbed = scrub_secrets(capped, secrets)
+    scrubbed = _INLINE_AUTH_TOKEN_RE.sub(r"\1[REDACTED]", scrubbed)
+    scrubbed = _INLINE_BEARER_RE.sub(r"\1[REDACTED]", scrubbed)
+    return scrubbed
+
+
+def _format_css_selector_result(
+    selector: str,
+    raw_result: Mapping[str, Any],
+    *,
+    secrets: Sequence[str] = (),
+) -> tuple[str, dict[str, Any]]:
+    safe_sel = scrub_secrets(selector, secrets)
+    if raw_result.get("error"):
+        err_str = scrub_secrets(str(raw_result["error"]), secrets)
+        return (
+            f"CSS selector query ({safe_sel!r}) error: {err_str}",
+            {"selector": safe_sel, "error": err_str, "total": 0, "matches": []},
+        )
+    raw_matches = raw_result.get("matches")
+    matches_list = raw_matches if isinstance(raw_matches, list) else []
+    total = int(raw_result.get("total", len(matches_list)) or 0)
+    cleaned_matches: list[dict[str, Any]] = []
+    lines = [
+        f"CSS selector matches for {safe_sel!r} "
+        f"({len(matches_list)}/{total} shown, max {MAX_CSS_SELECTOR_MATCHES}):"
+    ]
+    for idx, row in enumerate(matches_list[:MAX_CSS_SELECTOR_MATCHES], start=1):
+        if not isinstance(row, Mapping):
+            continue
+        tag = str(row.get("tag") or "")
+        el_id = scrub_secrets(str(row.get("id") or ""), secrets)
+        cls = scrub_secrets(str(row.get("className") or ""), secrets)
+        txt = scrub_secrets(str(row.get("text") or ""), secrets)[:300]
+        val = scrub_secrets(str(row.get("value") or ""), secrets)[:240]
+        href = scrub_url(str(row.get("href") or ""), secrets)[:240] if row.get("href") else ""
+        aria = scrub_secrets(str(row.get("ariaLabel") or ""), secrets)[:160]
+        visible = bool(row.get("visible", True))
+        item = {
+            "tag": tag,
+            "id": el_id,
+            "className": cls,
+            "text": txt,
+            "value": val,
+            "href": href,
+            "ariaLabel": aria,
+            "visible": visible,
+        }
+        cleaned_matches.append(item)
+        ident = tag
+        if el_id:
+            ident += f"#{el_id}"
+        if cls:
+            ident += "." + ".".join(cls.split()[:3])
+        bits: list[str] = []
+        if not visible:
+            bits.append("hidden")
+        if txt:
+            bits.append(f"text={txt!r}")
+        if val:
+            bits.append(f"value={val!r}")
+        if href:
+            bits.append(f"href={href!r}")
+        if aria:
+            bits.append(f"aria={aria!r}")
+        lines.append(f"- [{idx}] <{ident}> " + (", ".join(bits) if bits else "(empty)"))
+    if not cleaned_matches:
+        lines.append("- (no matching elements)")
+    return (
+        "\n".join(lines),
+        {"selector": safe_sel, "total": total, "matches": cleaned_matches},
+    )
+
+
+def _format_same_origin_get_result(
+    url: str,
+    raw_result: Mapping[str, Any],
+    *,
+    secrets: Sequence[str] = (),
+) -> tuple[str, dict[str, Any]]:
+    safe_url = scrub_url(url, secrets) if "://" in url else scrub_secrets(url, secrets)
+    if raw_result.get("error"):
+        err_str = scrub_secrets(str(raw_result["error"]), secrets)
+        return (
+            f"Same-origin GET ({safe_url}) error: {err_str}",
+            {"url": safe_url, "error": err_str},
+        )
+    status = raw_result.get("status")
+    ctype = scrub_secrets(str(raw_result.get("contentType") or ""), secrets)[:120]
+    redirected = bool(raw_result.get("redirected"))
+    if redirected:
+        loc = scrub_url(str(raw_result.get("location") or ""), secrets)
+        return (
+            f"Same-origin GET ({safe_url}): HTTP {status} redirect not followed (location={loc!r})",
+            {
+                "url": safe_url,
+                "status": status,
+                "content_type": ctype,
+                "redirected": True,
+                "location": loc,
+                "body": "",
+            },
+        )
+    raw_body = str(raw_result.get("body") or "")
+    truncated = bool(raw_result.get("truncated")) or len(raw_body) > MAX_SAME_ORIGIN_GET_BODY_CHARS
+    safe_body = _scrub_same_origin_body(raw_body, secrets=secrets)
+    trunc_note = " [truncated to 8000 chars]" if truncated else ""
+    header = f"Same-origin GET ({safe_url}) -> HTTP {status} ({ctype or 'unknown'}){trunc_note}:"
+    return (
+        f"{header}\n{safe_body}" if safe_body else f"{header} (empty body)",
+        {
+            "url": safe_url,
+            "status": status,
+            "content_type": ctype,
+            "redirected": False,
+            "truncated": truncated,
+            "body": safe_body,
+        },
+    )
 
 
 @dataclass(frozen=True)
@@ -1094,6 +1553,8 @@ async def _inspect_tab_via_cdp(
     secrets: Sequence[str] = (),
     capture_screenshot: bool = True,
     max_text_chars: int = MAX_BROWSER_TEXT_CHARS,
+    css_selector: str | None = None,
+    same_origin_get: str | None = None,
 ) -> BrowserInspectResult:
     """Connect to a loopback CDP WebSocket and capture read-only DOM + screenshot.
 
@@ -1131,6 +1592,8 @@ async def _inspect_tab_via_cdp(
     dom_captured = False
     raw_b64: str | None = None
     screenshot_note: str | None = None
+    css_query_raw: dict[str, Any] | None = None
+    same_origin_raw: dict[str, Any] | None = None
 
     try:
         open_remaining = overall_deadline - time.monotonic()
@@ -1172,6 +1635,69 @@ async def _inspect_tab_via_cdp(
                 if isinstance(inner, dict) and isinstance(inner.get("value"), dict):
                     snapshot = inner["value"]
             dom_captured = True
+
+            # Optional Step 1b: fixed read-only CSS selector query.
+            if css_selector:
+                q_remaining = overall_deadline - time.monotonic()
+                if q_remaining > 0.1:
+                    try:
+                        q_resp = await asyncio.wait_for(
+                            _cdp_request(
+                                ws,
+                                3,
+                                "Runtime.evaluate",
+                                {
+                                    "expression": _build_readonly_dom_query_js(css_selector),
+                                    "returnByValue": True,
+                                    "awaitPromise": False,
+                                },
+                            ),
+                            timeout=min(effective_dom_timeout, q_remaining),
+                        )
+                        q_obj = q_resp.get("result")
+                        if isinstance(q_obj, dict):
+                            q_inner = q_obj.get("result")
+                            if isinstance(q_inner, dict) and isinstance(q_inner.get("value"), dict):
+                                css_query_raw = q_inner["value"]
+                    except Exception as exc:  # noqa: BLE001
+                        css_query_raw = {"error": f"{type(exc).__name__}: {exc}"}
+
+            # Optional Step 1c: fixed read-only same-origin GET fetch.
+            if same_origin_get:
+                active_page_url = str(snapshot.get("url") or tab.url or "")
+                validated_get, get_err = validate_same_origin_get_url(
+                    same_origin_get, page_url=active_page_url or None
+                )
+                if get_err is not None or not validated_get:
+                    same_origin_raw = {"error": get_err or "Invalid same_origin_get URL."}
+                else:
+                    g_remaining = overall_deadline - time.monotonic()
+                    if g_remaining > 0.1:
+                        try:
+                            g_resp = await asyncio.wait_for(
+                                _cdp_request(
+                                    ws,
+                                    4,
+                                    "Runtime.evaluate",
+                                    {
+                                        "expression": _build_readonly_same_origin_get_js(
+                                            validated_get
+                                        ),
+                                        "returnByValue": True,
+                                        "awaitPromise": True,
+                                    },
+                                ),
+                                timeout=min(4.0, g_remaining),
+                            )
+                            g_obj = g_resp.get("result")
+                            if isinstance(g_obj, dict):
+                                g_inner = g_obj.get("result")
+                                if isinstance(g_inner, dict) and isinstance(
+                                    g_inner.get("value"), dict
+                                ):
+                                    same_origin_raw = g_inner["value"]
+                        except Exception as exc:  # noqa: BLE001
+                            same_origin_raw = {"error": f"{type(exc).__name__}: {exc}"}
 
             # Step 2 (Bounded screenshot): skipped in multi-tab batch mode
             # (``capture_screenshot=False``) so inactive background tabs never
@@ -1257,14 +1783,26 @@ async def _inspect_tab_via_cdp(
             )
 
     summary = _format_dom_snapshot(snapshot, tab=tab, secrets=secrets, max_chars=max_text_chars)
-    if screenshot_note and not images:
-        summary = f"{summary}\n\n{screenshot_note}"
     tab_payload = _scrub_snapshot_tab_payload(
         snapshot,
         tab=tab,
         secrets=secrets,
         max_body_chars=max_text_chars,
     )
+    if css_selector and css_query_raw is not None:
+        css_text, css_payload = _format_css_selector_result(
+            css_selector, css_query_raw, secrets=secrets
+        )
+        summary = f"{summary}\n\n{css_text}"
+        tab_payload["css_selector_result"] = css_payload
+    if same_origin_get and same_origin_raw is not None:
+        get_text, get_payload = _format_same_origin_get_result(
+            same_origin_get, same_origin_raw, secrets=secrets
+        )
+        summary = f"{summary}\n\n{get_text}"
+        tab_payload["same_origin_get_result"] = get_payload
+    if screenshot_note and not images:
+        summary = f"{summary}\n\n{screenshot_note}"
     return BrowserInspectResult(
         images=images,
         summary=summary,
@@ -1282,6 +1820,8 @@ async def inspect_local_browser(
     inspect_timeout_s: float = DEFAULT_CDP_INSPECT_TIMEOUT_S,
     dom_timeout_s: float = DEFAULT_CDP_DOM_TIMEOUT_S,
     screenshot_timeout_s: float = DEFAULT_CDP_SCREENSHOT_TIMEOUT_S,
+    css_selector: str | None = None,
+    same_origin_get: str | None = None,
 ) -> BrowserInspectResult:
     """Strictly read-only loopback CDP browser inspection.
 
@@ -1299,6 +1839,16 @@ async def inspect_local_browser(
             "'browser_inspect' must be 'list', 'all', a tab index (e.g. '0'), "
             "or a title/URL substring."
         )
+        return BrowserInspectResult(images=[], summary=msg, error=msg, not_dispatched=True)
+
+    clean_selector, sel_err = validate_css_selector(css_selector)
+    if sel_err is not None:
+        return BrowserInspectResult(images=[], summary=sel_err, error=sel_err, not_dispatched=True)
+    clean_get_url, get_err = validate_same_origin_get_url(same_origin_get)
+    if get_err is not None:
+        return BrowserInspectResult(images=[], summary=get_err, error=get_err, not_dispatched=True)
+    if (clean_selector or clean_get_url) and cleaned.lower() in ("list", "all"):
+        msg = "css_selector and same_origin_get require a specific tab index or title/URL target."
         return BrowserInspectResult(images=[], summary=msg, error=msg, not_dispatched=True)
 
     tabs, probed_ports, security_error = await asyncio.to_thread(
@@ -1441,12 +1991,25 @@ async def inspect_local_browser(
             not_dispatched=True,
         )
 
+    if clean_get_url and matched.url:
+        _validated, origin_err = validate_same_origin_get_url(clean_get_url, page_url=matched.url)
+        if origin_err is not None:
+            return BrowserInspectResult(
+                images=[],
+                summary=origin_err,
+                tabs=(matched,),
+                error=origin_err,
+                not_dispatched=True,
+            )
+
     return await _inspect_tab_via_cdp(
         matched,
         timeout_s=inspect_timeout_s,
         dom_timeout_s=dom_timeout_s,
         screenshot_timeout_s=screenshot_timeout_s,
         secrets=secrets,
+        css_selector=clean_selector,
+        same_origin_get=clean_get_url,
     )
 
 

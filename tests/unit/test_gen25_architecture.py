@@ -721,14 +721,14 @@ async def test_pillar2_cold_verifier_effort_medium_initial_images_transcripts_an
         assert outcome.h1.job_id is not None
         assert outcome.h1.transcript_dir is not None
 
-        # Verify child stream used effort="medium", disabled auto_effort,
-        # had initial image & browser_inspect!
+        # Verify child stream used effort="high" (Gen 27 matched parity),
+        # disabled auto_effort, had initial image & browser_inspect!
         assert len(stream.child_streams) >= 1
         first_child_stream = stream.child_streams[0]
         assert first_child_stream._use_auto_effort is False
         assert first_child_stream.requests
         first_req = first_child_stream.requests[0]
-        assert first_req.model.reasoning_effort == "medium"
+        assert first_req.model.reasoning_effort == "high"
         assert any(
             isinstance(blk, ImageContent) for msg in first_req.messages for blk in msg.content
         )
@@ -737,7 +737,7 @@ async def test_pillar2_cold_verifier_effort_medium_initial_images_transcripts_an
         assert "submit_verdict" in tool_names
         assert "browser_inspect" in tool_names
 
-        # Run scoped cold Round-2 delta recheck and verify transcript + effort="medium".
+        # Run scoped cold Round-2 delta recheck and verify transcript + effort="high".
         delta = await cv.run_cold_delta_recheck(
             parent_session=sess,
             verify_dir=outcome.h1_dir,
@@ -748,7 +748,7 @@ async def test_pillar2_cold_verifier_effort_medium_initial_images_transcripts_an
         assert delta.h1.job_id is not None
         assert delta.h1.transcript_dir is not None
         second_child_stream = stream.child_streams[1]
-        assert second_child_stream.requests[0].model.reasoning_effort == "medium"
+        assert second_child_stream.requests[0].model.reasoning_effort == "high"
         cv.cleanup_contract_dir(outcome.contract_dir)
     finally:
         await sess.dispose()
@@ -1040,10 +1040,10 @@ async def test_pillar4_read_batch_auto_tiling_and_show_image_full_frame_guard() 
 
 
 def test_pillar4_pruning_high_context_2nd_flush_and_mcp_negative_enum_hint() -> None:
-    assert pruning.STALE_TOOL_READ_IMAGES_TRIGGER == 24
-    assert pruning.STALE_TOOL_READ_IMAGES_KEEP == 6
-    assert pruning.STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_FRAMES == 150
-    assert pruning.STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_REQUEST_IMAGES == 165
+    assert pruning.STALE_TOOL_READ_IMAGES_TRIGGER == 12
+    assert pruning.STALE_TOOL_READ_IMAGES_KEEP == 4
+    assert pruning.STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_FRAMES == 110
+    assert pruning.STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_REQUEST_IMAGES == 125
 
     # Build a >=100k context with 55 stale frames (~55k freed tokens) and ~55k surviving rewrite
     # (>44k old ceiling, <=72k new high-context ceiling, breakeven ~10.0 <= 15.0).
@@ -1141,10 +1141,10 @@ def test_pillar4_pruning_high_context_2nd_flush_and_mcp_negative_enum_hint() -> 
     assert "DO NOT repeat 'left_click'" in hint
     assert "closest valid: 'click'" in hint
 
-    # Gen 26 sequential-probe constants relaxed to 6/1/20.
-    assert loop_mod.SEQUENTIAL_PROBE_BATCH_WARNING == 6
-    assert loop_mod.MAX_SEQUENTIAL_PROBE_NUDGES == 1
-    assert loop_mod.SEQUENTIAL_PROBE_COOLDOWN_STEPS == 20
+    # Gen 27 execution-only sequential batching constants: 4 / 2 / 12.
+    assert loop_mod.SEQUENTIAL_PROBE_BATCH_WARNING == 4
+    assert loop_mod.MAX_SEQUENTIAL_PROBE_NUDGES == 2
+    assert loop_mod.SEQUENTIAL_PROBE_COOLDOWN_STEPS == 12
     assert loop_mod.MAX_MCP_SCHEMA_ERROR_NUDGES == 2
 
 

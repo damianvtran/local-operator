@@ -95,6 +95,19 @@ DEFAULT_BASELINE_MAX_FINGERPRINTS = 16
 #: so noisy sibling folders (including large ``Downloads/`` directories) never
 #: starve primary deliverable directories or their nested subdirectories.
 _BASELINE_PRIORITY_ROOT_DIRS: tuple[str, ...] = ("Desktop", "Documents")
+#: Bounded user-document subdirectories passively walked when ``cwd == Path.home()``
+#: on a verified sole-session host (prevents scanning ``~/.cache``, ``~/Library``,
+#: ``~/workspace``, or ``~/scratch`` and blowing the 5,000-dentry baseline cap).
+HOME_PASSIVE_DISCOVERY_DIRS: tuple[str, ...] = (
+    "Desktop",
+    "Documents",
+    "Pictures",
+    "Videos",
+    "Downloads",
+)
+#: Maximum subdirectory depth beneath each :data:`HOME_PASSIVE_DISCOVERY_DIRS`
+#: root during home-scoped baseline and delta walks.
+HOME_PASSIVE_DISCOVERY_MAX_DEPTH: int = 5
 #: Secondary root-level directories walked by :func:`collect_workspace_inventory`
 #: after ``Desktop/**`` and ``Documents/**`` drain, before remaining root dirs.
 _INVENTORY_SECONDARY_ROOT_DIRS: tuple[str, ...] = ("Downloads",)
@@ -1403,6 +1416,38 @@ def cleanup_pre_mutation_backups(backup_dir: Path | str | None) -> None:
         pass
 
 
+def resolve_workspace_walk_roots(
+    cwd: Path,
+    *,
+    home_dir: Path | None = None,
+) -> tuple[tuple[Path, ...], bool]:
+    """Return ``(walk_roots, is_home_scoped)`` shared by baseline and delta walks.
+
+    When ``cwd`` resolves to the user's home directory, passive workspace scans
+    are strictly bounded to existing non-symlink user-deliverable folders under
+    :data:`HOME_PASSIVE_DISCOVERY_DIRS` so shared/runtime directories
+    (``~/workspace``, ``~/scratch``, ``~/.cache``, ``~/Library``) are never
+    walked and cannot cause baseline truncation.
+    """
+    resolved_cwd = Path(os.path.realpath(str(cwd.expanduser())))
+    resolved_home = Path(os.path.realpath(str((home_dir or Path.home()).expanduser())))
+    if resolved_cwd == resolved_home:
+        roots: list[Path] = []
+        for name in HOME_PASSIVE_DISCOVERY_DIRS:
+            candidate = resolved_home / name
+            try:
+                if is_link(candidate) or not candidate.is_dir():
+                    continue
+                real_candidate = Path(os.path.realpath(str(candidate)))
+                if not real_candidate.is_relative_to(resolved_home):
+                    continue
+                roots.append(real_candidate)
+            except OSError:
+                continue
+        return tuple(roots), True
+    return (resolved_cwd,), False
+
+
 @dataclass
 class _WorkspaceBfsState:
     scanned: int = 0
@@ -1416,6 +1461,8 @@ def _walk_workspace_files_bfs(
     deadline: float,
     dentry_limit: int,
     state: _WorkspaceBfsState,
+    max_depth: int | None = None,
+    skip_dot_dirs: bool = False,
 ) -> Iterator[os.DirEntry[str]]:
     """Yield candidate regular files in ONE shared deterministic order for baseline & delta.
 
@@ -1428,14 +1475,28 @@ def _walk_workspace_files_bfs(
     Order: root ``Desktop``/``Documents`` priority subtrees, then non-hidden user
     directories (BFS), then dot-directories last (skipping ``SKIP_DIR_NAMES``,
     symlinks, trash, runtime subpaths, XDG ``Templates``, and ephemeral/lock names).
+    When ``skip_dot_dirs=True``, both dotfiles and dotdirs are skipped; when
+    ``max_depth`` is set, regular files at ``depth`` are still yielded while
+    subdirectories deeper than ``max_depth`` are not enqueued.
     """
     root_paths: set[Path] = set(roots)
     root_set_str = {str(r) for r in roots}
     visited_dirs: set[str] = set(root_set_str)
-    priority_dirs: deque[Path] = deque()
-    user_dirs: deque[Path] = deque(roots)
-    dot_dirs: deque[Path] = deque()
     priority_rank = {name: idx for idx, name in enumerate(_BASELINE_PRIORITY_ROOT_DIRS)}
+    priority_dirs: deque[tuple[Path, int]] = deque()
+    user_dirs: deque[tuple[Path, int]] = deque()
+    dot_dirs: deque[tuple[Path, int]] = deque()
+    if len(roots) > 1:
+        # Home-scoped multi-root walk: keep Desktop/Documents subtrees in the
+        # priority queue so a large Downloads/ folder never starves them.
+        for r in roots:
+            if r.name in priority_rank:
+                priority_dirs.append((r, 0))
+            else:
+                user_dirs.append((r, 0))
+    else:
+        for r in roots:
+            user_dirs.append((r, 0))
 
     while priority_dirs or user_dirs or dot_dirs:
         if state.scanned >= dentry_limit or time.monotonic() >= deadline:
@@ -1443,12 +1504,12 @@ def _walk_workspace_files_bfs(
             return
         is_priority = False
         if priority_dirs:
-            current_dir = priority_dirs.popleft()
+            current_dir, depth = priority_dirs.popleft()
             is_priority = True
         elif user_dirs:
-            current_dir = user_dirs.popleft()
+            current_dir, depth = user_dirs.popleft()
         else:
-            current_dir = dot_dirs.popleft()
+            current_dir, depth = dot_dirs.popleft()
         is_root = current_dir in root_paths
         root_priority_children: list[tuple[int, Path]] = []
         root_other_children: list[tuple[str, Path]] = []
@@ -1462,10 +1523,14 @@ def _walk_workspace_files_bfs(
                     entry_name = entry.name
                     if entry_name in SKIP_DIR_NAMES:
                         continue
+                    if skip_dot_dirs and entry_name.startswith("."):
+                        continue
                     try:
                         if is_link(entry):
                             continue
                         if entry.is_dir(follow_symlinks=False):
+                            if max_depth is not None and depth >= max_depth:
+                                continue
                             if is_root and entry_name in _BASELINE_SKIP_ROOT_DIRS:
                                 continue
                             child_dir = Path(entry.path)
@@ -1478,9 +1543,10 @@ def _walk_workspace_files_bfs(
                             if dir_key in visited_dirs:
                                 continue
                             visited_dirs.add(dir_key)
+                            next_depth = depth + 1
                             if entry_name.startswith("."):
-                                dot_dirs.append(child_dir)
-                            elif is_root and entry_name in priority_rank:
+                                dot_dirs.append((child_dir, next_depth))
+                            elif is_root and len(roots) == 1 and entry_name in priority_rank:
                                 root_priority_children.append(
                                     (priority_rank[entry_name], child_dir)
                                 )
@@ -1488,11 +1554,11 @@ def _walk_workspace_files_bfs(
                                 # Keep nested subdirs of Desktop/Documents inside
                                 # the priority queue so noisy siblings (e.g. a
                                 # 600-file Downloads/) never starve them.
-                                priority_dirs.append(child_dir)
-                            elif is_root:
+                                priority_dirs.append((child_dir, next_depth))
+                            elif is_root and len(roots) == 1:
                                 root_other_children.append((entry_name.lower(), child_dir))
                             else:
-                                user_dirs.append(child_dir)
+                                user_dirs.append((child_dir, next_depth))
                         elif entry.is_file(follow_symlinks=False):
                             if _is_ephemeral_or_lock_filename(entry_name):
                                 continue
@@ -1502,11 +1568,12 @@ def _walk_workspace_files_bfs(
         except OSError:
             continue
 
-        if is_root:
+        if is_root and len(roots) == 1:
+            next_depth = depth + 1
             for _, child_dir in sorted(root_priority_children, key=lambda item: item[0]):
-                priority_dirs.append(child_dir)
+                priority_dirs.append((child_dir, next_depth))
             for _, child_dir in sorted(root_other_children, key=lambda item: item[0]):
-                user_dirs.append(child_dir)
+                user_dirs.append((child_dir, next_depth))
 
 
 def capture_pre_step_path_stats(
@@ -1601,16 +1668,24 @@ def capture_workspace_baseline(
             complete_out.append(False)
         return {}, {}
 
+    walk_roots, is_home_scoped = resolve_workspace_walk_roots(resolved_cwd)
+    if is_home_scoped and not walk_roots:
+        if complete_out is not None:
+            complete_out.append(True)
+        return {}, {}
+
     baseline_stats: dict[str, tuple[int, int]] = {}
     fp_candidates: list[tuple[str, Path]] = []
     state = _WorkspaceBfsState()
 
     for entry in _walk_workspace_files_bfs(
-        [resolved_cwd],
+        walk_roots,
         cwd=resolved_cwd,
         deadline=deadline,
         dentry_limit=entry_limit,
         state=state,
+        max_depth=HOME_PASSIVE_DISCOVERY_MAX_DEPTH if is_home_scoped else None,
+        skip_dot_dirs=is_home_scoped,
     ):
         entry_name = entry.name
         try:
@@ -3734,15 +3809,144 @@ def _extract_quoted_paths_from_code(
     return results
 
 
+_SHELL_STATIC_VAR_ASSIGN_RE = re.compile(
+    r"""(?:^|[\n;&|]|\bexport\s+)[ \t]*"""
+    r"""([A-Za-z_][A-Za-z0-9_]*)=(?:"([^"\n\r]*)"|'([^'\n\r]*)'|([^\s;&|"'<>]+))"""
+)
+_SHELL_VAR_REF_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
+_PROMPT_URL_STRIP_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s\"'<>)\]]+")
+_PROMPT_QUOTED_PATH_RE = re.compile(
+    r"""[`"']([^`"'<>|\n\r]{0,220}/[^`"'<>|\n\r]{1,120}\.[A-Za-z0-9]{1,8})[`"']"""
+)
+_PROMPT_UNQUOTED_PATH_RE = re.compile(
+    r"""(?<![A-Za-z0-9_@/:])"""
+    r"""((?:\$\{HOME\}|\$HOME|~)?/[A-Za-z0-9._/+-]{1,240}\.[A-Za-z0-9]{1,8}"""
+    r"""|(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]+\.[A-Za-z0-9]{1,8})"""
+    r"""(?![A-Za-z0-9_/])"""
+)
+
+
+def _extract_simple_shell_vars(command: str, *, home_str: str | None = None) -> dict[str, str]:
+    """Statically extract up to 16 scalar shell variable assignments (zero shell eval).
+
+    Rejects command substitutions (``$(...)``), backticks, newlines, and overly
+    long values so dynamic shell constructs never produce synthetic paths.
+    """
+    if not command or "=" not in command:
+        return {}
+    resolved_home = home_str if home_str is not None else str(Path.home())
+    found: dict[str, str] = {}
+    for match in _SHELL_STATIC_VAR_ASSIGN_RE.finditer(command):
+        if len(found) >= 16:
+            break
+        var_name = match.group(1)
+        dq_val, sq_val, bare_val = match.group(2), match.group(3), match.group(4)
+        is_single_quoted = sq_val is not None
+        raw_val = sq_val if is_single_quoted else (dq_val if dq_val is not None else bare_val)
+        if raw_val is None or len(raw_val) > 512:
+            continue
+        if "$(" in raw_val or "`" in raw_val or "\n" in raw_val or "\r" in raw_val:
+            continue
+        # Resolve only $HOME / ${HOME} inside double-quoted or unquoted values
+        # (non-recursive single pass) so ``OUT="$HOME/Desktop/out.pdf"`` works.
+        if not is_single_quoted and ("$HOME" in raw_val or "${HOME}" in raw_val):
+            raw_val = raw_val.replace("${HOME}", resolved_home).replace("$HOME", resolved_home)
+        found[var_name] = raw_val
+    return found
+
+
+def _expand_static_shell_path(
+    raw: str,
+    shell_vars: Mapping[str, str],
+    *,
+    home_str: str,
+) -> str:
+    """Single-pass static expansion of ``$HOME``, ``${HOME}``, and known scalar vars.
+
+    Leaves unknown ``$VAR`` references untouched so :func:`_clean_path_candidate`
+    continues to reject unexpanded shell variables.
+    """
+    if not raw or "$" not in raw:
+        return raw
+
+    def _replace(match: re.Match[str]) -> str:
+        name = match.group(1) or match.group(2) or ""
+        if name == "HOME":
+            return shell_vars.get("HOME", home_str)
+        if name in shell_vars:
+            return shell_vars[name]
+        return match.group(0)
+
+    return _SHELL_VAR_REF_RE.sub(_replace, raw)
+
+
+def extract_prompt_mentioned_paths(
+    request_text: str,
+    *,
+    cwd: Path | str | None = None,
+    limit: int = 16,
+) -> tuple[str, ...]:
+    """Extract explicit trackable file paths mentioned in a user request.
+
+    Supports absolute paths (``/abs/path.ext``), ``~/...``, ``$HOME/...``,
+    ``${HOME}/...``, relative directory paths (``Desktop/deck.pptx``,
+    ``Documents/budget.xlsx``), and bare trackable filenames, while stripping
+    URLs and skipping sensitive paths or excluded directory segments.
+    """
+    if not request_text or limit <= 0:
+        return ()
+    cwd_path = Path(cwd).expanduser() if cwd is not None else None
+    home_str = str(Path.home())
+    # Strip URLs first so URL path segments (e.g. https://example.com/a/b.pdf)
+    # never impersonate local filesystem paths.
+    scrubbed_text = _PROMPT_URL_STRIP_RE.sub(" ", request_text)
+
+    extracted: list[str] = []
+    seen_norm: set[str] = set()
+
+    def _consider(raw_cand: str) -> None:
+        if len(extracted) >= limit:
+            return
+        expanded = _expand_static_shell_path(raw_cand.strip(), {}, home_str=home_str)
+        cleaned = _clean_path_candidate(expanded)
+        if cleaned is None or _is_sensitive_candidate(cleaned, cwd_path):
+            return
+        norm = _normalize_path_str(cleaned, cwd_path)
+        if (
+            not norm
+            or norm in seen_norm
+            or _has_skipped_path_segment(norm)
+            or _is_sensitive_candidate(norm, cwd_path)
+        ):
+            return
+        seen_norm.add(norm)
+        extracted.append(cleaned)
+
+    for match in _PROMPT_QUOTED_PATH_RE.finditer(scrubbed_text):
+        _consider(match.group(1))
+        if len(extracted) >= limit:
+            return tuple(extracted)
+    for match in _PROMPT_UNQUOTED_PATH_RE.finditer(scrubbed_text):
+        _consider(match.group(1))
+        if len(extracted) >= limit:
+            break
+    return tuple(extracted)
+
+
 def _extract_bash_path_candidates(
     command: str, *, limit: int = _MAX_EXTRACTED_PATHS_PER_CALL
 ) -> list[tuple[str, bool]]:
     """Extract up to ``limit`` ``(raw_path, is_write_target)`` pairs from a shell command."""
     candidates: list[tuple[str, bool]] = []
     seen_index: dict[str, int] = {}
+    home_str = str(Path.home())
+    shell_vars = _extract_simple_shell_vars(command, home_str=home_str)
+
+    def _expand(raw: str) -> str:
+        return _expand_static_shell_path(raw, shell_vars, home_str=home_str)
 
     def _add(raw: str, is_write: bool) -> None:
-        cleaned = _clean_path_candidate(raw)
+        cleaned = _clean_path_candidate(_expand(raw))
         if cleaned is None:
             return
         if cleaned in seen_index:
@@ -3782,9 +3986,11 @@ def _extract_bash_path_candidates(
             cmd_idx = i
             break
 
-        # Collect non-flag positional indices for cp/mv/tee/ffmpeg output heuristics.
+        # Collect non-flag positional indices for cp/mv/tee/ffmpeg/soffice output heuristics.
         positionals: list[int] = []
         has_target_dir_flag = False
+        soffice_convert_fmt = ""
+        soffice_outdir = ""
         idx = cmd_idx + 1 if cmd_idx >= 0 else 0
         seg_len = len(segment)
         skip_next = False
@@ -3818,6 +4024,29 @@ def _extract_bash_path_candidates(
                 continue
 
             val = tok.value
+            if cmd_bin in {"soffice", "libreoffice"}:
+                if val in {"--convert-to", "-convert-to"}:
+                    if idx + 1 < seg_len and not segment[idx + 1].is_op:
+                        soffice_convert_fmt = _expand(segment[idx + 1].value).strip()
+                        idx += 2
+                        continue
+                    idx += 1
+                    continue
+                if val.startswith(("--convert-to=", "-convert-to=")):
+                    soffice_convert_fmt = _expand(val.split("=", 1)[1]).strip()
+                    idx += 1
+                    continue
+                if val in {"--outdir", "-outdir"}:
+                    if idx + 1 < seg_len and not segment[idx + 1].is_op:
+                        soffice_outdir = _expand(segment[idx + 1].value).strip()
+                        idx += 2
+                        continue
+                    idx += 1
+                    continue
+                if val.startswith(("--outdir=", "-outdir=")):
+                    soffice_outdir = _expand(val.split("=", 1)[1]).strip()
+                    idx += 1
+                    continue
             if val in _SHELL_OUTPUT_FLAGS:
                 is_readonly_dash_o = (val == "-o" and cmd_bin in _NON_OUTPUT_DASH_O_BINS) or (
                     cmd_bin in _READ_ONLY_SHELL_BINS
@@ -3872,6 +4101,23 @@ def _extract_bash_path_candidates(
                 ):
                     _add(qpath, False)
             idx += 1
+
+        # Synthesize LibreOffice CLI converted output path(s) as explicit write targets.
+        if (
+            cmd_bin in {"soffice", "libreoffice"}
+            and soffice_convert_fmt
+            and soffice_outdir
+            and not soffice_outdir.startswith("$")
+        ):
+            out_ext = soffice_convert_fmt.split(":", 1)[0].strip().lstrip(".").lower()
+            if out_ext and out_ext.isalnum():
+                for tok_i in positionals:
+                    if len(candidates) >= limit:
+                        break
+                    src_expanded = _expand(segment[tok_i].value).strip().strip("\"'")
+                    stem = Path(src_expanded).stem if src_expanded else ""
+                    if stem:
+                        _add(os.path.join(soffice_outdir, f"{stem}.{out_ext}"), True)
 
         # Classify positional tokens by command semantics.
         for pos_rank, tok_i in enumerate(positionals):
@@ -4826,6 +5072,89 @@ class ExecutionArtifactLedger:
                 advanced = True
         return advanced
 
+    def _record_prompt_path_mutations(
+        self,
+        prompt_paths: Sequence[str],
+        pre_step_stats: Mapping[str, tuple[int, int] | None] | None,
+    ) -> bool:
+        """Attribute prompt-mentioned deliverables whose stat changed during this tool call.
+
+        Requires a pre-step measurement captured immediately before ``tool.execute``
+        (after any approval wait) so peer writes that occurred earlier never match.
+        Returns True if any non-temp/non-scratchpad prompt path changed.
+        """
+        if not prompt_paths or pre_step_stats is None:
+            return False
+        upper_mtime_ns = time.time_ns() + _UPPER_MTIME_SLACK_NS
+        current_euid: int | None = None
+        if hasattr(os, "geteuid"):
+            current_euid = os.geteuid()
+        any_changed = False
+        for raw_path in prompt_paths:
+            if not isinstance(raw_path, str):
+                continue
+            cleaned = _clean_path_candidate(raw_path)
+            if (
+                cleaned is None
+                or _is_sensitive_candidate(cleaned, self._cwd)
+                or _is_temp_or_scratchpad_path(
+                    cleaned, cwd=self._cwd, scratchpad_dir=self._scratchpad_dir
+                )
+            ):
+                continue
+            normalized = _normalize_path_str(cleaned, self._cwd)
+            if (
+                not normalized
+                or _has_skipped_path_segment(normalized)
+                or _is_sensitive_candidate(normalized, self._cwd)
+                or _is_temp_or_scratchpad_path(
+                    normalized, cwd=self._cwd, scratchpad_dir=self._scratchpad_dir
+                )
+            ):
+                continue
+            scrubbed_norm = (
+                scrub_secrets(normalized, self._secrets).strip() if self._secrets else normalized
+            )
+            try:
+                expanded = Path(cleaned).expanduser()
+                disk_path = (
+                    expanded
+                    if expanded.is_absolute()
+                    else ((self._cwd / expanded) if self._cwd is not None else expanded)
+                )
+                disk_str = str(disk_path)
+                st = disk_path.stat()
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            if current_euid is not None and current_euid != 0 and st.st_uid != current_euid:
+                continue
+            if self._turn_start_ns and not (
+                self._turn_start_ns <= st.st_mtime_ns <= upper_mtime_ns
+            ):
+                continue
+            has_pre_entry = False
+            pre_entry: tuple[int, int] | None = None
+            for key in (normalized, scrubbed_norm, cleaned, disk_str):
+                if key and key in pre_step_stats:
+                    has_pre_entry = True
+                    pre_entry = pre_step_stats[key]
+                    break
+            if not has_pre_entry:
+                continue
+            if pre_entry is not None and (st.st_mtime_ns, st.st_size) == pre_entry:
+                continue
+            self._add_mutated_file(
+                cleaned,
+                explicit=True,
+                step_seq=self._step_seq,
+                direct_write_seq=None,
+                mtime_ns=st.st_mtime_ns,
+            )
+            any_changed = True
+        return any_changed
+
     def record_tool_execution(
         self,
         tool_name: str,
@@ -4836,6 +5165,7 @@ class ExecutionArtifactLedger:
         details: Mapping[str, Any] | None = None,
         has_image_content: bool = False,
         pre_step_stats: Mapping[str, tuple[int, int] | None] | None = None,
+        prompt_paths: Sequence[str] = (),
     ) -> None:
         """Record one completed tool execution into the ledger."""
         name = (tool_name or "").strip().lower()
@@ -4948,6 +5278,9 @@ class ExecutionArtifactLedger:
                     is_mutating_call=is_mutating_cmd,
                     pre_step_stats=pre_step_stats,
                 )
+            if is_mutating_cmd and not command_failed and prompt_paths:
+                if self._record_prompt_path_mutations(prompt_paths, pre_step_stats):
+                    step_mutated_deliverable = True
             if is_verification_cmd and self._check_tracked_deliverable_mtimes_advanced(
                 pre_step_mtimes
             ):
@@ -5077,6 +5410,8 @@ class ExecutionArtifactLedger:
                         pre_step_stats=pre_step_stats,
                     )
             if is_mutating_eval:
+                if not is_error and prompt_paths:
+                    self._record_prompt_path_mutations(prompt_paths, pre_step_stats)
                 self._file_mutation_count += 1
                 self._indirect_mutation_count += 1
                 self._last_indirect_mutation_seq = self._step_seq
@@ -5133,6 +5468,8 @@ class ExecutionArtifactLedger:
             ):
                 self._note_post_mutation_read_check(is_error)
                 return
+            if not is_error and prompt_paths:
+                self._record_prompt_path_mutations(prompt_paths, pre_step_stats)
             self._gui_mutation_count += 1
             self._last_indirect_mutation_seq = self._step_seq
             return
@@ -5215,9 +5552,10 @@ class ExecutionArtifactLedger:
         discovered: list[str] = []
 
         # Deduplicate scan roots so overlapping extra_roots are not walked twice.
+        walk_roots, is_home_scoped = resolve_workspace_walk_roots(cwd_path)
         roots: list[Path] = []
         seen_real: set[str] = set()
-        for raw_root in (cwd_path, *(Path(r).expanduser() for r in extra_roots)):
+        for raw_root in (*walk_roots, *(Path(r).expanduser() for r in extra_roots)):
             try:
                 if not raw_root.is_dir():
                     continue
@@ -5236,6 +5574,8 @@ class ExecutionArtifactLedger:
             deadline=deadline,
             dentry_limit=dentry_limit,
             state=state,
+            max_depth=HOME_PASSIVE_DISCOVERY_MAX_DEPTH if is_home_scoped else None,
+            skip_dot_dirs=is_home_scoped,
         ):
             try:
                 st = entry.stat(follow_symlinks=False)

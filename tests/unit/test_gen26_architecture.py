@@ -195,12 +195,16 @@ def test_gen26_pillar1_todo_restored_and_kickoff_prompt_invariants(tmp_path: Pat
         assert "valid types ONLY: click (NOT left_click)" in prompt
         assert "0<=x<W, 0<=y<H" in prompt
         assert "read-only 1:1 native-pixel zoom of a screen region" in prompt
-        assert "patch with `edit` hunks" in prompt
-        assert "reserve `write`/`edit` for deliverables" not in prompt
+        assert "define reusable helpers once in the persistent `eval` kernel" in prompt
+        assert "reserve `write`/`edit` for real workspace deliverables" in prompt
         assert "Inspect visual outputs via `read` (`visual=true`) or `eval` `show_image`" in prompt
         assert "for 5+ pages/slides" in prompt
         assert "Pre-finish audit" in prompt
         assert "re-syncing/re-pushing any externally published artifact" in prompt
+        if cv_mode == "off":
+            assert "verify every explicit requirement directly" in prompt
+        else:
+            assert "run ONE consolidated check" in prompt
         assert "Runtime env:" not in prompt
 
         stripped = _strip_runtime_kickoff_preamble(prompt)
@@ -211,9 +215,9 @@ def test_gen26_pillar1_todo_restored_and_kickoff_prompt_invariants(tmp_path: Pat
 
 @pytest.mark.asyncio
 async def test_gen26_pillar1_rollback_oversteering_and_50pct_wall_removed(tmp_path: Path) -> None:
-    assert loop_mod.SEQUENTIAL_PROBE_BATCH_WARNING == 6
-    assert loop_mod.MAX_SEQUENTIAL_PROBE_NUDGES == 1
-    assert loop_mod.SEQUENTIAL_PROBE_COOLDOWN_STEPS == 20
+    assert loop_mod.SEQUENTIAL_PROBE_BATCH_WARNING == 4
+    assert loop_mod.MAX_SEQUENTIAL_PROBE_NUDGES == 2
+    assert loop_mod.SEQUENTIAL_PROBE_COOLDOWN_STEPS == 12
     assert loop_mod.AUTONOMOUS_GUI_EARLY_CHECKPOINT_STEP == 40
     assert loop_mod.AUTONOMOUS_GUI_EARLY_MIN_STEPS == 32
     assert loop_mod.AUTONOMOUS_GUI_STREAK_NUDGE_STEPS == 35
@@ -223,18 +227,31 @@ async def test_gen26_pillar1_rollback_oversteering_and_50pct_wall_removed(tmp_pa
     assert builtin.BASH_5M_TTL_SOFT_DETACH_SECONDS == 260.0
     assert DUPLICATE_READ_TEXT_MAX_AGE_ASSISTANT_TURNS == 6
 
-    # _is_simple_single_probe_call strictly excludes eval and bash/shell.
-    assert loop_mod._is_simple_single_probe_call(ToolCall(id="1", name="read", arguments={}))
-    assert loop_mod._is_simple_single_probe_call(ToolCall(id="2", name="glob", arguments={}))
-    assert loop_mod._is_simple_single_probe_call(ToolCall(id="3", name="grep", arguments={}))
+    # Gen 27: _is_simple_single_probe_call tracks execution tools (eval/bash/write/edit)
+    # and strictly excludes read/glob/grep/todo/mcp__*.
+    assert not loop_mod._is_simple_single_probe_call(ToolCall(id="1", name="read", arguments={}))
+    assert not loop_mod._is_simple_single_probe_call(ToolCall(id="2", name="glob", arguments={}))
+    assert not loop_mod._is_simple_single_probe_call(ToolCall(id="3", name="grep", arguments={}))
+    assert not loop_mod._is_simple_single_probe_call(ToolCall(id="3b", name="todo", arguments={}))
     assert not loop_mod._is_simple_single_probe_call(
+        ToolCall(id="3c", name="mcp__desktop_actions", arguments={})
+    )
+    assert loop_mod._is_simple_single_probe_call(
         ToolCall(id="4", name="eval", arguments={"code": "1+1"})
     )
-    assert not loop_mod._is_simple_single_probe_call(
+    assert loop_mod._is_simple_single_probe_call(
         ToolCall(id="5", name="bash", arguments={"command": "ls -la"})
     )
-    assert "eval" not in loop_mod.SEQUENTIAL_PROBE_BATCH_NUDGE_PROMPT
-    assert "&&" not in loop_mod.SEQUENTIAL_PROBE_BATCH_NUDGE_PROMPT
+    assert loop_mod._is_simple_single_probe_call(
+        ToolCall(id="6", name="write", arguments={"path": "x.py"})
+    )
+    assert loop_mod._is_simple_single_probe_call(
+        ToolCall(id="7", name="edit", arguments={"path": "x.py"})
+    )
+    assert (
+        "4+ consecutive single-tool execution turns" in loop_mod.SEQUENTIAL_PROBE_BATCH_NUDGE_PROMPT
+    )
+    assert "read/glob/grep" not in loop_mod.SEQUENTIAL_PROBE_BATCH_NUDGE_PROMPT
 
     # Neutral eval tool description.
     eval_desc = eval_tool.build_eval_tool().description
@@ -341,18 +358,21 @@ async def test_gen26_pillar1_rollback_oversteering_and_50pct_wall_removed(tmp_pa
 
 @pytest.mark.asyncio
 async def test_gen26_pillar1_vision_and_context_retention_recovery() -> None:
-    assert not hasattr(loop_mod.AgentLoop, "_maybe_tile_read_image_batch")
-    assert not hasattr(loop_mod.AgentLoop, "_compose_read_image_chunk")
+    assert hasattr(loop_mod.AgentLoop, "_maybe_tile_read_image_batch")
+    assert hasattr(loop_mod.AgentLoop, "_compose_read_image_chunk")
+    assert loop_mod.READ_BATCH_CONTACT_SHEET_MIN_COUNT == 4
+    assert loop_mod.READ_BATCH_CONTACT_SHEET_MAX_TILES == 4
+    assert loop_mod.READ_BATCH_CONTACT_SHEET_MAX_EDGE == 1568
     assert eval_tool.EVAL_IMAGE_DEFAULT_EDGE == 896
     assert eval_tool.EVAL_IMAGE_BATCH_DEFAULT_EDGE == 896
     assert eval_tool.EVAL_IMAGE_CONTACT_SHEET_MIN_COUNT == 5
     assert eval_tool.EVAL_IMAGE_CONTACT_SHEET_MAX_EDGE == 1568
     assert eval_worker._IMAGE_SHRINK_DEFAULT_EDGE == 896
-    assert pruning.STALE_TOOL_READ_IMAGES_TRIGGER == 24
-    assert pruning.STALE_TOOL_READ_IMAGES_KEEP == 6
-    assert pruning.SHOW_IMAGE_STREAM_KEEP == 4
-    assert pruning.STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_FRAMES == 150
-    assert pruning.STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_REQUEST_IMAGES == 165
+    assert pruning.STALE_TOOL_READ_IMAGES_TRIGGER == 12
+    assert pruning.STALE_TOOL_READ_IMAGES_KEEP == 4
+    assert pruning.SHOW_IMAGE_STREAM_KEEP == 3
+    assert pruning.STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_FRAMES == 110
+    assert pruning.STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_REQUEST_IMAGES == 125
 
     # 4 full-frame images via show_image stay individual at 896px!
     full_b64 = base64.b64encode(_make_png(1600, 900, (30, 120, 200))).decode("ascii")
@@ -476,13 +496,13 @@ def test_gen26_pillar1_nested_mcp_schema_lifting_and_first_error_hint() -> None:
 async def test_gen26_pillar2_unshackled_4turn_8k_and_browser_bonus_turns(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert cv.COLD_VERIFIER_MAX_REQUESTS == 8
+    assert cv.COLD_VERIFIER_MAX_REQUESTS == 9
     assert cv.COLD_VERIFIER_MAX_INSPECTION_TURNS == 4
     assert cv.MAX_BROWSER_INSPECT_BONUS_TURNS == 2
     assert cv.COLD_VERIFIER_WALL_TIMEOUT_S == 180.0
     assert cv.UNIFIED_RO_EVAL_OUTPUT_LIMIT_CHARS == 8 * 1024
-    assert cv.COLD_DELTA_RECHECK_MAX_REQUESTS == 4
-    assert cv.COLD_VERIFIER_TARGET_EFFORT == "medium"
+    assert cv.COLD_DELTA_RECHECK_MAX_REQUESTS == 5
+    assert cv.COLD_VERIFIER_TARGET_EFFORT == "high"
 
     # Simulate 2 clean browser_inspect turns + 4 eval turns + 1 submit_verdict = 7 requests <= 8:
     # clean browser_inspect bonus turns must NEVER steal eval inspection turns!
@@ -1806,7 +1826,7 @@ async def test_gen26_wave1_m3_browser_bonus_no_double_grant_and_preserves_verdic
             return _tool_turn(
                 "eval", {"code": "raise ImportError('missing dep')"}, call_id="ev-b-3"
             )
-        if turn_b <= 7:
+        if turn_b <= 8:
             return _tool_turn(
                 "eval", {"code": f"print('R{turn_b} PASS: ok')"}, call_id=f"ev-b-{turn_b}"
             )
@@ -1833,14 +1853,14 @@ async def test_gen26_wave1_m3_browser_bonus_no_double_grant_and_preserves_verdic
             needs_visual_audit=False,
         )
         assert out_b.merged_verdict == "PASS"
-        # max_extra_inspection = (8 - 2) - 4 = 2 -> effective=6 -> Turn 7 MUST be refused!
-        assert refused_turn_b == 7
+        # max_extra_inspection = (9 - 2) - 4 = 3 -> effective=7 -> Turn 8 MUST be refused!
+        assert refused_turn_b == 8
         assert out_b.h1.requests <= cv.COLD_VERIFIER_MAX_REQUESTS
         cv.cleanup_contract_dir(out_b.contract_dir)
     finally:
         await sess_b.dispose()
 
-    # Case C: run_cold_delta_recheck (max_requests=4, base=2, reserved=2) -> max_extra=0.
+    # Case C: run_cold_delta_recheck (max_requests=5, base=2, reserved=2) -> max_extra=1.
     turn_c = 0
     refused_turn_c: int | None = None
 
@@ -1862,7 +1882,7 @@ async def test_gen26_wave1_m3_browser_bonus_no_double_grant_and_preserves_verdic
             )
         if turn_c == 1:
             return _tool_turn("browser_inspect", {"target": "0"}, call_id="bi-c-1")
-        if turn_c <= 3:
+        if turn_c <= 4:
             return _tool_turn(
                 "eval", {"code": f"print('R{turn_c} PASS: ok')"}, call_id=f"ev-c-{turn_c}"
             )
@@ -1902,8 +1922,8 @@ async def test_gen26_wave1_m3_browser_bonus_no_double_grant_and_preserves_verdic
             open_browser_tabs=[{"index": "0", "title": "App", "url": "http://127.0.0.1:8080/"}],
         )
         assert out_c.merged_verdict == "PASS"
-        # base=2, max_extra=0 -> Turn 3 MUST be refused, preserving 2 verdict slots (Turns 3 & 4).
-        assert refused_turn_c == 3
+        # base=2, max_extra=1 -> effective=3 (after Turn 1 browser bonus) -> Turn 4 MUST be refused!
+        assert refused_turn_c == 4
     finally:
         await sess_c.dispose()
 

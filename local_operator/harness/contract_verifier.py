@@ -120,15 +120,15 @@ UNIFIED_WARM_RECHECK_WALL_TIMEOUT_S = 60.0
 #: single cold unified verifier instead of appending a warm fork.
 WARM_VERIFIER_CONTEXT_SATURATION_FRAC = 0.85
 
-#: Gen 26 Cold Adversarial Verifier budgets & defaults.
-COLD_VERIFIER_MAX_REQUESTS = 8
+#: Gen 27 Cold Adversarial Verifier budgets & defaults.
+COLD_VERIFIER_MAX_REQUESTS = 9
 COLD_VERIFIER_MAX_INSPECTION_TURNS = 4
 MAX_BROWSER_INSPECT_BONUS_TURNS = 2
 COLD_VERIFIER_WALL_TIMEOUT_S = 180.0
-COLD_DELTA_RECHECK_MAX_REQUESTS = 4
+COLD_DELTA_RECHECK_MAX_REQUESTS = 5
 COLD_DELTA_RECHECK_WALL_TIMEOUT_S = 60.0
 COLD_VERIFIER_SUMMARY_MAX_CHARS = 1_000
-COLD_VERIFIER_TARGET_EFFORT = "medium"
+COLD_VERIFIER_TARGET_EFFORT = "high"
 
 #: Visual Proportionality Gate patterns: downgrade microscopic pixel/codec noise
 #: unless a human-visible semantic/layout defect or large numeric diff is present.
@@ -377,7 +377,7 @@ WARM_VERIFIER_ALLOW_EFFORT_OVERRIDE: dict[str, bool] = {
 #: trigger FAIL unless ``ro-eval`` empirically printed a concrete feasible
 #: better alternative satisfying all hard constraints.
 _UNPROVED_OPTIMALITY_RE = re.compile(
-    r"\b(?:avoidable|suboptimal|optional|filler|"
+    r"\b(?:avoidable|suboptimal|filler|"
     r"better\s+(?:alternative|option|slot|seat|choice|route|time))\b",
     re.IGNORECASE,
 )
@@ -478,13 +478,45 @@ BROWSER_INSPECT_TOOL_NAME = "browser_inspect"
 CONTRACT_VERIFY_SCRIPT = "verify_contract.py"
 CONTRACT_DIR_PREFIX = "lop-verify-"
 
-#: Regex matching strict ``FAIL:`` lines emitted by ``verify_contract.py``.
-_FAIL_LINE_RE = re.compile(r"^\s*FAIL:\s*\S+.*$", re.MULTILINE)
-_PASS_LINE_RE = re.compile(r"^\s*PASS:\s*\S+.*$", re.MULTILINE)
+#: Regex matching strict ``FAIL:`` / ``R<k> FAIL:`` lines emitted by verifier cells.
+_FAIL_LINE_RE = re.compile(r"^\s*(?:R\d+\s+)?FAIL:\s*\S+.*$", re.MULTILINE)
+_PASS_LINE_RE = re.compile(r"^\s*(?:R\d+\s+)?PASS:\s*\S+.*$", re.MULTILINE)
 _WHITESPACE_RE = re.compile(r"\s+")
 _RECHECK_SCRIPT_ENV_ERROR_RE = re.compile(
     r"\b(?:ModuleNotFoundError|ImportError|SyntaxError|IndentationError|NameError)\b"
 )
+_MID_CELL_RECOVERY_ERROR_RE = re.compile(
+    r"\b(?:ModuleNotFoundError|ImportError|SyntaxError|IndentationError|NameError|"
+    r"PermissionError|CalledProcessError)\b"
+)
+_PROMOTABLE_PREFLIGHT_HARD_CODES: frozenset[str] = frozenset(
+    {
+        "OFFICE_NATIVE_LOAD_FAILED",
+        "NATIVE_CLI_VALIDATION_FAILED",
+        "XLSX_RECALC_FORMULA_ERRORS",
+        "XLSX_CHART_BROKEN_SERIES_REF",
+        "MEDIA_PROBE_FAILED",
+        "CAD_GEOMETRY_INVALID",
+    }
+)
+_PREFLIGHT_CODE_SIGNAL_KEYWORDS: Mapping[str, tuple[str, ...]] = {
+    "OFFICE_NATIVE_LOAD_FAILED": ("libreoffice", "soffice", "load", "corrupt", "failed converting"),
+    "NATIVE_CLI_VALIDATION_FAILED": ("cli", "native", "schema", "invalid", "parse", "project"),
+    "XLSX_RECALC_FORMULA_ERRORS": (
+        "#ref!",
+        "#div/0!",
+        "#value!",
+        "#name?",
+        "#n/a",
+        "#num!",
+        "#null!",
+        "recalc",
+        "formula error",
+    ),
+    "XLSX_CHART_BROKEN_SERIES_REF": ("chart", "series", "broken", "#ref!", "missing sheet"),
+    "MEDIA_PROBE_FAILED": ("ffprobe", "ffmpeg", "media", "corrupt", "stream", "codec"),
+    "CAD_GEOMETRY_INVALID": ("cad", "mesh", "geometry", "non-manifold", "degenerate", "empty"),
+}
 _EVIDENCE_PATH_RE = re.compile(
     r"(?<![A-Za-z0-9_./-])[A-Za-z0-9_./-]+\.[A-Za-z][A-Za-z0-9]{0,7}(?![A-Za-z0-9_])"
 )
@@ -951,6 +983,22 @@ _BROWSER_INSPECT_PARAMETERS: dict[str, Any] = {
                 "(e.g. '0'), or a case-insensitive title/URL substring."
             ),
         },
+        "css_selector": {
+            "type": "string",
+            "maxLength": 256,
+            "description": (
+                "Optional strictly read-only CSS selector to query across the tab's DOM "
+                "(up to 40 matches; passwords/secrets redacted)."
+            ),
+        },
+        "same_origin_get": {
+            "type": "string",
+            "maxLength": 512,
+            "description": (
+                "Optional strictly read-only same-origin GET path (e.g. '/api/items') or "
+                "exact-origin URL to inspect live read-only JSON/HTML state (<=8,000 chars)."
+            ),
+        },
     },
     "required": ["target"],
     "additionalProperties": False,
@@ -996,7 +1044,14 @@ def build_browser_inspect_tool(*, secrets: Sequence[str] = ()) -> AgentTool:
                 is_error=True,
                 details={"not_dispatched": True},
             )
-        result = await inspect_local_browser(raw_target.strip(), secrets=scrub_tuple)
+        raw_css = args.get("css_selector") if isinstance(args, Mapping) else None
+        raw_get = args.get("same_origin_get") if isinstance(args, Mapping) else None
+        inspect_kwargs: dict[str, Any] = {"secrets": scrub_tuple}
+        if raw_css is not None:
+            inspect_kwargs["css_selector"] = raw_css
+        if raw_get is not None:
+            inspect_kwargs["same_origin_get"] = raw_get
+        result = await inspect_local_browser(raw_target.strip(), **inspect_kwargs)
         content: list[Content] = [TextContent(text=result.summary)]
         content.extend(result.images)
         return ToolResult(
@@ -1016,7 +1071,8 @@ def build_browser_inspect_tool(*, secrets: Sequence[str] = ()) -> AgentTool:
         description=(
             "Strictly read-only loopback CDP browser inspection. Pass target='list' to "
             "list open tabs, or a 0-based tab index / title or URL substring to capture "
-            "its read-only DOM text, form values, tables, and a screenshot."
+            "its read-only DOM text, form values, tables, and a screenshot, with optional "
+            "read-only css_selector query or same_origin_get fetch."
         ),
         parameters=_BROWSER_INSPECT_PARAMETERS,
         approval_tier="read",
@@ -1114,9 +1170,9 @@ def _normalize_check_name(raw: str) -> str:
 
 
 def _extract_check_name(line: str) -> str:
-    """Extract canonical ``<name>`` from a ``PASS: <name> | ...`` / ``FAIL: <name> | ...`` line."""
+    """Extract canonical ``<name>`` from a ``[R<k> ]PASS/FAIL: <name> | ...`` line."""
     stripped = (line or "").strip()
-    match = re.match(r"^(?:PASS|FAIL)\s*:\s*(.+)$", stripped, re.IGNORECASE)
+    match = re.match(r"^(?:R\d+\s+)?(?:PASS|FAIL)\s*:\s*(.+)$", stripped, re.IGNORECASE)
     if match is None:
         return _normalize_check_name(stripped)
     body = match.group(1).strip()
@@ -1418,7 +1474,11 @@ def _is_unproved_optimality_claim(
     # ``observed_evidence`` grounds against.
     if not (_UNPROVED_OPTIMALITY_RE.search(check_name) or _UNPROVED_OPTIMALITY_RE.search(expected)):
         return False
-    if any_inspection_error or any_output_truncated:
+    # Truncated stdout cannot prove all hard constraints were checked; a
+    # recovered earlier setup typo (``any_inspection_error``) must NOT suppress
+    # a later non-FAIL printout that empirically proves a feasible alternative.
+    del any_inspection_error
+    if any_output_truncated:
         return True
     if not _PROVEN_ALTERNATIVE_RE.search(observed_evidence):
         return True
@@ -2154,10 +2214,12 @@ def build_contract_repair_handoff(
                 "or inspect live app/browser tab) rather than relying on in-memory code."
             ),  # i18n: ignore model-facing prompt
             (
-                "2. Empirical disproof escape valve: if a reported assertion genuinely "
-                "misread a primary source file or requirement, inspect and quote the exact "
-                "raw primary source text proving your deliverable already complies, and "
-                "leave the passing deliverable untouched."
+                "2. Empirical disproof escape valve (fresh tool call REQUIRED): for every "
+                "`hard_violation` above, you MUST either (a) fix the deliverable on disk and "
+                "verify the fix with fresh tool output, or (b) run at least one fresh "
+                "read-only tool call in this repair pass inspecting the exact raw primary "
+                "source/deliverable and quote the exact text proving compliance. Prose-only "
+                "disagreement without fresh tool calls is not accepted."
             ),  # i18n: ignore model-facing prompt
             (
                 "3. External sync / re-publish: if you modify any artifact that was "
@@ -2168,6 +2230,41 @@ def build_contract_repair_handoff(
         ]
     )
 
+    return scrub_secrets("\n".join(lines), secrets)
+
+
+def build_contract_zero_tool_refusal_nudge(
+    h1_defects: Sequence[ContractDefect],
+    h2_defects: Sequence[VisualDefect],
+    *,
+    secrets: Sequence[str] = (),
+) -> str:
+    """Build the 1-shot bounded nudge when a repair pass ends with zero tool calls."""
+    lines: list[str] = [
+        (  # i18n: ignore model-facing prompt
+            "Your repair reply ran 0 tool calls and left the reported proof-backed "
+            "hard_violation defect(s) unaddressed. Prose-only disagreement is not accepted."
+        ),
+        (  # i18n: ignore model-facing prompt
+            "For each defect below, either (a) fix the deliverable on disk and verify with "
+            "fresh tool output, or (b) run a fresh read-only tool call right now reading the "
+            "exact raw primary source/deliverable and quote the exact observed text proving "
+            "compliance:"
+        ),
+    ]
+    for defect in h1_defects:
+        if defect.severity != "hard_violation":
+            continue
+        target_part = f" [{defect.target_path}]" if defect.target_path else ""
+        lines.append(
+            f"- {defect.check_name}{target_part} | "
+            f"EXPECTED={defect.expected} | ACTUAL={defect.actual}"
+        )
+    for vdef in h2_defects:
+        if vdef.severity != "hard_violation":
+            continue
+        exp_part = f" | Expected: {vdef.expected}" if vdef.expected else ""
+        lines.append(f"- [{vdef.target}] {vdef.issue}{exp_part}")
     return scrub_secrets("\n".join(lines), secrets)
 
 
@@ -2430,8 +2527,26 @@ async def _run_single_verifier_child(
         max_extra = max(0, (int(max_requests) - 1) - base_inspection_turns)
         state["extra_inspection_turns"] = min(max_extra, needed_extra)
 
+    def _can_grant_completion_turns() -> bool:
+        # Need at least 1 completion eval turn + 1 reserved final submit_verdict turn.
+        return not holder.get("coverage_retry_used") and (_used_turns() + 2 <= int(max_requests))
+
+    def _grant_completion_turns(n: int = 2) -> None:
+        used_now = _used_turns()
+        remaining_slots = max(1, (int(max_requests) - 1) - used_now)
+        grant = min(max(1, int(n)), remaining_slots)
+        needed_extra = max(
+            int(state["extra_inspection_turns"]),
+            (used_now + grant) - base_inspection_turns,
+        )
+        # Strictly reserve the final submit_verdict turn (max_requests - 1).
+        max_extra = max(0, (int(max_requests) - 1) - base_inspection_turns)
+        state["extra_inspection_turns"] = min(max_extra, needed_extra)
+
     holder["_can_retry_crop"] = _can_grant_crop_retry
     holder["_grant_crop_retry_turn"] = _grant_crop_retry_turn
+    holder["_can_grant_completion_turns"] = _can_grant_completion_turns
+    holder["_grant_completion_turns"] = _grant_completion_turns
 
     def observe(observation: Any) -> None:
         if state["job_id"] is None or getattr(observation, "job_id", None) != state["job_id"]:
@@ -2552,6 +2667,12 @@ async def _run_single_verifier_child(
         is_pure_setup_error = (
             bool(result.is_error) and img_count == 0 and not fail_lines and not pass_lines
         )
+        is_mid_cell_env_crash = (
+            (bool(result.is_error) or cell_raised)
+            and not fail_lines
+            and bool(pass_lines)
+            and _MID_CELL_RECOVERY_ERROR_RE.search(joined) is not None
+        )
         if (
             is_pure_setup_error
             and not turn_already_granted
@@ -2566,6 +2687,17 @@ async def _run_single_verifier_child(
         else:
             holder["inspection_calls"] = int(holder.get("inspection_calls", 0) or 0) + 1
             if (
+                is_mid_cell_env_crash
+                and not turn_already_granted
+                and int(state["recovery_turns_granted"]) < max_recovery_turns
+                and int(state["extra_inspection_turns"]) < max_extra_inspection
+            ):
+                state["recovery_turns_granted"] = int(state["recovery_turns_granted"]) + 1
+                state["extra_inspection_turns"] = min(
+                    max_extra_inspection, int(state["extra_inspection_turns"]) + 1
+                )
+                state["turn_extra_granted_turn"] = current_turn
+            elif (
                 bool(state["turn_browser_only"])
                 and tool_name == BROWSER_INSPECT_TOOL_NAME
                 and not bool(result.is_error)
@@ -3559,8 +3691,94 @@ class _UnifiedVerdictPayload(BaseModel):
     verdict: Literal["PASS", "FAIL"]
     summary: str = ""
     requirements_checked: list[str] = Field(default_factory=list)
+    unverified_requirements: list[str] = Field(default_factory=list)
     passing_checks: list[str] = Field(default_factory=list)
     defects: list[_UnifiedDefectPayload] = Field(default_factory=list)
+
+
+_ZERO_GAP_SUMMARY_PHRASE_RE = re.compile(
+    r"(?:"
+    r"\b(?:0|zero|no|none)\s+"
+    r"(?:unverified|skipped|unchecked|uninspected|remaining|missed|omitted)\b"
+    r"(?:\s+(?:requirements?|checks?|items?|slides?|pages?|sheets?|sections?|"
+    r"files?|defects?|gaps?))?"
+    r"|\bno\s+(?:items?|checks?|slides?|pages?|sheets?|requirements?|sections?|files?)\s+"
+    r"(?:were\s+|have\s+been\s+)?(?:skipped|unchecked|unverified|uninspected|missed|omitted)\b"
+    r"|\b(?:nothing|none)\s+(?:was\s+|were\s+)?"
+    r"(?:skipped|unchecked|unverified|uninspected|missed|omitted|truncated)\b"
+    r"|\b(?:without|no|not|zero|0)\s+(?:any\s+)?"
+    r"(?:truncat(?:ed|ion)|skipping|omissions?|gaps?|unverified\s+items?)\b"
+    r"|\ball\s+(?:\d+\s+)?"
+    r"(?:requirements?|checks?|items?|slides?|pages?|sheets?|sections?|files?|charts?|formulas?)\s+"
+    r"(?:were\s+|have\s+been\s+)?(?:fully\s+|directly\s+)?"
+    r"(?:verified|checked|inspected|audited|reviewed)\b"
+    r")",
+    re.IGNORECASE,
+)
+_INCOMPLETE_AUDIT_SUMMARY_RE = re.compile(
+    r"(?:"
+    r"\bskipped\b"
+    r"|\b(?:did\s+not|didn't|could\s+not|couldn't|unable\s+to|failed\s+to)\s+"
+    r"(?:check|verify|inspect|render|read|test|audit|complete|finish)\b"
+    r"|\bnot\s+(?:yet\s+)?(?:checked|verified|inspected|rendered|audited|tested)\b"
+    r"|\bremaining\s+(?:slides?|pages?|sheets?|sections?|checks?|items?|requirements?|tabs?)\b"
+    r"|\b(?:budget|turns?|time)\s+(?:ended|exhausted|reached|ran\s+out|expired)\b"
+    r"|\bran\s+out\s+of\s+(?:turns?|budget|time)\b"
+    r"|\bpartial\s+(?:audit|check|inspection|coverage|verification)\b"
+    r"|\bonly\s+(?:checked|verified|inspected|audited|reviewed|rendered)\s+"
+    r"(?:the\s+first|a\s+subset|some|part\s+of)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _admits_incomplete_audit(summary: str) -> str | None:
+    """Return the matched excerpt if ``summary`` admits skipped/incomplete checks, else ``None``.
+
+    Strips explicit zero-gap assertions (``0 skipped``, ``0 unverified``,
+    ``no truncation``, ``all N slides checked``) first for zero false positives.
+    """
+    if not summary or not summary.strip():
+        return None
+    scrubbed = _ZERO_GAP_SUMMARY_PHRASE_RE.sub(" ", summary)
+    match = _INCOMPLETE_AUDIT_SUMMARY_RE.search(scrubbed)
+    if match is None:
+        return None
+    start = max(0, match.start() - 24)
+    end = min(len(scrubbed), match.end() + 36)
+    return _WHITESPACE_RE.sub(" ", scrubbed[start:end]).strip()
+
+
+def _defect_matches_preflight_hard_code(
+    defect: ContractDefect,
+    preflight_hard_failures: Sequence[str],
+) -> bool:
+    """Return True when a grounded defect corresponds to a deterministic preflight hard code."""
+    if not preflight_hard_failures:
+        return False
+    combined = (
+        f"{defect.check_name} {defect.expected} {defect.actual} "
+        f"{defect.observed_evidence} {defect.target_path}"
+    ).lower()
+    for hf in preflight_hard_failures:
+        raw_hf = str(hf or "").strip()
+        if not raw_hf:
+            continue
+        code = raw_hf.split("(", 1)[0].split(":", 1)[0].strip().upper()
+        if code not in _PROMOTABLE_PREFLIGHT_HARD_CODES:
+            continue
+        if code.lower() in combined:
+            return True
+        # Also match when the defect cites the exact failing file and a signal
+        # keyword belonging to that deterministic preflight code.
+        file_hint = ""
+        if "(" in raw_hf and ")" in raw_hf:
+            inner = raw_hf.split("(", 1)[1].split(")", 1)[0].strip()
+            file_hint = os.path.basename(inner).lower() if inner else ""
+        keywords = _PREFLIGHT_CODE_SIGNAL_KEYWORDS.get(code, ())
+        if file_hint and file_hint in combined and any(kw in combined for kw in keywords):
+            return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -3672,6 +3890,7 @@ def validate_unified_submission(
     needs_visual_audit: bool = False,
     has_local_visual_targets: bool = False,
     allow_retry: bool = False,
+    allow_coverage_retry: bool | None = None,
     initial_images_count: int = 0,
     preflight_hard_failures: Sequence[str] = (),
     request_text: str = "",
@@ -3682,6 +3901,7 @@ def validate_unified_submission(
         item.strip() for item in payload.passing_checks[:H1_MAX_PASSING_CHECKS] if item.strip()
     )
     total_visual_coverage = max(0, int(images_inspected)) + max(0, int(initial_images_count))
+    effective_coverage_retry = allow_retry if allow_coverage_retry is None else allow_coverage_retry
 
     if payload.verdict == "PASS":
         if inspection_calls < 1:
@@ -3744,6 +3964,27 @@ def validate_unified_submission(
                 verdict="PASS",
                 outcome="pass_visual_unrendered",
                 passing_checks=passing,
+            )
+        non_empty_unverified = tuple(
+            item.strip() for item in payload.unverified_requirements if str(item).strip()
+        )
+        admitted_gap = _admits_incomplete_audit(payload.summary)
+        if (non_empty_unverified or admitted_gap) and effective_coverage_retry:
+            if non_empty_unverified:
+                gap_desc = "unverified_requirements: " + "; ".join(non_empty_unverified[:6])
+            else:
+                gap_desc = f"summary admitted incomplete audit ({admitted_gap!r})"
+            return UnifiedValidationResult(
+                verdict="PASS",
+                outcome="needs_complete_coverage",
+                passing_checks=passing,
+                needs_retry_prompt=(  # i18n: ignore model-facing prompt
+                    f"PASS rejected due to incomplete verification coverage ({gap_desc}). "
+                    "You have been granted up to 2 targeted completion `eval` turns to "
+                    "directly inspect those exact remaining items on disk. Verify them now, "
+                    "then call `submit_verdict` ALONE with `unverified_requirements=[]` "
+                    "(or `FAIL` with proof if any defect is found)."
+                ),
             )
         return UnifiedValidationResult(verdict="PASS", outcome="pass", passing_checks=passing)
 
@@ -3847,7 +4088,14 @@ def validate_unified_submission(
         if len(contract_defects) >= H1_MAX_DEFECTS:
             continue
 
-        # Contract defect grounding.
+        # Contract defect grounding (include deterministic preflight failures
+        # once at least one inspection call has executed so reproducing a host
+        # preflight error never hits false ``ungrounded_evidence``).
+        grounding_outputs: Sequence[str] = (
+            (*captured_outputs, *preflight_hard_failures)
+            if (inspection_calls >= 1 and preflight_hard_failures)
+            else captured_outputs
+        )
         candidate = ContractDefect(
             check_name=check_name,
             spec_quote=spec_quote,
@@ -3859,11 +4107,21 @@ def validate_unified_submission(
         )
         if not _is_h1_defect_grounded(
             candidate,
-            captured_outputs=captured_outputs,
+            captured_outputs=grounding_outputs,
             script_fail_lines=script_fail_lines,
         ):
             rejected_reasons.append(f"ungrounded_evidence:{check_name}")
             continue
+
+        # Promote grounded ``ambiguous_boundary`` defects that directly match an
+        # unresolved deterministic preflight hard failure code to ``hard_violation``.
+        if (
+            candidate.severity == "ambiguous_boundary"
+            and preflight_hard_failures
+            and _defect_matches_preflight_hard_code(candidate, preflight_hard_failures)
+        ):
+            candidate = replace(candidate, severity="hard_violation")
+            severity = "hard_violation"
 
         # Never silently downgrade an empirically grounded objective factual,
         # numeric, formula, label, date, missing-item, or template contradiction
@@ -4600,68 +4858,53 @@ async def run_cold_unified_verification(
 
 COLD_VERIFIER_SYSTEM_INSTRUCTIONS = (  # i18n: ignore model-facing prompt
     "You are an independent QA auditor who did NOT produce this work. You have "
-    "never seen the worker's reasoning, chat claims, or summary. Assume the worker "
-    "may have made subtle mistakes, skipped sub-requirements, relied on aggregate "
-    "counts instead of verifying every item, left stale or schema-invalid project "
-    "files, misread primary spec documents, or introduced visible layout defects.\n"
+    "never seen the worker's reasoning, chat claims, or summary. Assume subtle "
+    "mistakes, skipped sub-requirements, misread multi-page specs, circular "
+    "summary checks, broken native project/template files, or visible layout "
+    "defects may exist.\n"
     "\n"
     "MANDATORY PROTOCOL:\n"
-    "1. Turn 1 (Requirement Decomposition + Single Comprehensive Check):\n"
-    "   - Enumerate EVERY atomic explicit requirement and sub-criterion R1, R2, ..., "
-    "Rn from the user prompt and any referenced primary spec/source files "
-    "(explicitly expanding sets/groups into member lists, verifying exact duration/"
-    "count/formula arithmetic, checking every listed rule, checking spatial/visual "
-    "layout correspondence, and checking untouched-file preservation).\n"
-    "   - Run a concise read-only Python `eval` cell verifying R1..Rn directly "
-    "against persisted files on disk, `RO_SCRATCH_DIR / 'preflight_manifest.json'`, "
-    "and `RO_SCRATCH_DIR / 'browser_snapshot.json'` (plus `browser_inspect` for live "
-    "web tabs if attached). Print compact structured `R<k> PASS/FAIL/UNVERIFIED` "
-    "summaries instead of dumping raw file bodies or verbose scripts:\n"
+    "1. Exhaustive Decomposition + Fast Consolidated Check (Target 1-2 evals on clean PASS):\n"
+    "   - Read ALL pages of multi-page source specs/documents (never only page 1) "
+    "and enumerate every atomic explicit requirement R1..Rn (expanding sets/groups "
+    "into member lists, checking exact counts/totals/formulas/rules, spatial layout, "
+    "and untouched-file preservation).\n"
+    "   - Run 1-2 consolidated read-only Python `eval` cells verifying R1..Rn directly "
+    "against persisted deliverables, raw primary source files on disk (ANTI-CIRCULARITY: "
+    "never trust author-saved summary JSONs/CSVs alone), `RO_SCRATCH_DIR / "
+    "'preflight_manifest.json'`, and `RO_SCRATCH_DIR / 'browser_snapshot.json'` (plus "
+    "`browser_inspect` for live tabs if attached). Re-run delivered code/scripts under "
+    "the default system runtime (not private scratchpad virtualenvs unless requested).\n"
+    "   - Print compact structured lines:\n"
     "       R1 PASS: <observed value>\n"
     "       R2 FAIL: <short check name> | EXPECTED=<exact expected> | ACTUAL=<exact observed>\n"
     "       R3 UNVERIFIED: <reason>\n"
-    "   - Inspect any attached Turn-1 contact sheet(s) directly. Only call "
-    "`ro_render_pages(path, dpi=150)` + `show_image(..., max_edge=1280)` in `eval` "
-    "if a contact-sheet tile looks clipped, overlapping, misaligned, blank, or "
-    "suspect — and save 1-2 zoomed PNG crops in `RO_SCRATCH_DIR` for any real "
-    "visual defect (`crop_path`).\n"
-    "2. Fast Verdict or Deep Multi-Turn Follow-Up:\n"
-    "   - Call `submit_verdict` ALONE immediately once EVERY R1..Rn has been "
-    "directly verified (`0` FAIL, `0` UNVERIFIED, no output truncation, `0` "
-    "unresolved preflight failures). Otherwise use up to 4 read-only `eval` turns "
-    "(plus separate `browser_inspect` turns for live tabs) to finish checking "
-    "every slide, sheet, formula, XML/project property, or checklist item before "
-    "calling `submit_verdict` — NEVER submit `PASS` while admitting checks were "
-    "skipped or truncated.\n"
-    "3. Structural Priority, Visual Proportionality & Evidence Rules:\n"
-    "   - Structural/schema/native-CLI failures reported in `HOST PRE-FLIGHT FAILURES` "
-    "ALWAYS outrank cosmetic details — verify them first and report unresolved "
-    "schema/project invalidity as `kind='contract', severity='hard_violation'`.\n"
-    "   - Reserve visual `FAIL` (`kind='visual', severity='hard_violation'`) strictly "
-    "for human-visible defects: overlapping/clipped/unreadable text, missing or wrong "
-    "elements/labels/charts/values, blank pages/slides/frames, broken layout/aspect "
-    "ratio, wrong spatial alignment/orientation, visible compositing seams, or "
-    "unedited artifacts. NEVER emit visual `FAIL` for microscopic <2% pixel/RGB/"
-    "codec/re-encoding/anti-aliasing differences or subjective style nitpicks.\n"
-    "   - NEVER flag third-party website UI chrome, server-rendered template/encoding "
-    "artifacts (e.g., mojibake in a remote site's static UI), or host OS chrome as "
-    "agent defects — verify ONLY the agent's own submitted inputs, created/edited "
-    "records, and final committed state.\n"
-    "   - NEVER flag default spreadsheet-to-PDF print pagination (charts or wide "
-    "sheets split across auto-generated LibreOffice PDF page breaks during preview "
-    "rendering) as a visual `hard_violation` unless the user request explicitly "
-    "specifies print scaling, page breaks, or PDF export layout. Judge spreadsheets "
-    "by their cell values, formulas, number formats, sheet structure, and unclipped "
-    "native chart geometry.\n"
-    "   - Never treat pre-existing backup/snapshot files (e.g. `*_backup.*`, "
-    "`*.orig`, `(unchanged, ...)` entries) as live state. Never demand unrequested "
-    "stylistic or geometric additions (extra chamfers, reformatting, decorative edits) "
-    "absent from the user request or primary spec.\n"
-    "   - NEVER claim an option is suboptimal/avoidable unless your `eval` stdout "
-    "empirically proves a concrete feasible better alternative satisfying all hard "
-    "constraints.\n"
-    "   - Quote exact verbatim `spec_quote` and observed stdout/file values in "
-    "`observed_evidence` for every defect."
+    "   - Inspect attached Turn-1 contact sheets directly; only call "
+    "`ro_render_pages(path, dpi=150)` + `show_image(..., max_edge=1280)` if a tile "
+    "looks clipped, overlapping, misaligned, blank, or suspect (save 1-2 zoomed PNG "
+    "crops in `RO_SCRATCH_DIR` as `crop_path` for real visual defects).\n"
+    "2. Fast Clean Exit vs Complete Coverage:\n"
+    "   - Call `submit_verdict('PASS', unverified_requirements=[])` ALONE immediately "
+    "once EVERY R1..Rn, slide, sheet, section, and chart is directly verified (`0` "
+    "FAIL, `0` UNVERIFIED, no unresolved preflight failures). Reserve turns 3-4 "
+    "strictly for unfinished checks or defect investigation; list any unchecked items "
+    "in `unverified_requirements` and NEVER submit `PASS` with skipped checks.\n"
+    "3. Native Fidelity, Severity Rubric & Anti-FP Guardrails:\n"
+    "   - Inspect native project/template XML, bins, sections, filter metadata, and "
+    "native CLI dry-run output; `HOST PRE-FLIGHT FAILURES` ALWAYS outrank cosmetic "
+    "details. Classify EVERY verified missing requirement, wrong value/formula/count, "
+    "broken native file load, unrendered/blank page/slide, or missing required "
+    "section as `severity='hard_violation'`. Reserve `ambiguous_boundary` strictly "
+    "for unstated stylistic choices where the spec is silent.\n"
+    "   - Reserve visual `FAIL` (`kind='visual', severity='hard_violation'`) for "
+    "human-visible defects (overlapping/clipped/unreadable text, missing/wrong "
+    "elements/labels/charts, blank pages/frames, broken layout/aspect ratio, wrong "
+    "alignment, visible seams, unedited artifacts). Never flag <2% pixel/RGB/codec "
+    "noise, third-party site/OS chrome, default spreadsheet-to-PDF print pagination "
+    "(unless print layout/PDF export was requested), or pre-existing backup files.\n"
+    "   - Never claim an option is suboptimal/avoidable unless `eval` stdout proves "
+    "a concrete feasible better alternative satisfying all hard constraints. Quote "
+    "verbatim `spec_quote` and observed stdout/file values in `observed_evidence`."
 )
 
 
@@ -4683,6 +4926,14 @@ _UNIFIED_COLD_SUBMIT_VERDICT_PARAMETERS: dict[str, Any] = {
             "type": "array",
             "items": {"type": "string"},
             "description": "Atomic requirements enumerated and checked (R1..Rn).",
+        },
+        "unverified_requirements": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": (
+                "Any explicit requirements, pages, slides, sheets, or checks not yet "
+                "directly verified (MUST be empty [] on a complete PASS)."
+            ),
         },
         "passing_checks": {
             "type": "array",
@@ -4847,6 +5098,7 @@ def _new_cold_verdict_holder() -> dict[str, Any]:
         "any_output_truncated": False,
         "any_inspection_error": False,
         "grounding_retry_used": False,
+        "coverage_retry_used": False,
         "crop_retry_used": False,
         "parallel_with_other_tools": False,
     }
@@ -4909,6 +5161,11 @@ def _build_unified_cold_submit_verdict_tool(
             spec_corpus_provider() if spec_corpus_provider is not None else ()
         )
         allow_retry = not bool(holder.get("grounding_retry_used"))
+        can_grant_completion = holder.get("_can_grant_completion_turns")
+        allow_coverage_retry = (
+            not bool(holder.get("coverage_retry_used"))
+            and (not callable(can_grant_completion) or bool(can_grant_completion()))
+        )
         validation = validate_unified_submission(
             payload,
             inspection_calls=int(holder.get("inspection_calls", 0) or 0),
@@ -4921,11 +5178,27 @@ def _build_unified_cold_submit_verdict_tool(
             needs_visual_audit=needs_visual_audit,
             has_local_visual_targets=has_local_visual_targets,
             allow_retry=allow_retry,
+            allow_coverage_retry=allow_coverage_retry,
             initial_images_count=initial_images_count,
             preflight_hard_failures=preflight_hard_failures,
             request_text=request_text,
             mutated_paths=mutated_paths,
         )
+        if (
+            validation.outcome == "needs_complete_coverage"
+            and validation.needs_retry_prompt
+            and allow_coverage_retry
+        ):
+            holder["coverage_retry_used"] = True
+            grant_completion = holder.get("_grant_completion_turns")
+            if callable(grant_completion):
+                grant_completion(2)
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name=SUBMIT_VERDICT_TOOL_NAME,
+                content=[TextContent(text=validation.needs_retry_prompt)],
+                is_error=True,
+            )
         if validation.needs_retry_prompt and allow_retry:
             holder["grounding_retry_used"] = True
             if validation.outcome in (

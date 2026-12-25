@@ -360,15 +360,14 @@ STALE_FLUSH_HIGH_DISCOUNT_MAX_REQUEST_IMAGES = 90
 
 #: Large-window stale-frame batch-flush ceiling on verified >=10x
 #: cache-discount routes with >=1M context (Anthropic/Gemini/etc., 600-image
-#: provider cap) or >=400k OpenAI context (500-image provider cap). Keeps visual
-#: runs from prematurely rewriting warm prefixes while staying well below
-#: provider caps.
-STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_FRAMES = 150
+#: provider cap) or >=400k OpenAI context (500-image provider cap). Tightened
+#: to 110 so long visual runs flush stale frames before carrying excessive
+#: image bloat while staying well below provider caps.
+STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_FRAMES = 110
 
 #: Large-window per-request image cap on verified >=10x cache-discount routes.
-#: Strictly below OpenAI's 500-image limit and Anthropic's 600-image 1M limit
-#: (with headroom for parallel tool batches).
-STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_REQUEST_IMAGES = 165
+#: Preserves 15-image batch headroom above :data:`STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_FRAMES`.
+STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_REQUEST_IMAGES = 125
 
 #: Large-window stale text-byte batch-flush ceiling (~128k tokens) on verified
 #: >=10x cache-discount large-window routes. Carrying 128 KB (~32k cached
@@ -441,18 +440,18 @@ STALE_FLUSH_HIGH_CONTEXT_MAX_BREAKEVEN_TURNS = 15.0
 
 #: Number of unpruned, unstamped ``read`` image messages in history at which
 #: excess tool-read image reclamation activates, preserving multi-page visual
-#: working memory while still bounding long visual inspection loops. User-role
+#: working memory while tightly bounding long visual inspection loops. User-role
 #: images without ``captured_frame`` provenance are never reclaimed.
-STALE_TOOL_READ_IMAGES_TRIGGER = 24
+STALE_TOOL_READ_IMAGES_TRIGGER = 12
 
 #: Number of newest unpruned, unstamped ``read`` image messages retained when
 #: :data:`STALE_TOOL_READ_IMAGES_TRIGGER` is reached.
-STALE_TOOL_READ_IMAGES_KEEP = 6
+STALE_TOOL_READ_IMAGES_KEEP = 4
 
 #: Number of newest captures protected on the unified ``("builtin:eval",
-#: "show_image")`` stream so a 4-image visual working set stays crisp while
+#: "show_image")`` stream so a 3-image visual working set stays crisp while
 #: older ``show_image()`` frames become reclaimable.
-SHOW_IMAGE_STREAM_KEEP = 4
+SHOW_IMAGE_STREAM_KEEP = 3
 
 
 def _is_openai_provider(model: Any | None) -> bool:

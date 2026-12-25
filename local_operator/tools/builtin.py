@@ -18209,11 +18209,7 @@ class TodoParams(BaseModel):
     # be ambiguous about which wins.
     phases: list[InitPhase] = Field(
         default_factory=list,
-        description=(
-            "Phased task list for 'init': each entry groups task texts under a "
-            "named phase. Use this OR 'items' (flat), not both. Phases render "
-            "as headers with their items indented beneath."
-        ),
+        description="Phased 'init' list (mutually exclusive with flat 'items').",
     )
     phase: str = Field(
         default="",
@@ -18226,9 +18222,7 @@ class TodoParams(BaseModel):
     reason: str = Field(
         default="",
         description=(
-            "Required for 'block', ignored otherwise: what the item is waiting "
-            "on (the decision the user must make, the service that is down). "
-            "Use 'drop' instead when the work is simply not needed any more."
+            "Required for 'block' only: what the item is waiting on (use 'drop' if unneeded)."
         ),
     )
 

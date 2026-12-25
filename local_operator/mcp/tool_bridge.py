@@ -257,20 +257,133 @@ MAX_NOTE_DECLARED_NAMES = 24
 MAX_NOTE_NAME_CHARS = 48
 
 
+#: Generic click-alias map applied ONLY when the target field's JSON Schema
+#: explicitly declares ``"click"`` in its ``enum`` list.
+_SCHEMA_ENUM_CLICK_ALIASES: dict[str, str] = {
+    "left_click": "click",
+    "primary_click": "click",
+    "single_click": "click",
+}
+
+#: Generic trailing placeholder/no-op enum value matcher stripped ONLY from the
+#: tail of an array when at least one valid preceding item exists.
+_SCHEMA_TRAILING_PLACEHOLDER_ENUM_RE = re.compile(
+    r"(?:^|[_-])(?:placeholder\w*|noop|no_op|skip)(?:$|[_-]|\d+)",
+    re.IGNORECASE,
+)
+
+
 @dataclass(frozen=True)
 class OutboundArgs:
-    """What :func:`clean_outbound_args` forwards, and what it withheld.
+    """What :func:`clean_outbound_args` forwards, and what it withheld or normalized.
 
     ``rejected`` names ONLY the keys the model can do something about: a key
     it supplied with a real value that a strict schema
     (``additionalProperties: false``) does not declare. The other two drops
     are not model mistakes and stay out of it -- the harness-injected intent
     field (the harness added it, the model did nothing wrong) and an empty
-    placeholder (dropping it changes nothing the model meant).
+    placeholder (dropping it changes nothing the model meant). ``normalizations``
+    records schema-guided enum alias / trailing-placeholder fixes applied before
+    forwarding so the model still learns the exact declared enum names.
     """
 
     cleaned: dict[str, Any]
     rejected: tuple[str, ...] = ()
+    normalizations: tuple[str, ...] = ()
+
+
+def _normalize_schema_array_arg(
+    key: str,
+    value: list[Any],
+    prop_schema: Mapping[str, Any],
+) -> tuple[list[Any], list[str]]:
+    """Apply generic JSON-Schema-guided enum alias & trailing-placeholder fixes.
+
+    Zero allocations/copies on clean calls; caller-owned lists/dicts are never
+    mutated in place.
+    """
+    if prop_schema.get("type") not in (None, "array"):
+        return value, []
+    items_schema = prop_schema.get("items")
+    if not isinstance(items_schema, Mapping):
+        return value, []
+    item_props = items_schema.get("properties")
+    if not isinstance(item_props, Mapping):
+        return value, []
+
+    enum_fields: dict[str, tuple[frozenset[str], dict[str, list[str]]]] = {}
+    for field_name, field_schema in item_props.items():
+        if not isinstance(field_schema, Mapping):
+            continue
+        raw_enum = field_schema.get("enum")
+        if not isinstance(raw_enum, list) or not raw_enum:
+            continue
+        str_vals = [v for v in raw_enum if isinstance(v, str)]
+        if not str_vals:
+            continue
+        by_lower: dict[str, list[str]] = {}
+        for v in str_vals:
+            by_lower.setdefault(v.lower(), []).append(v)
+        enum_fields[str(field_name)] = (frozenset(str_vals), by_lower)
+    if not enum_fields:
+        return value, []
+
+    copied_list: list[Any] | None = None
+    notes: list[str] = []
+
+    # Pass 1: Alias & unambiguous case-only normalization for item enum fields.
+    for idx, item in enumerate(value):
+        if not isinstance(item, dict):
+            continue
+        copied_item: dict[str, Any] | None = None
+        for field_name, (enum_set, by_lower) in enum_fields.items():
+            raw_val = item.get(field_name)
+            if not isinstance(raw_val, str) or raw_val in enum_set:
+                continue
+            low = raw_val.strip().lower()
+            replacement: str | None = None
+            if "click" in enum_set and low in _SCHEMA_ENUM_CLICK_ALIASES:
+                replacement = "click"
+            elif low in by_lower and len(by_lower[low]) == 1:
+                replacement = by_lower[low][0]
+            if replacement is None:
+                continue
+            if copied_item is None:
+                copied_item = dict(item)
+            copied_item[field_name] = replacement
+            notes.append(f"{key}[{idx}].{field_name}: {raw_val!r} -> {replacement!r}")
+        if copied_item is not None:
+            if copied_list is None:
+                copied_list = list(value)
+            copied_list[idx] = copied_item
+
+    # Pass 2: Drop trailing placeholder/noop/skip enum filler items ONLY when
+    # at least one valid non-placeholder preceding item exists.
+    def _is_placeholder_item(entry: Any) -> bool:
+        if not isinstance(entry, dict):
+            return False
+        for field_name, (enum_set, _by_lower) in enum_fields.items():
+            raw_val = entry.get(field_name)
+            if (
+                isinstance(raw_val, str)
+                and raw_val not in enum_set
+                and _SCHEMA_TRAILING_PLACEHOLDER_ENUM_RE.search(raw_val.strip()) is not None
+            ):
+                return True
+        return False
+
+    working = copied_list if copied_list is not None else value
+    dropped_trailing = 0
+    end_idx = len(working)
+    while end_idx > 1 and _is_placeholder_item(working[end_idx - 1]):
+        if not any(not _is_placeholder_item(prev) for prev in working[: end_idx - 1]):
+            break
+        end_idx -= 1
+        dropped_trailing += 1
+    if dropped_trailing > 0:
+        working = list(working[:end_idx])
+        notes.append(f"{key}: dropped {dropped_trailing} trailing placeholder item(s)")
+    return working, notes
 
 
 def clean_outbound_args(
@@ -316,6 +429,7 @@ def clean_outbound_args(
 
     cleaned: dict[str, Any] = {}
     rejected: list[str] = []
+    normalizations: list[str] = []
     for key, value in args.items():
         declared = key in properties
         if key == INTENT_FIELD and not declared:
@@ -329,8 +443,12 @@ def clean_outbound_args(
             continue
         if key not in required_set and _is_unused_optional_placeholder(value):
             continue
+        if declared and isinstance(value, list) and isinstance(properties.get(key), Mapping):
+            value, arg_notes = _normalize_schema_array_arg(key, value, properties[key])
+            if arg_notes:
+                normalizations.extend(arg_notes)
         cleaned[key] = value
-    return OutboundArgs(cleaned, tuple(rejected))
+    return OutboundArgs(cleaned, tuple(rejected), tuple(normalizations))
 
 
 def prepare_outbound_args(
@@ -363,31 +481,43 @@ def _bounded_names(names: Iterable[str], limit: int) -> str:
 
 
 def outbound_args_note(
-    rejected: Sequence[str], declared_properties: dict[str, Any] | None
+    rejected: Sequence[str],
+    declared_properties: dict[str, Any] | None,
+    *,
+    normalizations: Sequence[str] = (),
 ) -> str | None:
-    """The line a tool result carries when arguments were withheld, or ``None``.
+    """The line a tool result carries when arguments were withheld or normalized, or ``None``.
 
     Says three things the model otherwise cannot know: which of its arguments
     did not reach the tool, that the call was SENT without them (so a default
     applied wherever it meant to set a value -- "sent", not "ran": the note is
     also attached to a transport failure, where nothing ran), and which names
     the tool does declare -- the correction is usually one of them
-    (``timeout`` -> ``timeout_s``). The intent field is left out of the
-    declared list unless the server itself declares it: it is the harness's
-    field, not an argument the model should reach for. Both lists are bounded
-    (see the ``MAX_NOTE_*`` constants).
+    (``timeout`` -> ``timeout_s``). When schema-guided enum normalizations ran,
+    appends a compact note naming what was normalized so the model uses exact
+    declared enum values on subsequent calls. Both lists are bounded (see the
+    ``MAX_NOTE_*`` constants).
     """
-    if not rejected:
+    if not rejected and not normalizations:
         return None
-    properties = declared_properties if isinstance(declared_properties, dict) else {}
-    declared = _bounded_names((str(name) for name in properties), MAX_NOTE_DECLARED_NAMES)
-    plural = len(rejected) != 1
-    return (
-        f"[Note: {'arguments' if plural else 'argument'} not declared by this tool "
-        f"{'were' if plural else 'was'} NOT sent: "
-        f"{_bounded_names(rejected, MAX_NOTE_REJECTED_NAMES)}. The call was sent without "
-        f"{'them' if plural else 'it'}. Declared arguments: {declared or '(none)'}.]"
-    )
+    parts: list[str] = []
+    if rejected:
+        properties = declared_properties if isinstance(declared_properties, dict) else {}
+        declared = _bounded_names((str(name) for name in properties), MAX_NOTE_DECLARED_NAMES)
+        plural = len(rejected) != 1
+        parts.append(
+            f"[Note: {'arguments' if plural else 'argument'} not declared by this tool "
+            f"{'were' if plural else 'was'} NOT sent: "
+            f"{_bounded_names(rejected, MAX_NOTE_REJECTED_NAMES)}. The call was sent without "
+            f"{'them' if plural else 'it'}. Declared arguments: {declared or '(none)'}.]"
+        )
+    if normalizations:
+        parts.append(
+            "[Note: normalized schema alias/placeholder before sending: "
+            f"{_bounded_names(normalizations, MAX_NOTE_REJECTED_NAMES)}. "
+            "Use exact declared enum values.]"
+        )
+    return "\n".join(parts)
 
 
 #: Qualified schema/argument subjects paired with validation-error adjectives so
