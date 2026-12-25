@@ -1834,7 +1834,10 @@ async def test_step1_eval_variable_path_uses_turn_start_ns_and_triggers_step225(
     ledger = sess._turn_artifact_ledger
     assert ledger is not None
     assert ledger._turn_start_ns == sess._turn_start_ns
-    assert "budget.xlsx" in ledger.explicit_mutated_files
+    # Non-target variable-path writes are owned via exclusive-workspace passive
+    # discovery (``mutated_files``), never promoted to ``explicit_mutated_files``.
+    assert "budget.xlsx" in ledger.mutated_files
+    assert "budget.xlsx" not in ledger.explicit_mutated_files
     tel = sess.completion_verification_telemetry
     assert tel["integrity_gate_triggered_count"] == 1
     assert tel["structural_diff_defects"] == 0

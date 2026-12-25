@@ -987,9 +987,7 @@ async def test_finisher_visual_deliverable_gate3_and_gui_screenshot_attachment(
             # Produce chart.png through an actual CLI (bash) tool call: passive
             # delta discovery only runs for indirect mutations with provenance,
             # never for files written out-of-band behind the ledger's back.
-            return _usage_tool_turn(
-                "bash", {"command": "python3 render_chart.py"}, call_id="v-0"
-            )
+            return _usage_tool_turn("bash", {"command": "python3 render_chart.py"}, call_id="v-0")
         if cli_parent_step == 2:
             return _usage_tool_turn(
                 "write", {"path": "notes.txt", "content": "chart rendered\n"}, call_id="v-1"

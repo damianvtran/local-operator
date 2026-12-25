@@ -28,6 +28,7 @@ from local_operator.harness.artifact_ledger import (
     VISUAL_DELIVERABLE_EXTENSIONS,
     ExecutionArtifactLedger,
     _detect_gui_app_launch,
+    _extract_bash_path_candidates,
     _extract_git_push_refs,
     _is_ephemeral_or_lock_filename,
     _is_mutating_eval_code,
@@ -223,6 +224,7 @@ def test_real_git_repo_and_workspace_delta_scan(tmp_path: Path) -> None:
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text("ignored\n", encoding="utf-8")
 
+    base_stats, _ = capture_workspace_baseline(repo)
     # Small sleep to ensure new files have strictly newer mtime_ns than turn_start_ns.
     time.sleep(0.02)
     turn_start_ns = time.time_ns()
@@ -242,6 +244,14 @@ def test_real_git_repo_and_workspace_delta_scan(tmp_path: Path) -> None:
     # Sensitive file created during turn must never leak into manifest.
     (repo / ".env").write_text("API_KEY=sk-ant-leak-1234567890\n", encoding="utf-8")
 
+    # Pre-existing dirty tracked file (mtime 1h before turn): reported in git
+    # metadata ONLY, never in mtime-proven passive discoveries. Exclude its
+    # post-turn mtime change via old mtime_ns (outside the turn window).
+    pre_dirty = repo / "old.txt"
+    old_ns = time.time_ns() - 3600 * 10**9
+    pre_dirty.write_text("pre-existing dirty change\n", encoding="utf-8")
+    os.utime(pre_dirty, ns=(old_ns, old_ns))
+
     ledger = ExecutionArtifactLedger(cwd=repo)
     ledger.record_tool_execution("read", {"path": str(repo / "old.txt")}, "before", False)
     delta = ledger.snapshot_workspace_delta(
@@ -249,7 +259,11 @@ def test_real_git_repo_and_workspace_delta_scan(tmp_path: Path) -> None:
         turn_start_ns=turn_start_ns,
         extra_roots=(extra,),
         git_start_head=start_head,
+        baseline_stats=base_stats,
     )
+    assert delta.git is not None
+    assert "old.txt" in delta.git.dirty_files
+    assert "old.txt" not in delta.discovered_files
 
     # Snapshots are pure (never mutate ledger files as a side effect); callers
     # explicitly merge validated discoveries via ``record_discovered_files``.
@@ -915,9 +929,9 @@ def test_gen11_skip_dirs_two_tier_bfs_and_manifest_sizes_read_checks_git_diff_st
     bfs_ledger = ExecutionArtifactLedger(cwd=home)
     # Shared BFS helper yields Desktop/Documents ahead of .config dot-dir noise.
     from local_operator.harness.artifact_ledger import (
-        _WorkspaceBfsState,
         _normalize_path_str,
         _walk_workspace_files_bfs,
+        _WorkspaceBfsState,
     )
 
     bfs_state = _WorkspaceBfsState()
@@ -2186,3 +2200,35 @@ def test_pre_mutation_backups_excluded_from_home_delta_scan_dangling_symlink_rea
     assert docx_fp is not None and docx_fp.kind == "docx"
     assert docx_ledger.pre_mutation_backups == {}
     assert not backup_dir2.exists()
+
+
+# ---------------------------------------------------------------------------
+# Shell redirect fd digits vs positional write-target classification
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "command,expected_dst",
+    [
+        ("cp src.png dst.png 2>/dev/null", "dst.png"),
+        ("cp src.png dst.png 2>&1", "dst.png"),
+        ("mv old.png new.png 2>&1", "new.png"),
+        ("ffmpeg -i in.mlt -o out.mp4 2>/dev/null", "out.mp4"),
+        ("cp src.png dst.png 2>err.log 1>&2", "dst.png"),
+        ("mv 2 dst.png 2>/dev/null", "dst.png"),
+    ],
+)
+def test_bash_redirect_fd_digits_not_treated_as_positionals(
+    command: str, expected_dst: str
+) -> None:
+    candidates = dict(_extract_bash_path_candidates(command))
+    assert candidates.get(expected_dst) is True
+    # Numeric fd operands of redirects never appear as candidate paths.
+    assert "1" not in candidates and "2" not in candidates
+
+
+def test_grep_numeric_arg_remains_positional_and_not_write_target() -> None:
+    pairs = _extract_bash_path_candidates("grep 2 file.txt")
+    candidates = dict(pairs)
+    assert candidates.get("file.txt") is False
+    assert all(not is_write for _raw, is_write in pairs)

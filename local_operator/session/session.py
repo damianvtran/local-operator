@@ -861,6 +861,35 @@ def _is_xdg_template_explicitly_requested(raw_path: str, request_text: str) -> b
     return "templates/" in req_lower or "templates\\" in req_lower
 
 
+def _is_non_explicit_gate_path_contained(
+    resolved: Path,
+    *,
+    cwd: str | Path | None,
+    scratchpad_dir: str | Path | None,
+) -> bool:
+    """True when a non-explicit candidate resolves inside ``cwd`` or ``scratchpad_dir``.
+
+    Defense in depth for passive/workspace discovery candidates: an explicit
+    tool write target outside cwd is still allowed (when ``explicit_mutated_files``
+    named it), but a non-explicit candidate must never reach completion gates
+    pointing outside our own workspace or scratchpad.
+    """
+    try:
+        real_cand = Path(os.path.realpath(str(resolved)))
+    except OSError:
+        return False
+    for raw_root in (cwd, scratchpad_dir):
+        if not raw_root:
+            continue
+        try:
+            real_root = Path(os.path.realpath(str(Path(raw_root).expanduser())))
+        except OSError:
+            continue
+        if real_cand.is_relative_to(real_root):
+            return True
+    return False
+
+
 def _resolve_deterministic_gate_path(
     raw_path: str,
     *,
@@ -33047,9 +33076,10 @@ class Session:
                 self._queue_team_restore_update(self._unresolved_team_notice)
             self._context.tool_context = self._build_tool_context()
             if self._context.tool_context is not None:
-                # Runs inline in AgentLoop's runner before ``_runner_result``,
-                # guaranteeing pre-execution stat capture even when a fast tool
-                # body has no internal ``await`` points before writing files.
+                # Runs inline in AgentLoop's ``_runner_result`` immediately
+                # before ``tool.execute`` (after approval, guardrail and
+                # ``tool_gate`` gates), guaranteeing pre-execution stat capture
+                # even when a fast tool body has no internal ``await`` points.
                 self._context.tool_context.before_tool_execute = (
                     self._before_tool_execute_provenance
                 )
@@ -33834,7 +33864,6 @@ class Session:
                         self._turn_tool_calls += 1
                 if isinstance(event, ToolExecutionStartEvent):
                     self._turn_tool_args[event.tool_call_id] = dict(event.args or {})
-                    await self._capture_pre_step_file_stats_for_tool_start(event)
                     if self._in_turn_keepalive_anchor_mono is None:
                         self._in_turn_keepalive_anchor_mono = time.monotonic()
                     was_empty = not self._in_turn_active_tools
@@ -33860,7 +33889,6 @@ class Session:
                         self._session_todo_calls += 1
                     tool_args = self._turn_tool_args.pop(event.tool_call_id, {})
                     details = event.result.details or {}
-                    pre_stats = self._turn_pre_step_file_stats.pop(event.tool_call_id, None)
                     self._record_todo_freshness_tool_end(event.tool_name, is_error=event.is_error)
                     self._record_completion_ledger_tool_end(
                         event.tool_name,
@@ -33871,7 +33899,7 @@ class Session:
                         has_image_content=any(
                             isinstance(b, ImageContent) for b in (event.result.content or ())
                         ),
-                        pre_step_stats=pre_stats,
+                        tool_call_id=event.tool_call_id,
                     )
                     if event.is_error and details.get(FAULT_KEY) != FAULT_DENIED:
                         # Pre-execution guardrail blocks and user approval denials emit
@@ -41634,13 +41662,14 @@ class Session:
     async def _before_tool_execute_provenance(
         self, tool_call_id: str, tool_name: str, args: Any
     ) -> None:
-        """Capture candidate ``(mtime_ns, size)`` stats immediately before tool execution.
+        """Capture candidate ``(mtime_ns, size)`` stats immediately before ``tool.execute``.
 
-        Invoked by ``AgentLoop`` right before ``_runner_result`` so a fast tool
-        body that writes synchronously without yielding still gets measured
-        before its writes. Proves an operand changed during THIS tool call rather
-        than merely carrying an mtime newer than ``turn_start_ns`` (which also
-        matches files freshly written by a peer session in a shared directory).
+        Invoked inline by ``AgentLoop._runner_result`` at the execution boundary
+        (after approval, guardrail and ``tool_gate`` checks, before
+        ``tool.execute``) so approval-prompt delays and unbounded start-event
+        queue lag can neither precede peer writes nor lag past tool completion.
+        Keyed by ``tool_call_id`` and popped by ``_record_completion_ledger_tool_end``
+        on tool end (and cleared on turn reset).
         """
         try:
             if tool_name not in ("bash", "shell", "eval"):
@@ -41649,7 +41678,9 @@ class Session:
                 return
             if self._parent_session_id or self._side_conversation:
                 return
-            if len(self._turn_pre_step_file_stats) >= 64:
+            if tool_call_id not in self._turn_pre_step_file_stats and (
+                len(self._turn_pre_step_file_stats) >= 64
+            ):
                 return
             from local_operator.harness import artifact_ledger as al_mod
 
@@ -41663,32 +41694,16 @@ class Session:
                 code = arg_map.get("code") or arg_map.get("script") or arg_map.get("expression")
                 if isinstance(code, str) and code.strip():
                     raw_candidates = [p for p, _w in al_mod._extract_quoted_paths_from_code(code)]
-            if not raw_candidates:
-                return
-            stats_map = await asyncio.to_thread(
-                al_mod.capture_pre_step_path_stats,
-                raw_candidates,
-                self._cwd,
-            )
+            stats_map: dict[str, tuple[int, int] | None] = {}
+            if raw_candidates:
+                stats_map = await asyncio.to_thread(
+                    al_mod.capture_pre_step_path_stats,
+                    raw_candidates,
+                    self._cwd,
+                )
             self._turn_pre_step_file_stats[tool_call_id] = stats_map
         except Exception:  # noqa: BLE001 — provenance capture must never fail a tool
             logger.debug("pre-step file stat capture failed", exc_info=True)
-
-    async def _capture_pre_step_file_stats_for_tool_start(
-        self, event: ToolExecutionStartEvent
-    ) -> None:
-        """Fallback pre-step capture on ``ToolExecutionStartEvent``.
-
-        Skips calls already captured by ``_before_tool_execute_provenance``: the
-        event consumer may drain ``ToolExecutionStartEvent`` AFTER a non-awaiting
-        tool body finished, and must never overwrite true pre-execution stats
-        with post-execution stats.
-        """
-        if event.tool_call_id in self._turn_pre_step_file_stats:
-            return
-        await self._before_tool_execute_provenance(
-            event.tool_call_id, event.tool_name, event.args
-        )
 
     def _record_completion_ledger_tool_end(
         self,
@@ -41699,7 +41714,7 @@ class Session:
         is_error: bool,
         details: Mapping[str, Any],
         has_image_content: bool = False,
-        pre_step_stats: Mapping[str, tuple[int, int] | None] | None = None,
+        tool_call_id: str = "",
     ) -> None:
         """Record one completed tool execution into the turn ledger when active."""
         if self._completion_verification_mode == "off":
@@ -41733,6 +41748,9 @@ class Session:
                                 self._turn_git_write_probe_dirs.append(repo_root)
                 except Exception:  # noqa: BLE001 — probe tracking must never fail a tool step
                     logger.debug("git write probe dir tracking failed", exc_info=True)
+        pre_step_stats = (
+            self._turn_pre_step_file_stats.pop(tool_call_id, None) if tool_call_id else None
+        )
         try:
             ledger = self._ensure_turn_artifact_ledger()
             ledger.record_tool_execution(
@@ -42715,28 +42733,35 @@ class Session:
             if cwd.is_relative_to(home / ".local-operator"):
                 return False
 
+            config_dir_raw = getattr(self, "_config_dir", None)
+            if config_dir_raw is None or not str(config_dir_raw).strip():
+                return False
+            config_dir = Path(config_dir_raw).expanduser()
+            sessions_root = config_dir / "sessions"
             t_dir = Path(self._transcript.directory)
-            if t_dir.parent.name != "sessions" or t_dir.name != self.session_id:
-                # Synthetic Transcript path (unit tests / embedded non-registry
-                # sessions): no session registry exists to consult.
-                return True
-            sessions_root = t_dir.parent
-            config_dir = t_dir.parent.parent
 
             from local_operator import resume as resume_mod
+            from local_operator.harness.artifact_ledger import _find_git_root
             from local_operator.session import creation as creation_mod
 
             try:
                 with os.scandir(sessions_root) as it:
                     entries = list(it)
+            except FileNotFoundError:
+                # No sessions registry directory exists -> no peers registered.
+                return True
             except OSError:
                 return False
+
+            git_root = _find_git_root(cwd)
             for entry in entries:
                 try:
                     if not entry.is_dir(follow_symlinks=False):
                         continue
                     sid = entry.name
-                    if sid == self.session_id:
+                    if sid == self.session_id or (
+                        t_dir.parent == sessions_root and sid == t_dir.name
+                    ):
                         continue
                     if not os.path.exists(os.path.join(entry.path, ".session.pid")):
                         continue
@@ -42748,12 +42773,21 @@ class Session:
                         # closed rather than assume a non-overlapping tree.
                         return False
                     peer_cwd = Path(peer_cwd_raw).expanduser().resolve()
-                    if (
-                        peer_cwd == cwd
-                        or peer_cwd in cwd.parents
-                        or cwd in peer_cwd.parents
-                    ):
+                    if peer_cwd == cwd or peer_cwd in cwd.parents or cwd in peer_cwd.parents:
                         return False
+                    # Cross-subdirectory interference inside one shared git
+                    # work tree (scripts/build tools writing anywhere in repo):
+                    # fail closed if our cwd and a live peer's cwd share a git root.
+                    if git_root is not None and peer_cwd.is_relative_to(git_root):
+                        return False
+                    if git_root is not None:
+                        peer_git_root = _find_git_root(peer_cwd)
+                        if peer_git_root is not None and (
+                            peer_git_root == git_root
+                            or peer_git_root.is_relative_to(git_root)
+                            or git_root.is_relative_to(peer_git_root)
+                        ):
+                            return False
                 except (OSError, RuntimeError, ValueError):
                     return False
             return True
@@ -42915,8 +42949,13 @@ class Session:
         )
         candidate_entries: list[tuple[str, Path]] = []
         seen_real: set[str] = set()
+        raw_write_seqs = getattr(ledger, "explicit_write_file_seqs", None)
+        explicit_write_file_seqs: Mapping[str, int] = (
+            raw_write_seqs if isinstance(raw_write_seqs, Mapping) else {}
+        )
         for raw_path in raw_candidates:
-            allow_templates = raw_path in explicit_set and _is_xdg_template_explicitly_requested(
+            is_explicit = raw_path in explicit_set
+            allow_templates = is_explicit and _is_xdg_template_explicitly_requested(
                 raw_path, request_text
             )
             resolved = _resolve_deterministic_gate_path(
@@ -42927,6 +42966,30 @@ class Session:
             )
             if resolved is None:
                 continue
+            if not is_explicit and not _is_non_explicit_gate_path_contained(
+                resolved, cwd=self._cwd or None, scratchpad_dir=scratchpad_dir
+            ):
+                continue
+            if explicit_write_file_seqs.get(raw_path) is None and self._turn_baseline_stats:
+                # Defense in depth matching Steps 2.30/2.35: never integrity-gate
+                # a pre-existing baseline-unchanged candidate (e.g. a dirty file
+                # left untouched since long before this turn) even if it reached
+                # ``raw_candidates`` via synthetic ledger metadata.
+                try:
+                    st_cand = resolved.stat()
+                except OSError:
+                    continue
+                rel_norm = _relative_gate_display_path(resolved, cwd=self._cwd or None)
+                baseline_entry = (
+                    self._turn_baseline_stats.get(rel_norm)
+                    or self._turn_baseline_stats.get(raw_path)
+                    or self._turn_baseline_stats.get(str(resolved))
+                )
+                if baseline_entry is not None and baseline_entry == (
+                    st_cand.st_mtime_ns,
+                    st_cand.st_size,
+                ):
+                    continue
             try:
                 key = os.path.realpath(str(resolved))
             except OSError:
@@ -42962,6 +43025,10 @@ class Session:
                 if not mc.is_absolute() and cwd_path is not None:
                     mc = cwd_path / mc
                 if not mc.is_file():
+                    continue
+                if raw_mut not in explicit_set and not _is_non_explicit_gate_path_contained(
+                    mc, cwd=self._cwd or None, scratchpad_dir=scratchpad_dir
+                ):
                     continue
                 real_mut = os.path.realpath(str(mc))
             except OSError:
@@ -43213,6 +43280,10 @@ class Session:
                 ),
             )
             if resolved is None:
+                continue
+            if not is_explicit and not _is_non_explicit_gate_path_contained(
+                resolved, cwd=self._cwd or None, scratchpad_dir=scratchpad_dir
+            ):
                 continue
             if (
                 not is_explicit
@@ -43600,6 +43671,10 @@ class Session:
                     ),
                 )
                 if resolved is None:
+                    continue
+                if not is_explicit and not _is_non_explicit_gate_path_contained(
+                    resolved, cwd=self._cwd or None, scratchpad_dir=scratchpad_dir
+                ):
                     continue
                 if (
                     not is_explicit
@@ -44291,6 +44366,10 @@ class Session:
                 ),
             )
             if resolved is None:
+                continue
+            if not is_explicit and not _is_non_explicit_gate_path_contained(
+                resolved, cwd=self._cwd or None, scratchpad_dir=scratchpad_dir
+            ):
                 continue
             # Drop passive ambient desktop screenshots (e.g. server/screenshots/screenshot.png)
             # from both H1 and H2 unless explicitly named in the user's task.

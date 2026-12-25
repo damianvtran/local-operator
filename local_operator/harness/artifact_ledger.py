@@ -1539,7 +1539,7 @@ def capture_pre_step_path_stats(
             or _is_sensitive_candidate(normalized, cwd_path)
         ):
             continue
-        scrubbed_norm = (scrub_secrets(normalized, secrets).strip() if secrets else normalized)
+        scrubbed_norm = scrub_secrets(normalized, secrets).strip() if secrets else normalized
         try:
             expanded = Path(cleaned).expanduser()
             disk_path = (
@@ -3797,7 +3797,12 @@ def _extract_bash_path_candidates(
             if tok.is_op and tok.value in _SHELL_REDIRECT_OPS:
                 if idx + 1 < seg_len and not segment[idx + 1].is_op:
                     target = segment[idx + 1].value
-                    if target not in _BENIGN_REDIRECT_TARGETS:
+                    if target not in _BENIGN_REDIRECT_TARGETS and target not in {
+                        "0",
+                        "1",
+                        "2",
+                        "-",
+                    }:
                         _add(target, True)
                     idx += 2
                     continue
@@ -3845,6 +3850,17 @@ def _extract_bash_path_candidates(
                     idx += 2
                     continue
             if val.startswith("-"):
+                idx += 1
+                continue
+
+            # A bare fd digit immediately before a redirect operator (``2>``,
+            # ``2>&1``) belongs to the redirection, not positional operands.
+            if (
+                val.isdigit()
+                and idx + 1 < seg_len
+                and segment[idx + 1].is_op
+                and segment[idx + 1].value in _SHELL_REDIRECT_OPS
+            ):
                 idx += 1
                 continue
 
@@ -4681,15 +4697,30 @@ class ExecutionArtifactLedger:
             and (pre_entry is None or (mtime_ns, file_size) != pre_entry)
         )
 
+        unchanged_during_step = (
+            has_pre_entry
+            and pre_entry is not None
+            and exists_regular
+            and mtime_ns is not None
+            and file_size is not None
+            and (mtime_ns, file_size) == pre_entry
+        )
         direct_write = (
             is_write_target
             and is_mutating_call
             and not is_error
             and (not from_eval or exists_regular)
             and not unchanged_from_baseline
+            and not unchanged_during_step
         )
+        # Only syntactic write targets earn explicit attribution: non-target
+        # operands of a mutating command (e.g. ``python3 -c ... model_input.png``)
+        # can change on disk from a concurrent writer and must never be promoted
+        # to explicit writes by mtime/size correlation alone. Indirect non-target
+        # writes in an exclusive workspace use passive discovery instead.
         in_place_change = (
             not direct_write
+            and is_write_target
             and is_mutating_call
             and not is_error
             and changed_during_step
@@ -4702,6 +4733,24 @@ class ExecutionArtifactLedger:
                 direct_write_seq=self._step_seq if direct_write else None,
                 mtime_ns=mtime_ns,
             )
+            return
+
+        # An already-owned deliverable whose ``(mtime_ns, size)`` provably
+        # changed DURING this mutating call (pre/post ``pre_step_stats`` measured
+        # around ``tool.execute``) is re-inspected by Step 2.30 via exact disk
+        # mtime: bump its mutation sequence WITHOUT promoting it to explicit or
+        # setting ``direct_write_seq``.
+        if (
+            changed_during_step
+            and is_mutating_call
+            and not is_error
+            and mtime_ns is not None
+            and scrubbed_norm in self._mutated_files
+        ):
+            self._mutated_file_seqs[scrubbed_norm] = self._step_seq
+            prev_mtime = self._mutated_file_mtimes.get(scrubbed_norm, -1)
+            if mtime_ns > prev_mtime:
+                self._mutated_file_mtimes[scrubbed_norm] = mtime_ns
             return
 
         # Read-only touches of already-tracked deliverables keep
@@ -4725,6 +4774,13 @@ class ExecutionArtifactLedger:
             # do not invent a source read or a deliverable.
             return
         if scrubbed_norm in self._mutated_files:
+            return
+        if changed_during_step and is_mutating_call and not is_error:
+            # Non-target operand proven modified DURING this mutating call: never
+            # record a post-hoc source read, because ``_add_source_read`` would
+            # capture current (already-written) bytes as the "pre-mutation"
+            # structural fingerprint and mask later Step 2.25 structural/formula
+            # diffs once passive discovery claims the file.
             return
         if _is_primary_source_path(cleaned) or exists_regular:
             self._add_source_read(
@@ -4941,6 +4997,9 @@ class ExecutionArtifactLedger:
                     if not isinstance(item, str) or not item.strip():
                         continue
                     item_mtime: int | None = None
+                    item_size: int | None = None
+                    item_disk_str: str | None = None
+                    item_resolved_str: str | None = None
                     try:
                         expanded = Path(item).expanduser()
                         disk_path = (
@@ -4948,11 +5007,46 @@ class ExecutionArtifactLedger:
                             if expanded.is_absolute()
                             else ((self._cwd / expanded) if self._cwd is not None else expanded)
                         )
+                        item_disk_str = str(disk_path)
+                        item_resolved_str = str(disk_path.resolve())
                         st = disk_path.stat()
                         if stat.S_ISREG(st.st_mode):
                             item_mtime = st.st_mtime_ns
+                            item_size = st.st_size
                     except OSError:
                         pass
+                    # Never claim a path that failed stat, vanished, or is not a
+                    # regular file (defense in depth for direct callers).
+                    if item_mtime is None or item_size is None:
+                        continue
+                    norm_item = _normalize_path_str(item, self._cwd)
+                    scrubbed_item = scrub_secrets(norm_item, self._secrets).strip()
+                    stat_sig = (item_mtime, item_size)
+                    # Cross-check pre-step stats (falling back to turn baseline):
+                    # a hand-crafted ``written_files`` entry whose (mtime_ns, size)
+                    # never changed is NOT a proven write.
+                    ref_found = False
+                    ref_entry: tuple[int, int] | None = None
+                    lookup_keys = (
+                        norm_item,
+                        scrubbed_item,
+                        item_disk_str,
+                        item_resolved_str,
+                    )
+                    if pre_step_stats is not None:
+                        for key in lookup_keys:
+                            if key and key in pre_step_stats:
+                                ref_found = True
+                                ref_entry = pre_step_stats[key]
+                                break
+                    if not ref_found and self._baseline_stats:
+                        for key in lookup_keys:
+                            if key and key in self._baseline_stats:
+                                ref_found = True
+                                ref_entry = self._baseline_stats[key]
+                                break
+                    if ref_found and ref_entry is not None and ref_entry == stat_sig:
+                        continue
                     self._add_mutated_file(
                         item,
                         explicit=True,
@@ -5147,13 +5241,12 @@ class ExecutionArtifactLedger:
                 st = entry.stat(follow_symlinks=False)
                 if not (turn_start_ns <= st.st_mtime_ns <= upper_mtime_ns):
                     continue
-                if (
-                    current_euid is not None
-                    and current_euid != 0
-                    and st.st_uid != current_euid
-                ):
+                if current_euid is not None and current_euid != 0 and st.st_uid != current_euid:
                     continue
                 if _is_sensitive_path(entry.path):
+                    continue
+                real_entry = Path(os.path.realpath(entry.path))
+                if not any(real_entry.is_relative_to(root) for root in roots):
                     continue
                 norm = _normalize_path_str(entry.path, walk_cwd)
                 if not norm or _is_sensitive_path(norm) or _is_xdg_template_path(norm):
@@ -5206,9 +5299,12 @@ class ExecutionArtifactLedger:
                     ):
                         cleaned = scrub_secrets(norm, all_secrets)
                         dirty_list.append(cleaned)
-                        if cleaned not in discovered:
-                            discovered.append(cleaned)
 
+            # NOTE: porcelain ``dirty_files`` and commit-range paths stay in
+            # ``git_snapshot`` metadata ONLY — they carry no mtime/baseline proof
+            # (and can sit outside cwd or predate the turn) so never enter
+            # ``discovered_files``. Passive discoveries come solely from the
+            # mtime/baseline BFS walk above.
             commits_list: list[str] = []
             if effective_git_start_head and effective_git_start_head.strip():
                 rev_range = f"{effective_git_start_head.strip()}..HEAD"
@@ -5222,28 +5318,6 @@ class ExecutionArtifactLedger:
                         cleaned_line = scrub_secrets(line.strip(), all_secrets)
                         if cleaned_line:
                             commits_list.append(cleaned_line)
-                diff_names_raw = _run_git(
-                    cwd_path,
-                    ("diff", "--name-only", rev_range),
-                    timeout_s=git_deadline - time.monotonic(),
-                )
-                if diff_names_raw:
-                    for rel_path in diff_names_raw.splitlines():
-                        rel_path = rel_path.strip()
-                        if not rel_path or _has_skipped_path_segment(rel_path):
-                            continue
-                        full_candidate = git_root / rel_path
-                        if _is_sensitive_candidate(str(full_candidate), self._cwd):
-                            continue
-                        norm = _normalize_path_str(str(full_candidate), self._cwd)
-                        if (
-                            norm
-                            and not _is_sensitive_candidate(norm, self._cwd)
-                            and not _has_skipped_path_segment(norm)
-                        ):
-                            cleaned = scrub_secrets(norm, all_secrets)
-                            if cleaned not in discovered:
-                                discovered.append(cleaned)
 
             diff_stat = _collect_git_diff_stat(
                 cwd_path,

@@ -2103,16 +2103,16 @@ def _annotate_guarded_result(result: ToolResult, guard: Any) -> ToolResult:
     )
 
 
-async def _run_before_tool_execute_hook(
-    tool_context: Any, item: _PlannedCall
-) -> None:
+async def _run_before_tool_execute_hook(tool_context: Any, item: _PlannedCall) -> None:
     """Run an optional host ``before_tool_execute`` callback before tool execution.
 
     ``queue.put(start_event)`` on an unbounded asyncio queue completes without
-    suspending, so without an explicit await here a fast tool body with no internal
-    ``await`` can finish writing files before the session's event consumer drains
-    ``tool_execution_start``. Running inline in the runner makes pre-execution
-    provenance capture exact. Never raises into the tool runner.
+    suspending, so without an explicit await at the execution boundary a fast
+    tool body with no internal ``await`` can finish writing files before the
+    session's event consumer drains ``tool_execution_start``. Running inline
+    inside ``_runner_result`` immediately before ``tool.execute`` (after
+    approval, guardrail and ``tool_gate`` gates) makes pre-execution provenance
+    capture exact and free of pre-approval races. Never raises into the runner.
     """
     hook = getattr(tool_context, "before_tool_execute", None) if tool_context is not None else None
     if hook is None:
@@ -9291,7 +9291,6 @@ class AgentLoop:
                     # through the ``finally`` below.
                     nested_verdict: bool | None = None
                     try:
-                        await _run_before_tool_execute_hook(execution_context, planned)
                         result = await self._runner_result(
                             planned,
                             context,
@@ -9504,6 +9503,12 @@ class AgentLoop:
 
                 cwd_token = REMOVAL_CWD.set(item.eval_removal_cwd)
             try:
+                # Runs AFTER approval, guardrail and ``tool_gate`` checks (all
+                # above in ``_runner_result``) and immediately before
+                # ``tool.execute`` so pre-execution file stats cannot be taken
+                # before an approval prompt or after tool completion. Both
+                # ``tool.execute`` branches below share this single point.
+                await _run_before_tool_execute_hook(execution_context, item)
                 if "local_operator.guard.work_runtime" in sys.modules:
                     from local_operator.guard import _trace_recorder as _guard_tr
                     from local_operator.guard import decisions as _guard_dec
@@ -9953,7 +9958,6 @@ class AgentLoop:
                 self._public_tool_start_event(item, context, config)
             )
             try:
-                await _run_before_tool_execute_hook(tool_context, item)
                 result = await self._runner_result(item, context, config, signal, queue)
             except asyncio.CancelledError:
                 # Cancelled (abort/GeneratorExit): pair the call with a
@@ -9985,7 +9989,6 @@ class AgentLoop:
             started_at = time.monotonic()
             started_at_by_slot[slot] = started_at
             await queue.put(self._public_tool_start_event(item, context, config))
-            await _run_before_tool_execute_hook(tool_context, item)
             tool_task = asyncio.ensure_future(
                 self._runner_result(item, context, config, signal, queue)
             )

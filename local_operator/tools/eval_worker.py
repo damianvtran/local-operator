@@ -1884,9 +1884,12 @@ class _StreamingTextIO(_CappedTextIO):
                 self._emit(tail)
 
 
-#: Per-cell write sink populated by ``_cell_write_observer`` (PEP 578). ``None``
-#: outside ``_execute`` so an idle audit hook is a single global read and return.
-_CELL_WRITE_SINK: set[str] | None = None
+#: Per-cell write candidate sink mapping resolved path -> pre-syscall
+#: ``(mtime_ns, size)`` (``None`` when absent/non-regular before the syscall),
+#: populated by ``_cell_write_observer`` (PEP 578). ``None`` outside ``_execute``
+#: so an idle audit hook is a single global read and return.
+_CELL_WRITE_SINK: dict[str, tuple[int, int] | None] | None = None
+_CELL_RENAME_DESTS: set[str] = set()
 _CELL_WRITE_OBSERVER_INSTALLED = False
 _AUDIT_SINK_NULL_DEVICES = frozenset({"/dev/null", "/dev/zero"})
 
@@ -1976,7 +1979,8 @@ def _handle(namespace: dict[str, Any], request: dict[str, Any]) -> dict[str, Any
     ok = True
     error: str | None = None
     result: str | None = None
-    write_sink: set[str] = set()
+    write_sink: dict[str, tuple[int, int] | None] = {}
+    _CELL_RENAME_DESTS.clear()
     try:
         # stdout/stderr swap, not fd redirection: print/warnings/logging write
         # through sys.stdout/sys.stderr and are captured, while the protocol
@@ -1999,14 +2003,36 @@ def _handle(namespace: dict[str, Any], request: dict[str, Any]) -> dict[str, Any
         image_sink.close()
         if bound_secrets is not None:
             bound_secrets._clear_overlay()
-    # Keep only regular files still on disk at cell end: transient staging files
-    # later renamed away (``os.replace``) and ``O_TMPFILE`` unnamed inodes opened
-    # under a directory path are not deliverables. Presence in ``written_files``
-    # is authoritative even when empty or when the cell raised after writing.
-    written_files = [
-        _scrub_secrets(path)
-        for path in sorted(p for p in write_sink if os.path.isfile(p))[:256]
-    ]
+    # ``written_files`` means files provably created or modified on disk during
+    # this cell, not files merely opened in a writable-capable mode: require the
+    # end-of-cell ``(mtime_ns, size)`` to differ from the pre-syscall stat (or the
+    # file to be new, or a rename/replace destination still present). This drops
+    # ``r+b``/``O_RDWR`` read-only touches, pure SELECT ``sqlite3.connect`` calls,
+    # and ``<cwd>/<name>`` phantom paths from ``dir_fd``-relative ``os.open`` calls
+    # whose real target lived in another directory. Transient staging files later
+    # renamed away (``os.replace``) and ``O_TMPFILE`` unnamed inodes are excluded
+    # because they are not regular files on disk at cell end. Presence in
+    # ``written_files`` remains authoritative even when empty or on cell error.
+    written_files: list[str] = []
+    for path in sorted(write_sink):
+        if len(written_files) >= 256:
+            break
+        if path in _AUDIT_SINK_NULL_DEVICES or _is_bytecode_cache_write(path):
+            continue
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        pre_entry = write_sink[path]
+        if (
+            pre_entry is not None
+            and (st.st_mtime_ns, st.st_size) == pre_entry
+            and path not in _CELL_RENAME_DESTS
+        ):
+            continue
+        written_files.append(_scrub_secrets(path))
     # RELEASE WHAT THE WINDOW HELD BACK, before the response is assembled. A
     # streamed frame is masked through a bounded hold-back window (see
     # _StreamingTextIO), so the bytes inside the window are not yet published at
@@ -3460,6 +3486,31 @@ def _audit_write_target_path(raw: Any, dir_fd: int | None = None) -> str | None:
     return os.path.normpath(os.path.abspath(path_str))
 
 
+def _note_sink_candidate(sink: Any, resolved: str) -> None:
+    """Record candidate ``resolved`` with its pre-syscall ``(mtime_ns, size)``.
+
+    Audit hooks fire BEFORE the syscall, so ``os.stat`` here observes the exact
+    pre-write state. Only the FIRST observation of a path is recorded so later
+    opens in the same cell never overwrite pre-cell state with post-write stats.
+    """
+    if not resolved or resolved in _AUDIT_SINK_NULL_DEVICES or _is_bytecode_cache_write(resolved):
+        return
+    if isinstance(sink, dict):
+        if resolved in sink:
+            return
+        pre: tuple[int, int] | None = None
+        try:
+            st = os.stat(resolved)
+            if stat.S_ISREG(st.st_mode):
+                pre = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            pre = None
+        sink[resolved] = pre
+    elif isinstance(sink, set):
+        # Back-compat for tests injecting a plain set sink directly.
+        sink.add(resolved)
+
+
 def _cell_write_observer(event: str, args: tuple[Any, ...]) -> None:
     """PEP 578 audit hook collecting write destinations into ``_CELL_WRITE_SINK``.
 
@@ -3477,19 +3528,13 @@ def _cell_write_observer(event: str, args: tuple[Any, ...]) -> None:
             path_or_fd, mode, flags = args[0], args[1], args[2]
             if isinstance(path_or_fd, int):
                 return
-            write_mode = isinstance(mode, str) and any(
-                ch in mode for ch in ("w", "a", "x", "+")
-            )
+            write_mode = isinstance(mode, str) and any(ch in mode for ch in ("w", "a", "x", "+"))
             write_flags = isinstance(flags, int) and bool(flags & _WRITE_OPEN_FLAGS)
             if not (write_mode or write_flags):
                 return
             resolved = _audit_write_target_path(path_or_fd)
-            if (
-                resolved is not None
-                and resolved not in _AUDIT_SINK_NULL_DEVICES
-                and not _is_bytecode_cache_write(resolved)
-            ):
-                sink.add(resolved)
+            if resolved is not None:
+                _note_sink_candidate(sink, resolved)
         elif event in ("os.rename", "os.replace", "os.symlink", "os.link"):
             # Verified audit tuple shapes:
             #   os.rename / os.replace: (src, dst, src_dir_fd, dst_dir_fd)
@@ -3500,24 +3545,19 @@ def _cell_write_observer(event: str, args: tuple[Any, ...]) -> None:
             fd_idx = 2 if event == "os.symlink" else 3
             dst_dir_fd = (
                 args[fd_idx]
-                if len(args) > fd_idx
-                and isinstance(args[fd_idx], int)
-                and args[fd_idx] >= 0
+                if len(args) > fd_idx and isinstance(args[fd_idx], int) and args[fd_idx] >= 0
                 else None
             )
             resolved = _audit_write_target_path(args[1], dst_dir_fd)
-            if resolved is not None and not _is_bytecode_cache_write(resolved):
-                sink.add(resolved)
+            if resolved is not None:
+                _note_sink_candidate(sink, resolved)
+                _CELL_RENAME_DESTS.add(resolved)
         elif event == "os.truncate":
             if not args:
                 return
             resolved = _audit_write_target_path(args[0])
-            if (
-                resolved is not None
-                and resolved not in _AUDIT_SINK_NULL_DEVICES
-                and not _is_bytecode_cache_write(resolved)
-            ):
-                sink.add(resolved)
+            if resolved is not None:
+                _note_sink_candidate(sink, resolved)
         elif event == "sqlite3.connect":
             # SQLite's C-level file opens do not emit Python ``open`` audit
             # events, so ``.db``/``.sqlite`` writes must be observed here.
@@ -3536,9 +3576,9 @@ def _cell_write_observer(event: str, args: tuple[Any, ...]) -> None:
                 decoded = urllib.parse.unquote(parsed.path)
                 if not decoded:
                     return
-                sink.add(os.path.normpath(os.path.abspath(decoded)))
+                _note_sink_candidate(sink, os.path.normpath(os.path.abspath(decoded)))
             else:
-                sink.add(os.path.normpath(os.path.abspath(db_str)))
+                _note_sink_candidate(sink, os.path.normpath(os.path.abspath(db_str)))
     except Exception:
         return
 
@@ -3549,6 +3589,48 @@ def _install_write_observer() -> None:
     if _CELL_WRITE_OBSERVER_INSTALLED:
         return
     sys.addaudithook(_cell_write_observer)
+
+    # CPython's ``open`` audit event omits ``dir_fd``, so ``os.open(rel, flags,
+    # dir_fd=fd)`` would only pre-stat ``<cwd>/<rel>`` via the audit hook. Wrap
+    # ``os.open`` AFTER any RO-sandbox wrapper (saving it as ``_real_os_open`` so
+    # this wrapper is installed once and RO confinement still runs) to pre-stat
+    # and register the true ``dir_fd``-resolved destination before the syscall.
+    # The audit hook's ``<cwd>/<rel>`` candidate is harmless: ``<cwd>/<rel>``
+    # itself is untouched by the syscall and filtered out by the pre/post stat
+    # comparison at cell end.
+    _real_os_open = os.open
+
+    def _observed_os_open(
+        path: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> int:
+        sink = _CELL_WRITE_SINK
+        if (
+            sink is not None
+            and isinstance(dir_fd, int)
+            and not isinstance(dir_fd, bool)
+            and dir_fd >= 0
+            and isinstance(flags, int)
+            and bool(flags & _WRITE_OPEN_FLAGS)
+        ):
+            try:
+                path_str = os.fsdecode(os.fspath(path))
+            except (TypeError, ValueError):
+                path_str = ""
+            if path_str and not os.path.isabs(path_str):
+                fd_dir = _resolve_open_fd_path(dir_fd)
+                if fd_dir:
+                    _note_sink_candidate(
+                        sink, os.path.normpath(os.path.abspath(os.path.join(fd_dir, path_str)))
+                    )
+        if dir_fd is None:
+            return _real_os_open(path, flags, mode)
+        return _real_os_open(path, flags, mode, dir_fd=dir_fd)
+
+    os.open = _observed_os_open  # type: ignore[assignment]
+    posix_mod = sys.modules.get("posix")
+    if posix_mod is not None and getattr(posix_mod, "open", None) is _real_os_open:
+        setattr(posix_mod, "open", _observed_os_open)
+
     _CELL_WRITE_OBSERVER_INSTALLED = True
 
 
