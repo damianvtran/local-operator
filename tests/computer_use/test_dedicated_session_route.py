@@ -995,9 +995,14 @@ async def test_ensure_marker_runtime_boot_supports_direct_worker_and_multistep_t
         nonlocal parent_calls
         del signal
         names = {tool.name for tool in request.tools}
-        if names == {"computer", "send"}:
+        system = "\n".join(request.system_blocks)
+        if COMPUTER_COPILOT_PREAMBLE not in system:
+            # The worker child is a normal background subagent: full child
+            # toolset (not the old restricted {computer, send}) and no copilot
+            # preamble of its own.
             child_requests.append(request)
-            assert COMPUTER_COPILOT_PREAMBLE not in "\n".join(request.system_blocks)
+            assert {"bash", "read", "send"} <= names, names
+            assert "<computer-copilot>" not in system
             yield StreamTextDelta(delta="Synthetic worker complete.")
             yield StreamEndEvent(stop_reason="stop")
             worker_answered.set()
@@ -1006,7 +1011,6 @@ async def test_ensure_marker_runtime_boot_supports_direct_worker_and_multistep_t
         parent_requests.append(request)
         parent_calls += 1
         call = parent_calls
-        system = "\n".join(request.system_blocks)
         assert COMPUTER_COPILOT_PREAMBLE in system
         assert "<computer-copilot>" in system
         if call == 1:

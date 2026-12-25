@@ -12,7 +12,6 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
-import httpx
 import pytest
 import pytest_asyncio
 
@@ -37,11 +36,11 @@ from local_operator.computer_use.protocol import (
     map_model_visible_axis,
     remap_action_for_host_space,
 )
-from local_operator.computer_use.system1 import System1VisualAdapter
 from local_operator.computer_use.tool import build_computer_tool
 from local_operator.computer_use.worker import ComputerUseWorkerController
 from local_operator.harness.types import ToolContext
 from tests.computer_use.conftest import MockComputerHostServer, make_tiny_png_b64
+from tests.unit.computer_use.system1_stub import stub_adapter
 
 APP_ID = "com.example.ElectronApp"
 
@@ -958,7 +957,6 @@ async def test_stream_frames_burst_remaps_each_frame_id_independently(host_and_t
 async def test_ocr_and_vlm_ground_roundtrip_maps_once_without_double_scaling(
     isolated_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("RADIENT_API_KEY", "rad-test-ground-key")
     host = MockComputerHostServer(isolated_root)
 
     # Target button centered at (506, 533) in host's 1280x827 frame
@@ -966,150 +964,130 @@ async def test_ocr_and_vlm_ground_roundtrip_maps_once_without_double_scaling(
     # -> model-shown 1024x662 center = (405, 427)
     norm_left, norm_right = 456.0 / 1280.0, 556.0 / 1280.0
     norm_top, norm_bottom = 518.0 / 827.0, 548.0 / 827.0
-
-    def _jev_handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            json={
-                "model": "jev-1.16.0",
-                "answers": {
-                    "present": {"noul": 0.95},
-                    "where": {
-                        "box": {
-                            "left": norm_left,
-                            "right": norm_right,
-                            "top": norm_top,
-                            "bottom": norm_bottom,
-                        },
-                        "confidence": 0.94,
-                    },
-                },
-            },
-        )
+    reply = {
+        "present": 0.95,
+        "box": {"left": norm_left, "right": norm_right, "top": norm_top, "bottom": norm_bottom},
+        "box_confidence": 0.94,
+    }
 
     try:
-        async with httpx.AsyncClient(transport=httpx.MockTransport(_jev_handler)) as http_client:
-            adapter = System1VisualAdapter(
-                config_dir=isolated_root,
-                client=http_client,
-                session_id="ground-once",
+        adapter = stub_adapter(reply, config_dir=isolated_root, session_id="ground-once")
+        controller = ComputerUseWorkerController(
+            session_id="ground-once",
+            config_dir=isolated_root,
+            session_dir=tmp_path / "sess",
+            system1_adapter=adapter,
+        )
+        ctx = ToolContext(session_id="ground-once", memory_config_dir=str(isolated_root))
+        tool = build_computer_tool(ctx, controller_override=controller)
+        assert tool is not None
+        try:
+            host.next_observe_overrides.append(
+                {
+                    "observation_id": "obs-ground",
+                    "frame": _make_frame_dict(
+                        frame_id="f-ground",
+                        mv_w=1280,
+                        mv_h=827,
+                        nat_w=3456,
+                        nat_h=2234,
+                    ),
+                    "ocr_blocks": [
+                        {
+                            "text": "Send",
+                            "confidence": 0.99,
+                            "bounds": {"x": 456.0, "y": 518.0, "width": 100.0, "height": 30.0},
+                            "normalized_bounds": {
+                                "x": norm_left,
+                                "y": norm_top,
+                                "width": norm_right - norm_left,
+                                "height": norm_bottom - norm_top,
+                            },
+                        }
+                    ],
+                    "ocr_latency_ms": 20.0,
+                }
             )
-            controller = ComputerUseWorkerController(
-                session_id="ground-once",
-                config_dir=isolated_root,
-                session_dir=tmp_path / "sess",
-                system1_adapter=adapter,
+            obs = await tool.execute(
+                "t-obs-ground",
+                {
+                    "op": "observe",
+                    "app_id": APP_ID,
+                    "mode": "window_screenshot",
+                    "include_ocr": True,
+                },
+                None,
+                None,
+                ctx,
             )
-            ctx = ToolContext(session_id="ground-once", memory_config_dir=str(isolated_root))
-            tool = build_computer_tool(ctx, controller_override=controller)
-            assert tool is not None
-            try:
-                host.next_observe_overrides.append(
-                    {
-                        "observation_id": "obs-ground",
-                        "frame": _make_frame_dict(
-                            frame_id="f-ground",
-                            mv_w=1280,
-                            mv_h=827,
-                            nat_w=3456,
-                            nat_h=2234,
-                        ),
-                        "ocr_blocks": [
-                            {
-                                "text": "Send",
-                                "confidence": 0.99,
-                                "bounds": {"x": 456.0, "y": 518.0, "width": 100.0, "height": 30.0},
-                                "normalized_bounds": {
-                                    "x": norm_left,
-                                    "y": norm_top,
-                                    "width": norm_right - norm_left,
-                                    "height": norm_bottom - norm_top,
-                                },
-                            }
-                        ],
-                        "ocr_latency_ms": 20.0,
-                    }
-                )
-                obs = await tool.execute(
-                    "t-obs-ground",
-                    {
-                        "op": "observe",
-                        "app_id": APP_ID,
-                        "mode": "window_screenshot",
-                        "include_ocr": True,
-                    },
-                    None,
-                    None,
-                    ctx,
-                )
-                assert not obs.is_error and "model_visible=1024x662" in obs.text
+            assert not obs.is_error and "model_visible=1024x662" in obs.text
 
-                # A. OCR ground emits model-shown (405, 427), then act remaps ONCE to (506, 533).
-                ocr_ground = await tool.execute(
-                    "t-ground-ocr",
-                    {
-                        "op": "ground",
-                        "app_id": APP_ID,
-                        "observation_id": "obs-ground",
-                        "target_description": 'button "Send"',
-                    },
-                    None,
-                    None,
-                    ctx,
-                )
-                assert not ocr_ground.is_error and ocr_ground.details is not None
-                assert ocr_ground.details["mode"] == "vision_ocr"
-                assert ocr_ground.details["frame_point"] == [405, 427]
-                ocr_click = ocr_ground.details["click_action"]
-                assert (ocr_click["x"], ocr_click["y"]) == (405, 427)
+            # A. OCR ground emits model-shown (405, 427), then act remaps ONCE to (506, 533).
+            ocr_ground = await tool.execute(
+                "t-ground-ocr",
+                {
+                    "op": "ground",
+                    "app_id": APP_ID,
+                    "observation_id": "obs-ground",
+                    "target_description": 'button "Send"',
+                },
+                None,
+                None,
+                ctx,
+            )
+            assert not ocr_ground.is_error and ocr_ground.details is not None
+            assert ocr_ground.details["mode"] == "vision_ocr"
+            assert ocr_ground.details["frame_point"] == [405, 427]
+            ocr_click = ocr_ground.details["click_action"]
+            assert (ocr_click["x"], ocr_click["y"]) == (405, 427)
 
-                before = len(host.requests)
-                act_ocr = await tool.execute(
-                    "t-act-ocr",
-                    {"op": "act", "app_id": APP_ID, "action": ocr_click},
-                    None,
-                    None,
-                    ctx,
-                )
-                assert not act_ocr.is_error, act_ocr.text
-                sent_ocr = [r for r in host.requests[before:] if r["path"] == "/act"][-1][
-                    "envelope"
-                ]["params"]["action"]
-                assert (sent_ocr["x"], sent_ocr["y"]) == (506, 533)
+            before = len(host.requests)
+            act_ocr = await tool.execute(
+                "t-act-ocr",
+                {"op": "act", "app_id": APP_ID, "action": ocr_click},
+                None,
+                None,
+                ctx,
+            )
+            assert not act_ocr.is_error, act_ocr.text
+            sent_ocr = [r for r in host.requests[before:] if r["path"] == "/act"][-1]["envelope"][
+                "params"
+            ]["action"]
+            assert (sent_ocr["x"], sent_ocr["y"]) == (506, 533)
 
-                # B. VLM fallback ground (unlabeled icon) ALSO emits (405, 427) and remaps ONCE.
-                vlm_ground = await tool.execute(
-                    "t-ground-vlm",
-                    {
-                        "op": "ground",
-                        "app_id": APP_ID,
-                        "observation_id": "obs-ground",
-                        "target_description": "blue paper airplane icon",
-                    },
-                    None,
-                    None,
-                    ctx,
-                )
-                assert not vlm_ground.is_error and vlm_ground.details is not None
-                assert vlm_ground.details["mode"] != "vision_ocr"
-                assert vlm_ground.details["frame_point"] == [405, 427]
-                vlm_click = vlm_ground.details["click_action"]
+            # B. VLM fallback ground (unlabeled icon) ALSO emits (405, 427) and remaps ONCE.
+            vlm_ground = await tool.execute(
+                "t-ground-vlm",
+                {
+                    "op": "ground",
+                    "app_id": APP_ID,
+                    "observation_id": "obs-ground",
+                    "target_description": "blue paper airplane icon",
+                },
+                None,
+                None,
+                ctx,
+            )
+            assert not vlm_ground.is_error and vlm_ground.details is not None
+            assert vlm_ground.details["mode"] != "vision_ocr"
+            assert vlm_ground.details["frame_point"] == [405, 427]
+            vlm_click = vlm_ground.details["click_action"]
 
-                before = len(host.requests)
-                act_vlm = await tool.execute(
-                    "t-act-vlm",
-                    {"op": "act", "app_id": APP_ID, "action": vlm_click},
-                    None,
-                    None,
-                    ctx,
-                )
-                assert not act_vlm.is_error, act_vlm.text
-                sent_vlm = [r for r in host.requests[before:] if r["path"] == "/act"][-1][
-                    "envelope"
-                ]["params"]["action"]
-                assert (sent_vlm["x"], sent_vlm["y"]) == (506, 533)
-            finally:
-                await controller.dispose()
+            before = len(host.requests)
+            act_vlm = await tool.execute(
+                "t-act-vlm",
+                {"op": "act", "app_id": APP_ID, "action": vlm_click},
+                None,
+                None,
+                ctx,
+            )
+            assert not act_vlm.is_error, act_vlm.text
+            sent_vlm = [r for r in host.requests[before:] if r["path"] == "/act"][-1]["envelope"][
+                "params"
+            ]["action"]
+            assert (sent_vlm["x"], sent_vlm["y"]) == (506, 533)
+        finally:
+            await controller.dispose()
     finally:
         host.close()
 

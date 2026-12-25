@@ -8,7 +8,6 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
-import httpx
 import pytest
 import pytest_asyncio
 
@@ -26,7 +25,6 @@ from local_operator.computer_use.protocol import (
     Rect,
     Target,
 )
-from local_operator.computer_use.system1 import System1VisualAdapter
 from local_operator.computer_use.tool import build_computer_tool
 from local_operator.computer_use.trajectory import TrajectoryStore
 from local_operator.computer_use.worker import (
@@ -35,6 +33,7 @@ from local_operator.computer_use.worker import (
 )
 from local_operator.harness.types import AgentTool, ToolContext
 from tests.computer_use.conftest import MockComputerHostServer, make_tiny_png_b64
+from tests.unit.computer_use.system1_stub import stub_adapter
 
 APP_A = "com.example.Notes"
 APP_B = "com.example.Calculator"
@@ -364,27 +363,16 @@ async def test_ground_uses_vision_ocr_first_and_falls_back_to_vlm_on_same_frame(
     root.mkdir()
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(root))
-    monkeypatch.setenv("RADIENT_API_KEY", "rad-test-ocr-key")
 
     vlm_calls = 0
 
-    def jev_handler(request: httpx.Request) -> httpx.Response:
+    def _vlm_reply() -> dict[str, Any]:
         nonlocal vlm_calls
         vlm_calls += 1
-        return httpx.Response(
-            200,
-            json={
-                "model": "jev-1.16.0",
-                "answers": {
-                    "present": {"noul": 0.94},
-                    "where": {
-                        "box": {"top": 0.1, "bottom": 0.3, "left": 0.1, "right": 0.3},
-                        "confidence": 0.91,
-                    },
-                },
-                "cost": {"v": 1, "amount_usd": 0.0002, "basis": "billed"},
-            },
-        )
+        return {
+            "present": 0.94,
+            "box": {"top": 0.1, "bottom": 0.3, "left": 0.1, "right": 0.3, "confidence": 0.91},
+        }
 
     host = _DogfoodHost(root)
     host.ocr_blocks_for_observe = [
@@ -395,78 +383,77 @@ async def test_ground_uses_vision_ocr_first_and_falls_back_to_vlm_on_same_frame(
             "normalized_bounds": {"x": 0.625, "y": 0.6, "width": 0.125, "height": 0.06},
         }
     ]
-    async with httpx.AsyncClient(transport=httpx.MockTransport(jev_handler)) as http:
-        adapter = System1VisualAdapter(config_dir=root, client=http)
-        controller = ComputerUseWorkerController(
-            session_id="sess-ocr-ground",
-            config_dir=root,
-            session_dir=tmp_path / "sess",
-            system1_adapter=adapter,
+    adapter = stub_adapter(_vlm_reply, config_dir=root)
+    controller = ComputerUseWorkerController(
+        session_id="sess-ocr-ground",
+        config_dir=root,
+        session_dir=tmp_path / "sess",
+        system1_adapter=adapter,
+    )
+    tool = build_computer_tool(None, controller_override=controller)
+    assert tool is not None
+    ctx = ToolContext(
+        cwd=str(tmp_path),
+        session_id="sess-ocr-ground",
+        memory_config_dir=str(root),
+        computer_worker=controller,
+    )
+    try:
+        # 1) Grounding labeled button "Continue" captures window_screenshot + include_ocr=True
+        #    and hits Vision OCR FIRST -> $0.00, 0 remote VLM calls!
+        g_ocr = await tool.execute(
+            "c-g-ocr",
+            {
+                "op": "ground",
+                "app_id": APP_A,
+                "target_description": 'button "Continue"',
+                "auto_observe": True,
+            },
+            None,
+            None,
+            ctx,
         )
-        tool = build_computer_tool(None, controller_override=controller)
-        assert tool is not None
-        ctx = ToolContext(
-            cwd=str(tmp_path),
-            session_id="sess-ocr-ground",
-            memory_config_dir=str(root),
-            computer_worker=controller,
-        )
-        try:
-            # 1) Grounding labeled button "Continue" captures window_screenshot + include_ocr=True
-            #    and hits Vision OCR FIRST -> $0.00, 0 remote VLM calls!
-            g_ocr = await tool.execute(
-                "c-g-ocr",
-                {
-                    "op": "ground",
-                    "app_id": APP_A,
-                    "target_description": 'button "Continue"',
-                    "auto_observe": True,
-                },
-                None,
-                None,
-                ctx,
-            )
-            assert g_ocr.is_error is False, g_ocr.text
-            assert vlm_calls == 0
-            obs_reqs = [r for r in host.requests if r["path"] == "/observe"]
-            assert len(obs_reqs) == 1
-            assert obs_reqs[0]["envelope"]["params"]["include_ocr"] is True
-            assert g_ocr.details is not None
-            assert g_ocr.details["mode"] == "vision_ocr"
-            assert g_ocr.details["vendor"] == "apple_vision"
-            assert g_ocr.details["cost_usd"] == 0.0
-            assert g_ocr.details["click_action"] == {
-                "kind": "click",
-                "observation_id": "obs-1",
-                "frame_id": "frame-1",
-                "x": 550,
-                "y": 315,
-            }
-            assert "click_action:" in g_ocr.text
+        assert g_ocr.is_error is False, g_ocr.text
+        assert vlm_calls == 0
+        obs_reqs = [r for r in host.requests if r["path"] == "/observe"]
+        assert len(obs_reqs) == 1
+        assert obs_reqs[0]["envelope"]["params"]["include_ocr"] is True
+        assert g_ocr.details is not None
+        assert g_ocr.details["mode"] == "vision_ocr"
+        assert g_ocr.details["vendor"] == "apple_vision"
+        assert g_ocr.details["cost_usd"] == 0.0
+        assert g_ocr.details["click_action"] == {
+            "kind": "click",
+            "observation_id": "obs-1",
+            "frame_id": "frame-1",
+            "x": 550,
+            "y": 315,
+        }
+        assert "click_action:" in g_ocr.text
 
-            # 2) Grounding an unlabeled icon on the SAME cached observation misses OCR
-            #    and seamlessly falls back to System 1 VLM with ZERO extra /observe calls!
-            g_vlm = await tool.execute(
-                "c-g-vlm",
-                {
-                    "op": "ground",
-                    "app_id": APP_A,
-                    "target_description": "unlabeled blue gear icon",
-                },
-                None,
-                None,
-                ctx,
-            )
-            assert g_vlm.is_error is False, g_vlm.text
-            assert vlm_calls == 1
-            assert len([r for r in host.requests if r["path"] == "/observe"]) == 1
-            assert g_vlm.details is not None
-            assert g_vlm.details["mode"] == "system1_decision"
-            assert g_vlm.details["click_action"]["kind"] == "click"
-            assert g_vlm.details["click_action"]["frame_id"] == "frame-1"
-        finally:
-            await controller.dispose()
-            host.close()
+        # 2) Grounding an unlabeled icon on the SAME cached observation misses OCR
+        #    and seamlessly falls back to System 1 VLM with ZERO extra /observe calls!
+        g_vlm = await tool.execute(
+            "c-g-vlm",
+            {
+                "op": "ground",
+                "app_id": APP_A,
+                "target_description": "unlabeled blue gear icon",
+            },
+            None,
+            None,
+            ctx,
+        )
+        assert g_vlm.is_error is False, g_vlm.text
+        assert vlm_calls == 1
+        assert len([r for r in host.requests if r["path"] == "/observe"]) == 1
+        assert g_vlm.details is not None
+        assert g_vlm.details["mode"] == "vision"
+        assert g_vlm.details["click_action"]["kind"] == "click"
+        assert g_vlm.details["click_action"]["frame_id"] == "frame-1"
+    finally:
+        await controller.dispose()
+        host.close()
 
 
 @pytest.mark.asyncio
@@ -615,9 +602,7 @@ async def test_auto_lease_and_seamless_desktop_multi_app_switching_with_isolatio
         cursor_scope="desktop",
         trajectory=traj,
     )
-    worker_tool = build_computer_tool(
-        ctx, worker_mode=True, worker_record=worker_rec, controller_override=controller
-    )
+    worker_tool = build_computer_tool(ctx, worker_record=worker_rec, controller_override=controller)
     assert worker_tool is not None
     before_leases = len([r for r in host.requests if r["path"] == "/lease"])
     await worker_tool.execute(
@@ -999,203 +984,191 @@ async def test_ground_omitted_obs_id_recency_cross_window_and_empty_ocr(
     root.mkdir()
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(root))
-    monkeypatch.setenv("RADIENT_API_KEY", "rad-test-recency-key")
-
     vlm_calls = 0
 
-    def jev_handler(request: httpx.Request) -> httpx.Response:
+    def _vlm_reply() -> dict[str, Any]:
         nonlocal vlm_calls
         vlm_calls += 1
-        return httpx.Response(
-            200,
-            json={
-                "model": "jev-1.16.0",
-                "answers": {
-                    "present": {"noul": 0.92},
-                    "where": {
-                        "box": {"top": 0.1, "bottom": 0.2, "left": 0.1, "right": 0.2},
-                        "confidence": 0.9,
-                    },
-                },
-            },
-        )
+        return {
+            "present": 0.92,
+            "box": {"top": 0.1, "bottom": 0.2, "left": 0.1, "right": 0.2, "confidence": 0.9},
+        }
 
     host = _DogfoodHost(root)
-    async with httpx.AsyncClient(transport=httpx.MockTransport(jev_handler)) as http:
-        adapter = System1VisualAdapter(config_dir=root, client=http)
-        controller = ComputerUseWorkerController(
-            session_id="sess-recency",
-            config_dir=root,
-            session_dir=tmp_path / "sess",
-            system1_adapter=adapter,
+    adapter = stub_adapter(_vlm_reply, config_dir=root)
+    controller = ComputerUseWorkerController(
+        session_id="sess-recency",
+        config_dir=root,
+        session_dir=tmp_path / "sess",
+        system1_adapter=adapter,
+    )
+    tool = build_computer_tool(None, controller_override=controller)
+    assert tool is not None
+    ctx = ToolContext(
+        cwd=str(tmp_path),
+        session_id="sess-recency",
+        memory_config_dir=str(root),
+        computer_worker=controller,
+    )
+    try:
+        # 1) Older screenshot on (APP_A, w1) WITHOUT OCR
+        obs_ss = await tool.execute(
+            "c-ss",
+            {"op": "observe", "app_id": APP_A, "window_id": "w1", "mode": "window_screenshot"},
+            None,
+            None,
+            ctx,
         )
-        tool = build_computer_tool(None, controller_override=controller)
-        assert tool is not None
-        ctx = ToolContext(
-            cwd=str(tmp_path),
-            session_id="sess-recency",
-            memory_config_dir=str(root),
-            computer_worker=controller,
+        assert obs_ss.is_error is False
+
+        # 2) Newer mode="ocr" on (APP_A, w1) carrying "Confirm"
+        host.ocr_blocks_for_observe = [
+            {
+                "text": "Confirm",
+                "confidence": 0.98,
+                "bounds": {"x": 200.0, "y": 150.0, "width": 90.0, "height": 28.0},
+                "normalized_bounds": {"x": 0.25, "y": 0.3, "width": 0.1125, "height": 0.056},
+            }
+        ]
+        obs_ocr_w1 = await tool.execute(
+            "c-ocr-w1",
+            {"op": "observe", "app_id": APP_A, "window_id": "w1", "mode": "ocr"},
+            None,
+            None,
+            ctx,
         )
-        try:
-            # 1) Older screenshot on (APP_A, w1) WITHOUT OCR
-            obs_ss = await tool.execute(
-                "c-ss",
-                {"op": "observe", "app_id": APP_A, "window_id": "w1", "mode": "window_screenshot"},
-                None,
-                None,
-                ctx,
-            )
-            assert obs_ss.is_error is False
+        assert obs_ocr_w1.is_error is False
+        assert obs_ocr_w1.details is not None
+        ocr_w1_id = obs_ocr_w1.details["observation_id"]
 
-            # 2) Newer mode="ocr" on (APP_A, w1) carrying "Confirm"
-            host.ocr_blocks_for_observe = [
-                {
-                    "text": "Confirm",
-                    "confidence": 0.98,
-                    "bounds": {"x": 200.0, "y": 150.0, "width": 90.0, "height": 28.0},
-                    "normalized_bounds": {"x": 0.25, "y": 0.3, "width": 0.1125, "height": 0.056},
-                }
-            ]
-            obs_ocr_w1 = await tool.execute(
-                "c-ocr-w1",
-                {"op": "observe", "app_id": APP_A, "window_id": "w1", "mode": "ocr"},
-                None,
-                None,
-                ctx,
-            )
-            assert obs_ocr_w1.is_error is False
-            assert obs_ocr_w1.details is not None
-            ocr_w1_id = obs_ocr_w1.details["observation_id"]
+        # Omitted observation_id MUST pick newer OCR obs_ocr_w1 (0 VLM calls!), not stale obs_ss
+        g_w1 = await tool.execute(
+            "c-g-w1",
+            {
+                "op": "ground",
+                "app_id": APP_A,
+                "window_id": "w1",
+                "target_description": "Confirm",
+            },
+            None,
+            None,
+            ctx,
+        )
+        assert g_w1.is_error is False, g_w1.text
+        assert vlm_calls == 0
+        assert g_w1.details is not None
+        assert g_w1.details["mode"] == "vision_ocr"
+        assert g_w1.details["observation_id"] == ocr_w1_id
+        assert g_w1.details["found"] is True
 
-            # Omitted observation_id MUST pick newer OCR obs_ocr_w1 (0 VLM calls!), not stale obs_ss
-            g_w1 = await tool.execute(
-                "c-g-w1",
-                {
-                    "op": "ground",
-                    "app_id": APP_A,
-                    "window_id": "w1",
-                    "target_description": "Confirm",
-                },
-                None,
-                None,
-                ctx,
-            )
-            assert g_w1.is_error is False, g_w1.text
-            assert vlm_calls == 0
-            assert g_w1.details is not None
-            assert g_w1.details["mode"] == "vision_ocr"
-            assert g_w1.details["observation_id"] == ocr_w1_id
-            assert g_w1.details["found"] is True
+        # 3) Newer mode="ocr" on a SECOND window (APP_A, w2) carrying "Apply"
+        host.ocr_blocks_for_observe = [
+            {
+                "text": "Apply",
+                "confidence": 0.96,
+                "bounds": {"x": 400.0, "y": 250.0, "width": 80.0, "height": 28.0},
+                "normalized_bounds": {"x": 0.5, "y": 0.5, "width": 0.1, "height": 0.056},
+            }
+        ]
+        obs_ocr_w2 = await tool.execute(
+            "c-ocr-w2",
+            {"op": "observe", "app_id": APP_A, "window_id": "w2", "mode": "ocr"},
+            None,
+            None,
+            ctx,
+        )
+        assert obs_ocr_w2.is_error is False
+        assert obs_ocr_w2.details is not None
+        ocr_w2_id = obs_ocr_w2.details["observation_id"]
 
-            # 3) Newer mode="ocr" on a SECOND window (APP_A, w2) carrying "Apply"
-            host.ocr_blocks_for_observe = [
-                {
-                    "text": "Apply",
-                    "confidence": 0.96,
-                    "bounds": {"x": 400.0, "y": 250.0, "width": 80.0, "height": 28.0},
-                    "normalized_bounds": {"x": 0.5, "y": 0.5, "width": 0.1, "height": 0.056},
-                }
-            ]
-            obs_ocr_w2 = await tool.execute(
-                "c-ocr-w2",
-                {"op": "observe", "app_id": APP_A, "window_id": "w2", "mode": "ocr"},
-                None,
-                None,
-                ctx,
-            )
-            assert obs_ocr_w2.is_error is False
-            assert obs_ocr_w2.details is not None
-            ocr_w2_id = obs_ocr_w2.details["observation_id"]
+        # Grounding w2 MUST succeed against obs_ocr_w2 (never failing policy_denied on w1!)
+        g_w2 = await tool.execute(
+            "c-g-w2",
+            {
+                "op": "ground",
+                "app_id": APP_A,
+                "window_id": "w2",
+                "target_description": "Apply",
+            },
+            None,
+            None,
+            ctx,
+        )
+        assert g_w2.is_error is False, g_w2.text
+        assert vlm_calls == 0
+        assert g_w2.details is not None
+        assert g_w2.details["observation_id"] == ocr_w2_id
+        assert g_w2.details["mode"] == "vision_ocr"
 
-            # Grounding w2 MUST succeed against obs_ocr_w2 (never failing policy_denied on w1!)
-            g_w2 = await tool.execute(
-                "c-g-w2",
-                {
-                    "op": "ground",
-                    "app_id": APP_A,
-                    "window_id": "w2",
-                    "target_description": "Apply",
-                },
-                None,
-                None,
-                ctx,
-            )
-            assert g_w2.is_error is False, g_w2.text
-            assert vlm_calls == 0
-            assert g_w2.details is not None
-            assert g_w2.details["observation_id"] == ocr_w2_id
-            assert g_w2.details["mode"] == "vision_ocr"
+        # 4) Unobserved window w3 or different app APP_B MUST NOT reuse w1/w2 cached frames!
+        g_w3 = await tool.execute(
+            "c-g-w3",
+            {
+                "op": "ground",
+                "app_id": APP_A,
+                "window_id": "w3",
+                "target_description": "Confirm",
+                "auto_observe": False,
+            },
+            None,
+            None,
+            ctx,
+        )
+        assert g_w3.is_error is True
+        assert g_w3.details is not None
+        assert g_w3.details["code"] == ErrorCode.INVALID_REQUEST.value
 
-            # 4) Unobserved window w3 or different app APP_B MUST NOT reuse w1/w2 cached frames!
-            g_w3 = await tool.execute(
-                "c-g-w3",
-                {
-                    "op": "ground",
-                    "app_id": APP_A,
-                    "window_id": "w3",
-                    "target_description": "Confirm",
-                    "auto_observe": False,
-                },
-                None,
-                None,
-                ctx,
-            )
-            assert g_w3.is_error is True
-            assert g_w3.details is not None
-            assert g_w3.details["code"] == ErrorCode.INVALID_REQUEST.value
+        g_app_b = await tool.execute(
+            "c-g-b",
+            {
+                "op": "ground",
+                "app_id": APP_B,
+                "target_description": "Confirm",
+                "auto_observe": False,
+            },
+            None,
+            None,
+            ctx,
+        )
+        assert g_app_b.is_error is True
+        assert g_app_b.details is not None
+        assert g_app_b.details["code"] == ErrorCode.INVALID_REQUEST.value
 
-            g_app_b = await tool.execute(
-                "c-g-b",
-                {
-                    "op": "ground",
-                    "app_id": APP_B,
-                    "target_description": "Confirm",
-                    "auto_observe": False,
-                },
-                None,
-                None,
-                ctx,
-            )
-            assert g_app_b.is_error is True
-            assert g_app_b.details is not None
-            assert g_app_b.details["code"] == ErrorCode.INVALID_REQUEST.value
+        # 5) Explicit ground on mode="ocr" with empty ocr_blocks=[] returns found=False
+        host.ocr_blocks_for_observe = []
+        obs_empty = await tool.execute(
+            "c-ocr-empty",
+            {"op": "observe", "app_id": APP_A, "window_id": "w2", "mode": "ocr"},
+            None,
+            None,
+            ctx,
+        )
+        assert obs_empty.is_error is False
+        assert obs_empty.details is not None
+        empty_obs_id = obs_empty.details["observation_id"]
 
-            # 5) Explicit ground on mode="ocr" with empty ocr_blocks=[] returns found=False
-            host.ocr_blocks_for_observe = []
-            obs_empty = await tool.execute(
-                "c-ocr-empty",
-                {"op": "observe", "app_id": APP_A, "window_id": "w2", "mode": "ocr"},
-                None,
-                None,
-                ctx,
-            )
-            assert obs_empty.is_error is False
-            assert obs_empty.details is not None
-            empty_obs_id = obs_empty.details["observation_id"]
-
-            g_empty = await tool.execute(
-                "c-g-empty",
-                {
-                    "op": "ground",
-                    "observation_id": empty_obs_id,
-                    "app_id": APP_A,
-                    "window_id": "w2",
-                    "target_description": "Anything",
-                },
-                None,
-                None,
-                ctx,
-            )
-            assert g_empty.is_error is False, g_empty.text
-            assert vlm_calls == 0
-            assert g_empty.details is not None
-            assert g_empty.details["found"] is False
-            assert g_empty.details["mode"] == "vision_ocr"
-            assert g_empty.details["observation_id"] == empty_obs_id
-        finally:
-            await controller.dispose()
-            host.close()
+        g_empty = await tool.execute(
+            "c-g-empty",
+            {
+                "op": "ground",
+                "observation_id": empty_obs_id,
+                "app_id": APP_A,
+                "window_id": "w2",
+                "target_description": "Anything",
+            },
+            None,
+            None,
+            ctx,
+        )
+        assert g_empty.is_error is False, g_empty.text
+        assert vlm_calls == 0
+        assert g_empty.details is not None
+        assert g_empty.details["found"] is False
+        assert g_empty.details["mode"] == "vision_ocr"
+        assert g_empty.details["observation_id"] == empty_obs_id
+    finally:
+        await controller.dispose()
+        host.close()
 
 
 @pytest.mark.asyncio
@@ -1783,7 +1756,6 @@ async def test_lease_auto_reacquire_strict_negative_controls(env) -> None:
     )
     worker_tool = build_computer_tool(
         ctx,
-        worker_mode=True,
         worker_record=worker_record,
         controller_override=controller,
     )
@@ -2011,7 +1983,6 @@ async def test_apps_list_does_not_hide_running_apps_under_direct_foreground_leas
     )
     worker_tool = build_computer_tool(
         ctx,
-        worker_mode=True,
         worker_record=worker_record,
         controller_override=controller,
     )
@@ -2238,7 +2209,6 @@ async def test_observe_display_screenshot_without_app_id_and_fail_closed_policy(
     )
     worker_tool = build_computer_tool(
         ctx,
-        worker_mode=True,
         worker_record=worker_record,
         controller_override=controller,
     )
@@ -2609,7 +2579,6 @@ async def test_observe_and_ground_expired_direct_input_lease_recovery_and_negati
     )
     worker_tool = build_computer_tool(
         ctx,
-        worker_mode=True,
         worker_record=worker_record,
         controller_override=controller,
     )
@@ -2741,7 +2710,6 @@ async def test_direct_lease_release_idempotent_when_unleased_preserving_strict_n
     )
     worker_tool = build_computer_tool(
         ctx,
-        worker_mode=True,
         worker_record=worker_record,
         controller_override=controller,
     )
@@ -3106,7 +3074,6 @@ async def test_desktop_scoped_cross_app_and_cross_window_observe_and_ground_with
     )
     worker_tool = build_computer_tool(
         ctx,
-        worker_mode=True,
         worker_record=worker_record,
         controller_override=controller,
     )
@@ -3783,7 +3750,6 @@ async def test_observe_scope_display_without_app_id_and_un_narrowed_desktop_work
     )
     worker_open_tool = build_computer_tool(
         ctx,
-        worker_mode=True,
         worker_record=worker_open,
         controller_override=controller,
     )
@@ -3816,7 +3782,6 @@ async def test_observe_scope_display_without_app_id_and_un_narrowed_desktop_work
     )
     worker_narrow_tool = build_computer_tool(
         ctx,
-        worker_mode=True,
         worker_record=worker_narrow,
         controller_override=controller,
     )
@@ -3879,7 +3844,6 @@ async def test_pinned_desktop_worker_cannot_escape_target_via_lease_acquire(env)
     pinned.lease = pre_lease
     pinned_tool = build_computer_tool(
         ctx,
-        worker_mode=True,
         worker_record=pinned,
         controller_override=controller,
     )
@@ -3947,7 +3911,6 @@ async def test_pinned_desktop_worker_cannot_escape_target_via_lease_acquire(env)
     )
     unpinned_tool = build_computer_tool(
         ctx,
-        worker_mode=True,
         worker_record=unpinned,
         controller_override=controller,
     )

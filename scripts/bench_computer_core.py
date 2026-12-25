@@ -662,10 +662,7 @@ async def _bench_asgi_messages_routes(root: Path, warmup: int, n: int) -> list[d
 
 
 async def _bench_failover_and_system1(root: Path, n: int) -> list[dict[str, Any]]:
-    from local_operator.computer_use.system1 import (
-        System1RouteBench,
-        _prepare_grounding_image,
-    )
+    from local_operator.computer_use.system1 import _image_format_and_mime
     from local_operator.model.configure import create_stream_fn
     from local_operator.providers.auth_store import AuthStore
     from local_operator.providers.failover import FallbackTarget
@@ -720,26 +717,20 @@ async def _bench_failover_and_system1(root: Path, n: int) -> list[dict[str, Any]
         )
     )
 
-    # 6. System 1 dead-Leg-1 sticky bench + merged single-hop image prep
+    # 6. System 1 single vision-call image prep (no vendor cascade, no route bench)
     buf = io.BytesIO()
     Image.new("RGB", (1280, 720), color=(40, 100, 180)).save(buf, format="JPEG", quality=78)
     jpg_bytes = buf.getvalue()
-    bench = System1RouteBench()
-    bench.record_failure("native:radient", status=402)
-    bench.record_success("native:typesafe")
     rss0, fd0 = _rss_mb(), _open_fd_count()
     samples = []
     for i in range(5 + n):
         t0 = time.perf_counter_ns()
-        ordered = bench.order_legs(
-            ["native:radient", "native:typesafe", "native:openrouter"], key=lambda x: x
-        )
-        assert ordered[0] == "native:typesafe" and "native:radient" not in ordered
-        _prepare_grounding_image(jpg_bytes, "image/jpeg")
+        _fmt, _mime, normalized = _image_format_and_mime(jpg_bytes, "image/jpeg")
+        assert normalized
         dt_ms = (time.perf_counter_ns() - t0) / 1e6
         if i >= 5:
             samples.append(dt_ms)
-    results.append(_summarize("6. system1_bench_select_plus_image_prep", samples, rss0, fd0))
+    results.append(_summarize("6. system1_image_prep", samples, rss0, fd0))
     return results
 
 
@@ -761,7 +752,7 @@ async def _bench_hardware_actions(root: Path, warmup: int, n: int) -> list[dict[
         session_dir=str(sess_dir),
         memory_config_dir=str(root),
     )
-    tool = build_computer_tool(ctx, worker_mode=True, controller_override=controller)
+    tool = build_computer_tool(ctx, controller_override=controller)
     assert tool is not None
 
     # Prime initial observation cache & health TTL

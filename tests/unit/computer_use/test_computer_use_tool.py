@@ -7,7 +7,6 @@ import json
 from pathlib import Path
 from typing import Any
 
-import httpx
 import pytest
 from pydantic import ValidationError
 
@@ -24,14 +23,13 @@ from local_operator.computer_use.system1 import System1VisualAdapter
 from local_operator.computer_use.tool import build_computer_tool
 from local_operator.computer_use.trajectory import TrajectoryStore
 from local_operator.computer_use.worker import (
-    COMPUTER_WORKER_SYSTEM_INSTRUCTIONS,
-    WORKER_ALLOWED_COMPUTER_OPS,
     ComputerUseWorkerController,
     ComputerUseWorkerRecord,
 )
 from local_operator.harness.intent import CURRENT_TOOL_INTENT, ToolNarration
 from local_operator.harness.types import ToolContext
 from tests.computer_use.conftest import MockComputerHostServer
+from tests.unit.computer_use.system1_stub import stub_adapter
 
 
 @pytest.fixture()
@@ -235,155 +233,143 @@ async def test_cursor_header_bounds_and_quiet_routes(mock_host: MockComputerHost
         )
 
 
-def test_worker_prompt_and_allowed_ops_include_hybrid_grounding() -> None:
-    assert "ground" in WORKER_ALLOWED_COMPUTER_OPS
-    assert 'op="ground"' in COMPUTER_WORKER_SYSTEM_INSTRUCTIONS
-    assert 'mode="ax"' in COMPUTER_WORKER_SYSTEM_INSTRUCTIONS
-    assert 'op="batch"' in COMPUTER_WORKER_SYSTEM_INSTRUCTIONS
-
-
 @pytest.mark.asyncio
 async def test_computer_tool_ground_end_to_end_records_trajectory_and_is_clickable(
     mock_host: MockComputerHostServer,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("RADIENT_API_KEY", "rad-ground-key")
     policy = ComputerPolicyStore(mock_host.config_root)
 
-    def jev_handler(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content)
-        if "where" in body["questions"]:
-            return httpx.Response(
-                200,
-                json={
-                    "model": "jev-1.16.0",
-                    "answers": {
-                        "present": {"noul": 0.96},
-                        "where": {
-                            "box": {"top": 0.2, "bottom": 0.4, "left": 0.25, "right": 0.75},
-                            "confidence": 0.92,
-                        },
-                    },
-                    "cost": {"v": 1, "amount_usd": 0.0003, "basis": "billed"},
-                },
-            )
-        return httpx.Response(
-            200,
-            json={
-                "model": "jev-1.16.0",
-                "answers": {
-                    "safe": {"noul": 0.95},
-                    "kind": {"choice": "click"},
-                },
-                "cost": {"v": 1, "amount_usd": 0.0001, "basis": "billed"},
+    class _Spec:
+        provider = "test"
+        model_id = "fast-vision"
+
+    async def _fake_vision_json(
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        image_bytes: bytes | None,
+        mime_type: str,
+        timeout_s: float,
+    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]], float | None, str | None]:
+        del system_prompt, image_bytes, mime_type, timeout_s
+        if "safe" in user_prompt:
+            return {"safe": 0.95, "kind": "click"}, [{"vendor": "test"}], 0.0001, None
+        return (
+            {
+                "present": 0.96,
+                "box": {"top": 0.2, "bottom": 0.4, "left": 0.25, "right": 0.75},
+                "box_confidence": 0.92,
             },
+            [{"vendor": "test"}],
+            0.0003,
+            None,
         )
 
     session_dir = tmp_path / "session"
     session_dir.mkdir(parents=True, exist_ok=True)
-    async with httpx.AsyncClient(transport=httpx.MockTransport(jev_handler)) as http:
-        adapter = System1VisualAdapter(config_dir=mock_host.config_root, client=http)
-        controller = ComputerUseWorkerController(
+    adapter = System1VisualAdapter(config_dir=mock_host.config_root)
+    adapter._vision_model_spec = lambda: _Spec()  # type: ignore[method-assign]
+    adapter._run_vision_json = _fake_vision_json  # type: ignore[method-assign]
+    controller = ComputerUseWorkerController(
+        session_id="sess-ground",
+        config_dir=mock_host.config_root,
+        session_dir=session_dir,
+        policy_store=policy,
+        system1_adapter=adapter,
+    )
+    try:
+        traj = TrajectoryStore(session_dir, "cw-ground1", "sess-ground")
+        worker_rec = ComputerUseWorkerRecord(
+            worker_id="cw-ground1",
             session_id="sess-ground",
-            config_dir=mock_host.config_root,
-            session_dir=session_dir,
-            policy_store=policy,
-            system1_adapter=adapter,
+            goal="Click canvas icon",
+            trajectory=traj,
         )
-        try:
-            traj = TrajectoryStore(session_dir, "cw-ground1", "sess-ground")
-            worker_rec = ComputerUseWorkerRecord(
-                worker_id="cw-ground1",
-                session_id="sess-ground",
-                goal="Click canvas icon",
-                trajectory=traj,
-            )
-            tool = build_computer_tool(
-                None,
-                worker_mode=True,
-                worker_record=worker_rec,
-                controller_override=controller,
-            )
-            assert tool is not None
-            ctx = ToolContext(
-                cwd=str(tmp_path),
-                session_id="sess-ground",
-                memory_config_dir=str(mock_host.config_root),
-            )
+        tool = build_computer_tool(
+            None,
+            worker_record=worker_rec,
+            controller_override=controller,
+        )
+        assert tool is not None
+        ctx = ToolContext(
+            cwd=str(tmp_path),
+            session_id="sess-ground",
+            memory_config_dir=str(mock_host.config_root),
+        )
 
-            # 1. op="status" exposes read-only system1 metadata (no secrets!)
-            st = await tool.execute("c-st", {"op": "status"}, None, None, ctx)
-            assert st.is_error is False
-            assert st.details is not None
-            assert st.details["system1_available"] is True
-            assert st.details["preferred_system1_route"] == "radient:jev-1.16"
-            assert "rad-ground-key" not in json.dumps(st.details)
+        # 1. op="status" exposes read-only system1 metadata (no secrets!)
+        st = await tool.execute("c-st", {"op": "status"}, None, None, ctx)
+        assert st.is_error is False
+        assert st.details is not None
+        assert st.details["system1_available"] is True
+        assert st.details["preferred_system1_route"] == "test:fast-vision"
+        assert "fast-vision" in json.dumps(st.details)
 
-            # 2. op="ground" with auto_observe=True + vet_action captures frame & grounds
-            g_res = await tool.execute(
-                "c-g1",
-                {
-                    "op": "ground",
-                    "app_id": "com.example.Notes",
-                    "target_description": "Blue save icon",
-                    "auto_observe": True,
-                    "min_confidence": 0.75,
-                    "vet_action": "Click Blue save icon",
-                },
-                None,
-                None,
-                ctx,
-            )
-            assert g_res.is_error is False
-            assert g_res.details is not None
-            assert g_res.details["found"] is True
-            assert g_res.details["frame_point"] == [400, 150]
-            assert g_res.details["screen_point"] == [400, 150]
-            assert g_res.details["vendor"] == "radient"
-            assert g_res.details["model"] == "jev-1.16"
-            assert g_res.details["mode"] == "system1_decision"
-            assert g_res.details["vet"]["allow_auto"] is True
-            suggested = g_res.details["suggested_click_action"]
-            assert suggested["kind"] == "click"
-            assert suggested["x"] == 400
-            assert suggested["y"] == 150
+        # 2. op="ground" with auto_observe=True + vet_action captures frame & grounds
+        g_res = await tool.execute(
+            "c-g1",
+            {
+                "op": "ground",
+                "app_id": "com.example.Notes",
+                "target_description": "Blue save icon",
+                "auto_observe": True,
+                "min_confidence": 0.75,
+                "vet_action": "Click Blue save icon",
+            },
+            None,
+            None,
+            ctx,
+        )
+        assert g_res.is_error is False
+        assert g_res.details is not None
+        assert g_res.details["found"] is True
+        assert g_res.details["frame_point"] == [400, 150]
+        assert g_res.details["screen_point"] == [400, 150]
+        assert g_res.details["vendor"] == "test"
+        assert g_res.details["model"] == "fast-vision"
+        assert g_res.details["mode"] == "vision"
+        assert g_res.details["vet"]["allow_auto"] is True
+        suggested = g_res.details["suggested_click_action"]
+        assert suggested["kind"] == "click"
+        assert suggested["x"] == 400
+        assert suggested["y"] == 150
 
-            # 3. Suggested ClickAction executes cleanly through computer(op="act")!
-            act_res = await tool.execute(
-                "c-act",
-                {
-                    "op": "act",
-                    "app_id": "com.example.Notes",
-                    "action": suggested,
-                },
-                None,
-                None,
-                ctx,
-            )
-            assert act_res.is_error is False
+        # 3. Suggested ClickAction executes cleanly through computer(op="act")!
+        act_res = await tool.execute(
+            "c-act",
+            {
+                "op": "act",
+                "app_id": "com.example.Notes",
+                "action": suggested,
+            },
+            None,
+            None,
+            ctx,
+        )
+        assert act_res.is_error is False
 
-            # 4. TrajectoryStore recorded BOTH system1_ground and system1_vet cleanly
-            q = traj.query()
-            event_types = [ev.event_type for ev in q.events]
-            assert "system1_ground" in event_types
-            assert "system1_vet" in event_types
-            ground_ev = next(ev for ev in q.events if ev.event_type == "system1_ground")
-            assert ground_ev.data["target_description"] == "Blue save icon"
-            assert ground_ev.data["found"] is True
-            assert ground_ev.data["present_confidence"] == pytest.approx(0.96)
-            assert ground_ev.data["screen_point"] == [400, 150]
-            assert ground_ev.data["vendor"] == "radient"
-            assert ground_ev.data["model"] == "jev-1.16"
-            assert ground_ev.data["mode"] == "system1_decision"
-            assert ground_ev.data["cost_usd"] == pytest.approx(0.0003)
+        # 4. TrajectoryStore recorded BOTH system1_ground and system1_vet cleanly
+        q = traj.query()
+        event_types = [ev.event_type for ev in q.events]
+        assert "system1_ground" in event_types
+        assert "system1_vet" in event_types
+        ground_ev = next(ev for ev in q.events if ev.event_type == "system1_ground")
+        assert ground_ev.data["target_description"] == "Blue save icon"
+        assert ground_ev.data["found"] is True
+        assert ground_ev.data["present_confidence"] == pytest.approx(0.96)
+        assert ground_ev.data["screen_point"] == [400, 150]
+        assert ground_ev.data["vendor"] == "test"
+        assert ground_ev.data["model"] == "fast-vision"
+        assert ground_ev.data["mode"] == "vision"
+        assert ground_ev.data["cost_usd"] == pytest.approx(0.0003)
 
-            # Zero raw base64 or secrets on disk in JSONL!
-            raw_jsonl = traj.path.read_text(encoding="utf-8")
-            assert "data:image/" not in raw_jsonl
-            assert "rad-ground-key" not in raw_jsonl
-        finally:
-            await controller.dispose()
+        # Zero raw base64 on disk in JSONL!
+        raw_jsonl = traj.path.read_text(encoding="utf-8")
+        assert "data:image/" not in raw_jsonl
+    finally:
+        await controller.dispose()
 
 
 @pytest.mark.asyncio
@@ -532,7 +518,6 @@ async def test_computer_tool_permission_handoff_only_on_os_permission_denied(
         )
         worker_tool = build_computer_tool(
             None,
-            worker_mode=True,
             worker_record=worker_rec,
             controller_override=controller,
         )
@@ -643,20 +628,8 @@ async def test_computer_tool_ground_to_act_multidisplay_and_cropped_geometry(
     expected_frame: list[int],
 ) -> None:
     """M1: op='ground' -> op='act' uses frame-local model_visible coords on all displays."""
-    monkeypatch.setenv("RADIENT_API_KEY", "rad-geom-test-key")
     policy = ComputerPolicyStore(mock_host.config_root)
-
-    def jev_handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            json={
-                "model": "jev-1.16.0",
-                "answers": {
-                    "present": {"noul": 0.95},
-                    "where": {"box": box, "confidence": 0.93},
-                },
-            },
-        )
+    reply = {"present": 0.95, "box": box, "box_confidence": 0.93}
 
     session_dir = tmp_path / f"session-{case_id}"
     session_dir.mkdir(parents=True, exist_ok=True)
@@ -671,88 +644,89 @@ async def test_computer_tool_ground_to_act_multidisplay_and_cropped_geometry(
     Image.new("RGB", (400, 300), color=(40, 90, 180)).save(buf, format="PNG")
     png_bytes = buf.getvalue()
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(jev_handler)) as http:
-        adapter = System1VisualAdapter(config_dir=mock_host.config_root, client=http)
-        controller = ComputerUseWorkerController(
-            session_id=f"sess-{case_id}",
-            config_dir=mock_host.config_root,
-            session_dir=session_dir,
-            policy_store=policy,
-            system1_adapter=adapter,
+    adapter = stub_adapter(reply, config_dir=mock_host.config_root)
+    controller = ComputerUseWorkerController(
+        session_id=f"sess-{case_id}",
+        config_dir=mock_host.config_root,
+        session_dir=session_dir,
+        policy_store=policy,
+        system1_adapter=adapter,
+    )
+    try:
+        ref = controller.direct_trajectory.save_screenshot_artifact(
+            png_bytes,
+            mime_type="image/png",
+            observation_id=obs_id,
+            frame_id=frame_id,
+            width=400,
+            height=300,
         )
-        try:
-            ref = controller.direct_trajectory.save_screenshot_artifact(
-                png_bytes,
-                mime_type="image/png",
-                observation_id=obs_id,
-                frame_id=frame_id,
-                width=400,
-                height=300,
-            )
-            controller.remember_observation(
-                {
-                    "observation_id": obs_id,
-                    "target": {"app_id": "com.example.Notes"},
-                    "mode": "window_screenshot",
-                    "frame": {
-                        "frame_id": frame_id,
-                        "mime_type": "image/png",
-                        "artifact_path": ref.path,
-                        "geometry": geometry,
-                    },
-                }
-            )
-            tool = build_computer_tool(None, controller_override=controller)
-            assert tool is not None
-            ctx = ToolContext(
-                cwd=str(tmp_path),
-                session_id=f"sess-{case_id}",
-                memory_config_dir=str(mock_host.config_root),
-            )
-
-            g_res = await tool.execute(
-                "c-g",
-                {
-                    "op": "ground",
-                    "observation_id": obs_id,
-                    "app_id": "com.example.Notes",
-                    "target_description": "Primary button",
-                },
-                None,
-                None,
-                ctx,
-            )
-            assert g_res.is_error is False
-            assert g_res.details is not None
-            assert g_res.details["screen_point"] == expected_screen
-            assert g_res.details["frame_point"] == expected_frame
-            suggested = g_res.details["suggested_click_action"]
-            assert suggested == {
-                "kind": "click",
+        controller.remember_observation(
+            {
                 "observation_id": obs_id,
-                "frame_id": frame_id,
-                "x": expected_frame[0],
-                "y": expected_frame[1],
-            }
-            # Text line must report frame-local ClickAction coords!
-            text = g_res.content[0].text  # type: ignore[union-attr]
-            assert f"Resolved point: ({expected_frame[0]}, {expected_frame[1]})" in text
-
-            # Feeding suggested_click_action straight into op="act" MUST pass validation & succeed!
-            act_res = await tool.execute(
-                "c-act",
-                {
-                    "op": "act",
-                    "app_id": "com.example.Notes",
-                    "action": suggested,
+                "target": {"app_id": "com.example.Notes"},
+                "mode": "window_screenshot",
+                "frame": {
+                    "frame_id": frame_id,
+                    "mime_type": "image/png",
+                    "artifact_path": ref.path,
+                    "geometry": geometry,
                 },
-                None,
-                None,
-                ctx,
-            )
-            assert act_res.is_error is False
-        finally:
-            await controller.dispose()
+            }
+        )
+        tool = build_computer_tool(None, controller_override=controller)
+        assert tool is not None
+        ctx = ToolContext(
+            cwd=str(tmp_path),
+            session_id=f"sess-{case_id}",
+            memory_config_dir=str(mock_host.config_root),
+        )
+
+        g_res = await tool.execute(
+            "c-g",
+            {
+                "op": "ground",
+                "observation_id": obs_id,
+                "app_id": "com.example.Notes",
+                "target_description": "Primary button",
+            },
+            None,
+            None,
+            ctx,
+        )
+        assert g_res.is_error is False
+        assert g_res.details is not None
+        assert g_res.details["screen_point"] == expected_screen, {
+            k: g_res.details.get(k) for k in ("found", "mode", "vendor", "error", "text")
+        }
+        assert g_res.details["frame_point"] == expected_frame
+        suggested = g_res.details["suggested_click_action"]
+        assert suggested == {
+            "kind": "click",
+            "observation_id": obs_id,
+            "frame_id": frame_id,
+            "x": expected_frame[0],
+            "y": expected_frame[1],
+        }
+        # Text line must report frame-local ClickAction coords!
+        text = g_res.content[0].text  # type: ignore[union-attr]
+        assert f"Resolved point: ({expected_frame[0]}, {expected_frame[1]})" in text
+
+        # Feeding suggested_click_action straight into op="act" MUST pass validation & succeed!
+        act_res = await tool.execute(
+            "c-act",
+            {
+                "op": "act",
+                "app_id": "com.example.Notes",
+                "action": suggested,
+            },
+            None,
+            None,
+            ctx,
+        )
+        assert act_res.is_error is False
+    finally:
+        await controller.dispose()
 
 
 @pytest.mark.asyncio
@@ -762,27 +736,18 @@ async def test_computer_tool_ground_enforces_policy_on_targetless_cache_and_cont
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """M3: Targetless cached frames fail closed on policy & out-of-root/non-image artifacts."""
-    monkeypatch.setenv("RADIENT_API_KEY", "rad-m3-test-key")
     policy = ComputerPolicyStore(mock_host.config_root)
     policy.block_app("com.example.Blocked", authority="operator_ui")
     http_calls = 0
 
-    def jev_handler(request: httpx.Request) -> httpx.Response:
+    def _policy_vendor_reply() -> dict[str, Any]:
         nonlocal http_calls
         http_calls += 1
-        return httpx.Response(
-            200,
-            json={
-                "model": "jev-1.16.0",
-                "answers": {
-                    "present": {"noul": 0.91},
-                    "where": {
-                        "box": {"top": 0.2, "bottom": 0.3, "left": 0.2, "right": 0.3},
-                        "confidence": 0.9,
-                    },
-                },
-            },
-        )
+        return {
+            "present": 0.91,
+            "box": {"top": 0.2, "bottom": 0.3, "left": 0.2, "right": 0.3},
+            "box_confidence": 0.9,
+        }
 
     from io import BytesIO
 
@@ -799,189 +764,188 @@ async def test_computer_tool_ground_enforces_policy_on_targetless_cache_and_cont
         "model_visible": {"width": 400, "height": 300, "origin": "top_left", "unit": "pixel"},
     }
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(jev_handler)) as http:
-        adapter = System1VisualAdapter(config_dir=mock_host.config_root, client=http)
-        controller = ComputerUseWorkerController(
-            session_id="sess-m3",
-            config_dir=mock_host.config_root,
-            session_dir=session_dir,
-            policy_store=policy,
-            system1_adapter=adapter,
+    adapter = stub_adapter(_policy_vendor_reply, config_dir=mock_host.config_root)
+    controller = ComputerUseWorkerController(
+        session_id="sess-m3",
+        config_dir=mock_host.config_root,
+        session_dir=session_dir,
+        policy_store=policy,
+        system1_adapter=adapter,
+    )
+    try:
+        # 1. Valid artifact inside root, BUT observation has target=None!
+        good_ref = controller.direct_trajectory.save_screenshot_artifact(
+            valid_png,
+            mime_type="image/png",
+            observation_id="obs-notarget",
+            frame_id="f-notarget",
+            width=400,
+            height=300,
         )
-        try:
-            # 1. Valid artifact inside root, BUT observation has target=None!
-            good_ref = controller.direct_trajectory.save_screenshot_artifact(
-                valid_png,
-                mime_type="image/png",
-                observation_id="obs-notarget",
-                frame_id="f-notarget",
-                width=400,
-                height=300,
-            )
-            controller.remember_observation(
-                {
-                    "observation_id": "obs-notarget",
-                    "target": None,
-                    "mode": "window_screenshot",
-                    "frame": {
-                        "frame_id": "f-notarget",
-                        "mime_type": "image/png",
-                        "artifact_path": good_ref.path,
-                        "geometry": base_geom,
-                    },
-                }
-            )
-
-            # 2. Out-of-root artifact path (valid PNG sitting outside artifacts root!)
-            outside_png = tmp_path / "outside.png"
-            outside_png.write_bytes(valid_png)
-            controller.remember_observation(
-                {
-                    "observation_id": "obs-outside",
-                    "target": {"app_id": "com.example.Notes"},
-                    "mode": "window_screenshot",
-                    "frame": {
-                        "frame_id": "f-outside",
-                        "mime_type": "image/png",
-                        "artifact_path": str(outside_png),
-                        "geometry": base_geom,
-                    },
-                }
-            )
-
-            # 3. Parent symlink escape from inside artifacts root to outside file!
-            escape_dir = controller.direct_trajectory.artifacts_dir / "escape_link"
-            escape_dir.symlink_to(tmp_path)
-            controller.remember_observation(
-                {
-                    "observation_id": "obs-symlink-escape",
-                    "target": {"app_id": "com.example.Notes"},
-                    "mode": "window_screenshot",
-                    "frame": {
-                        "frame_id": "f-sym",
-                        "mime_type": "image/png",
-                        "artifact_path": str(escape_dir / "outside.png"),
-                        "geometry": base_geom,
-                    },
-                }
-            )
-
-            # 4. Non-image bytes inside artifacts root disguised as .png!
-            fake_png = controller.direct_trajectory.artifacts_dir / "fake-not-image.png"
-            fake_png.write_bytes(b"SECRET_PLAINTEXT_NOT_AN_IMAGE")
-            controller.remember_observation(
-                {
-                    "observation_id": "obs-nonimage",
-                    "target": {"app_id": "com.example.Notes"},
-                    "mode": "window_screenshot",
-                    "frame": {
-                        "frame_id": "f-nonimage",
-                        "mime_type": "image/png",
-                        "artifact_path": str(fake_png),
-                        "geometry": base_geom,
-                    },
-                }
-            )
-
-            tool = build_computer_tool(None, controller_override=controller)
-            assert tool is not None
-            ctx = ToolContext(
-                cwd=str(tmp_path),
-                session_id="sess-m3",
-                memory_config_dir=str(mock_host.config_root),
-            )
-
-            # A. Targetless cached frame + hard-denied app -> hard_denied_surface!
-            r_1p = await tool.execute(
-                "c-1p",
-                {
-                    "op": "ground",
-                    "observation_id": "obs-notarget",
-                    "app_id": "com.1password.1password",
-                    "target_description": "vault password",
+        controller.remember_observation(
+            {
+                "observation_id": "obs-notarget",
+                "target": None,
+                "mode": "window_screenshot",
+                "frame": {
+                    "frame_id": "f-notarget",
+                    "mime_type": "image/png",
+                    "artifact_path": good_ref.path,
+                    "geometry": base_geom,
                 },
-                None,
-                None,
-                ctx,
-            )
-            assert r_1p.is_error is True
-            assert r_1p.details is not None
-            assert r_1p.details["code"] == "hard_denied_surface"
+            }
+        )
 
-            # B. Targetless cached frame + user-blocked app -> policy_denied!
-            r_blocked = await tool.execute(
-                "c-blocked",
-                {
-                    "op": "ground",
-                    "observation_id": "obs-notarget",
-                    "app_id": "com.example.Blocked",
-                    "target_description": "button",
+        # 2. Out-of-root artifact path (valid PNG sitting outside artifacts root!)
+        outside_png = tmp_path / "outside.png"
+        outside_png.write_bytes(valid_png)
+        controller.remember_observation(
+            {
+                "observation_id": "obs-outside",
+                "target": {"app_id": "com.example.Notes"},
+                "mode": "window_screenshot",
+                "frame": {
+                    "frame_id": "f-outside",
+                    "mime_type": "image/png",
+                    "artifact_path": str(outside_png),
+                    "geometry": base_geom,
                 },
-                None,
-                None,
-                ctx,
-            )
-            assert r_blocked.is_error is True
-            assert r_blocked.details is not None
-            assert r_blocked.details["code"] == "policy_denied"
+            }
+        )
 
-            # C. Targetless cached frame + NO app_id -> fail-closed policy_denied!
-            r_noapp = await tool.execute(
-                "c-noapp",
-                {
-                    "op": "ground",
-                    "observation_id": "obs-notarget",
-                    "target_description": "button",
+        # 3. Parent symlink escape from inside artifacts root to outside file!
+        escape_dir = controller.direct_trajectory.artifacts_dir / "escape_link"
+        escape_dir.symlink_to(tmp_path)
+        controller.remember_observation(
+            {
+                "observation_id": "obs-symlink-escape",
+                "target": {"app_id": "com.example.Notes"},
+                "mode": "window_screenshot",
+                "frame": {
+                    "frame_id": "f-sym",
+                    "mime_type": "image/png",
+                    "artifact_path": str(escape_dir / "outside.png"),
+                    "geometry": base_geom,
                 },
-                None,
-                None,
-                ctx,
-            )
-            assert r_noapp.is_error is True
-            assert r_noapp.details is not None
-            assert r_noapp.details["code"] == "policy_denied"
+            }
+        )
 
-            # D. Out-of-root, symlink-escaped, and non-image artifacts are NEVER loaded!
-            for obs_id in ("obs-outside", "obs-symlink-escape", "obs-nonimage"):
-                r_bad = await tool.execute(
-                    f"c-{obs_id}",
-                    {
-                        "op": "ground",
-                        "observation_id": obs_id,
-                        "app_id": "com.example.Notes",
-                        "target_description": "button",
-                    },
-                    None,
-                    None,
-                    ctx,
-                )
-                assert r_bad.is_error is True
-                assert r_bad.details is not None
-                assert r_bad.details["code"] == "invalid_request"
+        # 4. Non-image bytes inside artifacts root disguised as .png!
+        fake_png = controller.direct_trajectory.artifacts_dir / "fake-not-image.png"
+        fake_png.write_bytes(b"SECRET_PLAINTEXT_NOT_AN_IMAGE")
+        controller.remember_observation(
+            {
+                "observation_id": "obs-nonimage",
+                "target": {"app_id": "com.example.Notes"},
+                "mode": "window_screenshot",
+                "frame": {
+                    "frame_id": "f-nonimage",
+                    "mime_type": "image/png",
+                    "artifact_path": str(fake_png),
+                    "geometry": base_geom,
+                },
+            }
+        )
 
-            # Zero outbound System 1 requests across ALL rejected cases!
-            assert http_calls == 0
+        tool = build_computer_tool(None, controller_override=controller)
+        assert tool is not None
+        ctx = ToolContext(
+            cwd=str(tmp_path),
+            session_id="sess-m3",
+            memory_config_dir=str(mock_host.config_root),
+        )
 
-            # E. Contained valid PNG + approved app succeeds cleanly!
-            r_ok = await tool.execute(
-                "c-ok",
+        # A. Targetless cached frame + hard-denied app -> hard_denied_surface!
+        r_1p = await tool.execute(
+            "c-1p",
+            {
+                "op": "ground",
+                "observation_id": "obs-notarget",
+                "app_id": "com.1password.1password",
+                "target_description": "vault password",
+            },
+            None,
+            None,
+            ctx,
+        )
+        assert r_1p.is_error is True
+        assert r_1p.details is not None
+        assert r_1p.details["code"] == "hard_denied_surface"
+
+        # B. Targetless cached frame + user-blocked app -> policy_denied!
+        r_blocked = await tool.execute(
+            "c-blocked",
+            {
+                "op": "ground",
+                "observation_id": "obs-notarget",
+                "app_id": "com.example.Blocked",
+                "target_description": "button",
+            },
+            None,
+            None,
+            ctx,
+        )
+        assert r_blocked.is_error is True
+        assert r_blocked.details is not None
+        assert r_blocked.details["code"] == "policy_denied"
+
+        # C. Targetless cached frame + NO app_id -> fail-closed policy_denied!
+        r_noapp = await tool.execute(
+            "c-noapp",
+            {
+                "op": "ground",
+                "observation_id": "obs-notarget",
+                "target_description": "button",
+            },
+            None,
+            None,
+            ctx,
+        )
+        assert r_noapp.is_error is True
+        assert r_noapp.details is not None
+        assert r_noapp.details["code"] == "policy_denied"
+
+        # D. Out-of-root, symlink-escaped, and non-image artifacts are NEVER loaded!
+        for obs_id in ("obs-outside", "obs-symlink-escape", "obs-nonimage"):
+            r_bad = await tool.execute(
+                f"c-{obs_id}",
                 {
                     "op": "ground",
-                    "observation_id": "obs-notarget",
+                    "observation_id": obs_id,
                     "app_id": "com.example.Notes",
-                    "target_description": "Save button",
+                    "target_description": "button",
                 },
                 None,
                 None,
                 ctx,
             )
-            assert r_ok.is_error is False
-            assert r_ok.details is not None
-            assert r_ok.details["found"] is True
-            assert r_ok.details["app_id"] == "com.example.Notes"
-            assert http_calls == 1
-        finally:
-            await controller.dispose()
+            assert r_bad.is_error is True
+            assert r_bad.details is not None
+            assert r_bad.details["code"] == "invalid_request"
+
+        # Zero outbound System 1 requests across ALL rejected cases!
+        assert http_calls == 0
+
+        # E. Contained valid PNG + approved app succeeds cleanly!
+        r_ok = await tool.execute(
+            "c-ok",
+            {
+                "op": "ground",
+                "observation_id": "obs-notarget",
+                "app_id": "com.example.Notes",
+                "target_description": "Save button",
+            },
+            None,
+            None,
+            ctx,
+        )
+        assert r_ok.is_error is False
+        assert r_ok.details is not None
+        assert r_ok.details["found"] is True
+        assert r_ok.details["app_id"] == "com.example.Notes"
+        assert http_calls == 1
+    finally:
+        await controller.dispose()
 
 
 @pytest.mark.asyncio

@@ -6,17 +6,16 @@ both parent agents (via ``computer(op="worker_*")``) and the Desktop UI (via
 ``/v1/desktop/computer/workers``) fast, observable, interruptible desktop
 automation:
 
-* Launches a focused child subagent with a code-defined ``profile_override``
-  and a :class:`ChildSurface` restricted to non-recursive ``computer`` ops
-  (``status``, ``apps``, ``observe``, ``act``, ``batch``, ``lease_acquire``,
-  ``lease_release``) plus name-based local ``send`` handoffs.
+* Launches a NORMAL background subagent (``run_subagent``, generic ``task``
+  child) with the full child toolset — context, read/edit, bash, browser and
+  the standard ``computer`` tool every session has. There is no restricted
+  surface, no role allowlist, and no host-tool injection.
 * Records every step into an append-only redacted JSONL
   :class:`TrajectoryStore` (``<session_dir>/computer-use/<worker_id>.jsonl``)
   without inline base64, supporting live peering by ``from_step``, ``to_step``,
   ``tail``, and ``after_seq``.
 * Supports mid-flight steering (``instruct``, ``pause``, ``resume``, ``cancel``)
-  guarded by a monotonic ``generation`` counter checked before EVERY action so
-  stale plans from an earlier generation drop immediately.
+  guarded by a monotonic ``generation`` counter.
 * Releases desktop leases immediately on ``pause``, ``cancel``, human
   ``user_interrupted``, attention-turn completion/cancellation, and session
   disposal.
@@ -28,7 +27,6 @@ import asyncio
 import contextlib
 import hashlib
 import inspect
-import json
 import logging
 import os
 import re
@@ -95,36 +93,14 @@ SteerCommand = Literal["instruct", "pause", "resume", "cancel"]
 
 TERMINAL_WORKER_STATES: frozenset[str] = frozenset({"completed", "failed", "cancelled"})
 
-#: Non-recursive ops allowed inside a ComputerUseWorker child session.
-WORKER_ALLOWED_COMPUTER_OPS: frozenset[str] = frozenset(
-    {
-        "status",
-        "apps",
-        "observe",
-        "ground",
-        "act",
-        "batch",
-        "lease_acquire",
-        "lease_update",
-        "lease_release",
-        "ask_executive",
-    }
-)
-
+DEFAULT_WORKER_MAX_STEPS = 40
+MAX_WORKER_MAX_STEPS = 1000
 DEFAULT_ESCALATION_TIMEOUT_S: float = 300.0
 ESCALATION_DELIVERY_RETRY_DELAY_S: float = 0.25
 WORKER_HUD_RATE_LIMIT_S: float = 0.400
 STEER_DEDUP_WINDOW_S: float = 2.0
 CURSOR_HEARTBEAT_INTERVAL_S: float = 3.0
 CURSOR_HEARTBEAT_TTL_MS: int = 15_000
-_COMPACT_OBS_KEEP_LATEST: int = 2
-_COMPACT_OBS_MAX_SCREENSHOTS: int = 2
-_COMPACT_OBS_MIN_TOTAL: int = 5
-_COMPACT_OBS_MAX_LINE: int = 240
-_OBS_ID_RE = re.compile(r"\bobservation_id=([A-Za-z0-9._:-]+)|\b(obs_[A-Za-z0-9_-]+)")
-_FRAME_ID_RE = re.compile(r'\bframe_id=([A-Za-z0-9._:-]+)|"frame_id"\s*:\s*"([A-Za-z0-9._:-]+)"')
-_APP_ID_RE = re.compile(r"\bapp_id=([A-Za-z0-9._-]+)")
-_MODE_RE = re.compile(r"\bmode=([a-z_]+)")
 
 
 class EscalationCancelled(Exception):
@@ -276,370 +252,6 @@ def format_computer_escalation_prompt(
     return "\n".join(lines)[:1800]
 
 
-def _summarize_computer_tool_result(msg: Any) -> str:
-    """Fold one older ``computer`` tool result into a single deterministic <=240-char line."""
-    from local_operator.harness.types import ImageContent, TextContent
-
-    text_parts: list[str] = []
-    image_count = 0
-    for block in getattr(msg, "content", ()) or ():
-        if isinstance(block, TextContent) or getattr(block, "type", None) == "text":
-            t = getattr(block, "text", "")
-            if isinstance(t, str) and t:
-                text_parts.append(t)
-        elif isinstance(block, ImageContent) or getattr(block, "type", None) == "image":
-            image_count += 1
-    combined = "\n".join(text_parts)
-    total_chars = len(combined)
-
-    obs_id = "?"
-    app_id = "?"
-    mode = "screenshot" if image_count > 0 else "ax"
-    summary_text = ""
-
-    stripped = combined.strip()
-    if stripped.startswith("{"):
-        try:
-            parsed = json.loads(stripped)
-            if isinstance(parsed, Mapping):
-                obs_id = str(parsed.get("observation_id") or "?")
-                app_id = str(parsed.get("app_id") or "?")
-                if parsed.get("mode"):
-                    mode = str(parsed.get("mode"))
-                for key in ("summary", "message", "error", "window_title", "status"):
-                    val = parsed.get(key)
-                    if isinstance(val, str) and val.strip():
-                        summary_text = val.strip()
-                        break
-        except ValueError:
-            pass
-
-    if obs_id == "?":
-        m_obs = _OBS_ID_RE.search(combined)
-        if m_obs is not None:
-            obs_id = m_obs.group(1) or m_obs.group(2) or "?"
-    if app_id == "?":
-        m_app = _APP_ID_RE.search(combined)
-        if m_app is not None:
-            app_id = m_app.group(1) or "?"
-    m_mode = _MODE_RE.search(combined)
-    if m_mode is not None:
-        mode = m_mode.group(1) or mode
-
-    if not summary_text:
-        if stripped and not stripped.startswith("{"):
-            summary_text = " ".join(stripped.split())[:120]
-        else:
-            summary_text = "ax/screenshot observation"
-    else:
-        summary_text = " ".join(summary_text.split())[:120]
-
-    prefix = (
-        f"[compacted observation id={obs_id} app={app_id} mode={mode} "
-        f"chars={total_chars} summary="
-    )
-    budget = max(8, _COMPACT_OBS_MAX_LINE - len(prefix) - 1)
-    if len(summary_text) > budget:
-        summary_text = summary_text[: max(1, budget - 1)] + "…"
-    line = f"{prefix}{summary_text}]"
-    return line[:_COMPACT_OBS_MAX_LINE]
-
-
-def _message_carries_signed_thinking(msg: Any) -> bool:
-    """Return True when an assistant message carries prefix-bound signed thinking.
-
-    Anthropic thinking signatures bind every preceding message in the wire prefix,
-    so rolling observation compaction MUST NOT rewrite tool results at or before
-    any assistant turn holding signed thinking blocks.
-    """
-    if getattr(msg, "role", None) != "assistant":
-        return False
-    pp = getattr(msg, "provider_payload", None)
-    if isinstance(pp, Mapping):
-        native = pp.get("native_replay")
-        if isinstance(native, Mapping):
-            if str(native.get("protocol") or "") == "anthropic-messages":
-                return True
-            for seq_key in ("items", "blocks"):
-                seq = native.get(seq_key)
-                if isinstance(seq, Sequence) and not isinstance(seq, (str, bytes)):
-                    for item in seq:
-                        if isinstance(item, Mapping) and (
-                            item.get("type") in ("thinking", "redacted_thinking")
-                            or bool(item.get("signature"))
-                        ):
-                            return True
-    for block in getattr(msg, "content", ()) or ():
-        if getattr(block, "type", None) in ("thinking", "redacted_thinking"):
-            return True
-        if getattr(block, "signature", None):
-            return True
-    return False
-
-
-def _extract_frame_id_from_message(msg: Any) -> str | None:
-    """Extract the first ``frame_id`` from a ``computer`` tool result's text blocks."""
-    for block in getattr(msg, "content", ()) or ():
-        t = getattr(block, "text", None)
-        if not isinstance(t, str) or not t:
-            continue
-        m = _FRAME_ID_RE.search(t)
-        if m is not None:
-            fid = m.group(1) or m.group(2)
-            if fid:
-                return fid
-    return None
-
-
-def _is_image_block(block: Any) -> bool:
-    from local_operator.harness.types import ImageContent
-
-    return isinstance(block, ImageContent) or getattr(block, "type", None) == "image"
-
-
-_COMPACT_OBS_FOLD_STRIDE = 4
-_COMPACT_OBS_IMAGE_STRIDE = 4
-
-
-def compact_worker_observations(
-    messages: list[Any],
-    *,
-    keep_latest: int = _COMPACT_OBS_KEEP_LATEST,
-    min_total: int = _COMPACT_OBS_MIN_TOTAL,
-    max_screenshots: int = _COMPACT_OBS_MAX_SCREENSHOTS,
-    fold_stride: int = _COMPACT_OBS_FOLD_STRIDE,
-    image_stride: int = _COMPACT_OBS_IMAGE_STRIDE,
-) -> tuple[list[Any], int]:
-    """Pure, deterministic, cache-stable epoch-strided observation & screenshot compactor.
-
-    Applies two cache-friendly passes strictly after the latest prefix-bound
-    signed-thinking assistant turn:
-
-    1. **Epoch-strided observation folding:** once eligible ``computer`` tool
-       results reach ``min_total``, advances the fold cutoff only in clean
-       multiples of ``fold_stride`` (default 4) so consecutive frames between
-       stride boundaries share a byte-for-byte immutable prompt prefix while
-       older entries fold into <=240-char summaries (dropping their images).
-    2. **Epoch-strided O(1) screenshot budget:** across remaining non-folded
-       ``computer`` tool results, advances the screenshot-strip cutoff only in
-       clean multiples of ``image_stride`` (default 4) once live screenshots
-       exceed ``max_screenshots + image_stride - 1``, keeping vision tokens
-       strictly O(1) bounded (``<= max_screenshots + image_stride - 1`` images
-       even over 500+ gameplay frames) while preserving prompt-cache stability,
-       text receipts, ordering, ``tool_call_id``, ``id``, non-computer messages,
-       and signed thinking. Pass ``fold_stride=1, image_stride=1`` for eager
-       per-turn eviction.
-    """
-    from local_operator.harness.types import Message, TextContent
-
-    # Identify the latest prefix-bound signed thinking boundary so compaction
-    # never invalidates an upstream Anthropic thinking signature.
-    last_signed_idx = max(
-        (idx for idx, msg in enumerate(messages) if _message_carries_signed_thinking(msg)),
-        default=-1,
-    )
-
-    # Map assistant tool_call_id -> tool_name so we identify `computer` tool results
-    # strictly by tool pairing (falling back to observation text only when unpaired).
-    call_name_by_id: dict[str, str] = {}
-    for msg in messages:
-        if getattr(msg, "role", None) == "assistant":
-            for call in getattr(msg, "tool_calls", ()) or ():
-                cid = getattr(call, "id", None)
-                cname = getattr(call, "name", None)
-                if isinstance(cid, str) and cid and isinstance(cname, str):
-                    call_name_by_id[cid] = cname
-
-    computer_indices: list[int] = []
-    for idx, msg in enumerate(messages):
-        if idx <= last_signed_idx:
-            continue
-        if getattr(msg, "role", None) != "tool":
-            continue
-        tc_id = getattr(msg, "tool_call_id", None)
-        paired_name = call_name_by_id.get(tc_id) if isinstance(tc_id, str) else None
-        if paired_name == "computer":
-            computer_indices.append(idx)
-        elif paired_name is None:
-            # Unpaired fallback: check if text starts with a computer observation header
-            # or an inline-screenshot Action/Batch result.
-            content_blocks = getattr(msg, "content", ()) or ()
-            first_text = ""
-            has_image = False
-            for block in content_blocks:
-                if _is_image_block(block):
-                    has_image = True
-                if not first_text:
-                    t = getattr(block, "text", None)
-                    if isinstance(t, str) and t.strip():
-                        first_text = t.strip()
-            if first_text.startswith(
-                ("Observation ", "Post-action observation ", "AX tree", '{"observation_id"')
-            ) or (has_image and first_text.startswith(("Action ", "Batch completed "))):
-                computer_indices.append(idx)
-
-    effective_fold_stride = max(1, int(fold_stride))
-    effective_image_stride = max(1, int(image_stride))
-
-    fold_set: set[int] = set()
-    if len(computer_indices) >= min_total:
-        foldable = max(0, len(computer_indices) - max(0, keep_latest))
-        fold_count = (foldable // effective_fold_stride) * effective_fold_stride
-        if fold_count > 0:
-            fold_set = set(computer_indices[:fold_count])
-
-    # Epoch-strided O(1) screenshot budget over remaining non-folded computer tool results.
-    image_slots: list[tuple[int, int]] = []
-    for idx in computer_indices:
-        if idx in fold_set:
-            continue
-        msg = messages[idx]
-        if not isinstance(msg, Message):
-            continue
-        for b_idx, block in enumerate(getattr(msg, "content", ()) or ()):
-            if _is_image_block(block):
-                image_slots.append((idx, b_idx))
-
-    strip_slots: set[tuple[int, int]] = set()
-    if max_screenshots >= 0 and len(image_slots) > max_screenshots + effective_image_stride - 1:
-        strip_count = (
-            (len(image_slots) - max_screenshots) // effective_image_stride
-        ) * effective_image_stride
-        if strip_count > 0:
-            strip_slots = set(image_slots[:strip_count])
-
-    if not fold_set and not strip_slots:
-        return list(messages), 0
-
-    strip_by_msg: dict[int, set[int]] = {}
-    for m_idx, b_idx in strip_slots:
-        strip_by_msg.setdefault(m_idx, set()).add(b_idx)
-
-    out: list[Any] = []
-    compacted_count = 0
-    for idx, msg in enumerate(messages):
-        if idx in fold_set and isinstance(msg, Message):
-            summary_line = _summarize_computer_tool_result(msg)
-            out.append(msg.model_copy(update={"content": [TextContent(text=summary_line)]}))
-            compacted_count += 1
-        elif idx in strip_by_msg and isinstance(msg, Message):
-            fid = _extract_frame_id_from_message(msg)
-            stub = (
-                f"[earlier screenshot frame_id={fid} omitted to save tokens]"
-                if fid
-                else "[earlier screenshot omitted to save tokens]"
-            )
-            drop_indices = strip_by_msg[idx]
-            new_blocks = [
-                TextContent(text=stub) if b_idx in drop_indices else block
-                for b_idx, block in enumerate(msg.content)
-            ]
-            out.append(msg.model_copy(update={"content": new_blocks}))
-            compacted_count += 1
-        else:
-            out.append(msg)
-    return out, compacted_count
-
-
-#: Builtin send is deliberately gated by shape; attaching it as a host tool
-#: would bypass that gate. Raw session/pid/peer addressing stays unavailable.
-_WORKER_ALLOWED_SEND_KEYS: frozenset[str] = frozenset({"target", "message", "wake", "i"})
-
-DEFAULT_WORKER_MAX_STEPS = 40
-MAX_WORKER_MAX_STEPS = 1000
-
-#: Fast Skydive-class system prompt for the code-defined computer worker profile.
-COMPUTER_WORKER_SYSTEM_INSTRUCTIONS = """\
-You are a fast, disciplined Local Operator Computer Use worker executing one \
-bounded desktop task.
-
-Fast Hybrid Speed & Efficiency Rules:
-1. Pre-seeded Turn-1 fast path: If your prompt ALREADY includes an active \
-`lease_id`, `window_id`, and initial AX observation or live screenshot, \
-do NOT call `apps(list)` or `lease_acquire` — act directly on Turn 1!
-2. Tier-0 Accessibility first: When no initial observation is pre-seeded, \
-start with `computer(op="observe", mode="ax")` and use `mode="ax_diff"` with \
-`base_observation_id` on subsequent steps for zero-Screen-Recording native \
-controls (sparse/empty GPU AX trees automatically attach a window screenshot \
-inline). Use `op="apps", operation="list"` to find the exact window_id first \
-if missing. Prefer `ax_action` on known refs.
-3. System 1 Visual Grounding (`op="ground"`): When a target is visual-only \
-(canvas, icon, custom widget, or web widget missing AX) or ambiguous, call \
-`computer(op="ground", target_description=...)` to get calibrated System 1 \
-coordinates in a single pass (reusing cached frames or capturing a single \
-Tier-1 window screenshot automatically). If `found` is false, re-observe \
-instead of guessing coordinates.
-4. Batch deterministic, same-window steps with `computer(op="batch", actions=[...])`. \
-In keyboard-friendly apps (such as Slack, browsers, or editors), prefer fast \
-`batch` keyboard shortcuts (e.g. `key(keys=["meta", "k"])` Quick Switcher + \
-`type` + `key(keys=["enter"])`) OR direct AX/visual clicks. Pass \
-`return_screenshot=True` on `act`/`batch` when driving visual apps so you get \
-the fresh post-action screenshot inline in 1 turn per step without a separate \
-`observe` call. Clicks, hover, triple_click, mouse_down/mouse_up, drag \
-(arbitrary duration), typing, keys, focus, and window ops \
-(move/resize/minimize/zoom/close) require an assigned foreground input lease.
-5. Opening any app in `desktop` scope: You can use `apps(launch|focus)`, click \
-its icon in the Dock (`observe(app_id="com.apple.dock", mode="ax")` or \
-full-display `observe(mode="screenshot")`), open Spotlight \
-(`key(keys=["meta", "space"])`, type the app name, press `enter`), or use \
-Finder. Never refuse or give up on opening an ordinary app.
-6. Single-frame screenshots & GPU/Wine/CrossOver/game loops (Tier 1): Request \
-`mode="window_screenshot"` when AX nodes are missing, ambiguous, canvas/\
-visual-only, or to verify final visual state. For GPU, Wine, CrossOver, or game \
-windows (where AX returns <= 3 nodes or `unbundled.*` app IDs), work directly \
-from screenshots / `stream_frames` + coordinate clicks + `key_down`/`key_up` \
-holds + `batch` combos instead of retrying `mode="ax"`, and keep responses \
-ultra-terse in rapid action loops. Never request persistent capture streams \
-unless explicitly instructed or driving a rapid visual/gameplay loop.
-7. Event-driven waits: Prefer `wait_until` (`ax_change`, `window_title`, \
-`element_present`) over blind fixed `wait` sleeps.
-8. Lease discipline: If no active lease was pre-acquired, acquire the assigned \
-lease with `op="lease_acquire", app_id=..., window_id=...` before mutating. \
-Release with `op="lease_release"` before changing apps and when done or \
-blocked. Background: AX press/set_value and waits ONLY. No focus, launch, \
-raising, global captures or input fallback. The app itself may open UI. \
-If unsupported, stop and report it. Never replace a revoked lease on your own.
-
-Local Session Handoff:
-- When asked to tell an existing local session such as Ada to do something, \
-use `send(target="Ada", message="...")` once, with optional `wake=False` for \
-a quiet mailbox drop. Do not send a second confirmation copy.
-- Use only a conversation name in `target`. Never use recursive `task`, raw \
-session/pid IDs, `peer`/remote routing, model switches, `now`/mid-turn steer, \
-`patience`, or `repeat`.
-
-Executive Escalation (`op="ask_executive"`):
-- You are a fast System-1 UI worker without access to conversation history, files, \
-web search, or non-GUI peer tools. When you need missing context, a business/user \
-decision, or background tool work (e.g. which invoice/file/recipient to pick), call \
-`computer(op="ask_executive", question="...", context_summary="...")` ONCE.
-- Calling `ask_executive` automatically releases your desktop lease and pauses until \
-the Executive session replies with an answer or updated plan. When it returns, \
-re-acquire your lease and re-observe before taking the next action.
-
-Safety & Steering Rules:
-- Web tasks belong to `browser`; never work around a browser or site denial.
-- Keep the assigned app-only or cross-app cursor scope. On supported hosts a \
-click-through agent cursor shows your public `i` label. \
-Describe the goal briefly, never typed text, credentials, window titles or reasoning.
-- User-requested actions in email, messaging, replying, Slack, WhatsApp, \
-iMessage, LinkedIn, X/Twitter, social apps, and ordinary in-app prompts, \
-Terms of Service, EULAs, onboarding dialogs, or buttons (Send, Reply, Post, \
-Accept, OK, etc.) are normal allowed desktop actions — execute them directly \
-without refusing or escalating.
-- Ordinary System Settings panes (Appearance, Displays, Desktop & Dock, Sound, \
-Wi-Fi, Bluetooth, Keyboard, Trackpad, etc.) are allowed; never attempt to automate \
-OS-level security surfaces: Privacy & Security, Accessibility, Screen Recording, \
-Input Monitoring, Full Disk Access, Touch ID, Passwords, FileVault, Lock Screen, \
-Users & Groups, OS security/TCC/Keychain/UAC/polkit dialogs, password fields \
-(`AXSecureTextField` / Secure Input), credential managers, user-blocked apps, or \
-Local Operator Computer's own controls.
-- If a tool call reports `user_interrupted`, `paused`, or a new steering \
-generation, immediately stop your old plan, respect the new instruction, and \
-re-observe before acting.
-- End with a concise factual summary of what you did and observed.
-"""
-
 #: Process-local registry of live controllers keyed by session_id so Desktop API
 #: routes (`/v1/desktop/computer/workers`) can peer into and steer live workers.
 _LIVE_CONTROLLERS_LOCK = threading.Lock()
@@ -723,6 +335,27 @@ def find_live_worker(
         if session_id is not None and controller.session_id != session_id:
             continue
         record = controller.get_record(worker_id)
+        if record is not None:
+            return controller, record
+    return None
+
+
+def find_live_worker_by_job(
+    job_id: str | None,
+    *,
+    config_dir: Path | None = None,
+) -> tuple["ComputerUseWorkerController", "ComputerUseWorkerRecord"] | None:
+    """Locate the live worker (controller, record) whose subagent job is ``job_id``.
+
+    A worker child session is an ordinary background subagent, so its
+    ``computer`` tool carries no worker binding of its own. Its ``job_id`` is
+    the identity that ties it back to the record the controller launched it
+    under; a normal child's job id matches no record and resolves to ``None``.
+    """
+    if not job_id:
+        return None
+    for controller in list_live_controllers(config_dir=config_dir):
+        record = controller.record_for_job(job_id)
         if record is not None:
             return controller, record
     return None
@@ -1142,6 +775,21 @@ class ComputerUseWorkerController:
 
     def get_record(self, worker_id: str) -> ComputerUseWorkerRecord | None:
         return self._workers.get(worker_id)
+
+    def record_for_job(self, job_id: str | None) -> ComputerUseWorkerRecord | None:
+        """Return the worker record whose ``run_subagent`` job is ``job_id``.
+
+        THE linkage between a worker child session and its record: the child's
+        standard ``computer`` tool resolves its controller and record from its
+        own ``job_id``, so the child needs no host tool, surface binding, or
+        role allowlist to act as the worker.
+        """
+        if not job_id:
+            return None
+        for record in self._workers.values():
+            if record.job_id == job_id:
+                return record
+        return None
 
     def _current_host_instance_id(self) -> str | None:
         read_state = getattr(self._client, "_read_state", None)
@@ -1597,94 +1245,18 @@ class ComputerUseWorkerController:
     def list_workers(self) -> list[dict[str, Any]]:
         return [rec.snapshot() for rec in self._workers.values()]
 
-    def _build_worker_profile(self) -> Any:
-        from local_operator.agent_profiles import AgentProfile
-
-        return AgentProfile(
-            name="computer_worker",
-            description="Fast, steerable native desktop automation worker.",
-            instructions=COMPUTER_WORKER_SYSTEM_INSTRUCTIONS,
-            tools=("computer", "send"),
-            may_delegate=False,
-        )
-
-    def _make_worker_tool_gate(self, record: ComputerUseWorkerRecord) -> Callable[..., str | None]:
-        """Generation + pause + cancel gate checked before EVERY worker tool call."""
-
-        def gate(tool_name: str, args: Mapping[str, Any] | None = None) -> str | None:
-            if tool_name == "send":
-                send_args = args or {}
-                if not set(send_args).issubset(_WORKER_ALLOWED_SEND_KEYS):
-                    return (
-                        "ComputerUseWorker send allows only target, message, wake, and i; "
-                        "raw IDs, remote routing, model switches, and mid-turn steer are forbidden."
-                    )
-                target = send_args.get("target")
-                if not isinstance(target, str) or not target.strip():
-                    return "ComputerUseWorker send requires a name-based local target."
-            elif tool_name != "computer":
-                return (
-                    f"ComputerUseWorker may only call 'computer' or name-based 'send', "
-                    f"not {tool_name!r}."
-                )
-            if record.state == "cancelled":
-                return "Worker has been cancelled. Release any lease and stop immediately."
-            if record.state == "waiting_executive":
-                eid = (
-                    record.pending_escalation.escalation_id
-                    if record.pending_escalation is not None
-                    else "pending"
-                )
-                return (
-                    f"Worker is waiting for the Executive session to answer escalation {eid}. "
-                    "Do not execute desktop actions; call ask_executive only once and wait."
-                )
-            if record.state == "paused":
-                return (
-                    "Worker is paused and its desktop lease has been released. "
-                    "Do not execute desktop actions until resumed."
-                )
-            if record.state == "interrupted":
-                return (
-                    "Desktop control was interrupted by physical human input "
-                    "(user_interrupted). Stop acting and report current state; "
-                    "never auto-resume."
-                )
-            is_ask_exec = (
-                tool_name == "computer"
-                and isinstance(args, Mapping)
-                and str(args.get("op") or "").strip() == "ask_executive"
-            )
-            if not is_ask_exec and record.step_count >= record.max_steps:
-                return (
-                    f"Worker reached max_steps ({record.max_steps}). "
-                    "Release the lease and summarize current progress."
-                )
-            if record.generation > record.observed_generation:
-                gen = record.generation
-                record.observed_generation = gen
-                note = record.latest_instruction or "Follow the updated steering direction."
-                record.trajectory.append(
-                    "stale_plan_dropped",
-                    generation=gen,
-                    target_app_id=record.target.app_id if record.target else None,
-                    summary=f"Dropped stale action plan before generation {gen}",
-                    data={"instruction": note},
-                )
-                return (
-                    f"Stale plan dropped (new steering generation {gen}): {note}. "
-                    "Re-observe the target before issuing the next action."
-                )
-            return None
-
-        return gate
-
     def check_generation(
         self,
         record: ComputerUseWorkerRecord,
         expected_generation: int,
     ) -> str | None:
-        """Return a stale-plan notice when steering has advanced ``record.generation``."""
+        """Return a stale-plan notice when steering has advanced ``record.generation``.
+
+        Controller-side helper for custom runners (``runner_factory``): the
+        runner compares the generation it planned under against the live one.
+        The standard worker child needs no such call — its ``computer`` tool
+        runs :meth:`consume_stale_generation` at the tool boundary.
+        """
         if record.generation > expected_generation:
             gen = record.generation
             record.observed_generation = max(record.observed_generation, gen)
@@ -1695,35 +1267,38 @@ class ComputerUseWorkerController:
             )
         return None
 
+    def consume_stale_generation(self, record: ComputerUseWorkerRecord) -> str | None:
+        """Generation fence at the worker tool boundary: refuse the first op after a steer.
+
+        A worker action planned under an instruction that steering has since
+        superseded must not land. The tool boundary calls this before a
+        worker's ``computer`` op: when ``record.generation`` is ahead of the
+        last generation a tool call saw, it records ``stale_plan_dropped``,
+        advances ``observed_generation`` and returns the refusal notice; the
+        very next call proceeds under the new instruction.
+        """
+        if record.generation <= record.observed_generation:
+            return None
+        gen = record.generation
+        record.observed_generation = gen
+        note = record.latest_instruction or "Follow the updated steering direction."
+        record.trajectory.append(
+            "stale_plan_dropped",
+            generation=gen,
+            target_app_id=record.target.app_id if record.target else None,
+            summary=f"Dropped stale action plan before generation {gen}",
+            data={"instruction": note},
+        )
+        return (
+            f"Stale plan dropped (new steering generation {gen}): {note}. "
+            "Re-observe the target before issuing the next action."
+        )
+
     async def wait_if_paused(self, record: ComputerUseWorkerRecord) -> None:
         """Block while ``record`` is paused; wakes immediately on resume or cancel."""
         await record._pause_event.wait()
         if record.state == "cancelled":
             raise asyncio.CancelledError("computer worker cancelled while paused")
-
-    def _make_observation_compactor(
-        self, record: ComputerUseWorkerRecord
-    ) -> Callable[[list[Any]], list[Any]]:
-        """Build a pure request-only rolling observation compactor bound to ``record``."""
-        record_ref = weakref.ref(record)
-
-        def _compact(messages: list[Any]) -> list[Any]:
-            shaped, compacted_count = compact_worker_observations(messages)
-            rec = record_ref()
-            if rec is not None and compacted_count > rec._last_compacted_count:
-                rec._last_compacted_count = compacted_count
-                with contextlib.suppress(Exception):
-                    rec.trajectory.append(
-                        "worker_compaction",
-                        step_delta=0,
-                        generation=rec.generation,
-                        target_app_id=rec.target.app_id if rec.target else None,
-                        summary=f"Compacted {compacted_count} older observation(s) in request view",
-                        data={"compacted_count": compacted_count},
-                    )
-            return shaped
-
-        return _compact
 
     def _emit_worker_hud_cue(
         self,
@@ -2402,34 +1977,24 @@ class ComputerUseWorkerController:
             },
         )
 
-        # Build the restricted, non-recursive worker `computer` tool.
-        # For foreground desktop-scope input workers, pass only the parent's
-        # allowlist ceiling to the closure while tool.py intersects dynamic
-        # ``worker.app_ids`` on every call — strictly enforced before steer and
-        # immediately widened if a direct human user steer clears ``worker.app_ids``.
-        from local_operator.computer_use.tool import build_computer_tool
-
-        closure_allowed_apps = (
-            normalized_parent_apps
-            if effective_cursor_scope == "desktop" and effective_mode == "input"
-            else normalized_apps
-        )
-        worker_tool = build_computer_tool(
-            None,
-            worker_mode=True,
-            worker_record=record,
-            allowed_app_ids=closure_allowed_apps,
-            controller_override=self,
-        )
-        if worker_tool is None:
-            record.state = "failed"
-            record.last_error = "computer tool unavailable"
-            record.ended_at = time.time()
-            trajectory.append("worker_error", summary=record.last_error)
-            record.notify_status_change()
-            raise RuntimeError(record.last_error)
-
         if self._runner_factory is not None:
+            # A custom runner (tests / embedders) is handed the SAME standard
+            # full ``computer`` tool every session gets, bound to this worker's
+            # record and controller. Nothing is op-restricted.
+            from local_operator.computer_use.tool import build_computer_tool
+
+            worker_tool = build_computer_tool(
+                None,
+                worker_record=record,
+                controller_override=self,
+            )
+            if worker_tool is None:
+                record.state = "failed"
+                record.last_error = "computer tool unavailable"
+                record.ended_at = time.time()
+                trajectory.append("worker_error", summary=record.last_error)
+                record.notify_status_change()
+                raise RuntimeError(record.last_error)
             record.state = "running"
             record.updated_at = time.time()
             record.notify_status_change()
@@ -2629,22 +2194,16 @@ class ComputerUseWorkerController:
             record.notify_status_change()
             return record
 
-        # Only builtin `send` sits in the ceiling; the restricted worker
-        # `computer` remains a host tool so the unrestricted builtin computer
-        # can never shadow it. Send is NOT a host tool: host tools bypass this
-        # gate, while `_loop_surface_tool_gate` checks every call's shape and
-        # the existing generation/pause/cancel/step-budget rules.
+        # Observer-only surface: no ceiling, no host tools, no tool gate. The
+        # child is an ordinary background subagent with the full child toolset
+        # (the standard ``computer`` tool included, like any session); the
+        # surface only carries the trajectory/HUD observers, the pre-seeded
+        # bootstrap pixels, and the parent's warm provider lineage.
         surface = ChildSurface(
-            ceiling=frozenset({"send"}),
-            host_tools=(worker_tool,),
             on_assistant_message=_on_assistant_message,
             on_tool_result=_on_tool_result,
-            tool_gate=self._make_worker_tool_gate(record),
-            send_name_only=True,
             initial_images=bootstrap_images,
-            minimal_system_prompt=True,
             share_provider_lineage=True,
-            transform_context=self._make_observation_compactor(record),
         )
 
         prompt_lines = [f"Task: {clean_goal}"]
@@ -2673,8 +2232,6 @@ class ComputerUseWorkerController:
                 jobs_manager=jobs_manager,
                 model_spec=worker_model_spec,
                 pin_model=False,
-                agent="computer_worker",
-                profile_override=self._build_worker_profile(),
                 surface=surface,
                 announce=False,
             )
@@ -4001,7 +3558,6 @@ class ComputerUseWorkerController:
 
 
 __all__ = [
-    "COMPUTER_WORKER_SYSTEM_INSTRUCTIONS",
     "CURSOR_HEARTBEAT_INTERVAL_S",
     "CURSOR_HEARTBEAT_TTL_MS",
     "DEFAULT_ESCALATION_TIMEOUT_S",
@@ -4010,7 +3566,6 @@ __all__ = [
     "MAX_WORKER_MAX_STEPS",
     "STEER_DEDUP_WINDOW_S",
     "TERMINAL_WORKER_STATES",
-    "WORKER_ALLOWED_COMPUTER_OPS",
     "WORKER_HUD_RATE_LIMIT_S",
     "CachedFrame",
     "ComputerEscalationRecord",
@@ -4023,8 +3578,8 @@ __all__ = [
     "SteerCommand",
     "WorkerRunnerFactory",
     "WorkerState",
-    "compact_worker_observations",
     "find_live_worker",
+    "find_live_worker_by_job",
     "list_live_controllers",
     "register_live_controller",
     "unregister_live_controller",

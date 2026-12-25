@@ -480,6 +480,9 @@ async def test_single_window_worker_cannot_escape_on_release_pause_or_interrupt(
     await controller.steer(start["worker_id"], command="pause")
     assert host.active_lease is None
     await controller.steer(start["worker_id"], command="resume")
+    # The resume advanced the steering generation: the first op planned before it
+    # is dropped as stale (re-observe), then the next runs under the resumed scope.
+    await _call(child, "observe", app_id=APP, error="stale_observation")
     await _call(child, "lease_acquire", **WINDOW, mode="input", error="policy_denied")
     await _call(child, "lease_acquire", **WINDOW)
     host.user_interrupt_next_act = True

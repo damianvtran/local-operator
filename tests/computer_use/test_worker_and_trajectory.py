@@ -12,13 +12,13 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from local_operator.computer_use.tool import build_computer_tool
+from local_operator.computer_use.protocol import Target
+from local_operator.computer_use.tool import _worker_call_refusal, build_computer_tool
 from local_operator.computer_use.trajectory import TrajectoryStore
 from local_operator.computer_use.worker import (
-    COMPUTER_WORKER_SYSTEM_INSTRUCTIONS,
-    WORKER_ALLOWED_COMPUTER_OPS,
     ComputerUseWorkerController,
     ComputerUseWorkerRecord,
+    find_live_worker_by_job,
 )
 from local_operator.harness import subagent as subagent_mod
 from local_operator.harness.types import (
@@ -158,15 +158,10 @@ async def test_worker_live_peering_mid_flight_steer_pause_resume_cancel_and_turn
         record: ComputerUseWorkerRecord,
         worker_tool: Any,
     ) -> str:
-        # Confirm non-recursive restriction inside the worker child tool!
-        rec_refusal = await worker_tool.execute(
-            "w-rec",
-            {"op": "worker_start", "goal": "recursive", "app_id": "com.example.Notes"},
-            None,
-            None,
-            None,
-        )
-        assert rec_refusal.is_error is True
+        # The worker child's computer tool is the standard full tool: no op
+        # restriction (recursive + recording ops are offered like any session).
+        op_enum = worker_tool.parameters["properties"]["op"]["enum"]
+        assert "worker_start" in op_enum and "record_start" in op_enum
 
         # Step 1: acquire lease through the real worker_tool and record step 1
         lease_res = await worker_tool.execute(
@@ -520,14 +515,15 @@ async def test_real_run_subagent_worker_lifecycle_steer_and_cancel(
         assert record._watcher_task is not None
         await asyncio.wait_for(record._watcher_task, timeout=8.0)
 
-        # The restricted host computer tool plus the gated builtin send tool,
-        # and nothing else, are declared on every real child model call.
+        # The worker child is a NORMAL background subagent: the standard full
+        # child toolset (the old restricted child was exactly {computer, send}).
+        # ``computer`` rides the inventory as a deferred schema like every
+        # session's, which is why its calls below execute normally.
         assert seen_tool_names
-        assert all(
-            len(names) == 2 and set(names) == {"computer", "send"} for names in seen_tool_names
-        )
-        assert seen_op_enums
-        assert all(set(enum) == set(WORKER_ALLOWED_COMPUTER_OPS) for enum in seen_op_enums)
+        first_tools = set(seen_tool_names[0])
+        assert {"bash", "read", "edit", "send"} <= first_tools, first_tools
+        assert len(first_tools) > 5, first_tools
+        assert all(set(names) == first_tools for names in seen_tool_names)
 
         labeled = [
             (req["path"], req["envelope"]["worker_id"], base64.b64decode(label, validate=True))
@@ -600,197 +596,31 @@ async def test_real_run_subagent_worker_lifecycle_steer_and_cancel(
 
 
 @pytest.mark.asyncio
-async def test_real_worker_post_plan_generation_gate_drops_stale_tool_call(
-    mock_computer_host: MockComputerHostServer,
-    tmp_path: Path,
-) -> None:
-    """R2-B5: Post-plan generation bump (no in-stream abort) drops stale tool calls at the gate."""
-    turn_index = 0
-    record_holder: list[ComputerUseWorkerRecord] = []
-
-    async def stub_stream(request: ChatRequest, signal: Any):
-        nonlocal turn_index
-        del request, signal
-        turn_index += 1
-        if turn_index == 1:
-            yield StreamToolCallDelta(index=0, id="gp-1", name="computer")
-            yield StreamToolCallDelta(
-                index=0,
-                argument_delta=json.dumps(
-                    {"op": "lease_acquire", "app_id": "com.example.Notes", "lease_mode": "input"}
-                ),
-            )
-            yield StreamEndEvent(stop_reason="toolUse")
-            return
-        if turn_index == 2:
-            # Emit a planned observe call and bump generation right after the
-            # stream finishes yielding (simulating a steer arriving between LLM
-            # plan completion and tool dispatch, without in-stream abort).
-            yield StreamToolCallDelta(index=0, id="gp-2", name="computer")
-            yield StreamToolCallDelta(
-                index=0,
-                argument_delta=json.dumps(
-                    {"op": "observe", "app_id": "com.example.Notes", "mode": "ax"}
-                ),
-            )
-            yield StreamEndEvent(stop_reason="toolUse")
-            if record_holder:
-                rec = record_holder[0]
-                rec.generation += 1
-                rec.latest_instruction = "Re-observe before acting"
-            return
-        yield StreamTextDelta(delta="Handled stale plan cleanly.")
-        yield StreamEndEvent(stop_reason="stop")
-
-    transcript_dir = tmp_path / "sess-post-plan-gate"
-    session = Session(
-        model=ModelSpec(provider="test", model_id="m", context_window=8192),
-        stream_fn=stub_stream,
-        tools=[],
-        transcript=Transcript(transcript_dir),
-        system_blocks_provider=lambda: [],
-        cwd=str(tmp_path),
-    )
-    controller = ComputerUseWorkerController(
-        session_id=session.session_id,
-        config_dir=mock_computer_host.config_root,
-        session_dir=transcript_dir,
-        parent_session=session,
-    )
-    try:
-        record = await controller.start(
-            goal="Verify post-plan generation gate",
-            app_ids=["com.example.Notes"],
-            lease_mode="input",
-            max_steps=10,
-        )
-        obs_after_bootstrap = sum(
-            1 for req in mock_computer_host.requests if req["path"] == "/observe"
-        )
-        record_holder.append(record)
-        assert record._watcher_task is not None
-        await asyncio.wait_for(record._watcher_task, timeout=8.0)
-
-        assert record.state == "completed"
-        assert record.final_summary == "Handled stale plan cleanly."
-        # Stale observe call must have been blocked at the gate — zero post-bootstrap /observe RPCs!
-        assert (
-            sum(1 for req in mock_computer_host.requests if req["path"] == "/observe")
-            == obs_after_bootstrap
-        )
-        snap = controller.status(record.worker_id)
-        event_types = [e["event_type"] for e in snap["trajectory"]["events"]]
-        assert "lease_acquired" in event_types
-        assert "stale_plan_dropped" in event_types
-        assert "worker_end" in event_types
-    finally:
-        await controller.dispose()
-        await session.dispose()
-
-
-@pytest.mark.asyncio
-async def test_real_worker_hands_off_by_name_and_never_executes_forbidden_shapes(
+async def test_real_worker_child_is_a_normal_unrestricted_subagent(
     mock_computer_host: MockComputerHostServer,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The real child uses builtin send, while its surface gate blocks wider reach."""
-    import os
-
-    from local_operator.session.runtime import registry
-    from local_operator.tools import builtin
-    from tests.unit.tools.test_send_tool import _start_peer
-
-    registrant, _alias, handle = await _start_peer("Ada")
-    synthetic_pids = {910_001, 910_002}
-    real_pid_alive = registry.pid_alive
-
-    def synthetic_pid_alive(pid: int, *, check_zombie: bool = False) -> bool:
-        if pid in synthetic_pids:
-            return True
-        return real_pid_alive(pid, check_zombie=check_zombie)
-
-    monkeypatch.setattr(registry, "pid_alive", synthetic_pid_alive)
-    for index, pid in enumerate(sorted(synthetic_pids)):
-        registry.publish(
-            registry.SessionRecord(
-                pid=pid,
-                kind="tui",
-                session_id=f"worker-multi-{index}",
-                conversation_name=f"multi session {index}",
-                cwd="/tmp",
-                model_label="test/model",
-                control_port=9,
-                control_key="synthetic",
-                started=True,
-            )
-        )
-
-    send_executions: list[dict[str, Any]] = []
-    bash_executions: list[dict[str, Any]] = []
-    real_send = builtin.execute_send
-    real_bash = builtin.execute_bash
-
-    async def counted_send(*args: Any, **kwargs: Any) -> Any:
-        send_executions.append(dict(args[1]))
-        return await real_send(*args, **kwargs)
-
-    async def counted_bash(*args: Any, **kwargs: Any) -> Any:
-        bash_executions.append(dict(args[1]))
-        return await real_bash(*args, **kwargs)
-
-    monkeypatch.setattr(builtin, "execute_send", counted_send)
-    monkeypatch.setattr(builtin, "execute_bash", counted_bash)
-
-    calls: list[tuple[str, dict[str, Any]]] = [
-        (
-            "send",
-            {
-                "target": "Ada",
-                "message": "Please take this handoff",
-                "wake": False,
-                "i": "Tell Ada",
-            },
-        ),
-        ("send", {"target": "Ada", "message": "steer", "now": True}),
-        ("send", {"target": "Ada", "message": "wait", "patience": "5m"}),
-        ("send", {"target": "Ada", "message": "repeat", "repeat": True}),
-        ("send", {"target": "Ada", "model": "test/other"}),
-        ("send", {"target": "Ada", "message": "remote", "peer": "other-device"}),
-        ("send", {"session": "alias-session", "message": "raw id"}),
-        ("send", {"pid": os.getppid(), "message": "raw pid"}),
-        ("bash", {"command": "printf forbidden > worker-should-not-write"}),
-        ("send", {"target": "fake", "message": "self"}),
-        ("send", {"target": "multi session", "message": "ambiguous"}),
-    ]
+    """The worker child is a normal background subagent: full toolset, no allowlist."""
     seen_tool_names: list[list[str]] = []
-    turn_index = 0
 
     async def scripted_stream(request: ChatRequest, signal: Any):
-        nonlocal turn_index
         del signal
         seen_tool_names.append([tool.name for tool in request.tools])
-        if turn_index < len(calls):
-            name, args = calls[turn_index]
-            turn_index += 1
-            yield StreamToolCallDelta(index=0, id=f"handoff-{turn_index}", name=name)
-            yield StreamToolCallDelta(index=0, argument_delta=json.dumps(args))
-            yield StreamEndEvent(stop_reason="toolUse")
-            return
-        yield StreamTextDelta(delta="Handoff attempt complete")
+        yield StreamTextDelta(delta="Asked Ada to take the handoff.")
         yield StreamEndEvent(stop_reason="stop")
 
     surfaces: list[Any] = []
-    profiles: list[Any] = []
+    launches: list[dict[str, Any]] = []
     real_run_subagent = subagent_mod.run_subagent
 
-    def capture_surface(*args: Any, **kwargs: Any) -> Any:
-        surfaces.append(kwargs["surface"])
-        profiles.append(kwargs["profile_override"])
+    def capture_launch(*args: Any, **kwargs: Any) -> Any:
+        launches.append(dict(kwargs))
+        surfaces.append(kwargs.get("surface"))
         return real_run_subagent(*args, **kwargs)
 
-    monkeypatch.setattr(subagent_mod, "run_subagent", capture_surface)
-    transcript_dir = tmp_path / "sess-handoff"
+    monkeypatch.setattr(subagent_mod, "run_subagent", capture_launch)
+    transcript_dir = tmp_path / "sess-unrestricted"
     session = Session(
         model=ModelSpec(provider="test", model_id="m", context_window=8192),
         stream_fn=scripted_stream,
@@ -817,56 +647,32 @@ async def test_real_worker_hands_off_by_name_and_never_executes_forbidden_shapes
         await asyncio.wait_for(record._watcher_task, timeout=20.0)
 
         assert record.state == "completed", record.last_error
-        assert seen_tool_names
-        assert all(
-            len(names) == 2 and set(names) == {"computer", "send"} for names in seen_tool_names
-        )
-        assert len(surfaces) == 1 and len(profiles) == 1
+        assert record.final_summary == "Asked Ada to take the handoff."
+        assert len(launches) == 1
+        launch = launches[0]
+        # No role allowlist and no code-defined profile: generic ``task`` child.
+        assert launch.get("profile_override") is None
+        assert launch.get("agent", "task") == "task"
+        assert launch["announce"] is False
         surface = surfaces[0]
-        profile = profiles[0]
-        assert profile.tools == ("computer", "send")
-        assert profile.may_delegate is False
-        assert surface.ceiling == frozenset({"send"})
-        assert [tool.name for tool in surface.host_tools] == ["computer"]
-        assert "send(target=" in COMPUTER_WORKER_SYSTEM_INSTRUCTIONS
-        assert "Ada" in COMPUTER_WORKER_SYSTEM_INSTRUCTIONS
-
-        gate = surface.tool_gate
-        assert gate is not None
-        assert gate("computer", {"op": "observe"}) is None
-        assert (
-            gate("send", {"target": "Ada", "message": "hello", "wake": False, "i": "Handoff"})
-            is None
-        )
-        forbidden: list[dict[str, Any]] = [{"message": "missing target"}]
-        for key, value in [
-            ("session", "alias-session"),
-            ("pid", os.getppid()),
-            ("peer", "other-device"),
-            ("model", "test/other"),
-            ("now", True),
-            ("patience", "5m"),
-            ("repeat", True),
-            ("unknown", True),
-        ]:
-            forbidden.append({"target": "Ada", "message": "x", key: value})
-        assert all(gate("send", args) is not None for args in forbidden)
-        assert gate("task", {}) is not None
-        assert gate("bash", {}) is not None
-
-        # Only the valid name send, self-send, and ambiguity checks reached the
-        # REAL resolver. Every forbidden shape/tool was stopped before execute.
-        assert len(send_executions) == 3, send_executions
-        assert bash_executions == []
-        deliveries = [call for call in handle.calls if call[0] == "receive_peer_message"]
-        assert len(deliveries) == 1, deliveries
-        assert deliveries[0][1] == ("Please take this handoff",)
-        assert deliveries[0][2]["wake"] is False
-        assert not (tmp_path / "worker-should-not-write").exists()
+        assert surface is not None
+        # Observer-only surface: nothing bounds the child's tools.
+        assert surface.ceiling is None
+        assert surface.host_tools == ()
+        assert surface.tool_gate is None
+        assert surface.send_name_only is False
+        assert surface.minimal_system_prompt is False
+        assert surface.readonly_shell is False
+        assert surface.on_assistant_message is not None
+        assert surface.on_tool_result is not None
+        # The child receives the standard full child toolset, not {computer, send}.
+        assert seen_tool_names
+        first_tools = set(seen_tool_names[0])
+        assert {"bash", "read", "edit", "send", "browser"} <= first_tools, first_tools
+        assert len(first_tools) > 5
     finally:
         await controller.dispose()
         await session.dispose()
-        registrant.close()
 
 
 class _FakeRouteClock:
@@ -1305,158 +1111,6 @@ async def test_real_worker_request_defect_400_does_not_cascade(
     assert "HTTP 400" in (result["last_error"] or "")
     assert "invalid request" in (result["last_error"] or "").lower()
     assert result["host_requests"] == 0
-
-
-@pytest.mark.asyncio
-async def test_worker_send_name_only_negative_matrix_and_numeric_name_collision(
-    mock_computer_host: MockComputerHostServer,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """BLOCKER-1: worker send rejects 12-hex ID, numeric PID, cwd basename; numeric name wins."""
-    from local_operator.session.runtime import registry
-    from local_operator.session.runtime.server import RuntimeServer
-    from tests.unit.tools.test_send_tool import _DetailHandle
-
-    # Peer 1: conversation_name="Build", pid=424242, session_id="a1b2c3d4e5f6",
-    # cwd="/tmp/unique-worker-proj".
-    # Peer 2: conversation_name="424242", pid=424243, session_id="f6e5d4c3b2a1",
-    # cwd="/tmp/other-proj".
-    build_handle = _DetailHandle()
-    numeric_handle = _DetailHandle()
-    build_server = RuntimeServer(build_handle, kind="tui")
-    numeric_server = RuntimeServer(numeric_handle, kind="tui")
-    build_server.start()
-    numeric_server.start()
-    synthetic_pids = {424_242, 424_243}
-    real_pid_alive = registry.pid_alive
-
-    def synthetic_pid_alive(pid: int, *, check_zombie: bool = False) -> bool:
-        if pid in synthetic_pids:
-            return True
-        return real_pid_alive(pid, check_zombie=check_zombie)
-
-    monkeypatch.setattr(registry, "pid_alive", synthetic_pid_alive)
-    try:
-        build_server.set_record_started(True)
-        numeric_server.set_record_started(True)
-        await build_server.wait_until_published()
-        await numeric_server.wait_until_published()
-        registry.publish(
-            registry.SessionRecord(
-                pid=424_242,
-                kind="tui",
-                session_id="a1b2c3d4e5f6",
-                conversation_name="Build",
-                cwd="/tmp/unique-worker-proj",
-                model_label="test/model",
-                control_port=build_server._record.control_port,
-                control_key=build_server._record.control_key,
-                started=True,
-            )
-        )
-        registry.publish(
-            registry.SessionRecord(
-                pid=424_243,
-                kind="tui",
-                session_id="f6e5d4c3b2a1",
-                conversation_name="424242",
-                cwd="/tmp/other-proj",
-                model_label="test/model",
-                control_port=numeric_server._record.control_port,
-                control_key=numeric_server._record.control_key,
-                started=True,
-            )
-        )
-
-        calls: list[tuple[str, dict[str, Any]]] = [
-            # Raw 12-hex session ID must NOT resolve in name_only mode.
-            ("send", {"target": "a1b2c3d4e5f6", "message": "by raw id", "wake": False}),
-            # Numeric PID of another peer (424243) must NOT resolve as PID.
-            ("send", {"target": "424243", "message": "by raw pid", "wake": False}),
-            # Cwd basename must NOT resolve in name_only mode.
-            ("send", {"target": "unique-worker-proj", "message": "by cwd", "wake": False}),
-            # Numeric conversation name "424242" MUST resolve to conversation "424242",
-            # NEVER to conversation "Build" whose PID happens to be 424242!
-            ("send", {"target": "424242", "message": "for numeric name", "wake": False}),
-        ]
-        from local_operator.tools import builtin
-
-        tool_results: list[tuple[str, bool, str]] = []
-        real_send = builtin.execute_send
-
-        async def recording_send(*args: Any, **kwargs: Any) -> Any:
-            res = await real_send(*args, **kwargs)
-            target = (
-                str(args[1].get("target", ""))
-                if len(args) > 1 and isinstance(args[1], dict)
-                else ""
-            )
-            text = getattr(res.content[0], "text", "") if getattr(res, "content", None) else ""
-            tool_results.append((target, bool(getattr(res, "is_error", False)), str(text)))
-            return res
-
-        monkeypatch.setattr(builtin, "execute_send", recording_send)
-        turn_index = 0
-
-        async def scripted_stream(request: ChatRequest, signal: Any):
-            nonlocal turn_index
-            del request, signal
-            if turn_index < len(calls):
-                name, args = calls[turn_index]
-                turn_index += 1
-                yield StreamToolCallDelta(index=0, id=f"neg-{turn_index}", name=name)
-                yield StreamToolCallDelta(index=0, argument_delta=json.dumps(args))
-                yield StreamEndEvent(stop_reason="toolUse")
-                return
-            yield StreamTextDelta(delta="Done.")
-            yield StreamEndEvent(stop_reason="stop")
-
-        transcript_dir = tmp_path / "sess-name-only-matrix"
-        session = Session(
-            model=ModelSpec(provider="test", model_id="m", context_window=8192),
-            stream_fn=scripted_stream,
-            tools=[],
-            transcript=Transcript(transcript_dir),
-            system_blocks_provider=lambda: [],
-            cwd=str(tmp_path),
-            yolo=True,
-        )
-        controller = ComputerUseWorkerController(
-            session_id=session.session_id,
-            config_dir=mock_computer_host.config_root,
-            session_dir=transcript_dir,
-            parent_session=session,
-        )
-        try:
-            record = await controller.start(
-                goal="Test name-only send matrix",
-                app_ids=["com.example.Notes"],
-                lease_mode="background",
-                max_steps=10,
-            )
-            assert record._watcher_task is not None
-            await asyncio.wait_for(record._watcher_task, timeout=20.0)
-            assert record.state == "completed", record.last_error
-        finally:
-            await controller.dispose()
-            await session.dispose()
-
-        # Peer "Build" (pid=424242, id=a1b2c3d4e5f6, cwd=unique-worker-proj) received ZERO messages.
-        build_deliveries = [c for c in build_handle.calls if c[0] == "receive_peer_message"]
-        assert build_deliveries == [], build_deliveries
-
-        # Peer named "424242" received ONLY the numeric-name message (not the 424243 PID message).
-        numeric_deliveries = [c for c in numeric_handle.calls if c[0] == "receive_peer_message"]
-        assert len(numeric_deliveries) == 1, numeric_deliveries
-        assert numeric_deliveries[0][1] == ("for numeric name",)
-        # First three calls (raw 12-hex ID, numeric PID, cwd basename) all failed cleanly.
-        assert len(tool_results) == 4, tool_results
-        assert all(is_err for _, is_err, _ in tool_results[:3]), tool_results
-        assert tool_results[3][1] is False, tool_results[3]
-    finally:
-        build_server.close()
-        numeric_server.close()
 
 
 @pytest.mark.asyncio
@@ -2635,6 +2289,16 @@ async def test_desktop_worker_user_steer_widens_app_ids_while_preserving_securit
             await asyncio.sleep(0.02)
         assert desk_rec.app_ids is None, "Direct user steer must widen desktop worker app_ids"
 
+        # The human steer bumped the steering generation: the first op planned
+        # under the old scope is dropped as stale, then the next list sees the
+        # widened scope.
+        stale_list = await desk_tool.execute(
+            "w-list-1b", {"op": "apps", "operation": "list"}, None, None, ctx
+        )
+        assert stale_list.is_error is True and stale_list.details is not None
+        assert stale_list.details["code"] == "stale_observation"
+        assert "Stale plan dropped" in stale_list.text
+
         # Now apps(list) reveals Slack (still hiding 1Password & BlockedApp!),
         # observe(Slack) succeeds, and apps(focus, Slack) auto-switches the desktop lease!
         after_list = await desk_tool.execute(
@@ -2866,11 +2530,23 @@ async def test_desktop_worker_steer_during_bootstrap_never_repins_target(
         )
         worker_tool = build_computer_tool(
             ctx,
-            worker_mode=True,
             worker_record=started,
             controller_override=controller,
         )
         assert worker_tool is not None
+        # The steer advanced the generation: the first op planned before it is
+        # dropped as stale (re-observe), and the next one runs on the new scope.
+        stale_obs = await worker_tool.execute(
+            "w-race-obs-stale",
+            {"op": "observe", "app_id": "com.tinyspeck.slackmacgap", "mode": "ax"},
+            None,
+            None,
+            ctx,
+        )
+        assert stale_obs.is_error is True and stale_obs.details is not None
+        assert stale_obs.details["code"] == "stale_observation"
+        assert "Stale plan dropped" in stale_obs.text
+        assert started.observed_generation == started.generation
         slack_obs = await worker_tool.execute(
             "w-race-obs-slack",
             {"op": "observe", "app_id": "com.tinyspeck.slackmacgap", "mode": "ax"},
@@ -2885,3 +2561,299 @@ async def test_desktop_worker_steer_during_bootstrap_never_repins_target(
         mock_computer_host._dispatch = orig_dispatch  # type: ignore[method-assign]
         await controller.dispose()
         await session.dispose()
+
+
+# ---------------------------------------------------------------------------
+# Worker tool-boundary gate: state/step refusal, generation fence, job linkage
+# ---------------------------------------------------------------------------
+
+
+def _gate_tool_and_ctx(
+    controller: ComputerUseWorkerController,
+    record: ComputerUseWorkerRecord,
+    config_dir: Path,
+    tmp_path: Path,
+) -> tuple[Any, ToolContext]:
+    """A worker-bound ``computer`` tool plus the real ToolContext it is called with."""
+    tool = build_computer_tool(None, worker_record=record, controller_override=controller)
+    assert tool is not None
+    ctx = ToolContext(
+        cwd=str(tmp_path),
+        session_id=controller.session_id,
+        memory_config_dir=str(config_dir),
+        computer_worker=controller,
+    )
+    return tool, ctx
+
+
+def _register_gate_worker(
+    controller: ComputerUseWorkerController,
+    session_dir: Path,
+    *,
+    worker_id: str,
+    state: str = "running",
+    job_id: str | None = None,
+    step_count: int = 0,
+    max_steps: int = 40,
+) -> ComputerUseWorkerRecord:
+    record = ComputerUseWorkerRecord(
+        worker_id=worker_id,
+        session_id=controller.session_id,
+        goal="Inspect the Notes window",
+        trajectory=TrajectoryStore(session_dir, worker_id, controller.session_id),
+        target=Target(app_id="com.example.Notes"),
+        state=state,  # type: ignore[arg-type]
+        job_id=job_id,
+        step_count=step_count,
+        max_steps=max_steps,
+    )
+    controller._workers[record.worker_id] = record
+    return record
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("state", "expected_code", "needle"),
+    [
+        ("cancelled", "policy_denied", "cancelled"),
+        ("paused", "policy_denied", "paused"),
+        ("interrupted", "user_interrupted", "user_interrupted"),
+        ("waiting_executive", "policy_denied", "waiting for the executive"),
+    ],
+)
+async def test_worker_call_refusal_states_refuse_before_any_host_rpc(
+    mock_computer_host: MockComputerHostServer,
+    tmp_path: Path,
+    state: str,
+    expected_code: str,
+    needle: str,
+) -> None:
+    """Every non-acting worker state refuses its computer op before any host RPC."""
+    session_dir = tmp_path / f"sess-{state}"
+    controller = ComputerUseWorkerController(
+        session_id=f"sess-{state}",
+        config_dir=mock_computer_host.config_root,
+        session_dir=session_dir,
+    )
+    record = _register_gate_worker(controller, session_dir, worker_id=f"cw-{state}", state=state)
+    tool, ctx = _gate_tool_and_ctx(controller, record, mock_computer_host.config_root, tmp_path)
+    try:
+        before = len(mock_computer_host.requests)
+        res = await tool.execute(
+            "c-refused",
+            {"op": "observe", "app_id": "com.example.Notes", "mode": "ax"},
+            None,
+            None,
+            ctx,
+        )
+        assert res.is_error is True
+        assert res.details is not None
+        assert res.details["code"] == expected_code
+        assert needle in res.text.lower()
+        # The refusal is BEFORE the host: no RPC left the tool and no lease exists.
+        assert len(mock_computer_host.requests) == before
+        assert mock_computer_host.active_lease is None
+        # ``ask_executive`` is exempt: it is how a waiting/cancelled worker speaks.
+        assert _worker_call_refusal(controller, record, "ask_executive") is None
+    finally:
+        await controller.dispose()
+
+
+@pytest.mark.asyncio
+async def test_worker_call_refusal_max_steps_and_ask_executive_exempt(
+    mock_computer_host: MockComputerHostServer,
+    tmp_path: Path,
+) -> None:
+    """A worker at its step budget refuses desktop ops but may still escalate."""
+    session_dir = tmp_path / "sess-max-steps"
+    controller = ComputerUseWorkerController(
+        session_id="sess-max-steps",
+        config_dir=mock_computer_host.config_root,
+        session_dir=session_dir,
+    )
+    record = _register_gate_worker(
+        controller, session_dir, worker_id="cw-max-steps", step_count=7, max_steps=7
+    )
+    tool, ctx = _gate_tool_and_ctx(controller, record, mock_computer_host.config_root, tmp_path)
+    try:
+        before = len(mock_computer_host.requests)
+        res = await tool.execute(
+            "c-max-steps",
+            {"op": "act", "app_id": "com.example.Notes", "action": {"kind": "key", "key": "a"}},
+            None,
+            None,
+            ctx,
+        )
+        assert res.is_error is True
+        assert res.details is not None
+        assert res.details["code"] == "policy_denied"
+        assert "max_steps (7)" in res.text
+        assert len(mock_computer_host.requests) == before
+        assert _worker_call_refusal(controller, record, "ask_executive") is None
+        # One step below budget is NOT refused for the step reason.
+        record.step_count = 6
+        assert _worker_call_refusal(controller, record, "observe") is None
+    finally:
+        await controller.dispose()
+
+
+@pytest.mark.asyncio
+async def test_worker_generation_fence_refuses_stale_plan_once_and_records_trajectory(
+    mock_computer_host: MockComputerHostServer,
+    tmp_path: Path,
+) -> None:
+    """A plan from an earlier steering generation is refused once, then the next op runs."""
+    session_dir = tmp_path / "sess-gen-fence"
+    controller = ComputerUseWorkerController(
+        session_id="sess-gen-fence",
+        config_dir=mock_computer_host.config_root,
+        session_dir=session_dir,
+    )
+    record = _register_gate_worker(controller, session_dir, worker_id="cw-gen-fence")
+    tool, ctx = _gate_tool_and_ctx(controller, record, mock_computer_host.config_root, tmp_path)
+    try:
+        # First action under generation 0 proceeds: nothing stale yet.
+        ok0 = await tool.execute(
+            "c-gen0",
+            {"op": "observe", "app_id": "com.example.Notes", "mode": "ax"},
+            None,
+            None,
+            ctx,
+        )
+        assert ok0.is_error is False, ok0.text
+        assert record.observed_generation == 0
+
+        # Steering advances generation 0 -> 1: the next action is refused once.
+        await controller.steer(
+            record.worker_id, command="instruct", instruction="Switch to the Weekly Sync note"
+        )
+        assert record.generation == 1
+        before = len(mock_computer_host.requests)
+        stale = await tool.execute(
+            "c-gen1-stale",
+            {"op": "act", "app_id": "com.example.Notes", "action": {"kind": "key", "key": "a"}},
+            None,
+            None,
+            ctx,
+        )
+        assert stale.is_error is True
+        assert stale.details is not None
+        assert stale.details["code"] == "stale_observation"
+        assert "Stale plan dropped" in stale.text and "generation 1" in stale.text
+        assert "Switch to the Weekly Sync note" in stale.text
+        assert len(mock_computer_host.requests) == before
+        assert record.observed_generation == 1
+        dropped = [
+            ev for ev in record.trajectory.query().events if ev.event_type == "stale_plan_dropped"
+        ]
+        assert len(dropped) == 1 and dropped[0].generation == 1
+
+        # The very next call proceeds under the new instruction.
+        ok1 = await tool.execute(
+            "c-gen1-ok",
+            {"op": "observe", "app_id": "com.example.Notes", "mode": "ax"},
+            None,
+            None,
+            ctx,
+        )
+        assert ok1.is_error is False, ok1.text
+        assert record.observed_generation == 1
+
+        # A newer steer re-arms the fence (generation 1 -> 2).
+        await controller.steer(record.worker_id, command="instruct", instruction="Back to #43")
+        stale2 = await tool.execute(
+            "c-gen2-stale",
+            {"op": "observe", "app_id": "com.example.Notes", "mode": "ax"},
+            None,
+            None,
+            ctx,
+        )
+        assert stale2.is_error is True
+        assert stale2.details is not None
+        assert stale2.details["code"] == "stale_observation"
+        assert "generation 2" in stale2.text
+        assert record.observed_generation == 2
+    finally:
+        await controller.dispose()
+
+
+@pytest.mark.asyncio
+async def test_worker_record_linkage_binds_job_id_and_is_config_dir_scoped(
+    mock_computer_host: MockComputerHostServer,
+    tmp_path: Path,
+) -> None:
+    """The standard computer tool binds a child to the worker record by its job id only."""
+    session_dir = tmp_path / "sess-linkage"
+    other_config = tmp_path / "other-config"
+    other_config.mkdir()
+    controller = ComputerUseWorkerController(
+        session_id="sess-linkage",
+        config_dir=mock_computer_host.config_root,
+        session_dir=session_dir,
+    )
+    other_controller = ComputerUseWorkerController(
+        session_id="sess-linkage-other",
+        config_dir=other_config,
+        session_dir=tmp_path / "sess-linkage-other",
+    )
+    # A paused record: any computer op bound to it is refused before the host.
+    record = _register_gate_worker(
+        controller, session_dir, worker_id="cw-linkage", state="paused", job_id="job-link-1"
+    )
+    assert controller.record_for_job("job-link-1") is record
+    assert controller.record_for_job("job-unknown") is None
+    assert controller.record_for_job(None) is None
+    assert find_live_worker_by_job("job-link-1") == (controller, record)
+    assert find_live_worker_by_job("job-unknown") is None
+    assert find_live_worker_by_job(None) is None
+    # Another config root never sees this record, even given its exact job id.
+    assert other_controller.record_for_job("job-link-1") is None
+    assert find_live_worker_by_job("job-link-1", config_dir=other_config) is None
+
+    def _child_ctx(job_id: str, memory_config_dir: str) -> ToolContext:
+        return ToolContext(
+            cwd=str(tmp_path),
+            session_id="child-session",
+            memory_config_dir=memory_config_dir,
+            job_id=job_id,
+        )
+
+    standard_tool = build_computer_tool(None)
+    assert standard_tool is not None
+    try:
+        # The worker child's own job id resolves its controller + record: refused as paused.
+        bound = await standard_tool.execute(
+            "c-linked",
+            {"op": "observe", "app_id": "com.example.Notes", "mode": "ax"},
+            None,
+            None,
+            _child_ctx("job-link-1", str(mock_computer_host.config_root)),
+        )
+        assert bound.is_error is True
+        assert bound.details is not None
+        assert bound.details["code"] == "policy_denied" and "paused" in bound.text.lower()
+
+        # An ordinary child's job id matches no record: it runs as a plain session.
+        before = len(mock_computer_host.requests)
+        plain = await standard_tool.execute(
+            "c-plain",
+            {"op": "observe", "app_id": "com.example.Notes", "mode": "ax"},
+            None,
+            None,
+            _child_ctx("job-ordinary-child", str(mock_computer_host.config_root)),
+        )
+        assert plain.is_error is False, plain.text
+        assert len(mock_computer_host.requests) > before
+
+        # Same job id under ANOTHER config root must not reach the record.
+        foreign = await standard_tool.execute(
+            "c-foreign",
+            {"op": "observe", "app_id": "com.example.Notes", "mode": "ax"},
+            None,
+            None,
+            _child_ctx("job-link-1", str(other_config)),
+        )
+        assert foreign.is_error is not True or "paused" not in foreign.text.lower()
+    finally:
+        await controller.dispose()
+        await other_controller.dispose()

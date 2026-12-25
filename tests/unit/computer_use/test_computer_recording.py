@@ -51,12 +51,7 @@ from local_operator.computer_use.tool import (
     _computer_tier_for,
     build_computer_tool,
 )
-from local_operator.computer_use.trajectory import TrajectoryStore
-from local_operator.computer_use.worker import (
-    WORKER_ALLOWED_COMPUTER_OPS,
-    ComputerUseWorkerController,
-    ComputerUseWorkerRecord,
-)
+from local_operator.computer_use.worker import ComputerUseWorkerController
 from local_operator.harness.types import ToolContext
 from tests.computer_use.conftest import MockComputerHostServer
 
@@ -741,11 +736,6 @@ def test_record_ops_tier_and_read_only_classification() -> None:
     assert _computer_tier_for({"op": "record_start"}) == "write"
     assert _computer_tier_for({"op": "record_stop"}) == "write"
 
-    # Workers remain restricted to WORKER_ALLOWED_COMPUTER_OPS (no recording ops)
-    assert "record_start" not in WORKER_ALLOWED_COMPUTER_OPS
-    assert "record_stop" not in WORKER_ALLOWED_COMPUTER_OPS
-    assert "record_status" not in WORKER_ALLOWED_COMPUTER_OPS
-
 
 @pytest.mark.asyncio
 async def test_record_start_policy_refusals_happen_before_host_rpc(
@@ -1069,43 +1059,6 @@ async def test_record_lifecycle_end_to_end_alongside_active_input_lease(
         assert collect_again.details["code"] == ErrorCode.RECORDING_NOT_FOUND.value
     finally:
         await controller.dispose()
-
-
-@pytest.mark.asyncio
-async def test_record_ops_blocked_in_worker_mode(
-    recording_host: RecordingMockHost,
-    isolated_env: tuple[Path, Path],
-) -> None:
-    cfg, work = isolated_env
-    controller = ComputerUseWorkerController(session_id="sess-w", config_dir=cfg)
-    ctx = ToolContext(session_id="sess-w", cwd=str(work), memory_config_dir=str(cfg))
-    worker_record = ComputerUseWorkerRecord(
-        worker_id="w-1",
-        session_id="sess-w",
-        goal="test",
-        trajectory=TrajectoryStore(cfg / "traj", worker_id="w-1", session_id="sess-w"),
-    )
-    tool = build_computer_tool(
-        ctx,
-        worker_mode=True,
-        worker_record=worker_record,
-        controller_override=controller,
-    )
-    assert tool is not None
-    try:
-        for op in ("record_start", "record_stop", "record_status"):
-            res = await tool.execute("tc-w", {"op": op}, None, None, ctx)
-            assert res.is_error
-            assert res.details is not None
-            assert res.details["code"] == ErrorCode.POLICY_DENIED.value
-        assert recording_host.requests == []
-    finally:
-        await controller.dispose()
-
-
-# ---------------------------------------------------------------------------
-# Wave 1 remediation regression tests (M1-M4, m1-m4)
-# ---------------------------------------------------------------------------
 
 
 def test_resolve_recording_path_refuses_foreign_global_config_dir_scratchpad(
