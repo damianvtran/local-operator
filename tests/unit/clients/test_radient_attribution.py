@@ -423,7 +423,7 @@ def _decision_request() -> DecisionRequest:
         instructions="Pick one",
         criteria={"a": "Option A", "none": "None"},
     )
-    return DecisionRequest(state={"request": "deploy"}, questions=[question])
+    return DecisionRequest(state={"request": "deploy"}, questions=(question,))
 
 
 def _vendor_decision_client(wire: list[httpx.Request], status_plan: list[int]) -> httpx.AsyncClient:
@@ -584,14 +584,18 @@ def test_key_check_gates() -> None:
     for pid in ("radient", "radient-key"):
         definition = get_provider_definition(pid)
         assert definition is not None
-        _url, headers = key_check._request(definition, "sk-test")
+        res = key_check._request(definition, "sk-test")
+        assert res is not None
+        _url, headers = res
         _assert_attribution_headers(headers)
         assert headers["Authorization"] == "Bearer sk-test"
 
     for pid in ("openai", "openrouter", "deepseek"):
         definition = get_provider_definition(pid)
         assert definition is not None
-        _url, headers = key_check._request(definition, "sk-test")
+        res = key_check._request(definition, "sk-test")
+        assert res is not None
+        _url, headers = res
         _assert_no_attribution_headers(headers)
 
 
