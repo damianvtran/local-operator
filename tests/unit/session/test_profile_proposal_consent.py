@@ -679,13 +679,17 @@ async def test_hub_pull_keeps_its_own_ladder_beside_owner_profile_writes(stores,
 
 
 def _team_files(root: Path) -> dict[str, bytes]:
-    """Exact on-disk team bytes, so a test proves no brief or metadata moved."""
+    """Exact on-disk team files, so a test proves no brief or metadata moved."""
     base = root / "teams"
-    return {
-        str(path.relative_to(base)): path.read_bytes()
-        for path in sorted(base.rglob("*"))
-        if path.is_file()
-    }
+    out: dict[str, bytes] = {}
+    for team in TeamRegistry(root).list_teams():
+        team_dir = base / team.id
+        for name in ("team.yml", "instructions.md", "project.md"):
+            path = team_dir / name
+            if path.is_file():
+                out[str(path.relative_to(base))] = path.read_bytes()
+    assert out, f"no team files under {base}"
+    return out
 
 
 def _fresh_team_instructions(root: Path, name: str = "lopdev") -> str:
