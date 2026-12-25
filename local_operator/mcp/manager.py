@@ -2085,6 +2085,10 @@ class ServerConnection:
     stack: AsyncExitStack | None = None
     closed_event: asyncio.Event = field(default_factory=asyncio.Event)
     source: str = ""
+    #: Task that entered ``stack``'s transport/session anyio cancel scopes.
+    #: Those scopes belong to that task; closing them from another task cancels
+    #: that task, so ``disconnect_all`` closes caller-task stacks in the caller.
+    stack_task: asyncio.Task[Any] | None = field(default=None, repr=False, compare=False)
     #: Set for HTTP transports only: the hook that saw the real response
     #: statuses before the SDK flattened them into a generic ``MCPError``.
     auth_challenge: "_AuthChallengeWatcher | None" = None
@@ -3410,18 +3414,41 @@ class McpManager:
         """
         return self._disposed
 
+    @staticmethod
+    def _stack_opened_in_task(
+        conn: ServerConnection | None, task: asyncio.Task[Any] | None
+    ) -> bool:
+        """Whether ``conn.stack`` must close in the calling task, not a child.
+
+        True for stacks recorded as entered in ``task``, and for an unrecorded
+        real ``AsyncExitStack`` (built directly by a caller or test outside
+        ``_connect_server``): closing such a stack in the caller task is safe
+        whether its scopes were entered here (LIFO unwind) or in finished tasks
+        (``cancel()`` still stops child tasks, and ``__exit__`` only raises a
+        RuntimeError that ``_teardown_connection`` suppresses), whereas closing
+        caller-owned scopes from a ``gather`` child cancels the caller and
+        leaves the scope re-cancelling it on every loop tick. Non-``AsyncExitStack``
+        test doubles without anyio scopes still close concurrently.
+        """
+        if conn is None or conn.stack is None:
+            return False
+        if task is not None and conn.stack_task is task:
+            return True
+        return conn.stack_task is None and isinstance(conn.stack, AsyncExitStack)
+
     async def disconnect_all(self, *, in_task: bool = False) -> None:
         """Tear everything down; bumps the epoch so late reconnects die.
 
         ``in_task=True`` closes each connection in the CALLING task, one after
-        another, instead of concurrently in child tasks. A caller that opened
-        its connections itself — ``connect_configured_server`` awaited in its
-        own task, as a short-lived probe manager does — must pass it: the
-        transport's anyio cancel scope was entered in that task, and exiting it
-        from a ``gather`` child cancels the ENTERING task instead (measured: the
-        desktop's sessionless Test op read ``cancelled`` after a successful
-        connect). The concurrent default stays for sessions, whose connections
-        were each opened in their own connect task.
+        another, instead of concurrently in child tasks. The concurrent default
+        still closes connections whose stacks were opened in the CALLING task
+        (e.g. ``connect_configured_server`` awaited by ``lop mcp login`` in its
+        main task) in that same task in LIFO order — never in ``gather`` children
+        — because exiting a transport's anyio cancel scope from a child task
+        cancels the ENTERING task instead (measured: desktop's sessionless Test
+        op read ``cancelled`` after a successful connect, and ``lop mcp login``
+        raised ``CancelledError`` over its ``return 0`` after authenticating).
+        Stacks opened in other connect tasks close concurrently in child tasks.
         """
         self._epoch += 1
         self._disposed = True
@@ -3465,10 +3492,23 @@ class McpManager:
             for name in reversed(names):
                 await self._teardown_connection(name)
         elif names:
-            await asyncio.gather(
-                *(self._teardown_connection(name) for name in names),
-                return_exceptions=True,
-            )
+            current = asyncio.current_task()
+            own_names = [
+                name
+                for name in names
+                if self._stack_opened_in_task(self._connections.get(name), current)
+            ]
+            own_set = set(own_names)
+            other_names = [name for name in names if name not in own_set]
+            if other_names:
+                await asyncio.gather(
+                    *(self._teardown_connection(name) for name in other_names),
+                    return_exceptions=True,
+                )
+            # Stacks entered in THIS task unwind in THIS task, innermost-first,
+            # for the same LIFO reason as ``in_task=True`` above.
+            for name in reversed(own_names):
+                await self._teardown_connection(name)
         for watcher in list(self._watchers):
             watcher.cancel()
         for task in list(self._notify_tasks):
@@ -3655,6 +3695,11 @@ class McpManager:
                 challenge_watcher=challenge_watcher,
                 **extra,
             )
+            # Every ``stack.enter_async_context`` above ran in THIS task, so this
+            # task is the host of the transport/session anyio cancel scopes.
+            # Record it so ``disconnect_all`` can tell caller-task stacks apart
+            # from session stacks opened in short-lived connect child tasks.
+            conn.stack_task = asyncio.current_task()
             # The live connection carries the PRISTINE config, never the resolved
             # one: ``ServerConnection`` is a plain dataclass, six registration
             # paths install it, and the only things that read ``conn.config`` are
@@ -6767,17 +6812,44 @@ class McpManager:
         connect timeout. On timeout the close is CANCELLED: the stdio
         transport responds by killing its child (see ``_stop``), and a
         cancelled remote close simply drops the connection on the floor,
-        which is what a dead network leaves anyway. ``TimeoutError`` is an
-        ``Exception``, so the existing suppress covers it; a real
-        cancellation from above still propagates.
+        which is what a dead network leaves anyway.
+
+        ``asyncio.timeout`` (never ``asyncio.wait_for``) bounds the close in THIS
+        task without spawning a child task to exit anyio scopes, and unlike an
+        anyio timeout scope it pushes no ``CancelScope`` above the stack's own
+        scopes (which would make every stack exit out-of-order).
         """
         conn = self._connections.pop(name, None)
         if conn is None:
             return
         conn.closed_event.set()
         if conn.stack is not None:
-            with suppress(Exception):
-                await asyncio.wait_for(conn.stack.aclose(), CONNECTION_TEARDOWN_TIMEOUT_S)
+            task = asyncio.current_task()
+            cancelling_before = task.cancelling() if task is not None else 0
+            try:
+                async with asyncio.timeout(CONNECTION_TEARDOWN_TIMEOUT_S):
+                    await conn.stack.aclose()
+            except TimeoutError:
+                logger.debug("MCP stack close timed out for %r", name)
+            except BaseException as exc:  # noqa: BLE001 — classified below
+                # Invariant: only an EXTERNAL cancellation of this task may
+                # interrupt teardown. ``asyncio.timeout`` uncancels its own
+                # timeout cancel on exit, and inner anyio scopes uncancel their
+                # own scope cancels before exiting (forwarding them to a parent
+                # scope only when that outer scope was cancelled too). So
+                # ``cancelling()`` above ``cancelling_before`` means a cancel
+                # from outside this close is still pending and must propagate.
+                # Everything else — bare ``CancelledError`` raised by transport
+                # close, scope-unwind errors, ``BaseExceptionGroup`` mixes — is
+                # a property of closing this one stack and must never abort
+                # ``disconnect_all``'s remaining cleanup or a caller's result.
+                if task is not None and task.cancelling() > cancelling_before:
+                    if isinstance(exc, asyncio.CancelledError):
+                        raise
+                    raise asyncio.CancelledError() from exc
+                if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                    raise
+                logger.debug("MCP stack close failed for %r", name, exc_info=True)
 
     # --- notifications -------------------------------------------------------
 

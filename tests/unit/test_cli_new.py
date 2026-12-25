@@ -1070,6 +1070,78 @@ async def test_mcp_login_connects_and_disconnects_target(
     assert "discovered 2 tools" in capsys.readouterr().out
 
 
+@pytest.mark.asyncio
+async def test_mcp_login_closes_caller_task_stack_and_returns_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    """A completed `lop mcp login` must exit 0, not crash closing the transport.
+
+    Reproduces the live failure where OAuth succeeded, the token was stored and
+    ``Authenticated MCP server ...`` printed, and then ``disconnect_all``'s
+    ``gather`` teardown raised ``CancelledError`` over the ``return 0``.
+    Runs the real ``McpManager.disconnect_all`` over a real stack entered in
+    ``connect_configured_server``'s task (with a real ``ClientSession`` whose
+    task group mirrors streamable HTTP, without network I/O).
+    """
+    import anyio
+    from mcp import ClientSession
+
+    from local_operator.mcp.manager import McpManager, ServerConnection
+
+    config = types.SimpleNamespace(
+        auth=types.SimpleNamespace(type="oauth"), url="https://linear.example/mcp"
+    )
+    monkeypatch.setattr(
+        "local_operator.mcp.config.load_all_mcp_configs",
+        lambda _cwd: ({"linear": config}, {"linear": tmp_path / "mcp.json"}),
+    )
+
+    async def _capable(cfg: Any, store: Any = None) -> bool:
+        return True
+
+    monkeypatch.setattr("local_operator.mcp.auth.probe_oauth_capability", _capable)
+
+    class LoginManager(McpManager):
+        async def connect_configured_server(
+            self, name: str, *, timeout_ms: float | None = None
+        ) -> Any:
+            stack = contextlib.AsyncExitStack()
+            read_tx, read_rx = anyio.create_memory_object_stream[object](8)
+            write_tx, write_rx = anyio.create_memory_object_stream[object](8)
+            stack.push_async_callback(read_tx.aclose)
+            stack.push_async_callback(read_rx.aclose)
+            stack.push_async_callback(write_tx.aclose)
+            stack.push_async_callback(write_rx.aclose)
+            session = await stack.enter_async_context(
+                ClientSession(
+                    read_stream=read_rx,  # type: ignore[arg-type]
+                    write_stream=write_tx,  # type: ignore[arg-type]
+                )
+            )
+            conn = ServerConnection(
+                name=name,
+                config=config,  # type: ignore[arg-type]
+                session=session,
+                stack=stack,
+            )
+            self._connections[name] = conn
+            return types.SimpleNamespace(tools=[object(), object()])
+
+    monkeypatch.setattr("local_operator.mcp.manager.McpManager", LoginManager)
+    task = asyncio.current_task()
+    assert task is not None
+    try:
+        assert await cli._mcp_login_server("linear", tmp_path) == 0
+        assert "Authenticated MCP server 'linear'; discovered 2 tools." in capsys.readouterr().out
+        assert task.cancelling() == 0
+        await asyncio.sleep(0)
+        await asyncio.sleep(0.05)
+        assert task.cancelling() == 0
+    finally:
+        while task.cancelling():
+            task.uncancel()
+
+
 def test_mcp_logout_command_reports_removal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
