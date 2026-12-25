@@ -134,23 +134,13 @@ def test_hard_deny_list_and_secure_input_cannot_be_overridden(
 ) -> None:
     store = ComputerPolicyStore(isolated_config_root)
 
+    # Python's only app-name boundary is the companion's own controls.
     for forbidden in (
-        "com.apple.SecurityAgent",
-        "com.apple.LocalAuthentication.UIAgent",
-        "com.apple.keychainaccess",
-        "com.apple.passwords",
-        "com.1password.1password",
-        "com.bitwarden.desktop",
-        "org.keepassxc.keepassxc",
-        "com.lastpass.lastpass",
-        "com.dashlane.dashlane",
-        "com.nordpass.macos",
-        "ch.protonmail.pass",
-        "me.proton.pass",
         "com.local-operator.computer",
-        "consent.exe",
-        "polkit-gnome-authentication-agent-1",
-        "pinentry-mac",
+        "com.local-operator.computer.hotkey-helper",
+        "local-operator-computer",
+        "localoperatorcomputer",
+        "Local Operator Computer",
     ):
         assert is_hard_denied_app(forbidden) is True
         with pytest.raises(PolicyError) as unblock_exc:
@@ -164,23 +154,38 @@ def test_hard_deny_list_and_secure_input_cannot_be_overridden(
         assert res.allowed is False
         assert res.code is ErrorCode.HARD_DENIED_SURFACE
 
-    # Ordinary System Settings panes are allowed; sensitive Security/TCC/Password panes are denied.
+    # Credential apps / OS security agents are refused by the native engine;
+    # Python keeps no name list for them (design §4.6).
+    for native_owned in (
+        "com.apple.SecurityAgent",
+        "com.apple.LocalAuthentication.UIAgent",
+        "com.apple.keychainaccess",
+        "com.apple.passwords",
+        "com.1password.1password",
+        "com.bitwarden.desktop",
+        "consent.exe",
+        "polkit-gnome-authentication-agent-1",
+        "pinentry-mac",
+    ):
+        assert is_hard_denied_app(native_owned) is False
+        assert store.evaluate(Target(app_id=native_owned), session_id="s1").allowed is True
+
+    # System Settings panes are never classified by window title in Python;
+    # OS consent/security surfaces are refused by the native companion.
     for sys_app in ("com.apple.systempreferences", "com.apple.systemsettings"):
         assert is_hard_denied_app(sys_app) is False
-        assert store.evaluate(Target(app_id=sys_app), session_id="s1").allowed is True
-        assert (
-            store.evaluate(
-                Target(app_id=sys_app), session_id="s1", window_title="Desktop & Dock"
-            ).allowed
-            is True
-        )
-        sensitive = store.evaluate(
-            Target(app_id=sys_app), session_id="s1", window_title="Privacy & Security"
-        )
-        assert sensitive.allowed is False
-        assert sensitive.code is ErrorCode.HARD_DENIED_SURFACE
+        for title in (
+            "Desktop & Dock",
+            "Privacy & Security",
+            "Passwords",
+            None,
+        ):
+            assert (
+                store.evaluate(Target(app_id=sys_app), session_id="s1", window_title=title).allowed
+                is True
+            ), title
 
-    # Even for an allowed app, AXSecureTextField, Secure Input, or consent sheet fails closed
+    # Even for an allowed app, AXSecureTextField and Secure Input still fail closed.
     pw_node = Node(ref="e5", role="AXSecureTextField", name="Password")
     assert is_hard_denied_node(pw_node) is True
     assert (
@@ -193,13 +198,14 @@ def test_hard_deny_list_and_secure_input_cannot_be_overridden(
         ).code
         is ErrorCode.SECURE_INPUT_ACTIVE
     )
+    # A Keychain-looking window title alone is NOT a Python policy input.
     assert (
         store.evaluate(
-            Target(app_id="com.example.Notes"),
+            Target(app_id="com.apple.Notes"),
             session_id="s1",
             window_title="macOS Keychain Access Password Prompt",
-        ).code
-        is ErrorCode.HARD_DENIED_SURFACE
+        ).allowed
+        is True
     )
 
 
@@ -970,7 +976,9 @@ async def test_minors_formatting_none_target_post_observe_policy_and_key_hardeni
         assert res_none.is_error is False
         assert "more nodes" in res_none.text
 
-        # n2: returned Keychain consent window title refused before emitting!
+        # n2: a Keychain-consent-looking window title is NOT refused by Python
+        # policy — titles are locale-dependent and never a policy input; the
+        # native companion refuses OS consent surfaces at the boundary.
         mock_computer_host.next_observe_overrides.append(
             {"window_title": "Keychain Access wants to use your confidential information"}
         )
@@ -981,9 +989,7 @@ async def test_minors_formatting_none_target_post_observe_policy_and_key_hardeni
             None,
             ctx,
         )
-        assert res_title.is_error is True
-        assert res_title.details is not None
-        assert res_title.details["code"] == "hard_denied_surface"
+        assert res_title.is_error is False
     finally:
         await controller.dispose()
 
@@ -1026,38 +1032,50 @@ def test_wave1_control_char_bypass_hard_deny_block_app_and_strict_version(
         assert decision.allowed is False, bad_id
         assert decision.code is ErrorCode.POLICY_DENIED, bad_id
 
-    # MAJOR-1: block_app() refuses hard-denied apps with HARD_DENIED_SURFACE
+    # MAJOR-1: block_app() refuses the companion's own controls with HARD_DENIED_SURFACE
     for denied in (
-        "com.1password.1password",
-        "com.apple.SecurityAgent",
-        "com.apple.passwords",
-        "com.nordpass.macos",
         "com.local-operator.computer",
+        "com.local-operator.computer.hotkey-helper",
+        "local-operator-computer",
+        "LocalOperatorComputer",
     ):
         with pytest.raises(PolicyError) as exc_info:
             store.block_app(denied, authority="operator_ui")
         assert exc_info.value.code is ErrorCode.HARD_DENIED_SURFACE
     assert store.list_blocked_apps() == ["com.apple.iwork.numbers"]
 
-    # MAJOR-1: legacy v1 denied_apps containing hard-denied entries are filtered
-    # from list_blocked_apps() while remaining unconditionally enforced.
+    # Credential apps are ordinary user-blockable entries in Python now.
+    assert store.block_app("com.1password.1password", authority="operator_ui") == [
+        "com.1password.1password",
+        "com.apple.iwork.numbers",
+    ]
+    assert store.evaluate("com.1password.1password", session_id="s-sec").blocked_by_user is True
+    assert store.unblock_app("com.1password.1password", authority="operator_ui") is True
+
+    # MAJOR-1: legacy v1 denied_apps containing companion self-control entries are
+    # filtered from list_blocked_apps() while remaining unconditionally enforced;
+    # credential entries stay as ordinary user block-list entries.
     store.policy_path.write_text(
         json.dumps(
             {
                 "version": 1,
                 "denied_apps": [
                     "Com.Example.BlockedLegacy",
+                    "com.local-operator.computer",
                     "com.1password.1password",
-                    "com.apple.SecurityAgent",
                 ],
             }
         ),
         encoding="utf-8",
     )
-    assert store.list_blocked_apps() == ["com.example.blockedlegacy"]
-    d_hard = store.evaluate("com.1password.1password", session_id="s-sec")
+    assert store.list_blocked_apps() == ["com.1password.1password", "com.example.blockedlegacy"]
+    d_hard = store.evaluate("com.local-operator.computer", session_id="s-sec")
     assert d_hard.allowed is False
     assert d_hard.code is ErrorCode.HARD_DENIED_SURFACE
+    d_cred = store.evaluate("com.1password.1password", session_id="s-sec")
+    assert d_cred.allowed is False
+    assert d_cred.code is ErrorCode.POLICY_DENIED
+    assert d_cred.blocked_by_user is True
 
     # MINOR-2: boolean version (e.g. {"version": true}) fails closed as corrupt policy
     for bad_payload in (
@@ -1075,78 +1093,44 @@ def test_wave1_control_char_bypass_hard_deny_block_app_and_strict_version(
         assert d_corrupt.code is ErrorCode.POLICY_DENIED
 
 
-# --- Windows/Linux process-name coverage ------------------------------------------
+# --- Process-name coverage --------------------------------------------------------
 #
-# Under blanket access an app missing from the hard deny-list is reachable by
-# default. The Windows companion reports ``<image>.exe`` and the Linux one the
-# X11 WM_CLASS, so entries written only as macOS bundle ids protected macOS
-# alone: ``1password.exe``, ``bitwarden`` and ``keepassxc`` were all ALLOWED.
+# Under blanket access an app missing from the policy boundaries is reachable by
+# default. The only app-name boundary Python still owns is the companion's own
+# controls (self-protection); credential apps, OS security agents and Settings
+# panes are refused by the native engine, not by a Python name list (design §4.6).
 
-#: Ids that must be refused as ``hard_denied_surface`` however they are spelled.
-_HARD_DENIED_BY_PROCESS_NAME: tuple[str, ...] = (
-    "1password.exe",
-    "1Password.exe",
-    "1password",
-    r"C:\Program Files\1Password\app\8\1Password.exe",
-    "/usr/bin/keepassxc",
-    "bitwarden",
-    "Bitwarden.exe",
-    "seahorse",
-    "lockapp.exe",
-    "com.yubico.authenticator",
-    "com.apple.ctkahp",
-)
-
-#: Every exact entry this change added, spelled out literally so that dropping
-#: one from ``HARD_DENIED_APP_IDS`` fails here rather than silently re-opening it.
-_ADDED_HARD_DENIED_IDS: tuple[str, ...] = (
-    "1password",
-    "1password.exe",
-    "bitwarden",
-    "bitwarden.exe",
-    "keepassxc",
-    "keepassxc.exe",
-    "keepass",
-    "keepass.exe",
-    "keepass2",
-    "keepass2.exe",
-    "lastpass",
-    "lastpass.exe",
-    "dashlane",
-    "dashlane.exe",
-    "authy",
-    "authy.exe",
-    "authy desktop",
-    "authy desktop.exe",
-    "yubico authenticator",
-    "yubico authenticator.exe",
-    "yubioath-desktop",
-    "yubioath-desktop.exe",
-    "authenticator",
-    "authenticator.exe",
-    "lockapp.exe",
-    "microsoft.windows.sechealthui",
-    "gnome-keyring-daemon",
-    "seahorse",
-    "kwalletmanager5",
-    "kwalletd5",
-    "kwalletd6",
-    "com.apple.ctkahp",
+#: Companion self-protection ids that must be refused as ``hard_denied_surface``
+#: however they are spelled.
+_COMPANION_OWN_BY_PROCESS_NAME: tuple[str, ...] = (
+    "local-operator-computer",
+    "LocalOperatorComputer",
+    r"C:\Program Files\Local Operator Computer\local-operator-computer.exe",
+    "/usr/bin/local-operator-computer",
+    "com.local-operator.computer",
     "com.local-operator.computer.hotkey-helper",
 )
 
-#: One id under each added vendor prefix (none is an exact entry).
-_ADDED_HARD_DENIED_PREFIX_SAMPLES: tuple[str, ...] = (
-    "com.bitwarden.desktop.helper",
-    "org.keepassxc.KeePassXC.Proxy",
-    "com.lastpass.LastPassSafariExtension",
-    "com.dashlane.Dashlane.Helper",
-    "com.authy.authy-mac",
-    "com.yubico.yubioath",
+#: Credential apps / OS security agents the native engine owns: Python must NOT
+#: deny them by name, but the user may still voluntarily block them.
+_NATIVE_OWNED_NAMES: tuple[str, ...] = (
+    "1password.exe",
+    "1password",
+    "keepassxc",
+    "bitwarden.exe",
+    "seahorse",
+    "lockapp.exe",
+    "com.1password.1password",
+    "com.apple.keychainaccess",
+    "com.apple.passwords",
+    "com.apple.SecurityAgent",
+    "consent.exe",
+    "polkit-gnome-authentication-agent-1",
+    "pinentry-mac",
 )
 
 #: Ordinary apps that must stay ALLOWED with an empty block list: no substring
-#: or prefix leakage from the process-name entries.
+#: or prefix leakage from the companion self-protection entries.
 _ALLOWED_WITH_EMPTY_BLOCK_LIST: tuple[str, ...] = (
     "com.apple.iWork.Numbers",
     "com.apple.finder",
@@ -1155,6 +1139,10 @@ _ALLOWED_WITH_EMPTY_BLOCK_LIST: tuple[str, ...] = (
     "firefox",
     "passwords-demo.exe",
     "keepassxc-helper-not-real",
+    "local-operator-computer-helper-not-real",
+    "notlocaloperatorcomputer.exe",
+    "com.local-operator.computerx",
+    "com.example.local-operator.computer",
 )
 
 
@@ -1183,8 +1171,8 @@ def _spelling_variants(app_id: str) -> tuple[str, ...]:
     )
 
 
-@pytest.mark.parametrize("app_id", _HARD_DENIED_BY_PROCESS_NAME)
-def test_hard_deny_covers_credential_apps_by_process_name(
+@pytest.mark.parametrize("app_id", _COMPANION_OWN_BY_PROCESS_NAME)
+def test_companion_own_controls_are_refused_by_process_name(
     isolated_config_root: Path,
     app_id: str,
 ) -> None:
@@ -1196,7 +1184,7 @@ def test_hard_deny_covers_credential_apps_by_process_name(
     assert decision.code is ErrorCode.HARD_DENIED_SURFACE
     assert decision.blocked_by_user is False
 
-    # Narrowing app_ids can never re-admit a hard-denied process name.
+    # Narrowing app_ids can never re-admit the companion's own controls.
     narrowed = store.evaluate(
         Target(app_id=app_id),
         session_id="s-proc",
@@ -1204,6 +1192,28 @@ def test_hard_deny_covers_credential_apps_by_process_name(
     )
     assert narrowed.allowed is False
     assert narrowed.code is ErrorCode.HARD_DENIED_SURFACE
+
+
+@pytest.mark.parametrize("app_id", _NATIVE_OWNED_NAMES)
+def test_native_owned_names_are_not_denied_by_python(
+    isolated_config_root: Path,
+    app_id: str,
+) -> None:
+    """Credential apps / OS security agents are the companion's boundary, not a name list."""
+    store = ComputerPolicyStore(isolated_config_root)
+    assert is_hard_denied_app(app_id) is False
+    decision = store.evaluate(Target(app_id=app_id), session_id="s-native")
+    assert decision.allowed is True
+    assert decision.code is None
+    assert decision.blocked_by_user is False
+
+    # The user can still voluntarily block and unblock such an app.
+    assert store.block_app(app_id, authority="operator_ui") == [app_id.lower()]
+    blocked = store.evaluate(Target(app_id=app_id), session_id="s-native")
+    assert blocked.allowed is False
+    assert blocked.code is ErrorCode.POLICY_DENIED
+    assert blocked.blocked_by_user is True
+    assert store.unblock_app(app_id, authority="operator_ui") is True
 
 
 @pytest.mark.parametrize("app_id", _ALLOWED_WITH_EMPTY_BLOCK_LIST)
@@ -1221,32 +1231,13 @@ def test_process_name_deny_entries_do_not_leak_to_unrelated_apps(
     assert decision.blocked_by_user is False
 
 
-def test_hard_deny_added_entries_and_prefixes_are_enforced(
-    isolated_config_root: Path,
-) -> None:
-    store = ComputerPolicyStore(isolated_config_root)
-    for app_id in (*_ADDED_HARD_DENIED_IDS, *_ADDED_HARD_DENIED_PREFIX_SAMPLES):
-        assert is_hard_denied_app(app_id) is True, app_id
-        decision = store.evaluate(app_id, session_id="s-proc")
-        assert decision.code is ErrorCode.HARD_DENIED_SURFACE, app_id
-
-    # An entry written with ``.exe`` also refuses the same image reported
-    # without it, so the Windows system surfaces hold on either spelling.
-    for stem in ("consent", "credentialuibroker", "winlogon", "logonui", "lockapp"):
-        assert is_hard_denied_app(stem) is True, stem
-        assert is_hard_denied_app(f"/usr/bin/{stem}") is True, stem
-
-    # A doubled suffix still reduces to a listed image name.
-    assert is_hard_denied_app("1password.exe.exe") is True
-
-
-def test_hard_deny_spelling_sweep_denied_stays_denied_allowed_stays_allowed(
+def test_companion_self_protection_spelling_sweep(
     isolated_config_root: Path,
 ) -> None:
     """No case, ``.exe`` or path spelling flips a decision in either direction."""
     store = ComputerPolicyStore(isolated_config_root)
 
-    denied_seeds = (*_HARD_DENIED_BY_PROCESS_NAME, *_ADDED_HARD_DENIED_IDS)
+    denied_seeds = ("local-operator-computer", "com.local-operator.computer.hotkey-helper")
     for seed in denied_seeds:
         for variant in _spelling_variants(seed):
             assert is_hard_denied_app(variant) is True, (seed, variant)
@@ -1264,15 +1255,12 @@ def test_hard_deny_spelling_sweep_denied_stays_denied_allowed_stays_allowed(
     # process name, or a bare name that is the tail of a bundle id, is unrelated.
     for unrelated in (
         "finder",
-        "my1password.exe",
-        "1password-cli-wrapper",
-        "not-bitwarden",
-        "keepassxcx",
-        "seahorses.exe",
-        "authenticator-demo",
+        "local-operator-computer-helper-not-real",
+        "notlocaloperatorcomputer.exe",
+        "com.local-operator.computerx",
+        "com.example.local-operator.computer",
         "com.example.1password",
-        "com.example.keepassxc",
-        "org.example.seahorse",
+        "not-bitwarden",
     ):
         assert is_hard_denied_app(unrelated) is False, unrelated
         assert store.evaluate(unrelated, session_id="s-sweep").allowed is True, unrelated
@@ -1353,20 +1341,20 @@ def test_user_block_list_bundle_id_matching_is_unchanged(
         assert store.is_user_blocked_app(allowed) is False, allowed
 
 
-def test_block_app_refuses_hard_denied_process_names(
+def test_block_app_refuses_companion_own_controls(
     isolated_config_root: Path,
 ) -> None:
     store = ComputerPolicyStore(isolated_config_root)
 
-    # Already protected by the non-overridable list, so it must not be storable
-    # (a stored copy would look removable) nor "unblockable".
+    # Already protected by self-protection, so it must not be storable (a stored
+    # copy would look removable) nor "unblockable".
     for denied in (
-        "1password.exe",
-        "1Password.EXE",
-        "1password",
-        r"C:\Program Files\1Password\app\8\1Password.exe",
-        "/usr/bin/keepassxc",
-        "seahorse",
+        "local-operator-computer",
+        "LocalOperatorComputer",
+        "Local Operator Computer",
+        r"C:\Program Files\Local Operator Computer\local-operator-computer.exe",
+        "/usr/bin/local-operator-computer",
+        "com.local-operator.computer",
     ):
         with pytest.raises(PolicyError) as block_exc:
             store.block_app(denied, authority="operator_ui")
@@ -1377,23 +1365,23 @@ def test_block_app_refuses_hard_denied_process_names(
     assert store.list_blocked_apps() == []
     assert not store.policy_path.exists()
 
-    # A policy file written before these entries existed may already hold one:
-    # it is filtered from the removable list and stays hard-denied.
+    # A policy file written before this boundary existed may already hold one:
+    # it is filtered from the removable list and stays refused.
     store.policy_path.write_text(
-        json.dumps({"version": 2, "blocked_apps": ["1password.exe", "slack.exe"]}),
+        json.dumps({"version": 2, "blocked_apps": ["local-operator-computer.exe", "slack.exe"]}),
         encoding="utf-8",
     )
     assert store.list_blocked_apps() == ["slack.exe"]
-    decision = store.evaluate("1password.exe", session_id="s-proc")
+    decision = store.evaluate("local-operator-computer.exe", session_id="s-proc")
     assert decision.code is ErrorCode.HARD_DENIED_SURFACE
     assert decision.blocked_by_user is False
 
 
 @pytest.mark.asyncio
-async def test_computer_tool_refuses_credential_app_process_names_on_the_real_path(
+async def test_computer_tool_refuses_companion_own_controls_on_the_real_path(
     mock_computer_host: MockComputerHostServer,
 ) -> None:
-    """The tool refuses a vault by process name both as requested and as returned."""
+    """The tool refuses the companion's own controls both as requested and as returned."""
     store = ComputerPolicyStore(mock_computer_host.config_root)
     store.block_app("slack.exe", authority="operator_ui")
     controller = ComputerUseWorkerController(
@@ -1410,9 +1398,9 @@ async def test_computer_tool_refuses_credential_app_process_names_on_the_real_pa
     try:
         # Requested directly, in the spellings the Windows/Linux companions use.
         for call_id, app_id in (
-            ("c-win", "1Password.exe"),
-            ("c-linux", "keepassxc"),
-            ("c-path", r"C:\Program Files\1Password\app\8\1Password.exe"),
+            ("c-win", "local-operator-computer.exe"),
+            ("c-bundle", "com.local-operator.computer"),
+            ("c-path", r"C:\Program Files\Local Operator Computer\local-operator-computer.exe"),
         ):
             res = await tool.execute(
                 call_id,
@@ -1426,10 +1414,9 @@ async def test_computer_tool_refuses_credential_app_process_names_on_the_real_pa
             assert res.details["code"] == "hard_denied_surface", app_id
 
         # Requested as an ordinary app, but the companion resolved the target to
-        # a vault and reports its process name: refused before anything is
-        # emitted or cached.
+        # its own controls: refused before anything is emitted or cached.
         mock_computer_host.next_observe_overrides.append(
-            {"target": {"app_id": "1password.exe", "window_id": "w-vault"}}
+            {"target": {"app_id": "local-operator-computer.exe", "window_id": "w-self"}}
         )
         res_redirect = await tool.execute(
             "c-redirect",
@@ -1465,5 +1452,60 @@ async def test_computer_tool_refuses_credential_app_process_names_on_the_real_pa
             ctx,
         )
         assert res_ok.is_error is False
+    finally:
+        await controller.dispose()
+
+
+@pytest.mark.asyncio
+async def test_computer_tool_has_no_title_keyword_list_in_the_decision_path(
+    mock_computer_host: MockComputerHostServer,
+) -> None:
+    """Titles and credential app names never deny in Python on the real path.
+
+    A window titled 'Keychain Access …' on a non-secure host (Secure Input
+    false) and a credential-vault app id are observed normally; the native
+    companion and OS consent/security surfaces are the boundary instead.
+    """
+    controller = ComputerUseWorkerController(
+        session_id="sess-titles",
+        config_dir=mock_computer_host.config_root,
+    )
+    ctx = ToolContext(
+        session_id="sess-titles",
+        memory_config_dir=str(mock_computer_host.config_root),
+        computer_worker=controller,
+    )
+    tool = build_computer_tool(ctx)
+    assert tool is not None
+    try:
+        for call_id, title in (
+            ("c-keychain", "Keychain Access wants to use your confidential information"),
+            ("c-passwords", "Passwords"),
+            ("c-pane", "Privacy & Security"),
+            ("c-uac", "User Account Control"),
+        ):
+            mock_computer_host.next_observe_overrides.append({"window_title": title})
+            res = await tool.execute(
+                call_id,
+                {"op": "observe", "app_id": "com.apple.systempreferences", "mode": "ax"},
+                None,
+                None,
+                ctx,
+            )
+            assert res.is_error is False, title
+
+        for call_id, app_id in (
+            ("c-1p", "com.1password.1password"),
+            ("c-keychain-app", "com.apple.keychainaccess"),
+            ("c-passwords-app", "1password.exe"),
+        ):
+            res = await tool.execute(
+                call_id,
+                {"op": "observe", "app_id": app_id, "mode": "ax"},
+                None,
+                None,
+                ctx,
+            )
+            assert res.is_error is False, app_id
     finally:
         await controller.dispose()

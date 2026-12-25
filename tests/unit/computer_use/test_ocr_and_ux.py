@@ -531,10 +531,10 @@ async def test_auto_lease_and_seamless_desktop_multi_app_switching_with_isolatio
     assert lease_a_id in host.released_leases
     lease_b_id = controller.direct_lease.lease_id
 
-    # 3. Attempting to switch to a hard-denied app or user-blocked app or outside app_ids
-    #    MUST fail closed WITHOUT releasing APP_B's active lease!
+    # 3. Attempting to switch to the companion's own controls, a user-blocked app or
+    #    outside app_ids MUST fail closed WITHOUT releasing APP_B's active lease!
     for forbidden_args in (
-        {"op": "apps", "operation": "focus", "app_id": "com.1password.1password"},
+        {"op": "apps", "operation": "focus", "app_id": "com.local-operator.computer"},
         {"op": "apps", "operation": "focus", "app_id": "com.example.Blocked"},
         {"op": "apps", "operation": "focus", "app_id": APP_A, "app_ids": [APP_B]},
     ):
@@ -1883,7 +1883,8 @@ async def test_apps_list_does_not_hide_running_apps_under_direct_foreground_leas
     ]
 
     # 1) Direct foreground input lease (app OR desktop scope, with window_id):
-    #    apps(list) returns APP_A and APP_B while still hiding blocked & hard-denied apps!
+    #    apps(list) returns APP_A, APP_B and the credential app (native boundary, not
+    #    a Python name list) while still hiding user-blocked apps!
     for scope in ("app", "desktop"):
         acq = await tool.execute(
             f"c-acq-{scope}",
@@ -1904,7 +1905,7 @@ async def test_apps_list_does_not_hide_running_apps_under_direct_foreground_leas
         assert listed.is_error is False, listed.text
         assert listed.details is not None
         listed_ids = [a["app_id"] for a in listed.details["apps"]]
-        assert listed_ids == [APP_A, APP_B]
+        assert listed_ids == [APP_A, APP_B, "com.1password.1password"]
 
         # Even if the bound direct foreground lease expired on the host, apps(list) still works!
         host.expire_active_lease(code="lease_expired")
@@ -1917,7 +1918,11 @@ async def test_apps_list_does_not_hide_running_apps_under_direct_foreground_leas
         )
         assert listed_exp.is_error is False, listed_exp.text
         assert listed_exp.details is not None
-        assert [a["app_id"] for a in listed_exp.details["apps"]] == [APP_A, APP_B]
+        assert [a["app_id"] for a in listed_exp.details["apps"]] == [
+            APP_A,
+            APP_B,
+            "com.1password.1password",
+        ]
 
         # Explicit params.app_ids still narrows apps(list)!
         narrowed = await tool.execute(
@@ -2225,7 +2230,8 @@ async def test_observe_display_screenshot_without_app_id_and_fail_closed_policy(
     assert res_wrk.details["code"] == ErrorCode.POLICY_DENIED.value
     assert len(host.requests) == before
 
-    # 6) Returned secure_input, hard-denied target, and sensitive window_title fail closed!
+    # 6) Returned secure_input and companion-own target fail closed; window titles are
+    # never a Python policy input (the native engine refuses OS consent surfaces).
     host.next_observe_overrides.append({"secure_input": True})
     res_sec = await tool.execute(
         "c-disp-sec",
@@ -2237,7 +2243,7 @@ async def test_observe_display_screenshot_without_app_id_and_fail_closed_policy(
     assert res_sec.is_error is True and res_sec.details is not None
     assert res_sec.details["code"] == ErrorCode.SECURE_INPUT_ACTIVE.value
 
-    host.next_observe_overrides.append({"target": {"app_id": "com.1password.1password"}})
+    host.next_observe_overrides.append({"target": {"app_id": "com.local-operator.computer"}})
     res_hard_target = await tool.execute(
         "c-disp-hard-target",
         {"op": "observe", "mode": "screenshot"},
@@ -2249,15 +2255,14 @@ async def test_observe_display_screenshot_without_app_id_and_fail_closed_policy(
     assert res_hard_target.details["code"] == ErrorCode.HARD_DENIED_SURFACE.value
 
     host.next_observe_overrides.append({"window_title": "Keychain Access wants to sign"})
-    res_hard_title = await tool.execute(
-        "c-disp-hard-title",
+    res_title = await tool.execute(
+        "c-disp-title",
         {"op": "observe", "mode": "screenshot"},
         None,
         None,
         ctx,
     )
-    assert res_hard_title.is_error is True and res_hard_title.details is not None
-    assert res_hard_title.details["code"] == ErrorCode.HARD_DENIED_SURFACE.value
+    assert res_title.is_error is False, res_title.text
 
     # 7) Corrupt computer-use-policy.json fails closed BEFORE any host RPC!
     policy = ComputerPolicyStore(host.config_root)
@@ -2886,12 +2891,12 @@ async def test_desktop_scoped_cross_app_and_cross_window_observe_and_ground_with
     assert host.requests[-1]["envelope"]["lease_id"] is None
 
     # 6) Negative controls STILL strictly enforce all policy & narrowing boundaries!
-    # 6a. User blocklist & hard-denied apps still denied at the single live policy
-    # check (the refused observation is never cached or emitted).
+    # 6a. User blocklist & the companion's own controls still denied at the single
+    # live policy check (the refused observation is never cached or emitted).
     cached_before = set(controller._recent_observations)
     for denied_app, expected_code in (
         ("com.example.Blocked", ErrorCode.POLICY_DENIED.value),
-        ("com.1password.1password", ErrorCode.HARD_DENIED_SURFACE.value),
+        ("com.local-operator.computer", ErrorCode.HARD_DENIED_SURFACE.value),
     ):
         res_d = await tool.execute(
             f"c-ma-deny-{denied_app}",
@@ -2906,7 +2911,7 @@ async def test_desktop_scoped_cross_app_and_cross_window_observe_and_ground_with
     # The refused observations cached nothing new: a denied surface is never
     # stored in the controller's observation cache.
     assert set(controller._recent_observations) == cached_before
-    denied_apps = {"com.example.Blocked", "com.1password.1password"}
+    denied_apps = {"com.example.Blocked", "com.local-operator.computer"}
     assert all(
         (obs.get("target") or {}).get("app_id") not in denied_apps
         for obs in controller._recent_observations.values()
@@ -2950,7 +2955,9 @@ async def test_desktop_scoped_cross_app_and_cross_window_observe_and_ground_with
     assert res_downgrade.details["code"] == ErrorCode.POLICY_DENIED.value
     assert len(host.requests) == before_downgrade
 
-    # 6e. Returned sensitive title & Secure Input still fail closed on cross-app observe.
+    # 6e. Returned Secure Input still fails closed on cross-app observe; a
+    # Keychain-consent-looking window title is NOT a Python policy input (the
+    # native companion refuses OS consent surfaces at the boundary).
     host.next_observe_overrides.append({"secure_input": True})
     res_sec = await tool.execute(
         "c-ma-sec",
@@ -2970,8 +2977,7 @@ async def test_desktop_scoped_cross_app_and_cross_window_observe_and_ground_with
         None,
         ctx,
     )
-    assert res_title.is_error is True and res_title.details is not None
-    assert res_title.details["code"] == ErrorCode.HARD_DENIED_SURFACE.value
+    assert res_title.is_error is False, res_title.text
 
     # 6f. app-scoped lease MUST STILL deny cross-app/window observe/ground even with desktop scope!
     await tool.execute("c-ma-rel-b", {"op": "lease_release"}, None, None, ctx)
@@ -3583,15 +3589,15 @@ async def test_lease_acquire_resolves_app_id_from_window_id_with_full_policy_che
             ],
         },
         {
-            "app_id": "com.1password.1password",
-            "name": "1Password",
+            "app_id": "com.local-operator.computer",
+            "name": "Local Operator Computer",
             "pid": 888,
             "active": False,
             "windows": [
                 {
-                    "window_id": "w-1p",
-                    "app_id": "com.1password.1password",
-                    "title": "1Password Vault",
+                    "window_id": "w-self",
+                    "app_id": "com.local-operator.computer",
+                    "title": "Local Operator Computer",
                     "bounds": {"x": 0, "y": 0, "width": 800, "height": 600},
                     "onscreen": True,
                 }
@@ -3648,20 +3654,22 @@ async def test_lease_acquire_resolves_app_id_from_window_id_with_full_policy_che
     )
     await tool.execute("c-la-win-rel", {"op": "lease_release"}, None, None, ctx)
 
-    # 2) Hard-denied app window_id refuses with hard_denied_surface and zero /lease RPCs!
+    # 2) Companion-own control window_id refuses with hard_denied_surface and zero /lease RPCs!
     before_leases = [r for r in host.requests if r["path"] == "/lease"]
-    res_1p = await tool.execute(
-        "c-la-win-1p",
-        {"op": "lease_acquire", "window_id": "w-1p"},
+    res_self = await tool.execute(
+        "c-la-win-self",
+        {"op": "lease_acquire", "window_id": "w-self"},
         None,
         None,
         ctx,
     )
-    assert res_1p.is_error is True and res_1p.details is not None
-    assert res_1p.details["code"] == ErrorCode.HARD_DENIED_SURFACE.value
+    assert res_self.is_error is True and res_self.details is not None
+    assert res_self.details["code"] == ErrorCode.HARD_DENIED_SURFACE.value
     assert len([r for r in host.requests if r["path"] == "/lease"]) == len(before_leases)
 
-    # 3) Sensitive window title refuses with hard_denied_surface and zero /lease RPCs!
+    # 3) A Keychain-consent-looking window title is NOT a Python policy input: the same
+    # app's window titled 'Keychain Access …' resolves and leases normally (the native
+    # companion refuses OS consent surfaces at the boundary).
     res_kc = await tool.execute(
         "c-la-win-kc",
         {"op": "lease_acquire", "window_id": "w-keychain"},
@@ -3669,9 +3677,10 @@ async def test_lease_acquire_resolves_app_id_from_window_id_with_full_policy_che
         None,
         ctx,
     )
-    assert res_kc.is_error is True and res_kc.details is not None
-    assert res_kc.details["code"] == ErrorCode.HARD_DENIED_SURFACE.value
-    assert len([r for r in host.requests if r["path"] == "/lease"]) == len(before_leases)
+    assert res_kc.is_error is False, res_kc.text
+    assert controller.direct_lease is not None
+    assert controller.direct_lease.target.app_id == APP_A
+    await tool.execute("c-la-win-kc-rel", {"op": "lease_release"}, None, None, ctx)
 
     # 4) Narrowed app_ids refuses out-of-scope resolved app_id with policy_denied!
     res_out = await tool.execute(
@@ -3798,10 +3807,10 @@ async def test_observe_scope_display_without_app_id_and_un_narrowed_desktop_work
     assert res_wrk_narrow.details["code"] == ErrorCode.POLICY_DENIED.value
     assert len(host.requests) == before
 
-    # 4) Returned hard-denied target on scope='display' still fails closed!
-    host.next_observe_overrides.append({"target": {"app_id": "com.1password.1password"}})
+    # 4) Returned companion-own target on scope='display' still fails closed!
+    host.next_observe_overrides.append({"target": {"app_id": "com.local-operator.computer"}})
     res_denied = await worker_open_tool.execute(
-        "c-wrk-scope-1p",
+        "c-wrk-scope-self",
         {"op": "observe", "scope": "display"},
         None,
         None,

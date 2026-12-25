@@ -17,7 +17,7 @@ Security & UX invariants enforced at every call:
 2. **Per-action Guardrails & Policy on ``batch``:** NEVER dispatches an
    unchecked batch. Every concrete action inside ``batch`` is individually
    schema-validated, checked against cached (merged) observation geometry /
-   refs, checked against :class:`ComputerPolicyStore` (hard deny-list +
+   refs, checked against :class:`ComputerPolicyStore` (companion self-protection +
    user block list + narrowed ``app_ids`` + anti-spoofing target identity match
    + ``secure_input``), verified through
    :func:`local_operator.guardrails.check.check_tool_call`, and (when an
@@ -76,7 +76,6 @@ from local_operator.computer_use.policy import (
     PolicyDecision,
     PolicyError,
     is_hard_denied_node,
-    is_hard_denied_window_title,
     normalize_app_id,
 )
 from local_operator.computer_use.protocol import (
@@ -2920,7 +2919,9 @@ def _check_returned_observation_policy(
     secure_visual = bool(observation.secure_input and has_visual)
     if requested_app_id is None:
         # Display-scoped capture: enforce fail-closed policy on any returned
-        # target app, corrupt policy files, sensitive OS titles, and scope.
+        # target app, corrupt policy files, and scope. Window titles are never
+        # a policy input; OS consent/security surfaces are refused by the
+        # native companion.
         if oc.effective_allowed_apps is not None:
             return _error_result(
                 ErrorCode.POLICY_DENIED.value,
@@ -2946,11 +2947,6 @@ def _check_returned_observation_policy(
             oc.policy.list_blocked_apps()
         except PolicyError as exc:
             return _error_result(exc.code.value, exc.message)
-        if is_hard_denied_window_title(observation.window_title):
-            return _error_result(
-                ErrorCode.HARD_DENIED_SURFACE.value,
-                "target window is a protected OS security or consent dialog.",
-            )
         return None
     returned_app = observation.target.app_id if observation.target is not None else requested_app_id
     policy_err = _evaluate_target_policy(

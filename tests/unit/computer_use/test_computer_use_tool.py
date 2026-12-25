@@ -421,8 +421,9 @@ async def test_computer_tool_permission_handoff_only_on_os_permission_denied(
         }
         assert "permission_handoff" not in res_blocked.details
 
-        # 3. Hard deny-list app (1Password / Apple Passwords) -> hard_denied_surface, NO handoff!
-        for denied_app in ("com.1password.1password", "com.apple.passwords"):
+        # 3. Companion's own controls -> hard_denied_surface, NO handoff! Credential
+        # apps / OS security agents are refused by the native engine, not by name here.
+        for denied_app in ("com.local-operator.computer", "local-operator-computer"):
             res_hard = await tool.execute(
                 "c-hard",
                 {"op": "observe", "app_id": denied_app, "mode": "ax"},
@@ -855,22 +856,22 @@ async def test_computer_tool_ground_enforces_policy_on_targetless_cache_and_cont
             memory_config_dir=str(mock_host.config_root),
         )
 
-        # A. Targetless cached frame + hard-denied app -> hard_denied_surface!
-        r_1p = await tool.execute(
-            "c-1p",
+        # A. Targetless cached frame + companion's own controls -> hard_denied_surface!
+        r_self = await tool.execute(
+            "c-self",
             {
                 "op": "ground",
                 "observation_id": "obs-notarget",
-                "app_id": "com.1password.1password",
-                "target_description": "vault password",
+                "app_id": "com.local-operator.computer",
+                "target_description": "companion control",
             },
             None,
             None,
             ctx,
         )
-        assert r_1p.is_error is True
-        assert r_1p.details is not None
-        assert r_1p.details["code"] == "hard_denied_surface"
+        assert r_self.is_error is True
+        assert r_self.details is not None
+        assert r_self.details["code"] == "hard_denied_surface"
 
         # B. Targetless cached frame + user-blocked app -> policy_denied!
         r_blocked = await tool.execute(

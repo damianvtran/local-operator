@@ -752,12 +752,13 @@ async def test_record_start_policy_refusals_happen_before_host_rpc(
     assert tool is not None
 
     try:
-        # Hard-denied system security surface
+        # Companion's own controls are refused (self-protection); OS security
+        # surfaces and credential apps are refused by the native engine instead.
         res_hard = await tool.execute(
             "tc-1",
             {
                 "op": "record_start",
-                "app_id": "com.apple.securityagent",
+                "app_id": "com.local-operator.computer",
                 "path": str(work / "hard.mp4"),
             },
             None,
@@ -768,12 +769,12 @@ async def test_record_start_policy_refusals_happen_before_host_rpc(
         assert res_hard.details is not None
         assert res_hard.details["code"] == ErrorCode.HARD_DENIED_SURFACE.value
 
-        # Hard-denied password manager
+        # Companion helper process name is refused too
         res_pw = await tool.execute(
             "tc-2",
             {
                 "op": "record_start",
-                "app_id": "com.1password.1password",
+                "app_id": "local-operator-computer",
                 "path": str(work / "pw.mp4"),
             },
             None,
@@ -856,7 +857,7 @@ async def test_record_start_policy_refusals_happen_before_host_rpc(
             "tc-7",
             {
                 "op": "record_start",
-                "app_id": "com.apple.securityagent",
+                "app_id": "localoperatorcomputer",
             },
             None,
             None,

@@ -57,15 +57,23 @@ def test_blocklist_routes_crud_v7_and_hard_denied_protection(
             == 404
         )
 
-        # 2. Empty blocklist returns hard_denied_apps & hard_denied_prefixes
+        # 2. Empty blocklist returns the companion's own non-overridable controls;
+        # credential apps/OS security agents are the native engine's boundary,
+        # not a Python name list.
         r_get0 = client.get("/v1/desktop/computer/blocklist")
         assert r_get0.status_code == 200
         res0 = r_get0.json()["result"]
         assert res0["blocked_apps"] == []
         assert res0["count"] == 0
-        assert "com.1password.1password" in res0["hard_denied_apps"]
-        assert "com.apple.securityagent" in res0["hard_denied_apps"]
-        assert "com.1password." in res0["hard_denied_prefixes"]
+        assert "com.local-operator.computer" in res0["hard_denied_apps"]
+        assert "com.local-operator.computer.hotkey-helper" in res0["hard_denied_apps"]
+        assert "com.local-operator.computer." in res0["hard_denied_prefixes"]
+        for not_listed in (
+            "com.1password.1password",
+            "com.apple.securityagent",
+            "com.apple.keychainaccess",
+        ):
+            assert not_listed not in res0["hard_denied_apps"]
 
         # 3. V7 voice authority -> HTTP 403 voice_policy_forbidden
         r_voice = client.post(
@@ -114,13 +122,13 @@ def test_blocklist_routes_crud_v7_and_hard_denied_protection(
         ]
         assert r_add2.json()["result"]["count"] == 2
 
-        # 7. Hard-denied apps cannot be added via POST OR removed via DELETE (HTTP 403)
+        # 7. The companion's own controls cannot be added via POST OR removed via
+        # DELETE (HTTP 403).
         for denied_app in (
-            "com.1password.1password",
-            "com.apple.passwords",
-            "com.nordpass.macos",
-            "com.apple.keychainaccess",
-            "com.apple.SecurityAgent",
+            "com.local-operator.computer",
+            "com.local-operator.computer.hotkey-helper",
+            "local-operator-computer",
+            "localoperatorcomputer",
         ):
             r_add_hard = client.post(
                 "/v1/desktop/computer/blocklist",
@@ -251,10 +259,10 @@ def test_permissions_guide_returns_ready_true_when_permissions_already_granted(
 @pytest.mark.parametrize(
     "denied_app",
     [
-        "com.1password.1password",
-        "com.apple.passwords",
-        "com.apple.keychainaccess",
-        "com.apple.SecurityAgent",
+        "com.local-operator.computer",
+        "com.local-operator.computer.hotkey-helper",
+        "local-operator-computer",
+        "localoperatorcomputer",
     ],
 )
 def test_approve_and_guide_compat_alias_refuses_hard_denied_apps_with_403(

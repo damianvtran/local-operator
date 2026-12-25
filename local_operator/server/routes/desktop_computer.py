@@ -12,11 +12,11 @@ Endpoints (all gated by ``Depends(require_desktop)``):
   ``replayed=true``.  A fresh probe returns ``session_id=null, revision=''`` and
   performs zero writes.
 * ``GET  /v1/desktop/computer/blocklist`` — list user-blocked app IDs alongside
-  the built-in non-overridable security deny-list.
+  the companion's own non-overridable controls.
 * ``POST /v1/desktop/computer/blocklist`` — add an app ID to the user block
   list (``authority="operator_ui"``; V7 voice authority refused).
 * ``DELETE /v1/desktop/computer/blocklist/{app_id}`` — remove an app ID from
-  the user block list (hard-denied apps refused with HTTP 403).
+  the user block list (companion's own controls refused with HTTP 403).
 * ``GET  /v1/desktop/computer/apps`` — strictly read-only query of live
   companion ``/apps`` (never launches the companion).
 * ``POST /v1/desktop/computer/permissions/guide`` — inspects live OS
@@ -24,7 +24,7 @@ Endpoints (all gated by ``Depends(require_desktop)``):
   first missing permission.
 * ``POST /v1/desktop/computer/permissions/approve-and-guide`` — compatibility
   alias for OS permission guidance only (never grants or stores per-app
-  approvals; hard-denied ``app_id`` refused with HTTP 403).
+  approvals; companion's own ``app_id`` refused with HTTP 403).
 * ``GET  /v1/desktop/computer/workers`` — list live workers across active
   sessions for Desktop UI peering.
 * ``GET  /v1/desktop/computer/workers/{worker_id}`` — inspect one worker and
@@ -61,8 +61,8 @@ from local_operator.computer_use.backend import (
     verify_staged_companion,
 )
 from local_operator.computer_use.policy import (
-    HARD_DENIED_APP_IDS,
-    HARD_DENIED_APP_PREFIXES,
+    COMPANION_OWN_APP_IDS,
+    COMPANION_OWN_APP_PREFIXES,
     ComputerPolicyStore,
     PolicyError,
     VoicePolicyForbiddenError,
@@ -1008,7 +1008,7 @@ async def get_computer_status(request: Request) -> CRUDResponse[dict[str, Any]]:
 
 @router.get("/v1/desktop/computer/blocklist", response_model=CRUDResponse[dict[str, Any]])
 async def list_computer_blocklist(request: Request) -> CRUDResponse[dict[str, Any]]:
-    """List user-blocked app IDs and built-in non-overridable security restrictions."""
+    """List user-blocked app IDs and the non-overridable companion self-protection ids."""
     store = ComputerPolicyStore(_config_root(request))
     try:
         blocked = store.list_blocked_apps()
@@ -1023,8 +1023,11 @@ async def list_computer_blocklist(request: Request) -> CRUDResponse[dict[str, An
         result={
             "blocked_apps": blocked,
             "count": len(blocked),
-            "hard_denied_apps": sorted(HARD_DENIED_APP_IDS),
-            "hard_denied_prefixes": list(HARD_DENIED_APP_PREFIXES),
+            # Non-overridable built-ins: the companion's own controls. OS
+            # consent/security surfaces and credential apps are enforced by the
+            # native engine, not by a Python list.
+            "hard_denied_apps": sorted(COMPANION_OWN_APP_IDS),
+            "hard_denied_prefixes": list(COMPANION_OWN_APP_PREFIXES),
         },
     )
 
@@ -1260,9 +1263,9 @@ async def approve_and_guide_computer_permissions(
     """Compatibility alias for OS permissions guidance only (no per-app approvals).
 
     Never stores or grants per-app approvals. If an optional ``app_id`` is
-    supplied and is on the built-in hard security deny-list, refuses with HTTP
-    403 ``hard_denied_surface``. Otherwise checks live OS permissions and opens
-    the native Drag-to-Settings guide for the first missing permission.
+    supplied and identifies the companion's own controls, refuses with HTTP 403
+    ``hard_denied_surface``. Otherwise checks live OS permissions and opens the
+    native Drag-to-Settings guide for the first missing permission.
     """
     root = _config_root(request)
     resolved_app_id: str | None = None
@@ -1280,8 +1283,8 @@ async def approve_and_guide_computer_permissions(
                 detail={
                     "code": ErrorCode.HARD_DENIED_SURFACE.value,
                     "message": (
-                        f"application {body.app_id!r} is on the hard non-overridable "
-                        "security deny-list"
+                        f"application {body.app_id!r} is Local Operator Computer's own "
+                        "control surface and cannot be requested"
                     ),
                 },
             )

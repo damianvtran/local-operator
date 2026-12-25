@@ -52,8 +52,6 @@ from local_operator.computer_use.policy import (
     ComputerPolicyStore,
     PolicyError,
     is_hard_denied_app,
-    is_hard_denied_window_title,
-    is_sensitive_system_settings_pane,
     normalize_app_id,
     validate_app_id,
 )
@@ -1168,12 +1166,7 @@ class ComputerUseWorkerController:
             front_desc = f"frontmost_app_id={frontmost_id.strip()}"
             if isinstance(app_name, str) and app_name.strip():
                 front_desc += f" ({app_name.strip()})"
-            if (
-                isinstance(win_title, str)
-                and win_title.strip()
-                and not is_hard_denied_window_title(win_title)
-                and not is_sensitive_system_settings_pane(frontmost_id, win_title)
-            ):
+            if isinstance(win_title, str) and win_title.strip():
                 safe_title = " ".join(
                     scrub_computer_text(
                         win_title,
@@ -1207,7 +1200,6 @@ class ComputerUseWorkerController:
         warm_obs = peek_warm() if callable(peek_warm) else None
         if isinstance(warm_obs, WarmObservationSnapshot):
             warm_app = getattr(warm_obs, "app_id", None)
-            warm_title = getattr(warm_obs, "window_title", None)
             warm_mode = getattr(warm_obs, "mode", None)
             # Never pass an untargeted (warm_app is None) or full-display snapshot into
             # a worker; require an explicit, policy-visible app_id.
@@ -1216,8 +1208,6 @@ class ComputerUseWorkerController:
                 and isinstance(warm_app, str)
                 and bool(warm_app.strip())
                 and _app_visible(warm_app)
-                and not is_hard_denied_window_title(warm_title)
-                and not is_sensitive_system_settings_pane(warm_app, warm_title)
             )
             if warm_ok and self.register_warm_observation(warm_obs):
                 w_parts = [f"observation_id={warm_obs.observation_id}"]
@@ -2343,17 +2333,6 @@ class ComputerUseWorkerController:
         if _is_aborted():
             return [], ()
 
-        def _app_has_denied_window(app_id: str, windows: Any) -> bool:
-            for win in windows or ():
-                if not isinstance(win, Mapping):
-                    continue
-                wtitle = win.get("title") if isinstance(win.get("title"), str) else None
-                if is_hard_denied_window_title(wtitle) or is_sensitive_system_settings_pane(
-                    app_id, wtitle
-                ):
-                    return True
-            return False
-
         def _has_onscreen_window(windows: Any) -> bool:
             for win in windows or ():
                 if not isinstance(win, Mapping):
@@ -2362,13 +2341,12 @@ class ComputerUseWorkerController:
                     return True
             return False
 
-        # Inspect raw_apps BEFORE filtering: if a hard-denied, user-blocked, or
-        # sensitive-title app is frontmost, fail closed immediately (never fall
-        # back to a background app and never capture a full-display screenshot).
+        # Inspect raw_apps BEFORE filtering: if a companion-controlled or
+        # user-blocked app is frontmost, fail closed immediately (never fall back
+        # to a background app and never capture a full-display screenshot).
         # Also track whether any denied app has an on-screen window so targetless
-        # full-display screenshots never capture sensitive pixels, and record
-        # denied running bundle IDs so targeted workers never pre-acquire on a
-        # running app with a sensitive window.
+        # full-display screenshots never capture its pixels, and record denied
+        # running bundle IDs so targeted workers never pre-acquire on one.
         raw_apps = apps_res.get("apps") or ()
         focused_wid = str(apps_res.get("focused_window_id") or "").strip()
         visible_apps: list[Mapping[str, Any]] = []
@@ -2389,7 +2367,7 @@ class ComputerUseWorkerController:
                 )
             )
             is_front = bool(app.get("frontmost") or app.get("active") or has_focused_win)
-            if not _global_allowed_app(aid) or _app_has_denied_window(aid, windows):
+            if not _global_allowed_app(aid):
                 if is_front:
                     return [], ()
                 denied_app_norms.add(normalize_app_id(aid))
@@ -2704,10 +2682,6 @@ class ComputerUseWorkerController:
                 if not wid:
                     continue
                 wtitle = win.get("title") if isinstance(win.get("title"), str) else None
-                if is_hard_denied_window_title(wtitle) or is_sensitive_system_settings_pane(
-                    matched_aid, wtitle
-                ):
-                    continue
                 bounds = win.get("bounds")
                 bstr = ""
                 if isinstance(bounds, Mapping):
@@ -2760,16 +2734,13 @@ class ComputerUseWorkerController:
                 if shot_target_obj is not None
                 else (observe_target.window_id if observe_target is not None else None)
             )
-            shot_title = getattr(shot_obs, "window_title", None)
             if shot_app is not None:
-                if not _allowed_app(shot_app, window_title=shot_title):
+                if not _allowed_app(shot_app):
                     return False
                 if expected_app is not None and normalize_app_id(shot_app) != normalize_app_id(
                     expected_app
                 ):
                     return False
-            elif is_hard_denied_window_title(shot_title):
-                return False
             shot_frame = getattr(shot_obs, "frame", None)
             if shot_frame is None:
                 return False

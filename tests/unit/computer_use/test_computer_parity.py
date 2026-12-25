@@ -1332,13 +1332,10 @@ async def test_reflex_allows_user_requested_actions_and_enforces_os_policy_walls
     assert unsafe_role_verdict.allowed is False
     assert unsafe_role_verdict.reason == "missing_ax_observation_ref"
 
-    # Hard-denied OS/credential/vault/companion apps
+    # Companion self-protection apps still fail closed
     for denied_bundle in (
-        "com.apple.keychainaccess",
-        "com.1password.1password",
-        "com.apple.Passwords",
-        "com.apple.SecurityAgent",
         "com.local-operator.computer",
+        "local-operator-computer",
     ):
         denied_verdict = await evaluate_reflex_safety(
             ReflexDecision(
@@ -1358,7 +1355,34 @@ async def test_reflex_allows_user_requested_actions_and_enforces_os_policy_walls
         assert denied_verdict.allowed is False
         assert denied_verdict.reason.startswith("hard_denied_app:")
 
-    # Sensitive System Settings panes & OS consent titles
+    # Credential vaults / OS security agents are refused by the native engine at
+    # the boundary, not by a Python name list.
+    for native_owned in (
+        "com.apple.keychainaccess",
+        "com.1password.1password",
+        "com.apple.Passwords",
+        "com.apple.SecurityAgent",
+    ):
+        native_verdict = await evaluate_reflex_safety(
+            ReflexDecision(
+                intent_class="safe_immediate_action",
+                action_kind="open_app",
+                target_app_id=native_owned,
+                confidence=1.0,
+            ),
+            utterance=f"Open {native_owned}",
+            snapshot=snap,
+            policy_store=store,
+            decision_generation=1,
+            current_generation=1,
+            pending_card=False,
+            system2_computer_active=False,
+        )
+        assert native_verdict.allowed is True, native_verdict
+
+    # System Settings panes and Keychain/consent-looking titles are NOT a Python
+    # policy input (locale-dependent titles never decide policy; the native
+    # engine refuses OS consent/security surfaces at the boundary).
     for settings_title in ("Privacy & Security", "Accessibility", "Screen Recording", "FileVault"):
         snap_settings = FrontmostContextSnapshot(
             **{
@@ -1375,6 +1399,8 @@ async def test_reflex_allows_user_requested_actions_and_enforces_os_policy_walls
                 target_app_id="com.apple.systempreferences",
                 target_label="Allow",
                 ax_role="AXButton",
+                observation_id="obs1",
+                ax_ref="e1",
                 confidence=0.98,
             ),
             utterance="Click Allow",
@@ -1385,8 +1411,7 @@ async def test_reflex_allows_user_requested_actions_and_enforces_os_policy_walls
             pending_card=False,
             system2_computer_active=False,
         )
-        assert settings_verdict.allowed is False
-        assert settings_verdict.reason.startswith("frontmost_app_blocked:")
+        assert settings_verdict.allowed is True, f"title {settings_title!r}: {settings_verdict}"
 
     snap_consent = FrontmostContextSnapshot(
         **{
@@ -1405,12 +1430,15 @@ async def test_reflex_allows_user_requested_actions_and_enforces_os_policy_walls
         pending_card=False,
         system2_computer_active=False,
     )
-    assert consent_verdict.allowed is False
-    assert consent_verdict.reason.startswith("frontmost_app_blocked:")
+    assert consent_verdict.allowed is True
 
-    # Frontmost hard-denied spoofing
+    # Frontmost companion self-protection spoofing still fails closed
     snap_frontmost_denied = FrontmostContextSnapshot(
-        **{**snap.__dict__, "app_id": "com.1password.1password", "app_name": "1Password"}
+        **{
+            **snap.__dict__,
+            "app_id": "com.local-operator.computer",
+            "app_name": "Local Operator Computer",
+        }
     )
     spoof_verdict = await evaluate_reflex_safety(
         base_open,
@@ -1480,7 +1508,7 @@ async def test_run_reflex_lane_executes_send_click_and_whatsapp_worker_and_block
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Real-path ComputerSession._run_reflex_lane executes Send/WhatsApp and still blocks 1P."""
+    """Real-path ComputerSession._run_reflex_lane executes Send/WhatsApp and blocks self-control."""
     from local_operator.computer_use.dual_process import TurnActionLedger
     from local_operator.computer_use.session import ComputerSession
     from local_operator.harness.types import (
@@ -1531,9 +1559,9 @@ async def test_run_reflex_lane_executes_send_click_and_whatsapp_worker_and_block
             "action_kind": "open_app",
             "confidence": 0.99,
             "needs_system2": False,
-            "hud_step": "Opening 1Password",
-            "hud_text": "Opening 1Password.",
-            "target_app_id": "com.1password.1password",
+            "hud_step": "Opening Local Operator Computer",
+            "hud_text": "Opening Local Operator Computer.",
+            "target_app_id": "com.local-operator.computer",
         },
     ]
 
@@ -1666,27 +1694,27 @@ async def test_run_reflex_lane_executes_send_click_and_whatsapp_worker_and_block
             for r in ledger_wa.receipts
         )
 
-        # 3. Hard-denied app (1Password) is still refused with zero dispatched actions.
-        ledger_1p = TurnActionLedger(
-            turn_id="t-1p",
+        # 3. The companion's own controls are still refused with zero dispatched actions.
+        ledger_self = TurnActionLedger(
+            turn_id="t-self",
             generation=cs.turn_generation,
-            utterance="Open 1Password",
+            utterance="Open Local Operator Computer",
         )
-        cs._active_ledger = ledger_1p
+        cs._active_ledger = ledger_self
         await cs._run_reflex_lane(
-            utterance=ledger_1p.utterance,
-            turn_id=ledger_1p.turn_id,
+            utterance=ledger_self.utterance,
+            turn_id=ledger_self.turn_id,
             generation=cs.turn_generation,
             snapshot=snap,
             tiers=tiers,
-            ledger=ledger_1p,
+            ledger=ledger_self,
             abort=AbortSignal(),
         )
         assert len(dispatched) == 1
-        assert ledger_1p.reflex_outcome == "refused_safety"
+        assert ledger_self.reflex_outcome == "refused_safety"
         assert any(
             r.status == "refused_safety" and r.error and r.error.startswith("hard_denied_app:")
-            for r in ledger_1p.receipts
+            for r in ledger_self.receipts
         )
     finally:
         await cs.dispose()
@@ -1878,12 +1906,12 @@ def test_turn1_and_worker_warm_context_filter_policy_and_untargeted_snapshots(
     ctrl._parent_session_ref = weakref.ref(cs)
     user_msg = Message.user("Help me with CapCut")
 
-    # 1) Blocked / hard-denied / sensitive-pane / untargeted warm obs are NEVER synced or injected.
+    # 1) User-blocked / untargeted warm obs are NEVER synced or injected. Credential
+    # apps and Settings titles are ordinary here: the native engine owns those
+    # boundaries, not a Python name/title list.
     for idx, (bad_app, bad_title) in enumerate(
         (
             ("com.user.BlockedApp", "Secret Doc"),
-            ("com.1password.1password", "Vault"),
-            ("com.apple.systemsettings", "Security & Privacy"),
             (None, "Desktop"),
         ),
         start=1,
@@ -1908,7 +1936,8 @@ def test_turn1_and_worker_warm_context_filter_policy_and_untargeted_snapshots(
         assert "warm_observation:" not in "\n".join(worker_lines)
         assert ctrl.get_cached_frame(bad_warm.observation_id) is None
 
-    # 2) Allowed warm obs injects Turn-1 context while filtering 1Password and user-blocked apps!
+    # 2) Allowed warm obs injects Turn-1 context while filtering user-blocked apps;
+    # credential apps stay visible because they are the native engine's boundary.
     good_warm = _make_warm_obs(
         obs_id="obs-good-1",
         frame_id="frame-good-1",
@@ -1920,8 +1949,7 @@ def test_turn1_and_worker_warm_context_filter_policy_and_untargeted_snapshots(
     assert len(blocks) == 2
     assert isinstance(blocks[0], TextContent)
     assert "CapCut(com.lemon.lvoverseas)" in blocks[0].text
-    assert "1Password" not in blocks[0].text
-    assert "com.1password" not in blocks[0].text
+    assert "1Password(com.1password.1password)" in blocks[0].text
     assert "BlockedApp" not in blocks[0].text
     assert "com.user.BlockedApp" not in blocks[0].text
 
