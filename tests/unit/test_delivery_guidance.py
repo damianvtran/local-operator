@@ -788,7 +788,8 @@ def test_builtin_prompts_never_encourage_cross_model_review() -> None:
     forbidden = re.compile(
         "|".join(
             (
-                r"prefer\s+(?:a\s+)?(?:reviewer[^\n]{0,40}?from\s+)?(?:an?|another)\s+different\s+(?:model|provider|vendor)",
+                r"prefer\s+(?:a\s+)?(?:reviewer[^\n]{0,40}?from\s+)?"
+                r"(?:an?|another)\s+different\s+(?:model|provider|vendor)",
                 r"prefer\s+a\s+different\s+(?:model|provider|vendor)",
                 r"different\s+model\s+provider\s+for\s+review",
                 r"reviewer\s+on\s+another\s+vendor\s+for\s+independence",
