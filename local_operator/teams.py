@@ -649,6 +649,13 @@ class Team(BaseModel):
         label = mark or (lambda value: value)
         lines = [f"- manager: {label(self.manager)} (you, when this team is invoked)"]
         for member in self.members:
+            # A slot repeating the manager role renders a confusing bare "- manager"
+            # entry right under "- manager: <name> (you...)".
+            if (
+                member.kind != "team"
+                and member.role.strip().casefold() == self.manager.strip().casefold()
+            ):
+                continue
             suffix = f" x{member.count}" if member.count > 1 else ""
             badge = " (team)" if member.kind == "team" else ""
             lines.append(f"- {label(member.role)}{badge}{suffix}")
@@ -682,7 +689,20 @@ class Team(BaseModel):
         parts: list[str] = [f"[team: {self.name}]"]
         if self.description.strip():
             parts.append(self.description.strip())
-        parts.append("You are the manager of this team. You coordinate; you do not implement.")
+        # Custom manager roles skip `agent_seeds/manager.md` and live team briefs
+        # are rebuilt from team code on attach/resume — put specialist delegation
+        # doctrine in <team> role framing (models read <coordination> as etiquette).
+        parts.append(
+            "You are the manager of this team. You coordinate; you do not implement. "
+            "Delegate coding, tests, design/UX, research and creative deliverables to "
+            "`task(agent='<role>')` specialists (`coder` for code) — including one-line "
+            "fixes and review/CI fixes. Delegate first from the goal and acceptance check "
+            "— don't read code or write diffs just to brief (`coder` reads in its own "
+            "context). Edits you design yourself go in 'bare' (no specialist role brief "
+            "or standards) and lose quality. Small size, obviousness or a direct request "
+            "never makes deliverable files yours to edit. Use your tools freely for "
+            "orientation, checks, reading diffs, git/CI/release ops and non-code tasks."
+        )
         # The other "built-in manager prompt" beside ``agent_seeds/manager.md``
         # (design §V2.G.2, exact text). It sits here — ahead of the
         # delegation mechanics — because it states the manager's standing

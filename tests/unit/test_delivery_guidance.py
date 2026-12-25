@@ -232,7 +232,13 @@ def test_custom_manager_team_boundary_carries_delivery_controls():
     assert "independent real-path QA" in prompt
     assert "stable session ID" in prompt
     assert "guide://delivery" in prompt
-    assert len(prompt) < 2400
+    # Operator-decision and escalation rules must survive brief-size edits for custom managers.
+    assert "has not been raised with the operator (a child-only report does not count)" in prompt
+    assert "ask once now if you hold `ask`" in prompt
+    assert "Never proceed past required approval" in prompt
+    # Raised 2400 -> 3050 for the specialist delegation doctrine (roles, craft-standards
+    # rationale, delegate-first sequence, tool carve-out) alongside the existing briefs.
+    assert len(prompt) < 3050
     for name in ("manager", "coder", "reviewer", "qa-tester"):
         role = load_seed(name)
         assert role is not None
