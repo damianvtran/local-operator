@@ -168,6 +168,10 @@ def normalise_replay_tool_names(
     with no near-miss pass through by identity; the function is idempotent
     and never mutates its input.
 
+    A clean history returns a fresh list immediately after one name scan; the
+    near-miss result is memoised per distinct call name for this pass (tool
+    names repeat across rounds), with no state surviving the call.
+
     Pairing is in order: a pending rewrite is set when its assistant call is
     seen and consumed by the next result with that id, so a call id reused
     later in the history keeps its own genuine result instead of being
@@ -180,6 +184,40 @@ def normalise_replay_tool_names(
     # historical call, and rebuilding it per call is the O(H*T) cost this
     # function was paying on every provider round.
     candidates, longest = _candidate_names(tool_names)
+    # Tool names repeat heavily across a history (the same dozen tools in every
+    # round), so the near-miss answer is memoised by NAME for this pass only:
+    # 426 calls over 32 distinct names at 905 messages. The dict is local, no
+    # cache/state outlives the call, and its size is bounded by the number of
+    # distinct call names in the history. A name the early scan did not reach
+    # (it stops at the first near-miss) is still looked up in the full pass.
+    near_miss: dict[str, str | None] = {}
+    # Clean-history fast path: the common request has no garbled call, so the
+    # scan below settles that without building the output list, a `calls` list
+    # per assistant row, or the pending-rewrite dict. The result is still a NEW
+    # list whose items are the caller's own objects (the old full pass returned
+    # a fresh list too); a history with any near-miss takes the full pass below
+    # with the already-filled name memo.
+    has_near_miss = False
+    for message in messages:
+        if (
+            not isinstance(message, Message)
+            or message.role != "assistant"
+            or not message.tool_calls
+        ):
+            continue
+        for call in message.tool_calls:
+            if call.name in near_miss:
+                real = near_miss[call.name]
+            else:
+                real = _near_miss_from_candidates(call.name, candidates, longest)
+                near_miss[call.name] = real
+            if real is not None:
+                has_near_miss = True
+                break
+        if has_near_miss:
+            break
+    if not has_near_miss:
+        return list(messages)
     out: list[Message] = []
     pending: dict[str, str] = {}
     for message in messages:
@@ -190,7 +228,11 @@ def normalise_replay_tool_names(
             calls: list[ToolCall] = []
             changed = False
             for call in message.tool_calls:
-                real = _near_miss_from_candidates(call.name, candidates, longest)
+                if call.name in near_miss:
+                    real = near_miss[call.name]
+                else:
+                    real = _near_miss_from_candidates(call.name, candidates, longest)
+                    near_miss[call.name] = real
                 if real is None:
                     calls.append(call)
                     continue
