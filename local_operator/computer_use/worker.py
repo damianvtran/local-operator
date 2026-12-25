@@ -2150,7 +2150,7 @@ class ComputerUseWorkerController:
             )
             record.notify_status_change()
 
-        # Skydive-speed bootstrap for live foreground input workers: pre-acquire
+        # Fast bootstrap for live foreground input workers: pre-acquire
         # the input lease, show the agent cursor at t=0, discover exact window
         # IDs, and capture one initial AX/screenshot observation (strictly
         # bounded <= 2.5 s and best-effort so absent/mocked hosts never fail).

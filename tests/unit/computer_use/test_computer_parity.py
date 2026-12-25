@@ -1,4 +1,4 @@
-"""Focused regression tests for Skydive-parity computer use & token efficiency.
+"""Focused regression tests for Local Operator Computer parity for computer use & token efficiency.
 
 Covers:
 1. Essential desktop primitives (`hover`, `triple_click`, `mouse_down`, `mouse_up`),
@@ -239,10 +239,10 @@ async def test_primitives_settle_default_window_ops_and_large_batch_end_to_end(
     mock_computer_host: MockComputerHostServer,
 ) -> None:
     controller = ComputerUseWorkerController(
-        session_id="skydive-prim", config_dir=mock_computer_host.config_root
+        session_id="computer-prim", config_dir=mock_computer_host.config_root
     )
     ctx = ToolContext(
-        session_id="skydive-prim", memory_config_dir=str(mock_computer_host.config_root)
+        session_id="computer-prim", memory_config_dir=str(mock_computer_host.config_root)
     )
     tool = build_computer_tool(ctx, controller_override=controller)
     assert tool is not None
@@ -397,10 +397,10 @@ async def test_return_screenshot_inline_fallback_and_unchanged_dedup(
     mock_computer_host: MockComputerHostServer,
 ) -> None:
     controller = ComputerUseWorkerController(
-        session_id="skydive-shot", config_dir=mock_computer_host.config_root
+        session_id="computer-shot", config_dir=mock_computer_host.config_root
     )
     ctx = ToolContext(
-        session_id="skydive-shot", memory_config_dir=str(mock_computer_host.config_root)
+        session_id="computer-shot", memory_config_dir=str(mock_computer_host.config_root)
     )
     tool = build_computer_tool(ctx, controller_override=controller)
     assert tool is not None
@@ -620,13 +620,13 @@ async def test_cursor_heartbeat_on_ground_long_drag_idle_and_404_tolerance(
             return None
 
     controller = ComputerUseWorkerController(
-        session_id="skydive-cursor",
+        session_id="computer-cursor",
         config_dir=mock_computer_host.config_root,
         system1_adapter=cast(Any, _StubSystem1()),
     )
     controller._cursor_heartbeat_interval_s = 0.05
     ctx = ToolContext(
-        session_id="skydive-cursor", memory_config_dir=str(mock_computer_host.config_root)
+        session_id="computer-cursor", memory_config_dir=str(mock_computer_host.config_root)
     )
     tool = build_computer_tool(ctx, controller_override=controller)
     assert tool is not None
@@ -752,7 +752,7 @@ async def test_worker_steer_dedup_and_non_stopping_instruct(
         return "finished"
 
     controller = ComputerUseWorkerController(
-        session_id="skydive-steer",
+        session_id="computer-steer",
         config_dir=mock_computer_host.config_root,
         runner_factory=_runner,
     )
@@ -867,7 +867,7 @@ async def test_worker_start_defaults_to_input_with_smart_cursor_scope_and_keeps_
         return "ok"
 
     controller = ComputerUseWorkerController(
-        session_id="skydive-modes",
+        session_id="computer-modes",
         config_dir=mock_computer_host.config_root,
         runner_factory=_runner,
     )

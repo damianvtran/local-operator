@@ -190,7 +190,7 @@ REFLEX_SYSTEM_PROMPT = (
     "  confidence: 0.0..1.0\n"
     "  needs_system2: true|false\n"
     '  hud_step: "2-5 word label"\n'
-    '  hud_text: "1 short line for Skydive HUD"\n'
+    '  hud_text: "1 short line for Computer HUD"\n'
     '  target_app_id: "bundle.id" (optional)\n'
     '  target_label: "element label" (optional)\n'
     '  ax_role: "AXTab"|"AXRadioButton"|"AXDisclosureTriangle"|"AXButton" (optional)\n'
