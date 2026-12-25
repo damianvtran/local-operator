@@ -46,7 +46,6 @@ from local_operator.computer_use.worker import (
     ComputerUseWorkerController,
     ComputerUseWorkerRecord,
     ExecutiveAuthorizationError,
-    compact_worker_observations,
     find_live_worker,
 )
 from local_operator.config import ConfigManager
@@ -57,15 +56,12 @@ from local_operator.harness.types import (
     ComputerHudDisplayEvent,
     ComputerWorkerEscalationEvent,
     ComputerWorkerEscalationResolvedEvent,
-    ImageContent,
     Message,
     MessageEndEvent,
     MessageStartEvent,
     StreamEndEvent,
     StreamStartEvent,
     StreamTextDelta,
-    TextContent,
-    ToolCall,
     ToolContext,
     ToolResult,
 )
@@ -713,7 +709,10 @@ async def test_worker_tier_for_regular_session(
         # Built via build_model_spec() — catalog flags populated, NOT bare defaults!
         assert spec.supports_prompt_cache is True
         assert spec.reasoning_efforts == ("low", "medium", "high")
-        assert captured[-1]["surface"].transform_context is not None
+        # Observer-only surface: the child is NOT tool-restricted.
+        assert captured[-1]["surface"].ceiling is None
+        assert captured[-1]["surface"].host_tools == ()
+        assert captured[-1]["surface"].tool_gate is None
 
         # 2. Same-as-parent guard inherits (model_spec=None) when parent already equals mid tier.
         sess.set_model(spec)
@@ -737,124 +736,6 @@ async def test_worker_tier_for_regular_session(
 
 # ---------------------------------------------------------------------------
 # Test #8 — Rolling worker observation compaction
-# ---------------------------------------------------------------------------
-
-
-def test_worker_rolling_compaction(isolated_env: Path) -> None:
-    messages: list[Message] = [Message.user("Open invoices and export CSV")]
-
-    # Interleave 12 computer tool calls (with AX text + ImageContent) and 1 non-computer `send`.
-    for i in range(1, 13):
-        tc_id = f"tc-comp-{i}"
-        asst = Message.assistant(
-            "",
-            tool_calls=[ToolCall(id=tc_id, name="computer", arguments={"op": "observe"})],
-            provider_payload={"native_replay": {"protocol": "anthropic", "blocks": [{"sig": i}]}},
-        )
-        tool_msg = Message(
-            id=f"msg-tool-{i}",
-            role="tool",
-            tool_call_id=tc_id,
-            content=[
-                TextContent(
-                    text=(
-                        f"Observation obs_{i:03d} app_id=com.apple.Notes mode=ax\n"
-                        + ("AXButton 'Row'\n" * 40)
-                    )
-                ),
-                ImageContent(data="iVBORw0KGgoAAAANSUhEUg==", mime_type="image/png"),
-            ],
-        )
-        messages.extend([asst, tool_msg])
-        if i == 5:
-            # Non-computer tool result must NEVER be compacted.
-            send_asst = Message.assistant(
-                "",
-                tool_calls=[ToolCall(id="tc-send-1", name="send", arguments={"target": "Aida"})],
-            )
-            send_res = Message(
-                id="msg-send-1",
-                role="tool",
-                tool_call_id="tc-send-1",
-                content=[TextContent(text="Delivered message to Aida successfully.")],
-            )
-            messages.extend([send_asst, send_res])
-
-    original_snapshot = [(m.id, m.role, m.tool_call_id, len(m.content), m.text) for m in messages]
-
-    # Default epoch-strided compaction (fold_stride=4): 12 items -> ((12 - 2) // 4) * 4 = 8 folded!
-    compacted1, count1 = compact_worker_observations(messages)
-    compacted2, count2 = compact_worker_observations(messages)
-    assert count1 == 8
-    assert count2 == 8
-
-    # Deterministic byte-identical rendering on repeated calls!
-    assert [m.model_dump() for m in compacted1] == [m.model_dump() for m in compacted2]
-
-    # Stored transcript messages completely unmutated!
-    assert [
-        (m.id, m.role, m.tool_call_id, len(m.content), m.text) for m in messages
-    ] == original_snapshot
-
-    # Ordering, ids, tool_call_ids, assistant thinking payloads, and non-computer rows preserved!
-    assert len(compacted1) == len(messages)
-    for orig, shaped in zip(messages, compacted1, strict=True):
-        assert shaped.id == orig.id
-        assert shaped.role == orig.role
-        assert shaped.tool_call_id == orig.tool_call_id
-        if orig.role == "assistant":
-            assert shaped.provider_payload == orig.provider_payload
-
-    by_id = {m.id: m for m in compacted1}
-    assert by_id["msg-send-1"].text == "Delivered message to Aida successfully."
-
-    # Older 8 computer results compacted <=240 chars and ImageContent dropped.
-    for i in range(1, 9):
-        row = by_id[f"msg-tool-{i}"]
-        assert len(row.content) == 1
-        assert isinstance(row.content[0], TextContent)
-        assert row.text.startswith("[compacted observation ")
-        assert f"id=obs_{i:03d}" in row.text
-        assert len(row.text) <= 240
-        assert not any(isinstance(b, ImageContent) for b in row.content)
-
-    # Latest 4 computer results (9..12) kept verbatim within the stride window!
-    for i in range(9, 13):
-        row = by_id[f"msg-tool-{i}"]
-        assert any(isinstance(b, ImageContent) for b in row.content)
-        assert row.text == messages[[m.id for m in messages].index(f"msg-tool-{i}")].text
-
-    # Explicit fold_stride=1 still folds eagerly (10 older folded, latest 2 kept).
-    eager_compacted, eager_count = compact_worker_observations(
-        messages, fold_stride=1, image_stride=1
-    )
-    assert eager_count == 10
-    eager_by_id = {m.id: m for m in eager_compacted}
-    for i in range(1, 11):
-        assert eager_by_id[f"msg-tool-{i}"].text.startswith("[compacted observation ")
-    for i in (11, 12):
-        assert any(isinstance(b, ImageContent) for b in eager_by_id[f"msg-tool-{i}"].content)
-
-    # Controller trajectory records worker_compaction ONLY on state change (step_delta=0).
-    sdir = isolated_env / "sessions" / "compact_traj"
-    sdir.mkdir(parents=True)
-    rec = ComputerUseWorkerRecord(
-        worker_id="cw-comp-1",
-        session_id="compact_traj",
-        goal="test",
-        trajectory=TrajectoryStore(sdir, "cw-comp-1", "compact_traj"),
-    )
-    ctrl = ComputerUseWorkerController(session_id="compact_traj", config_dir=isolated_env)
-    compactor = ctrl._make_observation_compactor(rec)
-    compactor(messages)
-    compactor(messages)  # Repeated unchanged history must NOT add a duplicate trajectory row.
-    events = [ev for ev in rec.trajectory.query().events if ev.event_type == "worker_compaction"]
-    assert len(events) == 1
-    assert events[0].step == 0
-
-
-# ---------------------------------------------------------------------------
-# Test #9 — Bidirectional ask_executive escalation + cross-session + HUD cues
 # ---------------------------------------------------------------------------
 
 
@@ -931,7 +812,6 @@ async def test_escalation_ping_and_worker_hud(isolated_env: Path) -> None:
 
     worker_tool = build_computer_tool(
         None,
-        worker_mode=True,
         worker_record=rec,
         controller_override=ctrl,
     )
@@ -1017,10 +897,17 @@ async def test_escalation_ping_and_worker_hud(isolated_env: Path) -> None:
             for ev in live_events
         )
 
-        # Worker tool gate blocks desktop actions while waiting_executive!
-        gate = ctrl._make_worker_tool_gate(rec)
-        gate_msg = gate("computer", {"op": "observe"})
-        assert gate_msg is not None and "waiting" in gate_msg.lower()
+        # The worker's standard computer tool refuses desktop actions while waiting_executive!
+        waiting_tool = build_computer_tool(None, worker_record=rec, controller_override=ctrl)
+        assert waiting_tool is not None
+        gate_res = await waiting_tool.execute(
+            "t-wait",
+            {"op": "observe", "app_id": "com.example.Notes"},
+            None,
+            None,
+            ToolContext(session_id=sdir.name, cwd=str(isolated_env)),
+        )
+        assert gate_res.is_error is True and "waiting" in gate_res.text.lower()
 
         # worker_status displays pending escalation!
         st_res = await parent_tool.execute(
@@ -1716,77 +1603,6 @@ async def test_ask_executive_cancellation_and_pre_try_lease_safety(isolated_env:
 
 
 @pytest.mark.asyncio()
-async def test_post_escalation_first_tool_succeeds_without_stale_plan_dropped(
-    isolated_env: Path,
-) -> None:
-    """M2: post-escalation next tool succeeds; newer post-resolution steer drops stale plan."""
-    sdir = isolated_env / "sessions" / "m2_obs_gen_01"
-    sdir.mkdir(parents=True)
-
-    async def _exec_stream(request: Any, signal: Any = None):
-        del request, signal
-        yield StreamStartEvent()
-        yield StreamTextDelta(delta="answered")
-        yield StreamEndEvent(stop_reason="stop")
-
-    parent = Session(
-        transcript=Transcript(sdir),
-        model=build_model_spec("anthropic", "claude-opus-5-5"),
-        stream_fn=_exec_stream,
-        tools=[],
-        system_blocks_provider=lambda _m=None: ["System"],
-        cwd=str(isolated_env),
-    )
-    fake_client = MagicMock()
-    fake_client.lease_release = AsyncMock(return_value={"released": True})
-    fake_client.aclose = AsyncMock()
-    ctrl = ComputerUseWorkerController(
-        session_id=sdir.name,
-        config_dir=isolated_env,
-        session_dir=sdir,
-        parent_session=parent,
-        client=fake_client,
-    )
-    rec = ComputerUseWorkerRecord(
-        worker_id="cw-m2-01",
-        session_id=sdir.name,
-        goal="pick invoice",
-        trajectory=TrajectoryStore(sdir, "cw-m2-01", sdir.name),
-        target=Target(app_id="com.apple.Notes"),
-        state="running",
-    )
-    ctrl._workers[rec.worker_id] = rec
-    gate = ctrl._make_worker_tool_gate(rec)
-
-    try:
-        ask_task = asyncio.create_task(
-            ctrl.ask_executive(rec, question="Which item?", timeout_s=10)
-        )
-        for _ in range(50):
-            if rec.state == "waiting_executive":
-                break
-            await asyncio.sleep(0.01)
-        await ctrl.steer(rec.worker_id, command="resume", instruction="Pick #42")
-        out = await ask_task
-        assert out["ok"] is True
-        assert out["generation"] == 1
-        assert rec.observed_generation == 1
-
-        # First tool call after escalation succeeds immediately with ZERO stale_plan_dropped!
-        assert gate("computer", {"op": "lease_acquire"}) is None
-        assert gate("computer", {"op": "observe"}) is None
-
-        # A NEWER steer after resolution (generation=2) still triggers stale_plan_dropped!
-        await ctrl.steer(rec.worker_id, command="instruct", instruction="Switch to #43")
-        stale_notice = gate("computer", {"op": "act"})
-        assert stale_notice is not None and "Stale plan dropped" in stale_notice
-        assert "generation 2" in stale_notice
-    finally:
-        await ctrl.dispose()
-        await parent.dispose()
-
-
-@pytest.mark.asyncio()
 async def test_escalation_resume_requires_instruction_and_pause_cancels_cleanly(
     isolated_env: Path,
 ) -> None:
@@ -2416,36 +2232,6 @@ async def test_desktop_context_cache_force_refresh_failure_invalidates_stale_ava
         await cache.aclose()
 
 
-def test_system1_oauth_project_whitespace_access_falls_back_to_refresh(
-    isolated_env: Path,
-) -> None:
-    """m3: whitespace-only 'access' must not shadow a valid 'refresh' token on Vertex OAuth."""
-    from local_operator.computer_use.system1 import _has_local_auth_store_credential
-
-    store = AuthStore(isolated_env / "auth.db")
-    try:
-        store.upsert_credential(
-            "google-vertex",
-            {
-                "type": "oauth",
-                "project_id": "proj-m3",
-                "access": "   ",
-                "refresh": "valid-refresh-token",
-            },
-        )
-        assert (
-            _has_local_auth_store_credential(
-                isolated_env,
-                "google-vertex",
-                require_oauth_project=True,
-                auth_store=store,
-            )
-            is True
-        )
-    finally:
-        store.close()
-
-
 @pytest.mark.asyncio()
 async def test_resumed_computer_session_reapplies_effort_policy(isolated_env: Path) -> None:
     """m4: resumed ComputerSession re-applies _apply_model_policy when restoring selected_model."""
@@ -2608,58 +2394,6 @@ async def test_cross_session_escalation_emits_on_executive_and_forwards_desktop_
         await ctrl.dispose()
         await parent.dispose()
         await executive.dispose()
-
-
-def test_worker_rolling_compaction_respects_signed_thinking_boundary() -> None:
-    """m6: compaction never rewrites tool results at/before a signed-thinking assistant turn."""
-    messages: list[Message] = [Message.user("Inspect app")]
-
-    # Build 6 turns BEFORE a signed-thinking assistant turn at step 6,
-    # then 6 turns AFTER it (so only post-boundary older turns may be compacted).
-    for i in range(1, 13):
-        tc_id = f"tc-sig-{i}"
-        payload = (
-            {
-                "native_replay": {
-                    "protocol": "anthropic-messages",
-                    "items": [{"type": "thinking", "thinking": "hmm", "signature": "sig-abc"}],
-                }
-            }
-            if i == 6
-            else None
-        )
-        asst = Message.assistant(
-            "",
-            tool_calls=[ToolCall(id=tc_id, name="computer", arguments={"op": "observe"})],
-            provider_payload=payload,
-        )
-        tool_msg = Message(
-            id=f"msg-sig-tool-{i}",
-            role="tool",
-            tool_call_id=tc_id,
-            content=[
-                TextContent(text=f"Observation obs_{i:03d} app_id=com.apple.Notes mode=ax\nFull"),
-                ImageContent(data="iVBORw0KGgoAAAANSUhEUg==", mime_type="image/png"),
-            ],
-        )
-        messages.extend([asst, tool_msg])
-
-    compacted, count = compact_worker_observations(messages)
-    by_id = {m.id: m for m in compacted}
-
-    # Steps 1..5 are strictly BEFORE signed thinking at step 6 -> MUST remain 100% verbatim!
-    for i in range(1, 6):
-        assert not by_id[f"msg-sig-tool-{i}"].text.startswith("[compacted observation ")
-        assert any(isinstance(b, ImageContent) for b in by_id[f"msg-sig-tool-{i}"].content)
-
-    # Steps 6..12 follow the signed assistant message (7 tool results -> ((7-2)//4)*4 = 4 folded,
-    # latest 3 kept verbatim inside the stride epoch)!
-    assert count == 4
-    for i in range(6, 10):
-        assert by_id[f"msg-sig-tool-{i}"].text.startswith("[compacted observation ")
-    for i in (10, 11, 12):
-        assert not by_id[f"msg-sig-tool-{i}"].text.startswith("[compacted observation ")
-        assert any(isinstance(b, ImageContent) for b in by_id[f"msg-sig-tool-{i}"].content)
 
 
 @pytest.mark.asyncio()

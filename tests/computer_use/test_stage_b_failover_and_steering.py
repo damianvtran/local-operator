@@ -13,7 +13,6 @@ from unittest.mock import patch
 
 import pytest
 
-from local_operator.computer_use.system1 import System1RouteBench
 from local_operator.computer_use.worker import (
     ComputerUseWorkerController,
     ComputerUseWorkerRecord,
@@ -431,48 +430,6 @@ async def test_medium4_preflight_quota_pin_sets_min_cooldown_and_recovery_hyster
     finally:
         await stream.close()
         store.close()
-
-
-# ---------------------------------------------------------------------------
-# LOW-2 & LOW-3: System1RouteBench strict benching & deferred fast refusal
-# ---------------------------------------------------------------------------
-
-
-def test_low2_system1_route_bench_strict_rules_and_single_probe_recovery() -> None:
-    now = [1000.0]
-    bench = System1RouteBench(clock=lambda: now[0])
-
-    # Single 500/504 blip or 400 NEVER benches; 3rd consecutive 500 benches >=60s.
-    bench.record_failure("radient", status=500)
-    bench.record_failure("radient", status=504)
-    assert bench.is_benched("radient") is False
-    bench.record_failure("radient", status=400)
-    assert bench.is_benched("radient") is False
-
-    # 3rd consecutive 500/504 benches for >=60s.
-    bench.record_failure("radient", status=500)
-    assert bench.is_benched("radient") is True
-
-    # 502/503 (upstream gateway/service down) benches immediately for 60s (Fix #3).
-    assert bench.record_failure("gateway_down", status=502) == 60.0
-    assert bench.is_benched("gateway_down") is True
-    assert bench.record_failure("service_down", status=503) == 60.0
-    assert bench.is_benched("service_down") is True
-
-    # 402 benches immediately for 300s.
-    bench.record_failure("typesafe", status=402)
-    assert bench.is_benched("typesafe") is True
-
-    # Preferred healthy leg floats to the front.
-    bench.record_success("openrouter")
-    ordered = bench.order_legs(["radient", "typesafe", "openrouter"], key=lambda x: x)
-    assert ordered == ["openrouter"]
-
-    # After 65s, radient cooldown expires -> eligible for single-probe recovery.
-    now[0] += 65.0
-    ordered_after = bench.order_legs(["radient", "typesafe", "openrouter"], key=lambda x: x)
-    assert "radient" in ordered_after
-    assert "typesafe" not in ordered_after
 
 
 @pytest.mark.asyncio

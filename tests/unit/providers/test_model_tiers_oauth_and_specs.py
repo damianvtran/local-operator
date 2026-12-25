@@ -15,11 +15,6 @@ from local_operator.computer_use.dual_process import (
     invoke_reflex_model,
     parse_reflex_decision,
 )
-from local_operator.computer_use.system1 import (
-    System1RouteBench,
-    System1VisualAdapter,
-    _has_local_auth_store_credential,
-)
 from local_operator.harness.types import (
     AbortSignal,
     ChatRequest,
@@ -105,19 +100,6 @@ async def test_oauth_access_refresh_keys(isolated_env: Path) -> None:
         )
         store.disable_credential(disabled_row.id, "revoked")
 
-        # 1. Local auth store credential helper accepts all three primary providers, zero I/O.
-        assert _has_local_auth_store_credential(isolated_env, "openai", auth_store=store) is True
-        assert _has_local_auth_store_credential(isolated_env, "anthropic", auth_store=store) is True
-        assert (
-            _has_local_auth_store_credential(
-                isolated_env, "google-vertex", auth_store=store, require_oauth_project=True
-            )
-            is True
-        )
-        assert (
-            _has_local_auth_store_credential(isolated_env, "openrouter", auth_store=store) is False
-        )
-
         # 2. ProviderModelTierResolver yields non-None mini and mid for all 3 providers!
         resolver = ProviderModelTierResolver(config_dir=isolated_env, auth_store=store)
         for provider, large_model in (
@@ -130,36 +112,8 @@ async def test_oauth_access_refresh_keys(isolated_env: Path) -> None:
             assert tiers.mini.provider == provider
             assert tiers.mid is not None, f"{provider} mid should resolve from OAuth row"
             assert tiers.mid.provider == provider
-
-        # 3. System1VisualAdapter.route_status lists all 3 providers as available routes!
-        adapter = System1VisualAdapter(config_dir=isolated_env, auth_store=store)
-        try:
-            status = await adapter.route_status()
-            available = set(status["available_routes"])
-            assert any(r.startswith("openai:") for r in available), available
-            assert "anthropic:claude-haiku-4-5-20251001" in available, available
-            assert "google-vertex:gemini-3.8-flash" in available, available
-        finally:
-            await adapter.aclose()
     finally:
         store.close()
-
-    # 4. Vertex OAuth row WITHOUT project_id must still be rejected by require_oauth_project=True.
-    db2 = isolated_env / "auth_noproj.db"
-    store2 = AuthStore(db2, config_dir=isolated_env)
-    try:
-        store2.upsert_credential(
-            "google-vertex",
-            {"type": "oauth", "access": "vx-access-noproj", "refresh": "vx-refresh-noproj"},
-        )
-        assert (
-            _has_local_auth_store_credential(
-                isolated_env, "google-vertex", auth_store=store2, require_oauth_project=True
-            )
-            is False
-        )
-    finally:
-        store2.close()
 
 
 # ---------------------------------------------------------------------------
@@ -351,116 +305,3 @@ async def test_vertex_roster_and_bench(isolated_env: Path, monkeypatch: pytest.M
     assert "gemini-2.5-flash" in [
         m for m, _e in resolver_stored_reg._candidates_for_provider("google-vertex", "mid")
     ]
-
-    # 3. System1RouteBench immediate 502/503 demotion vs 3x 500/504/None vs never 200/400.
-    now = [1000.0]
-    bench = System1RouteBench(clock=lambda: now[0])
-
-    assert bench.record_failure("native:radient", status=200) is None
-    assert bench.record_failure("native:radient", status=400) is None
-    assert bench.is_benched("native:radient") is False
-
-    # Single 502 benches immediately for 60s.
-    assert bench.record_failure("native:radient", status=502) == 60.0
-    assert bench.is_benched("native:radient") is True
-    assert bench.remaining_s("native:radient") == pytest.approx(60.0)
-
-    # Single 503 benches immediately for 60s.
-    assert bench.record_failure("native:typesafe", status=503) == 60.0
-    assert bench.is_benched("native:typesafe") is True
-
-    # 500 / 504 / transport timeout still require 3 consecutive failures.
-    assert bench.record_failure("native:openrouter", status=500) is None
-    assert bench.is_benched("native:openrouter") is False
-    assert bench.record_failure("native:openrouter", status=504) is None
-    assert bench.is_benched("native:openrouter") is False
-    assert bench.record_failure("native:openrouter", status=None) == 60.0
-    assert bench.is_benched("native:openrouter") is True
-
-    # After 61s cooldown expires and allows recovery probe.
-    now[0] += 61.0
-    assert bench.is_benched("native:radient") is False
-
-    # 4. End-to-end scripted two-leg adapter dispatch: 502 benches leg 1, next call skips it.
-    import base64
-
-    from local_operator.computer_use.protocol import CoordinateSpace, FrameGeometry
-    from local_operator.computer_use.system1 import _LegFailed, _LegUnavailable
-
-    # Valid minimal 1x1 PNG (67 bytes).
-    tiny_png = base64.b64decode(
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk"
-        "+A8AAQUBAScY42YAAAAASUVORK5CYII="
-    )
-
-    monkeypatch.setenv("RADIENT_API_KEY", "rad-test-key")
-    monkeypatch.setenv("OPENROUTER_API_KEY", "or-test-key")
-    adapter = System1VisualAdapter(config_dir=isolated_env)
-
-    radient_calls = 0
-    openrouter_calls = 0
-
-    async def _fake_post_native_leg(
-        leg: Any,
-        body: Any,
-        *,
-        include_images_header: bool = False,
-        timeout_s: float = 4.0,
-    ) -> tuple[dict[str, Any], str]:
-        nonlocal radient_calls, openrouter_calls
-        del body, include_images_header, timeout_s
-        name = getattr(leg, "name", "")
-        if name == "radient":
-            radient_calls += 1
-            raise _LegFailed("HTTP 502 Bad Gateway", status=502)
-        if name == "typesafe":
-            raise _LegUnavailable("no typesafe key")
-        openrouter_calls += 1
-        return (
-            {
-                "model": leg.model_id,
-                "answers": {
-                    "present": {"noul": 0.95},
-                    "where": {
-                        "box": {"top": 0.10, "left": 0.10, "bottom": 0.25, "right": 0.20},
-                        "confidence": 0.92,
-                    },
-                },
-            },
-            "",
-        )
-
-    adapter._post_native_leg = _fake_post_native_leg  # type: ignore[method-assign]
-
-    geom = FrameGeometry(
-        native=CoordinateSpace(width=1000, height=800),
-        model_visible=CoordinateSpace(width=1000, height=800),
-    )
-    res1 = await adapter.ground_target(
-        tiny_png,
-        "image/png",
-        "Save button",
-        frame_geometry=geom,
-    )
-    assert res1.found is True
-    assert res1.vendor == "openrouter"
-    assert radient_calls == 1
-    assert openrouter_calls == 1
-    assert adapter._bench.is_benched("native:radient") is True
-
-    # Second call immediately skips benched native:radient leg!
-    res2 = await adapter.ground_target(
-        tiny_png,
-        "image/png",
-        "Save button",
-        frame_geometry=geom,
-    )
-    assert res2.found is True
-    assert res2.vendor == "openrouter"
-    assert radient_calls == 1  # Still 1 — skipped without hitting network!
-    assert openrouter_calls == 2
-    assert any(
-        entry.get("vendor") == "radient" and entry.get("status") == "skipped_benched"
-        for entry in res2.fallback_trace
-    )
-    await adapter.aclose()

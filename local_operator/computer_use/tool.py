@@ -142,7 +142,6 @@ from local_operator.computer_use.system1 import VisualGroundingResult
 from local_operator.computer_use.worker import (
     DEFAULT_WORKER_MAX_STEPS,
     MAX_WORKER_MAX_STEPS,
-    WORKER_ALLOWED_COMPUTER_OPS,
     CachedFrame,
     ComputerLease,
     ComputerUseWorkerController,
@@ -150,8 +149,9 @@ from local_operator.computer_use.worker import (
     ExecutiveAuthorizationError,
     StaleEscalationError,
     find_live_worker,
+    find_live_worker_by_job,
 )
-from local_operator.harness.intent import apply_intent_schema, current_wire_intent
+from local_operator.harness.intent import current_wire_intent
 from local_operator.harness.types import (
     AgentTool,
     Content,
@@ -5834,10 +5834,57 @@ def _computer_host_unavailable_result(
     )
 
 
+def _worker_state_refusal(record: ComputerUseWorkerRecord, op: str) -> ToolResult | None:
+    """Refuse a worker's ``computer`` op while its record cannot act.
+
+    The worker child is an ordinary background subagent with the standard
+    ``computer`` tool, so this is the ONE place its record's state and step
+    budget gate desktop work (the deleted restricted surface used to).
+    ``ask_executive`` is exempt: it is how a waiting worker speaks.
+    """
+    if op == "ask_executive":
+        return None
+    if record.state == "cancelled":
+        return _error_result(
+            ErrorCode.POLICY_DENIED.value,
+            "Worker has been cancelled. Release any lease and stop immediately.",
+        )
+    if record.state == "waiting_executive":
+        eid = (
+            record.pending_escalation.escalation_id
+            if record.pending_escalation is not None
+            else "pending"
+        )
+        return _error_result(
+            ErrorCode.POLICY_DENIED.value,
+            f"Worker is waiting for the Executive session to answer escalation {eid}. "
+            "Do not execute desktop actions; call ask_executive only once and wait.",
+        )
+    if record.state == "paused":
+        return _error_result(
+            ErrorCode.POLICY_DENIED.value,
+            "Worker is paused and its desktop lease has been released. "
+            "Do not execute desktop actions until resumed.",
+        )
+    if record.state == "interrupted":
+        return _error_result(
+            ErrorCode.USER_INTERRUPTED.value,
+            "Desktop control was interrupted by physical human input "
+            "(user_interrupted). Stop acting and report current state; "
+            "never auto-resume.",
+        )
+    if record.step_count >= record.max_steps:
+        return _error_result(
+            ErrorCode.POLICY_DENIED.value,
+            f"Worker reached max_steps ({record.max_steps}). "
+            "Release the lease and summarize current progress.",
+        )
+    return None
+
+
 def build_computer_tool(
     context: ToolContext | None,
     *,
-    worker_mode: bool = False,
     worker_record: ComputerUseWorkerRecord | None = None,
     allowed_app_ids: Sequence[str] | None = None,
     controller_override: ComputerUseWorkerController | None = None,
@@ -5848,19 +5895,10 @@ def build_computer_tool(
     real call auto-starts the staged companion, and a missing binary returns a
     structured setup error from the call rather than dropping the tool.
     """
-    if not worker_mode and controller_override is None and not _computer_platform_supported():
+    if controller_override is None and not _computer_platform_supported():
         return None
 
     schema = ComputerParams.model_json_schema()
-    if worker_mode:
-        # Narrow op enum strictly to non-recursive ops for ComputerUseWorker children.
-        op_prop = schema.get("properties", {}).get("op")
-        if isinstance(op_prop, dict):
-            op_prop["enum"] = sorted(WORKER_ALLOWED_COMPUTER_OPS)
-        # ChildSurface attaches this tool directly, bypassing create_tools.
-        # Apply the same optional harness metadata (stripped again by children
-        # with intent disabled); ComputerParams and host RPCs stay strict.
-        schema = apply_intent_schema(schema)
 
     # Reuse one fallback controller per tool instance when neither
     # controller_override nor context.computer_worker is attached, so cached
@@ -5919,38 +5957,39 @@ def build_computer_tool(
         except ValidationError as exc:
             return _error_result(ErrorCode.INVALID_REQUEST.value, str(exc))
 
-        if worker_mode and params.op not in WORKER_ALLOWED_COMPUTER_OPS:
-            return _error_result(
-                ErrorCode.POLICY_DENIED.value,
-                f"op={params.op!r} is forbidden inside a computer_worker child.",
-            )
-        if worker_mode and params.executive_session_id is not None:
-            return _error_result(
-                ErrorCode.INVALID_REQUEST.value,
-                "executive_session_id is only accepted on parent worker_start calls.",
-            )
-        if (
-            not worker_mode
-            and params.op != "worker_start"
-            and params.executive_session_id is not None
-        ):
+        if params.op != "worker_start" and params.executive_session_id is not None:
             return _error_result(
                 ErrorCode.INVALID_REQUEST.value,
                 "executive_session_id is only accepted on op='worker_start'.",
             )
 
         controller = _get_controller(active_ctx)
+        resolved_worker = worker_record
+        if resolved_worker is None and active_ctx is not None:
+            # A worker's own subagent runs as an ordinary background child with
+            # the standard computer tool, so it carries no worker binding: its
+            # job id is the identity that resolves its controller and record.
+            # Any other child's job id matches no record.
+            job_id = getattr(active_ctx, "job_id", None)
+            if isinstance(job_id, str) and job_id:
+                found = find_live_worker_by_job(job_id, config_dir=controller.config_dir)
+                if found is not None:
+                    controller, resolved_worker = found
+        if resolved_worker is not None:
+            refusal = _worker_state_refusal(resolved_worker, params.op)
+            if refusal is not None:
+                return refusal
         session_id = (
             (active_ctx.session_id if active_ctx is not None else "")
             or controller.session_id
             or "session"
         )
         turn_id = getattr(active_ctx, "send_turn_id", None) if active_ctx is not None else None
-        if worker_record is not None:
+        if resolved_worker is not None:
             # Cleanup runs under the assigning controller, not the child transcript id.
-            session_id = worker_record.session_id or session_id
-        worker_id = worker_record.worker_id if worker_record is not None else None
-        lease = worker_record.lease if worker_record else controller.direct_lease
+            session_id = resolved_worker.session_id or session_id
+        worker_id = resolved_worker.worker_id if resolved_worker is not None else None
+        lease = resolved_worker.lease if resolved_worker else controller.direct_lease
         effective_allowed = _effective_allowed_app_ids(allowed_app_ids, params.app_ids)
         t0 = time.monotonic()
 
@@ -5962,23 +6001,23 @@ def build_computer_tool(
             summary: str = "",
             data: dict[str, Any] | None = None,
         ) -> None:
-            if worker_record is None:
+            if resolved_worker is None:
                 return
             latency_ms = max(0, int((time.monotonic() - t0) * 1000))
-            event = worker_record.trajectory.append(
+            event = resolved_worker.trajectory.append(
                 event_type,
                 step_delta=step_delta,
                 latency_ms=latency_ms,
-                generation=worker_record.generation,
+                generation=resolved_worker.generation,
                 target_app_id=target_app
-                or (worker_record.target.app_id if worker_record.target else None),
+                or (resolved_worker.target.app_id if resolved_worker.target else None),
                 summary=summary,
                 data=data,
             )
-            worker_record.step_count = event.step
-            worker_record.updated_at = time.time()
+            resolved_worker.step_count = event.step
+            resolved_worker.updated_at = time.time()
             if step_delta > 0:
-                worker_record.notify_status_change()
+                resolved_worker.notify_status_change()
 
         handler = _OP_HANDLERS.get(params.op)
         if handler is None:
@@ -5998,7 +6037,7 @@ def build_computer_tool(
             session_id=session_id,
             turn_id=turn_id,
             worker_id=worker_id,
-            worker_record=worker_record,
+            worker_record=resolved_worker,
             lease=lease,
             effective_allowed_apps=effective_allowed,
             record_event=_record_worker_event,

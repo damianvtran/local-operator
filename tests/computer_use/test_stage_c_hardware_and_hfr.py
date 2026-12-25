@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Any, cast
 from unittest.mock import patch
 
-import httpx
 import pytest
 from PIL import Image
 from pydantic import ValidationError
@@ -43,7 +42,6 @@ from local_operator.computer_use.protocol import (
 )
 from local_operator.computer_use.system1 import (
     NormalizedBox,
-    System1VisualAdapter,
     VisualGroundingResult,
     suggested_drag_action,
     suggested_marquee_drag_action,
@@ -56,6 +54,7 @@ from local_operator.computer_use.worker import (
     ComputerUseWorkerRecord,
 )
 from local_operator.harness.types import ToolContext
+from tests.unit.computer_use.system1_stub import stub_adapter
 
 
 def _make_image_bytes(width: int, height: int, fmt: str = "PNG") -> bytes:
@@ -190,7 +189,6 @@ async def test_secure_input_active_refuses_visual_frame_and_stream_frames(tmp_pa
     controller, worker_rec, ctx = _make_controller(tmp_path, stub)
     tool = build_computer_tool(
         ctx,
-        worker_mode=True,
         worker_record=worker_rec,
         controller_override=controller,
     )
@@ -266,7 +264,6 @@ async def test_observe_passes_jpeg_max_edge_syncs_geometry_and_records_truthful_
     controller, worker_rec, ctx = _make_controller(tmp_path, stub)
     tool = build_computer_tool(
         ctx,
-        worker_mode=True,
         worker_record=worker_rec,
         controller_override=controller,
     )
@@ -337,42 +334,23 @@ async def test_system1_box_confidence_gating_lazy_b64_and_drag_helpers() -> None
     png = _make_image_bytes(400, 300, fmt="PNG")
 
     # 1) Low box_confidence MUST fail closed even when present_confidence is 0.99.
-    def _low_box_handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            json={
-                "model": "jev-1.14",
-                "answers": {
-                    "present": {"noul": 0.99},
-                    "where": {
-                        "box": {"top": 0.1, "bottom": 0.3, "left": 0.2, "right": 0.4},
-                        "confidence": 0.35,
-                    },
-                },
-            },
-        )
-
-    client = httpx.AsyncClient(transport=httpx.MockTransport(_low_box_handler))
-    adapter = System1VisualAdapter(client=client)
-    try:
-        with patch.object(
-            adapter._native_legs[0],
-            "credential",
-            return_value=pytest.importorskip("pydantic").SecretStr("tok"),
-        ):
-            res = await adapter.ground_target(
-                png,
-                "image/png",
-                "Submit button",
-                min_confidence=0.75,
-                frame_geometry=_sample_geometry(400, 300, 800, 600),
-            )
-        assert res.found is False
-        assert res.frame_point is None
-        assert res.screen_point is None
-        assert res.box_confidence == pytest.approx(0.35)
-    finally:
-        await client.aclose()
+    adapter = stub_adapter(
+        {
+            "present": 0.99,
+            "box": {"top": 0.1, "bottom": 0.3, "left": 0.2, "right": 0.4, "confidence": 0.35},
+        }
+    )
+    res = await adapter.ground_target(
+        png,
+        "image/png",
+        "Submit button",
+        min_confidence=0.75,
+        frame_geometry=_sample_geometry(400, 300, 800, 600),
+    )
+    assert res.found is False
+    assert res.frame_point is None
+    assert res.screen_point is None
+    assert res.box_confidence == pytest.approx(0.35)
 
     # 2) suggested_drag_action + suggested_marquee_drag_action
     start = VisualGroundingResult(
@@ -619,7 +597,6 @@ async def test_f21_f24_macos_refusal_stream_frames_watch_and_act_lease_update_an
     controller, worker_rec, ctx = _make_controller(tmp_path, stub)
     tool = build_computer_tool(
         ctx,
-        worker_mode=True,
         worker_record=worker_rec,
         controller_override=controller,
     )
@@ -796,7 +773,6 @@ async def test_r2_b2_unleased_required_mode_stream_refuses_mutations(tmp_path: P
     worker_rec.required_mode = "stream"
     tool = build_computer_tool(
         ctx,
-        worker_mode=True,
         worker_record=worker_rec,
         controller_override=controller,
     )

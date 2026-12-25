@@ -17,8 +17,6 @@ Covers:
 6. Speech-onset `POST /v1/desktop/computer/prewarm`, warm observation capture,
    prefix-stable Turn-1 context injection (zero system-prompt mutation / zero
    timestamps), and `worker_start` pre-seeded desktop context.
-7. O(1) sliding screenshot budget in `compact_worker_observations` (short 4-step
-   and long 20-step visual loops + signed-thinking boundary preservation).
 8. Reflex keyword/label gates removed so user-requested messaging, email,
    social, and ordinary app actions pass while genuine OS & policy walls hold.
 """
@@ -78,16 +76,12 @@ from local_operator.computer_use.protocol import (
 from local_operator.computer_use.session import ComputerSession
 from local_operator.computer_use.system1 import VisualGroundingResult
 from local_operator.computer_use.tool import build_computer_tool
-from local_operator.computer_use.worker import (
-    ComputerUseWorkerController,
-    compact_worker_observations,
-)
+from local_operator.computer_use.worker import ComputerUseWorkerController
 from local_operator.harness.types import (
     ImageContent,
     Message,
     ModelSpec,
     TextContent,
-    ToolCall,
     ToolContext,
 )
 from local_operator.server.desktop import require_desktop
@@ -617,7 +611,7 @@ async def test_cursor_heartbeat_on_ground_long_drag_idle_and_404_tolerance(
                 screen_point=(8, 4),
                 vendor="stub",
                 model="stub-v1",
-                mode="fast_vision_fallback",
+                mode="vision",
                 latency_ms=10,
                 cost_usd=0.0,
             )
@@ -1079,140 +1073,6 @@ def test_turn1_warm_context_is_ephemeral_and_prefix_stable(tmp_path: Path) -> No
 # ---------------------------------------------------------------------------
 
 
-def test_sliding_screenshot_budget_keeps_o1_vision_tokens_on_short_and_long_runs() -> None:
-    img_b64 = make_tiny_png_b64(8, 8)
-
-    def _build_visual_history(steps: int, *, include_signed_prefix: bool = False) -> list[Message]:
-        msgs: list[Message] = [Message.user("Edit my timeline in CapCut")]
-        for i in range(1, steps + 1):
-            call_id = f"call-{i}"
-            assistant_kwargs: dict[str, Any] = {}
-            if include_signed_prefix and i == 2:
-                assistant_kwargs["provider_payload"] = {
-                    "native_replay": {
-                        "protocol": "anthropic-messages",
-                        "blocks": [{"type": "thinking", "signature": "sig-abc"}],
-                    }
-                }
-            msgs.append(
-                Message(
-                    id=f"a-{i}",
-                    role="assistant",
-                    content=[TextContent(text=f"Step {i}")],
-                    tool_calls=[
-                        ToolCall(
-                            id=call_id,
-                            name="computer",
-                            arguments={"op": "act", "return_screenshot": True},
-                        )
-                    ],
-                    **assistant_kwargs,
-                )
-            )
-            msgs.append(
-                Message(
-                    id=f"t-{i}",
-                    role="tool",
-                    tool_call_id=call_id,
-                    content=[
-                        TextContent(
-                            text=(
-                                f"Action click succeeded in 4.0ms\n"
-                                f"[screenshot observation_id=obs_{i:03d} frame_id=frame_{i:03d}]"
-                            )
-                        ),
-                        ImageContent(data=img_b64, mime_type="image/png"),
-                    ],
-                )
-            )
-        return msgs
-
-    # 1) Default epoch-strided compaction (fold_stride=4, image_stride=4):
-    #    Short 4-step visual run stays within the stride window (0 cache-busting mutations),
-    #    while eager image_stride=1 keeps strictly 2 live ImageContent blocks.
-    short_msgs = _build_visual_history(4)
-    shaped_4_strided, count_4_strided = compact_worker_observations(short_msgs)
-    assert count_4_strided == 0
-    assert (
-        len(
-            [
-                b
-                for m in shaped_4_strided
-                if m.role == "tool"
-                for b in m.content
-                if isinstance(b, ImageContent)
-            ]
-        )
-        == 4
-    )
-
-    shaped_4, count_4 = compact_worker_observations(short_msgs, fold_stride=1, image_stride=1)
-    assert count_4 == 2
-    live_images_4 = [
-        b for m in shaped_4 if m.role == "tool" for b in m.content if isinstance(b, ImageContent)
-    ]
-    assert len(live_images_4) == 2
-    by_id_4 = {m.id: m for m in shaped_4}
-    assert "[earlier screenshot frame_id=frame_001 omitted to save tokens]" in by_id_4["t-1"].text
-    assert "[earlier screenshot frame_id=frame_002 omitted to save tokens]" in by_id_4["t-2"].text
-    assert "Action click succeeded" in by_id_4["t-1"].text
-    assert any(isinstance(b, ImageContent) for b in by_id_4["t-3"].content)
-    assert any(isinstance(b, ImageContent) for b in by_id_4["t-4"].content)
-
-    # 2) Long 20-step & 520-step visual runs: strictly O(1) vision tokens
-    #    (<= max_screenshots + image_stride - 1 = 5 live screenshots total!)
-    #    AND byte-for-byte prefix stability across consecutive turns inside each stride epoch!
-    long_msgs = _build_visual_history(20)
-    shaped_20, count_20 = compact_worker_observations(long_msgs)
-    assert count_20 == 16  # ((20 - 2) // 4) * 4 = 16 folded cleanly
-    live_images_20 = [
-        b for m in shaped_20 if m.role == "tool" for b in m.content if isinstance(b, ImageContent)
-    ]
-    assert len(live_images_20) <= 5
-    assert len(live_images_20) == 4
-    # Prefix stability across consecutive turns 6 -> 7 -> 8 -> 9 (same fold epoch = 4):
-    # Slice one growing message stream so shared prefix messages keep their original IDs.
-    stream_msgs = _build_visual_history(9)
-    prev_shaped, _ = compact_worker_observations(stream_msgs[: 1 + 2 * 6])
-    for n in (7, 8, 9):
-        cur_shaped, _ = compact_worker_observations(stream_msgs[: 1 + 2 * n])
-        assert [m.model_dump() for m in cur_shaped[: len(prev_shaped)]] == [
-            m.model_dump() for m in prev_shaped
-        ], f"Prompt prefix mutated between turn {n - 1} and turn {n} inside stride epoch!"
-        prev_shaped = cur_shaped
-    # 520-frame gameplay sequence stays strictly O(1) bounded in live screenshots:
-    shaped_520, _ = compact_worker_observations(_build_visual_history(520))
-    live_images_520 = [
-        b for m in shaped_520 if m.role == "tool" for b in m.content if isinstance(b, ImageContent)
-    ]
-    assert len(live_images_520) <= 5
-    # Deterministic on repeated calls & original messages never mutated.
-    shaped_20_again, _ = compact_worker_observations(long_msgs)
-    assert [m.model_dump() for m in shaped_20] == [m.model_dump() for m in shaped_20_again]
-    orig_imgs = sum(1 for m in long_msgs if any(isinstance(b, ImageContent) for b in m.content))
-    assert orig_imgs == 20
-
-    # 3) Signed-thinking prefix boundary is never mutated.
-    signed_msgs = _build_visual_history(7, include_signed_prefix=True)
-    shaped_signed, _ = compact_worker_observations(signed_msgs)
-    by_id_signed = {m.id: m for m in shaped_signed}
-    # t-1 is before signed assistant a-2, so its ImageContent stays untouched.
-    assert any(isinstance(b, ImageContent) for b in by_id_signed["t-1"].content)
-    # Post-signed tool messages t-2..t-7 (6 messages -> fold 4) keep only t-6 and t-7 images live.
-    post_signed_imgs = [
-        b
-        for i in range(2, 8)
-        for b in by_id_signed[f"t-{i}"].content
-        if isinstance(b, ImageContent)
-    ]
-    assert len(post_signed_imgs) == 2
-
-
-# ---------------------------------------------------------------------------
-# 8. Reflex removes keyword gates while enforcing real OS & policy walls
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.asyncio()
 async def test_reflex_allows_user_requested_actions_and_enforces_os_policy_walls(
     tmp_path: Path,
@@ -1604,13 +1464,11 @@ async def test_reflex_allows_user_requested_actions_and_enforces_os_policy_walls
     # without the removed blanket reflex prohibition.
     from local_operator.computer_use.dual_process import REFLEX_SYSTEM_PROMPT
     from local_operator.computer_use.session import _COMPUTER_BASE_PREAMBLE
-    from local_operator.computer_use.worker import COMPUTER_WORKER_SYSTEM_INSTRUCTIONS
 
     assert "NEVER attempt typing, sending messages, deleting" not in REFLEX_SYSTEM_PROMPT
     for prompt_text in (
         REFLEX_SYSTEM_PROMPT,
         _COMPUTER_BASE_PREAMBLE,
-        COMPUTER_WORKER_SYSTEM_INSTRUCTIONS,
     ):
         folded = prompt_text.lower()
         for surface in ("email", "whatsapp", "imessage", "slack", "linkedin", "x/twitter"):
@@ -2470,7 +2328,7 @@ async def test_companion_unchanged_aliases_new_ids_and_falls_back_when_uncached(
                 screen_point=(12, 8),
                 vendor="stub",
                 model="stub-v1",
-                mode="fast_vision_fallback",
+                mode="vision",
                 latency_ms=5,
                 cost_usd=0.0,
             )
@@ -2739,8 +2597,8 @@ async def test_prewarm_upgrades_in_flight_status_only_task_with_warm_observation
         await cache.aclose()
 
 
-def test_wait_until_rejects_bool_timeout_ms_and_unpaired_action_compaction() -> None:
-    """WaitUntilAction rejects bool timeout_ms; unpaired Action/Batch screenshots compact O(1)."""
+def test_wait_until_rejects_bool_timeout_ms() -> None:
+    """WaitUntilAction rejects bool timeout_ms."""
     for bad_bool in (True, False):
         with pytest.raises(ValidationError):
             WaitUntilAction(
@@ -2748,80 +2606,3 @@ def test_wait_until_rejects_bool_timeout_ms_and_unpaired_action_compaction() -> 
                 until="ax_change",
                 timeout_ms=cast(Any, bad_bool),
             )
-
-    img_b64 = make_tiny_png_b64(8, 8)
-    unpaired_msgs: list[Message] = [Message.user("Edit timeline")]
-    for i in range(1, 5):
-        header = (
-            f"Action click succeeded in 3.0ms\n[screenshot observation_id=obs_{i} frame_id=f_{i}]"
-            if i % 2 == 1
-            else f"Batch completed 2/2 action(s).\n"
-            f"[screenshot observation_id=obs_{i} frame_id=f_{i}]"
-        )
-        unpaired_msgs.append(
-            Message(
-                id=f"unpaired-t-{i}",
-                role="tool",
-                tool_call_id=f"orphan-call-{i}",
-                content=[
-                    TextContent(text=header),
-                    ImageContent(data=img_b64, mime_type="image/png"),
-                ],
-            )
-        )
-    shaped, count = compact_worker_observations(unpaired_msgs, fold_stride=1, image_stride=1)
-    assert count == 2
-    live_imgs = [
-        b for m in shaped if m.role == "tool" for b in m.content if isinstance(b, ImageContent)
-    ]
-    assert len(live_imgs) == 2
-    by_id = {m.id: m for m in shaped}
-    assert "[earlier screenshot frame_id=f_1 omitted to save tokens]" in by_id["unpaired-t-1"].text
-    assert "[earlier screenshot frame_id=f_2 omitted to save tokens]" in by_id["unpaired-t-2"].text
-
-    # Default epoch-strided screenshot stripping: 6 unpaired visual messages (> 2 + 4 - 1 = 5)
-    # strips images 1..4 in one batch (leaving 2 live) and stays byte-identical on turn 7!
-    six_unpaired = list(unpaired_msgs)
-    for i in (5, 6):
-        six_unpaired.append(
-            Message(
-                id=f"unpaired-t-{i}",
-                role="tool",
-                tool_call_id=f"orphan-call-{i}",
-                content=[
-                    TextContent(
-                        text=(
-                            "Action click succeeded in 3.0ms\n"
-                            f"[screenshot observation_id=obs_{i} frame_id=f_{i}]"
-                        )
-                    ),
-                    ImageContent(data=img_b64, mime_type="image/png"),
-                ],
-            )
-        )
-    shaped_6, count_6 = compact_worker_observations(six_unpaired, min_total=100)
-    assert count_6 == 4
-    live_6 = [
-        b for m in shaped_6 if m.role == "tool" for b in m.content if isinstance(b, ImageContent)
-    ]
-    assert len(live_6) == 2
-    seven_unpaired = [
-        *six_unpaired,
-        Message(
-            id="unpaired-t-7",
-            role="tool",
-            tool_call_id="orphan-call-7",
-            content=[
-                TextContent(
-                    text=(
-                        "Action click succeeded in 3.0ms\n"
-                        "[screenshot observation_id=obs_7 frame_id=f_7]"
-                    )
-                ),
-                ImageContent(data=img_b64, mime_type="image/png"),
-            ],
-        ),
-    ]
-    shaped_7, count_7 = compact_worker_observations(seven_unpaired, min_total=100)
-    assert count_7 == 4
-    assert [m.model_dump() for m in shaped_7[: len(shaped_6)]] == [m.model_dump() for m in shaped_6]

@@ -51,11 +51,6 @@ from local_operator.computer_use.dual_process import (
 )
 from local_operator.computer_use.policy import ComputerPolicyStore
 from local_operator.computer_use.session import ComputerSession
-from local_operator.computer_use.system1 import (
-    DEFAULT_ANTHROPIC_VISION_MODEL,
-    DEFAULT_OPENAI_VISION_MODEL,
-    DEFAULT_VERTEX_VISION_MODEL,
-)
 from local_operator.computer_use.trajectory import TrajectoryStore
 from local_operator.computer_use.worker import (
     ComputerUseWorkerController,
@@ -476,11 +471,6 @@ def test_slice3_roster_model_ids_verified_in_registry_and_zero_io_cache(
             catalog = model_registry.static_models(prov)
             for model_id, _effort in entries:
                 assert model_id in catalog, f"{prov}/{model_id} missing from model/registry.py!"
-
-    # Verify System1VisualAdapter defaults match model_tiers 2026 catalog!
-    assert DEFAULT_ANTHROPIC_VISION_MODEL == "claude-haiku-4-5-20251001"
-    assert DEFAULT_VERTEX_VISION_MODEL == "gemini-3.8-flash"
-    assert DEFAULT_OPENAI_VISION_MODEL == "gpt-4.1-mini"
 
 
 def test_slice3_model_tier_resolution_same_provider_cooldown_and_single_provider(
