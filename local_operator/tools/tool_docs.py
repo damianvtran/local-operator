@@ -1605,7 +1605,7 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ),
             ToolDocOp(
                 op="observe",
-                blurb="AX (auto-screenshots sparse AX), OCR, or screenshot.",
+                blurb="AX (sparse auto-screenshots), OCR, or screenshot.",
                 fields=(
                     "app_id",
                     "window_id",
@@ -1739,12 +1739,10 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             '- wait/wait_until: {"kind":"wait","duration_ms":250} | '
             '{"kind":"wait_until","until":"ax_change"|"window_title"|"element_present"'
             '|"visual_change"|"motion_stop"}\n'
-            "Rules: Never bypass browser denials. Foreground auto-acquires input lease; "
-            "cursor_scope='desktop' crosses apps; return_screenshot=True returns updated frame "
-            "(deduped). hover/mouse_down/mouse_up default settle='none'. "
-            "Background needs background_ax (AX press/set_value & waits). Sensitive System "
-            "Settings panes, credential prompts, password vaults and secure fields denied; "
-            "`app_ids` narrows."
+            "Rules: Never bypass browser denials. Foreground auto-acquires a lease; "
+            "cursor_scope='desktop' crosses apps; return_screenshot returns the frame "
+            "(deduped). hover/mouse_down/mouse_up settle='none'. Background needs "
+            "background_ax. Secure Input + user block list enforced; `app_ids` narrows."
         ),
     ),
     # -- overview -----------------------------------------------------------

@@ -272,8 +272,8 @@ class ComputerParams(BaseModel):
         ge=0.0,
         le=MAX_POINTER_HISTORY_S,
         description=(
-            "Seconds of passive user pointer history to return as pointer_trail (observe, "
-            "0-30; requires the companion's user_pointer capability)."
+            "Pointer history seconds returned as pointer_trail (observe, 0-30; "
+            "needs user_pointer)."
         ),
     )
     lease_mode: LeaseMode | None = Field(
