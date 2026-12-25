@@ -43678,9 +43678,7 @@ class Session:
                 return True
             norm = _normalize_path_str(str(candidate), cwd)
             baseline_entry = (
-                baseline.get(norm)
-                or baseline.get(raw_path)
-                or baseline.get(str(candidate))
+                baseline.get(norm) or baseline.get(raw_path) or baseline.get(str(candidate))
             )
             if isinstance(baseline_entry, (tuple, list)) and len(baseline_entry) == 2:
                 if (st.st_mtime_ns, st.st_size) != tuple(baseline_entry):
