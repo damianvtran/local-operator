@@ -167,20 +167,33 @@ def test_written_html_and_charts_are_never_denied(queued: str) -> None:
 
 
 def test_user_visible_work_shows_its_images(queued: str) -> None:
-    """Sessions finished with prose after building UI: the visual work must be
-    read into the session as it lands, a child's image read by path, attached
-    when closing a milestone, and named in the final reply."""
-    assert "Show the visual work" in queued
-    assert "`read` the screenshot, chart or frame in this session as it lands" in queued
+    """Desktop renders Markdown ``![alt](abs)`` inline (absolute paths only;
+    relative paths and remote URLs do not render, and backticked paths are plain
+    text). Pin the mid-turn progress-frame pattern and the final step-by-step
+    flow walkthrough embedded in the reply itself, plus ``read`` for inspection,
+    ``lop-ui`` charts for numbers, and milestone-close attachment."""
+    assert "Show the work visually." in queued
+    assert "`![caption](/abs/path.png)` (absolute path)" in queued
     assert (
-        "a subagent's image reaches you only when you `read` its file (`hub peek` names the path)"
-        in queued
+        "a backticked path is only text, while this renders the image inline on desktop" in queued
     )
-    assert "Attach the visual when closing the project milestone" in queued
-    assert "name key image paths in the final reply so they surface under it" in queued
-    # Only the desktop-deliverables arm carries it.
+    assert (
+        'Mid-turn, show current progress with one line and its frame, e.g. "Stage 2 '
+        'preview (3 warnings):" then `![Stage 2](/abs/path.png)`.'
+    ) in queued
+    assert (
+        "In your final reply, include a step-by-step walkthrough of the user flow "
+        "in the reply itself: a bold step caption plus its `![...](/abs/...)` image "
+        "per key step, not just a table, path list, or report file."
+    ) in queued
+    assert "`read` key images to inspect them (`hub peek` names subagent image paths)" in queued
+    assert "Use inline `lop-ui` charts with `highlight` for key numbers" in queued
+    assert "attach visuals with a new `progress` line at milestone close." in queued
+    # Only the desktop-deliverables arm carries it (`has_desktop_deliverables`
+    # defaults to `has_workspace` in template rendering and is gated on
+    # `has_workspace and has_ask` in `build_system_blocks`).
     without_desktop = _flat({**_FULL, "has_workspace": False, "has_ask": False})
-    assert "Show the visual work" not in without_desktop
+    assert "Show the work visually." not in without_desktop
 
 
 def test_peer_messaging_never_shells_out(queued: str) -> None:
