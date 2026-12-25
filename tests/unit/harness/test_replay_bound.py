@@ -511,3 +511,116 @@ def test_a_call_under_the_bound_is_not_parsed_at_all(monkeypatch):
     assert (
         len(json.loads(_replayable_tool_arguments_json(out[0].tool_calls[0]))["content"]) <= BOUND
     )
+
+
+# --------------------------------------------------------------------------
+# The within-bound memo and its invalidation handshake
+# --------------------------------------------------------------------------
+
+
+def test_a_within_bound_tool_row_is_memoised_until_an_edit_invalidates_it(monkeypatch):
+    """A warm row skips the scan; an in-place edit drops the memo, not the bound."""
+    from local_operator.compaction.tokens import invalidate_message_cache
+    from local_operator.harness import replay_bound as module
+
+    module._clear_unchanged_cache()
+    row = tool_row("a short result")
+    assert bound_replay_payloads([row])[0] is row
+
+    real_bound = module._bound_result
+    scans: list[int] = []
+
+    def counting_bound(message, bound_chars):
+        scans.append(bound_chars)
+        return real_bound(message, bound_chars)
+
+    monkeypatch.setattr(module, "_bound_result", counting_bound)
+
+    assert bound_replay_payloads([row])[0] is row
+    assert scans == [], "the warm unchanged row must not be scanned again"
+
+    row.content = [TextContent(text=lines(4000))]
+    invalidate_message_cache(row)
+    out = bound_replay_payloads([row], bound_chars=BOUND)
+    assert scans, "the edited row must be scanned again"
+    assert "elided on replay" in text_at(out[0])
+    assert text_at(row) == lines(4000), "the transcript row is never mutated"
+
+
+def test_a_warm_assistant_call_is_memoised_until_its_tool_calls_change(monkeypatch):
+    from local_operator.compaction.tokens import invalidate_message_cache
+    from local_operator.harness import replay_bound as module
+
+    module._clear_unchanged_cache()
+    row = assistant_call({"path": "a.py", "content": "x" * 100})
+    assert bound_replay_payloads([row])[0] is row
+
+    real_bound = module._bound_calls
+    scans: list[int] = []
+
+    def counting_bound(message, bound_chars):
+        scans.append(bound_chars)
+        return real_bound(message, bound_chars)
+
+    monkeypatch.setattr(module, "_bound_calls", counting_bound)
+
+    assert bound_replay_payloads([row])[0] is row
+    assert scans == [], "the warm unchanged call must not be scanned again"
+
+    row.tool_calls[0].arguments = {"path": "a.py", "content": lines(4000)}
+    row.tool_calls[0].raw_arguments = json.dumps(row.tool_calls[0].arguments)
+    invalidate_message_cache(row)
+    out = bound_replay_payloads([row], bound_chars=BOUND)
+    assert scans, "the edited call must be scanned again"
+    assert "elided on replay" in out[0].tool_calls[0].arguments["content"]
+
+
+def test_a_rebuilt_message_reusing_the_id_does_not_inherit_the_memo():
+    from local_operator.harness import replay_bound as module
+
+    module._clear_unchanged_cache()
+    old = tool_row("a short result")
+    old.id = "reused-message-id"
+    assert bound_replay_payloads([old])[0] is old
+
+    replacement = tool_row(lines(4000))
+    replacement.id = "reused-message-id"
+    out = bound_replay_payloads([replacement], bound_chars=BOUND)
+    assert "elided on replay" in text_at(out[0]), "the new object must be scanned on its own"
+
+
+def test_the_memo_key_includes_the_effective_bound():
+    from local_operator.harness import replay_bound as module
+
+    module._clear_unchanged_cache()
+    row = tool_row("a short result")
+    assert bound_replay_payloads([row])[0] is row
+
+    out = bound_replay_payloads([row], bound_chars=8)
+    assert "elided on replay" in text_at(out[0]), "a smaller bound must not read the wide answer"
+
+
+def test_the_memo_is_bounded(monkeypatch):
+    from local_operator.harness import replay_bound as module
+
+    module._clear_unchanged_cache()
+    monkeypatch.setattr(module, "_UNCHANGED_CACHE_MAX", 2)
+    rows = [tool_row("a short result", tool_call_id=f"memo-{index}") for index in range(5)]
+    bound_replay_payloads(rows)
+    assert 0 < len(module._UNCHANGED_CACHE) <= 2
+    module._clear_unchanged_cache()
+
+
+def test_a_memory_recovery_row_is_still_inserted_on_a_memo_hit():
+    """The memo covers the row's bound only; the recovery insertion reads the
+    live provider_payload every pass, so a warm row cannot suppress it."""
+    from local_operator.harness.replay_bound import MEMORY_RECOVERY_KEY
+
+    row = tool_row("a short result")
+    payload = {MEMORY_RECOVERY_KEY: True}
+    row.provider_payload = payload
+    assert bound_replay_payloads([row])[0] is row  # warm the unchanged memo
+    out = bound_replay_payloads([row])
+    assert len(out) == 2
+    assert out[0] is row
+    assert out[1].role == "user"

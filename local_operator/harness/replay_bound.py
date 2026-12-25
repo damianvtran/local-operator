@@ -87,9 +87,12 @@ wrong sentence went unnoticed rather than why it was right.
 from __future__ import annotations
 
 import json
+import threading
+import weakref
 from typing import Any
 
-from local_operator.harness.derived_ids import ELIDED_ID_SUFFIX
+from local_operator.compaction.tokens import register_invalidator
+from local_operator.harness.derived_ids import ELIDED_ID_SUFFIX, derived_copy_ids
 from local_operator.harness.types import Content, Message, TextContent
 from local_operator.text_bounds import clip_head_tail
 
@@ -186,6 +189,62 @@ _MEMORY_WRITE_RECOVERY = (
 )
 
 
+#: Per-message "this row is within the bound" memo, beside the token and
+#: request-key caches that use the same invalidation handshake. One entry per
+#: (message object identity, effective bound): the weakref means a rebuilt
+#: object that reuses an id never inherits a stale answer, and an in-place edit
+#: calls ``invalidate_message_cache`` which drops the id and its derived-copy
+#: ids. Only the common unchanged answer is stored; an elided row is recomputed
+#: every call (rare, and it is where the elision/warning semantics live).
+#: 4096 entries is small (a weakref, id/role/tool-name and an int, never text)
+#: and covers a long transcript; eviction is FIFO and a miss is always safe.
+#: Lookup is a plain dict get with no lock (CPython dict reads are atomic under
+#: the GIL); only stores and invalidations take the lock. A per-row lock and
+#: LRU move was measured at 0.19 ms for 639 rows and cancelled the saving.
+_UNCHANGED_CACHE_MAX = 4096
+_UnchangedEntry = tuple[weakref.ReferenceType[Message], str, str, str | None]
+_UNCHANGED_CACHE: dict[tuple[int, int], _UnchangedEntry] = {}
+_UNCHANGED_CACHE_LOCK = threading.Lock()
+_UNCHANGED_CACHE_GENERATION = 0
+
+
+def _remember_unchanged(message: Message, bound: int, generation: int) -> None:
+    """Memoise an unchanged answer, unless an invalidation raced the compute."""
+    with _UNCHANGED_CACHE_LOCK:
+        if generation != _UNCHANGED_CACHE_GENERATION:
+            return
+        _UNCHANGED_CACHE[(id(message), bound)] = (
+            weakref.ref(message),
+            message.id,
+            message.role,
+            message.tool_name,
+        )
+        while len(_UNCHANGED_CACHE) > _UNCHANGED_CACHE_MAX:
+            _UNCHANGED_CACHE.pop(next(iter(_UNCHANGED_CACHE)))
+
+
+def _drop_cached_unchanged(message: Message) -> None:
+    """Forget a row (and its derived copies) after an in-place edit."""
+    global _UNCHANGED_CACHE_GENERATION
+    ids = (message.id, *derived_copy_ids(message.id))
+    with _UNCHANGED_CACHE_LOCK:
+        _UNCHANGED_CACHE_GENERATION += 1
+        for key, entry in list(_UNCHANGED_CACHE.items()):
+            if entry[1] in ids:
+                _UNCHANGED_CACHE.pop(key, None)
+
+
+def _clear_unchanged_cache() -> None:
+    """Drop all memo entries (tests and memory-pressure callers)."""
+    global _UNCHANGED_CACHE_GENERATION
+    with _UNCHANGED_CACHE_LOCK:
+        _UNCHANGED_CACHE_GENERATION += 1
+        _UNCHANGED_CACHE.clear()
+
+
+register_invalidator(_drop_cached_unchanged)
+
+
 def bound_replay_payloads(
     messages: list[Message],
     *,
@@ -204,6 +263,14 @@ def bound_replay_payloads(
     character from each end: the marker is the part that may not be elided, so
     such a bound is served by the smallest result that still states the loss.
 
+    A within-bound row is memoised per live message object and effective bound
+    in a 4096-entry cache that participates in the same
+    ``invalidate_message_cache`` handshake as the token and request-key caches:
+    content, tool-call and role edits must invalidate (as the repository's
+    message-edit paths already do). An elided row is never memoised, and the
+    memory-recovery insertion after a tool row is re-read from the live
+    ``provider_payload`` on every pass, so a warm hit cannot suppress either.
+
     ``bound_chars=None`` (the production default) bounds tool-call arguments at
     :data:`DEFAULT_REPLAY_BOUND_CHARS` and tool RESULTS at the tools layer's own
     caps plus footer room (:data:`DEFAULT_REPLAY_RESULT_BOUND_CHARS`,
@@ -218,13 +285,39 @@ def bound_replay_payloads(
         return list(messages)
 
     out: list[Message] = []
+    cache = _UNCHANGED_CACHE
+    generation = _UNCHANGED_CACHE_GENERATION
     for message in messages:
         if message.role == "tool":
-            bounded = _bound_result(message, _result_bound(message, bound_chars))
+            effective = _result_bound(message, bound_chars)
+            entry = cache.get((id(message), effective))
+            if (
+                entry is not None
+                and entry[0]() is message
+                and entry[1] == message.id
+                and entry[2] == message.role
+                and entry[3] == message.tool_name
+            ):
+                bounded = message
+            else:
+                bounded = _bound_result(message, effective)
+                if bounded is message:
+                    _remember_unchanged(message, effective, generation)
         elif message.role == "assistant" and message.tool_calls:
-            bounded = _bound_calls(
-                message, DEFAULT_REPLAY_BOUND_CHARS if bound_chars is None else bound_chars
-            )
+            effective = DEFAULT_REPLAY_BOUND_CHARS if bound_chars is None else bound_chars
+            entry = cache.get((id(message), effective))
+            if (
+                entry is not None
+                and entry[0]() is message
+                and entry[1] == message.id
+                and entry[2] == message.role
+                and entry[3] is None
+            ):
+                bounded = message
+            else:
+                bounded = _bound_calls(message, effective)
+                if bounded is message:
+                    _remember_unchanged(message, effective, generation)
         else:
             bounded = message
         out.append(bounded)
