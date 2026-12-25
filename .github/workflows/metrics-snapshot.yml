@@ -92,7 +92,11 @@ jobs:
 
           cp next-github-metrics.json "$PUBLISH_DIR/github-metrics.json"
           if [ ! -f "$PUBLISH_DIR/README.md" ]; then
-            printf '%s\n' 'Automated GitHub traffic and stars snapshots produced by `.github/workflows/metrics-snapshot.yml` on `main`. Do not edit by hand; data is consumed by `agent-server` user metrics. Generated with the workflow'\''s ephemeral `GITHUB_TOKEN`.' > "$PUBLISH_DIR/README.md"
+            cat > "$PUBLISH_DIR/README.md" <<'EOF'
+          # metrics-data
+
+          Automated GitHub traffic and stars snapshots produced by `.github/workflows/metrics-snapshot.yml` on `main`. Do not edit by hand; data is consumed by `agent-server` user metrics. Generated with the workflow's ephemeral `GITHUB_TOKEN`.
+          EOF
           fi
 
           git -C "$PUBLISH_DIR" add github-metrics.json README.md

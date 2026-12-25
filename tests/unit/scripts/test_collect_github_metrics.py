@@ -128,9 +128,7 @@ def test_build_snapshot_preserves_dates_beyond_14_day_window() -> None:
 
 
 def test_build_snapshot_handles_invalid_existing_and_maps_referrers_top_10() -> None:
-    raw_referrers = [
-        {"referrer": f"site-{i}", "count": i, "uniques": i // 2} for i in range(15)
-    ]
+    raw_referrers = [{"referrer": f"site-{i}", "count": i, "uniques": i // 2} for i in range(15)]
     stars = {
         "damianvtran/local-operator": 234,
         "damianvtran/local-operator-ui": 12,
@@ -176,9 +174,7 @@ def test_fetch_json_retries_on_5xx_and_succeeds_without_sleep(
     ok_response = mock.MagicMock()
     ok_response.__enter__.return_value.read.return_value = b'{"ok": true}'
 
-    with mock.patch(
-        "urllib.request.urlopen", side_effect=[error_503, ok_response]
-    ) as mocked_open:
+    with mock.patch("urllib.request.urlopen", side_effect=[error_503, ok_response]) as mocked_open:
         result = metrics.fetch_json("https://api.github.com/x", token="tok_123")
 
     assert result == {"ok": True}
