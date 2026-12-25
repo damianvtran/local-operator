@@ -2877,22 +2877,22 @@ async def _run_single_verifier_child(
     except RuntimeError:
         unsubscribe = None
 
-    # Combine the parent turn's signal via the shared helper so parent abort wakes
-    # the child wait immediately; combined.cancel() reaps watchers without aborting.
-    parent_abort_signal: AbortSignal | None = None
-    parent_signal = getattr(parent_session, "_signal", None)
-    if isinstance(parent_signal, AbortSignal):
-        parent_abort_signal = AbortSignal.any_of(parent_signal)
-
     job_id: str | None = None
     settled: asyncio.Event | None = None
-    child_model_spec = (
-        _resolve_verifier_child_model_spec(parent_session, target_effort=target_effort)
-        if target_effort is not None
-        else _resolve_matched_child_model_spec(parent_session)
-    )
+    parent_abort_signal: AbortSignal | None = None
     ended_by = "completed"
     try:
+        # Combine the parent turn's signal inside this try so that a failure in
+        # model-spec resolution below still hits finally and reaps the watcher
+        # tasks via ``parent_abort_signal.cancel()`` (never aborting the parent).
+        parent_signal = getattr(parent_session, "_signal", None)
+        if isinstance(parent_signal, AbortSignal):
+            parent_abort_signal = AbortSignal.any_of(parent_signal)
+        child_model_spec = (
+            _resolve_verifier_child_model_spec(parent_session, target_effort=target_effort)
+            if target_effort is not None
+            else _resolve_matched_child_model_spec(parent_session)
+        )
         try:
             job_id = run_subagent(
                 label,
@@ -2952,11 +2952,11 @@ async def _run_single_verifier_child(
             outcome_str = (
                 str(holder.get("outcome") or "pass")
                 if holder.get("submitted")
-                else (
-                    "fail_open_timeout"
-                    if ended_by == "wall"
-                    else "fail_open_refused" if ended_by == "refused" else "fail_open_no_verdict"
-                )
+                else {
+                    "wall": "fail_open_timeout",
+                    "refused": "fail_open_refused",
+                    "aborted": "fail_open_aborted",
+                }.get(ended_by, "fail_open_no_verdict")
             )
             raw_defs = holder.get("defects", ()) or ()
             def_names = [
