@@ -3043,7 +3043,9 @@ def test_peek_image_paths_dedupe_cap_and_tolerate_odd_rows():
     from types import SimpleNamespace as NS
 
     entries: list[Any] = [
-        NS(type="message", payload={"kind": "message", "role": "user", "content": [{"text": "hi"}]}),
+        NS(
+            type="message", payload={"kind": "message", "role": "user", "content": [{"text": "hi"}]}
+        ),
         NS(
             type="message",
             payload={
@@ -3094,6 +3096,16 @@ def test_peek_image_paths_dedupe_cap_and_tolerate_odd_rows():
         "/tmp/img/3.png",
     ]
     assert total == 7, "six read images + the caption-only path, deduped per image"
+
+
+def test_block_is_image_excludes_generated_artifacts():
+    """An AttachmentContent artifact (kind + store digest) carries no file
+    path a `read` could take, so it never pairs a peek step with a call path —
+    with or without the optional content_type on its durable row."""
+    assert comms_module._block_is_image({"kind": "image", "attachment": "sha256:abc"}) is False
+    assert comms_module._block_is_image({"kind": "video", "attachment": "sha256:abc"}) is False
+    # An externalized image (no kind) is still an image.
+    assert comms_module._block_is_image({"attachment": "sha256:abc", "mime_type": "image/png"})
 
 
 @pytest.mark.asyncio

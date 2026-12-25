@@ -865,7 +865,9 @@ MEASURED_TOKENS: dict[str, int] = {
     # note that a peek window with image results names the child's image paths
     # and `read` shows them in the parent's session (+56 on-demand doc tokens;
     # the wire schema is unchanged). Re-measured via this test's print.
-    "hub": 815,
+    # 815 -> 822 (review round 1 NIT): the note names the `read` hint line the
+    # image footer also appends. Re-measured via this test's print.
+    "hub": 822,
     # 501 -> 532 (PR #4716): the ``scopes`` description documents read-only
     # ``chat:history`` and the default scope. Canonical render: only this entry moved.
     # 532 -> 558 (integrations hook control): adds ``get_app``, ``enable_hook``

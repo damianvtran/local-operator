@@ -172,7 +172,10 @@ def test_user_visible_work_shows_its_images(queued: str) -> None:
     when closing a milestone, and named in the final reply."""
     assert "Show the visual work" in queued
     assert "`read` the screenshot, chart or frame in this session as it lands" in queued
-    assert "a subagent's image reaches you only when you `read` its file (`hub peek` names the path)" in queued
+    assert (
+        "a subagent's image reaches you only when you `read` its file (`hub peek` names the path)"
+        in queued
+    )
     assert "Attach the visual when closing the project milestone" in queued
     assert "name key image paths in the final reply so they surface under it" in queued
     # Only the desktop-deliverables arm carries it.

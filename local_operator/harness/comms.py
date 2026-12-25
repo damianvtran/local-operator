@@ -5548,7 +5548,9 @@ def _block_is_image(block: Any) -> bool:
     Durable rows drop pydantic defaults, so an inline image can be just
     ``{"data": ...}`` and a large one externalized to the attachment store is
     ``{"attachment": <digest>, "mime_type": "image/png"}``. Audio/video and
-    document blocks share the ``data`` key and are excluded. Typed objects are
+    document blocks share the ``data`` key and are excluded, and so are
+    generated ``AttachmentContent`` artifacts (``kind`` plus a store digest —
+    a blob that carries no file path a ``read`` could take). Typed objects are
     accepted for live rows. Never raises on an odd block.
     """
     if isinstance(block, dict):
@@ -5556,6 +5558,8 @@ def _block_is_image(block: Any) -> bool:
         if block_type == "image":
             return True
         if block_type in ("text", "document", "audio", "video"):
+            return False
+        if "kind" in block:
             return False
         if "filename" in block or "content_type" in block:
             return False
@@ -5639,11 +5643,7 @@ def _peek_image_paths(entries: list[Any], first: int, last: int) -> tuple[list[s
                         call_id = call.get("id")
                         args = call.get("arguments")
                         path = args.get("path") if isinstance(args, dict) else None
-                        if (
-                            isinstance(call_id, str)
-                            and isinstance(path, str)
-                            and path.strip()
-                        ):
+                        if isinstance(call_id, str) and isinstance(path, str) and path.strip():
                             call_paths.setdefault(call_id, path.strip())
                     except Exception:  # odd rows never fail a peek
                         continue

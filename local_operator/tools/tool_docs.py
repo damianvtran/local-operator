@@ -698,8 +698,8 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             "send/ask/steer/resume and recorded as the stop reason for pause/cancel.\n"
             "- A peek window with image results ends with an `images in this "
             "window:` line naming the child's image file paths (up to 5, then "
-            "`+N more`); `read` one of those paths in your own session to show "
-            "the image to the user."
+            "`+N more`) plus a `read` hint line; `read` one of those paths in "
+            "your own session to show the image to the user."
         ),
     ),
     # -- network ------------------------------------------------------------
