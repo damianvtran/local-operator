@@ -1956,3 +1956,32 @@ def test_gen28_remediation_minor1_and_minor3_cwd_relative_staging_and_ssot(
         request_text="Update deck.pptx with work milestones",
     )
     assert [raw for raw, _ in kept_dup] == ["deck.pptx"]
+
+
+def test_gen28_wave2_polish_loopback_and_negated_contain() -> None:
+    """Wave 2 polish: bare/parenthesized loopback URLs & 'must not contain hardcoded'."""
+    from local_operator.harness import contract_verifier as cv
+
+    # Bare port-80 and parenthesized loopback URLs stay authored (not downgraded)
+    for target in ("http://localhost", "http://127.0.0.1", "browser_tab_0 (http://localhost)"):
+        reason = cv._is_non_deliverable_visual_noise_defect(
+            target=target,
+            check_name="blank_canvas",
+            issue="Page screenshot appears completely blank and unstyled",
+            expected="Rendered styled dashboard",
+            request_text="Build the local dashboard app",
+            mutated_paths=("server.py", "styles.css"),
+            captured_outputs=("R1 PASS: API GET /items returned 5 records persisted",),
+        )
+        assert reason is None, f"Should not downgrade local authored app {target!r}: {reason}"
+
+    # "must not contain hardcoded API_KEY; use APP_API_KEY" with OLD_KEY in actual stays preserved
+    assert (
+        cv._is_unsafe_credential_hardcode_demand(
+            check_name="env_key_name",
+            expected="config.py must not contain hardcoded API_KEY; use APP_API_KEY",
+            actual="config.py calls os.getenv('OLD_KEY')",
+            observed_evidence="R1 FAIL: os.getenv('OLD_KEY')",
+        )
+        is False
+    )

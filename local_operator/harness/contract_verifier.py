@@ -242,7 +242,9 @@ _ENV_VAR_SAFE_LOADING_RE = re.compile(
 _NEGATED_HARDCODE_PHRASE_RE = re.compile(
     r"\b(?:"
     r"(?:not|no|never|avoid|without|stop|prevent|forbid|disallow|ban)\s+"
-    r"(?:be\s+|being\s+|longer\s+|use\s+|using\s+|keep\s+|keeping\s+|having\s+|have\s+)?"
+    r"(?:be\s+|being\s+|longer\s+|use\s+|using\s+|keep\s+|keeping\s+|having\s+|have\s+|"
+    r"contain(?:ing)?\s+|stor(?:e|ing)\s+|includ(?:e|ing)\s+|embed(?:ding)?\s+|"
+    r"retain(?:ing)?\s+|defin(?:e|ing)\s+)?"
     r"(?:a\s+|an\s+|the\s+|any\s+)?"
     r"(?:hard[\s-]?cod(?:e|ed|ing)|"
     r"literal(?:\s+(?:api[\s_-]?key|key|token|secret|password|credential|string|value))?)"
@@ -314,7 +316,7 @@ _LOCAL_FRONTEND_AUTHORED_EXTENSIONS: frozenset[str] = frozenset(
     {".html", ".htm", ".css", ".scss", ".sass", ".less", ".jsx", ".tsx", ".vue", ".svelte"}
 )
 _LOOPBACK_OR_FILE_URL_RE = re.compile(
-    r"(?:https?://(?:localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)(?:[:/]|$)|file://)",
+    r"(?:https?://(?:localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)(?:[:/?#\s)]|$)|file://)",
     re.IGNORECASE,
 )
 _EXPLICIT_WEB_STYLING_REQUEST_RE = re.compile(
