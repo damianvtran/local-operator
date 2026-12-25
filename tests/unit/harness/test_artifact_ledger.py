@@ -251,6 +251,14 @@ def test_real_git_repo_and_workspace_delta_scan(tmp_path: Path) -> None:
         git_start_head=start_head,
     )
 
+    # Snapshots are pure (never mutate ledger files as a side effect); callers
+    # explicitly merge validated discoveries via ``record_discovered_files``.
+    assert ledger.mutated_files == ()
+    assert "reports/quarterly.pdf" in delta.discovered_files
+    assert "deck.pptx" in delta.discovered_files
+    assert str(downloaded_chart.resolve()) in delta.discovered_files
+    ledger.record_discovered_files(delta.discovered_files)
+
     assert delta.git is not None
     assert delta.git.branch == "main"
     assert any("add quarterly report" in c for c in delta.git.commits)
@@ -445,6 +453,9 @@ def test_symlinks_pointing_to_sensitive_targets_are_filtered_everywhere(tmp_path
         turn_start_ns=turn_start_ns,
         git_start_head=start_head,
     )
+    assert "report.md" in delta.discovered_files
+    assert "notes.txt" not in delta.discovered_files
+    ledger.record_discovered_files(delta.discovered_files)
 
     assert "notes.txt" not in ledger.source_files_read
     assert "notes.txt" not in ledger.mutated_files
@@ -902,15 +913,52 @@ def test_gen11_skip_dirs_two_tier_bfs_and_manifest_sizes_read_checks_git_diff_st
     (docs / "summary.xlsx").write_bytes(b"PK\x03\x04abcdef")
 
     bfs_ledger = ExecutionArtifactLedger(cwd=home)
+    # Shared BFS helper yields Desktop/Documents ahead of .config dot-dir noise.
+    from local_operator.harness.artifact_ledger import (
+        _WorkspaceBfsState,
+        _normalize_path_str,
+        _walk_workspace_files_bfs,
+    )
+
+    bfs_state = _WorkspaceBfsState()
+    yielded_rel = [
+        _normalize_path_str(e.path, home)
+        for e in _walk_workspace_files_bfs(
+            [home],
+            cwd=home,
+            deadline=time.monotonic() + 5.0,
+            dentry_limit=60,
+            state=bfs_state,
+        )
+    ]
+    assert bfs_state.truncated is True
+    assert "Desktop/report.pdf" in yielded_rel
+    assert "Documents/summary.xlsx" in yielded_rel
+    assert not any(".mozilla" in p for p in yielded_rel)
+    first_noise_idx = next(i for i, p in enumerate(yielded_rel) if p.startswith(".config/"))
+    assert yielded_rel.index("Documents/summary.xlsx") < first_noise_idx
+
+    # A truncated delta walk fails closed: ``discovered_files`` is empty and the
+    # snapshot never mutates ``ledger.mutated_files`` as a side effect.
     delta = bfs_ledger.snapshot_workspace_delta(
         home,
         turn_start_ns=turn_start_ns,
         max_dentries=60,
     )
     assert delta.truncated is True
-    assert "Desktop/report.pdf" in bfs_ledger.mutated_files
-    assert "Documents/summary.xlsx" in bfs_ledger.mutated_files
-    assert not any(".mozilla" in p for p in bfs_ledger.mutated_files)
+    assert delta.discovered_files == ()
+    assert bfs_ledger.mutated_files == ()
+
+    # A complete (non-truncated) walk discovers the real deliverables.
+    full_delta = bfs_ledger.snapshot_workspace_delta(
+        home,
+        turn_start_ns=turn_start_ns,
+        max_dentries=5_000,
+    )
+    assert full_delta.truncated is False
+    assert "Desktop/report.pdf" in full_delta.discovered_files
+    assert "Documents/summary.xlsx" in full_delta.discovered_files
+    assert not any(".mozilla" in p for p in full_delta.discovered_files)
 
     # 3) render_manifest: appends byte sizes (N B), renders post-mutation read checks,
     #    and includes bounded git diff --stat (<= 400 chars) inside a git repo.
@@ -1428,6 +1476,8 @@ def test_gen13_skip_runtime_subpaths_in_workspace_delta_preserves_explicit_edits
         False,
     )
     delta = ledger.snapshot_workspace_delta(home, turn_start_ns=turn_start_ns)
+    assert ledger.mutated_files == (".config/Code/User/settings.json",)
+    ledger.record_discovered_files(delta.discovered_files)
 
     assert "Desktop/quarterly.pdf" in ledger.mutated_files
     assert ".config/custom_app/settings.ini" in ledger.mutated_files
@@ -1483,7 +1533,9 @@ def test_gen13_1_snap_skipped_and_explicit_vs_passive_mutated_files(
 
     ledger = ExecutionArtifactLedger(cwd=home, turn_start_ns=turn_start_ns)
     ledger.record_tool_execution("write", {"path": "chart.png"}, "wrote", False)
-    ledger.snapshot_workspace_delta(home, turn_start_ns=turn_start_ns)
+    delta_home = ledger.snapshot_workspace_delta(home, turn_start_ns=turn_start_ns)
+    assert ledger.mutated_files == ("chart.png",)
+    ledger.record_discovered_files(delta_home.discovered_files)
 
     assert "snap/firefox/common/preview.png" not in ledger.mutated_files
     assert "projects/myapp/snap/diagram.png" in ledger.mutated_files
@@ -1499,6 +1551,8 @@ def test_gen13_1_snap_skipped_and_explicit_vs_passive_mutated_files(
     proj_tests_snap.write_text("unit snapshot\n", encoding="utf-8")
     proj_ledger = ExecutionArtifactLedger(cwd=proj_root, turn_start_ns=turn_start_ns)
     proj_delta = proj_ledger.snapshot_workspace_delta(proj_root, turn_start_ns=turn_start_ns)
+    assert proj_ledger.mutated_files == ()
+    proj_ledger.record_discovered_files(proj_delta.discovered_files)
     assert "snap/diagram.png" in proj_delta.discovered_files
     assert "tests/snap/snapshot_out.txt" in proj_delta.discovered_files
     assert "snap/diagram.png" in proj_ledger.mutated_files
@@ -1797,10 +1851,16 @@ def test_detect_git_write_activity_multiline_continuations_and_heredoc() -> None
 def test_readonly_inspection_after_external_mtime_bump_does_not_retrigger_step230(
     tmp_path: Path,
 ) -> None:
-    """Gen 16 Step 2.30 FP fix (``t080`` Sol): a read-only ``bash``/``eval`` check
-    referencing an already-tracked deliverable after an external GUI ``Ctrl+S``
-    mtime bump updates ``_mutated_file_mtimes`` without bumping ``mutated_file_seqs``,
-    while real mutating edits and brand-new files still bump ``mutated_file_seqs``."""
+    """Causal write provenance for bash/eval paths:
+    - A read-only ``bash``/``eval`` check referencing an already-tracked deliverable
+      after an external GUI ``Ctrl+S`` mtime bump updates ``_mutated_file_mtimes``
+      without bumping ``mutated_file_seqs`` (Steps 1–4).
+    - A brand-new file merely OBSERVED via read-only ``ls`` (Step 5) is NOT this
+      session's deliverable: ``mtime >= turn_start_ns`` + path mention is correlation
+      with another process's write, not write authorship, so it lands in
+      ``source_files_read`` and NEVER in ``mutated_files``/``mutated_file_seqs``.
+    - A real post-inspection mutating edit proven by before/after ``pre_step_stats``
+      change during THIS command (Step 6) still bumps ``mutated_file_seqs``."""
     model_xlsx = tmp_path / "model.xlsx"
     turn_start_ns = time.time_ns()
     time.sleep(0.02)
@@ -1835,17 +1895,36 @@ def test_readonly_inspection_after_external_mtime_bump_does_not_retrigger_step23
     assert ledger.mutated_file_seqs["model.xlsx"] <= ledger.last_image_inspection_seq
     assert ledger._mutated_file_mtimes["model.xlsx"] == bumped_ns
 
-    # Step 5: a genuinely NEW file observed via read-only bash DOES get recorded with seq 5.
+    # Step 5: a NEW file created externally and merely listed via read-only bash
+    # is a source read, NOT a session mutation (non-leakage contract).
+    from local_operator.harness.artifact_ledger import capture_pre_step_path_stats
+
     new_png = tmp_path / "new_chart.png"
     new_png.write_bytes(b"\x89PNG")
-    ledger.record_tool_execution("bash", {"command": "ls -la new_chart.png"}, "ok", False)
-    assert ledger.mutated_file_seqs["new_chart.png"] == 5
+    ls_pre_stats = capture_pre_step_path_stats(["new_chart.png"], tmp_path)
+    ledger.record_tool_execution(
+        "bash",
+        {"command": "ls -la new_chart.png"},
+        "ok",
+        False,
+        pre_step_stats=ls_pre_stats,
+    )
+    assert "new_chart.png" not in ledger.mutated_files
+    assert "new_chart.png" not in ledger.explicit_mutated_files
+    assert "new_chart.png" not in ledger.mutated_file_seqs
+    assert "new_chart.png" in ledger.source_files_read
 
-    # Step 6: a real post-inspection mutating bash edit advancing mtime DOES bump seq to 6!
+    # Step 6: a real post-inspection mutating bash edit whose on-disk state changed
+    # during THIS command (measured via pre_step_stats) DOES bump seq to 7!
+    pre_patch_stats = capture_pre_step_path_stats(["model.xlsx"], tmp_path)
     bumped_again_ns = bumped_ns + 5_000_000_000
     os.utime(model_xlsx, ns=(bumped_again_ns, bumped_again_ns))
     ledger.record_tool_execution(
-        "bash", {"command": "python3 patch.py model.xlsx"}, "patched", False
+        "bash",
+        {"command": "python3 patch.py model.xlsx"},
+        "patched",
+        False,
+        pre_step_stats=pre_patch_stats,
     )
     assert ledger.mutated_file_seqs["model.xlsx"] == 6
     assert ledger.mutated_file_seqs["model.xlsx"] > ledger.last_image_inspection_seq

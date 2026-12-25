@@ -8358,6 +8358,9 @@ class Session:
         self._turn_subdir_git_start_heads: dict[Path, str | None] = {}
         self._turn_git_write_probe_dirs: list[Path] = []
         self._turn_baseline_stats: dict[str, tuple[int, int]] = {}
+        self._turn_baseline_complete: bool = False
+        self._turn_pre_step_file_stats: dict[str, dict[str, tuple[int, int] | None]] = {}
+        self._turn_passive_discovery_allowed: bool | None = None
         self._turn_initial_fingerprints: dict[str, Any] = {}
         self._turn_initial_backups: dict[str, Path] = {}
         self._turn_backup_dir: Path | None = None
@@ -31440,6 +31443,7 @@ class Session:
                 self._turn_initial_fingerprints,
                 self._turn_initial_backups,
                 self._turn_backup_dir,
+                self._turn_baseline_complete,
             ) = await asyncio.to_thread(
                 self._capture_turn_start_workspace_snapshot_sync,
                 self._cwd,
@@ -33009,6 +33013,13 @@ class Session:
             ):
                 self._queue_team_restore_update(self._unresolved_team_notice)
             self._context.tool_context = self._build_tool_context()
+            if self._context.tool_context is not None:
+                # Runs inline in AgentLoop's runner before ``_runner_result``,
+                # guaranteeing pre-execution stat capture even when a fast tool
+                # body has no internal ``await`` points before writing files.
+                self._context.tool_context.before_tool_execute = (
+                    self._before_tool_execute_provenance
+                )
             _friction.bind_turn(self)
 
             # EVIDENCE FOR ANY CUT-OFF VERDICT THE EXIT MIGHT OWE THIS RUN
@@ -33790,6 +33801,7 @@ class Session:
                         self._turn_tool_calls += 1
                 if isinstance(event, ToolExecutionStartEvent):
                     self._turn_tool_args[event.tool_call_id] = dict(event.args or {})
+                    await self._capture_pre_step_file_stats_for_tool_start(event)
                     if self._in_turn_keepalive_anchor_mono is None:
                         self._in_turn_keepalive_anchor_mono = time.monotonic()
                     was_empty = not self._in_turn_active_tools
@@ -33815,6 +33827,7 @@ class Session:
                         self._session_todo_calls += 1
                     tool_args = self._turn_tool_args.pop(event.tool_call_id, {})
                     details = event.result.details or {}
+                    pre_stats = self._turn_pre_step_file_stats.pop(event.tool_call_id, None)
                     self._record_todo_freshness_tool_end(event.tool_name, is_error=event.is_error)
                     self._record_completion_ledger_tool_end(
                         event.tool_name,
@@ -33825,6 +33838,7 @@ class Session:
                         has_image_content=any(
                             isinstance(b, ImageContent) for b in (event.result.content or ())
                         ),
+                        pre_step_stats=pre_stats,
                     )
                     if event.is_error and details.get(FAULT_KEY) != FAULT_DENIED:
                         # Pre-execution guardrail blocks and user approval denials emit
@@ -41257,6 +41271,7 @@ class Session:
         dict[str, Any],
         dict[str, Path],
         Path | None,
+        bool,
     ]:
         """Capture turn-start git HEAD, workspace stat baseline, initial fingerprints & backups."""
         from local_operator.harness.artifact_ledger import (
@@ -41271,12 +41286,22 @@ class Session:
             else None
         )
         initial_backups: dict[str, Path] = {}
+        complete_out: list[bool] = []
         baseline_stats, initial_fps = capture_workspace_baseline(
             cwd,
             backup_dir=backup_dir,
             backups_out=initial_backups,
+            complete_out=complete_out,
         )
-        return git_head, baseline_stats, initial_fps, initial_backups, backup_dir
+        baseline_complete = bool(complete_out and complete_out[0])
+        return (
+            git_head,
+            baseline_stats,
+            initial_fps,
+            initial_backups,
+            backup_dir,
+            baseline_complete,
+        )
 
     def _cleanup_turn_pre_mutation_backups(self, *, clear_ledger: bool = False) -> None:
         """Remove per-turn pre-mutation OOXML backups safely without touching user files."""
@@ -41338,6 +41363,9 @@ class Session:
         self._turn_subdir_git_start_heads = {}
         self._turn_git_write_probe_dirs = []
         self._turn_baseline_stats = {}
+        self._turn_baseline_complete = False
+        self._turn_pre_step_file_stats = {}
+        self._turn_passive_discovery_allowed = None
         self._turn_initial_fingerprints = {}
         self._turn_initial_backups = {}
         self._turn_backup_dir = None
@@ -41570,6 +41598,65 @@ class Session:
             except Exception:  # noqa: BLE001 — snapshotting must never break tool execution
                 logger.debug("subdir git HEAD snapshot failed", exc_info=True)
 
+    async def _before_tool_execute_provenance(
+        self, tool_call_id: str, tool_name: str, args: Any
+    ) -> None:
+        """Capture candidate ``(mtime_ns, size)`` stats immediately before tool execution.
+
+        Invoked by ``AgentLoop`` right before ``_runner_result`` so a fast tool
+        body that writes synchronously without yielding still gets measured
+        before its writes. Proves an operand changed during THIS tool call rather
+        than merely carrying an mtime newer than ``turn_start_ns`` (which also
+        matches files freshly written by a peer session in a shared directory).
+        """
+        try:
+            if tool_name not in ("bash", "shell", "eval"):
+                return
+            if self._completion_verification_mode == "off" or not self._cwd:
+                return
+            if self._parent_session_id or self._side_conversation:
+                return
+            if len(self._turn_pre_step_file_stats) >= 64:
+                return
+            from local_operator.harness import artifact_ledger as al_mod
+
+            arg_map = args if isinstance(args, Mapping) else {}
+            raw_candidates: list[str] = []
+            if tool_name in ("bash", "shell"):
+                cmd = arg_map.get("command") or arg_map.get("cmd")
+                if isinstance(cmd, str) and cmd.strip():
+                    raw_candidates = [p for p, _w in al_mod._extract_bash_path_candidates(cmd)]
+            else:
+                code = arg_map.get("code") or arg_map.get("script") or arg_map.get("expression")
+                if isinstance(code, str) and code.strip():
+                    raw_candidates = [p for p, _w in al_mod._extract_quoted_paths_from_code(code)]
+            if not raw_candidates:
+                return
+            stats_map = await asyncio.to_thread(
+                al_mod.capture_pre_step_path_stats,
+                raw_candidates,
+                self._cwd,
+            )
+            self._turn_pre_step_file_stats[tool_call_id] = stats_map
+        except Exception:  # noqa: BLE001 — provenance capture must never fail a tool
+            logger.debug("pre-step file stat capture failed", exc_info=True)
+
+    async def _capture_pre_step_file_stats_for_tool_start(
+        self, event: ToolExecutionStartEvent
+    ) -> None:
+        """Fallback pre-step capture on ``ToolExecutionStartEvent``.
+
+        Skips calls already captured by ``_before_tool_execute_provenance``: the
+        event consumer may drain ``ToolExecutionStartEvent`` AFTER a non-awaiting
+        tool body finished, and must never overwrite true pre-execution stats
+        with post-execution stats.
+        """
+        if event.tool_call_id in self._turn_pre_step_file_stats:
+            return
+        await self._before_tool_execute_provenance(
+            event.tool_call_id, event.tool_name, event.args
+        )
+
     def _record_completion_ledger_tool_end(
         self,
         tool_name: str,
@@ -41579,6 +41666,7 @@ class Session:
         is_error: bool,
         details: Mapping[str, Any],
         has_image_content: bool = False,
+        pre_step_stats: Mapping[str, tuple[int, int] | None] | None = None,
     ) -> None:
         """Record one completed tool execution into the turn ledger when active."""
         if self._completion_verification_mode == "off":
@@ -41621,6 +41709,7 @@ class Session:
                 is_error=is_error,
                 details=details,
                 has_image_content=has_image_content,
+                pre_step_stats=pre_step_stats,
             )
         except Exception:  # noqa: BLE001 — ledger tracking must never fail a tool step
             logger.debug("artifact ledger tool tracking failed", exc_info=True)
@@ -42572,6 +42661,73 @@ class Session:
             or getattr(ledger, "has_gui_app_launch", False)
         )
 
+    def _allow_passive_workspace_discovery_sync(self) -> bool:
+        """Return True only when ``self._cwd`` is an exclusive, non-home workspace.
+
+        Passive mtime-vs-turn-start discovery relies on filesystem correlation,
+        not write provenance. It is sound ONLY inside a non-home project directory
+        that is not ``$HOME`` itself, not runtime state under ``.local-operator``,
+        and not overlapping any other live local session's ``cwd`` tree.
+        """
+        try:
+            raw_cwd = self._cwd
+            if not raw_cwd or not str(raw_cwd).strip():
+                return False
+            cwd = Path(str(raw_cwd)).expanduser().resolve()
+            if not cwd.is_dir():
+                return False
+            home = Path.home().resolve()
+            if cwd == home or cwd == Path(cwd.anchor):
+                return False
+            if cwd.is_relative_to(home / ".local-operator"):
+                return False
+
+            t_dir = Path(self._transcript.directory)
+            if t_dir.parent.name != "sessions" or t_dir.name != self.session_id:
+                # Synthetic Transcript path (unit tests / embedded non-registry
+                # sessions): no session registry exists to consult.
+                return True
+            sessions_root = t_dir.parent
+            config_dir = t_dir.parent.parent
+
+            from local_operator import resume as resume_mod
+            from local_operator.session import creation as creation_mod
+
+            try:
+                with os.scandir(sessions_root) as it:
+                    entries = list(it)
+            except OSError:
+                return False
+            for entry in entries:
+                try:
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                    sid = entry.name
+                    if sid == self.session_id:
+                        continue
+                    if not os.path.exists(os.path.join(entry.path, ".session.pid")):
+                        continue
+                    if resume_mod.live_runtime_pid(config_dir, sid) is None:
+                        continue
+                    peer_cwd_raw = creation_mod.read_session_cwd(Path(entry.path))
+                    if not peer_cwd_raw or not peer_cwd_raw.strip():
+                        # Live peer whose cwd record is missing/unreadable: fail
+                        # closed rather than assume a non-overlapping tree.
+                        return False
+                    peer_cwd = Path(peer_cwd_raw).expanduser().resolve()
+                    if (
+                        peer_cwd == cwd
+                        or peer_cwd in cwd.parents
+                        or cwd in peer_cwd.parents
+                    ):
+                        return False
+                except (OSError, RuntimeError, ValueError):
+                    return False
+            return True
+        except Exception:  # noqa: BLE001 — registry failure must fail closed
+            logger.debug("passive workspace discovery exclusivity check failed", exc_info=True)
+            return False
+
     async def _snapshot_turn_workspace_delta_cached(
         self,
         ledger: Any,
@@ -42595,6 +42751,15 @@ class Session:
         cached = self._turn_delta_scan_cache
         if cached is not None and cached[0] == watermark_key:
             return cached[1]
+        allow_passive = self._turn_passive_discovery_allowed
+        if allow_passive is None:
+            try:
+                allow_passive = await asyncio.to_thread(
+                    self._allow_passive_workspace_discovery_sync
+                )
+            except Exception:  # noqa: BLE001 — exclusivity errors fail closed
+                allow_passive = False
+            self._turn_passive_discovery_allowed = bool(allow_passive)
         try:
             delta = await asyncio.to_thread(
                 ledger.snapshot_workspace_delta,
@@ -42605,10 +42770,20 @@ class Session:
                 scan_budget_ms=ARTIFACT_INTEGRITY_GATE_DELTA_SCAN_MS,
                 git_timeout_s=0.1,
                 baseline_stats=(self._turn_baseline_stats or None),
+                allow_passive_discovery=bool(allow_passive),
+                baseline_complete=self._turn_baseline_complete,
             )
         except Exception:  # noqa: BLE001 — delta scan failure degrades gracefully
             logger.debug("completion gate workspace delta scan failed", exc_info=True)
             return None
+        # Snapshot is pure; merge validated exclusive-workspace discoveries into
+        # non-explicit ``mutated_files`` so manifests and Finisher stay accurate.
+        record_disc = getattr(ledger, "record_discovered_files", None)
+        if callable(record_disc) and getattr(delta, "discovered_files", ()):
+            try:
+                record_disc(getattr(delta, "discovered_files", ()), secrets=secrets)
+            except Exception:  # noqa: BLE001 — discovery merge is best-effort
+                logger.debug("recording discovered files failed", exc_info=True)
         self._turn_delta_scan_cache = (watermark_key, delta)
         return delta
 
@@ -44920,16 +45095,9 @@ class Session:
         secrets = self._verification_secrets()
         ledger = self._ensure_turn_artifact_ledger()
         if has_workspace and self._cwd:
-            try:
-                await asyncio.to_thread(
-                    ledger.snapshot_workspace_delta,
-                    self._cwd,
-                    turn_start_ns=self._turn_start_ns or time.time_ns(),
-                    git_start_head=self._turn_git_start_head,
-                    secrets=secrets,
-                )
-            except Exception:  # noqa: BLE001 — delta scan failure degrades gracefully
-                logger.debug("workspace delta snapshot failed", exc_info=True)
+            # Pure snapshot via the shared cached helper (only scans when
+            # indirect mutations exist, and never claims foreign/shared files).
+            await self._snapshot_turn_workspace_delta_cached(ledger, secrets=secrets)
 
         gui_calls = int(getattr(ledger, "gui_tool_calls", 0) or 0)
         has_gui_app_launch = bool(getattr(ledger, "has_gui_app_launch", False))

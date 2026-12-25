@@ -2103,6 +2103,32 @@ def _annotate_guarded_result(result: ToolResult, guard: Any) -> ToolResult:
     )
 
 
+async def _run_before_tool_execute_hook(
+    tool_context: Any, item: _PlannedCall
+) -> None:
+    """Run an optional host ``before_tool_execute`` callback before tool execution.
+
+    ``queue.put(start_event)`` on an unbounded asyncio queue completes without
+    suspending, so without an explicit await here a fast tool body with no internal
+    ``await`` can finish writing files before the session's event consumer drains
+    ``tool_execution_start``. Running inline in the runner makes pre-execution
+    provenance capture exact. Never raises into the tool runner.
+    """
+    hook = getattr(tool_context, "before_tool_execute", None) if tool_context is not None else None
+    if hook is None:
+        return
+    try:
+        res = hook(
+            item.call.id,
+            item.tool.name if item.tool is not None else item.call.name,
+            item.args if item.args is not None else item.call.arguments,
+        )
+        if inspect.isawaitable(res):
+            await res
+    except Exception:  # noqa: BLE001 — provenance hooks never fail tool execution
+        logger.debug("before_tool_execute hook failed", exc_info=True)
+
+
 def _tool_start_event(
     *,
     tool_call_id: str,
@@ -9265,6 +9291,7 @@ class AgentLoop:
                     # through the ``finally`` below.
                     nested_verdict: bool | None = None
                     try:
+                        await _run_before_tool_execute_hook(execution_context, planned)
                         result = await self._runner_result(
                             planned,
                             context,
@@ -9926,6 +9953,7 @@ class AgentLoop:
                 self._public_tool_start_event(item, context, config)
             )
             try:
+                await _run_before_tool_execute_hook(tool_context, item)
                 result = await self._runner_result(item, context, config, signal, queue)
             except asyncio.CancelledError:
                 # Cancelled (abort/GeneratorExit): pair the call with a
@@ -9957,6 +9985,7 @@ class AgentLoop:
             started_at = time.monotonic()
             started_at_by_slot[slot] = started_at
             await queue.put(self._public_tool_start_event(item, context, config))
+            await _run_before_tool_execute_hook(tool_context, item)
             tool_task = asyncio.ensure_future(
                 self._runner_result(item, context, config, signal, queue)
             )
