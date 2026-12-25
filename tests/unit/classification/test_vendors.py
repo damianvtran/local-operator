@@ -164,6 +164,47 @@ async def test_the_model_override_replaces_the_vendors_own_id(manager) -> None:
     assert seen[0]["model"] == "typesafe/jev-next"
 
 
+async def test_only_openrouter_decision_vendor_headers_carry_attribution(manager) -> None:
+    secret = "synthetic-header-secret"
+    base = {"Authorization": "Bearer " + secret, "Content-Type": "application/json"}
+    assert RadientVendor(manager)._headers(secret) == base
+    assert TypeSafeVendor(manager)._headers(secret) == base
+
+    or_headers = OpenRouterVendor(manager)._headers(secret)
+    assert or_headers == {
+        **base,
+        "HTTP-Referer": "https://local-operator.com",
+        "X-OpenRouter-Title": "Local Operator",
+        "X-Title": "Local Operator",
+        "X-OpenRouter-Categories": "cli-agent,personal-agent",
+    }
+
+
+async def test_openrouter_vendor_decide_sends_attribution_on_the_wire(manager, monkeypatch) -> None:
+    monkeypatch.delenv("OPENROUTER_API_BASE", raising=False)
+    monkeypatch.delenv("OPENROUTER_BASE_URL", raising=False)
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return json_response({"model": OPENROUTER_MODEL, "answers": {}})
+
+    vendor = OpenRouterVendor(manager, client=client_for(handler))
+    monkeypatch.setattr(
+        vendor, "credential", AsyncMock(return_value=SecretStr("synthetic-or-decision"))
+    )
+    await vendor.decide(request_of(choice_question()), timeout_s=5.0)
+
+    assert len(seen) == 1
+    assert str(seen[0].url) == "https://openrouter.ai/api/alpha/decisions"
+    assert seen[0].headers["authorization"] == "Bearer " + "synthetic-or-decision"
+    assert seen[0].headers["content-type"] == "application/json"
+    assert seen[0].headers["http-referer"] == "https://local-operator.com"
+    assert seen[0].headers["x-openrouter-title"] == "Local Operator"
+    assert seen[0].headers["x-title"] == "Local Operator"
+    assert seen[0].headers["x-openrouter-categories"] == "cli-agent,personal-agent"
+
+
 # ---------------------------------------------------------------------------
 # The answer shapes (§3)
 # ---------------------------------------------------------------------------

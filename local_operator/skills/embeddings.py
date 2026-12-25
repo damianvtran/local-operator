@@ -33,15 +33,16 @@ from typing import Any, Callable, Protocol, runtime_checkable
 
 import httpx
 
-from local_operator.providers.clients import (
-    openrouter_attribution_headers,
-    raise_for_status,
-)
+from local_operator.providers.clients import raise_for_status
 from local_operator.providers.failover import (
     ProviderError,
     backoff_delay_ms,
     is_transient_error,
     wrap_transport_error,
+)
+from local_operator.providers.openrouter_attribution import (
+    is_openrouter_url,
+    openrouter_attribution_headers,
 )
 
 #: Same-endpoint attempts for one embedding request. Small on purpose: the
@@ -357,7 +358,7 @@ class ApiEmbedder:
             headers: dict[str, str] = {"Authorization": f"Bearer {self.api_key}"}
             # When proxying embedding calls through OpenRouter, provide app
             # attribution headers so requests are properly identified and ranked.
-            if "openrouter.ai" in self.base_url:
+            if is_openrouter_url(self.base_url):
                 headers.update(openrouter_attribution_headers())
             try:
                 post_coro = self._client.post(

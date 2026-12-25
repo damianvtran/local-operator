@@ -27,6 +27,7 @@ from typing import Any
 import httpx
 
 from local_operator.i18n.keys import web_search as web_search_copy
+from local_operator.providers.openrouter_attribution import openrouter_attribution_headers
 from local_operator.web_search.models import (
     SearchCost,
     SearchResponse,
@@ -106,6 +107,7 @@ async def search(
             "max_output_tokens": MAX_OUTPUT_TOKENS,
         },
         label=LABEL,
+        extra_headers=openrouter_attribution_headers(),
     )
     sources, answer = responses_wire.parse_responses_search(payload, limit, LABEL)
     usage = responses_wire.responses_usage(payload)

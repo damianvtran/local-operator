@@ -160,6 +160,66 @@ def test_messages_parser_is_the_deepseek_parser_with_a_label() -> None:
         anthropic_wire.parse_messages_search(payload, 5, "Anthropic")
 
 
+@pytest.mark.asyncio
+async def test_post_responses_merges_extra_headers_without_overriding_auth() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"id": "r1"}, headers={"x-request-id": "req-1"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        payload, request_id = await responses_wire.post_responses(
+            http,
+            url="https://openrouter.ai/api/v1/responses",
+            bearer="real-bearer",
+            body={"model": "openai/gpt-4.1-nano"},
+            label="OpenRouter",
+            extra_headers={
+                "HTTP-Referer": "https://local-operator.com",
+                "X-OpenRouter-Title": "Local Operator",
+                "Authorization": "Bearer clobber-attempt",
+                "Content-Type": "text/plain",
+                "Accept": "text/plain",
+            },
+        )
+
+    assert payload == {"id": "r1"} and request_id == "req-1"
+    headers = seen[0].headers
+    assert headers["HTTP-Referer"] == "https://local-operator.com"
+    assert headers["X-OpenRouter-Title"] == "Local Operator"
+    assert headers["Authorization"] == "Bearer " + "real-bearer"
+    assert headers["Content-Type"] == "application/json"
+    assert headers["Accept"] == "application/json"
+
+
+@pytest.mark.asyncio
+async def test_post_responses_default_sends_no_attribution_headers() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"id": "r2"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        await responses_wire.post_responses(
+            http,
+            url="https://api.openai.com/v1/responses",
+            bearer="openai-bearer",
+            body={"model": "gpt-4.1-nano"},
+            label="OpenAI",
+        )
+
+    headers = seen[0].headers
+    assert headers["Authorization"] == "Bearer " + "openai-bearer"
+    assert headers["Content-Type"] == "application/json"
+    assert headers["Accept"] == "application/json"
+    assert "HTTP-Referer" not in headers
+    assert "X-OpenRouter-Title" not in headers
+    assert "X-Title" not in headers
+    assert "X-OpenRouter-Categories" not in headers
+
+
 def test_messages_tool_result_error_code_is_surfaced() -> None:
     payload = {
         "content": [

@@ -112,6 +112,10 @@ from local_operator.providers.failover import (
     is_successful_terminal,
 )
 from local_operator.providers.image_rejection import stream_with_rejected_image_retry
+from local_operator.providers.openrouter_attribution import (
+    is_openrouter_url,
+    openrouter_attribution_headers as openrouter_attribution_headers,
+)
 from local_operator.providers.replay import (
     REASONING_ECHO_PLACEHOLDER,
     credential_scope,
@@ -222,22 +226,6 @@ def _responses_output_bytes(items: Sequence[Mapping[str, Any]]) -> int:
                 # field, not text; repeated snapshots remain separate from deltas.
                 size += len(str(part.get("refusal") or "").encode("utf-8"))
     return size
-
-
-def openrouter_attribution_headers() -> dict[str, str]:
-    """Attribution headers identifying Local Operator to OpenRouter.
-
-    OpenRouter uses these headers to credit requests to Local Operator in app
-    rankings and public showcase discovery. Both `X-Title` (backward-compatible
-    alias) and `X-OpenRouter-Title` (preferred modern header) are sent along with
-    the canonical referer and marketplace category tags.
-    """
-    return {
-        "HTTP-Referer": "https://local-operator.com",
-        "X-OpenRouter-Title": "Local Operator",
-        "X-Title": "Local Operator",
-        "X-OpenRouter-Categories": "cli-agent,personal-agent",
-    }
 
 
 def _error_payload(response: httpx.Response) -> Any:
@@ -11554,8 +11542,12 @@ def client_for_spec(
 
         return MetaModelApiClient(base_url=base, http_client=http_client, openai_api="responses")
     extra_headers = None
-    if spec.provider == "openrouter":
-        extra_headers = openrouter_attribution_headers()
+    if spec.provider == "openrouter" or is_openrouter_url(base):
+        # Attribution follows the OpenRouter host too: custom `openai-compatible`
+        # specs pointed at openrouter.ai bypass `spec.provider == "openrouter"`.
+        # `routed_preferences` and `openai_api` stay gated on `spec.provider` so
+        # those custom specs keep their plain chat-completions wire dialect.
+        extra_headers = {**(extra_headers or {}), **openrouter_attribution_headers()}
     elif credential_provider_id(spec.provider) == "kimi":
         # The OAuth grant is minted against a device fingerprint; every
         # inference call must present the same X-Msh-* headers or the provider

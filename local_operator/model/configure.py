@@ -106,6 +106,7 @@ from local_operator.model.registry import (
     unknown_model_info,
 )
 from local_operator.model.speed import supports_fast_mode
+from local_operator.providers.openrouter_attribution import openrouter_attribution_headers
 from local_operator.providers.registry import (
     env_secret_is_oauth as _env_secret_is_oauth,
 )
@@ -1646,12 +1647,7 @@ VALIDATION_ENDPOINTS: dict[str, ValidationDescriptor] = {
     "openai": ValidationDescriptor("https://api.openai.com/v1/models"),
     "openrouter": ValidationDescriptor(
         "https://openrouter.ai/api/v1/models",
-        extra_headers={
-            "HTTP-Referer": "https://local-operator.com",
-            "X-OpenRouter-Title": "Local Operator",
-            "X-Title": "Local Operator",
-            "X-OpenRouter-Categories": "cli-agent,personal-agent",
-        },
+        extra_headers=openrouter_attribution_headers(),
     ),
     "radient": ValidationDescriptor("https://api.radienthq.com/v1/models"),
     "anthropic": ValidationDescriptor(

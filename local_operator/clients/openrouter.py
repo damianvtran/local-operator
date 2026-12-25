@@ -5,6 +5,11 @@ from pydantic import BaseModel, SecretStr
 
 from local_operator.clients._http import MODEL_LIST_TIMEOUT, response_body
 from local_operator.env import resolve_openrouter_api_base
+from local_operator.providers.openrouter_attribution import (
+    OPENROUTER_APP_TITLE,
+    OPENROUTER_REFERER,
+    openrouter_attribution_headers,
+)
 
 
 class OpenRouterModelPricing(BaseModel):
@@ -82,8 +87,8 @@ class OpenRouterClient:
         self.api_key = api_key
         cleaned_base = base_url.strip().rstrip("/") if base_url is not None else ""
         self.base_url = cleaned_base or resolve_openrouter_api_base()
-        self.app_title = "Local Operator"
-        self.http_referer = "https://local-operator.com"
+        self.app_title = OPENROUTER_APP_TITLE
+        self.http_referer = OPENROUTER_REFERER
 
         if not self.api_key:
             raise RuntimeError("OpenRouter API key is required")
@@ -99,12 +104,9 @@ class OpenRouterClient:
         """
         url = f"{self.base_url}/models"
         headers = {
+            **openrouter_attribution_headers(),
             "Authorization": f"Bearer {self.api_key.get_secret_value()}",
             "Content-Type": "application/json",
-            "HTTP-Referer": self.http_referer,
-            "X-OpenRouter-Title": self.app_title,
-            "X-Title": self.app_title,
-            "X-OpenRouter-Categories": "cli-agent,personal-agent",
         }
 
         try:

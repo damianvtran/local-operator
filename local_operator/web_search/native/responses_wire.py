@@ -30,6 +30,7 @@ records both as reported and :mod:`.pricing` is told which wire it is pricing.
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from typing import Any, AsyncIterator
 
 import httpx
@@ -257,19 +258,23 @@ async def post_responses(
     bearer: str,
     body: dict[str, Any],
     label: str,
+    extra_headers: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, Any], str | None]:
     """One non-streamed Responses call: ``(payload, request id)``; raises on HTTP failure.
 
     Shared by every key-billed Responses vendor (OpenAI, xAI, Alibaba) so the
     auth header, the error shape and the request-id capture cannot drift
     between them. The bearer is never part of an error: the HTTP error carries
-    the vendor's own (bounded) body only.
+    the vendor's own (bounded) body only. Optional ``extra_headers`` (for vendor
+    app attribution) merge underneath auth/content headers and can never
+    override them.
     """
     from local_operator.web_search.native.base import error_text
 
     response = await client.post(
         url,
         headers={
+            **(extra_headers or {}),
             "Authorization": f"Bearer {bearer}",
             "Content-Type": "application/json",
             "Accept": "application/json",
