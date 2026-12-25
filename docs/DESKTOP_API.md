@@ -2243,21 +2243,20 @@ HTTP shutdown/last-reader cleanup only disposes the viewer; it never stops work.
 **A brand-new empty local conversation's FIRST prompt is queued, not awaited
 across the runtime boot.** When the conversation has no transcript (or a
 zero-byte plain one, with no archive), has no live owner/runtime, and the
-  request is an ordinary typed (or unset-input-mode) prompt with no audio, STT
-  receipt claims, pinned `queue`/`both` delivery, on-screen Computer directive
-  or dictated/mixed input provenance, `POST .../{id}/messages`
-writes the same durable `inbox.jsonl` row the busy-owner path writes
-(`wake=True`, `source=user`, `command_id=request_id`, with staged
-`image_refs`/`file_refs`), starts the runtime with the existing background
-`warm()`, and answers `200 {status:"queued", detail:"queued for the next
-runtime — it will run it"}` immediately instead of holding the HTTP request for
-the cold engage. The runtime's boot drain delivers the row (with its
-attachments) through the ordinary prompt admission; the queued receipt replays
-on a retry. Every other request — an existing or compressed conversation, a
-    stopped session, a peer, a live inbox owner (whose existing busy-owner queue
- applies), `steer`, audio, STT receipts, pinned delivery modes, an on-screen
-  Computer turn, or dictated/mixed input provenance — keeps today's blocking
-  admission.
+request is an ordinary typed (or unset-input-mode) prompt with no audio, STT
+receipt claims, pinned `queue`/`both` delivery, on-screen Computer directive or
+dictated/mixed input provenance, `POST .../{id}/messages` writes the same
+durable `inbox.jsonl` row the busy-owner path writes (`wake=True`,
+`source=user`, `command_id=request_id`, with staged `image_refs`/`file_refs`),
+starts the runtime with the existing background `warm()`, and answers
+`200 {status:"queued", detail:"queued for the next runtime — it will run it"}`
+immediately instead of holding the HTTP request for the cold engage. The
+runtime's boot drain delivers the row (with its attachments) through the
+ordinary prompt admission; the queued receipt replays on a retry. Every other
+request — an existing or compressed conversation, a stopped session, a peer, a
+live inbox owner (whose existing busy-owner queue applies), `steer`, audio, STT
+receipts, pinned delivery modes, an on-screen Computer turn, or dictated/mixed
+input provenance — keeps today's blocking admission.
 
 The private0600 `desktop-receipts.db` stores request fingerprints and completed
 non-secret responses, not raw request or answer bodies. Reusing a UUID with
