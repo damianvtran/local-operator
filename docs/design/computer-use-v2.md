@@ -387,3 +387,45 @@ The user points at things with the mouse while talking ("switch this and switch 
 - Whether non-focus input via `CGEventPostToPid` is reliable enough across AppKit/SwiftUI/Electron apps for typing under an `app` lease, or whether `app` leases should stay AX-only for input and surface `needs_focus` for keyboard.
 - Whether to keep the sensitive System-Settings pane guard at all (identifier-based) or leave it to the OS authentication prompts and the user block list.
 - Rust (Windows/Linux) parity timing for Phase 1 native items.
+
+---
+
+## Delivery record — 2026-12-25
+
+Every slice below is merged on `main` (v0.132.19+) and present in the working tree of
+`~/local-operator`; the code can be run end-to-end from this checkout.
+
+| Slice | PR | Merge commit | What landed (paths) |
+| --- | --- | --- | --- |
+| Pointer context | #5817 | `80a893f889` | `computer_use/pointer_context.py`; `protocol.py` (`UserPointer`, `PointerTrail`, `pointer_history_s` bounded 0–30 s); `backend.py` `user_pointer` capability gate; `tool.py` observe trail; reflex snapshot |
+| Voice v2 | #5819 | `c6a3ed7135` | bounded `verifying` + stage deadlines in `desktop_voice.py`; `_ambient_speech` wordlist and stop-gate removed; `tests/unit/voice/` |
+| Tier routing + failover | #5820 | `a5da8ecb6d` | `local_operator/providers/model_fast_tier.py`, `model_tiers.py`; failover cascade for both loops |
+| Two-loop turn bus | #5822 | `c8da7017dc` | `computer_use/turn_bus.py`; `dual_process.py` reflex handoff / directive lane; HUD steering |
+| Benchmark harness §4.13 | #5825 | `0c7a615302` | `computer_use/bench_scenarios.py` (16 scenarios); `scripts/bench_computer_v2.py`; `tests/unit/computer_use/test_bench_v2.py` |
+| Policy heuristic removal | #5829 | `7b4231023e` | `computer_use/policy.py` + callers: name/title allow–deny heuristics removed; companion self-protection, Secure Input and the user block list stay |
+| Worker / system1 simplification | #5832 | `eb3a3f301c` | worker is a full-toolset background subagent; `system1.py` single vision call |
+| Voice utterance STT deadline | #5836 | `635dfdfa96` | `server/routes/desktop_voice.py`: one shared `_UTTERANCE_DEADLINE_S = 8.0`; overruns return 504 `stt_timeout` ("I didn't catch that.") |
+| Anonymized wording | #5838 | `266ece012c` | third-party product name removed from computer-use copy and tests; parity tests renamed to `tests/unit/computer_use/test_computer_parity.py` |
+
+### Benchmark receipt — run 2026-12-25
+
+- `benchmarks/computer_use_v2/bench-receipt-2026-12-25.json` and `.md`
+  (schema `computer_v2_bench/1`, driver fake companion + real-router voice rig,
+  16 scenarios, **16 passed / 0 failed / 0 skipped**; see
+  `benchmarks/computer_use_v2/README.md`).
+- Scenarios: `open_app_and_type`, `cross_app_sequence`, `locate_and_click`,
+  `screen_question_reflex`, `background_handoff`, `voice_turn_ingress`,
+  `lease_contention`, `human_interference`, `edge_sheet_window`,
+  `edge_covered_window`, `edge_hung_app`, `edge_missing_permission`,
+  `provider_failover`, `pointer_resolves_element`,
+  `pointer_trail_in_reflex_context`, `pointer_history_on_demand`.
+- Reproduce: `PYTHONPATH=. python scripts/bench_computer_v2.py --json-out <file> --md-out <file>`.
+  Unit coverage: `tests/unit/computer_use/` (bench, pointer, turn bus, failover,
+  voice, policy, parity).
+
+### Acceptance
+
+- Automated: bench harness 16/16 passed (receipt above).
+- Live machine: operator confirmation of a real Option+Space voice turn on the
+  installed build is pending; no `voice_utterance` rows in the desktop log since
+  the 8 s deadline fix landed.
