@@ -898,9 +898,9 @@ def test_eval_show_image_auto_tiling_and_explicit_zoom_preservation() -> None:
 
 
 def test_pruning_user_captured_frame_reclaimable_only_when_superseded_and_bounds() -> None:
-    assert pruning.STALE_TOOL_READ_IMAGES_TRIGGER == 24
-    assert pruning.STALE_TOOL_READ_IMAGES_KEEP == 6
-    assert pruning.SHOW_IMAGE_STREAM_KEEP == 4
+    assert pruning.STALE_TOOL_READ_IMAGES_TRIGGER == 12
+    assert pruning.STALE_TOOL_READ_IMAGES_KEEP == 4
+    assert pruning.SHOW_IMAGE_STREAM_KEEP == 3
 
     img_b64 = base64.b64encode(_make_png(300, 200)).decode("ascii")
     init_frame = ImageContent(
@@ -947,7 +947,7 @@ def test_pruning_user_captured_frame_reclaimable_only_when_superseded_and_bounds
     assert (0, 2) not in reclaimable_coords
     assert (0, 2) in set(partition.protected)
 
-    # Tool-role unified show_image stream keeps newest SHOW_IMAGE_STREAM_KEEP (4)
+    # Tool-role unified show_image stream keeps newest SHOW_IMAGE_STREAM_KEEP (3)
     # frames and reclaims older show_image tool frames in place.
     show_msgs: list[Message] = [Message.user("inspect pages")]
     for idx in range(7):
@@ -976,13 +976,13 @@ def test_pruning_user_captured_frame_reclaimable_only_when_superseded_and_bounds
         keep_recent_frames=1,
         flush=True,
     )
-    assert pruned == 3
+    assert pruned == 4
     surviving_show = [
         idx
         for idx, msg in enumerate(show_msgs[1:])
         if any(isinstance(b, ImageContent) for b in msg.content)
     ]
-    assert surviving_show == [3, 4, 5, 6]
+    assert surviving_show == [4, 5, 6]
 
 
 @pytest.mark.asyncio
@@ -1032,35 +1032,50 @@ async def test_output_read_diet_and_third_page_ranged_read_hint(tmp_path: Path) 
 
 def test_sequential_probe_batching_nudge_and_compound_reset() -> None:
     guard = loop_mod._NoProgressGuard(history=loop_mod.deque(maxlen=64))
-    for i in range(5):
+    exec_seq = [
+        ("eval", {"code": "x = 1"}),
+        ("bash", {"command": "ls -la"}),
+        ("write", {"path": "a.py", "content": "1"}),
+    ]
+    for i, (tname, targs) in enumerate(exec_seq):
         b = guard.observe_batch(
-            [ToolCall(id=f"c{i}", name="read", arguments={"path": f"f{i}.py"})],
+            [ToolCall(id=f"c{i}", name=tname, arguments=targs)],
             [
                 ToolResult(
-                    tool_call_id=f"c{i}", tool_name="read", content=[TextContent(text=f"t{i}")]
+                    tool_call_id=f"c{i}", tool_name=tname, content=[TextContent(text=f"t{i}")]
                 )
             ],
             [False],
             check_unchanged=False,
         )
         assert b.sequential_probe_warn is False
-    # 6th consecutive single-file read/glob/grep probe triggers sequential_probe_warn.
-    b6 = guard.observe_batch(
-        [ToolCall(id="c5", name="grep", arguments={"pattern": "foo"})],
-        [ToolResult(tool_call_id="c5", tool_name="grep", content=[TextContent(text="out")])],
+    # 4th consecutive single-tool execution turn triggers sequential_probe_warn.
+    b4 = guard.observe_batch(
+        [ToolCall(id="c3", name="edit", arguments={"path": "a.py"})],
+        [ToolResult(tool_call_id="c3", tool_name="edit", content=[TextContent(text="ok")])],
         [False],
         check_unchanged=False,
     )
-    assert b6.sequential_probe_warn is True
-    # Stateful bash/eval calls reset consecutive_single_probe_turns to 0 (never nudged!).
-    b7 = guard.observe_batch(
-        [ToolCall(id="c6", name="bash", arguments={"command": "ls -la"})],
-        [ToolResult(tool_call_id="c6", tool_name="bash", content=[TextContent(text="out2")])],
-        [False],
-        check_unchanged=False,
-    )
-    assert b7.sequential_probe_warn is False
-    assert guard.consecutive_single_probe_turns == 0
+    assert b4.sequential_probe_warn is True
+    # Read/discovery/bookkeeping/MCP calls strictly reset consecutive_single_probe_turns to 0.
+    for idx, (tname, targs) in enumerate(
+        [
+            ("read", {"path": "f.py"}),
+            ("glob", {"pattern": "*.py"}),
+            ("grep", {"pattern": "foo"}),
+            ("todo", {"op": "view"}),
+            ("mcp__desktop_actions", {"actions": [{"type": "screenshot"}]}),
+        ],
+        start=4,
+    ):
+        b_non = guard.observe_batch(
+            [ToolCall(id=f"c{idx}", name=tname, arguments=targs)],
+            [ToolResult(tool_call_id=f"c{idx}", tool_name=tname, content=[TextContent(text="ok")])],
+            [False],
+            check_unchanged=False,
+        )
+        assert b_non.sequential_probe_warn is False
+        assert guard.consecutive_single_probe_turns == 0
 
 
 @pytest.mark.asyncio

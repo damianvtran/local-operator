@@ -4923,7 +4923,7 @@ class TestMatchedEvaluationHooks:
         assert "never wrap GUI click-loops in `eval` `tool()`" in kickoff
         assert "`eval` `show_image`" in kickoff
         assert "`read` (`visual=true`)" in kickoff
-        assert "patch with `edit` hunks" in kickoff
+        assert "define reusable helpers once in the persistent `eval` kernel" in kickoff
         assert "preserve untouched baseline entries/template structure" in kickoff
         assert "contact sheet" in kickoff
         assert "do NOT take a standalone screenshot on Turn 1" in kickoff

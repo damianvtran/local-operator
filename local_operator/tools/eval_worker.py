@@ -1715,6 +1715,31 @@ def _format_error(exc: BaseException) -> str:
                 f"({sys.version_info.major}.{sys.version_info.minor}), but IS available "
                 "in /usr/bin/python3 — run via bash with /usr/bin/python3.]"
             )
+    if _READONLY_SANDBOX_MODE is not None and isinstance(exc, PermissionError):
+        raw_msg = str(exc)
+        if "read-only eval:" not in raw_msg:
+            raw_fname = getattr(exc, "filename", None)
+            fname_str = os.fsdecode(raw_fname) if isinstance(raw_fname, (str, bytes)) else ""
+            probe_targets = (fname_str, raw_msg)
+            if any(
+                (
+                    "/tmp/systemd-private-" in target
+                    or target.startswith(("/proc/", "/sys/", "/root/"))
+                    or target in ("/proc", "/sys", "/root")
+                    or "'/proc/" in target
+                    or "'/sys/" in target
+                    or "'/root/" in target
+                    or '"/proc/' in target
+                    or '"/sys/' in target
+                    or '"/root/' in target
+                )
+                for target in probe_targets
+                if target
+            ):
+                formatted += (
+                    "\nNote: OS-level EACCES on root-owned directory; skip unreadable entries "
+                    "via os.walk(root, onerror=lambda e: None) or try/except PermissionError."
+                )
     return formatted
 
 
@@ -3040,6 +3065,7 @@ _RO_SUBPROCESS_ALLOWLIST: frozenset[str] = frozenset(
         "xprop",
         "wmctrl",
         "ldd",
+        "which",
     }
 )
 
@@ -3056,6 +3082,13 @@ _RO_LDD_ALLOWED_LONG_FLAGS: frozenset[str] = frozenset(
     {"--verbose", "--unused", "--version", "--help"}
 )
 _RO_LDD_ALLOWED_SHORT_FLAGS: frozenset[str] = frozenset({"v", "u", "V"})
+
+# Tight read-only flag allowlist for ``which`` (searches $PATH and prints
+# resolved paths only; never executes binaries). ``command`` is STRICTLY
+# FORBIDDEN from ``_RO_SUBPROCESS_ALLOWLIST`` because POSIX ``command <bin>``
+# without ``-v`` executes arbitrary non-allowlisted binaries.
+_RO_WHICH_ALLOWED_LONG_FLAGS: frozenset[str] = frozenset({"--all", "--version", "--help"})
+_RO_WHICH_ALLOWED_SHORT_FLAGS: frozenset[str] = frozenset({"a", "s"})
 
 # Headless 3D/CAD renderers permitted ONLY when kernel filesystem confinement
 # (Linux Landlock or macOS Seatbelt) enforces zero writes outside
@@ -4820,6 +4853,27 @@ def _make_readonly_audit_hook(
                     "(read-only flags only)"
                 )
 
+    def _validate_which_argv(argv: list[str]) -> None:
+        # Allow only read-only PATH-lookup flags so ``which`` cannot invoke any
+        # unexpected option across platforms (BSD/GNU/debianutils).
+        for arg in argv[1:]:
+            if arg == "--":
+                break
+            if not arg.startswith("-") or arg == "-":
+                continue
+            if arg.startswith("--"):
+                if arg in _RO_WHICH_ALLOWED_LONG_FLAGS:
+                    continue
+                _deny(
+                    f"read-only eval: which flag {arg!r} is not permitted "
+                    "(allowed: -a, -s, --all, --version, --help)"
+                )
+            if not all(ch in _RO_WHICH_ALLOWED_SHORT_FLAGS for ch in arg[1:]):
+                _deny(
+                    f"read-only eval: which flag {arg!r} is not permitted "
+                    "(allowed: -a, -s, --all, --version, --help)"
+                )
+
     def _validate_output_tool_argv(base: str, argv: list[str], proc_cwd: str | None) -> None:
         if kernel_enforced:
             return
@@ -5396,6 +5450,8 @@ def _make_readonly_audit_hook(
             _validate_wmctrl_argv(argv)
         elif effective_base == "ldd":
             _validate_ldd_argv(argv)
+        elif effective_base == "which":
+            _validate_which_argv(argv)
         elif effective_base in (
             "tshark",
             "ffmpeg",

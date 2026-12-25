@@ -819,7 +819,7 @@ async def test_eval_captured_frame_participates_in_pruning_downscaling_and_sessi
     assert tool.execute is not None
 
     # Generate 6 distinct photographic frames (1024x768) across 6 separate eval cells
-    # (SHOW_IMAGE_STREAM_KEEP = 4 -> 2 older frames reclaimable, 4 newest protected).
+    # (SHOW_IMAGE_STREAM_KEEP = 3 -> 3 older frames reclaimable, 3 newest protected).
     cell_results: list[ToolResult] = []
     for idx in range(6):
         img = Image.new("RGB", (1024, 768))
@@ -866,10 +866,10 @@ async def test_eval_captured_frame_participates_in_pruning_downscaling_and_sessi
             )
         )
 
-    # 1. partition_captures marks the 2 older eval show_image frames reclaimable while
-    #    protecting the user upload and the newest SHOW_IMAGE_STREAM_KEEP (2) renders.
+    # 1. partition_captures marks the 3 older eval show_image frames reclaimable while
+    #    protecting the user upload and the newest SHOW_IMAGE_STREAM_KEEP (3) renders.
     part = partition_captures(messages)
-    assert len(part.reclaimable) == 2
+    assert len(part.reclaimable) == 3
     assert all(
         c.producer_scope == "builtin:eval" and c.stream_id == "show_image" for c in part.reclaimable
     )

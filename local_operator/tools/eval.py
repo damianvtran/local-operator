@@ -4072,14 +4072,14 @@ def build_eval_tool(
         label="Python",
         describe_approval=_describe_eval_approval,
         description=(
-            "Run Python in a persistent per-session kernel (state survives across "
-            "calls; top-level await and trailing expression return supported). "
-            "Use for Python computation, data/XML transforms, and library "
-            "checks. display(value) renders user-only output; show_image(source, "
-            "caption='', max_edge=...) returns inline images (>=5 without max_edge "
-            "auto-tile into one contact sheet); foreground tool(name, **args) "
-            "invokes another tool. Print concise answers. Background kernels omit "
-            "tool() and show_image()."
+            "Run Python in a persistent per-session kernel (variables, imports, and "
+            "helpers persist across calls; top-level await and trailing expression "
+            "return supported). Use for Python computation, data/XML transforms, and "
+            "library checks — define helpers once and call them in concise follow-ups "
+            "instead of writing temp scripts. display(value) renders user-only output; "
+            "show_image(source, caption='', max_edge=...) returns inline images (>=5 "
+            "without max_edge auto-tile); foreground tool(name, **args) invokes another "
+            "tool. Background kernels omit tool()/show_image()."
         ),
         parameters=EvalParams.model_json_schema(),
         approval_tier="exec",

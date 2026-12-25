@@ -892,10 +892,12 @@ def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
                 "numeric transforms) over GUI clicks when faster/exact "
                 "(respecting any task rule against API/DOM bypasses). Keep unavoidable "
                 f"GUI clicks in batched `{actions_tool}` calls (never wrap GUI click-loops "
-                "in `eval` `tool()`). Keep `eval` cells concise and guard exploratory "
-                "lookups against exceptions; for multi-step or iterative scripts, save "
-                "via `write`/`edit` in `$LOCAL_OPERATOR_SCRATCHPAD` and patch with `edit` "
-                "hunks instead of re-emitting large inline `eval` cells. "
+                "in `eval` `tool()`). Keep `eval` cells concise and guard lookups "
+                "against exceptions: define reusable helpers once in the persistent "
+                "`eval` kernel and call them in short follow-ups instead of "
+                "re-emitting scripts or splitting Python into scratchpad "
+                "`write`/`edit` + `bash` loops; reserve `write`/`edit` for real "
+                "workspace deliverables or external scripts. "
                 "Batch parallel read-only calls, skip filler prose, and do NOT take a "
                 "standalone screenshot on Turn 1 (initial screenshot attached)."
             ),
@@ -910,7 +912,9 @@ def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
                 "files, validate or save via the installed native app or CLI. Inspect "
                 "visual outputs via `read` (`visual=true`) or `eval` `show_image` (for "
                 "5+ pages/slides, stitch a labeled contact sheet and zoom-crop suspect "
-                "regions); visually render 3D/CAD exports."
+                "regions); visually render 3D/CAD exports. Verify delivered scripts/apps "
+                "under the default system runtime (`python3`, `node` on `PATH`), not "
+                "private scratchpad virtualenvs unless requested."
             ),
             (  # i18n: ignore model-facing prompt
                 "- **Multi-leg & irreversible commits:** Verify end-to-end feasibility "
@@ -925,11 +929,19 @@ def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
             ),
         ]
     )
-    lines.append(  # i18n: ignore model-facing prompt
-        "- **Pre-finish audit:** Before answering, verify every explicit requirement "
-        "directly against final persisted files or live state on disk (re-checking "
-        "untouched baselines and re-syncing/re-pushing any externally published artifact)."
-    )
+    if (config.completion_verification or "off").strip().lower() != "off":
+        lines.append(  # i18n: ignore model-facing prompt
+            "- **Pre-finish audit:** Before answering, run ONE consolidated check "
+            "confirming final deliverable paths exist on disk and "
+            "re-syncing/re-pushing any externally published artifact (avoid redundant "
+            "multi-turn self-audits)."
+        )
+    else:
+        lines.append(  # i18n: ignore model-facing prompt
+            "- **Pre-finish audit:** Before answering, verify every explicit requirement "
+            "directly against final persisted files or live state on disk (re-checking "
+            "untouched baselines and re-syncing/re-pushing any externally published artifact)."
+        )
     if config.ask_dir:
         lines.append(  # i18n: ignore model-facing prompt
             f"- **Clarification:** Use `{ask_tool}` for ambiguous/missing requirements "

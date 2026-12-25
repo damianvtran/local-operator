@@ -709,7 +709,7 @@ MEASURED_TOKENS: dict[str, int] = {
     # 766 -> 663 (-103, Gen 24 PR #5776): built-in wire schema diet.
     # 663 -> 662 (-1, Gen 26): neutralized "Prefer over bash" -> "Use for Python"
     # and updated show_image auto-tile threshold >=3 -> >=5 in eval wire description.
-    "eval": 662,
+    "eval": 674,
     #: Media wave-2 edit lane (2026-10-10): the source paragraph now names
     #: the by-reference input (``source_attachment``) and the edit rungs;
     #: +63 tokens over the 730 the slimming wave measured — re-measured
@@ -1119,7 +1119,7 @@ MEASURED_TOKENS: dict[str, int] = {
     # `block` reasons as conditions move, `start` parallel active items, and
     # reconcile on mid-turn nudges batched with real work). Off the wire, so
     # ``bench_context_budget.py``'s tool_schemas are byte-identical.
-    "todo": 663,
+    "todo": 615,
     # NEW (video phase, 2026-10-10): the ``video_status`` doc — the cold-safe
     # read side: states, the at-most-once registration and the watcher handoff.
     "video_status": 202,
