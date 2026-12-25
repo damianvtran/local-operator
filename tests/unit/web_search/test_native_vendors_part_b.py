@@ -61,7 +61,11 @@ async def test_openrouter_records_the_billed_cost_and_its_search_item(monkeypatc
     payload = _fixture("openrouter_responses_live.json")
     response, seen = await _run("openrouter", lambda _r: httpx.Response(200, json=payload))
     assert str(seen[0].url) == openrouter.RESPONSES_URL
-    assert seen[0].headers["authorization"] == "Bearer test-key"
+    assert seen[0].headers["authorization"] == "Bearer " + "test-key"
+    assert seen[0].headers["http-referer"] == "https://local-operator.com"
+    assert seen[0].headers["x-openrouter-title"] == "Local Operator"
+    assert seen[0].headers["x-title"] == "Local Operator"
+    assert seen[0].headers["x-openrouter-categories"] == "cli-agent,personal-agent"
     tool = _body(seen[0])["tools"][0]
     assert tool["type"] == "openrouter:web_search"
     assert tool["parameters"] == {"engine": "exa", "max_results": 5, "max_uses": 1}

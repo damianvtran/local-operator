@@ -109,7 +109,11 @@ async def test_the_call_shape_and_the_reported_cost() -> None:
     request = recorder.requests[0]
     assert request.method == "POST"
     assert str(request.url) == rung_mod.OPENROUTER_IMAGES_URL
-    assert request.headers["authorization"] == "Bearer ork-1"
+    assert request.headers["authorization"] == "Bearer " + "ork-1"
+    assert request.headers["http-referer"] == "https://local-operator.com"
+    assert request.headers["x-openrouter-title"] == "Local Operator"
+    assert request.headers["x-title"] == "Local Operator"
+    assert request.headers["x-openrouter-categories"] == "cli-agent,personal-agent"
     body = recorder.bodies[0]
     assert body["model"] == rung_mod.OPENROUTER_DEFAULT_IMAGE_MODEL
     assert body["prompt"] == "a cat"
@@ -206,6 +210,12 @@ async def test_an_edit_checks_the_model_capability_then_sends_input_references()
     assert recorder.requests[0].method == "GET"
     assert recorder.requests[0].url.path == "/api/v1/images/models"
     assert recorder.requests[1].method == "POST"
+    for sent in recorder.requests:
+        assert sent.headers["authorization"] == "Bearer " + "ork-1"
+        assert sent.headers["http-referer"] == "https://local-operator.com"
+        assert sent.headers["x-openrouter-title"] == "Local Operator"
+        assert sent.headers["x-title"] == "Local Operator"
+        assert sent.headers["x-openrouter-categories"] == "cli-agent,personal-agent"
     body = recorder.bodies[1]
     assert body["input_references"] == [
         {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{PNG_B64}"}}

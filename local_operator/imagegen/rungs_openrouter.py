@@ -65,6 +65,9 @@ from local_operator.artifacts.rung import RungResult, RungSkipped
 from local_operator.artifacts.walk import PauseFn
 from local_operator.clients._http import APIError
 from local_operator.imagegen import MediaAsset
+from local_operator.providers.openrouter_attribution import (
+    openrouter_attribution_headers,
+)
 
 __all__ = ["run_openrouter"]
 
@@ -146,7 +149,7 @@ async def run_openrouter(
                 label="OpenRouter images",
                 timeout_s=OPENROUTER_IMAGE_TIMEOUT_S,
                 secrets=(key,),
-                headers={"Authorization": f"Bearer {key}"},
+                headers={**openrouter_attribution_headers(), "Authorization": f"Bearer {key}"},
             )
             rows = models_payload.get("data")
             if not isinstance(rows, list):
@@ -189,7 +192,11 @@ async def run_openrouter(
             label="OpenRouter images",
             timeout_s=OPENROUTER_IMAGE_TIMEOUT_S,
             secrets=(key,),
-            headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+            headers={
+                **openrouter_attribution_headers(),
+                "Authorization": f"Bearer {key}",
+                "Content-Type": "application/json",
+            },
             json=body,
         )
         items = payload.get("data")

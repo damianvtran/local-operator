@@ -125,6 +125,9 @@ from local_operator.decision_models import (
     OPENROUTER_DECISIONS_MODEL,
     PINNED_DECISIONS_MODEL,
 )
+from local_operator.providers.openrouter_attribution import (
+    openrouter_attribution_headers,
+)
 from local_operator.providers.registry import get_provider_definition
 from local_operator.session.channel_spend import BASIS_NOT_TRACKED
 
@@ -1152,6 +1155,11 @@ class OpenRouterVendor(_HttpDecisionVendor):
     # key, deliberately behind the production one so a machine that has both
     # never spends the dev quota for real work.
     env_key_names = ("OPENROUTER_API_KEY", "OPENROUTER_API_KEY_DEV")
+
+    def _headers(self, secret: str) -> dict[str, str]:
+        # Endpoint is pinned to openrouter.ai (custom base fails closed), so
+        # alpha decision tokens must also credit Local Operator's app page.
+        return {**super()._headers(secret), **openrouter_attribution_headers()}
 
     async def _resolve_key(self, config_dir: "Path | None") -> tuple[SecretStr | None, int | None]:
         # Fail closed when OpenRouter is redirected to a custom gateway/shim:
