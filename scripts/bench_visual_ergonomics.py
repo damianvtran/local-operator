@@ -1096,7 +1096,7 @@ def summarize_results(
 ) -> dict[str, Any]:
     """Aggregate model-behavior metrics over valid runs only, with failure counts."""
     mlabel = {v: k for k, v in MODELS.items()}
-    groups: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    groups: dict[tuple[str | None, str, str], list[dict[str, Any]]] = {}
     for key in expected_groups or ():
         groups.setdefault(key, [])
     for row in rows:
@@ -1349,9 +1349,10 @@ async def run_driver(
                 write_json_atomic(out_json, record)
 
             if not isinstance(record, dict) or record.get("run_status") != "ok":
+                record_dict: dict[str, Any] = record if isinstance(record, dict) else {}
                 print(
-                    f"FAILED {tag} rc={rc} status={record.get('run_status')} "
-                    f"exc={record.get('exception')} stderr={err_tail[-300:]}",
+                    f"FAILED {tag} rc={rc} status={record_dict.get('run_status')} "
+                    f"exc={record_dict.get('exception')} stderr={err_tail[-300:]}",
                     file=sys.stderr,
                     flush=True,
                 )

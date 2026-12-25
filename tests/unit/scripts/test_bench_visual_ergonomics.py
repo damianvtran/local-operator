@@ -576,9 +576,9 @@ def test_main_worker_relative_snippet_uses_startup_cwd(
 
 
 def _assistant_msg(text: str, stop_reason: str) -> Any:
-    from local_operator.harness.types import Message, TextContent
+    from local_operator.harness.types import Content, Message, TextContent
 
-    content = [TextContent(text=text)] if text else []
+    content: list[Content] = [TextContent(text=text)] if text else []
     return Message(role="assistant", content=content, stop_reason=stop_reason)
 
 
