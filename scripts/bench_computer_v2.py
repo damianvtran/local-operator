@@ -862,9 +862,17 @@ class ToolBenchEnv:
         )
 
     async def aclose(self) -> None:
-        client = (
-            getattr(self._controller, "_client", None) if self._controller is not None else None
-        )
+        controller = self._controller
+        # ``dispose`` stops the cursor heartbeat loop and cancels the controller's
+        # background tasks; closing only the HTTP client left those pending and
+        # pytest-asyncio's loop close could wait on them (intermittent teardown hang).
+        dispose = getattr(controller, "dispose", None) if controller is not None else None
+        if callable(dispose):
+            disposed = dispose()
+            if inspect.isawaitable(disposed):
+                await disposed
+            return
+        client = getattr(controller, "_client", None) if controller is not None else None
         closer = getattr(client, "aclose", None)
         if callable(closer):
             closing = closer()
