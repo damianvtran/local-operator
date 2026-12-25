@@ -114,6 +114,7 @@ from __future__ import annotations
 import base64
 import os
 from pathlib import Path
+from typing import cast
 
 from local_operator.atomic_files import is_link
 from local_operator.compaction.marker import COMPACTION_MARKER_TYPE
@@ -225,53 +226,72 @@ def with_attachment_hints(
     # The boundary is resolved ONCE per render, the way the tools resolve it
     # (``ToolConfinement.at``); the per-image check below is then pure.
     boundary = ToolConfinement.at(world_root) if world_root and str(world_root).strip() else None
-    out: list[Message] = []
-    for message in messages:
-        if message.role != "user":
-            out.append(message)
-            continue
-        if message.provider_payload and COMPACTION_MARKER_TYPE in message.provider_payload:
+    # Lazy output: the common request has no user image/document that earns a
+    # note, so it should pay one C-level list copy and no per-message append
+    # or per-user rows list. Until the first hint appears the pass only reads
+    # messages; at that point it materialises the prefix and continues with an
+    # output list. A no-hint call still returns a NEW list (the documented
+    # contract), whose items are the caller's own objects.
+    out: list[Message] | None = None
+    for index, message in enumerate(messages):
+        hint: Message | None = None
+        if message.role == "user" and not (
+            message.provider_payload and COMPACTION_MARKER_TYPE in message.provider_payload
+        ):
             # A snapcompact archive's frames are a rebuilt artifact of the
             # transcript, not media a person just attached; a note about
             # "files" behind them would send the model looking for snapshots
             # nobody asked it to edit.
-            out.append(message)
-            continue
-        rows: list[tuple[str, bool]] = []
-        has_documents = False
-        has_stored_images = False
-        for block in message.content:
-            if isinstance(block, ImageContent):
-                row = _block_row(store, block, boundary)
-            elif isinstance(block, DocumentContent):
-                has_documents = True
-                row = _document_row(store, block, boundary)
-            else:
-                continue
-            if row is not None:
-                rows.append(row)
-                has_stored_images |= isinstance(block, ImageContent)
-        if not rows:
-            out.append(message)
-            continue
-        if all(full for _text, full in rows):
-            if has_documents:
-                opening = _FILES_SINGLE_OPEN if len(rows) == 1 else _FILES_MULTI_OPEN
-            else:
-                opening = _SINGLE_OPEN if len(rows) == 1 else _MULTI_OPEN
-        else:
-            if has_documents:
-                opening = (
-                    _FILES_CONFINED_SINGLE_OPEN if len(rows) == 1 else _FILES_CONFINED_MULTI_OPEN
+            #
+            # ``rows`` is allocated only if a block actually earns a line. The
+            # Content union's exact ``type`` literal is the same classification
+            # as the two isinstance calls it replaces (see the render census).
+            rows: list[tuple[str, bool]] | None = None
+            has_documents = False
+            has_stored_images = False
+            for block in message.content:
+                kind = block.type
+                if kind == "image":
+                    row = _block_row(store, cast(ImageContent, block), boundary)
+                elif kind == "document":
+                    has_documents = True
+                    row = _document_row(store, cast(DocumentContent, block), boundary)
+                else:
+                    continue
+                if row is not None:
+                    if rows is None:
+                        rows = []
+                    rows.append(row)
+                    if kind == "image":
+                        has_stored_images = True
+            if rows:
+                if all(full for _text, full in rows):
+                    if has_documents:
+                        opening = _FILES_SINGLE_OPEN if len(rows) == 1 else _FILES_MULTI_OPEN
+                    else:
+                        opening = _SINGLE_OPEN if len(rows) == 1 else _MULTI_OPEN
+                else:
+                    if has_documents:
+                        opening = (
+                            _FILES_CONFINED_SINGLE_OPEN
+                            if len(rows) == 1
+                            else _FILES_CONFINED_MULTI_OPEN
+                        )
+                    else:
+                        opening = _CONFINED_SINGLE_OPEN if len(rows) == 1 else _CONFINED_MULTI_OPEN
+                guidance = (
+                    _IMAGE_EDIT_GUIDANCE
+                    if has_stored_images and all(full for _text, full in rows)
+                    else ""
                 )
-            else:
-                opening = _CONFINED_SINGLE_OPEN if len(rows) == 1 else _CONFINED_MULTI_OPEN
-        guidance = (
-            _IMAGE_EDIT_GUIDANCE if has_stored_images and all(full for _text, full in rows) else ""
-        )
-        note = opening + "\n".join(text for text, _full in rows) + guidance + "]"
-        out.append(_hinted_copy(message, note))
-    return out
+                note = opening + "\n".join(text for text, _full in rows) + guidance + "]"
+                hint = _hinted_copy(message, note)
+        if out is not None:
+            out.append(hint if hint is not None else message)
+        elif hint is not None:
+            out = list(messages[:index])
+            out.append(hint)
+    return list(messages) if out is None else out
 
 
 def _block_row(

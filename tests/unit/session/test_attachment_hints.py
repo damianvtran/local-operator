@@ -363,3 +363,19 @@ def test_mixed_reachability_marks_only_the_unreachable_rows(tmp_path, monkeypatc
     assert str(store.path_for(PNG_DIGEST)) in note.text
     assert str(stored_b) not in note.text
     assert str(alien) not in note.text
+
+
+def test_a_plain_history_gets_a_new_list_of_the_same_objects_without_notes():
+    """The lazy path still returns a fresh list; every item is the caller's own object."""
+    plain = [
+        Message.user("go"),
+        Message.assistant("working"),
+        Message.user("next"),
+        Message.assistant("done"),
+    ]
+
+    out = with_attachment_hints(plain)
+
+    assert out is not plain
+    assert out == plain
+    assert all(a is b for a, b in zip(out, plain, strict=True))
