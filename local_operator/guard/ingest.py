@@ -684,6 +684,11 @@ _GUARD_ROUTER_MODEL_IDS: Final[frozenset[str]] = frozenset({"auto"})
 #: two digits is rewritten, the same shape ``model.ids`` uses for the reverse.
 _DOTTED_VERSION_TO_DASH_RE: Final = re.compile(r"(?<=\d)\.(?=\d)")
 
+#: OpenRouter's free-tier routing suffix. It names a serving tier of the base
+#: model rather than a distinct model id, so Guard strips it only when the base
+#: itself is listed in OpenRouter's public catalogue.
+_GATEWAY_FREE_VARIANT_SUFFIX: Final = ":free"
+
 
 def _listed_model_ids_by_provider() -> Mapping[str, frozenset[str]]:
     """Public models.dev IDs on disk, cached by the document's identity.
@@ -782,17 +787,31 @@ def _gateway_catalogue_spellings(
     a second ``/``.
     """
 
+    from local_operator.model.prices import OPENROUTER_NAMESPACE
+
     vendor, slash, model = candidate.partition("/")
     if not slash or "/" in model:
         return []
     catalogue = _gateway_namespace_catalogues(listed).get(vendor)
     if catalogue is None:
         return []
-    return [
-        spelling
-        for spelling in (model, _DOTTED_VERSION_TO_DASH_RE.sub("-", model))
-        if spelling in catalogue
-    ]
+    spellings = [model, _DOTTED_VERSION_TO_DASH_RE.sub("-", model)]
+    # OpenRouter sometimes prefixes a slug with the vendor's brand name where
+    # the vendor's own catalogue spells it without it (e.g. OpenRouter's
+    # ``moonshotai/kimi-k3.2-flash`` vs the ``kimi`` catalogue's ``k3.2-flash``).
+    # Only prefixes derived from OPENROUTER_NAMESPACE (the namespace itself and
+    # the local hosting(s) mapped to it) are tried, and only an exact hit in
+    # THAT vendor's catalogue is returned; an exact literal match still wins.
+    prefixes = {vendor}
+    prefixes.update(
+        hosting for hosting, namespace in OPENROUTER_NAMESPACE.items() if namespace == vendor
+    )
+    for prefix in sorted(prefixes):
+        head = f"{prefix}-"
+        if model.startswith(head) and len(model) > len(head):
+            bare = model[len(head) :]
+            spellings.extend((bare, _DOTTED_VERSION_TO_DASH_RE.sub("-", bare)))
+    return list(dict.fromkeys(s for s in spellings if s in catalogue))
 
 
 def canonical_observability_model(raw: Any) -> str | None:
@@ -815,8 +834,25 @@ def canonical_observability_model(raw: Any) -> str | None:
     # Prefer the vendor's own catalogue id when the gateway namespace maps one;
     # an aggregator-only public id falls back to the exact public spelling.
     gateway = _gateway_catalogue_spellings(candidate, listed)
+    # OpenRouter ``:free`` ids route a public base model under a tier suffix.
+    # Require the base itself in OpenRouter's public listing before stripping
+    # so unlisted ``...:free`` or fine-tune ``ft:...`` shapes stay withheld.
+    free_gateway: list[str] = []
+    free_candidates: list[str] = []
+    vendor, slash, model_part = candidate.partition("/")
+    if (
+        vendor
+        and slash
+        and "/" not in model_part
+        and model_part.endswith(_GATEWAY_FREE_VARIANT_SUFFIX)
+        and len(model_part) > len(_GATEWAY_FREE_VARIANT_SUFFIX)
+    ):
+        base = candidate[: -len(_GATEWAY_FREE_VARIANT_SUFFIX)]
+        if base in listed.get("openrouter", frozenset()):
+            free_gateway = _gateway_catalogue_spellings(base, listed)
+            free_candidates.append(base)
     shipped = _shipped_model_ids(listed)
-    for candidate in [*gateway, *candidates]:
+    for candidate in [*gateway, *free_gateway, *free_candidates, *candidates]:
         if candidate in shipped and _valid_trace_optional_field("model_id", candidate):
             return candidate
     return None
