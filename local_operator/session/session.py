@@ -3845,22 +3845,31 @@ def _pair_spliced_tool_results(messages: list[Message]) -> list[Message]:
     if not any(message.role == "assistant" and message.tool_calls for message in messages):
         return messages
 
-    out: list[Message] = []
+    # Allocate nothing until a repair actually fires. On the overwhelmingly
+    # common legal history this loop only walks the disjoint batch windows and
+    # returns an equal list; an unconditional ``out.append`` copy plus per-batch
+    # ``results``/``interlopers`` lists was measurable at every provider call
+    # (905 messages: ~0.10 ms CPU for the pass). The repair branch still builds
+    # exactly the original output: prefix up to and including this assistant,
+    # then the window's tool results, then its interlopers, and continues after
+    # the window. The repair path re-reads its (rare) window for the results
+    # list, so the common path keeps the same linear scan bound.
+    out: list[Message] | None = None
     index = 0
     total = len(messages)
     repaired = False
     while index < total:
         message = messages[index]
-        out.append(message)
+        if out is not None:
+            out.append(message)
         index += 1
         if message.role != "assistant" or not message.tool_calls:
             continue
-        # Collect the batch's answers and anything spliced among them, stopping
-        # at the first message that is neither — that is the end of the batch,
-        # and a trailing non-tool message there is already legal.
+        # Scan the batch's window, stopping at the next assistant carrying tool
+        # calls. Collect only interlopers here; result rows are re-read from the
+        # same window on the rare repair path.
         expected = {call.id for call in message.tool_calls}
-        results: list[Message] = []
-        interlopers: list[Message] = []
+        interlopers: list[Message] | None = None
         scan = index
         while scan < total and expected:
             candidate = messages[scan]
@@ -3888,7 +3897,6 @@ def _pair_spliced_tool_results(messages: list[Message]) -> list[Message]:
                 # batch to justify the stop -- reach for the late answer.
                 break
             if candidate.role == "tool":
-                results.append(candidate)
                 # Guarded rather than ``or ""``: coercing a missing id to the
                 # empty string would let an unidentified result answer a call
                 # only if some call also had an empty id. A result with no id
@@ -3896,17 +3904,25 @@ def _pair_spliced_tool_results(messages: list[Message]) -> list[Message]:
                 if candidate.tool_call_id is not None:
                     expected.discard(candidate.tool_call_id)
             else:
+                if interlopers is None:
+                    interlopers = []
                 interlopers.append(candidate)
             scan += 1
         if expected or not interlopers:
             # Unanswered tail (leave it to ``_wire_legal_snapshot``) or nothing
             # spliced. Either way this batch is not ours to touch.
             continue
-        out.extend(results)
+        if out is None:
+            # ``index`` is just past this assistant; everything before the
+            # window is already in its original location.
+            out = list(messages[:index])
+        out.extend(m for m in messages[index:scan] if m.role == "tool")
         out.extend(interlopers)
         index = scan
         repaired = True
 
+    if out is None:
+        return list(messages)
     if repaired:
         # After Layer 1 this is dead code. Logging at warning rather than debug
         # is deliberate: silence here would hide a regression that reintroduces
