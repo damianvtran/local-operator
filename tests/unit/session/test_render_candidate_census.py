@@ -245,3 +245,23 @@ def test_default_convert_no_custom_hint_matches_plain_result_and_returns_a_new_l
 
     assert hinted == plain
     assert hinted is not plain
+
+
+def test_factory_default_renderer_receives_the_no_custom_hint(tmp_path, monkeypatch) -> None:
+    """Production sessions use session_factory.default_convert_to_llm, not the bare converter."""
+    from local_operator import session_factory as sf
+
+    assert getattr(sf.default_convert_to_llm, "_accepts_has_custom_hint", False) is True
+    session = make_session(tmp_path, ScriptedOk())
+    session._convert_to_llm = sf.default_convert_to_llm
+    seen: list[bool | None] = []
+
+    def spy(messages, *, has_custom_hint=None):
+        seen.append(has_custom_hint)
+        return list(messages)
+
+    monkeypatch.setattr(session_mod, "_default_convert_to_llm", spy)
+
+    session._render_history([Message.user("go"), Message.assistant("ok")])
+
+    assert seen == [False], "the factory wrapper must forward the no-custom hint"

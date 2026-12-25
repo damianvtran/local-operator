@@ -10264,9 +10264,12 @@ class Session:
         hint; a custom renderer keeps its one-argument contract exactly.
         """
         live_messages, custom_hint = self._live_reminders(messages)
-        if custom_hint is False and self._convert_to_llm is _default_convert_to_llm:
-            return _default_convert_to_llm(live_messages, has_custom_hint=False)
-        return self._convert_to_llm(live_messages)
+        renderer = self._convert_to_llm
+        if custom_hint is False and getattr(renderer, "_accepts_has_custom_hint", False):
+            # The marker is the opt-in contract for the optional keyword; the
+            # callable attribute's static type is the one-argument form.
+            return cast(Any, renderer)(live_messages, has_custom_hint=False)
+        return renderer(live_messages)
 
     def _live_todo_reminders(
         self, messages: list[AgentMessage], *, has_candidate: bool | None = None

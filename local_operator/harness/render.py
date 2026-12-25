@@ -238,6 +238,10 @@ def _default_convert_to_llm(
 ) -> list[Message]:
     """Default transcript→LLM rendering.
 
+    ``has_custom_hint=False`` is the caller's proof that ``messages`` contains
+    no ``CustomMessage`` at all; it skips only the backward custom scan while
+    the QA-finisher candidate loop still runs. ``None`` means unknown.
+
     ``compaction_summary`` markers become a user message carrying the summary;
     a snapcompact archive in ``preserve_data`` is rendered back into
     text_head → middle → text_tail blocks (``TextContent`` runs and base64
@@ -623,6 +627,14 @@ def _default_convert_to_llm(
                 rendered._ephemeral = True
             out.append(rendered)
     return out
+
+
+# Opt-in capability marker for ``Session._live_messages_for_llm``: only a
+# renderer carrying it is called with the ``has_custom_hint`` keyword. Hosts
+# wrapping this function (notably ``session_factory.default_convert_to_llm``)
+# must opt in and forward the keyword themselves; a custom renderer is never
+# handed an unexpected argument.
+setattr(_default_convert_to_llm, "_accepts_has_custom_hint", True)
 
 
 def _is_todo_reminder(message: AgentMessage) -> TypeGuard[CustomMessage]:
