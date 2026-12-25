@@ -9180,9 +9180,7 @@ class Session:
         the same reason: every path that reaches a provider has to be free of
         them.
         """
-        rendered = self._convert_to_llm(
-            self._live_project_reminders(self._live_todo_reminders(messages))
-        )
+        rendered = self._convert_to_llm(self._live_reminders(messages))
         # Immediately after the conversion and before any other pass, so EVERY
         # caller of this method is covered by one application: the turn path,
         # compaction, `_wire_legal_snapshot` and the token counter. Repairing at
@@ -10043,11 +10041,7 @@ class Session:
             # (and a Pillow re-encode for any oversized block) on a question
             # the header sniff cannot answer. ``set_model`` calls this on the
             # TUI event loop; a paste-heavy history must not stall a keypress.
-            rendered = self._convert_to_llm(
-                self._live_project_reminders(
-                    self._live_todo_reminders(list(self._context.messages))
-                )
-            )
+            rendered = self._convert_to_llm(self._live_reminders(list(self._context.messages)))
         if not any(
             isinstance(block, ImageContent) for message in rendered for block in message.content
         ):
@@ -10112,7 +10106,40 @@ class Session:
         if origins is not None:
             origins.clear()
 
-    def _live_todo_reminders(self, messages: list[AgentMessage]) -> list[AgentMessage]:
+    def _live_reminders(self, messages: list[AgentMessage]) -> list[AgentMessage]:
+        """Apply both reminder expiries behind one candidate census.
+
+        :meth:`_live_todo_reminders` and :meth:`_live_project_reminders` each
+        open with a whole-history ``any(...)`` for their own custom type. Every
+        provider render called both, so an ordinary reminder-free history paid
+        two full predicate sweeps (905 messages: ~0.22 ms CPU measured) only to
+        get ``messages`` back unchanged. One cheap scan of the two candidate
+        types settles the no-reminder case; when a type IS present its boolean
+        is handed to the original method so that method skips only its own
+        ``any`` sweep. Expiry, wire-pinning and fingerprint rules remain in the
+        original methods and run in their original order. No cache and no
+        retained state.
+        """
+        has_todo = False
+        has_project = False
+        for message in messages:
+            if isinstance(message, CustomMessage):
+                if message.custom_type == TODO_REMINDER_MESSAGE_TYPE:
+                    has_todo = True
+                elif message.custom_type == PROJECT_REMINDER_MESSAGE_TYPE:
+                    has_project = True
+                if has_todo and has_project:
+                    break
+        if not (has_todo or has_project):
+            return messages
+        return self._live_project_reminders(
+            self._live_todo_reminders(messages, has_candidate=has_todo),
+            has_candidate=has_project,
+        )
+
+    def _live_todo_reminders(
+        self, messages: list[AgentMessage], *, has_candidate: bool | None = None
+    ) -> list[AgentMessage]:
         """``messages`` without todo reminders the list has since outrun.
 
         A reminder is a POINT-IN-TIME assertion — "these items are still open" —
@@ -10141,7 +10168,9 @@ class Session:
         reminder in the list means the original list is handed straight back,
         without even reading the store.
         """
-        if not any(_is_todo_reminder(message) for message in messages):
+        if has_candidate is None:
+            has_candidate = any(_is_todo_reminder(message) for message in messages)
+        if not has_candidate:
             return messages
         preserve_dispatched = self._preserves_dispatched_reminders()
         projection = self._todo_projections.get(self._todo_offer_id)
@@ -10196,7 +10225,9 @@ class Session:
             rendered.append(trimmed)
         return rendered
 
-    def _live_project_reminders(self, messages: list[AgentMessage]) -> list[AgentMessage]:
+    def _live_project_reminders(
+        self, messages: list[AgentMessage], *, has_candidate: bool | None = None
+    ) -> list[AgentMessage]:
         """``messages`` without project reminders the stale set has since outrun.
 
         The todo scan's twin, one store over: a project reminder asserts "these
@@ -10219,7 +10250,9 @@ class Session:
         exist in that list, and the empty set is also the honest answer if one
         is ever planted: an unverifiable claim expires.
         """
-        if not any(_is_project_reminder(message) for message in messages):
+        if has_candidate is None:
+            has_candidate = any(_is_project_reminder(message) for message in messages)
+        if not has_candidate:
             return messages
         preserve_dispatched = self._preserves_dispatched_reminders()
         has_unpinned = any(
