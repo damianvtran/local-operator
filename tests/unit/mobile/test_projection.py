@@ -618,13 +618,22 @@ def test_subagent_end_event_fold_failure_window_and_stable_running_order() -> No
 
     rows = fold.projection.subagents
     assert [r.job_id for r in rows] == [
-        "run-z", "run-a", "run-m",  # rank 0: running, insertion order
-        "fail-new",                  # rank 1: recent failure
-        "done-1", "cancel-1",        # rank 3: quietly settled, insertion order
-        "fail-old",                  # rank 4: aged failure, last
+        "run-z",
+        "run-a",
+        "run-m",  # rank 0: running, insertion order
+        "fail-new",  # rank 1: recent failure
+        "done-1",
+        "cancel-1",  # rank 3: quietly settled, insertion order
+        "fail-old",  # rank 4: aged failure, last
     ]
     assert [r.status for r in rows] == [
-        "running", "running", "running", "failed", "completed", "cancelled", "failed",
+        "running",
+        "running",
+        "running",
+        "failed",
+        "completed",
+        "cancelled",
+        "failed",
     ]
 
     # A resumed child is running again and loses its settle stamp.
@@ -740,11 +749,255 @@ def test_set_subagent_details_failure_age_order_stamps_and_cleanup(
     assert fold._subagent_settled_at["fail-old-a"] == pytest.approx(now - 2700)
     monkeypatch.setattr(comms, "roster_pass", orig_roster_pass)
 
-    # Departed jobs are pruned from the settle stamp map in the cleanup pass.
+    # Rows retained in ``_subagents`` after leaving comms keep their settle
+    # stamps; the stamp map is pruned against ``_subagents``, not ``nodes()``.
     comms._records.pop("fail-old-a")
     fold.set_subagent_details(comms)
-    assert "fail-old-a" not in fold._subagent_settled_at
+    assert fold._subagent_settled_at["fail-old-a"] == pytest.approx(now - 2700)
     assert "fail-old-b" in fold._subagent_settled_at
+    assert fold.projection.subagents[-1].job_id == "fail-old-a"
+
+    fold._subagents.pop("fail-old-a")
+    fold._sync_subagents()
+    assert "fail-old-a" not in fold._subagent_settled_at
+    assert set(fold._subagent_settled_at) <= set(fold._subagents)
+
+
+def test_aged_failure_stamp_survives_departure_from_live_nodes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An event-folded failure still in ``_subagents`` but absent from ``nodes()``
+    keeps its settle stamp across graph syncs and clock advances (MAJOR-1).
+    """
+    t0 = 1_700_000_000.0
+    clock = {"now": t0 - 3600.0}
+    monkeypatch.setattr(time, "time", lambda: clock["now"])
+
+    fold = make_fold()
+    fold.fold_event(
+        SubagentEndEvent(job_id="ev-fail", label="old", status="failed", error_text="boom")
+    )
+    clock["now"] = t0
+    fold.fold_event(
+        SubagentEndEvent(job_id="ev-done", label="done", status="completed", result_text="ok")
+    )
+
+    assert fold._subagent_settled_at["ev-fail"] == pytest.approx(t0 - 3600.0)
+    assert [r.job_id for r in fold.projection.subagents] == ["ev-done", "ev-fail"]
+
+    # Empty comms registry: neither job is in ``nodes()`` / ``live_job_ids``.
+    jobs_mgr = AsyncJobManager()
+    comms = SubagentComms(cast(Session, cast(Any, SimpleNamespace(jobs=jobs_mgr))))
+    assert comms.roster_pass().nodes() == []
+
+    fold.set_subagent_details(comms)
+    assert fold._subagent_settled_at["ev-fail"] == pytest.approx(t0 - 3600.0)
+    assert [r.job_id for r in fold.projection.subagents] == ["ev-done", "ev-fail"]
+
+    # Same-clock repeats and >24h later never resurrect rank 1 from a lost stamp.
+    for advance in (0.0, 60.0, 25 * 3600.0):
+        clock["now"] = t0 + advance
+        fold._sync_subagents()
+        assert [r.job_id for r in fold.projection.subagents] == ["ev-done", "ev-fail"]
+        assert fold._subagent_settled_at["ev-fail"] == pytest.approx(t0 - 3600.0)
+        assert set(fold._subagent_settled_at) <= set(fold._subagents)
+
+
+def test_aged_failure_rank4_survives_resume_record_replacement(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    """Real ``comms.attach`` resume folds a settled predecessor out of ``_records``
+    (and ``bind_logical_identity`` out of the job manager) while its row remains
+    in ``_subagents``; its aged failure stamp must survive and stay rank 4.
+    """
+    now = 1_700_000_000.0
+    clock = {"now": now}
+    monkeypatch.setattr(time, "time", lambda: clock["now"])
+
+    jobs_mgr = AsyncJobManager()
+    comms = SubagentComms(cast(Session, cast(Any, SimpleNamespace(jobs=jobs_mgr))))
+
+    class _Child:
+        def __init__(self, session_id: str) -> None:
+            self.session_id = session_id
+
+        def subscribe(self, _handler: Any) -> Any:
+            return lambda: None
+
+        def queue_aside(self, _thunk: Any) -> None:
+            return None
+
+        @property
+        def is_streaming(self) -> bool:
+            return False
+
+    def launch(
+        jid: str,
+        status: str,
+        *,
+        settled_ago: float | None = None,
+        session_dir: Any = None,
+    ) -> None:
+        stamp = (now - settled_ago) if settled_ago is not None else None
+        job = AsyncJob(
+            id=jid,
+            type="task",
+            status="running" if status in ("running", "paused") else cast(Any, status),
+            start_time=now - 1200.0,
+            settled_at=stamp,
+            label=jid,
+            result_text="ok" if status == "completed" else None,
+            error_text="boom" if status == "failed" else None,
+        )
+        jobs_mgr._jobs[jid] = job
+        comms.record_launch(jid, label=jid, prompt="work")
+        if session_dir is not None:
+            comms.attach(jid, cast(Any, _Child(f"session-{jid}")), session_dir)
+        if status == "paused":
+            comms._records[jid].paused = True
+            job.status = "cancelled"
+            comms._records[jid].settled_at = stamp
+            comms._records[jid].settled = True
+        elif status in ("failed", "completed", "cancelled"):
+            comms.record_outcome(
+                jid, status, result_text=job.result_text, error_text=job.error_text
+            )
+            comms._records[jid].settled_at = stamp
+            comms._records[jid].settled = True
+
+    dir_a = tmp_path / "child-a"
+    launch("run-P", "running")
+    launch("fail-recent", "failed", settled_ago=60)
+    launch("park-P", "paused", settled_ago=1200)
+    launch("done-P", "completed", settled_ago=600)
+    launch("job-A", "failed", settled_ago=3600, session_dir=dir_a)
+
+    fold = make_fold()
+    fold.set_subagent_details(comms)
+    assert [r.job_id for r in fold.projection.subagents] == [
+        "run-P",
+        "fail-recent",
+        "park-P",
+        "done-P",
+        "job-A",
+    ]
+    assert fold._subagent_settled_at["job-A"] == pytest.approx(now - 3600.0)
+
+    # Real resume: register the continuation and attach it to the same directory.
+    jobs_mgr._jobs["job-B"] = AsyncJob(
+        id="job-B", type="task", status="running", start_time=now, label="job-B"
+    )
+    comms.record_launch("job-B", label="job-B", prompt="continue")
+    comms.attach("job-B", cast(Any, _Child("session-job-B")), dir_a)
+
+    assert "job-A" not in comms._records
+    assert "job-A" not in {n.job_id for n in comms.roster_pass().nodes()}
+    assert "job-A" in fold._subagents
+
+    fold.set_subagent_details(comms)
+    expected = ["run-P", "job-B", "fail-recent", "park-P", "done-P", "job-A"]
+    assert [r.job_id for r in fold.projection.subagents] == expected
+    assert fold._subagent_settled_at["job-A"] == pytest.approx(now - 3600.0)
+    assert set(fold._subagent_settled_at) <= set(fold._subagents)
+
+    # 24h later (with a fresh failure at that clock): ``job-A`` stays rank 4 and
+    # never jumps above recent-failed, parked, or completed rows.
+    clock["now"] = now + 25 * 3600.0
+    fresh_stamp = clock["now"] - 60.0
+    jobs_mgr._jobs["fail-recent"].settled_at = fresh_stamp
+    comms._records["fail-recent"].settled_at = fresh_stamp
+    fold._sync_subagents()
+    fold.set_subagent_details(comms)
+    assert [r.job_id for r in fold.projection.subagents] == expected
+    assert fold.projection.subagents[-1].job_id == "job-A"
+    assert fold._subagent_settled_at["job-A"] == pytest.approx(now - 3600.0)
+
+    # Removing the row itself from ``_subagents`` prunes its stamp on sync.
+    fold._subagents.pop("job-A")
+    fold._sync_subagents()
+    assert "job-A" not in fold._subagent_settled_at
+    assert set(fold._subagent_settled_at) <= set(fold._subagents)
+    assert "job-A" not in {r.job_id for r in fold.projection.subagents}
+
+
+def test_malformed_record_settled_at_does_not_wipe_valid_stamps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One non-floatable ``record.settled_at`` is skipped per record rather than
+    resetting the whole ``record_settled`` fallback map (MINOR-1).
+    """
+    now = 1_700_000_000.0
+    monkeypatch.setattr(time, "time", lambda: now)
+    rows: dict[str, Any] = {}
+
+    class Jobs:
+        def get(self, job_id: str) -> Any:
+            return rows.get(job_id)
+
+        def list(self, **_kw: Any) -> list[Any]:
+            return list(rows.values())
+
+    comms = SubagentComms(cast(Session, cast(Any, SimpleNamespace(jobs=Jobs()))))
+
+    def launch_failed(jid: str) -> None:
+        # ``job.settled_at`` is None so each row relies on ``record.settled_at``.
+        rows[jid] = SimpleNamespace(
+            id=jid,
+            status="failed",
+            queued=False,
+            agent_role="task",
+            model_label="",
+            latest_details={},
+            result_text=None,
+            error_text="boom",
+            settled_at=None,
+            start_time=now - 7200.0,
+            trajectory=[],
+        )
+        comms.record_launch(jid, label=jid, prompt="work")
+        comms.record_outcome(jid, "failed", error_text="boom")
+        comms._records[jid].settled = True
+
+    for jid in ("bad-stamp", "bad-overflow", "good-old-fail"):
+        launch_failed(jid)
+    real_pass = comms.roster_pass(now=now)
+    # Reduced pass with no job rows (``job() -> None``) and a records snapshot
+    # carrying restored settle stamps; ``lifecycles``/``nodes`` still supply
+    # ``status="failed"`` from the clean registry records.
+    reduced_records = [
+        SimpleNamespace(job_id="bad-stamp", settled_at="corrupt-non-numeric"),
+        SimpleNamespace(job_id="bad-overflow", settled_at=10**1000),
+        SimpleNamespace(job_id="good-old-fail", settled_at=now - 3600.0),
+    ]
+
+    class ReducedPass:
+        records = reduced_records
+        keys = real_pass.keys
+
+        def lifecycles(self) -> Any:
+            return real_pass.lifecycles()
+
+        def nodes(self) -> Any:
+            return real_pass.nodes()
+
+        def job(self, _job_id: str) -> Any:
+            return None
+
+    monkeypatch.setattr(comms, "roster_pass", lambda: ReducedPass())
+    fold = make_fold()
+    fold.set_subagent_details(comms)
+
+    assert fold._subagent_settled_at["good-old-fail"] == pytest.approx(now - 3600.0)
+    assert "bad-stamp" not in fold._subagent_settled_at
+    assert "bad-overflow" not in fold._subagent_settled_at
+    # Malformed rows fall back cleanly (missing stamp -> rank 1); the valid aged
+    # failure keeps its stamp and sorts last (rank 4).
+    assert [r.job_id for r in fold.projection.subagents] == [
+        "bad-stamp",
+        "bad-overflow",
+        "good-old-fail",
+    ]
 
 
 def test_legacy_subagent_projection_rebuilds_new_detail_collections() -> None:

@@ -191,10 +191,11 @@ def failure_in_attention_window(
     * Missing, ``None``, non-numeric or ``<= 0`` ``settled_at`` -> ``True``.
       Hosts and test doubles that omit the settle clock treat a failure as fresh
       rather than silently burying the row asking for attention.
-    * Otherwise recent iff ``(now or time.time()) - settled_at <=
-      SUBAGENT_FAILURE_ATTENTION_S`` — INCLUSIVE at exactly 900s, aged out above
-      900s. ``now`` is a parameter so a sort or slice can evaluate the clock ONCE
-      per pass and never straddle the boundary between two rows.
+    * Otherwise recent iff
+      ``(time.time() if now is None else now) - settled_at <= SUBAGENT_FAILURE_ATTENTION_S``
+      — INCLUSIVE at exactly 900s, aged out above 900s. ``now`` is a parameter so
+      a sort or slice can evaluate the clock ONCE per pass and never straddle
+      the boundary between two rows.
     * Clock skew: a stamp in the future relative to ``now`` yields a negative
       age and is therefore recent (``age <= 900``), never aged out early by a
       clock running slightly fast on the settling host.

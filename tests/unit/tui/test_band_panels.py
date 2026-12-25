@@ -1981,7 +1981,12 @@ async def test_collapsed_preview_ages_failed_out_and_keeps_affordance_truthful()
         dom_before = list(panel._rows)
         visible = [row.job_id for row in panel.query(SubagentRow) if row.display]
         assert visible == [
-            "running-1", "running-2", "running-3", "running-4", "paused-1", "paused-2",
+            "running-1",
+            "running-2",
+            "running-3",
+            "running-4",
+            "paused-1",
+            "paused-2",
         ], visible
         # Hidden ids ARE the start-order prefix, so the affordance says 'earlier'.
         assert str(panel._affordance.content) == "+7 earlier · ctrl+g to expand"
@@ -1996,7 +2001,12 @@ async def test_collapsed_preview_ages_failed_out_and_keeps_affordance_truthful()
         await pilot.pause()
         visible = [row.job_id for row in panel.query(SubagentRow) if row.display]
         assert visible == [
-            "fail-7", "running-1", "running-2", "running-3", "running-4", "paused-2",
+            "fail-7",
+            "running-1",
+            "running-2",
+            "running-3",
+            "running-4",
+            "paused-2",
         ], visible
         assert str(panel._affordance.content) == "+7 more · ctrl+g to expand"
         assert list(panel._rows) == dom_before

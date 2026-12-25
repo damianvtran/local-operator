@@ -5670,7 +5670,12 @@ class ProjectionFold:
                     rec_stamp = getattr(record, "settled_at", None)
                     if rec_stamp is None:
                         continue
-                    value = float(rec_stamp)
+                    try:
+                        value = float(rec_stamp)
+                    except (TypeError, ValueError, OverflowError):
+                        # One corrupt restored stamp must not wipe valid
+                        # record stamps for every other settled row.
+                        continue
                     for key in (
                         getattr(record, "job_id", None),
                         keys[idx] if keys is not None and idx < len(keys) else None,
@@ -5837,9 +5842,6 @@ class ProjectionFold:
         for key in tuple(self._subagent_compact_cache):
             if key[0] not in live_job_ids:
                 del self._subagent_compact_cache[key]
-        for job_id in tuple(self._subagent_settled_at):
-            if job_id not in live_job_ids:
-                del self._subagent_settled_at[job_id]
         self._bump()
 
     def _compact_subagent_field(
@@ -6670,17 +6672,22 @@ class ProjectionFold:
         # Python's sort is stable, so ties keep ``self._subagents`` insertion
         # (launch) order — deterministic, and never scrambling running lanes by
         # lexical ``job_id`` as the old ``(status != 'running', job_id)`` key did.
-        now = time.time()  # one clock reading per sort pass
+        # Prune against ``self._subagents`` (what this sort orders), NOT graph
+        # ``nodes()``: ``_subagents`` retains rows after they leave comms (resume
+        # fold, overflow eviction, event-only rows), and dropping a retained
+        # row's stamp here would make ``None`` read as fresh and jump it back to
+        # rank 1 permanently. Keeping keys a subset of ``_subagents`` bounds the
+        # memo to rows the fold still holds.
         settled = self._subagent_settled_at
+        for job_id in tuple(settled):
+            if job_id not in self._subagents:
+                del settled[job_id]
+        now = time.time()  # one clock reading per sort pass
 
         def rank(row: SubagentRow) -> int:
             status = row.status
             if status == "failed":
-                return (
-                    1
-                    if failure_in_attention_window(settled.get(row.job_id), now=now)
-                    else 4
-                )
+                return 1 if failure_in_attention_window(settled.get(row.job_id), now=now) else 4
             if status in ("running", "queued"):
                 return 0
             if status == "parked":
