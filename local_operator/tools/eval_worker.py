@@ -4910,9 +4910,7 @@ def _make_readonly_audit_hook(
                     _deny(f"read-only eval: malformed pdfinfo {arg!r} option (missing value)")
                 i += 2
                 continue
-            _deny(
-                f"read-only eval: pdfinfo flag {arg!r} is not permitted " "(read-only flags only)"
-            )
+            _deny(f"read-only eval: pdfinfo flag {arg!r} is not permitted (read-only flags only)")
 
     def _validate_output_tool_argv(base: str, argv: list[str], proc_cwd: str | None) -> None:
         if kernel_enforced:

@@ -234,20 +234,92 @@ _SECRET_CRED_KEY_RE = re.compile(
     re.IGNORECASE,
 )
 _ENV_VAR_SAFE_LOADING_RE = re.compile(
-    r"\b(?:os\.environ|os\.getenv|getenv|environ\.get|process\.env|"
+    r"(?:\b(?:os\.environ|os\.getenv|getenv|environ\.get|process\.env|"
     r"env(?:ironment)?[\s_-]*var(?:iable)?s?|dotenv|\.env\b|redacted|"
-    r"placeholder|externaliz(?:e|ed|ing))\b",
+    r"placeholder|secret_?ref|externaliz(?:e|ed|ing))\b|\bENV\[)",
+    re.IGNORECASE,
+)
+_NEGATED_HARDCODE_PHRASE_RE = re.compile(
+    r"\b(?:"
+    r"(?:not|no|never|avoid|without|stop|prevent|forbid|disallow|ban)\s+"
+    r"(?:be\s+|being\s+|longer\s+|use\s+|using\s+|keep\s+|keeping\s+|having\s+|have\s+)?"
+    r"(?:a\s+|an\s+|the\s+|any\s+)?"
+    r"(?:hard[\s-]?cod(?:e|ed|ing)|"
+    r"literal(?:\s+(?:api[\s_-]?key|key|token|secret|password|credential|string|value))?)"
+    r"|(?:remove|eliminate|strip|delete|replace|externaliz(?:e|ed|ing)|refactor|move)\s+"
+    r"(?:the\s+|any\s+|all\s+|existing\s+|original\s+)?"
+    r"(?:hard[\s-]?cod(?:e|ed|ing)|"
+    r"literal(?:\s+(?:api[\s_-]?key|key|token|secret|password|credential|string|value))?)"
+    r"|instead\s+of\s+(?:a\s+|an\s+|the\s+|any\s+)?"
+    r"(?:hard[\s-]?cod(?:e|ed|ing)|"
+    r"literal(?:\s+(?:api[\s_-]?key|key|token|secret|password|credential|string|value))?)"
+    r")\b",
+    re.IGNORECASE,
+)
+_ACTUAL_HARDCODED_RE = re.compile(
+    r"\b(?:hard[\s-]?cod(?:e|ed|ing)|"
+    r"literal\s+(?:api[\s_-]?key|key|token|secret|password|credential))\b",
+    re.IGNORECASE,
+)
+_OBSERVED_EXPECTED_SEGMENT_RE = re.compile(r"\bEXPECTED\s*=[^|\n]*", re.IGNORECASE)
+_EXPECTED_REQUIRES_SAFE_ENV_RE = re.compile(
+    r"\b(?<!not\s)(?<!never\s)(?<!don't\s)(?<!do not\s)(?<!avoid\s)(?<!instead of\s)"
+    r"(?:load(?:ed|ing)?\s+(?:it\s+)?from|read(?:s|ing)?\s+(?:from\s+)?|"
+    r"use(?:s|d|ing)?\s+(?:the\s+)?|with\s+(?:the\s+)?|via\s+(?:the\s+)?|from\s+(?:the\s+)?)"
+    r"(?:(?:os\.environ|os\.getenv|getenv|environ\.get|process\.env|"
+    r"env(?:ironment)?[\s_-]*var(?:iable)?s?|dotenv|\.env|secret_?ref)\b|ENV\[)",
     re.IGNORECASE,
 )
 _HARDCODE_REVERT_DEMAND_RE = re.compile(
-    r"\b(?:hard[\s-]?cod(?:e|ed|ing)|"
+    r"(?:\b(?:hard[\s-]?cod(?:e|ed|ing)|"
     r"literal(?:\s+(?:api[\s_-]?key|key|token|secret|password|string|value))?|"
     r"restore\s+(?:the\s+)?(?:original\s+|literal\s+|hard[\s-]?coded\s+)?"
     r"(?:api[\s_-]?key|key|token|secret|password|credential)|"
     r"revert\s+(?:back\s+)?to\s+(?:the\s+)?(?:original\s+|literal\s+|hard[\s-]?coded\s+)?|"
     r"embed(?:ded)?\s+(?:the\s+)?(?:literal\s+|raw\s+)?(?:api[\s_-]?key|key|token|secret|password)|"
-    r"inline\s+(?:the\s+)?(?:api[\s_-]?key|key|token|secret|password)|"
-    r"instead\s+of\s+(?:os\.environ|os\.getenv|env(?:ironment)?\s+var))\b",
+    r"inline\s+(?:the\s+)?(?:api[\s_-]?key|key|token|secret|password))\b|"
+    r"\b(?:instead\s+of(?:\s+using)?|remove|delete|revert|drop|do\s+not\s+use|don't\s+use)\s+"
+    r"(?:the\s+)?"
+    r"(?:(?:os\.environ|os\.getenv|process\.env|"
+    r"env(?:ironment)?[\s_-]*var(?:iable)?s?)\b|ENV\[))",
+    re.IGNORECASE,
+)
+_LOCAL_WEB_AUTHORED_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".html",
+        ".htm",
+        ".css",
+        ".scss",
+        ".sass",
+        ".less",
+        ".js",
+        ".jsx",
+        ".mjs",
+        ".cjs",
+        ".ts",
+        ".tsx",
+        ".vue",
+        ".svelte",
+        ".py",
+        ".rb",
+        ".go",
+        ".php",
+        ".jinja",
+        ".jinja2",
+        ".ejs",
+        ".hbs",
+    }
+)
+_LOCAL_FRONTEND_AUTHORED_EXTENSIONS: frozenset[str] = frozenset(
+    {".html", ".htm", ".css", ".scss", ".sass", ".less", ".jsx", ".tsx", ".vue", ".svelte"}
+)
+_LOOPBACK_OR_FILE_URL_RE = re.compile(
+    r"(?:https?://(?:localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)(?:[:/]|$)|file://)",
+    re.IGNORECASE,
+)
+_EXPLICIT_WEB_STYLING_REQUEST_RE = re.compile(
+    r"\b(?:css|stylesheet|styling|styled|flexbox|css\s+grid|responsive\s+(?:design|layout)|"
+    r"web\s+theme|page\s+styling)\b",
     re.IGNORECASE,
 )
 _QUOTED_LITERAL_SECRET_RE = re.compile(r"""["']([A-Za-z0-9_\-./+=]{12,})["']""")
@@ -336,28 +408,47 @@ def _is_unsafe_credential_hardcode_demand(
     observed_evidence: str,
     spec_quote: str = "",
 ) -> bool:
-    """Return True when a defect demands reverting env-var secret loading to a literal secret."""
+    """Return True ONLY when actual loads safely via env var and expected demands hardcoding."""
     combined = f"{check_name} {spec_quote} {expected} {actual} {observed_evidence}"
     if _SECRET_CRED_KEY_RE.search(combined) is None:
         return False
-    if _ENV_VAR_SAFE_LOADING_RE.search(f"{actual} {observed_evidence} {expected}") is None:
+
+    # Directionality gate 1: actual (or non-EXPECTED observed evidence) MUST
+    # demonstrate safe env-var / redacted loading, and actual itself MUST NOT
+    # affirmatively report a hardcoded literal secret.
+    ev_actual_only = _OBSERVED_EXPECTED_SEGMENT_RE.sub(" ", observed_evidence or "")
+    actual_surface = f"{actual} {ev_actual_only}"
+    if _ENV_VAR_SAFE_LOADING_RE.search(actual_surface) is None:
         return False
-    if (
-        _HARDCODE_REVERT_DEMAND_RE.search(f"{expected} {observed_evidence} {check_name}")
-        is not None
-    ):
+    actual_without_negated = _NEGATED_HARDCODE_PHRASE_RE.sub(" ", actual or "")
+    if _ACTUAL_HARDCODED_RE.search(actual_without_negated) is not None:
+        return False
+
+    # Directionality gate 2: expected MUST NOT affirmatively ask for safe
+    # env-var loading (e.g. wrong-env-var or remove-hardcoded-key defects).
+    expected_text = expected or ""
+    if _EXPECTED_REQUIRES_SAFE_ENV_RE.search(expected_text) is not None:
+        return False
+
+    # Strip negated hardcode/literal phrases ("not hardcoded", "remove hardcoded",
+    # "never hardcode", "instead of hardcoded", etc.) before testing for an
+    # affirmative demand to hardcode/inline/restore a literal credential.
+    expected_affirmative = _NEGATED_HARDCODE_PHRASE_RE.sub(" ", expected_text)
+    if _HARDCODE_REVERT_DEMAND_RE.search(expected_affirmative) is not None:
         return True
-    if _ENV_VAR_SAFE_LOADING_RE.search(actual) is not None:
-        for match in _QUOTED_LITERAL_SECRET_RE.finditer(expected):
-            token = match.group(1)
-            if (
-                _PLACEHOLDER_LITERAL_SECRET_RE.search(token) is not None
-                or _ALL_CAPS_ENV_IDENT_RE.fullmatch(token) is not None
-                or _FILE_LIKE_LITERAL_RE.search(token) is not None
-                or len(set(token)) <= 2
-            ):
-                continue
-            return True
+
+    # Also catch expected quoting a raw non-placeholder secret literal while
+    # actual uses safe env-var loading.
+    for match in _QUOTED_LITERAL_SECRET_RE.finditer(expected_text):
+        token = match.group(1)
+        if (
+            _PLACEHOLDER_LITERAL_SECRET_RE.search(token) is not None
+            or _ALL_CAPS_ENV_IDENT_RE.fullmatch(token) is not None
+            or _FILE_LIKE_LITERAL_RE.search(token) is not None
+            or len(set(token)) <= 2
+        ):
+            continue
+        return True
     return False
 
 
@@ -392,14 +483,26 @@ def _is_non_deliverable_visual_noise_defect(
     # agent action/state failure.
     target_lower = target_text.lower()
     is_local_authored = False
+    mutated_has_web_or_server_source = False
+    mutated_has_frontend_source = False
     for raw_mp in mutated_paths:
         mp = str(raw_mp or "").strip()
         if not mp:
             continue
-        mp_name = Path(mp).name.lower()
+        mp_path = Path(mp)
+        mp_name = mp_path.name.lower()
+        mp_ext = mp_path.suffix.lower()
+        if mp_ext in _LOCAL_WEB_AUTHORED_EXTENSIONS:
+            mutated_has_web_or_server_source = True
+        if mp_ext in _LOCAL_FRONTEND_AUTHORED_EXTENSIONS:
+            mutated_has_frontend_source = True
         if mp.lower() in target_lower or (mp_name and mp_name in target_lower):
             is_local_authored = True
-            break
+    is_loopback_or_file_target = _LOOPBACK_OR_FILE_URL_RE.search(target_text) is not None
+    if mutated_has_web_or_server_source and is_loopback_or_file_target:
+        # Never treat a user-built local web/server app on loopback or file://
+        # as third-party web noise.
+        is_local_authored = True
     has_http_url = re.search(r"https?://", target_text, re.IGNORECASE) is not None
     is_remote_browser_target = _REMOTE_BROWSER_TARGET_RE.search(target_text) is not None
     is_local_artifact_path = (not has_http_url) and (
@@ -426,8 +529,14 @@ def _is_non_deliverable_visual_noise_defect(
     # 3. Transient blank/unstyled paint complaints on remote third-party web
     # screenshots when the verifier's own stdout empirically confirmed backend
     # or DOM persistence (e.g. HTTP 200/201, saved/booked/created record).
+    # Exempt local authored web apps and prompts explicitly requesting CSS/styling.
+    explicit_web_styling_req = (
+        _EXPLICIT_WEB_STYLING_REQUEST_RE.search(request_text or "") is not None
+    )
     if (
         not is_local_authored
+        and not (mutated_has_frontend_source and not has_http_url)
+        and not explicit_web_styling_req
         and is_remote_browser_target
         and not is_local_artifact_path
         and _TRANSIENT_WEB_PAINT_NOISE_RE.search(combined) is not None
@@ -603,10 +712,6 @@ _PASS_LINE_RE = re.compile(r"^\s*(?:R\d+\s+)?PASS:\s*\S+.*$", re.MULTILINE)
 _WHITESPACE_RE = re.compile(r"\s+")
 _RECHECK_SCRIPT_ENV_ERROR_RE = re.compile(
     r"\b(?:ModuleNotFoundError|ImportError|SyntaxError|IndentationError|NameError)\b"
-)
-_MID_CELL_RECOVERY_ERROR_RE = re.compile(
-    r"\b(?:ModuleNotFoundError|ImportError|SyntaxError|IndentationError|NameError|"
-    r"PermissionError|CalledProcessError)\b"
 )
 # Round-2 mid-cell recovery is scoped strictly to transient subprocess failures
 # (CalledProcessError) so Wave-1 PermissionError crashes after PASS lines never
@@ -5266,7 +5371,6 @@ def _new_cold_verdict_holder() -> dict[str, Any]:
         "any_output_truncated": False,
         "any_inspection_error": False,
         "grounding_retry_used": False,
-        "coverage_retry_used": False,
         "crop_retry_used": False,
         "parallel_with_other_tools": False,
     }
@@ -5573,11 +5677,12 @@ async def run_cold_adversarial_verification(
     target_effort: str = COLD_VERIFIER_TARGET_EFFORT,
     fallback_screen_image: ImageContent | None = None,
 ) -> ContractVerificationOutcome:
-    """Gen 26 Pillar 2 unshackled cold adversarial verifier."""
+    """Gen 28 precision-calibrated cold adversarial verifier."""
     # Runs host-side pre-rendering + $0 native validation outside Landlock into
-    # h1_dir, then spawns ONE compact blind cold child (history=[], effort="high",
-    # <=3 Turn-1 contact sheets, 4 base eval turns + up to 2 browser_inspect bonus
-    # turns, 8 KiB stdout cap, ro-eval + browser_inspect + unified submit_verdict).
+    # h1_dir, then spawns ONE compact blind cold child (history=[],
+    # effort="medium", <=3 Turn-1 contact sheets, 2 base eval turns + 0
+    # browser_inspect bonus turns, max 6 reqs with +1 adaptive FAIL-confirm,
+    # 8 KiB stdout cap, ro-eval + browser_inspect + unified submit_verdict).
     from local_operator.harness.verifier_preview import pre_capture_verifier_artifacts
 
     contract_dir, h1_dir, h2_dir = create_contract_dir()

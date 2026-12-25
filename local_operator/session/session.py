@@ -891,31 +891,6 @@ def _is_non_explicit_gate_path_contained(
     return False
 
 
-#: Intermediate workspace staging/render subdirectories excluded from Step 2.25
-#: and Step 2.35 target lists when a primary non-staging deliverable of the same
-#: extension exists and the staging path is not explicitly named in the request.
-_INTERMEDIATE_STAGING_DIR_NAMES: frozenset[str] = frozenset(
-    {
-        "work",
-        "_work",
-        "tmp",
-        "_tmp",
-        "temp",
-        "_temp",
-        "staging",
-        "_staging",
-        "preview",
-        "_preview",
-        "previews",
-        "render",
-        "renders",
-        "_renders",
-        "scratch",
-        "_scratch",
-    }
-)
-
-
 def _filter_intermediate_staging_candidates(
     entries: Sequence[tuple[str, Path]],
     *,
@@ -927,59 +902,68 @@ def _filter_intermediate_staging_candidates(
     Zero-FP 3-part conjunction: a candidate ``(raw, resolved)`` is dropped iff:
     1. Its ``cwd``-relative parent path traverses an intermediate staging directory
        (``work/``, ``tmp/``, ``staging/``, ``preview/``, ``render*/``, etc.);
-    2. At least one non-staging candidate in ``entries`` has the exact same
-       lowercased extension; AND
-    3. Neither the candidate's relative path nor its staging-folder + filename
-       is explicitly named in ``request_text``.
+       absolute ancestor directories outside ``cwd`` are never inspected;
+    2. At least one non-staging candidate inside ``cwd`` in ``entries`` has the
+       exact same lowercased extension; AND
+    3. Neither the candidate's path nor its staging folder + filename is named
+       in ``request_text``, nor is it the sole prompt-named path of that extension.
     """
-    if len(entries) <= 1:
+    if len(entries) <= 1 or cwd is None:
         return list(entries)
 
-    real_cwd: Path | None = None
-    if cwd is not None:
-        try:
-            real_cwd = Path(os.path.realpath(str(cwd)))
-        except OSError:
-            real_cwd = cwd
+    from local_operator.harness.artifact_ledger import INTERMEDIATE_STAGING_DIR_NAMES
 
-    annotated: list[tuple[str, Path, bool, str, str]] = []
+    try:
+        real_cwd = Path(os.path.realpath(str(cwd)))
+    except OSError:
+        real_cwd = cwd
+
+    annotated: list[tuple[str, Path, bool, bool, str, str | None]] = []
     primary_exts: set[str] = set()
+    primary_names_by_ext: dict[str, set[str]] = {}
+    primary_named_exts: set[str] = set()
     for raw, resolved in entries:
         try:
             real_cand = Path(os.path.realpath(str(resolved)))
         except OSError:
             real_cand = resolved
-        rel_posix = ""
-        if real_cwd is not None:
-            try:
-                rel = real_cand.relative_to(real_cwd)
-                rel_parent_parts = rel.parts[:-1]
-                rel_posix = rel.as_posix()
-            except ValueError:
-                rel_parent_parts = real_cand.parts[:-1]
-                rel_posix = raw.replace("\\", "/")
-        else:
-            rel_parent_parts = real_cand.parts[:-1]
+        try:
+            rel = real_cand.relative_to(real_cwd)
+            rel_parent_parts = rel.parts[:-1]
+            rel_posix = rel.as_posix()
+            in_cwd = True
+        except ValueError:
+            # Never inspect absolute ancestor directories outside cwd (e.g.
+            # ~/work/..., .worktrees/..., or /tmp/... workspaces).
+            rel_parent_parts = ()
             rel_posix = raw.replace("\\", "/")
+            in_cwd = False
 
         staging_seg = next(
-            (part for part in rel_parent_parts if part.lower() in _INTERMEDIATE_STAGING_DIR_NAMES),
+            (part for part in rel_parent_parts if part.lower() in INTERMEDIATE_STAGING_DIR_NAMES),
             None,
         )
         in_staging = staging_seg is not None
-        if not in_staging and resolved.suffix:
-            primary_exts.add(resolved.suffix.lower())
-        staging_folder_and_name = (
-            f"{staging_seg}/{resolved.name}" if staging_seg is not None else ""
-        )
-        annotated.append((raw, resolved, in_staging, rel_posix, staging_folder_and_name))
+        ext_low = resolved.suffix.lower()
+        if in_cwd and not in_staging and ext_low:
+            primary_exts.add(ext_low)
+            primary_names_by_ext.setdefault(ext_low, set()).add(resolved.name.lower())
+            if request_text and _is_path_explicitly_named_in_request(
+                rel_posix, resolved.name, request_text
+            ):
+                primary_named_exts.add(ext_low)
+        annotated.append((raw, resolved, in_cwd, in_staging, rel_posix, staging_seg))
 
     if not primary_exts:
         return list(entries)
 
     filtered: list[tuple[str, Path]] = []
-    for raw, resolved, in_staging, rel_posix, staging_folder_and_name in annotated:
-        if in_staging and resolved.suffix.lower() in primary_exts:
+    for raw, resolved, _in_cwd, in_staging, rel_posix, staging_seg in annotated:
+        ext_low = resolved.suffix.lower()
+        if in_staging and ext_low in primary_exts:
+            staging_folder_and_name = (
+                f"{staging_seg}/{resolved.name}" if staging_seg is not None else ""
+            )
             parent_and_name = f"{resolved.parent.name}/{resolved.name}"
             named_candidates = [
                 cand
@@ -991,10 +975,42 @@ def _filter_intermediate_staging_candidates(
                 )
                 if cand
             ]
-            if not any(
+            explicitly_named = any(
                 _is_path_explicitly_named_in_request(cand, "", request_text)
                 for cand in named_candidates
+            )
+            if (
+                not explicitly_named
+                and request_text
+                and _is_path_explicitly_named_in_request("", resolved.name, request_text)
             ):
+                same_name_primary = resolved.name.lower() in primary_names_by_ext.get(
+                    ext_low, set()
+                )
+                seg_candidates = [s for s in (staging_seg, resolved.parent.name) if s]
+                seg_dir_context = any(
+                    re.search(
+                        rf"(?:\b(?:in|inside|under|into|to|from)\s+(?:the\s+)?"
+                        rf"['\"`]?{re.escape(seg)}['\"`]?"
+                        rf"(?:\s+(?:folder|dir|directory|subdir|subdirectory))?\b|"
+                        rf"\b{re.escape(seg)}\s+(?:folder|dir|directory|subdir|subdirectory)\b)",
+                        request_text,
+                        re.IGNORECASE,
+                    )
+                    is not None
+                    for seg in seg_candidates
+                )
+                if seg_dir_context:
+                    explicitly_named = True
+                elif not same_name_primary and (
+                    ext_low not in primary_named_exts
+                    or any(
+                        re.search(rf"\b{re.escape(seg)}\b", request_text, re.IGNORECASE) is not None
+                        for seg in seg_candidates
+                    )
+                ):
+                    explicitly_named = True
+            if not explicitly_named:
                 continue
         filtered.append((raw, resolved))
     return filtered
@@ -44454,6 +44470,70 @@ class Session:
             )
         ]
 
+    def _resolve_contract_repair_target_entry(
+        self,
+        raw_p: str,
+        *,
+        cwd_path: Path | None,
+        scratchpad_dir: str | Path | None,
+    ) -> tuple[str, tuple[int, int] | None] | None:
+        """Resolve one repair target string to ``(realpath, (mtime_ns, size) | None)``."""
+        from local_operator.harness.contract_verifier import (
+            _normalize_deliverable_target_path,
+        )
+
+        text = str(raw_p or "").strip()
+        if not text:
+            return None
+        low = text.lower()
+        if (
+            low.startswith(
+                ("http://", "https://", "ws://", "wss://", "scratchpad://", "browser_tab")
+            )
+            or "browser tab" in low
+        ):
+            return None
+        norm = _normalize_deliverable_target_path(text, cwd=cwd_path)
+        if not norm:
+            return None
+        p = Path(norm).expanduser()
+        if not p.is_absolute() and cwd_path is not None:
+            p = cwd_path / p
+        if not p.is_absolute():
+            return None
+        resolved_gate = _resolve_deterministic_gate_path(
+            str(p), cwd=self._cwd or None, scratchpad_dir=scratchpad_dir
+        )
+        if resolved_gate is not None:
+            try:
+                real_key = os.path.realpath(str(resolved_gate))
+                st = resolved_gate.stat()
+                return (real_key, (st.st_mtime_ns, st.st_size))
+            except OSError:
+                return None
+        if p.suffix:
+            try:
+                real_parent = Path(os.path.realpath(str(p.parent)))
+                in_cwd = cwd_path is not None and real_parent.is_relative_to(
+                    Path(os.path.realpath(str(cwd_path)))
+                )
+                in_pad = bool(
+                    scratchpad_dir
+                    and real_parent.is_relative_to(
+                        Path(os.path.realpath(str(Path(scratchpad_dir).expanduser())))
+                    )
+                )
+                real_key = os.path.realpath(str(p))
+                if (
+                    not in_pad
+                    and (in_cwd or not real_key.startswith(("/tmp/", "/private/tmp/")))
+                    and not Path(real_key).exists()
+                ):
+                    return (real_key, None)
+            except OSError:
+                return None
+        return None
+
     def _snapshot_contract_repair_target_stats(
         self,
         h1_defects: Sequence[Any],
@@ -44461,10 +44541,6 @@ class Session:
         ledger: Any,
     ) -> dict[str, tuple[int, int] | None]:
         """Snapshot bounded ``(mtime_ns, size)`` stats of repair targets at repair entry."""
-        from local_operator.harness.contract_verifier import (
-            _normalize_deliverable_target_path,
-        )
-
         cwd_path = Path(self._cwd).expanduser() if self._cwd else None
         scratchpad_dir = self._scratchpad_dir()
         raw_paths: list[str] = []
@@ -44487,55 +44563,11 @@ class Session:
         for raw_p in raw_paths:
             if len(stats) >= 24:
                 break
-            low = raw_p.lower()
-            if (
-                low.startswith(("http://", "https://", "scratchpad://", "browser_tab"))
-                or "browser tab" in low
-            ):
-                continue
-            norm = _normalize_deliverable_target_path(raw_p, cwd=cwd_path)
-            if not norm:
-                continue
-            p = Path(norm).expanduser()
-            if not p.is_absolute() and cwd_path is not None:
-                p = cwd_path / p
-            if not p.is_absolute():
-                continue
-            # Exclude scratchpad and system temp files from target tracking.
-            resolved_gate = _resolve_deterministic_gate_path(
-                str(p), cwd=self._cwd or None, scratchpad_dir=scratchpad_dir
+            entry = self._resolve_contract_repair_target_entry(
+                raw_p, cwd_path=cwd_path, scratchpad_dir=scratchpad_dir
             )
-            if resolved_gate is not None:
-                try:
-                    real_key = os.path.realpath(str(resolved_gate))
-                    st = resolved_gate.stat()
-                    stats[real_key] = (st.st_mtime_ns, st.st_size)
-                except OSError:
-                    continue
-            else:
-                # Track missing defect target paths (e.g. deliverable not yet
-                # created) so creating them during repair flips None -> stat.
-                if p.suffix:
-                    try:
-                        real_parent = Path(os.path.realpath(str(p.parent)))
-                        in_cwd = cwd_path is not None and real_parent.is_relative_to(
-                            Path(os.path.realpath(str(cwd_path)))
-                        )
-                        in_pad = bool(
-                            scratchpad_dir
-                            and real_parent.is_relative_to(
-                                Path(os.path.realpath(str(Path(scratchpad_dir).expanduser())))
-                            )
-                        )
-                        real_key = os.path.realpath(str(p))
-                        if (
-                            not in_pad
-                            and (in_cwd or not real_key.startswith(("/tmp/", "/private/tmp/")))
-                            and not Path(real_key).exists()
-                        ):
-                            stats[real_key] = None
-                    except OSError:
-                        continue
+            if entry is not None:
+                stats[entry[0]] = entry[1]
         return stats
 
     @staticmethod
@@ -44583,6 +44615,7 @@ class Session:
         h1_reported_defect_checks = self._turn_contract_verify_h1_reported_defect_checks
         saved_req_text = self._turn_contract_verify_request_text
         saved_browser_tabs = list(self._turn_contract_verify_open_browser_tabs)
+        repair_start_ns = int(self._turn_active_repair_gate_start_ns or 0)
 
         budget_hit = self._finalize_active_contract_verify_gate()
 
@@ -44636,24 +44669,33 @@ class Session:
             > self._turn_contract_verify_repair_start_git_writes
         )
 
-        # Check whether ALL reported defects target local filesystem deliverables
-        # (no remote browser tabs, no URL/browser-tab defects, no git writes).
-        def _defect_targets_remote_or_gui(defects_seq: Sequence[Any], attr: str) -> bool:
-            for item in defects_seq:
-                t_val = str(getattr(item, attr, "") or "").strip().lower()
-                if (
-                    t_val.startswith(("http://", "https://", "browser_tab"))
-                    or "browser tab" in t_val
-                ):
-                    return True
-            return False
+        # Check whether EVERY reported hard_violation defect actually resolved
+        # to a tracked local file in start_target_stats (excluding unrelated
+        # ledger.mutated_files) with no remote browser/GUI/non-file targets.
+        cwd_path_repair = Path(self._cwd).expanduser() if self._cwd else None
+        scratchpad_dir_repair = self._scratchpad_dir()
+        hard_defect_targets: list[str] = []
+        for item in h1_defects:
+            if getattr(item, "severity", "hard_violation") == "hard_violation":
+                hard_defect_targets.append(str(getattr(item, "target_path", "") or "").strip())
+        for item in h2_defects:
+            if getattr(item, "severity", "hard_violation") == "hard_violation":
+                hard_defect_targets.append(str(getattr(item, "target", "") or "").strip())
+
+        all_hard_defects_local_files = bool(hard_defect_targets)
+        for raw_dt in hard_defect_targets:
+            entry = self._resolve_contract_repair_target_entry(
+                raw_dt, cwd_path=cwd_path_repair, scratchpad_dir=scratchpad_dir_repair
+            )
+            if entry is None or entry[0] not in start_target_stats:
+                all_hard_defects_local_files = False
+                break
 
         is_pure_local_file_repair = (
-            bool(start_target_stats)
+            all_hard_defects_local_files
+            and bool(start_target_stats)
             and not saved_browser_tabs
             and not git_writes_advanced
-            and not _defect_targets_remote_or_gui(h1_defects, "target_path")
-            and not _defect_targets_remote_or_gui(h2_defects, "target")
         )
         file_mut_increased = cur_file_mut > self._turn_contract_verify_repair_start_file_mutations
         gui_mut_increased = cur_gui_mut > self._turn_contract_verify_repair_start_gui_mutations
@@ -44694,10 +44736,7 @@ class Session:
                             if (st_df.st_mtime_ns, st_df.st_size) != start_target_stats[df_real]:
                                 edited_since_repair_start = True
                                 break
-                        elif (
-                            self._turn_active_repair_gate_start_ns > 0
-                            and st_df.st_mtime_ns >= self._turn_active_repair_gate_start_ns
-                        ):
+                        elif repair_start_ns > 0 and st_df.st_mtime_ns >= repair_start_ns:
                             edited_since_repair_start = True
                             break
         else:

@@ -4229,10 +4229,34 @@ _NON_SUBTRACTABLE_INTEGRITY_CODES: frozenset[str] = frozenset(
         "PPTX_CORRUPT",
         "DOCX_CORRUPT",
         "PDF_CORRUPT",
+        "PDF_INVALID_MAGIC",
+        "PDF_EMPTY",
+        "PDF_ZERO_PAGES",
+        "SQLITE_CORRUPT",
+        "MLT_CORRUPT_XML",
+        "XML_FORBIDDEN_ENTITY",
         "OOXML_UNSAFE",
         "ARCHIVE_UNSAFE",
+        "ZIP_BOMB",
+        "GIT_CREDENTIAL_LEAK",
     }
 )
+_NON_SUBTRACTABLE_INTEGRITY_SUFFIXES: tuple[str, ...] = (
+    "_CORRUPT",
+    "_CORRUPT_XML",
+    "_UNREADABLE",
+    "_UNSAFE",
+    "_INVALID_MAGIC",
+    "_FORBIDDEN_ENTITY",
+    "_BOMB",
+)
+
+
+def _is_non_subtractable_integrity_code(code: str) -> bool:
+    """Return True for hard corruption/security codes that backup diffing must never hide."""
+    return code in _NON_SUBTRACTABLE_INTEGRITY_CODES or code.endswith(
+        _NON_SUBTRACTABLE_INTEGRITY_SUFFIXES
+    )
 
 
 def _finding_baseline_key(finding: IntegrityFinding) -> tuple[str, str]:
@@ -4251,7 +4275,7 @@ def _subtract_baseline_findings(
     return [
         f
         for f in post_findings
-        if f.code in _NON_SUBTRACTABLE_INTEGRITY_CODES
+        if _is_non_subtractable_integrity_code(f.code)
         or _finding_baseline_key(f) not in backup_keys
     ]
 
@@ -4376,7 +4400,11 @@ def check_artifact_integrity(
         else:
             findings = check_text_syntax(target, content, max_bytes=text_limit)
 
-    if findings and valid_backup is not None:
+    if (
+        findings
+        and valid_backup is not None
+        and any(not _is_non_subtractable_integrity_code(f.code) for f in findings)
+    ):
         backup_findings = check_artifact_integrity(
             valid_backup,
             max_file_bytes=max_file_bytes,

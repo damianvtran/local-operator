@@ -3450,26 +3450,137 @@ def _preflight_render_one(
 
 
 #: Regex matching explicit user requests to save/write a new filename or copy
-#: (leaving the original input file intact). Used to guarantee zero false
-#: positives in :func:`check_unmodified_named_target_with_new_sibling`.
+#: (leaving the original input file intact). Matches ONLY explicit output-naming
+#: clauses (never bare "new <noun>" like "with the new photo" or suffixes inside
+#: existing baseline filenames like "deck_v1.pptx").
 _EXPLICIT_NEW_FILENAME_RE = re.compile(
     r"\b(?:"
     r"save\s+(?:it\s+|the\s+[\w\s-]{0,20})?as\b"
+    r"|save\s+(?:a\s+|an\s+)?(?:[\w-]+\s+){0,2}copy\b"
+    r"|make\s+(?:a\s+|an\s+)?(?:[\w-]+\s+){0,2}copy\b"
+    r"|create\s+(?:a\s+|an\s+)?(?:new|separate|fresh|standalone|cleaned|filtered|"
+    r"updated|modified|edited|derived|backup)\s+"
+    r"(?:[\w-]+\s+){0,3}"
+    r"(?:file|copy|version|csv|tsv|workbook|spreadsheet|deck|presentation|"
+    r"slide\s+deck|document|doc|report|pdf|image|photo|video|audio|table|sheet|"
+    r"script|test|unit\s+test|module)\b"
+    r"|create\s+(?:a\s+|an\s+)?(?:unit\s+)?test(?:\s+file)?\s+for\b"
     r"|rename(?:\s+[\w\s.-]{0,24})?\s+to\b"
-    r"|new\s+(?:file(?:name)?|copy|output|version|image|photo|document|"
-    r"workbook|deck|presentation|report|video|pdf)\b"
     r"|copy\s+(?:it\s+|the\s+[\w\s-]{0,20})?(?:to|as)\b"
     r"|export\s+(?:it\s+|the\s+[\w\s-]{0,20})?(?:to|as)\b"
-    r"|output\s+(?:to|as|file)\b"
-    r"|write\s+(?:a\s+|an\s+)?(?:new|separate|modified|edited|updated)\s+"
-    r"(?:file|copy|image|photo|version)\b"
+    r"|output\s+(?:it\s+)?(?:to|as)\b"
+    r"|write\s+(?:the\s+|a\s+|an\s+)?(?:output|result|modified|edited|updated|"
+    r"new|separate|cleaned|filtered)\s+(?:[\w-]+\s+){0,2}"
+    r"(?:to|as|file|copy|version|csv|workbook|document|report|image|photo)\b"
+    r"|write\s+(?:the\s+|a\s+|an\s+)?(?:output|result)\s+to\b"
     r"|modified\s+copy\b"
     r"|do\s+not\s+(?:modify|edit|overwrite|touch|change|alter)\b"
     r"|don't\s+(?:modify|edit|overwrite|touch|change|alter)\b"
     r"|leave\s+(?:the\s+)?(?:original|existing|source)\s+(?:[\w-]+\s+)?"
     r"(?:untouched|intact|unchanged)\b"
-    r")|_modified\b|_edited\b|_updated\b|_copy\b|_v\d+\b",
+    r")",
     re.IGNORECASE,
+)
+#: Source-code file extensions excluded from ``UNMODIFIED_NAMED_TARGET_WITH_NEW_SIBLING``
+#: because software tasks routinely read a source file and create new sibling
+#: test/helper modules in the same directory.
+_SOURCE_CODE_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".py",
+        ".pyi",
+        ".js",
+        ".jsx",
+        ".mjs",
+        ".cjs",
+        ".ts",
+        ".tsx",
+        ".rs",
+        ".go",
+        ".java",
+        ".kt",
+        ".c",
+        ".cc",
+        ".cpp",
+        ".cxx",
+        ".h",
+        ".hh",
+        ".hpp",
+        ".cs",
+        ".rb",
+        ".php",
+        ".swift",
+        ".scala",
+        ".sh",
+        ".bash",
+        ".zsh",
+        ".ps1",
+        ".lua",
+        ".r",
+        ".pl",
+        ".sql",
+    }
+)
+_TEST_SIBLING_STEM_RE = re.compile(
+    r"^(?:test_|spec_)|(?:_test|_spec|\.test|\.spec)$",
+    re.IGNORECASE,
+)
+#: In-place mutation verbs indicating the prompt expects an existing deliverable
+#: to be updated rather than read purely as an input/reference.
+_IN_PLACE_MUTATION_VERB_RE = re.compile(
+    r"\b(?:"
+    r"update|edit|modify|revise|fix|patch|fill|complete|refresh|populate|"
+    r"change|replace|correct|adjust|rewrite|polish|clean\s+up|recalculate|"
+    r"recompute|format|reformat|style|restyle|sort|redact|annotate|highlight|"
+    r"crop|resize|rotate|blur|sharpen|watermark|trim|normalize|translate|"
+    r"add|insert|append|remove|delete|drop|strip|set|merge|reorder"
+    r")(?:s|ed|ing|d)?\b",
+    re.IGNORECASE,
+)
+#: Generic English prose words that must never exempt an unrequested sibling
+#: via bare stem substring matching (e.g. "add the executive summary" must NOT
+#: exempt an unrequested ``summary.pptx``).
+_GENERIC_PROSE_OUTPUT_STEMS: frozenset[str] = frozenset(
+    {
+        "summary",
+        "report",
+        "output",
+        "final",
+        "updated",
+        "edited",
+        "modified",
+        "fixed",
+        "clean",
+        "cleaned",
+        "new",
+        "draft",
+        "notes",
+        "deck",
+        "slides",
+        "budget",
+        "data",
+        "file",
+        "copy",
+        "backup",
+        "result",
+        "results",
+        "table",
+        "chart",
+        "photo",
+        "image",
+        "video",
+        "document",
+        "sheet",
+        "workbook",
+        "presentation",
+        "executive",
+        "overview",
+        "analysis",
+        "review",
+        "total",
+        "totals",
+        "version",
+        "export",
+    }
 )
 _PROMPT_QUOTED_BARE_FILENAME_RE = re.compile(
     r"""["'`]([^"'`/\r\n\\]{1,120}\.[A-Za-z0-9]{1,8})["'`]"""
@@ -3508,25 +3619,119 @@ def _format_preflight_display_path(target: Path, *, cwd: Path | None) -> str:
 
 
 def _is_under_staging_subdir(target: Path, *, cwd: Path | None) -> bool:
+    """Return True only when ``target`` lies under a staging/hidden subdir inside ``cwd``."""
     from local_operator.harness.artifact_ledger import INTERMEDIATE_STAGING_DIR_NAMES
 
+    if cwd is None:
+        return False
     try:
         real_target = Path(os.path.realpath(str(target)))
-    except OSError:
-        real_target = target
-    if cwd is not None:
-        try:
-            real_cwd = Path(os.path.realpath(str(cwd)))
-            rel_parts = real_target.relative_to(real_cwd).parts[:-1]
-        except (OSError, ValueError):
-            rel_parts = real_target.parts[:-1]
-    else:
-        rel_parts = real_target.parts[:-1]
+        real_cwd = Path(os.path.realpath(str(cwd)))
+        rel_parts = real_target.relative_to(real_cwd).parts[:-1]
+    except (OSError, ValueError):
+        # Never inspect absolute ancestor directories outside cwd (e.g. ~/work/,
+        # .worktrees/, or /tmp/ test workspaces).
+        return False
     return any(
         (part.lower() in INTERMEDIATE_STAGING_DIR_NAMES)
         or (part.startswith(".") and part not in {".", ".."})
         for part in rel_parts
     )
+
+
+def _is_read_only_target_framing(orig_path: Path, request_text: str) -> bool:
+    """Return True when ``request_text`` frames ``orig_path`` as a read-only input/reference."""
+    name_pat = rf"(?:[\w/.-]*[/\\])?{re.escape(orig_path.name)}"
+    if (
+        re.search(
+            rf"\b(?:use|using)\s+(?:the\s+)?(?:file\s+)?{name_pat}\s+as\s+"
+            rf"(?:a\s+|an\s+)?(?:reference|template|base|basis|starting\s+point|"
+            rf"guide|input|example|model|sample)\b",
+            request_text,
+            re.IGNORECASE,
+        )
+        is not None
+    ):
+        return True
+    if (
+        re.search(
+            rf"\b(?:based\s+on|derived\s+from|modeled\s+(?:on|after)|referencing|"
+            rf"as\s+(?:a\s+|an\s+)?(?:reference|template)\s+from)\s+"
+            rf"(?:the\s+)?(?:file\s+)?{name_pat}\b",
+            request_text,
+            re.IGNORECASE,
+        )
+        is not None
+    ):
+        return True
+    has_explicit_edit_on_target = (
+        re.search(
+            rf"\b(?:update|edit|modify|revise|fix|patch|overwrite|rewrite)\s+"
+            rf"(?:the\s+)?(?:file\s+)?{name_pat}\b",
+            request_text,
+            re.IGNORECASE,
+        )
+        is not None
+    )
+    if not has_explicit_edit_on_target and (
+        re.search(
+            rf"\b(?:read|load|parse|inspect|open|analyze|analyse|examine|from)\s+"
+            rf"(?:the\s+)?(?:file\s+)?{name_pat}\b[^.!?\n]*?"
+            rf"\b(?:and\s+)?(?:create|generate|write|build|produce|make|output|"
+            rf"export|draft|extract)\b",
+            request_text,
+            re.IGNORECASE,
+        )
+        is not None
+    ):
+        return True
+    return False
+
+
+def _is_sibling_explicitly_named_in_request(
+    sib_path: Path,
+    orig_path: Path,
+    req_lower: str,
+) -> bool:
+    """Return True only when the sibling filename or a distinct output stem is named."""
+    sib_name_low = sib_path.name.lower()
+    if (
+        re.search(
+            rf"(?<![a-z0-9_.\-/\\]){re.escape(sib_name_low)}(?![a-z0-9_])",
+            req_lower,
+        )
+        is not None
+    ):
+        return True
+    sib_stem_low = sib_path.stem.lower()
+    if not sib_stem_low:
+        return False
+    if (
+        re.search(
+            rf"""\b(?:named|called|as|to)\s+["'`]{re.escape(sib_stem_low)}["'`]""",
+            req_lower,
+        )
+        is not None
+    ):
+        return True
+    # Only allow unquoted bare-stem exemption for non-generic multi-part
+    # identifiers (e.g. ``group_photo_2022_modified``), never single English
+    # prose words like ``summary`` or ``report``.
+    if (
+        len(sib_stem_low) >= 5
+        and ("_" in sib_stem_low or "-" in sib_stem_low)
+        and sib_stem_low not in _GENERIC_PROSE_OUTPUT_STEMS
+    ):
+        req_without_orig = req_lower.replace(orig_path.name.lower(), " ")
+        if (
+            re.search(
+                rf"(?<![a-z0-9_-]){re.escape(sib_stem_low)}(?![a-z0-9_-])",
+                req_without_orig,
+            )
+            is not None
+        ):
+            return True
+    return False
 
 
 def find_unmodified_named_targets_with_new_siblings(
@@ -3536,20 +3741,26 @@ def find_unmodified_named_targets_with_new_siblings(
     cwd: Path | None = None,
     baseline_stats: Mapping[str, Any] | None = None,
 ) -> list[UnmodifiedNamedTargetMismatch]:
-    """Detect prompt-named existing files left byte-unchanged while an unrequested sibling appeared.
+    """Detect prompt-named existing deliverables left unchanged while a new sibling appeared.
 
     Strict zero-FP conjunction:
-    1. Exempts any prompt containing explicit new-filename/copy/leave-untouched wording.
-    2. Requires the prompt-named target to exist in ``baseline_stats`` with an
+    1. Exempts prompts with explicit output-naming/copy/leave-untouched clauses
+       or lacking an in-place mutation verb.
+    2. Excludes source-code files and ``test_*``/``*_test`` siblings, and skips
+       targets framed as read-only inputs or templates/references.
+    3. Requires the prompt-named target to exist in ``baseline_stats`` with an
        unchanged ``(mtime_ns, size)`` stat on disk right now.
-    3. Requires the sibling to be brand-new (absent from ``baseline_stats``),
+    4. Requires the sibling to be brand-new (absent from ``baseline_stats``),
        non-ephemeral, non-staging, exact same extension, and in the same parent
        directory (or a primary workspace root sharing a stem token).
-    4. Exempts any sibling whose filename or stem (len >= 3) is named in the prompt.
+    5. Exempts any sibling whose full filename or distinct multi-part output
+       identifier stem is explicitly named in the prompt.
     """
     if not request_text or not baseline_stats:
         return []
     if _EXPLICIT_NEW_FILENAME_RE.search(request_text) is not None:
+        return []
+    if _IN_PLACE_MUTATION_VERB_RE.search(request_text) is None:
         return []
 
     from local_operator.harness.artifact_ledger import (
@@ -3658,13 +3869,20 @@ def find_unmodified_named_targets_with_new_siblings(
     if not named_orig_reals:
         return []
 
-    # 2. Keep only prompt-named files that still exist and are stat-unchanged.
+    # 2. Keep only prompt-named deliverable files that still exist, are not
+    # source code or framed as read-only inputs/references, and are stat-unchanged.
     unchanged_origs: list[tuple[Path, str]] = []
     for orig_real in named_orig_reals:
         orig_path = baseline_path_by_real[orig_real]
-        if not orig_path.suffix or _is_ephemeral_or_lock_filename(orig_path.name):
+        if (
+            not orig_path.suffix
+            or orig_path.suffix.lower() in _SOURCE_CODE_EXTENSIONS
+            or _is_ephemeral_or_lock_filename(orig_path.name)
+        ):
             continue
         if _is_under_staging_subdir(orig_path, cwd=real_cwd):
+            continue
+        if _is_read_only_target_framing(orig_path, request_text):
             continue
         try:
             if not orig_path.is_file():
@@ -3754,6 +3972,8 @@ def find_unmodified_named_targets_with_new_siblings(
                 continue
             if sib_path.suffix.lower() != orig_ext:
                 continue
+            if _TEST_SIBLING_STEM_RE.search(sib_path.stem) is not None:
+                continue
             sib_parent_real = os.path.realpath(str(sib_path.parent))
             same_dir = sib_parent_real == orig_parent_real
             if not same_dir:
@@ -3762,11 +3982,9 @@ def find_unmodified_named_targets_with_new_siblings(
                     and (orig_tokens & _stem_tokens(sib_path))
                 ):
                     continue
-            # Zero-FP named-output exemption: skip when sibling filename or stem
-            # (len >= 3) is explicitly named in the user prompt.
-            sib_name_low = sib_path.name.lower()
-            sib_stem_low = sib_path.stem.lower()
-            if sib_name_low in req_lower or (len(sib_stem_low) >= 3 and sib_stem_low in req_lower):
+            # Zero-FP named-output exemption: skip when sibling full filename or
+            # distinct multi-part output identifier stem is named in the prompt.
+            if _is_sibling_explicitly_named_in_request(sib_path, orig_path, req_lower):
                 continue
             seen_pairs.add((orig_real, sib_real))
             new_disp = _format_preflight_display_path(sib_path, cwd=real_cwd)
