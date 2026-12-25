@@ -1,0 +1,130 @@
+name: metrics-snapshot
+
+# Hourly GitHub traffic + stars snapshot onto the orphan `metrics-data` branch.
+# Traffic endpoints require `Administration: read`, which the Actions
+# installation `GITHUB_TOKEN` cannot hold: traffic reads use `METRICS_TRAFFIC_TOKEN`
+# when supplied (and traffic series are also published by a scheduled local
+# collector using a user OAuth token), while on HTTP 403 this job preserves
+# stored traffic series and still refreshes public star counts via `GITHUB_TOKEN`.
+# `agent-server` later reads the public raw JSON without credentials.
+#
+# SECURITY: never trigger this on pull_request or push. It holds contents: write
+# to push `metrics-data`; running untrusted PR code with that token would allow
+# arbitrary repository writes.
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+# Serialize runs so two snapshots never race to update metrics-data. Never
+# cancel an in-progress publish mid-push; skip overlapping triggers instead.
+concurrency:
+  group: metrics-snapshot
+  cancel-in-progress: false
+
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 1
+          # Keep checkout's credential helper so `git push` authenticates with
+          # GITHUB_TOKEN via HTTP header config rather than a token in the URL.
+          persist-credentials: true
+
+      - name: Fetch existing metrics snapshot
+        id: fetch
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Keep intermediate JSON out of $GITHUB_WORKSPACE so the checkout stays clean.
+          WORK_DIR=$(mktemp -d "${RUNNER_TEMP:-/tmp}/metrics-snapshot.XXXXXX")
+          echo "work_dir=$WORK_DIR" >> "$GITHUB_OUTPUT"
+          EXISTING="$WORK_DIR/existing-github-metrics.json"
+          TMP_EXISTING="$WORK_DIR/existing-github-metrics.json.tmp"
+          # Explicit refspec guarantees refs/remotes/origin/metrics-data exists
+          # even when the branch is first created by this fetch.
+          if git fetch --quiet --depth=1 origin refs/heads/metrics-data:refs/remotes/origin/metrics-data; then
+            if git rev-parse --verify --quiet refs/remotes/origin/metrics-data >/dev/null \
+              && git show refs/remotes/origin/metrics-data:github-metrics.json > "$TMP_EXISTING" 2>/dev/null; then
+              mv "$TMP_EXISTING" "$EXISTING"
+            fi
+          fi
+          rm -f "$TMP_EXISTING"
+          if [ -f "$EXISTING" ]; then
+            echo "Loaded existing github-metrics.json from origin/metrics-data."
+          else
+            echo "No existing metrics-data snapshot; starting fresh history."
+          fi
+
+      - name: Collect GitHub traffic and stars
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          METRICS_TRAFFIC_TOKEN: ${{ secrets.METRICS_TRAFFIC_TOKEN }}
+          METRICS_EXISTING_PATH: ${{ steps.fetch.outputs.work_dir }}/existing-github-metrics.json
+          GITHUB_TRAFFIC_OUTPUT: ${{ steps.fetch.outputs.work_dir }}/next-github-metrics.json
+        run: python3 scripts/collect_github_metrics.py
+
+      - name: Publish to metrics-data orphan branch
+        shell: bash
+        env:
+          WORK_DIR: ${{ steps.fetch.outputs.work_dir }}
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          PUBLISH_DIR="${METRICS_PUBLISH_DIR:-$WORK_DIR/publish}"
+          cleanup_worktree() {
+            git worktree remove --force "$PUBLISH_DIR" >/dev/null 2>&1 || true
+            git worktree prune >/dev/null 2>&1 || true
+            rm -rf "$PUBLISH_DIR"
+          }
+          cleanup_all() {
+            cleanup_worktree
+            if [ -n "${WORK_DIR:-}" ] && [ -d "$WORK_DIR" ]; then
+              rm -rf "$WORK_DIR"
+            fi
+          }
+          trap cleanup_all EXIT
+          cleanup_worktree
+
+          if git rev-parse --verify --quiet refs/remotes/origin/metrics-data >/dev/null; then
+            git worktree add "$PUBLISH_DIR" -B metrics-data refs/remotes/origin/metrics-data
+          else
+            git worktree add --detach "$PUBLISH_DIR" HEAD
+            # An orphan checkout keeps HEAD's index/tree by default; clear both
+            # so metrics-data never inherits main's source files.
+            git -C "$PUBLISH_DIR" checkout --orphan metrics-data
+            git -C "$PUBLISH_DIR" rm -rf --quiet --ignore-unmatch .
+            git -C "$PUBLISH_DIR" clean -fdx --quiet
+          fi
+
+          cp "$WORK_DIR/next-github-metrics.json" "$PUBLISH_DIR/github-metrics.json"
+          if [ ! -f "$PUBLISH_DIR/README.md" ]; then
+            cat > "$PUBLISH_DIR/README.md" <<'EOF'
+          # metrics-data
+
+          Automated GitHub traffic and stars snapshots produced by `.github/workflows/metrics-snapshot.yml` on `main` together with scheduled local traffic collection. Do not edit by hand; data is consumed by `agent-server` user metrics. Generated using an ephemeral Actions `GITHUB_TOKEN` for stars and a traffic-authorized credential for Traffic API reads.
+          EOF
+          fi
+
+          git -C "$PUBLISH_DIR" add github-metrics.json README.md
+          if git -C "$PUBLISH_DIR" diff --cached --quiet; then
+            echo "Snapshot unchanged; skipping commit and push."
+            exit 0
+          fi
+
+          git -C "$PUBLISH_DIR" commit -m "chore(metrics): update GitHub traffic and stars snapshot"
+          # Refresh remote ref right before pushing; a non-fast-forward rejection
+          # fails cleanly (never force-push) so the next hourly run retries.
+          git fetch --quiet origin refs/heads/metrics-data:refs/remotes/origin/metrics-data || true
+          git -C "$PUBLISH_DIR" push origin metrics-data:refs/heads/metrics-data
