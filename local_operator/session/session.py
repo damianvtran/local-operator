@@ -25277,8 +25277,22 @@ class Session:
         """Host-only decision: model parameters cannot manufacture owner consent.
 
         Returns ``shown``, ``granted`` (an owner's explicit words), ``autonomous``
-        (a clean local agent applying a trusted proposal itself), ``card`` (the
-        person approved the card) or ``refused``. For ``apply``, first match:
+        (a clean local agent applying a trusted proposal itself, or an agent
+        withdrawing/rejecting a pending proposal), ``card`` (the person approved
+        the card) or ``refused``.
+
+        ``reject`` and ``withdraw`` are synonyms: both only mark a pending
+        proposal rejected and NEVER write a profile. Because dismissing a draft
+        is the safe direction, no owner consent, clean/untainted run, root
+        lineage or approval card is required -- a declined or unwanted draft
+        must always be closable by the agent, even after reading untrusted
+        input or inside a review-only workstream. Explicit clean owner words
+        (including ``withdraw <id>``) still return ``granted`` so the audit
+        records ``decided_by=conversation:<id>``; otherwise ``autonomous`` so
+        the audit honestly records ``agent:<id>``.
+
+        For ``apply`` (which DOES write a profile, and keeps the full consent
+        ladder below unchanged), first match:
 
         Applying writes the LOCAL account copy only (an org-hub link does not
         change that; publish/push are separate gated paths), so there is no
@@ -25299,13 +25313,11 @@ class Session:
         from local_operator.harness.approval import ACCOUNT_PROFILE_GATE, ask_approval
         from local_operator.profile_scope import owner_text_assents
 
-        if action not in {"apply", "reject", "show"}:
+        if action not in {"apply", "reject", "withdraw", "show"}:
             return "refused"
-        # This host can file for review, not decide — even a trusted pre-file
-        # from the same session must not reach either autonomous-apply rung.
-        if self._exec_profile_proposals and action != "show":
-            return "refused"
-        if self._parent_session_id and action == "reject":
+        # A workstream can file for review and withdraw drafts, never apply:
+        # even a trusted pre-file from this session must not reach an apply rung.
+        if self._exec_profile_proposals and action == "apply":
             return "refused"
         registry = self.agent_registry or self.team_registry
         if registry is None:
@@ -25337,7 +25349,11 @@ class Session:
             )
             or (
                 proposal_id in text
-                and re.match(r"^\s*(?:please\s+)?(?:apply|accept|approve|reject)\b", text, re.I)
+                and re.match(
+                    r"^\s*(?:please\s+)?(?:apply|accept|approve|reject|withdraw)\b",
+                    text,
+                    re.I,
+                )
             )
             for text, binding in zip(
                 self._run_owner_texts, self._run_owner_text_bindings, strict=False
@@ -25347,8 +25363,8 @@ class Session:
         # an ask) is not bound to any proposal, so it never grants one here;
         # the exact-proposal card below remains the route for that case.
         consent = self._profile_owner_consent() and explicit
-        if action == "reject":
-            return "granted" if consent else "refused"
+        if action in {"reject", "withdraw"}:
+            return "granted" if consent else "autonomous"
         if consent:
             return "granted"
         origin = proposal.get("origin") or {}

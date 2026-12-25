@@ -24,6 +24,7 @@ from local_operator.resume import ORIGIN_AGENT_WORKSTREAM, mark_session_origin
 from local_operator.session.runtime.serving import ServingSessionHandle
 from local_operator.session.session import Session
 from local_operator.session.transcript import Transcript
+from local_operator.tools.profile_proposal_tool import execute_profile_proposal
 from local_operator.tools.registry import create_tools
 from local_operator.tools.team_tool import execute_team
 from tests.unit.session.test_account_profile_consent import MODEL, _text
@@ -35,7 +36,7 @@ from tests.unit.session.test_profile_autonomy import (
     _revision,
     _stored,
 )
-from tests.unit.session.test_profile_proposal_consent import PEER
+from tests.unit.session.test_profile_proposal_consent import PEER, start
 from tests.unit.session.test_session import ScriptedStream
 from tests.unit.session.test_skill_proposals import BEFORE, _disk, _seed
 
@@ -124,6 +125,9 @@ async def test_local_attachment_files_only_reviewable_drafts_direct_and_nested(s
             assert not result.is_error, _text(result)
             assert result.details["status"] == "proposed"
             assert "Agents →" in _text(result) and "op=apply" not in _text(result)
+            assert f"profile_proposal op=withdraw id={result.details['proposal_id']}" in _text(
+                result
+            )
             record = P.get(root, result.details["proposal_id"])
             assert record is not None
             assert record["origin"]["trust"] == "untrusted"
@@ -229,20 +233,108 @@ async def test_resumed_open_task_needs_fresh_local_input(stores, monkeypatch):
         await resumed.dispose()
 
 
-async def test_workstream_cannot_decide_even_its_own_trusted_prefile(stores, monkeypatch):
+async def test_workstream_cannot_apply_but_can_withdraw(stores, monkeypatch):
+    """A workstream still never applies (even its own trusted pre-file), but
+    dismissing a pending draft never writes a profile, so it may withdraw its
+    own draft, a foreign pre-file, or its review-only draft without consent."""
+    root = stores["account"].config_dir
     stream = ScriptedStream([])
     session = _session(stores, stream, monkeypatch)
     session.enable_exec_profile_proposals()
+    handle = ServingSessionHandle(session, asyncio.get_running_loop(), cwd=str(root))
+    events = []
+    session.subscribe(events.append)
     try:
-        plan = _file(stores, session.session_id, {"description": "Updated"}, trust="agent")
-        stream.turns.extend([_call("profile_proposal", op="apply", id=plan["id"]), _DONE])
-        await session.prompt(f"apply {plan['id']}", input_surface="desktop")
-        assert await session.decide_profile_proposal(plan["id"], "apply") == "refused"
-        assert await session.decide_profile_proposal(plan["id"], "reject") == "refused"
-        record = P.get(stores["account"].config_dir, plan["id"])
-        assert record is not None and record["state"] == "pending"
+        # 1. Own pre-filed trusted proposal: apply stays refused via real stream.
+        own_plan = _file(stores, session.session_id, {"description": "Updated own"}, trust="agent")
+        stream.turns.extend([_call("profile_proposal", op="apply", id=own_plan["id"]), _DONE])
+        await handle.prompt(
+            f"apply {own_plan['id']}",
+            command_id="ws-apply-own",
+            input_surface="desktop",
+            wait_complete=True,
+        )
+        assert await session.decide_profile_proposal(own_plan["id"], "apply") == "refused"
+        apply_results = [
+            e.result
+            for e in events
+            if e.type == "tool_execution_end" and e.tool_name == "profile_proposal"
+        ]
+        assert len(apply_results) == 1 and apply_results[0].is_error
+        assert "Not applied: owner confirmation is required" in _text(apply_results[0])
+        assert P.get(root, own_plan["id"])["state"] == "pending"
+        assert _stored(stores) == "Ship."
+
+        # Clear the "apply <id>" owner words from the apply-refusal turn above,
+        # and taint the run: withdrawal must not depend on either.
+        start(session, PEER)
+
+        # 2. Workstream withdraws its own pre-file without owner words.
+        own_withdraw = await execute_profile_proposal(
+            "ws-own-w",
+            {"op": "withdraw", "id": own_plan["id"]},
+            None,
+            None,
+            session._build_tool_context(),
+        )
+        assert not own_withdraw.is_error, _text(own_withdraw)
+        assert P.get(root, own_plan["id"])["state"] == "rejected"
+        assert P.get(root, own_plan["id"])["decided_by"] == f"agent:{session.session_id}"
+        assert _stored(stores) == "Ship."
+
+        # 3. Trusted pre-file from ANOTHER session id: reject also works.
+        foreign_plan = _file(stores, "other-session", {"description": "Foreign"}, trust="agent")
+        assert await session.decide_profile_proposal(foreign_plan["id"], "apply") == "refused"
+        assert await session.decide_profile_proposal(foreign_plan["id"], "reject") in {
+            "granted",
+            "autonomous",
+        }
+        foreign_reject = await execute_profile_proposal(
+            "ws-foreign-r",
+            {"op": "reject", "id": foreign_plan["id"]},
+            None,
+            None,
+            session._build_tool_context(),
+        )
+        assert not foreign_reject.is_error, _text(foreign_reject)
+        assert P.get(root, foreign_plan["id"])["state"] == "rejected"
+        assert _stored(stores) == "Ship."
+
+        start(session, PEER)
+
+        # 4. review_only workstream draft filed in a real local UI turn.
+        events.clear()
+        stream.turns.extend([_call("team", **_team(stores)), _DONE])
+        await handle.prompt(
+            "Draft a team brief change.",
+            command_id="ws-review-draft",
+            input_surface="desktop",
+            wait_complete=True,
+        )
+        team_results = [
+            e.result for e in events if e.type == "tool_execution_end" and e.tool_name == "team"
+        ]
+        assert len(team_results) == 1 and not team_results[0].is_error
+        draft_pid = team_results[0].details["proposal_id"]
+        assert P.get(root, draft_pid)["state"] == "pending"
+        assert await session.decide_profile_proposal(draft_pid, "apply") == "refused"
+        assert await session.decide_profile_proposal(draft_pid, "withdraw") in {
+            "granted",
+            "autonomous",
+        }
+        draft_withdraw = await execute_profile_proposal(
+            "ws-draft-w",
+            {"op": "withdraw", "id": draft_pid},
+            None,
+            None,
+            session._build_tool_context(),
+        )
+        assert not draft_withdraw.is_error, _text(draft_withdraw)
+        assert P.get(root, draft_pid)["state"] == "rejected"
+        assert P.list_proposals(root) == []
+        assert _stored(stores) == "Ship."
     finally:
-        await session.dispose()
+        await handle.dispose()
 
 
 @pytest.mark.parametrize("input_kind", ["peer", "ask", "remote", "injected", "unknown"])
