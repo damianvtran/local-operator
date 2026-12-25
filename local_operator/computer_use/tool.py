@@ -272,8 +272,7 @@ class ComputerParams(BaseModel):
         ge=0.0,
         le=MAX_POINTER_HISTORY_S,
         description=(
-            "Seconds of passive user pointer history to return as pointer_trail (observe, "
-            "0-30; requires the companion's user_pointer capability)."
+            "Passive pointer trail seconds (observe, 0-30; needs user_pointer)."
         ),
     )
     lease_mode: LeaseMode | None = Field(
@@ -6068,12 +6067,12 @@ def build_computer_tool(
         label="Computer",
         describe_approval=_describe_computer_approval,
         description=(
-            "Drive native desktop apps via the Local Operator Computer companion (auto-starts on "
-            "first call). AX-first with sparse-AX auto-screenshot, "
-            "pointer/key/type actions and batches. No prior observe: type/key and "
+            "Drive native desktop apps via the Local Operator Computer companion (auto-starts). "
+            "AX-first with sparse-AX auto-screenshot, "
+            "pointer/key/type actions, batches. No prior observe: type/key and "
             "click/double_click/scroll/drag take screen coordinates (top-left display points) "
             "without observation_id/frame_id on hosts with 'direct_actions' (older hosts: "
-            "observe first, then pass ids; ids also give frame-relative accuracy). "
+            "observe first). "
             "cursor_scope defaults to 'desktop'. Leases; steerable workers with "
             "executive_session_id/ask_executive. Use `browser` for web (never bypass denial), "
             "`bash`/`console` for terminals. background=one-window AX; input=foreground. "
