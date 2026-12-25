@@ -37,6 +37,7 @@ from local_operator.clients.radient import (
     preview_timeout_error,
     resolve_preview_timeout_seconds,
 )
+from local_operator.clients.radient_attribution import radient_client_headers
 
 
 @pytest.fixture(autouse=True)
@@ -302,6 +303,7 @@ def test_publish_without_the_new_kwargs_is_byte_identical(
         "headers": {
             "X-Title": "Local Operator",
             "HTTP-Referer": "https://local-operator.com",
+            **radient_client_headers(),
             "Authorization": "Bearer test_api_key",
             "Content-Type": "application/json",
         },

@@ -28,6 +28,7 @@ from local_operator.clients._http import (
     scrub_secrets,
     scrubbed_response_body,
 )
+from local_operator.clients.radient_attribution import radient_client_headers
 
 # Preserve the synchronous client's imports without making the classifier
 # import requests and the agent registry just to attach telemetry.
@@ -755,6 +756,11 @@ class RadientClient:
         headers = {
             "X-Title": self.app_title,
             "HTTP-Referer": self.http_referer,
+            # Every RadientClient HTTP method builds headers here (JSON,
+            # multipart, raw downloads and bearer_headers), so attribution lives
+            # at the one funnel rather than per-method copies. Never sets
+            # Authorization or Content-Type, so multipart boundaries stay intact.
+            **radient_client_headers(),
         }
         if require_api_key:
             if not self.api_key:

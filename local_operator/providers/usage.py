@@ -85,6 +85,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from local_operator.clients.radient_attribution import radient_client_headers
 from local_operator.providers.registry import (
     credential_provider_id,
     get_provider_definition,
@@ -938,7 +939,7 @@ async def fetch_radient_balance(client: httpx.AsyncClient, access_token: str) ->
         try:
             response = await client.get(
                 RADIENT_API_URL + path,
-                headers=_bearer(access_token),
+                headers={**_bearer(access_token), **radient_client_headers()},
                 timeout=10,
                 follow_redirects=False,
             )

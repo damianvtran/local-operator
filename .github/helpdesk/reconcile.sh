@@ -17,21 +17,31 @@
 #                   rounds predate the head — the verdict waits for the new
 #                   head's rounds): the terminal compliance verdict. One
 #                   verdict per head (a moved head can earn a new verdict).
+#     * `triage`  — a FORK PR (head owner/repo mismatch) that is non-draft and
+#                   non-bot-authored, created within WINDOW_DAYS of `now`.
+#                   Fork PRs NEVER get `review` or `verdict` from this bot:
+#                   their only sweep engagement is this promotional screen,
+#                   run by the `triage-pr` job on a DEFAULT-BRANCH checkout
+#                   (fork code is never checked out or executed). It is
+#                   anchored on `createdAt` (not `updatedAt`), so edits do not
+#                   re-arm the screen, and dedupes by run-title attempt
+#                   because a non-promotional screen posts NO comment.
 #
-#   `sweep` decides per open PR and prints `review <n>` / `verdict <n>` per
-#   action; the workflow dispatches helpdesk.yml once per line, so every
-#   engagement keeps ONE execution path (the review job) with its own run, log
-#   and timeout. `check` is the already-engaged gate a sweep-dispatched run
-#   re-runs before spending provider tokens.
+#   `sweep` decides per open PR and prints `<mode> <n>` (`review` / `verdict` /
+#   `triage`) per action; the workflow dispatches helpdesk.yml once per line,
+#   so every engagement keeps ONE execution path (the review job for review /
+#   verdict, `triage-pr` for triage) with its own run, log and timeout. `check`
+#   is the already-engaged gate a sweep-dispatched run re-runs before spending
+#   provider tokens.
 #
-#   The sweep also dedupes ATTEMPTS per family state, for BOTH modes: before
-#   emitting `review` or `verdict` it looks for a dispatch run of helpdesk.yml
-#   for the same (PR, mode) created after the state's anchor (a verdict is
-#   anchored at FAMILY_LAST_TIME; a review has no family comments, so any
-#   attempt for the PR counts). A still-running or completed-successfully
-#   attempt means this exact state was already judged (a prompt may have
-#   posted nothing on purpose), so the sweep does not re-fire every 15
-#   minutes. A completed-unsuccessful attempt backs off
+#   The sweep also dedupes ATTEMPTS per family state, for EVERY mode: before
+#   emitting `review`, `verdict` or `triage` it looks for a dispatch run of
+#   helpdesk.yml for the same (PR, mode) created after the state's anchor (a
+#   verdict is anchored at FAMILY_LAST_TIME; review and triage have no family
+#   comments, so `since` is empty and any attempt for the PR counts). A
+#   still-running or completed-successfully attempt means this exact state was
+#   already judged (a prompt may have posted nothing on purpose), so the sweep
+#   does not re-fire every sweep interval. A completed-unsuccessful attempt backs off
 #   FAILED_ATTEMPT_BACKOFF_MINUTES before the retry: failed attempts used to
 #   retry every sweep and posted a failure notice each time (three landed on
 #   one PR); a mention or a manual dispatch is the immediate recovery. The
@@ -109,9 +119,9 @@ TERMINAL_RE='terminal|no blocker|no major|0 fail|all pass|rounds? (are )?clean|c
 usage() {
   cat <<'EOF'
 usage: reconcile.sh sweep
-       reconcile.sh check --pr <number> --mode review|verdict
+       reconcile.sh check --pr <number> --mode review|verdict|triage
 
-sweep:  print one `review <n>` / `verdict <n>` line per due engagement.
+sweep:  print one `review <n>` / `verdict <n>` / `triage <n>` line per due engagement.
 check:  print `engage` or `skip <reason>` for a sweep-dispatched run.
 EOF
 }
@@ -172,8 +182,8 @@ pr_last_push_time() {
 # `run-name:` (`… — {mode} PR #{n}`, with ` (sweep)` on sweep dispatches), so
 # attempts are visible from a run list: a dispatch run of this workflow for
 # the same (PR, mode) created after the state's anchor — a verdict is
-# anchored at the latest family comment; a review has no family state, so
-# `since` is empty and any attempt for the PR counts.
+# anchored at the latest family comment; review and triage have no family
+# state, so `since` is empty and any attempt for the PR counts.
 #
 # Prints a skip reason when this exact state must not be re-dispatched, or
 # nothing when it may proceed. Two rules, in order:
@@ -263,7 +273,7 @@ scan_comments() {
 
 # Row/action recorders. `rows` and `actions` are local to run_sweep; bash
 # dynamic scoping lets these helpers append to them while the detail goes to
-# stderr and only the `review <n>` / `verdict <n>` lines to stdout.
+# stderr and only the `review <n>` / `verdict <n>` / `triage <n>` lines to stdout.
 record_row() { rows+=("| #$1 | $2 | $3 |"); }
 record_skip() {
   record_row "$1" "skip" "$2"
@@ -364,7 +374,24 @@ run_sweep() {
       continue
     fi
     if [ "$owner" != "$repo_owner" ] || [ "$name" != "$repo_name" ]; then
-      record_skip "$num" "fork (head ${head_label})"
+      # Fork PRs NEVER get code review or verdict from the bot — only the
+      # promotional screen (`triage`), which runs on a default-branch
+      # checkout and reads the PR via the API. The window counts from
+      # `createdAt`, not `updatedAt`, so an edit or push on an old fork PR
+      # cannot re-arm the screen; `updatedAt` still rides along only to
+      # order due actions under SWEEP_MAX_DISPATCH.
+      created_epoch="$(epoch_of "$created")"
+      updated_epoch="$(epoch_of "$updated")"
+      if [ "$((now - created_epoch))" -gt "$((WINDOW_DAYS * 86400))" ]; then
+        record_skip "$num" "fork (head ${head_label}); outside the ${WINDOW_DAYS}-day promotional-screen window"
+        continue
+      fi
+      skip_reason="$(attempt_skip_reason "$num" "triage" "" || true)"
+      if [ -n "$skip_reason" ]; then
+        record_skip "$num" "fork: ${skip_reason} (promotional screen)"
+        continue
+      fi
+      record_action "$num" "triage" "fork PR not yet screened for promotional content" "$updated_epoch"
       continue
     fi
     if [ "$mergeable" = "CONFLICTING" ]; then
@@ -524,6 +551,7 @@ run_sweep() {
 
 run_check() {
   local pr="$1" mode="$2" head latest_push
+  local pr_row state draft user_type rest
   [ -n "${GH_REPO:-}" ] || die "GH_REPO is not set (owner/name)"
 
   # The PR number arrives from a workflow dispatch: a typo must fail clearly
@@ -532,6 +560,45 @@ run_check() {
     ''|*[!0-9]*) die "check --pr must be a positive integer, got '${pr}'" ;;
   esac
   [ "$pr" -ge 1 ] || die "check --pr must be a positive integer, got '${pr}'"
+  case "$mode" in
+    review|verdict|triage) ;;
+    *) die "unknown --mode '${mode}' (expected review, verdict, or triage)" ;;
+  esac
+
+  if [ "$mode" = "triage" ]; then
+    # The promotional screen never looks at review-family comments: it only
+    # needs to know the PR is still open, non-draft and not bot-authored.
+    # Fail SAFE on any lookup or shape problem: skipping costs one screen,
+    # engaging on unverified state could spend tokens on a closed/draft PR.
+    # Fork PRs are allowed (they are the screen's main target), so no head
+    # owner check here.
+    if ! pr_row="$(gh api "repos/${GH_REPO}/pulls/${pr}" --jq '[.state, (.draft|tostring), (.user.type // "")] | @tsv' 2>/dev/null)" || [ -z "$pr_row" ]; then
+      echo "skip could not verify PR state"
+      return 0
+    fi
+    case "$pr_row" in
+      *$'\t'*$'\t'*) ;;
+      *) echo "skip could not verify PR state"; return 0 ;;
+    esac
+    # Split on TAB without `read` (tab is IFS whitespace, so `read` would
+    # collapse an empty field and shift the columns left).
+    state="${pr_row%%$'\t'*}"
+    rest="${pr_row#*$'\t'}"
+    draft="${rest%%$'\t'*}"
+    user_type="${rest#*$'\t'}"
+    if [ -z "$state" ]; then
+      echo "skip could not verify PR state"
+    elif [ "$state" != "open" ]; then
+      echo "skip PR is not open (${state})"
+    elif [ "$draft" = "true" ]; then
+      echo "skip PR is a draft"
+    elif [ "$user_type" = "Bot" ]; then
+      echo "skip bot author"
+    else
+      echo "engage"
+    fi
+    return 0
+  fi
 
   scan_comments "$pr"
 
@@ -569,7 +636,7 @@ run_check() {
       fi
       ;;
     *)
-      die "unknown --mode '${mode}' (expected review or verdict)"
+      die "unknown --mode '${mode}' (expected review, verdict, or triage)"
       ;;
   esac
 }
@@ -604,7 +671,7 @@ main() {
         esac
       done
       [ -n "$pr" ] || die "check requires --pr <number>"
-      [ -n "$mode" ] || die "check requires --mode review|verdict"
+      [ -n "$mode" ] || die "check requires --mode review|verdict|triage"
       run_check "$pr" "$mode"
       ;;
     *)

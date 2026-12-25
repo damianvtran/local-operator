@@ -616,6 +616,27 @@ html :focus-visible {
 	--lo-fade-start: 0px;
 	--lo-fade-end: 0px;
 }
+/* `.lo-fade-sticky-bottom`: the same bottom cue without a top mask, for
+ * scrollers whose sticky `top-0` section headers sit at the top edge — a top
+ * fade would dim the stuck header itself. Same `--lo-fade-end` animation and
+ * `data-more-below` fallback as `.lo-fade-y`, whose rules stay untouched. */
+.lo-fade-sticky-bottom {
+	--lo-fade-end: 0px;
+}
+.lo-fade-sticky-bottom {
+	-webkit-mask-image: linear-gradient(
+		to bottom,
+		#000 0,
+		#000 calc(100% - var(--lo-fade-end)),
+		transparent 100%
+	);
+	mask-image: linear-gradient(
+		to bottom,
+		#000 0,
+		#000 calc(100% - var(--lo-fade-end)),
+		transparent 100%
+	);
+}
 .lo-fade-y {
 	-webkit-mask-image: linear-gradient(
 		to bottom,
@@ -643,6 +664,16 @@ html :focus-visible {
 	.lo-fade-y {
 		animation-timeline: scroll(self block), scroll(self block);
 	}
+	.lo-fade-sticky-bottom {
+		animation-name: lo-fade-end-cue;
+		animation-timing-function: linear;
+		animation-fill-mode: both;
+		animation-duration: auto;
+		animation-range: calc(100% - 24px) 100%;
+	}
+	.lo-fade-sticky-bottom {
+		animation-timeline: scroll(self block);
+	}
 	@keyframes lo-fade-start-cue {
 		from {
 			--lo-fade-start: 0px;
@@ -664,6 +695,9 @@ html :focus-visible {
 	.lo-fade-y[data-more-below="true"] {
 		--lo-fade-end: 24px;
 	}
+	.lo-fade-sticky-bottom[data-more-below="true"] {
+		--lo-fade-end: 24px;
+	}
 }
 /* The reduced-motion cap above sets every animation-duration to 0.01ms with
    `!important`; a scroll-driven animation's duration is `auto` by definition,
@@ -672,6 +706,9 @@ html :focus-visible {
 @media (prefers-reduced-motion: reduce) {
 	@supports (animation-timeline: scroll()) {
 		.lo-fade-y {
+			animation-duration: auto !important;
+		}
+		.lo-fade-sticky-bottom {
 			animation-duration: auto !important;
 		}
 	}

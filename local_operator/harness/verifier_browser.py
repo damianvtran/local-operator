@@ -69,7 +69,7 @@ MAX_CSS_SELECTOR_MATCHES = 40
 #: Maximum length of a read-only ``same_origin_get`` URL/path argument.
 MAX_SAME_ORIGIN_GET_URL_CHARS = 512
 #: Maximum characters retained from a read-only ``same_origin_get`` response body.
-MAX_SAME_ORIGIN_GET_BODY_CHARS = 8_000
+MAX_SAME_ORIGIN_GET_BODY_CHARS = 3_000
 #: Denylist of state-mutating action tokens strictly forbidden in ``same_origin_get``
 #: path segments and query parameters.
 _MUTATING_GET_TOKENS: frozenset[str] = frozenset(
@@ -717,13 +717,22 @@ _READ_ONLY_DOM_QUERY_JS_TEMPLATE = r"""
 })(__SELECTOR_JSON__)
 """
 
+#: Minimal read-only tab header extractor used for targeted ``css_selector`` /
+#: ``same_origin_get`` queries so we obtain live ``url`` + ``title`` for
+#: same-origin enforcement without walking or dumping the full page DOM.
+_READ_ONLY_TAB_HEADER_JS = (
+    '(() => ({title: String(document.title || "").slice(0, 300), '
+    'url: String(window.location && window.location.href ? window.location.href : "")}))()'
+)
+
 #: Fixed, non-caller-editable read-only same-origin GET script.
 #: Enforces GET-only, same-origin-only, ``redirect: "manual"``, 3s timeout,
-#: path-segment denylist, and 8,000-char body cap inside the page in addition
-#: to host-side validation.
+#: path-segment denylist, JSON compaction, and 3,000-char body cap inside the
+#: page in addition to host-side validation.
 _READ_ONLY_SAME_ORIGIN_GET_JS_TEMPLATE = r"""
 (async (rawTarget) => {
-  const MAX_BODY = 8000;
+  const MAX_BODY = 3000;
+  const MAX_COMPACT_INPUT = 12000;
   const MUTATING_TOKENS = new Set([
     "logout", "signout", "delete", "remove", "destroy", "cancel", "revoke",
     "submit", "pay", "checkout", "confirm", "approve", "reset", "clear",
@@ -836,13 +845,24 @@ _READ_ONLY_SAME_ORIGIN_GET_JS_TEMPLATE = r"""
         truncated: false,
       };
     }
-    const text = await resp.text();
-    const truncated = text.length > MAX_BODY;
+    let bodyText = await resp.text();
+    const trimmedBody = bodyText.trim();
+    if (
+      bodyText.length <= MAX_COMPACT_INPUT &&
+      (trimmedBody.startsWith("{") || trimmedBody.startsWith("["))
+    ) {
+      try {
+        bodyText = JSON.stringify(JSON.parse(trimmedBody));
+      } catch (_e) {
+        // Malformed or non-JSON body: retain original text.
+      }
+    }
+    const truncated = bodyText.length > MAX_BODY;
     return {
       status: resp.status,
       contentType,
       redirected: false,
-      body: truncated ? text.slice(0, MAX_BODY) : text,
+      body: truncated ? bodyText.slice(0, MAX_BODY) : bodyText,
       truncated,
     };
   } catch (err) {
@@ -1047,12 +1067,39 @@ def _redact_inline_auth_match(match: re.Match[str]) -> str:
     return f"{prefix}[REDACTED]"
 
 
-def _scrub_same_origin_body(text: str, *, secrets: Sequence[str] = ()) -> str:
-    capped = text[:MAX_SAME_ORIGIN_GET_BODY_CHARS]
+def _scrub_and_compact_same_origin_body(
+    text: str, *, secrets: Sequence[str] = ()
+) -> tuple[str, bool]:
+    """Scrub secrets/inline auth, compact JSON, and bound to MAX_SAME_ORIGIN_GET_BODY_CHARS."""
+    # Scrub a bounded raw window (4x cap) BEFORE compacting JSON so indented
+    # payloads up to ~12 KiB shrink cleanly into <=3,000 chars while secrets
+    # are always stripped prior to serialization and slicing.
+    max_raw = MAX_SAME_ORIGIN_GET_BODY_CHARS * 4
+    exceeded_raw_window = len(text) > max_raw
+    capped = text[:max_raw]
     scrubbed = scrub_secrets(capped, secrets)
     scrubbed = _INLINE_AUTH_TOKEN_RE.sub(_redact_inline_auth_match, scrubbed)
     scrubbed = _INLINE_BEARER_RE.sub(r"\1[REDACTED]", scrubbed)
-    return scrubbed
+    stripped = scrubbed.strip()
+    if stripped.startswith(("{", "[")):
+        try:
+            parsed = json.loads(stripped)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, (dict, list)):
+            compacted = json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
+            # Re-scrub after JSON re-serialization as defense-in-depth.
+            compacted = scrub_secrets(compacted, secrets)
+            compacted = _INLINE_AUTH_TOKEN_RE.sub(_redact_inline_auth_match, compacted)
+            compacted = _INLINE_BEARER_RE.sub(r"\1[REDACTED]", compacted)
+            scrubbed = compacted
+    truncated = exceeded_raw_window or len(scrubbed) > MAX_SAME_ORIGIN_GET_BODY_CHARS
+    return scrubbed[:MAX_SAME_ORIGIN_GET_BODY_CHARS], truncated
+
+
+def _scrub_same_origin_body(text: str, *, secrets: Sequence[str] = ()) -> str:
+    safe_body, _truncated = _scrub_and_compact_same_origin_body(text, secrets=secrets)
+    return safe_body
 
 
 def _format_css_selector_result(
@@ -1060,6 +1107,7 @@ def _format_css_selector_result(
     raw_result: Mapping[str, Any],
     *,
     secrets: Sequence[str] = (),
+    compact: bool = False,
 ) -> tuple[str, dict[str, Any]]:
     safe_sel = scrub_secrets(selector, secrets)
     if raw_result.get("error"):
@@ -1071,6 +1119,10 @@ def _format_css_selector_result(
     raw_matches = raw_result.get("matches")
     matches_list = raw_matches if isinstance(raw_matches, list) else []
     total = int(raw_result.get("total", len(matches_list)) or 0)
+    txt_cap = 160 if compact else 300
+    val_cap = 160 if compact else 240
+    href_cap = 160 if compact else 240
+    aria_cap = 120 if compact else 160
     cleaned_matches: list[dict[str, Any]] = []
     lines = [
         f"CSS selector matches for {safe_sel!r} "
@@ -1082,10 +1134,10 @@ def _format_css_selector_result(
         tag = str(row.get("tag") or "")
         el_id = scrub_secrets(str(row.get("id") or ""), secrets)
         cls = scrub_secrets(str(row.get("className") or ""), secrets)
-        txt = scrub_secrets(str(row.get("text") or ""), secrets)[:300]
-        val = scrub_secrets(str(row.get("value") or ""), secrets)[:240]
-        href = scrub_url(str(row.get("href") or ""), secrets)[:240] if row.get("href") else ""
-        aria = scrub_secrets(str(row.get("ariaLabel") or ""), secrets)[:160]
+        txt = scrub_secrets(str(row.get("text") or ""), secrets)[:txt_cap]
+        val = scrub_secrets(str(row.get("value") or ""), secrets)[:val_cap]
+        href = scrub_url(str(row.get("href") or ""), secrets)[:href_cap] if row.get("href") else ""
+        aria = scrub_secrets(str(row.get("ariaLabel") or ""), secrets)[:aria_cap]
         visible = bool(row.get("visible", True))
         item = {
             "tag": tag,
@@ -1153,9 +1205,9 @@ def _format_same_origin_get_result(
             },
         )
     raw_body = str(raw_result.get("body") or "")
-    truncated = bool(raw_result.get("truncated")) or len(raw_body) > MAX_SAME_ORIGIN_GET_BODY_CHARS
-    safe_body = _scrub_same_origin_body(raw_body, secrets=secrets)
-    trunc_note = " [truncated to 8000 chars]" if truncated else ""
+    safe_body, body_truncated = _scrub_and_compact_same_origin_body(raw_body, secrets=secrets)
+    truncated = bool(raw_result.get("truncated")) or body_truncated
+    trunc_note = f" [truncated to {MAX_SAME_ORIGIN_GET_BODY_CHARS} chars]" if truncated else ""
     header = f"Same-origin GET ({safe_url}) -> HTTP {status} ({ctype or 'unknown'}){trunc_note}:"
     return (
         f"{header}\n{safe_body}" if safe_body else f"{header} (empty body)",
@@ -1740,6 +1792,7 @@ async def _inspect_tab_via_cdp(
     max_text_chars: int = MAX_BROWSER_TEXT_CHARS,
     css_selector: str | None = None,
     same_origin_get: str | None = None,
+    targeted_only: bool = False,
 ) -> BrowserInspectResult:
     """Connect to a loopback CDP WebSocket and capture read-only DOM + screenshot.
 
@@ -1796,8 +1849,11 @@ async def _inspect_tab_via_cdp(
             proxy=None,
             max_size=MAX_CDP_WS_FRAME_BYTES,
         ) as ws:
-            # Step 1 (DOM-first): run the hardcoded read-only DOM extractor with
+            # Step 1 (DOM-first): run the hardcoded read-only extractor with
             # its own bounded timeout before touching Page.captureScreenshot.
+            # Targeted css_selector / same_origin_get queries fetch ONLY live
+            # title+url via _READ_ONLY_TAB_HEADER_JS to avoid dumping full-page
+            # DOM/headings/forms/tables/bodyText.
             dom_remaining = overall_deadline - time.monotonic()
             if dom_remaining <= 0:
                 raise asyncio.TimeoutError
@@ -1807,7 +1863,11 @@ async def _inspect_tab_via_cdp(
                     1,
                     "Runtime.evaluate",
                     {
-                        "expression": _READ_ONLY_DOM_SNAPSHOT_JS,
+                        "expression": (
+                            _READ_ONLY_TAB_HEADER_JS
+                            if targeted_only
+                            else _READ_ONLY_DOM_SNAPSHOT_JS
+                        ),
                         "returnByValue": True,
                         "awaitPromise": False,
                     },
@@ -1967,16 +2027,33 @@ async def _inspect_tab_via_cdp(
                 "read-only DOM text captured above."
             )
 
-    summary = _format_dom_snapshot(snapshot, tab=tab, secrets=secrets, max_chars=max_text_chars)
-    tab_payload = _scrub_snapshot_tab_payload(
-        snapshot,
-        tab=tab,
-        secrets=secrets,
-        max_body_chars=max_text_chars,
-    )
+    if targeted_only:
+        safe_title = scrub_secrets(
+            str(snapshot.get("title") or tab.title or "(untitled)"), secrets
+        )[:240]
+        safe_url = scrub_url(str(snapshot.get("url") or tab.url or ""), secrets)[:500]
+        summary = (
+            f"Browser tab [{tab.index}] (read-only targeted CDP query):\n"
+            f"Title: {safe_title}\n"
+            f"URL: {safe_url}"
+        )
+        tab_payload: dict[str, Any] = {
+            "index": tab.index,
+            "title": safe_title,
+            "url": safe_url,
+            "targeted_only": True,
+        }
+    else:
+        summary = _format_dom_snapshot(snapshot, tab=tab, secrets=secrets, max_chars=max_text_chars)
+        tab_payload = _scrub_snapshot_tab_payload(
+            snapshot,
+            tab=tab,
+            secrets=secrets,
+            max_body_chars=max_text_chars,
+        )
     if css_selector and css_query_raw is not None:
         css_text, css_payload = _format_css_selector_result(
-            css_selector, css_query_raw, secrets=secrets
+            css_selector, css_query_raw, secrets=secrets, compact=targeted_only
         )
         summary = f"{summary}\n\n{css_text}"
         tab_payload["css_selector_result"] = css_payload
@@ -1988,6 +2065,12 @@ async def _inspect_tab_via_cdp(
         tab_payload["same_origin_get_result"] = get_payload
     if screenshot_note and not images:
         summary = f"{summary}\n\n{screenshot_note}"
+    if targeted_only:
+        # Enforce compact ceiling on targeted queries (<=3.5 KiB for same_origin_get
+        # alone; <=4.5 KiB when paired with css_selector) to cap vision/prompt tokens.
+        targeted_cap = 3_500 if (same_origin_get and not css_selector) else 4_500
+        if len(summary) > targeted_cap:
+            summary = summary[: targeted_cap - 15].rstrip() + "\n...[truncated]"
     return BrowserInspectResult(
         images=images,
         summary=summary,
@@ -2007,6 +2090,7 @@ async def inspect_local_browser(
     screenshot_timeout_s: float = DEFAULT_CDP_SCREENSHOT_TIMEOUT_S,
     css_selector: str | None = None,
     same_origin_get: str | None = None,
+    capture_screenshot: bool | None = None,
 ) -> BrowserInspectResult:
     """Strictly read-only loopback CDP browser inspection.
 
@@ -2187,14 +2271,20 @@ async def inspect_local_browser(
                 not_dispatched=True,
             )
 
+    is_targeted_query = bool(clean_selector or clean_get_url)
+    effective_capture_screenshot = (
+        (not is_targeted_query) if capture_screenshot is None else bool(capture_screenshot)
+    )
     return await _inspect_tab_via_cdp(
         matched,
         timeout_s=inspect_timeout_s,
         dom_timeout_s=dom_timeout_s,
         screenshot_timeout_s=screenshot_timeout_s,
         secrets=secrets,
+        capture_screenshot=effective_capture_screenshot,
         css_selector=clean_selector,
         same_origin_get=clean_get_url,
+        targeted_only=is_targeted_query,
     )
 
 

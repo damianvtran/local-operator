@@ -2344,6 +2344,13 @@ def _proposed_profile_receipt(
             text += "."
         else:
             text += f", or ask them and call profile_proposal op=apply id={pid} after they agree."
+        # Dismissing a draft never writes a profile, so the filer can always
+        # take it back itself (e.g. the user declines in chat) instead of
+        # sending the owner to Agents to click Reject.
+        text += (
+            " You can withdraw it yourself without owner approval (profile unchanged): "
+            f"profile_proposal op=withdraw id={pid}."
+        )
     else:
         # An identical idea that was already decided (or lapsed) is reported
         # as such: it is never revived, and claiming "proposed" would send the

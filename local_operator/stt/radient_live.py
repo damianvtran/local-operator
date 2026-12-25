@@ -742,6 +742,7 @@ class RadientLiveClient:
             # No personal OAuth login (or an API-key login, which the resolver
             # refuses by kind): nothing is sent, and there is no fallback.
             raise _Ended(LiveEnded(CLOSE_FORBIDDEN, "personal_auth_required", status=403))
+        from local_operator.clients.radient_attribution import radient_client_headers
         from local_operator.clients.radient_correlation import (
             _correlation_headers,
             new_correlation_id,
@@ -752,6 +753,7 @@ class RadientLiveClient:
             "Content-Type": "application/json",
             "Accept": "application/json",
             **_correlation_headers(self._correlation_session_id, new_correlation_id()),
+            **radient_client_headers(),
         }
         body = {
             "voice_profile_id": self._profile_id,

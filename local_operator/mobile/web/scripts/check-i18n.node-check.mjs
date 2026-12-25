@@ -110,9 +110,13 @@ test("the activated relay.session history/start surfaces are exactly the reviewe
 	assert(!ENFORCED.includes("src/components/composer.tsx"), "composer is a later namespace");
 	assert(!ENFORCED.includes("src/screens/agent-view.tsx"), "agent-view is a later namespace");
 	const baseline = JSON.parse(readFileSync(join(root, "i18n-baseline.json"), "utf8"));
-	for (const scope of sessionScope) {
+	for (const scope of ["src/screens/past-sessions.tsx", "src/components/directory-sheet.tsx"]) {
 		assert(Object.keys(baseline.legacy[scope] ?? {}).length > 0, `${scope} needs frozen residual fingerprints`);
 	}
+	// `model-sheet.tsx` completed extraction (its empty-catalogue and no-match
+	// copy moved to relay.session keys): it stays in `enforced` (and in the
+	// new-literal refusal test above) with zero residual allowance left.
+	assert.deepEqual(baseline.legacy["src/components/model-sheet.tsx"], {}, "model-sheet.tsx must carry no residual allowance");
 });
 test("the activated asks/cards surfaces are exactly the reviewed scope", () => {
 	const asksScope = [

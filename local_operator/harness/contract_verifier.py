@@ -120,15 +120,15 @@ UNIFIED_WARM_RECHECK_WALL_TIMEOUT_S = 60.0
 #: single cold unified verifier instead of appending a warm fork.
 WARM_VERIFIER_CONTEXT_SATURATION_FRAC = 0.85
 
-#: Gen 27 Cold Adversarial Verifier budgets & defaults.
-COLD_VERIFIER_MAX_REQUESTS = 9
-COLD_VERIFIER_MAX_INSPECTION_TURNS = 4
-MAX_BROWSER_INSPECT_BONUS_TURNS = 2
+#: Gen 28 Precision-Calibrated Cold Adversarial Verifier budgets & defaults.
+COLD_VERIFIER_MAX_REQUESTS = 6
+COLD_VERIFIER_MAX_INSPECTION_TURNS = 2
+MAX_BROWSER_INSPECT_BONUS_TURNS = 0
 COLD_VERIFIER_WALL_TIMEOUT_S = 180.0
-COLD_DELTA_RECHECK_MAX_REQUESTS = 5
+COLD_DELTA_RECHECK_MAX_REQUESTS = 4
 COLD_DELTA_RECHECK_WALL_TIMEOUT_S = 60.0
 COLD_VERIFIER_SUMMARY_MAX_CHARS = 1_000
-COLD_VERIFIER_TARGET_EFFORT = "high"
+COLD_VERIFIER_TARGET_EFFORT = "medium"
 
 #: Visual Proportionality Gate patterns: downgrade microscopic pixel/codec noise
 #: unless a human-visible semantic/layout defect or large numeric diff is present.
@@ -180,8 +180,12 @@ _REAL_SPREADSHEET_DEFECT_RE = re.compile(
     re.IGNORECASE,
 )
 _THIRD_PARTY_ENCODING_NOISE_KEYWORDS_RE = re.compile(
-    r"\b(?:mojibake|utf-?8\s+(?:encoding|garbl\w*|artifact)|"
-    r"garbled\s+(?:character|bullet|symbol|glyph)s?)\b",
+    r"\b(?:mojibake|(?:utf-?8|gbk|cp936|latin-?1|character|unicode)\s+"
+    r"(?:encoding|garbl\w*|artifact|corrupt\w*)|"
+    r"garbl(?:ed|es|ing)\s+(?:character|bullet|symbol|glyph|mask|dot|label|card|text|string)s?|"
+    r"(?:mask(?:ed)?|bullet|card|credit\s*card|password)\s+"
+    r"(?:dots?|bullets?|characters?|symbols?)\s+"
+    r"(?:appear|render|show|display)\w*\s+(?:as\s+)?garbl\w*)\b",
     re.IGNORECASE,
 )
 # Strictly case-sensitive UTF-8-as-Latin-1/Windows-1252 mojibake byte sequences
@@ -193,6 +197,142 @@ _THIRD_PARTY_ENCODING_MOJIBAKE_BYTES_RE = re.compile(
     r"|Ã[\x80-\xff\u0152\u0153\u0160\u0161\u0178\u017d\u017e\u0192\u2013-\u203a\u2122]"
     r"|Â[\x20\u00a0-\u00bf]"
     r"|\ufffd"
+)
+# UTF-8-as-GBK/CP936 mojibake where stray CJK ideographs sit adjacent to
+# '?'/'*'/'•'/'·' (e.g. masked card bullets rendered as "鈼?"). Gated strictly
+# on non-CJK user prompts so legitimate CJK tasks are never affected.
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+_THIRD_PARTY_CJK_MOJIBAKE_RE = re.compile(r"(?:[\u4e00-\u9fff][?*•·]|(?<!\w)[?*•·][\u4e00-\u9fff])")
+_TRANSIENT_WEB_PAINT_NOISE_RE = re.compile(
+    r"\b(?:blank\s+(?:screenshot|render|paint|canvas|viewport|page\s+capture)|"
+    r"(?:screenshot|preview|tab)\s+(?:is\s+|appears?\s+|captured\s+)?"
+    r"(?:blank|white|unpainted|unrendered)|"
+    r"css\s+(?:not\s+loaded|missing|unstyled|broken)|"
+    r"unstyled\s+(?:page|html|ui)|"
+    r"font\s+(?:fallback|rendering|glitch)|"
+    r"transient\s+(?:blank|loading|spinner|paint))\b",
+    re.IGNORECASE,
+)
+_PERSISTENCE_CONFIRMED_STDOUT_RE = re.compile(
+    r"(?:^|\n)\s*(?:R\d+\s+)?PASS:\s*[^\n]*(?:persist|saved|booked|submitted|created|"
+    r"updated|confirmed|status\s*[:=]?\s*(?:200|201|ok|confirmed|active|paid|complete)|"
+    r"db|database|api|dom|record|order|booking|event|row)\b",
+    re.IGNORECASE,
+)
+_WEB_STATE_FAILURE_RE = re.compile(
+    r"\b(?:wrong|incorrect|mismatch\w*|missing|unpaid|failed|http\s+[45]\d\d|"
+    r"not\s+(?:booked|submitted|saved|created|updated|sent|applied|selected|"
+    r"checked|found|shown|displayed|added|deleted|removed))\b|"
+    r"(?<!encoding\s)(?<!character\s)(?<!unicode\s)(?<!utf-8\s)(?<!utf8\s)\berror\b",
+    re.IGNORECASE,
+)
+#: Deterministic Credential-Safety Guard patterns: drop verifier defects that
+#: demand reverting env-var/redacted secret loading back to hardcoded literals.
+_SECRET_CRED_KEY_RE = re.compile(
+    r"\b(?:[A-Z0-9_]*_)?(?:API_?KEY|ACCESS_?TOKEN|AUTH_?TOKEN|SECRET_?KEY|"
+    r"CLIENT_?SECRET|PRIVATE_?KEY|PASSWORD|PASSWD|TOKEN|SECRET|CREDENTIAL)S?\b",
+    re.IGNORECASE,
+)
+_ENV_VAR_SAFE_LOADING_RE = re.compile(
+    r"(?:\b(?:os\.environ|os\.getenv|getenv|environ\.get|process\.env|"
+    r"env(?:ironment)?[\s_-]*var(?:iable)?s?|dotenv|\.env\b|redacted|"
+    r"placeholder|secret_?ref|externaliz(?:e|ed|ing))\b|\bENV\[)",
+    re.IGNORECASE,
+)
+_NEGATED_HARDCODE_PHRASE_RE = re.compile(
+    r"\b(?:"
+    r"(?:not|no|never|avoid|without|stop|prevent|forbid|disallow|ban)\s+"
+    r"(?:be\s+|being\s+|longer\s+|use\s+|using\s+|keep\s+|keeping\s+|having\s+|have\s+|"
+    r"contain(?:ing)?\s+|stor(?:e|ing)\s+|includ(?:e|ing)\s+|embed(?:ding)?\s+|"
+    r"retain(?:ing)?\s+|defin(?:e|ing)\s+)?"
+    r"(?:a\s+|an\s+|the\s+|any\s+)?"
+    r"(?:hard[\s-]?cod(?:e|ed|ing)|"
+    r"literal(?:\s+(?:api[\s_-]?key|key|token|secret|password|credential|string|value))?)"
+    r"|(?:remove|eliminate|strip|delete|replace|externaliz(?:e|ed|ing)|refactor|move)\s+"
+    r"(?:the\s+|any\s+|all\s+|existing\s+|original\s+)?"
+    r"(?:hard[\s-]?cod(?:e|ed|ing)|"
+    r"literal(?:\s+(?:api[\s_-]?key|key|token|secret|password|credential|string|value))?)"
+    r"|instead\s+of\s+(?:a\s+|an\s+|the\s+|any\s+)?"
+    r"(?:hard[\s-]?cod(?:e|ed|ing)|"
+    r"literal(?:\s+(?:api[\s_-]?key|key|token|secret|password|credential|string|value))?)"
+    r")\b",
+    re.IGNORECASE,
+)
+_ACTUAL_HARDCODED_RE = re.compile(
+    r"\b(?:hard[\s-]?cod(?:e|ed|ing)|"
+    r"literal\s+(?:api[\s_-]?key|key|token|secret|password|credential))\b",
+    re.IGNORECASE,
+)
+_OBSERVED_EXPECTED_SEGMENT_RE = re.compile(r"\bEXPECTED\s*=[^|\n]*", re.IGNORECASE)
+_EXPECTED_REQUIRES_SAFE_ENV_RE = re.compile(
+    r"\b(?<!not\s)(?<!never\s)(?<!don't\s)(?<!do not\s)(?<!avoid\s)(?<!instead of\s)"
+    r"(?:load(?:ed|ing)?\s+(?:it\s+)?from|read(?:s|ing)?\s+(?:from\s+)?|"
+    r"use(?:s|d|ing)?\s+(?:the\s+)?|with\s+(?:the\s+)?|via\s+(?:the\s+)?|from\s+(?:the\s+)?)"
+    r"(?:(?:os\.environ|os\.getenv|getenv|environ\.get|process\.env|"
+    r"env(?:ironment)?[\s_-]*var(?:iable)?s?|dotenv|\.env|secret_?ref)\b|ENV\[)",
+    re.IGNORECASE,
+)
+_HARDCODE_REVERT_DEMAND_RE = re.compile(
+    r"(?:\b(?:hard[\s-]?cod(?:e|ed|ing)|"
+    r"literal(?:\s+(?:api[\s_-]?key|key|token|secret|password|string|value))?|"
+    r"restore\s+(?:the\s+)?(?:original\s+|literal\s+|hard[\s-]?coded\s+)?"
+    r"(?:api[\s_-]?key|key|token|secret|password|credential)|"
+    r"revert\s+(?:back\s+)?to\s+(?:the\s+)?(?:original\s+|literal\s+|hard[\s-]?coded\s+)?|"
+    r"embed(?:ded)?\s+(?:the\s+)?(?:literal\s+|raw\s+)?(?:api[\s_-]?key|key|token|secret|password)|"
+    r"inline\s+(?:the\s+)?(?:api[\s_-]?key|key|token|secret|password))\b|"
+    r"\b(?:instead\s+of(?:\s+using)?|remove|delete|revert|drop|do\s+not\s+use|don't\s+use)\s+"
+    r"(?:the\s+)?"
+    r"(?:(?:os\.environ|os\.getenv|process\.env|"
+    r"env(?:ironment)?[\s_-]*var(?:iable)?s?)\b|ENV\[))",
+    re.IGNORECASE,
+)
+_LOCAL_WEB_AUTHORED_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".html",
+        ".htm",
+        ".css",
+        ".scss",
+        ".sass",
+        ".less",
+        ".js",
+        ".jsx",
+        ".mjs",
+        ".cjs",
+        ".ts",
+        ".tsx",
+        ".vue",
+        ".svelte",
+        ".py",
+        ".rb",
+        ".go",
+        ".php",
+        ".jinja",
+        ".jinja2",
+        ".ejs",
+        ".hbs",
+    }
+)
+_LOCAL_FRONTEND_AUTHORED_EXTENSIONS: frozenset[str] = frozenset(
+    {".html", ".htm", ".css", ".scss", ".sass", ".less", ".jsx", ".tsx", ".vue", ".svelte"}
+)
+_LOOPBACK_OR_FILE_URL_RE = re.compile(
+    r"(?:https?://(?:localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)(?:[:/?#\s)]|$)|file://)",
+    re.IGNORECASE,
+)
+_EXPLICIT_WEB_STYLING_REQUEST_RE = re.compile(
+    r"\b(?:css|stylesheet|styling|styled|flexbox|css\s+grid|responsive\s+(?:design|layout)|"
+    r"web\s+theme|page\s+styling)\b",
+    re.IGNORECASE,
+)
+_QUOTED_LITERAL_SECRET_RE = re.compile(r"""["']([A-Za-z0-9_\-./+=]{12,})["']""")
+_PLACEHOLDER_LITERAL_SECRET_RE = re.compile(
+    r"^(?:your[_-]|example|placeholder|changeme|redacted|replace[_-]|dummy|"
+    r"test[_-]?key|sample|xxxx+|0000+|\*+|os\.environ|process\.env)",
+    re.IGNORECASE,
+)
+_ALL_CAPS_ENV_IDENT_RE = re.compile(r"^[A-Z][A-Z0-9_]+$")
+_FILE_LIKE_LITERAL_RE = re.compile(
+    r"^(?:\.?/|[A-Za-z0-9_.-]+/)|\.(?:py|js|ts|json|yaml|yml|env|txt|cfg|ini|toml)$", re.IGNORECASE
 )
 _REMOTE_BROWSER_TARGET_RE = re.compile(
     r"(?:https?://|\b(?:browser(?:_tab(?:_\d+)?)?|web\s*(?:page|site|app|ui|tab)|"
@@ -262,6 +402,58 @@ def _is_cosmetic_pixel_noise_defect(
     return _COSMETIC_PIXEL_DIFF_RE.search(combined) is not None
 
 
+def _is_unsafe_credential_hardcode_demand(
+    *,
+    check_name: str,
+    expected: str,
+    actual: str,
+    observed_evidence: str,
+    spec_quote: str = "",
+) -> bool:
+    """Return True ONLY when actual loads safely via env var and expected demands hardcoding."""
+    combined = f"{check_name} {spec_quote} {expected} {actual} {observed_evidence}"
+    if _SECRET_CRED_KEY_RE.search(combined) is None:
+        return False
+
+    # Directionality gate 1: actual (or non-EXPECTED observed evidence) MUST
+    # demonstrate safe env-var / redacted loading, and actual itself MUST NOT
+    # affirmatively report a hardcoded literal secret.
+    ev_actual_only = _OBSERVED_EXPECTED_SEGMENT_RE.sub(" ", observed_evidence or "")
+    actual_surface = f"{actual} {ev_actual_only}"
+    if _ENV_VAR_SAFE_LOADING_RE.search(actual_surface) is None:
+        return False
+    actual_without_negated = _NEGATED_HARDCODE_PHRASE_RE.sub(" ", actual or "")
+    if _ACTUAL_HARDCODED_RE.search(actual_without_negated) is not None:
+        return False
+
+    # Directionality gate 2: expected MUST NOT affirmatively ask for safe
+    # env-var loading (e.g. wrong-env-var or remove-hardcoded-key defects).
+    expected_text = expected or ""
+    if _EXPECTED_REQUIRES_SAFE_ENV_RE.search(expected_text) is not None:
+        return False
+
+    # Strip negated hardcode/literal phrases ("not hardcoded", "remove hardcoded",
+    # "never hardcode", "instead of hardcoded", etc.) before testing for an
+    # affirmative demand to hardcode/inline/restore a literal credential.
+    expected_affirmative = _NEGATED_HARDCODE_PHRASE_RE.sub(" ", expected_text)
+    if _HARDCODE_REVERT_DEMAND_RE.search(expected_affirmative) is not None:
+        return True
+
+    # Also catch expected quoting a raw non-placeholder secret literal while
+    # actual uses safe env-var loading.
+    for match in _QUOTED_LITERAL_SECRET_RE.finditer(expected_text):
+        token = match.group(1)
+        if (
+            _PLACEHOLDER_LITERAL_SECRET_RE.search(token) is not None
+            or _ALL_CAPS_ENV_IDENT_RE.fullmatch(token) is not None
+            or _FILE_LIKE_LITERAL_RE.search(token) is not None
+            or len(set(token)) <= 2
+        ):
+            continue
+        return True
+    return False
+
+
 def _is_non_deliverable_visual_noise_defect(
     *,
     target: str,
@@ -271,8 +463,9 @@ def _is_non_deliverable_visual_noise_defect(
     expected: str = "",
     request_text: str = "",
     mutated_paths: Sequence[str] = (),
+    captured_outputs: Sequence[str] = (),
 ) -> str | None:
-    """Return downgrade tag when a visual defect is unrequested print pagination or 3P encoding."""
+    """Return downgrade tag for unrequested print pagination, 3P encoding, or transient paint."""
     target_text = f"{target} {target_path}"
     combined = f"{check_name} {issue} {expected}"
 
@@ -292,22 +485,39 @@ def _is_non_deliverable_visual_noise_defect(
     # agent action/state failure.
     target_lower = target_text.lower()
     is_local_authored = False
+    mutated_has_web_or_server_source = False
+    mutated_has_frontend_source = False
     for raw_mp in mutated_paths:
         mp = str(raw_mp or "").strip()
         if not mp:
             continue
-        mp_name = Path(mp).name.lower()
+        mp_path = Path(mp)
+        mp_name = mp_path.name.lower()
+        mp_ext = mp_path.suffix.lower()
+        if mp_ext in _LOCAL_WEB_AUTHORED_EXTENSIONS:
+            mutated_has_web_or_server_source = True
+        if mp_ext in _LOCAL_FRONTEND_AUTHORED_EXTENSIONS:
+            mutated_has_frontend_source = True
         if mp.lower() in target_lower or (mp_name and mp_name in target_lower):
             is_local_authored = True
-            break
+    is_loopback_or_file_target = _LOOPBACK_OR_FILE_URL_RE.search(target_text) is not None
+    if mutated_has_web_or_server_source and is_loopback_or_file_target:
+        # Never treat a user-built local web/server app on loopback or file://
+        # as third-party web noise.
+        is_local_authored = True
     has_http_url = re.search(r"https?://", target_text, re.IGNORECASE) is not None
     is_remote_browser_target = _REMOTE_BROWSER_TARGET_RE.search(target_text) is not None
     is_local_artifact_path = (not has_http_url) and (
         _LOCAL_ARTIFACT_TARGET_RE.search(target_text) is not None
     )
+    has_cjk_mojibake = (
+        _CJK_CHAR_RE.search(request_text or "") is None
+        and _THIRD_PARTY_CJK_MOJIBAKE_RE.search(combined) is not None
+    )
     has_encoding_noise = (
         _THIRD_PARTY_ENCODING_NOISE_KEYWORDS_RE.search(combined) is not None
         or _THIRD_PARTY_ENCODING_MOJIBAKE_BYTES_RE.search(combined) is not None
+        or has_cjk_mojibake
     )
     if (
         not is_local_authored
@@ -317,6 +527,26 @@ def _is_non_deliverable_visual_noise_defect(
         and _AGENT_ACTION_FAILURE_RE.search(combined) is None
     ):
         return "third_party_encoding_noise"
+
+    # 3. Transient blank/unstyled paint complaints on remote third-party web
+    # screenshots when the verifier's own stdout empirically confirmed backend
+    # or DOM persistence (e.g. HTTP 200/201, saved/booked/created record).
+    # Exempt local authored web apps and prompts explicitly requesting CSS/styling.
+    explicit_web_styling_req = (
+        _EXPLICIT_WEB_STYLING_REQUEST_RE.search(request_text or "") is not None
+    )
+    if (
+        not is_local_authored
+        and not (mutated_has_frontend_source and not has_http_url)
+        and not explicit_web_styling_req
+        and is_remote_browser_target
+        and not is_local_artifact_path
+        and _TRANSIENT_WEB_PAINT_NOISE_RE.search(combined) is not None
+        and _WEB_STATE_FAILURE_RE.search(combined) is None
+        and captured_outputs
+        and _PERSISTENCE_CONFIRMED_STDOUT_RE.search("\n".join(captured_outputs)) is not None
+    ):
+        return "third_party_transient_paint_noise"
 
     return None
 
@@ -485,10 +715,10 @@ _WHITESPACE_RE = re.compile(r"\s+")
 _RECHECK_SCRIPT_ENV_ERROR_RE = re.compile(
     r"\b(?:ModuleNotFoundError|ImportError|SyntaxError|IndentationError|NameError)\b"
 )
-_MID_CELL_RECOVERY_ERROR_RE = re.compile(
-    r"\b(?:ModuleNotFoundError|ImportError|SyntaxError|IndentationError|NameError|"
-    r"PermissionError|CalledProcessError)\b"
-)
+# Round-2 mid-cell recovery is scoped strictly to transient subprocess failures
+# (CalledProcessError) so Wave-1 PermissionError crashes after PASS lines never
+# burn extra turns.
+_R2_MID_CELL_RECOVERY_RE = re.compile(r"\bCalledProcessError\b")
 _PROMOTABLE_PREFLIGHT_HARD_CODES: frozenset[str] = frozenset(
     {
         "OFFICE_NATIVE_LOAD_FAILED",
@@ -497,6 +727,7 @@ _PROMOTABLE_PREFLIGHT_HARD_CODES: frozenset[str] = frozenset(
         "XLSX_CHART_BROKEN_SERIES_REF",
         "MEDIA_PROBE_FAILED",
         "CAD_GEOMETRY_INVALID",
+        "UNMODIFIED_NAMED_TARGET_WITH_NEW_SIBLING",
     }
 )
 _PREFLIGHT_CODE_SIGNAL_KEYWORDS: Mapping[str, tuple[str, ...]] = {
@@ -516,6 +747,13 @@ _PREFLIGHT_CODE_SIGNAL_KEYWORDS: Mapping[str, tuple[str, ...]] = {
     "XLSX_CHART_BROKEN_SERIES_REF": ("chart", "series", "broken", "#ref!", "missing sheet"),
     "MEDIA_PROBE_FAILED": ("ffprobe", "ffmpeg", "media", "corrupt", "stream", "codec"),
     "CAD_GEOMETRY_INVALID": ("cad", "mesh", "geometry", "non-manifold", "degenerate", "empty"),
+    "UNMODIFIED_NAMED_TARGET_WITH_NEW_SIBLING": (
+        "unchanged",
+        "unmodified",
+        "sibling",
+        "wrong filename",
+        "in place",
+    ),
 }
 _EVIDENCE_PATH_RE = re.compile(
     r"(?<![A-Za-z0-9_./-])[A-Za-z0-9_./-]+\.[A-Za-z][A-Za-z0-9]{0,7}(?![A-Za-z0-9_])"
@@ -996,7 +1234,7 @@ _BROWSER_INSPECT_PARAMETERS: dict[str, Any] = {
             "maxLength": 512,
             "description": (
                 "Optional strictly read-only same-origin GET path (e.g. '/api/items') or "
-                "exact-origin URL to inspect live read-only JSON/HTML state (<=8,000 chars)."
+                "exact-origin URL to inspect live read-only JSON/HTML state (<=3,000 chars)."
             ),
         },
     },
@@ -2227,6 +2465,12 @@ def build_contract_repair_handoff(
                 "or published to a live service, re-save, re-export, re-commit, and "
                 "re-push/re-sync so persisted local and remote states match."
             ),  # i18n: ignore model-facing prompt
+            (
+                "4. Best-effort completion: when a defect reports an unsubmitted or incomplete "
+                "requested order, booking, or submission and all hard constraints are met, "
+                "complete the requested submission despite standard best-effort vendor disclaimers "
+                "on soft preferences (noting caveats in your reply)."
+            ),  # i18n: ignore model-facing prompt
         ]
     )
 
@@ -2547,6 +2791,7 @@ async def _run_single_verifier_child(
     initial_images: Sequence[ImageContent] = (),
     target_effort: str | None = None,
     ro_eval_output_limit_chars: int = H1_RO_EVAL_OUTPUT_LIMIT_CHARS,
+    is_delta_recheck: bool = False,
 ) -> dict[str, Any]:
     """Launch, observe, bound, and cleanly tear down one read-only verifier child."""
     from local_operator import memory_guard
@@ -2576,7 +2821,10 @@ async def _run_single_verifier_child(
         0,
         (int(max_requests) - reserved_verdict_slots) - base_inspection_turns,
     )
-    max_recovery_turns = min(2, max_extra_inspection)
+    # Cap setup-error recovery to at most 1 turn so Wave 1 (max_extra=2) reserves
+    # room for up to 1 recovery + 1 adaptive FAIL-confirmation turn without ever
+    # eroding reserved_verdict_slots, and Round 2 (max_extra=1) preserves 1 recovery.
+    max_recovery_turns = min(1, max_extra_inspection)
 
     state: dict[str, Any] = {
         "job_id": None,
@@ -2586,6 +2834,7 @@ async def _run_single_verifier_child(
         "sandbox_mode": None,
         "follow_up_used": False,
         "recovery_turns_granted": 0,
+        "fail_confirm_turns_granted": 0,
         "extra_inspection_turns": 0,
         "browser_bonus_turns_granted": 0,
         "turn_browser_only": False,
@@ -2616,26 +2865,8 @@ async def _run_single_verifier_child(
         max_extra = max(0, (int(max_requests) - 1) - base_inspection_turns)
         state["extra_inspection_turns"] = min(max_extra, needed_extra)
 
-    def _can_grant_completion_turns() -> bool:
-        # Need at least 1 completion eval turn + 1 reserved final submit_verdict turn.
-        return not holder.get("coverage_retry_used") and (_used_turns() + 2 <= int(max_requests))
-
-    def _grant_completion_turns(n: int = 2) -> None:
-        used_now = _used_turns()
-        remaining_slots = max(1, (int(max_requests) - 1) - used_now)
-        grant = min(max(1, int(n)), remaining_slots)
-        needed_extra = max(
-            int(state["extra_inspection_turns"]),
-            (used_now + grant) - base_inspection_turns,
-        )
-        # Strictly reserve the final submit_verdict turn (max_requests - 1).
-        max_extra = max(0, (int(max_requests) - 1) - base_inspection_turns)
-        state["extra_inspection_turns"] = min(max_extra, needed_extra)
-
     holder["_can_retry_crop"] = _can_grant_crop_retry
     holder["_grant_crop_retry_turn"] = _grant_crop_retry_turn
-    holder["_can_grant_completion_turns"] = _can_grant_completion_turns
-    holder["_grant_completion_turns"] = _grant_completion_turns
 
     def observe(observation: Any) -> None:
         if state["job_id"] is None or getattr(observation, "job_id", None) != state["job_id"]:
@@ -2746,21 +2977,26 @@ async def _run_single_verifier_child(
             if (texts and tool_name == READONLY_EVAL_TOOL_NAME)
             else ()
         )
-        # Adaptive setup-error recovery and clean browser_inspect bonus turns:
-        # at most ONE extra inspection turn is granted per assistant turn
-        # (never stacking browser_bonus + recovery on an errored turn), and
+        # Adaptive recovery & Wave-1 FAIL-confirmation grants:
+        # at most ONE extra inspection turn is granted per assistant turn, and
         # total extra turns are strictly clamped to max_extra_inspection so
         # reserved_verdict_slots is always preserved.
+        # - Pure setup errors (zero PASS/FAIL lines, zero images) get +1 recovery.
+        # - Mid-cell crashes after PASS lines are recovered ONLY on Round 2 for
+        #   transient CalledProcessError (never for Wave-1 PermissionError).
+        # - On Wave 1, emitting a real FAIL: line grants +1 adaptive confirmation
+        #   turn BEFORE transition_footer() runs so Turn 2 doesn't stop early.
         current_turn = int(state["assistant_messages"])
         turn_already_granted = int(state["turn_extra_granted_turn"]) == current_turn
         is_pure_setup_error = (
             bool(result.is_error) and img_count == 0 and not fail_lines and not pass_lines
         )
-        is_mid_cell_env_crash = (
-            (bool(result.is_error) or cell_raised)
+        is_mid_cell_r2_subprocess_crash = (
+            is_delta_recheck
+            and (bool(result.is_error) or cell_raised)
             and not fail_lines
             and bool(pass_lines)
-            and _MID_CELL_RECOVERY_ERROR_RE.search(joined) is not None
+            and _R2_MID_CELL_RECOVERY_RE.search(joined) is not None
         )
         if (
             is_pure_setup_error
@@ -2775,8 +3011,24 @@ async def _run_single_verifier_child(
             state["turn_extra_granted_turn"] = current_turn
         else:
             holder["inspection_calls"] = int(holder.get("inspection_calls", 0) or 0) + 1
-            if (
-                is_mid_cell_env_crash
+            is_fail_confirmation_eligible = (
+                not is_delta_recheck
+                and tool_name == READONLY_EVAL_TOOL_NAME
+                and not bool(result.is_error)
+                and not cell_raised
+                and bool(fail_lines)
+                and int(state["fail_confirm_turns_granted"]) < 1
+                and not turn_already_granted
+                and int(state["extra_inspection_turns"]) < max_extra_inspection
+            )
+            if is_fail_confirmation_eligible:
+                state["fail_confirm_turns_granted"] = 1
+                state["extra_inspection_turns"] = min(
+                    max_extra_inspection, int(state["extra_inspection_turns"]) + 1
+                )
+                state["turn_extra_granted_turn"] = current_turn
+            elif (
+                is_mid_cell_r2_subprocess_crash
                 and not turn_already_granted
                 and int(state["recovery_turns_granted"]) < max_recovery_turns
                 and int(state["extra_inspection_turns"]) < max_extra_inspection
@@ -4064,7 +4316,9 @@ def validate_unified_submission(
         item.strip() for item in payload.passing_checks[:H1_MAX_PASSING_CHECKS] if item.strip()
     )
     total_visual_coverage = max(0, int(images_inspected)) + max(0, int(initial_images_count))
-    effective_coverage_retry = allow_retry if allow_coverage_retry is None else allow_coverage_retry
+    # Kept as an accepted no-op kwarg for caller backwards compatibility after
+    # Gen 28 deleted the non-productive needs_complete_coverage PASS gate.
+    del allow_coverage_retry
 
     if payload.verdict == "PASS":
         if inspection_calls < 1:
@@ -4128,27 +4382,6 @@ def validate_unified_submission(
                 outcome="pass_visual_unrendered",
                 passing_checks=passing,
             )
-        non_empty_unverified = tuple(
-            item.strip() for item in payload.unverified_requirements if str(item).strip()
-        )
-        admitted_gap = _admits_incomplete_audit(payload.summary)
-        if (non_empty_unverified or admitted_gap) and effective_coverage_retry:
-            if non_empty_unverified:
-                gap_desc = "unverified_requirements: " + "; ".join(non_empty_unverified[:6])
-            else:
-                gap_desc = f"summary admitted incomplete audit ({admitted_gap!r})"
-            return UnifiedValidationResult(
-                verdict="PASS",
-                outcome="needs_complete_coverage",
-                passing_checks=passing,
-                needs_retry_prompt=(  # i18n: ignore model-facing prompt
-                    f"PASS rejected due to incomplete verification coverage ({gap_desc}). "
-                    "You have been granted up to 2 targeted completion `eval` turns to "
-                    "directly inspect those exact remaining items on disk. Verify them now, "
-                    "then call `submit_verdict` ALONE with `unverified_requirements=[]` "
-                    "(or `FAIL` with proof if any defect is found)."
-                ),
-            )
         return UnifiedValidationResult(verdict="PASS", outcome="pass", passing_checks=passing)
 
     # Verdict == "FAIL": enforce empirical proof gate + anti-guess optimality ban.
@@ -4202,6 +4435,17 @@ def validate_unified_submission(
             continue
 
         spec_quote = raw.spec_quote.strip()
+        # Deterministic Credential-Safety Guard: drop any defect demanding that
+        # env-var or redacted secret loading be reverted back to a hardcoded literal.
+        if _is_unsafe_credential_hardcode_demand(
+            check_name=check_name,
+            expected=expected,
+            actual=actual,
+            observed_evidence=observed,
+            spec_quote=spec_quote,
+        ):
+            rejected_reasons.append(f"unsafe_credential_hardcode:{check_name}")
+            continue
         severity: DefectSeverity = raw.severity
 
         if raw.kind == "visual":
@@ -4213,10 +4457,10 @@ def validate_unified_submission(
             target = raw.target_path.strip() or check_name
             crop_clean = raw.crop_path.strip() if isinstance(raw.crop_path, str) else None
             # Visual Proportionality Gate: downgrade microscopic pixel/RGB/codec
-            # noise, unrequested spreadsheet print-pagination splits, and
-            # third-party web encoding/mojibake chrome noise to ambiguous_boundary
-            # while keeping every genuine human-visible semantic/layout defect as
-            # hard_violation.
+            # noise, unrequested spreadsheet print-pagination splits, third-party
+            # web encoding/mojibake chrome noise, and transient remote paint noise
+            # when stdout confirms persistence to ambiguous_boundary while keeping
+            # every genuine human-visible semantic/layout defect as hard_violation.
             if severity == "hard_violation" and _is_cosmetic_pixel_noise_defect(
                 target=target,
                 issue=observed,
@@ -4233,6 +4477,7 @@ def validate_unified_submission(
                     expected=expected,
                     request_text=request_text,
                     mutated_paths=mutated_paths,
+                    captured_outputs=captured_outputs,
                 )
                 if noise_tag is not None:
                     severity = "ambiguous_boundary"
@@ -5027,7 +5272,7 @@ COLD_VERIFIER_SYSTEM_INSTRUCTIONS = (  # i18n: ignore model-facing prompt
     "defects may exist.\n"
     "\n"
     "MANDATORY PROTOCOL:\n"
-    "1. Exhaustive Decomposition + Fast Consolidated Check (Target 1-2 evals on clean PASS):\n"
+    "1. Exhaustive Decomposition + Fast Consolidated Check (Target 1-2 evals total):\n"
     "   - Read ALL pages of multi-page source specs/documents (never only page 1) "
     "and enumerate every atomic explicit requirement R1..Rn (expanding sets/groups "
     "into member lists, checking exact counts/totals/formulas/rules, spatial layout, "
@@ -5038,6 +5283,9 @@ COLD_VERIFIER_SYSTEM_INSTRUCTIONS = (  # i18n: ignore model-facing prompt
     "'preflight_manifest.json'`, and `RO_SCRATCH_DIR / 'browser_snapshot.json'` (plus "
     "`browser_inspect` for live tabs if attached). Re-run delivered code/scripts under "
     "the default system runtime (not private scratchpad virtualenvs unless requested).\n"
+    "   - Prefer pure-Python inspection (`urllib.request`, `zipfile`, "
+    "`xml.etree.ElementTree`, `pypdf`, `sqlite3`, `ro_render_pages`, `pdfinfo`) over "
+    "spawning blocked/heavy CLIs (`soffice`, `curl`, `bash`, `docker`, `ss`).\n"
     "   - Print compact structured lines:\n"
     "       R1 PASS: <observed value>\n"
     "       R2 FAIL: <short check name> | EXPECTED=<exact expected> | ACTUAL=<exact observed>\n"
@@ -5046,12 +5294,11 @@ COLD_VERIFIER_SYSTEM_INSTRUCTIONS = (  # i18n: ignore model-facing prompt
     "`ro_render_pages(path, dpi=150)` + `show_image(..., max_edge=1280)` if a tile "
     "looks clipped, overlapping, misaligned, blank, or suspect (save 1-2 zoomed PNG "
     "crops in `RO_SCRATCH_DIR` as `crop_path` for real visual defects).\n"
-    "2. Fast Clean Exit vs Complete Coverage:\n"
-    "   - Call `submit_verdict('PASS', unverified_requirements=[])` ALONE immediately "
-    "once EVERY R1..Rn, slide, sheet, section, and chart is directly verified (`0` "
-    "FAIL, `0` UNVERIFIED, no unresolved preflight failures). Reserve turns 3-4 "
-    "strictly for unfinished checks or defect investigation; list any unchecked items "
-    "in `unverified_requirements` and NEVER submit `PASS` with skipped checks.\n"
+    "2. Fast Clean Exit vs Targeted Defect Confirmation:\n"
+    "   - Target 1-2 evals total; call `submit_verdict` ALONE immediately once verified "
+    "— never waste turns on redundant re-reads. If an eval emits a `FAIL:` line, an "
+    "adaptive +1 turn is available to confirm or zoom-crop the defect before calling "
+    "`submit_verdict('FAIL')` ALONE.\n"
     "3. Native Fidelity, Severity Rubric & Anti-FP Guardrails:\n"
     "   - Inspect native project/template XML, bins, sections, filter metadata, and "
     "native CLI dry-run output; `HOST PRE-FLIGHT FAILURES` ALWAYS outrank cosmetic "
@@ -5059,6 +5306,17 @@ COLD_VERIFIER_SYSTEM_INSTRUCTIONS = (  # i18n: ignore model-facing prompt
     "broken native file load, unrendered/blank page/slide, or missing required "
     "section as `severity='hard_violation'`. Reserve `ambiguous_boundary` strictly "
     "for unstated stylistic choices where the spec is silent.\n"
+    "   - Backend persistence: when a task updates a system or app store (calendar "
+    "store, database, web API, git remote), verify the persisted backend state "
+    "directly — never accept an intermediate exported/downloaded file or GUI click "
+    "alone as proof.\n"
+    "   - Quantitative visual/geometry fidelity: for image edits, verify edited subject "
+    "interiors preserve sharpness (never blur full RGB interior when feathering alpha "
+    "edges); for layered layouts or geometry, verify exact coordinate and z-order "
+    "math directly in eval.\n"
+    "   - Primary-Path Evidence Rule: never emit `hard_violation` overriding a passing "
+    "primary-path check based on an inferred secondary UI/filter edge case not "
+    "explicitly requested in the user prompt.\n"
     "   - Reserve visual `FAIL` (`kind='visual', severity='hard_violation'`) for "
     "human-visible defects (overlapping/clipped/unreadable text, missing/wrong "
     "elements/labels/charts, blank pages/frames, broken layout/aspect ratio, wrong "
@@ -5093,10 +5351,7 @@ _UNIFIED_COLD_SUBMIT_VERDICT_PARAMETERS: dict[str, Any] = {
         "unverified_requirements": {
             "type": "array",
             "items": {"type": "string"},
-            "description": (
-                "Any explicit requirements, pages, slides, sheets, or checks not yet "
-                "directly verified (MUST be empty [] on a complete PASS)."
-            ),
+            "description": "Optional list of items that could not be directly verified.",
         },
         "passing_checks": {
             "type": "array",
@@ -5261,7 +5516,6 @@ def _new_cold_verdict_holder() -> dict[str, Any]:
         "any_output_truncated": False,
         "any_inspection_error": False,
         "grounding_retry_used": False,
-        "coverage_retry_used": False,
         "crop_retry_used": False,
         "parallel_with_other_tools": False,
     }
@@ -5324,10 +5578,6 @@ def _build_unified_cold_submit_verdict_tool(
             spec_corpus_provider() if spec_corpus_provider is not None else ()
         )
         allow_retry = not bool(holder.get("grounding_retry_used"))
-        can_grant_completion = holder.get("_can_grant_completion_turns")
-        allow_coverage_retry = not bool(holder.get("coverage_retry_used")) and (
-            not callable(can_grant_completion) or bool(can_grant_completion())
-        )
         validation = validate_unified_submission(
             payload,
             inspection_calls=int(holder.get("inspection_calls", 0) or 0),
@@ -5340,27 +5590,11 @@ def _build_unified_cold_submit_verdict_tool(
             needs_visual_audit=needs_visual_audit,
             has_local_visual_targets=has_local_visual_targets,
             allow_retry=allow_retry,
-            allow_coverage_retry=allow_coverage_retry,
             initial_images_count=initial_images_count,
             preflight_hard_failures=preflight_hard_failures,
             request_text=request_text,
             mutated_paths=mutated_paths,
         )
-        if (
-            validation.outcome == "needs_complete_coverage"
-            and validation.needs_retry_prompt
-            and allow_coverage_retry
-        ):
-            holder["coverage_retry_used"] = True
-            grant_completion = holder.get("_grant_completion_turns")
-            if callable(grant_completion):
-                grant_completion(2)
-            return ToolResult(
-                tool_call_id=tool_call_id,
-                tool_name=SUBMIT_VERDICT_TOOL_NAME,
-                content=[TextContent(text=validation.needs_retry_prompt)],
-                is_error=True,
-            )
         if validation.needs_retry_prompt and allow_retry:
             holder["grounding_retry_used"] = True
             if validation.outcome in (
@@ -5547,6 +5781,7 @@ async def _execute_cold_verifier_round(
             initial_images=attached_images,
             target_effort=target_effort,
             ro_eval_output_limit_chars=UNIFIED_RO_EVAL_OUTPUT_LIMIT_CHARS,
+            is_delta_recheck=is_delta_recheck,
         )
     except asyncio.CancelledError:
         if owns_contract_dir:
@@ -5590,11 +5825,12 @@ async def run_cold_adversarial_verification(
     target_effort: str = COLD_VERIFIER_TARGET_EFFORT,
     fallback_screen_image: ImageContent | None = None,
 ) -> ContractVerificationOutcome:
-    """Gen 26 Pillar 2 unshackled cold adversarial verifier."""
+    """Gen 28 precision-calibrated cold adversarial verifier."""
     # Runs host-side pre-rendering + $0 native validation outside Landlock into
-    # h1_dir, then spawns ONE compact blind cold child (history=[], effort="high",
-    # <=3 Turn-1 contact sheets, 4 base eval turns + up to 2 browser_inspect bonus
-    # turns, 8 KiB stdout cap, ro-eval + browser_inspect + unified submit_verdict).
+    # h1_dir, then spawns ONE compact blind cold child (history=[],
+    # effort="medium", <=3 Turn-1 contact sheets, 2 base eval turns + 0
+    # browser_inspect bonus turns, max 6 reqs with +1 adaptive FAIL-confirm,
+    # 8 KiB stdout cap, ro-eval + browser_inspect + unified submit_verdict).
     if _is_parent_aborted(parent_session):
         return _aborted_verification_outcome()
     from local_operator.harness.verifier_preview import pre_capture_verifier_artifacts
@@ -5645,6 +5881,9 @@ async def run_cold_adversarial_verification(
         if isinstance(t, Mapping)
     ]
 
+    baseline_stats_raw = getattr(parent_session, "_turn_baseline_stats", None)
+    baseline_stats = dict(baseline_stats_raw) if isinstance(baseline_stats_raw, Mapping) else None
+
     try:
         preflight = await pre_capture_verifier_artifacts(
             h1_dir,
@@ -5652,6 +5891,7 @@ async def run_cold_adversarial_verification(
             cwd=cwd_path,
             request_text=request_text,
             pre_mutation_backups=pre_mutation_backups,
+            baseline_stats=baseline_stats,
             open_browser_tabs=tab_labels,
             needs_visual_audit=needs_visual_audit,
             secrets=secrets,
@@ -5872,9 +6112,11 @@ async def run_cold_delta_recheck(
             sections.append(f"- [{idx}] {title} — {url}")
     sections.append(
         "Verify ONLY whether the previously reported defect(s) above are now resolved "
-        "in the freshly repaired artifact(s) in 1-2 concise `eval` (and/or `browser_inspect`) "
-        "calls, checking attached fresh preflight sheet(s) directly, then call `submit_verdict` "
-        "ALONE."
+        "in the freshly repaired artifact(s) in 1 concise `eval` (and/or `browser_inspect`) "
+        "call, checking attached fresh preflight sheet(s) directly, then call `submit_verdict` "
+        "ALONE. For backend/store updates verify the persisted store directly (not an exported "
+        "file or GUI click alone), and for image/layout fixes verify interior sharpness or "
+        "coordinate/z-order math directly in eval before calling submit_verdict ALONE."
     )
     prompt = "\n".join(sections)
 
@@ -5895,7 +6137,7 @@ async def run_cold_delta_recheck(
         open_browser_tabs=open_browser_tabs,
         secrets=secrets,
         max_requests=max_requests,
-        max_inspection_turns=min(2, max(1, int(max_requests) - 2)),
+        max_inspection_turns=1,
         wall_timeout_s=wall_timeout_s,
         target_effort=target_effort,
         is_delta_recheck=True,

@@ -699,7 +699,9 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             "- A peek window with image results ends with an `images in this "
             "window:` line naming the child's image file paths (up to 5, then "
             "`+N more`) plus a `read` hint line; `read` one of those paths in "
-            "your own session to show the image to the user."
+            "your own session to show the image to the user: `read` shows it in "
+            "this session's tool trace; embed `![caption](/abs/path.png)` "
+            "(absolute path) in reply text to also show it inline on desktop."
         ),
     ),
     # -- network ------------------------------------------------------------

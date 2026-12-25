@@ -42,6 +42,7 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol, runtime_ch
 import httpx
 
 from local_operator.ansi import sanitize_prompt_line
+from local_operator.clients.radient_attribution import radient_client_headers
 from local_operator.compaction.thresholds import (
     CompactionSettings,
     resolve_threshold_percent,
@@ -4920,19 +4921,33 @@ class OpenAICompatClient:
         stays byte-identical to before. These headers are telemetry only --
         never routing, never money -- per the published contract.
 
-        The import is local on purpose: ``clients.radient`` is a heavy
-        sync (``requests``/pydantic) client surface, and importing it at
-        this module's top would drag it onto the hot import path of every
-        provider build for a header only Radient calls need.
+        The import is local and from the stdlib-only ``radient_correlation``
+        module on purpose: ``clients.radient`` is a heavy sync (``requests``/
+        pydantic) surface and must not be pulled onto the chat path just to
+        attach telemetry.
         """
         if not self._is_radient_route(request, url):
             return {}
-        from local_operator.clients.radient import (
+        from local_operator.clients.radient_correlation import (
             _correlation_headers,
             new_correlation_id,
         )
 
         return _correlation_headers(request.prompt_cache_key, new_correlation_id())
+
+    def _radient_client_headers(self, request: ChatRequest, url: str) -> dict[str, str]:
+        """Harness, client version and User-Agent attribution for Radient routes.
+
+        Same ``_is_radient_route`` gate as ``_radient_correlation_headers`` so a
+        base-url override on ``radient`` matches correlation scope while every
+        other provider keeps its original User-Agent and sees no X-Radient-* keys.
+        Merged after ``self._headers`` so it overrides only User-Agent (leaving
+        Authorization and Content-Type intact) and rides every retry/failover
+        attempt, each of which rebuilds headers per HTTP attempt.
+        """
+        if not self._is_radient_route(request, url):
+            return {}
+        return radient_client_headers()
 
     def _build_body(
         self, request: ChatRequest, *, scope: str | None = None, wire_endpoint: str | None = None
@@ -6035,6 +6050,7 @@ class OpenAICompatClient:
         headers = self._headers(api_key, oauth_access)
         headers.update(self._grok_conv_headers(request, url))
         headers.update(self._radient_correlation_headers(request, url))
+        headers.update(self._radient_client_headers(request, url))
         body = self._build_body(request, scope=scope, wire_endpoint=url)
         # The body as POSTED, so a refusal's JSON path is walked over exactly
         # what the provider indexed (see ``stream_with_rejected_image_retry``).
@@ -6784,6 +6800,7 @@ class OpenAICompatClient:
                 turn_generation = None
         headers.update(self._grok_conv_headers(request, url))
         headers.update(self._radient_correlation_headers(request, url))
+        headers.update(self._radient_client_headers(request, url))
         usage: Usage | None = None
         provider_payload: dict[str, Any] | None = None
         tool_call_count = 0

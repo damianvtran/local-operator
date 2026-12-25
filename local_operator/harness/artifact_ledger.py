@@ -116,11 +116,13 @@ _INVENTORY_SECONDARY_ROOT_DIRS: tuple[str, ...] = ("Downloads",)
 _BASELINE_SKIP_ROOT_DIRS: frozenset[str] = frozenset({"Templates", "Library"})
 #: Hard cap on pre-mutation structural fingerprints retained per turn (<6 KiB).
 MAX_PRE_MUTATION_FINGERPRINTS = 32
-#: OOXML deliverable extensions eligible for bounded pre-mutation backup copies
-#: (restricted to the exact formats consumed by ``PPTX_TEMPLATE_WIPED``,
-#: ``PPTX_CHART_DROPPED``, and ``XLSX_CHART_DROPPED`` so unrelated formats never
-#: consume the 4-file per-turn backup cap).
-PRE_MUTATION_BACKUP_EXTENSIONS: frozenset[str] = frozenset({".pptx", ".xlsx", ".xlsm"})
+#: OOXML/ODF deliverable extensions eligible for bounded pre-mutation backup
+#: copies (enables differential baseline subtraction across integrity and
+#: structural-preservation checks while staying bounded by the 4-file / 25 MiB
+#: per-turn cap).
+PRE_MUTATION_BACKUP_EXTENSIONS: frozenset[str] = frozenset(
+    {".pptx", ".xlsx", ".xlsm", ".docx", ".odp", ".ods", ".odt"}
+)
 #: Maximum file size eligible for a pre-mutation OOXML backup copy (25 MiB).
 PRE_MUTATION_BACKUP_MAX_BYTES = 25 * 1024 * 1024
 #: Hard cap on pre-mutation OOXML backup copies per turn.
@@ -130,6 +132,30 @@ PRE_MUTATION_BACKUP_DIRNAME = ".pre_mutation_backups"
 #: Upper clock-skew slack (2 s) on passive mtime delta scans so future-dated OS
 #: image files on backdated VMs never enter ``mutated_files``.
 _UPPER_MTIME_SLACK_NS = 2_000_000_000
+#: Intermediate workspace staging/render subdirectory names excluded from
+#: deterministic integrity gates and CV target lists when a primary non-staging
+#: deliverable of the same extension exists and the staging path is not named in
+#: the user request.
+INTERMEDIATE_STAGING_DIR_NAMES: frozenset[str] = frozenset(
+    {
+        "work",
+        "_work",
+        "tmp",
+        "_tmp",
+        "temp",
+        "_temp",
+        "staging",
+        "_staging",
+        "preview",
+        "_preview",
+        "previews",
+        "render",
+        "renders",
+        "_renders",
+        "scratch",
+        "_scratch",
+    }
+)
 #: Ephemeral, lock, swap, and partial-download filename suffixes excluded from
 #: passive workspace delta scans and deterministic integrity gates.
 _EPHEMERAL_OR_LOCK_SUFFIXES: tuple[str, ...] = (

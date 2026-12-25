@@ -1,4 +1,9 @@
-"""Shared telemetry without the synchronous client's cold imports on the decision path."""
+"""Shared telemetry without the synchronous client's cold imports on the decision path.
+
+Harness/version/User-Agent attribution headers live in the sibling stdlib-only
+:mod:`local_operator.clients.radient_attribution` module and are merged by each
+Radient call site's own gate rather than by ``_correlation_headers``.
+"""
 
 import re
 import uuid

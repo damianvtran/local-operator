@@ -4050,13 +4050,12 @@ def _source_member_from_rels_path(rels_member: str) -> str:
     return ""
 
 
-def check_archive_media_refs(
-    path: Path,
+def _collect_broken_archive_media(
+    target: Path,
     *,
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
-) -> list[IntegrityFinding]:
-    """Verify embedded media refs in OOXML/ODF archives resolve to non-empty entries."""
-    target = Path(path)
+) -> list[str]:
+    """Return deterministic descriptions of missing or 0-byte media refs in an archive."""
     suffix = target.suffix.lower()
     if suffix not in _OOXML_MEDIA_ARCHIVE_EXTS and suffix not in _ODF_MEDIA_ARCHIVE_EXTS:
         return []
@@ -4067,7 +4066,6 @@ def check_archive_media_refs(
     if st.st_size <= 0 or st.st_size > max_file_bytes:
         return []
 
-    path_str = str(target)
     broken: list[str] = []
     try:
         with zipfile.ZipFile(target, "r") as zf:
@@ -4140,9 +4138,42 @@ def check_archive_media_refs(
                                 broken.append(f"{xml_name}: {href} -> {norm_href} ({reason})")
     except (OoxmlSafetyError, zipfile.BadZipFile, ET.ParseError, KeyError, OSError):
         return []
+    return broken
+
+
+def check_archive_media_refs(
+    path: Path,
+    *,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    backup_path: Path | None = None,
+) -> list[IntegrityFinding]:
+    """Verify embedded media refs in OOXML/ODF archives resolve to non-empty entries.
+
+    When ``backup_path`` points to a pre-mutation backup of the original file,
+    performs item-level subtraction so pre-existing 0-byte or dangling template
+    media references never cause false positives while newly broken media refs
+    still block cleanly.
+    """
+    target = Path(path)
+    broken = _collect_broken_archive_media(target, max_file_bytes=max_file_bytes)
+    if not broken:
+        return []
+
+    if backup_path is not None:
+        bp = Path(backup_path)
+        try:
+            if bp.is_file():
+                backup_broken = set(
+                    _collect_broken_archive_media(bp, max_file_bytes=max_file_bytes)
+                )
+                if backup_broken:
+                    broken = [item for item in broken if item not in backup_broken]
+        except OSError:
+            pass
 
     if not broken:
         return []
+    path_str = str(target)
     shown = "; ".join(broken[:MAX_FINDING_SAMPLES])
     extra = (
         f" (+{len(broken) - MAX_FINDING_SAMPLES} more)" if len(broken) > MAX_FINDING_SAMPLES else ""
@@ -4191,6 +4222,64 @@ def check_xlsx_uncached_formula_count(
     )
 
 
+#: Hard corruption/safety findings that must NEVER be subtracted by backup diffing.
+_NON_SUBTRACTABLE_INTEGRITY_CODES: frozenset[str] = frozenset(
+    {
+        "XLSX_CORRUPT",
+        "PPTX_CORRUPT",
+        "DOCX_CORRUPT",
+        "PDF_CORRUPT",
+        "PDF_INVALID_MAGIC",
+        "PDF_EMPTY",
+        "PDF_ZERO_PAGES",
+        "SQLITE_CORRUPT",
+        "MLT_CORRUPT_XML",
+        "XML_FORBIDDEN_ENTITY",
+        "OOXML_UNSAFE",
+        "ARCHIVE_UNSAFE",
+        "ZIP_BOMB",
+        "GIT_CREDENTIAL_LEAK",
+    }
+)
+_NON_SUBTRACTABLE_INTEGRITY_SUFFIXES: tuple[str, ...] = (
+    "_CORRUPT",
+    "_CORRUPT_XML",
+    "_UNREADABLE",
+    "_UNSAFE",
+    "_INVALID_MAGIC",
+    "_FORBIDDEN_ENTITY",
+    "_BOMB",
+)
+
+
+def _is_non_subtractable_integrity_code(code: str) -> bool:
+    """Return True for hard corruption/security codes that backup diffing must never hide."""
+    return code in _NON_SUBTRACTABLE_INTEGRITY_CODES or code.endswith(
+        _NON_SUBTRACTABLE_INTEGRITY_SUFFIXES
+    )
+
+
+def _finding_baseline_key(finding: IntegrityFinding) -> tuple[str, str]:
+    """Return normalized ``(code, location)`` key for baseline-backup subtraction."""
+    return (finding.code, finding.location.strip())
+
+
+def _subtract_baseline_findings(
+    post_findings: list[IntegrityFinding],
+    backup_findings: Sequence[IntegrityFinding],
+) -> list[IntegrityFinding]:
+    """Drop non-corrupt findings whose ``(code, location)`` already existed in backup."""
+    if not post_findings or not backup_findings:
+        return post_findings
+    backup_keys = {_finding_baseline_key(f) for f in backup_findings}
+    return [
+        f
+        for f in post_findings
+        if _is_non_subtractable_integrity_code(f.code)
+        or _finding_baseline_key(f) not in backup_keys
+    ]
+
+
 def check_artifact_integrity(
     path: Path,
     *,
@@ -4198,7 +4287,14 @@ def check_artifact_integrity(
     request_text: str = "",
     backup_path: Path | None = None,
 ) -> list[IntegrityFinding]:
-    """Run deterministic integrity validation for one artifact path on disk."""
+    """Run deterministic integrity validation for one artifact path on disk.
+
+    When ``backup_path`` points to a pre-mutation backup of the original file,
+    subtracts pre-existing non-corrupt ``(code, location)`` findings (and
+    item-level pre-existing archive media refs) only when post-edit findings
+    are non-empty — zero latency overhead on clean deliverables and zero false
+    positives on pre-existing template blemishes.
+    """
     target = Path(path)
     try:
         if not target.is_file():
@@ -4207,43 +4303,83 @@ def check_artifact_integrity(
     except OSError:
         return []
 
+    valid_backup: Path | None = None
+    if backup_path is not None:
+        bp = Path(backup_path)
+        try:
+            if bp.is_file():
+                valid_backup = bp
+        except OSError:
+            valid_backup = None
+
     suffix = target.suffix.lower()
     if suffix in (".xlsx", ".xlsm"):
-        findings = inspect_xlsx(
+        base_findings = inspect_xlsx(
             target, max_file_bytes=max_file_bytes, collect_preview_rows=False
         ).findings
-        if not any(f.code in ("XLSX_CORRUPT", "OOXML_UNSAFE") for f in findings):
-            findings.extend(check_archive_media_refs(target, max_file_bytes=max_file_bytes))
-        return findings
+        has_corrupt = any(f.code in ("XLSX_CORRUPT", "OOXML_UNSAFE") for f in base_findings)
+        if base_findings and valid_backup is not None and not has_corrupt:
+            backup_base = inspect_xlsx(
+                valid_backup, max_file_bytes=max_file_bytes, collect_preview_rows=False
+            ).findings
+            base_findings = _subtract_baseline_findings(base_findings, backup_base)
+        if not has_corrupt:
+            base_findings.extend(
+                check_archive_media_refs(
+                    target, max_file_bytes=max_file_bytes, backup_path=valid_backup
+                )
+            )
+        return base_findings
     if suffix == ".pptx":
-        findings = inspect_pptx(
+        base_findings = inspect_pptx(
             target, max_file_bytes=max_file_bytes, request_text=request_text
         ).findings
-        if not any(f.code in ("PPTX_CORRUPT", "OOXML_UNSAFE") for f in findings):
-            findings.extend(check_archive_media_refs(target, max_file_bytes=max_file_bytes))
-        return findings
+        has_corrupt = any(f.code in ("PPTX_CORRUPT", "OOXML_UNSAFE") for f in base_findings)
+        if base_findings and valid_backup is not None and not has_corrupt:
+            backup_base = inspect_pptx(
+                valid_backup, max_file_bytes=max_file_bytes, request_text=request_text
+            ).findings
+            base_findings = _subtract_baseline_findings(base_findings, backup_base)
+        if not has_corrupt:
+            base_findings.extend(
+                check_archive_media_refs(
+                    target, max_file_bytes=max_file_bytes, backup_path=valid_backup
+                )
+            )
+        return base_findings
     if suffix == ".docx":
-        findings = inspect_docx(target, max_file_bytes=max_file_bytes).findings
-        if not any(f.code in ("DOCX_CORRUPT", "OOXML_UNSAFE") for f in findings):
-            findings.extend(check_archive_media_refs(target, max_file_bytes=max_file_bytes))
-        return findings
+        base_findings = inspect_docx(target, max_file_bytes=max_file_bytes).findings
+        has_corrupt = any(f.code in ("DOCX_CORRUPT", "OOXML_UNSAFE") for f in base_findings)
+        if base_findings and valid_backup is not None and not has_corrupt:
+            backup_base = inspect_docx(valid_backup, max_file_bytes=max_file_bytes).findings
+            base_findings = _subtract_baseline_findings(base_findings, backup_base)
+        if not has_corrupt:
+            base_findings.extend(
+                check_archive_media_refs(
+                    target, max_file_bytes=max_file_bytes, backup_path=valid_backup
+                )
+            )
+        return base_findings
     if suffix in _ODF_MEDIA_ARCHIVE_EXTS:
-        return check_archive_media_refs(target, max_file_bytes=max_file_bytes)
-    if suffix == ".pdf":
-        return _check_pdf_integrity(target, max_file_bytes=max_file_bytes)
+        return check_archive_media_refs(
+            target, max_file_bytes=max_file_bytes, backup_path=valid_backup
+        )
     if suffix == ".mlt":
         return _check_mlt_integrity(
             target,
             max_file_bytes=max_file_bytes,
             request_text=request_text,
-            backup_path=backup_path,
+            backup_path=valid_backup,
         )
-    if suffix in (".csv", ".tsv"):
-        return _check_csv_integrity(target, max_file_bytes=max_file_bytes)
-    if suffix in (".sqlite", ".sqlite3", ".db"):
-        return _check_sqlite_integrity(target, max_file_bytes=max_file_bytes)
 
-    if suffix in TEXT_SYNTAX_EXTENSIONS or suffix == ".md":
+    findings: list[IntegrityFinding] = []
+    if suffix == ".pdf":
+        findings = _check_pdf_integrity(target, max_file_bytes=max_file_bytes)
+    elif suffix in (".csv", ".tsv"):
+        findings = _check_csv_integrity(target, max_file_bytes=max_file_bytes)
+    elif suffix in (".sqlite", ".sqlite3", ".db"):
+        findings = _check_sqlite_integrity(target, max_file_bytes=max_file_bytes)
+    elif suffix in TEXT_SYNTAX_EXTENSIONS or suffix == ".md":
         text_limit = min(max_file_bytes, DEFAULT_MAX_TEXT_BYTES)
         if st.st_size > text_limit:
             return []
@@ -4260,10 +4396,23 @@ def check_artifact_integrity(
                 )
             ]
         if suffix == ".md":
-            return _check_markdown_audit_checklist(str(target), content)
-        return check_text_syntax(target, content, max_bytes=text_limit)
+            findings = _check_markdown_audit_checklist(str(target), content)
+        else:
+            findings = check_text_syntax(target, content, max_bytes=text_limit)
 
-    return []
+    if (
+        findings
+        and valid_backup is not None
+        and any(not _is_non_subtractable_integrity_code(f.code) for f in findings)
+    ):
+        backup_findings = check_artifact_integrity(
+            valid_backup,
+            max_file_bytes=max_file_bytes,
+            request_text=request_text,
+            backup_path=None,
+        )
+        findings = _subtract_baseline_findings(findings, backup_findings)
+    return findings
 
 
 def check_artifacts_batch(

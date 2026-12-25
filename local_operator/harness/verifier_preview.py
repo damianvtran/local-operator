@@ -3449,6 +3449,639 @@ def _preflight_render_one(
     return artifact, hard_failures, inline_candidates
 
 
+#: Regex matching explicit user requests to save/write a new filename or copy
+#: (leaving the original input file intact). Matches ONLY explicit output-naming
+#: clauses (never bare "new <noun>" like "with the new photo" or suffixes inside
+#: existing baseline filenames like "deck_v1.pptx").
+_EXPLICIT_NEW_FILENAME_RE = re.compile(
+    r"\b(?:"
+    r"save\s+(?:it\s+|the\s+[\w\s-]{0,20})?as\b"
+    r"|save\s+(?:a\s+|an\s+)?(?:[\w-]+\s+){0,2}copy\b"
+    r"|make\s+(?:a\s+|an\s+)?(?:[\w-]+\s+){0,2}copy\b"
+    r"|create\s+(?:a\s+|an\s+)?(?:new|separate|fresh|standalone|cleaned|filtered|"
+    r"updated|modified|edited|derived|backup)\s+"
+    r"(?:[\w-]+\s+){0,3}"
+    r"(?:file|copy|version|csv|tsv|workbook|spreadsheet|deck|presentation|"
+    r"slide\s+deck|document|doc|report|pdf|image|photo|video|audio|table|sheet|"
+    r"script|test|unit\s+test|module)\b"
+    r"|create\s+(?:a\s+|an\s+)?(?:unit\s+)?test(?:\s+file)?\s+for\b"
+    r"|rename(?:\s+[\w\s.-]{0,24})?\s+to\b"
+    r"|copy\s+(?:it\s+|the\s+[\w\s-]{0,20})?(?:to|as)\b"
+    r"|export\s+(?:it\s+|the\s+[\w\s-]{0,20})?(?:to|as)\b"
+    r"|output\s+(?:it\s+)?(?:to|as)\b"
+    r"|write\s+(?:the\s+|a\s+|an\s+)?(?:output|result|modified|edited|updated|"
+    r"new|separate|cleaned|filtered)\s+(?:[\w-]+\s+){0,2}"
+    r"(?:to|as|file|copy|version|csv|workbook|document|report|image|photo)\b"
+    r"|write\s+(?:the\s+|a\s+|an\s+)?(?:output|result)\s+to\b"
+    r"|modified\s+copy\b"
+    r"|do\s+not\s+(?:modify|edit|overwrite|touch|change|alter)\b"
+    r"|don't\s+(?:modify|edit|overwrite|touch|change|alter)\b"
+    r"|leave\s+(?:the\s+)?(?:original|existing|source)\s+(?:[\w-]+\s+)?"
+    r"(?:untouched|intact|unchanged)\b"
+    r")",
+    re.IGNORECASE,
+)
+#: Source-code file extensions excluded from ``UNMODIFIED_NAMED_TARGET_WITH_NEW_SIBLING``
+#: because software tasks routinely read a source file and create new sibling
+#: test/helper modules in the same directory.
+_SOURCE_CODE_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".py",
+        ".pyi",
+        ".js",
+        ".jsx",
+        ".mjs",
+        ".cjs",
+        ".ts",
+        ".tsx",
+        ".rs",
+        ".go",
+        ".java",
+        ".kt",
+        ".c",
+        ".cc",
+        ".cpp",
+        ".cxx",
+        ".h",
+        ".hh",
+        ".hpp",
+        ".cs",
+        ".rb",
+        ".php",
+        ".swift",
+        ".scala",
+        ".sh",
+        ".bash",
+        ".zsh",
+        ".ps1",
+        ".lua",
+        ".r",
+        ".pl",
+        ".sql",
+    }
+)
+_TEST_SIBLING_STEM_RE = re.compile(
+    r"^(?:test_|spec_)|(?:_test|_spec|\.test|\.spec)$",
+    re.IGNORECASE,
+)
+#: In-place mutation verbs indicating the prompt expects an existing deliverable
+#: to be updated rather than read purely as an input/reference.
+_IN_PLACE_MUTATION_VERB_RE = re.compile(
+    r"\b(?:"
+    r"update|edit|modify|revise|fix|patch|fill|complete|refresh|populate|"
+    r"change|replace|correct|adjust|rewrite|polish|clean\s+up|recalculate|"
+    r"recompute|format|reformat|style|restyle|sort|redact|annotate|highlight|"
+    r"crop|resize|rotate|blur|sharpen|watermark|trim|normalize|translate|"
+    r"add|insert|append|remove|delete|drop|strip|set|merge|reorder"
+    r")(?:s|ed|ing|d)?\b",
+    re.IGNORECASE,
+)
+#: Generic English prose words that must never exempt an unrequested sibling
+#: via bare stem substring matching (e.g. "add the executive summary" must NOT
+#: exempt an unrequested ``summary.pptx``).
+_GENERIC_PROSE_OUTPUT_STEMS: frozenset[str] = frozenset(
+    {
+        "summary",
+        "report",
+        "output",
+        "final",
+        "updated",
+        "edited",
+        "modified",
+        "fixed",
+        "clean",
+        "cleaned",
+        "new",
+        "draft",
+        "notes",
+        "deck",
+        "slides",
+        "budget",
+        "data",
+        "file",
+        "copy",
+        "backup",
+        "result",
+        "results",
+        "table",
+        "chart",
+        "photo",
+        "image",
+        "video",
+        "document",
+        "sheet",
+        "workbook",
+        "presentation",
+        "executive",
+        "overview",
+        "analysis",
+        "review",
+        "total",
+        "totals",
+        "version",
+        "export",
+    }
+)
+_PROMPT_QUOTED_BARE_FILENAME_RE = re.compile(
+    r"""["'`]([^"'`/\r\n\\]{1,120}\.[A-Za-z0-9]{1,8})["'`]"""
+)
+_PROMPT_BARE_FILENAME_RE = re.compile(
+    r"(?<![A-Za-z0-9_./\\-])([A-Za-z0-9][A-Za-z0-9_.-]{0,120}\.[A-Za-z0-9]{1,8})(?![A-Za-z0-9_])"
+)
+_STEM_TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
+_PRIMARY_USER_SUBDIRS: frozenset[str] = frozenset(
+    {"desktop", "documents", "pictures", "videos", "downloads"}
+)
+
+
+@dataclass(frozen=True)
+class UnmodifiedNamedTargetMismatch:
+    """One prompt-named existing file left unchanged while a new sibling was written."""
+
+    original_path: Path
+    sibling_path: Path
+    orig_display: str
+    sibling_display: str
+    failure_line: str
+
+
+def _format_preflight_display_path(target: Path, *, cwd: Path | None) -> str:
+    if cwd is not None:
+        try:
+            return (
+                Path(os.path.realpath(str(target)))
+                .relative_to(Path(os.path.realpath(str(cwd))))
+                .as_posix()
+            )
+        except (OSError, ValueError):
+            pass
+    return target.name
+
+
+def _is_under_staging_subdir(target: Path, *, cwd: Path | None) -> bool:
+    """Return True only when ``target`` lies under a staging/hidden subdir inside ``cwd``."""
+    from local_operator.harness.artifact_ledger import INTERMEDIATE_STAGING_DIR_NAMES
+
+    if cwd is None:
+        return False
+    try:
+        real_target = Path(os.path.realpath(str(target)))
+        real_cwd = Path(os.path.realpath(str(cwd)))
+        rel_parts = real_target.relative_to(real_cwd).parts[:-1]
+    except (OSError, ValueError):
+        # Never inspect absolute ancestor directories outside cwd (e.g. ~/work/,
+        # .worktrees/, or /tmp/ test workspaces).
+        return False
+    return any(
+        (part.lower() in INTERMEDIATE_STAGING_DIR_NAMES)
+        or (part.startswith(".") and part not in {".", ".."})
+        for part in rel_parts
+    )
+
+
+def _is_read_only_target_framing(orig_path: Path, request_text: str) -> bool:
+    """Return True when ``request_text`` frames ``orig_path`` as a read-only input/reference."""
+    name_pat = rf"(?:[\w/.-]*[/\\])?{re.escape(orig_path.name)}"
+    if (
+        re.search(
+            rf"\b(?:use|using)\s+(?:the\s+)?(?:file\s+)?{name_pat}\s+as\s+"
+            rf"(?:a\s+|an\s+)?(?:reference|template|base|basis|starting\s+point|"
+            rf"guide|input|example|model|sample)\b",
+            request_text,
+            re.IGNORECASE,
+        )
+        is not None
+    ):
+        return True
+    if (
+        re.search(
+            rf"\b(?:based\s+on|derived\s+from|modeled\s+(?:on|after)|referencing|"
+            rf"as\s+(?:a\s+|an\s+)?(?:reference|template)\s+from)\s+"
+            rf"(?:the\s+)?(?:file\s+)?{name_pat}\b",
+            request_text,
+            re.IGNORECASE,
+        )
+        is not None
+    ):
+        return True
+    has_explicit_edit_on_target = (
+        re.search(
+            rf"\b(?:update|edit|modify|revise|fix|patch|overwrite|rewrite)\s+"
+            rf"(?:the\s+)?(?:file\s+)?{name_pat}\b",
+            request_text,
+            re.IGNORECASE,
+        )
+        is not None
+    )
+    if not has_explicit_edit_on_target and (
+        re.search(
+            rf"\b(?:read|load|parse|inspect|open|analyze|analyse|examine|from)\s+"
+            rf"(?:the\s+)?(?:file\s+)?{name_pat}\b[^.!?\n]*?"
+            rf"\b(?:and\s+)?(?:create|generate|write|build|produce|make|output|"
+            rf"export|draft|extract)\b",
+            request_text,
+            re.IGNORECASE,
+        )
+        is not None
+    ):
+        return True
+    return False
+
+
+def _is_sibling_explicitly_named_in_request(
+    sib_path: Path,
+    orig_path: Path,
+    req_lower: str,
+) -> bool:
+    """Return True only when the sibling filename or a distinct output stem is named."""
+    sib_name_low = sib_path.name.lower()
+    if (
+        re.search(
+            rf"(?<![a-z0-9_.\-/\\]){re.escape(sib_name_low)}(?![a-z0-9_])",
+            req_lower,
+        )
+        is not None
+    ):
+        return True
+    sib_stem_low = sib_path.stem.lower()
+    if not sib_stem_low:
+        return False
+    if (
+        re.search(
+            rf"""\b(?:named|called|as|to)\s+["'`]{re.escape(sib_stem_low)}["'`]""",
+            req_lower,
+        )
+        is not None
+    ):
+        return True
+    # Only allow unquoted bare-stem exemption for non-generic multi-part
+    # identifiers (e.g. ``group_photo_2022_modified``), never single English
+    # prose words like ``summary`` or ``report``.
+    if (
+        len(sib_stem_low) >= 5
+        and ("_" in sib_stem_low or "-" in sib_stem_low)
+        and sib_stem_low not in _GENERIC_PROSE_OUTPUT_STEMS
+    ):
+        req_without_orig = req_lower.replace(orig_path.name.lower(), " ")
+        if (
+            re.search(
+                rf"(?<![a-z0-9_-]){re.escape(sib_stem_low)}(?![a-z0-9_-])",
+                req_without_orig,
+            )
+            is not None
+        ):
+            return True
+    return False
+
+
+def find_unmodified_named_targets_with_new_siblings(
+    *,
+    request_text: str,
+    candidate_paths: Sequence[str | Path] = (),
+    cwd: Path | None = None,
+    baseline_stats: Mapping[str, Any] | None = None,
+) -> list[UnmodifiedNamedTargetMismatch]:
+    """Detect prompt-named existing deliverables left unchanged while a new sibling appeared.
+
+    Strict zero-FP conjunction:
+    1. Exempts prompts with explicit output-naming/copy/leave-untouched clauses
+       or lacking an in-place mutation verb.
+    2. Excludes source-code files and ``test_*``/``*_test`` siblings, and skips
+       targets framed as read-only inputs or templates/references.
+    3. Requires the prompt-named target to exist in ``baseline_stats`` with an
+       unchanged ``(mtime_ns, size)`` stat on disk right now.
+    4. Requires the sibling to be brand-new (absent from ``baseline_stats``),
+       non-ephemeral, non-staging, exact same extension, and in the same parent
+       directory (or a primary workspace root sharing a stem token).
+    5. Exempts any sibling whose full filename or distinct multi-part output
+       identifier stem is explicitly named in the prompt.
+    """
+    if not request_text or not baseline_stats:
+        return []
+    if _EXPLICIT_NEW_FILENAME_RE.search(request_text) is not None:
+        return []
+    if _IN_PLACE_MUTATION_VERB_RE.search(request_text) is None:
+        return []
+
+    from local_operator.harness.artifact_ledger import (
+        _PROMPT_URL_STRIP_RE,
+        _is_ephemeral_or_lock_filename,
+        extract_prompt_mentioned_paths,
+    )
+
+    cwd_path = Path(cwd).expanduser() if cwd is not None and str(cwd).strip() else None
+    real_cwd: Path | None = None
+    if cwd_path is not None:
+        try:
+            real_cwd = Path(os.path.realpath(str(cwd_path)))
+        except OSError:
+            real_cwd = cwd_path
+
+    def _resolve_real(raw: str | Path) -> tuple[Path, str] | None:
+        text = str(raw).strip()
+        if not text:
+            return None
+        p = Path(text).expanduser()
+        if not p.is_absolute() and cwd_path is not None:
+            p = cwd_path / p
+        try:
+            real = os.path.realpath(str(p))
+            return Path(real), real
+        except OSError:
+            return p, str(p)
+
+    baseline_stat_by_real: dict[str, tuple[int, int]] = {}
+    baseline_path_by_real: dict[str, Path] = {}
+    for raw_k, raw_v in baseline_stats.items():
+        if (
+            not isinstance(raw_v, tuple)
+            or len(raw_v) != 2
+            or not isinstance(raw_v[0], int)
+            or not isinstance(raw_v[1], int)
+        ):
+            continue
+        res = _resolve_real(raw_k)
+        if res is None:
+            continue
+        baseline_path_by_real[res[1]] = res[0]
+        baseline_stat_by_real[res[1]] = (raw_v[0], raw_v[1])
+
+    if not baseline_stat_by_real:
+        return []
+
+    # 1. Collect prompt-named existing targets from explicit paths and unique
+    # bare filenames present in baseline_stats.
+    named_orig_reals: list[str] = []
+    seen_orig: set[str] = set()
+
+    def _add_orig(real_key: str) -> None:
+        if real_key in baseline_stat_by_real and real_key not in seen_orig:
+            seen_orig.add(real_key)
+            named_orig_reals.append(real_key)
+
+    for mentioned in extract_prompt_mentioned_paths(request_text, cwd=cwd_path):
+        res = _resolve_real(mentioned)
+        if res is not None:
+            _add_orig(res[1])
+
+    scrubbed_req = _PROMPT_URL_STRIP_RE.sub(" ", request_text)
+    bare_names: list[str] = []
+    for rx in (_PROMPT_QUOTED_BARE_FILENAME_RE, _PROMPT_BARE_FILENAME_RE):
+        for match in rx.finditer(scrubbed_req):
+            cand_name = match.group(1).strip()
+            if cand_name:
+                bare_names.append(cand_name.lower())
+
+    def _is_preferred_search_loc(p: Path) -> bool:
+        if real_cwd is None:
+            return True
+        try:
+            rel = p.relative_to(real_cwd)
+        except ValueError:
+            return False
+        if len(rel.parts) == 1:
+            return True
+        return rel.parts[0].lower() in _PRIMARY_USER_SUBDIRS
+
+    if bare_names:
+        by_name_lower: dict[str, list[str]] = {}
+        for real_key, bpath in baseline_path_by_real.items():
+            by_name_lower.setdefault(bpath.name.lower(), []).append(real_key)
+        for fname_low in dict.fromkeys(bare_names):
+            matches = by_name_lower.get(fname_low)
+            if not matches:
+                continue
+            preferred = [
+                rk for rk in matches if _is_preferred_search_loc(baseline_path_by_real[rk])
+            ]
+            chosen = preferred if preferred else matches
+            if len(chosen) == 1:
+                _add_orig(chosen[0])
+
+    # Also catch unquoted spaced baseline filenames explicitly mentioned in prompt.
+    req_lower = request_text.lower()
+    for real_key, bpath in baseline_path_by_real.items():
+        if real_key in seen_orig or " " not in bpath.name:
+            continue
+        if bpath.name.lower() in req_lower and _is_preferred_search_loc(bpath):
+            _add_orig(real_key)
+
+    if not named_orig_reals:
+        return []
+
+    # 2. Keep only prompt-named deliverable files that still exist, are not
+    # source code or framed as read-only inputs/references, and are stat-unchanged.
+    unchanged_origs: list[tuple[Path, str]] = []
+    for orig_real in named_orig_reals:
+        orig_path = baseline_path_by_real[orig_real]
+        if (
+            not orig_path.suffix
+            or orig_path.suffix.lower() in _SOURCE_CODE_EXTENSIONS
+            or _is_ephemeral_or_lock_filename(orig_path.name)
+        ):
+            continue
+        if _is_under_staging_subdir(orig_path, cwd=real_cwd):
+            continue
+        if _is_read_only_target_framing(orig_path, request_text):
+            continue
+        try:
+            if not orig_path.is_file():
+                continue
+            st = orig_path.stat()
+        except OSError:
+            continue
+        if (st.st_mtime_ns, st.st_size) != baseline_stat_by_real[orig_real]:
+            continue
+        unchanged_origs.append((orig_path, orig_real))
+
+    if not unchanged_origs:
+        return []
+
+    # 3. Gather candidate brand-new siblings from candidate_paths + same dirs.
+    sibling_pool: dict[str, Path] = {}
+
+    def _register_sibling(p: Path) -> None:
+        try:
+            real = os.path.realpath(str(p))
+        except OSError:
+            return
+        if real in baseline_stat_by_real or real in sibling_pool:
+            return
+        rp = Path(real)
+        if not rp.suffix or _is_ephemeral_or_lock_filename(rp.name):
+            return
+        if _is_under_staging_subdir(rp, cwd=real_cwd):
+            return
+        try:
+            if not rp.is_file():
+                return
+        except OSError:
+            return
+        sibling_pool[real] = rp
+
+    for raw_cand in candidate_paths:
+        res = _resolve_real(raw_cand)
+        if res is not None:
+            _register_sibling(res[0])
+
+    scanned_dirs: set[str] = set()
+    for orig_path, _orig_real in unchanged_origs:
+        parent_real = os.path.realpath(str(orig_path.parent))
+        if parent_real in scanned_dirs:
+            continue
+        scanned_dirs.add(parent_real)
+        try:
+            with os.scandir(parent_real) as it:
+                for idx, entry in enumerate(it):
+                    if idx >= 256:
+                        break
+                    try:
+                        if entry.is_file(follow_symlinks=False):
+                            _register_sibling(Path(entry.path))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+
+    if not sibling_pool:
+        return []
+
+    def _stem_tokens(p: Path) -> set[str]:
+        return {tok for tok in _STEM_TOKEN_SPLIT_RE.split(p.stem.lower()) if len(tok) >= 3}
+
+    def _is_primary_root_dir(parent: Path) -> bool:
+        if real_cwd is None:
+            return False
+        try:
+            rel = parent.relative_to(real_cwd)
+        except ValueError:
+            return False
+        if not rel.parts:
+            return True
+        return len(rel.parts) == 1 and rel.parts[0].lower() in {"desktop", "documents"}
+
+    mismatches: list[UnmodifiedNamedTargetMismatch] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    for orig_path, orig_real in unchanged_origs:
+        orig_ext = orig_path.suffix.lower()
+        orig_parent_real = os.path.realpath(str(orig_path.parent))
+        orig_tokens = _stem_tokens(orig_path)
+        orig_disp = _format_preflight_display_path(orig_path, cwd=real_cwd)
+        for sib_real, sib_path in sibling_pool.items():
+            if sib_real == orig_real or (orig_real, sib_real) in seen_pairs:
+                continue
+            if sib_path.suffix.lower() != orig_ext:
+                continue
+            if _TEST_SIBLING_STEM_RE.search(sib_path.stem) is not None:
+                continue
+            sib_parent_real = os.path.realpath(str(sib_path.parent))
+            same_dir = sib_parent_real == orig_parent_real
+            if not same_dir:
+                if not (
+                    _is_primary_root_dir(Path(sib_parent_real))
+                    and (orig_tokens & _stem_tokens(sib_path))
+                ):
+                    continue
+            # Zero-FP named-output exemption: skip when sibling full filename or
+            # distinct multi-part output identifier stem is named in the prompt.
+            if _is_sibling_explicitly_named_in_request(sib_path, orig_path, req_lower):
+                continue
+            seen_pairs.add((orig_real, sib_real))
+            new_disp = _format_preflight_display_path(sib_path, cwd=real_cwd)
+            failure_line = (
+                f"UNMODIFIED_NAMED_TARGET_WITH_NEW_SIBLING ({orig_disp}): "
+                f"prompt-named existing file is unchanged while new sibling {new_disp} "
+                f"was created; update {orig_disp} in place unless a new filename was requested."
+            )
+            mismatches.append(
+                UnmodifiedNamedTargetMismatch(
+                    original_path=orig_path,
+                    sibling_path=sib_path,
+                    orig_display=orig_disp,
+                    sibling_display=new_disp,
+                    failure_line=failure_line,
+                )
+            )
+    mismatches.sort(key=lambda m: (m.orig_display, m.sibling_display))
+    return mismatches
+
+
+def check_unmodified_named_target_with_new_sibling(
+    *,
+    request_text: str,
+    candidate_paths: Sequence[str | Path] = (),
+    cwd: Path | None = None,
+    baseline_stats: Mapping[str, Any] | None = None,
+) -> list[str]:
+    """Return formatted ``$0`` preflight hard-failure lines for untouched named targets."""
+    return [
+        m.failure_line
+        for m in find_unmodified_named_targets_with_new_siblings(
+            request_text=request_text,
+            candidate_paths=candidate_paths,
+            cwd=cwd,
+            baseline_stats=baseline_stats,
+        )
+    ]
+
+
+def check_unmodified_named_target_integrity_findings(
+    *,
+    request_text: str,
+    candidate_paths: Sequence[str | Path] = (),
+    cwd: Path | None = None,
+    baseline_stats: Mapping[str, Any] | None = None,
+    existing_orphan_findings: Sequence[Any] = (),
+) -> list[Any]:
+    """Build blocking Step 2.25 :class:`IntegrityFinding` rows deduped against orphan renames."""
+    from local_operator.harness.artifact_integrity import IntegrityFinding
+
+    mismatches = find_unmodified_named_targets_with_new_siblings(
+        request_text=request_text,
+        candidate_paths=candidate_paths,
+        cwd=cwd,
+        baseline_stats=baseline_stats,
+    )
+    if not mismatches:
+        return []
+
+    seen_orphan_keys: set[tuple[str, str]] = set()
+    for ef in existing_orphan_findings:
+        if getattr(ef, "code", "") != "DELIVERABLE_ORPHAN_RENAME":
+            continue
+        ef_loc = str(getattr(ef, "location", "") or "").strip().lower()
+        try:
+            ef_real = os.path.realpath(str(getattr(ef, "path", "")))
+        except OSError:
+            ef_real = str(getattr(ef, "path", ""))
+        seen_orphan_keys.add((ef_real, ef_loc))
+
+    findings: list[IntegrityFinding] = []
+    for m in mismatches:
+        loc = f"{m.original_path.name} -> {m.sibling_path.name}"
+        try:
+            sib_real = os.path.realpath(str(m.sibling_path))
+        except OSError:
+            sib_real = str(m.sibling_path)
+        if (sib_real, loc.lower()) in seen_orphan_keys:
+            continue
+        findings.append(
+            IntegrityFinding(
+                code="UNMODIFIED_NAMED_TARGET_WITH_NEW_SIBLING",
+                severity="error",
+                path=str(m.sibling_path),
+                location=loc,
+                message=m.failure_line,
+                remediation_hint=(  # i18n: ignore model-facing prompt
+                    f"Update '{m.orig_display}' in place and remove the unrequested "
+                    f"sibling '{m.sibling_display}' unless a new filename was requested."
+                ),
+                blocking=True,
+            )
+        )
+    return findings
+
+
 async def pre_capture_verifier_artifacts(
     verify_dir: Path,
     *,
@@ -3456,6 +4089,7 @@ async def pre_capture_verifier_artifacts(
     cwd: Path | None = None,
     request_text: str = "",
     pre_mutation_backups: Mapping[str, str | Path] | None = None,
+    baseline_stats: Mapping[str, tuple[int, int]] | None = None,
     open_browser_tabs: Sequence[str] = (),
     needs_visual_audit: bool = False,
     secrets: Sequence[str] = (),
@@ -3594,6 +4228,16 @@ async def pre_capture_verifier_artifacts(
             if art_inline:
                 primary_sheets.append(art_inline[0])
                 secondary_sheets.extend(art_inline[1:])
+
+        if request_text and baseline_stats:
+            hard_failures.extend(
+                check_unmodified_named_target_with_new_sibling(
+                    request_text=request_text,
+                    candidate_paths=[p for p, _d in resolved_targets],
+                    cwd=base_cwd,
+                    baseline_stats=baseline_stats,
+                )
+            )
 
         procs = _capture_active_process_digest(secrets)
         return artifacts, hard_failures, [*primary_sheets, *secondary_sheets], procs
