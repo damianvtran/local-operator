@@ -744,3 +744,122 @@ def test_driver_resume_reruns_legacy_unversioned_ok_record(
     summary3 = asyncio.run(bench.run_driver(**common))
     assert len(calls) == 2
     assert summary3["exit_code"] == 0
+
+
+@pytest.mark.usefixtures("fast_driver")
+def test_driver_child_env_disables_notifications(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.tui.notify import ENV_DISABLE, notifications_enabled
+
+    monkeypatch.delenv(ENV_DISABLE, raising=False)
+    monkeypatch.delenv("LOCAL_OPERATOR_NO_DESKTOP_LAUNCH", raising=False)
+
+    def ok_behavior(cmd: list[str], kwargs: dict[str, Any]) -> _FakeProc:
+        out_path = Path(cmd[cmd.index("--out-path") + 1])
+        model_sel = cmd[cmd.index("--model") + 1]
+        arm = cmd[cmd.index("--arm") + 1]
+        scen = cmd[cmd.index("--scenario") + 1]
+        bench.write_json_atomic(out_path, _result_row(model_sel, arm, scen))
+        return _FakeProc(None, returncode=0)
+
+    calls = _install_fake_exec(monkeypatch, ok_behavior)
+    summary = asyncio.run(
+        bench.run_driver(
+            worktree=tmp_path,
+            out=tmp_path / "out",
+            auth_db=tmp_path / "auth.db",
+            jobs=1,
+            arms=["base"],
+            models=["test/model"],
+            scenarios=["control"],
+            repeats=1,
+            snippets={},
+            snippet_args=[],
+            keep_workspaces=False,
+            prompt_timeout=1.0,
+        )
+    )
+    assert summary["exit_code"] == 0
+    assert len(calls) == 1
+    child_env = calls[0]["kwargs"]["env"]
+    assert child_env[ENV_DISABLE] == "1"
+    assert child_env["LOCAL_OPERATOR_NO_DESKTOP_LAUNCH"] == "1"
+    assert notifications_enabled(child_env) is False
+
+
+def test_run_worker_disables_notifications_before_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import local_operator
+    from local_operator.tui.notify import ENV_DISABLE, notifications_enabled
+
+    monkeypatch.delenv(ENV_DISABLE, raising=False)
+    monkeypatch.setenv("BENCH_FIXTURES", str(tmp_path / "fixtures"))
+
+    seen: list[bool] = []
+
+    class _FakeStream:
+        async def close(self) -> None:
+            return None
+
+    class _FakeAuth:
+        def __init__(self, _path: Path) -> None:
+            pass
+
+        def close(self) -> None:
+            return None
+
+    class _FakeSession:
+        def __init__(self, **_kwargs: Any) -> None:
+            seen.append(notifications_enabled())
+
+        def subscribe(self, _cb: Any) -> None:
+            return None
+
+        async def prompt(self, *_args: Any, **_kwargs: Any) -> None:
+            seen.append(notifications_enabled())
+
+        async def dispose(self) -> None:
+            return None
+
+    class _FakeSpec:
+        def model_copy(self, **_kwargs: Any) -> _FakeSpec:
+            return self
+
+    monkeypatch.setattr(
+        "local_operator.model.configure.create_stream_fn", lambda *_a, **_k: _FakeStream()
+    )
+    monkeypatch.setattr(
+        "local_operator.model.configure.build_model_spec", lambda *_a, **_k: _FakeSpec()
+    )
+    monkeypatch.setattr("local_operator.providers.auth_store.AuthStore", _FakeAuth)
+    monkeypatch.setattr("local_operator.session.session.Session", _FakeSession)
+    monkeypatch.setattr("local_operator.session.transcript.Transcript", lambda _p: object())
+    monkeypatch.setattr("local_operator.guides.discovery.discover_guides", lambda: [])
+    monkeypatch.setattr("local_operator.guides.discovery.guides_available", lambda *_a: [])
+    monkeypatch.setattr("local_operator.guides.discovery.make_guide_resolver", lambda _m: None)
+    monkeypatch.setattr("local_operator.tools.registry.create_tools", lambda *_a, **_k: [])
+    monkeypatch.setattr(
+        "local_operator.prompts_api.build_system_blocks", lambda *_a, **_k: ["base"]
+    )
+
+    worktree = Path(local_operator.__file__).resolve().parent.parent
+    result = asyncio.run(
+        bench.run_worker(
+            worktree=worktree,
+            model_sel="test/model",
+            arm="base",
+            scenario="control",
+            out_path=tmp_path / "worker-out" / "result.json",
+            auth_db=tmp_path / "auth.db",
+            custom_bullets={},
+            keep_workspaces=True,
+            temp_root=tmp_path / "worker-temp",
+            prompt_timeout=1.0,
+        )
+    )
+    assert result["exception"] is None, result
+    assert seen == [False, False]
+    assert os.environ[ENV_DISABLE] == "1"
+    assert notifications_enabled() is False

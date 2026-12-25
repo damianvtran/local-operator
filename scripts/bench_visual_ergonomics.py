@@ -830,6 +830,11 @@ async def run_worker(
     temp_root: Path,
     prompt_timeout: float,
 ) -> dict[str, Any]:
+    # A benchmark turn is an unattended harness session: silence desktop, push and
+    # in-band notifications (all read notifications_enabled()) before any Session
+    # or Notifier is built, even when the worker is invoked directly.
+    os.environ["LOCAL_OPERATOR_NO_NOTIFICATIONS"] = "1"
+    os.environ["LOCAL_OPERATOR_NO_DESKTOP_LAUNCH"] = "1"
     started = time.monotonic()
     exc: str | None = None
     score: dict[str, Any] | None = None
@@ -1258,6 +1263,10 @@ async def run_driver(
             spawn_exc: Exception | None = None
             try:
                 env = dict(os.environ)
+                # Carry the notification gate explicitly (same pair as the e2e
+                # NO_NOTIFY_ENV mapping) rather than relying on ambient inheritance.
+                env["LOCAL_OPERATOR_NO_NOTIFICATIONS"] = "1"
+                env["LOCAL_OPERATOR_NO_DESKTOP_LAUNCH"] = "1"
                 env["LOCAL_OPERATOR_CONFIG_DIR"] = str(root / "config")
                 env["BENCH_FIXTURES"] = str(fixtures)
                 env["PYTHONPATH"] = str(worktree)
