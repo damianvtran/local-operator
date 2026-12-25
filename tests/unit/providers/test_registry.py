@@ -563,6 +563,7 @@ def test_every_registry_brand_is_pinned() -> None:
         "llamacpp": "llama.cpp",
         "openai-compatible": "OpenAI-compatible",
         "openrouter": "OpenRouter",
+        "openrouter-key": "OpenRouter",
         "elevenlabs": "ElevenLabs",
         "openai-key": "OpenAI",
         "openai-api-key": "OpenAI",
@@ -577,3 +578,21 @@ def test_every_registry_brand_is_pinned() -> None:
         "fal": "FAL",
         "test": "Test",
     }
+
+
+def test_kimi_code_and_open_router_search_aliases() -> None:
+    """Users type "Kimi Code" and "open router" in pickers and onboarding."""
+    kimi = get_provider_definition("kimi")
+    assert kimi is not None
+    assert {"kimi code", "kimi-code"} <= set(kimi.search_aliases)
+    assert "moonshot" in kimi.search_aliases
+
+    or_base = get_provider_definition("openrouter")
+    assert or_base is not None
+    assert "open router" in or_base.search_aliases
+    assert {"or", "router"} <= set(or_base.search_aliases)
+
+    or_key = get_provider_definition("openrouter-key")
+    assert or_key is not None
+    assert "open router" in or_key.search_aliases
+    assert "openrouter-api-key" in or_key.search_aliases

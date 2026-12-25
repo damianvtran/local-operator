@@ -124,3 +124,48 @@ def test_every_shipped_login_row_has_a_short_unique_picker_label() -> None:
     assert len(set(labels)) == len(labels), [x for x in labels if labels.count(x) > 1]
     # An embedder's provider has no entry and keeps its own name.
     assert catalog.picker_label("not-a-real-provider", "My Provider") == "My Provider"
+
+
+def test_openrouter_browser_login_and_key_flavour_coexist_cleanly(
+    monkeypatch,
+) -> None:
+    rows = {r.id: r for r in catalog.ordered_rows()}
+    assert "openrouter" in rows and "openrouter-key" in rows
+    assert rows["openrouter"].label != rows["openrouter-key"].label
+    assert rows["openrouter"].description
+    assert catalog.picker_label("openrouter") != catalog.picker_label("openrouter-key")
+
+    # Remote/SSH hint points users with no local browser at the paste-a-key row
+    # and the headless browser flow (OpenRouter supports both).
+    monkeypatch.setenv("SSH_CONNECTION", "127.0.0.1 1 127.0.0.1 2")
+    assert catalog.headless_display() is True
+    assert "/login openrouter-key" in (
+        catalog.remote_login_hint("openrouter", command="/login") or ""
+    )
+    assert catalog.remote_login_hint("openrouter-key", command="/login") is None
+
+
+def test_first_run_setup_and_login_groups_show_openrouter_oauth_and_key() -> None:
+    """A first-run user with no stored credentials sees OpenRouter OAuth in the
+    subscription/account section and API-key paste in the API-key section."""
+    from local_operator.providers.login_catalog import (
+        GROUP_API_KEY,
+        GROUP_SUBSCRIPTION,
+        login_groups,
+    )
+    from local_operator.providers.registry import list_login_providers
+
+    login_ids = {p.id for p in list_login_providers()}
+    assert "openrouter" in login_ids and "openrouter-key" in login_ids
+
+    # `include_non_chat=False` is what the first-run setup splash requests.
+    for include_non_chat in (False, True):
+        groups = dict(login_groups(include_non_chat=include_non_chat))
+        sub_ids = [r.id for r in groups[GROUP_SUBSCRIPTION]]
+        key_ids = [r.id for r in groups[GROUP_API_KEY]]
+        assert "openrouter" in sub_ids
+        assert "openrouter-key" in key_ids
+
+    kimi_desc = catalog.picker_description("kimi")
+    assert "Kimi Code" in kimi_desc
+    assert len(kimi_desc) <= catalog.PICKER_DESCRIPTION_BUDGET

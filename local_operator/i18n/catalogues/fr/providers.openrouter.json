@@ -1,0 +1,19 @@
+{
+  "providers.openrouter.login.manual_instructions": "Approuvez la connexion dans votre navigateur, puis collez le code ou l’URL de redirection complète ci-dessous. Les codes sont valables 10 minutes ; cette invite attend 9,5 minutes. Appuyez sur Ctrl+C pour annuler.",
+  "providers.openrouter.oauth.exchange_invalid_code": "Le code de connexion à OpenRouter est invalide, déjà utilisé ou expiré (les codes sont valables 10 minutes). Relancez la connexion pour obtenir un nouveau code.",
+  "providers.openrouter.oauth.exchange_failed": "La connexion à OpenRouter a échoué (HTTP {status}). Relancez-la pour obtenir un nouveau code.",
+  "providers.openrouter.oauth.exchange_unreachable": "La connexion à OpenRouter n’a pas abouti. Vérifiez votre connexion réseau, puis relancez la connexion.",
+  "providers.openrouter.oauth.manual_prompt_required": "La connexion à OpenRouter nécessite une invite pour coller le code d’autorisation. Lancez la connexion dans un terminal interactif ou utilisez lop login openrouter-key pour coller une clé API.",
+  "providers.openrouter.usage.credits_balance": "Solde de crédits",
+  "providers.openrouter.usage.key_limit": "Limite de la clé",
+  "providers.openrouter.usage.key_spend": "Dépense de la clé",
+  "providers.openrouter.usage.available": "{amount} disponible",
+  "providers.openrouter.usage.grant_remaining": "{amount} de crédit promotionnel restant (peut expirer)",
+  "providers.openrouter.usage.spend_periods": "{daily} aujourd’hui · {weekly} cette semaine · {monthly} ce mois-ci",
+  "providers.openrouter.usage.workspace_budget": "Budget de l’espace de travail",
+  "providers.openrouter.usage.member_budget": "Budget du membre",
+  "providers.openrouter.usage.guardrail_budget": "Budget de garde-fou de la clé",
+  "providers.openrouter.usage.budget_fallback": "Budget",
+  "providers.openrouter.usage.free_tier_note": "niveau gratuit — sans plafond de dépense en crédits (débit limité)",
+  "providers.openrouter.usage.credits_unavailable": "Le solde de crédits du compte n’est pas disponible pour cette clé ; la dépense et le budget de la clé affichés sont à jour."
+}

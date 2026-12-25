@@ -300,3 +300,34 @@ def test_the_english_verdicts_are_unchanged() -> None:
         "Google could not check this key right now (HTTP 503). "
         "It was saved without being verified."
     )
+
+
+def test_openrouter_key_check_uses_authenticated_key_endpoint_not_public_models(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OpenRouter's `/models` answers 200 for anyone; `/key` is the real gate."""
+    monkeypatch.delenv("OPENROUTER_API_BASE", raising=False)
+    monkeypatch.delenv("OPENROUTER_BASE_URL", raising=False)
+
+    def good(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/api/v1/key"
+        assert request.headers.get("authorization") == f"Bearer {SECRET}"
+        return httpx.Response(200, json={"data": {"usage": 1.0}})
+
+    verdict, seen = _run("openrouter", good)
+    assert verdict.valid is True
+    assert [str(r.url) for r in seen] == ["https://openrouter.ai/api/v1/key"]
+
+    def bad(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/api/v1/key"
+        return httpx.Response(401, json={"error": {"message": "User not found."}})
+
+    verdict, seen = _run("openrouter", bad)
+    assert verdict.valid is False and verdict.reason
+    assert SECRET not in verdict.reason
+
+    def offline(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("offline")
+
+    verdict, _ = _run("openrouter", offline)
+    assert verdict.valid is None

@@ -1974,7 +1974,7 @@ def test_paste_key_providers_declare_that_they_require_a_prompt() -> None:
         "together",
         "google",
         "mistral",
-        "openrouter",
+        "openrouter-key",
         "radient-key",
         "alibaba",
         "alibaba-token-plan",
@@ -2015,7 +2015,15 @@ def test_paste_key_providers_declare_that_they_require_a_prompt() -> None:
     # sign-ins' optional fallback, and nothing else. A loopback-only provider
     # appearing here would mean a prompt racing its HTTP callback.
     accepts = {p.id for p in PROVIDER_REGISTRY if p.login is not None and p.accepts_paste_prompt}
-    assert accepts == required | {"anthropic", "zai-oauth", "google-vertex"}, accepts
+    # OpenRouter's `manual_code_fallback` screen-code prompt is for headless/SSH
+    # only; `login_openrouter` detaches it in local loopback mode so it never
+    # races the HTTP callback there.
+    assert accepts == required | {
+        "anthropic",
+        "zai-oauth",
+        "google-vertex",
+        "openrouter",
+    }, accepts
 
     # Bedrock's structured AWS flow owns its questions; a generic paste card
     # would race that flow and falsely treat profile/SSO auth as an API key.

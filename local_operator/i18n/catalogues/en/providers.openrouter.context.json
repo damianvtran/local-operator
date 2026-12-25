@@ -1,0 +1,87 @@
+{
+  "providers.openrouter.login.manual_instructions": {
+    "role": "instruction",
+    "tone": "plain",
+    "note": "Shown under the OpenRouter authorization URL in headless/SSH screen-code sign-in (no loopback redirect). User pastes either the code or the full redirect URL. OpenRouter codes expire after 600 seconds (10 minutes); our local prompt timeout is 570 seconds (9.5 minutes) to leave a 30-second token-exchange safety margin. Ctrl+C is the cancel key; keep the shortcut token unchanged."
+  },
+  "providers.openrouter.oauth.exchange_invalid_code": {
+    "role": "error message",
+    "tone": "plain",
+    "note": "Raised when OpenRouter rejects the authorization code at token exchange (HTTP 400 or 403: invalid code, code already used, wrong verifier, or expired after 10 minutes). Never includes the code, verifier, or API key."
+  },
+  "providers.openrouter.oauth.exchange_failed": {
+    "role": "error message",
+    "tone": "plain",
+    "note": "Raised when OpenRouter's code exchange endpoint returns another non-200 HTTP status. {status} is the numeric HTTP status code (e.g. 405 or 500), kept verbatim without digit grouping. Never includes secrets."
+  },
+  "providers.openrouter.oauth.exchange_unreachable": {
+    "role": "error message",
+    "tone": "plain",
+    "note": "Raised on network failure, timeout, non-JSON response, or a 200 body missing the API key during OpenRouter code exchange. Never includes exception text or secrets."
+  },
+  "providers.openrouter.oauth.manual_prompt_required": {
+    "role": "error message",
+    "tone": "plain",
+    "note": "Shown only when a host starts headless screen-code sign-in without providing a manual-input callback. Names the alternative API-key login command `lop login openrouter-key`; keep the command unchanged."
+  },
+  "providers.openrouter.usage.credits_balance": {
+    "role": "label",
+    "tone": "plain",
+    "note": "Usage row label for the OpenRouter account-wide remaining credit balance (from /api/v1/credits), distinct from a per-key spending cap. Keep concise for narrow usage panels."
+  },
+  "providers.openrouter.usage.key_limit": {
+    "role": "label",
+    "tone": "plain",
+    "note": "Usage row label for the OpenRouter API key's own configured spending cap (per-key limit), not the account credit balance. Keep concise for narrow usage panels."
+  },
+  "providers.openrouter.usage.key_spend": {
+    "role": "label",
+    "tone": "plain",
+    "note": "Usage row label for total credits consumed by this OpenRouter API key across all time, with daily/weekly/monthly figures in its detail line. Keep concise."
+  },
+  "providers.openrouter.usage.available": {
+    "role": "annotation",
+    "tone": "plain",
+    "note": "Fragment under the Credits balance row clarifying the remaining spendable amount, because the meter numbers show used / purchased. {amount} is a preformatted USD amount such as $74.75; keep {amount} in a natural position."
+  },
+  "providers.openrouter.usage.grant_remaining": {
+    "role": "annotation",
+    "tone": "plain",
+    "note": "Fragment under the Credits balance row noting remaining promotional/grant credits, which may expire or carry model/provider restrictions and are separate from purchased credits. {amount} is a preformatted USD amount such as $25.00."
+  },
+  "providers.openrouter.usage.spend_periods": {
+    "role": "annotation",
+    "tone": "plain",
+    "note": "Detail line under Key spend showing OpenRouter key consumption in UTC day, week (Monday-Sunday), and month windows. {daily}, {weekly}, {monthly} are preformatted USD amounts such as $1.23. Keep the middle-dot separator pattern or natural list punctuation."
+  },
+  "providers.openrouter.usage.workspace_budget": {
+    "role": "label",
+    "tone": "plain",
+    "note": "Usage row label for an enforced OpenRouter workspace budget layer (KeyBudget scope 'workspace') that can block requests before a key's own limit. Keep concise."
+  },
+  "providers.openrouter.usage.member_budget": {
+    "role": "label",
+    "tone": "plain",
+    "note": "Usage row label for an enforced OpenRouter member-level guardrail budget layer (scopes member, workspace_default_member, workspace_default_key) that can block requests before account credits. Keep concise."
+  },
+  "providers.openrouter.usage.guardrail_budget": {
+    "role": "label",
+    "tone": "plain",
+    "note": "Usage row label for an enforced OpenRouter API-key guardrail policy budget (KeyBudget scope 'api_key'), distinct from the key's own dashboard limit. Keep concise."
+  },
+  "providers.openrouter.usage.budget_fallback": {
+    "role": "label",
+    "tone": "plain",
+    "note": "Generic usage row label for an enforced OpenRouter budget layer whose scope string is unrecognized. Keep concise."
+  },
+  "providers.openrouter.usage.free_tier_note": {
+    "role": "note",
+    "tone": "plain",
+    "note": "Report note for an OpenRouter free-tier key: no per-key credit budget, requests are rate-limited instead. Lowercase start matches the usage notes style; keep meaning distinct from an empty balance."
+  },
+  "providers.openrouter.usage.credits_unavailable": {
+    "role": "note",
+    "tone": "plain",
+    "note": "Report note when /api/v1/key succeeded but /api/v1/credits could not be read (expected 403 on organization-managed or non-admin keys). Assures the user the shown key spend/budget is current and no fake $0 balance is implied."
+  }
+}

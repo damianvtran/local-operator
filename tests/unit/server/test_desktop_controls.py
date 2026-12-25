@@ -1186,7 +1186,11 @@ async def test_provider_census_alias_storage_and_redacted_keys(desktop):
         p.id for p in registry.PROVIDER_REGISTRY if p.login is not None
     }
     assert next(row for row in rows if row["id"] == "radient")["login_kind"] == "browser"
-    assert next(row for row in rows if row["id"] == "openrouter")["login_kind"] == "api_key"
+    assert next(row for row in rows if row["id"] == "openrouter")["login_kind"] == "browser"
+    assert {m["kind"] for r in rows if r["id"] == "openrouter" for m in r["auth_methods"]} == {
+        "browser",
+        "api_key",
+    }
     assert (
         next(
             method
@@ -1363,7 +1367,7 @@ async def test_provider_census_reports_an_environment_key_without_a_login(deskto
 
 async def test_actual_registry_key_login_input_cancel_and_persistence(desktop):
     client, app = desktop
-    started = await client.post("/v1/auth/login", json={"provider": "openrouter"})
+    started = await client.post("/v1/auth/login", json={"provider": "openrouter-key"})
     assert started.status_code == 200, started.text
     operation_id = started.json()["result"]["id"]
     awaiting = await wait_for_state(client, operation_id, "input_required")
@@ -1387,9 +1391,9 @@ async def test_actual_registry_key_login_input_cancel_and_persistence(desktop):
             json={"value": secret, "prompt_id": awaiting["prompt_id"]},
         )
     ).status_code == 409
-    again = (await client.post("/v1/auth/login", json={"provider": "openrouter"})).json()["result"][
-        "id"
-    ]
+    again = (await client.post("/v1/auth/login", json={"provider": "openrouter-key"})).json()[
+        "result"
+    ]["id"]
     await wait_for_state(client, again, "input_required")
     assert (await client.delete(f"/v1/auth/operations/{again}")).json()["result"][
         "state"
@@ -2261,9 +2265,9 @@ async def test_a_pasted_key_in_a_login_operation_is_checked_like_a_saved_one(des
 
     monkeypatch.setattr(key_check, "check_api_key", check)
     client, app = desktop
-    operation_id = (await client.post("/v1/auth/login", json={"provider": "openrouter"})).json()[
-        "result"
-    ]["id"]
+    operation_id = (
+        await client.post("/v1/auth/login", json={"provider": "openrouter-key"})
+    ).json()["result"]["id"]
     awaiting = await wait_for_state(client, operation_id, "input_required")
     refused = await client.post(
         f"/v1/auth/operations/{operation_id}/input",
@@ -2286,7 +2290,9 @@ async def test_a_pasted_key_in_a_login_operation_is_checked_like_a_saved_one(des
     assert accepted.status_code == 200
     await wait_for_state(client, operation_id, "succeeded")
     assert app.state.desktop_auth.store.list_credentials("openrouter")[0].data["key"] == "sk-good"
-    assert checked == ["openrouter", "openrouter"]
+    # `openrouter-key` flavour resolves via `credential_provider_id` to the
+    # `/api/v1/key` check inside `check_api_key` (route passes op.provider).
+    assert checked == ["openrouter-key", "openrouter-key"]
 
 
 async def test_an_oauth_paste_is_not_sent_to_the_key_check(desktop, monkeypatch):
@@ -2330,6 +2336,7 @@ async def test_an_oauth_paste_is_not_sent_to_the_key_check(desktop, monkeypatch)
 #: why. The walk below fails for any paste-accepting provider that is neither
 #: checked nor named here, so a new provider cannot slip in unchecked.
 _PASTE_NOT_A_KEY = {
+    "openrouter": "manual screen-code fallback reads an OAuth code or bridge URL, not an API key",
     "anthropic": "the fallback box reads an OAuth authorization code (code#state)",
     "zai-oauth": "the fallback box reads an OAuth authorization code or redirect URL",
     "google-vertex": "the fallback box reads an OAuth authorization code or redirect URL",

@@ -5035,6 +5035,9 @@ def test_no_login_flavour_is_in_the_chat_registry() -> None:
         # the one `google-vertex` credential slot.
         "google-vertex-key",
         "google-vertex-sa",
+        # OpenRouter's API-key paste sign-in: writes the one `openrouter`
+        # credential slot alongside browser OAuth rows (like `radient-key`).
+        "openrouter-key",
     }
     assert flavours & _chat_ids() == set()
 
@@ -5395,6 +5398,7 @@ async def test_live_catalogue_without_a_providers_argument_is_unchanged(
         "xai-oauth",
         "zai-oauth",
         "alibaba-token-plan-oauth",
+        "openrouter-key",
     } & set(statuses) == set(), "a login flavour contributes no catalogue of its own"
 
 

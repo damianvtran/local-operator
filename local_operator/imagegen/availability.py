@@ -385,17 +385,41 @@ async def xai_call_bearer(store: AuthStore, session_id: str | None = None) -> st
 # ---------------------------------------------------------------------------
 
 
-def openrouter_key(config_dir: Path | None = None) -> str | None:
-    """The OpenRouter key (sync form): ``api_key`` rows -> store -> env.
+def _openrouter_key_from_rows(rows: Sequence[object]) -> str | None:
+    """First ``api_key`` row's key, else an OAuth row's minted OpenRouter key.
 
-    Same precedence as :func:`fal_key`; the namespace is the registry row's
-    ``openrouter`` (``lop login openrouter`` stores there) and the env leg is
-    the ``OPENROUTER_API_KEY`` name the row declares. Never raises.
+    Unlike a ChatGPT/xAI subscription grant, an OpenRouter OAuth row's ``access``
+    IS a standard ``sk-or-v1-...`` OpenRouter API key — accepted by the official
+    ``/images`` endpoint just like a pasted key.
+    """
+    key = _api_key_from_rows(rows)
+    if key:
+        return key
+    for row in rows:
+        if getattr(row, "credential_type", None) != "oauth":
+            continue
+        data = getattr(row, "data", None)
+        if not isinstance(data, dict):
+            continue
+        access = data.get("access")
+        if isinstance(access, str) and access:
+            return access
+    return None
+
+
+def openrouter_key(config_dir: Path | None = None) -> str | None:
+    """The OpenRouter key (sync form): login/OAuth rows -> store -> env.
+
+    The namespace is the registry row's ``openrouter`` (OAuth sign-in and pasted
+    ``openrouter-key`` both store there) and the env leg is the
+    ``OPENROUTER_API_KEY`` name the row declares. Never raises. The request
+    targets ``rungs_openrouter.OPENROUTER_IMAGES_URL`` on official OpenRouter,
+    never a custom ``OPENROUTER_API_BASE`` gateway.
     """
     try:
         store = _open_store(config_dir)
         try:
-            key = _api_key_from_rows(store.list_credentials("openrouter"))
+            key = _openrouter_key_from_rows(store.list_credentials("openrouter"))
         finally:
             store.close()
         if key:
@@ -415,11 +439,14 @@ def openrouter_key(config_dir: Path | None = None) -> str | None:
 async def openrouter_call_key(store: AuthStore, session_id: str | None = None) -> str | None:
     """The bearer the OpenRouter rung would send: persisted rows, then env.
 
-    The ASYNC twin of :func:`openrouter_key` — same credential class, same failure
-    contract (never raises, ``None`` means "no key").
+    The ASYNC twin of :func:`openrouter_key` — same credential classes (pasted
+    ``api_key`` rows, then OAuth-minted keys), same failure contract (never
+    raises, ``None`` means "no key").
     """
     try:
         key = await store.get_persisted_api_key("openrouter", session_id, kinds={"api_key"})
+        if not key:
+            key = await store.get_persisted_api_key("openrouter", session_id, kinds={"oauth"})
     except Exception:  # noqa: BLE001 - a probe must never take its caller down
         logger.warning("openrouter persisted-key read failed; reporting none")
         key = None

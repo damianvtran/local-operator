@@ -1,0 +1,19 @@
+{
+  "providers.openrouter.login.manual_instructions": "अपने ब्राउज़र में अनुमति दें, फिर कोड या पूरा रीडायरेक्ट URL नीचे पेस्ट करें। कोड 10 मिनट के लिए मान्य रहते हैं; यह प्रॉम्प्ट 9.5 मिनट तक प्रतीक्षा करता है। रद्द करने के लिए Ctrl+C दबाएँ।",
+  "providers.openrouter.oauth.exchange_invalid_code": "OpenRouter साइन-इन कोड अमान्य है, पहले से इस्तेमाल हो चुका है या समाप्त हो गया है (कोड 10 मिनट के लिए मान्य रहते हैं)। नया कोड पाने के लिए लॉगिन फिर से चलाएँ।",
+  "providers.openrouter.oauth.exchange_failed": "OpenRouter साइन-इन विफल रहा (HTTP {status})। नया कोड पाने के लिए लॉगिन फिर से चलाएँ।",
+  "providers.openrouter.oauth.exchange_unreachable": "OpenRouter के साथ साइन-इन पूरा नहीं किया जा सका। अपना नेटवर्क कनेक्शन जाँचें और लॉगिन फिर से चलाएँ।",
+  "providers.openrouter.oauth.manual_prompt_required": "OpenRouter साइन-इन के लिए ऑथराइज़ेशन कोड पेस्ट करने का प्रॉम्प्ट चाहिए। लॉगिन इंटरैक्टिव टर्मिनल में चलाएँ या API कुंजी पेस्ट करने के लिए lop login openrouter-key का उपयोग करें।",
+  "providers.openrouter.usage.credits_balance": "क्रेडिट बैलेंस",
+  "providers.openrouter.usage.key_limit": "कुंजी की सीमा",
+  "providers.openrouter.usage.key_spend": "कुंजी का खर्च",
+  "providers.openrouter.usage.available": "{amount} उपलब्ध",
+  "providers.openrouter.usage.grant_remaining": "शेष प्रोमोशनल क्रेडिट: {amount} (समाप्त हो सकता है)",
+  "providers.openrouter.usage.spend_periods": "{daily} आज · {weekly} इस हफ़्ते · {monthly} इस महीने",
+  "providers.openrouter.usage.workspace_budget": "कार्यक्षेत्र बजट",
+  "providers.openrouter.usage.member_budget": "सदस्य बजट",
+  "providers.openrouter.usage.guardrail_budget": "कुंजी सुरक्षा बजट",
+  "providers.openrouter.usage.budget_fallback": "बजट",
+  "providers.openrouter.usage.free_tier_note": "मुफ़्त टियर — क्रेडिट खर्च की सीमा नहीं (रेट-लिमिट लागू)",
+  "providers.openrouter.usage.credits_unavailable": "इस कुंजी के लिए खाते का क्रेडिट बैलेंस उपलब्ध नहीं है; दिखाया गया कुंजी खर्च और बजट अप-टू-डेट हैं।"
+}

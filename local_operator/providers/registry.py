@@ -150,6 +150,17 @@ class ProviderDefinition:
     store_credentials_as: str | None = None
     callback_port: int | None = None
     paste_code_flow: bool = False
+    #: Browser sign-in that CANNOT assume a browser on the local machine can
+    #: reach its loopback port (SSH, containers, no display): the login supports
+    #: a manual-only screen-code path through `on_manual_code_input`.
+    #:
+    #: Distinct from ``paste_code_flow`` (which races a paste prompt against the
+    #: loopback callback in EVERY mode) and ``requires_paste_prompt`` (whose
+    #: whole login is a paste). A ``manual_code_fallback`` provider attaches
+    #: `on_manual_code_input` on hosts via `accepts_paste_prompt`, and its own
+    #: login entry point detaches that prompt in local loopback mode so no
+    #: terminal prompt races the browser redirect.
+    manual_code_fallback: bool = False
     base_url: str | None = None
     oauth_base_url: str | None = None
     wire: WireFormat = "openai-compat"
@@ -351,13 +362,15 @@ class ProviderDefinition:
     def accepts_paste_prompt(self) -> bool:
         """Whether a host may offer a paste prompt for this provider at all.
 
-        The union of the two cases: a required prompt, and Anthropic's optional
-        fallback. Hosts attach a prompt on this and on nothing else, so a
-        loopback-only provider still never gets one (attaching it there races
-        the HTTP callback and leaves the terminal blocked — the trap the
-        ``paste_code_flow`` gate was originally protecting).
+        The union of three cases: a required prompt, Anthropic's optional
+        ``paste_code_flow`` fallback, and ``manual_code_fallback`` (a browser
+        flow with a headless screen-code mode, which detaches the prompt in
+        local loopback mode itself). Hosts attach a prompt on this and on
+        nothing else, so a pure loopback-only provider still never gets one
+        (attaching it there races the HTTP callback and leaves the terminal
+        blocked — the trap the ``paste_code_flow`` gate was protecting).
         """
-        return self.requires_paste_prompt or self.paste_code_flow
+        return self.requires_paste_prompt or self.paste_code_flow or self.manual_code_fallback
 
 
 def _lazy_login(
@@ -758,6 +771,9 @@ PROVIDER_REGISTRY: list[ProviderDefinition] = [
             "moonshot",
             "k2",
             "k3",
+            # Product name users search for in onboarding and `/login`.
+            "kimi code",
+            "kimi-code",
         ),
         name="Kimi (Moonshot)",
         env_keys="KIMI_API_KEY",
@@ -1019,10 +1035,41 @@ PROVIDER_REGISTRY: list[ProviderDefinition] = [
         search_aliases=(
             "or",
             "router",
+            "open router",
         ),
         name="OpenRouter",
         env_keys="OPENROUTER_API_KEY",
-        login=create_api_key_login("OpenRouter", "https://openrouter.ai/keys"),
+        login=_lazy_login("local_operator.providers.oauth.openrouter", "login_openrouter"),
+        get_api_key=_oauth_api_key,
+        # OS-assigned loopback port (preferred_port=0 in the flow): OpenRouter
+        # allowlists any localhost port and our public bridge URL bounces the
+        # redirect back to whichever port the local server actually bound.
+        # `callback_port is not None` also marks login_kind "browser" and lets
+        # hosts pass their own `open_browser` opener through to the flow.
+        callback_port=0,
+        # Headless/SSH sessions switch to OpenRouter's screen-code flow through
+        # our bridge page (no loopback server, user pastes the shown code).
+        manual_code_fallback=True,
+        # No refresh_token / revoke_token: OpenRouter OAuth mints a static,
+        # non-expiring API key (`expires=None`), not a refreshable grant.
+        base_url="https://openrouter.ai/api/v1",
+    ),
+    ProviderDefinition(
+        id="openrouter-key",
+        search_aliases=("openrouter-api-key", "open router"),
+        name="OpenRouter (API key)",
+        env_keys="OPENROUTER_API_KEY",
+        login=create_api_key_login(
+            "OpenRouter",
+            "https://openrouter.ai/keys",
+            "Paste an API key from your OpenRouter account settings.",
+        ),
+        # Aliases into `openrouter` rows: a pasted key coexists with OAuth rows
+        # on the base provider's credential cascade, and `controller.py` drops
+        # flavour rows from the model catalogue so there is no `openrouter-key/`
+        # duplicate namespace. `key_check` follows `credential_provider_id` to
+        # `"openrouter"` and probes authenticated `/api/v1/key` (never public `/models`).
+        store_credentials_as="openrouter",
         base_url="https://openrouter.ai/api/v1",
     ),
     ProviderDefinition(
@@ -1657,6 +1704,7 @@ API_ONLY_PROVIDER_IDS: frozenset[str] = frozenset(
         "aws-bedrock",
         "amazon-bedrock",
         "openrouter",
+        "openrouter-key",
         "radient",
         "radient-pass",
         "radient-key",

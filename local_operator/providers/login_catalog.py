@@ -85,7 +85,7 @@ DESCRIPTIONS: dict[str, str] = {
     "anthropic": "Sign in with your Claude Pro/Max plan",
     "anthropic-key": "Paste an Anthropic Console API key",
     "bedrock": "Claude on Amazon Bedrock; Bedrock API key or AWS credentials",
-    "kimi": "Sign in at kimi.ai; use this unless you need WeChat",
+    "kimi": "Sign in to Kimi Code at kimi.ai; use this unless you need WeChat",
     "kimi-wechat": "Sign in at kimi.com with WeChat; mainland China accounts",
     "xai": "Paste an xAI (Grok) API key",
     "xai-oauth": "Sign in with SuperGrok, one-time code",
@@ -98,7 +98,8 @@ DESCRIPTIONS: dict[str, str] = {
     "google-vertex-key": "Paste a Vertex AI API key (express or service-account-bound)",
     "google-vertex-sa": "Paste a GCP service account JSON key or file path",
     "mistral": "Paste a Mistral API key",
-    "openrouter": "Paste an OpenRouter key; hundreds of models",
+    "openrouter": "Browser sign-in with your OpenRouter account; uses your credits",
+    "openrouter-key": "Paste an OpenRouter key; hundreds of models",
     "alibaba": "Paste an Alibaba Cloud DashScope key (Qwen)",
     "alibaba-token-plan": "Paste a QwenCloud Token Plan key",
     "alibaba-token-plan-oauth": "QwenCloud Token Plan key plus usage sign-in",
@@ -158,7 +159,7 @@ PICKER_DESCRIPTIONS: dict[str, str] = {
     "anthropic": "Claude Pro/Max sign-in",
     "anthropic-key": "Paste an Anthropic Console key",
     "bedrock": "Claude on your AWS account",
-    "kimi": "Sign in at kimi.ai; unless WeChat",
+    "kimi": "Kimi Code sign-in at kimi.ai",
     "kimi-wechat": "Mainland China; WeChat sign-in",
     "xai": "Paste an xAI (Grok) key",
     "xai-oauth": "SuperGrok sign-in, one-time code",
@@ -171,7 +172,8 @@ PICKER_DESCRIPTIONS: dict[str, str] = {
     "google-vertex-key": "Paste a Vertex AI API key",
     "google-vertex-sa": "Paste a GCP service account JSON",
     "mistral": "Paste a Mistral key",
-    "openrouter": "Paste an OpenRouter key",
+    "openrouter": "OpenRouter browser sign-in",
+    "openrouter-key": "Paste an OpenRouter key",
     "alibaba": "Paste an Alibaba DashScope key",
     "alibaba-token-plan": "Paste a QwenCloud Token key",
     "alibaba-token-plan-oauth": "QwenCloud plan key + sign-in",
@@ -230,6 +232,7 @@ PICKER_LABELS: dict[str, str] = {
     "google-vertex-sa": "Vertex SA JSON",
     "mistral": "Mistral",
     "openrouter": "OpenRouter",
+    "openrouter-key": "OpenRouter key",
     "alibaba": "DashScope",
     "alibaba-token-plan": "QwenCloud key",
     "alibaba-token-plan-oauth": "QwenCloud plan",
@@ -390,14 +393,15 @@ def ordered_rows(*, include_non_chat: bool = True) -> list[LoginRow]:
     return [row for _, rows in login_groups(include_non_chat=include_non_chat) for row in rows]
 
 
-#: Browser logins whose provider ALSO ships a device-code flavour that needs no
-#: browser on this machine. Keyed by the browser login id.
+#: Browser logins whose provider ALSO ships a device-code or paste-a-key flavour
+#: that needs no browser/loopback redirect on this machine. Keyed by browser id.
 DEVICE_CODE_ALTERNATIVES: dict[str, str] = {
     "openai": "openai-device",
     "anthropic": "anthropic-key",
     "radient": "radient-key",
     "zai-oauth": "zai",
     "google-vertex": "google-vertex-key",
+    "openrouter": "openrouter-key",
 }
 
 

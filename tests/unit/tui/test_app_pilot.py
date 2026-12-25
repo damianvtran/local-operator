@@ -4596,13 +4596,14 @@ async def test_login_list_reports_all_three_credential_states() -> None:
         await pilot.pause()
         _set_editor_line(app.query_one(Editor), "/login ")
         await _settle_argument_push(pilot, "/login")
-        # Catalogue order (``providers.login_catalog``): subscription sign-ins
-        # before API keys (registry order within a group), so the fake's
-        # `xai-oauth` leads its two key rows.
+        # Catalogue order (``providers.login_catalog``): subscription/browser
+        # sign-ins before API keys (registry order within a group). `openrouter`
+        # is now a browser sign-in in ``GROUP_SUBSCRIPTION`` (after `xai-oauth`
+        # in registry order), so both lead `GROUP_API_KEY`'s `deepseek`.
         assert _provider_rows(app) == [
             ("xai-oauth", "needs login"),
-            ("deepseek", "env key"),
             ("openrouter", "logged in"),
+            ("deepseek", "env key"),
         ]
 
 
@@ -4796,10 +4797,11 @@ async def test_login_still_lists_every_provider_when_the_store_cannot_be_read() 
         _set_editor_line(app.query_one(Editor), "/login ")
         await _settle_argument_push(pilot, "/login")
         assert app.is_running, "a locked credential store must not take the app down"
+        # Same ``login_catalog`` group order as above, with every state blank.
         assert _provider_rows(app) == [
             ("xai-oauth", ""),
-            ("deepseek", ""),
             ("openrouter", ""),
+            ("deepseek", ""),
         ]
 
 
@@ -5097,8 +5099,23 @@ async def test_the_login_picker_paints_human_labels_and_nothing_ellipsizes() -> 
         picker = app.query_one(Editor).picker
         choices = dict(picker.suggestions())
         # ``render_rows`` is the picker's own painter, so this measures what the
-        # terminal shows: its truncation emits the ellipsis character.
-        painted = [row.plain for row in picker.render_rows(picker.size.width or 80)]
+        # terminal shows: its truncation emits the ellipsis character. It paints
+        # only the VISIBLE window (14 of 38 rows at height 36), so walk the
+        # window across every suggestion with the picker's own scrolling — a new
+        # row above QwenCloud otherwise pushes it past the fold (unpainted, not
+        # ellipsized) and rows below the fold were never checked for ellipses.
+        width = picker.size.width or 80
+        total = len(picker.suggestions())
+        painted_by_index: dict[int, str] = {}
+        current = 0  # the picker opens with row 0 highlighted
+        for index in range(total):
+            picker.scroll_rows(index - current)
+            current = index
+            start, _end, _total = picker.visible_window()
+            rendered = [row.plain for row in picker.render_rows(width)]
+            for row_index in range(start, start + len(rendered)):
+                painted_by_index.setdefault(row_index, rendered[row_index - start])
+        painted = [painted_by_index[i] for i in range(total)]
     assert painted, "the picker painted no rows at all"
     # The VALUE is still the id the completion inserts …
     assert {"zai-oauth", "alibaba-token-plan-oauth"} <= set(choices)
