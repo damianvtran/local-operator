@@ -2047,5 +2047,5 @@ class TestPillar2DPromptDiscipline:
         assert "3D/CAD" in prompt
         assert "primary sources" in prompt
         bullets = [line for line in prompt.splitlines() if line.startswith("- **")]
-        assert len(bullets) == 3
-        assert sum(len(b.split()) for b in bullets) <= 320
+        assert len(bullets) == 4
+        assert sum(len(b.split()) for b in bullets) <= 380
