@@ -425,7 +425,21 @@ Every slice below is merged on `main` (v0.132.19+) and present in the working tr
 
 ### Acceptance
 
-- Automated: bench harness 16/16 passed (receipt above).
-- Live machine: operator confirmation of a real Option+Space voice turn on the
-  installed build is pending; no `voice_utterance` rows in the desktop log since
-  the 8 s deadline fix landed.
+- Automated: bench harness 16/16 passed (receipt above) — fake companion and
+  fake model drivers (deterministic fixtures), not a live-desktop run. The
+  harness is `scripts/bench_computer_v2.py` over
+  `local_operator/computer_use/bench_scenarios.py`; unit coverage
+  `tests/unit/computer_use/test_bench_v2.py`.
+- Live machine, lop 0.132.35 (2026-12-25 09:49–09:52): an Option+Space session
+  admitted the voice turn and launched Chrome via the computer tool, but
+  exposed three defects still being fixed:
+  1. the live-voice watchdog fired at 1.5 s (reason `turn_timeout`) while the
+     fallback transcription was still running, returned the pill to listening,
+     and the late transcript was then admitted anyway (11 s after speech);
+  2. the first turn's model reply completed at 09:50:01.5 but was only
+     persisted at 09:51:16.6 — a 75 s stall, during which the next utterance's
+     `card.status.steering` ("Updating…") showed on the card;
+  3. that next turn used the `browser` tool (amazon.ca) instead of the
+     `computer` tool, although it came through the Option+Space HUD.
+- Live acceptance is not yet confirmed; the three defects above are tracked as
+  in-flight fixes in separate branches.
