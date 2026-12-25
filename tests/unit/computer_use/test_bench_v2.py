@@ -254,3 +254,32 @@ async def test_cli_compare_passes_on_same_head_and_fails_on_regression(
     assert regressed.exit_code == 2
     names = [row["name"] for row in regressed.comparison["regressions"]]
     assert names == ["pointer_resolves_element"]
+
+
+@pytest.mark.asyncio
+async def test_default_invocation_writes_its_receipt_outside_the_scratch_root(
+    bench_script: ModuleType,
+    isolated_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`python scripts/bench_computer_v2.py --smoke` with no paths still writes a receipt.
+
+    Receipts default to the user's real config root, captured before HOME is
+    redirected into the scratch workdir that the run removes at the end.
+    """
+    home = isolated_env / "real-home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("LOCAL_OPERATOR_CONFIG_DIR", raising=False)
+
+    run = await bench_script.run_bench(smoke=True)
+
+    expected = (home / ".local-operator" / "bench" / "receipts").resolve()
+    assert run.receipts_dir == expected
+    assert run.json_path.parent == expected and run.json_path.exists()
+    assert run.markdown_path.exists()
+    assert json.loads((expected / "latest.json").read_text())["schema"] == RECEIPT_SCHEMA
+    assert run.receipt["totals"]["failed"] == 0
+    assert run.exit_code == 0
+    # The scratch root, not the receipt, is what goes away at the end of the run.
+    assert not run.receipts_dir.is_relative_to(Path(os.environ["LOCAL_OPERATOR_CONFIG_DIR"]))

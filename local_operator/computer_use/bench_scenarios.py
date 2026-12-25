@@ -2,17 +2,17 @@
 
 Scenario *definitions* only.  Each scenario drives the real ``computer`` tool
 (or the real reflex / desktop-voice ingress) through a :class:`ScenarioEnv`
-supplied by a driver and asserts on what came back.  The same definitions run
-under two drivers:
+supplied by a driver and asserts on what came back.  The driver in this tree is
+``scripts/bench_computer_v2.py``: isolated config root, fake ``proto: 1``
+companion, fake reflex/failover model, real voice router over ASGI.  A live
+real-machine driver can implement the same :class:`ScenarioEnv` protocol
+(``CAP_REAL_HOST``) without touching the scenario definitions.
 
-* ``scripts/bench_computer_v2.py`` — deterministic CI driver: isolated config
-  root, fake ``proto: 1`` companion, fake reflex model;
-* the real-machine release-QA driver — a live companion and real models.
-
-A scenario declares the capabilities it needs (``requires_any``).  When the
-driver cannot provide one — a deterministic fixture it has no fake for, or a
+A scenario declares the capabilities it needs (``requires_any``); a driver
+advertises what it can actually host through ``env.capabilities``.  When none of
+the required capabilities is available — no deterministic fixture for it, or a
 product feature that does not exist yet — the scenario is reported ``skipped``
-with the missing capability named.  It is never faked as a pass.
+with the missing capabilities named.  It is never faked as a pass.
 """
 
 from __future__ import annotations
@@ -21,7 +21,16 @@ import json
 import statistics
 import time
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Literal, Mapping, Protocol, Sequence, runtime_checkable
+from typing import (
+    Any,
+    Awaitable,
+    Callable,
+    Literal,
+    Mapping,
+    Protocol,
+    Sequence,
+    runtime_checkable,
+)
 
 #: Stage names recorded per tool/reflex call.  ``hotkey_to_mic`` is only
 #: observable on a real host (the fake driver records it as absent).
@@ -547,9 +556,12 @@ async def _lease_contention(env: ScenarioEnv) -> ScenarioOutcome:
         isinstance(active, Mapping) and active.get("lease_id") == desktop_id,
         f"desktop lease is not the active lease: {active!r}",
     )
+    # Independent observation that session A's app lease is gone at the host
+    # (not just that another lease is active): renewing it is refused.
+    stale = await env.call({"op": "lease_update", "lease_action": "renew", "lease_id": held_a})
     expect(
-        active.get("lease_id") != held_a,
-        "session A's app lease survived the desktop preemption",
+        stale.is_error and stale.code in ("lease_expired", "lease_required"),
+        f"session A's app lease survived the desktop preemption: {stale.summary()}",
     )
     return ScenarioOutcome(notes="two app leases in parallel; the desktop lease preempted them")
 

@@ -18,7 +18,9 @@ Tiers
 
 Receipts
 --------
-``--receipts-dir`` (default: ``<scratch config root>/bench/receipts``) stores
+``--receipts-dir`` (default: ``~/.local-operator/bench/receipts``, the user's
+real config root captured before HOME is redirected into the scratch workdir —
+the scratch root is deleted at the end of the run) stores
 ``receipt-<UTC stamp>.json`` / ``.md`` and refreshes ``latest.json`` / ``.md``.
 ``--baseline FILE --compare`` diffs the new receipt against a stored one and
 exits non-zero when a previously passing scenario no longer passes.
@@ -59,8 +61,8 @@ from local_operator.computer_use.bench_scenarios import (  # noqa: E402
     CAP_HUNG_APP,
     CAP_MISSING_PERMISSION,
     CAP_PROVIDER_FAILOVER,
-    CAP_USER_POINTER,
     CAP_SHEET_WINDOW,
+    CAP_USER_POINTER,
     CAP_VOICE_INGRESS,
     STAGE_TRANSCRIPT_TO_FIRST_FEEDBACK,
     FailoverOutcome,
@@ -216,7 +218,7 @@ class FakeCompanion:
                 details={"permission": "accessibility", "state": "denied"},
             )
         self._obs_seq += 1
-        obs_id = f"obs-sheet-{self._obs_seq}" if False else f"obs-{self._obs_seq}"
+        obs_id = f"obs-{self._obs_seq}"
         mode = str(params.get("mode") or "ax")
         target = params.get("target") or {"app_id": APP_NOTES}
         app_id = (
@@ -415,7 +417,7 @@ class FakeCompanion:
             req_id,
             {
                 "action_kind": action.get("kind", "unknown"),
-                "observation_id": action.get("observation_id"),
+                "observation_id": action.get("observation_id") or "obs-1",
                 "ok": True,
                 "elapsed_ms": 1.5,
                 "settled": True,
@@ -542,7 +544,9 @@ class FakeCompanion:
             if operation == "acquire":
                 lease = self._acquire_lease(params, session_id, cursor_scope)
                 return self._ok(req_id, {"lease_id": lease["lease_id"], "lease": lease})
-            if operation == "renew":
+            if operation in ("renew", "update"):
+                # ``lease_update`` sends operation="update" + action="renew";
+                # ``lease_renew`` sends operation="renew".  Both need the lease.
                 lease = self.leases.get(str(params.get("lease_id") or lease_id or ""))
                 if lease is None:
                     return self._err(409, req_id, "lease_expired", "lease is no longer active")
@@ -1305,11 +1309,19 @@ def _worker_runner(summary: str, config_root: Path) -> Any:
             {
                 "op": "act",
                 "app_id": target_app,
-                "action": {"kind": "key", "keys": ["cmd", "s"]},
+                "action": {"kind": "key", "keys": ["meta", "s"]},
                 "settle": "none",
             },
         ):
-            await worker_tool.execute("worker-step", params, None, None, ctx)
+            result = await worker_tool.execute("worker-step", params, None, None, ctx)
+            if getattr(result, "is_error", False):
+                details = result.details if isinstance(result.details, Mapping) else {}
+                text = " ".join(str(getattr(item, "text", item)) for item in (result.content or []))
+                # A failed worker step must fail the worker, not report completed.
+                raise RuntimeError(
+                    f"worker step op={params.get('op')} failed "
+                    f"(code={details.get('code')}): {text[:200]}"
+                )
         return summary
 
     return _run
@@ -1342,6 +1354,12 @@ def _prepare_roots(workdir: Path | None, receipts_dir: Path | None) -> _Roots:
     # Resolve the temp root: on macOS mkdtemp returns a /var/folders/... path
     # that walks through the /var symlink, and Guard's fail-closed seal check
     # (O_NOFOLLOW root walk) then treats the bench session as sealed.
+    # Default receipts live in the user's REAL config root, captured before HOME
+    # is redirected: the scratch workdir is removed at the end of the run, so a
+    # receipt written under it would be deleted before it is written.
+    real_config_root = Path(
+        os.environ.get("LOCAL_OPERATOR_CONFIG_DIR") or (Path.home() / ".local-operator")
+    )
     root = (
         Path(workdir).resolve()
         if workdir
@@ -1351,9 +1369,17 @@ def _prepare_roots(workdir: Path | None, receipts_dir: Path | None) -> _Roots:
     config_root.mkdir(parents=True, exist_ok=True)
     os.environ["HOME"] = str(root)
     os.environ["LOCAL_OPERATOR_CONFIG_DIR"] = str(config_root)
-    receipts = Path(receipts_dir).resolve() if receipts_dir else config_root / "bench" / "receipts"
+    receipts = (
+        Path(receipts_dir).resolve()
+        if receipts_dir
+        else real_config_root.resolve() / "bench" / "receipts"
+    )
     receipts.mkdir(parents=True, exist_ok=True)
     return _Roots(workdir=root, config_root=config_root, receipts_dir=receipts)
+
+
+def _is_within(path: Path, parent: Path) -> bool:
+    return path == parent or parent in path.parents
 
 
 async def run_bench(
@@ -1396,7 +1422,7 @@ async def run_bench(
             await session_env.aclose()
         await voice.stop()
         companion.stop()
-        if not keep_root and workdir is None:
+        if not keep_root and workdir is None and not _is_within(roots.receipts_dir, roots.workdir):
             shutil.rmtree(roots.workdir, ignore_errors=True)
 
     elapsed_ms = (time.perf_counter() - started) * 1000.0
