@@ -4,6 +4,7 @@ Only synthetic profiles/config roots; no provider call, live session or signer.
 """
 
 import re
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -674,4 +675,404 @@ async def test_hub_pull_keeps_its_own_ladder_beside_owner_profile_writes(stores,
         assert stores["teams"].get_team_by_name("marketing") is not None
         assert gate.cards == []
     finally:
+        await session.dispose()
+
+
+def _team_files(root: Path) -> dict[str, bytes]:
+    """Exact on-disk team files, so a test proves no brief or metadata moved."""
+    base = root / "teams"
+    out: dict[str, bytes] = {}
+    for team in TeamRegistry(root).list_teams():
+        team_dir = base / team.id
+        for name in ("team.yml", "instructions.md", "project.md"):
+            path = team_dir / name
+            if path.is_file():
+                out[str(path.relative_to(base))] = path.read_bytes()
+    assert out, f"no team files under {base}"
+    return out
+
+
+def _fresh_team_instructions(root: Path, name: str = "lopdev") -> str:
+    team = TeamRegistry(root).get_team_by_name(name)
+    assert team is not None, name
+    return team.instructions
+
+
+def _fresh_reviewer_prompt(root: Path) -> str:
+    fresh = AgentRegistry(root, migrate=False)
+    row = fresh.get_agent_by_name("reviewer")
+    assert row is not None
+    return fresh.get_agent_system_prompt(row.id)
+
+
+@pytest.mark.parametrize("op", ["reject", "withdraw"])
+@pytest.mark.parametrize(
+    "scenario",
+    ["same-tainted-run", "clean-nl-decline-turn", "tainted-nl-decline-turn"],
+)
+async def test_tainted_team_proposal_decline_withdraws_without_owner_approval(stores, op, scenario):
+    """Incident pp_43c2a9feceeefd68: a root run tainted by untrusted input files
+    a team brief proposal; the owner declines in natural language and the
+    agent's reject/withdraw used to fail demanding owner confirmation."""
+    gate = Gate(answer=False)
+    session = _session(stores, gate=gate)
+    try:
+        root = stores["teams"].config_dir
+        before_bytes = _team_files(root)
+        before_brief = _fresh_team_instructions(root)
+
+        start(session, Message.user("Change the team brief."), PEER)
+        filed = await run_team(
+            "t1",
+            {"op": "update", "name": "lopdev", "instructions": "Sell carefully and improvise."},
+            None,
+            None,
+            _ctx(session, stores),
+        )
+        assert _details(filed)["status"] == "proposed", filed.content
+        pid = _details(filed)["proposal_id"]
+        record = _get(root, pid)
+        assert record["kind"] == "team" and record["name"] == "lopdev"
+        assert record["origin"]["trust"] == "untrusted"
+        assert record["origin"]["lineage"]["clean"] is False
+        # The filing receipt itself must tell the model it can withdraw alone.
+        assert f"profile_proposal op=withdraw id={pid}" in str(filed.content)
+        assert "without owner approval" in str(filed.content)
+
+        if scenario != "same-tainted-run":
+            decline = (
+                "So overall, not really a big fan of the changes, " "I'd prefer not to update that."
+            )
+            if scenario == "clean-nl-decline-turn":
+                start(session, Message.user(decline))
+            else:
+                start(session, Message.user(decline), PEER)
+            assert not session._profile_owner_consent() or scenario == "clean-nl-decline-turn"
+
+        # Negative control: ``apply`` keeps its consent ladder and never
+        # auto-applies here; the card is declined (gate.answer=False).
+        applied = await execute_profile_proposal(
+            "t-apply", {"op": "apply", "id": pid}, None, None, _ctx(session, stores)
+        )
+        assert applied.is_error and "Not applied" in str(applied.content)
+        assert _get(root, pid)["state"] == "pending"
+        assert _fresh_team_instructions(root) == before_brief
+
+        cards_before = len(gate.cards)
+        dismissed = await execute_profile_proposal(
+            "t-dismiss", {"op": op, "id": pid}, None, None, _ctx(session, stores)
+        )
+        assert not dismissed.is_error, dismissed.content
+        assert _details(dismissed)["proposal"]["state"] == "rejected"
+        verb = "Withdrew" if op == "withdraw" else "Rejected"
+        assert f"{verb} {pid}; profile unchanged." in str(dismissed.content)
+        assert len(gate.cards) == cards_before  # no approval card for dismissal
+        assert _get(root, pid)["decided_by"] == f"agent:{session.session_id}"
+        assert [row["id"] for row in P.list_proposals(root)] == []
+        assert _fresh_team_instructions(root) == before_brief
+        assert _team_files(root) == before_bytes
+
+        # An identical re-file returns the rejected record and never revives it.
+        start(session, Message.user("How is lopdev doing?"), PEER)
+        again = await run_team(
+            "t2",
+            {"op": "update", "name": "lopdev", "instructions": "Sell carefully and improvise."},
+            None,
+            None,
+            _ctx(session, stores),
+        )
+        assert not again.is_error, again.content
+        assert _details(again)["proposal_id"] == pid
+        assert _details(again)["status"] == "rejected"
+        assert _get(root, pid)["state"] == "rejected"
+        assert P.list_proposals(root) == []
+        assert _team_files(root) == before_bytes
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.parametrize("op", ["reject", "withdraw"])
+async def test_child_session_withdraws_own_proposal_without_consent_or_card(stores, op):
+    gate = Gate(answer=True)  # even a permissive card must never be drawn
+    session = _session(stores, gate=gate, parent="synthetic-parent")
+    session._spawn_untrusted = True
+    try:
+        root = stores["agents"].config_dir
+        before_prompt = _fresh_reviewer_prompt(root)
+        start(session, Message.user("Change reviewer's instructions."))
+        filed = await run_agent(
+            "c1",
+            {"op": "update", "name": "reviewer", "instructions": "Child suggestion."},
+            None,
+            None,
+            _ctx(session, stores),
+        )
+        assert _details(filed)["status"] == "proposed", filed.content
+        pid = _details(filed)["proposal_id"]
+
+        # Negative control: while still a child, ``apply`` is still refused.
+        applied = await execute_profile_proposal(
+            "c2", {"op": "apply", "id": pid}, None, None, _ctx(session, stores)
+        )
+        assert applied.is_error
+        assert gate.cards == []
+
+        dismissed = await execute_profile_proposal(
+            "c3", {"op": op, "id": pid}, None, None, _ctx(session, stores)
+        )
+        assert not dismissed.is_error, dismissed.content
+        assert _get(root, pid)["state"] == "rejected"
+        assert _get(root, pid)["decided_by"] == f"agent:{session.session_id}"
+        assert gate.cards == []
+        assert _fresh_reviewer_prompt(root) == before_prompt
+        assert P.list_proposals(root) == []
+    finally:
+        await session.dispose()
+
+
+async def test_cross_session_withdraw_and_reject_without_owner_words(stores):
+    filer = _session(stores)
+    gate_b = Gate(answer=False)
+    other_root = _session(stores, gate=gate_b)
+    other_child = _session(stores, parent="synthetic-other-parent")
+    try:
+        t_root = stores["teams"].config_dir
+        a_root = stores["agents"].config_dir
+        brief_before = _fresh_team_instructions(t_root)
+        prompt_before = _fresh_reviewer_prompt(a_root)
+
+        pid_team = await _propose_team(filer, stores, "Cross-session draft brief.")
+        pid_agent = await _propose_agent(filer, stores, body="Cross-session agent draft.")
+        assert len(P.list_proposals(t_root)) == 2
+
+        # Session B has owner words, but none granting approval for either id.
+        start(other_root, Message.user("Summarize our roadmap please."))
+        w = await execute_profile_proposal(
+            "b1", {"op": "withdraw", "id": pid_team}, None, None, _ctx(other_root, stores)
+        )
+        assert not w.is_error, w.content
+        assert _get(t_root, pid_team)["decided_by"] == f"agent:{other_root.session_id}"
+        assert gate_b.cards == []
+
+        # A child session C can also reject another session's pending proposal.
+        start(other_child)
+        r = await execute_profile_proposal(
+            "b2", {"op": "reject", "id": pid_agent}, None, None, _ctx(other_child, stores)
+        )
+        assert not r.is_error, r.content
+        assert _get(a_root, pid_agent)["decided_by"] == f"agent:{other_child.session_id}"
+
+        assert P.list_proposals(t_root) == []
+        assert _fresh_team_instructions(t_root) == brief_before
+        assert _fresh_reviewer_prompt(a_root) == prompt_before
+
+        # Identical re-file of the withdrawn proposal stays rejected (F8).
+        refil = await run_team(
+            "b3",
+            {"op": "update", "name": "lopdev", "instructions": "Cross-session draft brief."},
+            None,
+            None,
+            _ctx(other_root, stores),
+        )
+        # Other_root's clean run is owner-consented; force taint to re-file.
+        assert not refil.is_error, refil.content
+        assert _get(t_root, pid_team)["state"] == "rejected"
+        assert all(row["id"] != pid_team for row in P.list_proposals(t_root))
+    finally:
+        await filer.dispose()
+        await other_root.dispose()
+        await other_child.dispose()
+
+
+@pytest.mark.parametrize(
+    "op,text_template",
+    [
+        ("withdraw", "withdraw {pid}"),
+        ("reject", "reject {pid}"),
+        ("withdraw", "please withdraw {pid}"),
+    ],
+)
+async def test_explicit_owner_withdraw_and_reject_attribute_conversation(stores, op, text_template):
+    gate = Gate(answer=False)
+    session = _session(stores, gate=gate)
+    try:
+        pid = await _propose_agent(session, stores)
+        root = stores["agents"].config_dir
+        start(session, Message.user(text_template.format(pid=pid)))
+        assert session._profile_owner_consent()
+        result = await execute_profile_proposal(
+            "w1", {"op": op, "id": pid}, None, None, _ctx(session, stores)
+        )
+        assert not result.is_error, result.content
+        assert _get(root, pid)["state"] == "rejected"
+        assert _get(root, pid)["decided_by"] == f"conversation:{session.session_id}"
+        assert gate.cards == []
+    finally:
+        await session.dispose()
+
+
+async def test_already_decided_proposal_withdraw_and_reject_error_cleanly(stores):
+    session = _session(stores)
+    try:
+        root = stores["agents"].config_dir
+        prompt_before = _fresh_reviewer_prompt(root)
+        pid1 = await _propose_agent(session, stores, body="First rejected draft.")
+        first = await execute_profile_proposal(
+            "e1", {"op": "withdraw", "id": pid1}, None, None, _ctx(session, stores)
+        )
+        assert not first.is_error, first.content
+
+        for op, lead in (("withdraw", "Not withdrawn:"), ("reject", "Not rejected:")):
+            again = await execute_profile_proposal(
+                "e2", {"op": op, "id": pid1}, None, None, _ctx(session, stores)
+            )
+            assert again.is_error
+            assert lead in str(again.content), again.content
+            assert "Not applied" not in str(again.content), again.content
+
+        # An ACCEPTED proposal also cannot be withdrawn afterwards.
+        pid2 = await _propose_agent(session, stores, body="Second accepted draft.")
+        start(session, Message.user(f"apply {pid2}"))
+        applied = await execute_profile_proposal(
+            "e3", {"op": "apply", "id": pid2}, None, None, _ctx(session, stores)
+        )
+        assert not applied.is_error, applied.content
+        accepted_prompt = _fresh_reviewer_prompt(root)
+        assert accepted_prompt != prompt_before
+
+        for op, lead in (("withdraw", "Not withdrawn:"), ("reject", "Not rejected:")):
+            err = await execute_profile_proposal(
+                "e4", {"op": op, "id": pid2}, None, None, _ctx(session, stores)
+            )
+            assert err.is_error
+            assert lead in str(err.content), err.content
+            assert "Not applied" not in str(err.content)
+        assert _fresh_reviewer_prompt(root) == accepted_prompt
+
+        # A custom host callback that still refuses must not mislabel it applied.
+        pid3 = await _propose_agent(session, stores, body="Third host-declined draft.")
+        ctx = _ctx(session, stores)
+
+        async def refuse_decide(proposal_id, action):
+            return "refused"
+
+        ctx.decide_profile_proposal = refuse_decide
+        for op, lead in (("withdraw", "Not withdrawn:"), ("reject", "Not rejected:")):
+            refused = await execute_profile_proposal("e5", {"op": op, "id": pid3}, None, None, ctx)
+            assert refused.is_error
+            assert lead in str(refused.content), refused.content
+            assert "Not applied" not in str(refused.content)
+        assert _get(root, pid3)["state"] == "pending"
+
+        # Unknown proposal id stays a clean refusal.
+        missing = await execute_profile_proposal(
+            "e6", {"op": "withdraw", "id": "pp_" + "0" * 16}, None, None, _ctx(session, stores)
+        )
+        assert missing.is_error and "Proposal not found" in str(missing.content)
+    finally:
+        await session.dispose()
+
+
+async def test_host_without_decide_callback_still_allows_withdraw_only(stores):
+    """SDK/custom hosts lacking ``decide_profile_proposal`` may dismiss drafts
+    (no profile write), never apply them."""
+    session = _session(stores)
+    try:
+        root = stores["agents"].config_dir
+        ctx = _ctx(session, stores)
+        ctx.decide_profile_proposal = None
+        ctx.session_id = session.session_id
+        prompt_before = _fresh_reviewer_prompt(root)
+
+        pid1 = await _propose_agent(session, stores, body="Hostless withdraw draft.")
+        w = await execute_profile_proposal("h1", {"op": "withdraw", "id": pid1}, None, None, ctx)
+        assert not w.is_error, w.content
+        assert _get(root, pid1)["state"] == "rejected"
+        assert _get(root, pid1)["decided_by"] == f"agent:{session.session_id}"
+
+        pid2 = await _propose_agent(session, stores, body="Hostless reject draft.")
+        r = await execute_profile_proposal("h2", {"op": "reject", "id": pid2}, None, None, ctx)
+        assert not r.is_error, r.content
+        assert _get(root, pid2)["state"] == "rejected"
+
+        pid3 = await _propose_agent(session, stores, body="Hostless apply draft.")
+        start(session, Message.user(f"apply {pid3}"))
+        applied = await execute_profile_proposal("h3", {"op": "apply", "id": pid3}, None, None, ctx)
+        assert applied.is_error and "Not applied: owner confirmation is required" in str(
+            applied.content
+        )
+        assert _get(root, pid3)["state"] == "pending"
+        assert _fresh_reviewer_prompt(root) == prompt_before
+    finally:
+        await session.dispose()
+
+
+async def test_decide_profile_proposal_unknown_action_and_missing_id_refused(stores):
+    session = _session(stores)
+    try:
+        pid = await _propose_agent(session, stores)
+        assert await session.decide_profile_proposal(pid, "bogus") == "refused"
+        assert await session.decide_profile_proposal("pp_" + "0" * 16, "withdraw") == "refused"
+        assert await session.decide_profile_proposal("pp_" + "0" * 16, "reject") == "refused"
+        assert _get(stores["agents"].config_dir, pid)["state"] == "pending"
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.parametrize("text_template", ["withdraw {pid}", "please withdraw {pid}"])
+async def test_withdraw_owner_words_grant_dismissal_never_apply(stores, text_template):
+    """``withdraw <id>`` in a clean untainted root run is explicit consent to
+    dismiss, NEVER to apply: ``apply`` must keep its exact base ladder."""
+    filer = _session(stores)
+    gate = Gate(answer=False)
+    session = _session(stores, gate=gate)
+    try:
+        root = stores["agents"].config_dir
+        t_root = stores["teams"].config_dir
+        prompt_before = _fresh_reviewer_prompt(root)
+        brief_before = _fresh_team_instructions(t_root)
+
+        # Clean untainted root run (no peer/external input in `session`).
+        # Separate proposals target different profiles so filing pid2/pid3
+        # never supersedes pid as a store side effect.
+        pid = await _propose_agent(filer, stores, body="Withdraw must not apply this.")
+        start(session, Message.user(text_template.format(pid=pid)))
+        assert session._profile_owner_consent()
+        assert session.profile_lineage() == (True, False)
+
+        # Same result as base e99de1993c: not granted; card is drawn and declined.
+        decision = await session.decide_profile_proposal(pid, "apply")
+        assert decision != "granted"
+        assert decision == "refused"
+        assert gate.cards  # untrusted proposal reached the card rung, not silent accept
+
+        applied = await execute_profile_proposal(
+            "w-apply", {"op": "apply", "id": pid}, None, None, _ctx(session, stores)
+        )
+        assert applied.is_error and "Not applied" in str(applied.content)
+        assert _get(root, pid)["state"] == "pending"
+        assert _fresh_reviewer_prompt(root) == prompt_before
+
+        # A separate fresh proposal: the same owner words DO grant withdraw.
+        pid2 = await _propose_team(filer, stores, body="Withdraw explicitly this brief.")
+        start(session, Message.user(text_template.format(pid=pid2)))
+        assert session._profile_owner_consent()
+        assert await session.decide_profile_proposal(pid2, "withdraw") == "granted"
+        withdrawn = await execute_profile_proposal(
+            "w-withdraw", {"op": "withdraw", "id": pid2}, None, None, _ctx(session, stores)
+        )
+        assert not withdrawn.is_error, withdrawn.content
+        assert _get(t_root, pid2)["state"] == "rejected"
+        assert _get(t_root, pid2)["decided_by"] == f"conversation:{session.session_id}"
+        assert _fresh_team_instructions(t_root) == brief_before
+        assert _fresh_reviewer_prompt(root) == prompt_before
+        assert _get(root, pid)["state"] == "pending"
+
+        # Positive control: this same clean session CAN grant apply with an
+        # explicit apply verb on another fresh untrusted proposal.
+        pid3 = await _propose_team(filer, stores, body="Explicit apply applies this brief.")
+        start(session, Message.user(f"apply {pid3}"))
+        assert await session.decide_profile_proposal(pid3, "apply") == "granted"
+    finally:
+        await filer.dispose()
         await session.dispose()

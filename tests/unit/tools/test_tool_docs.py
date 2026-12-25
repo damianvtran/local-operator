@@ -969,7 +969,10 @@ MEASURED_TOKENS: dict[str, int] = {
     # tool for Agents proposals; 116 tokens through this test's printed table.
     # RE-MEASURED (proposal ask summary): 116 -> 131 (+15), the description's
     # "ask with a short summary plus the proposal id" sentence.
-    "profile_proposal": 131,
+    # RE-MEASURED (consent-free withdraw): 131 -> 152 (+21), the description
+    # now states ``reject``/``withdraw`` dismiss a pending proposal without
+    # changing the profile or needing owner approval (and ``withdraw`` enum).
+    "profile_proposal": 152,
     # 345 -> 344 (PR #4566): the ``range`` blurb names the bare ``'start[-]'``
     # form and drops "read". Re-measured via this test's print.
     # 344 -> 369 (Gen 14 PR 1): adds ``ReadParams.visual`` and updates the

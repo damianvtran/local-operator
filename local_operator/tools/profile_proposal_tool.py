@@ -18,7 +18,7 @@ from local_operator.tools.builtin import _error, _text, _validation_error
 
 class ProfileProposalParams(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    op: Literal["list", "show", "apply", "reject"]
+    op: Literal["list", "show", "apply", "reject", "withdraw"]
     id: str | None = None
     name: str | None = None
 
@@ -36,7 +36,7 @@ async def execute_profile_proposal(tool_call_id, args, signal=None, on_update=No
         return _error(tool_call_id, "profile_proposal", "No profile store is attached.")
     root = Path(registry.config_dir)
     # Named in errors raised after the record is read ("Agents → marketer"):
-    # apply/reject carry only an id, so ``params.name`` is usually empty.
+    # apply/reject/withdraw carry only an id, so ``params.name`` is usually empty.
     target_name = params.name or "the profile"
     try:
         if params.op == "list":
@@ -109,24 +109,45 @@ async def execute_profile_proposal(tool_call_id, args, signal=None, on_update=No
                 },
             )
         decide = context.decide_profile_proposal
-        decision = await decide(params.id, params.op) if decide else "refused"
+        dismissing = params.op in {"reject", "withdraw"}
+        # Dismissing a pending draft never writes a profile, so an SDK/custom
+        # host without the Session callback still allows it without consent.
+        # ``apply`` keeps requiring a host decision and refuses when absent.
+        decision = (
+            await decide(params.id, params.op)
+            if decide
+            else ("autonomous" if dismissing else "refused")
+        )
         if decision not in {"granted", "card", "autonomous"}:
+            if dismissing:
+                verb = "withdrawn" if params.op == "withdraw" else "rejected"
+                return _error(
+                    tool_call_id,
+                    "profile_proposal",
+                    f"Not {verb}: the host declined to dismiss this proposal. "
+                    f"The user can still review it in Agents → {proposal['name']}.",
+                )
             return _error(
                 tool_call_id,
                 "profile_proposal",
                 f"Not applied: owner confirmation is required. The user can review it "
                 f"in Agents → {proposal['name']}.",
             )
-        # The audit actor says who decided: ``agent:`` for a clean local agent
-        # applying a trusted proposal itself, ``conversation:`` for the person.
+        # The audit actor says who decided: ``agent:`` when an agent applied a
+        # trusted proposal or withdrew on its own, ``conversation:`` when clean
+        # explicit owner words granted it.
         prefix = "agent" if decision == "autonomous" else "conversation"
-        actor = f"{prefix}:{context.session_id}"
-        if params.op == "reject":
+        sid = context.session_id or "hostless"
+        actor = f"{prefix}:{sid}"
+        if dismissing:
+            # Both ``reject`` and ``withdraw`` use the store's terminal
+            # ``rejected`` state: no new state value and no profile write.
             result = P.reject(root, params.id, actor=actor)
+            verb = "Withdrew" if params.op == "withdraw" else "Rejected"
             return _text(
                 tool_call_id,
                 "profile_proposal",
-                f"Rejected {params.id}; profile unchanged.",
+                f"{verb} {params.id}; profile unchanged.",
                 details={"proposal": P.summary(result)},
             )
         result = P.apply(root, params.id, actor=actor)
@@ -152,10 +173,11 @@ async def execute_profile_proposal(tool_call_id, args, signal=None, on_update=No
             },
         )
     except P.ProposalError as exc:
+        lead = {"withdraw": "Not withdrawn", "reject": "Not rejected"}.get(params.op, "Not applied")
         return _error(
             tool_call_id,
             "profile_proposal",
-            f"Not applied: {str(exc).rstrip('. ')}. Review in Agents → {target_name}.",
+            f"{lead}: {str(exc).rstrip('. ')}. Review in Agents → {target_name}.",
         )
 
 
@@ -167,10 +189,12 @@ def build_profile_proposal_tool(context: ToolContext) -> AgentTool | None:
         name="profile_proposal",
         label="Profile proposals",
         description=(
-            "List/show proposed account agent or team changes in Agents. After the user "
-            "agrees, apply the specific displayed proposal; reject unwanted proposals. "
-            "Ask with a short summary plus the proposal id, never the full text. "
-            "The host verifies consent; child sessions cannot apply."
+            "List/show proposed agent, team or skill changes in Agents. Apply only "
+            "after the user agrees (the host verifies consent; child sessions cannot "
+            "apply). Reject or withdraw dismisses a pending proposal without changing "
+            "the profile and never needs owner approval; withdraw unwanted proposals, "
+            "including your own. Ask with a short summary plus the proposal id, never "
+            "the full text."
         ),
         parameters=ProfileProposalParams.model_json_schema(),
         approval_tier="read",
