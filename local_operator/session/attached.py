@@ -4094,6 +4094,7 @@ class AttachedSession:
         files: list[dict[str, Any]] | None = None,
         delivery: str | None = None,
         inline_ui: bool = False,
+        on_screen: bool = False,
     ) -> tuple[str, bool]:
         """Return the owner's admission receipt, not a fictitious completed turn.
 
@@ -4192,6 +4193,12 @@ class AttachedSession:
             fields["delivery"] = delivery
         if inline_ui is True:
             fields["inline_ui"] = True
+        # ON-SCREEN TURN: only a True rides the frame, so every legacy send
+        # stays byte-identical; an owner runtime whose ``prompt``/``steer``
+        # predates the keyword simply never sees it (the dispatch probes the
+        # handle's signature) and the turn behaves exactly as before.
+        if on_screen is True:
+            fields["on_screen"] = True
         if steer:
             return await client.request_ack_with_duplicate("steer", **fields)
         # Non-blocking admission: when the owner advertises ``auto-steer-v1``,

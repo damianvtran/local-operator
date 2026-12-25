@@ -2488,6 +2488,42 @@ async def _wait_first_of(events: tuple[asyncio.Event | AbortSignal, ...], timeou
             waiter.cancel()
 
 
+#: How often the verifier child watch re-reads the parent's steering queue.
+#: The queue is a plain ``asyncio.Queue`` with no change callback, so the poll
+#: matches the loop's own interrupt poll cadence.
+STEER_SUPERSEDE_POLL_S = 0.25
+
+
+def _parent_has_queued_operator_steer(parent_session: Any) -> bool:
+    """Whether the parent session has an undrained operator steer queued.
+
+    Read defensively: a verifier test double or reduced host without the
+    predicate answers False, which keeps the ordinary settle-or-timeout wait.
+    """
+    probe = getattr(parent_session, "_has_queued_operator_steer", None)
+    if not callable(probe):
+        return False
+    try:
+        return bool(probe())
+    except Exception:  # noqa: BLE001 — an unreadable probe never changes the wait
+        return False
+
+
+async def _watch_parent_steer_supersede(parent_session: Any, superseded: asyncio.Event) -> None:
+    """Set ``superseded`` once the parent session queues an operator steer.
+
+    A cold verifier child is a post-turn gate: its verdict is about an answer
+    the operator has already moved past the moment they steer. The wait owns
+    this watch so the child is cancelled and the parent turn reaches the steer
+    instead of spending its wall budget on an obsolete verdict.
+    """
+    while not superseded.is_set():
+        if _parent_has_queued_operator_steer(parent_session):
+            superseded.set()
+            return
+        await asyncio.sleep(STEER_SUPERSEDE_POLL_S)
+
+
 async def _run_single_verifier_child(
     *,
     parent_session: Any,
@@ -2922,15 +2958,25 @@ async def _run_single_verifier_child(
             await parent_session.jobs.cancel(job_id)
         if settled_ev is not None:
             deadline = started + float(wall_timeout_s)
-            if parent_abort_signal is not None:
-                wait_events: tuple[asyncio.Event | AbortSignal, ...] = (
-                    settled_ev,
-                    overshoot,
-                    parent_abort_signal,
-                )
-            else:
-                wait_events = (settled_ev, overshoot)
-            await _wait_first_of(wait_events, deadline - time.monotonic())
+            superseded = asyncio.Event()
+            steer_watch = asyncio.ensure_future(
+                _watch_parent_steer_supersede(parent_session, superseded)
+            )
+            try:
+                if parent_abort_signal is not None:
+                    wait_events: tuple[asyncio.Event | AbortSignal, ...] = (
+                        settled_ev,
+                        overshoot,
+                        parent_abort_signal,
+                        superseded,
+                    )
+                else:
+                    wait_events = (settled_ev, overshoot, superseded)
+                await _wait_first_of(wait_events, deadline - time.monotonic())
+            finally:
+                steer_watch.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await steer_watch
             if not settled_ev.is_set():
                 parent_aborted_now = (
                     parent_aborted_now
@@ -2939,8 +2985,12 @@ async def _run_single_verifier_child(
                 )
                 if parent_aborted_now:
                     ended_by = "aborted"
+                elif superseded.is_set():
+                    ended_by = "superseded"
+                elif overshoot.is_set():
+                    ended_by = "requests"
                 else:
-                    ended_by = "requests" if overshoot.is_set() else "wall"
+                    ended_by = "wall"
                 await parent_session.jobs.cancel(job_id)
                 with contextlib.suppress(asyncio.TimeoutError):
                     await asyncio.wait_for(settled_ev.wait(), timeout=CANCEL_JOIN_S)
@@ -2954,6 +3004,7 @@ async def _run_single_verifier_child(
                 if holder.get("submitted")
                 else {
                     "wall": "fail_open_timeout",
+                    "superseded": "fail_open_superseded",
                     "refused": "fail_open_refused",
                     "aborted": "fail_open_aborted",
                 }.get(ended_by, "fail_open_no_verdict")

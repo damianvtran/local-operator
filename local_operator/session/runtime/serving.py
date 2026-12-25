@@ -996,6 +996,11 @@ class _PromptCommand:
     # Only the in-memory warm prompt carries this negotiation, not the spool.
     inline_ui: bool = False
     machine_input: bool = False
+    #: ON-SCREEN TURN: the admitting surface was Local Operator Computer's own
+    #: (the Option+Space HUD). Threaded to ``Session.prompt``'s ``on_screen``
+    #: keyword so that turn — and only that turn — carries the on-screen
+    #: directive and withholds the off-screen surfaces.
+    on_screen: bool = False
 
     def __iter__(self):  # type: ignore[no-untyped-def]
         # Tuple compatibility for older diagnostics that inspect the queue.
@@ -5053,6 +5058,7 @@ class ServingSessionHandle(SessionHandle):
         input_surface: str | None = None,
         inline_ui: bool = False,
         machine_input: bool = False,
+        on_screen: bool = False,
     ) -> str:
         """Admit one ordinary prompt; the receipt is its durable append.
 
@@ -5432,6 +5438,7 @@ class ServingSessionHandle(SessionHandle):
                     _file_admission=_file_admission,
                     input_surface=input_surface,
                     inline_ui=inline_ui,
+                    on_screen=on_screen,
                 )
             # A CALLER THAT ASKED NOT TO WAIT IS TOLD NOW, not after the turn
             # ahead of it. Queueing here would park this receipt behind every
@@ -5506,6 +5513,7 @@ class ServingSessionHandle(SessionHandle):
             _file_capture=file_capture,
             input_surface=input_surface,
             inline_ui=inline_ui,
+            on_screen=on_screen,
         )
         position = len(self._prompt_queue) + 1
         legacy_prompt = "message_id" not in inspect.signature(self._session.prompt).parameters
@@ -6713,6 +6721,11 @@ class ServingSessionHandle(SessionHandle):
                         fields["input_mode"] = command.input_mode
                     if "input_path" in parameters:
                         fields["input_path"] = command.input_path
+                    # The on-screen marker, probed like the silent metadata
+                    # above: a session from before the keyword never receives
+                    # it, and False leaves an ordinary turn's call unchanged.
+                    if "on_screen" in parameters and command.on_screen:
+                        fields["on_screen"] = True
                     # The recording, probed like the silent metadata above: a
                     # session from before the audio carriage never receives
                     # the keyword, and the wire-dict decode already happened in
@@ -6833,6 +6846,7 @@ class ServingSessionHandle(SessionHandle):
         input_surface: str | None = None,
         inline_ui: bool = False,
         machine_input: bool = False,
+        on_screen: bool = False,
     ) -> str:
         # ``owner_typed``: see ``prompt`` — False for a remote connection's steer.
         # ``mesh_origin``: see ``prompt`` — the receiver-minted stamp, carried to
@@ -6923,6 +6937,7 @@ class ServingSessionHandle(SessionHandle):
                     _file_admission=_file_admission,
                     input_surface=input_surface,
                     inline_ui=inline_ui,
+                    on_screen=on_screen,
                 )
             )
             receipt, raise_successor = await self._await_steer_admission(admission)
@@ -7020,6 +7035,7 @@ class ServingSessionHandle(SessionHandle):
         input_surface: str | None = None,
         inline_ui: bool = False,
         machine_input: bool = False,
+        on_screen: bool = False,
     ) -> tuple[str, bool]:
         """The admission half of :meth:`steer`, once its blocks are decoded.
 
@@ -7141,6 +7157,11 @@ class ServingSessionHandle(SessionHandle):
             fields["input_mode"] = input_mode
         if "input_path" in parameters:
             fields["input_path"] = input_path
+        # ON-SCREEN TURN, the steer arm: same meaning and same probe as the
+        # prompt fields — added only when the admission is one, so an ordinary
+        # steer's call shape stays exactly as it was.
+        if "on_screen" in parameters and on_screen:
+            fields["on_screen"] = True
         # The recording rides the steer exactly as it rides a prompt, probed
         # the same way: a mid-turn audio send keeps its blocks on the queued
         # row, and a session that predates the keyword gets none rather than a

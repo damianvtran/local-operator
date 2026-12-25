@@ -160,6 +160,128 @@ def test_messages_parser_is_the_deepseek_parser_with_a_label() -> None:
         anthropic_wire.parse_messages_search(payload, 5, "Anthropic")
 
 
+@pytest.mark.asyncio
+async def test_post_responses_merges_extra_headers_without_overriding_auth() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"id": "r1"}, headers={"x-request-id": "req-1"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        payload, request_id = await responses_wire.post_responses(
+            http,
+            url="https://openrouter.ai/api/v1/responses",
+            bearer="real-bearer",
+            body={"model": "openai/gpt-4.1-nano"},
+            label="OpenRouter",
+            extra_headers={
+                "HTTP-Referer": "https://local-operator.com",
+                "X-OpenRouter-Title": "Local Operator",
+                "Authorization": "Bearer clobber-attempt",
+                "Content-Type": "text/plain",
+                "Accept": "text/plain",
+            },
+        )
+
+    assert payload == {"id": "r1"} and request_id == "req-1"
+    headers = seen[0].headers
+    assert headers.get_list("HTTP-Referer") == ["https://local-operator.com"]
+    assert headers.get_list("X-OpenRouter-Title") == ["Local Operator"]
+    assert headers.get_list("Authorization") == ["Bearer real-bearer"]
+    assert headers.get_list("Content-Type") == ["application/json"]
+    assert headers.get_list("Accept") == ["application/json"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "collisions",
+    [
+        {
+            "authorization": "Bearer decoy-lower",
+            "content-type": "text/plain",
+            "accept": "text/plain",
+        },
+        {
+            "AUTHORIZATION": "Bearer decoy-upper",
+            "CONTENT-TYPE": "text/plain",
+            "ACCEPT": "text/plain",
+        },
+        {
+            "Authorization": "Bearer decoy-exact",
+            "authorization": "Bearer decoy-lower",
+            "AUTHORIZATION": "Bearer decoy-upper",
+            "Content-Type": "text/plain",
+            "content-type": "text/csv",
+            "Accept": "text/plain",
+            "accept": "text/csv",
+        },
+    ],
+)
+async def test_post_responses_case_variant_extra_headers_cannot_override_auth(
+    collisions: dict[str, str],
+) -> None:
+    from local_operator.providers.openrouter_attribution import (
+        openrouter_attribution_headers,
+    )
+
+    bearer = "sk-or-real-bearer"
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"id": "r-collision"}, headers={"x-request-id": "req-c"})
+
+    extra_headers = {**collisions, **openrouter_attribution_headers()}
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        payload, request_id = await responses_wire.post_responses(
+            http,
+            url="https://openrouter.ai/api/v1/responses",
+            bearer=bearer,
+            body={"model": "openai/gpt-4.1-nano"},
+            label="OpenRouter",
+            extra_headers=extra_headers,
+        )
+
+    assert payload == {"id": "r-collision"} and request_id == "req-c"
+    assert len(seen) == 1
+    headers = seen[0].headers
+    assert headers.get_list("authorization") == [f"Bearer {bearer}"]
+    assert headers.get_list("content-type") == ["application/json"]
+    assert headers.get_list("accept") == ["application/json"]
+    assert headers.get_list("HTTP-Referer") == ["https://local-operator.com"]
+    assert headers.get_list("X-OpenRouter-Title") == ["Local Operator"]
+    assert headers.get_list("X-Title") == ["Local Operator"]
+    assert headers.get_list("X-OpenRouter-Categories") == ["cli-agent,personal-agent"]
+
+
+@pytest.mark.asyncio
+async def test_post_responses_default_sends_no_attribution_headers() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"id": "r2"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        await responses_wire.post_responses(
+            http,
+            url="https://api.openai.com/v1/responses",
+            bearer="openai-bearer",
+            body={"model": "gpt-4.1-nano"},
+            label="OpenAI",
+        )
+
+    headers = seen[0].headers
+    assert headers["Authorization"] == "Bearer " + "openai-bearer"
+    assert headers["Content-Type"] == "application/json"
+    assert headers["Accept"] == "application/json"
+    assert "HTTP-Referer" not in headers
+    assert "X-OpenRouter-Title" not in headers
+    assert "X-Title" not in headers
+    assert "X-OpenRouter-Categories" not in headers
+
+
 def test_messages_tool_result_error_code_is_surfaced() -> None:
     payload = {
         "content": [

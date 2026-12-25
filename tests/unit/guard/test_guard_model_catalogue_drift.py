@@ -317,6 +317,76 @@ def test_radient_auto_router_alias_is_uploaded() -> None:
     assert _uploaded_trace_model("auto") == "auto"
 
 
+def test_openrouter_brand_prefixed_slug_resolves_to_vendor_catalogue_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OpenRouter spells it ``moonshotai/kimi-k3.2-flash``; Kimi ships ``k3.2-flash``."""
+
+    listed = {"moonshotai": frozenset({"k3.2-flash"})}
+    monkeypatch.setattr(ingest, "_listed_model_ids_by_provider", lambda: listed)
+
+    raw = "moonshotai/kimi-k3.2-flash"
+    assert ingest.canonical_observability_model(raw) == "k3.2-flash"
+    assert ingest._enriched_trace({"provider": "openrouter", "model_id": raw}) == {
+        "provider": "openrouter",
+        "model_id": "k3.2-flash",
+    }
+    assert _uploaded_trace_model(raw) == "k3.2-flash"
+    assert _uploaded_decision_model(raw) == "k3.2-flash"
+
+
+def test_openrouter_free_variant_strips_to_publicly_listed_base(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``:free`` is a serving tier of a public OpenRouter model, not a private model id."""
+
+    listed = {
+        "moonshotai": frozenset({"k3.2-flash"}),
+        "openrouter": frozenset({"minimax/minimax-m3.1-flash", "moonshotai/kimi-k3.2-flash"}),
+    }
+    monkeypatch.setattr(ingest, "_listed_model_ids_by_provider", lambda: listed)
+
+    raw = "minimax/minimax-m3.1-flash:free"
+    assert ingest.canonical_observability_model(raw) == "minimax/minimax-m3.1-flash"
+    assert ingest._enriched_trace({"provider": "openrouter", "model_id": raw}) == {
+        "provider": "openrouter",
+        "model_id": "minimax/minimax-m3.1-flash",
+    }
+    assert _uploaded_trace_model(raw) == "minimax/minimax-m3.1-flash"
+    # A gateway namespace that maps a vendor catalogue still prefers that id.
+    assert ingest.canonical_observability_model("moonshotai/kimi-k3.2-flash:free") == "k3.2-flash"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "moonshotai/kimi-not-real",
+        "acme/kimi-k3.2-flash",
+        "moonshotai/kimi-k3.2-flash/extra",
+        "openai/ft:gpt-6.1-sol",
+        "openai/ft:foo",
+        # Unlisted base models must not launder through the `:free` suffix even
+        # when the base id exists in a non-listing table (registry supplement).
+        "openai/gpt-6.1-sol:free",
+        "acme/minimax-m3.1-flash:free",
+        "minimax/moonshotai/kimi-k3.2-flash:free",
+    ],
+)
+def test_public_gateway_variants_keep_privacy_rule(
+    monkeypatch: pytest.MonkeyPatch, raw: str
+) -> None:
+    listed = {
+        "moonshotai": frozenset({"k3.2-flash"}),
+        "openrouter": frozenset({"minimax/minimax-m3.1-flash", "moonshotai/kimi-k3.2-flash"}),
+    }
+    monkeypatch.setattr(ingest, "_listed_model_ids_by_provider", lambda: listed)
+
+    assert ingest.canonical_observability_model(raw) is None
+    assert "model_id" not in ingest._enriched_trace({"model_id": raw})
+    assert _uploaded_trace_model(raw) is None
+    assert _uploaded_decision_model(raw) is None
+
+
 def test_every_product_known_model_is_uploaded_or_explicitly_excluded() -> None:
     missing = {
         model_id: source
