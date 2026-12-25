@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import io
 import json
 import logging
 import socket
@@ -888,9 +889,15 @@ async def test_provider_controller_login_runs_real_openrouter_loopback_flow(
     bind, public bridge `callback_url` port plumbing, CSRF `state` check, and
     loopback release all run for real over 127.0.0.1 sockets.
     """
+    from local_operator.providers import login_catalog
     from local_operator.providers.oauth.openrouter import OpenRouterOAuthFlow
 
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    # Reproduce the CI / service-runner shape on every OS: stdin is NOT a TTY,
+    # `headless_display()` is True (Linux without DISPLAY, or SSH), and the host
+    # supplies no `on_manual_code_input` prompt. Auto mode must still run loopback.
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+    monkeypatch.setattr(login_catalog, "headless_display", lambda: True)
     seen_callbacks: list[str] = []
     controller = ProviderController(
         store,
@@ -925,3 +932,120 @@ async def test_provider_controller_login_runs_real_openrouter_loopback_flow(
     assert rows[0].data["access"] == KEY_A and rows[0].data.get("expires") is None
     assert await store.get_api_key("openrouter") == KEY_A
     controller.close()
+
+
+@pytest.mark.asyncio
+async def test_provider_controller_login_non_tty_webbrowser_loopback_without_prompt(
+    store: AuthStore, env_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Non-TTY desktop/service path with no `open_browser` override: `webbrowser.open`.
+
+    Simulates non-TTY stdin and a headless display probe (`headless_display=True`)
+    with `prompt_for_code=None` and `open_browser=None` on `ProviderController.login`,
+    proving the flow opens the bridge URL with `?port=<bound_port>` via
+    `webbrowser.open` and completes on `http://localhost:<port>/callback`.
+    """
+    from local_operator.providers import login_catalog
+
+    monkeypatch.setenv("SSH_CONNECTION", "127.0.0.1 12345 127.0.0.1 22")
+    monkeypatch.setattr(login_catalog, "headless_display", lambda: True)
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+
+    opened_urls: list[str] = []
+    http_tasks: list[asyncio.Task[Any]] = []
+
+    async def fake_exchange(
+        self: OpenRouterOAuthFlow, code: str, state: str, redirect_uri: str
+    ) -> dict[str, Any]:
+        assert code == "webbrowser-code" and redirect_uri.endswith("/callback")
+        return _oauth_creds(KEY_B, "user_webbrowser_login")
+
+    monkeypatch.setattr(OpenRouterOAuthFlow, "exchange_token", fake_exchange)
+
+    def fake_webbrowser_open(url: str) -> bool:
+        opened_urls.append(url)
+        q = _query(url)
+        cb = urllib.parse.urlsplit(q["callback_url"][0])
+        assert cb.scheme == "https" and cb.path == "/oauth/openrouter"
+        port = int(urllib.parse.parse_qs(cb.query)["port"][0])
+        state_val = urllib.parse.quote(q["state"][0])
+        http_tasks.append(
+            asyncio.get_running_loop().create_task(
+                _tcp_get(port, f"/callback?code=webbrowser-code&state={state_val}")
+            )
+        )
+        return True
+
+    monkeypatch.setattr("webbrowser.open", fake_webbrowser_open)
+
+    controller = ProviderController(
+        store,
+        env_root,
+        login_callbacks=lambda _def: LoginCallbacks(),  # prompt_for_code=None
+    )
+    try:
+        summary = await controller.login("openrouter")  # open_browser=None
+        assert "openrouter" in summary.lower()
+        assert len(opened_urls) == 1
+        bound_port = int(
+            urllib.parse.parse_qs(
+                urllib.parse.urlsplit(_query(opened_urls[0])["callback_url"][0]).query
+            )["port"][0]
+        )
+        if http_tasks:
+            status, _body = await asyncio.wait_for(http_tasks[0], timeout=5.0)
+            assert status == 200
+        _assert_port_rebindable(bound_port)
+        assert await store.get_api_key("openrouter") == KEY_B
+        rows = store.list_credentials("openrouter")
+        assert len(rows) == 1 and rows[0].credential_type == "oauth"
+    finally:
+        controller.close()
+
+
+@pytest.mark.asyncio
+async def test_login_openrouter_auto_headless_without_prompt_uses_loopback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Direct `login_openrouter` auto mode (`manual_input_only=None`) with no prompt:
+
+    `headless_display()` being True must not force paste-only mode when
+    `on_manual_code_input` is None — loopback binds and catches the code instead.
+    """
+    from local_operator.providers import login_catalog
+
+    monkeypatch.setattr(login_catalog, "headless_display", lambda: True)
+    opened_urls: list[str] = []
+    exchange_bodies: list[dict[str, Any]] = []
+
+    def exchange_handler(request: httpx.Request) -> httpx.Response:
+        exchange_bodies.append(json.loads(request.content))
+        return httpx.Response(200, json={"key": KEY_A, "user_id": "user_auto_loop"})
+
+    def fake_browser(url: str) -> None:
+        opened_urls.append(url)
+        cb = urllib.parse.urlsplit(_query(url)["callback_url"][0])
+        port = int(urllib.parse.parse_qs(cb.query)["port"][0])
+        state = _query(url)["state"][0]
+        asyncio.get_running_loop().create_task(
+            _tcp_get(port, f"/callback?code=auto-code&state={urllib.parse.quote(state)}")
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(exchange_handler))
+    async with client:
+        creds = await asyncio.wait_for(
+            login_openrouter(
+                LoginCallbacks(),  # prompt_for_code=None, manual_input_only=None (auto)
+                open_browser=fake_browser,
+                http_client=client,
+            ),
+            timeout=10.0,
+        )
+
+    assert creds["access"] == KEY_A and creds["account_id"] == "user_auto_loop"
+    assert len(opened_urls) == 1 and len(exchange_bodies) == 1
+    assert exchange_bodies[0]["code"] == "auto-code"
+    cb_query = urllib.parse.parse_qs(
+        urllib.parse.urlsplit(_query(opened_urls[0])["callback_url"][0]).query
+    )
+    assert cb_query["port"][0].isdigit() and int(cb_query["port"][0]) > 0

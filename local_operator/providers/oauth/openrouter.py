@@ -309,7 +309,13 @@ async def login_openrouter(
 
     ``manual_input_only=None`` (default) auto-selects screen-code mode when a
     browser opened here cannot reach the person (`headless_display()`: SSH
-    session, or Linux without DISPLAY/WAYLAND); an explicit True/False overrides.
+    session, or Linux without DISPLAY/WAYLAND) AND the host supplied a paste
+    prompt to read the code with. An explicit True/False overrides. When the
+    host has no ``on_manual_code_input`` callable (non-interactive controller,
+    service/CI runner without DISPLAY), auto mode never picks paste-only mode —
+    which could only fail on the missing prompt — and runs loopback instead.
+    Explicit ``manual_input_only=True`` without a prompt still fails fast with
+    the API-key remedy.
 
     Loopback mode detaches `on_manual_code_input` on the flow's callback copy so
     no paste prompt races the HTTP redirect (CLI stdin and TUI transcript stay
@@ -322,10 +328,13 @@ async def login_openrouter(
     from local_operator.providers.login_catalog import headless_display
 
     base_callbacks = callbacks if callbacks is not None else LoginCallbacks()
-    use_manual = headless_display() if manual_input_only is None else bool(manual_input_only)
+    prompt = base_callbacks.on_manual_code_input
+    if manual_input_only is None:
+        use_manual = headless_display() and prompt is not None
+    else:
+        use_manual = bool(manual_input_only)
 
     if use_manual:
-        prompt = base_callbacks.on_manual_code_input
         if prompt is None:
             from local_operator.i18n.keys import providers_openrouter as k
 
