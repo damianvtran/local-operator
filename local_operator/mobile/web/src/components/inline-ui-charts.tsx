@@ -446,30 +446,60 @@ function ScatterChart({ value, tableId, width }: { value: Scatter; tableId: stri
 	};
 	const xs = xTicks.values.map(x);
 	// On-plot names for highlighted points (Pareto frontier, outliers): ink
-	// emphasis + bold, never colour alone. Ported from the desktop renderer:
-	// the anchor flips at the right edge, later callouts stack clear of earlier
-	// ones, and every label stays inside the plot vertically. Plain text only:
-	// an HTML <bdi> inside an SVG <text> paints nothing.
+	// emphasis + bold, never colour alone. Plain text only: an HTML <bdi>
+	// inside an SVG <text> paints nothing.
+	//
+	// Placement (design D1): every candidate baseline is clamped inside the
+	// plot BEFORE it is compared with earlier callouts, so two names at the
+	// top/bottom edge can never clamp onto the same overprinted line. When a
+	// clamp blocks movement the search continues the opposite direction, and
+	// when a side runs out of free rows it flips to the other side of the
+	// point; every box stays inside the plot horizontally too.
 	const plotRight = left + plotW;
-	const placed: { x: number; y: number; w: number }[] = [];
+	const CALLOUT_STEP = 15; // one 12px label row plus a 1px gap
+	const minY = top + 11; // baseline floor: the ascender stays inside the plot
+	const maxY = bottom - 4; // baseline ceiling: the descender stays inside the plot
+	const clampY = (v: number) => Math.max(minY, Math.min(maxY, v));
+	const rows = Math.max(1, Math.ceil((maxY - minY) / CALLOUT_STEP));
+	const placed: { x0: number; x1: number; y: number }[] = [];
 	const callouts: { i: number; text: string; x: number; y: number; anchor: "start" | "end" }[] = [];
 	order.forEach((i) => {
 		const name = pointName(i);
 		if (!name || !pointHighlighted(i)) return;
 		const px = x(data[i][0]);
 		const w = measure(name);
-		const anchor: "start" | "end" = px + 9 + w > plotRight ? "end" : "start";
-		const tx = anchor === "end" ? px - 8 : px + 8;
-		let ty = y(data[i][1]) - 9;
-		for (let attempt = 0; attempt < 8; attempt++) {
-			const overlap = placed.find((p) => Math.abs(p.y - ty) < 14
-				&& tx - (anchor === "end" ? w : 0) < p.x + p.w && tx + (anchor === "end" ? 0 : w) > p.x);
-			if (!overlap) break;
-			ty = overlap.y + 15;
+		// Right of the point unless the name would leave the plot (the
+		// desktop's right-edge flip); the other side is the fallback when the
+		// preferred side has no free row.
+		const sides: ("start" | "end")[] = px + 9 + w > plotRight ? ["end", "start"] : ["start", "end"];
+		const boxOf = (anchor: "start" | "end") => {
+			const raw = anchor === "end" ? px - 8 - w : px + 8;
+			// Clamp the box inside [left, plotRight] so no name leaves the SVG.
+			const x0 = Math.max(left, Math.min(raw, Math.max(left, plotRight - w)));
+			return { x0, x1: x0 + w, tx: anchor === "end" ? x0 + w : x0 };
+		};
+		// Candidate baselines: the clamped anchor row first, then rows below
+		// and above it, each clamped BEFORE the collision test. Walking both
+		// directions means an edge clamp never traps a label on an occupied
+		// row (no room below → try above, and the reverse).
+		const y0 = clampY(y(data[i][1]) - 9);
+		const candidates: number[] = [y0];
+		for (let k = 1; k <= rows; k++) {
+			for (const c of [clampY(y0 + k * CALLOUT_STEP), clampY(y0 - k * CALLOUT_STEP)]) {
+				if (!candidates.includes(c)) candidates.push(c);
+			}
 		}
-		ty = Math.max(top + 11, Math.min(bottom - 4, ty));
-		placed.push({ x: anchor === "end" ? tx - w : tx, y: ty, w });
-		callouts.push({ i, text: name, x: tx, y: ty, anchor });
+		let spot: { anchor: "start" | "end"; x0: number; x1: number; tx: number; y: number } | null = null;
+		for (const anchor of sides) {
+			const box = boxOf(anchor);
+			const y = candidates.find((cy) => !placed.some((p) => Math.abs(p.y - cy) < 14 && box.x0 < p.x1 && box.x1 > p.x0));
+			if (y !== undefined) { spot = { anchor, ...box, y }; break; }
+		}
+		// Every highlighted point fits (≤ 8 labels, ≥ 11 rows per side at the
+		// 180px phone plot); this fallback only keeps the name inside the plot.
+		const chosen = spot ?? { anchor: sides[0], ...boxOf(sides[0]), y: y0 };
+		placed.push({ x0: chosen.x0, x1: chosen.x1, y: chosen.y });
+		callouts.push({ i, text: name, x: chosen.tx, y: chosen.y, anchor: chosen.anchor });
 	});
 	return (
 		<div ref={probe} className="text-meta">

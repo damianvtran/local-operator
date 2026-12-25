@@ -204,7 +204,7 @@ export function ChartBlock({ title, table, children }: {
 			<div id={titleId} className="text-start text-body-sm font-medium wrap-anywhere"><bdi>{title}</bdi></div>
 			<div ref={ref} className="mt-1 min-w-0">{width > 0 && children({ width, titleId, tableId })}</div>
 			<button type="button" aria-expanded={open} aria-controls={tableId} onClick={() => setOpen(!open)}
-				className="mt-3 inline-flex items-center gap-1 rounded-sm text-meta text-ink-muted">
+				className="mt-3 inline-flex min-h-11 items-center gap-1 rounded-sm text-meta text-ink-muted focus-visible:outline-accent">
 				{messageRuntime.t("relay.chart.data_toggle")}
 				<svg aria-hidden="true" viewBox="0 0 12 12" className={`size-3 transition-transform duration-120 motion-reduce:transition-none ${open ? "rotate-180" : ""}`}>
 					<path d="M3 4.5 6 7.5 9 4.5" className="fill-none stroke-current" strokeWidth={1.5} strokeLinecap="round" strokeLinejoin="round" />

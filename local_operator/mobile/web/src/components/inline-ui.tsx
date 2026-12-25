@@ -71,7 +71,6 @@ function Preview({ title, columns, rows, highlight }: {
 		return out.map(({ row }) => row);
 	}, [rows, query, sort, numeric]);
 	const searching = query.trim().length > 0;
-	const hasActiveFilters = searching || sort !== null;
 	const closeSearch = () => {
 		setSearchOpen(false);
 		setQuery("");
@@ -105,10 +104,13 @@ function Preview({ title, columns, rows, highlight }: {
 					<bdi>{title}</bdi>
 				</span>
 				<span className="ms-auto flex shrink-0 items-center">
-					{hasActiveFilters && (
+					{/* "Clear search" appears only while a query is active and
+					    clears only the query (design D3): the sort owns its own
+					    reset through the header's three-state cycle. */}
+					{searching && (
 						<button
 							type="button"
-							onClick={() => { setQuery(""); setSort(null); }}
+							onClick={() => setQuery("")}
 							className="min-h-11 shrink-0 rounded-sm px-1.5 text-ink-muted text-meta hover:text-ink focus-visible:outline-accent"
 						>
 							{messageRuntime.t("relay.chrome.list.clear_search")}

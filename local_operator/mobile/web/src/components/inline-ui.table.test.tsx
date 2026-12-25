@@ -2,13 +2,15 @@
 /**
  * Mobile inline table and inline-visual emphasis (design review D1–D9, m4):
  * the borderless search row under the title, the three-state sort whose third
- * click restores the authored order, clear-all-filters, the empty-state row,
- * the desktop's exact GFM copy payload, the accent wash on a highlighted row,
- * on-plot scatter callout names, and a highlighted heatmap column label.
+ * click restores the authored order, the search-only clear action, the
+ * empty-state row, the desktop's exact GFM copy payload, the accent wash on a
+ * highlighted row, on-plot scatter callout names, and a highlighted heatmap
+ * column label.
  */
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { InlineUi } from "../inline-ui-parts";
+import { estimateWidth } from "../lib/chart-geometry";
 import { AssistantContent } from "./inline-ui";
 
 afterEach(cleanup);
@@ -86,22 +88,27 @@ describe("mobile inline table controls", () => {
 		expect(cellTexts(container).map((row) => row[1])).toEqual(["88.4", "91", "86"]);
 	});
 
-	it("clears both the query and the sort with the clear action", () => {
+	it("shows Clear search only while searching, and clears only the query", () => {
 		const { container } = show(table);
 		const clear = () => screen.queryByRole("button", { name: "Clear search" });
 		expect(clear()).toBeNull();
+		// A sort is not a search: sort-only state never shows the Clear search label.
+		fireEvent.click(screen.getByRole("button", { name: "Score" }));
+		expect(clear()).toBeNull();
+		expect(screen.getByRole("button", { name: "Score" }).closest("th")!.getAttribute("aria-sort")).toBe("ascending");
+
 		openSearch();
 		const input = screen.getByRole("searchbox", { name: "Search" });
 		fireEvent.change(input, { target: { value: "ok" } });
-		fireEvent.click(screen.getByRole("button", { name: "Score" }));
 		expect(clear()).toBeTruthy();
+		expect(cellTexts(container)).toHaveLength(2);
 
 		fireEvent.click(clear()!);
 		expect((screen.getByRole("searchbox", { name: "Search" }) as HTMLInputElement).value).toBe("");
-		expect(screen.getByRole("button", { name: "Score" }).closest("th")!.getAttribute("aria-sort")).toBe("none");
 		expect(clear()).toBeNull();
-		expect(cellTexts(container)).toHaveLength(3);
-		expect(cellTexts(container)[0]).toEqual(["Kimi K3.2 Flash", "88.4", "a|b"]);
+		// The sort stays: the sorted column header owns its own reset (third click).
+		expect(screen.getByRole("button", { name: "Score" }).closest("th")!.getAttribute("aria-sort")).toBe("ascending");
+		expect(cellTexts(container).map((row) => row[1])).toEqual(["86", "88.4", "91"]);
 	});
 
 	it("copies the visible rows as the desktop GFM table", async () => {
@@ -208,6 +215,55 @@ describe("mobile inline visual emphasis", () => {
 		expect(b.textContent).toBe("Alpha Two");
 		const ys = [a, b].map((node) => Number(node.getAttribute("y")));
 		expect(Math.abs(ys[1] - ys[0])).toBeGreaterThanOrEqual(14);
+	});
+
+	it("D1: callouts at the min/max y edges clamp apart and stay inside the plot", () => {
+		const scatter: InlineUi = {
+			type: "scatter",
+			title: "Edges",
+			xLabel: "Cost",
+			yLabel: "Score",
+			data: [[1, 0], [1.02, 0], [1, 100], [1.02, 100], [10, 50]],
+			labels: ["GPT-6.2 Sol preview", "GPT-6.2 Sol", "Kimi K3.2 Flash v2", "Kimi K3.2 Flash", "Other point"],
+			highlight: [[1, 0], [1.02, 0], [1, 100], [1.02, 100]],
+		};
+		const { container } = show(scatter);
+		const plot = container.querySelector('[data-inline-plot="scatter"]')!;
+		const callouts = [...plot.querySelectorAll("[data-scatter-callout]")];
+		expect(callouts).toHaveLength(4);
+		const width = Number(plot.getAttribute("width"));
+		const height = Number(plot.getAttribute("height"));
+		const top = 12; // MARGIN.top
+		const bottom = height - 24; // MARGIN.bottom
+		// Y-axis tick labels sit 8px left of the plot gutter.
+		const tick = plot.querySelector('text[text-anchor="end"][dominant-baseline="central"]')!;
+		const plotLeft = Number(tick.getAttribute("x")) + 8;
+		const plotRight = width - 12;
+		const boxes = callouts.map((node) => {
+			const x = Number(node.getAttribute("x"));
+			const y = Number(node.getAttribute("y"));
+			const w = estimateWidth(node.textContent ?? "");
+			const left = node.getAttribute("text-anchor") === "end" ? x - w : x;
+			return { left, right: left + w, top: y - 11, bottom: y + 4, y, text: node.textContent };
+		});
+		for (const box of boxes) {
+			expect(box.left, `${box.text} left`).toBeGreaterThanOrEqual(plotLeft - 0.5);
+			expect(box.right, `${box.text} right`).toBeLessThanOrEqual(plotRight + 0.5);
+			expect(box.top, `${box.text} top`).toBeGreaterThanOrEqual(top - 0.5);
+			expect(box.bottom, `${box.text} bottom`).toBeLessThanOrEqual(bottom + 0.5);
+		}
+		for (let a = 0; a < boxes.length; a++) {
+			for (let b = a + 1; b < boxes.length; b++) {
+				const vertical = boxes[a].top < boxes[b].bottom - 0.5 && boxes[b].top < boxes[a].bottom - 0.5;
+				const horizontal = boxes[a].left < boxes[b].right - 0.5 && boxes[b].left < boxes[a].right - 0.5;
+				expect(vertical && horizontal, `${boxes[a].text} overprints ${boxes[b].text}`).toBe(false);
+			}
+		}
+		// The top pair and the bottom pair each get distinct clamped rows.
+		const topYs = boxes.filter((box) => box.text?.startsWith("Kimi")).map((box) => box.y);
+		const bottomYs = boxes.filter((box) => box.text?.startsWith("GPT")).map((box) => box.y);
+		expect(Math.abs(topYs[0] - topYs[1])).toBeGreaterThanOrEqual(14);
+		expect(Math.abs(bottomYs[0] - bottomYs[1])).toBeGreaterThanOrEqual(14);
 	});
 
 	it("names highlighted heatmap columns in ink and in the chart description", () => {
