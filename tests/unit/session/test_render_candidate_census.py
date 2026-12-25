@@ -10,7 +10,9 @@ from __future__ import annotations
 from typing import Any
 
 from local_operator.harness.types import (
+    AttachmentContent,
     AudioContent,
+    DocumentContent,
     ImageContent,
     Message,
     ModelSpec,
@@ -171,3 +173,16 @@ def test_audio_and_read_candidates_together_run_both_passes(tmp_path, monkeypatc
     assert audio_calls == [{"has_candidate": True}]
     assert len(read_calls) == 1
     assert read_calls[0]["has_candidate"] is True and read_calls[0]["read_only"] is False
+
+
+def test_content_type_literals_are_the_census_keys() -> None:
+    """The block walk classifies by ``Content.type``, so pin the exact literals."""
+    expected = {
+        TextContent: "text",
+        ImageContent: "image",
+        AudioContent: "audio",
+        DocumentContent: "document",
+        AttachmentContent: "attachment",
+    }
+    for cls, kind in expected.items():
+        assert cls.model_fields["type"].default == kind
