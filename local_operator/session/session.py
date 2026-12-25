@@ -353,6 +353,7 @@ from local_operator.session.input_classifiers import (  # noqa: F401 — re-expo
     _PROFILE_BENIGN_INPUTS,
     INPUT_SURFACE_KEY,
     INPUT_SURFACES,
+    ON_SCREEN_TURN_KEY,
     REMOTE_PROMPT_KEY,
     _input_surface_of,
     _is_remote_prompt,
@@ -1815,6 +1816,17 @@ def _stamp_input_surface(message: Any, surface: str) -> None:
     message.provider_payload = payload
 
 
+def _stamp_on_screen_turn(message: Any) -> None:
+    """Mark a user row as an ON-SCREEN turn (admitting surface is Computer's own).
+
+    Merged into whatever payload the row already carries, never overwriting it,
+    like ``_stamp_input_surface`` beside it. See ``ON_SCREEN_TURN_KEY``.
+    """
+    payload = dict(getattr(message, "provider_payload", None) or {})
+    payload[ON_SCREEN_TURN_KEY] = True
+    message.provider_payload = payload
+
+
 def stamp_tui_composer_steer(message: Message) -> None:
     """Only the actual local composer can give Message-shaped steering this default."""
     _stamp_input_surface(message, "tui")
@@ -2418,6 +2430,41 @@ _PARKED_WAKE_FOLD_NOTE = (
     "folded into your current answer instead of opening its own turn below the "
     "operator's messages. Answer the operator first; mention this wake only if "
     "it has news for them; otherwise add nothing.)"
+)
+
+#: The request-local directive an ON-SCREEN turn carries
+#: (``Session._with_on_screen_note``; the turn was admitted from Local Operator
+#: Computer's own surface — the Option+Space HUD). The operator is watching this
+#: screen, so the job is done HERE with ``computer`` (observe, then act).
+#: Model-facing prompt machinery, so English by design like the spoken-summary
+#: note (AGENTS.md: model-facing prompts are exempt from the keyed-copy rule).
+#: Never stored: it is appended to the request-local copy of the history before
+#: each provider call and is flagged ``_ephemeral``, like every per-turn note.
+ON_SCREEN_NOTE = (
+    "(This request came in through Local Operator Computer, the Option+Space HUD: "
+    "the operator asked by voice and is watching this screen. Carry the whole "
+    "request out ON SCREEN with the `computer` tool — observe first (`status`, "
+    "`apps`, `observe`), then act (`act`, `batch`), and check the result on "
+    "screen before you reply. Do not hand a GUI or web step to another surface "
+    "or tool: the browser tool is not offered on this turn. If something cannot "
+    "be done on screen, say so rather than reaching for another way.)"
+)
+
+#: Tools that carry a request out on a surface OTHER than this machine's screen,
+#: withheld for an on-screen turn (``Session._withheld_tools_now``): the owned
+#: ``browser`` drives its own tabs and profile, not what the operator is looking
+#: at, so a computer-surface request must not be routed there. Withheld for that
+#: TURN only — armed on the admitted message, never a change to the session's
+#: inventory — so every ordinary turn keeps its full tool surface.
+ON_SCREEN_WITHHELD_TOOLS: frozenset[str] = frozenset({"browser"})
+
+#: The refusal a withheld tool answers with on an on-screen turn (the loop's
+#: ``tool_gate``, ``Session._active_scoped_tool_gate``): typed, so a model that
+#: calls the tool by name anyway is told what the turn uses instead.
+ON_SCREEN_TOOL_REFUSAL = (
+    "{tool} is not available on this turn: the request came in through Local "
+    "Operator Computer (Option+Space) and is carried out ON SCREEN with the "
+    "`computer` tool (observe, then act)."
 )
 
 
@@ -7982,6 +8029,14 @@ class Session:
         #: ``voice.summary_always`` setting asks for. Read by ``_with_voice_note``
         #: beside the id, and cleared with it.
         self._voice_note_kind: str | None = None
+        #: Id of the user message whose turn is an ON-SCREEN turn (admitted from
+        #: Local Operator Computer's own surface — see ``ON_SCREEN_TURN_KEY``).
+        #: Armed on the admitted message, so it rides that turn only:
+        #: ``_with_on_screen_note`` appends the request-local directive while the
+        #: newest real user row is this id and ``_withheld_tools_now`` holds the
+        #: off-screen tools for the same window. In memory only, like
+        #: ``_voice_note_for``: a resumed session has none.
+        self._on_screen_turn_for: str | None = None
         #: Team Bridge card excerpt decisions, frozen at each card's first render
         #: (``card_projection.attach_history_excerpts``): keeps
         #: already-cached card bytes stable. Cleared whenever standing fails and
@@ -11532,8 +11587,16 @@ class Session:
                 self._include_resources_catalog or any(tool.name == "ask" for tool in self._tools)
             )
         )
+        # The block describes the array the provider is SENT, so the on-screen
+        # turn's withheld names drop out of it for that turn too (they are
+        # dropped from the array by ``_publishable``); empty on every ordinary
+        # turn, so the block is byte-identical there.
+        withheld = self._withheld_tools_now()
+        advertised = (
+            [tool for tool in self._tools if tool.name not in withheld] if withheld else self._tools
+        )
         rendered = render_tool_inventory_block(
-            self._tools,
+            advertised,
             # The SAME host probes the frozen head block was built with, when the
             # provider can supply them. This render is the block's other arm —
             # the note below the tool list — and it has the same two absence
@@ -16049,8 +16112,17 @@ class Session:
         _file_capture: Any = ...,
         input_surface: str | None = None,
         inline_ui: bool | None = None,
+        on_screen: bool = False,
     ) -> None:
         """Run one user turn to completion (awaitable) or raise.
+
+        ``on_screen`` marks this turn as an ON-SCREEN turn: the admitting surface
+        was Local Operator Computer's own (the Option+Space HUD, whose voice
+        admission stamps it). The row carries ``ON_SCREEN_TURN_KEY`` in its
+        ``provider_payload``, and the turn — and only this turn — gets the
+        request-local directive note (``ON_SCREEN_NOTE``) and withholds the
+        off-screen surfaces (``ON_SCREEN_WITHHELD_TOOLS``). Defaults ``False``,
+        so every ordinary prompt is untouched.
 
         ``mesh_origin`` is the receiving runtime's stamp for a REMOTE prompt
         (``network/origin.py``), stored on the row's ``provider_payload`` beside
@@ -16234,6 +16306,7 @@ class Session:
             # so it must not park a wake either.
             self._operator_turn_open = not harness_injected
         voice_note_armed = False
+        on_screen_armed = False
         try:
             # A USER TURN IS A REPLY (R34): retire every pending patience row
             # before anything else in this turn. Over-cancel is deliberate —
@@ -16426,6 +16499,17 @@ class Session:
                     **(user.provider_payload or {}),
                     RENDERED_INJECTION_KEY: True,
                 }
+            # ON-SCREEN TURN (Local Operator Computer's own surface): the row is
+            # stamped and THIS message id arms the turn — the request-local
+            # directive note (``_with_on_screen_note``) and the withheld
+            # off-screen tools (``_withheld_tools_now``) both key on the newest
+            # real user row being this id, so the next prompt (which re-arms or
+            # clears the id here) is an ordinary turn again. A harness-minted row
+            # is not a surface's request, so it never arms one.
+            on_screen_armed = bool(on_screen and not harness_injected)
+            if on_screen_armed:
+                _stamp_on_screen_turn(user)
+            self._on_screen_turn_for = user.id if on_screen_armed else None
             self._admit_owner_turn_input(
                 user, input_surface=input_surface if mesh_origin is None else None
             )
@@ -16487,6 +16571,10 @@ class Session:
             if voice_note_armed:
                 self._voice_note_for = None
                 self._voice_note_kind = None
+            # Same lifetime for the on-screen turn's directive and withheld
+            # tools: they ride the admitted message's turn only.
+            if on_screen_armed:
+                self._on_screen_turn_for = None
             # A body this person's turn left pending is served by its own turn.
             self._rearm_pending_body_followup()
             # The operator turn is CLOSED: wake-defer now measures the quiet
@@ -16543,8 +16631,15 @@ class Session:
         _file_capture: Any = ...,
         input_surface: str | None = None,
         inline_ui: bool | None = None,
+        on_screen: bool = False,
     ) -> None:
         """Inject an identified steering message into the running turn.
+
+        ``on_screen`` has ``prompt``'s meaning: a steer the admitting surface
+        marked as an on-screen turn (Local Operator Computer's own) stamps the
+        row and arms the directive for the newest real user row from the moment
+        the steer lands. A steer that is NOT one leaves any arm alone: the
+        newest-row id check in ``_with_on_screen_note`` already displaces it.
 
         ``mesh_origin`` has ``prompt``'s meaning: the receiver-minted stamp,
         merged onto the queued row's ``provider_payload``.
@@ -16657,6 +16752,12 @@ class Session:
                 **(message.provider_payload or {}),
                 RENDERED_INJECTION_KEY: True,
             }
+        # ON-SCREEN TURN, the steer arm: same stamp and same per-message arm as
+        # ``prompt`` — the directive and the withheld tools follow the newest
+        # real user row, so arming on this message makes them ride from here.
+        if on_screen and not harness_injected:
+            _stamp_on_screen_turn(message)
+            self._on_screen_turn_for = message.id
         self._steering_queue.put_nowait(message)
         self._admit_owner_turn_input(
             message, input_surface=input_surface if mesh_origin is None else None
@@ -22527,9 +22628,13 @@ class Session:
         # A warm SDK owner can preview a proposed activation through this
         # same selector without first mutating the live activation set.
         deferred = self._deferred_now(activated=activated)
-        if not deferred:
+        # And the on-screen turn's withholding rides the same one filter, so
+        # the array, the side channels and the breakdown agree (see
+        # ``_withheld_tools_now``): empty on every ordinary turn.
+        withheld = self._withheld_tools_now()
+        if not deferred and not withheld:
             return list(tools)
-        return [tool for tool in tools if tool.name not in deferred]
+        return [tool for tool in tools if tool.name not in deferred and tool.name not in withheld]
 
     def deferred_tool_names(self) -> frozenset[str]:
         """The inventory's DEFERRABLE tools for this session (activated or not).
@@ -23753,6 +23858,13 @@ class Session:
         owed = self._owed_reply_tool_refusal(tool_name, arguments)
         if owed is not None:
             return owed
+        # ON-SCREEN TURN: a tool withheld for this turn (``_withheld_tools_now``
+        # — the off-screen surfaces) answers with a typed refusal instead of
+        # running, even when a model calls it by name out of habit: the request
+        # came in from Local Operator Computer's own surface and is carried out
+        # on screen with ``computer``. Empty on every ordinary turn.
+        if tool_name and tool_name in self._withheld_tools_now():
+            return ON_SCREEN_TOOL_REFUSAL.format(tool=tool_name)
         stream_budgets = getattr(self._stream_fn, "_scoped_request_budgets", ()) or ()
         seen: set[int] = set()
         for budget in (*stream_budgets, *self._scoped_request_budgets):
@@ -32515,6 +32627,7 @@ class Session:
             if frame is not None:
                 shaped = frame.transform(shaped)
             shaped = self._with_voice_note(self._with_gcloud_setup_hint(shaped))
+            shaped = self._with_on_screen_note(shaped)
             if surface_fn is not None:
                 shaped = surface_fn(shaped)
             return shaped
@@ -32542,6 +32655,25 @@ class Session:
         hint._ephemeral = True  # Do not put the provider cache breakpoint on the hint.
         return [*messages, hint]
 
+    @staticmethod
+    def _newest_real_user_message(messages: Sequence[Any]) -> Any | None:
+        """The newest real user row in ``messages``, or ``None``.
+
+        THE one reading both per-turn notes share (``_with_voice_note`` and
+        ``_with_on_screen_note``): a message that is a ``Message``, role
+        ``user``, and not ``_ephemeral`` — an earlier transform's request-local
+        note is not new input. A newer real row displaces a note's arm; a wake,
+        monitor or harness-injected row is a real row too, so it ends the arm.
+        """
+        return next(
+            (
+                m
+                for m in reversed(messages)
+                if isinstance(m, Message) and m.role == "user" and not m._ephemeral
+            ),
+            None,
+        )
+
     def _with_voice_note(self, messages: list[Any]) -> list[Any]:
         """``messages`` plus the spoken-summary note, when the newest user turn earns it.
 
@@ -32557,14 +32689,7 @@ class Session:
         armed = self._voice_note_for
         if armed is None:
             return messages
-        newest = next(
-            (
-                m
-                for m in reversed(messages)
-                if isinstance(m, Message) and m.role == "user" and not m._ephemeral
-            ),
-            None,
-        )
+        newest = self._newest_real_user_message(messages)
         if newest is None or newest.id != armed:
             return messages
         from local_operator.voice.summary_note import (
@@ -32578,6 +32703,49 @@ class Session:
         note = Message.user(text)
         note._ephemeral = True
         return [*messages, note]
+
+    def _with_on_screen_note(self, messages: list[Any]) -> list[Any]:
+        """``messages`` plus the on-screen directive, when the newest user turn rides one.
+
+        Same mechanism and same lifetime as :meth:`_with_voice_note`: a turn
+        admitted from Local Operator Computer's own surface (``ON_SCREEN_NOTE``)
+        is appended to the request-local copy of the history before every
+        provider call, flagged ``_ephemeral`` (it stays the LAST message, after
+        the cached prefix), and is never stored — the user row keeps exactly the
+        operator's words. Armed per MESSAGE id (``_on_screen_turn_for``), so a
+        newer real row displaces it and the next ordinary turn gets nothing.
+        """
+        armed = self._on_screen_turn_for
+        if armed is None:
+            return messages
+        newest = self._newest_real_user_message(messages)
+        if newest is None or newest.id != armed:
+            return messages
+        note = Message.user(ON_SCREEN_NOTE)
+        note._ephemeral = True
+        return [*messages, note]
+
+    def _withheld_tools_now(self) -> frozenset[str]:
+        """Tool names withheld from the turn running right now.
+
+        Empty for every ordinary turn. While the newest real user row is the
+        armed ON-SCREEN row (``_on_screen_turn_for``), the off-screen surfaces
+        (``ON_SCREEN_WITHHELD_TOOLS``) are withheld: left out of the array the
+        provider is sent (``_publishable``), out of the "## Available tools"
+        inventory block (``_reconcile_tool_inventory``), and refused by name at
+        the loop's ``tool_gate`` (``_active_scoped_tool_gate``) — so the work is
+        neither offered nor routed away from the operator's screen. Keyed on the
+        live row, not on a session switch, so nothing is altered for good.
+        """
+        armed = self._on_screen_turn_for
+        if armed is None:
+            return frozenset()
+        context = getattr(self, "_context", None)
+        messages = getattr(context, "messages", None) or []
+        newest = self._newest_real_user_message(messages)
+        if newest is None or newest.id != armed:
+            return frozenset()
+        return ON_SCREEN_WITHHELD_TOOLS
 
     async def _open_pending_body_turn(
         self,
@@ -40641,6 +40809,26 @@ class Session:
                 return True
         return False
 
+    def _has_queued_operator_steer(self) -> bool:
+        """Whether an operator steer is queued and not yet drained.
+
+        Distinct from :meth:`_has_urgent_steering`: this asks whether a NEWER
+        human instruction is waiting to be taken, not whether a running tool
+        may be cancelled. Courtesy wakes (system-generated, counted in
+        ``_courtesy_wake_count``) are not operator input and keep their normal
+        wait-for-a-boundary behaviour.
+
+        Read by the post-turn completion gates: an answer being verified is no
+        longer the newest input once a steer is queued behind it (operator
+        report 2026-12-25: a voice steer waited 75 s behind cold contract
+        verification), so the gates yield instead of spending the operator's
+        wait on a verdict that the queued steer already superseded.
+        """
+        queue = getattr(self, "_steering_queue", None)
+        if queue is None:
+            return False
+        return queue.qsize() > int(getattr(self, "_courtesy_wake_count", 0) or 0)
+
     async def _drain_asides(self) -> list[Aside]:
         """Materialize durable asides and pending job results for safe injection.
 
@@ -46181,6 +46369,13 @@ class Session:
             warm_nudge = self._handle_active_warm_verify_yield()
             if warm_nudge:
                 return warm_nudge
+        # An operator steer that was queued while the gates above ran (or is
+        # already waiting when they are entered) supersedes everything below:
+        # the turn's next step is the steer, not a verdict on an answer the
+        # operator has moved past. Returning [] here lets the loop reach its
+        # next iteration with the queue still holding the row.
+        if self._has_queued_operator_steer():
+            return []
         # Before todos: an unanswered operator outranks the model's own plan,
         # and a todo nudge answered in prose would otherwise end the turn.
         owed = await self._owed_reply_continuation()
@@ -46198,6 +46393,11 @@ class Session:
         if visual_check:
             return visual_check
         contract_verify = await self._contract_verification_continuation()
+        if self._has_queued_operator_steer():
+            # Step 2.35 can block on a cold verifier child (contract_verifier
+            # watches the same queue and cancels the child); a steer admitted
+            # during it still wins over any repair handoff it produced.
+            return []
         if contract_verify:
             return contract_verify
         if (
@@ -46217,14 +46417,24 @@ class Session:
             if visual_fallback:
                 return visual_fallback
         skipped_check = await self._skipped_verification_continuation()
+        if self._has_queued_operator_steer():
+            return []
         if skipped_check:
             return skipped_check
         confession_fix = await self._self_confession_continuation()
+        if self._has_queued_operator_steer():
+            return []
         if confession_fix:
             return confession_fix
+        if self._has_queued_operator_steer():
+            return []
         warm_verify = await self._warm_adversarial_verify_continuation()
+        if self._has_queued_operator_steer():
+            return []
         if warm_verify:
             return warm_verify
+        if self._has_queued_operator_steer():
+            return []
         return await self._completion_verification_continuation()
 
     # -- compaction ------------------------------------------------------------

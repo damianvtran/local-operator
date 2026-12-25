@@ -304,7 +304,9 @@ def test_a_child_stopped_while_queued_runs_nothing(rig: Started) -> None:
     state.start(env)
     status, _, _ = state.finish()
     assert status == 0 and not state.marker.exists()
-    assert "cancelled" in state.wires[-1]
+    # A trailing cold-verifier QA request is a separate subagent, not the parent's continuation.
+    parent_wires = [w for w in state.wires if "You are an independent QA auditor" not in w]
+    assert parent_wires and "cancelled" in parent_wires[-1]
     assert not heavy_lease.waiting_line(heavy_lease.lease_dir())
 
 
