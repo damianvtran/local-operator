@@ -268,7 +268,10 @@ _SCHEMA_ENUM_CLICK_ALIASES: dict[str, str] = {
 #: Generic trailing placeholder/no-op enum value matcher stripped ONLY from the
 #: tail of an array when at least one valid preceding item exists.
 _SCHEMA_TRAILING_PLACEHOLDER_ENUM_RE = re.compile(
-    r"(?:^|[_-])(?:placeholder\w*|noop|no_op|skip)(?:$|[_-]|\d+)",
+    r"(?:"
+    r"(?:^|[_-])(?:placeholder\w*|noop|no[_-]?op|dummy)(?:$|[_-]|\d+)"
+    r"|(?:^|[_-])skip(?:\d+)?$"
+    r")",
     re.IGNORECASE,
 )
 

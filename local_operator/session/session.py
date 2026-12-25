@@ -31615,6 +31615,17 @@ class Session:
                     git_start_head=self._turn_git_start_head,
                     initial_backups=self._turn_initial_backups,
                 )
+            # Check passive-discovery exclusivity at turn start: if any peer is
+            # already live at t=0, latch False for the entire turn so a peer
+            # that writes and exits before yield cannot leak into discovery.
+            try:
+                turn_start_exclusive = bool(
+                    await asyncio.to_thread(self._allow_passive_workspace_discovery_sync)
+                )
+            except Exception:  # noqa: BLE001 — exclusivity errors fail closed
+                turn_start_exclusive = False
+            if not turn_start_exclusive:
+                self._turn_passive_discovery_allowed = False
         begin_message = getattr(self._stream_fn, "begin_message", None)
         if callable(begin_message):
             begin_message()
@@ -43040,14 +43051,22 @@ class Session:
         if cached is not None and cached[0] == watermark_key:
             return cached[1]
         allow_passive = self._turn_passive_discovery_allowed
-        if allow_passive is None:
+        if allow_passive is False:
+            # Already latched False (peer observed at turn start or an earlier yield).
+            allow_passive = False
+        else:
+            # Never cache True across yields: re-check exclusivity dynamically on
+            # every delta scan so a peer launched mid-turn (e.g. during repair or
+            # approval waits, especially when cwd == $HOME) immediately flips
+            # passive discovery closed and latches False for the rest of the turn.
             try:
-                allow_passive = await asyncio.to_thread(
-                    self._allow_passive_workspace_discovery_sync
+                allow_passive = bool(
+                    await asyncio.to_thread(self._allow_passive_workspace_discovery_sync)
                 )
             except Exception:  # noqa: BLE001 — exclusivity errors fail closed
                 allow_passive = False
-            self._turn_passive_discovery_allowed = bool(allow_passive)
+            if not allow_passive:
+                self._turn_passive_discovery_allowed = False
         try:
             delta = await asyncio.to_thread(
                 ledger.snapshot_workspace_delta,
@@ -44512,9 +44531,11 @@ class Session:
         # requiring either an actual fix or >=1 fresh read-only disproof check.
         # Empirical disproof escape valve (``repair_tool_calls >= 1``) exits
         # cleanly with zero spin.
-        has_unaddressed_hard_defects = (
+        h1_unaddressed = (
             h1_had_fail and bool(h1_defects) and (not script_exists or script_recheck_inconclusive)
-        ) or (h2_had_fail and bool(h2_defects))
+        )
+        h2_unaddressed = h2_had_fail and bool(h2_defects)
+        has_unaddressed_hard_defects = h1_unaddressed or h2_unaddressed
         if (
             has_unaddressed_hard_defects
             and not edited_since_repair_start
@@ -44536,8 +44557,8 @@ class Session:
             self._turn_active_repair_gate_start_ns = time.time_ns()
             self._turn_staged_publish_seen = {}
             nudge_text = build_contract_zero_tool_refusal_nudge(
-                h1_defects if h1_had_fail else (),
-                h2_defects if h2_had_fail else (),
+                h1_defects if h1_unaddressed else (),
+                h2_defects if h2_unaddressed else (),
                 secrets=self._verification_secrets(),
             )
             return [

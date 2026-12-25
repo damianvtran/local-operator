@@ -1430,7 +1430,8 @@ def resolve_workspace_walk_roots(
     walked and cannot cause baseline truncation.
     """
     resolved_cwd = Path(os.path.realpath(str(cwd.expanduser())))
-    resolved_home = Path(os.path.realpath(str((home_dir or Path.home()).expanduser())))
+    home_base = home_dir if home_dir is not None else Path.home()
+    resolved_home = Path(os.path.realpath(str(home_base.expanduser())))
     if resolved_cwd == resolved_home:
         roots: list[Path] = []
         for name in HOME_PASSIVE_DISCOVERY_DIRS:
@@ -3810,9 +3811,10 @@ def _extract_quoted_paths_from_code(
 
 
 _SHELL_STATIC_VAR_ASSIGN_RE = re.compile(
-    r"""(?:^|[\n;&|]|\bexport\s+)[ \t]*"""
+    r"""(?:^|[\n;&|])[ \t]*(?:export[ \t]+)?"""
     r"""([A-Za-z_][A-Za-z0-9_]*)=(?:"([^"\n\r]*)"|'([^'\n\r]*)'|([^\s;&|"'<>]+))"""
 )
+_SHELL_HOME_VAR_RE = re.compile(r"\$\{HOME\}|\$HOME(?![A-Za-z0-9_])")
 _SHELL_VAR_REF_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
 _PROMPT_URL_STRIP_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s\"'<>)\]]+")
 _PROMPT_QUOTED_PATH_RE = re.compile(
@@ -3847,10 +3849,11 @@ def _extract_simple_shell_vars(command: str, *, home_str: str | None = None) -> 
             continue
         if "$(" in raw_val or "`" in raw_val or "\n" in raw_val or "\r" in raw_val:
             continue
-        # Resolve only $HOME / ${HOME} inside double-quoted or unquoted values
-        # (non-recursive single pass) so ``OUT="$HOME/Desktop/out.pdf"`` works.
-        if not is_single_quoted and ("$HOME" in raw_val or "${HOME}" in raw_val):
-            raw_val = raw_val.replace("${HOME}", resolved_home).replace("$HOME", resolved_home)
+        # Resolve only $HOME / ${HOME} on word boundaries inside double-quoted or
+        # unquoted values (non-recursive single pass) so ``OUT="$HOME/Desktop/out.pdf"``
+        # works without corrupting sibling vars like ``$HOME_DIR``.
+        if not is_single_quoted and "$" in raw_val:
+            raw_val = _SHELL_HOME_VAR_RE.sub(lambda _m: resolved_home, raw_val)
         found[var_name] = raw_val
     return found
 
@@ -3889,9 +3892,9 @@ def extract_prompt_mentioned_paths(
     """Extract explicit trackable file paths mentioned in a user request.
 
     Supports absolute paths (``/abs/path.ext``), ``~/...``, ``$HOME/...``,
-    ``${HOME}/...``, relative directory paths (``Desktop/deck.pptx``,
-    ``Documents/budget.xlsx``), and bare trackable filenames, while stripping
-    URLs and skipping sensitive paths or excluded directory segments.
+    ``${HOME}/...``, and relative directory paths containing ``/``
+    (``Desktop/deck.pptx``, ``Documents/budget.xlsx``), while stripping URLs
+    and skipping sensitive paths or excluded directory segments.
     """
     if not request_text or limit <= 0:
         return ()

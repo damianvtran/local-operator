@@ -70,18 +70,53 @@ MAX_CSS_SELECTOR_MATCHES = 40
 MAX_SAME_ORIGIN_GET_URL_CHARS = 512
 #: Maximum characters retained from a read-only ``same_origin_get`` response body.
 MAX_SAME_ORIGIN_GET_BODY_CHARS = 8_000
-#: Denylist of state-mutating URL path segments strictly forbidden in ``same_origin_get``.
-_UNSAFE_GET_PATH_RE = re.compile(
-    r"(?:^|/)(?:logout|signout|sign-out|delete|remove|destroy|cancel|"
-    r"revoke|submit|pay|checkout|confirm|approve|reset|clear|purge|"
-    r"drop|kill|stop|restart|shutdown)(?:$|/|[?#])",
+#: Denylist of state-mutating action tokens strictly forbidden in ``same_origin_get``
+#: path segments and query parameters.
+_MUTATING_GET_TOKENS: frozenset[str] = frozenset(
+    {
+        "logout",
+        "signout",
+        "delete",
+        "remove",
+        "destroy",
+        "cancel",
+        "revoke",
+        "submit",
+        "pay",
+        "checkout",
+        "confirm",
+        "approve",
+        "reset",
+        "clear",
+        "purge",
+        "drop",
+        "kill",
+        "stop",
+        "restart",
+        "shutdown",
+    }
+)
+_MUTATING_GET_METHOD_KEYS: frozenset[str] = frozenset(
+    {"method", "_method", "http_method", "x-http-method-override"}
+)
+_MUTATING_HTTP_METHODS: frozenset[str] = frozenset({"post", "put", "patch", "delete"})
+_UNSAFE_GET_TOKEN_SPLIT_RE = re.compile(r"[/\\._-]+")
+_UNSAFE_GET_COMPOUND_RE = re.compile(
+    r"(?:^|[/\\._-])(?:sign[-_]?out|log[-_]?out)(?:$|[/\\._-])",
     re.IGNORECASE,
 )
+_INLINE_AUTH_TOKEN_KEYS = (
+    r"(?:authorization|auth[_-]?token|access[_-]?token|refresh[_-]?token|"
+    r"id[_-]?token|session[_-]?token|session[_-]?id|"
+    r"(?:x[_-])?csrf[_-]?token|(?:x[_-])?xsrf[_-]?token|authenticity[_-]?token|"
+    r"private[_-]?token|token|(?:x[_-])?api[_-]?key|apikey|client[_-]?secret|"
+    r"set[_-]?cookie|cookie|password|passwd|pwd|secret)"
+)
 _INLINE_AUTH_TOKEN_RE = re.compile(
-    r"(?i)(\b(?:authorization|auth[_-]?token|access[_-]?token|refresh[_-]?token|"
-    r"id[_-]?token|session[_-]?token|token|api[_-]?key|client[_-]?secret|"
-    r"password|passwd|secret)\b"
-    r"""["']?\s*[:=]\s*["']?(?:Bearer\s+)?)([^"'\s,;}\]]+)"""
+    rf"""(?i)(\b{_INLINE_AUTH_TOKEN_KEYS}\b["']?\s*[:=]\s*)"""
+    r"""(?:"(?:Bearer\s+)?((?:\\.|[^"\\\n\r])+)"|"""
+    r"""'(?:Bearer\s+)?((?:\\.|[^'\\\n\r])+)'|"""
+    r"""(?:Bearer\s+)?([^\s,;}\]'"&]+))"""
 )
 _INLINE_BEARER_RE = re.compile(r"(?i)(\bBearer\s+)([A-Za-z0-9._~+/=-]{6,})")
 #: Maximum non-blank tabs snapshotted concurrently in ``target="all"`` mode.
@@ -129,11 +164,20 @@ _SENSITIVE_QUERY_KEYS: frozenset[str] = frozenset(
         "pwd",
         "session",
         "session_id",
+        "session-id",
         "sid",
         "jwt",
         "code",
         "sig",
         "signature",
+        "csrf",
+        "csrf_token",
+        "csrf-token",
+        "xsrf",
+        "xsrf_token",
+        "xsrf-token",
+        "authenticity_token",
+        "cookie",
         "credential",
         "credentials",
     }
@@ -680,11 +724,51 @@ _READ_ONLY_DOM_QUERY_JS_TEMPLATE = r"""
 _READ_ONLY_SAME_ORIGIN_GET_JS_TEMPLATE = r"""
 (async (rawTarget) => {
   const MAX_BODY = 8000;
-  const UNSAFE_PATH_RE =
-    /(?:^|\/)(?:logout|signout|sign-out|delete|remove|destroy|cancel|revoke|submit|pay|checkout|confirm|approve|reset|clear|purge|drop|kill|stop|restart|shutdown)(?:$|\/|[?#])/i;
+  const MUTATING_TOKENS = new Set([
+    "logout", "signout", "delete", "remove", "destroy", "cancel", "revoke",
+    "submit", "pay", "checkout", "confirm", "approve", "reset", "clear",
+    "purge", "drop", "kill", "stop", "restart", "shutdown",
+  ]);
+  const MUTATING_METHOD_KEYS = new Set([
+    "method", "_method", "http_method", "x-http-method-override",
+  ]);
+  const MUTATING_HTTP_METHODS = new Set(["post", "put", "patch", "delete"]);
+  const UNSAFE_COMPOUND_RE = /(?:^|[/\\._-])(?:sign[-_]?out|log[-_]?out)(?:$|[/\\._-])/i;
+  const CTRL_RE = /[\x00-\x1f\x7f]/;
+  const iterDecode = (val) => {
+    let cur = String(val || "");
+    for (let i = 0; i < 3; i += 1) {
+      try {
+        const nxt = decodeURIComponent(cur);
+        if (nxt === cur) break;
+        cur = nxt;
+      } catch (_e) {
+        break;
+      }
+    }
+    return cur;
+  };
+  const hasMutatingToken = (text) => {
+    if (!text) return false;
+    if (UNSAFE_COMPOUND_RE.test(text)) return true;
+    for (const tok of String(text).toLowerCase().split(/[/\\._-]+/)) {
+      if (tok && MUTATING_TOKENS.has(tok)) return true;
+    }
+    return false;
+  };
+  if (typeof rawTarget !== "string" || CTRL_RE.test(rawTarget) || rawTarget.includes("\\")) {
+    return { error: "Refused control character or backslash in same_origin_get URL." };
+  }
+  const trimmedTarget = rawTarget.trim();
+  if (trimmedTarget.startsWith("//")) {
+    return { error: "Refused protocol-relative URL in same_origin_get." };
+  }
+  if (window.location.protocol !== "http:" && window.location.protocol !== "https:") {
+    return { error: "Refused same_origin_get on non-http(s) page origin." };
+  }
   let targetUrl;
   try {
-    targetUrl = new URL(rawTarget, window.location.href);
+    targetUrl = new URL(trimmedTarget, window.location.href);
   } catch (err) {
     return { error: "Invalid URL: " + String(err && err.message ? err.message : err) };
   }
@@ -700,12 +784,36 @@ _READ_ONLY_SAME_ORIGIN_GET_JS_TEMPLATE = r"""
         "Refused cross-origin GET (" + targetUrl.origin + " != " + window.location.origin + ").",
     };
   }
-  let decodedPath = targetUrl.pathname;
-  try {
-    decodedPath = decodeURIComponent(targetUrl.pathname);
-  } catch (_e) {}
-  if (UNSAFE_PATH_RE.test(targetUrl.pathname) || UNSAFE_PATH_RE.test(decodedPath)) {
+  const decodedPath = iterDecode(targetUrl.pathname);
+  if (CTRL_RE.test(decodedPath) || decodedPath.includes("\\")) {
+    return { error: "Refused encoded control character or backslash in same_origin_get path." };
+  }
+  if (hasMutatingToken(targetUrl.pathname) || hasMutatingToken(decodedPath)) {
     return { error: "Refused potentially mutating GET path: " + targetUrl.pathname };
+  }
+  const paramSets = [targetUrl.searchParams];
+  if (targetUrl.search && targetUrl.search.length > 1) {
+    const decodedSearch = iterDecode(targetUrl.search.slice(1));
+    if (decodedSearch !== targetUrl.search.slice(1)) {
+      paramSets.push(new URLSearchParams(decodedSearch));
+    }
+  }
+  for (const params of paramSets) {
+    for (const [k, v] of params.entries()) {
+      const dk = iterDecode(k).trim();
+      const dv = iterDecode(v).trim();
+      if (CTRL_RE.test(dk) || CTRL_RE.test(dv)) {
+        return { error: "Refused control character in same_origin_get query." };
+      }
+      if (
+        hasMutatingToken(dk) ||
+        hasMutatingToken(dv) ||
+        (MUTATING_METHOD_KEYS.has(dk.toLowerCase()) &&
+          MUTATING_HTTP_METHODS.has(dv.toLowerCase()))
+      ) {
+        return { error: "Refused potentially mutating GET query parameter: " + k };
+      }
+    }
   }
   try {
     const resp = await fetch(targetUrl.href, {
@@ -782,6 +890,32 @@ def validate_css_selector(raw: str | None) -> tuple[str | None, str | None]:
     return cleaned, None
 
 
+def _iterative_unquote(value: str, *, max_passes: int = 3) -> str:
+    """Percent-decode up to ``max_passes`` iterations until fixed-point."""
+    cur = value
+    for _ in range(max_passes):
+        nxt = unquote(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
+def _has_ascii_control_char(text: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text)
+
+
+def _text_has_mutating_get_token(text: str) -> bool:
+    if not text:
+        return False
+    if _UNSAFE_GET_COMPOUND_RE.search(text):
+        return True
+    for tok in _UNSAFE_GET_TOKEN_SPLIT_RE.split(text.lower()):
+        if tok in _MUTATING_GET_TOKENS:
+            return True
+    return False
+
+
 def validate_same_origin_get_url(
     raw: str | None,
     *,
@@ -789,24 +923,36 @@ def validate_same_origin_get_url(
 ) -> tuple[str | None, str | None]:
     """Host-side validation for strictly read-only ``same_origin_get`` targets.
 
-    Allows ONLY relative ``/...`` paths (rejecting ``//...``) OR absolute
-    ``http(s)`` URLs matching ``page_url``'s exact origin, and rejects
-    credentials-in-URL, non-http(s) schemes, and mutating path segments in
-    :data:`_UNSAFE_GET_PATH_RE`.
+    Allows ONLY relative ``/...`` paths (rejecting ``//...``, backslashes, and
+    control chars) OR absolute ``http(s)`` URLs matching ``page_url``'s exact
+    ``http(s)`` origin, and rejects credentials-in-URL, non-http(s) page/target
+    schemes, and mutating tokens in path segments or query parameters.
     """
     if raw is None:
         return None, None
     if not isinstance(raw, str):
         return None, "same_origin_get must be a string."
+    if _has_ascii_control_char(raw):
+        return None, "same_origin_get must not contain control characters."
     cleaned = raw.strip()
     if not cleaned:
         return None, None
     if len(cleaned) > MAX_SAME_ORIGIN_GET_URL_CHARS:
         return None, f"same_origin_get exceeds {MAX_SAME_ORIGIN_GET_URL_CHARS} character limit."
-    if any(ch in cleaned for ch in ("\n", "\r", "\x00", "\t")):
-        return None, "same_origin_get must not contain control characters."
+    if "\\" in cleaned:
+        return None, "Refused backslash in same_origin_get URL."
     if cleaned.startswith("//"):
         return None, "Refused protocol-relative URL in same_origin_get."
+
+    page_origin: tuple[str, str, int] | None = None
+    if page_url is not None and page_url.strip():
+        page_origin = _origin_tuple(page_url)
+        if page_origin is None:
+            return (
+                None,
+                "Refused same_origin_get on non-http(s) page origin.",
+            )
+
     if cleaned.startswith("/"):
         try:
             parsed_rel = urlparse(cleaned)
@@ -815,6 +961,7 @@ def validate_same_origin_get_url(
         if parsed_rel.scheme or parsed_rel.netloc:
             return None, "Refused non-relative URL in same_origin_get."
         path_to_check = parsed_rel.path or cleaned
+        query_to_check = parsed_rel.query or ""
     else:
         try:
             parsed = urlparse(cleaned)
@@ -832,21 +979,50 @@ def validate_same_origin_get_url(
         target_origin = _origin_tuple(cleaned)
         if target_origin is None:
             return None, "Invalid host/port in same_origin_get URL."
-        if page_url:
-            page_origin = _origin_tuple(page_url)
-            if page_origin is None or target_origin != page_origin:
-                return (
-                    None,
-                    "Refused cross-origin URL in same_origin_get (must match active tab origin).",
-                )
+        if page_origin is not None and target_origin != page_origin:
+            return (
+                None,
+                "Refused cross-origin URL in same_origin_get (must match active tab origin).",
+            )
         path_to_check = parsed.path or "/"
+        query_to_check = parsed.query or ""
 
-    decoded_path = unquote(path_to_check)
-    if _UNSAFE_GET_PATH_RE.search(path_to_check) or _UNSAFE_GET_PATH_RE.search(decoded_path):
+    decoded_path = _iterative_unquote(path_to_check)
+    if _has_ascii_control_char(decoded_path) or "\\" in decoded_path:
+        return (
+            None,
+            "Refused encoded control character or backslash in same_origin_get path.",
+        )
+    if _text_has_mutating_get_token(path_to_check) or _text_has_mutating_get_token(decoded_path):
         return (
             None,
             f"Refused potentially state-mutating path in same_origin_get: {path_to_check!r}.",
         )
+
+    if query_to_check:
+        decoded_query = _iterative_unquote(query_to_check)
+        pair_batches = [parse_qsl(query_to_check, keep_blank_values=True)]
+        if decoded_query != query_to_check:
+            pair_batches.append(parse_qsl(decoded_query, keep_blank_values=True))
+        for pairs in pair_batches:
+            for raw_k, raw_v in pairs:
+                dk = _iterative_unquote(raw_k).strip()
+                dv = _iterative_unquote(raw_v).strip()
+                if _has_ascii_control_char(dk) or _has_ascii_control_char(dv):
+                    return None, "Refused control character in same_origin_get query."
+                if (
+                    _text_has_mutating_get_token(dk)
+                    or _text_has_mutating_get_token(dv)
+                    or (
+                        dk.lower() in _MUTATING_GET_METHOD_KEYS
+                        and dv.lower() in _MUTATING_HTTP_METHODS
+                    )
+                ):
+                    return (
+                        None,
+                        "Refused potentially state-mutating query parameter "
+                        f"in same_origin_get: {dk!r}.",
+                    )
     return cleaned, None
 
 
@@ -862,10 +1038,19 @@ def _build_readonly_same_origin_get_js(url: str) -> str:
     )
 
 
+def _redact_inline_auth_match(match: re.Match[str]) -> str:
+    prefix = match.group(1)
+    if match.group(2) is not None:
+        return f'{prefix}"[REDACTED]"'
+    if match.group(3) is not None:
+        return f"{prefix}'[REDACTED]'"
+    return f"{prefix}[REDACTED]"
+
+
 def _scrub_same_origin_body(text: str, *, secrets: Sequence[str] = ()) -> str:
     capped = text[:MAX_SAME_ORIGIN_GET_BODY_CHARS]
     scrubbed = scrub_secrets(capped, secrets)
-    scrubbed = _INLINE_AUTH_TOKEN_RE.sub(r"\1[REDACTED]", scrubbed)
+    scrubbed = _INLINE_AUTH_TOKEN_RE.sub(_redact_inline_auth_match, scrubbed)
     scrubbed = _INLINE_BEARER_RE.sub(r"\1[REDACTED]", scrubbed)
     return scrubbed
 
@@ -944,7 +1129,7 @@ def _format_same_origin_get_result(
     *,
     secrets: Sequence[str] = (),
 ) -> tuple[str, dict[str, Any]]:
-    safe_url = scrub_url(url, secrets) if "://" in url else scrub_secrets(url, secrets)
+    safe_url = scrub_url(url, secrets)
     if raw_result.get("error"):
         err_str = scrub_secrets(str(raw_result["error"]), secrets)
         return (

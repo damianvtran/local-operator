@@ -3717,16 +3717,28 @@ _ZERO_GAP_SUMMARY_PHRASE_RE = re.compile(
 )
 _INCOMPLETE_AUDIT_SUMMARY_RE = re.compile(
     r"(?:"
-    r"\bskipped\b"
+    r"\b(?:I|we)\s+skipped\b"
+    r"|\bskipped\s+(?:the\s+|remaining\s+|other\s+|some\s+|several\s+|most\s+|\d+\s+)?"
+    r"(?:checking|verifying|inspecting|rendering|auditing|reviewing|reading|testing|"
+    r"verification|inspection|rendering|auditing|review|"
+    r"slides?|pages?|sheets?|sections?|checks?|requirements?|tabs?|charts?|files?|"
+    r"items?|deliverables?)\b"
+    r"|\b(?:slides?|pages?|sheets?|sections?|checks?|requirements?|tabs?|charts?|"
+    r"files?|deliverables?)"
+    r"(?:\s+(?:\d+(?:-\d+)?|#?\d+))?\s+(?:were\s+|was\s+|have\s+been\s+)?skipped\b"
     r"|\b(?:did\s+not|didn't|could\s+not|couldn't|unable\s+to|failed\s+to)\s+"
     r"(?:check|verify|inspect|render|read|test|audit|complete|finish)\b"
     r"|\bnot\s+(?:yet\s+)?(?:checked|verified|inspected|rendered|audited|tested)\b"
-    r"|\bremaining\s+(?:slides?|pages?|sheets?|sections?|checks?|items?|requirements?|tabs?)\b"
+    r"|\bremaining\s+(?:slides?|pages?|sheets?|sections?|checks?|items?|"
+    r"requirements?|tabs?|charts?|files?)"
+    r"(?:\s+(?:\d+(?:-\d+)?|#?\d+))?\s+(?:were\s+|are\s+|have\s+been\s+)?"
+    r"(?:not\s+(?:yet\s+)?(?:checked|verified|inspected|rendered|audited|tested|reviewed)|"
+    r"unchecked|unverified|uninspected|skipped|omitted|unexamined)\b"
     r"|\b(?:budget|turns?|time)\s+(?:ended|exhausted|reached|ran\s+out|expired)\b"
     r"|\bran\s+out\s+of\s+(?:turns?|budget|time)\b"
     r"|\bpartial\s+(?:audit|check|inspection|coverage|verification)\b"
-    r"|\bonly\s+(?:checked|verified|inspected|audited|reviewed|rendered)\s+"
-    r"(?:the\s+first|a\s+subset|some|part\s+of)\b"
+    r"|\bonly\s+(?:checked|verified|inspected|audited|reviewed|rendered|read)\s+"
+    r"(?:the\s+first|page\s+1|slide\s+1|sheet\s+1|a\s+subset|some|part\s+of)\b"
     r")",
     re.IGNORECASE,
 )
@@ -3770,11 +3782,19 @@ def _defect_matches_preflight_hard_code(
         if code.lower() in combined:
             return True
         # Also match when the defect cites the exact failing file and a signal
-        # keyword belonging to that deterministic preflight code.
+        # keyword belonging to that deterministic preflight code. Parse the
+        # ``(path)`` span up to the ``): `` separator (preserving parenthesized
+        # directory/file names such as ``dir (v2)/report (final).xlsx``).
         file_hint = ""
         if "(" in raw_hf and ")" in raw_hf:
-            inner = raw_hf.split("(", 1)[1].split(")", 1)[0].strip()
-            file_hint = os.path.basename(inner).lower() if inner else ""
+            after_open = raw_hf.split("(", 1)[1]
+            if "): " in after_open:
+                inner = after_open.split("): ", 1)[0].strip()
+            elif "):" in after_open:
+                inner = after_open.split("):", 1)[0].strip()
+            else:
+                inner = after_open.rsplit(")", 1)[0].strip()
+            file_hint = os.path.basename(inner.replace("\\", "/")).lower() if inner else ""
         keywords = _PREFLIGHT_CODE_SIGNAL_KEYWORDS.get(code, ())
         if file_hint and file_hint in combined and any(kw in combined for kw in keywords):
             return True
@@ -5162,9 +5182,8 @@ def _build_unified_cold_submit_verdict_tool(
         )
         allow_retry = not bool(holder.get("grounding_retry_used"))
         can_grant_completion = holder.get("_can_grant_completion_turns")
-        allow_coverage_retry = (
-            not bool(holder.get("coverage_retry_used"))
-            and (not callable(can_grant_completion) or bool(can_grant_completion()))
+        allow_coverage_retry = not bool(holder.get("coverage_retry_used")) and (
+            not callable(can_grant_completion) or bool(can_grant_completion())
         )
         validation = validate_unified_submission(
             payload,
@@ -5427,7 +5446,7 @@ async def run_cold_adversarial_verification(
 ) -> ContractVerificationOutcome:
     """Gen 26 Pillar 2 unshackled cold adversarial verifier."""
     # Runs host-side pre-rendering + $0 native validation outside Landlock into
-    # h1_dir, then spawns ONE compact blind cold child (history=[], effort="medium",
+    # h1_dir, then spawns ONE compact blind cold child (history=[], effort="high",
     # <=3 Turn-1 contact sheets, 4 base eval turns + up to 2 browser_inspect bonus
     # turns, 8 KiB stdout cap, ro-eval + browser_inspect + unified submit_verdict).
     from local_operator.harness.verifier_preview import pre_capture_verifier_artifacts

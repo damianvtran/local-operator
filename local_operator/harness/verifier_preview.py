@@ -36,6 +36,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import xml.etree.ElementTree as ET
 import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
@@ -2490,12 +2491,14 @@ def _build_preflight_page_sheets(
 
 _EXPLICIT_CHART_LABELS_REQUEST_RE = re.compile(
     r"\b(?:data[\s-]+labels?|value[\s-]+labels?|chart[\s-]+labels?|"
-    r"percent(?:age)?[\s-]+labels?|bar[\s-]+labels?|slice[\s-]+labels?|"
-    r"point[\s-]+labels?|"
-    r"(?:show|with|add|display|include|enable|retain|keep|preserve)\s+"
-    r"(?:the\s+)?(?:data\s+|value\s+|percent(?:age)?\s+|numeric\s+)?labels?|"
-    r"label(?:s|ed|ing)?\s+(?:on|above|inside|for|each)\s+"
-    r"(?:the\s+)?(?:bars?|slices?|points?|chart|series|data|columns?|pie))\b",
+    r"percent(?:age)?[\s-]+labels?|numeric[\s-]+labels?|"
+    r"bar[\s-]+labels?|slice[\s-]+labels?|point[\s-]+labels?|"
+    r"showVal|showPercent|"
+    r"(?:(?:show|display|add|include|enable|retain|keep|preserve|put)\s+"
+    r"(?:the\s+)?(?:values?|percentages?|numbers?|labels?)|label(?:s|ed|ing)?)\s+"
+    r"(?:on|above|inside|over)\s+"
+    r"(?:each\s+|every\s+|all\s+|the\s+)?"
+    r"(?:bars?|slices?|points?|data\s+points?|series|chart|pie))\b",
     re.IGNORECASE,
 )
 
@@ -2563,10 +2566,13 @@ def _extract_xlsx_formula_error_cells(path: Path) -> set[tuple[str, str, str]]:
                 s_info = _lookup_member(member_map, sheet_target)
                 if s_info is None:
                     continue
-                s_root = safe_parse_xml_bytes(
-                    safe_read_zip_member(zf, s_info, budget=budget),
-                    context=sheet_target,
-                )
+                try:
+                    s_root = safe_parse_xml_bytes(
+                        safe_read_zip_member(zf, s_info, budget=budget),
+                        context=sheet_target,
+                    )
+                except (OSError, zipfile.BadZipFile, OoxmlSafetyError, ValueError, ET.ParseError):
+                    continue
                 for cell in s_root.iter():
                     if _local_name(cell.tag) != "c":
                         continue
@@ -2582,14 +2588,72 @@ def _extract_xlsx_formula_error_cells(path: Path) -> set[tuple[str, str, str]]:
                     if cell_type == "e" or (has_formula and v_stripped in EXCEL_ERROR_VALUES):
                         ref = cell.attrib.get("r", "?")
                         errors.add((sheet_name, ref, v_stripped or "#ERROR!"))
-    except (OSError, zipfile.BadZipFile, OoxmlSafetyError, ValueError):
+    except (OSError, zipfile.BadZipFile, OoxmlSafetyError, ValueError, ET.ParseError):
         return errors
     return errors
+
+
+def _split_chart_sheet_endpoints(
+    raw_sheet: str,
+    valid_sheets: frozenset[str],
+) -> tuple[list[str], bool]:
+    """Parse single or 3D sheet specifier into unquoted sheet names and external flag.
+
+    Preserves leading/trailing spaces inside single-quoted sheet names (e.g.
+    ``'Q1 '``) and handles Excel 3D sheet ranges (``Sheet1:Sheet3``,
+    ``'S1':'S3'``, ``'Sheet 1:Sheet 3'``).
+    """
+    trimmed = raw_sheet.strip()
+    if not trimmed:
+        return [""], False
+
+    raw_tokens: list[str] = []
+    cur: list[str] = []
+    in_sq = False
+    i = 0
+    while i < len(trimmed):
+        ch = trimmed[i]
+        if ch == "'":
+            if in_sq and i + 1 < len(trimmed) and trimmed[i + 1] == "'":
+                cur.append("''")
+                i += 2
+                continue
+            in_sq = not in_sq
+            cur.append(ch)
+        elif ch == ":" and not in_sq:
+            raw_tokens.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    raw_tokens.append("".join(cur).strip())
+
+    def _unquote(tok: str) -> tuple[str, bool]:
+        if tok.startswith("'") and tok.endswith("'") and len(tok) >= 2:
+            return tok[1:-1].replace("''", "'"), True
+        return tok, False
+
+    unquoted = [_unquote(t) for t in raw_tokens]
+    if unquoted and unquoted[0][0].startswith("[") and "]" in unquoted[0][0]:
+        return [], True
+
+    if (
+        len(unquoted) == 1
+        and unquoted[0][1]
+        and ":" in unquoted[0][0]
+        and unquoted[0][0].casefold() not in valid_sheets
+    ):
+        left, right = unquoted[0][0].split(":", 1)
+        return [left, right], False
+
+    return [name for name, _was_quoted in unquoted], False
 
 
 def _validate_chart_formula_ref(formula: str, valid_sheets: frozenset[str]) -> str | None:
     """Validate one OOXML chart ``<c:f>`` reference against workbook sheets."""
     cleaned = (formula or "").strip()
+    if cleaned.startswith("="):
+        cleaned = cleaned[1:].strip()
     if not cleaned:
         return "empty <c:f>"
     if "#ref!" in cleaned.lower():
@@ -2627,16 +2691,12 @@ def _validate_chart_formula_ref(formula: str, valid_sheets: frozenset[str]) -> s
             return f"contains #REF!: {part[:80]}"
         if "!" in part:
             raw_sheet, _cell_range = part.rsplit("!", 1)
-            raw_sheet = raw_sheet.strip()
-            if raw_sheet.startswith("'") and raw_sheet.endswith("'") and len(raw_sheet) >= 2:
-                sheet_name = raw_sheet[1:-1].replace("''", "'")
-            else:
-                sheet_name = raw_sheet
-            # Skip external workbook references like ``[1]Sheet1`` (cannot validate locally).
-            if sheet_name.startswith("[") and "]" in sheet_name:
+            endpoints, is_external = _split_chart_sheet_endpoints(raw_sheet, valid_sheets)
+            if is_external:
                 continue
-            if not sheet_name or sheet_name.casefold() not in valid_sheets:
-                return f"missing sheet {sheet_name!r} in {part[:80]}"
+            for sheet_name in endpoints:
+                if not sheet_name or sheet_name.casefold() not in valid_sheets:
+                    return f"missing sheet {sheet_name!r} in {part[:80]}"
     return None
 
 
@@ -2648,13 +2708,13 @@ def _inspect_xlsx_charts_xml(
     Returns ``(broken_series_refs, hidden_label_charts, has_visible_labels, chart_count)``.
     """
     from local_operator.harness.artifact_integrity import (
+        _XLSX_CHART_RE,
         OOXML_MAX_ENTRIES,
         OoxmlSafetyError,
         XmlReadBudget,
         _local_name,
         _lookup_member,
         _natural_sort_key,
-        _XLSX_CHART_RE,
         safe_parse_xml_bytes,
         safe_read_zip_member,
     )
@@ -2678,7 +2738,7 @@ def _inspect_xlsx_charts_xml(
                 context="xl/workbook.xml",
             )
             valid_sheets = frozenset(
-                str(elem.attrib.get("name", "")).strip().casefold()
+                str(elem.attrib.get("name", "")).casefold()
                 for elem in wb_root.iter()
                 if _local_name(elem.tag) == "sheet" and elem.attrib.get("name")
             )
@@ -2688,10 +2748,13 @@ def _inspect_xlsx_charts_xml(
             )
             chart_count = len(chart_members)
             for chart_name in chart_members:
-                c_root = safe_parse_xml_bytes(
-                    safe_read_zip_member(zf, member_map[chart_name], budget=budget),
-                    context=chart_name,
-                )
+                try:
+                    c_root = safe_parse_xml_bytes(
+                        safe_read_zip_member(zf, member_map[chart_name], budget=budget),
+                        context=chart_name,
+                    )
+                except (OSError, zipfile.BadZipFile, OoxmlSafetyError, ValueError, ET.ParseError):
+                    continue
                 ser_idx = 0
                 chart_hidden_recorded = False
                 for elem in c_root.iter():
@@ -2791,7 +2854,7 @@ def _inspect_xlsx_charts_xml(
                                 else "all show* flags set to 0"
                             )
                             hidden_labels.append((chart_name, reason))
-    except (OSError, zipfile.BadZipFile, OoxmlSafetyError, ValueError):
+    except (OSError, zipfile.BadZipFile, OoxmlSafetyError, ValueError, ET.ParseError):
         return broken_refs, hidden_labels, has_visible_labels, chart_count
     return broken_refs, hidden_labels, has_visible_labels, chart_count
 
@@ -2833,8 +2896,21 @@ def _preflight_validate_xlsx(
 
     # Subcheck 1: Isolated LibreOffice recalculation -> differential formula error check.
     soffice = _find_soffice() if run_soffice_recalc else None
-    if soffice is not None and timeout_s > 0.5:
-        recalc_timeout = min(15.0, max(2.0, float(timeout_s)))
+    if soffice is not None and float(timeout_s) <= 0.5:
+        findings.append(
+            {
+                "code": "XLSX_RECALC_TIMEOUT",
+                "severity": "warning",
+                "location": display_path,
+                "message": (
+                    "Skipped LibreOffice recalculation: " "per-file preflight budget exhausted."
+                ),
+                "blocking": False,
+            }
+        )
+        meta_notes.append("xlsx recalc timed out")
+    elif soffice is not None:
+        recalc_timeout = min(15.0, float(timeout_s))
         recalc_in = tmp_root / f"recalc_in{src.suffix.lower()}"
         recalc_out = tmp_root / "recalc_out"
         recalc_out.mkdir(exist_ok=True)
@@ -2927,9 +3003,8 @@ def _preflight_validate_xlsx(
                         new_errors = sorted(recalc_errors - backup_errors)
                         if new_errors:
                             samples = [f"{sh}!{ref}={val}" for sh, ref, val in new_errors[:6]]
-                            msg = (
-                                f"{len(new_errors)} post-recalc formula error(s): "
-                                + "; ".join(samples)
+                            msg = f"{len(new_errors)} post-recalc formula error(s): " + "; ".join(
+                                samples
                             )
                             findings.append(
                                 {
@@ -2950,10 +3025,12 @@ def _preflight_validate_xlsx(
     # Subcheck 2: Pure-Python OOXML chart series & data-label check.
     broken_refs, hidden_labels, has_visible_labels, chart_count = _inspect_xlsx_charts_xml(src)
     backup_broken_set: set[tuple[str, str]] = set()
+    backup_hidden_charts: set[str] = set()
     backup_had_visible_labels = False
     if backup_path is not None and backup_path.is_file():
-        b_broken, _b_hidden, b_visible, _b_charts = _inspect_xlsx_charts_xml(backup_path)
+        b_broken, b_hidden, b_visible, _b_charts = _inspect_xlsx_charts_xml(backup_path)
         backup_broken_set = set(b_broken)
+        backup_hidden_charts = {cname for cname, _reason in b_hidden}
         backup_had_visible_labels = b_visible
 
     new_broken_refs = [item for item in broken_refs if item not in backup_broken_set]
@@ -2972,7 +3049,9 @@ def _preflight_validate_xlsx(
         hard_failures.append(f"XLSX_CHART_BROKEN_SERIES_REF ({display_path}): {msg[:200]}")
         meta_notes.append(f"broken_chart_refs={len(new_broken_refs)}")
 
-    effective_hidden_labels = list(hidden_labels)
+    effective_hidden_labels = [
+        item for item in hidden_labels if item[0] not in backup_hidden_charts
+    ]
     if (
         not effective_hidden_labels
         and backup_had_visible_labels
@@ -3155,7 +3234,7 @@ def _preflight_render_one(
                     backup_path=backup_path,
                     request_text=request_text,
                     run_soffice_recalc=run_recalc,
-                    timeout_s=min(15.0, max(1.0, deadline - time.monotonic())),
+                    timeout_s=min(15.0, max(0.0, deadline - time.monotonic())),
                 )
                 findings_out.extend(xlsx_findings)
                 hard_failures.extend(xlsx_hard)

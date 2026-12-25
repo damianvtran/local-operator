@@ -44,7 +44,10 @@ import pytest
 from PIL import Image
 
 from local_operator.compaction import pruning
-from local_operator.evaluation.guest_worker import GuestWorkerConfig, build_kickoff_prompt
+from local_operator.evaluation.guest_worker import (
+    GuestWorkerConfig,
+    build_kickoff_prompt,
+)
 from local_operator.harness import artifact_ledger as al_mod
 from local_operator.harness import contract_verifier as cv
 from local_operator.harness import loop as loop_mod
@@ -387,9 +390,7 @@ async def test_gen27_a1_causal_bash_home_vars_soffice_and_prompt_path_pre_post_s
     c3 = dict(al_mod._extract_bash_path_candidates('OUT=~/Documents/r.xlsx; mv t.xlsx "$OUT"'))
     assert c3.get("~/Documents/r.xlsx") is True
 
-    c4 = dict(
-        al_mod._extract_bash_path_candidates('DIR="$HOME/Desktop"; cp a.pdf "$DIR/out3.pdf"')
-    )
+    c4 = dict(al_mod._extract_bash_path_candidates('DIR="$HOME/Desktop"; cp a.pdf "$DIR/out3.pdf"'))
     assert c4.get(f"{fake_home}/Desktop/out3.pdf") is True
 
     c5 = dict(
@@ -433,9 +434,7 @@ async def test_gen27_a1_causal_bash_home_vars_soffice_and_prompt_path_pre_post_s
     peer_file = fake_home / "Desktop" / "peer_approval.png"
     peer_file.write_bytes(b"old-peer-bytes")
 
-    async def fake_gui_exec(
-        call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any
-    ) -> ToolResult:
+    async def fake_gui_exec(call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any) -> ToolResult:
         del args
         time.sleep(0.01)
         deck_path.write_bytes(b"PK\x03\x04saved-via-gui-ctrl-s")
@@ -633,17 +632,13 @@ async def test_gen27_a2_xlsx_recalc_formula_errors_broken_chart_refs_and_labels(
         cwd=tmp_path,
         request_text="Update the financial model formulas.",
     )
-    codes_unreq = {
-        f["code"]: f["blocking"] for f in bundle_unreq.artifacts[0].validation_findings
-    }
+    codes_unreq = {f["code"]: f["blocking"] for f in bundle_unreq.artifacts[0].validation_findings}
     assert codes_unreq.get("XLSX_RECALC_FORMULA_ERRORS") is True
     assert codes_unreq.get("XLSX_CHART_BROKEN_SERIES_REF") is True
     assert codes_unreq.get("XLSX_CHART_LABELS_HIDDEN") is False
     assert any("XLSX_RECALC_FORMULA_ERRORS" in hf for hf in bundle_unreq.hard_preflight_failures)
     assert any("XLSX_CHART_BROKEN_SERIES_REF" in hf for hf in bundle_unreq.hard_preflight_failures)
-    assert not any(
-        "XLSX_CHART_LABELS_HIDDEN" in hf for hf in bundle_unreq.hard_preflight_failures
-    )
+    assert not any("XLSX_CHART_LABELS_HIDDEN" in hf for hf in bundle_unreq.hard_preflight_failures)
     assert "chart_labels=hidden" in bundle_unreq.artifacts[0].metadata_summary
 
     # WITH data-label request: XLSX_CHART_LABELS_HIDDEN becomes BLOCKING!
@@ -817,9 +812,7 @@ async def test_gen27_a3_incomplete_coverage_pass_rejection_and_r_prefixed_ground
                     if isinstance(b, TextContent) and "incomplete verification coverage" in b.text:
                         saw_coverage_rejection = True
         if child_turn == 1:
-            return _tool_turn(
-                "eval", {"code": "print('R1 PASS: slides 1-3 ok')"}, call_id="a3-e1"
-            )
+            return _tool_turn("eval", {"code": "print('R1 PASS: slides 1-3 ok')"}, call_id="a3-e1")
         if child_turn == 2:
             return _tool_turn(
                 "submit_verdict",
@@ -1500,9 +1493,7 @@ async def test_gen27_b3_b4_read_tiling_4plus_1568px_pruning_and_mcp_enum_normali
         ctx_u, res_u = _make_read_batch(n_untiled)
         out_u = await loop._maybe_tile_read_image_batch(ctx_u, res_u)
         assert len(out_u) == n_untiled
-        assert all(
-            sum(1 for b in r.content if isinstance(b, ImageContent)) == 1 for r in out_u
-        )
+        assert all(sum(1 for b in r.content if isinstance(b, ImageContent)) == 1 for r in out_u)
         assert all(
             next(b for b in r.content if isinstance(b, ImageContent)).data == img_b64 for r in out_u
         )
@@ -1624,3 +1615,581 @@ async def test_gen27_b3_b4_read_tiling_4plus_1568px_pruning_and_mcp_enum_normali
         low = txt.lower()
         for tok in forbidden:
             assert tok not in low, f"Forbidden token {tok!r} leaked"
+
+
+# ---------------------------------------------------------------------------
+# 7. Wave 1 Review Remediation Regression Tests (MAJOR 1-6, MINOR 1-5)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_gen27_wave1_major1_malformed_xlsx_xml_never_crashes_preflight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Malformed XML in xl/charts/chart1.xml or xl/workbook.xml must not raise ET.ParseError."""
+    monkeypatch.setattr(vp, "_find_soffice", lambda: None)
+
+    broken_chart_wb = _build_minimal_xlsx(
+        tmp_path / "broken_chart.xlsx",
+        sheet_name="Data",
+        chart_xml="<c:chartSpace><c:chart><unclosed>",
+    )
+    # Direct helper checks never raise ET.ParseError.
+    assert vp._extract_xlsx_formula_error_cells(broken_chart_wb) == set()
+    broken_refs, hidden, visible, count = vp._inspect_xlsx_charts_xml(broken_chart_wb)
+    assert count == 1
+    assert broken_refs == []
+    assert hidden == []
+    assert visible is False
+
+    # Workbook with malformed xl/workbook.xml also degrades cleanly.
+    broken_wb_xml = tmp_path / "broken_workbook.xlsx"
+    with zipfile.ZipFile(broken_wb_xml, "w") as zf:
+        zf.writestr("xl/workbook.xml", "<workbook><sheets><unclosed>")
+    assert vp._extract_xlsx_formula_error_cells(broken_wb_xml) == set()
+    assert vp._inspect_xlsx_charts_xml(broken_wb_xml) == ([], [], False, 0)
+
+    # End-to-end pre_capture_verifier_artifacts succeeds and keeps sibling deliverables intact.
+    sibling_png = tmp_path / "sibling.png"
+    sibling_png.write_bytes(_make_png(320, 240))
+    bundle = await vp.pre_capture_verifier_artifacts(
+        tmp_path / "preflight_malformed",
+        candidate_paths=[broken_chart_wb, broken_wb_xml, sibling_png],
+        cwd=tmp_path,
+        request_text="Review outputs.",
+    )
+    assert len(bundle.artifacts) == 3
+    assert any(
+        a.display_path == "sibling.png" and a.render_status == "ok" for a in bundle.artifacts
+    )
+
+
+@pytest.mark.asyncio
+async def test_gen27_wave1_major2_home_cwd_peer_isolation_across_yields_and_turn_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Peer launched mid-turn OR live at turn start must block home-CWD passive discovery."""
+    fake_home = tmp_path / "fake_home"
+    (fake_home / "Desktop").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    cfg = tmp_path / "cfg"
+    sessions_root = cfg / "sessions"
+    self_dir = sessions_root / "sess-a"
+    peer_dir = sessions_root / "sess-b"
+    self_dir.mkdir(parents=True)
+    peer_dir.mkdir(parents=True)
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(cfg))
+
+    live_sids: dict[str, int] = {}
+    from local_operator import resume as resume_mod
+
+    monkeypatch.setattr(
+        resume_mod,
+        "live_runtime_pid",
+        lambda _cfg, sid: live_sids.get(sid),
+    )
+
+    async def _noop_exec(
+        cid: str,
+        _args: dict[str, Any],
+        _signal: Any,
+        _on_update: Any,
+        _ctx: ToolContext,
+    ) -> ToolResult:
+        return ToolResult(tool_call_id=cid, content=[TextContent(text="ok")])
+
+    bash_tool = AgentTool(
+        name="bash",
+        description="shell",
+        parameters={"type": "object", "properties": {"command": {"type": "string"}}},
+        execute=_noop_exec,
+    )
+    sess = Session(
+        model=_TEST_MODEL,
+        stream_fn=_ForkableStream(lambda _r: _text_turn("ok")),
+        tools=[bash_tool],
+        transcript=Transcript(self_dir),
+        session_id="sess-a",
+        cwd=str(fake_home),
+        system_blocks_provider=lambda: ["stable"],
+    )
+    try:
+        baseline_stats, _ = al_mod.capture_workspace_baseline(fake_home)
+        turn_start_ns = time.time_ns()
+        time.sleep(0.015)
+
+        sess._turn_start_ns = turn_start_ns
+        sess._turn_baseline_stats = baseline_stats
+        sess._turn_baseline_complete = True
+        sess._turn_passive_discovery_allowed = None
+
+        ledger = sess._ensure_turn_artifact_ledger()
+        ledger.record_tool_execution(
+            "bash", {"command": "python3 make_own.py"}, "exit code: 0\nok", False
+        )
+        (fake_home / "Desktop" / "own_doc.docx").write_bytes(b"own-bytes")
+
+        # Yield 1 (sole session): discovers Desktop/own_doc.docx, must NOT cache True!
+        delta1 = await sess._snapshot_turn_workspace_delta_cached(ledger, secrets=())
+        assert delta1 is not None
+        assert "Desktop/own_doc.docx" in delta1.discovered_files
+        assert sess._turn_passive_discovery_allowed is None
+
+        # Mid-turn: peer session launches, writes .session.pid, creates Desktop/peer_owned_doc.docx.
+        (peer_dir / ".session.pid").write_text("99999\n", encoding="utf-8")
+        live_sids["sess-b"] = 99999
+        time.sleep(0.015)
+        (fake_home / "Desktop" / "peer_owned_doc.docx").write_bytes(b"peer-bytes")
+
+        # Yield 2 (new watermark after repair/tool step): exclusivity flips closed & latches False!
+        ledger.record_tool_execution(
+            "bash", {"command": "python3 recheck.py"}, "exit code: 0\nok", False
+        )
+        delta2 = await sess._snapshot_turn_workspace_delta_cached(ledger, secrets=())
+        assert delta2 is not None
+        assert "Desktop/peer_owned_doc.docx" not in delta2.discovered_files
+        assert "Desktop/peer_owned_doc.docx" not in ledger.mutated_files
+        assert sess._turn_passive_discovery_allowed is False
+
+        # Even if peer exits before Yield 3, the latched False prevents delayed leak!
+        live_sids.clear()
+        ledger.record_tool_execution(
+            "bash", {"command": "python3 final.py"}, "exit code: 0\nok", False
+        )
+        delta3 = await sess._snapshot_turn_workspace_delta_cached(ledger, secrets=())
+        assert delta3 is not None
+        assert "Desktop/peer_owned_doc.docx" not in delta3.discovered_files
+        assert "Desktop/peer_owned_doc.docx" not in ledger.mutated_files
+    finally:
+        await sess.dispose()
+
+    # Turn-start exclusivity check: peer live at t=0 latches False inside _run_turn even
+    # if peer exits before turn ends.
+    (peer_dir / ".session.pid").write_text("88888\n", encoding="utf-8")
+    live_sids["sess-b"] = 88888
+    sess_t0 = Session(
+        model=_TEST_MODEL,
+        stream_fn=_ForkableStream(lambda _r: _text_turn("done")),
+        tools=[bash_tool],
+        transcript=Transcript(sessions_root / "sess-t0"),
+        session_id="sess-t0",
+        cwd=str(fake_home),
+        system_blocks_provider=lambda: ["stable"],
+    )
+    sess_t0.set_completion_verification("auto", strategy="deterministic")
+    try:
+        await sess_t0.prompt("Summarize workspace.")
+        assert sess_t0._turn_passive_discovery_allowed is False
+    finally:
+        await sess_t0.dispose()
+
+
+@pytest.mark.asyncio
+async def test_gen27_wave1_major3_chart_labels_backup_diff_and_tight_regex(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pre-existing hidden charts and generic table-label prompts must not block."""
+    monkeypatch.setattr(vp, "_find_soffice", lambda: None)
+
+    chart_visible = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">'
+        "<c:chart><c:plotArea><c:barChart>"
+        "<c:ser><c:val><c:numRef><c:f>Data!$A$1:$A$2</c:f></c:numRef></c:val></c:ser>"
+        '<c:dLbls><c:showVal val="1"/></c:dLbls>'
+        "</c:barChart></c:plotArea></c:chart></c:chartSpace>"
+    )
+    chart_default_hidden = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">'
+        "<c:chart><c:plotArea><c:barChart>"
+        "<c:ser><c:val><c:numRef><c:f>Data!$A$1:$A$2</c:f></c:numRef></c:val></c:ser>"
+        '<c:dLbls><c:showVal val="0"/><c:showCatName val="0"/>'
+        '<c:showSerName val="0"/><c:showPercent val="0"/></c:dLbls>'
+        "</c:barChart></c:plotArea></c:chart></c:chartSpace>"
+    )
+
+    def _build_two_chart_wb(dest: Path, c1_xml: str, c2_xml: str) -> Path:
+        _build_minimal_xlsx(dest, sheet_name="Data", chart_xml=c1_xml)
+        with zipfile.ZipFile(dest, "a", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("xl/charts/chart2.xml", c2_xml)
+        return dest
+
+    backup_wb = _build_two_chart_wb(
+        tmp_path / "backup_2chart.xlsx", chart_visible, chart_default_hidden
+    )
+    edited_wb = _build_two_chart_wb(
+        tmp_path / "edited_2chart.xlsx", chart_visible, chart_default_hidden
+    )
+
+    # Untouched pre-existing hidden chart2.xml must NOT trigger XLSX_CHART_LABELS_HIDDEN!
+    bundle_ok = await vp.pre_capture_verifier_artifacts(
+        tmp_path / "v_ok",
+        candidate_paths=[edited_wb],
+        cwd=tmp_path,
+        request_text="Update cell A1 in Data sheet.",
+        pre_mutation_backups={str(edited_wb): backup_wb},
+    )
+    assert not any(
+        f["code"] == "XLSX_CHART_LABELS_HIDDEN" for f in bundle_ok.artifacts[0].validation_findings
+    )
+    assert not any("XLSX_CHART_LABELS_HIDDEN" in hf for hf in bundle_ok.hard_preflight_failures)
+
+    # Regression: hiding chart1.xml's previously visible labels STILL blocks!
+    regressed_wb = _build_two_chart_wb(
+        tmp_path / "regressed_2chart.xlsx", chart_default_hidden, chart_default_hidden
+    )
+    bundle_reg = await vp.pre_capture_verifier_artifacts(
+        tmp_path / "v_reg",
+        candidate_paths=[regressed_wb],
+        cwd=tmp_path,
+        request_text="Update cell A1 in Data sheet.",
+        pre_mutation_backups={str(regressed_wb): backup_wb},
+    )
+    assert any("XLSX_CHART_LABELS_HIDDEN" in hf for hf in bundle_reg.hard_preflight_failures)
+
+    # Regex specificity: generic table/column label prose must NOT match.
+    for non_chart_prompt in (
+        "Create a summary table and label each column A-D, plus add a bar chart.",
+        "Create a sheet with labels in row 1 and a bar chart.",
+        "Add axis labels and a chart title.",
+        "Format the column labels in bold.",
+    ):
+        assert (
+            vp._EXPLICIT_CHART_LABELS_REQUEST_RE.search(non_chart_prompt) is None
+        ), f"False positive on: {non_chart_prompt!r}"
+
+    for chart_label_prompt in (
+        "Create a bar chart with data labels showing values.",
+        "Add value labels above each bar.",
+        "Include percentage labels on the pie chart.",
+        "Enable showVal on the chart series.",
+        "Show labels inside each slice.",
+    ):
+        assert (
+            vp._EXPLICIT_CHART_LABELS_REQUEST_RE.search(chart_label_prompt) is not None
+        ), f"Missed chart label prompt: {chart_label_prompt!r}"
+
+
+def test_gen27_wave1_major4_same_origin_get_hardening_and_redaction() -> None:
+    """Hardened same_origin_get validation, JS guard parity, relative URL & body scrubbing."""
+    origin_page = "http://127.0.0.1:8000/dashboard"
+
+    # 1. Backslashes, control chars, protocol-relative, and non-http(s) page_url schemes.
+    for bad_url in (
+        r"/\evil.com/api",
+        r"/api\logout",
+        r"http://127.0.0.1:8000/a\b",
+        "//evil.com/api",
+        "\x0b/api/items",
+        "/api/items\x0c",
+        "/api/\x00items",
+        "/api/\x7fitems",
+        "/%5cevil.com",
+        "/api/%255clogout",
+        "/%256c%256f%2567%256f%2575%2574",  # double-encoded /logout
+        "/logout.php",
+        "/api/delete_item",
+        "/api/sign-out",
+        "/api/log_out",
+        "/api/items?action=delete",
+        "/api/items?op=logout",
+        "/api/items?method=delete",
+        "/api/items?_method=POST",
+        "/account?logout=1",
+        "/api/items?action=%2564%2565%256c%2565%2574%2565",
+    ):
+        cleaned, err = vb.validate_same_origin_get_url(bad_url, page_url=origin_page)
+        assert cleaned is None and err is not None, f"Should have rejected {bad_url!r}"
+
+    for bad_page in (
+        "file:///tmp/index.html",
+        "chrome://settings",
+        "about:blank",
+        "data:text/html,<h1>hi</h1>",
+        "javascript:alert(1)",
+    ):
+        cleaned, err = vb.validate_same_origin_get_url("/etc/passwd", page_url=bad_page)
+        assert cleaned is None and err is not None, f"Should have rejected page_url={bad_page!r}"
+
+    # Benign read-only paths and queries still pass cleanly.
+    for ok_url in (
+        "/api/orders?status=confirmed",
+        "/api/items?include_deleted=false&page=2",
+        "http://127.0.0.1:8000/api/v1/summary?limit=10",
+    ):
+        cleaned, err = vb.validate_same_origin_get_url(ok_url, page_url=origin_page)
+        assert cleaned == ok_url and err is None, f"Should have allowed {ok_url!r}: {err}"
+
+    # 2. In-page JS template mirrors host-side hardening.
+    js_src = vb._build_readonly_same_origin_get_js("/api/items")
+    assert "iterDecode" in js_src
+    assert "searchParams" in js_src
+    assert "MUTATING_METHOD_KEYS" in js_src
+    assert 'window.location.protocol !== "http:"' in js_src
+
+    # 3. Relative AND absolute URLs both pass through scrub_url (query-param redaction).
+    rel_text, rel_payload = vb._format_same_origin_get_result(
+        "/api/callback?code=AuthCode777&session=Sess999&csrf_token=Csrf123&page=2",
+        {"status": 200, "contentType": "application/json", "redirected": False, "body": "{}"},
+    )
+    assert "AuthCode777" not in rel_text and "AuthCode777" not in rel_payload["url"]
+    assert "Sess999" not in rel_text and "Csrf123" not in rel_text
+    assert "page=2" in rel_payload["url"]
+
+    # 4. Inline auth body scrubbing handles quoted spaces and csrf/xsrf/authenticity_token.
+    raw_body = (
+        '{"password":"my secret pass","csrf_token":"tok_csrf 123",'
+        '"xsrf_token":"tok_xsrf","authenticity_token":"auth_tok_9",'
+        '"session_id":"sess abc","ok":true}'
+    )
+    scrubbed = vb._scrub_same_origin_body(raw_body)
+    for leaked in (
+        "my secret pass",
+        "secret pass",
+        "tok_csrf",
+        "tok_xsrf",
+        "auth_tok_9",
+        "sess abc",
+    ):
+        assert leaked not in scrubbed, f"Leaked {leaked!r} in {scrubbed!r}"
+    assert '"password":"[REDACTED]"' in scrubbed
+    assert '"ok":true' in scrubbed
+
+
+def test_gen27_wave1_major5_tool_bridge_skip_prefix_preserved() -> None:
+    """Legitimate skip_* misnamed actions must not be silently dropped as trailing placeholders."""
+    props: dict[str, Any] = {
+        "actions": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "type": {"type": "string", "enum": ["click", "play", "next_track"]},
+                },
+            },
+        }
+    }
+    # skip_track & skip_intro are NOT placeholders and must be preserved for schema validation!
+    for keep_val in ("skip_track", "skip_intro"):
+        prep = clean_outbound_args(
+            {"actions": [{"type": "play"}, {"type": keep_val}]},
+            props,
+            required=["actions"],
+        )
+        assert prep.cleaned["actions"] == [{"type": "play"}, {"type": keep_val}]
+        assert prep.normalizations == ()
+
+    # Genuine placeholders/noops/trailing *_skip ARE dropped when preceded by valid items.
+    for drop_val in (
+        "wait_placeholder",
+        "noop",
+        "no_op",
+        "dummy",
+        "action_skip",
+        "skip_placeholder",
+        "skip",
+    ):
+        prep = clean_outbound_args(
+            {"actions": [{"type": "play"}, {"type": drop_val}]},
+            props,
+            required=["actions"],
+        )
+        assert prep.cleaned["actions"] == [{"type": "play"}], f"Expected drop for {drop_val!r}"
+        assert prep.normalizations
+
+
+def test_gen27_wave1_major6_incomplete_audit_and_minor4_parenthesized_paths() -> None:
+    """Tight _admits_incomplete_audit avoids false hits; parenthesized preflight paths match."""
+    # Clean PASS summaries that previously false-positived MUST pass cleanly.
+    for clean_summary in (
+        "All R1..R6 passed. Note: pytest skipped 2 Windows-only tests "
+        "and all 14 Linux tests passed.",
+        "The worker properly skipped empty rows when computing totals.",
+        "Page 1 and remaining pages 2-5 all match the spec.",
+    ):
+        assert (
+            cv._admits_incomplete_audit(clean_summary) is None
+        ), f"False positive on clean summary: {clean_summary!r}"
+
+    # Genuine skipped-audit admissions MUST still trigger.
+    for incomplete_summary in (
+        "I skipped checking the final sheet.",
+        "Verified slides 1-3; skipped slides 4-6.",
+        "Slides 4-6 were skipped.",
+        "Remaining pages 2-5 were not checked.",
+        "Only checked page 1.",
+        "Budget exhausted before finishing sheet 3.",
+    ):
+        assert (
+            cv._admits_incomplete_audit(incomplete_summary) is not None
+        ), f"Missed incomplete audit admission: {incomplete_summary!r}"
+
+    # MINOR 4: parenthesized directory/file names match preflight hard codes cleanly.
+    defect = cv.ContractDefect(
+        check_name="formula_check",
+        expected="No formula errors",
+        actual="Summary!A1=#DIV/0!",
+        observed_evidence="report (final).xlsx has #DIV/0! in Summary!A1",
+        target_path="dir (v2)/report (final).xlsx",
+        severity="ambiguous_boundary",
+    )
+    preflight_hfs = (
+        "XLSX_RECALC_FORMULA_ERRORS (dir (v2)/report (final).xlsx): "
+        "1 post-recalc formula error(s) (see sheet): Summary!A1=#DIV/0!",
+    )
+    assert cv._defect_matches_preflight_hard_code(defect, preflight_hfs) is True
+
+
+def test_gen27_wave1_minors_1_2_3_and_5(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression checks for MINOR 1 ($HOME_DIR + O(N)), MINOR 2 (deadline), MINOR 3 (3D/spaces)."""
+    # MINOR 1: $HOME word boundary & linear-time shell var regex.
+    vars_out = al_mod._extract_simple_shell_vars(
+        'OUT="$HOME_DIR/report.pdf"; ALT="$HOME/Desktop/out.pdf"; BR="${HOME}/doc.docx"',
+        home_str="/Users/alice",
+    )
+    assert vars_out["OUT"] == "$HOME_DIR/report.pdf"
+    assert vars_out["ALT"] == "/Users/alice/Desktop/out.pdf"
+    assert vars_out["BR"] == "/Users/alice/doc.docx"
+
+    huge_cmd = "export " + (" " * 25_000) + "OUT=1"
+    t0 = time.monotonic()
+    parsed_huge = al_mod._extract_simple_shell_vars(huge_cmd, home_str="/Users/alice")
+    elapsed = time.monotonic() - t0
+    assert parsed_huge == {"OUT": "1"}
+    assert elapsed < 0.05, f"Quadratic regex regression: took {elapsed:.3f}s"
+
+    # MINOR 2: expired deadline skips soffice immediately & emits non-blocking XLSX_RECALC_TIMEOUT.
+    wb_ok = _build_minimal_xlsx(tmp_path / "deadline.xlsx", sheet_name="Data")
+    spawned: list[list[str]] = []
+    monkeypatch.setattr(vp, "_find_soffice", lambda: "/usr/bin/fake-soffice")
+    monkeypatch.setattr(
+        vp,
+        "_run_isolated_subprocess",
+        lambda argv, **_kw: (spawned.append(list(argv)), (0, b"", b"", False))[1],
+    )
+    findings, hard, meta = vp._preflight_validate_xlsx(
+        wb_ok,
+        display_path="deadline.xlsx",
+        tmp_root=tmp_path,
+        env={},
+        backup_path=None,
+        request_text="",
+        run_soffice_recalc=True,
+        timeout_s=0.0,
+    )
+    assert spawned == []
+    assert hard == []
+    assert any(f["code"] == "XLSX_RECALC_TIMEOUT" and f["blocking"] is False for f in findings)
+    assert "xlsx recalc timed out" in meta
+
+    # MINOR 3: leading '=', trailing spaces inside quoted sheet names, and 3D sheet ranges.
+    valid = frozenset({"sheet1", "sheet2", "sheet3", "q1 ", "s1", "s3", "sheet 1", "sheet 3"})
+    assert vp._validate_chart_formula_ref("=Sheet1!$A$1:$A$5", valid) is None
+    assert vp._validate_chart_formula_ref("'Q1 '!$A$1:$A$5", valid) is None
+    assert vp._validate_chart_formula_ref("Sheet1:Sheet3!$A$1:$A$5", valid) is None
+    assert vp._validate_chart_formula_ref("'S1':'S3'!$A$1:$A$5", valid) is None
+    assert vp._validate_chart_formula_ref("'Sheet 1:Sheet 3'!$A$1:$A$5", valid) is None
+    assert vp._validate_chart_formula_ref("Sheet1:Missing!$A$1:$A$5", valid) is not None
+
+    # End-to-end workbook with trailing space in sheet name ('Q1 ') produces zero broken refs.
+    chart_q1 = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">'
+        "<c:chart><c:plotArea><c:barChart>"
+        "<c:ser><c:val><c:numRef><c:f>='Q1 '!$A$1:$A$2</c:f></c:numRef></c:val></c:ser>"
+        "</c:barChart></c:plotArea></c:chart></c:chartSpace>"
+    )
+    wb_q1 = _build_minimal_xlsx(tmp_path / "q1_space.xlsx", sheet_name="Q1 ", chart_xml=chart_q1)
+    broken_q1, _hid, _vis, cnt_q1 = vp._inspect_xlsx_charts_xml(wb_q1)
+    assert cnt_q1 == 1
+    assert broken_q1 == []
+
+
+@pytest.mark.asyncio
+async def test_gen27_wave1_minor5_zero_tool_refusal_omits_passing_h1_defects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When H1 Path A script already passed and only H2 failed, nudge omits resolved H1 defects."""
+    ws = tmp_path / "ws_minor5"
+    ws.mkdir()
+    cdir = tmp_path / "cdir"
+    cdir.mkdir()
+    h1_dir = cdir / "h1"
+    h1_dir.mkdir()
+    script_path = h1_dir / "verify_contract.py"
+    script_path.write_text("print('R1 PASS: resolved_h1_check')\n", encoding="utf-8")
+
+    async def _noop_exec(
+        cid: str,
+        _args: dict[str, Any],
+        _signal: Any,
+        _on_update: Any,
+        _ctx: ToolContext,
+    ) -> ToolResult:
+        return ToolResult(tool_call_id=cid, content=[TextContent(text="ok")])
+
+    sess = Session(
+        model=_TEST_MODEL,
+        stream_fn=_ForkableStream(lambda _r: _text_turn("ok")),
+        tools=[
+            AgentTool(
+                name="read",
+                description="read",
+                parameters={"type": "object", "properties": {"path": {"type": "string"}}},
+                execute=_noop_exec,
+            )
+        ],
+        transcript=Transcript(tmp_path / "t_minor5"),
+        session_id="minor5-sid",
+        cwd=str(ws),
+        system_blocks_provider=lambda: ["stable"],
+    )
+    sess.set_completion_verification("auto", strategy="deterministic")
+    try:
+        sess._turn_contract_verify_dir = cdir
+        sess._turn_contract_verify_h1_dir = h1_dir
+        sess._turn_contract_verify_script_path = script_path
+        sess._turn_contract_verify_h1_had_fail = True
+        sess._turn_contract_verify_h2_had_fail = True
+        sess._turn_contract_verify_h1_reported_defect_checks = ("resolved_h1_check",)
+        sess._turn_contract_verify_h1_defects = (
+            cv.ContractDefect(
+                check_name="resolved_h1_check",
+                expected="H1_EXPECTED_MARKER",
+                actual="H1_ACTUAL_MARKER",
+                observed_evidence="H1_OBS",
+                target_path="report.xlsx",
+            ),
+        )
+        sess._turn_contract_verify_h2_defects = (
+            cv.VisualDefect(
+                target="slide1.png (top-right)",
+                issue="H2_OVERLAP_MARKER",
+                expected="No text overlap",
+            ),
+        )
+        sess._turn_contract_verify_recheck_attempted = False
+        sess._turn_active_repair_gate_start_ns = time.time_ns()
+        sess._turn_in_contract_verify_repair = True
+        sess._turn_contract_verify_repair_requests = 1
+        sess._turn_executed_tool_calls = 0
+        sess._turn_contract_verify_repair_start_file_mutations = 0
+        sess._turn_contract_verify_repair_start_gui_mutations = 0
+        sess._turn_contract_verify_repair_start_step_seq = 0
+        sess._turn_contract_verify_repair_start_tool_calls = 0
+        sess._turn_contract_verify_budget = None
+        sess._turn_artifact_ledger = al_mod.ExecutionArtifactLedger(cwd=ws)
+        monkeypatch.setattr(sess, "_completion_turn_ended_cleanly", lambda: True)
+
+        msgs = await sess._handle_active_contract_verify_yield()
+        assert len(msgs) == 1
+        assert isinstance(msgs[0], Message)
+        nudge = msgs[0].text or ""
+        assert "H2_OVERLAP_MARKER" in nudge
+        assert "H1_EXPECTED_MARKER" not in nudge
+        assert "resolved_h1_check" not in nudge
+    finally:
+        await sess.dispose()
