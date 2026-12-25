@@ -25351,10 +25351,7 @@ class Session:
                 (
                     binding == proposal_id
                     and owner_text_assents(text)
-                    and all(
-                        named == proposal_id
-                        for named in re.findall(r"\bpp_[0-9a-z]+", text)
-                    )
+                    and all(named == proposal_id for named in re.findall(r"\bpp_[0-9a-z]+", text))
                 )
                 or (
                     proposal_id in text
