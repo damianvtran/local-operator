@@ -88,7 +88,8 @@ export function ModelSheet({
 	const [ownFilter, setOwnFilter] = useState("");
 	const filter = query ?? ownFilter;
 	const setFilter = onQuery ?? setOwnFilter;
-	const [error, setError] = useState("");
+	const [loadError, setLoadError] = useState("");
+	const [pickError, setPickError] = useState("");
 	/* Recents order is FROZEN per open: read once in the open effect, never
 	   re-ranked while the sheet is open (typing or a live catalogue refresh must
 	   not make rows jump under a thumb). */
@@ -105,7 +106,8 @@ export function ModelSheet({
 		/* The caller resets it for a fresh open; here we only make sure a sheet
 		   that has never been opened does not inherit a stale query. */
 		if (!onQuery) setFilter("");
-		setError("");
+		setLoadError("");
+		setPickError("");
 		/* Back to unresolved on every open, because this sheet REFETCHES per open:
 		   keeping the previous list would paint a stale catalogue as though it were
 		   the answer to the request now in flight. */
@@ -122,7 +124,7 @@ export function ModelSheet({
 				   matching models", telling a user whose token expired that their
 				   filter matched nothing. */
 				setModels([]);
-				setError(String((e as Error).message ?? e));
+				setLoadError(String((e as Error).message ?? e));
 			});
 	}, [open]);
 
@@ -194,6 +196,7 @@ export function ModelSheet({
 			kind: "model",
 			label: `${m.provider}/${m.model_id}`,
 		});
+		setPickError("");
 		try {
 			const receipt = await sendCommand(pid, {
 				op: "set_model",
@@ -210,7 +213,7 @@ export function ModelSheet({
 			onClose();
 		} catch (e) {
 			settleSettingsPick(pid, fields.request_id);
-			setError(String((e as Error).message ?? e));
+			setPickError(String((e as Error).message ?? e));
 		}
 	};
 
@@ -233,12 +236,18 @@ export function ModelSheet({
 					data-model-selector={m.selector}
 					onClick={() => void choose(m)}
 					aria-current={current ? "true" : undefined}
-					className="flex min-h-11 w-full items-center gap-2 rounded-sm px-2 text-start active:bg-surface"
+					className={`flex min-h-11 w-full scroll-mt-9 items-center gap-2 rounded-sm px-2 text-start active:bg-surface${subtitle !== null ? " py-1.5" : ""}`}
 				>
 					<span className="flex min-w-0 flex-1 flex-col">
 						<span data-ltr className="truncate text-body text-ink">{m.name}</span>
+						{/* Provider slugs share m.name's LTR leading axis under RTL chrome;
+						    localized `needs sign-in` follows its own script via `dir="auto"`. */}
 						{subtitle !== null ? (
-							<span className="truncate text-meta text-ink-dim">{subtitle}</span>
+							kind === ROW_RECENTS && m.connected !== false ? (
+								<span data-ltr className="truncate text-meta text-ink-dim">{subtitle}</span>
+							) : (
+								<span dir="auto" className="truncate text-meta text-ink-dim">{subtitle}</span>
+							)
 						) : null}
 					</span>
 					{kind === ROW_SEARCH ? (
@@ -257,12 +266,12 @@ export function ModelSheet({
 	   catalogue resolves. Never autofocused: opening the virtual keyboard on
 	   open would cover the browse list (default focus stays on ✕). */
 	const headerDetail = (
-		<div className="shrink-0 flex flex-col gap-2 px-3 pt-1 pb-2">
+		<div className="shrink-0 flex flex-col gap-2 px-2 pt-1 pb-2">
 			{onOpenEffort && projection.effort_ladder.length > 0 ? (
 				<button
 					type="button"
 					onClick={onOpenEffort}
-					className="flex min-h-11 items-center justify-between rounded-sm px-2 text-start text-body active:bg-surface"
+					className="flex min-h-11 scroll-mt-9 items-center justify-between rounded-sm px-2 text-start text-body active:bg-surface"
 				>
 					{messageRuntime.t("relay.chrome.model.effort")}
 					<span className="text-ink-dim">{projection.effort}</span>
@@ -270,13 +279,16 @@ export function ModelSheet({
 			) : null}
 			<input
 				value={filter}
-				onChange={(e) => setFilter(e.target.value)}
+				onChange={(e) => {
+					setFilter(e.target.value);
+					if (pickError) setPickError("");
+				}}
 				placeholder={messageRuntime.t("relay.session.model.filter_placeholder")}
 				spellCheck={false}
 				autoCapitalize="off"
 				autoCorrect="off"
 				aria-label={messageRuntime.t("relay.session.model.filter_placeholder")}
-				className="min-h-11 w-full rounded-sm bg-canvas px-3 text-body text-ink outline-none placeholder:text-ink-dim"
+				className="min-h-11 w-full rounded-sm bg-canvas px-2 text-body text-ink outline-none placeholder:text-ink-dim"
 			/>
 		</div>
 	);
@@ -294,21 +306,26 @@ export function ModelSheet({
 			   scroller absorbs the difference. */
 			fixedHeight={0.75}
 		>
-			{/* ONE exclusive ladder: error → loading → empty-catalogue → no-match →
-			    sections/rows. Each rung replaces the next so contradictory advice
-			    never stacks under an error or an unresolved fetch. */}
-			{error ? (
-				<p className="px-3 py-1 text-body-sm text-danger">{error}</p>
+			{/* A pick-time refusal is an action error, not a load failure: it renders
+			    ABOVE the resolved catalogue so rows stay mounted and tappable, never
+			    discarding the list or stranding the user on an unrendered filter. */}
+			{pickError ? <p role="alert" className="px-4 py-1 text-body-sm text-danger">{pickError}</p> : null}
+			{/* ONE exclusive load/browse ladder: loadError → loading → empty-catalogue
+			    → no-match → sections/rows. Only a load failure governs the exclusive
+			    ladder (when there is no resolved catalogue); each rung replaces the
+			    next so contradictory advice never stacks under an error. */}
+			{loadError ? (
+				<p role="alert" className="px-4 py-2 text-body-sm text-danger">{loadError}</p>
 			) : models === null ? (
-				<p className="px-3 py-2 text-body-sm text-ink-dim">{messageRuntime.t("relay.session.model.loading")}</p>
+				<p className="px-4 py-2 text-body-sm text-ink-dim">{messageRuntime.t("relay.session.model.loading")}</p>
 			) : models.length === 0 ? (
 				/* Empty catalogue is a fact about the machine's credentials, not the
 				   query — recovery lives on the runtime's providers. */
-				<p className="px-3 py-2 text-body-sm text-ink-dim">{messageRuntime.t("relay.session.model.empty_catalogue")}</p>
-			) : filtered.length === 0 ? (
+				<p className="px-4 py-2 text-body-sm text-ink-dim">{messageRuntime.t("relay.session.model.empty_catalogue")}</p>
+			) : filtered.length === 0 && !pickError ? (
 				/* Reachable only after a resolved non-empty catalogue excluded
-				   everything via the user's filter. */
-				<p className="px-3 py-2 text-body-sm text-ink-dim">{messageRuntime.t("relay.session.model.no_matches")}</p>
+				   everything via the user's filter, with no pick refusal showing. */
+				<p className="px-4 py-2 text-body-sm text-ink-dim">{messageRuntime.t("relay.session.model.no_matches")}</p>
 			) : searching ? (
 				<div className="flex flex-col gap-0 pb-2">
 					{filtered.map((m) => renderRow(m, ROW_SEARCH))}
@@ -318,10 +335,13 @@ export function ModelSheet({
 					{browseSections.map((section, index) => {
 						const headingId = `${headingBaseId}-${index}`;
 						return (
-							<div key={section.key} role="group" aria-labelledby={headingId}>
+							/* Top separation lives on the non-sticky group wrapper (`pt-4`),
+							   never `mt-*` on `<h3>`: sticky offsets measure from the margin
+							   box, so `mt-*` would leave a gap at the scroller top. */
+							<div key={section.key} role="group" aria-labelledby={headingId} className={index > 0 ? "pt-4" : undefined}>
 								<h3
 									id={headingId}
-									className="sticky top-0 z-10 flex min-h-8 items-center justify-between gap-2 bg-elevated px-4 text-meta font-medium text-ink-muted"
+									className="sticky top-0 z-10 flex h-8 items-end justify-between gap-2 bg-elevated px-4 pb-1 text-meta font-medium text-ink-muted"
 								>
 									<span className="min-w-0 truncate">
 										{section.isRecents ? messageRuntime.t("relay.session.model.recents") : section.provider}

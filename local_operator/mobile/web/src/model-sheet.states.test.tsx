@@ -28,17 +28,19 @@
 // now, and each is asserted NEGATIVELY as well (the no-match copy must be
 // ABSENT while unresolved, and present only after an empty resolution) so the
 // gate itself is observable.
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ModelSheet } from "./components/model-sheet";
+import { resetSettingsDeferForTests } from "./lib/settings-defer";
 import type { ModelEntry, SessionProjection } from "./types";
 
 const getModels = vi.fn();
+const sendCommand = vi.fn();
 
 vi.mock("./api", () => ({
 	getModels: (...args: unknown[]) => getModels(...args),
-	sendCommand: vi.fn(async () => ({ ok: true })),
+	sendCommand: (...args: unknown[]) => sendCommand(...args),
 	getDirectories: vi.fn(async () => ({ home: "/Users/x", recent: [], tmp: "" })),
 	startSession: vi.fn(),
 }));
@@ -74,14 +76,18 @@ const ROWS: ModelEntry[] = [
 ];
 
 /** Open the in-session sheet. */
-function renderSheet() {
+function renderSheet(onClose: () => void = () => {}) {
 	return render(
-		<ModelSheet open onClose={() => {}} pid="1" projection={projection} />,
+		<ModelSheet open onClose={onClose} pid="1" projection={projection} />,
 	);
 }
 
 beforeEach(() => {
 	vi.clearAllMocks();
+	getModels.mockReset();
+	sendCommand.mockReset();
+	sendCommand.mockResolvedValue({ ok: true });
+	resetSettingsDeferForTests();
 	document.body.innerHTML = "";
 	localStorage.clear();
 });
@@ -134,5 +140,81 @@ describe("the in-session sheet", () => {
 		fireEvent.change(input, { target: { value: "zzzznomatch" } });
 
 		expect(screen.getByText(NO_MATCH)).toBeTruthy();
+	});
+
+	it("keeps loaded rows visible, filterable, and retryable after a refused pick", async () => {
+		const pickRows: ModelEntry[] = [
+			{
+				selector: "xai/grok-4.6",
+				provider: "xai",
+				model_id: "grok-4.6",
+				name: "Grok 4.6",
+				label: "Grok 4.6",
+				connected: true,
+				aggregated: false,
+			},
+			ROWS[0],
+			{
+				selector: "openai/gpt-5",
+				provider: "openai",
+				model_id: "gpt-5",
+				name: "GPT-5",
+				label: "GPT-5",
+				connected: true,
+				aggregated: false,
+			},
+		];
+		const REFUSAL = "no credential for provider xai";
+		getModels.mockResolvedValue({ models: pickRows });
+		sendCommand
+			.mockRejectedValueOnce(new Error(REFUSAL))
+			.mockResolvedValueOnce({ ok: true });
+		const onClose = vi.fn();
+
+		renderSheet(onClose);
+
+		await screen.findByText("Grok 4.6");
+		const renderedButtons = () =>
+			document.querySelectorAll("[data-model-selector]");
+		const countBefore = renderedButtons().length;
+		expect(countBefore).toBe(3);
+
+		const xaiRow = document.querySelector<HTMLButtonElement>(
+			'[data-model-selector="xai/grok-4.6"]',
+		)!;
+		fireEvent.click(xaiRow);
+
+		const alert = await screen.findByRole("alert");
+		expect(alert.textContent).toBe(REFUSAL);
+		expect(screen.queryByText(NO_MATCH)).toBeNull();
+		expect(screen.queryByText(EMPTY_CATALOGUE)).toBeNull();
+		expect(screen.queryByText("loading…")).toBeNull();
+		// A refused set_model is an action error on a resolved catalogue: all
+		// rows stay mounted right underneath it instead of disappearing.
+		expect(renderedButtons()).toHaveLength(countBefore);
+		expect(onClose).not.toHaveBeenCalled();
+		expect(localStorage.getItem("lo-mobile-model-recents")).toBeNull();
+
+		// Typing in the filter still filters rows and clears the pick error.
+		const input = screen.getByPlaceholderText("filter models");
+		fireEvent.change(input, { target: { value: "claude" } });
+
+		await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+		expect(screen.getByText("Claude Opus 5")).toBeTruthy();
+		expect(screen.queryByText("Grok 4.6")).toBeNull();
+
+		// Clicking a visible sibling row fires a second set_model and closes on ack.
+		fireEvent.click(
+			document.querySelector<HTMLButtonElement>(
+				'[data-model-selector="anthropic/claude-opus-5"]',
+			)!,
+		);
+		await waitFor(() => expect(sendCommand).toHaveBeenCalledTimes(2));
+		await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+		expect(sendCommand.mock.calls[1]?.[1]).toMatchObject({
+			op: "set_model",
+			provider: "anthropic",
+			model_id: "claude-opus-5",
+		});
 	});
 });

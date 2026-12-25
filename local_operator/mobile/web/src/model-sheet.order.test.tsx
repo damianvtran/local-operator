@@ -295,6 +295,69 @@ describe("the phone's model sheet browse layout", () => {
 		// Provider appears ONCE on a search row (right slot), never repeated in subtitle.
 		expect(row.textContent!.split("anthropic")).toHaveLength(2);
 	});
+
+	it("separates sections on wrappers, bottom-anchors compact headers, and aligns 2-line subtitles", async () => {
+		const connected = makeRow("xai/grok-4.6", "xai", true);
+		const sibling = makeRow("openai/gpt-5", "openai", true);
+		const disconnected = makeRow("anthropic/unauthed-model", "anthropic", false);
+		rememberModelSelector(connected.selector, SEED_TIME);
+		vi.mocked(getModels).mockResolvedValueOnce({
+			models: [connected, sibling, disconnected],
+		});
+
+		render(<ModelSheet open onClose={() => {}} pid="1" projection={projection} />);
+		await waitFor(() => expect(renderedOrder()).toHaveLength(3));
+
+		const tokenList = (el: Element) =>
+			(el.getAttribute("class") ?? "").split(/\s+/).filter(Boolean);
+
+		const groups = sectionGroups();
+		expect(groups).toHaveLength(3);
+		expect(groupLabel(groups[0])).toBe("recents");
+		for (const [index, group] of groups.entries()) {
+			const classes = tokenList(group);
+			if (index > 0) expect(classes).toContain("pt-4");
+			else expect(classes).not.toContain("pt-4");
+
+			const h3 = group.querySelector("h3")!;
+			const h3Classes = tokenList(h3);
+			for (const cls of ["sticky", "top-0", "bg-elevated", "h-8"]) {
+				expect(h3Classes).toContain(cls);
+			}
+			expect(h3Classes.some((c) => c.startsWith("mt-"))).toBe(false);
+		}
+
+		// Recents 2-line row: provider-slug subtitle shares m.name's data-ltr axis.
+		const recentBtn = rowButton(connected.selector);
+		const recentClasses = tokenList(recentBtn);
+		expect(recentClasses).toContain("py-1.5");
+		expect(recentClasses).toContain("min-h-11");
+		expect(recentClasses).toContain("scroll-mt-9");
+		const recentSub = recentBtn.querySelector("span.text-meta")!;
+		expect(recentSub.textContent).toBe("xai");
+		expect(recentSub.hasAttribute("data-ltr")).toBe(true);
+
+		// Single-line provider row keeps min-h-11 without extra vertical padding.
+		const singleLineBtn = rowButton(sibling.selector);
+		const singleClasses = tokenList(singleLineBtn);
+		expect(singleClasses).toContain("min-h-11");
+		expect(singleClasses).toContain("scroll-mt-9");
+		expect(singleClasses).not.toContain("py-1.5");
+		expect(singleLineBtn.querySelector("span.text-meta")).toBeNull();
+
+		// Localized needs sign-in subtitle follows its own script with dir="auto".
+		const unauthBtn = rowButton(disconnected.selector);
+		expect(tokenList(unauthBtn)).toContain("py-1.5");
+		const unauthSub = unauthBtn.querySelector("span.text-meta")!;
+		expect(unauthSub.textContent).toBe("needs sign-in");
+		expect(unauthSub.getAttribute("dir")).toBe("auto");
+		expect(unauthSub.hasAttribute("data-ltr")).toBe(false);
+
+		// m.name span keeps its data-ltr truncation island untouched (#3351).
+		for (const btn of [recentBtn, singleLineBtn, unauthBtn]) {
+			expect(btn.querySelector("span.text-body")?.hasAttribute("data-ltr")).toBe(true);
+		}
+	});
 });
 
 describe("filtering the sheet", () => {
