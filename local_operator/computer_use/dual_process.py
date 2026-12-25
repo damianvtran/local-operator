@@ -2017,6 +2017,60 @@ async def invoke_reflex_model(
     return parse_reflex_decision(raw)
 
 
+async def resolve_reflex_decision(
+    stream_fn: Any,
+    *,
+    candidates: Sequence[Any],
+    bench: ReflexRouteBench,
+    utterance: str,
+    snapshot: FrontmostContextSnapshot,
+    abort: Any,
+    timeout_s: float = REFLEX_OUTER_TIMEOUT_S,
+    ledger: Any | None = None,
+    still_current: Callable[[], bool] | None = None,
+) -> ReflexDecision | None:
+    """Serve one reflex turn across ``candidates`` (``mini`` + ``mini_fallbacks``).
+
+    A candidate that raises (quota, 429, transport) is benched on ``bench`` and
+    the next candidate serves the same request; the first non-None decision
+    wins.  An unparsable (None) decision benches the candidate and moves on,
+    unless ``abort`` fired or ``still_current`` reports the turn was superseded
+    (the session's generation fence) — then the lane stops without benching.
+    Extracted from ``ComputerSession._run_reflex_lane`` so the benchmark
+    harness exercises the same candidate loop the session runs.
+    """
+    for cand in candidates:
+        if bench.is_benched(cand):
+            continue
+        try:
+            decision = await invoke_reflex_model(
+                stream_fn,
+                tier=cand,
+                utterance=utterance,
+                snapshot=snapshot,
+                abort=abort,
+                timeout_s=timeout_s,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 — bench the failing candidate and try the fallback
+            bench.bench(cand)
+            continue
+        if decision is not None:
+            if ledger is not None:
+                # Surface which provider/model served the reflex loop (§4.12).
+                ledger.reflex_route = f"{cand.provider}/{cand.model_id}"
+            return decision
+        # Unparsable output: stop if the turn was aborted or superseded by a
+        # newer generation, otherwise bench this candidate and try the next one.
+        if getattr(abort, "aborted", False):
+            return None
+        if still_current is not None and not still_current():
+            return None
+        bench.bench(cand)
+    return None
+
+
 async def execute_safe_reflex_action(
     decision: ReflexDecision,
     *,
@@ -2213,5 +2267,6 @@ __all__ = [
     "mint_receipt_id",
     "parse_reflex_decision",
     "reflex_handoff",
+    "resolve_reflex_decision",
     "snapshot_grounding",
 ]
