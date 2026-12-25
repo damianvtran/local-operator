@@ -311,7 +311,7 @@ _PROTOCOL_FRAME_LIMIT = 32 * 1024 * 1024
 #: Parent-side bounds for inline ``show_image()`` attachments. Explicit
 #: ``max_edge`` clamps to ``[EVAL_IMAGE_MIN_EDGE, IMAGE_MAX_EDGE]``
 #: (``[256, 1568]``); omitted ``max_edge`` defaults to
-#: ``EVAL_IMAGE_DEFAULT_EDGE`` (``768``) on single-image calls,
+#: ``EVAL_IMAGE_DEFAULT_EDGE`` (``896``) on single-image calls,
 #: ``EVAL_IMAGE_BATCH_DEFAULT_EDGE`` (``896``) on multi-image calls
 #: (``2-4`` images), or ``EVAL_IMAGE_TALL_DOC_EDGE`` (``1280`` single /
 #: ``896`` batch) for tall portrait text pages (``height > width`` and

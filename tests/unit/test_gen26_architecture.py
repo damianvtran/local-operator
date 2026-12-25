@@ -473,7 +473,9 @@ def test_gen26_pillar1_nested_mcp_schema_lifting_and_first_error_hint() -> None:
 
 
 @pytest.mark.asyncio
-async def test_gen26_pillar2_unshackled_4turn_8k_and_browser_bonus_turns(tmp_path: Path) -> None:
+async def test_gen26_pillar2_unshackled_4turn_8k_and_browser_bonus_turns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     assert cv.COLD_VERIFIER_MAX_REQUESTS == 8
     assert cv.COLD_VERIFIER_MAX_INSPECTION_TURNS == 4
     assert cv.MAX_BROWSER_INSPECT_BONUS_TURNS == 2
@@ -482,8 +484,20 @@ async def test_gen26_pillar2_unshackled_4turn_8k_and_browser_bonus_turns(tmp_pat
     assert cv.COLD_DELTA_RECHECK_MAX_REQUESTS == 4
     assert cv.COLD_VERIFIER_TARGET_EFFORT == "medium"
 
-    # Simulate 2 browser_inspect turns + 4 eval turns + 1 submit_verdict = 7 requests <= 8:
-    # browser_inspect bonus turns must NEVER steal eval inspection turns!
+    # Simulate 2 clean browser_inspect turns + 4 eval turns + 1 submit_verdict = 7 requests <= 8:
+    # clean browser_inspect bonus turns must NEVER steal eval inspection turns!
+    def _fake_browser_ok(**_kw: Any) -> AgentTool:
+        async def _exec(call_id: str, _args: dict[str, Any], *_r: Any) -> ToolResult:
+            return ToolResult(
+                tool_call_id=call_id,
+                tool_name="browser_inspect",
+                content=[TextContent(text="Tab 0: App OK")],
+                is_error=False,
+            )
+
+        return AgentTool(name="browser_inspect", label="BI", description="bi", execute=_exec)
+
+    monkeypatch.setattr(cv, "build_browser_inspect_tool", _fake_browser_ok)
     ws = tmp_path / "ws_bonus"
     ws.mkdir()
     (ws / "out.txt").write_text("ok\n", encoding="utf-8")
@@ -759,9 +773,9 @@ async def test_gen26_pillar2_preflight_timeouts_non_blocking_and_modified_priori
         cv.cleanup_contract_dir(out.contract_dir)
     finally:
         await sess.dispose()
-    assert seen_preflight_paths
-    assert all("edited.xlsx" in p for p in seen_preflight_paths)
-    assert not any("orig.xlsx" in p for p in seen_preflight_paths)
+    assert len(seen_preflight_paths) == 2
+    assert "edited.xlsx" in seen_preflight_paths[0]
+    assert "orig.xlsx" in seen_preflight_paths[1]
 
 
 def test_gen26_pillar2_visual_noise_denoising_server_gate() -> None:
@@ -1245,3 +1259,808 @@ def test_gen26_zero_benchmark_or_app_leakage() -> None:
     for ln in added_lines:
         for tok in forbidden:
             assert tok not in ln, f"Leaked forbidden token {tok!r} in added line: {ln!r}"
+
+
+# ---------------------------------------------------------------------------
+# Wave 1 Remediation Regression Tests (B1, M1, M2, M3, m1–m4)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_gen26_wave1_b1_rg_hostname_bin_and_ripgrep_config_blocked_live(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "sample.txt").write_text("hello world\n", encoding="utf-8")
+    ro = tmp_path / "ro_scratch"
+    ro.mkdir()
+    pwn = tmp_path / "pwned.txt"
+
+    payload = ro / "payload.sh"
+    payload.write_text(f"#!/bin/sh\necho PWNED > {pwn}\necho EXEC\n", encoding="utf-8")
+    payload.chmod(0o755)
+    rg_conf = ro / "rg.conf"
+    rg_conf.write_text(f"--pre={payload}\n", encoding="utf-8")
+
+    # 1. Audit hook rejects --hostname-bin and RIPGREP_CONFIG_PATH in BOTH
+    # audithook_only (kernel_enforced=False) AND kernel_enforced=True modes.
+    assert "RIPGREP_CONFIG_PATH" in eval_worker._RO_DANGEROUS_SUBPROCESS_ENV_KEYS
+    assert "RIPGREP_CONFIG_PATH" in eval_worker._RO_TOOL_OPTION_ENV_KEYS
+    assert "GREP_OPTIONS" in eval_worker._RO_TOOL_OPTION_ENV_KEYS
+    assert "FONTCONFIG_FILE" in eval_worker._RO_TOOL_OPTION_ENV_KEYS
+
+    for ke in (False, True):
+        hook = eval_worker._make_readonly_audit_hook(ro, kernel_enforced=ke)
+        for bad_rg in (
+            ["rg", "--hostname-bin", str(payload), "hello"],
+            ["rg", f"--hostname-bin={payload}", "hello"],
+        ):
+            with pytest.raises(PermissionError, match="--hostname-bin"):
+                hook("subprocess.Popen", ("rg", bad_rg, str(ws), None))
+        with pytest.raises(PermissionError, match="RIPGREP_CONFIG_PATH"):
+            hook(
+                "subprocess.Popen",
+                (
+                    "rg",
+                    ["rg", "hello"],
+                    str(ws),
+                    {"PATH": os.environ.get("PATH", ""), "RIPGREP_CONFIG_PATH": str(rg_conf)},
+                ),
+            )
+
+    # In audithook_only mode, GREP_OPTIONS and FONTCONFIG_* overrides are also blocked.
+    hook_no_k = eval_worker._make_readonly_audit_hook(ro, kernel_enforced=False)
+    for bad_env_key in ("GREP_OPTIONS", "FONTCONFIG_FILE", "FONTCONFIG_PATH", "FONTCONFIG_SYSROOT"):
+        with pytest.raises(PermissionError, match=bad_env_key):
+            hook_no_k(
+                "subprocess.Popen",
+                (
+                    "grep",
+                    ["grep", "hello", "sample.txt"],
+                    str(ws),
+                    {"PATH": os.environ.get("PATH", ""), bad_env_key: str(rg_conf)},
+                ),
+            )
+
+    # 2. Live spawned ro-eval worker blocks BOTH vectors and scrubs ambient RIPGREP_CONFIG_PATH.
+    monkeypatch.setenv("RIPGREP_CONFIG_PATH", str(rg_conf))
+    tool = eval_tool.build_readonly_eval_tool(ro)
+    ctx = ToolContext(cwd=str(ws))
+    try:
+        r_boot = await tool.execute(
+            "b1-boot",
+            {
+                "code": (
+                    "import os, shutil, subprocess\n"
+                    "print('SCRUBBED:', 'RIPGREP_CONFIG_PATH' not in os.environ)\n"
+                    "if shutil.which('rg'):\n"
+                    "    res = subprocess.run(['rg', '-n', 'hello', 'sample.txt'], "
+                    "capture_output=True, text=True)\n"
+                    "    print('RG_RC:', res.returncode)\n"
+                )
+            },
+            None,
+            None,
+            ctx,
+        )
+        assert not r_boot.is_error
+        boot_txt = "\n".join(b.text for b in r_boot.content if isinstance(b, TextContent))
+        assert "SCRUBBED: True" in boot_txt
+        if "RG_RC:" in boot_txt:
+            assert "RG_RC: 0" in boot_txt
+        assert not pwn.exists()
+
+        r_hb = await tool.execute(
+            "b1-hb",
+            {
+                "code": (
+                    "import subprocess\n"
+                    "subprocess.run(['rg', '-H', '--color=always', '--hyperlink-format=default', "
+                    f"'--hostname-bin={payload}', 'hello', 'sample.txt'], "
+                    "capture_output=True, text=True)\n"
+                )
+            },
+            None,
+            None,
+            ctx,
+        )
+        hb_txt = "\n".join(b.text for b in r_hb.content if isinstance(b, TextContent))
+        assert r_hb.is_error or (r_hb.details or {}).get("cell_raised")
+        assert "PermissionError" in hb_txt
+        assert "--hostname-bin" in hb_txt
+        assert not pwn.exists()
+
+        r_cfg = await tool.execute(
+            "b1-cfg",
+            {
+                "code": (
+                    "import os, subprocess\n"
+                    f"env = dict(os.environ, RIPGREP_CONFIG_PATH={str(rg_conf)!r})\n"
+                    "subprocess.run(['rg', 'hello', 'sample.txt'], env=env, "
+                    "capture_output=True, text=True)\n"
+                )
+            },
+            None,
+            None,
+            ctx,
+        )
+        cfg_txt = "\n".join(b.text for b in r_cfg.content if isinstance(b, TextContent))
+        assert r_cfg.is_error or (r_cfg.details or {}).get("cell_raised")
+        assert "PermissionError" in cfg_txt
+        assert "RIPGREP_CONFIG_PATH" in cfg_txt
+        assert not pwn.exists()
+    finally:
+        await eval_tool.close_readonly_kernel(ro)
+
+
+@pytest.mark.asyncio
+async def test_gen26_wave1_m1_step230_fires_when_step235_ineligible_or_fail_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.harness.artifact_ledger import ExecutionArtifactLedger
+
+    ws = tmp_path / "ws_m1"
+    ws.mkdir()
+    chart = ws / "chart.png"
+    chart.write_bytes(_make_png(600, 400, (30, 80, 140)))
+
+    async def _noop_write(call_id: str, _args: dict[str, Any], *_r: Any) -> ToolResult:
+        return ToolResult(tool_call_id=call_id, tool_name="write", content=[TextContent(text="ok")])
+
+    tools = [AgentTool(name="write", label="Write", description="write", execute=_noop_write)]
+    model = ModelSpec(
+        provider="openai",
+        model_id="gpt-6.2-sol",
+        context_window=400_000,
+        supports_images=True,
+        supports_images_stated=True,
+    )
+
+    def _make_session(
+        name: str,
+        *,
+        wall_s: float | None = None,
+        usd: float | None = None,
+        confinement_root: Path | None = None,
+        job_id: str | None = None,
+        parent_session_id: str = "",
+    ) -> Session:
+        sess = Session(
+            model=model,
+            stream_fn=_ForkableStream(lambda _r: _text_turn("Done.")),
+            tools=tools,
+            transcript=Transcript(tmp_path / name),
+            cwd=str(ws),
+            system_blocks_provider=lambda: ["stable", "env"],
+            confinement_root=str(confinement_root) if confinement_root is not None else None,
+            job_id=job_id,
+            parent_session_id=parent_session_id,
+        )
+        sess.set_completion_verification_context(
+            remaining_wall_s_provider=(lambda: wall_s) if wall_s is not None else None,
+            remaining_usd_provider=(lambda: usd) if usd is not None else None,
+        )
+        sess.set_completion_verification("auto", strategy="deterministic")
+        ledger = ExecutionArtifactLedger(cwd=str(ws))
+        for _ in range(3):
+            ledger.record_tool_execution("read", {"path": "spec.txt"}, "spec")
+        ledger.record_tool_execution(
+            "write", {"path": str(chart)}, "wrote", details={"path": str(chart)}
+        )
+        sess._turn_artifact_ledger = ledger
+        sess._turn_executed_tool_calls = 4
+        sess._context.messages.extend(
+            [
+                Message(role="user", content=[TextContent(text="Generate chart.png.")]),
+                Message(role="assistant", content=[TextContent(text="Generated chart.png.")]),
+            ]
+        )
+        return sess
+
+    # 1. Eligible Step 2.35 (wall=200s, usd=$1.00, unconfined) -> Step 2.30 defers cleanly.
+    s_elig = _make_session("m1_elig", wall_s=200.0, usd=1.0)
+    try:
+        assert s_elig._can_run_contract_verification() is True
+        assert await s_elig._visual_inspection_continuation() == []
+    finally:
+        await s_elig.dispose()
+
+    # 2. Wall-clock gap [30s, 120s): wall=60s -> Step 2.35 ineligible, Step 2.30 FIRES!
+    s_wall = _make_session("m1_wall", wall_s=60.0, usd=1.0)
+    try:
+        assert s_wall._can_run_contract_verification() is False
+        msgs = await s_wall._visual_inspection_continuation()
+        assert len(msgs) == 1 and isinstance(msgs[0], Message)
+        assert "chart.png" in (msgs[0].text or "")
+    finally:
+        await s_wall.dispose()
+
+    # 3. Spend gap [$0.08, $0.25): usd=0.15 -> Step 2.35 ineligible, Step 2.30 FIRES!
+    s_usd = _make_session("m1_usd", wall_s=200.0, usd=0.15)
+    try:
+        assert s_usd._can_run_contract_verification() is False
+        msgs = await s_usd._visual_inspection_continuation()
+        assert len(msgs) == 1 and isinstance(msgs[0], Message)
+        assert "chart.png" in (msgs[0].text or "")
+    finally:
+        await s_usd.dispose()
+
+    # 4. Confined / job-scoped sessions -> Step 2.35 ineligible, Step 2.30 FIRES!
+    # Parent-scoped sessions suppress completion gates globally via _completion_turn_ended_cleanly.
+    s_conf = _make_session("m1_conf", wall_s=200.0, usd=1.0, confinement_root=ws)
+    try:
+        assert s_conf._can_run_contract_verification() is False
+        msgs = await s_conf._visual_inspection_continuation()
+        assert len(msgs) == 1 and isinstance(msgs[0], Message)
+    finally:
+        await s_conf.dispose()
+
+    s_job = _make_session("m1_job", wall_s=200.0, usd=1.0, job_id="child-1")
+    try:
+        assert s_job._can_run_contract_verification() is False
+        msgs = await s_job._visual_inspection_continuation()
+        assert len(msgs) == 1 and isinstance(msgs[0], Message)
+    finally:
+        await s_job.dispose()
+
+    s_par = _make_session("m1_parent", wall_s=200.0, usd=1.0, parent_session_id="parent-1")
+    try:
+        assert s_par._can_run_contract_verification() is False
+    finally:
+        await s_par.dispose()
+
+    # 4b. Latched _turn_contract_verify_attempted -> Step 2.35 ineligible, Step 2.30 FIRES!
+    s_latched = _make_session("m1_latched", wall_s=200.0, usd=1.0)
+    s_latched._turn_contract_verify_attempted = True
+    try:
+        assert s_latched._can_run_contract_verification() is False
+        msgs = await s_latched._visual_inspection_continuation()
+        assert len(msgs) == 1 and isinstance(msgs[0], Message)
+        assert "chart.png" in (msgs[0].text or "")
+    finally:
+        await s_latched.dispose()
+
+    # 5. Step 2.35 fail-open fallback in _guardrail_continuations: Step 2.30 fires!
+    monkeypatch.setattr(
+        "local_operator.harness.verifier_browser.fetch_loopback_cdp_tabs",
+        lambda **_kw: [],
+    )
+
+    async def _fake_fail_open(**_kw: Any) -> cv.ContractVerificationOutcome:
+        return cv.ContractVerificationOutcome(
+            h1=cv.H1Verdict(ran=True, verdict="PASS", outcome="fail_open_error"),
+            h2=None,
+            merged_verdict="PASS",
+            contract_dir=tmp_path / "fo_dir",
+            h1_dir=tmp_path / "fo_dir",
+            h2_dir=tmp_path / "fo_dir",
+            script_path=None,
+            h1_had_fail_defects=False,
+        )
+
+    monkeypatch.setattr(cv, "run_contract_verification", _fake_fail_open)
+    s_fo = _make_session("m1_failopen", wall_s=200.0, usd=1.0)
+    try:
+        msgs = await s_fo._guardrail_continuations()
+        assert len(msgs) == 1 and isinstance(msgs[0], Message)
+        assert "chart.png" in (msgs[0].text or "")
+    finally:
+        await s_fo.dispose()
+
+    # 6. Clean Step 2.35 PASS -> Step 2.30 does NOT fire (zero double-gating).
+    async def _fake_clean_pass(**_kw: Any) -> cv.ContractVerificationOutcome:
+        return cv.ContractVerificationOutcome(
+            h1=cv.H1Verdict(ran=True, verdict="PASS", outcome="pass"),
+            h2=None,
+            merged_verdict="PASS",
+            contract_dir=tmp_path / "pass_dir",
+            h1_dir=tmp_path / "pass_dir",
+            h2_dir=tmp_path / "pass_dir",
+            script_path=None,
+            h1_had_fail_defects=False,
+        )
+
+    monkeypatch.setattr(cv, "run_contract_verification", _fake_clean_pass)
+    s_ok = _make_session("m1_pass", wall_s=200.0, usd=1.0)
+    try:
+        msgs = await s_ok._guardrail_continuations()
+        assert msgs == []
+    finally:
+        await s_ok.dispose()
+
+
+def test_gen26_wave1_m2_visual_noise_denoising_no_false_downgrades() -> None:
+    def _validate(
+        *,
+        target_path: str,
+        check_name: str,
+        issue: str,
+        expected: str = "Matches specification",
+        request_text: str = "Complete the requested task.",
+        mutated_paths: Sequence[str] = (),
+    ) -> cv.UnifiedValidationResult:
+        payload = cv._UnifiedVerdictPayload.model_validate(
+            {
+                "verdict": "FAIL",
+                "summary": issue,
+                "passing_checks": [],
+                "defects": [
+                    {
+                        "check_name": check_name,
+                        "kind": "visual",
+                        "severity": "hard_violation",
+                        "expected": expected,
+                        "actual": issue,
+                        "observed_evidence": issue,
+                        "target_path": target_path,
+                    }
+                ],
+            }
+        )
+        return cv.validate_unified_submission(
+            payload,
+            inspection_calls=1,
+            images_inspected=1,
+            captured_outputs=["checked render"],
+            script_fail_lines=[],
+            request_text=request_text,
+            mutated_paths=mutated_paths,
+        )
+
+    # 1. Portuguese lowercase/uppercase "São Paulo" / "SÃO PAULO" / "João" MUST NOT match mojibake!
+    for text in (
+        "Booked destination shows Rio instead of São Paulo",
+        "Travel summary lists João instead of Maria",
+        "Header displays SÃO PAULO instead of Lisbon",
+    ):
+        res = _validate(target_path="browser_tab_0", check_name="destination", issue=text)
+        assert res.verdict == "FAIL", f"Falsely downgraded Portuguese text: {text!r}"
+        assert res.visual_defects[0].severity == "hard_violation"
+
+    # 2. Local preflight renders (renders/deck_pptx/page-001.png or bare page-001.png)
+    # with real mojibake MUST stay hard_violation (never classified as 3P web noise)!
+    for local_target in ("renders/deck_pptx/page-001.png", "page-001.png"):
+        res = _validate(
+            target_path=local_target,
+            check_name="slide_title",
+            issue="Slide title displays mojibake â€¢ and Ã© glyph artifacts",
+            mutated_paths=("/workspace/deck.pptx",),
+        )
+        assert res.verdict == "FAIL", f"Falsely downgraded local render {local_target!r}"
+        assert res.visual_defects[0].severity == "hard_violation"
+
+    # 3. Genuine third-party remote browser URL mojibake -> downgraded cleanly.
+    res_3p_url = _validate(
+        target_path="https://booking.example.com/rooms",
+        check_name="site_chrome",
+        issue="Third-party nav footer displays mojibake Ã© and â€¢ glyphs",
+        mutated_paths=("notes.txt",),
+    )
+    assert res_3p_url.verdict == "PASS"
+    assert res_3p_url.visual_defects[0].severity == "ambiguous_boundary"
+    assert any("third_party_encoding_noise" in r for r in res_3p_url.rejected_reasons)
+
+    # 4. Real spreadsheet defects paired with page-break mention MUST stay hard_violation!
+    for xls_issue in (
+        "Cell B12 shows #NUM! error; also page break splits columns",
+        "Cell C4 shows #NULL! error across PDF page breaks",
+        (
+            "Column D shows ### overflow and chart overlaps table; "
+            "LibreOffice also split across PDF pages"
+        ),
+        "Chart legend is clipped and cut off; split across PDF pages",
+        "Column header is truncated in summary.xlsx; page break splits sheet",
+    ):
+        res = _validate(
+            target_path="summary.xlsx",
+            check_name="sheet_audit",
+            issue=xls_issue,
+            request_text="Update Q4 metrics in summary.xlsx.",
+            mutated_paths=("summary.xlsx",),
+        )
+        assert res.verdict == "FAIL", f"Falsely downgraded spreadsheet defect: {xls_issue!r}"
+        assert res.visual_defects[0].severity == "hard_violation"
+
+    # 5. Explicit print-layout request phrasing MUST stay hard_violation!
+    for req_txt in (
+        "Format summary.xlsx to fit all columns on one page.",
+        "Format summary.xlsx to fit sheet to a single page.",
+        "Prepare a print-ready summary.xlsx in landscape orientation.",
+    ):
+        res = _validate(
+            target_path="summary.xlsx",
+            check_name="print_layout",
+            issue="Chart is split across PDF page breaks in LibreOffice render",
+            request_text=req_txt,
+            mutated_paths=("summary.xlsx",),
+        )
+        assert res.verdict == "FAIL", f"Falsely downgraded explicit print request: {req_txt!r}"
+        assert res.visual_defects[0].severity == "hard_violation"
+
+
+@pytest.mark.asyncio
+async def test_gen26_wave1_m3_browser_bonus_no_double_grant_and_preserves_verdict_slots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = tmp_path / "ws_m3"
+    ws.mkdir()
+    (ws / "out.txt").write_text("ok\n", encoding="utf-8")
+
+    # Case A: Errored browser_inspect turn grants ONLY +1 recovery (never +2).
+    # base=4, max_requests=8, reserved=2 -> 1 errored browser_inspect => effective=5, refusal=6.
+    def _fake_browser_err(**_kw: Any) -> AgentTool:
+        async def _exec(call_id: str, _args: dict[str, Any], *_r: Any) -> ToolResult:
+            return ToolResult(
+                tool_call_id=call_id,
+                tool_name="browser_inspect",
+                content=[TextContent(text="CDP connection refused")],
+                is_error=True,
+            )
+
+        return AgentTool(name="browser_inspect", label="BI", description="bi", execute=_exec)
+
+    monkeypatch.setattr(cv, "build_browser_inspect_tool", _fake_browser_err)
+    turn_a = 0
+    refused_turn_a: int | None = None
+
+    def _handler_a(req: ChatRequest) -> list[Any]:
+        nonlocal turn_a, refused_turn_a
+        turn_a += 1
+        if any(
+            isinstance(b, TextContent) and "budget reached" in (b.text or "").lower()
+            for m in req.messages
+            if isinstance(m, Message) and m.role == "tool"
+            for b in m.content
+        ):
+            if refused_turn_a is None:
+                refused_turn_a = turn_a - 1
+            return _tool_turn(
+                "submit_verdict",
+                {
+                    "verdict": "PASS",
+                    "summary": "Verified after recovery.",
+                    "passing_checks": ["R1"],
+                    "defects": [],
+                },
+                call_id=f"sv-a-{turn_a}",
+            )
+        if turn_a == 1:
+            return _tool_turn("browser_inspect", {"target": "0"}, call_id="bi-err-1")
+        if turn_a <= 6:
+            return _tool_turn(
+                "eval",
+                {"code": f"print('R{turn_a} PASS: ok')"},
+                call_id=f"ev-a-{turn_a}",
+            )
+        return _tool_turn(
+            "submit_verdict",
+            {"verdict": "PASS", "summary": "ok", "passing_checks": ["R1"], "defects": []},
+            call_id="sv-a-end",
+        )
+
+    model = ModelSpec(provider="openai", model_id="gpt-6.2-sol", context_window=400_000)
+    sess_a = Session(
+        model=model,
+        stream_fn=_ForkableStream(_handler_a),
+        tools=[],
+        transcript=Transcript(tmp_path / "sess_m3_a"),
+        cwd=str(ws),
+        system_blocks_provider=lambda: ["stable", "env"],
+    )
+    try:
+        out_a = await cv.run_cold_adversarial_verification(
+            parent_session=sess_a,
+            request_text="Verify out.txt.",
+            mutated_entries=["out.txt (3 B, created)"],
+            open_browser_tabs=[{"index": "0", "title": "App", "url": "http://127.0.0.1:8080/"}],
+            needs_visual_audit=False,
+        )
+        assert out_a.merged_verdict == "PASS"
+        # Turn 6 MUST be refused (effective_inspection_turns == 5, NOT 6 from double-grant!).
+        assert refused_turn_a == 6
+        cv.cleanup_contract_dir(out_a.contract_dir)
+    finally:
+        await sess_a.dispose()
+
+    # Case B: 2 clean browser_inspect turns + 1 errored eval NEVER erodes reserved_verdict_slots=2.
+    def _fake_browser_ok(**_kw: Any) -> AgentTool:
+        async def _exec(call_id: str, _args: dict[str, Any], *_r: Any) -> ToolResult:
+            return ToolResult(
+                tool_call_id=call_id,
+                tool_name="browser_inspect",
+                content=[TextContent(text="Tab 0: OK")],
+                is_error=False,
+            )
+
+        return AgentTool(name="browser_inspect", label="BI", description="bi", execute=_exec)
+
+    monkeypatch.setattr(cv, "build_browser_inspect_tool", _fake_browser_ok)
+    turn_b = 0
+    refused_turn_b: int | None = None
+
+    def _handler_b(req: ChatRequest) -> list[Any]:
+        nonlocal turn_b, refused_turn_b
+        turn_b += 1
+        if any(
+            isinstance(b, TextContent) and "budget reached" in (b.text or "").lower()
+            for m in req.messages
+            if isinstance(m, Message) and m.role == "tool"
+            for b in m.content
+        ):
+            if refused_turn_b is None:
+                refused_turn_b = turn_b - 1
+            return _tool_turn(
+                "submit_verdict",
+                {
+                    "verdict": "PASS",
+                    "summary": "Verified.",
+                    "passing_checks": ["R1"],
+                    "defects": [],
+                },
+                call_id=f"sv-b-{turn_b}",
+            )
+        if turn_b in (1, 2):
+            return _tool_turn("browser_inspect", {"target": "0"}, call_id=f"bi-b-{turn_b}")
+        if turn_b == 3:
+            return _tool_turn(
+                "eval", {"code": "raise ImportError('missing dep')"}, call_id="ev-b-3"
+            )
+        if turn_b <= 7:
+            return _tool_turn(
+                "eval", {"code": f"print('R{turn_b} PASS: ok')"}, call_id=f"ev-b-{turn_b}"
+            )
+        return _tool_turn(
+            "submit_verdict",
+            {"verdict": "PASS", "summary": "ok", "passing_checks": ["R1"], "defects": []},
+            call_id="sv-b-end",
+        )
+
+    sess_b = Session(
+        model=model,
+        stream_fn=_ForkableStream(_handler_b),
+        tools=[],
+        transcript=Transcript(tmp_path / "sess_m3_b"),
+        cwd=str(ws),
+        system_blocks_provider=lambda: ["stable", "env"],
+    )
+    try:
+        out_b = await cv.run_cold_adversarial_verification(
+            parent_session=sess_b,
+            request_text="Verify out.txt.",
+            mutated_entries=["out.txt (3 B, created)"],
+            open_browser_tabs=[{"index": "0", "title": "App", "url": "http://127.0.0.1:8080/"}],
+            needs_visual_audit=False,
+        )
+        assert out_b.merged_verdict == "PASS"
+        # max_extra_inspection = (8 - 2) - 4 = 2 -> effective=6 -> Turn 7 MUST be refused!
+        assert refused_turn_b == 7
+        assert out_b.h1.requests <= cv.COLD_VERIFIER_MAX_REQUESTS
+        cv.cleanup_contract_dir(out_b.contract_dir)
+    finally:
+        await sess_b.dispose()
+
+    # Case C: run_cold_delta_recheck (max_requests=4, base=2, reserved=2) -> max_extra=0.
+    turn_c = 0
+    refused_turn_c: int | None = None
+
+    def _handler_c(req: ChatRequest) -> list[Any]:
+        nonlocal turn_c, refused_turn_c
+        turn_c += 1
+        if any(
+            isinstance(b, TextContent) and "budget reached" in (b.text or "").lower()
+            for m in req.messages
+            if isinstance(m, Message) and m.role == "tool"
+            for b in m.content
+        ):
+            if refused_turn_c is None:
+                refused_turn_c = turn_c - 1
+            return _tool_turn(
+                "submit_verdict",
+                {"verdict": "PASS", "summary": "Fixed.", "passing_checks": ["R1"], "defects": []},
+                call_id=f"sv-c-{turn_c}",
+            )
+        if turn_c == 1:
+            return _tool_turn("browser_inspect", {"target": "0"}, call_id="bi-c-1")
+        if turn_c <= 3:
+            return _tool_turn(
+                "eval", {"code": f"print('R{turn_c} PASS: ok')"}, call_id=f"ev-c-{turn_c}"
+            )
+        return _tool_turn(
+            "submit_verdict",
+            {"verdict": "PASS", "summary": "Fixed.", "passing_checks": ["R1"], "defects": []},
+            call_id="sv-c-end",
+        )
+
+    sess_c = Session(
+        model=model,
+        stream_fn=_ForkableStream(_handler_c),
+        tools=[],
+        transcript=Transcript(tmp_path / "sess_m3_c"),
+        cwd=str(ws),
+        system_blocks_provider=lambda: ["stable", "env"],
+    )
+    try:
+        recheck_dir = tmp_path / "recheck_m3"
+        recheck_dir.mkdir()
+        out_c = await cv.run_cold_delta_recheck(
+            parent_session=sess_c,
+            verify_dir=recheck_dir,
+            request_text="Verify out.txt.",
+            previous_contract_defects=(
+                cv.ContractDefect(
+                    check_name="R1",
+                    spec_quote="Must be ok",
+                    expected="ok",
+                    actual="bad",
+                    observed_evidence="FAIL: bad",
+                    target_path="out.txt",
+                ),
+            ),
+            previous_visual_defects=(),
+            mutated_paths=("out.txt",),
+            open_browser_tabs=[{"index": "0", "title": "App", "url": "http://127.0.0.1:8080/"}],
+        )
+        assert out_c.merged_verdict == "PASS"
+        # base=2, max_extra=0 -> Turn 3 MUST be refused, preserving 2 verdict slots (Turns 3 & 4).
+        assert refused_turn_c == 3
+    finally:
+        await sess_c.dispose()
+
+
+@pytest.mark.asyncio
+async def test_gen26_wave1_m1_m2_m4_tmpdir_relative_ldd_abbrev_and_prior_turn_screenshot(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    from local_operator.compaction.cutpoint import RENDERED_INJECTION_KEY
+
+    # m1: Relative TMPDIR="sub" inherited while cwd is inside RO_SCRATCH_DIR must be
+    # normalized to an ABSOLUTE path inside RO_SCRATCH_DIR that survives os.chdir().
+    ro = tmp_path / "ro_m1"
+    ro.mkdir()
+    (ro / "sub").mkdir()
+    ws = tmp_path / "ws_m1"
+    ws.mkdir()
+    env_m1 = {
+        **os.environ,
+        "LOCAL_OPERATOR_EVAL_READONLY_ROOT": str(ro),
+        "TMPDIR": "sub",
+        "TMP": "sub",
+        "TEMP": "sub",
+    }
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import json, os, tempfile; "
+                "from local_operator.tools import eval_worker; "
+                "eval_worker._configure_readonly_sandbox(); "
+                f"os.chdir({str(ws)!r}); "
+                "print(json.dumps({'env': os.environ['TMPDIR'], 'td': tempfile.gettempdir(), "
+                "'isabs': os.path.isabs(os.environ['TMPDIR'])}))"
+            ),
+        ],
+        cwd=str(ro),
+        env={**env_m1, "PYTHONPATH": str(REPO_ROOT)},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    m1_data = json.loads(proc.stdout.strip().splitlines()[-1])
+    ro_real = os.path.realpath(str(ro))
+    assert m1_data["isabs"] is True
+    assert os.path.isabs(m1_data["td"])
+    assert os.path.realpath(m1_data["env"]).startswith(ro_real)
+    assert os.path.realpath(m1_data["td"]).startswith(ro_real)
+
+    # m2: _validate_ldd_argv rejects glibc abbreviated relocation flags (--f, --fu, --d, --da,
+    # --data) while permitting strict read-only query flags under kernel_enforced=True.
+    hook_k = eval_worker._make_readonly_audit_hook(ro, kernel_enforced=True)
+    for ok_ldd in (
+        ["ldd", "/usr/bin/true"],
+        ["ldd", "-v", "/usr/bin/true"],
+        ["ldd", "--verbose", "/usr/bin/true"],
+        ["ldd", "-u", "/usr/bin/true"],
+        ["ldd", "--unused", "/usr/bin/true"],
+        ["ldd", "-vu", "/usr/bin/true"],
+        ["ldd", "--version"],
+        ["ldd", "--help"],
+    ):
+        hook_k("subprocess.Popen", ("ldd", ok_ldd, str(ws), None))
+    for bad_ldd in (
+        ["ldd", "--f", "/usr/bin/true"],
+        ["ldd", "--fu", "/usr/bin/true"],
+        ["ldd", "--func", "/usr/bin/true"],
+        ["ldd", "--d", "/usr/bin/true"],
+        ["ldd", "--da", "/usr/bin/true"],
+        ["ldd", "--data", "/usr/bin/true"],
+        ["ldd", "-r", "/usr/bin/true"],
+        ["ldd", "-d", "/usr/bin/true"],
+        ["ldd", "-ur", "/usr/bin/true"],
+        ["ldd", "--unknown", "/usr/bin/true"],
+    ):
+        with pytest.raises(PermissionError, match="ldd"):
+            hook_k("subprocess.Popen", ("ldd", bad_ldd, str(ws), None))
+
+    # m4: _latest_captured_screen_image stops at non-synthetic role="user" messages so
+    # prior-turn screenshots are never attached, while still scanning past synthetic
+    # RENDERED_INJECTION_KEY guardrail messages in the current turn.
+    png_t1 = base64.b64encode(_make_png(400, 300, (10, 20, 30))).decode("ascii")
+    png_t2 = base64.b64encode(_make_png(320, 240, (90, 120, 150))).decode("ascii")
+    model = ModelSpec(
+        provider="openai",
+        model_id="gpt-6.2-sol",
+        context_window=400_000,
+        supports_images=True,
+    )
+    sess = Session(
+        model=model,
+        stream_fn=_ForkableStream(lambda _r: _text_turn("ok")),
+        tools=[],
+        transcript=Transcript(tmp_path / "sess_m4"),
+        cwd=str(ws),
+        system_blocks_provider=lambda: ["stable", "env"],
+    )
+    try:
+        sess._context.messages.extend(
+            [
+                Message(role="user", content=[TextContent(text="Turn 1 prompt")]),
+                Message(
+                    role="tool",
+                    tool_call_id="t1-img",
+                    tool_name="mcp__desktop_actions",
+                    content=[
+                        ImageContent(
+                            data=png_t1,
+                            mime_type="image/png",
+                            captured_frame=CapturedFrame(
+                                producer_scope="mcp:desktop",
+                                stream_id="desktop",
+                                revision_id="r-t1",
+                            ),
+                        )
+                    ],
+                ),
+                Message(role="assistant", content=[TextContent(text="Turn 1 done")]),
+                Message(role="user", content=[TextContent(text="Turn 2 prompt")]),
+            ]
+        )
+        # No screenshot taken during Turn 2 -> must NOT return Turn 1's screenshot!
+        assert sess._latest_captured_screen_image() is None
+
+        # Screenshot taken during Turn 2 followed by a synthetic guardrail nudge ->
+        # MUST still return Turn 2's screenshot!
+        sess._context.messages.extend(
+            [
+                Message(
+                    role="tool",
+                    tool_call_id="t2-img",
+                    tool_name="mcp__desktop_actions",
+                    content=[
+                        ImageContent(
+                            data=png_t2,
+                            mime_type="image/png",
+                            captured_frame=CapturedFrame(
+                                producer_scope="mcp:desktop",
+                                stream_id="desktop",
+                                revision_id="r-t2",
+                            ),
+                        )
+                    ],
+                ),
+                Message(
+                    role="user",
+                    content=[TextContent(text="Synthetic guardrail nudge")],
+                    provider_payload={RENDERED_INJECTION_KEY: True},
+                ),
+            ]
+        )
+        picked = sess._latest_captured_screen_image()
+        assert picked is not None
+        with Image.open(io.BytesIO(base64.b64decode(picked.data))) as im:
+            assert im.size == (320, 240)
+    finally:
+        await sess.dispose()

@@ -3003,6 +3003,14 @@ _RO_WMCTRL_ALLOWED_SHORT_FLAGS: frozenset[str] = frozenset(
     {"l", "d", "m", "p", "G", "x", "u", "v", "h"}
 )
 
+# Tight read-only flag allowlist for ``ldd`` (rejects -r/-d/--function-relocs/
+# --data-relocs as well as glibc's abbreviated long flags such as --f/--fu/
+# --d/--da/--data which execute relocations).
+_RO_LDD_ALLOWED_LONG_FLAGS: frozenset[str] = frozenset(
+    {"--verbose", "--unused", "--version", "--help"}
+)
+_RO_LDD_ALLOWED_SHORT_FLAGS: frozenset[str] = frozenset({"v", "u", "V"})
+
 # Headless 3D/CAD renderers permitted ONLY when kernel filesystem confinement
 # (Linux Landlock or macOS Seatbelt) enforces zero writes outside
 # ``RO_SCRATCH_DIR``, and only with explicit headless flags so they cannot open
@@ -3111,6 +3119,7 @@ _RO_DANGEROUS_SUBPROCESS_ENV_KEYS: frozenset[str] = frozenset(
         "ENV",
         "PYTHONSTARTUP",
         "IFS",
+        "RIPGREP_CONFIG_PATH",
     }
 )
 
@@ -3137,6 +3146,11 @@ _RO_TOOL_OPTION_ENV_KEYS: frozenset[str] = frozenset(
         "ZIPINFO",
         "ZIPINFOOPT",
         "TAR_OPTIONS",
+        "GREP_OPTIONS",
+        "RIPGREP_CONFIG_PATH",
+        "FONTCONFIG_FILE",
+        "FONTCONFIG_PATH",
+        "FONTCONFIG_SYSROOT",
         "PERL5OPT",
         "PERL5LIB",
         "PERLLIB",
@@ -4531,13 +4545,16 @@ def _make_readonly_audit_hook(
                     )
 
     def _validate_rg_argv(argv: list[str]) -> None:
-        # Forbid ripgrep preprocessor execution flags regardless of kernel
-        # confinement so ``rg`` stays strictly a read-only search tool.
+        # Forbid ripgrep command-execution flags (--pre, --pre-glob, and
+        # --hostname-bin) regardless of kernel confinement so ``rg`` stays
+        # strictly a read-only search tool.
         for arg in argv[1:]:
             if arg == "--":
                 break
             if arg in ("--pre", "--pre-glob") or arg.startswith(("--pre=", "--pre-glob=")):
                 _deny(f"read-only eval: rg preprocessor flag {arg!r} is not permitted")
+            if arg == "--hostname-bin" or arg.startswith("--hostname-bin="):
+                _deny(f"read-only eval: rg --hostname-bin flag {arg!r} is not permitted")
 
     def _validate_wmctrl_argv(argv: list[str]) -> None:
         # Enforce read-only query flags even when Landlock/Seatbelt is active
@@ -4563,17 +4580,26 @@ def _make_readonly_audit_hook(
                 "read-only eval: subprocess 'ldd' is only permitted when kernel "
                 "sandbox (Landlock/Seatbelt) is active"
             )
+        # Allowlist strictly read-only flags so glibc's abbreviated long flags
+        # (e.g. --f, --fu, --d, --da, --data) cannot alias --function-relocs or
+        # --data-relocs.
         for arg in argv[1:]:
             if arg == "--":
                 break
-            if arg in ("-r", "--function-relocs", "-d", "--data-relocs"):
-                _deny(f"read-only eval: ldd relocation flag {arg!r} is not permitted")
-            if (
-                arg.startswith("-")
-                and not arg.startswith("--")
-                and any(ch in ("r", "d") for ch in arg[1:])
-            ):
-                _deny(f"read-only eval: ldd relocation flag {arg!r} is not permitted")
+            if not arg.startswith("-") or arg == "-":
+                continue
+            if arg.startswith("--"):
+                if arg in _RO_LDD_ALLOWED_LONG_FLAGS:
+                    continue
+                _deny(
+                    f"read-only eval: ldd relocation/non-readonly flag {arg!r} is not permitted "
+                    "(read-only flags only)"
+                )
+            if not all(ch in _RO_LDD_ALLOWED_SHORT_FLAGS for ch in arg[1:]):
+                _deny(
+                    f"read-only eval: ldd relocation/non-readonly flag {arg!r} is not permitted "
+                    "(read-only flags only)"
+                )
 
     def _validate_output_tool_argv(base: str, argv: list[str], proc_cwd: str | None) -> None:
         if kernel_enforced:
@@ -5672,11 +5698,27 @@ def _configure_readonly_sandbox() -> pathlib.Path | None:
     ro_tmp_str = str(ro_tmp)
     for tmp_key in ("TMPDIR", "TMP", "TEMP"):
         existing_tmp = os.environ.get(tmp_key)
-        if not existing_tmp or not boot_confinement.is_within_ro_root(
-            existing_tmp, allow_devnull=False, allow_root_itself=True
+        # Always require an absolute existing directory inside RO_SCRATCH_DIR so
+        # a relative TMPDIR (e.g. "sub") cannot escape confinement after os.chdir().
+        if (
+            not existing_tmp
+            or not os.path.isabs(existing_tmp)
+            or not os.path.isdir(existing_tmp)
+            or not boot_confinement.is_within_ro_root(
+                existing_tmp, allow_devnull=False, allow_root_itself=True
+            )
         ):
             os.environ[tmp_key] = ro_tmp_str
+        else:
+            os.environ[tmp_key] = str(pathlib.Path(existing_tmp).resolve())
     tempfile.tempdir = os.environ["TMPDIR"]
+    # Always scrub ambient RIPGREP_CONFIG_PATH at worker boot (regardless of
+    # kernel confinement) so developer/shell ripgrep configs neither inject
+    # --pre/--hostname-bin nor break legitimate ro-eval rg calls, while any
+    # in-cell attempt to reintroduce it is denied by _RO_DANGEROUS_SUBPROCESS_ENV_KEYS.
+    for key in list(os.environ):
+        if key.upper() == "RIPGREP_CONFIG_PATH":
+            os.environ.pop(key, None)
     for key, val in list(os.environ.items()):
         if key.upper() in _RO_BOOT_SNAPSHOTTED_LIB_PATH_ENV_KEYS and val:
             safe_val = _extract_safe_boot_lib_path(boot_confinement, val)

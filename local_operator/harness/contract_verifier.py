@@ -161,26 +161,57 @@ _SPREADSHEET_PRINT_PAGINATION_RE = re.compile(
     re.IGNORECASE,
 )
 _EXPLICIT_PRINT_LAYOUT_REQUEST_RE = re.compile(
-    r"\b(?:print\s+(?:area|layout|ready|scal\w*|setup|preview|fit)|"
-    r"fit\s+to\s+\d*\s*page|page\s+break|export\s+(?:to|as)\s+pdf|landscape\s+print)\b",
+    r"\b(?:print[\s-]*(?:area|layout|ready|scal\w*|setup|preview|fit|pdf)|"
+    r"fit\s+(?:all\s+)?(?:(?:columns?|rows?|sheet|content|table|workbook)\s+)?"
+    r"(?:to|on)\s+(?:a\s+single|one|\d+)\s*pages?|"
+    r"fit\s+to\s+\d*\s*pages?|"
+    r"page[\s-]*breaks?|"
+    r"export\s+(?:to|as)\s+pdf|"
+    r"landscape\s+(?:print|orientation|mode|layout|page))\b",
     re.IGNORECASE,
 )
 _REAL_SPREADSHEET_DEFECT_RE = re.compile(
-    r"(?:#ref!|#div/0!|#value!|#name\?|#n/a)|"
-    r"\b(?:formula|wrong\s+value|missing\s+(?:sheet|chart|column|row|data|series)|"
-    r"blank\s+(?:sheet|chart)|truncated\s+(?:label|title|axis)|"
-    r"overlapping\s+(?:text|label|legend|title))\b",
+    r"(?:#ref!|#div/0!|#value!|#name\?|#n/a|#num!|#null!|###+)|"
+    r"\b(?:formula|wrong\s+(?:value|total|sum|count|number|result|calculation)|"
+    r"missing\s+(?:sheet|chart|column|row|data|series|title|label|legend|axis|total|header)|"
+    r"blank\s+(?:sheet|chart|cell|column|row)|"
+    r"(?:truncat\w*|clip(?:ped|ping)?|cut[\s-]*off)|"
+    r"overlap\w*(?:\s+(?:text|label|legend|title|table|cell|data|chart))?)\b",
     re.IGNORECASE,
 )
-_THIRD_PARTY_ENCODING_NOISE_RE = re.compile(
+_THIRD_PARTY_ENCODING_NOISE_KEYWORDS_RE = re.compile(
     r"\b(?:mojibake|utf-?8\s+(?:encoding|garbl\w*|artifact)|"
-    r"garbled\s+(?:character|bullet|symbol|glyph))\b|â€|Ã.",
+    r"garbled\s+(?:character|bullet|symbol|glyph)s?)\b",
+    re.IGNORECASE,
+)
+# Strictly case-sensitive UTF-8-as-Latin-1/Windows-1252 mojibake byte sequences
+# (e.g. "â€¢", "â€”", "â€“", "â€™", "â€œ", "â€\x9d", "Ã©", "Ã¨", "Ã¢", "Ã¼",
+# "Ã¶", "Ã±", "Â ", "\ufffd"). Never case-folded so legitimate accented words
+# such as "São Paulo", "João", "não", or "SÃO PAULO" never match.
+_THIRD_PARTY_ENCODING_MOJIBAKE_BYTES_RE = re.compile(
+    r"â€[\x80-\xbf\u2013-\u203a\u2122\u0152\u0153\u0160\u0161\u0178\u017d\u017e\u0192]?"
+    r"|Ã[\x80-\xff\u0152\u0153\u0160\u0161\u0178\u017d\u017e\u0192\u2013-\u203a\u2122]"
+    r"|Â[\x20\u00a0-\u00bf]"
+    r"|\ufffd"
+)
+_REMOTE_BROWSER_TARGET_RE = re.compile(
+    r"(?:https?://|\b(?:browser(?:_tab(?:_\d+)?)?|web\s*(?:page|site|app|ui|tab)|"
+    r"live\s*(?:site|page|browser|tab)|tab[_\s]*\d+|third[\s-]*party\s*(?:site|page|web))\b)",
+    re.IGNORECASE,
+)
+_LOCAL_ARTIFACT_TARGET_RE = re.compile(
+    r"(?:^|[\s/\\])renders[/\\]|"
+    r"contact[_\s-]*sheet|"
+    r"\.(?:pptx|ppt|odp|docx|doc|odt|xlsx|xlsm|xls|ods|pdf|png|jpe?g|webp|svg|"
+    r"md|txt|csv|json|xml|yaml|yml|py|js|ts|tex|rtf|epub|mp4|mkv|mov)\b",
     re.IGNORECASE,
 )
 _AGENT_ACTION_FAILURE_RE = re.compile(
-    r"\b(?:wrong\s+(?:date|price|seat|name|amount|booking|order|item|guest|email|address)|"
-    r"unpaid|not\s+booked|not\s+submitted|"
-    r"missing\s+(?:booking|order|reservation|item|attendee))\b",
+    r"\b(?:wrong|incorrect|mismatch\w*|missing|unpaid|failed|blank|empty|"
+    r"overlap\w*|clip(?:ped|ping)?|cut[\s-]*off|truncat\w*|http\s+[45]\d\d|"
+    r"not\s+(?:booked|submitted|saved|created|updated|sent|applied|selected|"
+    r"checked|found|shown|displayed|added|deleted|removed))\b|"
+    r"(?<!encoding\s)(?<!character\s)(?<!unicode\s)(?<!utf-8\s)(?<!utf8\s)\berror\b",
     re.IGNORECASE,
 )
 _PREFLIGHT_VERDICT_DISPROOF_RE = re.compile(
@@ -255,8 +286,10 @@ def _is_non_deliverable_visual_noise_defect(
     ):
         return "spreadsheet_print_pagination"
 
-    # 2. Third-party website encoding/mojibake artifacts on targets that are NOT
-    # local authored deliverables, with no underlying agent action/data failure.
+    # 2. Third-party website encoding/mojibake artifacts ONLY when the target
+    # explicitly identifies a live browser / remote web page (excluding local
+    # workspace files and renders/ preflight artifacts), with no underlying
+    # agent action/state failure.
     target_lower = target_text.lower()
     is_local_authored = False
     for raw_mp in mutated_paths:
@@ -267,9 +300,20 @@ def _is_non_deliverable_visual_noise_defect(
         if mp.lower() in target_lower or (mp_name and mp_name in target_lower):
             is_local_authored = True
             break
+    has_http_url = re.search(r"https?://", target_text, re.IGNORECASE) is not None
+    is_remote_browser_target = _REMOTE_BROWSER_TARGET_RE.search(target_text) is not None
+    is_local_artifact_path = (not has_http_url) and (
+        _LOCAL_ARTIFACT_TARGET_RE.search(target_text) is not None
+    )
+    has_encoding_noise = (
+        _THIRD_PARTY_ENCODING_NOISE_KEYWORDS_RE.search(combined) is not None
+        or _THIRD_PARTY_ENCODING_MOJIBAKE_BYTES_RE.search(combined) is not None
+    )
     if (
         not is_local_authored
-        and _THIRD_PARTY_ENCODING_NOISE_RE.search(combined) is not None
+        and is_remote_browser_target
+        and not is_local_artifact_path
+        and has_encoding_noise
         and _AGENT_ACTION_FAILURE_RE.search(combined) is None
     ):
         return "third_party_encoding_noise"
@@ -2342,10 +2386,11 @@ async def _run_single_verifier_child(
         else max(1, int(max_requests) - 1)
     )
     reserved_verdict_slots = 2 if agent_role == CONTRACT_VERIFIER_ROLE else 1
-    max_recovery_turns = min(
-        2,
-        max(0, int(max_requests) - base_inspection_turns - reserved_verdict_slots),
+    max_extra_inspection = max(
+        0,
+        (int(max_requests) - reserved_verdict_slots) - base_inspection_turns,
     )
+    max_recovery_turns = min(2, max_extra_inspection)
 
     state: dict[str, Any] = {
         "job_id": None,
@@ -2357,6 +2402,8 @@ async def _run_single_verifier_child(
         "recovery_turns_granted": 0,
         "extra_inspection_turns": 0,
         "browser_bonus_turns_granted": 0,
+        "turn_browser_only": False,
+        "turn_extra_granted_turn": -1,
     }
     overshoot = asyncio.Event()
 
@@ -2403,16 +2450,9 @@ async def _run_single_verifier_child(
         state["assistant_messages"] += 1
         non_verdict_tools = tuple(n for n in tool_names if n != SUBMIT_VERDICT_TOOL_NAME)
         on_parallel_flag(bool(non_verdict_tools and SUBMIT_VERDICT_TOOL_NAME in tool_names))
-        if (
-            non_verdict_tools
-            and all(n == BROWSER_INSPECT_TOOL_NAME for n in non_verdict_tools)
-            and int(state["browser_bonus_turns_granted"]) < MAX_BROWSER_INSPECT_BONUS_TURNS
-        ):
-            max_extra = max(0, (int(max_requests) - 1) - base_inspection_turns)
-            next_extra = min(max_extra, int(state["extra_inspection_turns"]) + 1)
-            if next_extra > int(state["extra_inspection_turns"]):
-                state["extra_inspection_turns"] = next_extra
-                state["browser_bonus_turns_granted"] += 1
+        state["turn_browser_only"] = bool(
+            non_verdict_tools and all(n == BROWSER_INSPECT_TOOL_NAME for n in non_verdict_tools)
+        )
         used = _used_turns()
         # Allow ``_refusal_turn()`` (``effective_inspection_turns + 1``) to
         # receive the non-error budget refusal cue so the next turn can still
@@ -2502,26 +2542,43 @@ async def _run_single_verifier_child(
             if (texts and tool_name == READONLY_EVAL_TOOL_NAME)
             else ()
         )
-        # Adaptive setup-error recovery: a pure setup/import/sandbox/syntax
-        # failure yielding 0 images and 0 PASS/FAIL lines grants +1 extra
-        # inspection turn (up to max_recovery_turns <= 2, clamped strictly to
-        # max_extra so _refusal_turn() never exceeds max_requests) and does not
-        # consume an inspection slot. Clean runs never use recovery turns ($0 overhead).
+        # Adaptive setup-error recovery and clean browser_inspect bonus turns:
+        # at most ONE extra inspection turn is granted per assistant turn
+        # (never stacking browser_bonus + recovery on an errored turn), and
+        # total extra turns are strictly clamped to max_extra_inspection so
+        # reserved_verdict_slots is always preserved.
+        current_turn = int(state["assistant_messages"])
+        turn_already_granted = int(state["turn_extra_granted_turn"]) == current_turn
         is_pure_setup_error = (
             bool(result.is_error) and img_count == 0 and not fail_lines and not pass_lines
         )
-        max_extra = max(0, (int(max_requests) - 1) - base_inspection_turns)
         if (
             is_pure_setup_error
+            and not turn_already_granted
             and int(state["recovery_turns_granted"]) < max_recovery_turns
-            and int(state["extra_inspection_turns"]) < max_extra
+            and int(state["extra_inspection_turns"]) < max_extra_inspection
         ):
             state["recovery_turns_granted"] = int(state["recovery_turns_granted"]) + 1
             state["extra_inspection_turns"] = min(
-                max_extra, int(state["extra_inspection_turns"]) + 1
+                max_extra_inspection, int(state["extra_inspection_turns"]) + 1
             )
+            state["turn_extra_granted_turn"] = current_turn
         else:
             holder["inspection_calls"] = int(holder.get("inspection_calls", 0) or 0) + 1
+            if (
+                bool(state["turn_browser_only"])
+                and tool_name == BROWSER_INSPECT_TOOL_NAME
+                and not bool(result.is_error)
+                and not cell_raised
+                and not turn_already_granted
+                and int(state["browser_bonus_turns_granted"]) < MAX_BROWSER_INSPECT_BONUS_TURNS
+                and int(state["extra_inspection_turns"]) < max_extra_inspection
+            ):
+                state["browser_bonus_turns_granted"] = int(state["browser_bonus_turns_granted"]) + 1
+                state["extra_inspection_turns"] = min(
+                    max_extra_inspection, int(state["extra_inspection_turns"]) + 1
+                )
+                state["turn_extra_granted_turn"] = current_turn
         _record_tool_trace(
             tool_name,
             joined,
@@ -5133,10 +5190,13 @@ async def run_cold_adversarial_verification(
 
     # Prioritize newly created/modified deliverables over "(unchanged, ...)"
     # originals so Turn-1 preflight contact sheets always inspect the actual
-    # mutated outputs first.
+    # mutated outputs first, while preserving unchanged deliverables behind
+    # them when MAX_PREFLIGHT_DELIVERABLES has spare slots.
     modified_entries = [e for e in mutated_entries if "(unchanged," not in str(e)]
+    unchanged_entries = [e for e in mutated_entries if "(unchanged," in str(e)]
+    ordered_preflight_entries = [*modified_entries, *unchanged_entries]
     preflight_paths = _extract_deliverable_paths_from_entries(
-        modified_entries or mutated_entries, cwd=cwd_path
+        ordered_preflight_entries, cwd=cwd_path
     )
     candidate_paths = _extract_deliverable_paths_from_entries(mutated_entries, cwd=cwd_path)
     tab_labels = [

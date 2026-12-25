@@ -3180,9 +3180,9 @@ class _NoProgressGuard:
             else:
                 self.consecutive_single_action_gui_steps = 0
 
-            # Track consecutive single-tool non-compound probe turns (read/glob/
-            # grep/eval/simple-bash). Reset on any multi-tool batch, compound
-            # bash command, file mutation, or GUI call.
+            # Track consecutive single-tool non-compound probe turns (read/
+            # read_file/glob/grep). Reset on any multi-tool batch, file
+            # mutation, eval/bash execution, or GUI call.
             if len(calls) == 1 and not has_errors and _is_simple_single_probe_call(calls[0]):
                 self.consecutive_single_probe_turns += 1
                 if self.consecutive_single_probe_turns >= SEQUENTIAL_PROBE_BATCH_WARNING:
