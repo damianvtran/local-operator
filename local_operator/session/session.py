@@ -40809,6 +40809,26 @@ class Session:
                 return True
         return False
 
+    def _has_queued_operator_steer(self) -> bool:
+        """Whether an operator steer is queued and not yet drained.
+
+        Distinct from :meth:`_has_urgent_steering`: this asks whether a NEWER
+        human instruction is waiting to be taken, not whether a running tool
+        may be cancelled. Courtesy wakes (system-generated, counted in
+        ``_courtesy_wake_count``) are not operator input and keep their normal
+        wait-for-a-boundary behaviour.
+
+        Read by the post-turn completion gates: an answer being verified is no
+        longer the newest input once a steer is queued behind it (operator
+        report 2026-12-25: a voice steer waited 75 s behind cold contract
+        verification), so the gates yield instead of spending the operator's
+        wait on a verdict that the queued steer already superseded.
+        """
+        queue = getattr(self, "_steering_queue", None)
+        if queue is None:
+            return False
+        return queue.qsize() > int(getattr(self, "_courtesy_wake_count", 0) or 0)
+
     async def _drain_asides(self) -> list[Aside]:
         """Materialize durable asides and pending job results for safe injection.
 
@@ -46349,6 +46369,13 @@ class Session:
             warm_nudge = self._handle_active_warm_verify_yield()
             if warm_nudge:
                 return warm_nudge
+        # An operator steer that was queued while the gates above ran (or is
+        # already waiting when they are entered) supersedes everything below:
+        # the turn's next step is the steer, not a verdict on an answer the
+        # operator has moved past. Returning [] here lets the loop reach its
+        # next iteration with the queue still holding the row.
+        if self._has_queued_operator_steer():
+            return []
         # Before todos: an unanswered operator outranks the model's own plan,
         # and a todo nudge answered in prose would otherwise end the turn.
         owed = await self._owed_reply_continuation()
@@ -46366,6 +46393,11 @@ class Session:
         if visual_check:
             return visual_check
         contract_verify = await self._contract_verification_continuation()
+        if self._has_queued_operator_steer():
+            # Step 2.35 can block on a cold verifier child (contract_verifier
+            # watches the same queue and cancels the child); a steer admitted
+            # during it still wins over any repair handoff it produced.
+            return []
         if contract_verify:
             return contract_verify
         if (
@@ -46385,14 +46417,24 @@ class Session:
             if visual_fallback:
                 return visual_fallback
         skipped_check = await self._skipped_verification_continuation()
+        if self._has_queued_operator_steer():
+            return []
         if skipped_check:
             return skipped_check
         confession_fix = await self._self_confession_continuation()
+        if self._has_queued_operator_steer():
+            return []
         if confession_fix:
             return confession_fix
+        if self._has_queued_operator_steer():
+            return []
         warm_verify = await self._warm_adversarial_verify_continuation()
+        if self._has_queued_operator_steer():
+            return []
         if warm_verify:
             return warm_verify
+        if self._has_queued_operator_steer():
+            return []
         return await self._completion_verification_continuation()
 
     # -- compaction ------------------------------------------------------------

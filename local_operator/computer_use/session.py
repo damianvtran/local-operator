@@ -2781,6 +2781,38 @@ class ComputerSession(Session):
             token, abort_epoch = claim
             await self._finish_hud(token, ledger, abort_epoch, cancelled, failed)
 
+    def _turn_ended_stopped(self, *, abort_epoch: int, cancelled: bool, failed: bool) -> bool:
+        """Whether a turn finishing on ``abort_epoch`` was stopped or failed."""
+        if cancelled or failed or self._abort_epoch != abort_epoch:
+            return True
+        end = self._turn_s2_end
+        return bool(end is not None and (end.aborted or end.error or end.cut_off_cause))
+
+    async def _withdraw_pending_steer_ack(self) -> None:
+        """Settle a steer ACK whose consuming turn will never settle it.
+
+        ``steer()`` mints a new ``_turn_token`` and one settlement promise (the
+        ``ack`` with ``await_settlement=True``) for the pipeline that drains
+        the queued row. A superseded turn that ends stopped/failed before any
+        drain claimed it leaves that promise with no owner: no
+        ``computer_turn_settled`` for its generation would ever be emitted and
+        the companion card stays on "Updating…" indefinitely. Emit the stopped
+        settlement here and drop the pending marker so a later drain cannot
+        claim and settle the same generation twice.
+        """
+        if self._pending_hud_steer is None or self._claimed_hud_steer is not None:
+            return
+        if self._disposed:
+            return
+        self._pending_hud_steer = None
+        await self._emit(
+            ComputerTurnSettledEvent(
+                turn_id=self._current_turn_id,
+                generation=self._computer_turn_generation,
+                outcome="stopped",
+            )
+        )
+
     async def _finish_hud(
         self,
         token: object,
@@ -2790,6 +2822,14 @@ class ComputerSession(Session):
         failed: bool,
     ) -> None:
         if token is not self._turn_token:
+            # A steer superseded this turn (it minted the new ``_turn_token``
+            # and the ACK promise). If the turn is ending stopped/failed and
+            # nothing has claimed that ACK yet, the promise has no owner left:
+            # withdraw it so the companion card cannot stay on "Updating…".
+            if self._turn_ended_stopped(
+                abort_epoch=abort_epoch, cancelled=cancelled, failed=failed
+            ):
+                await self._withdraw_pending_steer_ack()
             return
         self._cancel_reflex_lane("turn_complete")
         try:
@@ -2942,24 +2982,45 @@ class ComputerSession(Session):
             ack.await_settlement = self._turn_token is not None
             self._queue_hud(ack)
 
-        super().steer(
-            text,
-            images,
-            message_id=message_id,
-            producer_command_id=producer_command_id,
-            input_mode=input_mode,
-            input_path=input_path,
-            audio=audio,
-            documents=documents,
-            harness_injected=harness_injected,
-            owner_typed=owner_typed,
-            machine_input=machine_input,
-            delivery=delivery,
-            mesh_origin=mesh_origin,
-            _file_capture=_file_capture,
-            input_surface=input_surface,
-            inline_ui=inline_ui,
-        )
+        try:
+            super().steer(
+                text,
+                images,
+                message_id=message_id,
+                producer_command_id=producer_command_id,
+                input_mode=input_mode,
+                input_path=input_path,
+                audio=audio,
+                documents=documents,
+                harness_injected=harness_injected,
+                owner_typed=owner_typed,
+                machine_input=machine_input,
+                delivery=delivery,
+                mesh_origin=mesh_origin,
+                _file_capture=_file_capture,
+                input_surface=input_surface,
+                inline_ui=inline_ui,
+            )
+        except BaseException:
+            # The row never reached the queue, so nothing will drain the ACK
+            # queued above. Withdraw its settlement promise instead of leaving
+            # the companion card on "Updating…". ``_withdraw_pending_steer_ack``
+            # is idempotent, so a refusal here cannot settle anything twice.
+            self._schedule_steer_ack_withdrawal()
+            raise
+
+    def _schedule_steer_ack_withdrawal(self) -> None:
+        """Emit the withdrawn steer ACK from the sync ``steer()`` refusal path."""
+        if self._pending_hud_steer is None or self._claimed_hud_steer is not None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._pending_hud_steer = None
+            return
+        task = loop.create_task(self._withdraw_pending_steer_ack())
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
 
     # -- Cleanup -------------------------------------------------------------
 

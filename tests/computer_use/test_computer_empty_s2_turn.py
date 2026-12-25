@@ -924,6 +924,74 @@ async def test_superseded_finalizer_cannot_settle_a_new_turn(
     assert [e.generation for e in markers] == ([] if dispose else [2])
 
 
+@pytest.mark.asyncio()
+async def test_stopped_superseded_turn_withdraws_pending_steer_ack(isolated_env: Path) -> None:
+    """A steer ACK whose consuming turn never ran is settled when that turn ends stopped.
+
+    ``steer()`` mints a new turn token and one settlement promise (``ack`` with
+    ``await_settlement=True``). If the superseded turn then stops before any
+    pipeline drains the queued row, nothing else would ever emit the matching
+    ``computer_turn_settled``: the companion card stays on "Updating…" forever.
+    """
+    sdir = isolated_env / "sessions" / "hudwithdraw1"
+    sdir.mkdir(parents=True)
+    entered, resume = asyncio.Event(), asyncio.Event()
+    correction = "Only the final count."
+    requests: list[list[str]] = []
+    events: list[Any] = []
+
+    async def _stream(request: Any, signal: Any = None) -> Any:
+        users = [m.text for m in request.messages if m.role == "user"]
+        requests.append(users)
+        reply = _text("Fresh: five.") if users and users[-1] == correction else _text("Old: seven.")
+        for event in reply:
+            yield event
+
+    async def _observer(ev: Any) -> None:
+        if isinstance(ev, AgentEndEvent) and not entered.is_set():
+            entered.set()
+            await resume.wait()
+        events.append(ev)
+
+    cs = _computer_session(sdir, _stream)
+    cs.subscribe(_observer)
+    task = asyncio.create_task(cs.prompt("How many windows?", input_surface="desktop"))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=10)
+        cs.steer(correction, input_surface="desktop", input_mode="dictated")
+        cs.abort("interrupted")
+        resume.set()
+        await task
+        # The superseded turn's end withdrew the promise before the wake ran.
+        markers = [
+            e
+            for e in events
+            if getattr(e, "type", "") == "computer_turn_settled" and e.generation == 2
+        ]
+        assert [m.outcome for m in markers] == ["stopped"]
+        ack = next(e for e in events if getattr(e, "await_settlement", False) and e.generation == 2)
+        assert (markers[0].turn_id, markers[0].generation) == (ack.turn_id, ack.generation)
+        # The queued row still reaches the wake; it is no longer claimed, so
+        # the same generation is never settled a second time.
+        for _ in range(250):
+            if any(correction in users for users in requests):
+                break
+            await asyncio.sleep(0.02)
+        assert any(correction in users for users in requests)
+        await asyncio.sleep(0.1)
+        assert [
+            e.outcome
+            for e in events
+            if getattr(e, "type", "") == "computer_turn_settled" and e.generation == 2
+        ] == ["stopped"]
+    finally:
+        resume.set()
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await cs.dispose()
+
+
 def _timed(fn: Any, arg: str) -> float:
     started = time.perf_counter()
     fn(arg)
