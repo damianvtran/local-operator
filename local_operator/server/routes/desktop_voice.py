@@ -193,7 +193,7 @@ import uuid
 import wave
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Any, Literal, Optional, Sequence
+from typing import Annotated, Any, AsyncIterator, Literal, Optional, Sequence
 
 from fastapi import (
     APIRouter,
@@ -774,6 +774,57 @@ def _rate_limited(
 
 # -- POST /v1/desktop/voice/utterance -------------------------------------------
 
+#: Overall budget for ONE utterance request, from handler entry to admission
+#: (design §4.8: STT 8 s — "every stage has a deadline"). The Electron host
+#: POSTs the recording with ``AbortSignal.timeout(15_000)``; a route that
+#: outlives that abort hands the speaker the generic "Could not send
+#: instruction" card (``transport_failed``) and the words are lost. Answering
+#: with our own typed refusal well inside those 15 s keeps the retry in the
+#: app's hands.
+_UTTERANCE_DEADLINE_S = 8.0
+
+
+def _utterance_deadline() -> float:
+    """The one absolute deadline (loop clock) every stage of an utterance shares."""
+    return asyncio.get_running_loop().time() + _UTTERANCE_DEADLINE_S
+
+
+def _utterance_timeout(stage: str) -> HTTPException:
+    """The typed refusal for a stage that outlived the utterance's budget.
+
+    504 ``stt_timeout`` carrying the design §4.8 retry sentence ("I didn't catch
+    that."), so the pill returns to listening instead of spinning. The stage
+    that ran out is logged for the operator and never put on the wire.
+    """
+    logger.warning(
+        "Desktop voice: utterance %s outlived the %.1f s budget", stage, _UTTERANCE_DEADLINE_S
+    )
+    return _refuse(504, "stt_timeout", _wv.phrase_failed())
+
+
+@contextlib.asynccontextmanager
+async def _within_utterance_budget(deadline: float, stage: str) -> AsyncIterator[None]:
+    """Bound one awaited voice stage by the utterance's shared deadline.
+
+    The clock starts at handler entry, so the card reads, STT (with its
+    fail-open retries), and admission all draw from ONE budget: a slow STT
+    leaves the rest only the remainder, and an exhausted budget refuses before
+    the stage starts rather than admitting late. On expiry the stage is
+    CANCELLED — its own ``finally`` cleans up (the upload temp dir, upstream
+    connections) — and the refusal is raised only for OUR deadline: a
+    ``TimeoutError`` raised by the stage itself propagates untouched.
+    """
+    if deadline - asyncio.get_running_loop().time() <= 0:
+        raise _utterance_timeout(stage)
+    timeout = asyncio.timeout_at(deadline)
+    try:
+        async with timeout:
+            yield
+    except TimeoutError:
+        if not timeout.expired():
+            raise
+        raise _utterance_timeout(stage) from None
+
 
 async def _save_upload(file: UploadFile) -> tuple[str, Path]:
     """Copy the upload to a private temp dir, bounded at ``MAX_UPLOAD_BYTES``.
@@ -1133,7 +1184,13 @@ async def voice_utterance(
     V13 is checked BEFORE STT (a refused recording must cost nothing) and again
     after it: STT takes seconds, a card can park inside them, and the money is
     spent by then but the card is not.
+
+    Every awaited stage shares ONE deadline that starts at handler entry
+    (``_UTTERANCE_DEADLINE_S``): a stage that outlives it is cancelled and
+    answered with ``504 stt_timeout`` instead of letting the client's own 15 s
+    abort turn the speech into the generic send-failed card.
     """
+    deadline = _utterance_deadline()
     try:
         _REQUEST_ID.validate_python(request_id)
     except ValidationError:
@@ -1174,9 +1231,9 @@ async def voice_utterance(
             or not capture.policy.is_voiceprint
         ):
             raise HTTPException(409, {"code": "voice_capture_stale"})
-    if await _card_pending(request, session_id) and not (
-        text is not None and _is_stop_command(text)
-    ):
+    async with _within_utterance_budget(deadline, "card_check"):
+        card_pending = await _card_pending(request, session_id)
+    if card_pending and not (text is not None and _is_stop_command(text)):
         # V13 refuses ordinary speech at a parked card before paying for STT; a
         # spoken stop/cancel command is admitted (design §4.8: stopping must
         # always work). A recording's words are unknown until transcribed, so the
@@ -1199,18 +1256,20 @@ async def voice_utterance(
             capture.policy.is_voiceprint and (capture.computer or require_voiceprint == "true")
         ):
             raise _refuse(409, "voice_provider_unset", _wv.provider_unset())
-        transcription = await _transcribe(
-            file,
-            session_id=session_id,
-            request_id=request_id,
-            config_manager=config_manager,
-            env_config=env_config,
-            store=store,
-            voice_lock=capture.policy,
-            only=_live_fallback_stt_only(capture),
-            review_draft=review_draft == "true" and capture.computer,
-        )
-        pending = await _card_pending(request, session_id)
+        async with _within_utterance_budget(deadline, "stt"):
+            transcription = await _transcribe(
+                file,
+                session_id=session_id,
+                request_id=request_id,
+                config_manager=config_manager,
+                env_config=env_config,
+                store=store,
+                voice_lock=capture.policy,
+                only=_live_fallback_stt_only(capture),
+                review_draft=review_draft == "true" and capture.computer,
+            )
+        async with _within_utterance_budget(deadline, "card_check"):
+            pending = await _card_pending(request, session_id)
         capture.require_current(root)
         spoken, path, speaker_isolation = transcription
         if pending and not _is_stop_command(spoken):
@@ -1253,7 +1312,8 @@ async def voice_utterance(
                 raise HTTPException(422, envelope)
         raise _refuse(422, "empty_transcript", _wv.empty_transcript())
 
-    admission = await _admit(request, session_id, request_id, spoken, path, capture=capture)
+    async with _within_utterance_budget(deadline, "admission"):
+        admission = await _admit(request, session_id, request_id, spoken, path, capture=capture)
     return reply(
         VoiceUtteranceResult(
             text=spoken,

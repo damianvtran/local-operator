@@ -27,6 +27,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import contextlib
+import time
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -1800,6 +1801,208 @@ async def test_no_stt_rung_is_stt_unavailable(rig: Any, cascades: SimpleNamespac
     assert response.status_code == 409
     assert response.json()["detail"]["code"] == "stt_unavailable"
     assert rig.pool.remote.admissions == []
+
+
+# -- the utterance budget (design §4.8: every stage has a deadline) -------------
+
+
+@pytest.mark.asyncio
+async def test_a_hung_stt_is_refused_with_stt_timeout_inside_the_budget(
+    rig: Any, cascades: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A never-returning STT answers ``504 stt_timeout`` inside the budget.
+
+    Live 0.132.19: the route awaited STT for the cascade's 120 s, the Electron
+    host's 15 s abort fired first (``transport_failed``) and the speaker got the
+    generic send-failed card with no backend answer at all.
+    """
+    await _enable(rig, SESSION_A)
+    monkeypatch.setattr(desktop_voice, "_UTTERANCE_DEADLINE_S", 0.2)
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+    seen: list[Path] = []
+
+    async def hung(path: Path, **kwargs: Any) -> Any:
+        seen.append(path)
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr("local_operator.stt.cascade.transcribe_audio", hung)
+    began = time.monotonic()
+    response = await _recording(rig)
+    elapsed = time.monotonic() - began
+    assert response.status_code == 504, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == "stt_timeout"
+    assert detail["text"] == "I didn't catch that."  # the §4.8 retry sentence
+    assert elapsed < 5.0
+    assert started.is_set() and cancelled.is_set()
+    assert rig.pool.remote.admissions == [] and cascades.spend == []
+    (path,) = seen
+    assert not path.exists() and not path.parent.exists(), "upload temp dir leaked"
+
+
+@pytest.mark.asyncio
+async def test_a_slow_stt_within_the_budget_still_admits(
+    rig: Any, cascades: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.stt import AudioPath, SttOutcome
+
+    await _enable(rig, SESSION_A)
+    monkeypatch.setattr(desktop_voice, "_UTTERANCE_DEADLINE_S", 1.0)
+
+    async def slow(path: Path, **kwargs: Any) -> Any:
+        await asyncio.sleep(0.05)
+        return SttOutcome(text="open steam", path=AudioPath.PROVIDER_STT_GROQ, attempts=())
+
+    monkeypatch.setattr("local_operator.stt.cascade.transcribe_audio", slow)
+    response = await _recording(rig)
+    assert response.status_code == 200, response.text
+    assert response.json()["result"]["text"] == "open steam"
+    assert rig.pool.remote.admissions[-1]["text"] == "open steam"
+    assert len(cascades.spend) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_budget_spent_by_stt_never_admits_late(
+    rig: Any, cascades: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.stt import AudioPath, SttOutcome
+
+    await _enable(rig, SESSION_A)
+    monkeypatch.setattr(desktop_voice, "_UTTERANCE_DEADLINE_S", 0.2)
+    finished = False
+
+    async def slow(path: Path, **kwargs: Any) -> Any:
+        nonlocal finished
+        await asyncio.sleep(0.5)
+        finished = True
+        return SttOutcome(text="open steam", path=AudioPath.PROVIDER_STT_GROQ, attempts=())
+
+    monkeypatch.setattr("local_operator.stt.cascade.transcribe_audio", slow)
+    began = time.monotonic()
+    response = await _recording(rig)
+    assert time.monotonic() - began < 5.0
+    assert response.status_code == 504, response.text
+    assert response.json()["detail"]["code"] == "stt_timeout"
+    assert finished is False, "the over-budget STT was not cancelled"
+    assert rig.pool.remote.admissions == [] and cascades.spend == []
+
+
+@pytest.mark.asyncio
+async def test_a_hung_admission_is_refused_with_stt_timeout(
+    rig: Any, cascades: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _enable(rig, SESSION_A)
+    monkeypatch.setattr(desktop_voice, "_UTTERANCE_DEADLINE_S", 0.2)
+    cancelled = asyncio.Event()
+
+    async def hung_admit(*args: Any, **kwargs: Any) -> Any:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr(desktop_voice, "_admit", hung_admit)
+    began = time.monotonic()
+    response = await _recording(rig)
+    assert time.monotonic() - began < 5.0
+    assert response.status_code == 504, response.text
+    assert response.json()["detail"]["code"] == "stt_timeout"
+    assert cancelled.is_set()
+    assert rig.pool.remote.admissions == []
+
+
+@pytest.mark.asyncio
+async def test_a_fail_open_retry_shares_the_one_utterance_budget(
+    rig: Any, cascades: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The degraded-passthrough retry runs on the SAME deadline as the first call."""
+    from local_operator import settings_io
+    from local_operator.stt import AudioPath
+    from local_operator.stt.voice_lock import (
+        CODE_ISOLATION_UNAVAILABLE,
+        VoiceLockRejection,
+    )
+
+    settings_io.write_setting(
+        ConfigManager(rig.root), settings_io.BY_KEY["stt.voice_lock.mode"], "voiceprint"
+    )
+    _choose(rig, "radient")
+    await _enable(rig, SESSION_A)
+    monkeypatch.setattr(desktop_voice, "_UTTERANCE_DEADLINE_S", 0.2)
+    calls: list[dict[str, Any]] = []
+    cancelled = asyncio.Event()
+
+    async def transcribe(path: Path, **kwargs: Any) -> Any:
+        calls.append(dict(kwargs))
+        if len(calls) == 1:
+            raise VoiceLockRejection(
+                code=CODE_ISOLATION_UNAVAILABLE, status_code=503, detail="verifier down"
+            )
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr("local_operator.stt.cascade.transcribe_audio", transcribe)
+    began = time.monotonic()
+    response = await _recording(rig)
+    assert time.monotonic() - began < 5.0
+    assert response.status_code == 504, response.text
+    assert response.json()["detail"]["code"] == "stt_timeout"
+    assert [call["voice_lock"].mode for call in calls] == ["voiceprint", "off"]
+    assert all(call["only"] == AudioPath.PROVIDER_STT_RADIENT for call in calls)
+    assert cancelled.is_set()
+    assert rig.pool.remote.admissions == []
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_stt_leaves_no_upload_and_no_pending_task(
+    rig: Any, cascades: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _enable(rig, SESSION_A)
+    monkeypatch.setattr(desktop_voice, "_UTTERANCE_DEADLINE_S", 0.2)
+    seen: list[Path] = []
+    cancelled = asyncio.Event()
+
+    async def hung(path: Path, **kwargs: Any) -> Any:
+        seen.append(path)
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr("local_operator.stt.cascade.transcribe_audio", hung)
+    response = await _recording(rig)
+    assert response.status_code == 504, response.text
+    (path,) = seen
+    assert path.parent.name.startswith("lop-voice-")
+    assert not path.parent.exists(), "cancelled STT leaked its upload temp dir"
+    # The hung coroutine was cancelled and unwound before the answer was sent,
+    # so nothing is left suspended in the event loop after the refusal.
+    await asyncio.sleep(0)
+    assert cancelled.is_set(), "cancelled STT left a pending coroutine"
+
+
+@pytest.mark.asyncio
+async def test_an_exhausted_budget_refuses_before_the_stage_runs() -> None:
+    from typing import cast
+
+    from fastapi import HTTPException
+
+    loop = asyncio.get_running_loop()
+    entered = False
+    with pytest.raises(HTTPException) as caught:
+        async with desktop_voice._within_utterance_budget(loop.time() - 0.01, "admission"):
+            entered = True
+    assert entered is False
+    assert caught.value.status_code == 504
+    detail = cast("dict[str, Any]", caught.value.detail)
+    assert detail["code"] == "stt_timeout"
 
 
 def _limited(status: int = 429, **details: Any) -> Any:

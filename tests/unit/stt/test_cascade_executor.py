@@ -72,6 +72,7 @@ class FakeWireClient:
         self.behavior = behavior
         self.api_key = str(api_key) if api_key is not None else None
         self.calls: list[dict[str, Any]] = []
+        self.cancelled = False
 
     async def transcribe(
         self,
@@ -99,7 +100,11 @@ class FakeWireClient:
         )
         delay = self.behavior.get("delay", 0.0)
         if delay:
-            await asyncio.sleep(delay)
+            try:
+                await asyncio.sleep(delay)
+            except asyncio.CancelledError:
+                self.cancelled = True
+                raise
         error = self.behavior.get("error")
         if error is not None:
             raise error
@@ -296,6 +301,26 @@ async def test_the_overall_budget_skips_what_it_cannot_fund(rig, monkeypatch) ->
     assert [attempt.outcome for attempt in attempts] == ["failed", "skipped"]
     assert attempts[1].path == AudioPath.PROVIDER_STT_OPENAI
     assert "budget was spent" in attempts[1].detail
+
+
+@pytest.mark.asyncio
+async def test_an_outer_deadline_cancels_the_in_flight_pinned_rung(rig, monkeypatch) -> None:
+    """The route's utterance budget cancels INSIDE the cascade, not around it.
+
+    ``STT_ATTEMPT_TIMEOUT_S`` (60 s) and ``STT_OVERALL_TIMEOUT_S`` (120 s) both
+    outlive the Electron client's 15 s abort, so the route-level deadline has to
+    reach the running rung attempt: a cancelled STT must not leave the upstream
+    call running as an orphan after the route has answered.
+    """
+    monkeypatch.setattr(cascade, "STT_ATTEMPT_TIMEOUT_S", 60.0)
+    rig.radient_credential["value"] = SecretStr("")
+    rig.behaviors["elevenlabs"]["delay"] = 5.0
+
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.05):
+            await rig.run({"elevenlabs": "el-key"}, only=AudioPath.PROVIDER_STT_ELEVENLABS)
+
+    assert rig.client("elevenlabs").cancelled is True
 
 
 @pytest.mark.asyncio
