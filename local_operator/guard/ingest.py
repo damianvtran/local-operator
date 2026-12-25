@@ -668,6 +668,17 @@ _GUARD_PUBLIC_MODEL_SUPPLEMENT: Final[Mapping[str, frozenset[str]]] = {
     "google-vertex": frozenset({"gemini-4-carbon", "gemini-4-hydrogen"}),
 }
 
+#: Aggregator router aliases the Guard server resolves as a model id on its own.
+#: ``auto`` is the Radient gateway's synthetic automatic router (Local Operator's
+#: radient sessions select ``model_id`` "auto", see ``registry.SUGGESTED_MODELS``).
+#: The server's label catalogue admits "auto" and "radient/auto" as synthetic
+#: router model ids, but this client allowlist had no entry for them, so the
+#: upload path dropped the id and every such session read "radient/unknown"
+#: (130 of 861 sessions on 2026-12-25). The served model varies per request, so
+#: the router id is the honest session-level label; per-call served models stay
+#: in local analytics.
+_GUARD_ROUTER_MODEL_IDS: Final[frozenset[str]] = frozenset({"auto"})
+
 #: An aggregator spells a dotted version where the vendor ships a dashed one
 #: (``anthropic/claude-sonnet-5.5`` for ``claude-sonnet-5-5``); only a dot BETWEEN
 #: two digits is rewritten, the same shape ``model.ids`` uses for the reverse.
@@ -729,6 +740,7 @@ def _shipped_model_ids(
     public_listed = _listed_model_ids_by_provider() if listed is None else listed
     hostings = set(STATIC_MODEL_HOSTINGS) | set(_GUARD_PUBLIC_MODEL_SUPPLEMENT)
     ids = {model for hosting in hostings for model in _catalogue_ids(hosting, public_listed)}
+    ids.update(_GUARD_ROUTER_MODEL_IDS)
     # Aggregator ids are already namespaced (``deepseek/deepseek-v4.1-flash``)
     # and have no vendor-host row; apply the same public-catalogue rule to them.
     for models in public_listed.values():
