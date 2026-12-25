@@ -534,6 +534,37 @@ def test_pair_spliced_tool_results_keeps_multiple_interlopers_in_order():
     ], "interlopers must move after the results and keep their relative order"
 
 
+def test_pair_spliced_tool_results_repairs_a_later_batch_after_a_legal_prefix():
+    """The lazy output prefix must include everything before a later repair."""
+    first_assistant, first_a, first_b = _batch("toolu_A", "toolu_B")
+    second_assistant, second_a, second_b = _batch("toolu_C", "toolu_D")
+    notice = Message.user("switched to opus")
+    history = [
+        Message.user("go"),
+        first_assistant,
+        first_a,
+        first_b,
+        second_assistant,
+        notice,
+        second_a,
+        second_b,
+    ]
+
+    repaired = _pair_spliced_tool_results(history)
+
+    assert [message.id for message in repaired] == [
+        history[0].id,
+        first_assistant.id,
+        first_a.id,
+        first_b.id,
+        second_assistant.id,
+        second_a.id,
+        second_b.id,
+        notice.id,
+    ]
+    assert repaired[0] is history[0] and repaired[4] is second_assistant and repaired[-1] is notice
+
+
 def test_pair_spliced_tool_results_returns_a_legal_list_unchanged():
     assistant, result_a, result_b = _batch("toolu_A", "toolu_B")
     legal = [Message.user("go"), assistant, result_a, result_b, Message.assistant("done")]
