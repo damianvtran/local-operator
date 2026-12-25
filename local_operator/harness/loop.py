@@ -2103,6 +2103,32 @@ def _annotate_guarded_result(result: ToolResult, guard: Any) -> ToolResult:
     )
 
 
+async def _run_before_tool_execute_hook(tool_context: Any, item: _PlannedCall) -> None:
+    """Run an optional host ``before_tool_execute`` callback before tool execution.
+
+    ``queue.put(start_event)`` on an unbounded asyncio queue completes without
+    suspending, so without an explicit await at the execution boundary a fast
+    tool body with no internal ``await`` can finish writing files before the
+    session's event consumer drains ``tool_execution_start``. Running inline
+    inside ``_runner_result`` immediately before ``tool.execute`` (after
+    approval, guardrail and ``tool_gate`` gates) makes pre-execution provenance
+    capture exact and free of pre-approval races. Never raises into the runner.
+    """
+    hook = getattr(tool_context, "before_tool_execute", None) if tool_context is not None else None
+    if hook is None:
+        return
+    try:
+        res = hook(
+            item.call.id,
+            item.tool.name if item.tool is not None else item.call.name,
+            item.args if item.args is not None else item.call.arguments,
+        )
+        if inspect.isawaitable(res):
+            await res
+    except Exception:  # noqa: BLE001 — provenance hooks never fail tool execution
+        logger.debug("before_tool_execute hook failed", exc_info=True)
+
+
 def _tool_start_event(
     *,
     tool_call_id: str,
@@ -9477,6 +9503,12 @@ class AgentLoop:
 
                 cwd_token = REMOVAL_CWD.set(item.eval_removal_cwd)
             try:
+                # Runs AFTER approval, guardrail and ``tool_gate`` checks (all
+                # above in ``_runner_result``) and immediately before
+                # ``tool.execute`` so pre-execution file stats cannot be taken
+                # before an approval prompt or after tool completion. Both
+                # ``tool.execute`` branches below share this single point.
+                await _run_before_tool_execute_hook(execution_context, item)
                 if "local_operator.guard.work_runtime" in sys.modules:
                     from local_operator.guard import _trace_recorder as _guard_tr
                     from local_operator.guard import decisions as _guard_dec

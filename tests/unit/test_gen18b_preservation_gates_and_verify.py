@@ -248,8 +248,10 @@ def _usage_text_turn(text: str) -> list[Any]:
 
 
 class TestPillar2AStructuralPreservation:
-    def test_baseline_wall_ms_raised_to_75ms(self) -> None:
-        assert DEFAULT_BASELINE_MAX_WALL_MS == 75.0
+    def test_baseline_wall_ms_matches_delta_walk_budget(self) -> None:
+        # Stat walk budget is 150 ms (fingerprints run after the stat walk in
+        # their own reserved slice) so complete baselines match delta's coverage.
+        assert DEFAULT_BASELINE_MAX_WALL_MS == 150.0
 
     def test_pptx_unrequested_hidden_slides_modified_new_and_exemptions(
         self, tmp_path: Path

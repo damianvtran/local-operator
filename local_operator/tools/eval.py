@@ -2565,7 +2565,7 @@ async def _render(
             )
         )
 
-    return await asyncio.to_thread(
+    rendered = await asyncio.to_thread(
         _build_render_result,
         tool_call_id,
         ok,
@@ -2585,6 +2585,14 @@ async def _render(
         readonly,
         output_limit_chars,
     )
+    # Syscall-observed cell writes belong in machine-readable ``details`` ONLY
+    # (never in ``text``): the completion ledger uses this authoritative list
+    # instead of regexing code strings, at zero prompt-token cost.
+    raw_written = response.get("written_files")
+    if isinstance(raw_written, list):
+        written_files = [p for p in raw_written if isinstance(p, str)][:256]
+        rendered.details = {**(rendered.details or {}), "written_files": written_files}
+    return rendered
 
 
 def _stopped_sequence_notice(failures: list[dict[str, Any]]) -> str:

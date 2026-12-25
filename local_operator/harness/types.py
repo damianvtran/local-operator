@@ -2614,6 +2614,12 @@ class ToolContext(BaseModel):
 
     # Host-owned presence only: never serialize a callback onto the tool wire.
     note_waiting: Callable[[int], None] | None = Field(default=None, exclude=True, repr=False)
+    #: Host pre-execution callback awaited inline by ``AgentLoop`` right before
+    #: ``tool.execute`` so the host can snapshot pre-write provenance (e.g. file
+    #: ``(mtime_ns, size)`` stats) even when a tool body never yields before writing.
+    before_tool_execute: Callable[[str, str, Any], Awaitable[None] | None] | None = Field(
+        default=None, exclude=True, repr=False
+    )
     #: Only the live conversation owner can control its own goal and loop. The
     #: host binds this capability per turn; there is deliberately no target ID.
     session_control: Callable[..., Awaitable[dict[str, Any]]] | None = Field(

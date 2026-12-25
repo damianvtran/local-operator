@@ -32,7 +32,7 @@ import subprocess
 import tempfile
 import time
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
@@ -84,8 +84,11 @@ DEFAULT_SCAN_BUDGET_MS = 200.0
 DEFAULT_SCAN_MAX_DENTRIES = 5_000
 DEFAULT_GIT_TIMEOUT_S = 2.0
 #: Default turn-start workspace baseline scan bounds (off-loop, zero-FP clock guard).
-DEFAULT_BASELINE_MAX_ENTRIES = 500
-DEFAULT_BASELINE_MAX_WALL_MS = 75.0
+#: Must cover the same traversal envelope as ``snapshot_workspace_delta`` so a
+#: baseline reporting ``complete=True`` proves every file a passive delta walk
+#: can visit was observed before the turn started.
+DEFAULT_BASELINE_MAX_ENTRIES = DEFAULT_SCAN_MAX_DENTRIES
+DEFAULT_BASELINE_MAX_WALL_MS = 150.0
 DEFAULT_BASELINE_MAX_FINGERPRINTS = 16
 #: Root-level subdirectories prioritized at the front of
 #: :func:`capture_workspace_baseline` and :func:`collect_workspace_inventory` BFS
@@ -1400,77 +1403,64 @@ def cleanup_pre_mutation_backups(backup_dir: Path | str | None) -> None:
         pass
 
 
-def capture_workspace_baseline(
-    cwd: Path | str,
+@dataclass
+class _WorkspaceBfsState:
+    scanned: int = 0
+    truncated: bool = False
+
+
+def _walk_workspace_files_bfs(
+    roots: Sequence[Path],
     *,
-    max_entries: int = DEFAULT_BASELINE_MAX_ENTRIES,
-    max_wall_ms: float = DEFAULT_BASELINE_MAX_WALL_MS,
-    max_fingerprints: int = DEFAULT_BASELINE_MAX_FINGERPRINTS,
-    backup_dir: Path | str | None = None,
-    backups_out: dict[str, Path] | None = None,
-    max_backups: int = PRE_MUTATION_BACKUP_MAX_COUNT,
-    max_backup_bytes: int = PRE_MUTATION_BACKUP_MAX_BYTES,
-) -> tuple[dict[str, tuple[int, int]], dict[str, StructuralFingerprint]]:
-    """Bounded off-loop turn-start snapshot of workspace file stats & structural fingerprints.
+    cwd: Path,
+    deadline: float,
+    dentry_limit: int,
+    state: _WorkspaceBfsState,
+) -> Iterator[os.DirEntry[str]]:
+    """Yield candidate regular files in ONE shared deterministic order for baseline & delta.
 
-    Walks non-hidden user directories under ``cwd`` (prioritizing root
-    ``Desktop/`` and ``Documents/`` ahead of noisy siblings such as
-    ``Downloads/``, and skipping runtime subpaths, hidden directories,
-    lock/temp filenames, sensitive paths, XDG ``Templates/``, and macOS
-    ``Library/``) within ``max_entries`` and ``max_wall_ms``, returning
-    ``(baseline_stats, initial_fingerprints)``. Captures up to
-    ``max_fingerprints`` structural fingerprints for existing ``.pptx``,
-    ``.xlsx``/``.xlsm``, ``.docx``, and ``.tex`` deliverables while wall budget
-    remains.
+    Baseline completeness is only meaningful if ``capture_workspace_baseline`` and
+    ``snapshot_workspace_delta`` visit the exact same directories and files with
+    the exact same skip rules: otherwise a file skipped by baseline but visited by
+    delta has no baseline entry and looks ``new`` to mtime comparison. Both callers
+    therefore drive this single walk and must never diverge on eligibility rules.
+
+    Order: root ``Desktop``/``Documents`` priority subtrees, then non-hidden user
+    directories (BFS), then dot-directories last (skipping ``SKIP_DIR_NAMES``,
+    symlinks, trash, runtime subpaths, XDG ``Templates``, and ephemeral/lock names).
     """
-    scan_start = time.monotonic()
-    budget_s = max(0.001, float(max_wall_ms) / 1000.0)
-    deadline = scan_start + budget_s
-    entry_limit = max(1, int(max_entries))
-    fp_limit = max(0, int(max_fingerprints))
-    # Reserve up to 25% (capped at 100 ms) of wall budget for fingerprinting
-    # discovered deliverables so a slow trailing sibling (e.g. Downloads/)
-    # never starves Desktop/Documents fingerprinting under the wall cap.
-    fp_reserve_s = min(0.100, budget_s * 0.25) if fp_limit > 0 else 0.0
-
-    try:
-        cwd_path = Path(cwd).expanduser()
-        if not cwd_path.is_dir():
-            return {}, {}
-        resolved_cwd = Path(os.path.realpath(str(cwd_path)))
-    except OSError:
-        return {}, {}
-
-    baseline_stats: dict[str, tuple[int, int]] = {}
-    fp_candidates: list[tuple[str, Path]] = []
+    root_paths: set[Path] = set(roots)
+    root_set_str = {str(r) for r in roots}
+    visited_dirs: set[str] = set(root_set_str)
     priority_dirs: deque[Path] = deque()
-    other_dirs: deque[Path] = deque([resolved_cwd])
-    visited_dirs: set[str] = {str(resolved_cwd)}
-    scanned = 0
+    user_dirs: deque[Path] = deque(roots)
+    dot_dirs: deque[Path] = deque()
     priority_rank = {name: idx for idx, name in enumerate(_BASELINE_PRIORITY_ROOT_DIRS)}
 
-    while priority_dirs or other_dirs:
-        walk_deadline = deadline - fp_reserve_s if fp_candidates else deadline
-        if scanned >= entry_limit or time.monotonic() >= walk_deadline:
-            break
+    while priority_dirs or user_dirs or dot_dirs:
+        if state.scanned >= dentry_limit or time.monotonic() >= deadline:
+            state.truncated = True
+            return
+        is_priority = False
         if priority_dirs:
             current_dir = priority_dirs.popleft()
             is_priority = True
+        elif user_dirs:
+            current_dir = user_dirs.popleft()
         else:
-            current_dir = other_dirs.popleft()
-            is_priority = False
-        is_root = current_dir == resolved_cwd
+            current_dir = dot_dirs.popleft()
+        is_root = current_dir in root_paths
         root_priority_children: list[tuple[int, Path]] = []
         root_other_children: list[tuple[str, Path]] = []
         try:
             with os.scandir(current_dir) as it:
                 for entry in it:
-                    scanned += 1
-                    walk_deadline = deadline - fp_reserve_s if fp_candidates else deadline
-                    if scanned > entry_limit or time.monotonic() >= walk_deadline:
-                        break
+                    state.scanned += 1
+                    if state.scanned > dentry_limit or time.monotonic() >= deadline:
+                        state.truncated = True
+                        return
                     entry_name = entry.name
-                    if entry_name in SKIP_DIR_NAMES or entry_name.startswith("."):
+                    if entry_name in SKIP_DIR_NAMES:
                         continue
                     try:
                         if is_link(entry):
@@ -1481,40 +1471,32 @@ def capture_workspace_baseline(
                             child_dir = Path(entry.path)
                             if _is_trash_dir(child_dir) or _is_skipped_runtime_dir(child_dir):
                                 continue
+                            dir_norm = _normalize_path_str(entry.path, cwd)
+                            if dir_norm and _is_xdg_template_path(dir_norm):
+                                continue
                             dir_key = str(child_dir)
-                            if dir_key not in visited_dirs:
-                                visited_dirs.add(dir_key)
-                                if is_root:
-                                    rank = priority_rank.get(entry_name)
-                                    if rank is not None:
-                                        root_priority_children.append((rank, child_dir))
-                                    else:
-                                        root_other_children.append((entry_name.lower(), child_dir))
-                                elif is_priority:
-                                    priority_dirs.append(child_dir)
-                                else:
-                                    other_dirs.append(child_dir)
+                            if dir_key in visited_dirs:
+                                continue
+                            visited_dirs.add(dir_key)
+                            if entry_name.startswith("."):
+                                dot_dirs.append(child_dir)
+                            elif is_root and entry_name in priority_rank:
+                                root_priority_children.append(
+                                    (priority_rank[entry_name], child_dir)
+                                )
+                            elif is_priority:
+                                # Keep nested subdirs of Desktop/Documents inside
+                                # the priority queue so noisy siblings (e.g. a
+                                # 600-file Downloads/) never starve them.
+                                priority_dirs.append(child_dir)
+                            elif is_root:
+                                root_other_children.append((entry_name.lower(), child_dir))
+                            else:
+                                user_dirs.append(child_dir)
                         elif entry.is_file(follow_symlinks=False):
-                            if _is_ephemeral_or_lock_filename(entry_name) or _is_sensitive_path(
-                                entry.path
-                            ):
+                            if _is_ephemeral_or_lock_filename(entry_name):
                                 continue
-                            rel_path = _normalize_path_str(entry.path, resolved_cwd)
-                            if (
-                                not rel_path
-                                or _is_xdg_template_path(rel_path)
-                                or _is_sensitive_path(rel_path)
-                            ):
-                                continue
-                            st = entry.stat(follow_symlinks=False)
-                            baseline_stats[rel_path] = (st.st_mtime_ns, st.st_size)
-                            if (
-                                fp_limit > 0
-                                and len(fp_candidates) < fp_limit
-                                and Path(entry_name).suffix.lower()
-                                in STRUCTURAL_FINGERPRINT_EXTENSIONS
-                            ):
-                                fp_candidates.append((rel_path, Path(entry.path)))
+                            yield entry
                     except OSError:
                         continue
         except OSError:
@@ -1524,12 +1506,134 @@ def capture_workspace_baseline(
             for _, child_dir in sorted(root_priority_children, key=lambda item: item[0]):
                 priority_dirs.append(child_dir)
             for _, child_dir in sorted(root_other_children, key=lambda item: item[0]):
-                other_dirs.append(child_dir)
+                user_dirs.append(child_dir)
+
+
+def capture_pre_step_path_stats(
+    candidates: Iterable[str],
+    cwd: Path | str | None,
+    *,
+    secrets: Sequence[str] = (),
+    limit: int = 64,
+) -> dict[str, tuple[int, int] | None]:
+    """Capture pre-tool ``(mtime_ns, size)`` for path candidates under ``cwd``.
+
+    Keys match ``_record_extracted_path``'s normalized/scrubbed forms. A ``None``
+    value means the path was checked and did not exist as a regular file before
+    this specific tool call (distinct from a key absent because not measured).
+    """
+    cwd_path = Path(cwd).expanduser() if cwd is not None else None
+    stats_map: dict[str, tuple[int, int] | None] = {}
+    for raw in candidates:
+        if len(stats_map) >= limit:
+            break
+        if not isinstance(raw, str):
+            continue
+        cleaned = _clean_path_candidate(raw)
+        if cleaned is None or _is_sensitive_candidate(cleaned, cwd_path):
+            continue
+        normalized = _normalize_path_str(cleaned, cwd_path)
+        if (
+            not normalized
+            or _has_skipped_path_segment(normalized)
+            or _is_sensitive_candidate(normalized, cwd_path)
+        ):
+            continue
+        scrubbed_norm = scrub_secrets(normalized, secrets).strip() if secrets else normalized
+        try:
+            expanded = Path(cleaned).expanduser()
+            disk_path = (
+                expanded
+                if expanded.is_absolute()
+                else ((cwd_path / expanded) if cwd_path is not None else expanded)
+            )
+            st = disk_path.stat()
+            sig: tuple[int, int] | None = (
+                (st.st_mtime_ns, st.st_size) if stat.S_ISREG(st.st_mode) else None
+            )
+        except OSError:
+            sig = None
+        stats_map[normalized] = sig
+        if scrubbed_norm and scrubbed_norm != normalized:
+            stats_map[scrubbed_norm] = sig
+    return stats_map
+
+
+def capture_workspace_baseline(
+    cwd: Path | str,
+    *,
+    max_entries: int = DEFAULT_BASELINE_MAX_ENTRIES,
+    max_wall_ms: float = DEFAULT_BASELINE_MAX_WALL_MS,
+    max_fingerprints: int = DEFAULT_BASELINE_MAX_FINGERPRINTS,
+    backup_dir: Path | str | None = None,
+    backups_out: dict[str, Path] | None = None,
+    max_backups: int = PRE_MUTATION_BACKUP_MAX_COUNT,
+    max_backup_bytes: int = PRE_MUTATION_BACKUP_MAX_BYTES,
+    complete_out: list[bool] | None = None,
+) -> tuple[dict[str, tuple[int, int]], dict[str, StructuralFingerprint]]:
+    """Bounded off-loop turn-start snapshot of workspace file stats & structural fingerprints.
+
+    Uses the same BFS walk and skip rules as ``snapshot_workspace_delta`` within
+    ``max_entries`` and ``max_wall_ms``, returning ``(baseline_stats,
+    initial_fingerprints)`` (2-tuple signature kept for existing callers). When
+    ``complete_out`` is a list, appends ``True`` iff the walk finished without
+    truncation (every eligible file baselined) else ``False``; callers must fail
+    closed on passive mtime discovery when the baseline is incomplete. Captures up
+    to ``max_fingerprints`` structural fingerprints for existing ``.pptx``,
+    ``.xlsx``/``.xlsm``, ``.docx``, and ``.tex`` deliverables.
+    """
+    scan_start = time.monotonic()
+    budget_s = max(0.001, float(max_wall_ms) / 1000.0)
+    deadline = scan_start + budget_s
+    entry_limit = max(1, int(max_entries))
+    fp_limit = max(0, int(max_fingerprints))
+    fp_reserve_s = min(0.100, budget_s * 0.25) if fp_limit > 0 else 0.0
+
+    try:
+        cwd_path = Path(cwd).expanduser()
+        if not cwd_path.is_dir():
+            if complete_out is not None:
+                complete_out.append(False)
+            return {}, {}
+        resolved_cwd = Path(os.path.realpath(str(cwd_path)))
+    except OSError:
+        if complete_out is not None:
+            complete_out.append(False)
+        return {}, {}
+
+    baseline_stats: dict[str, tuple[int, int]] = {}
+    fp_candidates: list[tuple[str, Path]] = []
+    state = _WorkspaceBfsState()
+
+    for entry in _walk_workspace_files_bfs(
+        [resolved_cwd],
+        cwd=resolved_cwd,
+        deadline=deadline,
+        dentry_limit=entry_limit,
+        state=state,
+    ):
+        entry_name = entry.name
+        try:
+            if _is_sensitive_path(entry.path):
+                continue
+            rel_path = _normalize_path_str(entry.path, resolved_cwd)
+            if not rel_path or _is_xdg_template_path(rel_path) or _is_sensitive_path(rel_path):
+                continue
+            st = entry.stat(follow_symlinks=False)
+            baseline_stats[rel_path] = (st.st_mtime_ns, st.st_size)
+            if (
+                fp_limit > 0
+                and len(fp_candidates) < fp_limit
+                and Path(entry_name).suffix.lower() in STRUCTURAL_FINGERPRINT_EXTENSIONS
+            ):
+                fp_candidates.append((rel_path, Path(entry.path)))
+        except OSError:
+            continue
 
     initial_fingerprints: dict[str, StructuralFingerprint] = {}
     fingerprinted_ooxml: list[Path] = []
-    # Guarantee the reserved fingerprint slice even if a single trailing
-    # OS stat/scandir call in a noisy sibling folder overran ``walk_deadline``.
+    # Fingerprinting runs after the stat walk so it can never truncate the stat
+    # baseline; only the fingerprints themselves are best-effort within budget.
     fp_deadline = max(deadline, time.monotonic() + fp_reserve_s) if fp_candidates else deadline
     for rel_path, file_path in fp_candidates:
         if time.monotonic() >= fp_deadline:
@@ -1553,6 +1657,8 @@ def capture_workspace_baseline(
                 max_bytes=max_backup_bytes,
             )
 
+    if complete_out is not None:
+        complete_out.append(not state.truncated)
     return baseline_stats, initial_fingerprints
 
 
@@ -3691,7 +3797,12 @@ def _extract_bash_path_candidates(
             if tok.is_op and tok.value in _SHELL_REDIRECT_OPS:
                 if idx + 1 < seg_len and not segment[idx + 1].is_op:
                     target = segment[idx + 1].value
-                    if target not in _BENIGN_REDIRECT_TARGETS:
+                    if target not in _BENIGN_REDIRECT_TARGETS and target not in {
+                        "0",
+                        "1",
+                        "2",
+                        "-",
+                    }:
                         _add(target, True)
                     idx += 2
                     continue
@@ -3739,6 +3850,17 @@ def _extract_bash_path_candidates(
                     idx += 2
                     continue
             if val.startswith("-"):
+                idx += 1
+                continue
+
+            # A bare fd digit immediately before a redirect operator (``2>``,
+            # ``2>&1``) belongs to the redirection, not positional operands.
+            if (
+                val.isdigit()
+                and idx + 1 < seg_len
+                and segment[idx + 1].is_op
+                and segment[idx + 1].value in _SHELL_REDIRECT_OPS
+            ):
                 idx += 1
                 continue
 
@@ -4496,8 +4618,16 @@ class ExecutionArtifactLedger:
         is_error: bool,
         from_eval: bool = False,
         is_mutating_call: bool = True,
+        pre_step_stats: Mapping[str, tuple[int, int] | None] | None = None,
     ) -> None:
-        """Filter and classify one bash/eval path candidate as mutated or read."""
+        """Filter and classify one bash/eval path candidate as mutated or read.
+
+        Attribution requires causal write provenance from THIS command: either a
+        syntactic write target of a successful mutating call, or a measured
+        before/after ``(mtime_ns, size)`` change during THIS specific tool call.
+        ``mtime >= turn_start_ns`` alone is NEVER sufficient — on a shared
+        directory another session's fresh files satisfy that predicate.
+        """
         cleaned = _clean_path_candidate(raw_path)
         if cleaned is None:
             return
@@ -4532,12 +4662,6 @@ class ExecutionArtifactLedger:
             pass
 
         scrubbed_norm = scrub_secrets(normalized, self._secrets).strip()
-        # Compare against the turn-start baseline snapshot so unmodified
-        # read-only workspace inputs (e.g. a PDF opened by `pdftotext` or
-        # Python) are classified as source reads and NEVER promoted into
-        # `_explicit_mutated_files` (preventing Step 2.30 visual_gate FPs).
-        # Explicit `write`/`edit` calls bypass `_record_extracted_path` and
-        # remain unaffected.
         unchanged_from_baseline = False
         if (
             exists_regular
@@ -4554,54 +4678,109 @@ class ExecutionArtifactLedger:
             if baseline_entry == stat_sig:
                 unchanged_from_baseline = True
 
-        modified_this_turn = (
-            exists_regular
+        # Distinguish "measured absent before this call" (key present, value None)
+        # from "not measured" (key absent) so an absent-at-start file created by
+        # this command is proven to be new without relying on turn-start mtime.
+        has_pre_entry = False
+        pre_entry: tuple[int, int] | None = None
+        if pre_step_stats is not None:
+            for key in (scrubbed_norm, normalized, disk_path_str):
+                if key and key in pre_step_stats:
+                    has_pre_entry = True
+                    pre_entry = pre_step_stats[key]
+                    break
+        changed_during_step = (
+            has_pre_entry
+            and exists_regular
             and mtime_ns is not None
-            and mtime_ns >= self._turn_start_ns
-            and not unchanged_from_baseline
+            and file_size is not None
+            and (pre_entry is None or (mtime_ns, file_size) != pre_entry)
         )
-        if not unchanged_from_baseline and (
-            modified_this_turn
-            or (is_write_target and not is_error and (not from_eval or exists_regular))
-        ):
-            # Only bump ``mutated_file_seqs`` on non-error steps that actually
-            # mutated this file: either this path is an explicit write target of
-            # a mutating call, or the file was modified this turn and either has
-            # not yet been recorded or its on-disk mtime strictly advanced during
-            # a mutating/write call. Read-only shell/eval inspections referencing
-            # an already-tracked file keep ``_mutated_file_mtimes`` fresh without
-            # bumping ``mutated_file_seqs`` (avoiding Step 2.30 false positives
-            # after an external GUI Ctrl+S save following visual inspection).
-            record_seq: int | None = None
-            direct_write_seq: int | None = None
-            if not is_error:
-                prev_mtime = self._mutated_file_mtimes.get(scrubbed_norm)
-                mtime_advanced = mtime_ns is not None and (
-                    prev_mtime is None or mtime_ns > prev_mtime
-                )
-                if is_write_target and is_mutating_call:
-                    record_seq = self._step_seq
-                    direct_write_seq = self._step_seq
-                elif modified_this_turn and (
-                    scrubbed_norm not in self._mutated_file_seqs
-                    or (mtime_advanced and (is_mutating_call or is_write_target))
-                ):
-                    record_seq = self._step_seq
+
+        unchanged_during_step = (
+            has_pre_entry
+            and pre_entry is not None
+            and exists_regular
+            and mtime_ns is not None
+            and file_size is not None
+            and (mtime_ns, file_size) == pre_entry
+        )
+        direct_write = (
+            is_write_target
+            and is_mutating_call
+            and not is_error
+            and (not from_eval or exists_regular)
+            and not unchanged_from_baseline
+            and not unchanged_during_step
+        )
+        # Only syntactic write targets earn explicit attribution: non-target
+        # operands of a mutating command (e.g. ``python3 -c ... model_input.png``)
+        # can change on disk from a concurrent writer and must never be promoted
+        # to explicit writes by mtime/size correlation alone. Indirect non-target
+        # writes in an exclusive workspace use passive discovery instead.
+        in_place_change = (
+            not direct_write
+            and is_write_target
+            and is_mutating_call
+            and not is_error
+            and changed_during_step
+        )
+        if direct_write or in_place_change:
             self._add_mutated_file(
                 cleaned,
                 explicit=True,
-                step_seq=record_seq,
-                direct_write_seq=direct_write_seq,
+                step_seq=self._step_seq,
+                direct_write_seq=self._step_seq if direct_write else None,
                 mtime_ns=mtime_ns,
             )
             return
 
+        # An already-owned deliverable whose ``(mtime_ns, size)`` provably
+        # changed DURING this mutating call (pre/post ``pre_step_stats`` measured
+        # around ``tool.execute``) is re-inspected by Step 2.30 via exact disk
+        # mtime: bump its mutation sequence WITHOUT promoting it to explicit or
+        # setting ``direct_write_seq``.
+        if (
+            changed_during_step
+            and is_mutating_call
+            and not is_error
+            and mtime_ns is not None
+            and scrubbed_norm in self._mutated_files
+        ):
+            self._mutated_file_seqs[scrubbed_norm] = self._step_seq
+            prev_mtime = self._mutated_file_mtimes.get(scrubbed_norm, -1)
+            if mtime_ns > prev_mtime:
+                self._mutated_file_mtimes[scrubbed_norm] = mtime_ns
+            return
+
+        # Read-only touches of already-tracked deliverables keep
+        # ``_mutated_file_mtimes`` fresh WITHOUT bumping ``mutated_file_seqs``
+        # (preserves the external GUI Ctrl+S non-retrigger contract).
+        if (
+            not is_error
+            and exists_regular
+            and mtime_ns is not None
+            and scrubbed_norm in self._mutated_files
+        ):
+            prev_mtime = self._mutated_file_mtimes.get(scrubbed_norm, -1)
+            if mtime_ns > prev_mtime:
+                self._mutated_file_mtimes[scrubbed_norm] = mtime_ns
+            return
+
         if is_error:
             return
-        if from_eval and is_write_target and not unchanged_from_baseline:
-            # Non-existent write target in mock/dry eval code: do not invent a read.
+        if from_eval and is_write_target:
+            # Non-mutated / non-existent write target in dry or mock eval code:
+            # do not invent a source read or a deliverable.
             return
         if scrubbed_norm in self._mutated_files:
+            return
+        if changed_during_step and is_mutating_call and not is_error:
+            # Non-target operand proven modified DURING this mutating call: never
+            # record a post-hoc source read, because ``_add_source_read`` would
+            # capture current (already-written) bytes as the "pre-mutation"
+            # structural fingerprint and mask later Step 2.25 structural/formula
+            # diffs once passive discovery claims the file.
             return
         if _is_primary_source_path(cleaned) or exists_regular:
             self._add_source_read(
@@ -4656,6 +4835,7 @@ class ExecutionArtifactLedger:
         *,
         details: Mapping[str, Any] | None = None,
         has_image_content: bool = False,
+        pre_step_stats: Mapping[str, tuple[int, int] | None] | None = None,
     ) -> None:
         """Record one completed tool execution into the ledger."""
         name = (tool_name or "").strip().lower()
@@ -4731,6 +4911,19 @@ class ExecutionArtifactLedger:
                     self._add_url(url)
             had_prior_mutation = self.mutation_count > 0
             is_mutating_cmd = _is_mutating_shell_command(command)
+            exit_status = _extract_exit_status(result_text, is_error)
+            detail_exit = detail_map.get("exit_code")
+            command_failed = (
+                is_error
+                or exit_status != "0"
+                or (
+                    isinstance(detail_exit, int)
+                    and not isinstance(detail_exit, bool)
+                    and detail_exit != 0
+                )
+                or bool(detail_map.get("not_run"))
+                or bool(detail_map.get("__guardrail"))
+            )
             is_verification_cmd = is_mutating_cmd and _is_verification_shell_command(
                 command,
                 cwd=self._cwd,
@@ -4750,15 +4943,15 @@ class ExecutionArtifactLedger:
                 self._record_extracted_path(
                     candidate,
                     is_write_target=(is_write_target and is_mutating_cmd),
-                    is_error=is_error,
+                    is_error=command_failed,
                     from_eval=False,
                     is_mutating_call=is_mutating_cmd,
+                    pre_step_stats=pre_step_stats,
                 )
             if is_verification_cmd and self._check_tracked_deliverable_mtimes_advanced(
                 pre_step_mtimes
             ):
                 step_mutated_deliverable = True
-            exit_status = _extract_exit_status(result_text, is_error)
             if is_mutating_cmd:
                 self._file_mutation_count += 1
                 self._indirect_mutation_count += 1
@@ -4795,14 +4988,94 @@ class ExecutionArtifactLedger:
                 for url in _extract_urls_from_text(code):
                     self._add_url(url)
             is_mutating_eval = _is_mutating_eval_code(code)
-            for candidate, looks_write in _extract_quoted_paths_from_code(code):
-                self._record_extracted_path(
-                    candidate,
-                    is_write_target=looks_write,
-                    is_error=is_error,
-                    from_eval=True,
-                    is_mutating_call=is_mutating_eval,
-                )
+            raw_written = detail_map.get("written_files")
+            if isinstance(raw_written, list):
+                # Authoritative syscall-level write list from eval_worker: exact,
+                # even when the cell raised partway through (``is_error=True``).
+                # Quoted strings in dead code or read-only operands never promote.
+                for item in raw_written[:256]:
+                    if not isinstance(item, str) or not item.strip():
+                        continue
+                    item_mtime: int | None = None
+                    item_size: int | None = None
+                    item_disk_str: str | None = None
+                    item_resolved_str: str | None = None
+                    try:
+                        expanded = Path(item).expanduser()
+                        disk_path = (
+                            expanded
+                            if expanded.is_absolute()
+                            else ((self._cwd / expanded) if self._cwd is not None else expanded)
+                        )
+                        item_disk_str = str(disk_path)
+                        item_resolved_str = str(disk_path.resolve())
+                        st = disk_path.stat()
+                        if stat.S_ISREG(st.st_mode):
+                            item_mtime = st.st_mtime_ns
+                            item_size = st.st_size
+                    except OSError:
+                        pass
+                    # Never claim a path that failed stat, vanished, or is not a
+                    # regular file (defense in depth for direct callers).
+                    if item_mtime is None or item_size is None:
+                        continue
+                    norm_item = _normalize_path_str(item, self._cwd)
+                    scrubbed_item = scrub_secrets(norm_item, self._secrets).strip()
+                    stat_sig = (item_mtime, item_size)
+                    # Cross-check pre-step stats (falling back to turn baseline):
+                    # a hand-crafted ``written_files`` entry whose (mtime_ns, size)
+                    # never changed is NOT a proven write.
+                    ref_found = False
+                    ref_entry: tuple[int, int] | None = None
+                    lookup_keys = (
+                        norm_item,
+                        scrubbed_item,
+                        item_disk_str,
+                        item_resolved_str,
+                    )
+                    if pre_step_stats is not None:
+                        for key in lookup_keys:
+                            if key and key in pre_step_stats:
+                                ref_found = True
+                                ref_entry = pre_step_stats[key]
+                                break
+                    if not ref_found and self._baseline_stats:
+                        for key in lookup_keys:
+                            if key and key in self._baseline_stats:
+                                ref_found = True
+                                ref_entry = self._baseline_stats[key]
+                                break
+                    if ref_found and ref_entry is not None and ref_entry == stat_sig:
+                        continue
+                    self._add_mutated_file(
+                        item,
+                        explicit=True,
+                        step_seq=self._step_seq,
+                        direct_write_seq=self._step_seq,
+                        mtime_ns=item_mtime,
+                    )
+                # Quoted path candidates are still useful for ``source_files_read``
+                # (already-written ones are skipped by ``_mutated_files`` check).
+                for candidate, _looks_write in _extract_quoted_paths_from_code(code):
+                    self._record_extracted_path(
+                        candidate,
+                        is_write_target=False,
+                        is_error=False,
+                        from_eval=True,
+                        is_mutating_call=False,
+                    )
+            else:
+                # Synthetic/mock eval executors without syscall write tracking:
+                # fall back to quoted targets + measured pre/post step changes.
+                for candidate, looks_write in _extract_quoted_paths_from_code(code):
+                    self._record_extracted_path(
+                        candidate,
+                        is_write_target=looks_write,
+                        is_error=is_error,
+                        from_eval=True,
+                        is_mutating_call=is_mutating_eval,
+                        pre_step_stats=pre_step_stats,
+                    )
             if is_mutating_eval:
                 self._file_mutation_count += 1
                 self._indirect_mutation_count += 1
@@ -4876,6 +5149,22 @@ class ExecutionArtifactLedger:
                 self._note_post_mutation_read_check(is_error)
             return
 
+    def record_discovered_files(
+        self,
+        paths: Iterable[str],
+        *,
+        secrets: Sequence[str] = (),
+    ) -> None:
+        """Merge validated discoveries from a COMPLETE exclusive-workspace delta.
+
+        Kept separate from :meth:`snapshot_workspace_delta` so taking a snapshot
+        has zero ledger side effects, and uses ``explicit=False`` so
+        ``explicit_mutated_files`` stays strictly tool-attributed while
+        ``mutated_files`` and ``render_manifest`` include owned discoveries.
+        """
+        for path in paths:
+            self._add_mutated_file(path, secrets=secrets, explicit=False)
+
     def snapshot_workspace_delta(
         self,
         cwd: Path | str,
@@ -4888,8 +5177,17 @@ class ExecutionArtifactLedger:
         max_dentries: int = DEFAULT_SCAN_MAX_DENTRIES,
         git_timeout_s: float = DEFAULT_GIT_TIMEOUT_S,
         baseline_stats: Mapping[str, tuple[int, int]] | None = None,
+        allow_passive_discovery: bool = True,
+        baseline_complete: bool = True,
     ) -> WorkspaceDelta:
-        """Scan workspace mtime changes and git delta within strict time/dentry bounds."""
+        """Pure workspace mtime/git delta snapshot within strict time/dentry bounds.
+
+        Never mutates ``_mutated_files`` / ``_explicit_mutated_files`` as a side
+        effect. ``discovered_files`` is non-empty ONLY when passive discovery is
+        allowed, the turn-start baseline completed in full (so unmodified
+        pre-existing files are provably excluded), and the walk itself finished
+        without truncation.
+        """
         scan_start = time.monotonic()
         scan_start_ns = time.time_ns()
         upper_mtime_ns = scan_start_ns + _UPPER_MTIME_SLACK_NS
@@ -4910,11 +5208,10 @@ class ExecutionArtifactLedger:
         cwd_path = Path(cwd).expanduser()
         if self._cwd is None:
             self._cwd = cwd_path
+        walk_cwd = Path(self._cwd)
 
         deadline = scan_start + max(0.01, float(scan_budget_ms) / 1000.0)
         dentry_limit = max(1, int(max_dentries))
-        scanned = 0
-        truncated = False
         discovered: list[str] = []
 
         # Deduplicate scan roots so overlapping extra_roots are not walked twice.
@@ -4932,80 +5229,39 @@ class ExecutionArtifactLedger:
             seen_real.add(real)
             roots.append(Path(real))
 
-        # Two-tier BFS: completely drain non-hidden user directories before
-        # descending into dot-directories (e.g. ``.config`` / ``.local``) so
-        # Deliverables in ``Desktop``/``Documents``/project trees are always
-        # discovered ahead of hidden runtime state.
-        user_dirs: deque[Path] = deque(roots)
-        dot_dirs: deque[Path] = deque()
-        visited_dirs: set[str] = set(seen_real)
-
-        while user_dirs or dot_dirs:
-            if time.monotonic() >= deadline or scanned >= dentry_limit:
-                truncated = True
-                break
-            current_dir = user_dirs.popleft() if user_dirs else dot_dirs.popleft()
+        state = _WorkspaceBfsState()
+        for entry in _walk_workspace_files_bfs(
+            roots,
+            cwd=walk_cwd,
+            deadline=deadline,
+            dentry_limit=dentry_limit,
+            state=state,
+        ):
             try:
-                with os.scandir(current_dir) as it:
-                    for entry in it:
-                        scanned += 1
-                        if scanned > dentry_limit or time.monotonic() >= deadline:
-                            truncated = True
-                            break
-                        entry_name = entry.name
-                        if entry_name in SKIP_DIR_NAMES:
-                            continue
-                        try:
-                            if is_link(entry):
-                                continue
-                            if entry.is_dir(follow_symlinks=False):
-                                child_dir = Path(entry.path)
-                                if _is_trash_dir(child_dir) or _is_skipped_runtime_dir(child_dir):
-                                    continue
-                                if entry_name == "Templates":
-                                    dir_norm = _normalize_path_str(entry.path, self._cwd)
-                                    if _is_xdg_template_path(dir_norm):
-                                        continue
-                                dir_key = str(child_dir)
-                                if dir_key not in visited_dirs:
-                                    visited_dirs.add(dir_key)
-                                    if entry_name.startswith("."):
-                                        dot_dirs.append(child_dir)
-                                    else:
-                                        user_dirs.append(child_dir)
-                            elif entry.is_file(follow_symlinks=False):
-                                if _is_ephemeral_or_lock_filename(entry_name):
-                                    continue
-                                st = entry.stat(follow_symlinks=False)
-                                if not (turn_start_ns <= st.st_mtime_ns <= upper_mtime_ns):
-                                    continue
-                                if (
-                                    current_euid is not None
-                                    and current_euid != 0
-                                    and st.st_uid != current_euid
-                                ):
-                                    continue
-                                if _is_sensitive_path(entry.path):
-                                    continue
-                                norm = _normalize_path_str(entry.path, self._cwd)
-                                if (
-                                    not norm
-                                    or _is_sensitive_path(norm)
-                                    or _is_xdg_template_path(norm)
-                                ):
-                                    continue
-                                stat_sig = (st.st_mtime_ns, st.st_size)
-                                if effective_baseline and (
-                                    effective_baseline.get(norm) == stat_sig
-                                    or effective_baseline.get(entry.path) == stat_sig
-                                ):
-                                    continue
-                                self._add_mutated_file(norm, secrets=secrets)
-                                discovered.append(norm)
-                        except OSError:
-                            continue
+                st = entry.stat(follow_symlinks=False)
+                if not (turn_start_ns <= st.st_mtime_ns <= upper_mtime_ns):
+                    continue
+                if current_euid is not None and current_euid != 0 and st.st_uid != current_euid:
+                    continue
+                if _is_sensitive_path(entry.path):
+                    continue
+                real_entry = Path(os.path.realpath(entry.path))
+                if not any(real_entry.is_relative_to(root) for root in roots):
+                    continue
+                norm = _normalize_path_str(entry.path, walk_cwd)
+                if not norm or _is_sensitive_path(norm) or _is_xdg_template_path(norm):
+                    continue
+                stat_sig = (st.st_mtime_ns, st.st_size)
+                if effective_baseline and (
+                    effective_baseline.get(norm) == stat_sig
+                    or effective_baseline.get(entry.path) == stat_sig
+                ):
+                    continue
+                discovered.append(norm)
             except OSError:
                 continue
+        scanned = state.scanned
+        truncated = state.truncated
 
         # Fast git inspection (only when inside a git repo; zero subprocesses otherwise).
         git_snapshot: GitActivitySnapshot | None = None
@@ -5043,10 +5299,12 @@ class ExecutionArtifactLedger:
                     ):
                         cleaned = scrub_secrets(norm, all_secrets)
                         dirty_list.append(cleaned)
-                        self._add_mutated_file(cleaned, secrets=secrets)
-                        if cleaned not in discovered:
-                            discovered.append(cleaned)
 
+            # NOTE: porcelain ``dirty_files`` and commit-range paths stay in
+            # ``git_snapshot`` metadata ONLY — they carry no mtime/baseline proof
+            # (and can sit outside cwd or predate the turn) so never enter
+            # ``discovered_files``. Passive discoveries come solely from the
+            # mtime/baseline BFS walk above.
             commits_list: list[str] = []
             if effective_git_start_head and effective_git_start_head.strip():
                 rev_range = f"{effective_git_start_head.strip()}..HEAD"
@@ -5060,29 +5318,6 @@ class ExecutionArtifactLedger:
                         cleaned_line = scrub_secrets(line.strip(), all_secrets)
                         if cleaned_line:
                             commits_list.append(cleaned_line)
-                diff_names_raw = _run_git(
-                    cwd_path,
-                    ("diff", "--name-only", rev_range),
-                    timeout_s=git_deadline - time.monotonic(),
-                )
-                if diff_names_raw:
-                    for rel_path in diff_names_raw.splitlines():
-                        rel_path = rel_path.strip()
-                        if not rel_path or _has_skipped_path_segment(rel_path):
-                            continue
-                        full_candidate = git_root / rel_path
-                        if _is_sensitive_candidate(str(full_candidate), self._cwd):
-                            continue
-                        norm = _normalize_path_str(str(full_candidate), self._cwd)
-                        if (
-                            norm
-                            and not _is_sensitive_candidate(norm, self._cwd)
-                            and not _has_skipped_path_segment(norm)
-                        ):
-                            cleaned = scrub_secrets(norm, all_secrets)
-                            self._add_mutated_file(cleaned, secrets=secrets)
-                            if cleaned not in discovered:
-                                discovered.append(cleaned)
 
             diff_stat = _collect_git_diff_stat(
                 cwd_path,
@@ -5103,6 +5338,12 @@ class ExecutionArtifactLedger:
         elif self._git_pushed_refs:
             git_snapshot = GitActivitySnapshot(pushed_refs=self.git_pushed_refs)
             self._git_activity = git_snapshot
+
+        # Fail closed on non-exclusive cwd, incomplete baseline, or partial walk:
+        # git metadata in ``git_snapshot`` still reports branch/commits/dirty set,
+        # but ``discovered_files`` must never claim files from partial evidence.
+        if not allow_passive_discovery or not baseline_complete or truncated:
+            discovered = []
 
         elapsed_ms = (time.monotonic() - scan_start) * 1000.0
         return WorkspaceDelta(

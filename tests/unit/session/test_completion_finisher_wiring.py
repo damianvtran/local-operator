@@ -984,22 +984,46 @@ async def test_finisher_visual_deliverable_gate3_and_gui_screenshot_attachment(
 
         cli_parent_step += 1
         if cli_parent_step == 1:
-            (workspace / "chart.png").write_bytes(_png_bytes(48, 36))
+            # Produce chart.png through an actual CLI (bash) tool call: passive
+            # delta discovery only runs for indirect mutations with provenance,
+            # never for files written out-of-band behind the ledger's back.
+            return _usage_tool_turn("bash", {"command": "python3 render_chart.py"}, call_id="v-0")
+        if cli_parent_step == 2:
             return _usage_tool_turn(
                 "write", {"path": "notes.txt", "content": "chart rendered\n"}, call_id="v-1"
             )
-        if cli_parent_step == 2:
-            return _usage_tool_turn("write", {"path": "meta.txt", "content": "ok\n"}, call_id="v-2")
         if cli_parent_step == 3:
-            return _usage_tool_turn("read", {"path": "notes.txt"}, call_id="v-3")
+            return _usage_tool_turn("write", {"path": "meta.txt", "content": "ok\n"}, call_id="v-2")
         if cli_parent_step == 4:
-            return _usage_tool_turn("read", {"path": "meta.txt"}, call_id="v-4")
+            return _usage_tool_turn("read", {"path": "notes.txt"}, call_id="v-3")
         return _usage_text_turn("Created chart.png.")
 
+    async def _cli_bash_exec(
+        tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any
+    ) -> ToolResult:
+        (workspace / "chart.png").write_bytes(_png_bytes(48, 36))
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            tool_name="bash",
+            content=[TextContent(text="exit code: 0\nok")],
+            details={"exit_code": 0},
+        )
+
+    cli_bash_tool = AgentTool(
+        name="bash",
+        label="Bash",
+        description="Run bash.",
+        parameters={
+            "type": "object",
+            "properties": {"command": {"type": "string"}},
+        },
+        approval_tier="write",
+        execute=_cli_bash_exec,
+    )
     s_cli = _make_finisher_session(
         tmp_path / "sess_visual_cli",
         _ScopedTreeStream(cli_reply),
-        tools=_make_workspace_tools(workspace),
+        tools=[*_make_workspace_tools(workspace), cli_bash_tool],
         cwd=workspace,
         yolo=True,
         model=vision_model,
