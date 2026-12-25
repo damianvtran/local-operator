@@ -913,7 +913,7 @@ async def test_pillar3_wall_300s_advisory_and_5622_uncapped_safety(
 
 def test_pillar4_clip_head_tail_long_json_retention_and_eval_limit() -> None:
     assert builtin.EVAL_OUTPUT_LIMIT_CHARS == 8 * 1024
-    assert cv.UNIFIED_RO_EVAL_OUTPUT_LIMIT_CHARS == 4 * 1024
+    assert cv.UNIFIED_RO_EVAL_OUTPUT_LIMIT_CHARS == 8 * 1024
 
     wrapped = "--- stdout ---\n" + ("x" * 20_000) + "\n--- stderr ---\n(empty)"
     head, tail = text_bounds.clip_head_tail(wrapped, 8 * 1024)
@@ -961,7 +961,7 @@ async def test_pillar4_read_batch_auto_tiling_and_show_image_full_frame_guard() 
     ]
     assert len(imgs2) == 2
 
-    # 3 reads -> tiled into ONE contact sheet on the last message, 3 tool_result rows preserved.
+    # Gen 26: parallel read image batches stay crisp and individual (no silent auto-tiling).
     ctx3 = loop_mod.LoopContext(messages=[], tools=[])
     new3: list[Any] = []
     await loop._append_results(
@@ -977,18 +977,20 @@ async def test_pillar4_read_batch_auto_tiling_and_show_image_full_frame_guard() 
         for b in m.content
         if isinstance(b, ImageContent)
     ]
-    assert len(imgs3) == 1
-    assert imgs3[0].captured_frame is not None
-    assert imgs3[0].captured_frame.producer_scope == "builtin:read"
-    assert imgs3[0].captured_frame.stream_id == "batch_sheet"
-    assert isinstance(ctx3.messages[0], Message)
-    assert isinstance(ctx3.messages[2], Message)
-    assert "\n[Image tiled at slot [1]" in (ctx3.messages[0].text or "")
-    assert "\n[contact sheet: 3 read images tiled" in (ctx3.messages[2].text or "")
+    assert len(imgs3) == 3
 
-    # 2. eval._process_eval_images: >=3 full frames with max_edge=1280 -> auto-tiled!
+    # 2. eval._process_eval_images: >=5 without max_edge auto-tiles at 1568px;
+    #    explicit max_edge=1280 stays individual (never overridden)!
     full_b64 = base64.b64encode(_make_png(1280, 720, (50, 110, 170))).decode("ascii")
-    blocks_3, lines_3 = eval_tool._process_eval_images(
+    blocks_5, lines_5 = eval_tool._process_eval_images(
+        [{"data_b64": full_b64, "caption": f"f{i}", "max_edge": None} for i in range(1, 6)],
+        None,
+        tool_call_id="ev-5auto",
+    )
+    assert len(blocks_5) == 1
+    assert any("contact sheet: 5 images tiled" in ln for ln in lines_5)
+
+    blocks_3, _lines_3 = eval_tool._process_eval_images(
         [
             {"data_b64": full_b64, "caption": "f1", "max_edge": 1280},
             {"data_b64": full_b64, "caption": "f2", "max_edge": 1280},
@@ -997,8 +999,7 @@ async def test_pillar4_read_batch_auto_tiling_and_show_image_full_frame_guard() 
         None,
         tool_call_id="ev-3full",
     )
-    assert len(blocks_3) == 1
-    assert any("contact sheet: 3 images tiled" in ln for ln in lines_3)
+    assert len(blocks_3) == 3
 
     # 3 small zoom crops with max_edge=1280 -> NOT auto-tiled!
     crop_b64 = base64.b64encode(_make_png(300, 240, (200, 80, 60))).decode("ascii")
@@ -1039,10 +1040,10 @@ async def test_pillar4_read_batch_auto_tiling_and_show_image_full_frame_guard() 
 
 
 def test_pillar4_pruning_high_context_2nd_flush_and_mcp_negative_enum_hint() -> None:
-    assert pruning.STALE_TOOL_READ_IMAGES_TRIGGER == 8
-    assert pruning.STALE_TOOL_READ_IMAGES_KEEP == 2
-    assert pruning.STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_FRAMES == 110
-    assert pruning.STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_REQUEST_IMAGES == 125
+    assert pruning.STALE_TOOL_READ_IMAGES_TRIGGER == 24
+    assert pruning.STALE_TOOL_READ_IMAGES_KEEP == 6
+    assert pruning.STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_FRAMES == 150
+    assert pruning.STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_REQUEST_IMAGES == 165
 
     # Build a >=100k context with 55 stale frames (~55k freed tokens) and ~55k surviving rewrite
     # (>44k old ceiling, <=72k new high-context ceiling, breakeven ~10.0 <= 15.0).
@@ -1140,10 +1141,10 @@ def test_pillar4_pruning_high_context_2nd_flush_and_mcp_negative_enum_hint() -> 
     assert "DO NOT repeat 'left_click'" in hint
     assert "closest valid: 'click'" in hint
 
-    # Sequential-probe constants tightened 4/2/12 -> 3/3/10.
-    assert loop_mod.SEQUENTIAL_PROBE_BATCH_WARNING == 3
-    assert loop_mod.MAX_SEQUENTIAL_PROBE_NUDGES == 3
-    assert loop_mod.SEQUENTIAL_PROBE_COOLDOWN_STEPS == 10
+    # Gen 26 sequential-probe constants relaxed to 6/1/20.
+    assert loop_mod.SEQUENTIAL_PROBE_BATCH_WARNING == 6
+    assert loop_mod.MAX_SEQUENTIAL_PROBE_NUDGES == 1
+    assert loop_mod.SEQUENTIAL_PROBE_COOLDOWN_STEPS == 20
     assert loop_mod.MAX_MCP_SCHEMA_ERROR_NUDGES == 2
 
 

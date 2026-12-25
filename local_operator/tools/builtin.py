@@ -321,18 +321,17 @@ def result_inline_limit(context: ToolContext | None) -> int:
     return UNREADABLE_SPILL_INLINE_LIMIT_CHARS
 
 
-#: Inline output budget for ``bash`` command execution. Kept at 4 KiB (half of
-#: :data:`TOOL_OUTPUT_LIMIT_CHARS`) to curb multi-turn stdout replay bloat while
-#: remaining 100% lossless via ``spill://`` handles. ``read``, ``grep``,
-#: ``glob``, ``overview``, ``jobs``, ``eval``, and MCP keep 8 KiB.
-EXEC_OUTPUT_LIMIT_CHARS = 4 * 1024
+#: Inline output budget for ``bash`` command execution (8 KiB, matching
+#: :data:`TOOL_OUTPUT_LIMIT_CHARS` and :data:`EVAL_OUTPUT_LIMIT_CHARS`) while
+#: remaining 100% lossless via ``spill://`` handles.
+EXEC_OUTPUT_LIMIT_CHARS = 8 * 1024
 
 #: Back-compat name for the bash-specific budget.
 BASH_OUTPUT_LIMIT_CHARS = EXEC_OUTPUT_LIMIT_CHARS
 
 #: Inline output budget for the Python ``eval`` tool on successful execution
-#: (8 KiB, aligned with ``TOOL_OUTPUT_LIMIT_CHARS``; read-only verifier
-#: ``ro-eval`` keeps its tighter 4 KiB cap). Structured ``FAIL:`` /
+#: (8 KiB, aligned with ``TOOL_OUTPUT_LIMIT_CHARS`` and
+#: ``UNIFIED_RO_EVAL_OUTPUT_LIMIT_CHARS``). Structured ``FAIL:`` /
 #: ``UNCHECKED:`` / ``PASS:`` outputs are priority-preserved inside ``eval.py``
 #: while full stdout stays 100% lossless via ``spill://`` handles.
 EVAL_OUTPUT_LIMIT_CHARS = 8 * 1024
@@ -343,9 +342,10 @@ EVAL_ERROR_OUTPUT_LIMIT_CHARS = 6 * 1024
 
 #: Non-killing foreground ``bash`` soft-detach threshold (seconds) for
 #: wall-capped sessions on <=300s (5m) Anthropic cache TTL where ``jobs`` is
-#: absent. Detaching at 220s keeps the 5m cache warm while letting long renders
-#: and builds complete undisturbed (100% no-op when uncapped / ``#5622``).
-BASH_5M_TTL_SOFT_DETACH_SECONDS = 220.0
+#: absent. Detaching at 260s preserves a 40s safety buffer under the 5m cache
+#: TTL while allowing 3.5-4.3 min renders/builds to complete synchronously
+#: without polling (100% no-op when uncapped / ``#5622``).
+BASH_5M_TTL_SOFT_DETACH_SECONDS = 260.0
 #: Minimum session context tokens before 5m-TTL foreground soft-detach engages.
 BASH_5M_TTL_SOFT_DETACH_MIN_CONTEXT_TOKENS = 25_000
 #: Maximum bytes written into one soft-detached foreground log file (2 MiB).
@@ -13028,18 +13028,6 @@ async def _read_path(
                     display=display_path,
                     limit=READ_RANGE_OUTPUT_LIMIT_CHARS,
                 )
-            if context is not None and rendered.count("\n") >= 9:
-                ranged_counts = getattr(context, "ranged_read_counts", None)
-                if isinstance(ranged_counts, dict):
-                    canon_key = str(path)
-                    count = int(ranged_counts.get(canon_key, 0)) + 1
-                    ranged_counts[canon_key] = count
-                    if count >= 3 and count % 3 == 0:
-                        rendered = (  # i18n: ignore model-facing tool result
-                            f"{rendered}\n"
-                            "[Tip: 3+ sequential ranged reads on this file — use grep or "
-                            "eval to extract specific sections instead of paging the full dump.]"
-                        )
             return _text(
                 tool_call_id,
                 "read",

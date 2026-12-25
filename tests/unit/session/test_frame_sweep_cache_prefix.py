@@ -1084,13 +1084,15 @@ async def test_openai_proxy_tier_invariant_fallback_and_fail_closed_controls(tmp
             )
             is False
         )
-        heavy_110 = _captured_frames(110 + SESSION_KEEP_RECENT_FRAMES)
-        heavy_110.insert(1, Message.assistant("context " * 175_000))
+        heavy_150 = _captured_frames(
+            STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_FRAMES + SESSION_KEEP_RECENT_FRAMES
+        )
+        heavy_150.insert(1, Message.assistant("context " * 175_000))
         assert (
             await session._sweep_stale_outputs(
                 compaction_api,
                 CompactionSettings(),
-                heavy_110,
+                heavy_150,
                 only_if_due=True,
             )
             is True
@@ -1126,13 +1128,15 @@ async def test_openai_proxy_tier_invariant_fallback_and_fail_closed_controls(tmp
             )
             is False
         )
-        heavy_proxy_110 = _captured_frames(110 + SESSION_KEEP_RECENT_FRAMES)
-        heavy_proxy_110.insert(1, Message.assistant("context " * 175_000))
+        heavy_proxy_150 = _captured_frames(
+            STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_FRAMES + SESSION_KEEP_RECENT_FRAMES
+        )
+        heavy_proxy_150.insert(1, Message.assistant("context " * 175_000))
         assert (
             await session._sweep_stale_outputs(
                 compaction_api,
                 CompactionSettings(),
-                heavy_proxy_110,
+                heavy_proxy_150,
                 only_if_due=True,
             )
             is True
@@ -2090,7 +2094,7 @@ async def test_session_economic_flush_defers_on_high_measured_wire_growth(tmp_pa
             ],
             provider_payload={"details": {"path": f"/tmp/slice-{i}.png", "mime_type": "image/png"}},
         )
-        for i in range(90)  # 90 - 2 = 88 reclaimable (< 110 hard ceiling, ~105.6k freed tokens)
+        for i in range(94)  # 94 - 6 = 88 reclaimable (< 150 hard ceiling, ~105.6k freed tokens)
     ]
     history: list[Message] = [Message.user("Inspect slices")]
     for i, msg in enumerate(read_msgs):

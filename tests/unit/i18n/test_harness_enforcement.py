@@ -20,7 +20,9 @@ PATHS = {
     # batch nudge, soft/hard wait-loop breakers, and 50%/80% wall-cap checkpoints).
     # 9 -> 10: Gen 25 added one model-facing prompt pragma for the <=300s
     # baseline-first wall-time advisory (strictly gated on wall cap).
-    "local_operator/harness/loop.py": 10,
+    # 10 -> 9: Gen 26 deleted the 50%-wall-time checkpoint string (keeping 80%
+    # and <=300s wall advisories).
+    "local_operator/harness/loop.py": 9,
     # 14 -> 15: the failover sentence in `Incident.render` is the same
     # model-facing incident block as its siblings, so it carries the same
     # pragma rather than an extracted string.

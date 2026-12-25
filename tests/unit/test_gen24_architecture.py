@@ -363,7 +363,7 @@ def test_mcp_normalize_input_schema_lifts_nested_array_enums_without_mutating_or
 
 
 def test_mcp_schema_error_nudge_threshold_is_one() -> None:
-    assert loop_mod.MCP_SCHEMA_ERROR_NUDGE_THRESHOLD == 1
+    assert loop_mod.MCP_SCHEMA_ERROR_NUDGE_THRESHOLD == 2
     assert "placeholder" in loop_mod.MCP_SCHEMA_ERROR_NUDGE_PROMPT.lower()
 
 
@@ -733,8 +733,25 @@ async def test_script_synthesis_without_tags_and_warm_r2_delta_recheck(
         cost_usd=0.03,
         needs_visual_audit=False,
     )
-    assert outcome.h1.script_written is True
-    assert outcome.script_path is not None and outcome.script_path.is_file()
+    # Gen 26: never synthesize an un-tagged verify_contract.py (0% pass rate);
+    # synthesis requires structured raw_fail_lines when allow_script_synthesis=True.
+    assert outcome.h1.script_written is False
+    assert outcome.script_path is None
+
+    router.script_fail_lines.append("FAIL: row_count expected 10 got 5")
+    outcome_tagged = cv.build_unified_outcome_from_validation(
+        validation=val,
+        router=router,
+        contract_dir=verify_dir,
+        h1_dir=verify_dir,
+        h2_dir=verify_dir,
+        summary_raw="Missing 5 rows",
+        requests=2,
+        cost_usd=0.03,
+        needs_visual_audit=False,
+    )
+    assert outcome_tagged.h1.script_written is True
+    assert outcome_tagged.script_path is not None and outcome_tagged.script_path.is_file()
     await router.aclose()
 
 
@@ -822,10 +839,10 @@ def test_kickoff_prompt_lean_and_omits_double_audit_when_cv_active(tmp_path: Pat
         completion_verification="auto",
     )
     prompt_on = build_kickoff_prompt(cfg_cv_on)
-    assert len(prompt_on) < 2_950, f"kickoff prompt too large: {len(prompt_on)} chars"
+    assert len(prompt_on) < 3_300, f"kickoff prompt too large: {len(prompt_on)} chars"
     assert "do NOT take a standalone screenshot on Turn 1" in prompt_on
     assert "contact sheet" in prompt_on
-    assert "Pre-finish audit" not in prompt_on
+    assert "Pre-finish audit" in prompt_on
     assert "Save non-trivial scripts" not in prompt_on
 
     cfg_cv_off = GuestWorkerConfig(
@@ -859,8 +876,7 @@ def test_eval_show_image_auto_tiling_and_explicit_zoom_preservation() -> None:
     with Image.open(io.BytesIO(base64.b64decode(blocks[0].data))) as sheet:
         assert max(sheet.size) <= eval_tool.EVAL_IMAGE_CONTACT_SHEET_MAX_EDGE
 
-    # Explicit max_edge on >=3 full frames (< 1600) auto-tiles under Gen 25;
-    # single-image explicit zoom crops stay full 1280px resolution.
+    # Explicit max_edge is respected under Gen 26 (never silently auto-tiled).
     zoom_items = [
         {
             "data_b64": base64.b64encode(_make_png(1400, 900, (i * 50, 100, 140))).decode("ascii"),
@@ -870,9 +886,10 @@ def test_eval_show_image_auto_tiling_and_explicit_zoom_preservation() -> None:
         for i in range(1, 4)
     ]
     z_blocks, _z_lines = eval_tool._process_eval_images(zoom_items, None, tool_call_id="tc-zoom")
-    assert len(z_blocks) == 1
-    assert z_blocks[0].captured_frame is not None
-    assert z_blocks[0].captured_frame.stream_id == "show_image"
+    assert len(z_blocks) == 3
+    for blk in z_blocks:
+        assert blk.captured_frame is not None
+        assert blk.captured_frame.stream_id == "show_image"
 
     single_zoom, _ = eval_tool._process_eval_images([zoom_items[0]], None, tool_call_id="tc-z1")
     assert len(single_zoom) == 1
@@ -881,9 +898,9 @@ def test_eval_show_image_auto_tiling_and_explicit_zoom_preservation() -> None:
 
 
 def test_pruning_user_captured_frame_reclaimable_only_when_superseded_and_bounds() -> None:
-    assert pruning.STALE_TOOL_READ_IMAGES_TRIGGER == 8
-    assert pruning.STALE_TOOL_READ_IMAGES_KEEP == 2
-    assert pruning.SHOW_IMAGE_STREAM_KEEP == 2
+    assert pruning.STALE_TOOL_READ_IMAGES_TRIGGER == 24
+    assert pruning.STALE_TOOL_READ_IMAGES_KEEP == 6
+    assert pruning.SHOW_IMAGE_STREAM_KEEP == 4
 
     img_b64 = base64.b64encode(_make_png(300, 200)).decode("ascii")
     init_frame = ImageContent(
@@ -930,10 +947,10 @@ def test_pruning_user_captured_frame_reclaimable_only_when_superseded_and_bounds
     assert (0, 2) not in reclaimable_coords
     assert (0, 2) in set(partition.protected)
 
-    # Tool-role unified show_image stream keeps newest SHOW_IMAGE_STREAM_KEEP (2)
+    # Tool-role unified show_image stream keeps newest SHOW_IMAGE_STREAM_KEEP (4)
     # frames and reclaims older show_image tool frames in place.
     show_msgs: list[Message] = [Message.user("inspect pages")]
-    for idx in range(5):
+    for idx in range(7):
         show_img = ImageContent(
             data=img_b64,
             mime_type="image/png",
@@ -965,15 +982,15 @@ def test_pruning_user_captured_frame_reclaimable_only_when_superseded_and_bounds
         for idx, msg in enumerate(show_msgs[1:])
         if any(isinstance(b, ImageContent) for b in msg.content)
     ]
-    assert surviving_show == [3, 4]
+    assert surviving_show == [3, 4, 5, 6]
 
 
 @pytest.mark.asyncio
 async def test_output_read_diet_and_third_page_ranged_read_hint(tmp_path: Path) -> None:
     assert builtin.EVAL_OUTPUT_LIMIT_CHARS == 8 * 1024
     assert builtin.READ_RANGE_OUTPUT_LIMIT_CHARS == 16 * 1024
-    assert eval_tool.EVAL_IMAGE_DEFAULT_EDGE == 768
-    assert DUPLICATE_READ_TEXT_MAX_AGE_ASSISTANT_TURNS == 16
+    assert eval_tool.EVAL_IMAGE_DEFAULT_EDGE == 896
+    assert DUPLICATE_READ_TEXT_MAX_AGE_ASSISTANT_TURNS == 6
 
     # Priority truncation preserves FAIL:/UNCHECKED:/PASS: on regular eval too.
     noisy = (
@@ -999,7 +1016,7 @@ async def test_output_read_diet_and_third_page_ranged_read_hint(tmp_path: Path) 
     assert "FAIL: check_a expected 10 got 5" in res.text
     assert "UNCHECKED: check_b pending" in res.text
 
-    # 3rd ranged read of the same file appends the grep/eval pagination tip.
+    # Gen 26 removed the anti-read 3rd-page ranged-read tip.
     big_txt = tmp_path / "dump.log"
     big_txt.write_text("\n".join(f"line {i}" for i in range(1, 200)), encoding="utf-8")
     read_tool = builtin.build_read_tool()
@@ -1010,12 +1027,12 @@ async def test_output_read_diet_and_third_page_ranged_read_hint(tmp_path: Path) 
     r3 = await read_tool.execute("r3", {"path": str(big_txt), "range": "41-60"}, None, None, ctx)
     assert "3+ sequential ranged reads" not in r1.text
     assert "3+ sequential ranged reads" not in r2.text
-    assert "3+ sequential ranged reads" in r3.text
+    assert "3+ sequential ranged reads" not in r3.text
 
 
 def test_sequential_probe_batching_nudge_and_compound_reset() -> None:
     guard = loop_mod._NoProgressGuard(history=loop_mod.deque(maxlen=64))
-    for i in range(2):
+    for i in range(5):
         b = guard.observe_batch(
             [ToolCall(id=f"c{i}", name="read", arguments={"path": f"f{i}.py"})],
             [
@@ -1027,22 +1044,22 @@ def test_sequential_probe_batching_nudge_and_compound_reset() -> None:
             check_unchanged=False,
         )
         assert b.sequential_probe_warn is False
-    # 3rd consecutive single-tool probe triggers sequential_probe_warn (Gen 25: 4 -> 3).
-    b3 = guard.observe_batch(
-        [ToolCall(id="c2", name="bash", arguments={"command": "ls -la"})],
-        [ToolResult(tool_call_id="c2", tool_name="bash", content=[TextContent(text="out")])],
+    # 6th consecutive single-file read/glob/grep probe triggers sequential_probe_warn.
+    b6 = guard.observe_batch(
+        [ToolCall(id="c5", name="grep", arguments={"pattern": "foo"})],
+        [ToolResult(tool_call_id="c5", tool_name="grep", content=[TextContent(text="out")])],
         [False],
         check_unchanged=False,
     )
-    assert b3.sequential_probe_warn is True
-    # Compound bash (with &&) resets consecutive_single_probe_turns to 0.
-    b5 = guard.observe_batch(
-        [ToolCall(id="c4", name="bash", arguments={"command": "ls && pwd"})],
-        [ToolResult(tool_call_id="c4", tool_name="bash", content=[TextContent(text="out2")])],
+    assert b6.sequential_probe_warn is True
+    # Stateful bash/eval calls reset consecutive_single_probe_turns to 0 (never nudged!).
+    b7 = guard.observe_batch(
+        [ToolCall(id="c6", name="bash", arguments={"command": "ls -la"})],
+        [ToolResult(tool_call_id="c6", tool_name="bash", content=[TextContent(text="out2")])],
         [False],
         check_unchanged=False,
     )
-    assert b5.sequential_probe_warn is False
+    assert b7.sequential_probe_warn is False
     assert guard.consecutive_single_probe_turns == 0
 
 

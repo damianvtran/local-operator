@@ -634,19 +634,19 @@ class TestPillar3OrderingAndNeutralStep235Audit:
             ),
         ]
 
-        # 5 GUI calls (0 mutations) -> below CONTRACT_VERIFY_MIN_GUI_TOOL_CALLS (6), skips!
-        step5 = 0
+        # 2 GUI calls (0 mutations) -> below CONTRACT_VERIFY_MIN_TOOL_CALLS (3), skips!
+        step2 = 0
 
-        def reply_5(_req: ChatRequest) -> list[Any]:
-            nonlocal step5
-            step5 += 1
-            if step5 <= 5:
-                return _tool_turn("mcp__desktop_actions", {"actions": []}, call_id=f"g5-{step5}")
-            return _text_turn("Finished 5-step GUI workflow.")
+        def reply_2(_req: ChatRequest) -> list[Any]:
+            nonlocal step2
+            step2 += 1
+            if step2 <= 2:
+                return _tool_turn("mcp__desktop_actions", {"actions": []}, call_id=f"g2-{step2}")
+            return _text_turn("Finished 2-step GUI workflow.")
 
         s5 = Session(
             model=MODEL,
-            stream_fn=ForkableBudgetStream(reply_5),
+            stream_fn=ForkableBudgetStream(reply_2),
             tools=gui_tools,
             transcript=Transcript(tmp_path / "t_5"),
             cwd=str(ws),
@@ -657,7 +657,7 @@ class TestPillar3OrderingAndNeutralStep235Audit:
             await s5.prompt("Inspect workflow.")
         finally:
             await s5.dispose()
-        assert step5 == 6
+        assert step2 == 3
         assert s5.completion_verification_telemetry["contract_verifier_ran"] is False
         assert s5.completion_verification_telemetry["contract_repair_triggered"] is False
 
@@ -799,10 +799,11 @@ class TestPillar4KickoffAndSystemMdGuard:
         )
         prompt = build_kickoff_prompt(cfg)
         bullets = [line for line in prompt.splitlines() if line.startswith("- **")]
-        assert len(bullets) == 3
+        assert len(bullets) == 4
         assert "Before checkout/booking/send/push" in bullets[2]
         assert "verify codes/IDs via zoom crop" in bullets[2]
-        assert sum(len(b.split()) for b in bullets) <= 320
+        assert "Pre-finish audit" in bullets[3]
+        assert sum(len(b.split()) for b in bullets) <= 360
 
         no_ws = render_template(
             "system.md",

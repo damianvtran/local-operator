@@ -81,6 +81,12 @@ VIDEO_SAMPLE_FRACTIONS: tuple[float, ...] = (0.05, 0.22, 0.40, 0.58, 0.76, 0.94)
 DEFAULT_PREVIEW_DPI = 150
 #: Raster DPI for multi-page contact-sheet overview grids (fast & compact).
 CONTACT_SHEET_DPI = 110
+#: Host preflight timeout (seconds) for LibreOffice ``soffice --convert-to pdf``
+#: conversion (decoupled from PDF-to-PNG rasterization so slow renders never
+#: impersonate a native Office load failure).
+PREFLIGHT_OFFICE_CONVERT_TIMEOUT_S = 25.0
+#: Host preflight timeout (seconds) for ``pdftoppm`` / ``gs`` PDF rasterization.
+PREFLIGHT_PDF_RASTER_TIMEOUT_S = 20.0
 #: Native-res DPI used when ``crop`` zooms into a single page/SVG region
 #: BEFORE downscaling through ``bound_image_for_model``.
 CROP_PREVIEW_DPI = 200
@@ -990,8 +996,11 @@ def _convert_office_to_pdf(
     env: dict[str, str],
     timeout_s: float,
     display_name: str,
-) -> tuple[Path | None, str | None, bool]:
-    """Convert an Office file in ``tmp_root`` to PDF using an isolated LibreOffice profile."""
+) -> tuple[Path | None, str | None, bool, bool]:
+    """Convert an Office file in ``tmp_root`` to PDF using an isolated LibreOffice profile.
+
+    Returns ``(pdf_path, err_msg, unavailable, timed_out)``.
+    """
     soffice = _find_soffice()
     if soffice is None:
         return (
@@ -1001,6 +1010,7 @@ def _convert_office_to_pdf(
                 "nor 'libreoffice' is installed on PATH."
             ),
             True,
+            False,
         )
     profile_dir = tmp_root / "lo_profile"
     profile_dir.mkdir(exist_ok=True)
@@ -1041,13 +1051,14 @@ def _convert_office_to_pdf(
             None,
             f"Timed out converting {display_name!r} to PDF with LibreOffice ({timeout_s:.1f}s).",
             False,
+            True,
         )
     expected_pdf = tmp_root / f"{copied_file.stem}.pdf"
     if rc == 0 and expected_pdf.is_file() and expected_pdf.stat().st_size > 0:
-        return expected_pdf, None, False
+        return expected_pdf, None, False, False
     pdfs = sorted(p for p in tmp_root.glob("*.pdf") if p.stat().st_size > 0)
     if rc == 0 and pdfs:
-        return pdfs[0], None, False
+        return pdfs[0], None, False, False
     err_txt = err.decode("utf-8", errors="replace").strip()
     out_txt = out.decode("utf-8", errors="replace").strip()
     detail = (err_txt or out_txt)[:240]
@@ -1055,6 +1066,7 @@ def _convert_office_to_pdf(
         None,
         f"LibreOffice failed converting {display_name!r} to PDF (exit {rc}): "
         f"{detail or 'no PDF produced'}",
+        False,
         False,
     )
 
@@ -1148,7 +1160,7 @@ def _render_svg(
 
     # Tertiary fallback: LibreOffice -> PDF -> pdftoppm/gs.
     if _find_soffice() is not None:
-        pdf_path, err_msg, not_dispatched = _convert_office_to_pdf(
+        pdf_path, err_msg, not_dispatched, _timed_out = _convert_office_to_pdf(
             copied_svg,
             tmp_root=tmp_root,
             env=env,
@@ -1871,7 +1883,7 @@ def render_deliverable_preview(
             )
 
         if suffix in OFFICE_EXTENSIONS:
-            pdf_path, err_msg, not_dispatched = _convert_office_to_pdf(
+            pdf_path, err_msg, not_dispatched, _timed_out = _convert_office_to_pdf(
                 copied_file,
                 tmp_root=tmp_root,
                 env=env,
@@ -1930,7 +1942,7 @@ class HostPreflightArtifact:
     src_mtime_ns: int
     src_size_bytes: int
     kind: Literal["office", "pdf", "svg", "raster", "video", "cad3d", "project", "data", "other"]
-    render_status: Literal["ok", "skipped", "unavailable", "error"]
+    render_status: Literal["ok", "skipped", "unavailable", "timeout", "error"]
     renderer: str | None = None
     total_pages: int | None = None
     rendered_dpi: int = DEFAULT_PREVIEW_DPI
@@ -2097,9 +2109,9 @@ def _probe_and_render_cad_subprocess(
         argv, cwd=tmp_root, env=sub_env, timeout_s=bounded_timeout
     )
     if timed_out:
-        msg = f"CAD_GEOMETRY_INVALID ({src.name}: timed out probing 3D mesh)"
-        findings.append({"code": "CAD_GEOMETRY_INVALID", "message": msg, "blocking": True})
-        hard_failures.append(msg)
+        msg = f"CAD_GEOMETRY_PROBE_TIMEOUT ({src.name}: timed out probing 3D mesh)"
+        findings.append({"code": "CAD_GEOMETRY_PROBE_TIMEOUT", "message": msg, "blocking": False})
+        meta = f"3D mesh probe timed out ({bounded_timeout:.0f}s)"
         return findings, hard_failures, meta, labeled_views
     raw_out = out.decode("utf-8", errors="replace").strip()
     if rc != 0 or not raw_out:
@@ -2195,11 +2207,11 @@ def _run_native_cli_validation(
                 re.IGNORECASE,
             )
             if timed_out:
-                msg = f"NATIVE_CLI_VALIDATION_FAILED ({bin_label} timed out on {src.name})"
+                msg = f"NATIVE_CLI_VALIDATION_TIMEOUT ({bin_label} timed out on {src.name})"
                 findings.append(
-                    {"code": "NATIVE_CLI_VALIDATION_FAILED", "message": msg, "blocking": True}
+                    {"code": "NATIVE_CLI_VALIDATION_TIMEOUT", "message": msg, "blocking": False}
                 )
-                hard_failures.append(msg)
+                meta = f"native CLI {bin_label} timed out ({bounded_timeout:.0f}s)"
             elif (
                 rc != 0
                 or (load_err_re is not None and not has_timeline)
@@ -2235,9 +2247,9 @@ def _run_native_cli_validation(
                 argv, cwd=tmp_root, env=env, timeout_s=bounded_timeout
             )
             if timed_out:
-                msg = f"MEDIA_PROBE_FAILED (ffprobe timed out on {src.name})"
-                findings.append({"code": "MEDIA_PROBE_FAILED", "message": msg, "blocking": True})
-                hard_failures.append(msg)
+                msg = f"MEDIA_PROBE_TIMEOUT (ffprobe timed out on {src.name})"
+                findings.append({"code": "MEDIA_PROBE_TIMEOUT", "message": msg, "blocking": False})
+                meta = f"ffprobe timed out ({bounded_timeout:.0f}s)"
             elif rc != 0:
                 tail = err.decode("utf-8", errors="replace").strip()[:220]
                 msg = (
@@ -2342,20 +2354,23 @@ def _rasterize_pdf_to_dir(
     dpi: int,
     max_pages: int,
     timeout_s: float,
-) -> tuple[list[Path], int | None, str | None, str | None]:
-    """Rasterize up to ``max_pages`` PDF pages into ``out_dir/page-001.png ...``."""
+) -> tuple[list[Path], int | None, str | None, str | None, bool]:
+    """Rasterize up to ``max_pages`` PDF pages into ``out_dir/page-001.png ...``.
+
+    Returns ``(saved_pages, total_pages, renderer_name, error_msg, timed_out)``.
+    """
     ext_path = env.get("PATH") or _host_extended_path()
     try:
         total_pages = pdf_page_count(pdf_path.read_bytes())
     except OSError as exc:
-        return [], None, None, f"Failed reading PDF {pdf_path.name}: {exc}"
+        return [], None, None, f"Failed reading PDF {pdf_path.name}: {exc}", False
     if total_pages is not None and total_pages <= 0:
-        return [], 0, None, f"PDF {pdf_path.name} has 0 renderable pages"
+        return [], 0, None, f"PDF {pdf_path.name} has 0 renderable pages", False
     last_page = min(total_pages, max_pages) if total_pages is not None else max_pages
     pdftoppm = shutil.which("pdftoppm", path=ext_path or None)
     gs = shutil.which("gs", path=ext_path or None)
     if not pdftoppm and not gs:
-        return [], total_pages, None, None  # unavailable
+        return [], total_pages, None, None, False  # unavailable
 
     out_dir.mkdir(parents=True, exist_ok=True)
     if pdftoppm:
@@ -2376,10 +2391,10 @@ def _rasterize_pdf_to_dir(
             argv, cwd=tmp_root, env=env, timeout_s=timeout_s
         )
         if timed_out:
-            return [], total_pages, "pdftoppm", "Timed out rasterizing PDF via pdftoppm"
+            return [], total_pages, "pdftoppm", "Timed out rasterizing PDF via pdftoppm", True
         if rc != 0:
             detail = err.decode("utf-8", errors="replace").strip()[:220]
-            return [], total_pages, "pdftoppm", f"pdftoppm failed (rc={rc}): {detail}"
+            return [], total_pages, "pdftoppm", f"pdftoppm failed (rc={rc}): {detail}", False
         raw_pngs = sorted(
             (p for p in tmp_root.glob("pf_page-*.png") if p.is_file() and p.stat().st_size > 0),
             key=lambda p: [int(n) for n in re.findall(r"\d+", p.stem)] or [0],
@@ -2405,10 +2420,10 @@ def _rasterize_pdf_to_dir(
             argv, cwd=tmp_root, env=env, timeout_s=timeout_s
         )
         if timed_out:
-            return [], total_pages, "gs", "Timed out rasterizing PDF via gs"
+            return [], total_pages, "gs", "Timed out rasterizing PDF via gs", True
         if rc != 0:
             detail = err.decode("utf-8", errors="replace").strip()[:220]
-            return [], total_pages, "gs", f"gs failed (rc={rc}): {detail}"
+            return [], total_pages, "gs", f"gs failed (rc={rc}): {detail}", False
         raw_pngs = sorted(
             (p for p in tmp_root.glob("pf_gs_*.png") if p.is_file() and p.stat().st_size > 0),
             key=lambda p: [int(n) for n in re.findall(r"\d+", p.stem)] or [0],
@@ -2422,7 +2437,7 @@ def _rasterize_pdf_to_dir(
         saved_pages.append(dest)
     if total_pages is None:
         total_pages = len(saved_pages)
-    return saved_pages, total_pages, renderer, None
+    return saved_pages, total_pages, renderer, None, False
 
 
 def _build_preflight_page_sheets(
@@ -2509,7 +2524,7 @@ def _preflight_render_one(
 
         page_png_paths: list[str] = []
         sheet_paths: list[str] = []
-        render_status: Literal["ok", "skipped", "unavailable", "error"] = "skipped"
+        render_status: Literal["ok", "skipped", "unavailable", "timeout", "error"] = "skipped"
         renderer: str | None = None
         total_pages: int | None = None
         render_error: str | None = None
@@ -2518,16 +2533,26 @@ def _preflight_render_one(
             if st.st_size <= MAX_PREVIEW_FILE_BYTES:
                 copied = tmp_root / f"deliverable{suffix}"
                 shutil.copyfile(src, copied)
-                pdf_path, err_msg, unavailable = _convert_office_to_pdf(
+                pdf_path, err_msg, unavailable, conv_timed_out = _convert_office_to_pdf(
                     copied,
                     tmp_root=tmp_root,
                     env=env,
-                    timeout_s=max(1.0, deadline - time.monotonic()),
+                    timeout_s=min(
+                        PREFLIGHT_OFFICE_CONVERT_TIMEOUT_S,
+                        max(1.0, deadline - time.monotonic()),
+                    ),
                     display_name=display_path,
                 )
                 if unavailable:
                     render_status = "unavailable"
                     render_error = err_msg
+                elif conv_timed_out:
+                    # Slow conversion is never proof of a corrupt file; keep
+                    # strictly non-blocking so timeouts never poison hard_failures.
+                    render_status = "timeout"
+                    renderer = "soffice"
+                    render_error = err_msg
+                    meta_parts.append("soffice conversion timed out")
                 elif err_msg is not None or pdf_path is None:
                     render_status = "error"
                     renderer = "soffice"
@@ -2536,25 +2561,35 @@ def _preflight_render_one(
                         f"OFFICE_NATIVE_LOAD_FAILED ({display_path}): {render_error[:200]}"
                     )
                 else:
-                    saved_pages, total_pages, r_name, r_err = _rasterize_pdf_to_dir(
-                        pdf_path,
-                        art_dir,
-                        tmp_root=tmp_root,
-                        env=env,
-                        dpi=render_dpi,
-                        max_pages=max_pages,
-                        timeout_s=max(1.0, deadline - time.monotonic()),
+                    saved_pages, total_pages, r_name, r_err, raster_timed_out = (
+                        _rasterize_pdf_to_dir(
+                            pdf_path,
+                            art_dir,
+                            tmp_root=tmp_root,
+                            env=env,
+                            dpi=render_dpi,
+                            max_pages=max_pages,
+                            timeout_s=min(
+                                PREFLIGHT_PDF_RASTER_TIMEOUT_S,
+                                max(1.0, deadline - time.monotonic()),
+                            ),
+                        )
                     )
                     if r_name is None and r_err is None:
                         render_status = "unavailable"
                         render_error = "neither pdftoppm nor gs installed"
+                    elif raster_timed_out:
+                        # soffice already produced a valid PDF: the Office file IS
+                        # natively loadable, so never emit OFFICE_NATIVE_LOAD_FAILED.
+                        render_status = "timeout"
+                        renderer = f"soffice+{r_name or 'pdf'}"
+                        render_error = r_err
+                        meta_parts.append(f"soffice PDF OK (pages={total_pages}); raster timed out")
                     elif r_err is not None or not saved_pages:
                         render_status = "error"
                         renderer = f"soffice+{r_name or 'pdf'}"
                         render_error = r_err or "0 pages produced"
-                        hard_failures.append(
-                            f"OFFICE_NATIVE_LOAD_FAILED ({display_path}): {render_error[:200]}"
-                        )
+                        meta_parts.append(f"soffice PDF OK (pages={total_pages}); raster error")
                     else:
                         render_status = "ok"
                         renderer = f"soffice+{r_name}"
@@ -2566,18 +2601,26 @@ def _preflight_render_one(
 
         elif kind == "pdf":
             if st.st_size <= MAX_PREVIEW_FILE_BYTES:
-                saved_pages, total_pages, r_name, r_err = _rasterize_pdf_to_dir(
+                saved_pages, total_pages, r_name, r_err, raster_timed_out = _rasterize_pdf_to_dir(
                     src,
                     art_dir,
                     tmp_root=tmp_root,
                     env=env,
                     dpi=render_dpi,
                     max_pages=max_pages,
-                    timeout_s=max(1.0, deadline - time.monotonic()),
+                    timeout_s=min(
+                        PREFLIGHT_PDF_RASTER_TIMEOUT_S,
+                        max(1.0, deadline - time.monotonic()),
+                    ),
                 )
                 if r_name is None and r_err is None:
                     render_status = "unavailable"
                     render_error = "neither pdftoppm nor gs installed"
+                elif raster_timed_out:
+                    render_status = "timeout"
+                    renderer = r_name or "pdf"
+                    render_error = r_err
+                    meta_parts.append("PDF raster timed out")
                 elif r_err is not None or not saved_pages:
                     render_status = "error"
                     renderer = r_name or "pdf"
@@ -2774,12 +2817,12 @@ async def pre_capture_verifier_artifacts(
     open_browser_tabs: Sequence[str] = (),
     needs_visual_audit: bool = False,
     secrets: Sequence[str] = (),
-    total_budget_s: float = 30.0,
-    per_file_budget_s: float = 15.0,
+    total_budget_s: float = 45.0,
+    per_file_budget_s: float = 45.0,
     max_deliverables: int = MAX_PREFLIGHT_DELIVERABLES,
     max_initial_images: int = MAX_PREFLIGHT_INITIAL_IMAGES,
     max_pages: int = DEFAULT_MAX_PREVIEW_PAGES,
-    render_dpi: int = DEFAULT_PREVIEW_DPI,
+    render_dpi: int = CONTACT_SHEET_DPI,
     browser_ports: Sequence[int] | None = None,
 ) -> HostPreflightBundle:
     """Run trusted host-side pre-rendering, $0 native validation, and browser snapshot.

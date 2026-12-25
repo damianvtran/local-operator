@@ -1954,7 +1954,7 @@ async def test_eval_xlsm_chart_vs_nonchart_and_broken_tex_tracking(
         ],
         cwd=ws_chart,
     )
-    s_chart.set_completion_verification("auto")
+    s_chart.set_completion_verification("auto", strategy="verified")
     try:
         # Deliberately omit visual/chart words from the user prompt so Step 2.30
         # relies strictly on xlsx_has_charts() inspecting the .xlsm workbook.
@@ -2200,7 +2200,7 @@ async def test_step230_read_along_in_mutating_eval_does_not_invalidate_visual_in
         ],
         cwd=ws_clean,
     )
-    s_clean.set_completion_verification("auto")
+    s_clean.set_completion_verification("auto", strategy="verified")
     try:
         await s_clean.prompt("Create deck.pptx and summarize it in notes.md.")
     finally:
@@ -2326,7 +2326,7 @@ async def test_step230_read_along_in_mutating_eval_does_not_invalidate_visual_in
         ],
         cwd=ws_mod,
     )
-    s_mod.set_completion_verification("auto")
+    s_mod.set_completion_verification("auto", strategy="verified")
     try:
         await s_mod.prompt("Create and revise deck.pptx.")
     finally:
@@ -4397,7 +4397,7 @@ async def test_gen16_step230_ctrl_s_external_mtime_bump_does_not_false_trigger(
         ],
         cwd=ws,
     )
-    sess.set_completion_verification("auto")
+    sess.set_completion_verification("auto", strategy="verified")
     try:
         await sess.prompt("Update report.xlsx with charts.")
     finally:
@@ -4672,7 +4672,7 @@ async def test_gen16_1_step225_budget_cap_12_refusal_and_budget_hit_latch(
         ],
         cwd=ws,
     )
-    sess.set_completion_verification("auto")
+    sess.set_completion_verification("auto", strategy="verified")
     # A caller-installed cap: only then are the check budgets enforced.
     sess.set_completion_verification_context(remaining_wall_s_provider=lambda: 3600.0)
     try:
@@ -4821,7 +4821,7 @@ async def test_gen16_1_step230_exact_disk_mtime_guard_ctrl_s_then_python_verify_
             ],
             cwd=ws,
         )
-        sess.set_completion_verification("auto")
+        sess.set_completion_verification("auto", strategy="verified")
         try:
             await sess.prompt("Update FY26_GTM_Model.xlsx and verify.")
         finally:
@@ -5153,7 +5153,7 @@ async def test_gen16_1_step230_skipped_when_step225_exhausts_budget(
         ],
         cwd=ws,
     )
-    sess.set_completion_verification("auto")
+    sess.set_completion_verification("auto", strategy="verified")
     # A caller-installed cap: only then are the check budgets enforced.
     sess.set_completion_verification_context(remaining_wall_s_provider=lambda: 3600.0)
     try:

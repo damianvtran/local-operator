@@ -580,9 +580,9 @@ async def test_show_image_caption_scrubs_multiline_and_boundary_straddling_secre
     )
     result = await _call(ctx, code)
     assert result.is_error is False, result.text
-    # 3 queued images without explicit max_edge auto-tile into 1 contact sheet,
-    # with all captions scrubbed prior to tiling/summary emission.
-    assert len(_image_blocks(result)) == 1
+    # Gen 26: 3 queued images (<5 auto-tile threshold) stay individual, with all
+    # captions scrubbed prior to emission.
+    assert len(_image_blocks(result)) == 3
 
     for leaked_fragment in (
         "MULTI_LINE_BEGIN",
@@ -818,9 +818,10 @@ async def test_eval_captured_frame_participates_in_pruning_downscaling_and_sessi
     tool = eval_tool.build_eval_tool()
     assert tool.execute is not None
 
-    # Generate 4 distinct photographic frames (1024x768) across 4 separate eval cells.
+    # Generate 6 distinct photographic frames (1024x768) across 6 separate eval cells
+    # (SHOW_IMAGE_STREAM_KEEP = 4 -> 2 older frames reclaimable, 4 newest protected).
     cell_results: list[ToolResult] = []
-    for idx in range(4):
+    for idx in range(6):
         img = Image.new("RGB", (1024, 768))
         px = img.load()
         assert px is not None
@@ -877,7 +878,7 @@ async def test_eval_captured_frame_participates_in_pruning_downscaling_and_sessi
 
     # 2. fit_frames_to_wire_budget downscales older eval renders while keeping the latest crisp!
     total_bytes = estimate_wire_bytes(messages)
-    tight_budget = max(1, int(total_bytes * 0.72))
+    tight_budget = max(1, int(total_bytes * 0.85))
     fitted, downscaled, _dropped, _rung = fit_frames_to_wire_budget(
         messages, budget=tight_budget, keep_recent_frames=1
     )

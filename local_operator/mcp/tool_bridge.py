@@ -136,14 +136,15 @@ def mcp_tool_name_prefix(server_name: str) -> str:
 
 
 def _lift_nested_array_item_enums(properties: dict[str, Any]) -> dict[str, Any]:
-    """Lift nested array-of-object string ``enum`` constraints into parent descriptions.
+    """Lift nested array-of-object ``required``, ``enum``, and numeric bounds into descriptions.
 
     Some providers (notably Bedrock/aggregator routes without Anthropic
     ``strict: true`` grammar enforcement) frequently hallucinate alias or
-    ``*_placeholder`` values for enum fields nested inside ``array.items.properties``.
-    Appending a compact inline enum constraint to the top-level array parameter's
-    description surfaces exact valid values right next to the parameter without
-    mutating the caller's original schema dicts or altering JSON Schema types.
+    ``*_placeholder`` values or out-of-range numbers for fields nested inside
+    ``array.items.properties``. Appending compact inline constraints to the
+    top-level array parameter's description surfaces exact required keys, valid
+    enums, and numeric bounds right next to the parameter without mutating the
+    caller's original schema dicts or altering JSON Schema types.
     """
     updated: dict[str, Any] | None = None
     for prop_name, prop_schema in properties.items():
@@ -157,33 +158,62 @@ def _lift_nested_array_item_enums(properties: dict[str, Any]) -> dict[str, Any]:
             continue
         desc = prop_schema.get("description")
         desc_text = desc if isinstance(desc, str) else ""
-        suffixes: list[str] = []
+        clauses: list[str] = []
+
+        if len(item_props) <= _MAX_SCHEMA_HINT_KEYS:
+            raw_req = items.get("required")
+            req_keys = [
+                str(k).strip()
+                for k in (raw_req if isinstance(raw_req, list) else [])
+                if isinstance(k, str) and k.strip()
+            ]
+            if req_keys:
+                req_clause = f"required item keys: {', '.join(req_keys)}"
+                if req_clause not in desc_text:
+                    clauses.append(req_clause)
+
+        bound_items: list[str] = []
         for field_name, field_schema in item_props.items():
             if not isinstance(field_name, str) or not isinstance(field_schema, dict):
                 continue
             enum_vals = field_schema.get("enum")
             if (
-                not isinstance(enum_vals, list)
-                or not (2 <= len(enum_vals) <= 24)
-                or not all(isinstance(v, str) and v for v in enum_vals)
+                isinstance(enum_vals, list)
+                and 2 <= len(enum_vals) <= 24
+                and all(isinstance(v, str) and v for v in enum_vals)
+                and not (desc_text and all(val in desc_text for val in enum_vals))
             ):
-                continue
-            # Skip lifting if every enum value is already explicitly present in
-            # the parameter description.
-            if desc_text and all(val in desc_text for val in enum_vals):
-                continue
-            suffixes.append(
-                f" (valid {field_name}: {', '.join(enum_vals)}; omit unknown/placeholder values)"
-            )
-        if not suffixes:
+                clauses.append(
+                    f"valid {field_name}: {', '.join(enum_vals)}; omit unknown/placeholder values"
+                )
+            if len(item_props) <= _MAX_SCHEMA_HINT_KEYS:
+                low = field_schema.get("minimum")
+                high = field_schema.get("maximum")
+                has_low = isinstance(low, (int, float)) and not isinstance(low, bool)
+                has_high = isinstance(high, (int, float)) and not isinstance(high, bool)
+                bound_str = ""
+                if has_low and has_high:
+                    bound_str = f"{field_name} {low}..{high}"
+                elif has_low:
+                    bound_str = f"{field_name} >={low}"
+                elif has_high:
+                    bound_str = f"{field_name} <={high}"
+                if bound_str and bound_str not in desc_text:
+                    bound_items.append(bound_str)
+
+        if bound_items:
+            bounds_clause = f"bounds: {', '.join(bound_items)}"
+            if bounds_clause not in desc_text:
+                clauses.append(bounds_clause)
+
+        if not clauses:
             continue
         if updated is None:
             updated = dict(properties)
         new_prop = dict(prop_schema)
+        suffix = f" ({'; '.join(clauses)})"
         new_prop["description"] = (
-            f"{desc_text.rstrip()}{''.join(suffixes)}"
-            if desc_text.strip()
-            else "".join(suffixes).lstrip()
+            f"{desc_text.rstrip()}{suffix}" if desc_text.strip() else suffix.lstrip()
         )
         updated[prop_name] = new_prop
     return updated if updated is not None else properties
@@ -387,7 +417,8 @@ _MCP_SCHEMA_ERROR_RE = re.compile(
     r"expected\s+one\s+of|must\s+be\s+(?:one\s+of|an?\s+(?:integer|int|number|float|"
     r"string|str|boolean|bool|array|list|object|dict)|between\b|>=|<=|>|<|"
     r"(?:at\s+(?:least|most)|non-negative|positive)\b)|"
-    r"input\s+should\s+be|not\s+valid\s+under|out\s+of\s+range|compound\s+key|"
+    r"input\s+should\s+be|not\s+valid\s+under|"
+    r"out\s+of\s+(?:[\w.-]+\s+)?(?:range|bounds)|compound\s+key|"
     r"got\s+an\s+unexpected\s+keyword\s+argument)\b"
     r")",
     re.IGNORECASE,
@@ -535,13 +566,80 @@ def _find_invalid_enum_values(
     return found
 
 
+def _find_out_of_bounds_numeric_values(
+    outbound_args: Mapping[str, Any] | None,
+    input_schema: Mapping[str, Any],
+) -> list[tuple[str, int | float, int | float | None, int | float | None]]:
+    """Find outbound numeric values violating declared top-level or depth-2 bounds."""
+    if not isinstance(outbound_args, Mapping) or not outbound_args:
+        return []
+    raw_props = input_schema.get("properties")
+    if not isinstance(raw_props, Mapping):
+        return []
+    found: list[tuple[str, int | float, int | float | None, int | float | None]] = []
+    seen: set[tuple[str, int | float]] = set()
+
+    def _check_num(field_path: str, value: Any, schema_obj: Mapping[str, Any]) -> None:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return
+        low = schema_obj.get("minimum")
+        high = schema_obj.get("maximum")
+        low_num = low if isinstance(low, (int, float)) and not isinstance(low, bool) else None
+        high_num = high if isinstance(high, (int, float)) and not isinstance(high, bool) else None
+        if low_num is None and high_num is None:
+            return
+        below = low_num is not None and value < low_num
+        above = high_num is not None and value > high_num
+        if not (below or above):
+            return
+        pair = (field_path, value)
+        if pair in seen:
+            return
+        seen.add(pair)
+        found.append((field_path, value, low_num, high_num))
+
+    for prop_name, prop_schema in raw_props.items():
+        key = str(prop_name)
+        if key == INTENT_FIELD or key not in outbound_args or not isinstance(prop_schema, Mapping):
+            continue
+        val = outbound_args.get(key)
+        _check_num(key, val, prop_schema)
+
+        prop_type = prop_schema.get("type")
+        if (
+            prop_type == "array"
+            and isinstance(val, list)
+            and isinstance(prop_schema.get("items"), Mapping)
+        ):
+            items_props = prop_schema["items"].get("properties")
+            if isinstance(items_props, Mapping):
+                for item in val:
+                    if not isinstance(item, Mapping):
+                        continue
+                    for sub_name, sub_schema in items_props.items():
+                        sub_key = str(sub_name)
+                        if sub_key in item and isinstance(sub_schema, Mapping):
+                            _check_num(f"{key}[].{sub_key}", item.get(sub_key), sub_schema)
+        elif (
+            prop_type == "object"
+            and isinstance(val, Mapping)
+            and isinstance(prop_schema.get("properties"), Mapping)
+        ):
+            nested_props = prop_schema["properties"]
+            for sub_name, sub_schema in nested_props.items():
+                sub_key = str(sub_name)
+                if sub_key in val and isinstance(sub_schema, Mapping):
+                    _check_num(f"{key}.{sub_key}", val.get(sub_key), sub_schema)
+    return found
+
+
 def mcp_validation_schema_hint(
     error_text: str,
     input_schema: Mapping[str, Any] | None,
     *,
     rejected_args: Sequence[str] = (),
     outbound_args: Mapping[str, Any] | None = None,
-    max_chars: int = 360,
+    max_chars: int = 640,
 ) -> str | None:
     """Return a bounded schema recovery hint for MCP argument-validation errors.
 
@@ -592,6 +690,16 @@ def mcp_validation_schema_hint(
                 f"INVALID {field_path}='{sent}' (DO NOT repeat '{sent}'; "
                 f"use one of [{enum_str}])"
             )
+
+    for field_path, val, low_num, high_num in _find_out_of_bounds_numeric_values(
+        outbound_args, input_schema
+    )[:2]:
+        if low_num is not None and high_num is not None:
+            parts.append(f"INVALID {field_path}={val} (must be in {low_num}..{high_num})")
+        elif low_num is not None:
+            parts.append(f"INVALID {field_path}={val} (must be >= {low_num})")
+        elif high_num is not None:
+            parts.append(f"INVALID {field_path}={val} (must be <= {high_num})")
 
     if required:
         parts.append(f"required=[{_bounded_names(required, _MAX_SCHEMA_HINT_KEYS)}]")

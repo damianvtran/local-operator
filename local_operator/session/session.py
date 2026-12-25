@@ -577,6 +577,7 @@ _ARCHIVE_THUMBNAIL_PATH_RE = re.compile(
 _RUNTIME_KICKOFF_PREFIX = "Direct desktop access with native tools"
 _RUNTIME_KICKOFF_PREFIXES: tuple[str, ...] = (
     _RUNTIME_KICKOFF_PREFIX,
+    "Native tools (`read`, `write`, `edit`, `glob`, `grep`, `bash`, `eval`, `todo`)",
     "Native tools (`read`, `write`, `edit`, `glob`, `grep`, `bash`, `eval`)",
 )
 _RUNTIME_KICKOFF_TASK_MARKER = "\n\nTask:\n"
@@ -4878,7 +4879,7 @@ DUPLICATE_READ_TEXT_MIN_CHARS = 1_200
 #: fire. Tight-loop re-reads within 6 assistant turns still compress, while late
 #: re-reads after long work arrive verbatim so the model never suffers
 #: lost-in-the-middle grounding drift against an ancient spec/file in scrollback.
-DUPLICATE_READ_TEXT_MAX_AGE_ASSISTANT_TURNS = 16
+DUPLICATE_READ_TEXT_MAX_AGE_ASSISTANT_TURNS = 6
 
 #: Wire-projection notice replacing a newly arrived duplicate filesystem
 #: ``read`` / ``read_file`` text block whose ``(canonical_path, range_key,
@@ -35394,7 +35395,7 @@ class Session:
             logger.warning("community taint row write failed; flag held in memory", exc_info=True)
 
     def _cache_ttl_fg_soft_detach_seconds(self) -> float | None:
-        """Return 220s foreground soft-detach threshold on wall-capped 5m Anthropic routes.
+        """Return 260s foreground soft-detach threshold on wall-capped 5m Anthropic routes.
 
         Strictly returns ``None`` on uncapped interactive sessions (#5622),
         non-Anthropic routes (e.g. OpenAI), 1h cache TTL routes, or contexts
@@ -42539,6 +42540,39 @@ class Session:
         )
         return self._estimate_usage_cost_with_aggregator_fallback(model_label, usage_obj)
 
+    def _latest_captured_screen_image(self) -> ImageContent | None:
+        """Return the newest non-error tool screenshot from context without an MCP round-trip."""
+        screen_img: ImageContent | None = None
+        fallback_img: ImageContent | None = None
+        for msg in reversed(self._context.messages):
+            if getattr(msg, "role", None) != "tool" or getattr(msg, "is_error", False):
+                continue
+            for block in reversed(getattr(msg, "content", ()) or ()):
+                if not isinstance(block, ImageContent) or not block.data:
+                    continue
+                cf = getattr(block, "captured_frame", None)
+                if cf is not None and getattr(cf, "stream_id", None) != "show_image":
+                    screen_img = block
+                    break
+                if fallback_img is None:
+                    fallback_img = block
+            if screen_img is not None:
+                break
+        chosen = screen_img or fallback_img
+        if chosen is None:
+            return None
+        raw = _captured_block_raw_bytes(chosen)
+        if not raw:
+            return None
+        try:
+            from local_operator.harness.verifier_preview import bound_preview_image
+            from local_operator.imaging import IMAGE_SCREEN_MAX_EDGE
+
+            bounded, _w, _h = bound_preview_image(raw, max_edge=IMAGE_SCREEN_MAX_EDGE)
+            return bounded
+        except Exception:  # noqa: BLE001 — fallback to existing bounded ImageContent
+            return chosen
+
     async def _invoke_completion_screenshot_provider(self) -> ImageContent | None:
         """Call ``_completion_screenshot_provider`` lazily and coerce to ``ImageContent``."""
         provider = self._completion_screenshot_provider
@@ -42940,6 +42974,19 @@ class Session:
         # deliverable (or chart-bearing ``.xlsx``/``.xlsm``) was modified AFTER the
         # most recent successful image-returning tool call.
         if self._completion_verification_mode == "off":
+            return []
+        # When Step 2.35 cold adversarial verification will audit this turn right
+        # after Step 2.30 (carrying host preflight renders, Turn-1 visual contact
+        # sheets, and Round-2 delta recheck), skip the legacy mutating Step 2.30
+        # visual gate to avoid double-gating and un-synced post-push local edits.
+        from local_operator.harness.contract_verifier import (
+            CONTRACT_VERIFY_MIN_TOOL_CALLS,
+        )
+
+        if (
+            self._completion_verification_strategy == "deterministic"
+            and self._turn_executed_tool_calls >= CONTRACT_VERIFY_MIN_TOOL_CALLS
+        ):
             return []
         if not self.has_workspace_tools():
             return []
@@ -44005,7 +44052,6 @@ class Session:
             or self._turn_completion_verified
             or self._turn_completion_rounds > 0
             or self._turn_in_completion_repair
-            or self._integrity_gate_budget_hit
             or self._visual_gate_budget_hit
             or self._skipped_verification_budget_hit
             or self._warm_verify_budget_hit
@@ -44028,8 +44074,6 @@ class Session:
             format_evidence_audit_git_summary,
         )
         from local_operator.harness.contract_verifier import (
-            CONTRACT_VERIFY_MIN_FILE_MUTATIONS,
-            CONTRACT_VERIFY_MIN_GUI_TOOL_CALLS,
             CONTRACT_VERIFY_MIN_TOOL_CALLS,
             CONTRACT_VERIFY_MIN_USD,
             CONTRACT_VERIFY_MIN_WALL_S,
@@ -44049,15 +44093,8 @@ class Session:
         from local_operator.harness.verifier_browser import fetch_loopback_cdp_tabs
         from local_operator.redaction_shapes import scrub_secrets
 
-        file_mutation_count = int(getattr(ledger, "file_mutation_count", 0) or 0)
         gui_tool_calls = int(getattr(ledger, "gui_tool_calls", 0) or 0)
-        if not (
-            self._turn_executed_tool_calls >= CONTRACT_VERIFY_MIN_TOOL_CALLS
-            and (
-                file_mutation_count >= CONTRACT_VERIFY_MIN_FILE_MUTATIONS
-                or gui_tool_calls >= CONTRACT_VERIFY_MIN_GUI_TOOL_CALLS
-            )
-        ):
+        if self._turn_executed_tool_calls < CONTRACT_VERIFY_MIN_TOOL_CALLS:
             return []
 
         remaining_wall_s = self._remaining_wall_s()
@@ -44230,12 +44267,6 @@ class Session:
         ):
             return []
 
-        # Fast-skip Step 2.35 when zero disk deliverables, zero git activity,
-        # and zero open browser tabs exist (no verifiable target surface).
-        if not mutated_entries and not git_summary and not git_diff_stat and not open_browser_tabs:
-            self._turn_contract_verify_attempted = True
-            return []
-
         workspace_inventory: tuple[str, ...] = ()
         if self._cwd:
             try:
@@ -44251,6 +44282,23 @@ class Session:
             self._signal is not None and self._signal.aborted
         ):
             return []
+
+        fallback_screen_image: ImageContent | None = None
+        if not mutated_entries and not git_summary and not git_diff_stat and not open_browser_tabs:
+            if self._can_send_verifier_images():
+                fallback_screen_image = self._latest_captured_screen_image()
+            # Only fast-skip on an uncapped empty sandbox with zero GUI calls,
+            # zero captured screen frames, and zero workspace files; otherwise
+            # proceed into Step 2.35 so Cat-0 early exits with missing/unsaved
+            # deliverables cannot slip past cold adversarial verification.
+            if (
+                gui_tool_calls < 1
+                and fallback_screen_image is None
+                and not self._run_explicitly_capped()
+                and not workspace_inventory
+            ):
+                self._turn_contract_verify_attempted = True
+                return []
 
         raw_blocks = getattr(ledger, "guardrail_blocks", ()) or ()
         guardrail_blocks = [str(b) for b in list(raw_blocks)[:H1_MAX_GUARDRAIL_BLOCKS] if b]
@@ -44291,6 +44339,7 @@ class Session:
             needs_visual_audit=needs_visual_audit,
             secrets=secrets,
             mode="cold_adversarial",
+            fallback_screen_image=fallback_screen_image,
         )
 
         # Record H1 & H2 telemetry regardless of PASS / FAIL / fail-open.

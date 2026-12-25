@@ -330,8 +330,9 @@ class TestConfigAndSurface:
             "grep",
             "bash",
             "eval",
+            "todo",
         )
-        assert "todo" not in GUEST_WORKER_NATIVE_TOOLS
+        assert "todo" in GUEST_WORKER_NATIVE_TOOLS
         for tool_name in GUEST_WORKER_NATIVE_TOOLS:
             assert tool_name in TOOL_BUILDERS, f"{tool_name!r} missing from TOOL_BUILDERS"
 
@@ -351,7 +352,6 @@ class TestConfigAndSurface:
             "agent",
             "hub",
             "team",
-            "todo",
             "web_search",
             "web_fetch",
             "browser",
@@ -424,7 +424,7 @@ class TestConfigAndSurface:
         assert "Current date: 2026-12-02" in prompt
         assert "Sort rows in data.csv" in prompt
         assert "task, jobs, wait" not in prompt
-        assert "todo" not in prompt.lower()
+        assert "`todo`" in prompt
 
 
 class TestGuestWorkerExecution:
@@ -4911,8 +4911,9 @@ class TestMatchedEvaluationHooks:
             "stop open-ended search or parameter-tuning loops now" not in _CONVERGENCE_STEER_PROMPT
         )
         assert "~6 min left" in _CONVERGENCE_STEER_PROMPT
-        assert len(GUEST_WORKER_NATIVE_TOOLS) == 7
-        for excluded in ("task", "wait", "jobs", "todo"):
+        assert len(GUEST_WORKER_NATIVE_TOOLS) == 8
+        assert "todo" in GUEST_WORKER_NATIVE_TOOLS
+        for excluded in ("task", "wait", "jobs"):
             assert excluded not in GUEST_WORKER_NATIVE_TOOLS
 
         cfg = _base_config(tmp_path / "kickoff_guidance")
@@ -4921,18 +4922,20 @@ class TestMatchedEvaluationHooks:
         assert "parallel read-only calls" in kickoff
         assert "never wrap GUI click-loops in `eval` `tool()`" in kickoff
         assert "`eval` `show_image`" in kickoff
+        assert "`read` (`visual=true`)" in kickoff
+        assert "patch with `edit` hunks" in kickoff
         assert "preserve untouched baseline entries/template structure" in kickoff
         assert "contact sheet" in kickoff
         assert "do NOT take a standalone screenshot on Turn 1" in kickoff
-        assert "Pre-finish audit" in kickoff  # included when completion_verification == "off"
-        assert "Runtime env:" in kickoff
-        assert "todo" not in kickoff.lower()
+        assert "Pre-finish audit" in kickoff
+        assert "Runtime env:" not in kickoff
+        assert "`todo`" in kickoff
         assert "converge early" not in kickoff
         assert "Avoid multi-minute brute-force" not in kickoff
         rule_bullets = [line for line in kickoff.splitlines() if line.startswith("- **")]
         assert len(rule_bullets) == 4
         total_words = sum(len(line.split()) for line in rule_bullets)
-        assert 120 <= total_words <= 320
+        assert 120 <= total_words <= 360
 
     @pytest.mark.asyncio
     async def test_verifier_observation_includes_scrubbed_touched_paths_manifest(

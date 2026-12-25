@@ -72,6 +72,7 @@ import site
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import traceback
 import types
@@ -195,8 +196,8 @@ IMAGE_IPC_BUDGET_BYTES = 16 * 1024 * 1024 - 32 * 1024
 _IMAGE_SHRINK_MAX_PIXELS = 50_000_000
 #: Matches ``local_operator.tools.eval.EVAL_IMAGE_DEFAULT_EDGE`` so worker-side
 #: downscaling when ``max_edge`` is omitted lands directly at the parent's
-#: 768px default cap without a second resize / JPEG generation in ``eval.py``.
-_IMAGE_SHRINK_DEFAULT_EDGE = 768
+#: 896px default cap without a second resize / JPEG generation in ``eval.py``.
+_IMAGE_SHRINK_DEFAULT_EDGE = 896
 #: Matches ``local_operator.tools.eval.EVAL_IMAGE_TALL_DOC_EDGE`` for tall
 #: portrait document pages (height > width and height >= 1300) when ``max_edge``
 #: is omitted.
@@ -2956,12 +2957,13 @@ _RO_SUBPROCESS_ALLOWLIST: frozenset[str] = frozenset(
         "pdfimages",
         "mutool",
         "gs",
-        "antiword",
         "unzip",
         "zipinfo",
         "tar",
         "ls",
         "find",
+        "grep",
+        "rg",
         "stat",
         "file",
         "strings",
@@ -2978,6 +2980,7 @@ _RO_SUBPROCESS_ALLOWLIST: frozenset[str] = frozenset(
         "magick",
         "identify",
         "fc-list",
+        "fc-match",
         "rsvg-convert",
         "sqlite3",
         "jq",
@@ -2989,7 +2992,15 @@ _RO_SUBPROCESS_ALLOWLIST: frozenset[str] = frozenset(
         "ps",
         "pgrep",
         "xprop",
+        "wmctrl",
+        "ldd",
     }
+)
+
+# Read-only query flags permitted for ``wmctrl`` (all window-mutating flags
+# such as -a/-c/-r/-R/-e/-b/-k/-s/-o/-n/-N/-I/-T/-t are strictly denied).
+_RO_WMCTRL_ALLOWED_SHORT_FLAGS: frozenset[str] = frozenset(
+    {"l", "d", "m", "p", "G", "x", "u", "v", "h"}
 )
 
 # Headless 3D/CAD renderers permitted ONLY when kernel filesystem confinement
@@ -4519,6 +4530,51 @@ def _make_readonly_audit_hook(
                         f"read-only eval: mutating exiftool tag assignment {arg!r} is not permitted"
                     )
 
+    def _validate_rg_argv(argv: list[str]) -> None:
+        # Forbid ripgrep preprocessor execution flags regardless of kernel
+        # confinement so ``rg`` stays strictly a read-only search tool.
+        for arg in argv[1:]:
+            if arg == "--":
+                break
+            if arg in ("--pre", "--pre-glob") or arg.startswith(("--pre=", "--pre-glob=")):
+                _deny(f"read-only eval: rg preprocessor flag {arg!r} is not permitted")
+
+    def _validate_wmctrl_argv(argv: list[str]) -> None:
+        # Enforce read-only query flags even when Landlock/Seatbelt is active
+        # because X11 client messages could otherwise close/move/activate windows.
+        for arg in argv[1:]:
+            if arg == "--help":
+                continue
+            if (
+                arg.startswith("-")
+                and len(arg) >= 2
+                and not arg.startswith("--")
+                and all(ch in _RO_WMCTRL_ALLOWED_SHORT_FLAGS for ch in arg[1:])
+            ):
+                continue
+            _deny(
+                f"read-only eval: wmctrl flag/argument {arg!r} is not permitted "
+                "(read-only query flags only)"
+            )
+
+    def _validate_ldd_argv(argv: list[str]) -> None:
+        if not kernel_enforced:
+            _deny(
+                "read-only eval: subprocess 'ldd' is only permitted when kernel "
+                "sandbox (Landlock/Seatbelt) is active"
+            )
+        for arg in argv[1:]:
+            if arg == "--":
+                break
+            if arg in ("-r", "--function-relocs", "-d", "--data-relocs"):
+                _deny(f"read-only eval: ldd relocation flag {arg!r} is not permitted")
+            if (
+                arg.startswith("-")
+                and not arg.startswith("--")
+                and any(ch in ("r", "d") for ch in arg[1:])
+            ):
+                _deny(f"read-only eval: ldd relocation flag {arg!r} is not permitted")
+
     def _validate_output_tool_argv(base: str, argv: list[str], proc_cwd: str | None) -> None:
         if kernel_enforced:
             return
@@ -5089,6 +5145,12 @@ def _make_readonly_audit_hook(
             _validate_soffice_argv(argv, proc_cwd)
         elif effective_base == "exiftool":
             _validate_exiftool_argv(argv)
+        elif effective_base == "rg":
+            _validate_rg_argv(argv)
+        elif effective_base == "wmctrl":
+            _validate_wmctrl_argv(argv)
+        elif effective_base == "ldd":
+            _validate_ldd_argv(argv)
         elif effective_base in (
             "tshark",
             "ffmpeg",
@@ -5121,7 +5183,9 @@ def _make_readonly_audit_hook(
                 path_or_fd, allow_devnull=True, follow_final_symlink=True
             ):
                 _deny(
-                    f"read-only eval: write denied outside RO_SCRATCH_DIR ({ro_root_real})",
+                    f"read-only eval: write denied outside RO_SCRATCH_DIR ({ro_root_real}); "
+                    "write temp files under RO_SCRATCH_DIR / '<name>' or tempfile.gettempdir() "
+                    "(never hardcoded '/tmp/...').",
                     path_or_fd,
                 )
             return
@@ -5603,6 +5667,16 @@ def _configure_readonly_sandbox() -> pathlib.Path | None:
     # cwd-searching segments) and drop any relative or RO_SCRATCH_DIR value so
     # it is never snapshotted or inherited by child processes.
     boot_confinement = _RoPathConfinement(ro_root, extra_write_roots=extra_write_roots)
+    ro_tmp = ro_root / "tmp"
+    ro_tmp.mkdir(parents=True, exist_ok=True)
+    ro_tmp_str = str(ro_tmp)
+    for tmp_key in ("TMPDIR", "TMP", "TEMP"):
+        existing_tmp = os.environ.get(tmp_key)
+        if not existing_tmp or not boot_confinement.is_within_ro_root(
+            existing_tmp, allow_devnull=False, allow_root_itself=True
+        ):
+            os.environ[tmp_key] = ro_tmp_str
+    tempfile.tempdir = os.environ["TMPDIR"]
     for key, val in list(os.environ.items()):
         if key.upper() in _RO_BOOT_SNAPSHOTTED_LIB_PATH_ENV_KEYS and val:
             safe_val = _extract_safe_boot_lib_path(boot_confinement, val)

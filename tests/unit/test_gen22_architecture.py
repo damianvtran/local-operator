@@ -453,10 +453,10 @@ async def test_mcp_manager_call_tool_appends_schema_hint_and_respects_machine_re
 
 @pytest.mark.asyncio
 async def test_loop_mcp_schema_error_and_autonomous_gui_streak_nudges() -> None:
-    assert MCP_SCHEMA_ERROR_NUDGE_THRESHOLD == 1
-    assert AUTONOMOUS_GUI_STREAK_NUDGE_STEPS == 20
-    assert AUTONOMOUS_GUI_EARLY_CHECKPOINT_STEP == 25
-    assert AUTONOMOUS_GUI_EARLY_MIN_STEPS == 20
+    assert MCP_SCHEMA_ERROR_NUDGE_THRESHOLD == 2
+    assert AUTONOMOUS_GUI_STREAK_NUDGE_STEPS == 35
+    assert AUTONOMOUS_GUI_EARLY_CHECKPOINT_STEP == 40
+    assert AUTONOMOUS_GUI_EARLY_MIN_STEPS == 32
 
     # 1. MCP schema error nudge fires ONCE at 3 schema errors in a turn.
     async def _failing_mcp(call_id: str, args: dict[str, Any], *_rest: Any) -> ToolResult:
@@ -557,7 +557,7 @@ async def test_loop_mcp_schema_error_and_autonomous_gui_streak_nudges() -> None:
         def _gui_stream(_req: ChatRequest) -> list[Any]:
             nonlocal gstep
             gstep += 1
-            if gstep <= 21:
+            if gstep <= 36:
                 return _tool_turn("mcp__desktop_actions", {"n": gstep}, call_id=f"gs-{gstep}")
             return _text_turn("Finished.")
 
@@ -576,7 +576,7 @@ async def test_loop_mcp_schema_error_and_autonomous_gui_streak_nudges() -> None:
             for m in gctx.messages
             if isinstance(m, Message)
             and m.role == "user"
-            and "20 consecutive GUI steps" in (m.text or "")
+            and "35 consecutive GUI steps" in (m.text or "")
         ]
         assert len(streak_nudges) == expect_count
 
@@ -593,16 +593,18 @@ def test_kickoff_prompt_gen22_generalizable_rules(tmp_path: Path) -> None:
     prompt = build_kickoff_prompt(cfg)
     lowered = prompt.lower()
     # Zero benchmark/app-specific identifiers.
-    for forbidden in ("osworld", "trippza", "nippets", "overleaf", "wandb", "todo"):
+    for forbidden in ("osworld", "trippza", "nippets", "overleaf", "wandb"):
         assert forbidden not in lowered
-    # Key generalizable Gen 24 lean kickoff guidance present.
+    # Key generalizable Gen 26 lean kickoff guidance present.
+    assert "`todo`" in prompt
     assert "Programmatic first & batching" in prompt
     assert 'hotkey (keys=["ctrl","s"])' in prompt
     assert "Sources, structure & visuals" in prompt
     assert "verify codes/IDs via zoom crop" in prompt
     assert "Scrub secrets only in repo copies" in prompt
     assert "contact sheet" in prompt
-    assert "Runtime env:" in prompt
+    assert "Pre-finish audit" in prompt
+    assert "Runtime env:" not in prompt
 
 
 # ===========================================================================
@@ -1009,11 +1011,29 @@ async def test_session_h2_visual_only_step230_skip_zero_target_skip_and_uncapped
     finally:
         await sess_def.dispose()
 
-    # 2. Zero-target fast-skip: 6+ GUI calls, 0 mutated files, 0 git, 0 CDP tabs -> H1 skipped!
+    # 2. Gen 26 Cat-0 empty-target protection: GUI calls with 0 mutated files
+    #    STILL enter Step 2.35 so early exits without saved deliverables cannot
+    #    slip past cold verification; uncapped empty sandboxes with 0 GUI calls
+    #    and 0 workspace files still fast-skip.
     g_step = 0
 
-    def _pure_gui_no_targets(_r: ChatRequest) -> list[Any]:
+    def _pure_gui_no_targets(req: ChatRequest) -> list[Any]:
         nonlocal g_step
+        first_u = next(
+            (m.text or "" for m in req.messages if isinstance(m, Message) and m.role == "user"),
+            "",
+        )
+        if "[role: contract_verifier]" in first_u:
+            return _tool_turn(
+                "submit_verdict",
+                {
+                    "verdict": "PASS",
+                    "summary": "Checked screen and workspace.",
+                    "passing_checks": ["checked"],
+                    "defects": [],
+                },
+                call_id="cv-zero-pass",
+            )
         g_step += 1
         if g_step <= 6:
             return _tool_turn("mcp__desktop_actions", {"actions": []}, call_id=f"g-{g_step}")
@@ -1032,8 +1052,34 @@ async def test_session_h2_visual_only_step230_skip_zero_target_skip_and_uncapped
         await sess_zero.prompt("Perform GUI check.")
     finally:
         await sess_zero.dispose()
-    assert sess_zero.completion_verification_telemetry["contract_verifier_ran"] is False
+    assert sess_zero.completion_verification_telemetry["contract_verifier_ran"] is True
     assert sess_zero.completion_verification_telemetry["visual_inspector_ran"] is False
+
+    empty_ws = tmp_path / "ws_empty_s22"
+    empty_ws.mkdir()
+    e_step = 0
+
+    def _uncapped_empty_reads(_r: ChatRequest) -> list[Any]:
+        nonlocal e_step
+        e_step += 1
+        if e_step <= 3:
+            return _tool_turn("bash", {"command": "true"}, call_id=f"er-{e_step}")
+        return _text_turn("Nothing found.")
+
+    sess_empty = Session(
+        model=VISION_MODEL,
+        stream_fn=ForkableBudgetStream(_uncapped_empty_reads),
+        tools=_make_workspace_tools(empty_ws),
+        transcript=Transcript(tmp_path / "t_empty"),
+        cwd=str(empty_ws),
+        system_blocks_provider=lambda: ["stable", "env"],
+    )
+    sess_empty.set_completion_verification("auto", strategy="deterministic")
+    try:
+        await sess_empty.prompt("Inspect empty sandbox.")
+    finally:
+        await sess_empty.dispose()
+    assert sess_empty.completion_verification_telemetry["contract_verifier_ran"] is False
 
     # 3. Non-visual text deliverable + 6+ GUI calls + open CDP tabs -> H1 runs, H2 SKIPPED!
     monkeypatch.setattr(
@@ -1129,9 +1175,11 @@ async def test_session_h2_visual_only_step230_skip_zero_target_skip_and_uncapped
     finally:
         await sess_230.dispose()
     tel_230 = sess_230.completion_verification_telemetry
-    assert tel_230["visual_gate_triggered_count"] == 1
+    # Gen 26: Step 2.30 visual_gate is unified into Step 2.35 for deterministic
+    # turns with >=3 tool calls so the cold verifier owns visual inspection directly.
+    assert tel_230["visual_gate_triggered_count"] == 0
     assert tel_230["contract_verifier_ran"] is True
-    assert tel_230["visual_inspector_ran"] is False
+    assert tel_230["visual_inspector_ran"] is True
 
 
 @pytest.mark.asyncio
@@ -1502,8 +1550,8 @@ async def test_eval_output_caps_and_smart_single_vs_batch_image_scaling(tmp_path
     assert builtin.TOOL_OUTPUT_LIMIT_CHARS == 8 * 1024
     assert builtin.READ_OUTPUT_LIMIT_CHARS == 8 * 1024
     assert builtin.READ_RANGE_OUTPUT_LIMIT_CHARS == 16 * 1024
-    assert eval_tool.EVAL_IMAGE_DEFAULT_EDGE == 768
-    assert eval_tool.EVAL_IMAGE_BATCH_DEFAULT_EDGE == 640
+    assert eval_tool.EVAL_IMAGE_DEFAULT_EDGE == 896
+    assert eval_tool.EVAL_IMAGE_BATCH_DEFAULT_EDGE == 896
     assert eval_tool.EVAL_IMAGE_TALL_DOC_EDGE == 1280
     assert eval_tool.EVAL_IMAGE_TALL_DOC_BATCH_EDGE == 896
 
@@ -1540,14 +1588,14 @@ async def test_eval_output_caps_and_smart_single_vs_batch_image_scaling(tmp_path
     slide_b64 = base64.b64encode(_make_photo_bytes(1920, 1080)).decode("ascii")
     tall_b64 = base64.b64encode(_make_photo_bytes(1034, 1462)).decode("ascii")
 
-    # Single landscape -> 768px.
+    # Single landscape -> 896px.
     single_blk, _ = eval_tool._process_eval_images(
         [{"data_b64": slide_b64, "caption": "single"}],
         context=None,
         tool_call_id="tc-s1",
     )
     with Image.open(io.BytesIO(base64.b64decode(single_blk[0].data))) as im:
-        assert max(im.size) == 768
+        assert max(im.size) == 896
 
     # Single tall portrait doc -> 1280px.
     single_tall, _ = eval_tool._process_eval_images(
@@ -1571,7 +1619,7 @@ async def test_eval_output_caps_and_smart_single_vs_batch_image_scaling(tmp_path
     for blk in batch_blks:
         with Image.open(io.BytesIO(base64.b64decode(blk.data))) as im:
             batch_dims.append(max(im.size))
-    assert batch_dims == [640, 896]
+    assert batch_dims == [896, 896]
 
     zoom_blk, _ = eval_tool._process_eval_images(
         [{"data_b64": slide_b64, "caption": "explicit", "max_edge": 1280}],

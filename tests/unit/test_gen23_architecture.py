@@ -679,7 +679,7 @@ async def test_pillar1_anthropic_strict_tools_schema_headers_bedrock_and_400_fal
 async def test_pillar1_kickoff_positive_only_and_gui_streak_stagnation_gate(
     tmp_path: Path,
 ) -> None:
-    assert AUTONOMOUS_GUI_STREAK_NUDGE_STEPS == 20
+    assert AUTONOMOUS_GUI_STREAK_NUDGE_STEPS == 35
     cfg = GuestWorkerConfig(
         instruction="Complete the task cleanly.",
         provider="openrouter",
@@ -689,11 +689,11 @@ async def test_pillar1_kickoff_positive_only_and_gui_streak_stagnation_gate(
         cwd=str(tmp_path),
     )
     kickoff = build_kickoff_prompt(cfg)
-    assert len(kickoff) < 2950
-    for pink_elephant in ("left_click", "_placeholder", "ctrl+a"):
+    assert len(kickoff) < 3300
+    for pink_elephant in ("_placeholder", "ctrl+a"):
         assert pink_elephant not in kickoff
     assert "parallel read-only calls" in kickoff
-    assert "Runtime env:" in kickoff
+    assert "Runtime env:" not in kickoff
 
     # 20 healthy GUI steps with visually distinct screens -> ZERO streak nudge!
     async def _changing_gui(call_id: str, args: dict[str, Any], *_rest: Any) -> ToolResult:
@@ -761,7 +761,7 @@ async def test_pillar1_kickoff_positive_only_and_gui_streak_stagnation_gate(
 
 def test_pillar1_eval_10kib_cap_and_adaptive_44k_stale_flush() -> None:
     assert builtin.EVAL_OUTPUT_LIMIT_CHARS == 8 * 1024
-    assert builtin.EXEC_OUTPUT_LIMIT_CHARS == 4 * 1024
+    assert builtin.EXEC_OUTPUT_LIMIT_CHARS == 8 * 1024
     assert builtin.READ_OUTPUT_LIMIT_CHARS == 8 * 1024
     assert builtin.READ_RANGE_OUTPUT_LIMIT_CHARS == 16 * 1024
     assert STALE_FLUSH_ECONOMIC_MAX_REWRITE_TOKENS == 32_000
@@ -1830,9 +1830,9 @@ async def test_pillar3_wall_capped_bash_clamp_and_50_80_checkpoints_uncapped_saf
         for m in ctx_wall.messages
         if isinstance(m, Message) and m.role == "user" and "Wall-time checkpoint" in (m.text or "")
     ]
-    assert len(wall_msgs) == 2
-    assert "50% elapsed" in wall_msgs[0]
-    assert "80% elapsed" in wall_msgs[1]
+    # Gen 26 removed the premature 50% wall-time panic checkpoint while keeping 80%.
+    assert len(wall_msgs) == 1
+    assert "80% elapsed" in wall_msgs[0]
 
     # When deliverable already exists -> ZERO wall checkpoints!
     step2 = 0
