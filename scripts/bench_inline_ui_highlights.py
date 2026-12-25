@@ -422,6 +422,26 @@ def _result_path(output: Path, selector: str, scenario_id: str, attempt: int, re
     return output / f"{selector.replace('/', '_')}--{tag}.json"
 
 
+def _json_safe(value: Any) -> Any:
+    """Make a scenario spec survive the JSON file boundary to the child process.
+
+    Scenario definitions stay idiomatic Python (a set of accepted chart types),
+    but a set has no JSON form and ``json.dumps`` refuses it, which used to
+    crash the parent before any case subprocess was spawned. Sets travel as
+    sorted lists; the scorer only asks membership of ``accept_types``, which a
+    list answers the same way.
+    """
+    if isinstance(value, (set, frozenset)):
+        return sorted(value)
+    if isinstance(value, dict):
+        return {key: _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, Path):
+        return str(value)
+    return value
+
+
 def case_payload(
     selector: str,
     scenario_id: str,
@@ -434,7 +454,7 @@ def case_payload(
     return {
         "selector": selector,
         "scenario_id": scenario_id,
-        "spec": spec,
+        "spec": _json_safe(spec),
         "timeout": timeout,
         "attempt": attempt,
         "repeat": repeat,

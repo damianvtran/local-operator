@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
+
+import pytest
 
 from scripts import bench_inline_ui_highlights as bench
 
@@ -71,6 +74,51 @@ def test_case_payload_keeps_attempt_out_of_the_scenario_id(tmp_path) -> None:
     assert repeat_two["result"].endswith("kimi_k3.2-flash--pareto_scatter-r2.json")
     single = bench.case_payload("kimi/k3.2-flash", "pareto_scatter", {}, tmp_path, 30.0, 1, 1)
     assert single["result"].endswith("kimi_k3.2-flash--pareto_scatter.json")
+
+
+@pytest.mark.parametrize("scenario_id", sorted(bench.SCENARIOS))
+def test_every_scenario_case_payload_survives_the_json_round_trip(tmp_path, scenario_id) -> None:
+    """The case crosses a JSON file to the child; a set-valued field crashed dumps."""
+    spec = bench.SCENARIOS[scenario_id]
+    payload = bench.case_payload("kimi/k3.2-flash", scenario_id, dict(spec), tmp_path, 30.0, 1, 1)
+    loaded = json.loads(json.dumps(payload))
+    assert loaded["spec"]["accept_types"] == sorted(spec["accept_types"])
+    assert loaded["spec"]["text"] == spec["text"]
+    # The scorer reads the reloaded list-of-types spec exactly like the original.
+    block = _scatter_block("~~~", "~~~", ["Kimi K3.2 Flash"])
+    assert bench.score(block, [], loaded["spec"]) == bench.score(block, [], spec)
+
+
+def test_spawn_case_writes_a_case_file_it_can_json_dump(tmp_path, monkeypatch) -> None:
+    """Regression: the parent crashed on the set in spec before spawning a child."""
+    captured: dict[str, object] = {}
+
+    class _FakeProc:
+        returncode = 1
+
+        async def communicate(self):
+            return b"", None
+
+    async def _fake_exec(*args, **kwargs):
+        case_file = Path(args[args.index("--case-file") + 1])
+        captured["case"] = json.loads(case_file.read_text())
+        return _FakeProc()
+
+    monkeypatch.setattr(bench.asyncio, "create_subprocess_exec", _fake_exec)
+    result = asyncio.run(
+        bench.spawn_case(
+            tmp_path,
+            tmp_path,
+            "kimi/k3.2-flash",
+            "pareto_scatter",
+            dict(bench.SCENARIOS["pareto_scatter"]),
+            30.0,
+            1,
+            1,
+        )
+    )
+    assert captured["case"]["spec"]["accept_types"] == ["scatter"]
+    assert result["score"]["ok"] is False
 
 
 def test_spawn_case_hands_the_child_the_notification_gate(tmp_path, monkeypatch) -> None:
