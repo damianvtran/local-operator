@@ -1302,7 +1302,7 @@ def test_aggregator_registry_fallback_resolves_shipped_vendor_pricing_and_cache_
         model=sol_spec,
         context_window=sol_spec.context_window,
         cache_read_to_write_ratio=sol_ratio,
-    ) == (150, 512_000, 165)
+    ) == (110, 512_000, 125)
 
     # 2. OpenRouter anthropic/claude-sonnet-5.5 matches hyphenated claude-sonnet-5-5.
     sonnet_fb = configure._registry_fallback("openrouter", "anthropic/claude-sonnet-5.5")
@@ -1336,7 +1336,7 @@ def test_aggregator_registry_fallback_resolves_shipped_vendor_pricing_and_cache_
         model=sonnet_spec,
         context_window=sonnet_spec.context_window,
         cache_read_to_write_ratio=sonnet_ratio,
-    ) == (150, 512_000, 165)
+    ) == (110, 512_000, 125)
 
     # 3. Radient & non-free variant suffixes resolve too; :free, malformed ":",
     #    router ids, and unshipped vendor ids stay strictly on placeholders.

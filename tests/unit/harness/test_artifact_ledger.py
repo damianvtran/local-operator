@@ -1523,18 +1523,25 @@ def test_gen13_1_snap_skipped_and_explicit_vs_passive_mutated_files(
     snap_shot.write_bytes(b"\x89PNG\r\n\x1a\n")
 
     # Legitimate project and test directories named "snap" must NEVER be skipped!
+    # Gen 27 bounds passive home-CWD discovery to HOME_PASSIVE_DISCOVERY_DIRS
+    # (Desktop/Documents/Pictures/Videos/Downloads), so place home-CWD deliverables
+    # under Desktop/ while also verifying home/projects/myapp directly below.
     project_snap = home / "projects" / "myapp" / "snap" / "diagram.png"
     project_snap.parent.mkdir(parents=True)
     project_snap.write_bytes(b"\x89PNG\r\n\x1a\n")
 
-    tests_snap = home / "tests" / "snap" / "snapshot_out.txt"
+    desktop_project_snap = home / "Desktop" / "projects" / "myapp" / "snap" / "diagram.png"
+    desktop_project_snap.parent.mkdir(parents=True)
+    desktop_project_snap.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    tests_snap = home / "Desktop" / "tests" / "snap" / "snapshot_out.txt"
     tests_snap.parent.mkdir(parents=True)
     tests_snap.write_text("expected snapshot\n", encoding="utf-8")
 
-    ambient_shot = home / "screenshot.png"
+    ambient_shot = home / "Desktop" / "screenshot.png"
     ambient_shot.write_bytes(b"\x89PNG\r\n\x1a\n")
 
-    gui_export = home / "group_photo_2022_modified.jpg"
+    gui_export = home / "Desktop" / "group_photo_2022_modified.jpg"
     gui_export.write_bytes(b"\xff\xd8\xff\xe0")
 
     explicit_file = home / "chart.png"
@@ -1543,6 +1550,7 @@ def test_gen13_1_snap_skipped_and_explicit_vs_passive_mutated_files(
     assert _is_skipped_runtime_dir(home / "snap") is True
     assert _is_skipped_runtime_dir(home / "snap" / "firefox") is True
     assert _is_skipped_runtime_dir(project_snap.parent) is False
+    assert _is_skipped_runtime_dir(desktop_project_snap.parent) is False
     assert _is_skipped_runtime_dir(tests_snap.parent) is False
 
     ledger = ExecutionArtifactLedger(cwd=home, turn_start_ns=turn_start_ns)
@@ -1552,10 +1560,10 @@ def test_gen13_1_snap_skipped_and_explicit_vs_passive_mutated_files(
     ledger.record_discovered_files(delta_home.discovered_files)
 
     assert "snap/firefox/common/preview.png" not in ledger.mutated_files
-    assert "projects/myapp/snap/diagram.png" in ledger.mutated_files
-    assert "tests/snap/snapshot_out.txt" in ledger.mutated_files
-    assert "screenshot.png" in ledger.mutated_files
-    assert "group_photo_2022_modified.jpg" in ledger.mutated_files
+    assert "Desktop/projects/myapp/snap/diagram.png" in ledger.mutated_files
+    assert "Desktop/tests/snap/snapshot_out.txt" in ledger.mutated_files
+    assert "Desktop/screenshot.png" in ledger.mutated_files
+    assert "Desktop/group_photo_2022_modified.jpg" in ledger.mutated_files
     assert "chart.png" in ledger.mutated_files
 
     # Scanning directly inside a project workspace also discovers snap/ deliverables.
@@ -1574,8 +1582,8 @@ def test_gen13_1_snap_skipped_and_explicit_vs_passive_mutated_files(
 
     # Only direct tool writes belong in explicit_mutated_files (and survive passive rescan).
     assert ledger.explicit_mutated_files == ("chart.png",)
-    assert "screenshot.png" not in ledger.explicit_mutated_files
-    assert "group_photo_2022_modified.jpg" not in ledger.explicit_mutated_files
+    assert "Desktop/screenshot.png" not in ledger.explicit_mutated_files
+    assert "Desktop/group_photo_2022_modified.jpg" not in ledger.explicit_mutated_files
 
 
 def test_gen15_ephemeral_lock_and_xdg_template_filters() -> None:
