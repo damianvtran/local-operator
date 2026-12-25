@@ -1,6 +1,6 @@
 """Explicit ``computer_hud`` tool registered exclusively on :class:`ComputerSession`.
 
-Gives System 2 purposeful control over the on-screen Skydive HUD without
+Gives System 2 purposeful control over the on-screen Computer HUD without
 leaking raw intermediate tool narration or letting the model forge
 ``source="system1"`` or backtrack monotonic ``(generation, hud_seq)`` fences.
 """
@@ -32,7 +32,7 @@ COMPUTER_HUD_TOOL_NAME = "computer_hud"
 
 #: Maximum character length accepted for HUD card body text.
 HUD_TEXT_MAX_CHARS: int = 2000
-#: Maximum character length accepted for short Skydive progress labels.
+#: Maximum character length accepted for short Computer progress labels.
 HUD_STEP_MAX_CHARS: int = 120
 
 #: Inline markdown the HUD would otherwise paint literally. The HUD card is
@@ -146,7 +146,7 @@ class ComputerHudParams(BaseModel):
     text: str = Field(
         default="",
         max_length=HUD_TEXT_MAX_CHARS,
-        description="Concise user-facing Skydive card text (1-3 short lines).",
+        description="Concise user-facing Computer card text (1-3 short lines).",
     )
     state: ComputerHudState = Field(
         default="answering",
@@ -292,7 +292,7 @@ def build_computer_hud_tool(session: Any) -> AgentTool:
         name=COMPUTER_HUD_TOOL_NAME,
         label="Computer HUD",
         description=(
-            "Update the on-screen Local Operator Computer Skydive HUD card directly. "
+            "Update the on-screen Local Operator Computer HUD card directly. "
             "Use for crisp progress cues ('Opening Calendar', 'Checking with Aida'), "
             "concise 1-3 line final answers (state='done'), or clean delegation status "
             "(state='delegated')."

@@ -1,4 +1,4 @@
-"""Unit tests for general System Settings policy & Skydive forbidden-target parity."""
+"""Unit tests for general System Settings policy & computer forbidden-target parity."""
 
 from __future__ import annotations
 

@@ -188,8 +188,8 @@ def scrub_computer_text(
 _COMPUTER_BASE_PREAMBLE = (
     "You are Local Operator Computer, the operator's fast ambient macOS copilot "
     "running in a dedicated background session.\n\n"
-    "## Skydive HUD (`computer_hud`)\n"
-    "- Call `computer_hud` to drive the on-screen Skydive card crisply: use short "
+    "## Computer HUD (`computer_hud`)\n"
+    "- Call `computer_hud` to drive the on-screen Computer card crisply: use short "
     '2-5 word `step` cues (`state="acting"` / `"thinking"` / `"delegated"`) while '
     'working, and concise 1-3 line final answers (`state="done"`).\n'
     "- Never narrate internal tool JSON or verbose play-by-play into the HUD.\n\n"
