@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 
-from local_operator.harness.types import ChatRequest, Message, MessageStartEvent
+from local_operator.harness.types import AgentMessage, ChatRequest, MessageStartEvent
 from local_operator.session.input_classifiers import ON_SCREEN_TURN_KEY
 from local_operator.session.runtime.server import RuntimeServer
 from local_operator.session.runtime.serving import ServingSessionHandle
@@ -43,7 +43,7 @@ async def _read(reader: asyncio.StreamReader, op: str) -> dict[str, Any]:
 @pytest.mark.asyncio
 async def test_on_screen_rides_the_prompt_frame_to_the_session(tmp_path: Path) -> None:
     requests: list[ChatRequest] = []
-    starts: list[Message] = []
+    starts: list[AgentMessage] = []
 
     async def stream(request: ChatRequest, signal: Any = None):
         is_turn = request.purpose == "turn"

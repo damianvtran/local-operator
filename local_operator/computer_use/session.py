@@ -105,7 +105,11 @@ from local_operator.redaction_shapes import (
     scrub_shapes,
     scrub_values,
 )
-from local_operator.session.session import SESSION_CAPABILITY_TOOLS, Session
+from local_operator.session.session import (
+    SESSION_CAPABILITY_TOOLS,
+    Session,
+    _stamp_on_screen_turn,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -2299,6 +2303,7 @@ class ComputerSession(Session):
         message_id: str | None = None,
         producer_command_id: str | None = None,
         admitted: asyncio.Future[None] | None = None,
+        on_screen: bool = False,
     ) -> Message | None:
         """Persist transcript & emit lifecycle events when Lane 1 resolved a trivial turn.
 
@@ -2312,6 +2317,10 @@ class ComputerSession(Session):
         user_msg = delivered or Message.user(
             user_text, input_mode=input_mode, input_path=input_path, **extra
         )
+        if on_screen and delivered is None:
+            # A headstart reflex resolution never enters ``Session.prompt``, so
+            # stamp the row here or it would be the one HUD turn left unmarked.
+            _stamp_on_screen_turn(user_msg)
 
         try:
             # A replacement went through the sole durable steering drain: its
@@ -2404,6 +2413,7 @@ class ComputerSession(Session):
         _file_capture: Any = ...,
         input_surface: str | None = None,
         inline_ui: bool | None = None,
+        on_screen: bool = False,
     ) -> None:
         """Hybrid dual-process turn entry: System-1 fast reflex || System-2 reasoning."""
         # Harness injections, loop iterations, or multimodal/file prompts bypass Lane 1,
@@ -2448,6 +2458,7 @@ class ComputerSession(Session):
                 _file_capture=_file_capture,
                 input_surface=input_surface,
                 inline_ui=inline_ui,
+                on_screen=on_screen,
             )
             return
 
@@ -2619,6 +2630,7 @@ class ComputerSession(Session):
                             message_id=message_id,
                             producer_command_id=producer_command_id,
                             admitted=admitted,
+                            on_screen=on_screen,
                         )
                         ledger.reflex_completed_alone = True
                         resolved_alone = True
@@ -2687,6 +2699,7 @@ class ComputerSession(Session):
                 _file_capture=_file_capture,
                 input_surface=input_surface,
                 inline_ui=inline_ui,
+                on_screen=on_screen,
             )
 
             # Fallback finalizer if super().prompt() returned after pre-output
@@ -2914,6 +2927,7 @@ class ComputerSession(Session):
         _file_capture: Any = ...,
         input_surface: str | None = None,
         inline_ui: bool | None = None,
+        on_screen: bool = False,
     ) -> None:
         """Preempt Lane 1, Lane 2 stream, and active workers in <300 ms."""
         if not harness_injected and text.strip():
@@ -3000,6 +3014,7 @@ class ComputerSession(Session):
                 _file_capture=_file_capture,
                 input_surface=input_surface,
                 inline_ui=inline_ui,
+                on_screen=on_screen,
             )
         except BaseException:
             # The row never reached the queue, so nothing will drain the ACK
