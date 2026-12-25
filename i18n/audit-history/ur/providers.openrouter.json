@@ -1,0 +1,49 @@
+{
+  "schema": 1,
+  "locale": "ur",
+  "namespace": "providers.openrouter",
+  "history_sha256": "04d9deacd2298758d1301579bcb5890ba9e626b5e25dfa1b2d114c234777c593",
+  "entries": [
+    {
+      "locale": "ur",
+      "namespace": "providers.openrouter",
+      "source_sha256": "946dc2737f26b609f30644ddf59cab70ecd7a26c5b6d25597dd7b029da777bbe",
+      "target_sha256": "7b9be7bede1cebaf12e9c87588721d6f4f00bc34d332dfcce110034ccec1c8d3",
+      "context_sha256": "a0dcdaeed032b810f6baf7ff8a405efb477efa51d6e6f97174e586cdf86c55df",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-25"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-25",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Independent native audit of ur providers.openrouter (17 keys) by session 4048e662be89; translator session 6000828fd9d2. 0 BLOCKER/MAJOR; placeholders, tokens, decimals & style verified.",
+      "head": "b9df07e7c0f81e55a6ec5552a0a0062b573479ca",
+      "keys_reviewed": [
+        "providers.openrouter.login.manual_instructions",
+        "providers.openrouter.oauth.exchange_invalid_code",
+        "providers.openrouter.oauth.exchange_failed",
+        "providers.openrouter.oauth.exchange_unreachable",
+        "providers.openrouter.oauth.manual_prompt_required",
+        "providers.openrouter.usage.credits_balance",
+        "providers.openrouter.usage.key_limit",
+        "providers.openrouter.usage.key_spend",
+        "providers.openrouter.usage.available",
+        "providers.openrouter.usage.grant_remaining",
+        "providers.openrouter.usage.spend_periods",
+        "providers.openrouter.usage.workspace_budget",
+        "providers.openrouter.usage.member_budget",
+        "providers.openrouter.usage.guardrail_budget",
+        "providers.openrouter.usage.budget_fallback",
+        "providers.openrouter.usage.free_tier_note",
+        "providers.openrouter.usage.credits_unavailable"
+      ]
+    }
+  ]
+}
