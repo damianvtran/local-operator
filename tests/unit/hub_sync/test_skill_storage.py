@@ -447,3 +447,70 @@ def test_check_hub_skills_is_unavailable_without_a_client(tmp_path: Path) -> Non
 
     checks = chk.check_hub_skills(config_dir=storage.config_dir, client_for_tenant=lambda _t: None)
     assert checks and checks[0].reason == "no-credential"
+
+
+def test_snapshot_and_check_ignore_runtime_bytecode_caches_after_install(tmp_path: Path) -> None:
+    """Compiling/running an installed skill's script must not dirty or break Hub sync."""
+    import py_compile
+
+    from local_operator.hub_sync import check as chk
+    from local_operator.hub_sync import provenance as prov
+    from local_operator.hub_sync.adapters import SkillAdapter
+    from local_operator.server.utils.desktop_skill_writes import folder_differs_from_baseline
+
+    value = manifest(files=[{"path": "scripts/run.py", "content": "VALUE = 42\n"}])
+    document = SkillDocument.from_json(value)
+    identity = LinkIdentity(
+        "skill", "immutable-local", "https://example.invalid/v1", "public", None, "remote"
+    )
+    baseline = replace(
+        make_record("skill", identity.local_id, identity.hub_id, None, document.to_json(), "pull"),
+        identity=identity,
+        remote_revision='"revision-1"',
+        lineage="clean",
+        local_alias=document.name,
+    )
+    storage = ManagedSkillStorage(tmp_path / "profile")
+    storage.apply(identity, document.name, document, baseline, expected_fingerprint=None)
+    baseline_fp = prov.fingerprint_fields("skill", baseline.fields)
+
+    # Real bytecode compilation writes scripts/__pycache__/run.cpython-*.pyc on disk.
+    script = storage.path(document.name) / "scripts" / "run.py"
+    py_compile.compile(str(script), doraise=True)
+    pyc_files = list((script.parent / "__pycache__").glob("*.pyc"))
+    assert pyc_files and b"\x00" in pyc_files[0].read_bytes()
+    (script.parent / "legacy.pyc").write_bytes(b"\x00\xff\xfe")
+
+    snapshot = storage.snapshot(identity.local_id)
+    assert snapshot.document == document
+    assert snapshot.fingerprint == baseline_fp
+    adapter_snapshot = SkillAdapter().snapshot(storage.config_dir, identity.local_id)
+    assert adapter_snapshot.fingerprint == baseline_fp
+
+    def _fetch(_client, _hub_id, **_kw):
+        return document.to_json()
+
+    checks = chk.check_hub_skills(
+        config_dir=storage.config_dir,
+        client_for_tenant=lambda _t: object(),
+        fetch=_fetch,
+    )
+    assert len(checks) == 1
+    assert checks[0].verdict == "up-to-date"
+    assert checks[0].reason == ""
+    assert checks[0].local_fp == baseline_fp
+    record = read_baseline(storage.config_dir, "skill", identity.local_id)
+    assert record is not None
+    assert folder_differs_from_baseline(storage, record) is False
+
+    # Negative control: a genuine edit to an authored file is still detected.
+    script.write_text("VALUE = 43\n", encoding="utf-8")
+    assert folder_differs_from_baseline(storage, record) is True
+    edited_checks = chk.check_hub_skills(
+        config_dir=storage.config_dir,
+        client_for_tenant=lambda _t: object(),
+        fetch=_fetch,
+    )
+    assert len(edited_checks) == 1
+    assert edited_checks[0].verdict != "unavailable"
+    assert edited_checks[0].local_fp != baseline_fp

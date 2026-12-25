@@ -12,6 +12,7 @@ from local_operator.hub_sync.skill_document import (
     SkillDocument,
     SkillValidationError,
     parse_frontmatter,
+    skill_manifest_from_json,
 )
 
 
@@ -251,3 +252,115 @@ def test_source_reader_detects_symlinks_binary_and_hidden_files(tmp_path: Path) 
     script.write_bytes(b"\xff\x00")
     with pytest.raises(SkillValidationError):
         SkillDocument.from_directory(source)
+
+
+def _write_clean_skill(root: Path) -> None:
+    root.mkdir()
+    (root / "SKILL.md").write_text(manifest()["files"][0]["content"], encoding="utf-8")
+    script = root / "scripts" / "run.py"
+    script.parent.mkdir()
+    script.write_text("print('ok')\n", encoding="utf-8")
+
+
+def test_source_reader_ignores_python_bytecode_caches(tmp_path: Path) -> None:
+    clean = tmp_path / "clean"
+    _write_clean_skill(clean)
+    cached = tmp_path / "cached"
+    _write_clean_skill(cached)
+
+    bytecode = b"\x00\xff\xfe\x80python-bytecode\x00"
+    for rel in (
+        "scripts/__pycache__/run.cpython-314.pyc",
+        "scripts/legacy.pyc",
+        "references/__pycache__/helper.cpython-314.pyc",
+        "assets/legacy.pyo",
+        "__pycache__/top_level.cpython-314.pyc",
+    ):
+        target = cached / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(bytecode)
+    # Inner entries of a skipped __pycache__ (even symlinks) are never visited.
+    (cached / "scripts" / "__pycache__" / "linked.cpython-314.pyc").symlink_to(
+        clean / "SKILL.md"
+    )
+
+    document = SkillDocument.from_directory(cached)
+    clean_document = SkillDocument.from_directory(clean)
+    assert [file.path for file in document.files] == ["SKILL.md", "scripts/run.py"]
+    assert document == clean_document
+    assert document.fingerprint == clean_document.fingerprint
+
+
+def test_source_reader_cache_budgets_bound_traversal_not_max_files(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    _write_clean_skill(source)
+    # More loose .pyc files than the 64-file publication ceiling, yet within the
+    # bounded traversal budget (64 * 5 + 3 = 323 entries): none spend MAX_FILES.
+    for index in range(100):
+        (source / "scripts" / f"cache_{index}.pyc").write_bytes(b"\x00\xff")
+    document = SkillDocument.from_directory(source)
+    assert len(document.files) == 2
+
+    # Traversal itself stays bounded: skipped caches still count in seen_entries.
+    for index in range(100, 400):
+        (source / "scripts" / f"cache_{index}.pyc").write_bytes(b"\x00\xff")
+    with pytest.raises(SkillValidationError) as refusal:
+        SkillDocument.from_directory(source)
+    assert refusal.value.code == "skill-too-large"
+
+
+@pytest.mark.parametrize(
+    ("relative", "payload"),
+    [
+        ("notes.txt", b"plain text notes\n"),
+        ("agents/openai.yaml", b"interface: {}\n"),
+        ("scripts/readme.exe", b"MZ\x90\x00\xff\xfe"),
+        ("scripts/blob.bin", b"\x00\xff\xfe\x80"),
+    ],
+)
+def test_source_reader_still_refuses_non_cache_junk(
+    tmp_path: Path, relative: str, payload: bytes
+) -> None:
+    source = tmp_path / "source"
+    _write_clean_skill(source)
+    target = source / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(payload)
+    with pytest.raises(SkillValidationError):
+        SkillDocument.from_directory(source)
+
+
+@pytest.mark.parametrize("link_name", ["__pycache__", "alias.pyc"])
+def test_source_reader_does_not_silently_skip_symlink_caches(tmp_path: Path, link_name: str) -> None:
+    source = tmp_path / "source"
+    _write_clean_skill(source)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.pyc").write_bytes(b"\x00\xff")
+    target = outside if link_name == "__pycache__" else source / "SKILL.md"
+    (source / "scripts" / link_name).symlink_to(target)
+    with pytest.raises(SkillValidationError) as refusal:
+        SkillDocument.from_directory(source)
+    assert "symlink" in str(refusal.value)
+
+
+@pytest.mark.parametrize(
+    ("path", "content"),
+    [
+        ("scripts/blob.bin", "\x00\xff"),
+        ("scripts/run.cpython-314.pyc", "\udcff"),
+        ("__pycache__/run.cpython-314.pyc", "binary-ish"),
+        ("agents/openai.yaml", "key: value"),
+    ],
+)
+def test_remote_manifest_validation_still_refuses_binary_and_disallowed_paths(
+    path: str, content: str
+) -> None:
+    payload = manifest(files=[{"path": path, "content": content}])
+    with pytest.raises(SkillValidationError) as refusal:
+        skill_manifest_from_json(payload)
+    assert refusal.value.code == "skill-validation"
+
+    raw = json.dumps(payload).encode("utf-8", errors="surrogatepass")
+    with pytest.raises(SkillValidationError):
+        SkillDocument.from_bytes(raw)

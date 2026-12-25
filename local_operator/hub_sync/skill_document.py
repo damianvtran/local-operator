@@ -471,6 +471,14 @@ class SkillDocument:
 
         Storage/read locking is supplied by the shared managed-skill discipline.
         This bounded reader also applies to read-only ecosystem/project sources.
+        Local reads ignore Python interpreter bytecode caches (``__pycache__/``
+        directories and loose ``*.pyc``/``*.pyo`` files): running or importing a
+        skill's Python script writes them into the skill folder at runtime, and
+        treating them as authored attachments fails strict UTF-8 reads and
+        misreports an unchanged skill as ``local-concurrent-edit`` (tripping Hub
+        Guard stale-skill advisories). Every other entry still passes the strict
+        path, symlink and UTF-8 text grammar below; Hub wire/manifest validators
+        (``validate_path``, ``skill_manifest_from_json``) stay unchanged.
         """
         root = Path(root)
         if is_link(root) or not root.is_dir():
@@ -484,7 +492,9 @@ class SkillDocument:
             directory = pending.pop()
             # Do not sort/rglob an unbounded tree before checking its limits.
             # Empty directories spend the read budget too; unlimited traversal
-            # must not hide behind the 64-file publication ceiling.
+            # must not hide behind the 64-file publication ceiling. Skipped
+            # bytecode caches still spend ``seen_entries`` (so a folder full of
+            # caches stays bounded), never the ``MAX_FILES`` document budget.
             with os.scandir(directory) as children:
                 for child in children:
                     seen_entries += 1
@@ -492,12 +502,17 @@ class SkillDocument:
                         raise _large("skill source tree exceeds bounded traversal")
                     entry = Path(child.path)
                     path = entry.relative_to(root).as_posix()
+                    if child.name == "__pycache__" and child.is_dir(follow_symlinks=False):
+                        # Never descend into (or validate links inside) caches.
+                        continue
                     if is_link(child):
                         raise _invalid("skill source contains a symlink")
                     if child.is_dir(follow_symlinks=False):
                         # Refuse hidden/unsupported directories even if empty.
                         validate_path(path + "/placeholder")
                         pending.append(entry)
+                    elif child.name.endswith((".pyc", ".pyo")):
+                        continue
                     else:
                         entries.append(entry)
         for entry in sorted(entries):
