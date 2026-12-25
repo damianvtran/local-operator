@@ -280,9 +280,7 @@ def test_source_reader_ignores_python_bytecode_caches(tmp_path: Path) -> None:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(bytecode)
     # Inner entries of a skipped __pycache__ (even symlinks) are never visited.
-    (cached / "scripts" / "__pycache__" / "linked.cpython-314.pyc").symlink_to(
-        clean / "SKILL.md"
-    )
+    (cached / "scripts" / "__pycache__" / "linked.cpython-314.pyc").symlink_to(clean / "SKILL.md")
 
     document = SkillDocument.from_directory(cached)
     clean_document = SkillDocument.from_directory(clean)
@@ -331,7 +329,9 @@ def test_source_reader_still_refuses_non_cache_junk(
 
 
 @pytest.mark.parametrize("link_name", ["__pycache__", "alias.pyc"])
-def test_source_reader_does_not_silently_skip_symlink_caches(tmp_path: Path, link_name: str) -> None:
+def test_source_reader_does_not_silently_skip_symlink_caches(
+    tmp_path: Path, link_name: str
+) -> None:
     source = tmp_path / "source"
     _write_clean_skill(source)
     outside = tmp_path / "outside"

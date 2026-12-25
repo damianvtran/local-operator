@@ -40,6 +40,7 @@ from local_operator.hub_sync.skill_document import (
     SkillDocument,
     SkillFile,
     SkillValidationError,
+    is_bytecode_cache_path,
     parse_frontmatter,
     validate_name,
     validate_path,
@@ -1295,14 +1296,21 @@ def iter_text_paths(files: Iterable[FilePlan]) -> Sequence[str]:
 def local_projection(tree: LocalTree, *, carried_paths: Sequence[str] = ()) -> SkillDocument:
     """Project a specifically authorized raw tree, never weaken the Hub parser.
 
-    Only receipt-recorded local assets are excluded. All other paths and metadata
-    must survive the same strict document validation as a downloaded skill.
+    Only receipt-recorded local assets and Python bytecode caches are excluded.
+    All other paths and metadata must survive the same strict document validation
+    as a downloaded skill. Caches are filtered only at this document projection
+    boundary (not in ``read_tree``): ``read_tree`` / CAS tree hashes and durable
+    raw snapshots stay byte-exact, while projected links ignore runtime caches
+    just like ``SkillDocument.from_directory`` does.
     """
+    # ``read_tree`` refuses links and special files, so every entry is a regular
+    # file and ``is_bytecode_cache_path`` needs only its POSIX relative path.
+    entries = [entry for entry in tree.entries if not is_bytecode_cache_path(entry.path)]
     excluded = set(carried_paths)
     files: dict[str, str] = {}
     moves: dict[str, str] = {}
-    original = {entry.path for entry in tree.entries}
-    for entry in tree.entries:
+    original = {entry.path for entry in entries}
+    for entry in entries:
         if entry.path in excluded:
             continue
         text, _ = _carriable(entry.path, entry)
@@ -1324,7 +1332,7 @@ def local_projection(tree: LocalTree, *, carried_paths: Sequence[str] = ()) -> S
             raise AdoptionError("adoption-needs-choice", "local relocation collides")
         files[target] = text
     inverse = {target: source for source, target in moves.items()}
-    modes = {entry.path: entry.mode for entry in tree.entries}
+    modes = {entry.path: entry.mode for entry in entries}
     files = {
         path: (
             _rewrite_relocated_refs(

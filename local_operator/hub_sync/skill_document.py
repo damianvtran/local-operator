@@ -103,6 +103,20 @@ def windows_name_problem(name: str) -> str | None:
     return None if valid_component(name) else f"{name!r} cannot be used as a file name on Windows"
 
 
+def is_bytecode_cache_path(path: str, *, is_dir: bool = False) -> bool:
+    """Whether a skill-relative path is Python interpreter bytecode cache.
+
+    Covers ``__pycache__`` directories (``is_dir=True`` for the directory entry
+    itself, or any ``__pycache__`` parent segment of a file path) and ``*.pyc`` /
+    ``*.pyo`` files. Pure name check: callers enforce their own symlink and
+    special-file rules before applying the file branch.
+    """
+    parts = path.split("/")
+    if "__pycache__" in (parts if is_dir else parts[:-1]):
+        return True
+    return not is_dir and parts[-1].endswith((".pyc", ".pyo"))
+
+
 def validate_name(name: Any) -> str:
     if not isinstance(name, str) or len(name) > MAX_NAME_CHARS or not _NAME.fullmatch(name):
         raise _invalid("skill name must be lower kebab-case, between 1 and 64 characters")
@@ -502,7 +516,9 @@ class SkillDocument:
                         raise _large("skill source tree exceeds bounded traversal")
                     entry = Path(child.path)
                     path = entry.relative_to(root).as_posix()
-                    if child.name == "__pycache__" and child.is_dir(follow_symlinks=False):
+                    if is_bytecode_cache_path(child.name, is_dir=True) and child.is_dir(
+                        follow_symlinks=False
+                    ):
                         # Never descend into (or validate links inside) caches.
                         continue
                     if is_link(child):
@@ -511,7 +527,7 @@ class SkillDocument:
                         # Refuse hidden/unsupported directories even if empty.
                         validate_path(path + "/placeholder")
                         pending.append(entry)
-                    elif child.name.endswith((".pyc", ".pyo")):
+                    elif is_bytecode_cache_path(child.name):
                         continue
                     else:
                         entries.append(entry)

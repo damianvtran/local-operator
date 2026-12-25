@@ -456,7 +456,9 @@ def test_snapshot_and_check_ignore_runtime_bytecode_caches_after_install(tmp_pat
     from local_operator.hub_sync import check as chk
     from local_operator.hub_sync import provenance as prov
     from local_operator.hub_sync.adapters import SkillAdapter
-    from local_operator.server.utils.desktop_skill_writes import folder_differs_from_baseline
+    from local_operator.server.utils.desktop_skill_writes import (
+        folder_differs_from_baseline,
+    )
 
     value = manifest(files=[{"path": "scripts/run.py", "content": "VALUE = 42\n"}])
     document = SkillDocument.from_json(value)
