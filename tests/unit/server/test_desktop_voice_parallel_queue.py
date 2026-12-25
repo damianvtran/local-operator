@@ -6,10 +6,13 @@ Covers the four Stage B live loopback fixes in ``local_operator/server/routes/de
    so slow ``messages_route`` admissions never stall ``client.events()`` or parallel speech.
 2. Bounded admission timeout (``_LIVE_ADMIT_TIMEOUT_S``) emitting 504 ``admission_timeout``
    and immediately draining the next queued utterance.
-3. Per-episode stage deadlines (design §4.8): the ``verifying`` verification
-   budget (``_LIVE_VERIFY_BUDGET_S``, 500 ms) and the held-turn watchdog
-   (``_LIVE_TURN_WATCHDOG_S``, 1.5 s) hand the client a visible ``listening``
-   outcome with a ``reason`` without clobbering newer episodes.
+3. One turn deadline (design §4.8: STT 8 s; every stage has a deadline; a
+   visible outcome must mean the turn is over): the watchdog armed at
+   ``verifying`` (``_LIVE_TURN_DEADLINE_S`` = ``_LIVE_INSUFFICIENT_AUDIO_TIMEOUT_S``)
+   hands the client a visible ``listening`` + ``reason: turn_timeout`` outcome
+   only when no transcript can arrive anymore, cancels the fallback STT still
+   spending that budget, and a transcript that still lands for the ended turn
+   is dropped (never admitted as a ghost turn or a steer onto the next ask).
 4. Suppressed ``listening`` recovery once ``insufficient_audio`` fallbacks (up to 4 concurrent)
    and queued admissions drain, plus leak-free teardown of all stream-owned background tasks.
 """
@@ -275,9 +278,9 @@ def test_admit_timeout_resolves_dangling_viewer_acknowledgement(
 def test_verifying_watchdog_recovers_stalled_episode_to_listening(
     live: Any, monkeypatch: pytest.MonkeyPatch  # noqa: F811
 ) -> None:
-    """When Hub stalls in verifying past the verification budget, server
-    self-heals the client back to status: listening."""
-    monkeypatch.setattr(desktop_voice, "_LIVE_VERIFY_BUDGET_S", 0.06)
+    """When Hub stalls in verifying past the turn deadline, server self-heals
+    the client back to status: listening (design §4.8: STT 8 s)."""
+    monkeypatch.setattr(desktop_voice, "_LIVE_TURN_DEADLINE_S", 0.06)
 
     async def script(conn: FakeConn) -> None:
         await conn.ready()
@@ -298,7 +301,7 @@ def test_verifying_watchdog_recovers_stalled_episode_to_listening(
             "type": "status",
             "state": "listening",
             "episode_id": 4,
-            "reason": "verify_timeout",
+            "reason": "turn_timeout",
         }
         # Stream stays healthy after watchdog recovery.
         ws.send_text(json.dumps({"type": "ping", "ts_ms": 123}))
@@ -310,7 +313,7 @@ def test_verifying_watchdog_cancelled_by_newer_episode_never_clobbers(
 ) -> None:
     """A newer speech_detected / verifying episode cancels the prior episode's
     watchdog so the stale timer never emits listening over the newer episode."""
-    monkeypatch.setattr(desktop_voice, "_LIVE_VERIFY_BUDGET_S", 0.30)
+    monkeypatch.setattr(desktop_voice, "_LIVE_TURN_DEADLINE_S", 0.30)
 
     async def script(conn: FakeConn) -> None:
         await conn.ready()
@@ -347,25 +350,33 @@ def test_verifying_watchdog_cancelled_by_newer_episode_never_clobbers(
 def test_verifying_watchdog_armed_when_insufficient_audio_held_for_fallback(
     live: Any, monkeypatch: pytest.MonkeyPatch  # noqa: F811
 ) -> None:
-    """Holding back insufficient_audio for fallback STT arms the turn watchdog
-    so a stalled fallback still recovers the UI to listening."""
+    """Holding back insufficient_audio for fallback STT arms the turn watchdog on
+    the SAME turn deadline. A stalled fallback recovers the UI to listening at
+    that deadline, is cancelled with it, and its transcript is never admitted
+    afterwards (trace 2026-12-25: the outcome fired at 1.5 s and the transcript
+    was admitted ~6 s later anyway)."""
     from local_operator.server.dependencies import get_provider_auth_store
     from local_operator.stt import AudioPath, SttOutcome
 
     _choose(live, "radient")
     live.app.dependency_overrides[get_provider_auth_store] = lambda: object()
-    monkeypatch.setattr(desktop_voice, "_LIVE_TURN_WATCHDOG_S", 0.25)
+    monkeypatch.setattr(desktop_voice, "_LIVE_TURN_DEADLINE_S", 0.25)
     monkeypatch.setattr(desktop_voice, "_LIVE_INSUFFICIENT_AUDIO_TIMEOUT_S", 5.0)
 
     stt_started = threading.Event()
+    stt_cancelled = threading.Event()
     release_stt = threading.Event()
     listening_sent = threading.Event()
 
     async def slow_transcribe(path: Path, **kwargs: Any) -> SttOutcome:
         del path, kwargs
         stt_started.set()
-        while not release_stt.is_set():
-            await asyncio.sleep(0.01)
+        try:
+            while not release_stt.is_set():
+                await asyncio.sleep(0.01)
+        except asyncio.CancelledError:
+            stt_cancelled.set()
+            raise
         return SttOutcome(
             text="Open Notes",
             path=AudioPath.PROVIDER_STT_RADIENT,
@@ -405,13 +416,13 @@ def test_verifying_watchdog_armed_when_insufficient_audio_held_for_fallback(
         # so both watchdog-before-listening and listening-before-watchdog stay duplicate-free.
         stream = getattr(live.app.state, desktop_voice._LIVE_STREAM_ATTR)
         assert _wait_for(lambda: stream.live_state == "listening", timeout=5.0)
+        assert stt_cancelled.wait(5.0), "fallback STT was not cancelled with the turn deadline"
         release_stt.set()
-        admitted = ws.receive_json()
-        assert admitted["type"] == "transcript.admitted"
-        assert admitted["text"] == "Open Notes"
-        # Watchdog already emitted listening and cleared suppressed_listening; no duplicate.
+        # The ended turn admits nothing: the next frame is the pong, not a transcript.
         ws.send_text(json.dumps({"type": "ping", "ts_ms": 11}))
         assert ws.receive_json() == {"type": "pong", "ts_ms": 11}
+
+    assert live.pool.remote.admissions == []
 
 
 @pytest.mark.parametrize("failure_mode", ["empty", "error", "timeout"])
@@ -419,8 +430,10 @@ def test_suppressed_listening_replayed_when_fallback_fails_or_returns_empty(
     live: Any, monkeypatch: pytest.MonkeyPatch, failure_mode: str  # noqa: F811
 ) -> None:
     """When Hub sends listening while fallback STT is active, and fallback resolves
-    to empty/error/timeout without admitting, server replays status: listening so
-    clients are never stranded in verifying."""
+    to empty/error without admitting, server replays status: listening so
+    clients are never stranded in verifying. A fallback whose STT budget is
+    spent ends the turn with the watchdog's own visible outcome
+    (``listening`` + ``reason: turn_timeout``) instead."""
     from local_operator.server.dependencies import get_provider_auth_store
     from local_operator.stt import AudioPath, SttOutcome
 
@@ -476,12 +489,22 @@ def test_suppressed_listening_replayed_when_fallback_fails_or_returns_empty(
             ws.send_bytes(frame)
         assert ws.receive_json() == {"type": "status", "state": "speech_detected", "episode_id": 10}
         assert ws.receive_json() == {"type": "status", "state": "verifying", "episode_id": 10}
-        assert ws.receive_json() == {
-            "type": "status",
-            "state": "insufficient_audio",
-            "episode_id": 10,
-        }
-        assert ws.receive_json() == {"type": "status", "state": "listening", "episode_id": 10}
+        if failure_mode == "timeout":
+            # The STT stage deadline is a turn-ending deadline: one outcome,
+            # carrying the reason (no insufficient_audio cue first).
+            assert ws.receive_json() == {
+                "type": "status",
+                "state": "listening",
+                "episode_id": 10,
+                "reason": "turn_timeout",
+            }
+        else:
+            assert ws.receive_json() == {
+                "type": "status",
+                "state": "insufficient_audio",
+                "episode_id": 10,
+            }
+            assert ws.receive_json() == {"type": "status", "state": "listening", "episode_id": 10}
         ws.send_text(json.dumps({"type": "ping", "ts_ms": 55}))
         assert ws.receive_json() == {"type": "pong", "ts_ms": 55}
 
@@ -693,7 +716,7 @@ def test_websocket_disconnect_cleanly_cancels_admit_worker_and_watchdog(
         return {}
 
     monkeypatch.setattr(desktop_voice, "_admit", slow_admit)
-    monkeypatch.setattr(desktop_voice, "_LIVE_VERIFY_BUDGET_S", 30.0)
+    monkeypatch.setattr(desktop_voice, "_LIVE_TURN_DEADLINE_S", 30.0)
 
     async def script(conn: FakeConn) -> None:
         await conn.ready()
@@ -764,7 +787,7 @@ async def test_live_stream_end_reaps_admit_worker_and_watchdog_directly(
         return {}
 
     monkeypatch.setattr(desktop_voice, "_admit", slow_admit)
-    monkeypatch.setattr(desktop_voice, "_LIVE_VERIFY_BUDGET_S", 30.0)
+    monkeypatch.setattr(desktop_voice, "_LIVE_TURN_DEADLINE_S", 30.0)
 
     fake_ws = _FakeWs(live.app)
     stream = desktop_voice._LiveStream(fake_ws, SESSION_A)  # type: ignore[arg-type]
@@ -905,7 +928,7 @@ def test_reconnecting_disarms_verifying_watchdog_without_emitting_listening(
 ) -> None:
     """MAJOR-1: verifying followed by 1012 LiveReconnecting disarms the stale
     watchdog so status: listening never clobbers session.reconnecting."""
-    monkeypatch.setattr(desktop_voice, "_LIVE_VERIFY_BUDGET_S", 0.12)
+    monkeypatch.setattr(desktop_voice, "_LIVE_TURN_DEADLINE_S", 0.12)
 
     async def first(conn: FakeConn) -> None:
         await conn.ready()
@@ -942,7 +965,7 @@ async def test_live_ready_disarms_stale_watchdog_even_when_fallback_is_active(
 ) -> None:
     """MAJOR-1: LiveReady unconditionally disarms any stale pre-reconnect
     verifying watchdog even when an earlier fallback task is still in flight."""
-    monkeypatch.setattr(desktop_voice, "_LIVE_VERIFY_BUDGET_S", 0.10)
+    monkeypatch.setattr(desktop_voice, "_LIVE_TURN_DEADLINE_S", 0.10)
     sent: list[dict[str, Any]] = []
 
     class _FakeWs:
@@ -998,7 +1021,7 @@ def test_stale_filtered_bystander_and_insufficient_audio_do_not_disarm_newer_ver
 ) -> None:
     """MINOR-1: stale filtered_bystander / ineligible insufficient_audio for an
     older episode_id must not disarm a newer active verifying episode's watchdog."""
-    monkeypatch.setattr(desktop_voice, "_LIVE_VERIFY_BUDGET_S", 0.18)
+    monkeypatch.setattr(desktop_voice, "_LIVE_TURN_DEADLINE_S", 0.18)
 
     async def script(conn: FakeConn) -> None:
         await conn.ready()
@@ -1032,7 +1055,7 @@ def test_stale_filtered_bystander_and_insufficient_audio_do_not_disarm_newer_ver
             "type": "status",
             "state": "listening",
             "episode_id": 2,
-            "reason": "verify_timeout",
+            "reason": "turn_timeout",
         }
 
 

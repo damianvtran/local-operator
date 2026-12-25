@@ -385,22 +385,24 @@ def test_pending_approval_card_admits_a_spoken_stop(live: Any) -> None:
     assert [row["text"] for row in live.pool.remote.admissions] == ["stop"]
 
 
-def test_verify_budget_timeout_yields_visible_outcome_and_late_transcript_admits_unverified(
+def test_verifying_emits_no_early_outcome_and_admits_a_slow_verdict_unverified(
     live: Any, monkeypatch: pytest.MonkeyPatch  # noqa: F811
 ) -> None:
-    """Design §4.8: Voice Lock verification gets a hard budget (<= 500 ms) and is
-    advisory. Past the budget the turn yields the visible outcome instead of
-    holding the client in ``verifying``; the transcript that lands later is still
-    admitted, and the degraded verdict that rode with it is recorded as
-    unverified (never awaited, never a spinner)."""
-    monkeypatch.setattr(desktop_voice, "_LIVE_VERIFY_BUDGET_S", 0.05)
+    """Design §4.8: Voice Lock verification is advisory and gets a verdict budget
+    (<= 500 ms), never a visible outcome. A transcript that lands well past that
+    budget is admitted unverified while the pill is still ``verifying``: the turn
+    stays open until its transcript arrives or the turn deadline ends it, so the
+    client is never returned to listening while a transcript can still arrive."""
+    import time
+
+    monkeypatch.setattr(desktop_voice, "_LIVE_TURN_DEADLINE_S", 1.2)
 
     async def script(conn: FakeConn) -> None:
         await conn.ready()
         await conn.receive_until(lambda item: isinstance(item, bytes))
         await conn.send({"type": "status", "state": "speech_detected", "episode_id": 1})
         await conn.send({"type": "status", "state": "verifying", "episode_id": 1})
-        # The verdict lands well past the verification budget.
+        # The verdict lands well past the 500 ms advisory verdict budget.
         await asyncio.sleep(0.25)
         late = verified(conn.session_id, 1, "open notes", episode_id=1)
         late["speaker_isolation"] = {
@@ -419,15 +421,13 @@ def test_verify_budget_timeout_yields_visible_outcome_and_late_transcript_admits
         ws.send_bytes(audio(0))
         assert ws.receive_json() == {"type": "status", "state": "speech_detected", "episode_id": 1}
         assert ws.receive_json() == {"type": "status", "state": "verifying", "episode_id": 1}
-        assert ws.receive_json() == {
-            "type": "status",
-            "state": "listening",
-            "episode_id": 1,
-            "reason": "verify_timeout",
-        }
+        started = time.monotonic()
+        # No ``listening`` / ``reason`` between verifying and the transcript.
         admitted = ws.receive_json()
+        elapsed = time.monotonic() - started
     assert admitted["type"] == "transcript.admitted"
     assert admitted["text"] == "open notes"
+    assert elapsed < 1.2, f"admission waited past the turn deadline ({elapsed:.2f}s)"
     isolation = admitted["speaker_isolation"]
     assert isolation["applied"] is False and isolation["degraded"] is True
     assert isolation["outcome"] == "degraded_passthrough"
@@ -1164,6 +1164,234 @@ def test_live_insufficient_audio_fails_open_via_buffered_pcm_to_admitted(
     assert row["text"] == "Open Steam"
     assert row["input_mode"] == "dictated"
     assert row["input_path"] == "radient_voice_lock_live"
+
+
+# -- turn deadline (design §4.8): honest visible outcome, no orphan admission -----
+
+
+def test_turn_watchdog_does_not_fire_while_fallback_stt_can_still_yield(
+    live: Any, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    """The turn deadline covers the WHOLE fallback STT stage (design §4.8: STT
+    8 s). A fallback transcript that lands inside the deadline admits with no
+    premature ``listening`` outcome — the watchdog used to fire at 1.5 s, ~6 s
+    before a slow fallback transcript was admitted anyway."""
+    import time
+
+    from local_operator.server.dependencies import get_provider_auth_store
+    from local_operator.stt import AudioPath, SttOutcome
+
+    _choose(live, "radient")
+    live.app.dependency_overrides[get_provider_auth_store] = lambda: object()
+    monkeypatch.setattr(desktop_voice, "_LIVE_TURN_DEADLINE_S", 0.9)
+
+    async def slowish_transcribe(path: Path, **kwargs: Any) -> SttOutcome:
+        del path, kwargs
+        await asyncio.sleep(0.4)
+        return SttOutcome(
+            text="Open Steam",
+            path=AudioPath.PROVIDER_STT_RADIENT,
+            attempts=(),
+            provider="elevenlabs",
+        )
+
+    monkeypatch.setattr("local_operator.stt.cascade.transcribe_audio", slowish_transcribe)
+    frames, _ = _voiced_pcm_frames(duration_ms=400, sample_value=1500)
+
+    async def script(conn: FakeConn) -> None:
+        await conn.ready()
+        for _ in frames:
+            await conn.receive_until(lambda item: isinstance(item, bytes))
+        await conn.send({"type": "status", "state": "speech_detected", "episode_id": 1})
+        await conn.send({"type": "status", "state": "verifying", "episode_id": 1})
+        await conn.send({"type": "status", "state": "insufficient_audio", "episode_id": 1})
+        await conn.drain()
+
+    live.hub.scripts.append(script)
+    with live.client.websocket_connect(_url(), headers=AUTH) as ws:
+        assert ws.receive_json()["type"] == "session.ready"
+        for frame in frames:
+            ws.send_bytes(frame)
+        assert ws.receive_json() == {"type": "status", "state": "speech_detected", "episode_id": 1}
+        assert ws.receive_json() == {"type": "status", "state": "verifying", "episode_id": 1}
+        started = time.monotonic()
+        admitted = ws.receive_json()
+        elapsed = time.monotonic() - started
+    assert admitted["type"] == "transcript.admitted"
+    assert admitted["text"] == "Open Steam"
+    # Admitted once the STT yielded, inside the deadline — never after a
+    # premature visible outcome.
+    assert 0.35 <= elapsed < 0.9, f"fallback admission timing off: {elapsed:.2f}s"
+    assert [row["text"] for row in live.pool.remote.admissions] == ["Open Steam"]
+
+
+def test_turn_timeout_cancels_the_fallback_and_drops_its_transcript(
+    live: Any, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    """Trace 2026-12-25: the visible outcome fired at 1.5 s while the fallback STT
+    was still running, and ~6 s later that episode's transcript was admitted as a
+    turn anyway. Now the outcome fires only at the turn deadline, cancels the
+    fallback spending it, and the late transcript is dropped: no orphan dispatch,
+    no steer onto the operator's retry."""
+    import time
+
+    from local_operator.server.dependencies import get_provider_auth_store
+    from local_operator.stt import AudioPath, SttOutcome
+
+    _choose(live, "radient")
+    live.app.dependency_overrides[get_provider_auth_store] = lambda: object()
+    monkeypatch.setattr(desktop_voice, "_LIVE_TURN_DEADLINE_S", 0.3)
+
+    stt_started = threading.Event()
+    stt_cancelled = threading.Event()
+
+    async def hung_transcribe(path: Path, **kwargs: Any) -> SttOutcome:
+        del path, kwargs
+        stt_started.set()
+        try:
+            await asyncio.sleep(30.0)
+        except asyncio.CancelledError:
+            stt_cancelled.set()
+            raise
+        return SttOutcome(
+            text="Open Steam",
+            path=AudioPath.PROVIDER_STT_RADIENT,
+            attempts=(),
+            provider="elevenlabs",
+        )
+
+    monkeypatch.setattr("local_operator.stt.cascade.transcribe_audio", hung_transcribe)
+    frames, _ = _voiced_pcm_frames(duration_ms=400, sample_value=1500)
+
+    async def script(conn: FakeConn) -> None:
+        await conn.ready()
+        for _ in frames:
+            await conn.receive_until(lambda item: isinstance(item, bytes))
+        await conn.send({"type": "status", "state": "speech_detected", "episode_id": 1})
+        await conn.send({"type": "status", "state": "verifying", "episode_id": 1})
+        await conn.send({"type": "status", "state": "insufficient_audio", "episode_id": 1})
+        assert await asyncio.to_thread(stt_started.wait, 5.0)
+        await conn.drain()
+
+    live.hub.scripts.append(script)
+    with live.client.websocket_connect(_url(), headers=AUTH) as ws:
+        assert ws.receive_json()["type"] == "session.ready"
+        stream = getattr(live.app.state, desktop_voice._LIVE_STREAM_ATTR)
+        for frame in frames:
+            ws.send_bytes(frame)
+        assert ws.receive_json() == {"type": "status", "state": "speech_detected", "episode_id": 1}
+        assert ws.receive_json() == {"type": "status", "state": "verifying", "episode_id": 1}
+        started = time.monotonic()
+        outcome = ws.receive_json()
+        elapsed = time.monotonic() - started
+        assert outcome == {
+            "type": "status",
+            "state": "listening",
+            "episode_id": 1,
+            "reason": "turn_timeout",
+        }
+        assert stt_cancelled.wait(5.0), "fallback STT was not cancelled with the turn deadline"
+        # Nothing else arrives for the ended turn: the next frame is the pong.
+        time.sleep(0.2)
+        ws.send_text(json.dumps({"type": "ping", "ts_ms": 7}))
+        assert ws.receive_json() == {"type": "pong", "ts_ms": 7}
+        assert _wait_for(lambda: len(stream._fallback_tasks) == 0, timeout=3.0)
+
+    assert 0.25 <= elapsed < 1.2, f"outcome timing off: {elapsed:.2f}s"
+    assert live.pool.remote.admissions == []
+
+
+def test_hub_transcript_after_turn_timeout_is_dropped_not_admitted(
+    live: Any, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    """A hub transcript that lands after the turn deadline's visible outcome is
+    not admitted as a turn: the client was already returned to listening."""
+    import time
+
+    monkeypatch.setattr(desktop_voice, "_LIVE_TURN_DEADLINE_S", 0.2)
+
+    async def script(conn: FakeConn) -> None:
+        await conn.ready()
+        await conn.receive_until(lambda item: isinstance(item, bytes))
+        await conn.send({"type": "status", "state": "speech_detected", "episode_id": 1})
+        await conn.send({"type": "status", "state": "verifying", "episode_id": 1})
+        # The transcript lands well past the turn deadline.
+        await asyncio.sleep(0.4)
+        await conn.send(verified(conn.session_id, 1, "late ghost turn", episode_id=1))
+        await conn.drain()
+
+    live.hub.scripts.append(script)
+    with live.client.websocket_connect(_url(), headers=AUTH) as ws:
+        assert ws.receive_json()["type"] == "session.ready"
+        ws.send_bytes(audio(0))
+        assert ws.receive_json() == {"type": "status", "state": "speech_detected", "episode_id": 1}
+        assert ws.receive_json() == {"type": "status", "state": "verifying", "episode_id": 1}
+        assert ws.receive_json() == {
+            "type": "status",
+            "state": "listening",
+            "episode_id": 1,
+            "reason": "turn_timeout",
+        }
+        # Past the late transcript: the next frame is the pong, nothing was admitted.
+        time.sleep(0.3)
+        ws.send_text(json.dumps({"type": "ping", "ts_ms": 8}))
+        assert ws.receive_json() == {"type": "pong", "ts_ms": 8}
+
+    assert live.pool.remote.admissions == []
+
+
+def test_late_hub_transcript_after_fallback_admission_dispatches_once(
+    live: Any, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    """No double dispatch: once the fallback transcript admitted the turn, a hub
+    transcript for that same episode arriving afterwards is dropped, not sent as
+    a second turn / steer onto the first."""
+    from local_operator.server.dependencies import get_provider_auth_store
+    from local_operator.stt import AudioPath, SttOutcome
+
+    _choose(live, "radient")
+    live.app.dependency_overrides[get_provider_auth_store] = lambda: object()
+
+    async def instant_transcribe(path: Path, **kwargs: Any) -> SttOutcome:
+        del path, kwargs
+        return SttOutcome(
+            text="Open Steam",
+            path=AudioPath.PROVIDER_STT_RADIENT,
+            attempts=(),
+            provider="elevenlabs",
+        )
+
+    monkeypatch.setattr("local_operator.stt.cascade.transcribe_audio", instant_transcribe)
+    frames, _ = _voiced_pcm_frames(duration_ms=400, sample_value=1500)
+    admitted_seen = threading.Event()
+
+    async def script(conn: FakeConn) -> None:
+        await conn.ready()
+        for _ in frames:
+            await conn.receive_until(lambda item: isinstance(item, bytes))
+        await conn.send({"type": "status", "state": "speech_detected", "episode_id": 1})
+        await conn.send({"type": "status", "state": "verifying", "episode_id": 1})
+        await conn.send({"type": "status", "state": "insufficient_audio", "episode_id": 1})
+        assert await asyncio.to_thread(admitted_seen.wait, 5.0)
+        # The hub's own transcript for the same episode arrives after admission.
+        await conn.send(verified(conn.session_id, 1, "Open Steam", episode_id=1))
+        await conn.drain()
+
+    live.hub.scripts.append(script)
+    with live.client.websocket_connect(_url(), headers=AUTH) as ws:
+        assert ws.receive_json()["type"] == "session.ready"
+        for frame in frames:
+            ws.send_bytes(frame)
+        assert ws.receive_json() == {"type": "status", "state": "speech_detected", "episode_id": 1}
+        assert ws.receive_json() == {"type": "status", "state": "verifying", "episode_id": 1}
+        admitted = ws.receive_json()
+        assert admitted["type"] == "transcript.admitted"
+        assert admitted["segment_seq"] == 1000001
+        admitted_seen.set()
+        ws.send_text(json.dumps({"type": "ping", "ts_ms": 9}))
+        assert ws.receive_json() == {"type": "pong", "ts_ms": 9}
+
+    assert [row["text"] for row in live.pool.remote.admissions] == ["Open Steam"]
 
 
 @pytest.mark.parametrize("park_when", ["before_stt", "during_stt"])

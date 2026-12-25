@@ -134,9 +134,13 @@ mirrors Hop 1's framing so the bridge forwards frames rather than re-encoding:
            "heartbeat_interval_ms","max_duration_secs","resumed"}
           {"type":"status","state":listening|speech_detected|verifying|
            filtered_bystander|insufficient_audio,"episode_id","reason"?}
-           (UI cue, zero words; ``reason`` rides only the watchdog's visible
-           outcome: ``verify_timeout`` past the 500 ms verification budget,
-           ``turn_timeout`` past the 1.5 s turn watchdog, design §4.8)
+           (UI cue, zero words). ``reason`` rides only the turn watchdog's
+           visible outcome: ``turn_timeout`` past the turn deadline
+           (``_LIVE_TURN_DEADLINE_S`` = the 8 s STT deadline of design §4.8,
+           covering the hub's transcript AND the insufficient_audio fallback
+           STT over buffered PCM). The outcome fires only when no transcript
+           can arrive anymore: a transcript that still lands for an ended turn
+           is dropped, never admitted as a ghost turn.
           {"type":"transcript.admitted","segment_seq","episode_id","text","path":
            "radient_voice_lock_live","admission":{...MessageAdmission},
            "speaker_isolation":{...}}   (unverified when no verdict rode with it)
@@ -1652,16 +1656,20 @@ _LIVE_INSUFFICIENT_AUDIO_TIMEOUT_S = 8.0
 #: durable inbox spooling (``_queue_or_refuse``) before this cap cancels it.
 _LIVE_ADMIT_TIMEOUT_S = _OWNER_ACK_TIMEOUT_S + 5.0
 _LIVE_ADMIT_QUEUE_MAXSIZE = 64
-#: Voice Lock verification budget (design §4.8: verify <= 500 ms). The verdict
-#: that annotates an utterance must never hold the turn: past this budget the
-#: watchdog hands the client a visible outcome, verification is advisory, and
-#: the transcript is admitted when it arrives (recorded unverified when no
-#: verdict rode with it) instead of waiting for a verdict that may never come.
-_LIVE_VERIFY_BUDGET_S = 0.5
-#: Turn watchdog (design §4.8): a turn held by a slower stage (the
-#: ``insufficient_audio`` fallback transcribing buffered PCM) yields a visible
-#: outcome after this long so no stage can leave the client on a spinner.
-_LIVE_TURN_WATCHDOG_S = 1.5
+#: Turn deadline / watchdog (design §4.8: STT 8 s; every stage has a deadline;
+#: a visible outcome must mean the turn is over). One absolute budget from
+#: ``verifying`` (speech end) covers the WHOLE turn: the hub's transcript or
+#: the ``insufficient_audio`` fallback STT over buffered PCM, whose own bound
+#: is :data:`_LIVE_INSUFFICIENT_AUDIO_TIMEOUT_S`. The watchdog's visible
+#: outcome (``status: listening`` + ``reason: turn_timeout``) fires only when
+#: no transcript can arrive anymore; a transcript that still lands for an ended
+#: turn is dropped, never admitted as a ghost turn (it used to fire at 1.5 s,
+#: ~6 s before a slow fallback transcript was admitted anyway).
+_LIVE_TURN_DEADLINE_S = _LIVE_INSUFFICIENT_AUDIO_TIMEOUT_S
+#: How many ended-turn generations stay closed so a late transcript (a fallback
+#: STT finishing at the deadline, a hub transcript arriving after the outcome)
+#: can never be admitted as a turn.
+_LIVE_CLOSED_TURNS_MAX = 32
 _LIVE_MAX_CONCURRENT_FALLBACKS = 4
 _LIVE_FALLBACK_SEGMENT_SEQ_BASE = 1_000_000
 
@@ -1705,6 +1713,16 @@ class _LiveStream:
         self._suppressed_listening_episode_id: int | None = None
         self._verifying_watchdog_task: asyncio.Task[None] | None = None
         self._verifying_watchdog_gen: int = 0
+        #: Absolute ``time.monotonic()`` deadline of the open turn (from
+        #: ``verifying`` / speech end), or None when no turn is open. The
+        #: fallback STT budget is whatever remains of it, so the turn watchdog
+        #: and the STT stage end at the same instant.
+        self._turn_deadline_at: float | None = None
+        #: Ended-turn generations (``_episode_gen`` -> episode id) closed by a
+        #: visible outcome. A transcript bound to one of them is dropped: the
+        #: client was already returned to listening / shown the retry cue.
+        self._closed_turns: dict[int, int | None] = {}
+        self._fallback_task_gen: dict[asyncio.Task[None], int] = {}
         self._max_segment_seq: int = 0
         self._fallback_seq_counter: int = 0
 
@@ -1782,16 +1800,28 @@ class _LiveStream:
         self._all_tasks.add(task)
         task.add_done_callback(self._all_tasks.discard)
 
-    def register_fallback_task(self, task: asyncio.Task[None]) -> None:
+    def register_fallback_task(
+        self, task: asyncio.Task[None], *, episode_gen: int | None = None
+    ) -> None:
         self._fallback_tasks.add(task)
-        task.add_done_callback(self._fallback_tasks.discard)
+        if episode_gen is not None:
+            self._fallback_task_gen[task] = episode_gen
+        task.add_done_callback(self._forget_fallback_task)
         self._track_task(task)
 
-    def cancel_fallback_tasks(self) -> None:
+    def _forget_fallback_task(self, task: asyncio.Task[None]) -> None:
+        self._fallback_tasks.discard(task)
+        self._fallback_task_gen.pop(task, None)
+
+    def cancel_fallback_tasks(self, *, episode_gen: int | None = None) -> None:
+        """Cancel in-flight fallback STT tasks (optionally only one turn's)."""
         current = asyncio.current_task()
         for task in list(self._fallback_tasks):
-            if task is not current and not task.done():
-                task.cancel()
+            if task is current or task.done():
+                continue
+            if episode_gen is not None and self._fallback_task_gen.get(task) != episode_gen:
+                continue
+            task.cancel()
 
     def _drain_admit_queue_nowait(self) -> None:
         while True:
@@ -1852,16 +1882,21 @@ class _LiveStream:
         self._client_state = "speech_detected"
         self._suppressed_listening = False
         self._suppressed_listening_episode_id = None
+        self._turn_deadline_at = None
         self.disarm_verifying_watchdog()
         return self._episode_gen
 
     def begin_verifying_episode(self, episode_id: int | None) -> int:
-        """Enter verifying for an episode and arm its verification budget.
+        """Enter verifying (speech end) and arm the turn's ONE deadline.
 
-        Design §4.8: the Voice Lock verdict gets ``_LIVE_VERIFY_BUDGET_S``, not
-        the old 8 s hold. Past the budget the watchdog yields the visible
-        outcome; verification is advisory and the transcript is still admitted
-        whenever it arrives.
+        Design §4.8: every stage has a deadline and a visible outcome must mean
+        the turn is over. The whole turn — the hub's transcript, or the
+        ``insufficient_audio`` fallback STT over buffered PCM — gets
+        ``_LIVE_TURN_DEADLINE_S`` from here. Voice Lock's verdict is advisory
+        (design §4.8: verify <= 500 ms in parallel, admitted as unverified when
+        it misses), never a visible outcome, so no earlier cue is emitted while
+        a transcript can still arrive; the watchdog's ``listening`` +
+        ``reason: turn_timeout`` fires only at the deadline, when none can.
         """
         if not (self._client_state == "speech_detected" and self._active_episode_id == episode_id):
             self._episode_gen += 1
@@ -1869,29 +1904,87 @@ class _LiveStream:
         self._client_state = "verifying"
         self._suppressed_listening = False
         self._suppressed_listening_episode_id = None
+        self._turn_deadline_at = time.monotonic() + _LIVE_TURN_DEADLINE_S
         self.arm_verifying_watchdog(
             self._episode_gen,
             episode_id,
-            deadline_s=_LIVE_VERIFY_BUDGET_S,
-            reason="verify_timeout",
+            deadline_s=_LIVE_TURN_DEADLINE_S,
+            reason="turn_timeout",
         )
         return self._episode_gen
 
     def begin_fallback_episode(self, episode_id: int | None) -> int:
-        """Hold back ``insufficient_audio`` for fallback STT and arm the turn watchdog."""
+        """Hold back ``insufficient_audio`` for fallback STT under the SAME turn deadline.
+
+        The fallback transcribes buffered PCM inside the turn's existing budget
+        (set at :meth:`begin_verifying_episode`): it never extends it, and the
+        turn watchdog stays armed for whatever remains. So the visible outcome
+        fires exactly when the fallback STT can no longer yield — never while
+        its ``_LIVE_INSUFFICIENT_AUDIO_TIMEOUT_S`` budget still has time left.
+        """
         if not (self._client_state == "verifying" and self._active_episode_id == episode_id):
             self._episode_gen += 1
             self._active_episode_id = episode_id
             self._client_state = "verifying"
+            self._turn_deadline_at = time.monotonic() + _LIVE_TURN_DEADLINE_S
         self._suppressed_listening = False
         self._suppressed_listening_episode_id = None
+        remaining = self.turn_budget_remaining(self._episode_gen)
+        if remaining is None:
+            remaining = _LIVE_TURN_DEADLINE_S
         self.arm_verifying_watchdog(
             self._episode_gen,
             episode_id,
-            deadline_s=_LIVE_TURN_WATCHDOG_S,
+            deadline_s=max(remaining, 0.001),
             reason="turn_timeout",
         )
         return self._episode_gen
+
+    def turn_budget_remaining(self, episode_gen: int | None = None) -> float | None:
+        """Seconds left in the open turn's deadline (None when no turn is open)."""
+        if episode_gen is not None and episode_gen != self._episode_gen:
+            return None
+        if self._turn_deadline_at is None:
+            return None
+        return max(0.0, self._turn_deadline_at - time.monotonic())
+
+    def note_turn_over(self, episode_gen: int | None, episode_id: int | None) -> None:
+        """Record that a visible outcome ended this turn; late transcripts drop.
+
+        The client was returned to listening / shown a retry cue, so the turn
+        is over: a fallback STT finishing at the deadline or a hub transcript
+        arriving afterwards must not be admitted as a ghost turn.
+        """
+        if episode_gen is None:
+            return
+        self._closed_turns[episode_gen] = episode_id
+        while len(self._closed_turns) > _LIVE_CLOSED_TURNS_MAX:
+            self._closed_turns.pop(next(iter(self._closed_turns)))
+
+    def turn_is_over(self, episode_gen: int | None, episode_id: int | None) -> bool:
+        """True when a visible outcome already ended the turn a transcript belongs to.
+
+        A transcript captured for a verifying generation (``episode_gen``) is
+        closed when that generation ended. A transcript that arrived with no
+        live verifying generation is matched by its ``episode_id`` against the
+        ended turns — unless a fresh, still-open episode is in flight for it
+        (hysteresis reuses an episode id across turns, and a live episode's own
+        transcript is never a ghost).
+        """
+        if not self._closed_turns:
+            return False
+        if episode_gen is not None:
+            return episode_gen in self._closed_turns
+        if episode_id is None:
+            return False
+        live_episode = (
+            self._client_state in {"speech_detected", "verifying"}
+            and self._episode_gen not in self._closed_turns
+            and (self._active_episode_id is None or self._active_episode_id == episode_id)
+        )
+        if live_episode:
+            return False
+        return episode_id in self._closed_turns.values()
 
     def episode_gen_for_transcript(self, episode_id: int | None) -> int | None:
         """Return the active verifying generation if ``episode_id`` matches it."""
@@ -1917,23 +2010,27 @@ class _LiveStream:
         return None
 
     def resolve_episode_if_current(self, episode_gen: int | None) -> None:
-        """Mark ``episode_gen`` resolved and disarm its watchdog unless superseded.
+        """Mark ``episode_gen`` resolved, turn over, and disarm its watchdog.
 
         Sets ``_client_state`` to ``"resolved"`` (not ``"listening"``) so we
         distinguish terminal cues like ``insufficient_audio`` /
         ``transcript.admitted`` from an actually emitted ``status: listening``,
-        preserving ``_suppressed_listening`` replay semantics.
+        preserving ``_suppressed_listening`` replay semantics. The generation is
+        also recorded as an ended turn: a transcript that still lands for it is
+        dropped, never admitted twice or after a refusal.
         """
         if episode_gen is None or self._episode_gen != episode_gen:
             return
         self.disarm_verifying_watchdog(only_gen=episode_gen)
+        self._turn_deadline_at = None
+        self.note_turn_over(episode_gen, self._active_episode_id)
         self._client_state = "resolved"
 
     def note_suppressed_listening(self, episode_id: int | None) -> None:
         """Record a Hub ``listening`` transition suppressed while fallbacks are in flight.
 
         Skip scheduling a replay if the client is already in ``listening`` (for
-        example, because the verifying watchdog already emitted ``listening``) or
+        example, because the turn watchdog already emitted ``listening``) or
         currently ``reconnecting``.
         """
         if self._client_state in {"listening", "reconnecting"}:
@@ -1942,8 +2039,13 @@ class _LiveStream:
         self._suppressed_listening_episode_id = episode_id
 
     def note_listening_emitted(self) -> None:
-        """Reset client state when ``status: listening`` is emitted directly to desktop."""
+        """Reset client state when Hub ``status: listening`` is emitted to desktop.
+
+        Not a timeout outcome: the hub's idle cue can arrive while a transcript
+        it already sent is still being admitted, so the open turn stays open.
+        """
         self._client_state = "listening"
+        self._turn_deadline_at = None
         self._suppressed_listening = False
         self._suppressed_listening_episode_id = None
         self.disarm_verifying_watchdog()
@@ -1960,6 +2062,7 @@ class _LiveStream:
             self._episode_gen += 1
             self._active_episode_id = None
             self._client_state = "reconnecting"
+            self._turn_deadline_at = None
             self._suppressed_listening = False
             self._suppressed_listening_episode_id = None
             self.disarm_verifying_watchdog()
@@ -1975,6 +2078,7 @@ class _LiveStream:
         self._episode_gen += 1
         self._active_episode_id = None
         self._client_state = "listening"
+        self._turn_deadline_at = None
         self._suppressed_listening = False
         self._suppressed_listening_episode_id = None
         self.disarm_verifying_watchdog()
@@ -1987,17 +2091,18 @@ class _LiveStream:
         deadline_s: float | None = None,
         reason: str = "turn_timeout",
     ) -> None:
-        """Arm (or re-arm) the per-episode watchdog for a held stage.
+        """Arm (or re-arm) the per-episode turn watchdog for what is left of the deadline.
 
-        ``deadline_s`` is the stage's own budget (the verification budget for
-        ``verifying``, the turn watchdog for a held fallback); ``reason`` rides
-        the visible outcome frame so the pill can tell a timeout from an idle
-        return to ``listening`` (design §4.8: every stage has a deadline).
+        ``deadline_s`` is the remaining turn budget (the whole turn when it
+        starts at ``verifying``, whatever is left of it when a fallback takes
+        over); ``reason`` rides the visible outcome frame so the pill can tell
+        a timeout from an idle return to ``listening`` (design §4.8: every
+        stage has a deadline, and a visible outcome means the turn is over).
         """
         self.disarm_verifying_watchdog()
         if self.closed:
             return
-        timeout_s = _LIVE_TURN_WATCHDOG_S if deadline_s is None else deadline_s
+        timeout_s = _LIVE_TURN_DEADLINE_S if deadline_s is None else deadline_s
         if timeout_s <= 0:
             return
         self._verifying_watchdog_gen = episode_gen
@@ -2023,43 +2128,72 @@ class _LiveStream:
     ) -> None:
         try:
             await asyncio.sleep(timeout_s)
-            # The visible outcome: the client returns to ``listening`` carrying
-            # ``reason`` (additive; older clients ignore it) so the pill can
-            # show retry / "didn't catch that" instead of a spinner.
-            frame: dict[str, Any] = {
-                "type": "status",
-                "state": "listening",
-                "reason": reason,
-            }
-            if episode_id is not None:
-                frame["episode_id"] = episode_id
-            # Re-verify invariants under ``_send_lock`` so a concurrent
-            # ``speech_detected`` / ``verifying`` frame can never be overtaken by
-            # a stale recovery ``listening`` frame on the wire.
-            async with self._send_lock:
-                if (
-                    self.closed
-                    or self._verifying_watchdog_gen != episode_gen
-                    or self._episode_gen != episode_gen
-                    or self._client_state != "verifying"
-                ):
-                    return
-                self._verifying_watchdog_task = None
-                self._verifying_watchdog_gen = 0
-                self._client_state = "listening"
-                self._suppressed_listening = False
-                self._suppressed_listening_episode_id = None
-                logger.warning(
-                    "voice live: turn watchdog fired after %.2fs (episode_id=%s, reason=%s); "
-                    "returning client to listening with a visible outcome",
-                    timeout_s,
-                    episode_id,
-                    reason,
-                )
-                with contextlib.suppress(Exception):
-                    await self.websocket.send_text(json.dumps(frame))
+            if self._verifying_watchdog_gen != episode_gen:
+                return
+            await self.emit_turn_timeout(
+                episode_gen, episode_id, reason=reason, timeout_s=timeout_s
+            )
         except asyncio.CancelledError:
             raise
+
+    async def emit_turn_timeout(
+        self,
+        episode_gen: int,
+        episode_id: int | None,
+        *,
+        reason: str = "turn_timeout",
+        timeout_s: float | None = None,
+    ) -> bool:
+        """Emit the turn's visible timeout outcome once; ends the turn.
+
+        Design §4.8: every stage has a deadline, and a visible outcome must mean
+        the turn is over. Fired by the turn watchdog at ``_LIVE_TURN_DEADLINE_S``
+        (or by the fallback STT stage when its own budget is spent): the client
+        returns to ``listening`` with ``reason`` (additive; older clients ignore
+        it) so the pill shows retry / "didn't catch that" instead of a spinner.
+        The generation is closed — a transcript that still lands is dropped,
+        never admitted as a ghost turn — and the fallback STT still running on
+        the expired budget is cancelled. Returns True when this call emitted it.
+        """
+        frame: dict[str, Any] = {
+            "type": "status",
+            "state": "listening",
+            "reason": reason,
+        }
+        if episode_id is not None:
+            frame["episode_id"] = episode_id
+        # Re-verify invariants under ``_send_lock`` so a concurrent
+        # ``speech_detected`` / ``verifying`` frame can never be overtaken by
+        # a stale recovery ``listening`` frame on the wire.
+        async with self._send_lock:
+            if (
+                self.closed
+                or self._episode_gen != episode_gen
+                or self._client_state != "verifying"
+                or episode_gen in self._closed_turns
+            ):
+                return False
+            self._verifying_watchdog_task = None
+            self._verifying_watchdog_gen = 0
+            self._client_state = "listening"
+            self._turn_deadline_at = None
+            self._suppressed_listening = False
+            self._suppressed_listening_episode_id = None
+            # The turn is over: close its generation (a transcript that
+            # still lands is dropped, never admitted) and cancel the
+            # fallback STT still running inside the expired budget.
+            self.note_turn_over(episode_gen, episode_id)
+            self.cancel_fallback_tasks(episode_gen=episode_gen)
+            logger.warning(
+                "voice live: turn watchdog fired after %.2fs (episode_id=%s, reason=%s); "
+                "returning client to listening with a visible outcome",
+                timeout_s if timeout_s is not None else _LIVE_TURN_DEADLINE_S,
+                episode_id,
+                reason,
+            )
+            with contextlib.suppress(Exception):
+                await self.websocket.send_text(json.dumps(frame))
+            return True
 
     async def maybe_flush_suppressed_listening(self) -> None:
         """Deliver a suppressed ``status: listening`` once fallbacks and admissions drain.
@@ -2087,6 +2221,7 @@ class _LiveStream:
             self._suppressed_listening = False
             self._suppressed_listening_episode_id = None
             self._client_state = "listening"
+            self._turn_deadline_at = None
             self.disarm_verifying_watchdog()
             frame: dict[str, Any] = {"type": "status", "state": "listening"}
             if episode_id is not None:
@@ -2108,6 +2243,12 @@ class _LiveStream:
         """
         if self.closed:
             return False
+        if episode_gen is not None and episode_gen == self._episode_gen:
+            # The transcript is in hand inside the turn deadline: the turn now
+            # ends through admission (or its refusal), never through the turn
+            # watchdog, which must not fire while an admission is in flight.
+            self.disarm_verifying_watchdog(only_gen=episode_gen)
+            self._turn_deadline_at = None
         try:
             self._admit_queue.put_nowait((websocket, event, episode_gen))
         except asyncio.QueueFull:
@@ -2132,6 +2273,16 @@ class _LiveStream:
     ) -> bool:
         """Enqueue synchronously on the happy path; emit 429 refusal if queue is saturated."""
         if self.closed:
+            return False
+        if self.turn_is_over(episode_gen, getattr(event, "episode_id", None)):
+            # The visible outcome already ended this turn (the client was
+            # returned to listening / shown the retry cue): this transcript is
+            # a late arrival and must never dispatch a ghost turn.
+            logger.info(
+                "voice live: dropping late transcript seq=%s episode_id=%s (turn already over)",
+                getattr(event, "segment_seq", None),
+                getattr(event, "episode_id", None),
+            )
             return False
         if self.enqueue_admission(websocket, event, episode_gen=episode_gen):
             return True
@@ -2460,23 +2611,38 @@ async def _run_insufficient_audio_fallback(
     Enforces V3 (slot/capture authority), V13 (pending approval card fence), and
     pinned provider (``only=``), then enqueues the transcript onto the stream's
     ordered admission queue so fallback slots free immediately after STT.
-    On empty text, refusal, or any error, quietly emits ``status: insufficient_audio``
-    with zero error frames and zero stream closure, and flushes any suppressed
-    ``status: listening`` once no fallbacks or admissions remain.
+    The STT stage spends only what is LEFT of the turn deadline
+    (``_LIVE_TURN_DEADLINE_S`` from ``verifying``, bounded by
+    ``_LIVE_INSUFFICIENT_AUDIO_TIMEOUT_S``) so the turn watchdog's visible
+    outcome never fires while this STT can still yield; when the budget runs
+    out the watchdog owns the outcome and this task simply ends — its late
+    transcript would be dropped, never admitted after the client went back to
+    listening. On empty text, refusal, or any error, quietly emits
+    ``status: insufficient_audio`` with zero error frames and zero stream
+    closure, and flushes any suppressed ``status: listening`` once no fallbacks
+    or admissions remain.
     """
     from local_operator.stt.radient_live import LiveTranscript
 
     cancelled = False
+    timed_out = False
 
     async def _emit_insufficient() -> None:
-        if not stream.closed:
-            stream.resolve_episode_if_current(episode_gen)
-            await stream.send(
-                {"type": "status", "state": "insufficient_audio", "episode_id": episode_id}
-            )
+        if stream.closed or stream.turn_is_over(episode_gen, episode_id):
+            # The turn watchdog already ended this turn with its visible
+            # outcome: a second cue would clobber it and an admission now
+            # would be a ghost turn.
+            return
+        stream.resolve_episode_if_current(episode_gen)
+        await stream.send(
+            {"type": "status", "state": "insufficient_audio", "episode_id": episode_id}
+        )
+
+    def _turn_closed() -> bool:
+        return stream.turn_is_over(episode_gen, episode_id)
 
     try:
-        if stream.closed:
+        if stream.closed or _turn_closed():
             return
         root = Path(config_manager.config_dir)
         request = _socket_request(websocket)
@@ -2487,6 +2653,15 @@ async def _run_insufficient_audio_fallback(
             await _emit_insufficient()
             return
 
+        budget = stream.turn_budget_remaining(episode_gen)
+        if budget is None:
+            budget = _LIVE_INSUFFICIENT_AUDIO_TIMEOUT_S
+        budget = min(_LIVE_INSUFFICIENT_AUDIO_TIMEOUT_S, budget)
+        if budget <= 0 or _turn_closed():
+            # The turn deadline is spent: the watchdog emits the visible
+            # outcome; no STT spend is started for a turn already over.
+            return
+
         wav_bytes = _pcm16_to_wav_bytes(pcm_snapshot)
         env_config: EnvConfig = websocket.app.state.env_config
         store = await _resolve_live_auth_store(websocket, config_manager)
@@ -2494,21 +2669,46 @@ async def _run_insufficient_audio_fallback(
             file=io.BytesIO(wav_bytes),
             filename="live-short-utterance.wav",
         )
-        spoken, _path, _iso = await asyncio.wait_for(
-            _transcribe(
-                upload,
-                session_id=stream.session_id,
-                request_id=str(uuid.uuid4()),
-                config_manager=config_manager,
-                env_config=env_config,
-                store=store,
-                voice_lock=VoiceLockConfig(mode="off"),
-                only=_live_fallback_stt_only(capture),
-                review_draft=False,
-            ),
-            timeout=_LIVE_INSUFFICIENT_AUDIO_TIMEOUT_S,
-        )
+        try:
+            spoken, _path, _iso = await asyncio.wait_for(
+                _transcribe(
+                    upload,
+                    session_id=stream.session_id,
+                    request_id=str(uuid.uuid4()),
+                    config_manager=config_manager,
+                    env_config=env_config,
+                    store=store,
+                    voice_lock=VoiceLockConfig(mode="off"),
+                    only=_live_fallback_stt_only(capture),
+                    review_draft=False,
+                ),
+                timeout=budget,
+            )
+        except asyncio.TimeoutError:
+            # The STT stage's budget is spent: the turn's visible timeout
+            # outcome ends it (same single owner as the turn watchdog, first
+            # caller wins), so nothing is admitted and no second cue is sent.
+            timed_out = True
+            logger.info(
+                "voice live: insufficient_audio fallback outlived the %.2fs turn budget "
+                "(episode_id=%s)",
+                budget,
+                episode_id,
+            )
+            await stream.emit_turn_timeout(
+                episode_gen if episode_gen is not None else stream._episode_gen,
+                episode_id,
+                reason="turn_timeout",
+                timeout_s=budget,
+            )
+            return
         if stream.closed:
+            return
+        if _turn_closed():
+            logger.info(
+                "voice live: dropping fallback transcript for episode_id=%s (turn already over)",
+                episode_id,
+            )
             return
         if _live_slot(root) != capture.slot or not capture.current(root):
             await _emit_insufficient()
@@ -2571,8 +2771,8 @@ async def _run_insufficient_audio_fallback(
         # task's done_callback runs only after this coroutine returns).
         current = asyncio.current_task()
         if current is not None:
-            stream._fallback_tasks.discard(current)
-        if not cancelled and not stream.closed:
+            stream._forget_fallback_task(current)
+        if not cancelled and not timed_out and not stream.closed:
             await stream.maybe_flush_suppressed_listening()
 
 
@@ -2660,6 +2860,17 @@ async def _on_live_event(
             )
         elif event.state == "insufficient_audio":
             stream.live_state = event.state
+            if stream.turn_is_over(
+                stream.episode_gen_for_status(event.episode_id), event.episode_id
+            ):
+                # Late hub cue for a turn the watchdog already ended with its
+                # visible outcome: the client is back in listening, so reopening
+                # the episode would send a ghost turn after it.
+                logger.info(
+                    "voice live: dropping late insufficient_audio for episode_id=%s (turn over)",
+                    event.episode_id,
+                )
+                return
             capture = stream.capture
             eligible = (
                 capture is not None
@@ -2692,7 +2903,7 @@ async def _on_live_event(
                         ),
                         name=f"voice-live-short-fallback-{event.episode_id}",
                     )
-                    stream.register_fallback_task(task)
+                    stream.register_fallback_task(task, episode_gen=ep_gen)
                 else:
                     if pcm_snapshot:
                         pcm_snapshot[:] = bytes(len(pcm_snapshot))
@@ -2729,6 +2940,16 @@ async def _on_live_event(
         # Enqueue asynchronously so slow messages_route admission never blocks
         # client.events() from processing the next phrase in parallel.
         ep_gen = stream.episode_gen_for_transcript(event.episode_id)
+        if stream.turn_is_over(ep_gen, event.episode_id):
+            # A visible outcome already ended this episode's turn: the client
+            # was returned to listening, so a late transcript is dropped rather
+            # than admitted as a ghost turn (and a retry's steer onto nothing).
+            logger.info(
+                "voice live: dropping late transcript seq=%s episode_id=%s (turn already over)",
+                event.segment_seq,
+                event.episode_id,
+            )
+            return
         await stream.enqueue_or_refuse_admission(websocket, event, episode_gen=ep_gen)
     elif isinstance(event, rl.LiveReconnecting):
         # Disarm any pre-disconnect verifying watchdog and clear suppressed
@@ -2858,6 +3079,16 @@ async def _admit_live(
     ordered admission queue indefinitely.
     """
     if stream.closed:
+        return
+    if stream.turn_is_over(episode_gen, getattr(event, "episode_id", None)):
+        # The turn's visible outcome already went out (client returned to
+        # listening / retry cue): this transcript belongs to an ended turn and
+        # must never dispatch.
+        logger.info(
+            "voice live: dropping late admission seq=%s episode_id=%s (turn already over)",
+            event.segment_seq,
+            event.episode_id,
+        )
         return
     request = _socket_request(websocket)
     admission_outcome: dict[str, Any] = {}
