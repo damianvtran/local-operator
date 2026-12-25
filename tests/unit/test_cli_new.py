@@ -1103,8 +1103,12 @@ async def test_mcp_login_closes_caller_task_stack_and_returns_zero(
 
     class LoginManager(McpManager):
         async def connect_configured_server(
-            self, name: str, *, timeout_ms: float | None = None
-        ) -> Any:
+            self,
+            name: str,
+            *,
+            timeout_ms: float | None = None,
+            interactive: bool = True,
+        ) -> ServerConnection:
             stack = contextlib.AsyncExitStack()
             read_tx, read_rx = anyio.create_memory_object_stream[object](8)
             write_tx, write_rx = anyio.create_memory_object_stream[object](8)
@@ -1123,9 +1127,10 @@ async def test_mcp_login_closes_caller_task_stack_and_returns_zero(
                 config=config,  # type: ignore[arg-type]
                 session=session,
                 stack=stack,
+                tools=[object(), object()],  # type: ignore[list-item]
             )
             self._connections[name] = conn
-            return types.SimpleNamespace(tools=[object(), object()])
+            return conn
 
     monkeypatch.setattr("local_operator.mcp.manager.McpManager", LoginManager)
     task = asyncio.current_task()

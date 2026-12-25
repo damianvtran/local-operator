@@ -12,7 +12,7 @@ import asyncio
 import contextlib
 import json
 from collections import deque
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from contextlib import AsyncExitStack
 from pathlib import Path
 from types import SimpleNamespace
@@ -2183,7 +2183,7 @@ class TestCallerTaskTeardown:
         import anyio
 
         @contextlib.asynccontextmanager
-        async def transport_cm() -> Any:
+        async def transport_cm() -> AsyncIterator[None]:
             with anyio.CancelScope() as scope:
                 try:
                     yield None
@@ -2210,10 +2210,18 @@ class TestCallerTaskTeardown:
         manager = McpManager(str(project))
         close_order: list[str] = []
         # Insertion order is a then b, so LIFO teardown must close b then a.
+        # Pass stack_task explicitly on one pair so production's recorded-owner
+        # branch (conn.stack_task is current_task) is exercised, not only the
+        # unrecorded-stack fallback.
+        current = asyncio.current_task()
+        assert current is not None
         for label in ("a", "b"):
             stack = await self._enter_caller_stack(label, close_order)
             manager._connections[label] = ServerConnection(
-                name=label, config=cast(Any, None), stack=stack
+                name=label,
+                config=cast(Any, None),
+                stack=stack,
+                stack_task=current,
             )
 
         task = asyncio.current_task()
@@ -2239,13 +2247,18 @@ class TestCallerTaskTeardown:
         close_order: list[str] = []
         # "wedged" is inserted last so LIFO closes it FIRST; "healthy" proves
         # teardown continued past the timed-out close.
+        current = asyncio.current_task()
+        assert current is not None
         for label, is_wedged in (("healthy", False), ("wedged", True)):
             stack = await self._enter_caller_stack(label, close_order, wedge=is_wedged)
             manager._connections[label] = ServerConnection(
-                name=label, config=cast(Any, None), stack=stack
+                name=label,
+                config=cast(Any, None),
+                stack=stack,
+                stack_task=current,
             )
 
-        manager._tools_by_server["healthy"] = [_tool("search")]
+        manager._tools_by_server["healthy"] = cast(Any, [_tool("search")])
         watcher = asyncio.get_running_loop().create_task(asyncio.sleep(3600))
         manager._watchers.add(watcher)
         events: list[str] = []
