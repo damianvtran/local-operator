@@ -9,7 +9,13 @@ from __future__ import annotations
 
 from typing import Any
 
-from local_operator.harness.types import AudioContent, Message, ModelSpec, TextContent
+from local_operator.harness.types import (
+    AudioContent,
+    ImageContent,
+    Message,
+    ModelSpec,
+    TextContent,
+)
 from local_operator.session import session as session_mod
 from tests.unit.session.test_wire_budget import ScriptedOk, make_session
 
@@ -109,3 +115,59 @@ def test_audio_pass_default_candidate_scan_still_runs_when_kwarg_is_omitted() ->
     assert len(out) == 1
     assert not any(isinstance(block, AudioContent) for block in out[0].content)
     assert any(isinstance(block, TextContent) for block in out[0].content)
+
+
+def _read_message_with_broken_image() -> Message:
+    return Message(
+        id="read-broken-image",
+        role="tool",
+        tool_call_id="tc-read-broken-image",
+        tool_name="read",
+        content=[ImageContent(data="", mime_type="image/png"), TextContent(text="file contents")],
+        provider_payload={"details": {"path": "/work/report.txt"}},
+    )
+
+
+def test_read_candidate_appears_only_after_unresolvable_image_repair(tmp_path, monkeypatch) -> None:
+    """The read census must run after the image repair that can make one eligible."""
+    session = make_session(tmp_path, ScriptedOk())
+    audio_calls: list[dict[str, Any]] = []
+    read_calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        session_mod,
+        "_without_uncarryable_audio",
+        lambda messages, model, **kwargs: audio_calls.append(kwargs) or messages,
+    )
+    monkeypatch.setattr(
+        session,
+        "_elide_duplicate_read_texts",
+        lambda messages, **kwargs: read_calls.append(kwargs) or messages,
+    )
+
+    session._render_history([Message.user("go"), _read_message_with_broken_image()])
+
+    assert audio_calls == []
+    assert len(read_calls) == 1
+    assert read_calls[0]["has_candidate"] is True
+
+
+def test_audio_and_read_candidates_together_run_both_passes(tmp_path, monkeypatch) -> None:
+    session = make_session(tmp_path, ScriptedOk())
+    audio_calls: list[dict[str, Any]] = []
+    read_calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        session_mod,
+        "_without_uncarryable_audio",
+        lambda messages, model, **kwargs: audio_calls.append(kwargs) or messages,
+    )
+    monkeypatch.setattr(
+        session,
+        "_elide_duplicate_read_texts",
+        lambda messages, **kwargs: read_calls.append(kwargs) or messages,
+    )
+
+    session._render_history([Message.user("go"), _audio_message(), _read_message()])
+
+    assert audio_calls == [{"has_candidate": True}]
+    assert len(read_calls) == 1
+    assert read_calls[0]["has_candidate"] is True and read_calls[0]["read_only"] is False
