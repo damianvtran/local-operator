@@ -1,0 +1,19 @@
+{
+  "providers.openrouter.login.manual_instructions": "Phê duyệt trong trình duyệt, rồi dán mã hoặc URL chuyển hướng đầy đủ bên dưới. Mã có hiệu lực trong 10 phút; prompt này chờ 9,5 phút. Nhấn Ctrl+C để hủy.",
+  "providers.openrouter.oauth.exchange_invalid_code": "Mã đăng nhập OpenRouter không hợp lệ, đã được dùng hoặc đã hết hạn (mã có hiệu lực trong 10 phút). Chạy lại quy trình đăng nhập để lấy mã mới.",
+  "providers.openrouter.oauth.exchange_failed": "Đăng nhập OpenRouter thất bại (HTTP {status}). Chạy lại quy trình đăng nhập để lấy mã mới.",
+  "providers.openrouter.oauth.exchange_unreachable": "Không thể hoàn tất đăng nhập với OpenRouter. Kiểm tra kết nối mạng và chạy lại quy trình đăng nhập.",
+  "providers.openrouter.oauth.manual_prompt_required": "Đăng nhập OpenRouter cần có prompt để dán mã ủy quyền. Chạy quy trình đăng nhập trong terminal tương tác hoặc dùng lop login openrouter-key để dán khóa API.",
+  "providers.openrouter.usage.credits_balance": "Số dư tín dụng",
+  "providers.openrouter.usage.key_limit": "Giới hạn khóa",
+  "providers.openrouter.usage.key_spend": "Chi tiêu của khóa",
+  "providers.openrouter.usage.available": "{amount} khả dụng",
+  "providers.openrouter.usage.grant_remaining": "{amount} tín dụng khuyến mãi còn lại (có thể hết hạn)",
+  "providers.openrouter.usage.spend_periods": "{daily} hôm nay · {weekly} tuần này · {monthly} tháng này",
+  "providers.openrouter.usage.workspace_budget": "Ngân sách không gian làm việc",
+  "providers.openrouter.usage.member_budget": "Ngân sách thành viên",
+  "providers.openrouter.usage.guardrail_budget": "Ngân sách bảo vệ khóa",
+  "providers.openrouter.usage.budget_fallback": "Ngân sách",
+  "providers.openrouter.usage.free_tier_note": "gói miễn phí — không giới hạn chi tiêu tín dụng (bị giới hạn tốc độ)",
+  "providers.openrouter.usage.credits_unavailable": "Số dư tín dụng tài khoản không khả dụng cho khóa này; chi tiêu và ngân sách của khóa hiển thị là số liệu hiện tại."
+}

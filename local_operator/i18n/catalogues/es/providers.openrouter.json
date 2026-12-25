@@ -1,0 +1,19 @@
+{
+  "providers.openrouter.login.manual_instructions": "Aprueba en tu navegador y pega a continuación el código o la URL de redirección completa. Los códigos son válidos durante 10 minutos; este prompt espera 9,5 minutos. Pulsa Ctrl+C para cancelar.",
+  "providers.openrouter.oauth.exchange_invalid_code": "El código de inicio de sesión de OpenRouter es inválido, ya se usó o caducó (los códigos son válidos durante 10 minutos). Vuelve a ejecutar el inicio de sesión para obtener un código nuevo.",
+  "providers.openrouter.oauth.exchange_failed": "El inicio de sesión en OpenRouter falló (HTTP {status}). Vuelve a ejecutarlo para obtener un código nuevo.",
+  "providers.openrouter.oauth.exchange_unreachable": "No se pudo completar el inicio de sesión con OpenRouter. Comprueba tu conexión de red y vuelve a ejecutarlo.",
+  "providers.openrouter.oauth.manual_prompt_required": "El inicio de sesión en OpenRouter necesita un prompt para pegar el código de autorización. Ejecuta el inicio de sesión en una terminal interactiva o usa lop login openrouter-key para pegar una clave de API.",
+  "providers.openrouter.usage.credits_balance": "Saldo de créditos",
+  "providers.openrouter.usage.key_limit": "Límite de la clave",
+  "providers.openrouter.usage.key_spend": "Gasto de la clave",
+  "providers.openrouter.usage.available": "{amount} disponibles",
+  "providers.openrouter.usage.grant_remaining": "{amount} de crédito promocional restante (puede caducar)",
+  "providers.openrouter.usage.spend_periods": "{daily} hoy · {weekly} esta semana · {monthly} este mes",
+  "providers.openrouter.usage.workspace_budget": "Presupuesto del espacio de trabajo",
+  "providers.openrouter.usage.member_budget": "Presupuesto del miembro",
+  "providers.openrouter.usage.guardrail_budget": "Presupuesto de protección de la clave",
+  "providers.openrouter.usage.budget_fallback": "Presupuesto",
+  "providers.openrouter.usage.free_tier_note": "nivel gratuito — sin límite de gasto en créditos (con límite de peticiones)",
+  "providers.openrouter.usage.credits_unavailable": "El saldo de créditos de la cuenta no está disponible para esta clave; el gasto de la clave y el presupuesto mostrados están actualizados."
+}

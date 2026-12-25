@@ -1,0 +1,19 @@
+{
+  "providers.openrouter.login.manual_instructions": "براؤزر میں منظوری دیں، پھر کوڈ یا مکمل ری ڈائریکٹ URL نیچے پیسٹ کریں۔ کوڈ 10 منٹ کے لیے درست رہتے ہیں؛ یہ پرامپٹ 9.5 منٹ تک انتظار کرتا ہے۔ منسوخ کرنے کے لیے Ctrl+C دبائیں۔",
+  "providers.openrouter.oauth.exchange_invalid_code": "OpenRouter سائن اِن کوڈ غیر درست ہے، پہلے استعمال ہو چکا ہے یا اس کی میعاد ختم ہو گئی ہے (کوڈ 10 منٹ کے لیے درست رہتے ہیں)۔ نیا کوڈ حاصل کرنے کے لیے لاگ اِن کو دوبارہ چلائیں۔",
+  "providers.openrouter.oauth.exchange_failed": "OpenRouter سائن اِن ناکام ہوا (HTTP {status})۔ نیا کوڈ حاصل کرنے کے لیے لاگ اِن کو دوبارہ چلائیں۔",
+  "providers.openrouter.oauth.exchange_unreachable": "OpenRouter کے ساتھ سائن اِن مکمل نہیں ہو سکا۔ اپنا نیٹ ورک کنکشن چیک کریں اور لاگ اِن کو دوبارہ چلائیں۔",
+  "providers.openrouter.oauth.manual_prompt_required": "OpenRouter سائن اِن کے لیے آتھورائزیشن کوڈ پیسٹ کرنے کا پرامپٹ درکار ہے۔ لاگ اِن کو انٹرایکٹو ٹرمینل میں چلائیں یا API کلید پیسٹ کرنے کے لیے lop login openrouter-key استعمال کریں۔",
+  "providers.openrouter.usage.credits_balance": "کریڈٹ بیلنس",
+  "providers.openrouter.usage.key_limit": "کلید کی حد",
+  "providers.openrouter.usage.key_spend": "کلید کا خرچ",
+  "providers.openrouter.usage.available": "{amount} دستیاب",
+  "providers.openrouter.usage.grant_remaining": "باقی پروموشنل کریڈٹ: {amount} (میعاد ختم ہو سکتی ہے)",
+  "providers.openrouter.usage.spend_periods": "{daily} آج · {weekly} اس ہفتے · {monthly} اس مہینے",
+  "providers.openrouter.usage.workspace_budget": "ورک اسپیس بجٹ",
+  "providers.openrouter.usage.member_budget": "رکن کا بجٹ",
+  "providers.openrouter.usage.guardrail_budget": "کلید کا حفاظتی بجٹ",
+  "providers.openrouter.usage.budget_fallback": "بجٹ",
+  "providers.openrouter.usage.free_tier_note": "مفت درجہ — کریڈٹ خرچ کی حد نہیں (ریٹ لِمٹ لاگو)",
+  "providers.openrouter.usage.credits_unavailable": "اس کلید کے لیے اکاؤنٹ کا کریڈٹ بیلنس دستیاب نہیں؛ دکھائے گئے کلید خرچ اور بجٹ موجودہ ہیں۔"
+}

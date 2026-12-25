@@ -1,0 +1,19 @@
+{
+  "providers.openrouter.login.manual_instructions": "Подтвердите вход в браузере, затем вставьте ниже код или полный URL перенаправления. Коды действуют 10 минут; это приглашение ожидает ввода 9,5 минуты. Нажмите Ctrl+C для отмены.",
+  "providers.openrouter.oauth.exchange_invalid_code": "Код входа в OpenRouter недействителен, уже использован или его срок действия истёк (коды действуют 10 минут). Повторите вход, чтобы получить новый код.",
+  "providers.openrouter.oauth.exchange_failed": "Не удалось выполнить вход в OpenRouter (HTTP {status}). Повторите вход, чтобы получить новый код.",
+  "providers.openrouter.oauth.exchange_unreachable": "Не удалось завершить вход в OpenRouter. Проверьте сетевое подключение и повторите вход.",
+  "providers.openrouter.oauth.manual_prompt_required": "При входе в OpenRouter нужно приглашение для вставки кода авторизации. Выполните вход в интерактивном терминале или используйте lop login openrouter-key, чтобы вставить ключ API.",
+  "providers.openrouter.usage.credits_balance": "Баланс кредитов",
+  "providers.openrouter.usage.key_limit": "Лимит ключа",
+  "providers.openrouter.usage.key_spend": "Расход ключа",
+  "providers.openrouter.usage.available": "{amount} доступно",
+  "providers.openrouter.usage.grant_remaining": "Остаток промо-кредитов: {amount} (могут истечь)",
+  "providers.openrouter.usage.spend_periods": "{daily} сегодня · {weekly} на этой неделе · {monthly} в этом месяце",
+  "providers.openrouter.usage.workspace_budget": "Бюджет рабочего пространства",
+  "providers.openrouter.usage.member_budget": "Бюджет участника",
+  "providers.openrouter.usage.guardrail_budget": "Бюджет защиты ключа",
+  "providers.openrouter.usage.budget_fallback": "Бюджет",
+  "providers.openrouter.usage.free_tier_note": "бесплатный тариф — без лимита расходов кредитов (ограничение частоты запросов)",
+  "providers.openrouter.usage.credits_unavailable": "Баланс кредитов аккаунта для этого ключа недоступен; показанные расход ключа и бюджет актуальны."
+}

@@ -1,0 +1,19 @@
+{
+  "providers.openrouter.login.manual_instructions": "请在浏览器中批准授权，然后在下方粘贴授权码或完整的重定向URL。授权码10分钟内有效；输入等待时间为9.5分钟。如需取消，请按Ctrl+C。",
+  "providers.openrouter.oauth.exchange_invalid_code": "OpenRouter授权码无效、已使用或已过期（授权码有效期10分钟）。请重新运行登录流程以获取新授权码。",
+  "providers.openrouter.oauth.exchange_failed": "OpenRouter登录失败（HTTP {status}）。请重新运行登录流程以获取新授权码。",
+  "providers.openrouter.oauth.exchange_unreachable": "无法完成OpenRouter登录。请检查网络连接并重新运行登录流程。",
+  "providers.openrouter.oauth.manual_prompt_required": "OpenRouter登录需要用于粘贴授权码的输入提示。请在交互式终端中运行登录流程，或使用lop login openrouter-key粘贴API密钥。",
+  "providers.openrouter.usage.credits_balance": "点数余额",
+  "providers.openrouter.usage.key_limit": "密钥限额",
+  "providers.openrouter.usage.key_spend": "密钥支出",
+  "providers.openrouter.usage.available": "{amount}可用",
+  "providers.openrouter.usage.grant_remaining": "赠送点数剩余：{amount}（可能过期）",
+  "providers.openrouter.usage.spend_periods": "{daily}今天 · {weekly}本周 · {monthly}本月",
+  "providers.openrouter.usage.workspace_budget": "工作区预算",
+  "providers.openrouter.usage.member_budget": "成员预算",
+  "providers.openrouter.usage.guardrail_budget": "密钥防护预算",
+  "providers.openrouter.usage.budget_fallback": "预算",
+  "providers.openrouter.usage.free_tier_note": "免费层级 — 无点数消费上限（有速率限制）",
+  "providers.openrouter.usage.credits_unavailable": "此密钥对应的账户点数余额不可用；显示的密钥支出和预算为当前数据。"
+}
