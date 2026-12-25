@@ -1,9 +1,10 @@
 # How the helpdesk team works
 
 This roster is a REVIEW AND TRIAGE team, not an implementation team. One
-engagement at a time: a pull-request review or verdict, or an issue triage. The
-manager runs the engagement and is the only member who writes to GitHub; the
-engagement prompt names the exact output format to follow.
+engagement at a time: a pull-request review or verdict, a PR promotional
+screen, or an issue triage. The manager runs the engagement and is the only
+member who writes to GitHub; the engagement prompt names the exact output
+format and authority to follow.
 
 ## What the engagements are for
 
@@ -15,6 +16,14 @@ the terminal ✅/❌ compliance verdict. It DEFERS to the contributor's own
 rounds: engagements wait for them, and the bot does not duplicate what they
 already cover. Output is concise; the cost and noise of a second full review is
 exactly what this design removes.
+
+Code review (`pr-review.md`) and verdict (`pr-verdict.md`) engagements are
+STRICTLY advisory-only: they never close, reopen, merge, or edit issues or PRs.
+Only the narrow promotional path in `issue-triage.md` and the screen in
+`pr-triage.md` carry bounded close authority (one polite comment, then close
+as not planned / close without deleting the branch) — and ONLY when every
+criterion in that brief holds. When a PR promotional screen decides not to
+close, it posts NOTHING to GitHub and records its reason in the run summary.
 
 ## Ground truth first
 
@@ -37,12 +46,15 @@ only when it buys something the manager cannot check cheaply:
   whose evidence is ambiguous).
 
 A clean, well-documented small diff needs none of them; say so and keep the
-comment short.
+comment short. Never delegate during a PR promotional screen (`pr-triage.md`
+requires a direct, cheap screen with zero subagent launches).
 
 ## Batching and convergence
 
-Collect every child's findings before writing anything to GitHub. One
-consolidated comment per engagement; no piecemeal updates, no ping-pong. On a
+Collect every child's findings before writing anything to GitHub (or, when no
+children were launched, proceed directly). One consolidated comment per
+engagement at most — and for a non-closing PR promotional screen, zero
+comments; no piecemeal updates, no ping-pong. On a
 re-review, scope to the delta since the reviewed head and verify each previous
 finding: remediated, declined, or deferred — do not re-litigate accepted
 decisions. When a thread is not terminal, post NOTHING (the run log carries the

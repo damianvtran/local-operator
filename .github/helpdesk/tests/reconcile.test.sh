@@ -185,8 +185,16 @@ timeline_push() {
      else [{event: $ev, created_at: $t}] end' > "$FIX/timeline_$1.json"
 }
 
-# pulls <pr> <head-sha>
-pulls() { jq -n --arg sha "$2" '{head: {sha: $sha}}' > "$FIX/pulls_$1.json"; }
+# pulls <pr> <head-sha> [state] [draft] [user-type]
+# Optional trailing args serve `check --mode triage` (which reads state,
+# draft and user.type from the PR object); existing review/verdict callers
+# pass just <pr> <head-sha>.
+pulls() {
+  jq -n --arg sha "$2" --arg state "${3:-open}" \
+    --argjson draft "${4:-false}" --arg utype "${5:-User}" \
+    '{head: {sha: $sha}, state: $state, draft: $draft, user: {type: $utype}}' \
+    > "$FIX/pulls_$1.json"
+}
 
 # runs [run-object ...] — the dispatch-run list the attempt dedupe reads.
 runs() {
@@ -670,15 +678,143 @@ check "sweep: the [bot] login suffix still protects (belt-and-braces)" "" "$(swe
 
 reset
 pr_add "$(pr_obj 131 alice false false MERGEABLE 2700 300 somebody else)"
-check "sweep: fork heads are skipped" "" "$(sweep_out)"
+check "sweep: a young unscreened fork head is eligible ONLY for triage (never review)" \
+  "triage 131" "$(sweep_out)"
 
 reset
 pr_add "$(pr_obj 132 alice false false CONFLICTING 2700 300)"
-check "sweep: conflicting PRs are skipped" "" "$(sweep_out)"
+check "sweep: conflicting same-repo PRs are skipped" "" "$(sweep_out)"
 
 reset
 pr_add "$(pr_obj 133 alice false false MERGEABLE 2700000 691200)"
 check "sweep: PRs not updated within the window are skipped" "" "$(sweep_out)"
+
+# ---------------------------------------------------------------------------
+# Fork PR promotional screen (`triage`): fork PRs NEVER get review or verdict,
+# and only get `triage` within WINDOW_DAYS of createdAt, deduped by run title.
+# ---------------------------------------------------------------------------
+
+reset
+# A young fork PR with settled terminal-ish contributor rounds and even a
+# CONFLICTING merge ref would be a `verdict` candidate on a same-repo head;
+# on a fork it must still emit ONLY `triage`.
+pr_add "$(pr_obj 401 alice false false CONFLICTING 3600 300 somebody else)"
+comments 401 "$(comment_obj alice $'### Agent review — round 1\n\nno blocker, all pass' 1800)"
+err="$tmp/err-fork-basic.txt"
+out="$(bash "$reconcile" sweep 2>"$err")"
+check "fork promo: a young fork PR emits triage (and never review/verdict even with rounds or conflicts)" \
+  "triage 401" "$out"
+not_contains "fork promo: no review or verdict token for a fork PR" "$out" "review"
+not_contains "fork promo: no verdict token for a fork PR" "$out" "verdict"
+contains "fork promo: stderr records the promotional-screen reason" \
+  "$(cat "$err")" "fork PR not yet screened for promotional content"
+
+reset
+# Created 8 days ago (> 7-day WINDOW_DAYS) but edited 5 minutes ago: window
+# MUST be computed from createdAt, so an edit cannot re-arm the screen.
+pr_add "$(pr_obj 402 alice false false MERGEABLE 691200 300 somebody else)"
+summary_fork="$tmp/summary-fork.md"
+rm -f "$summary_fork"
+err="$tmp/err-fork-old.txt"
+out="$(GITHUB_STEP_SUMMARY="$summary_fork" bash "$reconcile" sweep 2>"$err")"
+check "fork promo: old fork PR (recently updated) emits nothing on stdout" "" "$out"
+contains "fork promo: old fork skip reason names the promotional-screen window" \
+  "$(cat "$err")" "fork (head somebody/else); outside the 7-day promotional-screen window"
+contains "fork promo: old fork skip lands in the step summary" \
+  "$(cat "$summary_fork")" "outside the 7-day promotional-screen window"
+
+reset
+# Exactly inside the window (6.9 days) is still eligible; env-overridable
+# WINDOW_DAYS also applies.
+pr_add "$(pr_obj 403 alice false false MERGEABLE 596000 300 somebody else)"
+check "fork promo: fork just inside WINDOW_DAYS is screened" "triage 403" "$(sweep_out)"
+check "fork promo: WINDOW_DAYS override tightens the fork window" "" \
+  "$(WINDOW_DAYS=1 bash "$reconcile" sweep 2>/dev/null)"
+
+reset
+pr_add "$(pr_obj 404 alice false true MERGEABLE 3600 300 somebody else)"
+pr_add "$(pr_obj 405 dependabot true false MERGEABLE 3600 300 somebody else)"
+pr_add "$(pr_obj 406 'renovate[bot]' false false MERGEABLE 3600 300 somebody else)"
+err="$tmp/err-fork-skips.txt"
+out="$(bash "$reconcile" sweep 2>"$err")"
+check "fork promo: draft, bot-is_bot and [bot]-login fork PRs all skip without triage" "" "$out"
+contains "fork promo: draft fork skip reason stays 'draft'" "$(cat "$err")" "pr #404: skip — draft"
+contains "fork promo: bot fork skip reason stays 'bot author'" "$(cat "$err")" "bot author"
+
+# Dedup and backoff for fork `triage` via attempt_skip_reason on run titles.
+reset
+pr_add "$(pr_obj 410 alice false false MERGEABLE 3600 300 somebody else)"
+runs "$(run_obj 'Sir Knight Lop the Second — triage PR #410 (sweep)' in_progress '' 600)"
+err="$tmp/err-fork-dedup.txt"
+out="$(bash "$reconcile" sweep 2>"$err")"
+check "fork promo: a pending triage attempt skips re-dispatch" "" "$out"
+check "fork promo: pending skip uses the fork promotional-screen prefix/suffix" \
+  "pr #410: skip — fork: a triage attempt for this exact state is already on record (promotional screen)" \
+  "$(grep 'pr #410:' "$err")"
+
+reset
+pr_add "$(pr_obj 410 alice false false MERGEABLE 3600 300 somebody else)"
+runs "$(run_obj 'Sir Knight Lop the Second — triage PR #410' completed success 3600)"
+check "fork promo: a prior successful triage attempt (manual title too) dedupes" "" "$(sweep_out)"
+
+reset
+pr_add "$(pr_obj 410 alice false false MERGEABLE 3600 300 somebody else)"
+runs "$(run_obj 'Sir Knight Lop the Second — triage PR #410 (sweep)' completed failure 300)"
+err="$tmp/err-fork-backoff.txt"
+out="$(bash "$reconcile" sweep 2>"$err")"
+check "fork promo: a young failed triage attempt backs off (no dispatch)" "" "$out"
+contains "fork promo: backoff reason names the failed triage attempt" \
+  "$(cat "$err")" "a recent triage attempt failed"
+contains "fork promo: backoff reason carries the fork screen label" \
+  "$(cat "$err")" "(promotional screen)"
+
+reset
+pr_add "$(pr_obj 410 alice false false MERGEABLE 3600 300 somebody else)"
+runs "$(run_obj 'Sir Knight Lop the Second — triage PR #410 (sweep)' completed failure 3600)"
+check "fork promo: a failed triage attempt past backoff retries" "triage 410" "$(sweep_out)"
+
+reset
+pr_add "$(pr_obj 410 alice false false MERGEABLE 3600 300 somebody else)"
+# Boundary checks: another PR's triage, this PR's review/verdict, or an issue
+# triage run (`— triage issue #410`) must NOT count as a PR #410 triage attempt.
+runs "$(run_obj 'Sir Knight Lop the Second — triage PR #4101 (sweep)' in_progress '' 600)" \
+     "$(run_obj 'Sir Knight Lop the Second — triage issue #410' completed success 600)" \
+     "$(run_obj 'Sir Knight Lop the Second — review PR #410 (sweep)' in_progress '' 600)" \
+     "$(run_obj 'Sir Knight Lop the Second — verdict PR #410 (sweep)' completed success 600)"
+check "fork promo: other PRs, issue triage, review or verdict runs do not dedupe a fork triage" \
+  "triage 410" "$(sweep_out)"
+
+# Cost bounds: `triage` shares SWEEP_MAX_DISPATCH and DAILY_ENGAGEMENT_CAP
+# with review/verdict.
+reset
+pr_add "$(pr_obj 420 alice false false MERGEABLE 2700 100)"            # same-repo review due (updated 100s ago)
+pr_add "$(pr_obj 421 bob false false MERGEABLE 3600 200 somebody one)" # fork triage due (updated 200s ago)
+pr_add "$(pr_obj 422 carol false false MERGEABLE 3600 300 somebody two)" # fork triage due (updated 300s ago)
+pr_add "$(pr_obj 423 dave false false MERGEABLE 2700 400)"            # same-repo review due (updated 400s ago)
+for n in 420 421 422 423; do comments "$n"; done
+timeline 420
+timeline 423
+err="$tmp/err-mixed-cap.txt"
+out="$(SWEEP_MAX_DISPATCH=3 bash "$reconcile" sweep 2>"$err")"
+# Selection order is oldest updatedAt first: #423 (400s), #422 (300s),
+# #421 (200s) are picked in that order; #420 (100s) rides the next sweep.
+check "fork promo: mixed review+triage due actions respect SWEEP_MAX_DISPATCH (oldest first)" \
+  "review 423
+triage 422
+triage 421" "$out"
+contains "fork promo: ceiling note counts capped triage+review overflow" \
+  "$(cat "$err")" "1 more due; they ride the next sweep"
+
+reset
+pr_add "$(pr_obj 424 bob false false MERGEABLE 3600 300 somebody one)"
+runs "$(run_obj 'Sir Knight Lop the Second — triage PR #499 (sweep)' completed success 600)"
+err="$tmp/err-fork-daily.txt"
+out="$(DAILY_ENGAGEMENT_CAP=1 bash "$reconcile" sweep 2>"$err")"
+check "fork promo: prior sweep triage run counts toward DAILY_ENGAGEMENT_CAP (cap=1 blocks)" "" "$out"
+contains "fork promo: daily cap note fires for capped fork triage" \
+  "$(cat "$err")" "daily engagement budget reached (1/1)"
+check "fork promo: one more budget slot lets the fork triage dispatch" "triage 424" \
+  "$(DAILY_ENGAGEMENT_CAP=2 bash "$reconcile" sweep 2>/dev/null)"
 
 # ---------------------------------------------------------------------------
 # The `check` subcommand.
@@ -732,6 +868,77 @@ jq -n --arg old "$(iso 5000)" --arg new "$(iso 2400)" \
   > "$FIX/timeline_144.json"
 check "check: verdict engages when the latest push predates the round" \
   "engage" "$(check_out 144 verdict)"
+
+# `check --mode triage` (PR promotional screen gate). Note: NO comments_<n>.json
+# fixture is created for these PRs — stub gh fails on missing fixtures, so
+# these cases also prove triage check never calls scan_comments/pr_comments.
+reset
+pulls 180 "aaaaaaa" open false User
+check "check triage: open non-draft non-bot PR engages" "engage" "$(check_out 180 triage)"
+check "check triage: missing comments fixture is not needed" "0" \
+  "$( [ -f "$FIX/comments_180.json" ] && echo 1 || echo 0 )"
+
+reset
+pulls 181 "aaaaaaa" closed false User
+check "check triage: closed PR skips" "skip PR is not open (closed)" "$(check_out 181 triage)"
+
+reset
+pulls 182 "aaaaaaa" open true User
+check "check triage: draft PR skips" "skip PR is a draft" "$(check_out 182 triage)"
+
+reset
+pulls 183 "aaaaaaa" open false Bot
+check "check triage: bot-authored PR skips" "skip bot author" "$(check_out 183 triage)"
+
+reset
+# No pulls_184.json fixture -> stub gh exits 1 (API failure); must fail safe
+# to `skip could not verify PR state` with exit code 0, never engage.
+check "check triage: API failure fails safe to skip (rc 0)" \
+  "skip could not verify PR state" "$(check_out 184 triage)"
+
+reset
+printf '{not json' > "$FIX/pulls_185.json"
+check "check triage: malformed PR JSON fails safe to skip" \
+  "skip could not verify PR state" "$(check_out 185 triage)"
+
+reset
+printf '{}' > "$FIX/pulls_186.json"
+check "check triage: missing state field fails safe to skip" \
+  "skip could not verify PR state" "$(check_out 186 triage)"
+
+set +e
+out="$(bash "$reconcile" check --pr abc --mode triage 2>&1)"
+rc=$?
+set -e
+check "check triage: non-numeric --pr fails with rc 2" "2" "$rc"
+contains "check triage: non-numeric --pr message names positive integer" "$out" "positive integer"
+
+set +e
+out="$(bash "$reconcile" check --pr 0 --mode triage 2>&1)"
+rc=$?
+set -e
+check "check triage: --pr 0 fails with rc 2" "2" "$rc"
+
+set +e
+out="$(bash "$reconcile" check --mode triage 2>&1)"
+rc=$?
+set -e
+check "check triage: missing --pr fails with rc 2" "2" "$rc"
+contains "check triage: missing --pr message names --pr" "$out" "requires --pr"
+
+set +e
+out="$(bash "$reconcile" check --pr 180 2>&1)"
+rc=$?
+set -e
+check "check triage: missing --mode fails with rc 2 and lists triage" "2|yes" \
+  "$rc|$(case "$out" in *review\|verdict\|triage*) echo yes ;; *) echo no ;; esac)"
+
+set +e
+out="$(bash "$reconcile" check --pr 180 --mode bogus 2>&1)"
+rc=$?
+set -e
+check "check triage: unknown --mode fails with rc 2 and lists triage" "2|yes" \
+  "$rc|$(case "$out" in *triage*) echo yes ;; *) echo no ;; esac)"
 
 set +e
 out="$(bash "$reconcile" check --pr abc --mode review 2>&1)"
@@ -1210,6 +1417,201 @@ for spec in \
   if mention_matches "$review_re" "$text"; then got="accept"; else got="reject"; fi
   check "mention guard: ${want}s '${text}'" "$want" "$got"
 done
+
+# ---------------------------------------------------------------------------
+# The workflow guard, part 4: promotional `triage` mode wiring — mode choices,
+# review-job exclusion of mode=triage, and the default-branch-only `triage-pr`
+# job (never refs/pull, never a mention-guard job, exact job-key matching so
+# `triage-pr` never collides with the issue `triage` job).
+# ---------------------------------------------------------------------------
+
+# Print one exact job block (job key at indent 2 under `jobs:`). Exact string
+# equality on the parsed job key means querying `triage` can NEVER return
+# `triage-pr`, and vice versa.
+workflow_job_block() { # <workflow-file> <exact-job-key>
+  awk -v want="$2" '
+    /^jobs:[ \t]*$/ { injobs = 1; next }
+    injobs && /^[^ #]/ { injobs = 0 }
+    injobs && /^  [A-Za-z0-9_.-]+:[ \t]*$/ {
+      key = $1; sub(/:$/, "", key)
+      injob = (key == want)
+    }
+    injob { print }
+  ' "$1"
+}
+
+# Print the job `if:` clause from a job block on stdin (`if: >-` at indent 4
+# plus its indented continuation lines, stopping at the next indent-4 key).
+workflow_job_if() {
+  awk '
+    /^    if:/ { inif = 1; print; next }
+    inif && /^    [A-Za-z0-9_.-]+:/ { inif = 0 }
+    inif { print }
+  '
+}
+
+# Prints OK, or one `FAIL: …` line per problem. No YAML parser (same text-scan
+# contract as guards 1-3 above): reads committed indentation and exact keys.
+triage_promo_wiring() { # <workflow-file>: prints OK or FAIL lines
+  local file="$1" out
+  [ -f "$file" ] || { echo "FAIL: workflow file not found: $file"; return 0; }
+  out="$(awk -v wf="$file" '
+    function jobblk(name,   line, key, injob, res) {
+      while ((getline line < wf) > 0) {
+        if (line ~ /^jobs:[ \t]*$/) {
+          while ((getline line < wf) > 0) {
+            if (line ~ /^[^ #]/) break
+            if (line ~ /^  [A-Za-z0-9_.-]+:[ \t]*$/) {
+              key = line; sub(/^  +/, "", key); sub(/:.*$/, "", key)
+              injob = (key == name)
+            }
+            if (injob) res = res line "\n"
+          }
+          break
+        }
+      }
+      close(wf)
+      return res
+    }
+    function jobif(blk,   n, a, i, l, res, inif) {
+      n = split(blk, a, "\n")
+      for (i = 1; i <= n; i++) {
+        l = a[i]
+        if (l ~ /^    if:/) { inif = 1; res = res l "\n"; continue }
+        if (inif && l ~ /^    [A-Za-z0-9_.-]+:/) inif = 0
+        if (inif) res = res l "\n"
+      }
+      return res
+    }
+    BEGIN {
+      prob = 0
+      # 1. mode choice options include triage (exact line under inputs.mode)
+      opts = ""
+      inmode = 0
+      while ((getline line < wf) > 0) {
+        if (line ~ /^      mode:[ \t]*$/) { inmode = 1; continue }
+        if (inmode && line ~ /^      [A-Za-z0-9_-]+:/) inmode = 0
+        if (inmode && line ~ /^          - /) {
+          sub(/^          - /, "", line)
+          opts = opts line "\n"
+        }
+      }
+      close(wf)
+      if (opts !~ /(^|\n)triage\n/) {
+        print "FAIL: workflow_dispatch mode choices do not include triage (got: " opts ")"
+        prob++
+      }
+
+      # 2. review job excludes mode=triage from its dispatch arm, and keeps
+      #    its mention_re= pattern.
+      rblk = jobblk("review")
+      rif = jobif(rblk)
+      if (rblk == "") { print "FAIL: review job missing"; prob++ }
+      if (index(rif, "inputs.mode != \x27triage\x27") == 0 || index(rif, "inputs.pr != \x27\x27") == 0) {
+        print "FAIL: review job dispatch condition must require inputs.pr != \x27\x27 and inputs.mode != \x27triage\x27"
+        prob++
+      }
+      if (rblk !~ /mention_re=\x27/) { print "FAIL: review job lost its mention_re= pattern"; prob++ }
+
+      # 3. issue triage job keeps its mention_re= pattern and never triggers
+      #    off PR dispatch inputs (`inputs.pr`).
+      tblk = jobblk("triage")
+      tif = jobif(tblk)
+      if (tblk == "") { print "FAIL: issue triage job missing"; prob++ }
+      if (tblk !~ /mention_re=\x27/) { print "FAIL: issue triage job lost its mention_re= pattern"; prob++ }
+      if (index(tif, "inputs.pr") > 0) { print "FAIL: issue triage job if: must not trigger on inputs.pr"; prob++ }
+
+      # 4. triage-pr job exists, has exact dispatch-only mode=triage if:, no
+      #    mention_re=, no refs/pull, default-branch checkout with no ref:.
+      pblk = jobblk("triage-pr")
+      pif = jobif(pblk)
+      if (pblk == "") { print "FAIL: triage-pr job missing"; prob++ }
+      else {
+        if (index(pif, "github.event_name == \x27workflow_dispatch\x27") == 0) {
+          print "FAIL: triage-pr if: must require event_name == workflow_dispatch"; prob++
+        }
+        if (index(pif, "inputs.pr != \x27\x27") == 0) {
+          print "FAIL: triage-pr if: must require inputs.pr != \x27\x27"; prob++
+        }
+        if (index(pif, "inputs.mode == \x27triage\x27") == 0) {
+          print "FAIL: triage-pr if: must require inputs.mode == \x27triage\x27"; prob++
+        }
+        if (index(pif, "issue_comment") > 0 || index(pif, "pull_request") > 0) {
+          print "FAIL: triage-pr if: must not include issue_comment or pull_request triggers"; prob++
+        }
+        if (pblk ~ /mention_re/) { print "FAIL: triage-pr must not carry mention_re"; prob++ }
+        if (pblk ~ /refs\/pull/) { print "FAIL: triage-pr must never reference refs/pull"; prob++ }
+        if (pblk ~ /git checkout/ || pblk ~ /gh pr checkout/) {
+          print "FAIL: triage-pr must not check out PR code via git/gh"; prob++
+        }
+        if (pblk ~ /--model auto/) { print "FAIL: triage-pr must not use --model auto"; prob++ }
+
+        # Locate the checkout step with: block and check absence of ref:.
+        nlines = split(pblk, lines, "\n")
+        co = 0; cin = 0; refn = 0; fd = 0; co_uses = 0
+        for (i = 1; i <= nlines; i++) {
+          l = lines[i]
+          if (l ~ /^      - /) {
+            if (cin) break
+            cin = 0
+          }
+          if (l ~ /^        uses: actions\/checkout@/) { cin = 1; co++; co_uses = 1; continue }
+          if (cin && l ~ /^          ref:/) refn++
+          if (cin && l ~ /^          fetch-depth: 1[ \t]*$/) fd++
+        }
+        if (co != 1) { print "FAIL: triage-pr must have exactly one checkout step (got " co ")"; prob++ }
+        if (co_uses && refn != 0) { print "FAIL: triage-pr checkout must have NO ref: input (default branch only)"; prob++ }
+        if (co_uses && fd != 1) { print "FAIL: triage-pr checkout must set fetch-depth: 1"; prob++ }
+      }
+
+      # 5. Exactly two mention_re assignments across the workflow, both in
+      #    the review and issue triage jobs (guards 3 above assert presence).
+      mcount = 0
+      while ((getline line < wf) > 0) {
+        if (line ~ /^[ \t]*mention_re=\x27/) mcount++
+      }
+      close(wf)
+      if (mcount != 2) {
+        print "FAIL: expected exactly 2 mention_re assignments (review and triage jobs), got " mcount
+        prob++
+      }
+
+      if (prob == 0) print "OK"
+    }
+  ' "$file")"
+  printf '%s\n' "$out"
+}
+
+check "workflow guard: promotional triage mode wiring (choices, review exclusion, default-branch-only triage-pr, mention pairing scope)" \
+  "OK" "$(triage_promo_wiring "$workflow_file")"
+
+# Job-block helper isolation: querying `triage` and `triage-pr` never cross-match.
+check "job block helper: 'triage' block does not contain triage-pr key" "0" \
+  "$(workflow_job_block "$workflow_file" triage | grep -c '^  triage-pr:' || true)"
+check "job block helper: 'triage-pr' block contains its own key" "1" \
+  "$(workflow_job_block "$workflow_file" triage-pr | grep -c '^  triage-pr:')"
+check "job block helper: issue triage mention_re still resolves from 'triage' only" "yes" \
+  "$( [ -n "$(workflow_mention_pattern "$workflow_file" triage)" ] && [ -z "$(workflow_mention_pattern "$workflow_file" triage-pr)" ] && echo yes || echo no )"
+
+# Non-vacuity (RED) proofs: each invariant, when broken in a temp copy, must
+# make triage_promo_wiring report FAIL lines rather than passing.
+cp "$workflow_file" "$tmp/wf-mut-ref.yml"
+awk '
+  /^  triage-pr:/ { intp = 1 }
+  intp && /^  [A-Za-z0-9_.-]+:/ && $0 !~ /^  triage-pr:/ { intp = 0 }
+  { print }
+  intp && /^          fetch-depth: 1/ { print "          ref: refs/pull/1/merge" }
+' "$workflow_file" > "$tmp/wf-mut-ref.yml"
+contains "RED proof: adding a PR merge ref to triage-pr checkout is caught" \
+  "$(triage_promo_wiring "$tmp/wf-mut-ref.yml")" "FAIL: triage-pr checkout must have NO ref: input"
+
+sed "s/ \&\& inputs.mode != 'triage'//" "$workflow_file" > "$tmp/wf-mut-review-if.yml"
+contains "RED proof: dropping the review mode!=triage guard is caught" \
+  "$(triage_promo_wiring "$tmp/wf-mut-review-if.yml")" "FAIL: review job dispatch condition"
+
+sed '/^          - triage$/d' "$workflow_file" > "$tmp/wf-mut-opts.yml"
+contains "RED proof: removing the triage choice option is caught" \
+  "$(triage_promo_wiring "$tmp/wf-mut-opts.yml")" "FAIL: workflow_dispatch mode choices"
 
 # ---------------------------------------------------------------------------
 
