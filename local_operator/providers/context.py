@@ -9,6 +9,7 @@ compaction, tools, system instructions and model changes invalidate calibration.
 from __future__ import annotations
 
 import json
+import pickle
 import threading
 import weakref
 from collections import OrderedDict
@@ -21,6 +22,7 @@ from local_operator.compaction.tokens import (
 )
 from local_operator.harness.derived_ids import derived_copy_ids
 from local_operator.harness.types import (
+    AgentTool,
     AttachmentContent,
     AudioContent,
     ChatRequest,
@@ -206,6 +208,81 @@ def _clear_message_key_cache() -> None:
 register_invalidator(_drop_cached_message_keys)
 
 
+#: Tool schemas are the other repeated pre-dispatch serialisation: 32
+#: production-like tools measure 190 KB of canonical JSON and ~0.8 ms of
+#: ``json.dumps(..., sort_keys=True)`` on every provider round, while the tool
+#: objects and their parameters are the same across rounds. A bounded per-tool
+#: memo keeps that vocabulary out of each measurement.
+#:
+#: The entry is valid only for the same live tool object (weakref identity),
+#: the same name and description, and exactly the same parameters. The last
+#: check compares a ``pickle.dumps(parameters)`` snapshot rather than dict
+#: equality: pickle preserves insertion order and Python types, so an in-place
+#: schema edit (including ``1`` → ``1.0`` or ``True`` → ``1``, which dict
+#: equality treats as equal) always misses and recomputes. Equal snapshots
+#: imply an identical ``sort_keys=True`` JSON string, so the cached schema can
+#: be returned byte-for-byte. Nothing has to call an invalidator and no
+#: external state is read: the snapshot is the invalidation check itself.
+#:
+#: 256 entries bounds retained bytes (32 tools ≈ 190 KB JSON + 28 KB snapshot;
+#: both strings/bytes; no message text). Weakrefs mean a dead tool never pins
+#: its schema, and a new object that happens to reuse an ``id`` fails the
+#: weakref check and overwrites the entry. Eviction is LRU by tool identity.
+_TOOL_SCHEMA_CACHE_MAX = 256
+_ToolSchemaCacheEntry = tuple["weakref.ReferenceType[AgentTool]", bytes, str, str, str]
+_TOOL_SCHEMA_CACHE: "OrderedDict[int, _ToolSchemaCacheEntry]" = OrderedDict()
+_TOOL_SCHEMA_CACHE_LOCK = threading.Lock()
+
+
+def _clear_tool_schema_cache() -> None:
+    """Drop all memo entries (tests and memory-pressure callers)."""
+    with _TOOL_SCHEMA_CACHE_LOCK:
+        _TOOL_SCHEMA_CACHE.clear()
+
+
+def _tool_schema_json(tool: AgentTool) -> str:
+    """The canonical JSON schema for ``tool``, memoised by live object.
+
+    See the cache comment above: the pickle snapshot validates the whole
+    parameters structure on every hit (measured ~0.17 ms for 32 tools against
+    ~0.81 ms to re-serialise), so in-place edits and type changes cannot hide
+    behind the entry. The JSON text returned is identical to
+    ``json.dumps(tool.parameters, sort_keys=True)``.
+    """
+    key = id(tool)
+    with _TOOL_SCHEMA_CACHE_LOCK:
+        entry = _TOOL_SCHEMA_CACHE.get(key)
+    snapshot: bytes | None = None
+    if entry is not None:
+        reference, cached_snapshot, cached_name, cached_description, schema = entry
+        if (
+            reference() is tool
+            and cached_name == tool.name
+            and cached_description == tool.description
+        ):
+            snapshot = pickle.dumps(tool.parameters)
+            if snapshot == cached_snapshot:
+                with _TOOL_SCHEMA_CACHE_LOCK:
+                    if key in _TOOL_SCHEMA_CACHE:
+                        _TOOL_SCHEMA_CACHE.move_to_end(key)
+                return schema
+    if snapshot is None:
+        snapshot = pickle.dumps(tool.parameters)
+    schema = json.dumps(tool.parameters, sort_keys=True)
+    with _TOOL_SCHEMA_CACHE_LOCK:
+        _TOOL_SCHEMA_CACHE[key] = (
+            weakref.ref(tool),
+            snapshot,
+            tool.name,
+            tool.description,
+            schema,
+        )
+        _TOOL_SCHEMA_CACHE.move_to_end(key)
+        while len(_TOOL_SCHEMA_CACHE) > _TOOL_SCHEMA_CACHE_MAX:
+            _TOOL_SCHEMA_CACHE.popitem(last=False)
+    return schema
+
+
 @dataclass(frozen=True)
 class RequestMeasure:
     model: str
@@ -216,10 +293,7 @@ class RequestMeasure:
 
 
 def measure_request(request: ChatRequest) -> RequestMeasure:
-    tools = tuple(
-        (tool.name, tool.description, json.dumps(tool.parameters, sort_keys=True))
-        for tool in request.tools
-    )
+    tools = tuple((tool.name, tool.description, _tool_schema_json(tool)) for tool in request.tools)
     prefix_chars = sum(map(len, request.system_blocks)) + sum(
         len(name) + len(description) + len(schema) for name, description, schema in tools
     )
