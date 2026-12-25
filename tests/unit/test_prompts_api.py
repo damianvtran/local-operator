@@ -688,6 +688,69 @@ def test_coordination_rule_enforces_full_auto_no_owner_gates_and_peer_collaborat
     assert "Own your work, not shared resources" not in tail
 
 
+def test_team_manager_delegation_doctrine_and_non_team_isolation() -> None:
+    """Delegation doctrine lives in <team>'s manager_preamble (rebuilt on attach
+    and resume, so custom/unseeded manager roles get it too), stays aligned with
+    the manager seed for non-team manager sessions, and leaves manager tools
+    unrestricted and non-team sessions byte-unchanged."""
+    from datetime import datetime, timezone
+
+    from local_operator.agent_profiles import load_seed
+    from local_operator.teams import Team, TeamMember
+
+    # Non-team, non-coordinator sessions render no team or coordination block.
+    plain = build_system_blocks(TOOLS, SKILLS, ENV, DATE)
+    with_team = build_system_blocks(TOOLS, SKILLS, ENV, DATE, team_brief="brief")
+    assert plain[:3] == with_team[:3]
+    assert "<team>" not in plain[3]
+    assert "<coordination>" not in plain[3]
+
+    team = Team(
+        id="12345678-1234-1234-1234-123456789012",
+        name="lopdev",
+        manager="manager",
+        created_date=datetime.now(timezone.utc),
+        members=[
+            TeamMember(role="manager"),
+            TeamMember(role="coder"),
+            TeamMember(role="reviewer"),
+        ],
+    )
+    flat_preamble = " ".join(team.manager_preamble().split())
+    for phrase in (
+        "You are the manager of this team. You coordinate; you do not implement.",
+        "Delegate coding, tests, design/UX, research and creative deliverables",
+        "including one-line fixes and review/CI fixes",
+        "Delegate first from the goal and acceptance check",
+        "no specialist role brief or standards) and lose quality",
+        "never makes deliverable files yours to edit",
+        "git/CI/release ops and non-code tasks",
+    ):
+        assert phrase in flat_preamble, phrase
+
+    # Standalone manager seed carries the aligned doctrine for non-team manager runs.
+    seed = load_seed("manager")
+    assert seed is not None
+    flat_seed = " ".join(seed.instructions.split())
+    assert "going in" in flat_seed and "bare" in flat_seed
+    assert "never makes deliverable files yours to edit" in flat_seed
+
+    # A roster slot duplicating the manager must not list `- manager` twice.
+    lines = team.roster_lines()
+    assert sum(1 for line in lines if line == "- manager" or line.startswith("- manager:")) == 1
+    assert "- coder" in lines and "- reviewer" in lines
+
+    # Nested teams with kind="team" and role="manager" are teammates, not the manager slot.
+    nested = Team(
+        id="12345678-1234-1234-1234-123456789099",
+        name="org",
+        manager="manager",
+        created_date=datetime.now(timezone.utc),
+        members=[TeamMember(role="manager", kind="team")],
+    )
+    assert "- manager (team)" in nested.roster_lines()
+
+
 def test_system_md_release_ownership_and_irreversible_scope_ride_ask_arm_only() -> None:
     """Concrete destructive examples, narrow trust-boundary phrasing, and
     end-to-end reversible delivery guidance stay inside ``{{#if has_ask}}`` so
