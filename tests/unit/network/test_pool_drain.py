@@ -101,6 +101,7 @@ def _network(root: Path, lifecycle: str = "active", *, self_device: str = HOME) 
                     kind="pool",
                     lifecycle=lifecycle,  # type: ignore[arg-type]
                     name="pod",
+                    expires_at=time.time() + 3600.0,
                 ),
                 MemberRecord(device_id=HOME, kind="device", lifecycle="active", name="home"),
             ],

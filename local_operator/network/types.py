@@ -624,6 +624,14 @@ LOCAL_OPS: tuple[str, ...] = (
     # predates the policy refuses it unserved instead of ignoring the field and
     # minting a credential-offering invite (PR #4233 review round 1, S2).
     "net_invite_policy",
+    # The pool-grant mint (``lop network invite --pool``). A SEPARATE NAME for
+    # the same reason as ``net_invite_policy``: a relay built before ``--pool``
+    # ignores an unknown ``member_kind`` field and mints a ``device`` invite.
+    "net_invite_pool",
+    # Pinned control-plane attestation keys (``lop network attestation-key add/rm``).
+    # Local acts on this device's ``NetworkRecord.attestation_keys``, never wire ops.
+    "net_attestation_key_add",
+    "net_attestation_key_rm",
     "net_join",
     "net_member_rm",
     "net_peer_ls",
@@ -1809,11 +1817,51 @@ class MemberRecord:
     rotated_at: float | None = None
     removed_at: float | None = None
     removed_by: str | None = None
+    #: THE HARD STOP a POOL member is admitted with (``mesh-compute-pool.md`` §3.3), an
+    #: absolute epoch on the ADMITTING device's own clock — the same clock enforcement
+    #: reads, so no two-host comparison ever enters. Set once at admission from the SAVED
+    #: pool invite's own ``expires_at`` (never from the token's claim: a holder can re-tag
+    #: an edited payload), stored rather than derived because the invite row it came from
+    #: may be pruned. ``None`` for a device: a person admitted that member by comparing a
+    #: code, and nothing the mesh can read retires it. Local: a peer's member-list pull
+    #: must not be able to move or clear an existing row's stop (``SYNC_DIGEST_LOCAL_FIELDS``).
+    expires_at: float | None = None
+
+    def is_expired(self, now: float | None = None) -> bool:
+        """True once this row's hard stop has been reached (pool members only).
+
+        ``now`` is for a caller that already read the clock and must ask about several
+        rows at ONE instant (the expiry sweep); every other reader takes the wall clock,
+        because the stop is absolute on this device and this is where it is enforced.
+
+        THE STOP APPLIES TO A POOL ROW ONLY: a device was admitted by a person comparing
+        a code and carries no stop, so ``kind != "pool"`` answers False whatever
+        ``expires_at`` holds — a stray number in a peer's field must not brick it.
+
+        NEVER RAISES ON A MALFORMED VALUE: ``expires_at`` that is not a finite number
+        (a string, a list, a bool, NaN/inf) got there by some route that bypassed
+        ``from_json``'s normalisation, and a pool row whose stop cannot be read is not a
+        live grant — fail closed (expired) rather than raise out of ``active`` into the
+        heartbeat sweep. ``None`` (the absent stop of every device row) fails closed
+        too: a pool admission always stores the saved invite's stop, so a pool row
+        without one is not a grant; ``from_json`` normalises a malformed pool stop to
+        ``0.0`` so the stored value itself is JSON-valid and already past.
+        """
+        if self.kind != "pool":
+            return False
+        value = self.expires_at
+        if value is None:
+            return True
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return True
+        if isinstance(value, float) and not math.isfinite(value):
+            return True
+        return (time.time() if now is None else now) >= value
 
     @property
     def active(self) -> bool:
-        """A live member: not removed, and not expired by any other route."""
-        return self.removed_at is None and self.lifecycle != "expired"
+        """A live member: not removed, in a live lifecycle, and not past its hard stop."""
+        return self.removed_at is None and self.lifecycle != "expired" and not self.is_expired()
 
     def has(self, capability: str) -> bool:
         return capability in self.capabilities
@@ -1829,6 +1877,30 @@ class MemberRecord:
         # an unusable proof degrades to "no proof", never to a raise.
         if not isinstance(fields.get("rotation_proof"), dict):
             fields["rotation_proof"] = {}
+        # ``previous_ids`` IS NORMALISED TOO: a peer's row can carry ``null``, which the
+        # unpack in ``_rotation_retirements`` raised on and skipped a panic's trust half.
+        previous = fields.get("previous_ids")
+        fields["previous_ids"] = (
+            [item for item in previous if isinstance(item, str)]
+            if isinstance(previous, (list, tuple))
+            else []
+        )
+        # ``expires_at`` IS NORMALISED ONCE HERE, at the parse seam: a peer's row can
+        # carry anything in the field (a string, a list, a bool, NaN/inf), and left
+        # as-is it raised out of ``is_expired``/``active`` for every later reader — one
+        # malformed row was enough to stop the heartbeat sweep (and with it publish and
+        # the audit flush) for every network on the relay. A POOL row fails closed to
+        # ``0.0`` (already past, and JSON-valid where ``-inf`` is not); a DEVICE row's
+        # expiry is meaningless and becomes ``None`` so a stray field cannot brick it.
+        # ``None`` itself is kept as-is: a device row's normal state, while a pool row
+        # without a stop reads expired (``is_expired`` fails closed).
+        expiry = fields.get("expires_at")
+        if expiry is not None and (
+            isinstance(expiry, bool)
+            or not isinstance(expiry, (int, float))
+            or (isinstance(expiry, float) and not math.isfinite(expiry))
+        ):
+            fields["expires_at"] = 0.0 if fields.get("kind") == "pool" else None
         return MemberRecord(**fields)
 
 

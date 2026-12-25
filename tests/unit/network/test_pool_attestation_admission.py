@@ -37,6 +37,7 @@ from __future__ import annotations
 import base64
 import json
 import threading
+import time
 from argparse import Namespace
 from pathlib import Path
 from types import SimpleNamespace
@@ -862,6 +863,7 @@ def test_the_grant_refuses_every_device_scoped_key_even_when_a_decision_names_it
         name="pool-pod",
         role="drive",
         kind="pool",
+        expires_at=time.time() + 3600.0,
         added_via="invite:pool",
         added_by=server_a.identity.device_id,
         root=server_a.root,
@@ -1108,7 +1110,11 @@ def test_a_pool_member_is_never_selected_or_accepted_as_an_admin(root: Path) -> 
 
     record = types.NetworkRecord(network_id="n_select", name="sel-net", self_device_id="d_self")
     pool_admin = types.MemberRecord(
-        device_id="d_" + "a" * 32, role="admin", kind="pool", lifecycle="active"
+        device_id="d_" + "a" * 32,
+        role="admin",
+        kind="pool",
+        lifecycle="active",
+        expires_at=time.time() + 3600.0,
     )
     device_admin = types.MemberRecord(
         device_id="d_" + "b" * 32, role="admin", kind="device", lifecycle="active"
@@ -1220,6 +1226,7 @@ def _provision_outcome(
         name="cloud-node-1",
         role=role,
         kind=kind,  # type: ignore[arg-type]
+        expires_at=time.time() + 3600.0 if kind == "pool" else None,
         added_by=owner.device_id,
         added_via="invite:pool" if kind == "pool" else "invite",
         root=root,

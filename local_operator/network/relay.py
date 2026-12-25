@@ -79,7 +79,7 @@ import uuid
 import weakref
 from collections import Counter, OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping, Sequence, cast
@@ -127,6 +127,7 @@ from local_operator.network.identity import (
     verify_rotation_statement,
 )
 from local_operator.network.invite import (
+    REASON_INVALID,
     REASON_USED,
     MintedInvite,
     claim_or_consume,
@@ -151,6 +152,7 @@ from local_operator.network.types import (
     Granted,
     LinkContext,
     LinkPhase,
+    MemberKind,
     MemberRecord,
     MeshRefusal,
     NetworkRecord,
@@ -543,6 +545,12 @@ FRAME_MEMO_ENTRIES = 8
 #: session runtime's interval so a reader needs ONE freshness rule for every record
 #: in the tree rather than one per namespace.
 HEARTBEAT_S = float(HEARTBEAT_INTERVAL_S)
+
+#: The floor between WARNING lines for a heartbeat beat that keeps failing. One
+#: warning at the default log level on the first failed beat, then at most one a
+#: minute while the fault persists: enough to be seen, rare enough not to bury the
+#: fault in its own repeats (see ``RelayServer._heartbeat_loop``).
+HEARTBEAT_FAILURE_WARN_S = 60.0
 
 #: How often ONE link answers a member-table pull (`net_member_list`).
 #:
@@ -2229,7 +2237,9 @@ def _rotation_retirements(
     hop whose statement is missing or does not verify stops the walk: everything past
     it is unproven, so the row is refused rather than partly applied.
     """
-    claimed = {str(text) for text in (*incoming.previous_ids, _proof_old_id(incoming)) if text}
+    # A PEER'S JSON CAN CARRY ANYTHING HERE; a raise would skip a panic's trust half.
+    carried = incoming.previous_ids if isinstance(incoming.previous_ids, (list, tuple)) else ()
+    claimed = {str(text) for text in (*carried, _proof_old_id(incoming)) if text}
     if not claimed:
         return True, []
     known: set[str] = set()
@@ -2313,6 +2323,37 @@ def _retire_superseded_rows(
     survivor.previous_ids = carried
 
 
+#: The member-row fields ADMISSION fixes on THIS device and a key rotation may not move:
+#: the hard stop a pool grant was admitted with and the kind it belongs to. A rotator's
+#: copy of the row is a peer's word — an older build lacks the field (which cleared the
+#: stop), a peer that never learned it carries ``None``, and a pool member signing its
+#: own rotation can declare ``kind: device``/``expires_at: null`` — so both preservation
+#: sites (``_keep_local_authority`` for an epoch frame and ``_take_over_standing`` for an
+#: adopted rotation successor) read THIS one tuple, so a future admission-fixed field
+#: cannot be added to one and forgotten in the other.
+_ROTATION_FIXED_FIELDS: tuple[str, ...] = ("expires_at", "kind")
+
+
+def _keep_admission_fixed(local: MemberRecord, row: MemberRecord) -> None:
+    """Copy this device's admission-fixed grant fields onto a rotated row.
+
+    WHY LOCAL WINS: the statement proves the row IS the device this record already
+    admitted, and the grant's stop and kind were decided HERE from the saved invite —
+    a rotation changes the id and the key, never the grant.
+    """
+    for name in _ROTATION_FIXED_FIELDS:
+        setattr(row, name, getattr(local, name))
+
+
+def _expiry_retired(row: MemberRecord) -> bool:
+    """True for a pool row the expiry sweep retired (not a removal).
+
+    ``removed_at is None`` is what separates it from a tombstone: a person's removal
+    writes ``lifecycle=\"expired\"`` too, and that row's fate is the epoch path's.
+    """
+    return row.lifecycle == "expired" and row.removed_at is None and row.expires_at is not None
+
+
 def _take_over_standing(local: MemberRecord, successor: MemberRecord) -> None:
     """Give an adopted successor the standing THIS record already held for it.
 
@@ -2323,6 +2364,11 @@ def _take_over_standing(local: MemberRecord, successor: MemberRecord) -> None:
     the id, the public key, the id list — comes from the row. This record's own
     observations come along too, so a rotation does not erase evidence about a
     device it is still watching.
+
+    THE HARD STOP AND THE KIND COME ALONG TOO (``_ROTATION_FIXED_FIELDS``): the
+    successor row's own ``expires_at``/``kind`` are the rotating device's word about
+    itself, and a pool member that signs a rotation to a fresh key answered with
+    ``kind: device`` and ``expires_at: null`` became an unbounded drive member here.
     """
     successor.role = local.role
     successor.capabilities = list(local.capabilities)
@@ -2340,6 +2386,7 @@ def _take_over_standing(local: MemberRecord, successor: MemberRecord) -> None:
     # allowed to move it.
     successor.name = local.name or successor.name
     successor.endpoints = list(successor.endpoints or local.endpoints)
+    _keep_admission_fixed(local, successor)
 
 
 def adopt_members(
@@ -2784,6 +2831,10 @@ SYNC_DIGEST_LOCAL_FIELDS = frozenset(
         "rotated_at",
         "removed_at",
         "removed_by",
+        # A POOL member's hard stop: local because it was fixed by the SAVED pool
+        # invite on THIS device at admission, and a peer's table must not be able to
+        # move or clear it (adopt_members never touches it on a row already held).
+        "expires_at",
     }
 )
 
@@ -2901,6 +2952,7 @@ def admit(
     added_via: str = "invite",
     endpoints: list[str] | None = None,
     kind: str = "device",
+    expires_at: float | None = None,
     root: Path | None = None,
     now: float | None = None,
     persist: bool = True,
@@ -2939,6 +2991,12 @@ def admit(
     existing.endpoints = list(endpoints or existing.endpoints)
     existing.removed_at = None
     existing.removed_by = None
+    # THE HARD STOP IS STORED, NEVER RE-DERIVED (``mesh-compute-pool.md`` §3.3): a pool
+    # member is admitted without a person at its end (A8.1), so the lifetime its grant
+    # was minted with is the one bound on what that admission means. The admission path
+    # passes the SAVED pool invite's own ``expires_at``; a device admission passes
+    # ``None`` and clears any stale value rather than inheriting one.
+    existing.expires_at = expires_at
     if persist:
         store.save(record, root)
     return existing
@@ -3483,6 +3541,71 @@ def _without_receiver_local(capabilities: Sequence[str]) -> list[str]:
     return [name for name in capabilities if name not in _RECEIVER_LOCAL_CAPABILITIES]
 
 
+def _held_member_for_frame_row(record: NetworkRecord, row: MemberRecord) -> MemberRecord | None:
+    """The row this record already holds for the device a rotation-frame row names.
+
+    EXACT ID FIRST, THEN A CLAIMED PREDECESSOR ONLY WITH THE VERIFIED ROTATION
+    STATEMENT that proves the hop: a raw ``previous_ids`` claim is the frame row's own
+    unproven word, and matching it let a pool member claim any held id (the owner's
+    included) and copy that row's standing, kind and stop onto a fresh row.
+    """
+    for member in record.members:
+        if member.device_id == row.device_id:
+            return member
+    # A peer's JSON can carry anything in the field (a string, null): only a real
+    # sequence is a claim list, and a non-sequence must not raise here.
+    if not isinstance(row.previous_ids, (list, tuple)) or not row.previous_ids:
+        return None
+    # THE SAME VERIFIER the member-table path uses (``adopt_members``): the statement
+    # must verify against the key this record holds for the predecessor. ``retired``
+    # is built hop by hop from the row's own proof, so retired[0] is the direct
+    # predecessor the row names.
+    proven, retired = _rotation_retirements(record, row, survivor=row)
+    if proven and retired:
+        return retired[0]
+    # An EXPIRY-RETIRED row is inactive, so that walk stops on it; a statement that
+    # verifies against it still names the grant this device admitted, and
+    # ``_keep_local_authority`` keeps the successor retired rather than resurrected.
+    # A LEGACY POOL ROW WITH ``expires_at is None`` reads expired, so the walk stops on
+    # it and ``_expiry_retired`` (which requires a stop) refuses the hop: fail-closed.
+    for member in record.members:
+        if (
+            member.device_id in row.previous_ids
+            and _expiry_retired(member)
+            and _statement_covers(record, row.rotation_proof, predecessor=member, successor=row)
+        ):
+            return member
+    return None
+
+
+def _refuse_unheld_frame_rows(
+    record: NetworkRecord, rows: list[MemberRecord], *, sender: MemberRecord
+) -> None:
+    """Drop frame rows this device never held and the frame's sender may not assert.
+
+    A held row (exact id, or a verified rotation hop) stays. A row this device never
+    held is an INTRODUCTION, and only an active admin may introduce a device — the
+    standing rule ``adopt_members`` already applies, read off the AUTHENTICATED
+    SENDER and never the row's own declaration.
+    """
+    # A POOL MEMBER holds ``list`` and reaches this table through ``net_panic``: its
+    # own frame could drop its pool row and install a fresh active device row, or one
+    # claiming a held id with no proof. Neither may land (review round 6 BLOCKER).
+    # THE ONE PREDICATE: ``apply_epoch`` already refuses a non-admin sender outright
+    # (``_may_rotate_epoch``), and this function's own gate is the same rule read
+    # again so the guard cannot drift from it if it is ever reached another way.
+    sender_admin = _may_rotate_epoch(sender)
+    kept: list[MemberRecord] = []
+    for row in rows:
+        if _held_member_for_frame_row(record, row) is not None:
+            kept.append(row)
+        elif sender_admin and _rotation_retirements(record, row, survivor=row)[0]:
+            # Claims nothing this record knows: an ordinary row for a member admitted
+            # elsewhere, which an admin's frame is allowed to carry.
+            kept.append(row)
+    rows[:] = kept
+
+
 def _keep_local_authority(record: NetworkRecord, rows: list[MemberRecord]) -> None:
     """Give each incoming row this device already holds its LOCAL role, set and name.
 
@@ -3497,16 +3620,72 @@ def _keep_local_authority(record: NetworkRecord, rows: list[MemberRecord]) -> No
     the rotation statement it carries signs ids and the new public key, never a
     name. A name update is believed only from the device the row names
     (:func:`adopt_members`), so this path may add a row but may not rename one.
+
+    THE HARD STOP AND THE KIND ARE LOCAL TOO, for a row this device holds WHETHER OR
+    NOT IT IS STILL ACTIVE (``_ROTATION_FIXED_FIELDS``): the rotator's copy can be an
+    older build's (field absent — which wiped the stop), a device that never learned
+    the field (``None``), or a frame carrying a LATER stop (which extended it), and a
+    frame that says ``kind: device`` must not turn a pool row into a device row.
+    They are fixed at admission on THIS device, so they are copied before the
+    active/else split rather than inside the active branch.
+
+    AN EXPIRY-RETIRED POOL ROW IS NOT RESURRECTED: the sweep wrote ``lifecycle =
+    "expired"`` (``removed_at is None``, the mark of an expiry, not a removal) and the
+    row is inactive, so it takes the else branch — where a frame's ``lifecycle:
+    "active"`` would otherwise put a finished grant back into service. A LOCALLY
+    REMOVED row is not revived either, and keeps its own lifecycle and standing: a
+    tombstoned device's key must not be admitted again (round 7 R2). An exact-id row's
+    key and ids are local, and a proven successor's aliases are the verified chain (R1).
+
+    A ROTATION SUCCESSOR INHERITS ALL OF THAT FROM THE ROW IT CLAIMS AS ITS
+    PREDECESSOR (code review round 5 M1 = security review N1). The held row is
+    resolved by exact id FIRST and by ``previous_ids`` second
+    (:func:`_held_member_for_frame_row`), because a frame row that names one of this
+    record's ids as its predecessor IS the device this device already admitted: a
+    pool member could otherwise rename itself in its own epoch frame (new
+    ``device_id``, ``previous_ids=[<pool id>]``, ``kind: device``, ``expires_at:
+    null``), match nothing, and land as a never-held device row with the hard stop
+    gone. Everything an exact-id match applies therefore applies here too — the
+    admission-fixed stop and kind, the local role/capabilities/name when the held
+    row is active (the successor must not be given WIDER authority than the row it
+    replaces), and the expiry-retired lifecycle when that is what the held row
+    carries.
+
+    A DRAIN HOLDS THE ROW THROUGH A ROTATION (code review round 5 MINOR 1):
+    ``draining`` is active, so it takes the active branch above and kept the frame's
+    ``lifecycle`` — whose ``"active"`` lifted the hold the drain coordinator owns.
     """
     for row in rows:
-        local = next((m for m in record.members if m.device_id == row.device_id), None)
-        if local is not None and local.active:
+        local = _held_member_for_frame_row(record, row)
+        if local is not None:
+            _keep_admission_fixed(local, row)
+            # WHO A HELD DEVICE WAS, AND ITS KEY, ARE LOCAL TOO: the expiry sweep closes
+            # links by these aliases, and a proven successor's are the verified chain.
+            if local.device_id == row.device_id:
+                row.public_key = local.public_key
+                row.previous_ids = list(local.previous_ids)
+            else:
+                row.previous_ids = [local.device_id, *local.previous_ids]
+        if local is not None and (
+            local.removed_at is not None or local.device_id in record.removed_ids
+        ):
+            # A TOMBSTONE IS NOT A FRAME'S TO UNDO: its key must not be admitted again.
+            row.lifecycle = local.lifecycle
+            row.removed_at = local.removed_at
+            row.removed_by = local.removed_by
+            row.role = local.role
+            row.capabilities = list(local.capabilities)
+        elif local is not None and local.active:
             row.role = local.role
             row.capabilities = list(local.capabilities)
             row.name = local.name or row.name
         else:
             # Taken as the frame carries it, minus what only this device may grant.
             row.capabilities = _without_receiver_local(row.capabilities)
+            if local is not None and _expiry_retired(local):
+                row.lifecycle = "expired"
+        if local is not None and local.lifecycle == "draining":
+            row.lifecycle = "draining"
     # LAST, so it also covers the name just copied from a held row that has none.
     _sanitise_frame_names(rows, source="a rotation frame")
 
@@ -3718,10 +3897,10 @@ def apply_epoch(
         # learn the new secret: it is not a member any more, and the design says so
         # explicitly ("a removed device does not learn the new secret").
         #
-        # THE INSTALL IS SANITISED HERE TOO: this branch does not call
-        # ``_keep_local_authority``, and the table it stores is still a peer's — a
-        # label planted in it would outlive the frame that carried it.
-        _sanitise_frame_names(rows, source="a rotation frame that removed this device")
+        # THE SAME RESTORE AS THE APPLIED PATH (round 7 R4): a held row keeps its
+        # standing, kind, stop, ids and key, and the frame's labels are sanitised.
+        _refuse_unheld_frame_rows(record, rows, sender=sender)
+        _keep_local_authority(record, rows)
         record.members = rows
         record.epoch = incoming_epoch
         record.rotations[str(incoming_epoch)] = sender_device_id
@@ -3741,6 +3920,7 @@ def apply_epoch(
     # silently undid a `member grant` made here, because the rotator's copy of that
     # row still carried the admission-time set. After the digest check on purpose:
     # the digest proves the frame is the rotator's table as sent.
+    _refuse_unheld_frame_rows(record, rows, sender=sender)
     _keep_local_authority(record, rows)
     record.members = rows
     record.epoch = incoming_epoch
@@ -6857,6 +7037,44 @@ def _tcp_listener(address: tuple[str, int], backlog: int) -> socket.socket:
     return listener
 
 
+def _cut_expired_member_links(
+    links: Sequence[Any], network_id: str, device_id: str, alias_ids: Sequence[str] = ()
+) -> None:
+    """Tell a retired pool member why, then close its live links in one network.
+
+    THE CUT IS WHAT MAKES THE STOP REAL FOR A LINK ALREADY OPEN: it was authorised
+    at handshake time, so the same shape ``_rehandshake_network`` uses applies here —
+    ``net_bye`` with the reason, then close with it. Only THAT network's links to
+    THAT device: the same device may hold a link in another network, and another
+    device's link here is not its own. ``alias_ids`` are the row's ``previous_ids``:
+    a link authenticated under an id the member rotated away from is still its own.
+
+    RUNS ON ITS OWN DAEMON THREAD (``RelayServer._expire_pool_members``): both calls
+    block on the peer's socket — ``send`` up to ``op_wait_s`` on a full queue,
+    ``close`` up to ``CLOSE_FLUSH_S`` — so inline on the heartbeat one wedged peer
+    would hold ``publish`` and ``audit.flush`` for every network on the relay.
+
+    ``links`` IS A SNAPSHOT THE CALLER TOOK UNDER THE LINK TABLE'S LOCK (code review
+    round 5 NIT 1): iterating the live table here, on a thread the heartbeat started,
+    raced ``register_link``/``link_closed`` and could raise "dictionary changed size
+    during iteration" on a thread whose exception nobody reads. A teardown fault is
+    caught per link and logged (security review N2): one failing ``send``/``close``
+    must not skip the other links or reach ``threading.excepthook``.
+    """
+    for link in links:
+        if link.network_id != network_id:
+            continue
+        if link.device_id != device_id and link.device_id not in alias_ids:
+            continue
+        try:
+            link.send({"op": "net_bye", "reason": "member_expired"})
+            link.close("member_expired")
+        except Exception:  # noqa: BLE001 — one failed teardown must not skip the rest
+            logger.debug(
+                "pool expiry cut failed for %s in %s", device_id, network_id, exc_info=True
+            )
+
+
 class RelayServer:
     """The listener, the links, the dispatch, and the loopback control surface."""
 
@@ -8678,14 +8896,183 @@ class RelayServer:
         store.publish_peer_record(self.peer_record(), self.root)
 
     def _heartbeat_loop(self) -> None:
-        """Re-publish the record and flush the audit tail, on the session
-        runtime's own heartbeat interval so a reader needs ONE freshness rule."""
+        """Re-publish the record, retire expired pool grants and flush the audit
+        tail, on the session runtime's own heartbeat interval so a reader needs ONE
+        freshness rule.
+
+        THE GUARD IS WIDE ON PURPOSE: the loop is the relay's only re-publisher and
+        audit flusher for EVERY network on it, so a ``TypeError`` out of a malformed
+        member row (or any other non-OSError fault in publish, the expiry sweep or the
+        audit flush) must be logged and the next beat taken, not allowed to end the
+        thread for the rest of the process's life. A PERSISTENT fault therefore warns
+        on its first failed beat and then at most once a minute (code review round 5
+        NIT 2 = security review N3): a ``debug``-only line would let every beat fail
+        -- publish and the audit flush with it -- without a word at the default log
+        level, and a warning on every beat would bury it in its own repeats.
+        """
+        warned_at = 0.0
         while not self._stop.wait(HEARTBEAT_S):
             try:
                 self.publish()
+                self._expire_pool_members()
                 self.audit.flush()
-            except OSError:
+            except Exception:  # noqa: BLE001 — one failed beat must not kill the thread
+                moment = time.monotonic()
+                if warned_at == 0.0 or moment - warned_at >= HEARTBEAT_FAILURE_WARN_S:
+                    logger.warning("mesh heartbeat beat failed", exc_info=True)
+                    warned_at = moment
+                else:
+                    logger.debug("mesh heartbeat beat failed", exc_info=True)
                 continue
+            # A beat that got through clears the gate, so the NEXT fault sequence
+            # warns on its own first failure rather than waiting out the minute.
+            warned_at = 0.0
+
+    def _expire_pool_members(self, now: float | None = None) -> list[str]:
+        """Retire pool members whose hard stop has passed and cut their live links.
+
+        A POOL MEMBER IS ADMITTED WITHOUT A PERSON AT ITS END (A8.1), so the lifetime
+        its grant was minted with is the only bound on what that admission means.
+        :attr:`MemberRecord.active` already answers False once the stop passes — every
+        authorisation reads it — but a link that is ALREADY OPEN was authorised at
+        handshake time and nothing re-asks while it holds, so without this sweep the
+        stop would only refuse the next call on a connection that never closed. The row
+        is moved to the ``expired`` lifecycle pool drain already writes, so a listing
+        reads it as retired rather than merely inactive.
+
+        The record is RE-READ INSIDE THE LOCK and the row re-checked, the same rule the
+        admission path follows: a drain, a removal or a peer's rotation may have written
+        it since the listing. That re-check is also what makes the sweep idempotent — a
+        row already ``expired`` (by this sweep or by a drain's own
+        ``pool_member_expired``) is never audited a second time. One row, one audit
+        event, one cut.
+
+        A ROW A DRAIN IS HOLDING (``lifecycle == "draining"``) IS SKIPPED in both the
+        scan and the re-check: the drain coordinator owns that row's ending and its own
+        ``pool_member_expired``, and cutting a link mid-flight would cut a session the
+        barrier is still flushing. (The coordinator is not wired into the relay today;
+        this is the invariant the slice that wires it relies on.)
+
+        EXPIRY IS NOT A REMOVAL (the design's ``expired`` state): the row is not
+        tombstoned (no ``removed_at``, no removed-id burn) and the removal path's
+        ``revoke_lent_on_removal`` (lent GitHub tokens, renewal lends, forge job kills)
+        does NOT run here — that call does network work and expiry withdraws authority
+        (``active`` is already False, so ``role_capabilities()`` grants nothing and a
+        borrow is refused) rather than ending membership. A slice that wants lent
+        credentials converged at expiry should do it explicitly, off the heartbeat.
+
+        THE LINK CUT RUNS OFF THE HEARTBEAT (``_cut_expired_member_links``): a wedged
+        peer makes ``link.send`` and ``link.close`` block for ~``op_wait_s`` +
+        ``CLOSE_FLUSH_S`` per link, which inline would hold ``publish`` and
+        ``audit.flush`` for every network on the relay.
+
+        Never raises: it runs in the heartbeat loop, and one unreadable or unwritable
+        record is that network's problem, not a reason to stop every loop on the relay.
+        The per-record scan and the per-device retire each catch, so one malformed row
+        skips itself and the rows and links after it are still processed. ``now`` is for
+        a caller that already read the clock; the default is this device's own wall
+        clock, the only clock an absolute stop is compared against.
+        """
+        moment = time.time() if now is None else now
+        retired: list[str] = []
+        try:
+            records = store.list_networks(self.root)
+        except Exception:  # noqa: BLE001 — an unreadable store must not stop the heartbeat
+            logger.debug("pool expiry sweep could not list networks", exc_info=True)
+            return retired
+        for record in records:
+            try:
+                due = [
+                    member.device_id
+                    for member in record.members
+                    if member.kind == "pool"
+                    and member.is_expired(moment)
+                    and member.lifecycle not in ("expired", "draining")
+                    and member.removed_at is None
+                ]
+            except Exception:  # noqa: BLE001 — one malformed row must not abort the scan
+                logger.debug(
+                    "pool expiry sweep could not scan %s", record.network_id, exc_info=True
+                )
+                continue
+            for device_id in due:
+                try:
+                    with store.mutate(record.network_id, self.root) as fresh:
+                        row = fresh.member(device_id)
+                        if (
+                            row is None
+                            or row.kind != "pool"
+                            or not row.is_expired(moment)
+                            or row.lifecycle in ("expired", "draining")
+                            or row.removed_at is not None
+                        ):
+                            continue
+                        row.lifecycle = "expired"
+                        store.save(fresh, self.root)
+                        actor = fresh.self_device_id
+                        epoch = fresh.epoch
+                        # A link authenticated at an id this member rotated away from
+                        # is still its own: the teardown must cut those too.
+                        previous = row.previous_ids
+                        aliases = (
+                            [str(text) for text in previous if text]
+                            if isinstance(previous, (list, tuple))
+                            else []
+                        )
+                        # AN ALIAS MAY NEVER NAME ANOTHER HELD ROW'S OWN ID.
+                        live = {other.device_id for other in fresh.members} - {device_id}
+                        aliases = [text for text in aliases if text not in live]
+                except Exception:  # noqa: BLE001 — one record's failure is skipped, not fatal
+                    # A record that vanished, is unreadable, or could not be written:
+                    # skipped, never fatal here — the next heartbeat tries again.
+                    logger.debug(
+                        "pool expiry sweep could not retire %s in %s",
+                        device_id,
+                        record.network_id,
+                        exc_info=True,
+                    )
+                    continue
+                # THE CUT IS WHAT MAKES THE STOP REAL FOR A LINK ALREADY OPEN: it was
+                # authorised at handshake time, so the same shape ``_rehandshake_network``
+                # uses applies here — tell the peer why, then close with that reason —
+                # on its own daemon thread (see the docstring: it blocks on the peer).
+                try:
+                    # THE SNAPSHOT IS TAKEN UNDER THE LINK TABLE'S LOCK, on the
+                    # heartbeat's own thread: the cut runs later on a daemon thread
+                    # and must not iterate a table ``register_link``/``link_closed``
+                    # is mutating (code review round 5 NIT 1). The lock is optional
+                    # because the sweep's callers include test doubles with no link
+                    # table lock at all.
+                    lock = getattr(self, "_links_lock", None)
+                    with lock if lock is not None else nullcontext():
+                        snapshot = list(self.links.values())
+                    threading.Thread(
+                        target=_cut_expired_member_links,
+                        args=(snapshot, record.network_id, device_id, aliases),
+                        name="mesh-pool-expiry-cut",
+                        daemon=True,
+                    ).start()
+                except Exception:  # noqa: BLE001 — the stop is already enforced by ``active``
+                    logger.warning("pool expiry sweep: could not start the link cut", exc_info=True)
+                try:
+                    self.audit.record(
+                        AuditEvent(
+                            event="pool_member_expired",
+                            actor=actor,
+                            subject=device_id,
+                            network_id=record.network_id,
+                            epoch=epoch,
+                            # The drain's own detail keys (``DETAIL_KEYS``): no session was
+                            # placed on this member by the sweep, so ``sessions`` and ``cut``
+                            # are empty lists — the same shape whether a drain or a stop
+                            # retired the row.
+                            detail={"member": device_id, "sessions": [], "cut": []},
+                        )
+                    )
+                except Exception:  # noqa: BLE001 — the row is retired; a log write is not fatal
+                    logger.debug("pool expiry sweep could not audit %s", device_id, exc_info=True)
+                retired.append(device_id)
+        return retired
 
     # -- accepting links ----------------------------------------------------
 
@@ -16146,6 +16533,11 @@ class RelayServer:
                         else sorted(_invite_capabilities(record, invite_id))
                     ),
                     kind="pool" if pool_join else "device",
+                    # THE HARD STOP IS THE SAVED INVITE'S OWN ``expires_at`` — the row
+                    # this device minted and timed, re-read inside the lock like the role
+                    # and capabilities above it, never the token's claim. A device
+                    # admission carries none: a person confirmed it with a code.
+                    expires_at=_invite_expires_at(record, invite_id) if pool_join else None,
                     added_by=record.self_device_id,
                     added_via="invite:pool" if pool_join else "invite",
                     # ONLY WHAT THE JOINER DECLARED. The observed source address
@@ -16244,6 +16636,10 @@ class RelayServer:
                         # share was dropped, which is the case the audit exists to
                         # make answerable.
                         "grants": len(granted_keys),
+                        # THE HARD STOP, recorded where admission is: a pool member's
+                        # grant is bounded by this instant (``None`` for a device), and
+                        # the row this value lands on is the one the expiry sweep reads.
+                        "expires_at": member_row.expires_at,
                     },
                 )
             )
@@ -17436,6 +17832,9 @@ class RelayServer:
             "net_peer_ls": lambda frame: self.peer_status(),
             "net_invite": self._ctl_invite,
             "net_invite_policy": self._ctl_invite_policy,
+            "net_invite_pool": self._ctl_invite_pool,
+            "net_attestation_key_add": self._ctl_attestation_key_add,
+            "net_attestation_key_rm": self._ctl_attestation_key_rm,
             "net_member_rm": self._ctl_member_rm,
             "net_trust_local": self._ctl_trust,
             "net_panic_local": self._ctl_panic,
@@ -17510,7 +17909,58 @@ class RelayServer:
             )
         return self._ctl_invite(frame)
 
-    def _ctl_invite(self, frame: dict[str, Any]) -> dict[str, Any]:
+    def _ctl_invite_pool(self, frame: dict[str, Any]) -> dict[str, Any]:
+        """``net_invite_pool``: mint an A8.1 pool grant (``member_kind="pool"``).
+
+        A SEPARATE OP for the same version-skew reason as ``net_invite_policy``:
+        an older relay ignores an unknown ``member_kind`` field on ``net_invite``
+        or ``net_invite_policy`` and mints a ``device`` invite. Refusing an
+        unserved op before any write guarantees nothing is created on an older
+        relay.
+        """
+        from local_operator.network.types import CREDENTIAL_OFFER_POLICIES
+
+        raw_role = frame.get("role")
+        if raw_role is None or raw_role == "":
+            role = "read"
+        elif isinstance(raw_role, str):
+            role = raw_role
+        else:
+            raise PairingRefusal(
+                "bad_role",
+                f"a pool member may only be minted as {' or '.join(POOL_MEMBER_ROLES)}: "
+                f"got non-string role {raw_role!r}",
+            )
+        if role not in POOL_MEMBER_ROLES:
+            raise PairingRefusal(
+                "bad_role",
+                f"a pool member may only be minted as {' or '.join(POOL_MEMBER_ROLES)}: it has no "
+                "person at its end to hold membership authority, so an admin grant is refused "
+                "rather than narrowed",
+            )
+        raw_policy = frame.get("credential_offers")
+        if raw_policy is None:
+            policy = ""
+        elif isinstance(raw_policy, str):
+            policy = raw_policy
+        else:
+            raise MeshRefusal(
+                "bad_offer_policy",
+                f"net_invite_pool received a non-string credential-offer policy {raw_policy!r}; "
+                "nothing was minted.",
+            )
+        if policy and policy not in CREDENTIAL_OFFER_POLICIES:
+            raise MeshRefusal(
+                "bad_offer_policy",
+                f"net_invite_pool received an unknown credential-offer policy {policy!r}; "
+                "nothing was minted.",
+            )
+        normalized = {**frame, "role": role, "credential_offers": policy}
+        return self._ctl_invite(normalized, member_kind="pool")
+
+    def _ctl_invite(
+        self, frame: dict[str, Any], *, member_kind: MemberKind = "device"
+    ) -> dict[str, Any]:
         # ``_require_network`` resolves a name to an id and answers the refusal;
         # the record it returns is not the one this WRITES. Minting appends an
         # invite row to a record the heartbeat, the membership loop and a peer's
@@ -17540,6 +17990,7 @@ class RelayServer:
                 or None,
                 device_id=str(frame.get("device_id") or ""),
                 credential_offers=str(frame.get("credential_offers") or ""),
+                member_kind=member_kind,
             )
             # MINTING IS WHERE THE LIST GROWS, so it is where the dead entries go:
             # the same locked write that adds a row drops the ones past their own
@@ -17551,6 +18002,7 @@ class RelayServer:
             record.invites.append(minted.record)
             store.save(record, self.root)
             path = store.save_invite_token(minted.record.invite_id, minted.token, self.root)
+            pinned_count = len(record.attestation_keys)
         store.forget_invite_tokens(expired, self.root)
         self.audit.record(
             AuditEvent(
@@ -17564,6 +18016,7 @@ class RelayServer:
                     "expires_at": minted.record.expires_at,
                     "bound_device": minted.record.device_id,
                     "credential_offers": minted.record.credential_offers,
+                    "member_kind": minted.record.member_kind,
                 },
             )
         )
@@ -17575,10 +18028,85 @@ class RelayServer:
             "expires_at": minted.record.expires_at,
             "expires_in_s": minted.record.ttl_s,
             "role": minted.record.role,
+            "member_kind": minted.record.member_kind,
+            "attestation_keys_pinned": pinned_count,
             "hosts": list(minted.record.hosts),
             "network_id": record.network_id,
             "network_name": record.name,
             "credential_offers": minted.record.credential_offers,
+            # THE GRANT'S OWN STOP, named separately so a mint receipt says what the
+            # admitted member will keep until: the invite's expiry IS the grant's
+            # (one clock, no second one), and ``None`` is a device invite's answer.
+            "member_expires_at": minted.record.expires_at if member_kind == "pool" else None,
+        }
+
+    def _ctl_attestation_key_add(self, frame: dict[str, Any]) -> dict[str, Any]:
+        """``net_attestation_key_add``: pin one or more control-plane Ed25519 keys."""
+        from local_operator.remote_compute import attestation as attestation_mod
+
+        resolved = self._require_network(str(frame.get("network") or ""))
+        raw_keys = frame.get("keys")
+        if not isinstance(raw_keys, Mapping):
+            raise MeshRefusal(
+                attestation_mod.CODE_MALFORMED_KEY_SET,
+                "keys must be a mapping of key_id to unpadded URL-safe base64 Ed25519 public key",
+            )
+        raw_replace = frame.get("replace", False)
+        if not isinstance(raw_replace, bool):
+            raise MeshRefusal("bad_replace_flag", "replace must be a boolean")
+        replace = raw_replace
+        with store.mutate(resolved.network_id, self.root) as record:
+            receipt = apply_attestation_keys(record, raw_keys, replace=replace)
+            if receipt["added"] or receipt["updated"]:
+                store.save(record, self.root)
+                self.audit.record(
+                    AuditEvent(
+                        event="attestation_keys_changed",
+                        actor=record.self_device_id,
+                        subject=record.network_id,
+                        network_id=record.network_id,
+                        epoch=record.epoch,
+                        detail={
+                            "added": list(receipt["added"]),
+                            "updated": list(receipt["updated"]),
+                            "removed": [],
+                            "count": receipt["count"],
+                        },
+                    )
+                )
+        return {
+            "network_id": record.network_id,
+            "network": record.name,
+            **receipt,
+        }
+
+    def _ctl_attestation_key_rm(self, frame: dict[str, Any]) -> dict[str, Any]:
+        """``net_attestation_key_rm``: remove one pinned control-plane Ed25519 key."""
+        resolved = self._require_network(str(frame.get("network") or ""))
+        key_id = str(frame.get("key_id") or "")
+        with store.mutate(resolved.network_id, self.root) as record:
+            remaining = remove_attestation_key(record, key_id)
+            store.save(record, self.root)
+            self.audit.record(
+                AuditEvent(
+                    event="attestation_keys_changed",
+                    actor=record.self_device_id,
+                    subject=record.network_id,
+                    network_id=record.network_id,
+                    epoch=record.epoch,
+                    detail={
+                        "added": [],
+                        "updated": [],
+                        "removed": [key_id],
+                        "count": remaining,
+                    },
+                )
+            )
+        return {
+            "network_id": record.network_id,
+            "network": record.name,
+            "removed": key_id,
+            "count": remaining,
         }
 
     def _ctl_member_rm(self, frame: dict[str, Any]) -> dict[str, Any]:
@@ -20071,6 +20599,11 @@ class RelayServer:
                 "capabilities": list(member.capabilities),
                 "endpoints": list(member.endpoints),
                 "added_via": member.added_via,
+                # The hard stop and the removal mark together: a tombstone also reads
+                # ``lifecycle = "expired"``, so a listing needs both to say whether a
+                # pool grant ran out or a person revoked it.
+                "expires_at": member.expires_at,
+                "removed_at": member.removed_at,
                 "active": member.active,
                 "suspect": member.suspect,
                 "duplicate_count": member.duplicate_count,
@@ -20884,6 +21417,88 @@ def _verified_pool_attestation(
     )
 
 
+def apply_attestation_keys(
+    record: NetworkRecord,
+    updates: Mapping[str, object],
+    *,
+    replace: bool = False,
+) -> dict[str, Any]:
+    """Validate and merge control-plane Ed25519 attestation keys into ``record``.
+
+    Pure mutation on ``record.attestation_keys`` shared by the live relay
+    control handler and the offline no-relay CLI fallback so both enforce the
+    identical validation rules:
+
+    * every entry passes :func:`parse_pinned_keys` (key-id grammar, exact
+      43-character unpadded URL-safe base64 of a 32-byte Ed25519 public key);
+    * an existing ``key_id`` with identical key material is an idempotent no-op;
+      a different key for the same ``key_id`` is refused unless ``replace=True``;
+    * two distinct ``key_id`` entries in the resulting set may never decode to
+      the same 32-byte public key (SV3 aliasing rule).
+    """
+    from local_operator.remote_compute import attestation as attestation_mod
+
+    try:
+        attestation_mod.parse_pinned_keys(updates)
+    except attestation_mod.AttestationRefusal as exc:
+        raise MeshRefusal(exc.code, exc.sentence) from exc
+
+    added: list[str] = []
+    updated: list[str] = []
+    unchanged: list[str] = []
+    merged: dict[str, str] = dict(record.attestation_keys)
+    for key_id, raw_pub in updates.items():
+        pub = str(raw_pub)
+        existing = merged.get(key_id)
+        if existing is None:
+            added.append(key_id)
+            merged[key_id] = pub
+        elif existing == pub:
+            unchanged.append(key_id)
+        elif replace:
+            updated.append(key_id)
+            merged[key_id] = pub
+        else:
+            raise MeshRefusal(
+                "attestation_key_exists",
+                f"key id {key_id!r} is already pinned with a different public key; "
+                "pass --replace to overwrite it",
+            )
+    try:
+        decoded_all = attestation_mod.parse_pinned_keys(merged)
+    except attestation_mod.AttestationRefusal as exc:
+        raise MeshRefusal(exc.code, exc.sentence) from exc
+    by_bytes: dict[bytes, str] = {}
+    for key_id, key_bytes in decoded_all.items():
+        prior = by_bytes.get(key_bytes)
+        if prior is not None:
+            raise MeshRefusal(
+                attestation_mod.CODE_DUPLICATE_KEY_ID,
+                f"key ids {prior!r} and {key_id!r} carry the same public key bytes; "
+                "two ids must not name one key",
+            )
+        by_bytes[key_bytes] = key_id
+    record.attestation_keys = merged
+    return {
+        "added": sorted(added),
+        "updated": sorted(updated),
+        "unchanged": sorted(unchanged),
+        "count": len(merged),
+        "keys": [{"key_id": k, "public_key": merged[k]} for k in sorted(merged)],
+    }
+
+
+def remove_attestation_key(record: NetworkRecord, key_id: str) -> int:
+    """Remove ``key_id`` from ``record.attestation_keys`` or refuse if absent."""
+    if not isinstance(key_id, str) or not key_id or key_id not in record.attestation_keys:
+        raise MeshRefusal(
+            "attestation_key_not_found",
+            f"key id {key_id!r} is not pinned on network {record.network_id}",
+        )
+    del record.attestation_keys[key_id]
+    return len(record.attestation_keys)
+
+
 def _pool_offer_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """The share list a POOL joiner may be shown: session-scoped keys only (§3.5).
 
@@ -21270,6 +21885,33 @@ def _remaining_of(record: NetworkRecord | None, invite_id: str) -> float:
 def _invite_role(record: NetworkRecord, invite_id: str) -> str:
     invite = record.invite(invite_id)
     return invite.role if invite else "read"
+
+
+def _invite_expires_at(record: NetworkRecord, invite_id: str) -> float:
+    """The hard stop a POOL joiner is admitted with: the SAVED invite row's own expiry.
+
+    Read off the record on disk, inside the admission lock — the same source as the
+    role and the capability set — because the token's payload can be re-tagged by any
+    holder of the network secret and only the saved row is what this device minted and
+    timed.
+
+    REFUSES RATHER THAN RETURNING ``None`` when the saved row's expiry cannot be read:
+    ``expires_at=None`` on a ``kind="pool"`` admission would mean "never expires".
+    Unreachable today — ``acquire_invite`` runs first in the same lock and refuses an
+    invite this device does not hold — so this is a local invariant in the writer, and
+    the reason code and sentence are the existing ones for that case (not retryable:
+    the token is refused, the caller's row is what is wrong).
+    """
+    invite = record.invite(invite_id)
+    expires_at = invite.expires_at if invite is not None else None
+    if (
+        expires_at is None
+        or isinstance(expires_at, bool)
+        or not isinstance(expires_at, (int, float))
+        or (isinstance(expires_at, float) and not math.isfinite(expires_at))
+    ):
+        raise PairingRefusal(REASON_INVALID, "that invite was never minted here")
+    return float(expires_at)
 
 
 def _pool_admitted_role(record: NetworkRecord, invite_id: str) -> str:

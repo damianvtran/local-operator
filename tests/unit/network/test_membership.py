@@ -557,6 +557,9 @@ def test_a_pool_row_cannot_rotate_even_with_admin_in_its_capabilities(root: Path
     record, state = _record()
     peer = _admit_peer(record, role="drive")
     peer.kind = "pool"
+    # A pool row without a stop is inactive, so it would be refused as
+    # not_a_member before the admin gate is reached.
+    peer.expires_at = time.time() + 3600.0
     peer.capabilities = sorted({*peer.capabilities, "admin"})
     incoming = _epoch_frame(record, state, epoch=2)
     incoming["secret"] = wire.b64u(b"n" * 32)
