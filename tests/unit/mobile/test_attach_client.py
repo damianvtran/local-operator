@@ -1110,6 +1110,11 @@ async def test_the_client_signs_instead_of_prompting_when_it_has_no_capability(
     assert [c["op"] for c in asked] == ["operator_challenge"], calls
     assert asked[0]["action"] == "loosen" and asked[0]["request_id"] == "", calls
     assert out["operator_sig"] == "aa" * 71 and out["operator_key_id"] == "0f" * 16
+    # An ack without `presence_window_s` (old runtime) passes window_s=0 to the
+    # signer and attaches NO `operator_window_cert` even when none was signed.
+    signed_calls = [c["signed"] for c in calls if "signed" in c]
+    assert signed_calls and signed_calls[-1]["window_s"] == 0, signed_calls
+    assert "operator_window_cert" not in out
     # The prompt NAMES the session and the effect — the OS dialog cannot, so this
     # copy is the operator's only statement of what they are approving.
     assert prompts and "sess-9" in prompts[0] and "LOOSEN" in prompts[0], prompts

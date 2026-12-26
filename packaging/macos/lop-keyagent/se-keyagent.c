@@ -87,6 +87,13 @@
    operator's real key. */
 #define DEFAULT_TAG "com.local-operator.operator.v1"
 
+/*: The dedicated tag for the Touch ID approval WINDOW key: a Secure Enclave
+    P-256 key WITHOUT UserPresence ACL so approvals inside a fixed window (<= 900 s
+    per main-key Touch ID gesture) do not raise another sheet. `window-ensure` is
+    hard-locked to THIS tag and `create` refuses it, so neither tag can ever be
+    created with the other's access-control policy. */
+#define WINDOW_TAG "com.local-operator.operator.window.v1"
+
 /*: Exit codes. See docs/design/operator-key-agent.md §4.3. */
 #define EXIT_CANCELLED 2 /* the human cancelled the presence prompt (-128)    */
 #define EXIT_NO_KEY 3    /* nothing stored under the tag (-25300)              */
@@ -292,6 +299,12 @@ static CFDataRef public_point(SecKeyRef key) {
  *  ``Security.framework/Headers/SecAccessControl.h``, and pins the fact that this
  *  file names the SYMBOLS rather than numbers. */
 #define ACCESS_FLAGS (kSecAccessControlPrivateKeyUsage | kSecAccessControlUserPresence)
+
+/*: Access flags for the WINDOW key ONLY: PrivateKeyUsage WITHOUT UserPresence.
+    Symbolic SDK symbols, never shift literals, and never combined with
+    UserPresence — a window key that carried UserPresence would prompt on every
+    warm signature and defeat the window's purpose. */
+#define WINDOW_ACCESS_FLAGS kSecAccessControlPrivateKeyUsage
 
 /*: The access-control object for one ladder rung, or NULL with ``*err`` set.
  *
@@ -917,9 +930,87 @@ static int cmd_purge(CFDataRef tag, const char *tagtext) {
 
 /* --------------------------------------------------------------------------- */
 
+/*: window-ensure — return (or create, prompt-free) the NON-presence window key.
+ *
+ *  HARD TAG GATE BEFORE ANY KEYCHAIN CALL. Without this refusal a caller could
+ *  pass --tag com.local-operator.operator.v1 and pre-create (or confuse callers
+ *  about) a tag without UserPresence ACL, silently downgrading the main
+ *  operator key's presence boundary. Only WINDOW_TAG is accepted, and `create`
+ *  in turn refuses WINDOW_TAG in main so the tag/ACL pairing cannot be inverted
+ *  from either direction.
+ *
+ *  Borrows `tag` from main (never creates or releases the tag CFDataRef, matching
+ *  cmd_create). Access control is kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+ *  with WINDOW_ACCESS_FLAGS, so creation and signing NEVER raise Touch ID. */
+static int cmd_window_ensure(CFDataRef tag, const char *tagtext) {
+    if (strcmp(tagtext, WINDOW_TAG) != 0) {
+        emit_usage_error("window-ensure refuses any tag other than the dedicated window tag");
+        return EXIT_USAGE;
+    }
+
+    OSStatus seen_status = errSecSuccess;
+    SecKeyRef seen = find_key(tag, &seen_status);
+    if (seen) {
+        CFDataRef point = public_point(seen);
+        CFRelease(seen);
+        return emit_key_reply(point, 1, NULL);
+    }
+
+    refusal_t one = {0};
+    CFErrorRef access_err = NULL;
+    SecAccessControlRef access = SecAccessControlCreateWithFlags(
+        NULL, kSecAttrAccessibleWhenUnlockedThisDeviceOnly, WINDOW_ACCESS_FLAGS, &access_err);
+    if (!access) {
+        OSStatus status = access_err ? (OSStatus)CFErrorGetCode(access_err) : errSecParam;
+        record_refusal(&one, "access control", LADDER[1], status, access_err);
+        if (access_err) CFRelease(access_err);
+        emit_failure(&one, 1, &one);
+        return EXIT_REFUSED;
+    }
+
+    CFMutableDictionaryRef private_attrs = make_private_attrs(tag, access);
+    CFRelease(access);
+
+    CFNumberRef size = make_size_number();
+    CFMutableDictionaryRef attrs = make_generation_dict(private_attrs, size);
+    CFRelease(size);
+    CFRelease(private_attrs);
+
+    CFErrorRef err = NULL;
+    SecKeyRef key = SecKeyCreateRandomKey(attrs, &err);
+    CFRelease(attrs);
+    if (!key) {
+        OSStatus status = err ? (OSStatus)CFErrorGetCode(err) : errSecParam;
+        if (status == errSecDuplicateItem) {
+            if (err) CFRelease(err);
+            OSStatus found_status = errSecSuccess;
+            SecKeyRef existing = find_key(tag, &found_status);
+            if (!existing) {
+                refusal_t lookup = {0};
+                record_refusal(&lookup, "key lookup", "", found_status, NULL);
+                emit_failure(&lookup, 1, &lookup);
+                return EXIT_REFUSED;
+            }
+            CFDataRef point = public_point(existing);
+            CFRelease(existing);
+            return emit_key_reply(point, 1, NULL);
+        }
+        record_refusal(&one, "key generation", LADDER[1], status, err);
+        if (err) CFRelease(err);
+        emit_failure(&one, 1, &one);
+        return EXIT_REFUSED;
+    }
+
+    CFDataRef point = public_point(key);
+    CFRelease(key);
+    return emit_key_reply(point, 0, LADDER[1]);
+}
+
+
 static void usage(void) {
-    fputs("usage: lop-keyagent <create|public|exists|sign|doctor|selftest|purge> [--tag <tag>]\n"
+    fputs("usage: lop-keyagent <create|public|exists|sign|window-ensure|doctor|selftest|purge> [--tag <tag>]\n"
           "  sign reads the message to sign from stdin\n"
+          "  window-ensure ensures the non-presence window key (dedicated window tag only)\n"
           "  selftest asserts this binary's CoreFoundation ownership model (no keychain)\n",
           stderr);
 }
@@ -942,6 +1033,14 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* create must never mint the non-presence window tag, and window-ensure never
+       mints any other tag: refuse BOTH before touching the keychain. Checked here
+       (before CFDataCreate) so main's single CFRelease(tag) stays exact. */
+    if (strcmp(verb, "create") == 0 && strcmp(tagtext, WINDOW_TAG) == 0) {
+        emit_usage_error("create refuses the window tag: window-ensure owns its non-presence ACL");
+        return EXIT_USAGE;
+    }
+
     /* THE APPLICATION TAG IS CREATED ONCE, HERE, AND OUTLIVES EVERY LADDER
        ITERATION. It used to be created and released inside a loop in Python,
        which handed a released CFDataRef to the next iteration's dictionary — the
@@ -958,6 +1057,7 @@ int main(int argc, char **argv) {
     else if (strcmp(verb, "public") == 0) rc = cmd_public_or_exists(tag, 0);
     else if (strcmp(verb, "exists") == 0) rc = cmd_public_or_exists(tag, 1);
     else if (strcmp(verb, "sign") == 0) rc = cmd_sign(tag);
+    else if (strcmp(verb, "window-ensure") == 0) rc = cmd_window_ensure(tag, tagtext);
     else if (strcmp(verb, "doctor") == 0) rc = cmd_doctor(tag, tagtext);
     else if (strcmp(verb, "selftest") == 0) rc = cmd_selftest(tag);
     else if (strcmp(verb, "purge") == 0) rc = cmd_purge(tag, tagtext);

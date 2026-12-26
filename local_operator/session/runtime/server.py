@@ -3645,10 +3645,12 @@ def _fit_sync_history_inline_ui(
 
 def _is_site_decide_target(request_id: str) -> bool:
     """Whether a ``decide`` request id (``ask#question#word``) names a headless
-    node's ``site:v1:`` card (``browser_bridge/site_approval.py``)."""
-    from local_operator.browser_bridge.site_approval import SITE_QUESTION_PREFIX
+    node's ``site:v1:`` card (``browser_bridge/site_approval.py``).
 
-    return f"#{SITE_QUESTION_PREFIX}" in str(request_id)
+    Delegates to ``operator_verify.is_site_decide_target`` so challenge minting,
+    window eligibility and signature verification share ONE site-target rule.
+    """
+    return operator_verify.is_site_decide_target(request_id)
 
 
 def _site_old_signer_refusal() -> str:
@@ -8167,7 +8169,12 @@ class RuntimeServer:
                     "operator_key_id": str(frame.get("operator_key_id") or ""),
                     "challenge": challenge,
                 }
-                if signature is True and challenge and frame.get("operator_cert") is None
+                if (
+                    signature is True
+                    and challenge
+                    and frame.get("operator_cert") is None
+                    and not frame.get("operator_window_cert")
+                )
                 else None
             )
             mint_bridge_decide_grant(
@@ -8191,6 +8198,33 @@ class RuntimeServer:
                 self._record.session_id,
             )
         return admitted
+
+    def _presence_window_s(
+        self, action: str, request_id: str, anchor: OperatorAnchor | None
+    ) -> int:
+        """Effective Touch ID presence window (seconds) for this action, or `0`.
+
+        Returns `0` unless ALL hold: a usable anchor whose backend is
+        ``secure-enclave`` with ``presence is True`` (Touch ID is enrolled as this
+        Mac's operator presence backend), `window_action_allowed(action,
+        request_id)` (never `answer`, never a headless site-card `decide`), and a
+        positive configured `operator.presence_window_s` (default 900, clamped
+        `[0, 900]`). Because BOTH the `operator_challenge` ack and
+        `_operator_signature_check` call this same helper, setting
+        `operator.presence_window_s: 0` disables warm-window acceptance on this
+        live runtime on the very next check — already-minted grants stop being
+        honoured without waiting for expiry.
+        """
+        if (
+            anchor is None
+            or anchor.backend != "secure-enclave"
+            or anchor.presence is not True
+            or not operator_verify.window_action_allowed(action, request_id)
+        ):
+            return 0
+        from local_operator.operator.window_config import effective_config_window_s
+
+        return effective_config_window_s(config_dir())
 
     def _operator_signature_verdict(self, frame: dict[str, Any], conn: _ClientConn) -> bool | None:
         """The verdict alone; see :meth:`_operator_signature_check`."""
@@ -8249,6 +8283,9 @@ class RuntimeServer:
             operator_cert=frame.get("operator_cert"),
             device_spki=device_spki,
             now=int(time.time()),
+            window_cert=frame.get("operator_window_cert"),
+            window_s=self._presence_window_s(action=action, request_id=request_id, anchor=anchor),
+            anchor_backend=anchor.backend if anchor is not None else "",
         )
         return verdict, str(challenge)
 
@@ -9149,6 +9186,11 @@ class RuntimeServer:
                     now + _CHALLENGE_TTL_S,
                 )
                 self._live_challenges[challenge] = now + _CHALLENGE_TTL_S
+                loaded = self._anchor_cache.get()
+                ack_anchor = loaded.anchor if loaded.usable else None
+                effective_window_s = self._presence_window_s(
+                    action=action, request_id=request_id, anchor=ack_anchor
+                )
                 await self._send_to(
                     conn,
                     {
@@ -9170,6 +9212,7 @@ class RuntimeServer:
                         "req": req,
                         "challenge": challenge,
                         "expires_s": int(_CHALLENGE_TTL_S),
+                        "presence_window_s": effective_window_s,
                     },
                 )
                 return

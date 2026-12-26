@@ -709,6 +709,13 @@ def validate_signature_fields(frame: dict[str, Any]) -> None:
         certificate = frame.get("operator_cert")
         if not isinstance(certificate, str) or not certificate or len(certificate) > 4096:
             raise ValueError("operator_cert must be a bounded string")
+    if "operator_window_cert" in frame:
+        # The anchor-signed WindowGrant admitting a local non-presence window
+        # key (`verify.MAX_WINDOW_CERT_BYTES`, mirrored like operator_cert's
+        # literal 4096 to keep types.py off operator's import graph). Shape only.
+        window_cert = frame.get("operator_window_cert")
+        if not isinstance(window_cert, str) or not window_cert or len(window_cert) > 4096:
+            raise ValueError("operator_window_cert must be a bounded string")
 
 
 # ---------------------------------------------------------------------------

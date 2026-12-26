@@ -14,7 +14,10 @@ unsigned process gets is "not found", not "refused".
 So the native work lives in a small Developer-ID-signed app bundle that ships
 inside the macOS wheel (``lop-keyagent.app``, built by
 ``packaging/macos/assemble_keyagent_bundle.sh``), and every verb — create, load,
-sign — is a one-shot subprocess call to it. :mod:`local_operator.operator.keychain`
+sign — is `window-ensure` (prompt-free, hard-locked in C to the dedicated non-presence
+window tag `com.local-operator.operator.window.v1` — see
+``verify.WINDOW_APPLICATION_TAG``) — is a one-shot subprocess call to it.
+:mod:`local_operator.operator.keychain`
 owns the failure copy and the diagnosis vocabulary; this module owns the protocol,
 the pre-flight verification and the bounded execution, and it raises
 :class:`KeyagentError` carrying machine-readable facts rather than prose.
@@ -683,6 +686,24 @@ class KeyagentClient:
         is the protection class the ladder actually achieved.
         """
         reply = self._invoke("create")
+        return KeyPublic(
+            point=_point(reply),
+            reused=bool(reply.get("reused")),
+            rung=str(reply.get("rung") or ""),
+        )
+
+    def ensure_window(self) -> KeyPublic:
+        """Return (or create prompt-free) the NON-presence approval window key.
+
+        Prompt-free because the C helper builds the key's ACL with
+        ``WINDOW_ACCESS_FLAGS`` (`kSecAccessControlPrivateKeyUsage` only, NO
+        `UserPresence`) and refuses any `--tag` other than `WINDOW_APPLICATION_TAG`
+        before touching the keychain. Runs under ``quick_timeout`` (10 s) via
+        ``_invoke`` because it never waits on a human gesture. Callers are
+        expected to pass ``tag=WINDOW_APPLICATION_TAG``; the C helper enforces
+        the same constant independently of what Python passes.
+        """
+        reply = self._invoke("window-ensure")
         return KeyPublic(
             point=_point(reply),
             reused=bool(reply.get("reused")),

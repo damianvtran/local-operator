@@ -3614,6 +3614,23 @@ SETTINGS: tuple[Setting, ...] = (
             ),
         ),
     ),
+    # LIVE, read on every challenge mint and signature check (`window_config`).
+    # Only consulted when the anchor backend is Secure Enclave with presence
+    # enrolled; `0` restores strict per-approval Touch ID. Maximum is the
+    # verifier's hard `PRESENCE_WINDOW_S` ceiling (literal here to keep
+    # `settings_io` off the operator package's import path).
+    Setting(
+        key="operator.presence_window_s",
+        path=("operator", "presence_window_s"),
+        section="approvals",
+        label=_t(_ws.operator_presence_window_s_label()),
+        kind=Kind.INT,
+        default=900,
+        help=_t(_ws.operator_presence_window_s_help()),
+        minimum=0,
+        maximum=900,
+        unit="seconds",
+    ),
     # -- session storage ----------------------------------------------------
     Setting(
         key="auto_save_conversation",
