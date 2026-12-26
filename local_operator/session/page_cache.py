@@ -83,7 +83,7 @@ from typing import cast
 
 from pydantic import BaseModel
 
-from local_operator.session import compression, open_trace
+from local_operator.session import compression, open_io, open_trace
 from local_operator.session.transcript import (
     TranscriptPage,
     read_transcript_page,
@@ -537,7 +537,7 @@ async def _read_and_publish(
             return page, None
         return page, retained_bytes((key, page), cache.admit_limit)
 
-    page, size = await asyncio.to_thread(read_and_size)
+    page, size = await open_io.offload(read_and_size)
     if (
         key is not None
         # A re-stat of an archive binds the key, not the decoded rows. A

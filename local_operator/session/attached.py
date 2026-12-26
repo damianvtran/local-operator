@@ -106,7 +106,7 @@ from local_operator.mobile.types import (
 )
 from local_operator.profile_actions import ProfileActionReply
 from local_operator.providers.local import LOCAL_PROVIDER_IDS
-from local_operator.session import open_trace
+from local_operator.session import open_io, open_trace
 from local_operator.session.attachments import AttachmentStore, store_for_transcript_dir
 from local_operator.session.cold_metadata import (
     ColdMetadata,
@@ -2418,7 +2418,7 @@ class AttachedSession:
             with trace.phase("transcript_exists") if trace else contextlib.nullcontext():
                 directory = config_dir / "sessions" / session_id
                 has_transcript = _compression.has_transcript(directory)
-                self._cold_boundary = await asyncio.to_thread(spend_boundary, directory)
+                self._cold_boundary = await open_io.offload(spend_boundary, directory)
             # THE DEFERRED RECORD IS READ BEFORE THE SYNTHESIS, so a HIT can hand the
             # model resolution the journal's selection the record already proved
             # (``ColdMetadata.selection``) instead of re-scanning the journal for it —
@@ -2473,7 +2473,7 @@ class AttachedSession:
                 # Children can persist a roster before the parent's first transcript
                 # row. Absence of that file must not hide independently durable spend.
                 state = await self._restore_cold_details(state)
-                state = await asyncio.to_thread(self._cold_goal, state)
+                state = await open_io.offload(self._cold_goal, state)
             with trace.phase("install_prepare") if trace else contextlib.nullcontext():
                 # THE INSTALL'S STATE-SIZED WORK, PAID OFF THE CALLER'S LOOP. The
                 # desktop opens cold facades on the ONE serving event loop, and on
@@ -2486,7 +2486,7 @@ class AttachedSession:
                 # object: nothing else holds it, and nothing is published until
                 # ``_install_frontend`` below, which stays synchronous so the
                 # install itself is still one step on the loop.
-                frozen, detached_jobs = await asyncio.to_thread(_prepare_cold_install, state)
+                frozen, detached_jobs = await open_io.offload(_prepare_cold_install, state)
             with trace.phase("install_finalize") if trace else contextlib.nullcontext():
                 # THE ONE INSTALL THAT IS A RESTORE. Everything in ``state`` here was
                 # read out of the durable checkpoint, so the MCP round it carries is
@@ -2723,7 +2723,7 @@ class AttachedSession:
             # worker may.
             trace = getattr(self, "_cold_open_trace", None)
             if trace is None:
-                durable = await asyncio.to_thread(FrontendSessionState.model_validate, raw)
+                durable = await open_io.offload(FrontendSessionState.model_validate, raw)
             else:
                 durable = await trace.worker(
                     open_trace.ColdWorkerPhase.DURABLE_VALIDATE,
@@ -2759,7 +2759,7 @@ class AttachedSession:
         # registry (directory + brief files), and every other read this open
         # makes is off the loop for the same reason (agent review round 1,
         # MINOR-3). Best-effort either way.
-        cold_agent, cold_team, cold_identity = await asyncio.to_thread(
+        cold_agent, cold_team, cold_identity = await open_io.offload(
             self._cold_attachment_slots, durable.active_agent, durable.active_team
         )
         restored = state.model_copy(
@@ -3947,7 +3947,7 @@ class AttachedSession:
             # owner delegates to that same function, so THIS DEVICE'S BEHAVIOUR IS
             # UNCHANGED, and a remote owner asks the peer and reproduces both of
             # its states ("no owner" and "an owner that published no record").
-            record, owner = await asyncio.to_thread(self._owner.locate)
+            record, owner = await open_io.offload(self._owner.locate)
             if _owner_lookup_trace is not None:
                 # Observe the existing result before local recovery can turn
                 # PID-only into a record. Memo/retained/cancelled reads that
@@ -3971,7 +3971,7 @@ class AttachedSession:
                 # ``locate`` has already asked the peer both of the questions this
                 # fallback exists for, and its answer is the only one that can be
                 # true here.
-                record = await asyncio.to_thread(dialable_owner_record, self._config_dir, owner)
+                record = await open_io.offload(dialable_owner_record, self._config_dir, owner)
             if record is None or self._disposed:
                 if budget is not None:
                     self._note_read_cold_reason(record, owner)
@@ -7079,7 +7079,7 @@ class AttachedSession:
         self._live_message_phase = {}
         self._seed_skipped_replay_durable_ids(frontend)
         delta = (
-            await asyncio.to_thread(
+            await open_io.offload(
                 read_appended_messages_since,
                 self._config_dir / "sessions" / self._session_id,
                 expected_ino=prev_wm[0],
@@ -7095,7 +7095,7 @@ class AttachedSession:
             if messages:
                 self._replay_durable_suffix(messages)
         else:
-            self._local_replay_watermark = await asyncio.to_thread(
+            self._local_replay_watermark = await open_io.offload(
                 self._capture_local_journal_watermark
             )
             resync = self._history_resync_callback
@@ -7134,7 +7134,7 @@ class AttachedSession:
             self._history_ids = set()
             self._live_message_phase = {}
             self._seed_skipped_replay_durable_ids(frontend)
-            self._local_replay_watermark = await asyncio.to_thread(
+            self._local_replay_watermark = await open_io.offload(
                 self._capture_local_journal_watermark
             )
             self._filter_known_messages()
@@ -8105,7 +8105,7 @@ class AttachedSession:
         if replay is None:
             replay = await load_cold_replay(
                 key,
-                lambda: asyncio.to_thread(
+                lambda: open_io.offload(
                     self._cold_replay,
                     key=key,
                     want_checkpoint=want_checkpoint,
@@ -8197,14 +8197,14 @@ class AttachedSession:
         trace = getattr(self, "_cold_open_trace", None)
         if witness is None or path is None:
             return None
-        record = await asyncio.to_thread(read_cold_metadata, path, witness_for(witness))
+        record = await open_io.offload(read_cold_metadata, path, witness_for(witness))
         if trace is not None:
             trace.fields["metadata_record"] = "hit" if record is not None else "miss"
         if record is None:
             # A traced MISS records only the proof's fixed reasons, counts
             # and times. No stats allocation or lookup clock on untraced opens.
             stats: dict[str, Any] | None = {} if trace is not None else None
-            record = await asyncio.to_thread(build_cold_tail_metadata, witness, path, stats)
+            record = await open_io.offload(build_cold_tail_metadata, witness, path, stats)
             if trace is not None and stats is not None:
                 trace.fields.update(stats)
         if record is None:

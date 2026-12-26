@@ -72,13 +72,17 @@ from local_operator.resume import (
 from local_operator.server.models.desktop_sessions import AdmissionStatus, MoveReceipt
 from local_operator.server.retire import RETIRING_MESSAGE, DaemonRetiring
 from local_operator.server.utils.attention_coordinator import AttentionCoordinator
-from local_operator.server.utils.executors import run_interactive, run_snapshot
+from local_operator.server.utils.executors import (
+    run_background,
+    run_interactive,
+    run_snapshot,
+)
 
 # The derived per-session index behind the checkpoint rail (design D1/D8/D9):
 # one module owns the scan, its cache and its invalidation, and this adapter is
 # only the door. Imported as a module so tests can drive its decision paths off
 # the bridge without a second seam.
-from local_operator.session import compression, index_read_model, open_trace
+from local_operator.session import compression, index_read_model, open_io, open_trace
 from local_operator.session import row_clip as _row_clip
 from local_operator.session import transcript_find, transcript_index
 
@@ -652,9 +656,9 @@ class _OpeningHistoryCut:
         # A restored plain file or newly preferred codec invalidates the archive.
         return (name, compression.journal_file_stamp(current)) != self.archive_generation
 
-    def start(self, directory: Path) -> asyncio.Task[bool]:
+    def start(self, directory: Path, executors: Any) -> asyncio.Task[bool]:
         """Begin the off-loop recheck; :meth:`settle` bounds the wait for it."""
-        return asyncio.ensure_future(asyncio.to_thread(self.invalidated, directory))
+        return asyncio.create_task(run_background(executors, self.invalidated, directory))
 
     @staticmethod
     async def settle(probe: asyncio.Task[bool]) -> bool:
@@ -981,7 +985,7 @@ def _log_abandoned_frame_read(task: asyncio.Future[Any]) -> None:
 
 
 async def _bounded_frame_read(
-    deadline: float | None, func: Any, /, *args: Any, **kwargs: Any
+    deadline: float | None, func: Any, /, *args: Any, executors: Any = None, **kwargs: Any
 ) -> tuple[bool, Any]:
     """Run ``func`` on a worker thread, waiting at most until ``deadline``.
 
@@ -999,7 +1003,7 @@ async def _bounded_frame_read(
         # Spent before the read began: starting a worker only to discard it
         # would queue one more hop ahead of the next open.
         return False, None
-    read = asyncio.ensure_future(asyncio.to_thread(func, *args, **kwargs))
+    read = asyncio.create_task(run_background(executors, func, *args, **kwargs))
     # Attached BEFORE the wait so a request cancelled mid-wait (the viewer
     # clicked elsewhere) also retrieves the abandoned read's exception.
     read.add_done_callback(_log_abandoned_frame_read)
@@ -2206,10 +2210,17 @@ class DesktopSessionBridge:
         cwd_unconfirmed: bool = False,
         remote_row: SessionRow | None = None,
         draft: _Draft | None = None,
+        executors: Any = None,
         attention_coordinator: AttentionCoordinator | None = None,
         on_computer_escalation: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.root, self.session_id, self.cwd = root, session_id, cwd
+        # Attention, companion facts and the opening-cut check can outlive their
+        # deadlines: cancelling an await cannot stop a running thread. Use the
+        # background lane for these so even two stuck reads leave snapshot
+        # workers free to load history and serialize the fallback SSE frames.
+        self._executors = executors
+        self._open_worker = functools.partial(run_snapshot, executors)
         self._attention_coordinator: AttentionCoordinator | None = attention_coordinator
         self._on_computer_escalation = on_computer_escalation
         self._refresh_watch_task: asyncio.Task[None] | None = None
@@ -2735,7 +2746,7 @@ class DesktopSessionBridge:
                     if warm_in_flight:
                         from local_operator.mobile import attach_client
 
-                        record, owner_pid = await asyncio.to_thread(
+                        record, owner_pid = await open_io.offload(
                             attach_client.find_runtime_record, self.root, self.session_id
                         )
                         skip_existing_attach = record is None and owner_pid is None
@@ -3244,9 +3255,7 @@ class DesktopSessionBridge:
                 if self.draft is not None:
                     birth = self.draft.model
                 else:
-                    birth = await asyncio.to_thread(
-                        draft_birth_selection, self.root, self.session_id
-                    )
+                    birth = await open_io.offload(draft_birth_selection, self.root, self.session_id)
                 if phase_times is not None:
                     phase_times["birth_await_ms"] = (time.monotonic() - birth_at) * 1000
                 cold_at = time.monotonic() if phase_times is not None else 0.0
@@ -4882,8 +4891,10 @@ class DesktopSessionBridge:
             # roster, on the loop, once per attention poll): see
             # ``_canonical_state``. Deep-copied because the caller owns the result.
             return copy.deepcopy(dict(getattr(self._canonical_state(), "attention", {}) or {}))
-        return await asyncio.to_thread(
-            AttentionStore(self.root / "attention.db").state, f"session/{self.session_id}"
+        return await run_background(
+            self._executors,
+            AttentionStore(self.root / "attention.db").state,
+            f"session/{self.session_id}",
         )
 
     async def _maybe_publish_notification(
@@ -5368,13 +5379,13 @@ class DesktopSessionBridge:
 
         root = self.root
         try:
-            entry = await asyncio.to_thread(store.read_entry, root, self.session_id)
+            entry = await open_io.offload(store.read_entry, root, self.session_id)
             if entry is None:
                 return None
             # The same window the aggregate route applies (``asks.lapsed_visible_for``,
             # decision D8), polled on the loop with its listener fan-out.
             window = lapsed_visible_ms(root, poll_now=True)
-            rows = await asyncio.to_thread(
+            rows = await open_io.offload(
                 store.session_asks,
                 root,
                 self.session_id,
@@ -5489,7 +5500,7 @@ class DesktopSessionBridge:
                 and remote is not None
                 and getattr(remote, "is_cold", False)
             ):
-                observed = await asyncio.to_thread(
+                observed = await open_io.offload(
                     compression.observe_transcript_source,
                     self.root / "sessions" / self.session_id,
                     plain_only=True,
@@ -5520,12 +5531,13 @@ class DesktopSessionBridge:
             note_stream()
             return page, (time.monotonic() - started) * 1000
 
-        attention_ms, (history, history_ms), cold_asks, stored_title = await asyncio.gather(
-            _wait_attention(),
-            _read_history(),
-            self._cold_ask_rows(),
-            self._stored_title_fallback(),
-        )
+        with open_io.use_worker(self._open_worker):
+            attention_ms, (history, history_ms), cold_asks, stored_title = await asyncio.gather(
+                _wait_attention(),
+                _read_history(),
+                self._cold_ask_rows(),
+                self._stored_title_fallback(),
+            )
         # Emit stage marks in canonical order after parallel gather completes:
         # each coroutine records its own elapsed ms from ``started`` while running
         # concurrently, and emitting here keeps open_trace stage order deterministic
@@ -5574,7 +5586,7 @@ class DesktopSessionBridge:
         # a later mutation may conservatively cost a repair, but a metadata
         # stall must never block this loop or move the captured seq/epoch.
         if opening_cut is not None and opening_cut.attempted and self.remote_row is None:
-            probe = opening_cut.start(self.root / "sessions" / self.session_id)
+            probe = opening_cut.start(self.root / "sessions" / self.session_id, self._executors)
             try:
                 state = await self._wire_state_off_loop(capture)
             except BaseException:
@@ -5595,7 +5607,7 @@ class DesktopSessionBridge:
                 # no row is ever dropped or leaked across capability gates.
                 prev_ino, prev_size, _prev_mtime = opening_cut.signature
                 session_dir = self.root / "sessions" / self.session_id
-                appended = await asyncio.to_thread(
+                appended = await self._open_worker(
                     read_appended_entries_since,
                     session_dir,
                     expected_ino=prev_ino,
@@ -5756,7 +5768,7 @@ class DesktopSessionBridge:
         from local_operator.resume import stored_session_title
 
         try:
-            return await asyncio.to_thread(
+            return await open_io.offload(
                 stored_session_title, self.root / "sessions" / self.session_id
             )
         except Exception:  # noqa: BLE001 -- decoration must not cost the open
@@ -6019,7 +6031,7 @@ class DesktopSessionBridge:
         # A peer's id may also exist on this disk; never consult that copy.
         if self.remote_row is not None:
             return {}
-        instant = await asyncio.to_thread(fork_instant, self.root / "sessions" / self.session_id)
+        instant = await open_io.offload(fork_instant, self.root / "sessions" / self.session_id)
         return {"forked_at": instant} if instant is not None else {}
 
     async def _condensed_history(
@@ -6052,7 +6064,7 @@ class DesktopSessionBridge:
         """
         remote = self.remote
         if remote is not None and getattr(remote, "is_cold", False):
-            tail_live = await asyncio.to_thread(self._is_tail_live)
+            tail_live = await open_io.offload(self._is_tail_live)
         else:
             tail_live = self._is_tail_live()
         origin = await self._fork_metadata()
@@ -6066,7 +6078,7 @@ class DesktopSessionBridge:
                 else CONDENSED_HISTORY_MAX_WIRE_BYTES
             )
             budget = cap - (_row_clip.wire_size(origin) - 1)
-        result = await asyncio.to_thread(
+        result = await open_io.offload(
             read_condensed_page,
             self.root / "sessions" / self.session_id,
             before_id=before_id,
@@ -7094,6 +7106,7 @@ class DesktopSessionBridge:
             self.root,
             self.session_id,
             source,
+            executors=self._executors,
             prefix_ok=transcript_index.companion_first(self.root, self.session_id),
         )
         if not finished:
@@ -7139,6 +7152,7 @@ class DesktopSessionBridge:
                 index_read_model.frame_facts,
                 self.root,
                 self.session_id,
+                executors=self._executors,
                 collected_ids=[row["id"] for row in collected],
                 reaches_eof=reaches_eof,
                 order_ids=order_ids,
@@ -7325,6 +7339,7 @@ class DesktopSessionBridge:
             index_read_model.order_facts,
             self.root,
             self.session_id,
+            executors=self._executors,
             collected_ids=[row["id"] for row in answer["entries"]],
             order_ids=ids,
             source=source,
@@ -12355,7 +12370,8 @@ class DesktopSessions:
             from local_operator.server.utils.desktop_profiles import validate_target
             from local_operator.teams import TeamRegistry
 
-            binding[target["kind"]] = await asyncio.to_thread(
+            binding[target["kind"]] = await run_interactive(
+                self._executors,
                 # The registries are BUILT in the worker too: both constructors walk
                 # their directories, which the argument list ran on the loop.
                 lambda: validate_target(
@@ -12363,7 +12379,7 @@ class DesktopSessions:
                     TeamRegistry(self.root),
                     target["kind"],
                     target["name"],
-                )
+                ),
             )
         session_id: str | None = None
         from_draft = False
@@ -12535,7 +12551,8 @@ class DesktopSessions:
             from local_operator.server.utils.desktop_profiles import validate_target
             from local_operator.teams import TeamRegistry
 
-            await asyncio.to_thread(
+            await run_interactive(
+                self._executors,
                 # The registries are BUILT in the worker too: both constructors walk
                 # their directories, which the argument list ran on the loop.
                 lambda: validate_target(
@@ -12543,7 +12560,7 @@ class DesktopSessions:
                     TeamRegistry(self.root),
                     target["kind"],
                     target["name"],
-                )
+                ),
             )
         self._prune_drafts()
         while len(self.drafts) >= DRAFT_COUNT_MAX:
@@ -14246,6 +14263,7 @@ class DesktopSessions:
                         draft.cwd,
                         retiring=self.retiring_probe,
                         draft=draft,
+                        executors=self._executors,
                         attention_coordinator=self.attention_coordinator,
                         on_computer_escalation=self._schedule_computer_escalation_announce,
                     )
@@ -14368,6 +14386,7 @@ class DesktopSessions:
                                 retiring=self.retiring_probe,
                                 cwd_unconfirmed=unconfirmed,
                                 remote_row=located.remote_row,
+                                executors=self._executors,
                                 attention_coordinator=self.attention_coordinator,
                                 on_computer_escalation=self._schedule_computer_escalation_announce,
                             )
@@ -14378,16 +14397,21 @@ class DesktopSessions:
             # ago, and two facades must never drive one session. The handout taken
             # above keeps THIS bridge from being evicted while we wait.
             await self._await_retired(session_id)
-            if ingress_trace is not None:
-                await bridge.acquire(
-                    read=read, control_only=control_only, ingress_trace=ingress_trace
-                )
-            elif control_only:
-                await bridge.acquire(read=read, control_only=True)
-            elif join_warm:
-                await bridge.acquire(read=read, join_warm=True)
-            else:
-                await bridge.acquire(read=read)
+            # Birth, cold restore and the subsequent owner probe are one foreground
+            # operation. A peer lookup can block on the network, so leave it off
+            # the local snapshot lane. Do not lend this scope to the route body.
+            worker = bridge._open_worker if bridge.remote_row is None else None
+            with open_io.use_worker(worker):
+                if ingress_trace is not None:
+                    await bridge.acquire(
+                        read=read, control_only=control_only, ingress_trace=ingress_trace
+                    )
+                elif control_only:
+                    await bridge.acquire(read=read, control_only=True)
+                elif join_warm:
+                    await bridge.acquire(read=read, join_warm=True)
+                else:
+                    await bridge.acquire(read=read)
         finally:
             # The window closes when acquire() returns, success or failure: from
             # here on the bridge is an ordinary resident one, and ``users`` (which
