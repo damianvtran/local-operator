@@ -10,15 +10,18 @@ itself never attaches a team on its own.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
+from collections.abc import Awaitable
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
 from local_operator import session_factory
 from local_operator.agent_profiles import install_seed
 from local_operator.agents import AgentRegistry
+from local_operator.classification.context import Candidate
 from local_operator.classification.recommend import Recommendation, render_block
 from local_operator.harness.types import StreamEndEvent, StreamTextDelta, ToolContext
 from local_operator.resume import read_session_attachment
@@ -26,6 +29,7 @@ from local_operator.session.goal import GoalState
 from local_operator.session.session import Session
 from local_operator.session.transcript import Transcript
 from local_operator.teams import TeamEditFields, TeamMember, TeamRegistry
+from local_operator.tools.confinement import shell_sandbox_known_unavailable_reason
 from local_operator.tools.team_tool import build_team_tool, execute_team
 from tests.unit.session.test_session import MODEL, ScriptedStream
 
@@ -108,10 +112,19 @@ def _build_session(
     return session
 
 
-def _team_candidate_row() -> session_factory._ClassificationCandidate:
-    return session_factory._ClassificationCandidate(
-        "team", "lopdev", "Ship local-operator features", "team:lopdev"
+def _team_candidate_row() -> Candidate:
+    return Candidate(
+        kind="team",
+        name="lopdev",
+        description="Ship local-operator features",
+        resource_url="team:lopdev",
     )
+
+
+async def _system_blocks(session: Session) -> list[str]:
+    """Await ``Session._system_blocks()`` whether the provider is sync or async."""
+    blocks = session._system_blocks()
+    return await cast(Awaitable[list[str]], blocks) if inspect.isawaitable(blocks) else blocks
 
 
 @pytest.mark.asyncio
@@ -154,7 +167,7 @@ async def test_attach_through_execute_team_applies_on_next_model_step_and_persis
         rec = Recommendation(resources=(_team_candidate_row(),))
 
         # Advisory invariant: rendering/handling a recommendation mutates NOTHING.
-        before_blocks = await session._system_blocks()
+        before_blocks = await _system_blocks(session)
         block_text = session_factory._classification_block(
             hooks, rec, picked=(), catalogue="", limit=10
         )
@@ -178,6 +191,7 @@ async def test_attach_through_execute_team_applies_on_next_model_step_and_persis
         assert session.active_agent == "manager"
 
         # Replaced profile is disclosed in both the tool text and details (#2014).
+        assert result.details is not None
         assert result.details["replaced_profile"] == "scout"
         assert "scout" in result.text
         assert "next model step" in result.text
@@ -185,7 +199,7 @@ async def test_attach_through_execute_team_applies_on_next_model_step_and_persis
         # Suggestions stop immediately and the late team line is suppressed.
         assert session._team_suggestions_eligible() is False
         assert session._team_ever_attached is True
-        after_blocks = await session._system_blocks()
+        after_blocks = await _system_blocks(session)
         assert (
             session_factory._classification_block(hooks, rec, picked=(), catalogue="", limit=10)
             == ""
@@ -281,6 +295,7 @@ async def test_switch_team_discloses_prior_team_then_detach_frees_slot(
         ctx = session._build_tool_context()
         result = await execute_team("tc-det", {"op": "detach"}, None, None, ctx)
         assert not result.is_error
+        assert result.details is not None
         assert result.details["was_attached"] is True
         assert result.details["previous_team"] == "designpod"
         assert session.active_team is None
@@ -341,6 +356,7 @@ async def test_subagent_confined_side_and_unattended_sessions_fail_closed(
     cases: list[tuple[str, dict[str, Any], dict[str, Any]]] = [
         ("subagent", {"parent_session_id": "parent-1"}, {}),
         ("confinement", {"confinement_root": str(tmp_path)}, {}),
+        ("shell-write-confinement", {"shell_write_root": str(tmp_path)}, {}),
         ("side", {}, {"_side_conversation": True}),
         ("unattended", {}, {"_declared_tools_unattended": True}),
         ("disposed", {}, {"_disposed": True}),
@@ -368,15 +384,17 @@ async def test_subagent_confined_side_and_unattended_sessions_fail_closed(
 
 
 @pytest.mark.asyncio
-async def test_shell_write_root_and_missing_team_tool_suppress_suggestions(
+async def test_runtime_shell_root_keeps_control_and_missing_team_tool_suppresses_suggestions(
     tmp_path: Path, registries: Any
 ) -> None:
     scout_write_root = _build_session(tmp_path, registries, directory=tmp_path / "swr")
     try:
+        # Runtime shell confinement (e.g. from /agent scout or a scout team) on a
+        # session born unconfined must never lock the session out of team control.
         scout_write_root._shell_write_root = str(tmp_path)
-        assert scout_write_root._team_control_available() is False
-        assert scout_write_root._build_tool_context().team_control is None
-        assert scout_write_root._team_suggestions_eligible() is False
+        assert scout_write_root._team_control_available() is True
+        assert scout_write_root._build_tool_context().team_control is not None
+        assert scout_write_root._team_suggestions_eligible() is True
     finally:
         await scout_write_root.dispose()
 
@@ -389,3 +407,132 @@ async def test_shell_write_root_and_missing_team_tool_suppress_suggestions(
         assert all(r.kind != "team" for r in session_factory._classification_roster(hooks))
     finally:
         await no_team_tool.dispose()
+
+
+@pytest.mark.asyncio
+async def test_scout_team_attach_keeps_team_control_detach_and_sticky_sandbox(
+    tmp_path: Path, registries: tuple[AgentRegistry, TeamRegistry]
+) -> None:
+    """MAJOR-1 repro: attaching ``manager='scout'`` team must not strand the session."""
+    unavailable = shell_sandbox_known_unavailable_reason()
+    if unavailable is not None:
+        pytest.skip(f"shell sandbox unavailable on this host: {unavailable}")
+
+    _, teams = registries
+    teams.create_team(
+        TeamEditFields(
+            name="qa-scoutpod",
+            description="QA scout pod",
+            manager="scout",
+            members=[TeamMember(role="scout"), TeamMember(role="reviewer")],
+            instructions="Investigate read-only.",
+            project="qa",
+        )
+    )
+    # Parent directory MUST be ``sessions/`` so ``scratchpad_root()`` yields a
+    # scratchpad and ``_apply_readonly_shell_role`` sets ``_shell_write_root``.
+    session = _build_session(
+        tmp_path, registries, directory=tmp_path / "sessions" / "scout-self-attach"
+    )
+    try:
+        assert session._shell_write_root is None
+        pre_ctx = session._build_tool_context()
+        pre_control = pre_ctx.team_control
+        assert pre_control is not None
+
+        attached = await execute_team(
+            "tc-scout-attach", {"op": "attach", "name": "qa-scoutpod"}, None, None, pre_ctx
+        )
+        assert not attached.is_error, attached.text
+        assert session.active_team_name == "qa-scoutpod"
+        assert session._team_manager_name() == "scout"
+        assert session._shell_write_root is not None, "sandbox active after scout team attach"
+        assert session._team_control_available() is True
+
+        fresh_ctx = session._build_tool_context()
+        assert fresh_ctx.team_control is not None
+
+        listed = await execute_team("tc-list", {"op": "list"}, None, None, fresh_ctx)
+        assert not listed.is_error
+        assert listed.text.splitlines()[0] == "active team: qa-scoutpod"
+
+        pre_status = pre_control("status")
+        assert pre_status["ok"] is True and pre_status["active_team"] == "qa-scoutpod"
+
+        # Fresh per-turn context (rebuilt AFTER scout attach) can detach.
+        detached = await execute_team("tc-detach", {"op": "detach"}, None, None, fresh_ctx)
+        assert not detached.is_error, detached.text
+        assert session.active_team is None and session.active_team_name == ""
+        assert session._goal_state.team_brief == ""
+        assert session._goal_state.agent_name == "" and session._goal_state.agent_brief == ""
+        # Shell confinement is sticky on detach — only team + agent slot change.
+        assert session._shell_write_root is not None
+
+        # The pre-attach bound callback also still detaches.
+        reattached = pre_control("attach", name="qa-scoutpod")
+        assert reattached["ok"] is True and session.active_team_name == "qa-scoutpod"
+        assert session._shell_write_root is not None
+        pre_detached = pre_control("detach")
+        assert pre_detached["ok"] is True and session.active_team is None
+        assert session._shell_write_root is not None
+        assert session._team_control_available() is True
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_agent_scout_then_scout_team_attach_switch_and_detach_stay_controllable(
+    tmp_path: Path, registries: tuple[AgentRegistry, TeamRegistry]
+) -> None:
+    unavailable = shell_sandbox_known_unavailable_reason()
+    if unavailable is not None:
+        pytest.skip(f"shell sandbox unavailable on this host: {unavailable}")
+
+    _, teams = registries
+    teams.create_team(
+        TeamEditFields(
+            name="qa-scoutpod",
+            description="QA scout pod",
+            manager="scout",
+            members=[TeamMember(role="scout")],
+            instructions="Investigate read-only.",
+            project="qa",
+        )
+    )
+    session = _build_session(
+        tmp_path, registries, directory=tmp_path / "sessions" / "agent-scout-attach"
+    )
+    try:
+        assert session._shell_write_root is None
+        # Same path ``/agent scout`` takes.
+        assert session.attach_agent_profile("scout") is not None
+        assert session._shell_write_root is not None
+        assert session._team_control_available() is True
+
+        ctx = session._build_tool_context()
+        assert ctx.team_control is not None
+        attached = await execute_team(
+            "tc-a", {"op": "attach", "name": "qa-scoutpod"}, None, None, ctx
+        )
+        assert not attached.is_error, attached.text
+        assert session.active_team_name == "qa-scoutpod"
+
+        # Switching from a scout-managed team to another team also works.
+        switched = await execute_team(
+            "tc-sw", {"op": "attach", "name": "designpod"}, None, None, ctx
+        )
+        assert not switched.is_error, switched.text
+        assert session.active_team_name == "designpod"
+        assert session._shell_write_root is not None
+
+        # Back to scout team then detach: agent slot freed, shell sandbox kept.
+        assert session._team_control("attach", name="qa-scoutpod")["ok"] is True
+        detached = await execute_team(
+            "tc-d", {"op": "detach"}, None, None, session._build_tool_context()
+        )
+        assert not detached.is_error, detached.text
+        assert session.active_team is None and session._goal_state.agent_name == ""
+        assert session._shell_write_root is not None
+        assert session._team_control_available() is True
+    finally:
+        await session.dispose()

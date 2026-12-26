@@ -3636,7 +3636,10 @@ def _team_summary(team: Any) -> str:
     roles: list[str] = []
     seen_roles: set[str] = set()
     for member in getattr(team, "members", None) or ():
-        role = str(getattr(member, "role", "") or "").strip()
+        # Persisted member roles allow internal newlines; collapse each fragment
+        # (and the assembled summary below) so a role/description can never break
+        # out of the single-line roster row into forged block tags.
+        role = " ".join(str(getattr(member, "role", "") or "").split())
         if role and role.casefold() not in seen_roles:
             seen_roles.add(role.casefold())
             roles.append(role)
@@ -3650,6 +3653,7 @@ def _team_summary(team: Any) -> str:
         suffix = f" (roles: {', '.join(roles)})"
         if len(summary) + len(suffix) <= _TEAM_ROSTER_DESCRIPTION_LIMIT:
             summary = summary + suffix
+    summary = " ".join(summary.split())
     if len(summary) > _TEAM_ROSTER_DESCRIPTION_LIMIT:
         summary = summary[: _TEAM_ROSTER_DESCRIPTION_LIMIT - 1].rstrip() + "…"
     return summary

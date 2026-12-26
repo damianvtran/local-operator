@@ -161,6 +161,7 @@ def test_build_questions_team_choice_rubric_none_and_collect() -> None:
     assert "Choose 'none'" in text
     for phrase in ("coordinated multi-agent roster", "substantial", "multi-step", "NOT"):
         assert phrase in text
+    assert isinstance(question.criteria, dict)
     assert NONE_OPTION in question.criteria
     assert question.criteria[NONE_OPTION] == NONE_OPTION_TEXT
     assert question.criteria["lopdev"] == "lopdev: Ship local-operator features"

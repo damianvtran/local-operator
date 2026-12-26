@@ -7514,6 +7514,16 @@ class Session:
         #: ``_build_tool_context`` and by ``harness.subagent`` to keep the
         #: confinement sticky downward.
         self._shell_write_root = shell_write_root or None
+        #: CONSTRUCTION-TIME confinement for team self-control. ``_shell_write_root``
+        #: is also set at runtime by ``_apply_readonly_shell_role`` (a ``scout``
+        #: ``/agent`` profile or a scout-managed team), and detaching a team never
+        #: lifts that sticky shell sandbox — so gating ``team_control`` on runtime
+        #: ``_shell_write_root`` would let attaching a scout team lock this session
+        #: out of detaching it. Only callers that asked for confinement at birth
+        #: keep team assignment with ``/team``.
+        self._team_ctor_confined: bool = bool(
+            confinement_root is not None or shell_write_root is not None
+        )
         #: Whether this session is a READ-ONLY shell role (``scout``): set by a
         #: delegating parent (``shell_write_root`` given) or by attaching the
         #: role's profile (:meth:`_apply_readonly_shell_role`). Held for the
@@ -14071,13 +14081,16 @@ class Session:
 
         Subagent children carry a delegated role brief and speaker that a team
         attach would clobber mid-task, so team self-assignment belongs to
-        top-level conversation owners only. Confinement, side conversations,
-        unattended inventories and disposing sessions also stay with ``/team``.
+        top-level conversation owners only. Construction-time confinement,
+        side conversations, unattended inventories and disposing sessions also
+        stay with ``/team``. Runtime shell confinement from a read-only profile
+        or scout-managed team does NOT revoke self-control (see
+        ``_team_ctor_confined``).
         """
         try:
             if self._team_is_subagent():
                 return False
-            if self._confinement_root is not None or self._shell_write_root is not None:
+            if self._team_ctor_confined:
                 return False
             if (
                 self._side_conversation
@@ -14091,11 +14104,12 @@ class Session:
             return False
 
     def _team_suggestions_eligible(self) -> bool:
-        """Pure in-memory System 1 team-suggestion gate (never raises, never I/O).
+        """System 1 team-suggestion gate (never raises; in-memory after memoization).
 
         Safe to invoke from the off-loop prefetch worker thread: reads only
         immutable/loop-maintained scalar flags and the bounded operator-message
-        ring's length, plus the memoized subagent bit. Never touches disk.
+        ring's length, plus the memoized subagent bit. Pure in-memory after first
+        memoization (first ``_team_is_subagent()`` may read ``origin.json`` once).
         """
         try:
             if (
@@ -14122,7 +14136,7 @@ class Session:
         the loop. Expected refusals return ``{"ok": False, "error": ...}`` rather
         than raising into the tool loop.
         """
-        if not self._team_control_available():
+        if self._team_ctor_confined or not self._team_control_available():
             return {
                 "ok": False,
                 "error": (
@@ -36758,7 +36772,11 @@ class Session:
                 self._session_control_factory() if self._session_control_factory else None
             ),
             # Team self-assignment on THIS session only, and only where allowed.
-            team_control=self._team_control if self._team_control_available() else None,
+            team_control=(
+                self._team_control
+                if not self._team_ctor_confined and self._team_control_available()
+                else None
+            ),
             remaining_wall_s_provider=self._completion_remaining_wall_s_provider,
             cache_ttl_fg_soft_detach_provider=self._cache_ttl_fg_soft_detach_seconds,
             register_soft_detached_pid=self._register_soft_detached_pid,

@@ -96,6 +96,7 @@ async def test_attach_happy_path_names_manager_clause_and_next_step(registry: An
     assert "Replaced scout profile with manager." in text
     assert "briefs apply from the next model step" in text
     assert control.calls == [("attach", "lopdev")]
+    assert res.details is not None
     assert res.details["name"] == "lopdev"
     assert res.details["replaced_profile"] == "scout"
     assert res.details["already_attached"] is False
@@ -123,6 +124,7 @@ async def test_attach_already_attached_reports_nothing_changed(registry: Any) ->
     assert not res.is_error
     text = _text_of(res)
     assert "already attached" in text and "nothing changed" in text
+    assert res.details is not None
     assert res.details["already_attached"] is True
 
 
@@ -186,11 +188,13 @@ async def test_detach_happy_and_noop_paths(registry: Any) -> None:
     assert not first.is_error
     assert "lopdev" in _text_of(first)
     assert "base instructions" in _text_of(first) and "next model step" in _text_of(first)
+    assert first.details is not None
     assert first.details["was_attached"] is True
 
     second = await execute_team("tc2", {"op": "detach"}, None, None, ctx)
     assert not second.is_error
     assert "no team was attached" in _text_of(second)
+    assert second.details is not None
     assert second.details["was_attached"] is False
     assert control.calls == [("detach", None), ("detach", None)]
 
