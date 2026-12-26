@@ -256,8 +256,9 @@ def test_cold_start_withholding_and_brand_new_burst_protection(tmp_path) -> None
     # Brand-new OpenRouter key whose first 2h burst is $50 ($600/day extrapolated = $18,000/mo!):
     # first poll at t0 shows usage=0, second 2h later shows usage=50 -> withheld (span 2h < 24h).
     key = "fixturealpha"
+    # NIT-1: a brand-new key at poll #0 (cum == 0) withholds rather than flashing $0.00/day.
     rr_zero = openrouter_run_rate(key, t_birth, 0.0, 0.0, 0.0, 0.0)
-    assert rr_zero is None or rr_zero.daily_usd == 0.0
+    assert rr_zero is None
     rr_burst = openrouter_run_rate(key, t_birth + 2 * HOUR_MS, 50.0, 50.0, 50.0, 50.0)
     assert rr_burst is None
 

@@ -11,7 +11,7 @@
   "providers.openrouter.usage.purchased_total": "{amount} purchased",
   "providers.openrouter.usage.available": "{amount} available",
   "providers.openrouter.usage.grant_remaining": "{amount} grant credit left (may expire)",
-  "providers.openrouter.usage.spend_periods": "{daily} today · {weekly} this week · {monthly} this month",
+  "providers.openrouter.usage.spend_periods": "{daily} spent today · {weekly} spent this week · {monthly} spent this month",
   "providers.openrouter.usage.workspace_budget": "Workspace budget",
   "providers.openrouter.usage.member_budget": "Member budget",
   "providers.openrouter.usage.guardrail_budget": "Key guardrail budget",

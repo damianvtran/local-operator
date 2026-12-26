@@ -211,6 +211,16 @@
     "tone": "plain",
     "note": "Run-rate summary row label under a provider's usage rows for estimated USD spend per 30-day month. Keep concise for narrow panels."
   },
+  "tui.usage.run_rate_per_day_amount": {
+    "role": "annotation",
+    "tone": "plain",
+    "note": "Daily run-rate figure on the usage summary row. {amount} is a preformatted USD figure such as '14.25 USD' and the template appends /day so the value reads '14.25 USD/day' (explicit velocity, not cumulative spend). Keep concise for narrow panels."
+  },
+  "tui.usage.run_rate_per_month_amount": {
+    "role": "annotation",
+    "tone": "plain",
+    "note": "Monthly run-rate figure on the usage summary row. {amount} is a preformatted USD figure such as '14.25 USD' and the template appends /mo so the value reads '14.25 USD/mo' (explicit velocity, not cumulative spend). Keep concise for narrow panels."
+  },
   "tui.usage.run_rate_scope_account": {
     "role": "annotation",
     "tone": "plain",

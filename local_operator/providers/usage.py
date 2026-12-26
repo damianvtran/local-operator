@@ -1294,7 +1294,21 @@ async def fetch_moonshot_balance(
 
 
 def _radient_series_t_ref_ms(result: dict[str, Any], buckets: list[Any]) -> int | None:
-    """Reference clock for a spend series: ``window.as_of``, ``window.end``, or tail bucket end."""
+    """Reference clock for a spend series: ``window.as_of`` or a non-future fallback.
+
+    When ``window.as_of`` is absent, ``window.end`` / tail bucket end is the END of a
+    possibly still-incomplete hour bucket (which can lie ahead of real time). Clamp
+    the fallback to ``min(window.end or max_end, last_bucket_end, local_now_ms)`` so
+    ``as_of_ms`` is never future-dated relative to local wall-clock time.
+    """
+    local_now_ms = int(time.time() * 1000)
+    starts = []
+    for item in buckets:
+        if isinstance(item, dict):
+            ts = _parse_iso_ms(item.get("timestamp"))
+            if ts is not None:
+                starts.append(ts)
+    max_end = max(starts) + 3_600_000 if starts else None
     window = result.get("window")
     if isinstance(window, dict):
         as_of = _parse_iso_ms(window.get("as_of"))
@@ -1302,15 +1316,12 @@ def _radient_series_t_ref_ms(result: dict[str, Any], buckets: list[Any]) -> int 
             return as_of
         end_ms = _parse_iso_ms(window.get("end"))
         if end_ms is not None:
-            return end_ms
-    starts = []
-    for item in buckets:
-        if isinstance(item, dict):
-            ts = _parse_iso_ms(item.get("timestamp"))
-            if ts is not None:
-                starts.append(ts)
-    if starts:
-        return max(starts) + 3_600_000
+            candidates = [end_ms, local_now_ms]
+            if max_end is not None:
+                candidates.append(max_end)
+            return int(min(candidates))
+    if max_end is not None:
+        return int(min(max_end, local_now_ms))
     return None
 
 
@@ -1336,7 +1347,7 @@ async def _radient_spend_row_and_rate(
     t_ref_ms = _radient_series_t_ref_ms(result, buckets)
     if t_ref_ms is None:
         return None
-    used_window, last_24h, last_7d = radient_spend_summary(buckets, t_ref_ms)
+    last_30d, last_24h, last_7d = radient_spend_summary(buckets, t_ref_ms)
     from local_operator.i18n.keys import providers_radient as kr
     from local_operator.i18n.messages import render_resolved
 
@@ -1345,11 +1356,17 @@ async def _radient_spend_row_and_rate(
         label=label,
         # Mirror OpenRouter `Key spend`: `used` only (no limit/remaining) so
         # `fraction()` is None and the row never reads as exhausted on an
-        # unbounded wallet, and never enters `usage_health` as a meter.
-        amount=UsageAmount(used=used_window, unit="usd"),
-        window="lifetime",
+        # unbounded wallet, and never enters `usage_health` as a meter. `used`
+        # is the trailing 30-day sum, tagged truthfully as `window="30d"` with
+        # all three period windows named explicitly in `detail`.
+        amount=UsageAmount(used=last_30d, unit="usd"),
+        window="30d",
         detail=render_resolved(
-            kr.usage_spend_periods(daily=_or_usd(last_24h), weekly=_or_usd(last_7d))
+            kr.usage_spend_periods(
+                monthly=_or_usd(last_30d),
+                daily=_or_usd(last_24h),
+                weekly=_or_usd(last_7d),
+            )
         ),
     )
     try:
@@ -1395,11 +1412,14 @@ async def fetch_radient_spend(client: httpx.AsyncClient, secret: str) -> UsageRe
     if not _valid_usd_series_result(result) or result.get("scope") not in ("api_key", "account"):
         return None
     server_scope = result["scope"]
+    # Branch row identity on server scope: a non-OAuth token resolved at account
+    # scope must never wear "Key spend" above an account-scope run-rate hint.
+    is_account = server_scope == "account"
     pair = await _radient_spend_row_and_rate(
         result,
-        row_id="radient:key-spend",
-        label=render_resolved(kr.usage_key_spend()),
-        run_scope="key" if server_scope == "api_key" else "account",
+        row_id="radient:user-spend" if is_account else "radient:key-spend",
+        label=render_resolved(kr.usage_user_spend() if is_account else kr.usage_key_spend()),
+        run_scope="account" if is_account else "key",
     )
     if pair is None:
         return None

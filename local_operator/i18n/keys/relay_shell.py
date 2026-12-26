@@ -244,8 +244,12 @@ def usage_row_label_family(*, family: str, window: str) -> Msg:
     return Msg("relay.shell.usage.row_label_family", {"family": family, "window": window})
 
 
-def usage_run_rate_amount(*, value: int | float, unit: str) -> Msg:
-    return Msg("relay.shell.usage.run_rate_amount", {"value": value, "unit": unit})
+def usage_run_rate_per_day_amount(*, amount: str) -> Msg:
+    return Msg("relay.shell.usage.run_rate_per_day_amount", {"amount": amount})
+
+
+def usage_run_rate_per_month_amount(*, amount: str) -> Msg:
+    return Msg("relay.shell.usage.run_rate_per_month_amount", {"amount": amount})
 
 
 def usage_run_rate_scope_account() -> Msg:

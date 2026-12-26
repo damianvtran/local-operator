@@ -49,8 +49,12 @@ def _report(rr: SpendRunRate | None = None, provider: str = "radient") -> UsageR
                 id="radient:key-spend" if provider == "radient" else f"{provider}:spend",
                 label="Key spend" if provider == "radient" else "Key spend",
                 amount=UsageAmount(used=123.45, unit="usd"),
-                window="lifetime",
-                detail="$4.50 last 24h · $30.10 last 7 days",
+                window="30d" if provider == "radient" else "lifetime",
+                detail=(
+                    "$45.00 last 30 days · $4.50 last 24h · $30.10 last 7 days"
+                    if provider == "radient"
+                    else "$4.50 last 24h · $30.10 last 7 days"
+                ),
             ),
         ],
         spend_run_rate=rr,
@@ -62,13 +66,13 @@ def test_tui_renders_run_rate_rows_and_radient_detail_when_populated() -> None:
     body = build_usage_body([_report(rr)], width=80, now_ms=1_790_000_000_000)
     texts = [line.plain for line in body.lines]
     joined = "\n".join(texts)
-    assert "Daily run rate" in joined and "14.25 USD" in joined, texts
-    assert "Monthly run rate" in joined and "427.50 USD" in joined, texts
+    assert "Daily run rate" in joined and "14.25 USD/day" in joined, texts
+    assert "Monthly run rate" in joined and "427.50 USD/mo" in joined, texts
     assert "Estimated from recent spend on this API key." in joined
     # Radient `limit.detail` is mapped into body.details and painted in a full window.
-    assert "$4.50 last 24h · $30.10 last 7 days" in joined
+    assert "$45.00 last 30 days · $4.50 last 24h · $30.10 last 7 days" in joined
     detail_lines = [t for i, t in enumerate(texts) if i in body.details]
-    assert any("last 24h" in t for t in detail_lines)
+    assert any("last 30 days" in t and "last 24h" in t for t in detail_lines)
     assert any("Estimated from recent spend on this API key." in t for t in detail_lines)
 
 
@@ -159,9 +163,12 @@ async def test_narrow_width_and_overflow_scroll_keep_run_rates_reachable(
             assert max(cell_len(r) for r in rows) <= content_width, (size, off, rows)
             seen.extend(rows)
         joined = "\n".join(seen)
-        if size[0] >= 40:
+        if size[0] >= 60:
             assert "Daily run rate" in joined and "Monthly run rate" in joined, (size, joined)
-        assert "37036.80 USD" in joined and "1234.56 USD" in joined, (size, joined)
+        # Label-first truncation protects the dollar figures: with explicit `/day`
+        # and `/mo` suffixes on 5-digit amounts, a 40-col terminal ellipsizes the
+        # label slightly before ever clipping cents or the velocity suffix.
+        assert "37036.80 USD/mo" in joined and "1234.56 USD/day" in joined, (size, joined)
 
 
 @pytest.mark.asyncio
@@ -173,3 +180,18 @@ async def test_usage_health_identical_with_and_without_spend_run_rate() -> None:
         SpendRunRate(120.0, 3600.0, "account", "radient_spend_series", 7.0, 1), provider="radient"
     )
     assert usage_health(a, "gpt-x").state == usage_health(b, "gpt-x").state
+
+
+def test_openrouter_spend_detail_and_velocity_suffixes_fit_width_budgets() -> None:
+    rr = SpendRunRate(14.25, 427.5, "key", "openrouter_counter", 4.5, 1_790_000_000_000)
+    rep = _report(rr, provider="openrouter")
+    # Real producer detail shape after explicit cumulative-spend wording.
+    rep.limits[1].detail = "$1.25 spent today · $4.50 spent this week · $9.75 spent this month"
+    for width in (40, 60, 80, 120):
+        body = build_usage_body([rep], width=width, now_ms=1_790_000_000_000)
+        assert max(cell_len(line.plain) for line in body.lines) <= width, width
+        joined = "\n".join(line.plain for line in body.lines)
+        if width >= 60:
+            assert "14.25 USD/day" in joined and "427.50 USD/mo" in joined, joined
+        if width >= 80:
+            assert "spent today" in joined and "spent this month" in joined, joined

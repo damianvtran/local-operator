@@ -62,7 +62,7 @@
   "providers.openrouter.usage.spend_periods": {
     "role": "annotation",
     "tone": "plain",
-    "note": "Detail line under Key spend showing OpenRouter key consumption in UTC day, week (Monday-Sunday), and month windows. {daily}, {weekly}, {monthly} are preformatted USD amounts such as $1.23. Keep the middle-dot separator pattern or natural list punctuation."
+    "note": "Detail line under Key spend stating CUMULATIVE spend SO FAR in each UTC window (day, week Monday-Sunday, month) from OpenRouter /key usage_daily/usage_weekly/usage_monthly counters — NOT an estimated run rate (rendered above the separate Daily/Monthly run-rate rows). {daily}, {weekly}, {monthly} are preformatted USD amounts such as $1.23. Keep 'spent' (or natural equivalent verb of cumulative spend) and the middle-dot separator pattern."
   },
   "providers.openrouter.usage.workspace_budget": {
     "role": "label",

@@ -40,16 +40,21 @@ def _series_payload(
     # Align buckets to UTC hour containing `as_of`, oldest first.
     last_start = as_of.replace(minute=0, second=0, microsecond=0)
     first_start = last_start - timedelta(hours=n_buckets - 1)
+    # /me/spend/series reports the current incomplete bucket's total_cost as
+    # spend-to-date (elapsed portion of the hour), not projected full-hour cost.
+    elapsed_h = (as_of - last_start).total_seconds() / 3600.0
     buckets = []
     for i in range(n_buckets):
         ts = first_start + timedelta(hours=i)
+        is_partial = i == n_buckets - 1
+        cost = hourly_cost * elapsed_h if is_partial else hourly_cost
         buckets.append(
             {
                 "timestamp": ts.isoformat().replace("+00:00", "Z"),
                 "date": ts.date().isoformat(),
-                "total_cost": hourly_cost,
-                "total_requests": 3 if hourly_cost > 0 else 0,
-                "complete": i < n_buckets - 1,
+                "total_cost": cost,
+                "total_requests": 3 if cost > 0 else 0,
+                "complete": not is_partial,
             }
         )
     total = hourly_cost * n_buckets
@@ -124,7 +129,14 @@ async def test_radient_api_key_spend_row_and_key_scope_run_rate() -> None:
     # Unbounded spend row must NOT paint exhausted red: fraction() is None.
     assert report.limits[0].amount.fraction() is None
     assert report.limits[0].effective_status() != "exhausted"
-    assert "last 24h" in report.limits[0].detail and "$" in report.limits[0].detail
+    assert report.limits[0].window == "30d"
+    assert report.limits[0].amount.fraction() is None
+    assert (
+        "last 30 days" in report.limits[0].detail
+        and "last 24h" in report.limits[0].detail
+        and "last 7 days" in report.limits[0].detail
+        and "$" in report.limits[0].detail
+    )
     assert report.spend_run_rate is not None
     assert report.spend_run_rate.scope == "key"
     assert report.spend_run_rate.basis == "radient_spend_series"
@@ -190,6 +202,33 @@ async def test_radient_api_key_non_200_returns_none() -> None:
         async with _client(series_spec=(code, {"msg": "no"})) as client:
             assert await fetch_usage(client, "radient", api_key="fixture-x") is None
             assert await fetch_radient_spend(client, "fixture-x") is None
+
+
+@pytest.mark.asyncio
+async def test_fetch_radient_spend_scope_matched_row_id_and_label() -> None:
+    # MINOR-1: fetch_radient_spend invoked with an account-scoped response must
+    # never paint "Key spend" next to an account-scope run-rate hint.
+    account_payload = _series_payload(scope="account")
+    async with _client(series_spec=(200, account_payload)) as client:
+        report = await fetch_radient_spend(client, "jwt-or-token-resolved-at-account")
+    assert report is not None
+    assert [lim.id for lim in report.limits] == ["radient:user-spend"]
+    assert report.limits[0].label == "Your spend"
+    assert report.limits[0].label != "Key spend"
+    assert report.limits[0].window == "30d"
+    assert "last 30 days" in report.limits[0].detail
+    assert report.spend_run_rate is not None
+    assert report.spend_run_rate.scope == "account"
+
+    key_payload = _series_payload(scope="api_key")
+    async with _client(series_spec=(200, key_payload)) as client:
+        key_report = await fetch_radient_spend(client, FIXTURE_RAD_A)
+    assert key_report is not None
+    assert [lim.id for lim in key_report.limits] == ["radient:key-spend"]
+    assert key_report.limits[0].label == "Key spend"
+    assert key_report.limits[0].window == "30d"
+    assert key_report.spend_run_rate is not None
+    assert key_report.spend_run_rate.scope == "key"
 
 
 @pytest.mark.asyncio

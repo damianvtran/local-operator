@@ -394,10 +394,15 @@
     "tone": "Factual, concise; no guarantee beyond explicit eligibility.",
     "note": "Label for estimated USD spend per 30-day month in the run-rate footer at the bottom of a usage card on the phone's usage sheet. Sentence case, concise."
   },
-  "relay.shell.usage.run_rate_amount": {
+  "relay.shell.usage.run_rate_per_day_amount": {
     "role": "usage sheet display",
     "tone": "Factual, concise; no guarantee beyond explicit eligibility.",
-    "note": "Formatted USD run-rate value for the phone usage sheet (e.g. '12.34 USD'). {value} is an already-computed non-negative USD rate formatted by ICU number; {unit} is the localized USD unit label. No 'used' or 'left' suffix — this is a velocity, not a window amount."
+    "note": "Daily velocity value in the phone run-rate footer (e.g. '14.25 USD/day'), mirroring desktop run_rate_per_day_amount. {amount} is the preformatted localized USD amount string (already rounded to 2 decimals, e.g. '14.25 USD') and the template appends '/day'. No 'used' or 'left' wording — this is velocity, not cumulative spend."
+  },
+  "relay.shell.usage.run_rate_per_month_amount": {
+    "role": "usage sheet display",
+    "tone": "Factual, concise; no guarantee beyond explicit eligibility.",
+    "note": "Monthly velocity value in the phone run-rate footer (e.g. '427.50 USD/mo'), mirroring desktop run_rate_per_month_amount. {amount} is the preformatted localized USD amount string (already rounded to 2 decimals, e.g. '427.50 USD') and the template appends '/mo'. No 'used' or 'left' wording — this is velocity, not cumulative spend."
   },
   "relay.shell.usage.run_rate_scope_account": {
     "role": "cached usage sheet display",

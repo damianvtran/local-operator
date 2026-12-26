@@ -184,6 +184,7 @@ function LimitRow({ row, dim, now, locale }: { row: UsageRow; dim: boolean; now:
 	const tone = row.limit.unlimited || row.tone === "unknown" ? "" : toneWord(row.tone);
 	const reset = validTime(row.limit.resets_at_ms) ? row.limit.resets_at_ms : null;
 	const resetText = reset !== null ? countdownText(reset, now) : null;
+	const detail = typeof row.limit.detail === "string" && row.limit.detail.trim() !== "" ? row.limit.detail : null;
 	const a11y = tone
 		? resetText !== null ? t("relay.shell.usage.row_a11y_reset", { label, value, tone, reset: resetText }) : t("relay.shell.usage.row_a11y", { label, value, tone })
 		: resetText !== null ? t("relay.shell.usage.row_a11y_bare_reset", { label, value, reset: resetText }) : t("relay.shell.usage.row_a11y_bare", { label, value });
@@ -193,6 +194,7 @@ function LimitRow({ row, dim, now, locale }: { row: UsageRow; dim: boolean; now:
 			<span className="shrink-0 font-mono text-mono-sm tabular-nums text-ink-muted">{value}</span>
 		</div>
 		<Bar row={row} dim={dim} valueText={a11y} />
+		{detail !== null && <p className="min-w-0 break-words text-meta text-ink-dim">{detail}</p>}
 		{(tone || reset !== null) && <div className="flex min-w-0 items-center justify-between gap-3 text-meta">
 			<span className={cn("min-w-0 truncate", row.tone === "exhausted" && !dim ? "text-danger" : "text-ink-dim")}>{tone}</span>
 			{reset !== null && <ResetToggle at={reset} now={now} locale={locale} />}
@@ -209,14 +211,17 @@ function SpendRunRateBlock({ rate }: { rate: SpendRunRateSummary }) {
 	const scopeText = rate.scope === "key"
 		? t("relay.shell.usage.run_rate_scope_key")
 		: t("relay.shell.usage.run_rate_scope_account");
+	// Preformat exact cents (matching TUI's `:.2f` USD) and let the localized
+	// template append `/day` or `/mo` so velocity is explicit on the phone too.
+	const usd = (value: number): string => `${(Math.round(value * 100) / 100).toFixed(2)} ${unit}`;
 	return <div className="flex min-w-0 flex-col gap-1.5">
 		<div className="flex min-w-0 items-baseline justify-between gap-3">
 			<span className="min-w-0 truncate text-body-sm text-ink-muted">{t("relay.shell.usage.daily_run_rate")}</span>
-			<span className="shrink-0 font-mono text-mono-sm tabular-nums text-ink-muted">{t("relay.shell.usage.run_rate_amount", { value: rate.dailyUsd, unit })}</span>
+			<span className="shrink-0 font-mono text-mono-sm tabular-nums text-ink-muted">{t("relay.shell.usage.run_rate_per_day_amount", { amount: usd(rate.dailyUsd) })}</span>
 		</div>
 		<div className="flex min-w-0 items-baseline justify-between gap-3">
 			<span className="min-w-0 truncate text-body-sm text-ink-muted">{t("relay.shell.usage.monthly_run_rate")}</span>
-			<span className="shrink-0 font-mono text-mono-sm tabular-nums text-ink-muted">{t("relay.shell.usage.run_rate_amount", { value: rate.monthlyUsd, unit })}</span>
+			<span className="shrink-0 font-mono text-mono-sm tabular-nums text-ink-muted">{t("relay.shell.usage.run_rate_per_month_amount", { amount: usd(rate.monthlyUsd) })}</span>
 		</div>
 		<p className="text-meta text-ink-dim">{scopeText}</p>
 	</div>;

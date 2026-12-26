@@ -17613,9 +17613,17 @@ def _phone_usage_projection(
             # Allowlisted local labels only; omitting ``label`` when None keeps
             # every other row's wire shape byte-for-byte unchanged.
             label = phone_usage_label(report, limit)
+            # Secondary composition/period detail is rendered generically under
+            # rows that carry it (e.g. Radient spend windows) and null otherwise.
+            detail = (
+                limit.detail
+                if isinstance(limit.detail, str) and limit.detail.strip()
+                else None
+            )
             limits.append(
                 {
                     **({"label": label} if label is not None else {}),
+                    "detail": detail,
                     "amount": {
                         "used": finite(amount.used),
                         "limit": finite(amount.limit),

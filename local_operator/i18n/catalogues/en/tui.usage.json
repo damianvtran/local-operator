@@ -41,6 +41,8 @@
   "tui.usage.resets.changed": "Reset credits changed for {identity} — nothing was spent",
   "tui.usage.daily_run_rate": "Daily run rate",
   "tui.usage.monthly_run_rate": "Monthly run rate",
+  "tui.usage.run_rate_per_day_amount": "{amount}/day",
+  "tui.usage.run_rate_per_month_amount": "{amount}/mo",
   "tui.usage.run_rate_scope_account": "Estimated from recent account spend.",
   "tui.usage.run_rate_scope_key": "Estimated from recent spend on this API key.",
   "tui.usage.run_rate_scope_own": "Estimated from your own recent usage, not total organization spend."

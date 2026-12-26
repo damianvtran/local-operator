@@ -86,10 +86,90 @@ it("renders localized Daily and Monthly run rate rows, USD amounts, and scope ca
 	render(<UsageSheet open onClose={() => undefined} />);
 	expect(await screen.findByText("Daily run rate")).toBeTruthy();
 	expect(screen.getByText("Monthly run rate")).toBeTruthy();
-	expect(screen.getByText("12.5 USD")).toBeTruthy();
-	expect(screen.getByText("375 USD")).toBeTruthy();
+	expect(screen.getByText("12.50 USD/day")).toBeTruthy();
+	expect(screen.getByText("375.00 USD/mo")).toBeTruthy();
 	expect(screen.getByText("Estimated from recent account spend.")).toBeTruthy();
 	expect(screen.getByText("Your spend")).toBeTruthy();
+});
+
+it("formats phone run rates with explicit /day and /mo velocity suffixes and exact cents", async () => {
+	// Real ICU messageformat runtime interpolation of the new templates.
+	expect(messageRuntime.t("relay.shell.usage.run_rate_per_day_amount", { amount: "14.25 USD" })).toBe("14.25 USD/day");
+	expect(messageRuntime.t("relay.shell.usage.run_rate_per_month_amount", { amount: "427.50 USD" })).toBe("427.50 USD/mo");
+
+	for (const [daily, monthly, expectedDay, expectedMo] of [
+		[14.2534, 427.5012, "14.25 USD/day", "427.50 USD/mo"],
+		[5.1234567, 12.345678, "5.12 USD/day", "12.35 USD/mo"],
+		[1234.5678, 37037.0389, "1234.57 USD/day", "37037.04 USD/mo"],
+	] as const) {
+		vi.mocked(getUsage).mockResolvedValue({
+			source: "cached",
+			reports: [report({
+				provider: "radient",
+				limits: [limit({ window: "lifetime", label: "Key spend" })],
+				spend_run_rate: { daily_usd: daily, monthly_usd: monthly, scope: "key" },
+			})],
+		});
+		const { unmount } = render(<UsageSheet open onClose={() => undefined} />);
+		expect(await screen.findByText(expectedDay)).toBeTruthy();
+		expect(screen.getByText(expectedMo)).toBeTruthy();
+		unmount();
+	}
+});
+
+it("renders Radient spend period detail as a quiet full-width secondary line and wraps long text", async () => {
+	const detailText = "$45.00 last 30 days · $4.50 last 24h · $30.10 last 7 days";
+	vi.mocked(getUsage).mockResolvedValue({
+		source: "cached",
+		reports: [
+			report({
+				provider: "radient",
+				provider_name: "Radient",
+				limits: [
+					limit({
+						window: "unknown",
+						label: "Key spend",
+						detail: detailText,
+						amount: { used: 3596, limit: null, remaining: null, used_fraction: null, unit: "usd" },
+					}),
+					limit({
+						window: "unknown",
+						label: "Long detail",
+						detail: "Long preformatted composition detail ".repeat(20).trim(),
+						amount: { used: 1, limit: null, remaining: null, used_fraction: null, unit: "usd" },
+					}),
+					limit({
+						window: "unknown",
+						label: "No detail row",
+						detail: null,
+						amount: { used: 2, limit: null, remaining: null, used_fraction: null, unit: "usd" },
+					}),
+				],
+			}),
+		],
+	});
+	render(<UsageSheet open onClose={() => undefined} />);
+	const detailEl = await screen.findByText(detailText);
+	expect(screen.getByText("Key spend")).toBeTruthy();
+	expect(screen.getByText(/3,596/)).toBeTruthy();
+
+	// Quiet secondary line below the main label/bar row, outside its flex row so it
+	// never squeezes label or amount columns and wraps instead of overflowing narrow widths.
+	const detailTag = detailEl.tagName.toLowerCase();
+	expect(detailTag).toBe("p");
+	expect(detailEl.className).toContain("text-meta");
+	expect(detailEl.className).toContain("text-ink-dim");
+	expect(detailEl.className).toContain("min-w-0");
+	expect(detailEl.className).toContain("break-words");
+	expect(detailEl.className).not.toContain("whitespace-nowrap");
+	const mainRow = detailEl.parentElement?.querySelector(":scope > div.flex.items-baseline, :scope > div.flex");
+	expect(mainRow).toBeTruthy();
+	expect(detailEl.parentElement?.className).toContain("flex-col");
+
+	const longEl = screen.getByText(/Long preformatted composition detail/);
+	expect(longEl.className).toContain("break-words");
+	expect(screen.getByText("No detail row")).toBeTruthy();
+	expect(screen.queryByText("undefined")).toBeNull();
 });
 
 it("renders key scope caption and omits footer when run rate is missing or malformed", async () => {

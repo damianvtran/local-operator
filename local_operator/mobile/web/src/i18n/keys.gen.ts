@@ -627,7 +627,8 @@ export type MessageParams = {
   "relay.shell.usage.row_a11y_reset": { "label": string; "value": string; "tone": string; "reset": string };
   "relay.shell.usage.row_family": { "label": string; "family": string; "window": string; "value": string };
   "relay.shell.usage.row_label_family": { "family": string; "window": string };
-  "relay.shell.usage.run_rate_amount": { "value": number; "unit": string };
+  "relay.shell.usage.run_rate_per_day_amount": { "amount": string };
+  "relay.shell.usage.run_rate_per_month_amount": { "amount": string };
   "relay.shell.usage.run_rate_scope_account": undefined;
   "relay.shell.usage.run_rate_scope_key": undefined;
   "relay.shell.usage.stale": undefined;

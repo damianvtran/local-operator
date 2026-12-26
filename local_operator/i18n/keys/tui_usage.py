@@ -153,6 +153,14 @@ def resets_in(*, value: str) -> Msg:
     return Msg("tui.usage.resets_in", {"value": value})
 
 
+def run_rate_per_day_amount(*, amount: str) -> Msg:
+    return Msg("tui.usage.run_rate_per_day_amount", {"amount": amount})
+
+
+def run_rate_per_month_amount(*, amount: str) -> Msg:
+    return Msg("tui.usage.run_rate_per_month_amount", {"amount": amount})
+
+
 def run_rate_scope_account() -> Msg:
     return Msg("tui.usage.run_rate_scope_account", {})
 

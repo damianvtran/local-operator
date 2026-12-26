@@ -55,8 +55,8 @@ def _report(fetched_at: int | None = None, rr: SpendRunRate | None = None) -> Us
                 id="radient:key-spend",
                 label="Key spend",
                 amount=UsageAmount(used=123.45, unit="usd"),
-                window="lifetime",
-                detail="$4.50 last 24h · $30.10 last 7 days",
+                window="30d",
+                detail="$45.00 last 30 days · $4.50 last 24h · $30.10 last 7 days",
             ),
         ],
         spend_run_rate=rr,
@@ -77,7 +77,8 @@ def test_cache_dict_roundtrip_preserves_spend_run_rate_and_detail() -> None:
     back = report_from_dict(d)
     assert back is not None
     assert back.spend_run_rate == _rate()
-    assert back.limits[1].detail == "$4.50 last 24h · $30.10 last 7 days"
+    assert back.limits[1].window == "30d"
+    assert back.limits[1].detail == "$45.00 last 30 days · $4.50 last 24h · $30.10 last 7 days"
 
 
 @pytest.mark.parametrize(
@@ -187,7 +188,10 @@ async def test_controller_preflight_merge_preserves_spend_run_rate(tmp_path) -> 
         assert len(merged) == 1
         assert merged[0].fetched_at == now
         assert merged[0].spend_run_rate == _rate()
-        assert merged[0].limits[1].detail == "$4.50 last 24h · $30.10 last 7 days"
+        assert (
+            merged[0].limits[1].detail
+            == "$45.00 last 30 days · $4.50 last 24h · $30.10 last 7 days"
+        )
         controller.close()
     finally:
         cache.close()
@@ -255,7 +259,11 @@ async def test_desktop_usage_route_emits_spend_run_rate_and_limit_detail(
                 "sample_days": 4.5,
                 "as_of_ms": 1_790_000_000_000,
             }
-            assert rows[0]["limits"][1]["detail"] == "$4.50 last 24h · $30.10 last 7 days"
+            assert rows[0]["limits"][1]["window"] == "30d"
+            assert rows[0]["limits"][1]["detail"] == (
+                "$45.00 last 30 days · $4.50 last 24h · $30.10 last 7 days"
+            )
+            assert "last 30 days" in rows[0]["limits"][1]["detail"]
             assert rows[0]["limits"][1]["label"] == "Key spend"
 
             # Pure live projection helper produces the exact same shape.
@@ -270,7 +278,7 @@ async def test_desktop_usage_route_emits_spend_run_rate_and_limit_detail(
         store.close()
 
 
-def test_phone_projection_emits_run_rate_and_radient_label_and_omits_detail() -> None:
+def test_phone_projection_emits_run_rate_and_radient_label_and_detail() -> None:
     reports = [
         _report(
             rr=SpendRunRate(14.25, 427.5, "key", "radient_spend_series", 4.5, 1_790_000_000_000)
@@ -282,8 +290,21 @@ def test_phone_projection_emits_run_rate_and_radient_label_and_omits_detail() ->
     assert row["spend_run_rate"] == {"daily_usd": 14.25, "monthly_usd": 427.5, "scope": "key"}
     assert row["limits"][1]["label"] == "Key spend"
     assert row["limits"][0]["label"] == "Credit balance (USD)"
-    for lim in row["limits"]:
-        assert "detail" not in lim
+    # Non-empty detail is projected generically (period truthfulness on phone) and
+    # rows without a detail string project None.
+    assert row["limits"][1]["detail"] == "$45.00 last 30 days · $4.50 last 24h · $30.10 last 7 days"
+    assert row["limits"][0]["detail"] is None
+
+    reports[0].limits.append(
+        UsageLimit(
+            id="vendor:any-row",
+            label="Custom",
+            amount=UsageAmount(used=1.0, unit="usd"),
+            detail="   ",
+        )
+    )
+    extra = _phone_usage_projection(reports)[0]["limits"][2]
+    assert extra["detail"] is None
 
     # Invalid run-rate figures (NaN / negative) are nulled, never emitted.
     for bad in (

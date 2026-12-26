@@ -12,7 +12,7 @@
   "providers.radient.usage.spend_periods": {
     "role": "annotation",
     "tone": "plain",
-    "note": "Detail line under a Radient spend row summarizing spend in the trailing 24 hours and 7 days. {daily} and {weekly} are preformatted USD amounts such as $1.23 (names are historical and do not change the 24h/7d windows). Keep the middle-dot separator pattern or natural list punctuation."
+    "note": "Detail line under a Radient spend row summarizing spend over trailing 30 days, 24 hours, and 7 days. {monthly} is preformatted USD spend over the trailing 30 days (the headline row figure, also computed from 30d buckets), and {daily} and {weekly} are preformatted USD amounts for trailing 24h and 7d windows (such as $1.23; {monthly}/{daily}/{weekly} names are historical and do not change the windows). Keep the middle-dot separator pattern or natural list punctuation."
   },
   "providers.radient.usage.user_spend": {
     "role": "label",

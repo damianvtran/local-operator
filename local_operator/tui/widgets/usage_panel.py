@@ -1291,8 +1291,11 @@ def _append_spend_run_rate(
     right_edge_target = min(max(1, width), num_end)
 
     for label, value in (
-        (_t(_x.daily_run_rate()), f"{rr.daily_usd:.2f} USD"),
-        (_t(_x.monthly_run_rate()), f"{rr.monthly_usd:.2f} USD"),
+        (_t(_x.daily_run_rate()), _t(_x.run_rate_per_day_amount(amount=f"{rr.daily_usd:.2f} USD"))),
+        (
+            _t(_x.monthly_run_rate()),
+            _t(_x.run_rate_per_month_amount(amount=f"{rr.monthly_usd:.2f} USD")),
+        ),
     ):
         # Run-rate labels are longer than short meter labels ("Key spend" is 9
         # cells, "Monthly run rate" is 16). A 1-cell left margin lets the full

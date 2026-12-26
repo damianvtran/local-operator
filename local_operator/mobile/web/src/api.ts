@@ -191,6 +191,9 @@ export type PhoneUsageLimit = {
 	/* Additive allowlisted local label from newer daemons (OpenRouter rows);
 	   absent on older daemons, where rowLabel uses window/family fallbacks. */
 	label?: string | null;
+	/* Secondary composition/period detail from the daemon (null/absent on older
+	   daemons or rows without a detail line). */
+	detail?: string | null;
 };
 export type PhoneUsageReport = {
 	provider: string; limits: PhoneUsageLimit[]; unavailable: boolean; fetched_at: number;
