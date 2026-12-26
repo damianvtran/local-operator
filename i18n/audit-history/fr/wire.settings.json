@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "fr",
   "namespace": "wire.settings",
-  "history_sha256": "6a9263371828d1f51ccadd3e50cc60be52420e37bf6e5d7a27560405e393eb13",
+  "history_sha256": "3b7e9b8fab7e82009dc669bfe01cf28dd247eae0d77301218393caab972e3c8e",
   "entries": [
     {
       "locale": "fr",
@@ -7997,6 +7997,42 @@
         "style_guide_sha256": "5315e1ac10c2ce57aac631ba653d08de680ee70c9a022ed3a8345ce2f9902ee7"
       },
       "note": "Post-merge independent audit passed (319d25662d vs origin/main 3dd01648a4): only wire.settings.session_cleanup_delegated_max_age_hours.help differs (48->24, byte-identical to audited 4521d6a453); other 918 keys byte-identical to origin/main, 919/919 parity."
+    },
+    {
+      "locale": "fr",
+      "namespace": "wire.settings",
+      "source_sha256": "47ff8c5b585e81a46d348ed6c5c5df566ec6aeb23cd351efe76de540a9f9e1ca",
+      "context_sha256": "52d8caa7ff87f9966a8604251f62a2bbc0bdc20b47bb7f983c106d0b380f62e0",
+      "target_sha256": "78a3e1573bb3496281b6b3b4e072e86aee9f38c4b71572da25d9963824a5e0d4",
+      "translator": {
+        "agent": "i18n-translator subagent (lopdev, session 707c65116c9b, direct LLM translation, no MT service; did not author English source at e5b7a17ec9a4)",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-26"
+      },
+      "auditor": {
+        "agent": "i18n-auditor subagent (lopdev, independent read-only audit, no MT service; session 2b205f6f76bf; independent from translator session 707c65116c9b)",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-26",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "independent_from_translator": true
+      },
+      "status": "passed",
+      "keys_reviewed": [
+        "wire.settings.operator_presence_window_s.label",
+        "wire.settings.operator_presence_window_s.help"
+      ],
+      "references": {
+        "head_audited": "70aa14c2bf286cd02706dd081a4c2f6288490c19",
+        "base": "e5b7a17ec9a413258d2d1676f1075d8d00d643cb",
+        "origin_main": "72086b57cf2c818c4371c55ed0bd47886622d77e",
+        "prior_passed_source_sha256": "33e35a016b282d200cccd6fe15837769107aa8a9721895cf4881d77c2c2012b6",
+        "prior_passed_target_sha256": "8682c3923bde2a9d9eb48f2b8f55ff7b8d7025b8a79b84e4c41cd3bc1dad3e4e",
+        "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+        "style_guide_sha256": "5315e1ac10c2ce57aac631ba653d08de680ee70c9a022ed3a8345ce2f9902ee7"
+      },
+      "note": "Audit passed: wire.settings.operator_presence_window_s.label (24/29 cells, (s) sibling unit) and wire.settings.operator_presence_window_s.help (up to 15 min fixed window, 0=per-approval Touch ID, pairing always asks); Latin Touch ID; as-is."
     }
   ]
 }
