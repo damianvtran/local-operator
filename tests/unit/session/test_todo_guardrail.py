@@ -984,11 +984,16 @@ async def test_gemini_4_compaction_strips_dispatched_reminders_and_prunes_wire_m
 
 @pytest.mark.asyncio
 async def test_non_gemini_todo_reminder_keeps_existing_expiry_behavior(tmp_path) -> None:
-    """Non-Gemini models still expire dispatched todo reminders after ``todo op='done'``."""
+    """Uncached non-Gemini models (``supports_prompt_cache=False``) expire dispatched reminders."""
     builtin.TODO_STORE[SESSION_ID] = [{"text": "only step", "status": "pending"}]
     ctx = ToolContext(cwd=str(tmp_path), session_id=SESSION_ID)
     tools = create_tools(ctx, ["todo"])
-    claude = ModelSpec(provider="anthropic", model_id="claude-sonnet-4-6", context_window=200_000)
+    uncached = ModelSpec(
+        provider="anthropic",
+        model_id="claude-sonnet-4-6",
+        context_window=200_000,
+        supports_prompt_cache=False,
+    )
     stream = ScriptedStream(
         [
             _prose_events("Yield 1."),
@@ -997,7 +1002,7 @@ async def test_non_gemini_todo_reminder_keeps_existing_expiry_behavior(tmp_path)
         ]
     )
     session = Session(
-        model=claude,
+        model=uncached,
         stream_fn=stream,
         tools=tools,
         transcript=Transcript(tmp_path / "sess"),
@@ -1014,12 +1019,65 @@ async def test_non_gemini_todo_reminder_keeps_existing_expiry_behavior(tmp_path)
     assert session._dispatched_reminder_wire == {}
 
     # Switching onto Gemini 4+ later must NOT resurrect reminders that already
-    # expired while serving Claude.
+    # expired while serving an uncached route.
     session.set_model(GEMINI_4_MODEL)
     assert (
         _reminder_pairs(session._render_history(list(session._context.messages), read_only=True))
         == []
     )
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cached_model",
+    [
+        ModelSpec(
+            provider="anthropic",
+            model_id="claude-sonnet-5-5",
+            context_window=200_000,
+            supports_prompt_cache=True,
+        ),
+        ModelSpec(
+            provider="openai",
+            model_id="gpt-6.2-sol",
+            context_window=400_000,
+            supports_prompt_cache=True,
+        ),
+    ],
+)
+async def test_prompt_cached_anthropic_and_openai_routes_pin_dispatched_todo_reminders(
+    tmp_path, cached_model: ModelSpec
+) -> None:
+    """Gen 29 P1.1: Anthropic and OpenAI prompt-cached routes keep dispatched reminders pinned."""
+    builtin.TODO_STORE[SESSION_ID] = [{"text": "only step", "status": "pending"}]
+    ctx = ToolContext(cwd=str(tmp_path), session_id=SESSION_ID)
+    tools = create_tools(ctx, ["todo"])
+    stream = ScriptedStream(
+        [
+            _prose_events("Yield 1."),
+            _tool_events("c1", "todo", {"op": "done", "items": ["only step"]}),
+            _prose_events("Finished."),
+        ]
+    )
+    session = Session(
+        model=cached_model,
+        stream_fn=stream,
+        tools=tools,
+        transcript=Transcript(tmp_path / f"sess_{cached_model.provider}"),
+        session_id=SESSION_ID,
+        cwd=str(tmp_path),
+        system_blocks_provider=lambda: ["stable"],
+    )
+    assert session._preserves_dispatched_reminders() is True
+
+    await session.prompt("finish")
+
+    assert len(stream.requests) == 3
+    r1 = _reminder_pairs(stream.requests[1].messages)
+    assert len(r1) == 1
+    assert _reminder_pairs(stream.requests[2].messages) == r1
+    assert session._dispatched_reminder_wire
     await session.dispose()
 
 

@@ -110,6 +110,45 @@ async def _teardown(response: Any) -> dict[str, Any]:
     return opened
 
 
+async def test_cold_lookup_and_snapshot_encode_use_snapshot_workers(tmp_path, monkeypatch):
+    """The cold lookup flight and snapshot encoding run on snapshot workers."""
+    import threading
+
+    from local_operator.server.utils.executors import ServerExecutors
+
+    app = FastAPI()
+    app.state.config_manager = SimpleNamespace(config_dir=tmp_path)
+    lanes = app.state.executors = ServerExecutors(snapshot_workers=1)
+    pool = app.state.desktop_sessions = DesktopSessions(tmp_path, executors=lanes)
+    called = {}
+    locate, encode = pool._locate, routes._sse_data
+
+    def lookup(sid):
+        called["lookup"] = threading.current_thread().name
+        return locate(sid)
+
+    def serialize(frame):
+        if frame["type"] == "snapshot":
+            called["snapshot"] = threading.current_thread().name
+        return encode(frame)
+
+    monkeypatch.setattr(pool, "_locate", lookup)
+    monkeypatch.setattr(routes, "_sse_data", serialize)
+    try:
+        sid = await pool.create(str(tmp_path))
+        response = await _open_stream(app, sid)
+        try:
+            frames = await _first_frames(response, 2)
+            assert [f["type"] for f in frames] == ["open", "snapshot"]
+            assert called["lookup"].startswith("lop-io-snap")
+            assert called["snapshot"].startswith("lop-io-snap")
+        finally:
+            await response.body_iterator.aclose()
+    finally:
+        await pool.close()
+        lanes.shutdown()
+
+
 async def test_a_cancelled_teardown_arms_the_dwell_before_the_release(tmp_path):
     """F-A's site: the dwell is armed, and the facade survives, on cancellation."""
     app, pool = _app(tmp_path)

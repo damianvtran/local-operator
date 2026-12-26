@@ -38,7 +38,7 @@ beforeEach(() => {
   vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
   vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ message: "temporary refusal" }), { status: 422, headers: { "Content-Type": "application/json" } })));
 });
-afterEach(() => { cleanup(); clearPendingContinuation("dismiss-test"); clearPendingContinuation("other-test"); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+afterEach(() => { vi.useRealTimers(); cleanup(); clearPendingContinuation("dismiss-test"); clearPendingContinuation("other-test"); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 it("closes a transient refusal without changing the exact draft", async () => {
   render(composer());
   send("/test unchanged arguments");
@@ -82,8 +82,11 @@ it("retains uncertain envelope, preview, retry and duplicate-send barrier; ident
   ambiguous();
   render(composer());
   await attach();
+  vi.useFakeTimers();
   send("original instruction");
-  await screen.findByRole("alert");
+  // Each tap now exhausts the bounded retry window before offering recovery.
+  await act(() => vi.advanceTimersByTimeAsync(180_000));
+  expect(fetch).toHaveBeenCalledTimes(12);
   const firstCopy = screen.getByRole("alert").textContent;
   const envelope = getPendingContinuation("dismiss-test");
   const stored = localStorage.getItem("lo-mobile-command:dismiss-test");
@@ -97,15 +100,41 @@ it("retains uncertain envelope, preview, retry and duplicate-send barrier; ident
   expect(localStorage.getItem("lo-mobile-command:dismiss-test")).toBe(stored);
   expect(input().value).toBe("next exact draft");
   expect(screen.getByRole("button", { name: "remove attachment" })).toBeTruthy();
-  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(fetch).toHaveBeenCalledTimes(12);
   fireEvent.click(screen.getByRole("button", { name: "Retry earlier instruction" }));
-  await screen.findByRole("alert");
+  await act(() => vi.advanceTimersByTimeAsync(180_000));
   expect(screen.getByRole("alert").textContent).toBe(firstCopy);
-  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(fetch).toHaveBeenCalledTimes(24);
   const bodies = vi.mocked(fetch).mock.calls.map(([, init]) => JSON.parse(init!.body as string));
-  expect(bodies[1]).toEqual(bodies[0]);
-  expect(bodies[1].command_id).toBe(envelope?.command_id);
+  for (const body of bodies) {
+    expect(body).toEqual(bodies[0]);
+    expect(body.command_id).toBe(envelope?.command_id);
+  }
 });
+it.each(["", "/test new draft"])("rejoins a refused photo and keeps its caption separate from draft: %s", async newer => {
+  let finish!: (r: Response) => void;
+  vi.mocked(fetch).mockImplementationOnce(() => new Promise(r => { finish = r; }));
+  const first = render(composer());
+  await attach();
+  send("original caption");
+  first.unmount();
+  render(composer());
+  if (newer) fireEvent.change(input(), { target: { value: newer } });
+  await act(async () => finish(new Response("", { status: 422 })));
+  expect(screen.getByRole("alert").textContent).toContain("Couldn’t continue");
+  expect(screen.getByText("original caption", { selector: "p" })).toBeTruthy();
+  expect(screen.getByText("1 image attached")).toBeTruthy();
+  expect(input().value).toBe(newer || "original caption");
+  expect(fetch).toHaveBeenCalledOnce();
+  vi.mocked(fetch).mockResolvedValueOnce(Response.json({ ok: true, detail: "queued" }));
+  fireEvent.click(screen.getByRole("button", { name: "Retry earlier instruction" }));
+  await waitFor(() => expect(getPendingContinuation("dismiss-test")).toBeNull());
+  const frames = vi.mocked(fetch).mock.calls.map(([, init]) => JSON.parse(String(init!.body)));
+  expect(frames[1]).toEqual(frames[0]);
+  expect(frames[1].images).toHaveLength(1);
+  expect(input().value).toBe(newer);
+});
+
 it("an installed stale dismiss callback cannot erase a newer identical failure", async () => {
   render(composer());
   send("/test unchanged arguments");

@@ -45,7 +45,7 @@ describe("submitContinuation", () => {
 			command_id: "12345678-1234-4678-9234-567812345678",
 			text: "Reach the parent once",
 			images: undefined,
-		});
+		}, expect.any(Function));
 		expect(localStorage.getItem("lo-mobile-command:root")).toBeNull();
 	});
 
@@ -275,7 +275,7 @@ describe("the input-mode annotation (input-mode-v1)", () => {
 			input_mode: "dictated",
 			input_path: "provider_stt_radient",
 		});
-		expect(mockedSendCommand).toHaveBeenCalledWith("root", { ...receipt.envelope, accept_waking: true });
+		expect(mockedSendCommand).toHaveBeenCalledWith("root", { ...receipt.envelope, accept_waking: true }, expect.any(Function));
 	});
 
 	it("is replayed from the STORED envelope, never re-derived from a later draft", async () => {
@@ -380,7 +380,7 @@ describe("the skill-expansion request (`expand_skills`)", () => {
 			images: undefined,
 			expand_skills: true,
 		});
-		expect(mockedSendCommand).toHaveBeenCalledWith("root", { ...receipt.envelope, accept_waking: true });
+		expect(mockedSendCommand).toHaveBeenCalledWith("root", { ...receipt.envelope, accept_waking: true }, expect.any(Function));
 	});
 
 	it("is absent when the caller does not ask, so an older relay sees the old body", async () => {

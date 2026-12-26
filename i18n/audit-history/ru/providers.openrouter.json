@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ru",
   "namespace": "providers.openrouter",
-  "history_sha256": "dc9361eb4656176ccdeacd553ff3faada028adfee0c2ab7e037137f2d307c27c",
+  "history_sha256": "97cec6b948dc4f63bd1ee0fe93e94d0c11b4dfb0eba782acf723e8ad8c7b2fae",
   "entries": [
     {
       "locale": "ru",
@@ -43,6 +43,49 @@
         "providers.openrouter.usage.budget_fallback",
         "providers.openrouter.usage.free_tier_note",
         "providers.openrouter.usage.credits_unavailable"
+      ]
+    },
+    {
+      "locale": "ru",
+      "namespace": "providers.openrouter",
+      "source_sha256": "cf02ab5a16bfd9f52a67d7ed8b8672b166b80dd3727f0ba4d2505493722d00f2",
+      "target_sha256": "1217b9ae3bcaad20a65f5ca43d61d21ba383f6fb094d57b6a751107a6403fe1e",
+      "context_sha256": "62f028697f9c3252c7c6c4258ea87ec6870e953d3c985ab2c188090ed3e6f21a",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-25"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-25",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Independent native audit of ru providers.openrouter (19 keys incl. total_spend/purchased_total) by session e66b2b1ec446; translator session 94f96322f1e7. 0 BLOCKER/MAJOR; placeholders, idiom, style & fit verified.",
+      "head": "c95e2fdc35b1bba9ce64ce388b23abb863286df2",
+      "keys_reviewed": [
+        "providers.openrouter.login.manual_instructions",
+        "providers.openrouter.oauth.exchange_failed",
+        "providers.openrouter.oauth.exchange_invalid_code",
+        "providers.openrouter.oauth.exchange_unreachable",
+        "providers.openrouter.oauth.manual_prompt_required",
+        "providers.openrouter.usage.available",
+        "providers.openrouter.usage.budget_fallback",
+        "providers.openrouter.usage.credits_balance",
+        "providers.openrouter.usage.credits_unavailable",
+        "providers.openrouter.usage.free_tier_note",
+        "providers.openrouter.usage.grant_remaining",
+        "providers.openrouter.usage.guardrail_budget",
+        "providers.openrouter.usage.key_limit",
+        "providers.openrouter.usage.key_spend",
+        "providers.openrouter.usage.member_budget",
+        "providers.openrouter.usage.purchased_total",
+        "providers.openrouter.usage.spend_periods",
+        "providers.openrouter.usage.total_spend",
+        "providers.openrouter.usage.workspace_budget"
       ]
     }
   ]

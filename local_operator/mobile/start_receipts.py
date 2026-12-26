@@ -18,6 +18,8 @@ import sqlite3
 import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import contextmanager
+from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +37,7 @@ RECEIPT_CAPACITY = 4096
 CAPABILITY = {
     "version": 1,
     "durable_idempotency": True,
+    "accept_starting": True,
     "receipt_capacity": RECEIPT_CAPACITY,
     "effort": True,
     # ``agent``/``team`` license BOTH the optional start fields below and
@@ -131,7 +134,12 @@ def canonical_request(body: dict[str, Any]) -> tuple[str, str]:
         key = str(uuid.UUID(key))
     except ValueError as exc:
         raise StartRefusal("invalid_create_request_id", 400) from exc
-    if set(body) - {"create_request_id"} - _INTENT_FIELDS - _OPTIONAL_INTENT_FIELDS:
+    # Transport only. A retry that now wants the full handshake must still
+    # join exactly the same birth, including receipts from older clients.
+    if not isinstance(body.get("accept_starting", False), bool):
+        raise StartRefusal("invalid_start_request", 400)
+    transport = {"create_request_id", "accept_starting"}
+    if set(body) - transport - _INTENT_FIELDS - _OPTIONAL_INTENT_FIELDS:
         raise StartRefusal("invalid_start_request", 400)
     intent: dict[str, str | None] = {}
     for field in ("cwd", "provider", "model_id"):
@@ -224,11 +232,32 @@ def start_effort(value: object) -> str | None:
     return word
 
 
+@dataclass
+class StartingSession:
+    """Local coalescing only. The spool and transcript own crash recovery."""
+
+    cwd: str
+    writer: asyncio.Lock = dataclass_field(default_factory=asyncio.Lock)
+    queued: set[str] = dataclass_field(default_factory=set)
+
+
 class StartReceipts:
     def __init__(self, root: Path, capacity: int = RECEIPT_CAPACITY):
         self.path = root / RECEIPTS_NAME
         self.capacity = capacity
-        self._tasks: dict[str, tuple[str, asyncio.Task[dict[str, Any]]]] = {}
+        self._tasks: dict[str, tuple[str, asyncio.Task[dict[str, Any]], asyncio.Future[str]]] = {}
+        # One local writer: avoid racing database bootstrap and SQLite's
+        # exponential lock retries under bursts. SQLite still fences processes.
+        self._writer = asyncio.Lock()
+        # Routing hint only; normal durable user-session gates still apply.
+        self.starting: dict[str, StartingSession] = {}
+
+    def child_spawned(self, key: str, sid: str, chosen: dict[str, str]) -> None:
+        """Only the fresh constructor, after binding and successful Popen."""
+        current = self._tasks.get(key)
+        if current is not None and not current[2].done():
+            self.starting[sid] = StartingSession(chosen["cwd"])
+            current[2].set_result(sid)
 
     @contextmanager
     def _database(self):
@@ -375,14 +404,27 @@ class StartReceipts:
         authoritative SID, never as the stored pid.
         """
         key, request = canonical_request(body)
+
+        async def response(task: asyncio.Task[dict[str, Any]], started: asyncio.Future[str]):
+            if body.get("accept_starting"):
+                # asyncio.wait leaves both inputs running on disconnect. Prefer
+                # the full result (including any failure) if already known.
+                await asyncio.wait((task, started), return_when=asyncio.FIRST_COMPLETED)
+                if not task.done():
+                    return {"ok": True, "starting": True, "session_id": started.result()}
+            return await asyncio.shield(task)
+
         current = self._tasks.get(key)
         if current is not None:
             if current[0] != request:
                 raise StartRefusal("create_conflict")
-            return await asyncio.shield(current[1])
+            return await response(current[1], current[2])
 
         async def operation():
-            fresh, chosen, sid, answer = await asyncio.to_thread(self._claim, key, request, resolve)
+            async with self._writer:
+                fresh, chosen, sid, answer = await asyncio.to_thread(
+                    self._claim, key, request, resolve
+                )
             if answer is not None:
                 # COMPLETED REPLAY: the SID is authoritative, the live pid is
                 # not. Reconcile the exact current handle instead of echoing
@@ -404,13 +446,17 @@ class StartReceipts:
                 # retained so its retry answers with this exact SID.
                 raise StartRefusal("create_indeterminate", session_id=sid) from exc
             answer = {"ok": True, "pid": pid, "session_id": sid}
-            await asyncio.to_thread(self._finish, key, answer)
+            async with self._writer:
+                await asyncio.to_thread(self._finish, key, answer)
             return answer
 
         task = asyncio.create_task(operation())
-        self._tasks[key] = (request, task)
+        started: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+        self._tasks[key] = (request, task, started)
 
         def finished(done):
+            if started.done():
+                self.starting.pop(started.result(), None)
             if self._tasks.get(key, (None, None))[1] is done:
                 self._tasks.pop(key, None)
             if not done.cancelled():
@@ -419,4 +465,4 @@ class StartReceipts:
         task.add_done_callback(finished)
         # Shield the entire receipt lifecycle, not just child construction: an
         # abandoned HTTP request must not cancel the durable completion write.
-        return await asyncio.shield(task)
+        return await response(task, started)

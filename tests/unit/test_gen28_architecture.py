@@ -201,11 +201,11 @@ _TEST_MODEL = ModelSpec(
 async def test_gen28_p1_lean_cold_verifier_budgets_and_adaptive_fail_confirm(
     tmp_path: Path,
 ) -> None:
-    # 1. Exact Gen 28 constant pins.
+    # 1. Exact Gen 29 constant pins.
     assert cv.COLD_VERIFIER_TARGET_EFFORT == "medium"
     assert cv.COLD_VERIFIER_MAX_INSPECTION_TURNS == 2
-    assert cv.COLD_VERIFIER_MAX_REQUESTS == 6
-    assert cv.MAX_BROWSER_INSPECT_BONUS_TURNS == 0
+    assert cv.COLD_VERIFIER_MAX_REQUESTS == 7
+    assert cv.MAX_BROWSER_INSPECT_BONUS_TURNS == 1
     assert cv.COLD_DELTA_RECHECK_MAX_REQUESTS == 4
 
     # 2. Deleted needs_complete_coverage PASS rejection gate; core gates preserved.
@@ -1263,12 +1263,12 @@ def test_gen28_p3_handoff_prompts_clean_no_benchmark_leaks_and_i18n_counts() -> 
     assert "4. Best-effort completion:" in handoff
     assert "best-effort vendor disclaimers" in handoff
 
-    # 2. COLD_VERIFIER_SYSTEM_INSTRUCTIONS carries all 4 Gen 28 rules cleanly.
+    # 2. COLD_VERIFIER_SYSTEM_INSTRUCTIONS carries Gen 28/29 rules cleanly.
     instr = cv.COLD_VERIFIER_SYSTEM_INSTRUCTIONS
     assert "Prefer pure-Python inspection" in instr
     assert "Primary-Path Evidence Rule:" in instr
-    assert "Backend persistence:" in instr
-    assert "Quantitative visual/geometry fidelity:" in instr
+    assert "Backend & timezone truth:" in instr
+    assert "Visual, keyframe & geometry parity:" in instr
 
     # 3. Exact # i18n: ignore pragma counts in session.py (28) and loop.py (9).
     sess_src = (REPO_ROOT / "local_operator" / "session" / "session.py").read_text(encoding="utf-8")
@@ -1362,10 +1362,17 @@ async def test_gen28_p4_mcp_schema_normalization_and_openrouter_pricing(tmp_path
     note = tb.outbound_args_note(res.rejected, action_schema, normalizations=res.normalizations)
     assert note is not None and "normalized schema alias/placeholder before sending" in note
 
-    # All-placeholder array MUST stay untouched (never emptied!).
+    # All-placeholder array stays untouched when "screenshot" is NOT in schema enum;
+    # coerces cleanly to [{"type": "screenshot"}] when "screenshot" IS declared (Gen 29 P2.4).
     all_ph = {"actions": [{"type": "noop"}, {"type": "dummy"}]}
     res_ph = tb.clean_outbound_args(all_ph, action_schema)
     assert res_ph.cleaned["actions"] == [{"type": "noop"}, {"type": "dummy"}]
+
+    shot_schema = json.loads(json.dumps(action_schema))
+    shot_schema["actions"]["items"]["properties"]["type"]["enum"].append("screenshot")
+    res_ph_shot = tb.clean_outbound_args(all_ph, shot_schema)
+    assert res_ph_shot.cleaned["actions"] == [{"type": "screenshot"}]
+    assert any("coerced 2 placeholder-only item(s)" in n for n in res_ph_shot.normalizations)
 
     # Schema without "move" or without "hotkey"/"keys" leaves args untouched.
     limited_schema: dict[str, Any] = {

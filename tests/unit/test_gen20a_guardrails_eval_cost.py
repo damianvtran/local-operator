@@ -967,15 +967,15 @@ async def test_20d_exec_output_cap_4kib_while_read_stays_8kib(
     tmp_path: Path,
     _isolated_eval_kernels: Any,
 ) -> None:
-    assert builtin.EXEC_OUTPUT_LIMIT_CHARS == 8 * 1024
-    assert builtin.BASH_OUTPUT_LIMIT_CHARS == 8 * 1024
-    assert builtin.EVAL_OUTPUT_LIMIT_CHARS == 8 * 1024
+    assert builtin.EXEC_OUTPUT_LIMIT_CHARS == 4 * 1024
+    assert builtin.BASH_OUTPUT_LIMIT_CHARS == 4 * 1024
+    assert builtin.EVAL_OUTPUT_LIMIT_CHARS == 4 * 1024
     assert builtin.EVAL_ERROR_OUTPUT_LIMIT_CHARS == 6 * 1024
     assert builtin.READ_OUTPUT_LIMIT_CHARS == 8 * 1024
     assert builtin.TOOL_OUTPUT_LIMIT_CHARS == 8 * 1024
 
-    # ~6 KiB file stays inline in read, bash, and eval (symmetric 8 KiB cap);
-    # ~10 KiB spills cleanly on bash and eval.
+    # ~6 KiB file stays inline in read (8 KiB cap) while spilling cleanly in
+    # bash and eval (Gen 29 P1.3 4 KiB cap); ~10 KiB spills on both too.
     sample = tmp_path / "six_kib.txt"
     sample.write_text(
         "\n".join(f"line-{i:04d}-" + ("x" * 50) for i in range(100)), encoding="utf-8"
@@ -997,7 +997,7 @@ async def test_20d_exec_output_cap_4kib_while_read_stays_8kib(
         "tc-bash", {"command": f"cat {str(sample)!r}"}, None, None, ctx
     )
     assert bash_res.is_error is False
-    assert "spill://" not in bash_res.text
+    assert "spill://" in bash_res.text
 
     bash_big = await builtin.execute_bash(
         "tc-bash-big", {"command": f"cat {str(big_sample)!r}"}, None, None, ctx
@@ -1005,12 +1005,12 @@ async def test_20d_exec_output_cap_4kib_while_read_stays_8kib(
     assert bash_big.is_error is False
     assert "spill://" in bash_big.text
 
-    # 6 KiB stays inline in eval (8 KiB cap); 9.6 KiB spills cleanly.
+    # 6 KiB spills cleanly in eval (4 KiB cap); 9.6 KiB spills cleanly too.
     eval_res = await eval_tool.execute_eval(
         "tc-eval", {"code": f"print(open({str(sample)!r}).read())"}, None, None, ctx
     )
     assert eval_res.is_error is False
-    assert "spill://" not in eval_res.text
+    assert "spill://" in eval_res.text
 
     eval_big = await eval_tool.execute_eval(
         "tc-eval-big", {"code": "print('Z' * 9600)"}, None, None, ctx
@@ -1028,8 +1028,9 @@ def test_20d_eval_show_image_896_default_and_1024_tall_doc_only() -> None:
 
     slide_1080p = _make_photo_png(1920, 1080)
     tall_doc = _make_photo_png(1034, 1462)
-    # 2-image batch: landscape 640px, tall portrait 896px.
-    blocks, _ = eval_tool._process_eval_images(
+    # 2-image batch without explicit max_edge auto-tiles into ONE 1568px sheet
+    # (Gen 29 P1.2), while explicit max_edge keeps individual full-resolution frames.
+    blocks, lines = eval_tool._process_eval_images(
         [
             {"data_b64": base64.b64encode(slide_1080p).decode("ascii"), "caption": "slide"},
             {"data_b64": base64.b64encode(tall_doc).decode("ascii"), "caption": "doc"},
@@ -1037,12 +1038,32 @@ def test_20d_eval_show_image_896_default_and_1024_tall_doc_only() -> None:
         context=None,
         tool_call_id="tc-20d-img",
     )
-    dims = []
-    for blk in blocks:
+    assert len(blocks) == 1
+    assert any("contact sheet: 2 images tiled" in ln for ln in lines)
+    with Image.open(io.BytesIO(base64.b64decode(blocks[0].data))) as sheet:
+        assert max(sheet.size) <= eval_tool.EVAL_IMAGE_CONTACT_SHEET_MAX_EDGE
+
+    # Explicit max_edge stays un-tiled at requested resolution.
+    blocks_exp, _ = eval_tool._process_eval_images(
+        [
+            {
+                "data_b64": base64.b64encode(slide_1080p).decode("ascii"),
+                "caption": "slide",
+                "max_edge": 896,
+            },
+            {
+                "data_b64": base64.b64encode(tall_doc).decode("ascii"),
+                "caption": "doc",
+                "max_edge": 896,
+            },
+        ],
+        context=None,
+        tool_call_id="tc-20d-img-exp",
+    )
+    assert len(blocks_exp) == 2
+    for blk in blocks_exp:
         with Image.open(io.BytesIO(base64.b64decode(blk.data))) as im:
-            dims.append(im.size)
-    assert max(dims[0]) == 896  # 1920x1080 slide at 896px batch default
-    assert max(dims[1]) == 896  # tall portrait document gets 896px in batch
+            assert max(im.size) == 896
 
     # Single explicit zoom preserves max_edge=1500.
     z_blocks, _ = eval_tool._process_eval_images(

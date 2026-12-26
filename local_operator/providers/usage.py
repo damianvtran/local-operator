@@ -856,21 +856,35 @@ async def fetch_openrouter(client: httpx.AsyncClient, api_key: str) -> UsageRepo
       block requests BEFORE account credit balance or the key's own limit).
       Any failure here returns ``None`` so `UsageCacheStore.write_failure`
       preserves last-good numbers and applies normal probe backoff.
-    - ``GET /api/v1/credits`` (best-effort): account-wide purchased credits
-      (`total_credits`) and lifetime usage (`total_usage`), so remaining
-      purchased balance is `total_credits - total_usage`. Active grant pools
-      (`grant_credits`, `grant_usage`) are SEPARATE from `total_credits` per
-      OpenRouter's OpenAPI schema (never double-counted into `total_credits`;
-      surfaced in `detail` because grants can expire or be restricted).
-      Organization-managed / non-admin keys can get 403 here: we still return
-      the key report and state in `notes` (allowlisted for desktop too) that
-      account credit balance is unavailable — NEVER a fake `$0 remaining`.
+    - ``GET /api/v1/credits`` (best-effort): cumulative lifetime credits
+      purchased/auto-topped-up into the account/org wallet (`total_credits`)
+      and lifetime wallet spend (`total_usage`), so remaining wallet balance
+      is `total_credits - total_usage` (matching OpenRouter's dashboard
+      "Organization credits → Total available"). `total_credits` GROWS on
+      every top-up — it is NOT a fixed budget cap or quota denominator.
+      Active grant pools (`grant_credits`, `grant_usage`) are SEPARATE from
+      `total_credits` per OpenRouter's OpenAPI schema (never double-counted
+      into `total_credits`; surfaced in `detail` because grants can expire
+      or be restricted). Organization-managed / non-admin keys can get 403
+      here: we still return the key report and state in `notes` (allowlisted
+      for desktop too) that account credit balance is unavailable — NEVER a
+      fake `$0 remaining`.
 
-    Usage rows deliberately carry no `limit` or `remaining` on `openrouter:spend`
-    (only `used`), so `UsageAmount.fraction()` is None and the spend summary
-    never feeds `usage_health` a fabricated quota meter. A binding budget row
-    (`effective_budget`) or an exhausted key/account cap DOES carry its real
-    fraction, matching OpenRouter's actual 402/403 enforcement.
+    `openrouter:balance` reports REMAINING (`total_credits - total_usage`) only,
+    with explicit `status` like `fetch_deepseek_balance`/`fetch_radient_balance`.
+    Pairing `total_usage` and `total_credits` as `used`/`limit` used to render
+    lifetime spend as the balance, paint a false ~96% near-limit warning whose
+    bar filled further with every top-up, and poison `usage_health` into
+    `reserve` (4% remaining) on a funded wallet. Denominator-less remaining
+    gives `fraction()` None (dotted bar, no bogus percentage binding) and
+    positive balances fail open (`unknown`) in `usage_health`.
+
+    Spend summaries (`openrouter:spend` for this API key, `openrouter:total-spend`
+    for the whole account/org wallet from `total_usage`) deliberately carry only
+    `used` (no `limit` or `remaining`), so `UsageAmount.fraction()` is None and
+    neither spend row feeds `usage_health` a fabricated quota meter. A binding
+    budget row (`effective_budget`) or an exhausted key/account cap DOES carry
+    its real fraction, matching OpenRouter's actual 402/403 enforcement.
     """
     from local_operator.i18n.keys import providers_openrouter as k
     from local_operator.i18n.messages import render_resolved
@@ -912,7 +926,12 @@ async def fetch_openrouter(client: httpx.AsyncClient, api_key: str) -> UsageRepo
         else None
     )
     total_credits = _num(credits_data.get("total_credits")) if credits_data else None
-    total_usage = _num(credits_data.get("total_usage")) if credits_data else None
+    total_usage_raw = _num(credits_data.get("total_usage")) if credits_data else None
+    # Clamp negative lifetime spend for the same reason as `usage` above: upstream
+    # rounding noise must never inflate remaining past lifetime purchased credits
+    # or paint a negative `Total spend`. Keep None when missing/unparseable so a
+    # partial /credits payload still invalidates `credits_valid` instead of $0.
+    total_usage = max(0.0, total_usage_raw) if total_usage_raw is not None else None
     credits_valid = total_credits is not None and total_usage is not None and total_credits >= 0
     grant_credits = _num(credits_data.get("grant_credits")) if credits_data else None
     grant_usage = _num(credits_data.get("grant_usage")) if credits_data else None
@@ -923,53 +942,52 @@ async def fetch_openrouter(client: httpx.AsyncClient, api_key: str) -> UsageRepo
     limits: list[UsageLimit] = []
     note_parts: list[str] = []
 
-    # 1. Account-wide credits balance (purchased lifetime pool) when /credits answered.
+    # 1. Account-wide credits balance (remaining wallet funds) when /credits answered.
     if credits_valid and total_credits is not None and total_usage is not None:
         remaining_purchased = max(0.0, total_credits - total_usage)
-        detail_parts = [render_resolved(k.usage_available(amount=_or_usd(remaining_purchased)))]
+        detail_parts: list[str] = []
+        if total_credits > 0:
+            detail_parts.append(
+                render_resolved(k.usage_purchased_total(amount=_or_usd(total_credits)))
+            )
         if grant_remaining is not None and grant_remaining > 0:
             detail_parts.append(
                 render_resolved(k.usage_grant_remaining(amount=_or_usd(grant_remaining)))
             )
         detail = " · ".join(detail_parts)
-        if total_credits > 0:
-            if remaining_purchased <= 0 and grant_remaining and grant_remaining > 0:
-                # Purchased pool is empty but active grants still pay: report a
-                # denominator-less remaining amount so `usage_health` sees positive
-                # remaining funds instead of a 100%-used fraction that would
-                # falsely mark the account depleted.
-                amount = UsageAmount(remaining=grant_remaining, unit="usd")
-            else:
-                amount = UsageAmount(
-                    used=total_usage,
-                    limit=total_credits,
-                    remaining=remaining_purchased,
-                    unit="usd",
-                )
+        if remaining_purchased > 0:
+            # Positive purchased headroom: remaining-only with no `used`/`limit`/
+            # `used_fraction`, so `format_amount` prints "X USD left", `fraction()`
+            # is None, and `usage_health` treats a positive balance as fail-open.
             limits.append(
                 UsageLimit(
                     id="openrouter:balance",
                     label=render_resolved(k.usage_credits_balance()),
-                    amount=amount,
+                    amount=UsageAmount(remaining=remaining_purchased, unit="usd"),
                     window="lifetime",
+                    status="ok",
                     detail=detail,
                 )
             )
-        elif grant_remaining and grant_remaining > 0:
-            # Free-only purchased balance ($0) with live grants: show grant headroom
-            # rather than a 0/0 meter or a false $0-available claim.
+        elif grant_remaining is not None and grant_remaining > 0:
+            # Purchased pool is 0 (or fully consumed) but active grants still pay:
+            # report denominator-less grant headroom so `usage_health` sees
+            # positive spendable funds rather than a 100%-used fraction that
+            # would falsely mark the account depleted. Also covers grant-only
+            # (`total_credits == 0`) accounts.
             limits.append(
                 UsageLimit(
                     id="openrouter:balance",
                     label=render_resolved(k.usage_credits_balance()),
                     amount=UsageAmount(remaining=grant_remaining, unit="usd"),
                     window="lifetime",
+                    status="ok",
                     detail=detail,
                 )
             )
         elif not is_free_tier:
-            # $0 purchased credits and no active grants on a non-free-tier key:
-            # explicit 0 remaining, no division-by-zero / limit=0 fraction.
+            # Zero purchased remaining and no active grants on a non-free-tier
+            # key: explicit 0 remaining, no limit=0 denominator.
             limits.append(
                 UsageLimit(
                     id="openrouter:balance",
@@ -1090,6 +1108,21 @@ async def fetch_openrouter(client: httpx.AsyncClient, api_key: str) -> UsageRepo
                         monthly=_or_usd(usage_monthly),
                     )
                 ),
+            )
+        )
+
+    # 5. Account/organization-wide lifetime spend (`total_usage` from /credits),
+    #    placed after `openrouter:spend` (Key spend). Like `openrouter:spend`,
+    #    `used` only (no `limit`/`remaining`) keeps `fraction()` None so this
+    #    informational total never gates `usage_health` or `binding_limit`.
+    if credits_valid and total_usage is not None and (total_usage > 0 or not is_free_tier):
+        limits.append(
+            UsageLimit(
+                id="openrouter:total-spend",
+                label=render_resolved(k.usage_total_spend()),
+                amount=UsageAmount(used=total_usage, unit="usd"),
+                window="lifetime",
+                detail="",
             )
         )
 
@@ -3330,6 +3363,37 @@ def passive_usage_note(report: UsageReport) -> str | None:
         if report.notes and all(part in allowed for part in report.notes.split(" · ")):
             return report.notes
     return None
+
+
+def phone_usage_label(report: UsageReport, limit: UsageLimit) -> str | None:
+    """Allowlist locally-rendered OpenRouter row labels for the phone tunnel.
+
+    Labels come SOLELY from local ``providers.openrouter`` catalogue strings
+    rendered via ``render_resolved`` (never upstream/vendor prose, which could
+    carry account or workspace identifiers), and only when
+    ``report.provider == "openrouter"``. The phone's message locale follows
+    backend ``language``/``backendLocale``, so these labels match the locale
+    the phone sheet itself renders in. ``None`` means omit ``label`` on the
+    wire so the phone falls back to its own window/family labels.
+    """
+    if report.provider != "openrouter":
+        return None
+    if not isinstance(limit.label, str) or not limit.label:
+        return None
+    from local_operator.i18n.keys import providers_openrouter as k
+    from local_operator.i18n.messages import render_resolved
+
+    allowed = {
+        render_resolved(k.usage_credits_balance()),
+        render_resolved(k.usage_key_limit()),
+        render_resolved(k.usage_key_spend()),
+        render_resolved(k.usage_total_spend()),
+        render_resolved(k.usage_workspace_budget()),
+        render_resolved(k.usage_member_budget()),
+        render_resolved(k.usage_guardrail_budget()),
+        render_resolved(k.usage_budget_fallback()),
+    }
+    return limit.label if limit.label in allowed else None
 
 
 META_MUSE_PASSIVE_NOTE = "Last response allowance; refresh does not query Muse."

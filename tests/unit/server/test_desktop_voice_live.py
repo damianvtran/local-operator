@@ -26,7 +26,9 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import threading
+import time
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
@@ -2364,3 +2366,160 @@ def test_non_computer_voiceprint_stage_a_still_refuses_provider_unset(
     assert resp.json()["detail"]["code"] == "voice_provider_unset"
     assert called is False
     assert live.pool.remote.admissions == []
+
+
+# -- short owner-ACK budget for live admission ------------------------------------
+
+
+def test_busy_owner_answers_queued_inside_the_short_live_ack_budget(
+    live: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """2026-12-25: a loaded host's late ack stalled "Open Slack." for 15.1 s.
+
+    Live voice hands the owner its OWN short ack budget
+    (``desktop_voice._LIVE_OWNER_ACK_TIMEOUT_S``) instead of the generic 15 s
+    ``attach_client.ACK_TIMEOUT_S``: the owner here does not acknowledge inside
+    it, ``OwnerAckTimeout`` reaches the existing ``_queue_or_refuse`` inbox
+    spool, and the desktop gets ``transcript.admitted`` with
+    ``admission.status == 'queued'`` (never an ``admission_timeout`` refusal)
+    well inside the generic envelope. The words then land exactly once: one
+    spooled inbox row, one owner op, and a re-delivery of the same segment
+    replays the queued receipt instead of reaching the owner or spooling again.
+    """
+    from local_operator.mobile.attach_client import OwnerAckTimeout
+    from local_operator.session.runtime import registry
+    from local_operator.session.runtime.inbox import (
+        SOURCE_USER,
+        SPOOL_RECEIPT_LIVE,
+        peek_inbox,
+    )
+    from local_operator.session.runtime.types import (
+        LIVE_INBOX_CAPABILITY,
+        SessionRecord,
+    )
+
+    # A running owner that drains its inbox live: the spool is honest only for one.
+    registry.publish(
+        SessionRecord(
+            pid=os.getpid(),
+            kind="tui",
+            session_id=SESSION_A,
+            conversation_name="busy live-voice owner",
+            cwd=str(live.root),
+            model_label="test/model",
+            control_port=1,
+            control_key="synthetic-key",
+            capabilities=[LIVE_INBOX_CAPABILITY],
+        ),
+        live.root,
+    )
+    release = threading.Event()  # set only after the queued receipt: the owner frees up
+    owner_calls: list[dict[str, Any]] = []
+
+    async def busy_owner(
+        text: str, *, command_id: str, steer: bool = False, **fields: Any
+    ) -> tuple[str, bool]:
+        owner_calls.append({"text": text, "command_id": command_id, "steer": steer, **fields})
+        budget = fields.get("ack_timeout_s")
+        if release.is_set():
+            return ("prompt admitted", False)
+        # Live voice must hand its OWN short budget; a missing override would
+        # silently re-arm the 15 s stall this cell exists for.
+        assert isinstance(budget, (int, float)), budget
+        assert budget == desktop_voice._LIVE_OWNER_ACK_TIMEOUT_S, budget
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + float(budget)
+        while not release.is_set() and loop.time() < deadline:
+            await asyncio.sleep(0.02)
+        if not release.is_set():
+            raise OwnerAckTimeout(f"owner did not answer 'prompt' within {float(budget):g}s")
+        return ("prompt admitted", False)
+
+    monkeypatch.setattr(live.pool.remote, "admit_prompt", busy_owner)
+
+    async def deliver(conn: FakeConn) -> None:
+        await conn.ready()
+        await conn.receive_until(lambda item: isinstance(item, bytes))
+        frame = verified(conn.session_id, 1, "open slack")
+        frame["dedupe_key"] = "vls_busy:1"
+        await conn.send(frame)
+        await conn.drain()
+
+    live.hub.scripts.append(deliver)
+    started = time.monotonic()
+    with live.client.websocket_connect(_url(), headers=AUTH) as ws:
+        assert ws.receive_json()["type"] == "session.ready"
+        ws.send_bytes(audio(0))
+        admitted = ws.receive_json()
+        elapsed = time.monotonic() - started
+    assert admitted["type"] == "transcript.admitted"
+    admission = admitted["admission"]
+    assert admission["status"] == "queued"
+    assert admission["detail"] == SPOOL_RECEIPT_LIVE
+    assert admission["command_id"] == live_request_id("vls_busy:1")
+    # Answered inside the short budget — the generic 15 s envelope would still
+    # be waiting here (the bound is generous for a loaded host, far below 15 s).
+    assert elapsed < 8.0, elapsed
+
+    [row] = peek_inbox(live.root / "sessions" / SESSION_A)
+    assert (row.text, row.source, row.command_id, row.mode) == (
+        "open slack",
+        SOURCE_USER,
+        admission["command_id"],
+        "mailbox",
+    )
+    assert [call["text"] for call in owner_calls] == ["open slack"]
+    assert owner_calls[0]["ack_timeout_s"] == desktop_voice._LIVE_OWNER_ACK_TIMEOUT_S
+
+    # The owner frees up and the SAME segment is re-delivered (a 1012 rotation):
+    # the receipt journal replays the queued receipt — no second owner op, no
+    # second inbox row. The words land exactly once.
+    release.set()
+    live.hub.scripts.append(deliver)
+    with live.client.websocket_connect(_url(), headers=AUTH) as ws:
+        assert ws.receive_json()["type"] == "session.ready"
+        ws.send_bytes(audio(0))
+        again = ws.receive_json()
+    assert again["type"] == "transcript.admitted"
+    assert again["admission"]["status"] == "queued"
+    assert again["admission"]["replayed"] is True
+    assert len(owner_calls) == 1
+    assert len(peek_inbox(live.root / "sessions" / SESSION_A)) == 1
+
+
+@pytest.mark.asyncio
+async def test_admit_prompt_ack_timeout_reaches_the_frame_waiter_only() -> None:
+    """``ack_timeout_s`` is a local waiter deadline: never a wire field."""
+    from local_operator.mobile.attach_client import ACK_TIMEOUT_S
+    from local_operator.session.attached import AttachedSession
+
+    class _Client:
+        connected = True
+        _auto_steer_supported = False
+
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, float, dict[str, Any]]] = []
+
+        async def request_ack_with_duplicate(
+            self, op: str, *, deadline_s: float = ACK_TIMEOUT_S, **fields: Any
+        ) -> tuple[str, bool]:
+            self.calls.append((op, deadline_s, fields))
+            return ("prompt admitted", False)
+
+    async def _bound() -> None:
+        return None
+
+    session = AttachedSession.__new__(AttachedSession)
+    client = _Client()
+    session._client = client  # type: ignore[assignment]
+    session._ensure_bound = _bound  # type: ignore[method-assign]
+    await session.admit_prompt("open slack", command_id="c1", images=[], ack_timeout_s=2.0)
+    await session.admit_prompt("typed words", command_id="c2", images=[])
+    (op1, deadline1, fields1), (op2, deadline2, fields2) = client.calls
+    assert op1 == op2 == "prompt"
+    assert deadline1 == 2.0
+    assert "ack_timeout_s" not in fields1 and "deadline_s" not in fields1
+    assert fields1["text"] == "open slack"
+    # No override: the generic envelope (15 s) is unchanged for every other caller.
+    assert deadline2 == ACK_TIMEOUT_S
+    assert fields2["text"] == "typed words"

@@ -7,6 +7,8 @@
   "providers.openrouter.usage.credits_balance": "Credits balance",
   "providers.openrouter.usage.key_limit": "Key limit",
   "providers.openrouter.usage.key_spend": "Key spend",
+  "providers.openrouter.usage.total_spend": "Total spend",
+  "providers.openrouter.usage.purchased_total": "{amount} purchased",
   "providers.openrouter.usage.available": "{amount} available",
   "providers.openrouter.usage.grant_remaining": "{amount} grant credit left (may expire)",
   "providers.openrouter.usage.spend_periods": "{daily} today · {weekly} this week · {monthly} this month",

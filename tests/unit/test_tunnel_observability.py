@@ -316,6 +316,45 @@ async def _client(log: request_log.RequestLog) -> httpx.AsyncClient:
 
 
 @pytest.mark.asyncio
+async def test_first_body_precedes_log_wait_and_live_stream_is_visible(tmp_path, monkeypatch):
+    import asyncio
+
+    log = request_log.RequestLog(tmp_path / "requests.log")
+    sent = []
+    persisted = asyncio.Event()
+    original = log.record
+    loop = asyncio.get_running_loop()
+
+    def record(entry):
+        original(entry)
+        loop.call_soon_threadsafe(persisted.set)
+
+    monkeypatch.setattr(log, "record", record)
+
+    async def send(message):
+        sent.append(message["type"])
+        if message["type"] == "http.response.body":
+            # No scheduling point between headers and the first chunk. A trip
+            # through the writer pool in logged_send would invert this order.
+            assert not persisted.is_set()
+
+    async def stream(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200})
+        await send({"type": "http.response.body", "body": b"data: {}\n\n", "more_body": True})
+        await asyncio.wait_for(persisted.wait(), 5)
+        assert len((tmp_path / "requests.log").read_text().splitlines()) == 1
+
+    async def receive():
+        return {"type": "http.request", "body": b""}
+
+    try:
+        await log.middleware(stream)({"type": "http", "path": "/events"}, receive, send)
+    finally:
+        log.close()
+    assert sent == ["http.response.start", "http.response.body"]
+
+
+@pytest.mark.asyncio
 async def test_requests_are_logged_by_template_without_query_headers_or_cookies(tmp_path):
     path = tmp_path / "requests.log"
     log = request_log.RequestLog(path)

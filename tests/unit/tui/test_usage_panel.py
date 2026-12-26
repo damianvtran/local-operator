@@ -4197,3 +4197,278 @@ def test_a_new_attempt_on_a_different_ref_still_mints_a_fresh_id() -> None:
     panel.action_confirm_reset()
     assert panel._pending_redeem["acct-2"] != first_id
     assert panel._pending_redeem["acct-1"] == first_id
+
+
+# -- short-viewport reachability (OpenRouter paid meters + details) ----------
+
+
+def _openrouter_paid_report(meter_count: int = 3) -> UsageReport:
+    """A paid OpenRouter block whose balance is first and splits sit underneath.
+
+    `meter_count == 5` adds `Key limit` and `Workspace budget` so the oversized
+    block holds five meters — more than a (56, 20) panel's three-row body can
+    show at once.
+    """
+    limits = [
+        UsageLimit(
+            id="openrouter:balance",
+            label="Credits balance",
+            amount=UsageAmount(remaining=1816.60, unit="usd"),
+            window="lifetime",
+            status="ok",
+            detail="1,000.00 USD purchased · 816.60 USD granted",
+        ),
+    ]
+    if meter_count >= 5:
+        limits.append(
+            UsageLimit(
+                id="openrouter:credits",
+                label="Key limit",
+                amount=UsageAmount(used=33.40, limit=100.0, remaining=66.60, unit="usd"),
+                window="monthly",
+            )
+        )
+    limits.extend(
+        [
+            UsageLimit(
+                id="openrouter:spend",
+                label="Key spend",
+                amount=UsageAmount(used=33.40, unit="usd"),
+                window="lifetime",
+                detail="1.00 USD daily · 5.00 USD weekly · 33.40 USD monthly",
+            ),
+            UsageLimit(
+                id="openrouter:total-spend",
+                label="Total spend",
+                amount=UsageAmount(used=33.40, unit="usd"),
+                window="lifetime",
+            ),
+        ]
+    )
+    if meter_count >= 5:
+        limits.append(
+            UsageLimit(
+                id="openrouter:effective-budget",
+                label="Workspace budget",
+                amount=UsageAmount(used=10.0, limit=50.0, remaining=40.0, unit="usd"),
+                window="monthly",
+            )
+        )
+    return UsageReport(provider="openrouter", limits=limits)
+
+
+def _check_openrouter_frame(
+    panel: UsagePanel,
+    expected_rows: list[str],
+    all_limit_ids: list[str],
+) -> set[str]:
+    """Assert one painted frame obeys detail, chrome and footer contracts.
+
+    Returns the ids of report meters visible in this frame. `expected_rows` are
+    each meter's full rendered text in `limits` order, so label-column ellipsis
+    on narrow cards cannot confuse two meters with different values.
+    """
+    budget = panel._body_budget()
+    body = panel._body()
+    lines = panel.render_lines_for_test()
+    first_row, _ = panel._body_region(budget)
+    # `_window_content_rows` was just set by `_compose_rows` inside
+    # `render_lines_for_test`, so its indices match `lines[first_row:]`.
+    window_rows = list(panel._window_content_rows)
+    assert lines[0].startswith("Usage"), lines
+    assert "esc close" in lines[-1], lines[-1]
+    assert len(window_rows) <= budget, (window_rows, budget)
+
+    painted_window = lines[first_row : first_row + len(window_rows)]
+    assert len(painted_window) == len(window_rows)
+    for pos, painted in enumerate(painted_window):
+        bidx = window_rows[pos]
+        assert body.lines[bidx].plain.rstrip() in painted, (painted, body.lines[bidx].plain)
+        if bidx in body.details:
+            assert pos > 0 and window_rows[pos - 1] == bidx - 1, (
+                panel.view_offset,
+                bidx,
+                window_rows,
+                painted_window,
+            )
+
+    meter_ids = [limit.id for limit in panel._reports[0].limits]
+    visible_ids = {
+        meter_ids[i] for i, text in enumerate(expected_rows) if any(text in row for row in lines)
+    }
+    overflow = len(body.skeleton().lines) > budget
+    assert (panel._max_offset() > 0) == overflow, (panel._max_offset(), budget)
+    position_rows = [row for row in lines if _MARKER.match(row)]
+    if overflow:
+        # Scroll is possible AND indicated whenever meters overflow.
+        assert "↑↓ scroll" in lines[-1], lines[-1]
+        assert len(position_rows) == 1, lines
+        match = re.match(r"^showing (\d+) of (\d+)$", position_rows[0])
+        assert match is not None, position_rows
+        shown_end, total = int(match.group(1)), int(match.group(2))
+        assert total == len(body.lines), (shown_end, total)
+        if panel.view_offset == 0 and visible_ids != set(all_limit_ids):
+            # At the top with meters still below, never claim all rows shown.
+            assert shown_end < total, position_rows
+    else:
+        assert position_rows == [], lines
+        assert "↑↓ scroll" not in lines[-1], lines[-1]
+        assert visible_ids == set(all_limit_ids), (visible_ids, all_limit_ids)
+    return visible_ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("size", "meter_count"),
+    [
+        ((56, 20), 3),
+        ((60, 20), 3),
+        ((80, 23), 3),
+        ((50, 20), 3),
+        ((80, 23), 5),
+        ((56, 20), 5),
+        ((60, 20), 5),
+    ],
+)
+async def test_short_viewport_shows_balance_first_and_reaches_every_openrouter_meter(
+    size: tuple[int, int], meter_count: int
+) -> None:
+    """Short viewports must never trap an oversized OpenRouter block on its tail.
+
+    Initial open shows `Credits balance` under its heading; Home → repeated Down
+    (`action_scroll_rows(1)` and the real `down` key), PageDown and End together
+    reach every meter, End clamps at `_max_offset()` and Home returns to offset 0
+    with the balance back on screen. No frame strands a detail or lies in its
+    footer, and the card never overlaps the editor dock.
+    """
+    now_ms = 1_700_000_000_000.0
+    report = _openrouter_paid_report(meter_count)
+    all_ids = [limit.id for limit in report.limits]
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    async with app.run_test(size=size) as pilot:
+        await pilot.pause()
+        panel = app.query_one(UsagePanel)
+        panel.set_clock(now_ms)
+        panel.show_reports([report], now_ms=now_ms)
+        panel.focus()
+        for _ in range(3):
+            await pilot.pause()
+
+        body = panel._body()
+        meter_lines = [
+            line.plain.rstrip()
+            for line in body.lines
+            if line.plain.startswith((f"{MARK_KNOWN} ", f"{MARK_UNKNOWN} "))
+        ]
+        assert len(meter_lines) == len(all_ids)
+        expected_rows = meter_lines
+        budget = panel._body_budget()
+        editor = app.query_one(Editor)
+
+        def assert_dock_clear() -> None:
+            assert not panel.region.overlaps(editor.region), (size, panel.region, editor.region)
+            assert panel.region.bottom <= editor.region.y, (size, panel.region, editor.region)
+
+        # 1. Initial open: heading + leading meters (Credits balance) at offset 0.
+        assert panel.view_offset == 0
+        init_rows = panel.render_lines_for_test()
+        assert any("openrouter" in row for row in init_rows[: budget + 3]), init_rows
+        if size != (50, 20):
+            assert any("Credits balance" in row for row in init_rows), init_rows
+        visible_init = _check_openrouter_frame(panel, expected_rows, all_ids)
+        assert all_ids[0] in visible_init
+        assert_dock_clear()
+        painted_screen = "\n".join(strip.text for strip in app.screen._compositor.render_strips())
+        assert "openrouter" in painted_screen, painted_screen
+
+        # 2. Home -> repeated action_scroll_rows(1): monotonic, clamped, all meters.
+        panel.action_scroll_home()
+        await pilot.pause()
+        assert panel.view_offset == 0
+        offsets = [panel.view_offset]
+        seen_action: set[str] = set()
+        max_off = panel._max_offset()
+        for _ in range(len(body.lines) + 10):
+            seen_action.update(_check_openrouter_frame(panel, expected_rows, all_ids))
+            before = panel.view_offset
+            panel.action_scroll_rows(1)
+            await pilot.pause()
+            offsets.append(panel.view_offset)
+            assert panel.view_offset >= before, (before, panel.view_offset)
+            assert 0 <= panel.view_offset <= max_off
+            if panel.view_offset == before:
+                break
+        assert offsets == sorted(offsets)
+        assert offsets[-1] == max_off == panel._max_offset()
+        assert seen_action == set(all_ids), (size, meter_count, seen_action, all_ids)
+        if max_off > 0:
+            assert len(set(offsets)) > 1
+
+        # 3. End / Down stay clamped at the bottom and show the block's last meter.
+        panel.action_scroll_end()
+        await pilot.pause()
+        assert panel.view_offset == panel._max_offset()
+        bottom = panel.view_offset
+        bottom_visible = _check_openrouter_frame(panel, expected_rows, all_ids)
+        assert all_ids[-1] in bottom_visible, (bottom_visible, all_ids)
+        thumb_total = panel._scrolling_rows(panel._body())
+        foot_top, foot_len = panel._scrollbar_thumb(thumb_total, budget)
+        assert foot_top + foot_len <= budget
+        assert panel._offset_from_thumb_top(foot_top, thumb_total, budget) == bottom
+        assert_dock_clear()
+        for _ in range(4):
+            panel.action_scroll_rows(1)
+            assert panel.view_offset == bottom
+        assert_dock_clear()
+
+        # 4. Home restores offset 0 and the balance.
+        panel.action_scroll_home()
+        await pilot.pause()
+        assert panel.view_offset == 0
+        home_visible = _check_openrouter_frame(panel, expected_rows, all_ids)
+        assert all_ids[0] in home_visible
+        if size != (50, 20):
+            assert any("Credits balance" in row for row in panel.render_lines_for_test())
+
+        # 5. Keyboard path on the focused panel: down, End, Down, Home, PageDown.
+        panel.focus()
+        await pilot.pause()
+        assert app.focused is panel
+        await pilot.press("home")
+        assert panel.view_offset == 0
+        await pilot.press("down")
+        await pilot.pause()
+        if max_off > 0:
+            assert 0 < panel.view_offset <= max_off
+        seen_keys: set[str] = set()
+        for _ in range(len(body.lines) + 10):
+            seen_keys.update(_check_openrouter_frame(panel, expected_rows, all_ids))
+            before = panel.view_offset
+            await pilot.press("down")
+            await pilot.pause()
+            assert panel.view_offset >= before
+            if panel.view_offset == before:
+                break
+        assert seen_keys == set(all_ids), (size, meter_count, seen_keys)
+        await pilot.press("end")
+        await pilot.pause()
+        assert panel.view_offset == max_off
+        for _ in range(3):
+            await pilot.press("end")
+            await pilot.press("down")
+            await pilot.pause()
+            assert panel.view_offset == max_off
+        await pilot.press("home")
+        await pilot.pause()
+        assert panel.view_offset == 0
+        seen_page: set[str] = set()
+        for _ in range(len(body.lines) + 10):
+            seen_page.update(_check_openrouter_frame(panel, expected_rows, all_ids))
+            before = panel.view_offset
+            await pilot.press("pagedown")
+            await pilot.pause()
+            assert panel.view_offset >= before
+            if panel.view_offset == before:
+                break
+        assert seen_page == set(all_ids), (size, meter_count, seen_page)
+        assert_dock_clear()

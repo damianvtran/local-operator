@@ -1163,7 +1163,7 @@ async def test_read_without_range_keeps_the_8k_clamp(tools, context, tmp_path) -
     result = await _call(tools, "read", {"path": "mod.txt"}, context)
     assert f"[truncated at {builtin.READ_OUTPUT_LIMIT_CHARS} chars;" in result.text
     assert builtin.READ_OUTPUT_LIMIT_CHARS == 8 * 1024
-    assert builtin.BASH_OUTPUT_LIMIT_CHARS == builtin.EXEC_OUTPUT_LIMIT_CHARS == 8 * 1024
+    assert builtin.BASH_OUTPUT_LIMIT_CHARS == builtin.EXEC_OUTPUT_LIMIT_CHARS == 4 * 1024
 
 
 @pytest.mark.asyncio

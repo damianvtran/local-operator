@@ -27,7 +27,7 @@ from starlette.types import Message
 
 from local_operator.server import app as app_module
 from local_operator.server import desktop as desktop_mod
-from local_operator.server import early_paint_hold
+from local_operator.server import early_paint_hold, interaction_timing
 from local_operator.server import registry as serve_registry
 from local_operator.server import reload as serve_reload
 from local_operator.server.utils.executors import (
@@ -55,6 +55,7 @@ def test_middleware_stack_is_pure_asgi_and_preserves_exact_order() -> None:
     assert BaseHTTPMiddleware not in classes, f"BaseHTTPMiddleware still mounted: {classes}"
     assert classes == [
         early_paint_hold.EarlyPaintHoldMiddleware,
+        interaction_timing.InteractionTiming,
         app_module.DesktopSupplementResponsePolicyMiddleware,
         app_module.StaticResponsePolicyMiddleware,
         app_module.HostAdmissionMiddleware,
@@ -156,6 +157,7 @@ async def test_pure_asgi_stack_preserves_security_policies_and_streams_sse_unbuf
     probe.add_middleware(app_module.HostAdmissionMiddleware)
     probe.add_middleware(app_module.StaticResponsePolicyMiddleware)
     probe.add_middleware(app_module.DesktopSupplementResponsePolicyMiddleware)
+    probe.add_middleware(interaction_timing.InteractionTiming)
     probe.add_middleware(early_paint_hold.EarlyPaintHoldMiddleware)
 
     async with AsyncClient(

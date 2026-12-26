@@ -1545,7 +1545,7 @@ def test_pruning_dimension_aware_image_tokens_and_32k_rewrite_cap() -> None:
 
 @pytest.mark.asyncio
 async def test_eval_output_caps_and_smart_single_vs_batch_image_scaling(tmp_path: Path) -> None:
-    assert builtin.EVAL_OUTPUT_LIMIT_CHARS == 8 * 1024
+    assert builtin.EVAL_OUTPUT_LIMIT_CHARS == 4 * 1024
     assert builtin.EVAL_ERROR_OUTPUT_LIMIT_CHARS == 6 * 1024
     assert builtin.TOOL_OUTPUT_LIMIT_CHARS == 8 * 1024
     assert builtin.READ_OUTPUT_LIMIT_CHARS == 8 * 1024
@@ -1606,7 +1606,8 @@ async def test_eval_output_caps_and_smart_single_vs_batch_image_scaling(tmp_path
     with Image.open(io.BytesIO(base64.b64decode(single_tall[0].data))) as im:
         assert max(im.size) == 1280
 
-    # 2-image batch: landscape 640px, tall portrait 896px; single explicit 1280 preserved!
+    # Gen 29 P1.2: 2-image batch without max_edge auto-tiles into ONE 1568px sheet;
+    # explicit max_edge=1280 stays un-tiled!
     batch_blks, _ = eval_tool._process_eval_images(
         [
             {"data_b64": slide_b64, "caption": "slide"},
@@ -1615,11 +1616,9 @@ async def test_eval_output_caps_and_smart_single_vs_batch_image_scaling(tmp_path
         context=None,
         tool_call_id="tc-b1",
     )
-    batch_dims = []
-    for blk in batch_blks:
-        with Image.open(io.BytesIO(base64.b64decode(blk.data))) as im:
-            batch_dims.append(max(im.size))
-    assert batch_dims == [896, 896]
+    assert len(batch_blks) == 1
+    with Image.open(io.BytesIO(base64.b64decode(batch_blks[0].data))) as im:
+        assert max(im.size) <= eval_tool.EVAL_IMAGE_CONTACT_SHEET_MAX_EDGE
 
     zoom_blk, _ = eval_tool._process_eval_images(
         [{"data_b64": slide_b64, "caption": "explicit", "max_edge": 1280}],

@@ -4718,6 +4718,47 @@ _REQUEST_FLATTEN_FORMULAS_RE = re.compile(
     r")\b",
     re.IGNORECASE,
 )
+#: Request phrasing explicitly asking to convert static/hardcoded input numbers
+#: into formulas or rebuild a workbook (exempts
+#: ``XLSX_INPUT_CELLS_OVERWRITTEN_WITH_FORMULAS``).
+_REQUEST_CONVERT_TO_FORMULAS_RE = re.compile(
+    r"\b(?:replace|convert|change|turn|rewrite)\b.{0,40}"
+    r"\b(?:hardcoded|static|numeric|numbers?|values?|totals?|inputs?)\b.{0,30}\bformulas?\b"
+    r"|\b(?:rebuild|recreate|restructure|rewrite|recalculate\s+with\s+formulas)\b"
+    r".{0,30}\b(?:workbook|spreadsheet|sheet|table|model)\b",
+    re.IGNORECASE,
+)
+#: Request phrasing explicitly asking to delete/remove rows or summary/total
+#: footers or restructure a table (exempts ``XLSX_SUMMARY_ROW_DELETED``).
+_REQUEST_REMOVE_ROWS_OR_RESTRUCTURE_RE = re.compile(
+    r"\b(?:delete|remove|drop|strip|clear|omit|exclude)\b.{0,35}"
+    r"\b(?:row|rows|total|totals|subtotal|summary|footer|bottom)\b"
+    r"|\b(?:rebuild|recreate|restructure|filter\s+out)\b",
+    re.IGNORECASE,
+)
+#: Request phrasing explicitly asking to redesign/rebuild a presentation from
+#: scratch with a new layout/template (exempts ``PPTX_TEMPLATE_WIPED`` Rule 1b).
+_REQUEST_REDESIGN_PPTX_RE = re.compile(
+    r"\b(?:redesign|rebuild|recreate|rewrite|remake|start\s+from\s+scratch|"
+    r"from\s+scratch|new\s+(?:layout|design|theme|template)|"
+    r"replace\s+all\s+slides|restructure\s+(?:the\s+)?(?:deck|presentation|slides))\b",
+    re.IGNORECASE,
+)
+#: Summary/total row labels in columns A-C excluded from raw input-cell checks
+#: so converting hardcoded Total/Average rows into ``=SUM(...)``/``=AVERAGE(...)``
+#: never false-triggers ``XLSX_INPUT_CELLS_OVERWRITTEN_WITH_FORMULAS``.
+_XLSX_SUMMARY_ROW_LABEL_RE = re.compile(
+    r"^\s*(?:grand\s+total|total|subtotal|sub-total|overall\s+total|summary|"
+    r"net\s+total|combined\s+total|all\s+items|average|avg|sum|net|balance)\b",
+    re.IGNORECASE,
+)
+#: Stricter summary/total row labels monitored for accidental deletion in
+#: ``XLSX_SUMMARY_ROW_DELETED``.
+_XLSX_STRICT_SUMMARY_LABEL_RE = re.compile(
+    r"^\s*(?:grand\s+total|total|subtotal|sub-total|overall\s+total|summary|"
+    r"net\s+total|combined\s+total)\b",
+    re.IGNORECASE,
+)
 #: Request phrasing explicitly asking to convert LaTeX lists/bullets to prose or remove lists
 #: (exempts list-wipe checks in ``TEX_TEMPLATE_STRUCTURE_WIPED`` / ``TEX_STRUCTURE_DROPPED``).
 _REQUEST_REMOVE_TEX_LISTS_RE = re.compile(
@@ -6012,9 +6053,13 @@ def check_structural_preservation(
     # 1. PPTX_TEMPLATE_WIPED (blocking):
     #    (a) >= max(2, ceil(0.35 * pre.slide_count)) slides dropped or lost >=50%
     #        non-text visuals (when >=1) or >=60% shapes (when >=5); OR
-    #    (b) shape-ID turnover: when pre.slide_count >= 4 and slide count is unchanged,
-    #        >= 2 slides with >= 4 original shape IDs retain < 40% of those IDs
-    #        (catches `reset()` + redrawing synthetic shapes even when shape count stays high).
+    #    (b) shape-ID turnover: when pre.slide_count >= 2 (any slide-count delta
+    #        via best-match slide pairing), >= 2 surviving slides (discounting
+    #        ``dropped_slides = max(0, pre.slide_count - post.slide_count)``)
+    #        with >= 4 original shape IDs retain < 50% of those IDs (catches
+    #        clearing slide spTrees and redrawing shapes from scratch even when
+    #        slide/shape counts change, without false-triggering on legitimate
+    #        slide deletions where all surviving slides remain intact).
     template_wiped_emitted = False
     if pre.kind == "pptx" and pre.slide_count >= 3:
         min_affected = max(2, math.ceil(0.35 * pre.slide_count))
@@ -6063,61 +6108,84 @@ def check_structural_preservation(
     if (
         pre.kind == "pptx"
         and not template_wiped_emitted
-        and pre.slide_count >= 4
-        and post.slide_count == pre.slide_count
+        and not (request_text and _REQUEST_REDESIGN_PPTX_RE.search(request_text))
+        and pre.slide_count >= 2
+        and post.slide_count >= 1
         and len(pre.slide_shape_ids) == pre.slide_count
         and len(post.slide_shape_ids) == post.slide_count
     ):
         rebuilt_slides: list[str] = []
+        same_slide_count = post.slide_count == pre.slide_count
+        post_shape_sets = [set(p_ids) for p_ids in post.slide_shape_ids]
         for idx in range(pre.slide_count):
             pre_ids = pre.slide_shape_ids[idx]
-            post_ids = post.slide_shape_ids[idx]
             pre_set = set(pre_ids)
             if len(pre_set) < 4:
                 continue
-            post_set = set(post_ids)
 
             if post.is_libreoffice_saved:
                 # LibreOffice Impress renumbers ``cNvPr/@id`` monotonically on
                 # export (``ShapeExport::GetNewShapeID``). Preserve zero-FP on
                 # round-trip saves while still catching structural drops (Rule 1a)
-                # and wholesale template shape replacement.
-                slide_counts_intact = True
-                if idx < len(pre.slide_metrics) and idx < len(post.slide_metrics):
-                    pre_shapes, pre_charts, pre_imgs, _pre_tables = pre.slide_metrics[idx]
-                    post_shapes, post_charts, post_imgs, _post_tables = post.slide_metrics[idx]
-                    pre_visuals = pre_charts + pre_imgs
-                    post_visuals = post_charts + post_imgs
-                    slide_counts_intact = (pre_visuals == 0 or post_visuals * 2 > pre_visuals) and (
-                        pre_shapes < 5 or post_shapes * 5 > pre_shapes * 2
-                    )
+                # and wholesale template shape replacement across any slide delta.
+                candidate_indices = (idx,) if same_slide_count else tuple(range(post.slide_count))
                 pre_names = {n for ident in pre_ids if (n := _pptx_shape_nonempty_name(ident))}
-                post_names = {n for ident in post_ids if (n := _pptx_shape_nonempty_name(ident))}
-                names_preserved = bool(pre_names) and (
-                    len(pre_names & post_names) * 10 >= len(pre_names) * 4
-                )
                 pre_idless = Counter(_pptx_shape_idless_key(ident) for ident in pre_ids)
-                post_idless = Counter(_pptx_shape_idless_key(ident) for ident in post_ids)
-                idless_preserved = sum((pre_idless & post_idless).values())
-                idless_ok = idless_preserved * 10 >= len(pre_ids) * 4
+                best_idless = 0
+                any_names_ok = False
+                any_counts_intact = False
+                for p_idx in candidate_indices:
+                    post_ids = post.slide_shape_ids[p_idx]
+                    slide_counts_intact = True
+                    if idx < len(pre.slide_metrics) and p_idx < len(post.slide_metrics):
+                        pre_shapes, pre_charts, pre_imgs, _pre_tables = pre.slide_metrics[idx]
+                        post_shapes, post_charts, post_imgs, _post_tables = post.slide_metrics[
+                            p_idx
+                        ]
+                        pre_visuals = pre_charts + pre_imgs
+                        post_visuals = post_charts + post_imgs
+                        slide_counts_intact = (
+                            pre_visuals == 0 or post_visuals * 2 > pre_visuals
+                        ) and (pre_shapes < 5 or post_shapes * 5 > pre_shapes * 2)
+                    if slide_counts_intact:
+                        any_counts_intact = True
+                    post_names = {
+                        n for ident in post_ids if (n := _pptx_shape_nonempty_name(ident))
+                    }
+                    if pre_names and len(pre_names & post_names) * 10 >= len(pre_names) * 4:
+                        any_names_ok = True
+                    post_idless = Counter(_pptx_shape_idless_key(ident) for ident in post_ids)
+                    idless_preserved = sum((pre_idless & post_idless).values())
+                    if idless_preserved > best_idless:
+                        best_idless = idless_preserved
+                idless_ok = best_idless * 10 >= len(pre_ids) * 4
                 if (
                     idless_ok
-                    or names_preserved
-                    or (not pre.is_libreoffice_saved and slide_counts_intact)
+                    or any_names_ok
+                    or (not pre.is_libreoffice_saved and any_counts_intact)
                 ):
                     continue
                 rebuilt_slides.append(  # i18n: ignore model-facing prompt
-                    f"Slide {idx + 1} ({idless_preserved}/{len(pre_ids)} original shapes preserved)"
+                    f"Slide {idx + 1} ({best_idless}/{len(pre_ids)} original shapes preserved)"
                 )
                 continue
 
-            preserved = len(pre_set & post_set)
-            if preserved * 10 < len(pre_set) * 4:
+            if same_slide_count:
+                preserved = len(pre_set & post_shape_sets[idx])
+            else:
+                preserved = max((len(pre_set & p_set) for p_set in post_shape_sets), default=0)
+            if preserved * 2 < len(pre_set):
                 rebuilt_slides.append(  # i18n: ignore model-facing prompt
                     f"Slide {idx + 1} ({preserved}/{len(pre_set)} original shape IDs preserved)"
                 )
-        if len(rebuilt_slides) >= 2:
+        # Discount genuinely dropped slides so legitimately deleting >= 2 slides
+        # from a >= 6-slide deck (with all surviving slides intact) never
+        # false-triggers, while wiping >= 2 surviving slides still fires.
+        dropped_slides = max(0, pre.slide_count - post.slide_count)
+        effective_rebuilt = len(rebuilt_slides) - dropped_slides
+        if effective_rebuilt >= 2:
             samples = rebuilt_slides[:MAX_FINDING_SAMPLES]
+            surviving_denom = min(pre.slide_count, post.slide_count)
             findings.append(
                 IntegrityFinding(
                     code="PPTX_TEMPLATE_WIPED",
@@ -6126,7 +6194,8 @@ def check_structural_preservation(
                     location="; ".join(samples),
                     message=(  # i18n: ignore model-facing prompt
                         f"Original slide template shapes were wiped and replaced on "
-                        f"{len(rebuilt_slides)}/{pre.slide_count} slide(s): {'; '.join(samples)}."
+                        f"{effective_rebuilt}/{surviving_denom} slide(s): "
+                        f"{'; '.join(samples)}."
                     ),
                     remediation_hint=(  # i18n: ignore model-facing prompt
                         "Restore the original template slides and edit existing shapes in place "
@@ -6137,7 +6206,7 @@ def check_structural_preservation(
                         f"{backup_hint_suffix}"
                     ),
                     blocking=True,
-                    affected_count=len(rebuilt_slides),
+                    affected_count=effective_rebuilt,
                 )
             )
 
@@ -6567,6 +6636,386 @@ def check_structural_preservation(
                 post=post,
             )
         )
+
+    # 4d. Pure-stdlib $0 XLSX baseline-diff checks (when pre-mutation backup exists):
+    #     XLSX_INPUT_CELLS_OVERWRITTEN_WITH_FORMULAS & XLSX_SUMMARY_ROW_DELETED.
+    if pre.kind == "xlsx" and backup_path is not None:
+        try:
+            backup_file_xlsx = Path(backup_path)
+            if backup_file_xlsx.is_file():
+                findings.extend(
+                    _check_xlsx_baseline_diff(
+                        target,
+                        backup_file_xlsx,
+                        max_file_bytes=max_file_bytes,
+                        request_text=request_text,
+                        backup_hint_suffix=backup_hint_suffix,
+                    )
+                )
+        except OSError:
+            pass
+
+    return findings
+
+
+@dataclass
+class _XlsxBaselineSheet:
+    """Compact per-sheet cell snapshot for $0 stdlib baseline diff checks."""
+
+    ab_labels: dict[int, str]
+    abc_labels: dict[int, str]
+    abc_raw_labels: dict[int, str]
+    numeric_input_cells: list[tuple[int, int, str]]
+    formula_cells: set[tuple[int, int]]
+    row_formula_counts: Counter[int]
+    row_numeric_counts: Counter[int]
+
+
+def _norm_xlsx_row_label(text: str) -> str:
+    """Normalize a worksheet row label for alignment & summary-row comparisons."""
+    return " ".join(text.split()).strip().rstrip(":").strip().lower()
+
+
+def _is_xlsx_numeric_literal(v_stripped: str) -> bool:
+    """Return True iff ``v_stripped`` parses as a finite numeric literal."""
+    if not v_stripped:
+        return False
+    try:
+        val = float(v_stripped)
+    except ValueError:
+        return False
+    return math.isfinite(val)
+
+
+def _extract_xlsx_baseline_sheets(
+    path: Path,
+    *,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+) -> dict[str, _XlsxBaselineSheet] | None:
+    """Parse worksheets in ``path`` with pure stdlib ZIP+XML under :class:`XmlReadBudget`."""
+    try:
+        st = path.stat()
+        if not path.is_file() or st.st_size <= 0 or st.st_size > max_file_bytes:
+            return None
+    except OSError:
+        return None
+
+    budget = XmlReadBudget()
+    sheets: dict[str, _XlsxBaselineSheet] = {}
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            member_map = _validate_zip_archive(zf)
+            wb_info = _lookup_member(member_map, "xl/workbook.xml")
+            if wb_info is None:
+                return None
+            wb_root = safe_parse_xml_bytes(
+                safe_read_zip_member(zf, wb_info, budget=budget),
+                context="xl/workbook.xml",
+            )
+            wb_rels = _parse_rels(zf, member_map, "xl/workbook.xml", budget)
+            rel_by_id = {r.rel_id: r for r in wb_rels if not r.external}
+
+            shared_strings: list[str] = []
+            ss_info = _lookup_member(member_map, "xl/sharedStrings.xml")
+            if ss_info is not None:
+                ss_root = safe_parse_xml_bytes(
+                    safe_read_zip_member(zf, ss_info, budget=budget),
+                    context="xl/sharedStrings.xml",
+                )
+                shared_strings = _extract_shared_strings(ss_root)
+
+            sheet_entries: list[tuple[str, str]] = []
+            for elem in wb_root.iter():
+                if _local_name(elem.tag) != "sheet":
+                    continue
+                sheet_name = elem.attrib.get("name", "Sheet")
+                rel_id = _rel_id_attr(elem)
+                rel = rel_by_id.get(rel_id)
+                if rel is not None:
+                    sheet_entries.append((sheet_name, rel.resolved_target))
+
+            for sheet_name, sheet_member in sheet_entries:
+                sheet_info = _lookup_member(member_map, sheet_member)
+                if sheet_info is None:
+                    continue
+                sheet_root = safe_parse_xml_bytes(
+                    safe_read_zip_member(zf, sheet_info, budget=budget),
+                    context=sheet_member,
+                )
+                sheet_data = next(
+                    (c for c in sheet_root if _local_name(c.tag) == "sheetData"), None
+                )
+                ab_labels: dict[int, str] = {}
+                abc_labels: dict[int, str] = {}
+                abc_raw_labels: dict[int, str] = {}
+                numeric_input_cells: list[tuple[int, int, str]] = []
+                formula_cells: set[tuple[int, int]] = set()
+                row_formula_counts: Counter[int] = Counter()
+                row_numeric_counts: Counter[int] = Counter()
+
+                if sheet_data is not None:
+                    next_row_num = 1
+                    for row_elem in sheet_data:
+                        if _local_name(row_elem.tag) != "row":
+                            continue
+                        r_attr = row_elem.attrib.get("r")
+                        if r_attr and r_attr.isdigit():
+                            row_num = int(r_attr)
+                        else:
+                            row_num = next_row_num
+                        next_row_num = row_num + 1
+
+                        next_col_num = 1
+                        row_str_by_col: dict[int, str] = {}
+                        for c_elem in row_elem:
+                            if _local_name(c_elem.tag) != "c":
+                                continue
+                            raw_ref = c_elem.attrib.get("r", "")
+                            parsed = _parse_cell_ref(raw_ref) if raw_ref else None
+                            if parsed is not None:
+                                col_num, cell_row = parsed
+                                cell_ref = raw_ref
+                            else:
+                                col_num = next_col_num
+                                cell_row = row_num
+                                cell_ref = f"{_col_index_to_letters(col_num)}{cell_row}"
+                            next_col_num = col_num + 1
+
+                            cell_type = c_elem.attrib.get("t", "")
+                            f_elem: ET.Element | None = None
+                            v_elem: ET.Element | None = None
+                            is_elem: ET.Element | None = None
+                            for sub in c_elem:
+                                slocal = _local_name(sub.tag)
+                                if slocal == "f":
+                                    f_elem = sub
+                                elif slocal == "v":
+                                    v_elem = sub
+                                elif slocal == "is":
+                                    is_elem = sub
+
+                            v_stripped = (v_elem.text or "").strip() if v_elem is not None else ""
+                            if f_elem is not None:
+                                formula_cells.add((cell_row, col_num))
+                                row_formula_counts[cell_row] += 1
+                                if _is_xlsx_numeric_literal(v_stripped):
+                                    row_numeric_counts[cell_row] += 1
+                            elif cell_type in ("s", "inlineStr", "str"):
+                                str_val = ""
+                                if cell_type == "s":
+                                    try:
+                                        s_idx = int(v_stripped)
+                                        if 0 <= s_idx < len(shared_strings):
+                                            str_val = shared_strings[s_idx]
+                                    except ValueError:
+                                        str_val = ""
+                                elif cell_type == "inlineStr":
+                                    str_val = (
+                                        _extract_inline_string(is_elem)
+                                        if is_elem is not None
+                                        else ""
+                                    )
+                                else:
+                                    str_val = v_stripped
+                                if 1 <= col_num <= 3 and str_val.strip():
+                                    row_str_by_col.setdefault(col_num, str_val.strip())
+                            elif cell_type not in ("b", "e") and _is_xlsx_numeric_literal(
+                                v_stripped
+                            ):
+                                numeric_input_cells.append((cell_row, col_num, cell_ref))
+                                row_numeric_counts[cell_row] += 1
+
+                        if row_str_by_col:
+                            for col_idx in sorted(row_str_by_col):
+                                raw_lbl = row_str_by_col[col_idx]
+                                norm_lbl = _norm_xlsx_row_label(raw_lbl)
+                                if not norm_lbl:
+                                    continue
+                                if row_num not in abc_labels:
+                                    abc_labels[row_num] = norm_lbl
+                                    abc_raw_labels[row_num] = raw_lbl
+                                if col_idx <= 2 and row_num not in ab_labels:
+                                    ab_labels[row_num] = norm_lbl
+
+                sheets[sheet_name] = _XlsxBaselineSheet(
+                    ab_labels=ab_labels,
+                    abc_labels=abc_labels,
+                    abc_raw_labels=abc_raw_labels,
+                    numeric_input_cells=numeric_input_cells,
+                    formula_cells=formula_cells,
+                    row_formula_counts=row_formula_counts,
+                    row_numeric_counts=row_numeric_counts,
+                )
+    except Exception:  # noqa: BLE001 — fail open on malformed archive/XML
+        return None
+    return sheets
+
+
+def _check_xlsx_baseline_diff(
+    target: Path,
+    backup_path: Path,
+    *,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    request_text: str = "",
+    backup_hint_suffix: str = "",
+) -> list[IntegrityFinding]:
+    """Pure-stdlib $0 XLSX baseline-diff rules against a pre-mutation backup.
+
+    Catches two silent workbook regressions on in-place edits with strict
+    zero-FP guards:
+    1. ``XLSX_INPUT_CELLS_OVERWRITTEN_WITH_FORMULAS``: non-summary pre-existing
+       numeric input literals overwritten with formulas at the same aligned
+       ``(sheet, ref)`` (``>= 3`` cells and ``>= 20%`` of retained numeric
+       inputs on a row-aligned sheet).
+    2. ``XLSX_SUMMARY_ROW_DELETED``: pre-existing ``Total``/``Subtotal``/
+       ``Summary`` row (holding ``>= 1`` formula or ``>= 2`` numeric cells)
+       completely missing from a retained sheet (immune to row shifts).
+    """
+    pre_sheets = _extract_xlsx_baseline_sheets(backup_path, max_file_bytes=max_file_bytes)
+    post_sheets = _extract_xlsx_baseline_sheets(target, max_file_bytes=max_file_bytes)
+    if not pre_sheets or not post_sheets:
+        return []
+
+    findings: list[IntegrityFinding] = []
+    path_str = str(target)
+
+    # Sub-rule A1: XLSX_INPUT_CELLS_OVERWRITTEN_WITH_FORMULAS
+    if not (request_text and _REQUEST_CONVERT_TO_FORMULAS_RE.search(request_text)):
+        overwritten_samples: list[str] = []
+        overwritten_total = 0
+        pre_inputs_affected_total = 0
+        for sheet_name, pre_sh in pre_sheets.items():
+            post_sh = post_sheets.get(sheet_name)
+            if post_sh is None:
+                continue
+            # Row-alignment guard: require >= 50% col A/B label alignment on
+            # sheets with >= 4 labeled rows so row insertions/sorts never FP.
+            if len(pre_sh.ab_labels) >= 4:
+                aligned = sum(
+                    1
+                    for r_num, lbl in pre_sh.ab_labels.items()
+                    if post_sh.ab_labels.get(r_num) == lbl
+                )
+                if aligned * 2 < len(pre_sh.ab_labels):
+                    continue
+
+            summary_rows = {
+                r_num
+                for r_num, lbl in pre_sh.abc_labels.items()
+                if _XLSX_SUMMARY_ROW_LABEL_RE.search(lbl) is not None
+            }
+            sheet_pre_inputs = 0
+            sheet_converted = 0
+            sheet_samples: list[str] = []
+            for r_num, c_num, cell_ref in pre_sh.numeric_input_cells:
+                if r_num in summary_rows:
+                    continue
+                if (
+                    r_num in pre_sh.ab_labels
+                    and post_sh.ab_labels.get(r_num) != pre_sh.ab_labels[r_num]
+                ):
+                    continue
+                sheet_pre_inputs += 1
+                if (r_num, c_num) in post_sh.formula_cells:
+                    sheet_converted += 1
+                    if len(sheet_samples) < MAX_FINDING_SAMPLES:
+                        sheet_samples.append(f"{sheet_name}!{cell_ref}")
+
+            if (
+                sheet_converted >= 3
+                and sheet_pre_inputs > 0
+                and sheet_converted * 5 >= sheet_pre_inputs
+            ):
+                overwritten_total += sheet_converted
+                pre_inputs_affected_total += sheet_pre_inputs
+                for sample in sheet_samples:
+                    if len(overwritten_samples) < MAX_FINDING_SAMPLES:
+                        overwritten_samples.append(sample)
+
+        if overwritten_total >= 3:
+            loc = "; ".join(overwritten_samples)
+            findings.append(
+                IntegrityFinding(
+                    code="XLSX_INPUT_CELLS_OVERWRITTEN_WITH_FORMULAS",
+                    severity="error",
+                    path=path_str,
+                    location=loc,
+                    message=(  # i18n: ignore model-facing prompt
+                        f"Pre-existing numeric input cells were overwritten with formulas "
+                        f"({overwritten_total}/{pre_inputs_affected_total} aligned input "
+                        f"cell(s): {loc})."
+                    ),
+                    remediation_hint=(  # i18n: ignore model-facing prompt
+                        "Preserve the original workbook's raw numeric input cells instead of "
+                        "replacing input literals with derived formulas, and add new calculated "
+                        "formulas only in requested output/summary cells."
+                        f"{backup_hint_suffix}"
+                    ),
+                    blocking=True,
+                    affected_count=overwritten_total,
+                )
+            )
+
+    # Sub-rule A2: XLSX_SUMMARY_ROW_DELETED
+    if not (request_text and _REQUEST_REMOVE_ROWS_OR_RESTRUCTURE_RE.search(request_text)):
+        deleted_summaries: list[str] = []
+        for sheet_name, pre_sh in pre_sheets.items():
+            post_sh = post_sheets.get(sheet_name)
+            if post_sh is None:
+                continue
+            pre_summary_rows = [
+                (r_num, norm_lbl)
+                for r_num, norm_lbl in sorted(pre_sh.abc_labels.items())
+                if _XLSX_STRICT_SUMMARY_LABEL_RE.search(norm_lbl) is not None
+                and (
+                    pre_sh.row_formula_counts.get(r_num, 0) >= 1
+                    or pre_sh.row_numeric_counts.get(r_num, 0) >= 2
+                )
+            ]
+            if not pre_summary_rows:
+                continue
+            post_summary_count = sum(
+                1
+                for r_num, norm_lbl in post_sh.abc_labels.items()
+                if _XLSX_STRICT_SUMMARY_LABEL_RE.search(norm_lbl) is not None
+                and (
+                    post_sh.row_formula_counts.get(r_num, 0) >= 1
+                    or post_sh.row_numeric_counts.get(r_num, 0) >= 2
+                )
+            )
+            # If the retained sheet still holds at least as many populated
+            # strict-summary rows (formulas or >=2 numeric values), a label
+            # rename such as "Total" -> "Grand Total" is not a deletion.
+            if post_summary_count >= len(pre_summary_rows):
+                continue
+            post_label_set = set(post_sh.abc_labels.values())
+            for r_num, norm_lbl in pre_summary_rows:
+                if norm_lbl not in post_label_set:
+                    raw_lbl = pre_sh.abc_raw_labels.get(r_num, norm_lbl)
+                    deleted_summaries.append(f"{sheet_name}!row {r_num} ({raw_lbl})")
+
+        if deleted_summaries:
+            samples = deleted_summaries[:MAX_FINDING_SAMPLES]
+            loc = "; ".join(samples)
+            findings.append(
+                IntegrityFinding(
+                    code="XLSX_SUMMARY_ROW_DELETED",
+                    severity="error",
+                    path=path_str,
+                    location=loc,
+                    message=(  # i18n: ignore model-facing prompt
+                        f"Pre-existing summary/total row(s) were deleted from retained "
+                        f"worksheet(s): {loc}."
+                    ),
+                    remediation_hint=(  # i18n: ignore model-facing prompt
+                        "Restore the deleted summary/total row(s) and their formulas on the "
+                        "retained worksheet(s) so totals remain intact alongside your updates."
+                        f"{backup_hint_suffix}"
+                    ),
+                    blocking=True,
+                    affected_count=len(deleted_summaries),
+                )
+            )
 
     return findings
 
