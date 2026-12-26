@@ -1368,6 +1368,65 @@ async def test_title_refresh_that_changes_nothing_keeps_the_name_and_the_latch()
     assert session._named == []
 
 
+def _standing_refresh_session(handle: Any, session: FakeSession, title: str) -> None:
+    session.conversation_name = title
+    session._name_state = ConversationName(text=title, user_set=bool(title))
+    session.conversation_name_state = session._name_state
+    session.history = lambda: [  # type: ignore[attr-defined]
+        SimpleNamespace(role="user", text="reconcile the ledger"),
+        SimpleNamespace(role="assistant", text="done"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_title_refresh_provider_failure_is_a_warning_receipt() -> None:
+    handle, session = make_handle()
+    _standing_refresh_session(handle, session, "Ledger reconciliation")
+
+    async def boom(system: str, prompt: str) -> str:
+        raise RuntimeError("429 rate limited")
+
+    session.complete_once = boom  # type: ignore[method-assign]
+    result = await handle._rename_slash(session, "refresh", _SlashResult)
+    assert result.style == "warning", result
+    assert "could not reach the model" in result.text
+    assert session.conversation_name == "Ledger reconciliation"
+
+
+@pytest.mark.asyncio
+async def test_title_refresh_nothing_yet_is_a_warning_and_unchanged_is_info() -> None:
+    handle, session = make_handle()
+    _standing_refresh_session(handle, session, "")
+    session.title_reply = "<title/>"
+    nothing_yet = await handle._rename_slash(session, "refresh", _SlashResult)
+    assert nothing_yet.style == "warning", nothing_yet
+
+    handle2, session2 = make_handle()
+    _standing_refresh_session(handle2, session2, "Ledger reconciliation")
+    session2.title_reply = "<title/>"
+    unchanged = await handle2._rename_slash(session2, "refresh", _SlashResult)
+    assert unchanged.style == "info", unchanged
+    assert unchanged.text == "title unchanged: Ledger reconciliation"
+
+
+@pytest.mark.asyncio
+async def test_title_refresh_human_rename_midflight_stays_info() -> None:
+    handle, session = make_handle()
+    _standing_refresh_session(handle, session, "Ledger reconciliation")
+
+    async def rename_during_call(system: str, prompt: str) -> str:
+        session.conversation_name = "Human chose this"
+        session._name_state = ConversationName(text="Human chose this", user_set=True)
+        session.conversation_name_state = session._name_state
+        return "<title>Billing importer rewrite</title>"
+
+    session.complete_once = rename_during_call  # type: ignore[method-assign]
+    result = await handle._rename_slash(session, "refresh", _SlashResult)
+    assert result.style == "info", result
+    assert session.conversation_name == "Human chose this"
+    assert session._name_state.user_set is True
+
+
 @pytest.mark.asyncio
 async def test_naming_worker_stores_a_title_once() -> None:
     """The first substantive prompt names an unnamed session; a low-signal
@@ -1402,7 +1461,13 @@ async def test_first_prompt_wears_a_provisional_title_before_the_model_answers()
     frame the prompt is accepted — matching the TUI band.
     """
     handle, session = make_handle()
-    session.title_reply = ""  # naming will fail; the stand-in must still land
+
+    async def rate_limited(system: str, prompt: str) -> str:
+        raise RuntimeError("429 rate limited")
+
+    # A failed call (429) raises; an empty string is an unparsed reply that
+    # takes the corrective cascade to Tier 3 instead of releasing the latch.
+    session.complete_once = rate_limited  # type: ignore[method-assign]
 
     handle._maybe_name_conversation("review what regressed in mobile titles")
     assert handle._fold.projection.conversation_name == "Review what regressed in mobile titles"
@@ -1468,7 +1533,11 @@ async def test_a_failed_name_retries_once_a_fallback_pins() -> None:
     from local_operator.harness.types import ModelChangeEvent
 
     handle, session = make_handle()
-    session.title_reply = ""
+
+    async def rate_limited(system: str, prompt: str) -> str:
+        raise RuntimeError("429 rate limited")
+
+    session.complete_once = rate_limited  # type: ignore[method-assign]
     handle.subscribe(lambda: None)
     handle._maybe_name_conversation("review what regressed in mobile titles")
     for _ in range(5):
@@ -1477,6 +1546,8 @@ async def test_a_failed_name_retries_once_a_fallback_pins() -> None:
     assert handle._pending_name_text
 
     session.title_reply = "<title>Mobile title sync</title>"
+    bound_complete = FakeSession.complete_once.__get__(session, FakeSession)
+    session.complete_once = bound_complete  # type: ignore[method-assign]
     # The real session updates effective_model BEFORE emitting; _refresh_state
     # then re-reads that label. A fake that only emits would have the fold
     # paint the fallback and the refresh clobber it back to the selection.

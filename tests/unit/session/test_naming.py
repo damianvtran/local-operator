@@ -544,6 +544,80 @@ async def test_a_sentinel_answer_is_not_corrected() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_reply",
+    [
+        "<title>" + " ".join(f"word{i}" for i in range(20)) + "</title>",  # over-cap
+        "word " * 30,  # over-cap untagged essay
+        "<think>planning a title but never closing the envelope",  # unclosed thinking
+        "Sure, I'll name this.\nLet me think about the topic some more.",  # preamble only
+        "",  # empty non-sentinel body
+        "<title></title>",  # closed empty tag is not the <title/> sentinel
+    ],
+)
+async def test_non_sentinel_unparsed_reply_gets_corrective_resample(bad_reply: str) -> None:
+    replies = _Replies(bad_reply, "<title>Release triage notes</title>")
+    fit = _FitCheck(naming.TITLE_FITS)
+    acceptance = await naming.generate_title_acceptance(
+        "recover the release notes", replies, fit_check=fit
+    )
+    assert acceptance.title == "Release triage notes", bad_reply
+    assert acceptance.tier == naming.TIER_GENERATED
+    assert len(replies.calls) == 2
+    assert naming.TITLE_CORRECTIVE_ADDENDUM in replies.calls[1][0]
+    assert "<title>3 to 7 words</title>" in replies.calls[1][0]
+    assert "80" in replies.calls[1][0]
+
+
+@pytest.mark.asyncio
+async def test_non_sentinel_exhaustion_falls_back_but_retitle_stays_untitled() -> None:
+    bad = "word " * 30
+    opener = "recover the release notes"
+    acceptance = await naming.generate_title_acceptance(
+        opener, _Replies(bad, bad), fit_check=_FitCheck(naming.TITLE_FITS)
+    )
+    assert acceptance.tier == naming.TIER_FALLBACK
+    assert acceptance.title == naming.fallback_from_opener(opener)
+    assert acceptance.heal is True
+
+    replies = _Replies(bad, bad)
+    assert (
+        await naming.generate_retitle("Standing title", opener, replies, turns=_theme_rows())
+        is None
+    )
+    assert len(replies.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_tag_contract_distinguishes_sentinel_from_malformed_title() -> None:
+    contract = _tag_contract()
+    sentinel = _Replies("<title/>")
+    declined = await naming.generate_title_acceptance(
+        "recover the release notes",
+        sentinel,
+        fit_check=_FitCheck(naming.TITLE_FITS),
+        tag_contract=contract,
+    )
+    assert declined.tier == naming.TIER_NONE and declined.title == ""
+    assert len(sentinel.calls) == 1
+
+    over_cap = "<title>" + " ".join(f"word{i}" for i in range(20)) + "</title>"
+    replies = _Replies(over_cap, "<title>Release triage notes</title><tags>a1b2c3d4e5</tags>")
+    accepted = await naming.generate_title_acceptance(
+        "recover the release notes",
+        replies,
+        fit_check=_FitCheck(naming.TITLE_FITS),
+        tag_contract=contract,
+    )
+    assert accepted.tier == naming.TIER_GENERATED
+    assert accepted.title == "Release triage notes"
+    assert accepted.tags == ("a1b2c3d4e5",)
+    assert naming.TITLE_CORRECTIVE_ADDENDUM_TAGGED in replies.calls[1][0]
+    assert "<title>3 to 7 words</title>" in replies.calls[1][0]
+    assert "80" in replies.calls[1][0]
+
+
+@pytest.mark.asyncio
 async def test_a_failed_call_stays_a_failure_and_spends_nothing_more() -> None:
     async def boom(system: str, prompt: str) -> str:
         raise RuntimeError("429 rate limited")

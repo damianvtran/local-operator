@@ -6408,8 +6408,7 @@ class ServingSessionHandle(SessionHandle):
             self._name_heal_text = text
         self._pending_name_text = ""
         self._session.set_conversation_name(title, user_set=False)
-        self._refresh_state()
-        self._notify()
+        self._publish_name()
 
     def _auto_tag_intent(self) -> Any:
         """The child's fork-time auto-tag intent, or ``None`` when not asked for.
@@ -12081,11 +12080,26 @@ class ServingSessionHandle(SessionHandle):
         # title no longer in force, and storing over it would strip the latch
         # protecting the words the user just typed.
         standing = getattr(session, "conversation_name", "") or ""
-        if not result.changed or standing != current:
+        if standing != current:
+            # A human rename landing mid-refresh won: the standing title is the
+            # human's, so this is information, not a refresh failure.
             return SlashResult(
                 kind="notice",
                 text=naming.refresh_receipt(result, standing, stored=False),
                 style="info",
+            )
+        if not result.changed:
+            # Provider timeout/failure and nothing-new-yet are warning receipts
+            # (``refresh_receipt`` states the cause); only TITLE_UNCHANGED is info.
+            style = (
+                "warning"
+                if result.outcome in (naming.TITLE_UNAVAILABLE, naming.TITLE_NOTHING_YET)
+                else "info"
+            )
+            return SlashResult(
+                kind="notice",
+                text=naming.refresh_receipt(result, standing, stored=False),
+                style=style,
             )
         state = getattr(session, "conversation_name_state", None)
         release = getattr(state, "release_user_set", None)

@@ -990,6 +990,10 @@ class _TitleSample:
 
     title: str | None
     tags: tuple[str, ...] = ()
+    #: True ONLY for an explicit ``<title/>`` decline (and no ``<title>...</title>``
+    #: answer beside it). Over-cap, unclosed-thinking and preamble-only replies
+    #: also parse to ``title=None`` but are malformed answers, not a decline.
+    no_topic: bool = False
 
 
 async def _ask_for_sample(
@@ -1068,6 +1072,18 @@ async def _ask_for_sample(
     return _parse_sample(str(raw or ""), tag_contract)
 
 
+def _no_topic_sentinel(remainder: str) -> bool:
+    """Whether ``remainder`` hit :func:`parse_title`'s explicit ``<title/>`` branch.
+
+    Evaluated on the exact ``remainder`` string handed to :func:`parse_title` so
+    both the title-only and tag-aware paths agree on what a decline is.
+    """
+    if not remainder:
+        return False
+    visible = _cut_unclosed_thinking(_strip_thinking_envelopes(remainder))
+    return bool(_EMPTY_TITLE_RE.search(visible) and not _TITLE_TAG_RE.search(visible))
+
+
 def _parse_sample(raw: str, tag_contract: TagContract | None) -> _TitleSample:
     """Parse tags BEFORE the title, per the output contract.
 
@@ -1078,9 +1094,13 @@ def _parse_sample(raw: str, tag_contract: TagContract | None) -> _TitleSample:
     title-only caller's parse is byte- and behaviour-identical.
     """
     if tag_contract is None:
-        return _TitleSample(title=parse_title(raw))
+        return _TitleSample(title=parse_title(raw), no_topic=_no_topic_sentinel(raw))
     remainder, body = _split_trailing_tags(raw)
-    return _TitleSample(title=parse_title(remainder), tags=_select_tags(body, tag_contract))
+    return _TitleSample(
+        title=parse_title(remainder),
+        tags=_select_tags(body, tag_contract),
+        no_topic=_no_topic_sentinel(remainder),
+    )
 
 
 async def _ask_for_title(
@@ -1474,8 +1494,9 @@ def title_fit_check(resolve: Callable[[], Any | None]) -> TitleFitCheck:
 #: instruction deliberately: the model that just leaked markup is being told,
 #: in the same breath, what the reply should have been instead.
 TITLE_CORRECTIVE_ADDENDUM = (
-    "Your previous reply could not be used: it contained markup or decoration. "
-    "Reply with plain words only — no tags, no brackets, no decorations; 3 to 7 words."
+    "Your previous reply could not be used. Reply with one line only in the form "
+    "<title>3 to 7 words</title> (under 80 characters): no preamble, explanation, "
+    "or other markup."
 )
 
 #: The tag-bearing twin of :data:`TITLE_CORRECTIVE_ADDENDUM`, used ONLY when the
@@ -1486,9 +1507,9 @@ TITLE_CORRECTIVE_ADDENDUM = (
 #: silently drop tagging on exactly the corrective path that exists to recover
 #: a bad first sample.
 TITLE_CORRECTIVE_ADDENDUM_TAGGED = (
-    "Your previous reply could not be used: the title contained markup or decoration. "
-    "Reply with plain words only inside <title> — no brackets, no decorations; 3 to 7 "
-    "words. Then keep one <tags> block after </title>, using only the listed ids or names."
+    "Your previous reply could not be used. Reply with one <title>3 to 7 words</title> "
+    "line (under 80 characters): no preamble or other markup. Then keep one <tags> "
+    "block after </title>, using only the listed ids or names."
 )
 
 #: Tier ids for :class:`TitleAcceptance`. ``generated`` means a model sample
@@ -1745,9 +1766,15 @@ async def _accept_generated_title(
             tag_contract=tag_contract,
         )
 
-    if isinstance(first, _TitleSample) and first.title is not None:
-        # Gate-rejected (dirty): the corrective retry is the whole point of
-        # having a second sample. The first fit check never ran on this reply.
+    if isinstance(first, _TitleSample):
+        if first.no_topic:
+            # Explicit ``<title/>``: the model said there is nothing to name.
+            # Respect that decline — neither a corrective resample nor Tier 3.
+            return TitleAcceptance()
+        # Gate-rejected (dirty) OR unparsed for a non-sentinel reason (over-cap,
+        # unclosed thinking, chatty preamble, empty non-sentinel body): the model
+        # produced an unusable answer, not a decline. Spend the one corrective
+        # sample, then Tier 3 (or no title when ``opener_fallback`` is False).
         return await _corrective_acceptance(
             system,
             prompt,
@@ -1761,10 +1788,6 @@ async def _accept_generated_title(
             tag_contract=tag_contract,
         )
 
-    # ``None``: the sentinel ("no topic"), an over-cap essay, an unclosed
-    # thinking envelope — the model answered, and the answer is "nothing to
-    # title". There is no candidate to correct and none to fall back from
-    # beyond the owners' existing retries, so the attempt ends here.
     return TitleAcceptance()
 
 
