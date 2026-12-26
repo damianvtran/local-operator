@@ -119,7 +119,14 @@ def test_probe_reaps_late_and_detached_children_even_on_failure(monkeypatch, tmp
     monkeypatch.setattr(Server, "stop", stop)
     monkeypatch.setattr(reclaim, "process_envs", lambda: harness | snapshots.pop(0))
     # PID 102 changed hands between enumeration and signal.
-    monkeypatch.setattr(reclaim, "pid_environment", lambda pid: "other" if pid == 102 else stamp)
+    reused = iter([True, False])
+
+    def environment(pid):
+        if pid == 102:
+            return stamp.encode() if next(reused) else b""
+        return stamp.encode() if pid in (101, 105) else b""
+
+    monkeypatch.setattr(bench, "_environment", environment)
     monkeypatch.setattr(
         bench, "time", SimpleNamespace(monotonic=clock.__next__, sleep=lambda _: None)
     )
@@ -134,6 +141,43 @@ def test_probe_reaps_late_and_detached_children_even_on_failure(monkeypatch, tmp
         (105, signal.SIGTERM),
         (101, signal.SIGKILL),
     ]
+
+
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+def test_probe_ignores_argv_and_embedded_environment_observers(monkeypatch, platform):
+    from local_operator import procstate
+    from local_operator.session.runtime import reclaim
+
+    stamp = b"LOCAL_OPERATOR_BENCH_OWNER=fixture"
+    # The flattened table cannot distinguish an observer's argument from
+    # the same text embedded in an unrelated variable or a real owner.
+    flattened = {os.getpid(): "probe", 101: stamp.decode(), 102: "OTHER=x " + stamp.decode()}
+    monkeypatch.setattr(reclaim, "process_envs", lambda: flattened)
+    monkeypatch.setattr(bench, "sys", SimpleNamespace(platform=platform, byteorder=sys.byteorder))
+    environments = {
+        101: b"A=1\0",
+        102: b"OTHER=x " + stamp + b" y\0",
+        103: stamp + b"\0",
+        104: stamp + b"\0LOCAL_OPERATOR_BENCH_OWNER=other\0",
+    }
+    flattened[104] = stamp.decode() + " LOCAL_OPERATOR_BENCH_OWNER=other"
+    if platform == "darwin":
+        header = (2).to_bytes(4, sys.byteorder) + b"/bin/test\0\0test\0"
+
+        def block(key):
+            pid = key[-1]
+            arg = stamp if pid == 101 else b"arg"
+            return header + arg + b"\0" + environments[pid] + b"\0" + stamp + b"\0"
+
+        monkeypatch.setattr(procstate, "_sysctl_read", block)
+    else:
+        def proc_file(path):
+            return SimpleNamespace(read_bytes=lambda: environments[int(path.split("/")[2])])
+
+        monkeypatch.setattr(bench, "Path", proc_file)
+    monkeypatch.setattr(os, "kill", lambda *_: pytest.fail("signalled an observer"))
+    assert bench._owns("fixture", 103)
+    bench._reap_detached("fixture")
 
 
 def test_probe_does_not_report_unreadable_census_as_clean(monkeypatch):
@@ -151,7 +195,7 @@ def test_probe_rejects_survivor_without_waiting_forever(monkeypatch):
     clock = iter([0, 2, 2, 7])
     signals = []
     monkeypatch.setattr(reclaim, "process_envs", lambda: {os.getpid(): "probe", 101: stamp})
-    monkeypatch.setattr(reclaim, "pid_environment", lambda pid: stamp)
+    monkeypatch.setattr(bench, "_environment", lambda pid: stamp.encode())
     monkeypatch.setattr(
         bench, "time", SimpleNamespace(monotonic=clock.__next__, sleep=lambda _: None)
     )

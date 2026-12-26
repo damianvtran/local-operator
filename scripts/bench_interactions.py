@@ -162,16 +162,43 @@ def _switch(client: Any, sid: str) -> tuple[float, int]:
     return round((time.monotonic() - start) * 1000, 1), 504
 
 
-def _owns(owner: str, pid: int) -> bool:
-    from local_operator.session.runtime.reclaim import pid_environment
+def _environment(pid: int) -> bytes:
+    """NUL-delimited launch environment only. Never fall back to flattened ps text."""
+    if sys.platform == "linux":
+        try:
+            return Path(f"/proc/{pid}/environ").read_bytes()
+        except OSError:
+            return b""
+    if sys.platform != "darwin":
+        return b""
 
+    from local_operator import procstate
+
+    # KERN_PROCARGS2: native argc, executable path, padding, argc strings,
+    # environment, then padding and kernel metadata. Skip argv by COUNT:
+    # an observer can carry the complete marker as an argument.
+    block = procstate._sysctl_read((procstate._CTL_KERN, procstate._KERN_PROCARGS2, pid))
+    if not block or len(block) < 4:
+        return b""
+    argc = int.from_bytes(block[:4], sys.byteorder, signed=True)
+    path, _, tail = block[4:].partition(b"\0")
+    if not path or not 0 < argc < len(tail):
+        return b""
+    fields = tail.lstrip(b"\0").split(b"\0", argc)
+    if len(fields) != argc + 1:
+        return b""
+    env, end, _ = fields[-1].partition(b"\0\0")
+    return env if end else b""
+
+
+def _owns(owner: str, pid: int) -> bool:
     # Re-read at signal time: neither a registry row nor an earlier census
     # establishes that the pid still belongs to this invocation.
-    return (
-        pid > 1
-        and pid != os.getpid()
-        and f"LOCAL_OPERATOR_BENCH_OWNER={owner}" in pid_environment(pid).split()
-    )
+    if pid <= 1 or pid == os.getpid() or not owner:
+        return False
+    key = b"LOCAL_OPERATOR_BENCH_OWNER="
+    entries = [item for item in _environment(pid).split(b"\0") if item.startswith(key)]
+    return entries == [key + owner.encode()]  # conflicting entries are ambiguous
 
 
 def _reap_detached(owner: str) -> None:
@@ -186,7 +213,9 @@ def _reap_detached(owner: str) -> None:
         envs = process_envs()
         if os.getpid() not in envs:
             raise RuntimeError("probe process census unavailable")
-        return {pid for pid, env in envs.items() if stamp in env and stamp in env.split()}
+        # ps only shortlists candidates. Neither an argv match nor a substring
+        # of a different variable counts as a survivor or authorizes a signal.
+        return {pid for pid, env in envs.items() if stamp in env and _owns(owner, pid)}
 
     remaining = census()
     for sig, grace in ((signal.SIGTERM, 1.0), (signal.SIGKILL, 4.0)):
