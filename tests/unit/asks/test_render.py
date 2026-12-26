@@ -601,8 +601,34 @@ def test_the_chat_receipt_counts_the_questions_it_closed_unanswered():
 def test_the_op_constants_are_the_sentences_the_queue_emits():
     assert render.WITHDRAW_BAD_REASON == "reason must be 'moot' or 'answered_in_chat'."
     assert "no answers" in render.WITHDRAW_MOOT_TAKES_NO_ANSWERS
-    assert "secret" in render.WITHDRAW_SECRET_REFUSAL
-    assert "card" in render.WITHDRAW_SECRET_REFUSAL
+    assert not hasattr(render, "WITHDRAW_SECRET_REFUSAL")
+
+
+def test_secret_chat_receipt_states_not_provided_and_non_secret_counts():
+    """On an ask with secret questions the receipt must not claim their words
+    were recorded as a secret: it names the ``<not provided>`` secret count,
+    points the model at the chat message for instructions, and appends only the
+    non-secret unanswered count. Non-secret receipts stay byte-identical."""
+    one = render.withdraw_receipt("a-7f3", "answered_in_chat", secret_unprovided=1)
+    assert "a-7f3" in one
+    assert "from the user's chat message" in one
+    assert "no secret value is recorded from chat" in one
+    assert "1 secret question closed as <not provided>" in one
+    assert "Take the user's instructions from their chat message" in one
+    assert "Non-secret answers are recorded and arrive in the response turn" in one
+    assert "closed unanswered" not in one
+
+    two = render.withdraw_receipt("a-7f3", "answered_in_chat", unanswered=2, secret_unprovided=2)
+    assert "2 secret questions closed as <not provided>" in two
+    assert "2 questions closed unanswered; re-ask any you still need." in two
+
+    # Default secret_unprovided=0 (non-secret ask) is byte-identical.
+    assert render.withdraw_receipt("a-7f3", "answered_in_chat") == (
+        render.ANSWERED_IN_CHAT_RECEIPT.format(ask_id="a-7f3")
+    )
+    assert render.withdraw_receipt("a-7f3", "moot", secret_unprovided=1) == (
+        render.WITHDRAWN_RECEIPT.format(ask_id="a-7f3")
+    )
 
 
 # ---------------------------------------------------------------------------

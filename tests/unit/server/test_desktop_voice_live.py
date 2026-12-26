@@ -1171,6 +1171,134 @@ def test_live_insufficient_audio_fails_open_via_buffered_pcm_to_admitted(
     assert row["input_path"] == "radient_voice_lock_live"
 
 
+def _onset_preroll_frames() -> tuple[list[bytes], int]:
+    """2.3 s of buffered pre-roll with the speech onset (a loud marker) at 0.3 s.
+
+    Mirrors the first live utterance (session b78fd6119b59): the 20.48 s
+    companion pre-roll drained into the stream, speech started ~0.85 s after
+    the hotkey, and the hub sat ~2 s behind the live edge when it flagged
+    ``speech_detected``. Returns the frames plus the onset's byte offset in
+    the buffered PCM16 payload.
+    """
+    import struct
+
+    from local_operator.stt.radient_live import pack_audio_frame
+
+    onset_samples = int(0.3 * 16_000)  # marker starts at 0.3 s = speech onset
+    marker_samples = int(0.3 * 16_000)
+    preroll_samples = int(2.3 * 16_000)  # total pre-roll before the live frames
+    silence_after_marker = preroll_samples - onset_samples - marker_samples
+    live_samples = int(0.6 * 16_000)
+    samples = (
+        [0] * onset_samples
+        + [3000] * marker_samples
+        + [0] * silence_after_marker
+        + [2] * live_samples
+    )
+    chunk = 640  # 40 ms at 16 kHz
+    frames: list[bytes] = []
+    for offset in range(0, len(samples), chunk):
+        pcm_chunk = samples[offset : offset + chunk]
+        pcm = struct.pack(f"<{len(pcm_chunk)}h", *pcm_chunk)
+        frames.append(pack_audio_frame(offset, pcm))
+    return frames, onset_samples * 2
+
+
+def test_first_utterance_preroll_keeps_speech_onset_for_fallback_stt(
+    live: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Session b78fd6119b59: the first utterance's onset sat ~2 s behind the live
+    edge when ``speech_detected`` arrived, and the old 1.5 s pre-speech trim cut
+    the onset — the fallback STT heard only the tail ("Go to Slack" -> "Black").
+    The fallback WAV must still start at/before the onset marker.
+    """
+    import io
+    import struct
+    import wave
+
+    from local_operator.server.dependencies import get_provider_auth_store
+    from local_operator.stt import AudioPath, SttOutcome
+
+    _choose(live, "radient")
+    live.app.dependency_overrides[get_provider_auth_store] = lambda: object()
+    seen_wavs: list[bytes] = []
+
+    async def fake_transcribe(path: Path, **kwargs: Any) -> SttOutcome:
+        del kwargs
+        seen_wavs.append(path.read_bytes())
+        return SttOutcome(
+            text="Go to Slack",
+            path=AudioPath.PROVIDER_STT_RADIENT,
+            attempts=(),
+            provider="elevenlabs",
+        )
+
+    monkeypatch.setattr("local_operator.stt.cascade.transcribe_audio", fake_transcribe)
+    frames, onset_byte_offset = _onset_preroll_frames()
+
+    async def script(conn: FakeConn) -> None:
+        await conn.ready()
+        for _ in frames:
+            await conn.receive_until(lambda item: isinstance(item, bytes))
+        await conn.send({"type": "status", "state": "speech_detected", "episode_id": 3})
+        await conn.send({"type": "status", "state": "verifying", "episode_id": 3})
+        await conn.send({"type": "status", "state": "insufficient_audio", "episode_id": 3})
+        await conn.drain()
+
+    live.hub.scripts.append(script)
+    with live.client.websocket_connect(_url(), headers=AUTH) as ws:
+        assert ws.receive_json()["type"] == "session.ready"
+        for frame in frames:
+            ws.send_bytes(frame)
+        assert ws.receive_json() == {"type": "status", "state": "speech_detected", "episode_id": 3}
+        assert ws.receive_json() == {"type": "status", "state": "verifying", "episode_id": 3}
+        admitted = ws.receive_json()
+    assert admitted["type"] == "transcript.admitted"
+    assert admitted["text"] == "Go to Slack"
+    assert len(seen_wavs) == 1
+    with wave.open(io.BytesIO(seen_wavs[0]), "rb") as wav_in:
+        assert wav_in.getnframes() == 16 * 2900  # 2.3 s pre-roll + 0.6 s live
+        payload = wav_in.readframes(wav_in.getnframes())
+    assert payload[:onset_byte_offset] == bytes(onset_byte_offset)  # quiet lead-in intact
+    assert struct.unpack_from("<h", payload, onset_byte_offset)[0] == 3000  # onset marker
+
+
+@pytest.mark.asyncio
+async def test_speech_detected_does_not_trim_pre_speech_onset_from_pcm_buffer(live: Any) -> None:
+    """The ``speech_detected`` transition must leave the buffered pre-roll intact.
+
+    A 2.3 s pre-roll with the onset marker at 0.3 s plus 0.6 s of live frames is
+    ~2.9 s long; the removed 1.5 s pre-speech trim cut everything before 1.4 s
+    and took the onset marker with it.
+    """
+    import struct
+
+    from local_operator.stt import radient_live as rl
+
+    fake_ws = SimpleNamespace(
+        scope={"type": "websocket", "headers": [], "path_params": {}, "app": live.app},
+        app=live.app,
+        send_text=lambda _: None,
+        close=lambda code=1000: None,
+    )
+    stream = desktop_voice._LiveStream(fake_ws, SESSION_A)  # type: ignore[arg-type]
+    frames, onset_byte_offset = _onset_preroll_frames()
+    for frame in frames:
+        stream.append_pcm_frame(frame)
+    assert stream.live_state == "listening"
+
+    await desktop_voice._on_live_event(
+        stream,
+        fake_ws,  # type: ignore[arg-type]
+        live.app.state.config_manager,
+        rl.LiveStatus(state="speech_detected", episode_id=1),
+    )
+    assert stream.live_state == "speech_detected"
+    snapshot = stream.take_pcm_snapshot()
+    assert len(snapshot) == 16 * 2900 * 2
+    assert struct.unpack_from("<h", snapshot, onset_byte_offset)[0] == 3000
+
+
 # -- turn deadline (design §4.8): honest visible outcome, no orphan admission -----
 
 

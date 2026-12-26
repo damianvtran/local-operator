@@ -171,6 +171,139 @@ def test_generation_models_never_rank_as_fast_chat_tier() -> None:
     ]
 
 
+def test_free_router_and_variant_rows_never_lead_the_fast_tier() -> None:
+    models = [
+        _meta("openrouter", "openrouter/free", free=True, input_price=0.0, output_price=0.0),
+        _meta(
+            "openrouter",
+            "google/gemma-4-31b-it:free",
+            free=True,
+            input_price=0.0,
+            output_price=0.0,
+        ),
+        _meta("openrouter", "z-ai/glm-5.3-flash:batch", input_price=0.023, output_price=0.068),
+        _meta("openrouter", "~deepseek/deepseek-flash-latest", input_price=0.02, output_price=0.1),
+        _meta("openrouter", "deepseek/deepseek-v4.1-flash", input_price=0.02, output_price=0.1),
+        _meta("openrouter", "anthropic/claude-haiku-5.5", input_price=0.1, output_price=0.5),
+    ]
+    ids = [c.model_id for c in rank_fast_tier_candidates("openrouter", models).candidates]
+    # The verified fast/mini roster model leads; canonical priced models follow;
+    # tagged variants (:batch, ~alias) and free routes are demoted behind them.
+    assert ids[0] == "anthropic/claude-haiku-5.5"
+    assert ids[1] == "deepseek/deepseek-v4.1-flash"
+    assert ids.index("openrouter/free") > ids.index("z-ai/glm-5.3-flash:batch")
+    assert ids.index("google/gemma-4-31b-it:free") > ids.index("z-ai/glm-5.3-flash:batch")
+    assert ids.index("~deepseek/deepseek-flash-latest") > ids.index("deepseek/deepseek-v4.1-flash")
+
+
+def test_version_suffixed_model_ids_are_not_demoted_as_route_variants() -> None:
+    """Bedrock's ``-v1:0`` is a version suffix, not a ``:batch``-style route tag."""
+    roster_id = "global.anthropic.claude-haiku-4-5-20251001-v1:0"
+    models = [
+        _meta("bedrock", roster_id, input_price=1.0, output_price=5.0),
+        _meta("bedrock", "acme-basic-chat", input_price=9.0, output_price=9.0),
+        _meta("bedrock", "acme-flash-v1:0", input_price=0.5, output_price=1.5),
+        _meta("bedrock", "acme-flash:batch", input_price=0.01, output_price=0.02),
+    ]
+    ids = [c.model_id for c in rank_fast_tier_candidates("bedrock", models).candidates]
+    # The roster entry keeps its roster rank instead of sinking to the variant
+    # bucket, and a canonical ``-v1:0`` model still outranks a ``:batch`` one.
+    assert ids[0] == roster_id
+    assert ids.index("acme-basic-chat") < ids.index("acme-flash:batch")
+    assert ids.index("acme-flash-v1:0") < ids.index("acme-flash:batch")
+
+
+@pytest.mark.asyncio()
+async def test_openrouter_real_config_first_reflex_candidate_is_a_real_mini(
+    monkeypatch: pytest.MonkeyPatch, isolated_env: Path
+) -> None:
+    """Session model ``openrouter/moonshotai/kimi-k3.2-flash`` with Radiant logged in."""
+    openrouter_rows = (
+        _meta("openrouter", "openrouter/free", free=True, input_price=0.0, output_price=0.0),
+        _meta(
+            "openrouter",
+            "google/gemma-4-26b-a4b-it:free",
+            free=True,
+            input_price=0.0,
+            output_price=0.0,
+        ),
+        _meta(
+            "openrouter",
+            "google/gemma-4-31b-it:free",
+            free=True,
+            input_price=0.0,
+            output_price=0.0,
+        ),
+        _meta("openrouter", "z-ai/glm-5.3-flash:batch", input_price=0.023, output_price=0.068),
+        _meta("openrouter", "anthropic/claude-haiku-5.5", input_price=0.1, output_price=0.5),
+        _meta("openrouter", "openai/gpt-4.1-mini", input_price=0.4, output_price=1.6),
+        _meta(
+            "openrouter",
+            "deepseek/deepseek-v4-flash",
+            supports_vision=False,
+            input_price=0.09,
+            output_price=0.18,
+        ),
+        _meta(
+            "openrouter",
+            "deepseek/deepseek-v4.1-flash-1214",
+            input_price=0.02,
+            output_price=0.1,
+        ),
+        _meta(
+            "openrouter",
+            "moonshotai/kimi-k3.2-flash",
+            input_price=0.3,
+            output_price=1.2,
+        ),
+    )
+    radient_rows = (
+        _meta("radient", "auto", routed=True, input_price=0.0, output_price=0.0),
+        _meta("radient", "openrouter/free", free=True, input_price=0.0, output_price=0.0),
+        _meta("radient", "openai/gpt-4.1-mini", input_price=0.4, output_price=1.6),
+        _meta(
+            "radient",
+            "deepseek/deepseek-v4.1-flash-1214",
+            input_price=0.02,
+            output_price=0.1,
+        ),
+    )
+    table = {"openrouter": openrouter_rows, "radient": radient_rows}
+    monkeypatch.setattr(
+        model_fast_tier,
+        "provider_model_metadata",
+        lambda provider, **kw: table.get(_canonical_provider(provider), ()),
+    )
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-openrouter-key")
+    monkeypatch.setenv("RADIENT_API_KEY", "test-radient-key")
+
+    resolver = ProviderModelTierResolver(config_dir=isolated_env)
+    tiers = resolver.resolve(
+        ModelSpec(provider="openrouter", model_id="moonshotai/kimi-k3.2-flash")
+    )
+    candidates = reflex_candidates(tiers)
+    assert candidates, "reflex lane has no candidate"
+
+    # First reflex candidate is a real fast/mini model, never a free route,
+    # router pseudo-model or tagged variant.
+    first = candidates[0]
+    assert (first.provider, first.model_id) == ("openrouter", "anthropic/claude-haiku-5.5")
+
+    for target in candidates[:3]:
+        assert not _is_free_route_name(target.model_id)
+        assert ":" not in target.model_id and not target.model_id.startswith("~")
+
+    # Radiant's logged-in fast tier is part of the cascade.
+    assert ("radient", "openai/gpt-4.1-mini") in [
+        (target.provider, target.model_id) for target in candidates
+    ]
+
+
+def _is_free_route_name(model_id: str) -> bool:
+    lowered = model_id.lower()
+    return lowered.endswith(":free") or lowered.rsplit("/", 1)[-1] == "free"
+
+
 def test_fast_reasoning_effort_picks_lowest_ladder_rung() -> None:
     with_none = _meta("acme", "acme-a", reasoning_efforts=("low", "none", "high"))
     with_low = _meta("acme", "acme-b", reasoning_efforts=("medium", "low"), input_price=2.0)

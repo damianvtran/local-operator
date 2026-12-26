@@ -44136,15 +44136,14 @@ class AskWithdrawParams(BaseModel):
 _ASK_WITHDRAW_DESCRIPTION = (
     "Close a queued ask you no longer need answered — the asker's own settle. "
     "reason='moot': the question stopped mattering (you found the answer "
-    "yourself or the work moved on); it settles as withdrawn and "
-    "nothing more is delivered for it. reason='answered_in_chat': the user's chat "
-    "message that answered it (latest or earlier) IS the answer: record their "
-    "words VERBATIM in `answers`; the standard response arrives as usual. To "
-    "settle only some of its questions, put the user's words in their cells and "
-    "an empty list on the rest — those close unanswered; re-ask any you still "
-    "need. Every cell empty is refused (that is a `moot`, not an answer). A "
-    "secret question cannot be settled from chat — its card is the only path. A "
-    "settled ask is refused with its own words; do not retry."
+    "yourself or the work moved on); withdrawn, nothing delivered. "
+    "reason='answered_in_chat': the user's chat message that answered it (latest or earlier) "
+    "IS the answer: record their words VERBATIM in `answers` — an empty list closes "
+    "that question unanswered; re-ask any you still need. Every cell empty is "
+    "refused (that is a `moot`, not an answer). Secret asks allow both reasons: "
+    "chat text is never recorded as a secret value — secret questions close as "
+    "<not provided>; act on what the user said in chat (a real secret value comes "
+    "only from its card). A settled ask is refused with its own words; do not retry."
 )
 
 

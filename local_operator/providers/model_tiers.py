@@ -12,15 +12,20 @@ network I/O and never triggers OAuth token refreshes or mesh borrows.
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from local_operator.harness.types import ModelSpec
+
+if TYPE_CHECKING:
+    from local_operator.providers.model_fast_tier import FastTierRanking
 
 logger = logging.getLogger(__name__)
 
@@ -31,8 +36,11 @@ TierSource = Literal[
     "cross_provider_fallback",
 ]
 
-#: Default cache TTL for hot tier resolution (<0.2 ms cache hit).
-DEFAULT_TIER_CACHE_TTL_S: float = 30.0
+#: Default cache TTL for hot tier resolution (<0.2 ms cache hit). Cached tiers
+#: are revalidated against a cheap local state stamp on every hit (see
+#: :meth:`ProviderModelTierResolver._state_stamp`), so the long TTL never
+#: serves tiers resolved before a credential, provider or usage-cache change.
+DEFAULT_TIER_CACHE_TTL_S: float = 600.0
 
 #: Local single-tier providers where cloud cross-provider reflex calls must NOT
 #: be injected silently; degrade cleanly to deterministic 0 ms HUD ack.
@@ -126,6 +134,9 @@ MINI_TIER_ROSTER: Mapping[str, tuple[tuple[str, str | None], ...]] = {
         ("deepseek/deepseek-v4-flash", None),
     ),
     "radient": (
+        # Provider-agnostic System 1 fallback: when the logged-in default
+        # provider exposes no fast/mini tier, the reflex lane can still rank
+        # Radiant's fast tier from this roster.
         ("openai/gpt-4.1-mini", None),
         ("auto", None),
     ),
@@ -382,6 +393,49 @@ def _provider_env_vars(provider: str) -> tuple[str, ...]:
     return fallback_map.get(provider, ())
 
 
+@functools.lru_cache(maxsize=1)
+def _watched_env_names() -> tuple[str, ...]:
+    """Every provider env key name the resolver reads (cache invalidation watch list)."""
+    names: set[str] = set()
+    for provider in (*FAST_PROVIDER_ORDER, *sorted(LOCAL_SINGLE_TIER_PROVIDERS), "kimi"):
+        names.update(_provider_env_vars(provider))
+    return tuple(sorted(names))
+
+
+_UNSET: Any = object()
+
+
+class _ProbeMemo:
+    """Per-pass memo for local credential/health probes.
+
+    One ``resolve()`` pass ranks every candidate of every credentialed provider,
+    and each ``_candidate_health`` call used to re-read the same secret-store
+    entry, auth-store row and usage report (a cold resolve measured ~750
+    secret-store round-trips + ~700 sqlite usage probes). Every probe answers
+    the same value for the whole pass, so it is computed once and remembered
+    here; blocked/depleted lookups stay per model.
+    """
+
+    __slots__ = (
+        "auth_store",
+        "credentials",
+        "env_secret",
+        "health",
+        "reports",
+        "catalogue",
+        "storage",
+    )
+
+    def __init__(self) -> None:
+        self.auth_store: Any = _UNSET
+        self.credentials: dict[str, list[Any]] = {}
+        self.env_secret: dict[str, bool] = {}
+        self.health: dict[tuple[str, str], tuple[bool, int]] = {}
+        self.reports: dict[str, tuple[Any, ...]] = {}
+        self.catalogue: dict[str, set[str] | None] = {}
+        self.storage: dict[str, str] = {}
+
+
 def _parse_selector(raw: Any) -> tuple[str, str] | None:
     if not isinstance(raw, str):
         return None
@@ -416,8 +470,11 @@ def fast_vision_candidates(
         auth_store=auth_store,
         session_id=session_id,
     )
+    memo = _ProbeMemo()
     for provider in ("openai", "google-vertex", "anthropic", "radient"):
-        candidate = resolver._pick_provider_tier(provider, tier="mini", source="same_provider")
+        candidate = resolver._pick_provider_tier(
+            provider, tier="mini", source="same_provider", memo=memo
+        )
         if candidate is not None and candidate.model_id != "auto":
             out[provider] = candidate.model_id
     return out
@@ -442,8 +499,10 @@ class ProviderModelTierResolver:
         self._session_id = session_id
         self._cache_ttl_s = max(0.0, float(cache_ttl_s))
         self._cache: dict[
-            tuple[str, str, str | None, str | None], tuple[float, ResolvedModelTiers]
+            tuple[str, str, str | None, str | None],
+            tuple[float, ResolvedModelTiers, tuple[Any, ...]],
         ] = {}
+        self._cache_lock = threading.Lock()
         self._local_bench: dict[tuple[str, str], float] = {}
         #: Async fork hook for fast-tier models the metadata heuristics cannot
         #: place; default is the large-tier model (wired by ``Session``).
@@ -452,13 +511,15 @@ class ProviderModelTierResolver:
 
     def invalidate(self) -> None:
         """Clear cached tier resolutions so the next call re-probes local state."""
-        self._cache.clear()
+        with self._cache_lock:
+            self._cache.clear()
 
     def bench_target(self, provider: str, model_id: str, *, cooldown_s: float = 60.0) -> None:
         """Locally bench a failing ``mini``/``mid`` candidate without mutating System 2."""
         key = (_canonical_provider(provider), model_id.strip())
         self._local_bench[key] = time.monotonic() + max(1.0, float(cooldown_s))
-        self._cache.clear()
+        with self._cache_lock:
+            self._cache.clear()
 
     def is_benched(self, provider: str, model_id: str) -> bool:
         key = (_canonical_provider(provider), model_id.strip())
@@ -472,7 +533,7 @@ class ProviderModelTierResolver:
 
     def candidate_usable(self, provider: str, model_id: str) -> bool:
         """Public zero-I/O health probe: usable credentials, not benched, not depleted."""
-        usable, _rank = self._candidate_health(provider, model_id)
+        usable, _rank = self._candidate_health(provider, model_id, _ProbeMemo())
         return usable
 
     def fallback_chain_providers(self) -> list[str]:
@@ -484,7 +545,10 @@ class ProviderModelTierResolver:
         canonical = _canonical_provider(provider)
         if not canonical:
             return False
-        return bool(self._provider_credentials(canonical)) or self._has_env_or_secret(canonical)
+        memo = _ProbeMemo()
+        return bool(self._provider_credentials(canonical, memo)) or self._has_env_or_secret(
+            canonical, memo
+        )
 
     def resolve(
         self,
@@ -501,17 +565,63 @@ class ProviderModelTierResolver:
             effective_sid,
         )
         now = time.monotonic()
-        cached = self._cache.get(cache_key)
-        if cached is not None and (now - cached[0]) < self._cache_ttl_s:
-            return cached[1]
+        stamp = self._state_stamp()
+        with self._cache_lock:
+            cached = self._cache.get(cache_key)
+            if cached is not None and (now - cached[0]) < self._cache_ttl_s and cached[2] == stamp:
+                return cached[1]
 
         resolved = self._resolve_uncached(session_model, session_id=effective_sid)
-        self._cache[cache_key] = (now, resolved)
+        with self._cache_lock:
+            self._cache[cache_key] = (now, resolved, stamp)
         return resolved
 
-    def _get_auth_store(self) -> Any:
+    def _state_stamp(self) -> tuple[Any, ...]:
+        """Cheap local fingerprint of the state a cached resolve was built from.
+
+        Revalidated on every cache hit, so the long TTL never serves tiers
+        resolved before a login/logout, provider config edit, usage-cache
+        refresh, stored-credential change or provider env-key change. One
+        ``stat`` per watched local state file, the secret store's credential
+        digest and the watched env names: measured ~2.5 ms with a store.
+        """
+        parts: list[Any] = []
+        if self._config_dir is not None:
+            paths = (
+                self._config_dir / "auth.db",
+                self._config_dir / "auth.db-wal",
+                self._config_dir / "config.yml",
+                self._config_dir / "usage_cache.db",
+                self._config_dir / "usage_cache.db-wal",
+                self._config_dir / "fast_tier_classifications.json",
+            )
+            for path in paths:
+                parts.append(self._stat_stamp(path))
+            try:
+                from local_operator.secrets.keys import store_path
+                from local_operator.secrets.store import credential_content_stamp
+
+                parts.append(credential_content_stamp(store_path(self._config_dir)))
+            except Exception:  # noqa: BLE001 — a missing store is just no key
+                parts.append(None)
+        parts.append(tuple((name, os.environ.get(name)) for name in _watched_env_names()))
+        parts.append(tuple(self._fallback_chain_providers()))
+        return tuple(parts)
+
+    @staticmethod
+    def _stat_stamp(path: Path) -> tuple[int, int] | None:
+        try:
+            st = path.stat()
+        except OSError:
+            return None
+        return (st.st_mtime_ns, st.st_size)
+
+    def _get_auth_store(self, memo: _ProbeMemo | None = None) -> Any:
         if self._auth_store is not None:
             return self._auth_store
+        if memo is not None and memo.auth_store is not _UNSET:
+            return memo.auth_store
+        store: Any = None
         try:
             from local_operator.providers.auth_store import (
                 default_db_path,
@@ -519,13 +629,25 @@ class ProviderModelTierResolver:
             )
 
             db = self._config_dir / "auth.db" if self._config_dir is not None else default_db_path()
-            if not db.is_file():
-                return None
-            return shared_auth_store(db, config_dir=self._config_dir)
+            if db.is_file():
+                store = shared_auth_store(db, config_dir=self._config_dir)
         except Exception:  # noqa: BLE001
-            return None
+            store = None
+        if memo is not None:
+            memo.auth_store = store
+        return store
 
-    def _has_env_or_secret(self, provider: str) -> bool:
+    def _has_env_or_secret(self, provider: str, memo: _ProbeMemo | None = None) -> bool:
+        if memo is not None:
+            cached = memo.env_secret.get(provider)
+            if cached is not None:
+                return cached
+        result = self._probe_env_or_secret(provider)
+        if memo is not None:
+            memo.env_secret[provider] = result
+        return result
+
+    def _probe_env_or_secret(self, provider: str) -> bool:
         try:
             from local_operator.providers.registry import (
                 env_key_value_accepted,
@@ -573,26 +695,43 @@ class ProviderModelTierResolver:
                 pass
         return False
 
-    def _storage_provider(self, provider: str) -> str:
+    def _storage_provider(self, provider: str, memo: _ProbeMemo | None = None) -> str:
         canonical = _canonical_provider(provider)
+        if memo is not None and canonical in memo.storage:
+            return memo.storage[canonical]
+        mapped = canonical
         try:
             from local_operator.classification.vendors import storage_provider_id
 
-            mapped = storage_provider_id(canonical)
-            if isinstance(mapped, str) and mapped:
-                return mapped
+            value = storage_provider_id(canonical)
+            if isinstance(value, str) and value:
+                mapped = value
         except Exception:  # noqa: BLE001
             pass
-        return canonical
+        if memo is not None:
+            memo.storage[canonical] = mapped
+        return mapped
 
-    def _provider_credentials(self, provider: str) -> list[Any]:
-        store = self._get_auth_store()
+    def _provider_credentials(self, provider: str, memo: _ProbeMemo | None = None) -> list[Any]:
+        if memo is not None:
+            cached = memo.credentials.get(provider)
+            if cached is not None:
+                return cached
+        creds = self._probe_provider_credentials(provider, memo)
+        if memo is not None:
+            memo.credentials[provider] = creds
+        return creds
+
+    def _probe_provider_credentials(
+        self, provider: str, memo: _ProbeMemo | None = None
+    ) -> list[Any]:
+        store = self._get_auth_store(memo)
         if store is None:
             return []
         list_creds = getattr(store, "list_credentials", None)
         if not callable(list_creds):
             return []
-        storage = self._storage_provider(provider)
+        storage = self._storage_provider(provider, memo)
         try:
             rows = list_creds(storage)
         except Exception:  # noqa: BLE001
@@ -610,10 +749,12 @@ class ProviderModelTierResolver:
                 enabled.append(row)
         return enabled
 
-    def _is_codex_oauth_only(self, provider: str, creds: Sequence[Any]) -> bool:
+    def _is_codex_oauth_only(
+        self, provider: str, creds: Sequence[Any], memo: _ProbeMemo | None = None
+    ) -> bool:
         if provider != "openai":
             return False
-        if self._has_env_or_secret("openai"):
+        if self._has_env_or_secret("openai", memo):
             return False
         if not creds:
             return False
@@ -621,9 +762,19 @@ class ProviderModelTierResolver:
         has_key = any(getattr(c, "credential_type", None) != "oauth" for c in creds)
         return has_oauth and not has_key
 
-    def _cached_catalogue_models(self, provider: str) -> set[str] | None:
+    def _cached_catalogue_models(
+        self, provider: str, memo: _ProbeMemo | None = None
+    ) -> set[str] | None:
         if provider not in ("openai", "openrouter"):
             return None
+        if memo is not None and provider in memo.catalogue:
+            return memo.catalogue[provider]
+        result = self._read_cached_catalogue_models(provider)
+        if memo is not None:
+            memo.catalogue[provider] = result
+        return result
+
+    def _read_cached_catalogue_models(self, provider: str) -> set[str] | None:
         try:
             from local_operator.providers import shared_catalogue
 
@@ -663,15 +814,22 @@ class ProviderModelTierResolver:
         except Exception:  # noqa: BLE001
             return None
 
-    def _usage_health_rank(self, provider: str, model_id: str) -> int:
-        """Return 0 (healthy), 1 (unknown/no report), 2 (reserve), 3 (depleted)."""
+    def _usage_reports(self, provider: str, memo: _ProbeMemo | None = None) -> tuple[Any, ...]:
+        """Every stored usage report for ``provider`` (one sqlite read per pass)."""
+        if memo is not None and provider in memo.reports:
+            return memo.reports[provider]
+        reports = self._read_usage_reports(provider, memo)
+        if memo is not None:
+            memo.reports[provider] = reports
+        return reports
+
+    def _read_usage_reports(self, provider: str, memo: _ProbeMemo | None = None) -> tuple[Any, ...]:
         if self._config_dir is None:
-            return 1
+            return ()
         db_path = self._config_dir / "usage_cache.db"
         if not db_path.is_file():
-            return 1
+            return ()
         try:
-            from local_operator.providers.usage import usage_health
             from local_operator.providers.usage_cache import (
                 UsageCacheStore,
                 credential_ref_for_row,
@@ -679,12 +837,12 @@ class ProviderModelTierResolver:
 
             cache = UsageCacheStore(db_path, read_only=True, wal_aware=True)
             try:
-                storage = self._storage_provider(provider)
+                storage = self._storage_provider(provider, memo)
                 reports: list[Any] = []
 
                 # 1. Check account-scoped reports matching live AuthStore identities.
                 identities: set[str] = set()
-                for cred in self._provider_credentials(provider):
+                for cred in self._provider_credentials(provider, memo):
                     ref = credential_ref_for_row(cred)
                     if ref:
                         identities.add(ref)
@@ -718,43 +876,68 @@ class ProviderModelTierResolver:
                         )
                         if readable and row_reports:
                             reports.extend(row_reports)
-
-                if not reports:
-                    return 1
-
-                best = 3
-                for report in reports:
-                    health = usage_health(report, model_id)
-                    state = str(getattr(health, "state", "unknown") or "unknown").lower()
-                    if state == "healthy":
-                        return 0
-                    if state == "unknown":
-                        best = min(best, 1)
-                    elif state == "reserve":
-                        best = min(best, 2)
-                    elif state in ("depleted", "exhausted"):
-                        best = min(best, 3)
-                return best
+                return tuple(reports)
             finally:
                 cache.close()
         except Exception:  # noqa: BLE001
+            return ()
+
+    def _usage_health_rank(
+        self, provider: str, model_id: str, memo: _ProbeMemo | None = None
+    ) -> int:
+        """Return 0 (healthy), 1 (unknown/no report), 2 (reserve), 3 (depleted)."""
+        if self._config_dir is None:
+            return 1
+        reports = self._usage_reports(provider, memo)
+        if not reports:
+            return 1
+        try:
+            from local_operator.providers.usage import usage_health
+
+            best = 3
+            for report in reports:
+                health = usage_health(report, model_id)
+                state = str(getattr(health, "state", "unknown") or "unknown").lower()
+                if state == "healthy":
+                    return 0
+                if state == "unknown":
+                    best = min(best, 1)
+                elif state == "reserve":
+                    best = min(best, 2)
+                elif state in ("depleted", "exhausted"):
+                    best = min(best, 3)
+            return best
+        except Exception:  # noqa: BLE001
             return 1
 
-    def _candidate_health(self, provider: str, model_id: str) -> tuple[bool, int]:
+    def _candidate_health(
+        self, provider: str, model_id: str, memo: _ProbeMemo | None = None
+    ) -> tuple[bool, int]:
         """Return ``(usable, priority_rank)`` using strictly local auth & health state."""
         canonical = _canonical_provider(provider)
         if not canonical or not _is_chat_provider(canonical):
             return False, 99
         if self.is_benched(canonical, model_id):
             return False, 99
+        if memo is not None:
+            cached = memo.health.get((canonical, model_id))
+            if cached is not None:
+                return cached
+        result = self._probe_candidate_health(canonical, model_id, memo)
+        if memo is not None:
+            memo.health[(canonical, model_id)] = result
+        return result
 
-        creds = self._provider_credentials(canonical)
-        has_env = self._has_env_or_secret(canonical)
+    def _probe_candidate_health(
+        self, canonical: str, model_id: str, memo: _ProbeMemo | None = None
+    ) -> tuple[bool, int]:
+        creds = self._provider_credentials(canonical, memo)
+        has_env = self._has_env_or_secret(canonical, memo)
         if not creds and not has_env:
             return False, 99
 
-        store = self._get_auth_store()
-        storage = self._storage_provider(canonical)
+        store = self._get_auth_store(memo)
+        storage = self._storage_provider(canonical, memo)
         if creds and store is not None:
             is_blocked = getattr(store, "is_blocked_for_model", None)
             all_blocked = True
@@ -786,13 +969,13 @@ class ProviderModelTierResolver:
                 except Exception:  # noqa: BLE001
                     pass
 
-        usage_rank = self._usage_health_rank(canonical, model_id)
+        usage_rank = self._usage_health_rank(canonical, model_id, memo)
         if usage_rank >= 3 and not has_env:
             return False, 99
         return True, usage_rank
 
     def _candidates_for_provider(
-        self, provider: str, tier: Literal["mini", "mid"]
+        self, provider: str, tier: Literal["mini", "mid"], memo: _ProbeMemo | None = None
     ) -> list[tuple[str, str | None]]:
         canonical = _canonical_provider(provider)
         roster = MINI_TIER_ROSTER if tier == "mini" else MID_TIER_ROSTER
@@ -804,7 +987,7 @@ class ProviderModelTierResolver:
             from local_operator.model.defaults import vertex_location
 
             stored_loc = ""
-            for row in self._provider_credentials("google-vertex"):
+            for row in self._provider_credentials("google-vertex", memo):
                 data = getattr(row, "data", None)
                 if isinstance(data, Mapping):
                     raw_loc = data.get("location")
@@ -817,15 +1000,15 @@ class ProviderModelTierResolver:
                 base = [item for item in base if item[0] != "gemini-2.5-flash"]
 
         if canonical == "openai" and tier == "mini":
-            creds = self._provider_credentials("openai")
-            if self._is_codex_oauth_only("openai", creds):
-                catalogue = self._cached_catalogue_models("openai")
+            creds = self._provider_credentials("openai", memo)
+            if self._is_codex_oauth_only("openai", creds, memo):
+                catalogue = self._cached_catalogue_models("openai", memo)
                 if catalogue is not None and "gpt-4.1-mini" in catalogue:
                     return [("gpt-4.1-mini", None), ("gpt-6.2-sol", "low")]
                 return [("gpt-6.2-sol", "low")]
 
         if canonical == "openrouter":
-            catalogue = self._cached_catalogue_models("openrouter")
+            catalogue = self._cached_catalogue_models("openrouter", memo)
             if catalogue is not None:
                 filtered = [item for item in base if item[0] in catalogue]
                 if filtered:
@@ -839,14 +1022,17 @@ class ProviderModelTierResolver:
         *,
         tier: Literal["mini", "mid"],
         source: TierSource,
+        memo: _ProbeMemo | None = None,
     ) -> TierTarget | None:
-        candidates = self._candidates_for_provider(provider, tier)
+        if memo is None:
+            memo = _ProbeMemo()
+        candidates = self._candidates_for_provider(provider, tier, memo)
         if not candidates:
             return None
         ranked: list[tuple[int, int, TierTarget]] = []
         canonical = _canonical_provider(provider)
         for idx, (model_id, effort) in enumerate(candidates):
-            usable, rank = self._candidate_health(canonical, model_id)
+            usable, rank = self._candidate_health(canonical, model_id, memo)
             if usable:
                 ranked.append(
                     (
@@ -865,13 +1051,19 @@ class ProviderModelTierResolver:
         ranked.sort(key=lambda item: (item[0], item[1]))
         return ranked[0][2]
 
-    def _fast_targets_for_provider(self, provider: str, *, source: TierSource) -> list[TierTarget]:
+    def _fast_targets_for_provider(
+        self, provider: str, *, source: TierSource, memo: _ProbeMemo | None = None
+    ) -> list[TierTarget]:
         """Provider-relative ``fast`` candidates from published model metadata.
 
         Never reads the network: the model listing comes from the discovery
         cache (:func:`model_fast_tier.provider_model_metadata`). Providers with
         no usable metadata fall back to ``FAST_VISION_MODEL_DEFAULTS`` inside the
         ranking; a provider with no credentials contributes nothing.
+
+        Candidates are health-checked lazily in ranking order and the scan
+        stops once no later candidate could enter the sorted head, so a large
+        aggregator listing costs a handful of probes instead of hundreds.
         """
         from local_operator.providers.model_fast_tier import (
             FAST_TIER_CANDIDATES_PER_PROVIDER,
@@ -879,19 +1071,35 @@ class ProviderModelTierResolver:
             rank_fast_tier_candidates,
         )
 
+        if memo is None:
+            memo = _ProbeMemo()
         canonical = _canonical_provider(provider)
         if not canonical or canonical in LOCAL_SINGLE_TIER_PROVIDERS:
             return []
-        if not (self._provider_credentials(canonical) or self._has_env_or_secret(canonical)):
+        if not (
+            self._provider_credentials(canonical, memo) or self._has_env_or_secret(canonical, memo)
+        ):
             return []
         try:
             models = provider_model_metadata(canonical, config_dir=self._config_dir)
             ranking = rank_fast_tier_candidates(canonical, models)
         except Exception:  # noqa: BLE001 — missing metadata never breaks tier resolution
             return []
+        limit = FAST_TIER_CANDIDATES_PER_PROVIDER
+        candidates = ranking.candidates
+        # Usage rank is a pure function of the provider's (memoized) usage
+        # reports: precompute it in memory so the scan knows the best rank any
+        # later candidate could still reach without touching the auth store.
+        usage_ranks = [self._usage_health_rank(canonical, c.model_id, memo) for c in candidates]
+        suffix_best: list[int] = [99] * len(usage_ranks)
+        running = 99
+        for pos in range(len(usage_ranks) - 1, -1, -1):
+            running = min(running, usage_ranks[pos])
+            suffix_best[pos] = running
+
         ranked: list[tuple[int, int, TierTarget]] = []
-        for idx, candidate in enumerate(ranking.candidates):
-            usable, rank = self._candidate_health(canonical, candidate.model_id)
+        for idx, candidate in enumerate(candidates):
+            usable, rank = self._candidate_health(canonical, candidate.model_id, memo)
             if not usable:
                 continue
             ranked.append(
@@ -906,10 +1114,18 @@ class ProviderModelTierResolver:
                     ),
                 )
             )
+            if len(ranked) >= limit:
+                ranked.sort(key=lambda item: (item[0], item[1]))
+                del ranked[limit:]
+                later = idx + 1
+                if later >= len(candidates) or ranked[-1][0] <= suffix_best[later]:
+                    break
         ranked.sort(key=lambda item: (item[0], item[1]))
-        return [target for _rank, _idx, target in ranked[:FAST_TIER_CANDIDATES_PER_PROVIDER]]
+        return [target for _rank, _idx, target in ranked[:limit]]
 
-    def _read_effort_override(self, tier_key: Literal["lo", "med"]) -> TierTarget | None:
+    def _read_effort_override(
+        self, tier_key: Literal["lo", "med"], memo: _ProbeMemo | None = None
+    ) -> TierTarget | None:
         try:
             from local_operator.harness.subagent import read_effort_tier_targets
 
@@ -923,7 +1139,7 @@ class ProviderModelTierResolver:
         if parsed is None:
             return None
         provider, model_id = parsed
-        usable, _ = self._candidate_health(provider, model_id)
+        usable, _ = self._candidate_health(provider, model_id, memo)
         if not usable:
             return None
         return TierTarget(
@@ -1026,22 +1242,22 @@ class ProviderModelTierResolver:
         from local_operator.providers.model_fast_tier import (
             FAST_TIER_CANDIDATES_PER_PROVIDER,
             fast_tier_candidates,
-            provider_model_metadata,
-            rank_fast_tier_candidates,
         )
 
         primary = _canonical_provider(tiers.large.provider) or tiers.large.provider
+        # These probes are local and memoised per pass, and they must stay
+        # synchronous: the reflex lane's claim/generation-fence prefix assumes
+        # no suspension point before it (a ``to_thread`` hop here let the
+        # bounded directive listener and pending background steers run first,
+        # stealing the directive and retiring the lane's generation).
+        plans = self._fast_tier_plans(primary)
         out: list[TierTarget] = []
-        for provider in self._ordered_fast_providers(primary):
-            if not (self._provider_credentials(provider) or self._has_env_or_secret(provider)):
-                continue
-            models = provider_model_metadata(provider, config_dir=self._config_dir)
-            if not rank_fast_tier_candidates(provider, models).unclassified:
-                continue
+        for provider, models, ranking, memo in plans:
             try:
                 candidates = await fast_tier_candidates(
                     provider,
                     models,
+                    ranking=ranking,
                     classify=self._fast_tier_classifier,
                     cache=self._fast_classification_cache_store(),
                 )
@@ -1055,7 +1271,7 @@ class ProviderModelTierResolver:
             for candidate in candidates:
                 if candidate.source != "classification":
                     continue
-                usable, _rank = self._candidate_health(provider, candidate.model_id)
+                usable, _rank = self._candidate_health(provider, candidate.model_id, memo)
                 if not usable:
                     continue
                 out.append(
@@ -1070,6 +1286,38 @@ class ProviderModelTierResolver:
                 if added >= FAST_TIER_CANDIDATES_PER_PROVIDER:
                     break
         return out
+
+    def _fast_tier_plans(
+        self, primary: str
+    ) -> list[tuple[str, tuple[Any, ...], FastTierRanking, _ProbeMemo]]:
+        """Credentialed providers whose listing has unplaced models for the fork.
+
+        Blocking local probes only (secret store, auth sqlite, listing cache),
+        memoised per pass. Called inline from the async reflex path on purpose:
+        the reflex lane must reach its directive claim and generation fence
+        without yielding to the event loop first (see
+        :meth:`_classified_fast_targets`). The heavy full tier ``resolve()`` is
+        the call that belongs on a worker thread.
+        """
+        from local_operator.providers.model_fast_tier import (
+            provider_model_metadata,
+            rank_fast_tier_candidates,
+        )
+
+        memo = _ProbeMemo()
+        plans: list[tuple[str, tuple[Any, ...], FastTierRanking, _ProbeMemo]] = []
+        for provider in self._ordered_fast_providers(primary):
+            if not (
+                self._provider_credentials(provider, memo)
+                or self._has_env_or_secret(provider, memo)
+            ):
+                continue
+            models = provider_model_metadata(provider, config_dir=self._config_dir)
+            ranking = rank_fast_tier_candidates(provider, models)
+            if not ranking.unclassified:
+                continue
+            plans.append((provider, models, ranking, memo))
+        return plans
 
     def _resolve_uncached(
         self,
@@ -1090,8 +1338,9 @@ class ProviderModelTierResolver:
         if primary_provider in LOCAL_SINGLE_TIER_PROVIDERS:
             return ResolvedModelTiers(large=large, mid=None, mini=None)
 
-        mini_override = self._read_effort_override("lo")
-        mid_override = self._read_effort_override("med")
+        memo = _ProbeMemo()
+        mini_override = self._read_effort_override("lo", memo)
+        mid_override = self._read_effort_override("med", memo)
 
         # Build deduplicated provider evaluation order:
         # 1. Primary session provider (warm TLS pool + sticky OAuth account)
@@ -1114,14 +1363,14 @@ class ProviderModelTierResolver:
             src: TierSource = (
                 "same_provider" if prov == primary_provider else "cross_provider_fallback"
             )
-            mini_pick = self._pick_provider_tier(prov, tier="mini", source=src)
+            mini_pick = self._pick_provider_tier(prov, tier="mini", source=src, memo=memo)
             if mini_pick is not None and not any(
                 c.provider == mini_pick.provider and c.model_id == mini_pick.model_id
                 for c in mini_candidates
             ):
                 mini_candidates.append(mini_pick)
 
-            mid_pick = self._pick_provider_tier(prov, tier="mid", source=src)
+            mid_pick = self._pick_provider_tier(prov, tier="mid", source=src, memo=memo)
             if mid_pick is not None and not any(
                 c.provider == mid_pick.provider and c.model_id == mid_pick.model_id
                 for c in mid_candidates
@@ -1130,7 +1379,7 @@ class ProviderModelTierResolver:
 
             # Each provider contributes its own provider-relative fast-tier
             # candidates, in the same primary -> fallback -> credentialed order.
-            for fast_pick in self._fast_targets_for_provider(prov, source=src):
+            for fast_pick in self._fast_targets_for_provider(prov, source=src, memo=memo):
                 if not any(
                     c.provider == fast_pick.provider and c.model_id == fast_pick.model_id
                     for c in fast_candidates

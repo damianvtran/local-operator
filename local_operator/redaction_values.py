@@ -334,15 +334,15 @@ def credential_forms(value: str) -> tuple[str, ...]:
     forms += [standard, standard.rstrip("="), urlsafe, urlsafe.rstrip("=")]
     hex_lower = raw.hex()
     forms += [hex_lower, hex_lower.upper()]
-    pairs = [f"{byte:02x}" for byte in raw]
+    # Group from the left like xxd (an odd final byte stands alone). Uppercase
+    # the digits before inserting escapes so both spellings keep a lowercase x.
+    spaced = raw.hex(" ")
     forms += [
-        " ".join(pairs),
-        "  ".join(pairs),
-        " ".join("".join(pairs[index : index + 2]) for index in range(0, len(pairs), 2)),
-    ]
-    forms += [
-        "".join(f"\\x{byte:02x}" for byte in raw),
-        "".join(f"\\x{byte:02X}" for byte in raw),
+        spaced,
+        spaced.replace(" ", "  "),
+        raw.hex(" ", -2),
+        "\\x" + spaced.replace(" ", "\\x"),
+        "\\x" + spaced.upper().replace(" ", "\\x"),
     ]
     quoted = urllib.parse.quote(value, safe="")
     quoted_plus = urllib.parse.quote_plus(value, safe="")
@@ -769,6 +769,17 @@ def scrub_values(text: str, values: Iterable[Optional[str]]) -> str:
         reverse=True,
     )
     for value in ordered:
+        # For plain ASCII, every spelling preserves or expands the character
+        # count (even unpadded base64 and the inner repr). Check the current
+        # result: earlier replacements can grow it. Subclasses can override len
+        # or repr, and non-ASCII retains the existing encoding/error path.
+        if (
+            type(value) is str
+            and type(result) is str
+            and len(value) > len(result)
+            and value.isascii()
+        ):
+            continue
         word_like = _is_word_like(value)
         for form in credential_forms(value):
             if form not in result:

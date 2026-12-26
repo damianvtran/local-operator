@@ -1666,9 +1666,6 @@ def _socket_admitted(websocket: WebSocket) -> bool:
 _LIVE_PCM_SAMPLE_RATE_HZ = 16_000
 _LIVE_PCM_BYTES_PER_SAMPLE = 2
 _LIVE_PCM_BUFFER_MAX_BYTES = _LIVE_PCM_SAMPLE_RATE_HZ * _LIVE_PCM_BYTES_PER_SAMPLE * 6  # 6 s
-_LIVE_PCM_PRE_SPEECH_MARGIN_BYTES = (
-    _LIVE_PCM_SAMPLE_RATE_HZ * _LIVE_PCM_BYTES_PER_SAMPLE * 3 // 2
-)  # 1.5 s pre-speech window
 _LIVE_INSUFFICIENT_AUDIO_MIN_BYTES = (
     _LIVE_PCM_SAMPLE_RATE_HZ * _LIVE_PCM_BYTES_PER_SAMPLE * 160 // 1000
 )  # 160 ms = 5,120 B
@@ -1811,13 +1808,16 @@ class _LiveStream:
         if self.live_state not in {"speech_detected", "verifying"}:
             self._gap_pending_reset = True
 
-    def trim_pre_speech_buffer(self) -> None:
-        """Keep a bounded pre-speech margin when transitioning from idle into speech."""
-        overflow = len(self._pcm_buffer) - _LIVE_PCM_PRE_SPEECH_MARGIN_BYTES
-        if overflow > 0:
-            overflow += overflow % 2
-            del self._pcm_buffer[:overflow]
-        self._gap_pending_reset = False
+    def honor_pending_silence_gap(self) -> None:
+        """Discard stale pre-gap audio when a speech episode opens.
+
+        A silence gap is noted while idle; frames that arrive before
+        ``speech_detected`` already clear the buffer in :meth:`append_pcm_frame`.
+        A gap still pending here means no audio arrived since it, so everything
+        buffered predates the gap and must not bleed into this episode.
+        """
+        if self._gap_pending_reset:
+            self.clear_pcm_buffer()
 
     def clear_pcm_buffer(self) -> None:
         """Scrub and clear the in-memory rolling PCM buffer."""
@@ -2958,8 +2958,14 @@ async def _on_live_event(
         )
     elif isinstance(event, rl.LiveStatus):
         if event.state == "speech_detected":
+            # NOTE: no pre-speech trim here. The hub can sit ~2 s behind the
+            # live edge on the first utterance (the 20.48 s companion pre-roll
+            # drained into the stream at /voice/stream), so trimming to the last
+            # 1.5 s cut the speech onset and the fallback STT heard only the tail
+            # ("Go to Slack" -> "Black", session b78fd6119b59). The 6 s buffer
+            # cap and the silence-gap reset already bound what fallback sees.
             if stream.live_state not in {"speech_detected", "verifying"}:
-                stream.trim_pre_speech_buffer()
+                stream.honor_pending_silence_gap()
             stream.live_state = event.state
             stream.begin_speech_episode(event.episode_id)
             await stream.send(

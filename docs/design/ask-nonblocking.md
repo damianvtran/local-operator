@@ -1369,13 +1369,23 @@ the half).
 | reason | event appended | folded status | injects |
 |---|---|---|---|
 | `moot` | `withdrawn` (NEW kind) | `withdrawn` (NEW, terminal) | **NOTHING** (symmetric with `dismissed`, which since §14 injects nothing of its own and can still deliver the deadline notice it owes) |
-| `answered_in_chat` | `answered` (existing kind), `by: {surface: "chat", message_id?}` | `answered` (existing) | the standard response row, cells = the user's words |
+| `answered_in_chat` | `answered` (existing kind), `by: {surface: "chat", message_id?}` | `answered` (existing) | the standard response row, non-secret cells = the user's words; secret cells = `<not provided>` |
 
 **Cells for `answered_in_chat`.** The model records the user's message **verbatim** — one cell per
 question the message answers; a question the message does not cover is sent as an EMPTY LIST, which
-is how §2.4 already says "no answer" without omitting the key. A **secret** question is REFUSED for
-this reason (there is no masked-entry hop from chat text, and there must not be one: the card
-remains the only secret path) — its own refusal sentence.
+is how §2.4 already says "no answer" without omitting the key. A **secret** question is NOT refused
+for this reason: users answer or refuse secret asks in chat too, and `moot` already withdraws secret
+asks. Instead the secret ask settles in the same write, with every secret cell assigned
+`["<not provided>"]` AFTER `_whole_ask_cells` (so neither a pasted token nor a key-name-shaped chat
+string reaches `asks.jsonl` as a value or a stored key, `secret_lost` stays false, and `response_text`
+renders `answer: <not provided>`). No masked-entry hop runs: `apply_secret_answers` and
+`variables.store_credential` are never called on `withdraw`, and a real secret value still comes only
+from its card. The model acts on what the user said in chat (already in the conversation). The
+all-empty `WITHDRAW_NO_ANSWER_WORDS` check runs on the model-supplied words BEFORE secret cells become
+`<not provided>`, so an all-empty map is still refused while words placed in a secret cell pass.
+`by.surface` stays `"chat"` (outside `GUARD_TRUSTED_SURFACES`), so `UNPROVEN_ANSWER_LEAD` leads and the
+row is never operator consent. The receipt names the `<not provided>` secret count and counts
+`closed_unanswered` over non-secret cells only; non-secret receipts stay byte-identical.
 
 **Refusals** (extend `refusal_copy`, render.py — every surface reads the same words):
 
@@ -1452,7 +1462,7 @@ message answers it, withdraw it"). Track with the §9 text edits.
 ### 12.3 Evidence plan (at code time)
 
 Unit: fold orderings incl. the answered-vs-withdrawn race and unknown-kind tolerance; refusal copy
-per state; the verbatim-cells and secret-refusal rules. E2E (real runtime): queued ask → chat reply →
+per state; the verbatim-cells and secret `<not provided>` rules. E2E (real runtime): queued ask → chat reply →
 tool withdraw(answered_in_chat) → folded `answered` + response row + index settles; moot withdraw →
 settled word only, no row, counts drop; wire value passthrough. Frames: TUI settled chip + bar count
 before/after; phone card (relay lane). PR: one core PR (this §12 + code), `Release: patch` — a

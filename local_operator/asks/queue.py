@@ -1675,9 +1675,11 @@ class AskQueue:
         round 1 QA Q1 and MINOR 6) and every entry point must agree on them —
         ``respond``, ``revise`` and :meth:`withdraw`'s chat path: the row that
         lands is terminal, so a surface that forgot a key would lose that
-        question for good, a key that is not a question id is refused by name
-        rather than written where no reader can attribute it, and a SECRET cell
-        may only ever be a KEY NAME: the ``[<key>]`` shape is what makes this hop
+        question for good and a key that is not a question id is refused by name
+        rather than written where no reader can attribute it. For the secret-cell
+        rule (a SECRET cell may only ever be a KEY NAME — :meth:`withdraw` calls
+        this for its key checks and then re-pins every secret cell to
+        ``<not provided>``), the ``[<key>]`` shape is what makes this hop
         load-bearing, because a cold CLI or relay route reaches the queue
         directly and the value must not reach the log through it. Kept in ONE
         function for the same reason ``refusal_copy`` is one sentence per state:
@@ -1923,10 +1925,13 @@ class AskQueue:
           it does not cover (the §2.4 completeness contract is on the KEYS, so a
           forgotten key is refused rather than lost), and ``by`` names the
           evidence — ``{"surface": "chat", "message_id": ...}``. The standard
-          response row follows through ``reconcile``. A SECRET question is
-          REFUSED for this reason with its own sentence: there is no
-          masked-entry hop from chat text and there must not be one — the card
-          stays the only secret path.
+          response row follows through ``reconcile``. A SECRET question is NOT
+          refused for this reason: users answer or decline secret asks in chat
+          too, and blocking the settle leaves the card open forever. Instead
+          every secret cell is pinned to ``[_secret_not_provided()]`` and NO
+          secret hop runs — chat text never becomes a credential (``moot`` also
+          withdraws secret asks). ``by.surface`` stays ``"chat"`` (outside
+          ``GUARD_TRUSTED_SURFACES``), so the row is unproven, never consent.
 
         Admissible exactly where an answer is: an open or timed-out ask (a
         post-deadline answer folds to ``late`` as it would from any surface); a
@@ -1986,8 +1991,6 @@ class AskQueue:
             }
         if settled:
             return {"ok": False, "error": render.withdraw_refusal(record, reason)}
-        if any(question.get("secret") for question in (record.get("questions") or ())):
-            return {"ok": False, "error": render.WITHDRAW_SECRET_REFUSAL}
         cells, map_refusal = self._whole_ask_cells(record, answers or {})
         if map_refusal:
             return {"ok": False, "error": map_refusal}
@@ -1997,17 +2000,41 @@ class AskQueue:
         # the empty-list recipe this release teaches every session makes it
         # reachable. Refused rather than rerouted to ``moot`` — a moot writes a
         # ``withdrawn`` row, a different fact about who acted — and nothing is
-        # appended either way.
-        if not any(any(text.strip() for text in values) for values in cells.values()):
+        # appended either way. Read on the MODEL-SUPPLIED words BEFORE secret
+        # cells are pinned to ``<not provided>``: ``_guard_secret_cells`` inside
+        # ``_whole_ask_cells`` writes that non-blank sentinel into value-shaped
+        # secret cells, which would mask an all-empty map.
+        if not any(
+            str(text).strip() for values in (answers or {}).values() for text in (values or ())
+        ):
             return {"ok": False, "error": render.WITHDRAW_NO_ANSWER_WORDS}
+        # CHAT TEXT IS NEVER A CREDENTIAL: no ``apply_secret_answers`` or
+        # ``variables.store_credential`` hop runs on a withdrawal, so no chat
+        # string can land in ``asks.jsonl`` as a secret value. Pin EVERY secret
+        # cell AFTER ``_whole_ask_cells`` too: ``_guard_secret_cells`` keeps a
+        # token shaped like the question's key name (right for ``respond``'s
+        # stored-key cells), which on this keyless path would be read back as a
+        # missing credential and trigger a false ``secret_lost``. The user may
+        # have redirected or refused in chat — their words are already in the
+        # conversation for the model to act on, and the secret closes not-provided.
+        secret_ids = {
+            str(question.get("id"))
+            for question in (record.get("questions") or ())
+            if question.get("secret")
+        }
+        for qid in secret_ids:
+            cells[qid] = [_secret_not_provided()]
         # The questions the message did not answer close with the ask (design
         # §16/SA-D1), and the receipt says how many: the model is the only party
         # that can re-ask them. The ROW's own rule decides what "not answered"
         # means — ``_ask_report`` drops blank text — so a cell of ``[" "]``
         # counts as closed here too; counting only ``[]`` would tell the model
         # nothing was left behind while the row renders ``(not answered)``.
+        # Non-secret cells only: secret cells report their own count.
         closed_unanswered = sum(
-            1 for values in cells.values() if not any(text.strip() for text in values)
+            1
+            for qid, values in cells.items()
+            if qid not in secret_ids and not any(text.strip() for text in values)
         )
         by_map: dict[str, Any] = {"surface": "chat"}
         if message_id:
@@ -2030,7 +2057,12 @@ class AskQueue:
         self._settled(ask_id)
         return {
             "ok": True,
-            "text": render.withdraw_receipt(ask_id, reason, unanswered=closed_unanswered),
+            "text": render.withdraw_receipt(
+                ask_id,
+                reason,
+                unanswered=closed_unanswered,
+                secret_unprovided=len(secret_ids),
+            ),
             "details": {"ask_id": ask_id, "reason": reason},
         }
 
