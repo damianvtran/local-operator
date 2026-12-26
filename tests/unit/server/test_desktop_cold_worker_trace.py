@@ -9,10 +9,12 @@ import socket
 import threading
 import time
 from collections.abc import AsyncIterator, Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from uuid import uuid4
 
 import pytest
 import pytest_asyncio
@@ -31,6 +33,7 @@ from local_operator.secrets import client as secrets_client
 from local_operator.server.early_paint_hold import EarlyPaintHoldMiddleware
 from local_operator.server.routes import desktop_sessions
 from local_operator.server.utils.desktop_sessions import DesktopSessions
+from local_operator.server.utils.executors import ServerExecutors
 from local_operator.session import open_trace, transcript_index
 from local_operator.session.attached import AttachedSession
 from local_operator.session.frontend_state import (
@@ -368,6 +371,72 @@ async def test_cold_worker_trace_joins_real_sse_without_altering_the_frames(
     record_property("normalized_equal_wire_bytes", len(responses[True][0]))
     record_property("equal_history_bytes", len(responses[True][1]))
     record_property("cold_worker_phases", [row["phase"] for row in workers])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tracing", [False, True])
+async def test_cold_frame_and_create_do_not_queue_behind_default_workers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tracing: bool
+) -> None:
+    """The first paint must include validated history, not just speedy headers."""
+    root = tmp_path / "config"
+    root.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(root))
+    monkeypatch.setenv("LOCAL_OPERATOR_DESKTOP_TOKEN", _BEARER)
+    monkeypatch.setattr(open_trace, "_PATH", str(tmp_path / "trace") if tracing else None)
+    config = ConfigManager(root)
+    config.set_config_value("hosting", "test")
+    config.set_config_value("model_name", "mock")
+    directory = root / "sessions" / _SID
+    directory.mkdir(parents=True)
+    (directory / "desktop.json").write_text(json.dumps({"version": 1, "cwd": str(tmp_path)}))
+    await Transcript(directory).append_messages([Message.user(_TEXT)])
+    app = FastAPI()
+    app.state.config_manager = config
+    app.include_router(desktop_sessions.router)
+    app.add_middleware(EarlyPaintHoldMiddleware)
+    workers = app.state.executors = ServerExecutors()
+    loop = asyncio.get_running_loop()
+    release = threading.Event()
+    base = "/v1/desktop/sessions"
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://localhost",
+        headers={"Authorization": f"Bearer {_BEARER}"},
+    ) as client:
+
+        async def create() -> None:
+            body = {"cwd": str(tmp_path), "request_id": str(uuid4())}
+            draft = await client.post(f"{base}/draft", json=body)
+            assert draft.status_code == 200
+            body.update(request_id=str(uuid4()), draft_id=draft.json()["result"]["draft_id"])
+            for _ in range(2):
+                response = await client.post(base, json=body)
+                assert response.status_code == 200
+                assert response.json()["result"]["session_id"] == body["draft_id"]
+            conflict = await client.post(base, json={**body, "cwd": str(root)})
+            assert conflict.status_code == 409
+            # The send path also checks for an existing owner before admission.
+            pool = app.state.desktop_sessions
+            async with pool.session(body["draft_id"], join_warm=True) as bridge:
+                assert bridge.remote.is_cold
+
+        with ThreadPoolExecutor(max_workers=1) as blocked, monkeypatch.context() as m:
+            m.setattr(loop, "_default_executor", blocked)
+            barrier = blocked.submit(release.wait, 10)
+            try:
+                opened, _ = await asyncio.wait_for(
+                    asyncio.gather(_first_frame(app), create()), timeout=5
+                )
+                status, frames, wire = opened
+                assert status == 200 and frames[-1]["type"] == "snapshot"
+                assert _TEXT.encode() in wire and not barrier.done()
+            finally:
+                release.set()
+                await app.state.desktop_sessions.close()
+                app.state.desktop_receipts.close()
+                workers.shutdown()
 
 
 @pytest_asyncio.fixture

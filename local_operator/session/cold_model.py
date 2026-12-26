@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from local_operator.harness.types import ModelSpec
-from local_operator.session import open_trace
+from local_operator.session import open_io, open_trace
 from local_operator.session.frontend_state import (
     FrontendModelSpec,
     FrontendSessionState,
@@ -604,7 +604,7 @@ async def resolve_context_metadata(
             auth.close()
 
     if _trace is None:
-        resolved = await asyncio.to_thread(lambda: asyncio.run(_resolve()))
+        resolved = await open_io.offload(lambda: asyncio.run(_resolve()))
     else:
         resolved = await _trace.worker(
             open_trace.ColdWorkerPhase.ACCOUNT_CONTEXT, lambda: asyncio.run(_resolve())
@@ -680,5 +680,5 @@ async def synthesise_cold_state(
         )
 
     if _trace is None:
-        return await asyncio.to_thread(_build)
+        return await open_io.offload(_build)
     return await _trace.worker(open_trace.ColdWorkerPhase.MODEL_SYNTHESIS, _build)
