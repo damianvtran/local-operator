@@ -1,0 +1,7 @@
+{
+  "providers.openai.usage.credits_estimate_hint": "تقدير تقريبي من OpenAI لعدد الرسائل التي يمكن شراؤها بالاعتمادات الإضافية المتبقية. يمتد النطاق من تكلفة أقل إلى تكلفة أعلى لكل رسالة بحسب النموذج وحجم السياق. الرسائل المحلية هي رسائل Codex تفاعلية في الطرفية أو IDE، بينما تشغّل المهام السحابية Codex في السحابة. العدد الفعلي للرسائل قد يختلف.",
+  "providers.openai.usage.est_cloud_one": "المهام السحابية: حوالي {count, number}",
+  "providers.openai.usage.est_cloud_range": "المهام السحابية: حوالي {low, number} إلى {high, number}",
+  "providers.openai.usage.est_local_one": "الرسائل المحلية: حوالي {count, number}",
+  "providers.openai.usage.est_local_range": "الرسائل المحلية: حوالي {low, number} إلى {high, number}"
+}

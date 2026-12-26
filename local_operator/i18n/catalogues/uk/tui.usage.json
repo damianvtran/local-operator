@@ -41,6 +41,8 @@
   "tui.usage.resets.changed": "Кредити скидання для {identity} змінилися — нічого не витрачено",
   "tui.usage.daily_run_rate": "Витрати на день",
   "tui.usage.monthly_run_rate": "Витрати на місяць",
+  "tui.usage.run_rate_per_day_amount": "{amount}/день",
+  "tui.usage.run_rate_per_month_amount": "{amount}/місяць",
   "tui.usage.run_rate_scope_account": "Оцінено на основі недавніх витрат облікового запису.",
   "tui.usage.run_rate_scope_key": "Оцінено на основі недавніх витрат цього ключа API.",
   "tui.usage.run_rate_scope_own": "Оцінено на основі вашого недавнього використання, а не загальних витрат організації."

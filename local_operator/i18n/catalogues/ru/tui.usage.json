@@ -41,6 +41,8 @@
   "tui.usage.resets.changed": "Число сбросов для {identity} изменилось — ничего не списано",
   "tui.usage.daily_run_rate": "Расход в день",
   "tui.usage.monthly_run_rate": "Расход в месяц",
+  "tui.usage.run_rate_per_day_amount": "{amount}/день",
+  "tui.usage.run_rate_per_month_amount": "{amount}/месяц",
   "tui.usage.run_rate_scope_account": "Оценено по недавним расходам аккаунта.",
   "tui.usage.run_rate_scope_key": "Оценено по недавним расходам этого ключа API.",
   "tui.usage.run_rate_scope_own": "Оценено по вашему недавнему использованию, а не по общему расходу организации."

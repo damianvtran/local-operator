@@ -41,6 +41,8 @@
   "tui.usage.resets.changed": "Los créditos de reinicio de {identity} cambiaron — no se gastó nada",
   "tui.usage.daily_run_rate": "Gasto por día",
   "tui.usage.monthly_run_rate": "Gasto por mes",
+  "tui.usage.run_rate_per_day_amount": "{amount}/día",
+  "tui.usage.run_rate_per_month_amount": "{amount}/mes",
   "tui.usage.run_rate_scope_account": "Estimado a partir del gasto reciente de la cuenta.",
   "tui.usage.run_rate_scope_key": "Estimado a partir del gasto reciente de esta clave de API.",
   "tui.usage.run_rate_scope_own": "Estimado a partir de tu uso reciente, no del gasto total de la organización."

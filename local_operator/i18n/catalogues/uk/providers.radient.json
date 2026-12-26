@@ -1,6 +1,6 @@
 {
   "providers.radient.usage.credit_balance": "Баланс кредитів (USD)",
   "providers.radient.usage.key_spend": "Витрати ключа",
-  "providers.radient.usage.spend_periods": "{daily} за 24 год · {weekly} за 7 днів",
+  "providers.radient.usage.spend_periods": "{daily} за 24 год · {weekly} за 7 днів · {monthly} за 30 днів",
   "providers.radient.usage.user_spend": "Власні витрати"
 }

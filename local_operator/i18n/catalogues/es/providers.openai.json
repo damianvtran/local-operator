@@ -1,0 +1,7 @@
+{
+  "providers.openai.usage.credits_estimate_hint": "Estimación aproximada de OpenAI del número de mensajes que puedes comprar con tus créditos extra restantes. El rango abarca de un coste por mensaje menor a mayor según el modelo y el tamaño del contexto. Los mensajes locales son mensajes de Codex interactivos en tu terminal o IDE; las tareas en la nube ejecutan Codex en la nube. El número real varía.",
+  "providers.openai.usage.est_cloud_one": "~{count, number} tareas en la nube",
+  "providers.openai.usage.est_cloud_range": "~{low, number}–{high, number} tareas en la nube",
+  "providers.openai.usage.est_local_one": "~{count, number} mensajes locales",
+  "providers.openai.usage.est_local_range": "~{low, number}–{high, number} mensajes locales"
+}

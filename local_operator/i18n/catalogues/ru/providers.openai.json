@@ -1,0 +1,7 @@
+{
+  "providers.openai.usage.credits_estimate_hint": "Грубая оценка OpenAI того, сколько сообщений можно оплатить оставшимися дополнительными кредитами. Диапазон охватывает стоимость одного сообщения от меньшей к большей в зависимости от модели и размера контекста. Локальные сообщения — это интерактивные сообщения Codex в терминале или IDE, а облачные задачи запускают Codex в облаке. Фактическое количество сообщений может отличаться.",
+  "providers.openai.usage.est_cloud_one": "Облачные задачи: ~{count, number}",
+  "providers.openai.usage.est_cloud_range": "Облачные задачи: ~{low, number}–{high, number}",
+  "providers.openai.usage.est_local_one": "Локальные сообщения: ~{count, number}",
+  "providers.openai.usage.est_local_range": "Локальные сообщения: ~{low, number}–{high, number}"
+}

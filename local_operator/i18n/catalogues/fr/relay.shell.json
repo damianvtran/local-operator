@@ -78,7 +78,8 @@
   "relay.shell.usage.row_a11y_bare_reset": "{label} : {value}, {reset}",
   "relay.shell.usage.daily_run_rate": "Dépense / jour",
   "relay.shell.usage.monthly_run_rate": "Dépense / mois",
-  "relay.shell.usage.run_rate_amount": "{value, number} {unit}",
+  "relay.shell.usage.run_rate_per_day_amount": "{amount}/jour",
+  "relay.shell.usage.run_rate_per_month_amount": "{amount}/mois",
   "relay.shell.usage.run_rate_scope_account": "Estimation à partir des dépenses récentes du compte.",
   "relay.shell.usage.run_rate_scope_key": "Estimation à partir des dépenses récentes de cette clé API."
 }

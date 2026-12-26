@@ -78,7 +78,8 @@
   "relay.shell.usage.row_a11y_bare_reset": "{label}: {value}, {reset}",
   "relay.shell.usage.daily_run_rate": "Витрати на день",
   "relay.shell.usage.monthly_run_rate": "Витрати на місяць",
-  "relay.shell.usage.run_rate_amount": "{value, number} {unit}",
+  "relay.shell.usage.run_rate_per_day_amount": "{amount}/день",
+  "relay.shell.usage.run_rate_per_month_amount": "{amount}/місяць",
   "relay.shell.usage.run_rate_scope_account": "Оцінено на основі недавніх витрат облікового запису.",
   "relay.shell.usage.run_rate_scope_key": "Оцінено на основі недавніх витрат цього ключа API."
 }

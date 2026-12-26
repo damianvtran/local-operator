@@ -1,6 +1,6 @@
 {
   "providers.radient.usage.credit_balance": "क्रेडिट बैलेंस (USD)",
   "providers.radient.usage.key_spend": "कुंजी का खर्च",
-  "providers.radient.usage.spend_periods": "{daily} पिछले 24 घंटे · {weekly} पिछले 7 दिन",
+  "providers.radient.usage.spend_periods": "{daily} पिछले 24 घंटे · {weekly} पिछले 7 दिन · {monthly} पिछले 30 दिन",
   "providers.radient.usage.user_spend": "आपका खर्च"
 }

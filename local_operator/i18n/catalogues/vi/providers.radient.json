@@ -1,6 +1,6 @@
 {
   "providers.radient.usage.credit_balance": "Số dư tín dụng (USD)",
   "providers.radient.usage.key_spend": "Chi tiêu của khóa",
-  "providers.radient.usage.spend_periods": "{daily} 24 giờ qua · {weekly} 7 ngày qua",
+  "providers.radient.usage.spend_periods": "{daily} 24 giờ qua · {weekly} 7 ngày qua · {monthly} 30 ngày qua",
   "providers.radient.usage.user_spend": "Chi tiêu của bạn"
 }

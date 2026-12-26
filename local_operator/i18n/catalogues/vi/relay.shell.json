@@ -78,7 +78,8 @@
   "relay.shell.usage.row_a11y_bare_reset": "{label}: {value}, {reset}",
   "relay.shell.usage.daily_run_rate": "Chi tiêu / ngày",
   "relay.shell.usage.monthly_run_rate": "Chi tiêu / tháng",
-  "relay.shell.usage.run_rate_amount": "{value, number} {unit}",
+  "relay.shell.usage.run_rate_per_day_amount": "{amount}/ngày",
+  "relay.shell.usage.run_rate_per_month_amount": "{amount}/tháng",
   "relay.shell.usage.run_rate_scope_account": "Ước tính từ chi tiêu tài khoản gần đây.",
   "relay.shell.usage.run_rate_scope_key": "Ước tính từ chi tiêu gần đây của khóa API này."
 }

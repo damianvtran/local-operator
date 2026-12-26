@@ -1,6 +1,6 @@
 {
   "providers.radient.usage.credit_balance": "رصيد الاعتمادات (USD)",
   "providers.radient.usage.key_spend": "إنفاق المفتاح",
-  "providers.radient.usage.spend_periods": "{daily} آخر 24 ساعة · {weekly} آخر 7 أيام",
+  "providers.radient.usage.spend_periods": "{daily} آخر 24 ساعة · {weekly} آخر 7 أيام · {monthly} آخر 30 يومًا",
   "providers.radient.usage.user_spend": "إنفاقك"
 }

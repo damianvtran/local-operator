@@ -1,0 +1,7 @@
+{
+  "providers.openai.usage.credits_estimate_hint": "这是OpenAI对剩余额外点数可购买消息数量的粗略估算。区间涵盖每条消息从低到高的费用，具体取决于模型和上下文大小。本地消息是终端或IDE中的交互式Codex消息；云端任务在云端运行Codex。实际消息数量会有所不同。",
+  "providers.openai.usage.est_cloud_one": "~{count, number}项云端任务",
+  "providers.openai.usage.est_cloud_range": "~{low, number}–{high, number}项云端任务",
+  "providers.openai.usage.est_local_one": "~{count, number}条本地消息",
+  "providers.openai.usage.est_local_range": "~{low, number}–{high, number}条本地消息"
+}

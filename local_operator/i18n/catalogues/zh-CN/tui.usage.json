@@ -41,6 +41,8 @@
   "tui.usage.resets.changed": "{identity}的重置次数已变化 — 未消耗任何次数",
   "tui.usage.daily_run_rate": "每日支出",
   "tui.usage.monthly_run_rate": "每月支出",
+  "tui.usage.run_rate_per_day_amount": "{amount}/天",
+  "tui.usage.run_rate_per_month_amount": "{amount}/月",
   "tui.usage.run_rate_scope_account": "根据近期账户支出估算。",
   "tui.usage.run_rate_scope_key": "根据此API密钥的近期支出估算。",
   "tui.usage.run_rate_scope_own": "根据你自身近期用量估算，而非组织总支出。"

@@ -78,7 +78,8 @@
   "relay.shell.usage.row_a11y_bare_reset": "{label}：{value}，{reset}",
   "relay.shell.usage.daily_run_rate": "每日支出",
   "relay.shell.usage.monthly_run_rate": "每月支出",
-  "relay.shell.usage.run_rate_amount": "{value, number} {unit}",
+  "relay.shell.usage.run_rate_per_day_amount": "{amount}/天",
+  "relay.shell.usage.run_rate_per_month_amount": "{amount}/月",
   "relay.shell.usage.run_rate_scope_account": "根据近期账户支出估算。",
   "relay.shell.usage.run_rate_scope_key": "根据此API密钥的近期支出估算。"
 }
