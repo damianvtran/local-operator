@@ -25,7 +25,8 @@
 import { contentDir } from "../lib/content-direction";
 import { flushSync } from "react-dom";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { HttpError, setSessionPin, setSessionTemporary, startSession } from "../api";
+import { HttpError, setSessionPin, setSessionTemporary } from "../api";
+import { useSessionStart } from "../lib/session-start";
 import { AskDock } from "../components/ask-dock";
 import { ReplyDock, ReplyHost } from "../components/inline-replies";
 import { AskChipHostProvider } from "../components/ask-id";
@@ -48,7 +49,7 @@ import { Sheet } from "../components/ui/sheet";
 import { Chip } from "../components/ui/chip";
 import { cn } from "../lib/cn";
 import { COLUMN_HEIGHT_VAR, COLUMN_TOP_VAR, SHORT_COLUMN_PX } from "../lib/column";
-import { navigate } from "../router";
+import { navigate, useRouteGuard } from "../router";
 import { consumePendingFocus, markPendingFocus } from "../lib/pending-focus";
 import { clampRefusalReason, refusalReason } from "../lib/refusal";
 import {
@@ -1103,6 +1104,8 @@ export function SessionScreen({
     loss this screen can prevent. */
 export function TemporaryTombstone({ sessionId }: { sessionId: string }) {
 	const enabled = temporaryChatsEnabled(useCapabilities());
+	const stillHere = useRouteGuard();
+	const startTemporary = useSessionStart(true);
 	const [draft] = useState(() => getDraft(sessionId));
 	const [starting, setStarting] = useState(false);
 	const [error, setError] = useState("");
@@ -1111,7 +1114,8 @@ export function TemporaryTombstone({ sessionId }: { sessionId: string }) {
 		setStarting(true);
 		setError("");
 		try {
-			const res = await startSession({ temporary: true });
+			const res = await startTemporary();
+			if (!stillHere()) return;
 			if (draft) setDraft(res.session_id, draft);
 			setDraft(sessionId, "");
 			markPendingFocus(res.session_id);

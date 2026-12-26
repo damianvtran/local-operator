@@ -1,4 +1,5 @@
 import { sendCommand } from "./api";
+import { retryableDelivery } from "./handoff";
 import { heldContinuation, holdContinuation, releaseContinuation } from "./continuation-memory";
 import type { DeliveryMode, InputMode, PromptImage, SkillExpansionReceipt } from "./types";
 
@@ -22,6 +23,8 @@ import type { DeliveryMode, InputMode, PromptImage, SkillExpansionReceipt } from
  *     daemon writes and drains the owner frame before awaiting its ack
  *     (daemon.py `request`), so a 504 ack-timeout / 502 transport error can
  *     occur after the command was durably admitted.
+ *   - temporary overload (429 or a retryable 503), so backoff and any manual
+ *     recovery still address the same UUID, including after a lost ack.
  *   - page reload and SSE reconnect (persistence + TTL revalidation on read).
  *   - a `waking: true` acknowledgement of a cold prompt (capability
  *     `prompt_wake`, which this module opts into with `accept_waking: true`).
@@ -63,7 +66,7 @@ import type { DeliveryMode, InputMode, PromptImage, SkillExpansionReceipt } from
  * refusing the send, and it applies only while the browser refuses the write.
  *
  * The keep/clear split for a caught HTTP error is centralised in
- * `isAmbiguousDeliveryStatus` so transport, correlation, and tests share one
+ * `retryableDelivery` so transport, correlation, and tests share one
  * definition instead of re-deriving it.
  */
 
@@ -139,13 +142,12 @@ function commandStorageKey(sessionId: string): string {
 	return `${COMMAND_PREFIX}${sessionId}`;
 }
 
-/** HTTP statuses that leave delivery AMBIGUOUS rather than proving pre-admission
- * rejection. 408 (request timeout), 502 (bad gateway), 504 (gateway/ack
- * timeout) can all occur AFTER the daemon has admitted the UUID, so the
- * envelope must survive them for a same-UUID retry. Any other 4xx/5xx is a
- * definitive server verdict on an un-run command and retires the envelope. */
-function isAmbiguousDeliveryStatus(status: number): boolean {
-	return status === 408 || status === 502 || status === 504;
+/** A remount can join an outstanding receipt instead of reporting a failure
+ * or starting another retry loop. Never join by session alone: a discarded
+ * command can finish after its replacement. */
+const active = new Map<string, Promise<ContinuationReceipt>>();
+export function activeContinuation(commandId: string) {
+	return active.get(commandId);
 }
 
 function validEnvelope(value: Partial<ContinuationEnvelope>): value is ContinuationEnvelope {
@@ -409,6 +411,19 @@ export async function submitContinuation(
 	   the whole window this receipt is awaited in, which is the window the user
 	   spends wondering whether their message went. */
 	onEnvelope?.(envelope);
+	const prior = active.get(envelope.command_id);
+	if (prior) return prior;
+	const pending = deliver(sessionId, envelope);
+	active.set(envelope.command_id, pending);
+	try {
+		return await pending;
+	} finally {
+		active.delete(envelope.command_id);
+	}
+}
+
+async function deliver(sessionId: string, envelope: ContinuationEnvelope): Promise<ContinuationReceipt> {
+	const stillPending = () => getPendingContinuation(sessionId)?.command_id === envelope.command_id;
 	try {
 		/* `accept_waking` is a TRANSPORT flag, not part of the envelope's identity:
 		   the relay pops it before the frame is validated or forwarded, so the
@@ -420,13 +435,14 @@ export async function submitContinuation(
 		const reply = await sendCommand(
 			sessionId,
 			envelope.op === "prompt" ? { ...envelope, accept_waking: true } : envelope,
+			stillPending,
 		);
 		if (reply.waking === true) {
 			/* Not an acknowledgement of THIS UUID yet: keep the envelope until the
 			   stream settles it (`settleWakingContinuation`). */
 			return { ...reply, envelope, waking: true };
 		}
-		clearPendingContinuation(sessionId);
+		if (stillPending()) clearPendingContinuation(sessionId);
 		return { ...reply, envelope };
 	} catch (error) {
 		/* Keep the UUID/body pair retryable whenever the outcome is ambiguous —
@@ -441,7 +457,7 @@ export async function submitContinuation(
 			error !== null &&
 			"status" in error &&
 			typeof error.status === "number" &&
-			!isAmbiguousDeliveryStatus(error.status)
+			!retryableDelivery(error) && stillPending()
 		) {
 			clearPendingContinuation(sessionId);
 		}

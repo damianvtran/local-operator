@@ -26,9 +26,10 @@ import {
 	libraryBytesUrl,
 	libraryWaveformUrl,
 	linkLibraryChat,
-	sendCommand,
-	startSession,
 } from "../api";
+import { useSessionStart } from "../lib/session-start";
+import { hasPendingContinuation, submitContinuation } from "../continuation-command";
+import { capturePrivateScope } from "../private-storage";
 import { MetadataSheet } from "../components/library/metadata-sheet";
 import { SoundPlayer, useWaveformPeaks } from "../components/sound-player";
 import { Button } from "../components/ui/button";
@@ -37,8 +38,8 @@ import { columnCap } from "../lib/column";
 import { cn } from "../lib/cn";
 import { assetPrompt, formatBytes, kindLabel, originLabel } from "../lib/library";
 import { formatRelative } from "../lib/format";
-import { navigate, navigateUp } from "../router";
-import { setDraft, useLocaleSnapshot } from "../store";
+import { navigate, navigateUp, useRouteGuard } from "../router";
+import { getDraft, setDraft, useDraft, useLocaleSnapshot } from "../store";
 import type { LibraryAsset } from "../types";
 
 const TEXT_PREVIEW_LIMIT = 32_000;
@@ -188,11 +189,6 @@ function Preview({ asset }: { asset: LibraryAsset }) {
 	);
 }
 
-function commandId(): string {
-	if (typeof globalThis.crypto?.randomUUID === "function") return globalThis.crypto.randomUUID();
-	return `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-}
-
 export function LibraryAssetScreen({ assetId }: { assetId: string }) {
 	/* Repaint on a live language write (QA Q-1): `t()` alone never re-renders. */
 	useLocaleSnapshot();
@@ -200,10 +196,13 @@ export function LibraryAssetScreen({ assetId }: { assetId: string }) {
 	const [loading, setLoading] = useState(true);
 	const [error, setError] = useState("");
 	const [editOpen, setEditOpen] = useState(false);
-	const [draft, setDraftText] = useState("");
+	const draftKey = `library:${assetId}`;
+	const [draft, setDraftText] = useDraft(draftKey);
 	const [sending, setSending] = useState(false);
 	const [notice, setNotice] = useState("");
 	const composerRef = useRef<HTMLTextAreaElement>(null);
+	const startSession = useSessionStart();
+	const stillHere = useRouteGuard();
 
 	const load = async (id: string) => {
 		setLoading(true);
@@ -226,28 +225,37 @@ export function LibraryAssetScreen({ assetId }: { assetId: string }) {
 		if (!asset || !question || sending) return;
 		setSending(true);
 		setNotice("");
+		const sameScope = capturePrivateScope();
+		const text = assetPrompt(asset, question);
 		let sessionId = asset.chat?.session_id ?? "";
 		try {
 			if (!sessionId) {
 				sessionId = (await startSession()).session_id;
 			}
-			await sendCommand(sessionId, {
-				op: "prompt",
-				command_id: commandId(),
-				text: assetPrompt(asset, question),
-			});
+			if (!sameScope()) return;
+			// Library is always a fresh question, never consent to retry a
+			// different instruction the chat composer retained.
+			if (hasPendingContinuation(sessionId)) {
+				if (!getDraft(sessionId)) setDraft(sessionId, text);
+				if (stillHere()) navigate(`/s/${encodeURIComponent(sessionId)}`);
+				return;
+			}
+			await submitContinuation(sessionId, "prompt", text);
+			if (!sameScope()) return;
 			if (!asset.chat) {
 				/* The link is recorded only after a REAL session exists; a failure
 				   here must not lose the conversation the reader is heading to. */
-				await linkLibraryChat(asset.id, sessionId).catch(() => undefined);
+				void linkLibraryChat(asset.id, sessionId).catch(() => undefined);
 			}
-			navigate(`/s/${encodeURIComponent(sessionId)}`);
+			if (getDraft(draftKey) === draft) setDraftText("");
+			if (stillHere()) navigate(`/s/${encodeURIComponent(sessionId)}`);
 		} catch (e) {
+			if (!sameScope()) return;
 			if (sessionId) {
 				/* The composer's own convention: a send that cannot be proven leaves
 				   the words in that session's draft rather than dropping them. */
-				setDraft(sessionId, assetPrompt(asset, question));
-				navigate(`/s/${encodeURIComponent(sessionId)}`);
+				if (!getDraft(sessionId)) setDraft(sessionId, text);
+				if (stillHere()) navigate(`/s/${encodeURIComponent(sessionId)}`);
 			} else {
 				setNotice(String((e as Error).message ?? e));
 				setSending(false);

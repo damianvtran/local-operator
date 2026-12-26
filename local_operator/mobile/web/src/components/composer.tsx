@@ -42,7 +42,9 @@ import {
 	trackSettingsPick,
 	useSessionSettings,
 } from "../lib/settings-defer";
+import { capturePrivateScope } from "../private-storage";
 import {
+	activeContinuation,
 	clearPendingContinuation,
 	getPendingContinuation,
 	settleWakingContinuation,
@@ -92,7 +94,7 @@ import {
 	skillSpanReplacement,
 	skillToken,
 } from "../lib/skill-token";
-import { messageRuntime, useCapabilities, useDraft } from "../store";
+import { getDraft, messageRuntime, setDraft, useCapabilities, useDraft } from "../store";
 import {
 	browserCanRecord,
 	micSlot,
@@ -1159,6 +1161,7 @@ export function Composer({
 	const [usageOpen, setUsageOpen] = useState(false);
 	const slashOpen = !reply && slashTokenOnly(text) && !slashDismissed;
 	const [sending, setSending] = useState(false);
+	const [rejoined, setRejoined] = useState(0);
 	const [retryEnvelope, setRetryEnvelope] = useState(() => getPendingContinuation(pid));
 	/* The cold prompt answered `waking` and not yet settled by the stream. A ref,
 	   not state: nothing renders from it; the settle effect reads it. */
@@ -1648,6 +1651,22 @@ export function Composer({
 		   is bounded by count inside the continuation module, and logout/401 is
 		   what clears every route's private state — not navigation. */
 		const pending = getPendingContinuation(pid);
+		const flight = pending && activeContinuation(pending.command_id);
+		if (flight) {
+			// A route switch is neither failure nor permission to replay. On
+			// settlement, re-read this route's own envelope and wake marker.
+			let watching = true;
+			setRetryEnvelope(null);
+			setError("");
+			setSending(true);
+			const settled = () => {
+				if (!watching) return;
+				setSending(false);
+				setRejoined(n => n + 1);
+			};
+			void flight.then(settled, settled);
+			return () => { watching = false; };
+		}
 		setRetryEnvelope(pending);
 		/* A wake this device already reported as failed (or unconfirmed) keeps
 		   that copy across a remount (QA round 2, row 4 on PR #4584): the generic
@@ -1672,7 +1691,7 @@ export function Composer({
 				? { commandId: pending.command_id, text: pending.text, occurrence }
 				: null,
 		);
-	}, [pid]);
+	}, [pid, rejoined]);
 
 	/* The wake confirmation's history walk, cancelled on UNMOUNT only (review
 	   round 3, R3-m2 on PR #4584) — not from the settle effect's per-frame
@@ -1996,7 +2015,7 @@ export function Composer({
 		armWakeDeadline(tracked);
 	}, [
 		pid, projection.transcript, projection.transcript_head_pinned, projection.transcript_has_older,
-		projection.pid, projection.ended, projection.wake_failed, wakeDeadlineTick, armWakeDeadline, clearWakeDeadline,
+		projection.pid, projection.ended, projection.wake_failed, wakeDeadlineTick, rejoined, armWakeDeadline, clearWakeDeadline,
 	]);
 
 	/* AN ENVELOPE THE TRANSCRIPT ALREADY CARRIES IS SETTLED, WHOEVER RETAINED IT.
@@ -3328,6 +3347,7 @@ export function Composer({
 		}
 		const trimmed = raw.trim();
 		if ((!trimmed && (inline || images.length === 0) && !retryPending) || sending || disabled) return;
+		const sameScope = capturePrivateScope();
 		setSending(true);
 		setError("");
 		setNotice("");
@@ -3457,6 +3477,7 @@ export function Composer({
 					   and an older relay never sees a flag it would drop. */
 					!inline && skillCapability && trimmed.includes("$"),
 				);
+				if (!sameScope()) return;
 				setRetryEnvelope(null);
 				if (receipt.waking) {
 					/* A COLD PROMPT THE RELAY IS STILL WAKING A RUNTIME FOR: not admitted
@@ -3516,6 +3537,8 @@ export function Composer({
 				   what lets the row stop saying it is still going out. A no-op when the
 				   projection already answered the echo, or when none was painted. */
 				markPendingEchoAccepted(pid, receipt.envelope.command_id);
+				// The old hook still writes through to localStorage after unmount.
+				if (!mounted.current || errorRoute.current !== pid) return;
 				if (acceptReply(receipt.envelope.command_id)) return;
 				const currentPayloadImages = imagesRef.current.length
 					? imagesRef.current.map(({ data_b64, mime_type }) => ({ data_b64, mime_type }))
@@ -3569,6 +3592,7 @@ export function Composer({
 			}
 			clearDraft();
 		} catch (failure) {
+			if (!sameScope()) return;
 			if (isSlash) {
 				/* The runtime's refusal (a bad argument, `/approvals auto` without a
 				   signature) is the answer — the daemon sends it as a 422 whose message is its
@@ -3597,6 +3621,10 @@ export function Composer({
 			   a refusal. The text goes back with it, because the submit moved it out
 			   of the composer and this is the only copy the user has left. */
 			if (submitted.echo) withdrawPendingEcho(pid, submitted.echo.commandId);
+			if (!mounted.current || errorRoute.current !== pid) {
+				if (!inline && submitted.echo && !getDraft(pid)) setDraft(pid, submitted.echo.text);
+				return;
+			}
 			/* Only into an empty composer, on the same reading the acknowledgement
 			   uses: text the user has typed since is theirs, and the retained envelope
 			   behind the retry button still carries the body this submit sent. */

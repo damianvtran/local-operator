@@ -46,7 +46,6 @@ import {
 	markAllSeen,
 	setSessionPin,
 	setSessionTemporary,
-	startSession,
 } from "../api";
 import { ProjectsSheet } from "../components/projects-sheet";
 import { SessionTagLine } from "../components/session-tag-line";
@@ -63,7 +62,8 @@ import { Sheet } from "../components/ui/sheet";
 import { Spinner } from "../components/spinner";
 import { markPendingFocus } from "../lib/pending-focus";
 import { badgeText, inboxServed } from "../lib/notifications";
-import { navigate } from "../router";
+import { navigate, useRouteGuard } from "../router";
+import { useSessionStart } from "../lib/session-start";
 import {
 	applySessionPin,
 	clearSessionPinMark,
@@ -948,12 +948,15 @@ export function SessionListScreen() {
 	   about to unmount anyway. Only a failure re-enables the control. */
 	const [starting, setStarting] = useState(false);
 	const [startError, setStartError] = useState("");
+	const stillHere = useRouteGuard();
+	const startSession = useSessionStart();
 	const startNewSession = async () => {
 		if (starting) return;
 		setStarting(true);
 		setStartError("");
 		try {
 			const res = await startSession();
+			if (!stillHere()) return;
 			/* The focus intent travels OUT OF BAND (see lib/pending-focus): the
 			   composer that must take focus mounts one route later, once the
 			   session's projection arrives, and no prop can reach across that. */
