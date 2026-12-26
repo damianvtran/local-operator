@@ -7424,6 +7424,11 @@ class MobileDaemon:
         if current == getattr(self, "_notifications_fingerprint", None):
             return
         self._notifications_fingerprint = current
+        # ``agent_unread_at_ms`` and ``notifications.unread_count`` are NOT part
+        # of ``_summaries_cache``: ``_list_frame`` copies each summary dict per
+        # frame and ``_notifications_block`` enriches those copies from fresh
+        # store reads. Ringing the bell is therefore enough for cross-process
+        # ``notifications.db`` writes to reach the next SSE list frame clean.
         self.table.notify_list_changed()
 
     async def _refresh_pins_if_changed(self) -> None:
@@ -13328,6 +13333,13 @@ def build_app(daemon: MobileDaemon):
             if refusal is not None:
                 return refusal
             raise
+        if answer.get("changed"):
+            # An explicit notification write moves ``agent_unread_at_ms`` and
+            # ``unread_count`` on the list payload. Wake SSE subscribers and
+            # drop cached merged summaries now rather than leaving open phones
+            # stale until the next scan's fingerprint pass notices the file.
+            daemon.table.invalidate_merged_summaries()
+            daemon.table.notify_list_changed()
         return JSONResponse(answer)
 
     async def api_notifications_seen(request: Request) -> Response:
@@ -13403,6 +13415,11 @@ def build_app(daemon: MobileDaemon):
             if refusal is not None:
                 return refusal
             raise
+        if answer.get("changed"):
+            # Same list-stream wake as PATCH above: other subscribers' frames
+            # carry the per-session unread clock and badge derived from it.
+            daemon.table.invalidate_merged_summaries()
+            daemon.table.notify_list_changed()
         # The receipt's own answer carries the badge too, so the client need not
         # poll for it after a read.
         return JSONResponse(answer)
