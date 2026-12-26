@@ -12,5 +12,10 @@
   "operator.pairing.refusal.withdraw_forbidden": "Эта подпись не от телефона, который запросил сопряжение. Ничего не отозвано.",
   "operator.pairing.refusal.in_progress": "Компьютер уже подтверждает это сопряжение, поэтому отменить его с телефона сейчас нельзя. Отклоните его на компьютере.",
   "operator.pairing.refusal.bad_device_id": "Этот компьютер не выдаёт такие идентификаторы устройств.",
-  "operator.pairing.revoke.unfinished": "Этот телефон больше не может одобрять здесь и получать уведомления, но удаление из списка устройств оператора не завершилось. Выполните ту же команду ещё раз, чтобы завершить удаление."
+  "operator.pairing.revoke.unfinished": "Этот телефон больше не может одобрять здесь и получать уведомления, но удаление из списка устройств оператора не завершилось. Выполните ту же команду ещё раз, чтобы завершить удаление.",
+  "operator.pairing.prompt.window_touch_id_reason": "Одобрить действия в Local Operator на этом Mac",
+  "operator.pairing.prompt.uac_prelude_title": "Local Operator — одобрение администратора",
+  "operator.pairing.prompt.uac_prelude_body": "Local Operator собирается использовать согласие администратора в Windows, чтобы обновить свои настройки безопасности. В следующем запросе Windows проверьте Program: Windows PowerShell (Программа: Windows PowerShell) и Verified publisher: Microsoft Windows (Проверенный издатель: Microsoft Windows) — это встроенный запрос согласия Windows, который использует Local Operator.",
+  "operator.pairing.prompt.polkit_policy_description": "Управлять настройками безопасности Local Operator на этом компьютере",
+  "operator.pairing.prompt.polkit_policy_message": "Local Operator требуется разрешение администратора, чтобы установить или обновить свой якорь оператора, принадлежащий пользователю root. Это доказывает, что за этим компьютером находится человек."
 }

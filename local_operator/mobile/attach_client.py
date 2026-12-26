@@ -2254,7 +2254,13 @@ class AttachClient:
             # ``_operator_signature`` itself; the real method never returns None
             # on a failure.
             return frame
-        return {**frame, "operator_sig": signature.sig, "operator_key_id": signature.key_id}
+        out = {**frame, "operator_sig": signature.sig, "operator_key_id": signature.key_id}
+        # Additive: present ONLY when sign_challenge used a window key; an old
+        # runtime never receives it because its ack carried no window_s.
+        window_cert = getattr(signature, "window_cert", "")
+        if window_cert and not frame.get("operator_cert"):
+            out["operator_window_cert"] = window_cert
+        return out
 
     async def _operator_signature(self, action: str, request_id: str) -> Any | None:
         """One signature for one action; raise a typed refusal when none can be had.
@@ -2352,6 +2358,14 @@ class AttachClient:
             self._on_operator_prompt(copy)
         else:
             logger.info("attach: %s", copy)
+        # An OLD runtime's ack omits `presence_window_s` -> window_s=0 here, so
+        # sign_challenge uses the main key per signature and sends NO window cert.
+        raw_window_s = reply.get("presence_window_s")
+        window_s = (
+            raw_window_s
+            if isinstance(raw_window_s, int) and not isinstance(raw_window_s, bool)
+            else 0
+        )
         try:
             return await asyncio.to_thread(
                 sign_challenge,
@@ -2360,6 +2374,7 @@ class AttachClient:
                 config_root=config_dir(),
                 session_id=getattr(self, "_session_id", "") or "",
                 request_id=request_id,
+                window_s=window_s,
             )
         except Exception as exc:  # noqa: BLE001 — classified into a typed refusal below
             # CancelledError/BaseException still propagate. Never send unsigned

@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "operator.pairing",
-  "history_sha256": "14aa32c4f215a417db16b41fddaf6aa3ef4e018969f7016d0cf1ec98caf9bcd3",
+  "history_sha256": "73b2cc9f10891d5f68e8260bf2fd25c43ad7852fbecd876597f9aecf682706ae",
   "entries": [
     {
       "locale": "zh-CN",
@@ -24,6 +24,58 @@
       },
       "status": "passed",
       "note": "Independent audit of all 14 operator.pairing keys at English source sha256 bd9cfbb8… (unchanged). Checked: key parity, prompt.* contain no double quotes (AppleScript literal), gesture.* say it is the computer's/Mac's/Windows' own confirmation and NOT the Radient password, refusal copy keeps 'nothing was approved/withdrawn', no `lop ` command in any value. Findings (0 blocker/major): minor refusal.confirm_needs_code '通过比对代码来确认' -> '通过比对配对码来确认' (same 配对码 glossary drift as relay.pairing). Auditor edited no catalogue."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "operator.pairing",
+      "source_sha256": "ef533e3329aa8fb983dc71962ee93af439c918ef50a40bfd82e0f00441c153a2",
+      "context_sha256": "b93269be07cce65895685beebe48a64cce40fc05e1b32790ad81dfdcc6eaa97a",
+      "target_sha256": "37ed64e390288d4de60f8e26a2649cdbfd2bcfcb17e5d06d296f9ac41c97874b",
+      "translator": {
+        "agent": "i18n-translator subagent (lopdev, commit 549bdeac7e32; direct LLM translation, no MT service; independent of this auditor)",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-26"
+      },
+      "auditor": {
+        "agent": "i18n-auditor subagent (lopdev, independent audit, no MT service; session d7b1ad80c7a4; independent from translator)",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-26",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "independent_from_translator": true
+      },
+      "status": "passed",
+      "keys_reviewed": [
+        "operator.pairing.gesture.mac",
+        "operator.pairing.gesture.windows",
+        "operator.pairing.gesture.other",
+        "operator.pairing.prompt.confirm",
+        "operator.pairing.prompt.remove",
+        "operator.pairing.prompt.setup",
+        "operator.pairing.refusal.confirm_needs_code",
+        "operator.pairing.refusal.request_changed",
+        "operator.pairing.refusal.unknown_request",
+        "operator.pairing.refusal.withdraw_invalid",
+        "operator.pairing.refusal.withdraw_forbidden",
+        "operator.pairing.refusal.in_progress",
+        "operator.pairing.refusal.bad_device_id",
+        "operator.pairing.revoke.unfinished",
+        "operator.pairing.prompt.window_touch_id_reason",
+        "operator.pairing.prompt.uac_prelude_title",
+        "operator.pairing.prompt.uac_prelude_body",
+        "operator.pairing.prompt.polkit_policy_description",
+        "operator.pairing.prompt.polkit_policy_message"
+      ],
+      "references": {
+        "head_audited": "549bdeac7e32f6667dda5dfedfae5a88b584a43a",
+        "base": "a8aa96e2c44e8d879183999549bf19bce568005a",
+        "prior_passed_source_sha256": "bd9cfbb87ad8fc9e2cfd2dc530df6dafb3f1c0deffb337ff9694a65349435db0",
+        "prior_passed_target_sha256": null,
+        "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+        "style_guide_sha256": "6d9b370681d5d7fa19659240c4286a0617b303c44965b5804f4a763a2df17b52"
+      },
+      "note": "Independent audit (19/19 keys, 37ed64e3): Local Operator/Mac brand, 你 register, single leading-clause 请 in directive, full-width punctuation; Windows labels verbatim + zh gloss; 归root所有 kept; en 'operator operator' redundancy adapted idiomatically; 0 findings."
     }
   ]
 }

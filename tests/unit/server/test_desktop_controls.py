@@ -1051,6 +1051,17 @@ async def test_settings_projection_carries_the_bounded_duration_contract(desktop
     ) == ("int", 0, 600, "seconds")
     assert vpn_deferral["value"] == vpn_deferral["default"] == 3
     assert vpn_deferral["gated_by"] == "vpn.enabled"
+    # The Touch ID presence window is a bounded 0-900s duration measured in
+    # seconds: 0 requires per-approval Touch ID (no presence caching) while
+    # 900s (15 min) is the default window, so it renders in seconds.
+    presence_window = rows["operator.presence_window_s"]
+    assert (
+        presence_window["kind"],
+        presence_window["minimum"],
+        presence_window["maximum"],
+        presence_window["unit"],
+    ) == ("int", 0, 900, "seconds")
+    assert presence_window["default"] == 900
     unit_rows = {
         hours["key"],
         scratchpad["key"],
@@ -1058,6 +1069,7 @@ async def test_settings_projection_carries_the_bounded_duration_contract(desktop
         command_interval["key"],
         volume["key"],
         vpn_deferral["key"],
+        presence_window["key"],
     }
     unexpected_units = {
         key: row["unit"] for key, row in rows.items() if key not in unit_rows and row["unit"] != ""

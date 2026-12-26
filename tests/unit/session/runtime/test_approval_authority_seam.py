@@ -3763,3 +3763,745 @@ async def test_a_site_decide_challenge_needs_the_checked_card_marker(
         conn.close()
     finally:
         await live.close(tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# Touch ID presence window (15-minute default window on SE presence anchors)
+#
+# These tests inject a SYNTHETIC `secure-enclave` `OperatorAnchor` into
+# `RuntimeServer(operator_anchor=...)` and also stub `trust.load_anchor` to the
+# same test anchor so nothing on this machine's `/Library` anchor is ever read.
+# The window key here is an in-memory `cryptography` P-256 keypair (real ES256
+# ECDSA signatures, zero keyagent subprocesses, zero Touch ID prompts).
+# ---------------------------------------------------------------------------
+
+
+class _WindowRig:
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+        from local_operator.operator import trust as trust_mod
+        from local_operator.operator.trust import OperatorAnchor
+        from local_operator.operator.verify import (
+            WindowGrant,
+            key_id_for,
+            signed_message,
+        )
+
+        self._sign_fn = lambda msg: msg  # replaced below with bound private key
+
+        def _spki(priv: Any) -> bytes:
+            return priv.public_key().public_bytes(Encoding.X962, PublicFormat.UncompressedPoint)
+
+        self.main_priv = ec.generate_private_key(ec.SECP256R1())
+        self.window_priv = ec.generate_private_key(ec.SECP256R1())
+        self.main_spki = _spki(self.main_priv)
+        self.window_spki = _spki(self.window_priv)
+        self.window_key_id = key_id_for(self.window_spki)
+        now = int(time.time())
+        self.grant = WindowGrant(
+            anchor_key_id=key_id_for(self.main_spki),
+            spki=self.window_spki,
+            issued_at=now,
+            not_after=now + 900,
+        )
+        grant_sig = self.main_priv.sign(self.grant.payload(), ec.ECDSA(hashes.SHA256()))
+        self.token = self.grant.encode(signature=grant_sig)
+        self.anchor = OperatorAnchor(
+            key_id=key_id_for(self.main_spki),
+            spki=self.main_spki,
+            backend="secure-enclave",
+            presence=True,
+            label="window-seam-test",
+            created_at=now,
+        )
+        loaded = trust_mod.AnchorLoad(
+            anchor=self.anchor,
+            path=tmp_path / "anchor.json",
+            root_owned=True,
+            reason="injected test anchor",
+            exists=True,
+        )
+        monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+        monkeypatch.setattr(trust_mod, "load_anchor", lambda uid=None: loaded)
+        self._ec = ec
+        self._hashes = hashes
+        self._signed_message = signed_message
+
+    def fields_for(
+        self, *, action: str, request_id: str, challenge: str, session_id: str
+    ) -> dict[str, Any]:
+        message = self._signed_message(
+            action=action, session_id=session_id, request_id=request_id, challenge=challenge
+        )
+        sig = self.window_priv.sign(message, self._ec.ECDSA(self._hashes.SHA256()))
+        return {
+            "operator_sig": sig.hex(),
+            "operator_key_id": self.window_key_id,
+            "operator_window_cert": self.token,
+        }
+
+
+async def _challenge_ack(
+    conn: _Conn, *, action: str, request_id: str = "", **extra: Any
+) -> dict[str, Any]:
+    reply = await _send(
+        conn,
+        None,
+        {"op": "operator_challenge", "action": action, "request_id": request_id, **extra},
+    )
+    assert reply["op"] == "ack", reply
+    return reply
+
+
+@pytest.mark.asyncio
+async def test_presence_window_rides_across_cards_and_sessions_and_keeps_caps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One window cert admits different cards' fresh per-challenge window signatures.
+
+    Also proves: replay of the SAME bytes on the same connection is refused
+    (single-use challenge popped), a burst of 5 rapid sequential approvals never
+    trips challenge caps, and unspent-challenge caps themselves are unchanged.
+    """
+    from local_operator.session.runtime.server import _MAX_CHALLENGES_PER_CONN
+
+    rig = _WindowRig(tmp_path, monkeypatch)
+    reset_operator_caps_for_tests()
+    live = await _serve(tmp_path, operator_cap=mint_operator_cap(), operator_anchor=rig.anchor)
+    try:
+        conn = await _dial(live.record, client="attach")
+        captured_first_frame: dict[str, Any] | None = None
+
+        for idx in range(5):
+            parked = await _park_a_card(live.handle)
+            pending = live.handle._fold.projection.pending
+            assert pending is not None
+            request_id = pending.request_id
+            ack = await _challenge_ack(conn, action="approve", request_id=request_id)
+            assert ack["presence_window_s"] == 900, ack
+            fields = rig.fields_for(
+                action="approve",
+                request_id=request_id,
+                challenge=ack["challenge"],
+                session_id=live.record.session_id,
+            )
+            frame = {
+                "op": "approval_answer",
+                "request_id": request_id,
+                "approved": True,
+                **fields,
+            }
+            if idx == 0:
+                captured_first_frame = dict(frame)
+            reply = await _send(conn, None, frame)
+            assert reply["op"] == "ack", reply
+            assert await asyncio.wait_for(parked, 5) is True
+            assert live.handle._fold.projection.pending is None
+
+        # Replay the FIRST approved card's exact frame bytes on the same socket:
+        # refused because its challenge was already popped (and its card is gone).
+        assert captured_first_frame is not None
+        replay = await _send(conn, None, dict(captured_first_frame))
+        assert replay["op"] == "error", replay
+        assert replay.get("error_code") == "operator_authority_required", replay
+
+        # Unspent challenge bounds are UNCHANGED by warm windows: sequential
+        # spend left 0 outstanding; minting _MAX_CHALLENGES_PER_CONN unspent on
+        # this connection succeeds, and one more is refused.
+        minted = 0
+        for n in range(_MAX_CHALLENGES_PER_CONN):
+            r = await _send(
+                conn,
+                None,
+                {
+                    "op": "operator_challenge",
+                    "action": "approve",
+                    "request_id": f"unspent-cap-{n}",
+                },
+            )
+            if r["op"] == "ack":
+                minted += 1
+            else:
+                break
+        assert minted == _MAX_CHALLENGES_PER_CONN, (minted, _MAX_CHALLENGES_PER_CONN)
+        conn.close()
+    finally:
+        await live.close(tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_presence_window_rejects_forgery_and_zero_config_on_warm_runtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Forged window grants fail; setting config `0` kills warm windows LIVE.
+
+    Also checks site `decide` acks (`site_card_verified: True`) report
+    `presence_window_s: 0` while non-site `decide` reports the configured window,
+    and `file-only` anchors report 0 and refuse window-signed frames.
+    """
+    import yaml
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    from local_operator.atomic_files import atomic_write_text
+    from local_operator.operator.verify import WindowGrant, window_action_allowed
+
+    rig = _WindowRig(tmp_path, monkeypatch)
+    reset_operator_caps_for_tests()
+    live = await _serve(tmp_path, operator_cap=mint_operator_cap(), operator_anchor=rig.anchor)
+    try:
+        conn = await _dial(live.record, client="attach")
+
+        # Non-site decide vs site decide ack window negotiation.
+        non_site = await _challenge_ack(conn, action="decide", request_id="a-2#q1#approve")
+        assert non_site["presence_window_s"] == 900
+        site_target = "a-1#site:v1:" + "ab" * 32 + "#approve"
+        from local_operator.session.runtime.server import (
+            _is_site_decide_target as _site_decide_fn,
+        )
+
+        assert not window_action_allowed("decide", site_target)
+        assert _site_decide_fn(site_target) is True
+        site_ack = await _challenge_ack(
+            conn, action="decide", request_id=site_target, site_card_verified=True
+        )
+        assert site_ack["presence_window_s"] == 0, site_ack
+        # Server helper also returns 0 for answer and non-SE anchors.
+        assert live.runtime._presence_window_s("answer", "q1", rig.anchor) == 0
+        assert (
+            live.runtime._presence_window_s(
+                "approve", "c1", rig.anchor.__class__(**{**rig.anchor.__dict__, "presence": False})
+            )
+            == 0
+        )
+
+        # Forge a window grant signed by an ATTACKER key (not the anchor key).
+        attacker = ec.generate_private_key(ec.SECP256R1())
+        now = int(time.time())
+        forged_grant = WindowGrant(
+            anchor_key_id=rig.grant.anchor_key_id,
+            spki=rig.window_spki,
+            issued_at=now,
+            not_after=now + 900,
+        )
+        forged_sig = attacker.sign(forged_grant.payload(), ec.ECDSA(hashes.SHA256()))
+        forged_token = forged_grant.encode(signature=forged_sig)
+
+        parked = await _park_a_card(live.handle)
+        pending = live.handle._fold.projection.pending
+        assert pending is not None
+        req_id = pending.request_id
+        ack = await _challenge_ack(conn, action="approve", request_id=req_id)
+        good_fields = rig.fields_for(
+            action="approve",
+            request_id=req_id,
+            challenge=ack["challenge"],
+            session_id=live.record.session_id,
+        )
+        bad_reply = await _send(
+            conn,
+            None,
+            {
+                "op": "approval_answer",
+                "request_id": req_id,
+                "approved": True,
+                **{**good_fields, "operator_window_cert": forged_token},
+            },
+        )
+        assert bad_reply["op"] == "error", bad_reply
+        assert bad_reply.get("error_code") == "operator_authority_required"
+        assert not parked.done(), "a forged window cert resolved the card"
+
+        # Config `0` on the LIVE runtime: previous ack was 900; after write, ack
+        # becomes 0 AND a window-cert signature on a fresh challenge is refused.
+        config_file = Path(config_dir()) / "config.yml"
+        raw_cfg = yaml.safe_load(config_file.read_text(encoding="utf-8")) or {}
+        values = dict(raw_cfg.get("values") or {})
+        values["operator"] = {"presence_window_s": 0}
+        raw_cfg["values"] = values
+        atomic_write_text(config_file, yaml.safe_dump(raw_cfg, sort_keys=False), mode=0o600)
+
+        ack_off = await _challenge_ack(conn, action="approve", request_id=req_id)
+        assert ack_off["presence_window_s"] == 0, ack_off
+        off_fields = rig.fields_for(
+            action="approve",
+            request_id=req_id,
+            challenge=ack_off["challenge"],
+            session_id=live.record.session_id,
+        )
+        off_reply = await _send(
+            conn,
+            None,
+            {"op": "approval_answer", "request_id": req_id, "approved": True, **off_fields},
+        )
+        assert off_reply["op"] == "error", off_reply
+        assert off_reply.get("error_code") == "operator_authority_required"
+        assert not parked.done(), "window cert was honoured after config 0"
+
+        # Tightening back to non-zero restores ack negotiation (sanity on rig).
+        values["operator"] = {"presence_window_s": 120}
+        raw_cfg["values"] = values
+        atomic_write_text(config_file, yaml.safe_dump(raw_cfg, sort_keys=False), mode=0o600)
+        ack_120 = await _challenge_ack(conn, action="approve", request_id=req_id)
+        assert ack_120["presence_window_s"] == 120, ack_120
+
+        await live.handle.approval_answer(req_id, False, False)
+        conn.close()
+    finally:
+        await live.close(tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_file_only_anchor_never_negotiates_a_window_and_refuses_window_certs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace
+
+    rig = _WindowRig(tmp_path, monkeypatch)
+    file_anchor = replace(rig.anchor, backend="file-only", presence=False)
+    reset_operator_caps_for_tests()
+    live = await _serve(tmp_path, operator_cap=mint_operator_cap(), operator_anchor=file_anchor)
+    try:
+        conn = await _dial(live.record, client="attach")
+        parked = await _park_a_card(live.handle)
+        pending = live.handle._fold.projection.pending
+        assert pending is not None
+        req_id = pending.request_id
+        ack = await _challenge_ack(conn, action="approve", request_id=req_id)
+        assert ack["presence_window_s"] == 0, ack
+        fields = rig.fields_for(
+            action="approve",
+            request_id=req_id,
+            challenge=ack["challenge"],
+            session_id=live.record.session_id,
+        )
+        reply = await _send(
+            conn,
+            None,
+            {"op": "approval_answer", "request_id": req_id, "approved": True, **fields},
+        )
+        assert reply["op"] == "error", reply
+        assert not parked.done()
+        await live.handle.approval_answer(req_id, False, False)
+        conn.close()
+    finally:
+        await live.close(tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# Team Bridge bridge_decide inside the warm Touch ID presence window
+# ---------------------------------------------------------------------------
+
+
+class _CountingMainGrantSigner:
+    """Stands in for the main Touch ID key during a client `sign_challenge` cold mint.
+
+    Only `WindowGrant` (`WINDOW_DOMAIN`) payloads may be signed by it; counting
+    calls proves warm decisions ride the window key without touching the main key.
+    """
+
+    def __init__(self, private: Any, calls: list[bytes]) -> None:
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+        from local_operator.operator.keychain import KeyHandle
+        from local_operator.operator.verify import WINDOW_DOMAIN, key_id_for
+
+        self._private = private
+        self._calls = calls
+        self._domain = WINDOW_DOMAIN
+        spki = private.public_key().public_bytes(Encoding.X962, PublicFormat.UncompressedPoint)
+        self.handle = KeyHandle(
+            backend="secure-enclave",
+            key_id=key_id_for(spki),
+            spki=spki,
+            presence=True,
+        )
+
+    def sign(self, message: bytes, *, timeout: float | None = None) -> bytes:
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import ec
+
+        assert message.startswith(self._domain), "main key asked to sign non-grant bytes"
+        self._calls.append(message)
+        return self._private.sign(message, ec.ECDSA(hashes.SHA256()))
+
+    def close(self) -> None:
+        return None
+
+
+class _WindowKeySigner:
+    def __init__(self, private: Any, spki: bytes) -> None:
+        from local_operator.operator.keychain import KeyHandle
+        from local_operator.operator.verify import key_id_for
+
+        self._private = private
+        self.handle = KeyHandle(
+            backend="secure-enclave",
+            key_id=key_id_for(spki),
+            spki=spki,
+            presence=False,
+        )
+
+    def sign(self, message: bytes, *, timeout: float | None = None) -> bytes:
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import ec
+
+        return self._private.sign(message, ec.ECDSA(hashes.SHA256()))
+
+    def close(self) -> None:
+        return None
+
+
+def _wire_client_window_signer(rig: _WindowRig, monkeypatch: pytest.MonkeyPatch) -> list[bytes]:
+    """Point `sign_challenge` at this rig's in-memory keys and return `main_calls`."""
+    from local_operator.operator import keychain as keychain_mod
+    from local_operator.operator import sign as sign_mod
+
+    main_calls: list[bytes] = []
+
+    def fake_load_signer(*, config_root: Path, backend_name: str | None = None) -> Any:
+        return _CountingMainGrantSigner(rig.main_priv, main_calls)
+
+    def fake_ensure_window_key() -> Any:
+        return keychain_mod.KeyHandle(
+            backend="secure-enclave",
+            key_id=rig.window_key_id,
+            spki=rig.window_spki,
+            presence=False,
+        )
+
+    def fake_window_signer(spki: bytes) -> Any:
+        assert spki == rig.window_spki
+        return _WindowKeySigner(rig.window_priv, rig.window_spki)
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(sign_mod, "load_signer", fake_load_signer)
+    monkeypatch.setattr(sign_mod, "_ensure_window_key", fake_ensure_window_key)
+    monkeypatch.setattr(sign_mod, "_window_signer", fake_window_signer)
+    return main_calls
+
+
+def _client_window_fields(
+    *,
+    signed: Any,
+) -> dict[str, Any]:
+    fields: dict[str, Any] = {
+        "operator_sig": signed.sig,
+        "operator_key_id": signed.key_id,
+    }
+    if signed.window_cert:
+        fields["operator_window_cert"] = signed.window_cert
+    return fields
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="fcntl window lock is POSIX")
+@pytest.mark.asyncio
+async def test_team_bridge_decide_rides_warm_touch_id_window_and_is_not_transferable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Non-site Team Bridge `approve`/`deny` decisions ride one warm window grant.
+
+    Ground truth verified on this tree:
+    - `harness/approval.py:780-790` (`signature_target`) maps `bridge_decide` to
+      `("decide", f"{ask_id}#{question_id}#{word}")`; `verify.window_action_allowed`
+      returns True for non-site `decide` (`not is_site_decide_target`).
+    - `server.py:11262-11273` dispatches `bridge_decide` to `h.bridge_decide` (not
+      `site_decide`); `session.py:21136` (`Session.bridge_decide`) never calls
+      `bridge_decide_grant_proof` (only `site_decide` at `session.py:20866` does, at
+      20942), and non-site bridge POST consumes `consume_bridge_decide_grant`
+      (`session.py:19383`).
+
+    Proves over a real loopback socket:
+    - `operator_challenge` for both `decide` targets reports `presence_window_s == 900`;
+    - card A `approve` and card B `deny` are admitted via `operator_window_cert`
+      frames while the main-key signer is called exactly ONCE (cold grant mint);
+    - non-site window admission excludes `operator_window_cert` from the proof
+      forwarded into `mint_bridge_decide_grant` (`server.py` guard);
+    - a signature for `askA#msgA#approve` is refused (`operator_authority_required`,
+      `signature_verdict` False) on `askA#msgA#deny` and `askB#msgB#approve`, and
+      neither ask/card is decided.
+    """
+    from local_operator.harness import approval as approval_mod
+    from local_operator.harness.approval import reset_bridge_decide_grants_for_tests
+    from local_operator.operator import sign as sign_mod
+    from local_operator.operator.verify import signature_verdict, signed_message
+
+    rig = _WindowRig(tmp_path, monkeypatch)
+    main_calls = _wire_client_window_signer(rig, monkeypatch)
+    decisions: list[tuple[str, str, str]] = []
+    mint_calls: list[dict[str, Any]] = []
+    real_mint = approval_mod.mint_bridge_decide_grant
+
+    def spy_mint(*args: Any, **kwargs: Any) -> Any:
+        mint_calls.append(dict(kwargs))
+        return real_mint(*args, **kwargs)
+
+    async def fake_bridge_decide(self: Any, ask_id: str, question_id: str, word: str) -> str:
+        decisions.append((ask_id, question_id, word))
+        return "bridge decision recorded"
+
+    monkeypatch.setattr(approval_mod, "mint_bridge_decide_grant", spy_mint)
+    reset_operator_caps_for_tests()
+    reset_bridge_decide_grants_for_tests()
+    live = await _serve(tmp_path, operator_cap=mint_operator_cap(), operator_anchor=rig.anchor)
+    monkeypatch.setattr(type(live.handle), "bridge_decide", fake_bridge_decide, raising=False)
+    conn = None
+    try:
+        conn = await _dial(live.record, client="attach")
+        session_id = str(live.record.session_id)
+
+        # 1. Card A approve, then card B deny — both ride the warm window.
+        card_a = ("ask-bridge-A", "msgA")
+        ack_a = await _challenge_ack(
+            conn, action="decide", request_id=f"{card_a[0]}#{card_a[1]}#approve"
+        )
+        assert ack_a["presence_window_s"] == 900, ack_a
+        signed_a = sign_mod.sign_challenge(
+            challenge=ack_a["challenge"],
+            purpose="decide",
+            config_root=tmp_path,
+            session_id=session_id,
+            request_id=f"{card_a[0]}#{card_a[1]}#approve",
+            backend_name="secure-enclave",
+            window_s=ack_a["presence_window_s"],
+        )
+        assert signed_a.window_cert, "cold decide must mint an operator_window_cert"
+        assert (
+            signature_verdict(
+                action="decide",
+                session_id=session_id,
+                request_id=f"{card_a[0]}#{card_a[1]}#approve",
+                challenge=ack_a["challenge"],
+                signature_hex=signed_a.sig,
+                operator_spki=rig.main_spki,
+                operator_key_id=signed_a.key_id,
+                operator_cert=None,
+                device_spki=None,
+                now=int(time.time()),
+                window_cert=signed_a.window_cert,
+                window_s=900,
+                anchor_backend="secure-enclave",
+            )
+            is True
+        )
+        reply_a = await _send(
+            conn,
+            None,
+            {
+                "op": "bridge_decide",
+                "ask_id": card_a[0],
+                "question_id": card_a[1],
+                "word": "approve",
+                **_client_window_fields(signed=signed_a),
+            },
+        )
+        assert reply_a["op"] == "ack", reply_a
+        assert decisions == [(card_a[0], card_a[1], "approve")], decisions
+        assert (
+            mint_calls and mint_calls[-1]["proof"] is None
+        ), "operator_window_cert must be excluded from forwarded operator proof"
+
+        card_b = ("ask-bridge-B", "msgB")
+        ack_b = await _challenge_ack(
+            conn, action="decide", request_id=f"{card_b[0]}#{card_b[1]}#deny"
+        )
+        assert ack_b["presence_window_s"] == 900, ack_b
+        signed_b = sign_mod.sign_challenge(
+            challenge=ack_b["challenge"],
+            purpose="decide",
+            config_root=tmp_path,
+            session_id=session_id,
+            request_id=f"{card_b[0]}#{card_b[1]}#deny",
+            backend_name="secure-enclave",
+            window_s=ack_b["presence_window_s"],
+        )
+        assert signed_b.window_cert == signed_a.window_cert, "warm grant was re-minted"
+        reply_b = await _send(
+            conn,
+            None,
+            {
+                "op": "bridge_decide",
+                "ask_id": card_b[0],
+                "question_id": card_b[1],
+                "word": "deny",
+                **_client_window_fields(signed=signed_b),
+            },
+        )
+        assert reply_b["op"] == "ack", reply_b
+        assert decisions == [
+            (card_a[0], card_a[1], "approve"),
+            (card_b[0], card_b[1], "deny"),
+        ], decisions
+        assert len(main_calls) == 1, f"expected 1 main-key mint, got {len(main_calls)}"
+
+        # 2. Non-transferability: signature for `ask-xfer-src#msgA#approve` cannot
+        # decide `ask-xfer-src#msgA#deny` (same ask, different word) or
+        # `ask-xfer-other#msgB#approve` (different card) inside the warm window.
+        src_ask, src_q = "ask-xfer-src", "msgA"
+        src_ack = await _challenge_ack(
+            conn, action="decide", request_id=f"{src_ask}#{src_q}#approve"
+        )
+        src_sig = sign_mod.sign_challenge(
+            challenge=src_ack["challenge"],
+            purpose="decide",
+            config_root=tmp_path,
+            session_id=session_id,
+            request_id=f"{src_ask}#{src_q}#approve",
+            backend_name="secure-enclave",
+            window_s=src_ack["presence_window_s"],
+        )
+        for other_ask, other_q, other_word in (
+            (src_ask, src_q, "deny"),
+            ("ask-xfer-other", "msgB", "approve"),
+        ):
+            other_target = f"{other_ask}#{other_q}#{other_word}"
+            # Direct verifier verdict on the mismatched target is False.
+            assert (
+                signature_verdict(
+                    action="decide",
+                    session_id=session_id,
+                    request_id=other_target,
+                    challenge=src_ack["challenge"],
+                    signature_hex=src_sig.sig,
+                    operator_spki=rig.main_spki,
+                    operator_key_id=src_sig.key_id,
+                    operator_cert=None,
+                    device_spki=None,
+                    now=int(time.time()),
+                    window_cert=src_sig.window_cert,
+                    window_s=900,
+                    anchor_backend="secure-enclave",
+                )
+                is False
+            )
+            # Present on the wire against a LIVE challenge for the other target.
+            dst_ack = await _challenge_ack(conn, action="decide", request_id=other_target)
+            assert dst_ack["presence_window_s"] == 900, dst_ack
+            bad_reply = await _send(
+                conn,
+                None,
+                {
+                    "op": "bridge_decide",
+                    "ask_id": other_ask,
+                    "question_id": other_q,
+                    "word": other_word,
+                    "operator_sig": src_sig.sig,
+                    "operator_key_id": src_sig.key_id,
+                    "operator_window_cert": src_sig.window_cert,
+                },
+            )
+            assert bad_reply["op"] == "error", bad_reply
+            assert bad_reply.get("error_code") == "operator_authority_required", bad_reply
+            assert all(
+                d[0] != other_ask for d in decisions
+            ), f"undecided card {other_ask} was decided by a cross-target signature"
+
+        # Also refuse when NO challenge exists for the mismatched word.
+        no_ch = await _send(
+            conn,
+            None,
+            {
+                "op": "bridge_decide",
+                "ask_id": card_a[0],
+                "question_id": card_a[1] + "-unasked",
+                "word": "deny",
+                **_client_window_fields(signed=signed_a),
+            },
+        )
+        assert no_ch["op"] == "error", no_ch
+        assert no_ch.get("error_code") == "operator_authority_required", no_ch
+        assert len(main_calls) == 1, "refusals or warm reuse touched the main key"
+        # Sanity: signed_message domain framing is distinct per word.
+        assert signed_message(
+            action="decide", session_id=session_id, request_id="a#b#approve", challenge="00" * 32
+        ) != signed_message(
+            action="decide", session_id=session_id, request_id="a#b#deny", challenge="00" * 32
+        )
+        conn.close()
+    finally:
+        if conn is not None:
+            conn.close()
+        await live.close(tmp_path)
+        reset_bridge_decide_grants_for_tests()
+
+
+@pytest.mark.asyncio
+async def test_site_bridge_decide_keeps_main_key_proof_and_zero_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`site:v1:` `bridge_decide` keeps `presence_window_s == 0` and forwards main-key proof.
+
+    While a non-site window-admitted `bridge_decide` excludes `operator_window_cert`
+    from `mint_bridge_decide_grant`'s `proof` (asserted above), a main-key `site:v1:`
+    decision signed over its challenge still lands in `proof` for the extension.
+    """
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    from local_operator.harness import approval as approval_mod
+    from local_operator.harness.approval import reset_bridge_decide_grants_for_tests
+    from local_operator.operator.verify import key_id_for, signed_message
+
+    rig = _WindowRig(tmp_path, monkeypatch)
+    mint_calls: list[dict[str, Any]] = []
+    real_mint = approval_mod.mint_bridge_decide_grant
+
+    def spy_mint(*args: Any, **kwargs: Any) -> Any:
+        mint_calls.append(dict(kwargs))
+        return real_mint(*args, **kwargs)
+
+    async def fake_bridge_decide(self: Any, ask_id: str, question_id: str, word: str) -> str:
+        return "site decision recorded"
+
+    monkeypatch.setattr(approval_mod, "mint_bridge_decide_grant", spy_mint)
+    reset_operator_caps_for_tests()
+    reset_bridge_decide_grants_for_tests()
+    live = await _serve(tmp_path, operator_cap=mint_operator_cap(), operator_anchor=rig.anchor)
+    monkeypatch.setattr(type(live.handle), "bridge_decide", fake_bridge_decide, raising=False)
+    conn = None
+    try:
+        conn = await _dial(live.record, client="attach")
+        ask_id = "ask-site-window"
+        question_id = "site:v1:" + "cd" * 32
+        target = f"{ask_id}#{question_id}#approve"
+        ack = await _challenge_ack(
+            conn, action="decide", request_id=target, site_card_verified=True
+        )
+        assert ack["presence_window_s"] == 0, ack
+
+        message = signed_message(
+            action="decide",
+            session_id=str(live.record.session_id),
+            request_id=target,
+            challenge=ack["challenge"],
+        )
+        sig = rig.main_priv.sign(message, ec.ECDSA(hashes.SHA256()))
+        reply = await _send(
+            conn,
+            None,
+            {
+                "op": "bridge_decide",
+                "ask_id": ask_id,
+                "question_id": question_id,
+                "word": "approve",
+                "operator_sig": sig.hex(),
+                "operator_key_id": key_id_for(rig.main_spki),
+            },
+        )
+        assert reply["op"] == "ack", reply
+        assert mint_calls, "admitted site bridge_decide must mint a decision grant"
+        proof = mint_calls[-1]["proof"]
+        assert proof is not None, "main-key site operator_sig proof must be forwarded"
+        assert proof["operator_sig"] == sig.hex(), proof
+        assert proof["operator_key_id"] == key_id_for(rig.main_spki), proof
+        assert proof["challenge"] == ack["challenge"], proof
+        assert "operator_window_cert" not in proof, proof
+        conn.close()
+    finally:
+        if conn is not None:
+            conn.close()
+        await live.close(tmp_path)
+        reset_bridge_decide_grants_for_tests()

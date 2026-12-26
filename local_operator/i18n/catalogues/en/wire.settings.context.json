@@ -651,5 +651,15 @@
     "tone": "plain",
     "maxCells": 80,
     "note": "Lead with the cost: each search is billed to Claude extra usage at the API price, and the leg is tried after Radient. Must fit 80 columns unclipped (design D1). Claude/Radient/API stay Latin."
+  },
+  "wire.settings.operator_presence_window_s.label": {
+    "role": "settings row label",
+    "tone": "plain, precise",
+    "note": "Label for operator.presence_window_s in seconds ('(s)' is the unit, seconds). Keep within 29 cells so the settings label column never truncates it."
+  },
+  "wire.settings.operator_presence_window_s.help": {
+    "role": "settings row help text",
+    "tone": "plain, precise",
+    "note": "Explains the fixed per-Mac approval Touch ID window after one gesture, 0 to disable (strict per-approval Touch ID), and that pairing a phone always asks. 'presence_window_s' is never extended without a new Touch ID."
   }
 }

@@ -988,3 +988,95 @@ def test_an_unreadable_anchor_forwards_the_command_rather_than_failing_it(
     )
     assert reply.status_code == 200, reply.text
     assert writer.written[-1]["operator_cert"] == certificate
+
+
+# ---------------------------------------------------------------------------
+# Touch ID presence window pass-through (`operator_window_cert`)
+# ---------------------------------------------------------------------------
+
+
+def test_the_command_route_forwards_operator_window_cert_verbatim(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A non-`prompt` command carrying `operator_window_cert` (and NO `operator_cert`)
+    reaches `daemon.request` with the token and signature unchanged.
+
+    `_weigh_signature` for non-ask ops only checks `_device_refusal(operator_cert)`
+    which is `None` when `operator_cert` is absent — the relay stays a courier and
+    never drops the local window grant on the way to the runtime.
+    """
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    daemon = MobileDaemon(port=0, password="pw123")
+    record = _record(session_id="window-relay-session")
+    daemon.table.entries[record.pid] = SessionEntry(record)
+    seen: list[tuple[str, dict[str, Any]]] = []
+
+    async def fake_request(pid: int, op: str, **fields: Any) -> dict[str, Any]:
+        seen.append((op, dict(fields)))
+        return {"op": "ack", "detail": "ok"}
+
+    monkeypatch.setattr(daemon, "request", fake_request)
+    client = _logged_in(daemon)
+
+    token = "bG9wLW9wZXJhdG9yLXdpbmRvdy12MQ.xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    cases = [
+        {
+            "op": "approval_answer",
+            "request_id": "card-9",
+            "approved": True,
+            "operator_sig": "ab" * 70,
+            "operator_key_id": "cd" * 16,
+            "operator_window_cert": token,
+        },
+        {
+            "op": "slash_result",
+            "command": "approvals",
+            "args": "auto",
+            "images": [],
+            "operator_sig": "ab" * 70,
+            "operator_key_id": "cd" * 16,
+            "operator_window_cert": token,
+        },
+    ]
+    for body in cases:
+        reply = client.post("/api/sessions/window-relay-session/command", json=body)
+        assert reply.status_code == 200, reply.text
+
+    assert len(seen) == len(cases)
+    for (_, forwarded), sent in zip(seen, cases):
+        assert forwarded["operator_window_cert"] == token
+        assert forwarded["operator_sig"] == sent["operator_sig"]
+        assert forwarded["operator_key_id"] == sent["operator_key_id"]
+        assert "operator_cert" not in forwarded, "window frame must not carry device cert"
+
+
+def test_the_command_route_refuses_a_malformed_operator_window_cert(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Malformed `operator_window_cert` is a 422 before reaching the runtime."""
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    daemon = MobileDaemon(port=0, password="pw123")
+    record = _record(session_id="window-relay-bad")
+    daemon.table.entries[record.pid] = SessionEntry(record)
+    seen: list[dict[str, Any]] = []
+
+    async def fake_request(pid: int, op: str, **fields: Any) -> dict[str, Any]:
+        seen.append(dict(fields))
+        return {"op": "ack", "detail": "ok"}
+
+    monkeypatch.setattr(daemon, "request", fake_request)
+    client = _logged_in(daemon)
+    base = {
+        "op": "approval_answer",
+        "request_id": "card-9",
+        "approved": True,
+        "operator_sig": "ab" * 70,
+        "operator_key_id": "cd" * 16,
+    }
+    for bad in ("", "x" * 5000, 123, None, True, ["tok"]):
+        reply = client.post(
+            "/api/sessions/window-relay-bad/command",
+            json={**base, "operator_window_cert": bad},
+        )
+        assert reply.status_code == 422, (bad, reply.status_code, reply.text)
+    assert seen == []

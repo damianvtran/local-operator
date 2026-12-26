@@ -14,7 +14,10 @@ unsigned process gets is "not found", not "refused".
 So the native work lives in a small Developer-ID-signed app bundle that ships
 inside the macOS wheel (``lop-keyagent.app``, built by
 ``packaging/macos/assemble_keyagent_bundle.sh``), and every verb — create, load,
-sign — is a one-shot subprocess call to it. :mod:`local_operator.operator.keychain`
+sign — is `window-ensure` (prompt-free, hard-locked in C to the dedicated non-presence
+window tag `com.local-operator.operator.window.v1` — see
+``verify.WINDOW_APPLICATION_TAG``) — is a one-shot subprocess call to it.
+:mod:`local_operator.operator.keychain`
 owns the failure copy and the diagnosis vocabulary; this module owns the protocol,
 the pre-flight verification and the bounded execution, and it raises
 :class:`KeyagentError` carrying machine-readable facts rather than prose.
@@ -37,6 +40,7 @@ import plistlib
 import signal
 import subprocess
 import tempfile
+import unicodedata
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -580,7 +584,12 @@ class KeyagentClient:
     # -- protocol -----------------------------------------------------------
 
     def _invoke(
-        self, verb: str, *, payload: bytes = b"", timeout: float | None = None
+        self,
+        verb: str,
+        *,
+        payload: bytes = b"",
+        timeout: float | None = None,
+        extra_args: Sequence[str] = (),
     ) -> dict[str, Any]:
         """One verb, one process, one JSON object — or a :class:`KeyagentError`.
 
@@ -590,7 +599,7 @@ class KeyagentClient:
         """
         executable = self.executable()
         self._preflight(self.bundle)
-        argv = [str(executable), verb, "--tag", self.tag]
+        argv = [str(executable), verb, "--tag", self.tag, *extra_args]
         bound = self.sign_timeout if timeout is None and verb == "sign" else timeout
         if bound is None:
             bound = self.quick_timeout
@@ -689,6 +698,24 @@ class KeyagentClient:
             rung=str(reply.get("rung") or ""),
         )
 
+    def ensure_window(self) -> KeyPublic:
+        """Return (or create prompt-free) the NON-presence approval window key.
+
+        Prompt-free because the C helper builds the key's ACL with
+        ``WINDOW_ACCESS_FLAGS`` (`kSecAccessControlPrivateKeyUsage` only, NO
+        `UserPresence`) and refuses any `--tag` other than `WINDOW_APPLICATION_TAG`
+        before touching the keychain. Runs under ``quick_timeout`` (10 s) via
+        ``_invoke`` because it never waits on a human gesture. Callers are
+        expected to pass ``tag=WINDOW_APPLICATION_TAG``; the C helper enforces
+        the same constant independently of what Python passes.
+        """
+        reply = self._invoke("window-ensure")
+        return KeyPublic(
+            point=_point(reply),
+            reused=bool(reply.get("reused")),
+            rung=str(reply.get("rung") or ""),
+        )
+
     def public(self) -> bytes:
         """The public half of the stored key, or ``no-key`` if there is none."""
         return _point(self._invoke("public"))
@@ -697,9 +724,30 @@ class KeyagentClient:
         """Whether the entitled process can see a key under the tag."""
         return bool(self._invoke("exists").get("present"))
 
-    def sign(self, message: bytes, *, timeout: float | None = None) -> bytes:
-        """Sign exactly these bytes. THIS RAISES THE PRESENCE PROMPT."""
-        reply = self._invoke("sign", payload=message, timeout=timeout)
+    def sign(
+        self,
+        message: bytes,
+        *,
+        timeout: float | None = None,
+        reason: str | None = None,
+    ) -> bytes:
+        """Sign exactly these bytes. THIS RAISES THE PRESENCE PROMPT on the main key.
+
+        ``reason`` (optional) sets the concise localized `LAContext.localizedReason`
+        shown on the Touch ID sheet for a presence-gated key. Validated BEFORE any
+        subprocess is spawned: 1..160 characters, no NUL/newline/control characters.
+        """
+        if reason is not None and (
+            not (1 <= len(reason) <= 160)
+            or any(unicodedata.category(ch).startswith("C") for ch in reason)
+        ):
+            raise ValueError("sign reason must be 1..160 characters with no control characters")
+        if reason is not None:
+            reply = self._invoke(
+                "sign", payload=message, timeout=timeout, extra_args=("--reason", reason)
+            )
+        else:
+            reply = self._invoke("sign", payload=message, timeout=timeout)
         encoded = reply.get("signature")
         if not isinstance(encoded, str):
             raise KeyagentError("protocol", "the key agent returned no signature")

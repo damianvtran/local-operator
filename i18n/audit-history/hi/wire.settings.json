@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "hi",
   "namespace": "wire.settings",
-  "history_sha256": "3b49faab5c16bba90d8e420b94dd77e2a8941d43b293350ba26f51268d913ee0",
+  "history_sha256": "2a676bf55c87c2291bea32b2025d07f74ca928832f12ca5f944f3bb5746b0ed0",
   "entries": [
     {
       "locale": "hi",
@@ -8057,6 +8057,86 @@
         "style_guide_sha256": "82292dc8d13fcc93dc752457719264aed3cc20bb65ecfaba0f0e5a31f4cb40d5"
       },
       "note": "Post-merge independent audit passed (319d25662d vs origin/main 3dd01648a4): only wire.settings.session_cleanup_delegated_max_age_hours.help differs (48->24, byte-identical to audited 4521d6a453); other 918 keys byte-identical to origin/main, 919/919 parity."
+    },
+    {
+      "locale": "hi",
+      "namespace": "wire.settings",
+      "source_sha256": "47ff8c5b585e81a46d348ed6c5c5df566ec6aeb23cd351efe76de540a9f9e1ca",
+      "context_sha256": "52d8caa7ff87f9966a8604251f62a2bbc0bdc20b47bb7f983c106d0b380f62e0",
+      "target_sha256": "d7d4a2c2406ad0142a96c743e0e7f7a6f711c9040ee7578b541308b40d835f19",
+      "translator": {
+        "agent": "i18n-translator subagent (lopdev, session 707c65116c9b, direct LLM translation, no MT service; did not author English source at e5b7a17ec9a4)",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-26"
+      },
+      "auditor": {
+        "agent": "i18n-auditor subagent (lopdev, independent read-only audit, no MT service; session 2b205f6f76bf; independent from translator session 707c65116c9b)",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-26",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "independent_from_translator": true
+      },
+      "status": "passed",
+      "keys_reviewed": [
+        "wire.settings.operator_presence_window_s.label",
+        "wire.settings.operator_presence_window_s.help"
+      ],
+      "references": {
+        "head_audited": "70aa14c2bf286cd02706dd081a4c2f6288490c19",
+        "base": "e5b7a17ec9a413258d2d1676f1075d8d00d643cb",
+        "origin_main": "72086b57cf2c818c4371c55ed0bd47886622d77e",
+        "prior_passed_source_sha256": "33e35a016b282d200cccd6fe15837769107aa8a9721895cf4881d77c2c2012b6",
+        "prior_passed_target_sha256": "8996360dd79993fb50a1652d734073f261fe7a25d2e0fefced8e04a9f264a36a",
+        "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+        "style_guide_sha256": "82292dc8d13fcc93dc752457719264aed3cc20bb65ecfaba0f0e5a31f4cb40d5"
+      },
+      "note": "Audit passed: wire.settings.operator_presence_window_s.label (21/29 cells, (s) sibling unit) and wire.settings.operator_presence_window_s.help (up to 15 min fixed window, 0=per-approval Touch ID, pairing always asks); Latin Touch ID; as-is."
+    },
+    {
+      "locale": "hi",
+      "namespace": "wire.settings",
+      "source_sha256": "47ff8c5b585e81a46d348ed6c5c5df566ec6aeb23cd351efe76de540a9f9e1ca",
+      "context_sha256": "52d8caa7ff87f9966a8604251f62a2bbc0bdc20b47bb7f983c106d0b380f62e0",
+      "target_sha256": "cdc219cf242234d5f7f962b0a5f7cbd39b39ba087730a4a84e47c9b68d8fee03",
+      "translator": {
+        "agent": "i18n-translator subagent (lopdev, commit 549bdeac7e32 tightened 8 hi wire.settings values, no MT service; 2 presence keys unchanged from 1fccae4a)",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-26"
+      },
+      "auditor": {
+        "agent": "i18n-auditor subagent (lopdev, independent audit, no MT service; session d7b1ad80c7a4; independent from translator)",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-26",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "independent_from_translator": true
+      },
+      "status": "passed",
+      "keys_reviewed": [
+        "wire.settings.mesh_move_working_set_roots.help",
+        "wire.settings.mesh_updates.description",
+        "wire.settings.providers_anthropic_cache_ttl_1h_min_context_tokens.help",
+        "wire.settings.providers_anthropic_subagent_cache_ttl_1h_min_context_tokens.help",
+        "wire.settings.session_delegated.description",
+        "wire.settings.shell_environment_mode.help",
+        "wire.settings.speech_transcription_cleanup.help",
+        "wire.settings.team_bridge_screening_model.help",
+        "wire.settings.operator_presence_window_s.label",
+        "wire.settings.operator_presence_window_s.help"
+      ],
+      "references": {
+        "head_audited": "549bdeac7e32f6667dda5dfedfae5a88b584a43a",
+        "base": "a8aa96e2c44e8d879183999549bf19bce568005a",
+        "prior_passed_source_sha256": "47ff8c5b585e81a46d348ed6c5c5df566ec6aeb23cd351efe76de540a9f9e1ca",
+        "prior_passed_target_sha256": "d7d4a2c2406ad0142a96c743e0e7f7a6f711c9040ee7578b541308b40d835f19",
+        "prior_audited_commit": "1fccae4a9994c31f6ec844efdb9a0f6d3b989825",
+        "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+        "style_guide_sha256": "82292dc8d13fcc93dc752457719264aed3cc20bb65ecfaba0f0e5a31f4cb40d5"
+      },
+      "note": "Re-audit of 8 tightened hi strings (cdc219cf) + 2 unchanged presence keys: all en numbers (0/2x/5m/4m/15m), TTL rules, 7 retention items, env vars, backticked commands and never-blocks caveats intact; 163,414 B fits 163,840 B cap; 0 findings."
     }
   ]
 }

@@ -686,6 +686,12 @@ def _consumer_defaults() -> dict[str, object]:
     from local_operator.asks.store import DEFAULT_LAPSED_VISIBLE_FOR
 
     consumers["asks.lapsed_visible_for"] = DEFAULT_LAPSED_VISIBLE_FOR
+    # `operator.presence_window_s` is read by `window_config` from config.yml on
+    # every challenge/sign; the registry literal (900) and consumer default come
+    # from the one constant `PRESENCE_WINDOW_S` re-exported here.
+    from local_operator.operator.window_config import DEFAULT_PRESENCE_WINDOW_S
+
+    consumers["operator.presence_window_s"] = DEFAULT_PRESENCE_WINDOW_S
     # The Aida keys, asked of the package that reads them. The registry rows
     # above carry literals on purpose (``settings_io`` must stay off the aida
     # package's import path — it is loaded on every CLI start), and this block

@@ -25,12 +25,32 @@ def prompt_confirm() -> Msg:
     return Msg("operator.pairing.prompt.confirm", {})
 
 
+def prompt_polkit_policy_description() -> Msg:
+    return Msg("operator.pairing.prompt.polkit_policy_description", {})
+
+
+def prompt_polkit_policy_message() -> Msg:
+    return Msg("operator.pairing.prompt.polkit_policy_message", {})
+
+
 def prompt_remove() -> Msg:
     return Msg("operator.pairing.prompt.remove", {})
 
 
 def prompt_setup() -> Msg:
     return Msg("operator.pairing.prompt.setup", {})
+
+
+def prompt_uac_prelude_body() -> Msg:
+    return Msg("operator.pairing.prompt.uac_prelude_body", {})
+
+
+def prompt_uac_prelude_title() -> Msg:
+    return Msg("operator.pairing.prompt.uac_prelude_title", {})
+
+
+def prompt_window_touch_id_reason() -> Msg:
+    return Msg("operator.pairing.prompt.window_touch_id_reason", {})
 
 
 def refusal_bad_device_id() -> Msg:

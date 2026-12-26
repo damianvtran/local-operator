@@ -1873,6 +1873,14 @@ def openrouter_title() -> Msg:
     return Msg("wire.settings.openrouter.title", {})
 
 
+def operator_presence_window_s_help() -> Msg:
+    return Msg("wire.settings.operator_presence_window_s.help", {})
+
+
+def operator_presence_window_s_label() -> Msg:
+    return Msg("wire.settings.operator_presence_window_s.label", {})
+
+
 def proactive_description() -> Msg:
     return Msg("wire.settings.proactive.description", {})
 

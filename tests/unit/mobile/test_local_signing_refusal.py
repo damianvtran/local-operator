@@ -794,13 +794,23 @@ def test_keyagent_lookup_timeout_vs_sign_timeout_classification(
     point = b"\x04" + b"\x01" * 64
 
     class _TimeoutSignClient:
-        def __init__(self, tag: str) -> None:
+        # Mirror KeyagentClient's keyword parameters so callers on branches adding
+        # `bundle=` at construction or `reason=` on sign() don't TypeError on this stub,
+        # while unexpected keyword typos still fail closed.
+        def __init__(self, *, tag: str, bundle: Path | None = None) -> None:
             self.tag = tag
+            self.bundle = bundle
 
         def public(self) -> bytes:
             return point
 
-        def sign(self, _message: bytes, *, timeout: float) -> bytes:
+        def sign(
+            self,
+            _message: bytes,
+            *,
+            timeout: float | None = None,
+            reason: str | None = None,
+        ) -> bytes:
             raise KeyagentError("timeout", "the key agent did not answer within 60s")
 
     monkeypatch.setattr(keyagent_mod, "KeyagentClient", _TimeoutSignClient)

@@ -8,11 +8,13 @@
        as a bare Mach-O and PASSES inside this shape, so the bundle is not
        packaging taste — it is what makes the entitlement mean anything.
 
-       NOTHING HERE OPENS A WINDOW. LSUIElement is true, there is no nib, no
-       storyboard and no CFBundleIconFile, and the product never launches this
-       bundle through LaunchServices: `local_operator/operator/macos/keyagent.py`
-       execs Contents/MacOS/lop-keyagent directly, precisely to avoid an
-       activation, a Dock icon and a window for what is a one-shot CLI call.
+       NOTHING HERE OPENS A WINDOW. LSUIElement is true, there is no nib and no
+       storyboard, and the product never launches this bundle through
+       LaunchServices: `local_operator/operator/macos/keyagent.py` execs
+       Contents/MacOS/lop-keyagent directly, precisely to avoid an activation,
+       a Dock icon and a window for what is a one-shot CLI call. CFBundleIconFile
+       IS bundled solely so macOS SecurityAgent shows the Local Operator brand
+       icon on Touch ID prompts while LSUIElement still hides Dock/window.
 
        CFBundleIdentifier is the app id WITHOUT its team prefix, and it must stay
        that way: the profile's `com.apple.application-identifier` is
@@ -32,9 +34,11 @@
   <key>CFBundleExecutable</key>
   <string>lop-keyagent</string>
   <key>CFBundleName</key>
-  <string>local-operator key agent</string>
+  <string>Local Operator</string>
   <key>CFBundleDisplayName</key>
-  <string>local-operator key agent</string>
+  <string>Local Operator</string>
+  <key>CFBundleIconFile</key>
+  <string>icon</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <!-- The COMPATIBILITY contract is PROTOCOL in se-keyagent.c, not this number:

@@ -82,6 +82,31 @@ MAX_SIGNATURE_BYTES = 80
 #: A device certificate is a small JSON envelope. Bounded for the same reason.
 MAX_CERT_BYTES = 4096
 
+#: The domain tag for a TOUCH ID PRESENCE WINDOW grant. Distinct from every other
+#: tag on this module so a signature harvested over an action, a device
+#: certificate or a refresh delegation can never be presented as a window grant
+#: (or a window grant replayed as any of those). The verifier checks the RAW
+#: decoded payload bytes, so signer and verifier never drift on re-encoding.
+WINDOW_DOMAIN = b"lop-operator-window-v1\x00"
+
+#: Hard ceiling on a Touch ID presence window, in seconds, enforced HERE and not
+#: only in `config.yml`. The config file is writable by the very uid the operator
+#: boundary gates, so a runtime must never honour a grant whose TTL exceeds this
+#: constant even if config asks for more.
+PRESENCE_WINDOW_S = 900
+
+#: Upper bound on the wire form of a window grant (`<b64 payload>.<b64 sig>`).
+MAX_WINDOW_CERT_BYTES = 4096
+
+#: The dedicated Secure Enclave key tag for the NON-presence window key. Canonical
+#: string lives here (verify.py stays import-light and never imports keychain.py;
+#: keychain.py imports this constant so there is exactly ONE value).
+WINDOW_APPLICATION_TAG = "com.local-operator.operator.window.v1"
+
+#: Exact JSON keys a window grant body carries. Anything else is refused rather
+#: than ignored so no unsigned-adjacent field can be smuggled beside a statement.
+_WINDOW_BODY_KEYS = frozenset({"anchor_key_id", "issued_at", "not_after", "spki", "v"})
+
 #: Which authority-increasing actions a signature may name. The runtime derives
 #: this from the frame it is deciding (never from a field the caller chose), so
 #: a signature minted for one action cannot be presented as the other.
@@ -366,6 +391,181 @@ def verify_device_cert(
     return parsed.spki
 
 
+@dataclass(frozen=True)
+class WindowGrant:
+    """An operator-signed statement naming a temporary NON-presence window key.
+
+    ``spki`` is the public point of a dedicated Secure Enclave key created without
+    ``UserPresence`` ACL. The grant itself is signed ONCE by the main operator
+    (``UserPresence``) key after a real Touch ID gesture; during its fixed
+    ``[issued_at, not_after]`` lifetime, actions carrying ``action``/``session``/
+    ``request``/``challenge``-bound signatures from ``spki`` admit approvals
+    without raising another sheet. The grant is NOT extended by use: refreshing
+    means minting a new grant under a fresh main-key gesture.
+    """
+
+    anchor_key_id: str
+    spki: bytes
+    issued_at: int
+    not_after: int
+
+    def payload(self) -> bytes:
+        """Canonical bytes the main operator key signs."""
+        return WINDOW_DOMAIN + json.dumps(
+            {
+                "anchor_key_id": self.anchor_key_id,
+                "issued_at": self.issued_at,
+                "not_after": self.not_after,
+                "spki": _b64(self.spki),
+                "v": 1,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+
+    def encode(self, *, signature: bytes) -> str:
+        """The wire form: ``<b64 payload>.<b64 signature>``."""
+        return f"{_b64(self.payload())}.{_b64(signature)}"
+
+
+def read_window_grant(token: object) -> tuple[WindowGrant, bytes] | None:
+    """Parse and shape-check a window grant and its DER signature, UNVERIFIED.
+
+    Mirrors :func:`read_device_cert`'s fail-closed parsing: bounded length,
+    domain prefix, strict field set and strict scalar types (``bool`` is never
+    accepted as ``int``), a 65-byte uncompressed P-256 point, and a DER
+    signature within :data:`MAX_SIGNATURE_BYTES`. Verification is a separate
+    step (:func:`verify_window_grant`).
+    """
+    if not isinstance(token, str) or not token or len(token) > MAX_WINDOW_CERT_BYTES:
+        return None
+    if token.count(".") != 1:
+        return None
+    payload_b64, _, signature_b64 = token.partition(".")
+    if not payload_b64 or not signature_b64:
+        return None
+    payload = _unb64(payload_b64)
+    signature = _unb64(signature_b64)
+    if payload is None or not payload.startswith(WINDOW_DOMAIN):
+        return None
+    if not signature or len(signature) > MAX_SIGNATURE_BYTES:
+        return None
+    try:
+        body = json.loads(payload[len(WINDOW_DOMAIN) :].decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(body, dict) or set(body) != _WINDOW_BODY_KEYS:
+        return None
+    if body["v"] != 1 or isinstance(body["v"], bool):
+        return None
+    anchor_key_id = body["anchor_key_id"]
+    issued_at = body["issued_at"]
+    not_after = body["not_after"]
+    raw_spki = body["spki"]
+    if not isinstance(anchor_key_id, str) or not isinstance(raw_spki, str):
+        return None
+    if not isinstance(issued_at, int) or isinstance(issued_at, bool):
+        return None
+    if not isinstance(not_after, int) or isinstance(not_after, bool):
+        return None
+    spki = _unb64(raw_spki)
+    if spki is None or len(spki) != 65 or decode_point(spki) is None:
+        return None
+    return (
+        WindowGrant(
+            anchor_key_id=anchor_key_id,
+            spki=spki,
+            issued_at=issued_at,
+            not_after=not_after,
+        ),
+        signature,
+    )
+
+
+def verify_window_grant(
+    token: object,
+    *,
+    anchor_spki: bytes,
+    now: int,
+    window_s: int,
+) -> bytes | None:
+    """The window key's ``spki`` when the grant holds right now, else ``None``.
+
+    Never raises on untrusted input. ``window_s`` is the CALLER's effective
+    policy window (``0`` disables window acceptance outright — which is how a
+    runtime whose ``operator.presence_window_s`` was set to ``0`` stops accepting
+    already-minted warm grants immediately, even before their ``not_after``).
+    The hard :data:`PRESENCE_WINDOW_S` ceiling is enforced independently of
+    config, and the grant's own ``ttl`` must satisfy
+    ``0 < ttl <= min(window_s, PRESENCE_WINDOW_S)`` so a runtime configured with
+    a shorter window refuses a longer-lived grant.
+    """
+    if not isinstance(window_s, int) or isinstance(window_s, bool):
+        return None
+    if window_s <= 0 or window_s > PRESENCE_WINDOW_S:
+        return None
+    if isinstance(now, bool) or not isinstance(now, (int, float)):
+        return None
+    if not isinstance(token, str) or not token or len(token) > MAX_WINDOW_CERT_BYTES:
+        return None
+    if not isinstance(anchor_spki, bytes) or token.count(".") != 1:
+        return None
+    payload_b64 = token.partition(".")[0]
+    payload = _unb64(payload_b64)
+    if payload is None or not payload.startswith(WINDOW_DOMAIN):
+        return None
+    parsed = read_window_grant(token)
+    if parsed is None:
+        return None
+    grant, signature = parsed
+    if grant.anchor_key_id != key_id_for(anchor_spki):
+        return None
+    ttl = grant.not_after - grant.issued_at
+    if ttl <= 0 or ttl > min(window_s, PRESENCE_WINDOW_S):
+        return None
+    # Verify over the EXACT decoded payload bytes from the token (the
+    # ``verify_device_cert`` rule), after strict key/type checks above.
+    if not verify_signature(spki=anchor_spki, message=payload, signature=signature):
+        return None
+    if grant.issued_at > now or now > grant.not_after:
+        return None
+    return grant.spki
+
+
+def is_site_decide_target(request_id: str) -> bool:
+    """Whether a ``decide`` request id names a headless ``site:v1:`` card.
+
+    ONE predicate shared by ``server._is_site_decide_target`` and
+    :func:`window_action_allowed` so challenge minting, client signing and
+    signature verification cannot disagree about which ``decide`` targets are
+    site cards (whose proofs an external extension re-verifies against the
+    MAIN anchor point).
+    """
+    from local_operator.browser_bridge.site_approval import SITE_QUESTION_PREFIX
+
+    return isinstance(request_id, str) and f"#{SITE_QUESTION_PREFIX}" in request_id
+
+
+def window_action_allowed(action: str, request_id: str) -> bool:
+    """Whether a presence window may authorise this ``(action, request_id)``.
+
+    Approval/loosening actions and NON-site Team Bridge ``bridge_decide`` decisions
+    (``approve``/``deny`` words on ``ask#question#word``) ARE covered by the window.
+    ``answer`` (phone ask-answer proofs) and ``site:v1:`` extension-verified card
+    ``decide`` actions NEVER use window keys and remain on the main key: an external
+    verifier checks ``operator_sig`` against the main anchor point (the browser
+    extension for ``site:v1:`` cards), and phone-ask answers are a distinct consent
+    domain outside this window.
+    """
+    if not isinstance(action, str):
+        return False
+    if action in ("approve", "loosen"):
+        return True
+    if action == "decide":
+        return not is_site_decide_target(request_id)
+    return False
+
+
 def signature_verdict(
     *,
     action: str,
@@ -378,6 +578,9 @@ def signature_verdict(
     operator_cert: object,
     device_spki: bytes | None,
     now: int,
+    window_cert: object = None,
+    window_s: int = 0,
+    anchor_backend: str = "",
 ) -> bool | None:
     """Whether an offered operator/device signature admits an increasing frame.
 
@@ -412,7 +615,13 @@ def signature_verdict(
         return False
 
     signer_spki = operator_spki
+    has_window = window_cert is not None and window_cert != ""
     if operator_cert is not None:
+        # Never combine a phone/device certificate with a local window proof:
+        # each names its own signer key and mixing them would blur which key
+        # ``operator_sig`` is bound to.
+        if window_cert is not None:
+            return False
         # THE DEVICE'S POINT MUST COME FROM THE CALLER, and ``None`` is a REFUSAL
         # rather than "not looked up". This used to re-verify the certificate
         # here whenever the caller passed no point, and that fallback silently
@@ -431,6 +640,27 @@ def signature_verdict(
         if device_spki is None:
             return False
         signer_spki = device_spki
+    elif has_window:
+        # A window proof authorises ONLY a Secure Enclave Touch ID anchor whose
+        # runtime currently enables a window, on a window-eligible action, and
+        # STILL requires a fresh ECDSA signature over THIS frame's (action,
+        # session_id, request_id, challenge) — so the per-request challenge is
+        # still single-use and cross-request replay stays impossible.
+        if (
+            anchor_backend != "secure-enclave"
+            or not isinstance(window_s, int)
+            or isinstance(window_s, bool)
+            or window_s <= 0
+            or not window_action_allowed(action, request_id)
+            or not isinstance(window_cert, str)
+        ):
+            return False
+        wspki = verify_window_grant(
+            window_cert, anchor_spki=operator_spki, now=now, window_s=window_s
+        )
+        if wspki is None or operator_key_id != key_id_for(wspki):
+            return False
+        signer_spki = wspki
     elif operator_key_id != key_id_for(operator_spki):
         # An anchored-key signature that names a different key id than the
         # anchor's is refused before the verify, so a frame cannot probe which
