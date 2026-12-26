@@ -38,6 +38,8 @@ from pathlib import Path
 from typing import ParamSpec, TypeVar
 from uuid import uuid4
 
+from local_operator.session import open_io
+
 #: Reads the variable ONCE at import: the mark sites guard on :func:`enabled`,
 #: and a per-call ``getenv`` would be a string lookup on the read path the trace
 #: exists to measure. A process that wants a trace sets the variable before it
@@ -352,7 +354,7 @@ class ReadAttachOwnerLookupTrace:
 
 
 class ColdWorkerPhase(StrEnum):
-    """The selected default-executor handoffs, never request-supplied labels."""
+    """The selected worker handoffs, never request-supplied labels."""
 
     MODEL_SYNTHESIS = "model_synthesis"
     ACCOUNT_CONTEXT = "account_context"
@@ -400,7 +402,7 @@ class ColdOpenTrace:
         """
         workers = self._workers
         if workers is None:
-            return await asyncio.to_thread(func, *args, **kwargs)
+            return await open_io.offload(func, *args, **kwargs)
 
         sample: tuple[int, int, int] | None = None
 
@@ -425,11 +427,11 @@ class ColdOpenTrace:
         except Exception:  # noqa: BLE001 — failed diagnostics are not failed work
             submitted = None
         if submitted is None:
-            return await asyncio.to_thread(func, *args, **kwargs)
+            return await open_io.offload(func, *args, **kwargs)
 
         cancelled = False
         try:
-            return await asyncio.to_thread(run)
+            return await open_io.offload(run)
         except asyncio.CancelledError:
             # Don't join the original worker or read a sample that it may
             # still be writing. Cancellation is not result delivery.

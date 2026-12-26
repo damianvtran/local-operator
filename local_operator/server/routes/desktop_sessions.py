@@ -3733,9 +3733,10 @@ async def _create_session_impl(
         key = create_receipt_key(body.request_id, shape=shape)
         spec: ModelSpec | None = None
         # A recorded key short-circuits the admissions below: see the docstring.
-        # ``recorded`` is a read — it neither claims the key nor creates the store.
-        if not await asyncio.to_thread(
-            receipts(request).recorded, key, expected_identity=receipt_identity
+        # The probe and admissions must share the claim’s interactive lane; a
+        # busy default pool otherwise stalls even a recorded retry before claim.
+        if not await run_interactive(
+            request.app, receipts(request).recorded, key, expected_identity=receipt_identity
         ):
             # The SAME admissions ``create`` applies, in the SAME order ``preview``
             # applies them: the working directory, then the model (which writes
@@ -3806,7 +3807,7 @@ async def _create_session_impl(
                 # create answers 409 WITH THE ACTIVE RUN'S ID, which is what a
                 # second window uses to join the run rather than start a rival.
                 # The same read is how a page that mounts mid-run finds it.
-                active = await asyncio.to_thread(pool.active_config_run)
+                active = await run_interactive(request.app, pool.active_config_run)
                 if active is not None:
                     raise HTTPException(
                         409,
@@ -3815,13 +3816,13 @@ async def _create_session_impl(
                     )
             elif body.peer:
                 if body.model is not None:
-                    spec = await asyncio.to_thread(_draft_model_spec, body.model)
+                    spec = await run_interactive(request.app, _draft_model_spec, body.model)
             else:
-                await asyncio.to_thread(resolve_working_directory, body.cwd)
+                await run_interactive(request.app, resolve_working_directory, body.cwd)
                 if body.model is not None:
                     # Off the loop: the catalogue it reads is a disk document, and for
                     # an unshipped model the metadata resolver may consult the provider.
-                    spec = await asyncio.to_thread(_draft_model_spec, body.model)
+                    spec = await run_interactive(request.app, _draft_model_spec, body.model)
                 if body.target is not None:
                     target_row = body.target.model_dump()
                     from local_operator.agents import AgentRegistry
@@ -3830,7 +3831,8 @@ async def _create_session_impl(
                     )
                     from local_operator.teams import TeamRegistry
 
-                    await asyncio.to_thread(
+                    await run_interactive(
+                        request.app,
                         # The registries are BUILT in the worker too: both constructors walk
                         # their directories, which the argument list ran on the loop.
                         lambda: validate_target(
@@ -3838,7 +3840,7 @@ async def _create_session_impl(
                             TeamRegistry(pool.root),
                             target_row["kind"],
                             target_row["name"],
-                        )
+                        ),
                     )
                 if body.draft_id is not None:
                     # The DRAFT id is an admission of its own, decided AFTER the
@@ -3850,7 +3852,9 @@ async def _create_session_impl(
                     # the draft; that is ``create``'s job) and ``create`` re-asks it
                     # itself, after its own admissions — so the two call sites cannot
                     # disagree.
-                    await asyncio.to_thread(pool.assert_draft_unmaterialised, body.draft_id)
+                    await run_interactive(
+                        request.app, pool.assert_draft_unmaterialised, body.draft_id
+                    )
         result = await receipts(request).run(
             key,
             body.model_dump(),
@@ -4056,7 +4060,7 @@ async def draft_mint(body: DraftMint, request: Request):
             # ``mint_draft`` re-runs the pool's own admissions (cwd, target) for
             # every mint, which is what makes the stale path's re-admission
             # complete without this route asking twice on the first path.
-            spec = await asyncio.to_thread(_draft_model_spec, body.model)
+            spec = await run_interactive(request.app, _draft_model_spec, body.model)
         draft_id = await pool.mint_draft(
             body.cwd,
             target=target,
@@ -4074,17 +4078,18 @@ async def draft_mint(body: DraftMint, request: Request):
         spec: ModelSpec | None = None
         # A recorded key short-circuits the admissions below, exactly as on
         # ``create``: a replayed retry replays, it does not re-admit.
-        if not await asyncio.to_thread(receipts(request).recorded, key):
-            await asyncio.to_thread(resolve_working_directory, body.cwd)
+        if not await run_interactive(request.app, receipts(request).recorded, key):
+            await run_interactive(request.app, resolve_working_directory, body.cwd)
             if body.model is not None:
-                spec = await asyncio.to_thread(_draft_model_spec, body.model)
+                spec = await run_interactive(request.app, _draft_model_spec, body.model)
             if body.target is not None:
                 target_row = body.target.model_dump()
                 from local_operator.agents import AgentRegistry
                 from local_operator.server.utils.desktop_profiles import validate_target
                 from local_operator.teams import TeamRegistry
 
-                await asyncio.to_thread(
+                await run_interactive(
+                    request.app,
                     # The registries are BUILT in the worker too: both constructors walk
                     # their directories, which the argument list ran on the loop.
                     lambda: validate_target(
@@ -4092,7 +4097,7 @@ async def draft_mint(body: DraftMint, request: Request):
                         TeamRegistry(pool.root),
                         target_row["kind"],
                         target_row["name"],
-                    )
+                    ),
                 )
         return reply(
             await receipts(request).run(
