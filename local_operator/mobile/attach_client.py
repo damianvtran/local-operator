@@ -1205,6 +1205,78 @@ def dialable_record_exists(config_dir: Path, pid: int) -> bool | None:
     return False
 
 
+#: ``OSStatus`` values from a presence prompt that mean the human did NOT finish
+#: (or pass) the gesture: ``errSecUserCanceled`` (-128) and ``errSecAuthFailed``
+#: (-25293, Touch ID failed to recognise / authentication failed). Derived from
+#: ``keychain.py`` (``_ERR_SEC_USER_CANCELED``) and Security.framework's
+#: ``errSecAuthFailed``. ``USAGE_REFUSED`` (``site == "usage"``) is deliberately NOT
+#: here: in ``se-keyagent.c`` EXIT_USAGE (5) is only emitted for a bad verb, bad
+#: flag, protocol mismatch or unreadable payload — never a human cancel — so a
+#: usage refusal is a broken/incompatible signer, not an uncompleted gesture.
+_PRESENCE_NOT_COMPLETED_STATUSES = frozenset({-128, -25293})
+
+
+def _local_signing_refusal(exc: Exception, *, trigger: str) -> Exception:
+    """Classify a ``sign_challenge`` failure into the truthful typed refusal.
+
+    Branches on closed facts (``KeyagentError.kind``, ``site``, ``status``), never
+    on localised prose — except ``sign.py``'s stable no-key refusal prefix
+    ``"no operator key on this machine"`` (the software/no-signer case that has
+    no ``KeyagentError`` cause), which maps to the existing unconfigured class.
+    """
+    from local_operator.operator.macos.keyagent import KeyagentError
+    from local_operator.session.errors import (
+        OperatorAuthorityRequired,
+        OperatorAuthorityUnconfigured,
+        OperatorGestureNotCompleted,
+        OperatorSignerUnavailable,
+    )
+
+    keyagent_error: KeyagentError | None = None
+    node: BaseException | None = exc
+    for _ in range(8):
+        if node is None:
+            break
+        if isinstance(node, KeyagentError):
+            keyagent_error = node
+            break
+        node = node.__cause__
+
+    status = exc.status if isinstance(exc, KeyBackendError) else None
+    if status is None and keyagent_error is not None:
+        status = keyagent_error.status
+
+    # A timeout in ``load()`` -> ``public()`` key lookup happens BEFORE any
+    # presence sheet exists (MINOR-1): a wedged helper, not a user gesture.
+    if (
+        keyagent_error is not None
+        and keyagent_error.kind == "timeout"
+        and isinstance(exc, KeyBackendError)
+        and exc.phase == "load"
+    ):
+        return OperatorSignerUnavailable(trigger=trigger)
+
+    # Gesture not completed: dismissed sheet, helper timeout, or Touch ID/auth
+    # failure status (whether reported directly on KeyBackendError or nested).
+    if keyagent_error is not None and keyagent_error.kind in ("cancelled", "timeout"):
+        return OperatorGestureNotCompleted(trigger=trigger)
+    if isinstance(status, int) and status in _PRESENCE_NOT_COMPLETED_STATUSES:
+        return OperatorGestureNotCompleted(trigger=trigger)
+
+    # No operator key set up on this computer: the unconfigured category, whose
+    # copy names operator-authority setup rather than pretending Touch ID works.
+    if keyagent_error is not None and keyagent_error.kind == "no-key":
+        return OperatorAuthorityUnconfigured(trigger=trigger)
+    if isinstance(exc, KeyBackendError) and "no operator key on this machine" in str(exc):
+        return OperatorAuthorityUnconfigured(trigger=trigger)
+
+    # Broken/mismatched install: absent, unverified, killed, protocol, or a
+    # framework/entitlement/usage refusal on sign or lookup. Also the fallback
+    # for an unexpected signer exception — never a silent unsigned frame.
+    refusal: OperatorAuthorityRequired = OperatorSignerUnavailable(trigger=trigger)
+    return refusal
+
+
 class AttachClient:
     """One authenticated ``attach`` connection to a live session's registrant.
 
@@ -2160,11 +2232,13 @@ class AttachClient:
         prompt-free (design §3), and prompting it would be a regression in the
         one surface that already worked.
 
-        A frame the runtime advertises no support for, an ORDINARY frame, and a
-        failed prompt all return the frame unchanged — the runtime then answers
-        with its typed refusal, which is the copy that names the real levers. A
-        client that silently dropped the request would leave the reader with no
-        answer at all.
+        A frame the runtime advertises no support for (an OLD runtime) and an
+        ORDINARY frame return unchanged, exactly as before. A failed challenge
+        or local signing attempt on a signature-capable owner raises a typed
+        ``OperatorAuthorityRequired`` subclass instead of sending a frame we
+        already know is unsigned and doomed to refusal: sending it would only
+        replace the real local cause with generic "authorise from the machine
+        running the session" copy.
         """
         if getattr(self, "_authority_bearing", False):
             return frame
@@ -2176,17 +2250,29 @@ class AttachClient:
         action, request_id = target
         signature = await self._operator_signature(action, request_id)
         if signature is None:
+            # Only reachable for construction-free test doubles that stub
+            # ``_operator_signature`` itself; the real method never returns None
+            # on a failure.
             return frame
         return {**frame, "operator_sig": signature.sig, "operator_key_id": signature.key_id}
 
     async def _operator_signature(self, action: str, request_id: str) -> Any | None:
-        """One signature for one action, or ``None`` when none could be obtained.
+        """One signature for one action; raise a typed refusal when none can be had.
 
-        ``None`` is a supported answer rather than an error: the reader then gets
-        the runtime's typed refusal, whose copy names the levers that DO work
-        here (this machine's presence store, a paired phone, ``--yolo``), which is
-        strictly more useful than a client-side sentence that cannot know what
-        went wrong.
+        FAILURE IS TYPED, NEVER A SILENT UNSIGNED FRAME. By the time this runs,
+        the caller lacks spawn-capability authority (``_authority_bearing`` False)
+        and the owner advertises ``operator-signature-v1`` — so an unsigned
+        ``approval_answer`` / ``slash`` / ``slash_result`` is guaranteed to be
+        refused. Returning ``None`` there discarded the real cause (broken local
+        helper, cancelled prompt, failed challenge) and replaced it with the
+        runtime's generic refusal copy. Instead:
+          * broken local signer -> ``OperatorSignerUnavailable`` (or
+            ``OperatorAuthorityUnconfigured`` when no operator key is set up);
+          * cancelled / timed-out / failed gesture -> ``OperatorGestureNotCompleted``;
+          * challenge minting failure -> ``OperatorChallengeUnavailable``.
+        All three are ``OperatorAuthorityRequired`` subclasses carrying
+        ``trigger`` (``approval_answer`` for cards) so routes keep
+        ``still_pending: True`` and Deny stays ordinary.
 
         THE MEMO IS POPPED, not read, and that is the single-use rule reaching
         the client: the challenge behind a signature is spent the moment the
@@ -2202,6 +2288,13 @@ class AttachClient:
         connection's reader task — and every other session multiplexed onto the
         same TUI — for as long as the prompt is on screen.
         """
+        from local_operator.session.errors import OperatorChallengeUnavailable
+
+        # ``decide`` is a bridge/site decision card, never a session-gate
+        # loosening (``slash_result`` copy names ``/approvals`` and would lie).
+        trigger = {"approve": "approval_answer", "decide": "bridge_decide"}.get(
+            action, "slash_result"
+        )
         cached = self._operator_signatures.pop((action, request_id), None)
         if cached is not None:
             return cached
@@ -2228,26 +2321,30 @@ class AttachClient:
             reply = await self._request_frame(
                 "operator_challenge", action=action, request_id=request_id, **marker
             )
-        except Exception as exc:  # noqa: BLE001 — an owner that predates the op
-            # An OLDER owner answers this with its generic unknown-op error frame,
-            # which is exactly the "predates the feature" signal the design
-            # relies on (a capability string, not a PROTOCOL_VERSION bump, so the
-            # rest of control keeps working). Logged at debug because on an old
-            # owner it is the expected outcome rather than a fault.
-            logger.debug("attach: no operator challenge from this owner: %s", exc)
-            return None
+        except Exception as exc:  # noqa: BLE001 — timeout, disconnect, or error frame
+            # ``_present_operator_signature`` only calls us when the owner
+            # ADVERTISED ``operator-signature-v1``; old owners without the token
+            # never reach here. A failure to mint a challenge on a supporting
+            # owner is a challenge failure, reported truthfully.
+            logger.info("attach: could not obtain an operator challenge: %s", exc)
+            raise OperatorChallengeUnavailable(trigger=trigger) from exc
         finally:
             self._requesting_challenge = False
-        challenge = reply.get("challenge")
-        if reply.get("op") == "error":
-            # An owner that does not know the op, or that refused it. Both are the
-            # "cannot sign here" answer, and the reader gets the runtime's own
-            # typed refusal for the frame that needed the signature.
-            logger.debug("attach: the owner refused an operator challenge: %s", reply)
-            return None
+        challenge = reply.get("challenge") if isinstance(reply, Mapping) else None
+        if not isinstance(reply, Mapping) or reply.get("op") == "error":
+            logger.info("attach: the owner refused an operator challenge: %s", reply)
+            if action == "decide" and isinstance(reply, Mapping):
+                # The runtime's challenge refusal on a bridge/site decision
+                # names the decision's OWN remedy (e.g. the site card's
+                # "answer from your own computer, not from a phone" copy).
+                # Replacing it with generic challenge copy hid that remedy.
+                detail = reply.get("message")
+                if isinstance(detail, str) and detail.strip():
+                    raise OperatorChallengeUnavailable(detail, trigger=trigger)
+            raise OperatorChallengeUnavailable(trigger=trigger)
         if not isinstance(challenge, str) or not is_wire_hex(challenge):
             logger.warning("attach: the owner sent no usable operator challenge")
-            return None
+            raise OperatorChallengeUnavailable(trigger=trigger)
         copy = effect_copy(
             purpose=action, session_id=getattr(self, "_session_id", "") or "", request_id=request_id
         )
@@ -2264,9 +2361,11 @@ class AttachClient:
                 session_id=getattr(self, "_session_id", "") or "",
                 request_id=request_id,
             )
-        except KeyBackendError as exc:
+        except Exception as exc:  # noqa: BLE001 — classified into a typed refusal below
+            # CancelledError/BaseException still propagate. Never send unsigned
+            # after a failed sign attempt: classify the local cause.
             logger.info("attach: could not sign the operator challenge: %s", exc)
-            return None
+            raise _local_signing_refusal(exc, trigger=trigger) from exc
 
     def _present_authority(
         self, frame: dict[str, Any], *, operator_ask: bool = False

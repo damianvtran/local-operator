@@ -30,13 +30,14 @@ execution (zero tautological mocks):
 from __future__ import annotations
 
 import ast
+import asyncio
 import base64
 import io
 import json
 import os
 import time
 import zipfile
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -70,6 +71,7 @@ from local_operator.harness.types import (
 )
 from local_operator.mcp.tool_bridge import clean_outbound_args, outbound_args_note
 from local_operator.session import creation as creation_mod
+from local_operator.session import session as session_mod
 from local_operator.session.session import Session, _needs_visual_audit
 from local_operator.session.transcript import Transcript
 from local_operator.tools import eval as eval_tool
@@ -199,6 +201,35 @@ _TEST_MODEL = ModelSpec(
     reasoning_effort="high",
     reasoning_efforts=("low", "medium", "high"),
 )
+
+
+@pytest.fixture(autouse=True)
+def _isolate_live_sessions_registry() -> Iterator[None]:
+    """Isolate process-global ``_LIVE_SESSIONS`` per test in this module only.
+
+    Shared xdist workers run many test modules in one process, and neighbour
+    tests leave undisposed ``Session`` objects strongly referenced after their
+    test finishes. ``Session._allow_passive_workspace_discovery_sync`` fail-closes
+    on ANY non-child, non-side live in-process session in ``_LIVE_SESSIONS``
+    regardless of that peer's CWD, so leaked entries from earlier tests turn
+    home-CWD sole-session tests red under unlucky shard/test orderings.
+
+    Snapshot and remove only the entries present before the test, let the
+    test's own ``Session`` registrations proceed normally inside it, and restore
+    the exact pre-test dict on teardown. Sessions created INSIDE a test are
+    present in ``_LIVE_SESSIONS`` for that test, so intra-test peer-isolation
+    checks still fail closed and production behavior is untouched.
+    """
+    with session_mod._LIVE_SESSIONS_LOCK:
+        saved = dict(session_mod._LIVE_SESSIONS)
+        for sid in saved:
+            session_mod._LIVE_SESSIONS.pop(sid, None)
+    try:
+        yield
+    finally:
+        with session_mod._LIVE_SESSIONS_LOCK:
+            session_mod._LIVE_SESSIONS.clear()
+            session_mod._LIVE_SESSIONS.update(saved)
 
 
 # ---------------------------------------------------------------------------
@@ -363,6 +394,97 @@ async def test_gen27_a1_home_cwd_sole_session_bounded_discovery_and_shared_host_
         assert sess_empty._allow_passive_workspace_discovery_sync() is False
     finally:
         await sess_empty.dispose()
+
+
+@pytest.fixture(scope="module")
+def _prior_test_leaked_session(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Session]:
+    """Simulate an undisposed Session leaked by an earlier test module.
+
+    Module scope guarantees setup runs BEFORE this test's function-scoped
+    ``_isolate_live_sessions_registry`` autouse fixture snapshots
+    ``_LIVE_SESSIONS``, while the generator frame holds a strong reference to
+    the non-disposed session for the entire test so its weakref cannot die.
+    Teardown runs AFTER the isolation fixture restores the pre-test dict, so it
+    also proves the leaked weakref was restored intact, then disposes cleanly.
+    """
+    root = tmp_path_factory.mktemp("prior_leaked_session")
+    leaked = Session(
+        model=_TEST_MODEL,
+        stream_fn=_ForkableStream(lambda _r: _text_turn("leaked")),
+        tools=[],
+        transcript=Transcript(root / "sessions" / "prior-leaked-sid"),
+        session_id="prior-leaked-sid",
+        cwd=str(root / "prior_cwd"),
+        system_blocks_provider=lambda: ["stable"],
+    )
+    try:
+        assert session_mod._LIVE_SESSIONS.get(leaked.session_id) is not None
+        yield leaked
+        assert leaked._disposed is False
+        restored = session_mod._LIVE_SESSIONS.get(leaked.session_id)
+        assert restored is not None and restored() is leaked
+    finally:
+        asyncio.run(leaked.dispose())
+    assert leaked.session_id not in session_mod._LIVE_SESSIONS
+
+
+@pytest.mark.asyncio
+async def test_gen27_live_sessions_registry_isolated_from_prior_test_leaks(
+    _prior_test_leaked_session: Session,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cross-test ``_LIVE_SESSIONS`` leaks must not block sole-session home discovery."""
+    leaked = _prior_test_leaked_session
+    # The simulated prior-test leak is alive and strongly held throughout, yet
+    # absent from this test's isolated registry view.
+    assert leaked._disposed is False
+    assert not leaked._side_conversation
+    assert not leaked._parent_session_id
+    assert leaked.session_id not in session_mod._LIVE_SESSIONS
+
+    fake_home = tmp_path / "fake_home"
+    (fake_home / "Desktop").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    cfg = tmp_path / "cfg"
+    (cfg / "sessions").mkdir(parents=True)
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(cfg))
+
+    sess = Session(
+        model=_TEST_MODEL,
+        stream_fn=_ForkableStream(lambda _r: _text_turn("done")),
+        tools=[],
+        transcript=Transcript(cfg / "sessions" / "sole-sid"),
+        session_id="sole-sid",
+        cwd=str(fake_home),
+        system_blocks_provider=lambda: ["stable"],
+    )
+    try:
+        own_ref = session_mod._LIVE_SESSIONS.get(sess.session_id)
+        assert own_ref is not None and own_ref() is sess
+        assert sess._allow_passive_workspace_discovery_sync() is True
+
+        # A peer created INSIDE this test on the SAME home CWD must still block!
+        peer = Session(
+            model=_TEST_MODEL,
+            stream_fn=_ForkableStream(lambda _r: _text_turn("peer")),
+            tools=[],
+            transcript=Transcript(tmp_path / "in_test_peer_t"),
+            session_id="in-test-peer-sid",
+            cwd=str(fake_home),
+            system_blocks_provider=lambda: ["stable"],
+        )
+        try:
+            peer_ref = session_mod._LIVE_SESSIONS.get(peer.session_id)
+            assert peer_ref is not None and peer_ref() is peer
+            assert sess._allow_passive_workspace_discovery_sync() is False
+        finally:
+            await peer.dispose()
+        assert sess._allow_passive_workspace_discovery_sync() is True
+    finally:
+        await sess.dispose()
 
 
 # ---------------------------------------------------------------------------

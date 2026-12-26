@@ -4498,6 +4498,11 @@ class AttachedSession:
         except (ApprovalDetailReviewRequired, OperatorAuthorityRequired):
             # These refusals leave the card parked (the route replies 422 with
             # ``still_pending``). A retry must never turn one into a receipt.
+            # Includes AttachClient's pre-send local signing refusals
+            # (OperatorSignerUnavailable / OperatorGestureNotCompleted /
+            # OperatorChallengeUnavailable / OperatorAuthorityUnconfigured),
+            # which subclass OperatorAuthorityRequired and are also raised
+            # directly by the first _issue above (outside this except's reach).
             raise
         except (OwnerAckTimeout, ValueError, RuntimeError) as error:
             # NARROW ON PURPOSE (agent review round 1, MINOR-1). These are the
@@ -4776,13 +4781,21 @@ class AttachedSession:
         """
         try:
             await call()
+        except OperatorAuthorityRequired as exc:
+            # An authority/signer refusal leaves the ask UNDECIDED and carries a
+            # stable ``code`` the desktop answer route answers as 422
+            # ``still_pending: true`` rather than a 409 that tells the renderer
+            # the card is gone. The verdict-dict shape is kept (TUI callers read
+            # ``ok``/``error``), with ``code`` named exactly as
+            # ``Session.bridge_decide``'s ``_refuse_with_code`` already names it.
+            return {"ok": False, "error": str(exc), "code": exc.code}
         except (ValueError, RuntimeError, ConnectionError) as exc:
             return {"ok": False, "error": str(exc) or "the ask was refused"}
-        # The OWNER's exact shape: ``{"ok": ...}`` and an ``"error"`` when it is
-        # False, with nothing else. The wire returns a detail string, but the
-        # dock reads only these two keys, and a third one here would be a
-        # second contract the caller has to know about (agent review round 5,
-        # NIT).
+        # The OWNER's exact shape for an ordinary refusal/acceptance:
+        # ``{"ok": ...}`` and an ``"error"`` when it is False, with nothing else.
+        # The wire returns a detail string, but the dock reads only these two
+        # keys (agent review round 5, NIT); only typed authority refusals above
+        # carry ``code``, on the ``Session.bridge_decide`` refusal precedent.
         return {"ok": True}
 
     async def _ask_client_method(

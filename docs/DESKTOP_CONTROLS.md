@@ -117,8 +117,22 @@ code keeps working) and the copy names `lop operator install` instead of offerin
 remedies that cannot run. `/approvals ask`, a bare `/approvals`, every other
 command and every non-approval op are unaffected. The CARD route answers the same 422 with `still_pending: true`,
 because the card is still parked — it is not `409 no longer pending`, which
-would say the question expired. The app must present the refusal as an ordinary
-command error rather than retrying, and must not imply the mode changed.
+would say the question expired. Alongside `operator_authority_required` and
+`operator_authority_unconfigured`, card and signed-door ask refusals can also
+carry these typed 422 codes when local signing on this computer failed before
+anything was sent: `operator_signer_unavailable` (the local key helper is
+missing, unverified, or failed, including a key-lookup timeout),
+`operator_gesture_not_completed` (the presence gesture was cancelled, timed out
+at the signing prompt, or failed authentication), and
+`operator_challenge_unavailable` (this computer could not obtain a fresh
+challenge from the session). All three keep the card/ask undecided and carry
+`still_pending: true` in the 422 detail envelope on both the gate card branch
+and the signed-door ask (`question_id`) branch (`AttachedSession.bridge_decide`);
+for `bridge_decide` this applies to both approve and deny because both words
+are authority-increasing. Profile-action (`prv_`) approvals answer 422 with
+`code` and no `still_pending` field. The app must present the refusal as an
+ordinary command/card error rather than treating it as `409` expiry, must keep
+the card answerable, and must not imply the mode or decision changed.
 The frontend must obtain explicit default scope and premium-pricing consent in
 its forms. Retain locally selected images while presenting an interactive action.
 

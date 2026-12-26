@@ -1,0 +1,32 @@
+{
+  "schema": 1,
+  "locale": "es",
+  "namespace": "wire.errors.approval_signing",
+  "history_sha256": "659ff1103bbcc84f1db9615994294398464ab629f8ea24a06f612f7efa4a4e59",
+  "entries": [
+    {
+      "locale": "es",
+      "namespace": "wire.errors.approval_signing",
+      "source_sha256": "db95a4e30bf3aad358e7af9232e4695e79e2155925dea595681a3489729fcf92",
+      "target_sha256": "c0d8975f6c67585672263859ee3cc2fac658b8aaf046cb94892d4b0f4dc936f8",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-25",
+        "fallback": "none"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-25",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "fallback_used": false,
+        "session": "34e291551149"
+      },
+      "status": "passed",
+      "note": "PR #5907 independent audit @ea8d1e417fa7 (i18n-auditor, kimi-k3.2-flash): 6/6 pass, 0 unresolved blocker/major, 0 placeholders. EN/target sha256 + HEAD bytes verified; commands, Denegar label, tú register OK. Deferred NIT: 'sigue endureciendo' progressive phrasing."
+    }
+  ]
+}

@@ -7515,7 +7515,22 @@ async def answer(session_id: str, body: Answer, request: Request):
                         return reply({"detail": decided})
                     verdict = await bridge.remote.bridge_decide(*target)
                     if isinstance(verdict, Mapping) and not verdict.get("ok", True):
-                        raise ValueError(str(verdict.get("error") or "the decision was refused"))
+                        from local_operator.session.errors import (
+                            OPERATOR_AUTHORITY_REFUSAL_CODES,
+                        )
+
+                        vcode = verdict.get("code")
+                        message = str(verdict.get("error") or "the decision was refused")
+                        if isinstance(vcode, str) and vcode in OPERATOR_AUTHORITY_REFUSAL_CODES:
+                            # Local signer/challenge refusals (and typed authority
+                            # refusals) happen BEFORE any decision reaches the
+                            # bridge/site card: it is still open, not expired.
+                            raise HTTPException(
+                                422,
+                                _wd.desktop_refusal(error=message).envelope(code=vcode)
+                                | {"still_pending": True},
+                            ) from None
+                        raise ValueError(message)
                     return reply({"detail": "decided"})
                 detail = await bridge.remote.ask_respond(
                     body.ask_id,
@@ -7524,6 +7539,14 @@ async def answer(session_id: str, body: Answer, request: Request):
                     revise=bool(body.revise),
                     **image_kwargs,
                 )
+            except OperatorAuthorityRequired as error:
+                # Serving handles / doubles that raise the typed refusal directly
+                # (rather than returning a verdict dict) get the same 422.
+                raise HTTPException(
+                    422,
+                    _wd.desktop_refusal(error=str(error)).envelope(code=error.code)
+                    | {"still_pending": True},
+                ) from None
             except (ValueError, RuntimeError) as error:
                 # BOTH classes, and the second is not defensive padding: a refusal
                 # that crossed the WIRE arrives as a ``RuntimeError``
