@@ -2169,37 +2169,35 @@ def _resolve_attachments(payload: dict[str, Any], attachments: AttachmentStore) 
 _ATTACHMENT_FLOOR_BYTES = 1024
 
 
-def _line_start_before(handle: BinaryIO, end: int) -> int:
-    """Offset where the row whose bytes END at ``end`` begins.
+def _entry_start_in_bytes(buf: bytes, entry_id: str) -> int | None:
+    """Offset inside ``buf`` where the row carrying ``entry_id`` opens, or None.
 
-    ``end`` is a row END offset as the verified locator returns it: just past
-    the row's terminating newline, so the scan for the PREVIOUS newline starts
-    at ``end - 1`` (exclusive). Journal rows never contain a raw newline (JSON
-    escapes it), so the newline scan is the reader's own row boundary. Returns
-    0 when the row opens the file.
+    The same byte needle the cursor locator uses, accepted only at a line start
+    (buffer start or right after a newline). ``None`` means "cannot re-anchor
+    exactly": the caller keeps its older, wider suffix, which is still verified.
     """
-    position = max(0, end - 1)
-    while position > 0:
-        start = max(0, position - _BACKWARD_CHUNK_BYTES)
-        handle.seek(start)
-        buf = handle.read(position - start)
-        index = buf.rfind(b"\n")
-        if index != -1:
-            return start + index + 1
-        position = start
-    return 0
+    needle = _cursor_needle(entry_id)
+    index = buf.find(needle)
+    while index != -1:
+        if index == 0 or buf[index - 1] == 0x0A:
+            return index
+        index = buf.find(needle, index + 1)
+    return None
 
 
 @dataclass(frozen=True)
 class TailAnchor:
     """The verified byte suffix a cached tail page's rows were decoded from.
 
-    ``[suffix_start, size)`` spans every returned row (plus any skipped blank,
-    hidden or malformed lines between them) and ``digest`` is blake2b over
-    exactly those bytes. An APPEND leaves that range byte-identical, so a
-    digest match over the longer file proves the cached rows are still that
-    file suffix's rows; a rewrite or rotation changes the digest (or the inode)
-    and the caller falls back to a normal read.
+    ``[suffix_start, size)`` spans the returned rows (plus any skipped blank,
+    hidden or malformed lines between them) from the OLDEST returned row's
+    first byte, and ``digest`` is blake2b over exactly those bytes. An APPEND
+    leaves that range byte-identical, so a digest match over the longer file
+    proves the cached rows are still that file suffix's rows; a rewrite or
+    rotation changes the digest (or the inode) and the caller falls back to a
+    normal read. Extending a page RE-ANCHORS to the oldest row the new page
+    keeps, so the suffix stays the page window's own span and does not grow
+    with the session's append history.
     """
 
     suffix_start: int
@@ -2212,9 +2210,14 @@ _TAIL_ANCHOR_DIGEST_SIZE = 16
 #: already stops after ``limit + 1`` rows, so a huge catch-up gains nothing
 #: from extension.
 _TAIL_EXTEND_MAX_APPEND_BYTES = 4 << 20
+#: The suffix an anchor may cover. A page of normal rows spans far less; a
+#: monster-row page past this is simply not anchored (and an extension that
+#: cannot re-anchor below the bound answers None), so extension never reads or
+#: hashes more than this on any append, whatever the chain length.
+_TAIL_ANCHOR_MAX_SUFFIX_BYTES = 8 << 20
 
 
-def _tail_digest(*chunks: bytes) -> bytes:
+def _tail_digest(*chunks: "bytes | memoryview") -> bytes:
     digest = hashlib.blake2b(digest_size=_TAIL_ANCHOR_DIGEST_SIZE)
     for chunk in chunks:
         digest.update(chunk)
@@ -2237,18 +2240,20 @@ def tail_anchor_for_page(directory: str | Path, page: TranscriptPage) -> TailAnc
         or not page.entries
     ):
         return None
-    path = Path(directory) / TRANSCRIPT_FILENAME
+    path, codec = compression.transcript_source(Path(directory))
+    if codec is not None:
+        # An archived session is never anchored: its page came from the plain
+        # journal (`source_is_plain` above), so an archive now present means
+        # the source moved and the ordinary read owns the answer.
+        return None
     try:
         with path.open("rb") as handle:
             st = os.fstat(handle.fileno())
             if _page_source_signature(st) != page.source_signature:
                 return None
             size = st.st_size
-            oldest_end = _locate_cursor_row(handle, size, page.entries[0].id)
-            if oldest_end is None:
-                return None
-            start = _line_start_before(handle, oldest_end)
-            if start >= size:
+            start = _locate_cursor_row(handle, size, page.entries[0].id, want_start=True)
+            if start is None or start >= size or size - start > _TAIL_ANCHOR_MAX_SUFFIX_BYTES:
                 return None
             handle.seek(start)
             suffix = handle.read(size - start)
@@ -2287,7 +2292,9 @@ def extend_cached_tail_page(
         or anchor.suffix_start >= anchor.size
     ):
         return None
-    path = Path(directory) / TRANSCRIPT_FILENAME
+    path, codec = compression.transcript_source(Path(directory))
+    if codec is not None:
+        return None
     try:
         handle = path.open("rb")
     except OSError:
@@ -2322,7 +2329,11 @@ def extend_cached_tail_page(
             return None
     verified = source if _page_source_signature(end_stat) == source else None
     new_entries: list[TranscriptEntry] = []
+    new_starts: list[int] = []
+    position = anchor.size
     for raw in appended.split(b"\n"):
+        line_start = position
+        position += len(raw) + 1
         if not raw.strip():
             continue
         entry = TranscriptEntry.from_json(raw.decode("utf-8", errors="replace"))
@@ -2331,19 +2342,35 @@ def extend_cached_tail_page(
         if visible_only and not _is_visible_page_entry(entry):
             continue
         new_entries.append(entry)
+        new_starts.append(line_start)
     old = previous.entries
     old_count = len(old)
-    if len(new_entries) >= limit:
-        entries = tuple(new_entries[-limit:])
-        has_more = len(new_entries) > limit or old_count > 0 or previous.has_more
+    new_count = len(new_entries)
+    if new_count >= limit:
+        first_new = new_count - limit
+        entries = tuple(new_entries[first_new:])
+        has_more = new_count > limit or old_count > 0 or previous.has_more
+        new_suffix_start = new_starts[first_new]
     else:
-        need = limit - len(new_entries)
+        need = limit - new_count
         if old_count > need:
-            entries = old[old_count - need :] + tuple(new_entries)
+            first_old = old_count - need
+            entries = old[first_old:] + tuple(new_entries)
             has_more = True
+            # Re-anchor to the oldest row the new page keeps, so the suffix is
+            # that row's span + this append, not every byte since the page was
+            # first cached (an unbounded chain made extension slower than the
+            # full read it replaces). Not found -> keep the wider verified one.
+            relative = _entry_start_in_bytes(suffix, old[first_old].id)
+            new_suffix_start = anchor.suffix_start + (relative or 0)
         else:
             entries = old + tuple(new_entries)
             has_more = previous.has_more
+            new_suffix_start = anchor.suffix_start
+    if size - new_suffix_start > _TAIL_ANCHOR_MAX_SUFFIX_BYTES:
+        # Cannot keep the anchor bounded: the ordinary read re-anchors from a
+        # fresh page (or leaves a monster page unanchored).
+        return None
     page = TranscriptPage(
         entries=entries,
         has_more=has_more,
@@ -2351,11 +2378,14 @@ def extend_cached_tail_page(
         source_is_plain=True,
         archive_generation=None,
     )
-    new_anchor = TailAnchor(
-        suffix_start=anchor.suffix_start,
-        size=size,
-        digest=_tail_digest(suffix, appended),
-    )
+    if new_suffix_start >= anchor.size:
+        # The whole new page is appended rows: the suffix is a tail of appended.
+        new_digest = _tail_digest(memoryview(appended)[new_suffix_start - anchor.size :])
+    else:
+        new_digest = _tail_digest(
+            memoryview(suffix)[new_suffix_start - anchor.suffix_start :], appended
+        )
+    new_anchor = TailAnchor(suffix_start=new_suffix_start, size=size, digest=new_digest)
     return page, new_anchor
 
 
@@ -2655,7 +2685,12 @@ def _verified_row_end(handle: BinaryIO, start: int, cursor_id: str) -> int | Non
 
 
 def _locate_cursor_row_in_bytes(
-    handle: BinaryIO, end_of_file: int, cursor_id: str, window: int | None
+    handle: BinaryIO,
+    end_of_file: int,
+    cursor_id: str,
+    window: int | None,
+    *,
+    want_start: bool = False,
 ) -> int | None:
     """The newest cursor row whose start lies within ``window`` bytes of EOF.
 
@@ -2700,13 +2735,15 @@ def _locate_cursor_row_in_bytes(
             if _byte_before(handle, hit) in (b"", b"\n"):
                 row_end = _verified_row_end(handle, hit, cursor_id)
                 if row_end is not None:
-                    return row_end
+                    return hit if want_start else row_end
             index = buf.rfind(needle, 0, index)
         position = start
     return None
 
 
-def _locate_cursor_row(handle: BinaryIO, end_of_file: int, cursor_id: str) -> int | None:
+def _locate_cursor_row(
+    handle: BinaryIO, end_of_file: int, cursor_id: str, *, want_start: bool = False
+) -> int | None:
     """Where the NEWEST row carrying ``cursor_id`` ends, or ``None``.
 
     The windowed search first, because the pages a reader actually waits on —
@@ -2724,10 +2761,12 @@ def _locate_cursor_row(handle: BinaryIO, end_of_file: int, cursor_id: str) -> in
     could be located in bytes, and the caller then walks from EOF exactly as it
     always did — the only path that can answer whether the cursor exists at all.
     """
-    located = _locate_cursor_row_in_bytes(handle, end_of_file, cursor_id, _PAGE_LOCATE_WINDOW_BYTES)
+    located = _locate_cursor_row_in_bytes(
+        handle, end_of_file, cursor_id, _PAGE_LOCATE_WINDOW_BYTES, want_start=want_start
+    )
     if located is not None:
         return located
-    return _locate_cursor_row_in_bytes(handle, end_of_file, cursor_id, None)
+    return _locate_cursor_row_in_bytes(handle, end_of_file, cursor_id, None, want_start=want_start)
 
 
 def _locate_row_in_bytes(handle: BinaryIO, end_of_file: int, raw: bytes) -> int | None:

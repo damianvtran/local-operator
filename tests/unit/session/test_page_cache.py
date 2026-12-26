@@ -734,9 +734,7 @@ def _append_rows(path: Path, entries: list[TranscriptEntry]) -> None:
 
 
 def _message_entry(row_id: str, index: int) -> TranscriptEntry:
-    return TranscriptEntry(
-        row_id, float(index), ENTRY_MESSAGE, {"role": "user", "content": row_id}
-    )
+    return TranscriptEntry(row_id, float(index), ENTRY_MESSAGE, {"role": "user", "content": row_id})
 
 
 def _refuse_full_reads(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -747,9 +745,7 @@ def _refuse_full_reads(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_tail_page_extends_across_an_append_without_a_full_read(
-    tmp_path, monkeypatch
-):
+async def test_a_tail_page_extends_across_an_append_without_a_full_read(tmp_path, monkeypatch):
     """The append-every-durable-row path: reuse the cached rows, decode only what grew."""
     directory = tmp_path / "sess"
     path = _journal(directory, [f"r{i:02d}" for i in range(12)])
@@ -875,3 +871,46 @@ async def test_tail_extension_falls_back_after_replacement(tmp_path):
     fresh = read_transcript_page(directory, limit=2)
     assert _ids(page) == _ids(fresh) == ["y", "z"]
     assert page.source_signature == fresh.source_signature
+
+
+@pytest.mark.asyncio
+async def test_extension_reanchors_so_the_anchor_suffix_stays_bounded(tmp_path):
+    """A long append chain must not keep growing the verified suffix.
+
+    Keeping the ORIGINAL suffix_start along a chain made every extension read and
+    hash every byte appended since the page was first cached (measured: 1 MB
+    after one append growing to 3.7 MB after 300, slower than the full read it
+    replaced). Each extension now re-anchors to the oldest row the new page keeps.
+    """
+    directory = tmp_path / "sess"
+    path = _journal(directory, [f"r{i:03d}" for i in range(10)])
+    page = await load_transcript_page(directory, limit=5)
+    anchor = page_cache()._anchors.get(_key(directory, limit=5))
+    assert anchor is not None
+    widths = [anchor.size - anchor.suffix_start]
+
+    payload = "x" * 400
+    row = TranscriptEntry("r010", 10.0, ENTRY_MESSAGE, {"role": "user", "content": payload})
+    row_bytes = len(row.to_json()) + 1
+    for n in range(10, 60):
+        _append_rows(
+            path,
+            [
+                TranscriptEntry(
+                    f"r{n:03d}", float(n), ENTRY_MESSAGE, {"role": "user", "content": payload}
+                )
+            ],
+        )
+        page = await load_transcript_page(directory, limit=5)
+        anchor = page_cache()._anchors.get(_key(directory, limit=5))
+        assert anchor is not None
+        widths.append(anchor.size - anchor.suffix_start)
+
+    # The suffix tracks the page window (5 rows + the oldest row's span), never
+    # the whole appended history.
+    assert max(widths) <= 6 * row_bytes, widths
+    assert _ids(page) == [f"r{n:03d}" for n in range(55, 60)]
+    fresh = read_transcript_page(directory, limit=5)
+    assert _ids(page) == _ids(fresh)
+    assert page.has_more == fresh.has_more
+    assert anchor.size == path.stat().st_size
