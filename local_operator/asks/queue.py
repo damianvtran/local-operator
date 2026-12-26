@@ -2149,7 +2149,7 @@ class AskQueue:
         self._draft_surfaces.pop(str(ask_id), None)
         self._draft_origins.pop(str(ask_id), None)
         self._refresh()
-        self._kick()
+        self._kick(store.response_row_id(ask_id))
 
     def _reclaim_closed_drafts(self, records: Sequence[Mapping[str, Any]]) -> None:
         """Drop in-flight taps for asks the FOLD no longer calls ``open``.
@@ -2169,7 +2169,7 @@ class AskQueue:
                 self._draft_surfaces.pop(str(record.get("ask_id")), None)
                 self._draft_origins.pop(str(record.get("ask_id")), None)
 
-    def _kick(self) -> None:
+    def _kick(self, response_id: str | None = None) -> None:
         """Ask the session to reconcile soon. Best-effort, no loop required.
 
         With no running loop — a cold CLI answer against a finished session —
@@ -2181,7 +2181,21 @@ class AskQueue:
         if not callable(spawn):
             return
         try:
-            spawn(self.reconcile())
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return  # Cold CLI: don't create a coroutine that cannot run.
+
+        async def deliver_if_needed() -> None:
+            # RPCs also await a reconcile before acknowledging the answer. If
+            # that pass already handed off this response, the fallback would
+            # only repeat the full fold, index write and wire publication. Check
+            # at execution, not scheduling: a failed append releases the id and
+            # must still get its retry. This is NOT evidence of consumption.
+            if response_id is None or response_id not in self._handed:
+                await self.reconcile()
+
+        try:
+            spawn(deliver_if_needed())
         except Exception:  # noqa: BLE001 — the boot reconcile is the backstop
             logger.debug("ask: could not schedule a reconcile", exc_info=True)
 
