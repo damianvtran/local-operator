@@ -7,6 +7,7 @@
  * is no client-side login form — login is server-rendered.
  */
 import { readInlineUiMessages, type InlineUiMessages } from "./inline-ui-parts";
+import { handoff } from "./handoff";
 import { clearPrivateSessionStorage } from "./private-storage";
 import type {
 	AttentionUnread,
@@ -56,6 +57,7 @@ export class HttpError extends Error {
 		    typed field per route so a caller that keys on `code` can read its
 		    route's extras without this class learning every route. */
 		readonly body: Readonly<Record<string, unknown>> = {},
+		readonly retryAfterMs = 0,
 	) {
 		super(message);
 		this.name = "HttpError";
@@ -116,7 +118,9 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 		} catch {
 			/* A non-JSON error body carries no more than the status did. */
 		}
-		throw new HttpError(res.status, detail, code, extras);
+		const after = res.headers?.get("retry-after");
+		const delay = after && !Number.isFinite(Number(after)) ? Date.parse(after) - Date.now() : Number(after) * 1000;
+		throw new HttpError(res.status, detail, code, extras, Number.isFinite(delay) ? delay : 0);
 	}
 	return (await res.json()) as T;
 }
@@ -438,12 +442,21 @@ export function startSession(
 	   (lib/temporary): an older relay's start body is strict, so an ungated
 	   key would be a refusal rather than a quietly retained chat. */
 	input: { cwd?: string; provider?: string; model_id?: string; temporary?: boolean } = {},
-): Promise<{ ok: boolean; pid: number; session_id: string }> {
-	return request("/api/sessions/start", {
+	capability?: Capabilities["session_start"],
+	createRequestId?: string,
+): Promise<{ ok: boolean; pid?: number; session_id: string; starting?: boolean }> {
+	// Unknown keys are silently ignored by some old relays. Never replay
+	// their unkeyed Start or downgrade a lost keyed ack to another Start.
+	const keyed = capability?.version === 1 && capability.durable_idempotency === true;
+	const body = JSON.stringify(keyed ? {
+		...input, create_request_id: createRequestId ?? crypto.randomUUID(),
+		...(capability.accept_starting === true && { accept_starting: true }),
+	} : input);
+	return handoff(signal => request("/api/sessions/start", {
 		method: "POST",
 		headers: { "content-type": "application/json" },
-		body: JSON.stringify(input),
-	});
+		body, signal,
+	}), keyed ? () => true : undefined);
 }
 
 /** Point a PRISTINE session at a different working directory.
@@ -612,15 +625,18 @@ export type CommandReceipt = {
 	} | null;
 };
 
-export function sendCommand(sessionId: string, op: CommandOp): Promise<CommandReceipt> {
-	// This renderer consumes v1 overlays; the relay checks the selected owner
-	// before forwarding the declaration (including a busy prompt → steer).
-	const body = op.op === "prompt" || op.op === "steer" ? { ...op, inline_ui: true } : op;
-	return request(`/api/sessions/${encodeURIComponent(sessionId)}/command`, {
+export function sendCommand(
+	sessionId: string, op: CommandOp, stillPending?: () => boolean,
+): Promise<CommandReceipt> {
+	// Serialize once: even a multi-image retry uses the exact original frame.
+	const continuation = op.op === "prompt" || op.op === "steer";
+	const body = JSON.stringify(continuation ? { ...op, inline_ui: true } : op);
+	const post = (signal?: AbortSignal) => request<CommandReceipt>(`/api/sessions/${encodeURIComponent(sessionId)}/command`, {
 		method: "POST",
 		headers: { "content-type": "application/json" },
-		body: JSON.stringify(body),
+		body, signal,
 	});
+	return continuation && stillPending ? handoff(post, stillPending) : post();
 }
 
 /** The recorder's media types → a suffix for the uploaded part's filename.

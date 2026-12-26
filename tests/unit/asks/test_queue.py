@@ -1722,6 +1722,46 @@ def test_the_projection_puts_open_asks_first_and_drops_expired(tmp_path: Path):
     assert rows[1]["status"] == store.STATUS_ANSWERED
 
 
+@pytest.mark.asyncio
+async def test_answer_projection_builds_only_visible_rows_and_keeps_nested_options_private(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = FakeSession()
+    queue = _queue(tmp_path, session)
+    questions = _questions(2)
+    questions[0]["options"] = [{"label": "yes"}]
+    pending = queue.enqueue(questions, None)["details"]["ask_id"]
+    assert queue.answer_one(pending, "q0", ["yes"])["ok"]
+    # Equal timestamps: keep insertion order within the settled group. The
+    # open ask must retain its own draft even though the last row is settled.
+    settled = []
+    for text in ("second", "third"):
+        key = queue.enqueue(_questions(text=text), None)["details"]["ask_id"]
+        assert queue.respond(key, {"q0": ["yes"]})["ok"]
+        settled.append(key)
+
+    built = []
+    render_row = store.pending_row
+
+    def counted(record, *args, **kwargs):
+        built.append(record["ask_id"])
+        return render_row(record, *args, **kwargs)
+
+    monkeypatch.setattr(policy, "PROJECTION_CAP", 2)
+    monkeypatch.setattr(store, "pending_row", counted)
+    rows = queue.projection(drafts=True)
+    assert [r["ask_id"] for r in rows] == built == [pending, settled[0]]
+    assert rows[0]["draft_question_ids"] == ["q0"]
+    assert "draft_question_ids" not in rows[1]
+    rows[0]["questions"][0]["options"][0]["label"] = "changed on wire"
+    found = queue.find(pending)
+    assert found and found["questions"][0]["options"][0]["label"] == "yes"
+    found["questions"][0]["options"][0]["label"] = "changed by lookup"
+    assert queue.records()[0]["questions"][0]["options"][0]["label"] == "yes"
+    await asyncio.gather(*session.spawned)
+    queue.dispose()
+
+
 def test_the_projection_carries_the_card_context_pair_when_the_session_can_count(
     tmp_path: Path,
 ):

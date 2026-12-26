@@ -79,6 +79,7 @@ if TYPE_CHECKING:
     from local_operator.mobile.projection import LiveInlineUiEnvelope
     from local_operator.mobile.push_transport import PushLane
     from local_operator.mobile.push_worker import PushWorker
+    from local_operator.mobile.types import ContinuationCommand
     from local_operator.providers.auth_store import StoredCredential
     from local_operator.skills.discovery import Skill
     from local_operator.skills.invoke import ExpandedInvocation
@@ -12179,7 +12180,7 @@ def build_app(daemon: MobileDaemon):
         from local_operator.mobile.attach_client import fit_request_frame
 
         entry = _entry_for_session(daemon, session_id)
-        if entry is None:
+        if entry is None or (op == "prompt" and session_id in daemon.start_receipts().starting):
             if op == "steer":
                 raise KeyError(session_id)
             # The winner is unknown until engage. At minimum, the mandatory
@@ -12476,6 +12477,31 @@ def build_app(daemon: MobileDaemon):
             # function-local imports of the same name in one scope is an F811.
             from local_operator.paths import config_dir
 
+            if op == "prompt" and (starting := daemon.start_receipts().starting.get(session_id)):
+                # An opted-in keyed birth already owns construction. Don't race
+                # it with a second engage, or require its socket to be ready.
+                # This is still a normal authenticated, validated local prompt.
+                from local_operator.mobile.attach_client import fit_request_frame
+                from local_operator.wakes.spooled import await_spool_write
+
+                if body.get("files") or body.get("audio"):
+                    # The owner inbox cannot carry these HTTP payloads. Never
+                    # acknowledge just the caption while the socket is booting.
+                    raise KeyError(session_id)
+                frame = {**body, "session_id": session_id, "op": op, "req": 1}
+                if resolved is not None:
+                    await uploads.publish(resolved)
+                else:
+                    # Inline images and text obey the same bound as a live send.
+                    frame = await fit_request_frame(frame)
+                command = ContinuationCommand.from_json(frame)
+                async with starting.writer:
+                    if command.command_id not in starting.queued:
+                        await await_spool_write(
+                            _queue_first_prompt, relay_root, starting.cwd, command
+                        )
+                        starting.queued.add(command.command_id)
+                return JSONResponse(receipt("queued"))
             if op == "prompt" and entry is None:
                 # Only an existing durable user conversation may wake a host.
                 # Besides authorization, this prevents a malformed/unknown id
@@ -13588,7 +13614,7 @@ def build_app(daemon: MobileDaemon):
             # The existing gate above precedes admission AND replay. A supplied
             # account label is never authority; keyed input has an exact schema.
             try:
-                _, encoded_intent = canonical_request(body)
+                key, encoded_intent = canonical_request(body)
                 intent = json.loads(encoded_intent)
 
                 def resolve_start() -> dict[str, str]:
@@ -13628,6 +13654,14 @@ def build_app(daemon: MobileDaemon):
                     return chosen
 
                 async def spawn_start(chosen: dict[str, str], sid: str) -> int:
+                    fast = body.get("accept_starting") is True
+                    if fast:
+                        if not daemon.dial_registrants:
+                            raise StartRefusal("create_indeterminate", session_id=sid)
+                        # Reserve the exact freshly minted id before writing any
+                        # sidecar. Never turn a collision into an existing chat.
+                        directory = relay_root / "sessions" / sid
+                        await asyncio.to_thread(directory.mkdir, mode=0o700, parents=True)
                     if chosen.get("temporary"):
                         refused = await _mark_started_temporary(sid)
                         if refused is not None:
@@ -13645,12 +13679,22 @@ def build_app(daemon: MobileDaemon):
                             )
                             if not bound:
                                 raise StartRefusal("start_target_unsaved", 503, session_id=sid)
+                    options: dict[str, Any] = {}
+                    if fast:
+                        await _materialize_start(relay_root, sid, chosen)
+                        options = {
+                            "on_spawned": lambda _pid: daemon.start_receipts().child_spawned(
+                                key, sid, chosen
+                            ),
+                            "ready_timeout_s": PROMPT_WAKE_DEADLINE_S,
+                        }
                     return await daemon.spawn_session(
                         chosen["cwd"],
                         provider=chosen["provider"],
                         model_id=chosen["model_id"],
                         resume=sid,
                         effort=chosen.get("effort"),
+                        **options,
                     )
 
                 answer = await daemon.start_receipts().start(
@@ -18107,6 +18151,82 @@ class _UnreadableAuthStore:
         raise self._unavailable("get_api_key")
 
 
+def _queue_first_prompt(root: Path, cwd: str, command: "ContinuationCommand") -> None:
+    """Same durable owner row and wake obligation as a runtime handover.
+
+    A boot drain and the live inbox watcher both consume these rows. They
+    reconcile command_id with both reservations and the transcript, including
+    a retry that reached the normal socket after publication.
+    """
+    from local_operator.session.runtime.inbox import (
+        SOURCE_USER,
+        InboxLine,
+        append_for_successor,
+    )
+
+    directory = _durable_user_session_dir(command.session_id, root=root)
+    if directory is None:
+        raise KeyError(command.session_id)
+    refs = ()
+    if command.images:
+        from local_operator.session.runtime.server import image_blocks
+        from local_operator.session.runtime.serving import _stage_image_refs
+
+        try:
+            blocks = image_blocks(command.images)
+        except TypeError as exc:
+            raise ValueError("invalid_image_uploads") from exc
+        if len(blocks) != len(command.images):
+            raise ValueError("invalid_image_uploads")
+        refs = _stage_image_refs(blocks)
+    line = InboxLine(
+        text=command.text,
+        source=SOURCE_USER,
+        sender={"remote_origin": True, "input_surface": "mobile"},
+        command_id=command.command_id,
+        written_at=time.time(),
+        inline_ui=command.inline_ui,
+        image_refs=refs,
+    )
+    if not append_for_successor(root, directory, line, cwd=cwd):
+        raise OSError("spool_write_failed")
+
+
+async def _materialize_start(root: Path, sid: str, chosen: dict[str, str]) -> None:
+    """Make the birth resumable BEFORE exposing its SID.
+
+    A spool without a transcript is a ghost to the wake supervisor. A real
+    birth row lets the usual recovery path finish the command even if both
+    relay and child die before the handshake. Close the writer before spawn.
+    """
+    from local_operator.session.model_selection import (
+        SELECTED_MODEL_CUSTOM_TYPE,
+        SELECTION_VERSION,
+    )
+    from local_operator.session.transcript import Transcript
+
+    def open_birth():
+        from local_operator.agent_shell import stamp_agent_shell_session
+
+        directory = root / "sessions" / sid
+        stamp_agent_shell_session(directory, created_here=True)
+        provider, model_id = chosen["provider"], chosen["model_id"]
+        selector = f"{provider}/{model_id}"
+        payload = {
+            "version": SELECTION_VERSION,
+            "selector": selector,
+            "boot": selector,
+            "effort": chosen.get("effort") or _configured_start_effort(provider, model_id),
+        }
+        return Transcript(directory, cwd=chosen["cwd"]), payload
+
+    transcript, selection = await asyncio.to_thread(open_birth)
+    try:
+        await transcript.append_custom(SELECTED_MODEL_CUSTOM_TYPE, selection)
+    finally:
+        await asyncio.to_thread(transcript.close)
+
+
 def _resolve_start_model(provider: str | None, model_id: str | None) -> tuple[str, str]:
     """The ``(provider, model_id)`` a phone Start births on, given its choice.
 
@@ -18480,6 +18600,23 @@ class _ModelsMemo:
         return value
 
 
+def _configured_start_effort(provider: str, model_id: str) -> str | None:
+    """Offline by construction: a Start must never wait for a provider listing."""
+    from local_operator.config import ConfigManager
+    from local_operator.model.effort import (
+        configured_effort,
+        resolve_configured_effort_in,
+    )
+    from local_operator.paths import config_dir
+
+    configured = configured_effort(ConfigManager(config_dir()))
+    ladder, spec_default = _effort_ladder(provider, model_id)
+    # A sentinel seed such as Radient ``auto`` outranks the standing level.
+    if ladder is None:
+        return configured
+    return resolve_configured_effort_in(tuple(ladder), spec_default, configured)
+
+
 def _configured_default() -> dict[str, Any] | None:
     """The model and effort a Start with no selection births on, or ``None``.
 
@@ -18508,25 +18645,8 @@ def _configured_default() -> dict[str, Any] | None:
     its whole model list.
     """
     try:
-        from local_operator.config import ConfigManager
-        from local_operator.model.effort import (
-            configured_effort,
-            resolve_configured_effort_in,
-        )
-        from local_operator.paths import config_dir
-
         provider, model_id = _resolve_start_model(None, None)
-        configured = configured_effort(ConfigManager(config_dir()))
-        ladder, spec_default = _effort_ladder(provider, model_id)
-        # ``resolve_configured_effort_in`` (a sentinel seed such as Radient
-        # ``auto`` outranks the standing level), not the table-backed ``resolve_effort``: the
-        # ladder is the spec's, and clamping it against the table is the split
-        # brain ``resolve_effort``'s docstring warns about.
-        effort = (
-            configured
-            if ladder is None
-            else resolve_configured_effort_in(tuple(ladder), spec_default, configured)
-        )
+        effort = _configured_start_effort(provider, model_id)
     except Exception:  # noqa: BLE001 -- no default is an answer, not a fault
         logger.debug("mobile models: no configured default", exc_info=True)
         return None

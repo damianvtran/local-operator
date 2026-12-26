@@ -1,11 +1,36 @@
 import { clearHeldContinuations } from "./continuation-memory";
 import { clearPendingEchoes } from "./pending-echo";
 
+/* The login page also sweeps these prefixes, including in ANOTHER tab.
+   A generation, not a credential: delayed uploads must not pick up a
+   replacement cookie or put old drafts back after that sweep. */
+const SCOPE_KEY = "lo-mobile-draft:scope:";
+let generation = 0;
+export function capturePrivateScope(): (requireMarker?: boolean) => boolean {
+	const current = generation;
+	try {
+		let scope = localStorage.getItem(SCOPE_KEY);
+		if (!scope) {
+			scope = `${Date.now()}:${Math.random()}`;
+			localStorage.setItem(SCOPE_KEY, scope);
+		}
+		return () => {
+			try { return current === generation && localStorage.getItem(SCOPE_KEY) === scope; }
+			catch { return false; }
+		};
+	} catch {
+		// An explicit send can finish in memory, but another tab's login
+		// sweep is unverifiable. Never authorize a follow-up write on it.
+		return (requireMarker = false) => !requireMarker && current === generation;
+	}
+}
+
 const PRIVATE_STORAGE_PREFIXES = ["lo-mobile-command:", "lo-mobile-draft:"];
 
 /** Remove content-bearing state when authentication changes ownership.
  * Theme and other non-private preferences deliberately survive sign-out. */
 export function clearPrivateSessionStorage(): void {
+	generation++;
 	for (let index = localStorage.length - 1; index >= 0; index--) {
 		const key = localStorage.key(index);
 		if (key && PRIVATE_STORAGE_PREFIXES.some((prefix) => key.startsWith(prefix))) {

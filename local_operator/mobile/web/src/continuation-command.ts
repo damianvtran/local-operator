@@ -1,4 +1,5 @@
 import { sendCommand } from "./api";
+import { retryableDelivery } from "./handoff";
 import { heldContinuation, holdContinuation, releaseContinuation } from "./continuation-memory";
 import type { DeliveryMode, InputMode, PromptImage, SkillExpansionReceipt } from "./types";
 
@@ -22,6 +23,8 @@ import type { DeliveryMode, InputMode, PromptImage, SkillExpansionReceipt } from
  *     daemon writes and drains the owner frame before awaiting its ack
  *     (daemon.py `request`), so a 504 ack-timeout / 502 transport error can
  *     occur after the command was durably admitted.
+ *   - temporary overload (429 or a retryable 503), so backoff and any manual
+ *     recovery still address the same UUID, including after a lost ack.
  *   - page reload and SSE reconnect (persistence + TTL revalidation on read).
  *   - a `waking: true` acknowledgement of a cold prompt (capability
  *     `prompt_wake`, which this module opts into with `accept_waking: true`).
@@ -42,8 +45,9 @@ import type { DeliveryMode, InputMode, PromptImage, SkillExpansionReceipt } from
  * CLEAR the envelope only on — a definitive end of THIS UUID's ambiguity, or an
  * end of the privacy scope it lives in:
  *   - definitive acknowledgement of the UUID (the send resolved).
- *   - definitive rejection: an HTTP status that proves PRE-admission refusal
- *     (400/401/403/409/422/…), never an ambiguous 408/502/504.
+ *   - definitive first-attempt rejection when the caller still owns its draft.
+ *     A rejoining composer instead keeps that draft for manual recovery. A
+ *     later refusal cannot settle a previous attempt with a lost ack.
  *   - TTL expiry (24h) — read-time revalidation drops an aged envelope.
  *   - explicit user discard.
  *   - logout / identity change / a 401 that ends the authenticated session's
@@ -63,7 +67,7 @@ import type { DeliveryMode, InputMode, PromptImage, SkillExpansionReceipt } from
  * refusing the send, and it applies only while the browser refuses the write.
  *
  * The keep/clear split for a caught HTTP error is centralised in
- * `isAmbiguousDeliveryStatus` so transport, correlation, and tests share one
+ * `retryableDelivery` so transport, correlation, and tests share one
  * definition instead of re-deriving it.
  */
 
@@ -139,13 +143,12 @@ function commandStorageKey(sessionId: string): string {
 	return `${COMMAND_PREFIX}${sessionId}`;
 }
 
-/** HTTP statuses that leave delivery AMBIGUOUS rather than proving pre-admission
- * rejection. 408 (request timeout), 502 (bad gateway), 504 (gateway/ack
- * timeout) can all occur AFTER the daemon has admitted the UUID, so the
- * envelope must survive them for a same-UUID retry. Any other 4xx/5xx is a
- * definitive server verdict on an un-run command and retires the envelope. */
-function isAmbiguousDeliveryStatus(status: number): boolean {
-	return status === 408 || status === 502 || status === 504;
+/** A remount can join an outstanding receipt instead of reporting a failure
+ * or starting another retry loop. Never join by session alone: a discarded
+ * command can finish after its replacement. */
+const active = new Map<string, Promise<ContinuationReceipt>>();
+export function activeContinuation(commandId: string) {
+	return active.get(commandId);
 }
 
 function validEnvelope(value: Partial<ContinuationEnvelope>): value is ContinuationEnvelope {
@@ -281,7 +284,15 @@ export function settleWakingContinuation(
 	return failed ? "failed" : "pending";
 }
 
+// Only a command id, never private payload. A rejoining composer can tell
+// a known refusal from an uncertain delivery without trusting stale UI state.
+const rejected = new Map<string, string>();
+export function wasRefused(sessionId: string, commandId: string): boolean {
+	return rejected.get(sessionId) === commandId;
+}
+
 export function clearPendingContinuation(sessionId: string): void {
+	rejected.delete(sessionId);
 	const key = commandStorageKey(sessionId);
 	localStorage.removeItem(key);
 	releaseContinuation(key);
@@ -389,6 +400,7 @@ export async function submitContinuation(
 	annotation?: SendAnnotation,
 	onEnvelope?: (envelope: ContinuationEnvelope) => void,
 	expandSkills = false,
+	retainRefusal?: () => boolean,
 ): Promise<ContinuationReceipt> {
 	const key = commandStorageKey(sessionId);
 	const stored = storedEnvelope(key);
@@ -409,6 +421,22 @@ export async function submitContinuation(
 	   the whole window this receipt is awaited in, which is the window the user
 	   spends wondering whether their message went. */
 	onEnvelope?.(envelope);
+	const prior = active.get(envelope.command_id);
+	if (prior) return prior;
+	rejected.delete(sessionId);
+	const pending = deliver(sessionId, envelope, stored !== null, retainRefusal);
+	active.set(envelope.command_id, pending);
+	try {
+		return await pending;
+	} finally {
+		active.delete(envelope.command_id);
+	}
+}
+
+async function deliver(
+	sessionId: string, envelope: ContinuationEnvelope, replay: boolean, retainRefusal?: () => boolean,
+): Promise<ContinuationReceipt> {
+	const stillPending = () => getPendingContinuation(sessionId)?.command_id === envelope.command_id;
 	try {
 		/* `accept_waking` is a TRANSPORT flag, not part of the envelope's identity:
 		   the relay pops it before the frame is validated or forwarded, so the
@@ -420,30 +448,38 @@ export async function submitContinuation(
 		const reply = await sendCommand(
 			sessionId,
 			envelope.op === "prompt" ? { ...envelope, accept_waking: true } : envelope,
+			() => {
+				// A later disconnected/invalid response only refuses THAT attempt.
+				// It cannot disprove a previous admission under this same UUID.
+				replay = true;
+				return stillPending();
+			},
 		);
 		if (reply.waking === true) {
 			/* Not an acknowledgement of THIS UUID yet: keep the envelope until the
 			   stream settles it (`settleWakingContinuation`). */
 			return { ...reply, envelope, waking: true };
 		}
-		clearPendingContinuation(sessionId);
+		if (stillPending()) clearPendingContinuation(sessionId);
 		return { ...reply, envelope };
 	} catch (error) {
 		/* Keep the UUID/body pair retryable whenever the outcome is ambiguous —
 		   every transport failure, plus the acknowledgement-loss statuses
 		   (408/502/504) that can follow a durable admission. Retire it only for a
 		   status that proves the daemon definitively refused an un-run command;
-		   replaying a rejected envelope is never useful and re-sending after an
-		   ambiguous failure under a NEW UUID is exactly the duplicate hazard this
-		   envelope exists to prevent. See the lifecycle contract above. */
+		   an unmounted composer may additionally need the envelope as its
+		   only remaining copy of a refused photo. Recovery is explicit. */
 		if (
 			typeof error === "object" &&
 			error !== null &&
 			"status" in error &&
 			typeof error.status === "number" &&
-			!isAmbiguousDeliveryStatus(error.status)
+			!retryableDelivery(error) && !replay && stillPending()
 		) {
-			clearPendingContinuation(sessionId);
+			if (retainRefusal?.()) {
+				rejected.set(sessionId, envelope.command_id);
+				if (rejected.size > MAX_PENDING_ENVELOPES) rejected.delete(rejected.keys().next().value!);
+			} else clearPendingContinuation(sessionId);
 		}
 		throw error;
 	}
