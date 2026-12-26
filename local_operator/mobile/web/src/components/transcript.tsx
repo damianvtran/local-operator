@@ -551,7 +551,7 @@ function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = 
 			   report). */
 			return (
 				<div className="min-w-0 text-body leading-normal break-words">
-					<AssistantContent rowId={entry.id} messageId={entry.final && entry.text_complete !== false ? entry.id : undefined} text={entry.text} overlay={overlay} live={liveText} askChips={askChips} sessionChips={sessionChips} />
+					<AssistantContent rowId={entry.id} messageId={entry.final && entry.text_complete !== false ? entry.id : undefined} text={entry.text} overlay={overlay} live={liveText} askChips={askChips} sessionChips={sessionChips} sessionId={pid} />
 					{entry.final && !!entry.images?.length && (
 						<div className="flex flex-wrap gap-1.5 pt-2">
 							{entry.images.map((img) => (

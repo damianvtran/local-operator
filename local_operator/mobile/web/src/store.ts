@@ -1207,7 +1207,7 @@ export function retainProjectionStream(sessionId: string): () => void {
 		touchCachedProjection(sessionId, cached ? { ...cached, connected: false } : { projection: null, connected: false });
 		let awaitingSnapshot = true;
 		let revealEpoch = {};
-		const baseUrl = `/api/sessions/${encodeURIComponent(sessionId)}/events?steer_journal_order=1&inline_ui=1`;
+		const baseUrl = `/api/sessions/${encodeURIComponent(sessionId)}/events?steer_journal_order=1&inline_ui=1&inline_ui_image_grid=1`;
 		const close = openEventStream(
 			/* STEER JOURNAL ORDER (`capabilities.steer_journal_order`, docs/mobile.md):
 			   always pass `&have=` (empty on first open to opt in to daemon digest

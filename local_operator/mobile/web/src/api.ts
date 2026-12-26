@@ -1145,6 +1145,14 @@ export function imageUrl(sessionId: string, entryId: string, index: number): str
 	return `/api/sessions/${encodeURIComponent(sessionId)}/image?${q}`;
 }
 
+/** Local `image_grid` tile's bytes on the relay. Same-origin session-cookie auth
+ *  (like `imageUrl`), URL-encoded once via URLSearchParams; the relay revalidates
+ *  with ETag on every load because an agent can overwrite a cited file in place. */
+export function inlineImageUrl(sessionId: string, src: string): string {
+	const q = new URLSearchParams({ path: src });
+	return `/api/sessions/${encodeURIComponent(sessionId)}/inline-image?${q}`;
+}
+
 /** One attachment artifact's bytes, keyed by the entry id plus the
     kind-scoped index the ref emitted. The one RANGE-CAPABLE data route:
     phone Safari will not play a <video> that arrives as a full-body 200, so
@@ -1304,6 +1312,7 @@ export async function getHistory(
 	const q = new URLSearchParams({ limit: String(limit) });
 	if (before) q.set("before", before);
 	q.set("inline_ui", "1");
+	q.set("inline_ui_image_grid", "1");
 	const { inline_ui, ...page } = await request<Omit<TranscriptPage, "inline_ui"> & { inline_ui?: unknown }>(
 		`/api/sessions/${encodeURIComponent(sessionId)}/history?${q}`,
 		signal ? { signal } : undefined,

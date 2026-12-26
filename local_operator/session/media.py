@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import re
+import tempfile
 import threading
 from collections import OrderedDict
 from collections.abc import Iterable
@@ -583,6 +584,138 @@ def _resolved_file_memo_put(key: tuple[Any, ...], media: SessionMedia) -> None:
         _resolved_file_memo.move_to_end(key)
         while len(_resolved_file_memo) > _RESOLVED_FILE_MEMO_ENTRIES:
             _resolved_file_memo.popitem(last=False)
+
+
+#: Inline `image_grid` relay byte policy: raster images only (never SVG/HTML/+xml),
+#: 20 MiB per image. Keyed by lowercase suffix and re-checked on BOTH the requested
+#: path and the resolved target so a symlink can never swap an extension.
+INLINE_IMAGE_MAX_BYTES = 20 * 1024 * 1024
+INLINE_IMAGE_TYPES: dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".bmp": "image/bmp",
+    ".heic": "image/heic",
+    ".heif": "image/heif",
+    ".avif": "image/avif",
+}
+INLINE_IMAGE_MISSING = "missing"
+INLINE_IMAGE_TOO_LARGE = "too-large"
+
+
+def resolve_inline_image(
+    directory: Path,
+    src: str,
+    *,
+    cwd: str,
+) -> SessionMedia | str:
+    """Resolve one `image_grid` `src` path to immutable bytes, or a refusal token.
+
+    Unlike supplements (addressed by recorded journal row), an `image_grid` widget
+    names a local path directly so the phone can render what the agent cited. That
+    makes the root check the security boundary: symlinks are resolved BEFORE roots
+    are compared, and both the written suffix and the resolved suffix must be in
+    :data:`INLINE_IMAGE_TYPES`. Refusals return ``INLINE_IMAGE_MISSING`` (or
+    ``INLINE_IMAGE_TOO_LARGE`` over the byte cap); the HTTP route maps them to
+    statuses so missing and forbidden paths are indistinguishable on the wire.
+    """
+    from local_operator.scratchpad import scratchpad_root
+    from local_operator.supplements import denylist
+
+    # Same `src` grammar as `inline_ui_text._grid_src_text` and the web decoder:
+    # BOM checked BEFORE strip (JS trim strips BOM, Python's does not), and the
+    # explicit BMP ranges shared by all decoders keep every surface in lockstep.
+    if not isinstance(src, str) or "\ufeff" in src:
+        return INLINE_IMAGE_MISSING
+    s = src.strip()
+    if (
+        not s
+        or len(s.encode("utf-16-le", "surrogatepass")) // 2 > 1024
+        or not ((s.startswith("/") and not s.startswith("//")) or s.startswith("~/"))
+        or ".." in s.split("/")
+    ):
+        return INLINE_IMAGE_MISSING
+    for ch in s:
+        code = ord(ch)
+        if (
+            code < 0x20
+            or 0x7F <= code <= 0x9F
+            or code in (0x3C, 0x3E)
+            or 0x200B <= code <= 0x200F
+            or 0x202A <= code <= 0x202E
+            or 0x2060 <= code <= 0x206F
+            or 0xE000 <= code <= 0xF8FF
+        ):
+            return INLINE_IMAGE_MISSING
+
+    expanded = os.path.expanduser(s)
+    if not os.path.isabs(expanded):
+        return INLINE_IMAGE_MISSING
+    try:
+        resolved = Path(os.path.realpath(expanded))
+    except (OSError, ValueError):
+        return INLINE_IMAGE_MISSING
+
+    own_pad = scratchpad_root(directory)
+    home = str(Path.home())
+    allowed_roots = [
+        Path(os.path.realpath(root))
+        for root in (
+            cwd,
+            home,
+            str(own_pad) if own_pad is not None else "",
+            tempfile.gettempdir(),
+            "/tmp",
+            "/var/tmp",
+        )
+        if root
+    ]
+    if not any(
+        resolved == root or resolved.is_relative_to(root) for root in allowed_roots
+    ):
+        return INLINE_IMAGE_MISSING
+
+    suffix = resolved.suffix.lower()
+    if suffix not in INLINE_IMAGE_TYPES or Path(s).suffix.lower() not in INLINE_IMAGE_TYPES:
+        return INLINE_IMAGE_MISSING
+
+    if denylist.is_sensitive_for_supplements(
+        str(resolved),
+        cwd=cwd or home,
+        session_scratchpad=str(own_pad) if own_pad is not None else None,
+    ):
+        _logger.info("inline image refused by the denylist for %s", directory.name)
+        return INLINE_IMAGE_MISSING
+
+    try:
+        if not resolved.is_file():
+            return INLINE_IMAGE_MISSING
+        # Pre-read stat only: bytes are held in memory on SessionMedia, so a post-read
+        # stat would reject a complete read if the agent unlinked/replaced it meanwhile.
+        before = resolved.stat()
+        if before.st_size <= 0:
+            return INLINE_IMAGE_MISSING
+        if before.st_size > INLINE_IMAGE_MAX_BYTES:
+            return INLINE_IMAGE_TOO_LARGE
+        fingerprint = (before.st_ino, before.st_size, before.st_mtime_ns)
+        data = resolved.read_bytes()
+    except OSError:
+        return INLINE_IMAGE_MISSING
+    if not data:
+        return INLINE_IMAGE_MISSING
+    if len(data) > INLINE_IMAGE_MAX_BYTES:
+        return INLINE_IMAGE_TOO_LARGE
+    # Read fresh per request (no byte memo): agents overwrite `after.png` in place,
+    # and the route's ETag/If-None-Match pair already answers unchanged bytes cheaply.
+    return SessionMedia(
+        INLINE_IMAGE_TYPES[suffix],
+        hashlib.sha256(data).hexdigest(),
+        len(data),
+        data=data,
+        fingerprint=fingerprint,
+    )
 
 
 def journal_references_component(payload: bytes, digest: str) -> bool:
