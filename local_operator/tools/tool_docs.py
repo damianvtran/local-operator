@@ -1604,17 +1604,7 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ToolDocOp(
                 op="apps",
                 blurb="List/focus/launch/window ops (or Dock/Spotlight).",
-                fields=(
-                    "operation",
-                    "app_id",
-                    "window_id",
-                    "x",
-                    "y",
-                    "width",
-                    "height",
-                    "app_ids",
-                    "cursor_scope",
-                ),
+                fields=("operation", "app_id", "window_id", "app_ids", "cursor_scope"),
             ),
             ToolDocOp(
                 op="observe",
@@ -1624,9 +1614,6 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
                     "window_id",
                     "mode",
                     "include_ocr",
-                    "base_observation_id",
-                    "max_depth",
-                    "line_budget",
                     "scale",
                     "app_ids",
                     "cursor_scope",
@@ -1641,8 +1628,6 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
                     "app_id",
                     "window_id",
                     "auto_observe",
-                    "min_confidence",
-                    "vet_action",
                     "scale",
                     "app_ids",
                     "cursor_scope",
@@ -1679,9 +1664,14 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
                 ),
             ),
             ToolDocOp(
+                op="command",
+                blurb="One NL command; fast vision plans bounded steps.",
+                fields=("command", "app_id", "max_steps", "return_screenshot"),
+            ),
+            ToolDocOp(
                 op="lease_acquire",
                 blurb="Acquire input, background, or stream lease.",
-                fields=("app_id", "window_id", "lease_mode", "ttl_s", "app_ids", "cursor_scope"),
+                fields=("app_id", "window_id", "lease_mode", "app_ids", "cursor_scope"),
             ),
             ToolDocOp(op="lease_release", blurb="Release lease/stream.", fields=("lease_id",)),
             ToolDocOp(
@@ -1699,8 +1689,6 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
                     "max_width",
                     "show_cursor",
                     "timeout_s",
-                    "max_bytes",
-                    "record_events",
                     "app_ids",
                 ),
             ),
@@ -1717,7 +1705,6 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
                     "max_steps",
                     "lease_mode",
                     "cursor_scope",
-                    "executive_session_id",
                 ),
             ),
             ToolDocOp(
@@ -1742,21 +1729,23 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
         notes=(
             "Actions:\n"
             '- ax_action: {"kind":"ax_action","observation_id":"...","ref":"e1",'
-            '"ax_op":"press"|"set_value"|"focus"|"show_menu"|"raise","value":"..."}\n'
+            '"ax_op":"press"|"set_value"|"focus"|"show_menu"|"raise"}\n'
             "- click|double_click|triple_click|hover|mouse_down|mouse_up: "
             '{"kind":"...","observation_id":"...","frame_id":"...","x":0,"y":0}\n'
             '- type/key: {"kind":"type","text":"..."} | '
             '{"kind":"key","keys":["meta","k"]} (no cmd)\n'
             '- scroll/drag: {"kind":"scroll","x":0,"y":0,"delta_x":0,"delta_y":-3} | '
-            '{"kind":"drag","start_x":0,"start_y":0,"end_x":10,"end_y":10,"duration_ms":500}\n'
+            '{"kind":"drag","start_x":0,"start_y":0,"end_x":10,"end_y":10}\n'
             '- wait/wait_until: {"kind":"wait","duration_ms":250} | '
             '{"kind":"wait_until","until":"ax_change"|"window_title"|"element_present"'
             '|"visual_change"|"motion_stop"}\n'
+            "command: the fast vision tier plans each step from a window screenshot (done or "
+            "1-4 actions, 0..1 coords) executed via act/batch policy; stops on "
+            "done/failure/policy/max_steps/~25s; needs a fast vision model.\n"
             "Rules: Never bypass browser denials. Foreground auto-acquires lease; "
-            "cursor_scope='desktop' crosses apps; return_screenshot=True returns updated frame. "
-            "hover/mouse_down/mouse_up default settle='none'. "
-            "Background needs background_ax (AX press/set_value & waits). Sensitive "
-            "Settings panes, credential prompts, vaults and secure fields denied; "
+            "cursor_scope='desktop' crosses apps. hover/mouse_down/mouse_up default "
+            "settle='none'. Background needs background_ax (AX press/set_value & waits). "
+            "Sensitive Settings panes, credential prompts, vaults and secure fields denied; "
             "`app_ids` narrows."
         ),
     ),

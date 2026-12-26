@@ -81,7 +81,7 @@ def stage_for_tool_call(params: Mapping[str, Any]) -> str | None:
     op = params.get("op")
     if op == "observe":
         return STAGE_AX_OBSERVE
-    if op in ("act", "batch"):
+    if op in ("act", "batch", "command"):
         return STAGE_ACTION
     return None
 
@@ -170,6 +170,10 @@ class ScenarioEnv(Protocol):
     def inject_user_input(self) -> None: ...
 
     def set_permissions(self, permissions: Mapping[str, str] | None) -> None: ...
+
+    def script_command(self, decisions: Sequence[Mapping[str, Any]]) -> None:
+        """Queue the fake fast vision model's per-step ``op='command'`` replies."""
+        ...
 
 
 @dataclass(frozen=True)
@@ -433,6 +437,74 @@ async def _locate_and_click(env: ScenarioEnv) -> ScenarioOutcome:
     )
     expect(not click.is_error, f"coordinate click failed: {click.summary()}")
     return ScenarioOutcome(notes="AX ref press + framed coordinate click both landed")
+
+
+async def _command_sequence(env: ScenarioEnv) -> ScenarioOutcome:
+    """ONE ``command`` call: the fast vision tier plans >=2 sequential steps."""
+    env.script_command(
+        [
+            {
+                "done": False,
+                "actions": [
+                    {"kind": "click", "x": 0.5, "y": 0.5},
+                    {"kind": "type", "text": "Bench command"},
+                ],
+                "note": "focus the note body and type",
+            },
+            {"done": False, "actions": [{"kind": "key", "keys": ["meta", "s"]}]},
+            {"done": True, "actions": [], "note": "saved"},
+        ]
+    )
+    call = await env.call(
+        {
+            "op": "command",
+            "command": "Click the note body, type Bench command, then save",
+            "app_id": APP_NOTES,
+            "max_steps": 6,
+        }
+    )
+    expect(not call.is_error, f"command call failed: {call.summary()}")
+    expect(
+        call.details.get("stop_reason") == "done",
+        f"command stop_reason={call.details.get('stop_reason')!r}",
+    )
+    steps = call.details.get("steps") or []
+    expect(
+        [row.get("outcome") for row in steps if isinstance(row, Mapping)]
+        == ["ok", "ok", "done"],
+        f"unexpected command steps: {steps!r}",
+    )
+    batches = env.wire("/batch")
+    expect(len(batches) == 2, f"expected 2 batch dispatches in one call, saw {len(batches)}")
+    executed = [
+        action.get("kind")
+        for batch in batches
+        for action in (batch.get("actions") or [])
+        if isinstance(action, Mapping)
+    ]
+    expect(
+        executed == ["click", "type", "key"],
+        f"one command call did not run the planned sequence: {executed!r}",
+    )
+    typed = [
+        action.get("text")
+        for batch in batches
+        for action in (batch.get("actions") or [])
+        if isinstance(action, Mapping) and action.get("kind") == "type"
+    ]
+    expect("Bench command" in typed, f"typed text never reached the companion: {typed!r}")
+    shots = [
+        params
+        for params in env.wire("/observe")
+        if isinstance(params, Mapping) and params.get("mode") == "window_screenshot"
+    ]
+    expect(len(shots) >= 3, f"expected one screenshot per decision round, saw {len(shots)}")
+    return ScenarioOutcome(
+        notes=(
+            f"one command call ran {len(executed)} actions in {len(batches)} batches "
+            f"across {len(shots)} screenshots"
+        )
+    )
 
 
 async def _screen_question_reflex(env: ScenarioEnv) -> ScenarioOutcome:
@@ -844,6 +916,11 @@ SCENARIOS: tuple[Scenario, ...] = (
         name="locate_and_click",
         summary="AX-ref press of a located control plus a framed coordinate click",
         run=_locate_and_click,
+    ),
+    Scenario(
+        name="command_sequence",
+        summary="one NL command call plans and runs >=2 sequential actions",
+        run=_command_sequence,
     ),
     Scenario(
         name="screen_question_reflex",

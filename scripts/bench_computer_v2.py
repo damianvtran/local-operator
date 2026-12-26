@@ -42,7 +42,7 @@ import tempfile
 import threading
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, AsyncIterator, Mapping, Sequence
@@ -822,10 +822,11 @@ def _known_capabilities() -> list[str]:
 
 @dataclass
 class FakeModelDriver:
-    """Scripted fake models so the reflex and failover paths need no network."""
+    """Scripted fake models so the reflex, command-plan and failover paths need no network."""
 
     meter: ModelCallMeter
     _next_decision: dict[str, Any] | None = None
+    _command_plan: list[dict[str, Any]] = field(default_factory=list)
 
     def queue_decision(self, decision: Mapping[str, Any] | None) -> None:
         self._next_decision = dict(decision) if decision is not None else None
@@ -834,6 +835,15 @@ class FakeModelDriver:
         decision = self._next_decision
         self._next_decision = None
         return decision
+
+    def queue_command_plan(self, decisions: Sequence[Mapping[str, Any]]) -> None:
+        """Script the fast vision model's per-step ``computer(op='command')`` replies."""
+        self._command_plan = [dict(decision) for decision in decisions]
+
+    def take_command_decision(self) -> dict[str, Any]:
+        if not self._command_plan:
+            return {"done": True, "actions": [], "note": "bench command plan exhausted"}
+        return self._command_plan.pop(0)
 
     def reflex_stream_fn(self, request: Any, abort: Any = None) -> AsyncIterator[Any]:
         from local_operator.harness.types import StreamTextDelta
@@ -970,6 +980,7 @@ class ToolBenchEnv:
                 config_dir=self._config_root,
                 session_dir=self._workdir / "sessions" / self._session_id,
                 runner_factory=self._runner_factory,
+                system1_adapter=self._scripted_vision_adapter(),
             )
             tool = build_computer_tool(None, controller_override=controller)
         else:
@@ -982,6 +993,47 @@ class ToolBenchEnv:
         self._ctx = ToolContext(
             session_id=self._session_id, memory_config_dir=str(self._config_root)
         )
+
+    def _scripted_vision_adapter(self) -> Any:
+        """Fast-tier System 1 adapter whose ONE vision call replays the scripted plan."""
+        from local_operator.computer_use.system1 import System1VisualAdapter
+
+        class _BenchVisionSpec:
+            provider = "fake"
+            model_id = "fast-vision"
+
+        adapter = System1VisualAdapter(
+            config_dir=self._config_root, session_id=self._session_id
+        )
+        adapter._vision_model_spec = lambda: _BenchVisionSpec()  # type: ignore[method-assign]
+
+        async def _run_vision_json(
+            *,
+            system_prompt: str,
+            user_prompt: str,
+            image_bytes: bytes | None,
+            mime_type: str,
+            timeout_s: float,
+        ) -> tuple[dict[str, Any] | None, list[dict[str, Any]], float | None, str | None]:
+            del system_prompt, image_bytes, mime_type, timeout_s
+            payload = self._model.take_command_decision()
+            text = json.dumps(payload)
+            self._meter.record(
+                tier="fast",
+                purpose="computer_command_plan",
+                prompt_tokens=_estimate_tokens(user_prompt),
+                completion_tokens=_estimate_tokens(text),
+                cost_usd=_fixture_cost("fast", user_prompt, text),
+                served_by="fake/fast-vision",
+            )
+            return payload, [{"vendor": "fake"}], 0.0, None
+
+        adapter._run_vision_json = _run_vision_json  # type: ignore[method-assign]
+        return adapter
+
+    def script_command(self, decisions: Sequence[Mapping[str, Any]]) -> None:
+        """Queue the fake fast vision model's replies for ``op='command'``."""
+        self._model.queue_command_plan(decisions)
 
     async def call(self, params: Mapping[str, Any], *, stage: str | None = None) -> ToolCallOutcome:
         self._ensure()

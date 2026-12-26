@@ -30,11 +30,13 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import functools
 import json
 import logging
 import math
 import re
 import time
+import typing
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -114,6 +116,45 @@ class VisualGroundingResult(BaseModel):
     def resolved_point(self) -> tuple[int, int] | None:
         """Alias for :attr:`screen_point` (None whenever ``found`` is False)."""
         return self.screen_point
+
+
+CommandPlanMode = Literal["vision", "unavailable"]
+
+#: Actions one ``command`` step may carry (executed sequentially in one batch).
+COMMAND_MAX_ACTIONS_PER_STEP = 4
+
+#: Action fields that address the screenshot and therefore arrive as normalized
+#: fractions of the image (projected onto ``model_visible`` pixels here).
+_NORMALIZED_COORD_FIELDS: tuple[str, ...] = (
+    "x",
+    "y",
+    "start_x",
+    "start_y",
+    "end_x",
+    "end_y",
+)
+
+
+class CommandStepDecision(BaseModel):
+    """Next bounded action(s) for one ``computer(op='command')`` step, or ``done``.
+
+    ``actions`` are already projected onto the observation's ``model_visible``
+    pixel space and bound to the observation/frame the model saw, so the caller
+    hands them straight to the shared ``act``/``batch`` validation pipeline.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    done: bool
+    actions: list[dict[str, Any]] = Field(default_factory=list)
+    note: str | None = None
+    vendor: str | None = None
+    model: str | None = None
+    mode: CommandPlanMode = "vision"
+    latency_ms: int = Field(default=0, ge=0)
+    cost_usd: float | None = None
+    fallback_trace: list[dict[str, Any]] = Field(default_factory=list)
+    error: str | None = None
 
 
 class ActionVetResult(BaseModel):
@@ -483,6 +524,94 @@ _GROUNDING_SYSTEM_PROMPT = (
     "Coordinates are normalized fractions of image width/height with top-left origin "
     "(0.0, 0.0). Set present <= 0.1 and box to null if the target is not clearly visible."
 )
+
+
+@functools.lru_cache(maxsize=1)
+def _action_field_map() -> dict[str, frozenset[str]]:
+    """``kind -> declared action fields``, introspected from the protocol models.
+
+    Tells the command planner which kinds address the screenshot (and so carry
+    normalized coordinates to project) and which accept a ``frame_id`` binding.
+    Derived from the action schema itself, never a hand-kept kind list.
+    """
+    from local_operator.computer_use import protocol as computer_protocol
+
+    out: dict[str, frozenset[str]] = {}
+    for model_cls in typing.get_args(typing.get_args(computer_protocol.ComputerAction)[0]):
+        kind = model_cls.model_fields["kind"].default
+        if isinstance(kind, str):
+            out[kind] = frozenset(model_cls.model_fields)
+    return out
+
+
+def _frame_visible_size(
+    frame_geometry: FrameGeometry | Mapping[str, Any] | Any | None,
+) -> tuple[int, int] | None:
+    """``(width, height)`` of the image the vision model saw, when known."""
+    if isinstance(frame_geometry, FrameGeometry):
+        return frame_geometry.model_visible.width, frame_geometry.model_visible.height
+    if isinstance(frame_geometry, Mapping):
+        mv = frame_geometry.get("model_visible")
+        if isinstance(mv, Mapping):
+            width, height = mv.get("width"), mv.get("height")
+            if isinstance(width, int) and isinstance(height, int) and width > 0 and height > 0:
+                return width, height
+    return None
+
+
+def _project_command_action(
+    raw_action: Mapping[str, Any],
+    *,
+    declared_fields: frozenset[str],
+    visible_size: tuple[int, int] | None,
+    observation_id: str | None,
+    frame_id: str | None,
+) -> dict[str, Any]:
+    """Project normalized coordinate fractions onto ``model_visible`` pixels.
+
+    Model-supplied ``observation_id``/``frame_id`` are always replaced by the
+    observation the model actually saw: a plan can never bind an action to a
+    different frame than the one it was planned against.
+    """
+    data = dict(raw_action)
+    for field_name in _NORMALIZED_COORD_FIELDS:
+        if field_name not in declared_fields or field_name not in data:
+            continue
+        value = data[field_name]
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{field_name} must be a normalized 0..1 fraction")
+        frac = float(value)
+        if not math.isfinite(frac) or frac < 0.0 or frac > 1.0:
+            raise ValueError(f"{field_name}={value!r} is not a normalized 0..1 fraction")
+        if visible_size is None:
+            raise ValueError("frame geometry is required to project command coordinates")
+        span = visible_size[0] if field_name.endswith("x") else visible_size[1]
+        data[field_name] = max(0, min(span - 1, int(round(frac * (span - 1)))))
+    if "observation_id" in declared_fields and observation_id:
+        data["observation_id"] = observation_id
+    if "frame_id" in declared_fields and frame_id:
+        data["frame_id"] = frame_id
+    return data
+
+
+_COMMAND_SYSTEM_PROMPT = (
+    "You drive a desktop through a strict action API. You see ONE screenshot of the "
+    "target window. Translate the user's command into the next small batch of actions. "
+    "Return ONLY a compact JSON object with no markdown or prose:\n"
+    '{"done": <bool>, "actions": [<action>, ...], "note": "<short reason>"}\n'
+    "Coordinates are normalized fractions of the screenshot: x 0.0 (left) .. 1.0 (right), "
+    "y 0.0 (top) .. 1.0 (bottom). Give 1 to "
+    f"{COMMAND_MAX_ACTIONS_PER_STEP} actions per reply. Action kinds:\n"
+    '- click | double_click | triple_click | hover: {"kind":"click","x":0.5,"y":0.5}\n'
+    '- drag: {"kind":"drag","start_x":0.1,"start_y":0.1,"end_x":0.5,"end_y":0.5}\n'
+    '- scroll: {"kind":"scroll","x":0.5,"y":0.5,"delta_x":0,"delta_y":-3}\n'
+    '- type: {"kind":"type","text":"..."}\n'
+    '- key: {"kind":"key","keys":["meta","s"]}\n'
+    '- wait: {"kind":"wait","duration_ms":300}\n'
+    'Set "done": true with an empty "actions" list when the screenshot already shows '
+    "the command is complete. Never invent elements that are not visible."
+)
+
 
 _VET_SYSTEM_PROMPT = (
     "You are a desktop action safety classifier. Return ONLY a compact JSON object:\n"
@@ -978,6 +1107,134 @@ class System1VisualAdapter:
             fallback_trace=list(fallback_trace),
         )
 
+    # -- command planning ------------------------------------------------------
+
+    async def plan_command_step(
+        self,
+        command: str,
+        *,
+        image_bytes: bytes | None,
+        mime_type: str = "image/jpeg",
+        frame_geometry: FrameGeometry | Mapping[str, Any] | Any | None = None,
+        observation_id: str | None = None,
+        frame_id: str | None = None,
+        history: Sequence[Mapping[str, Any]] = (),
+        max_steps: int = 1,
+        timeout_s: float = 8.0,
+    ) -> CommandStepDecision:
+        """Next bounded action(s) for a natural-language ``command`` (ONE vision call).
+
+        Returns ``done=True`` or 1..``COMMAND_MAX_ACTIONS_PER_STEP`` action dicts
+        ready for the shared ``act``/``batch`` pipeline. Any malformed reply
+        fails closed: ``error`` set, ``actions`` empty, ``done`` False.
+        """
+        t_start = time.monotonic()
+        command_text = command.strip()
+        if not command_text:
+            return CommandStepDecision(
+                done=False, error="command must be non-empty", note=None, latency_ms=0
+            )
+        if not image_bytes:
+            return CommandStepDecision(
+                done=False, error="image_bytes must be non-empty", latency_ms=0
+            )
+        try:
+            _img_format, norm_mime, norm_bytes = await asyncio.to_thread(
+                _image_format_and_mime, image_bytes, mime_type
+            )
+        except ValueError as exc:
+            return CommandStepDecision(done=False, error=str(exc), latency_ms=0)
+        reply_index = len(history) + 1
+        total = max(reply_index, int(max_steps))
+        history_text = json.dumps(list(history)[-8:], ensure_ascii=False, separators=(",", ":"))
+        user_prompt = (
+            f"Command: {command_text}\n"
+            f"Step {reply_index} of {total}. Previous steps: {history_text or 'none'}.\n"
+            'Respond ONLY with JSON: {"done": <bool>, "actions": [...], "note": "..."}'
+        )
+        spec = self._vision_model_spec()
+        vendor = spec.provider if spec is not None else None
+        model = spec.model_id if spec is not None else None
+        raw_json, trace, cost_usd, error = await self._run_vision_json(
+            system_prompt=_COMMAND_SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+            image_bytes=norm_bytes,
+            mime_type=norm_mime,
+            timeout_s=timeout_s,
+        )
+        latency_ms = max(0, int((time.monotonic() - t_start) * 1000))
+        if raw_json is None:
+            return CommandStepDecision(
+                done=False,
+                vendor=vendor,
+                model=model,
+                mode="unavailable" if spec is None else "vision",
+                latency_ms=latency_ms,
+                cost_usd=cost_usd,
+                fallback_trace=trace,
+                error=error,
+            )
+
+        def _invalid(message: str) -> CommandStepDecision:
+            return CommandStepDecision(
+                done=False,
+                vendor=vendor,
+                model=model,
+                latency_ms=latency_ms,
+                cost_usd=cost_usd,
+                fallback_trace=trace,
+                error=message,
+            )
+
+        done_flag = raw_json.get("done")
+        if not isinstance(done_flag, bool):
+            return _invalid("Vision response missing boolean 'done'.")
+        raw_actions = raw_json.get("actions")
+        if raw_actions is None:
+            raw_actions = []
+        if not isinstance(raw_actions, list):
+            return _invalid("Vision response 'actions' must be a list.")
+        if len(raw_actions) > COMMAND_MAX_ACTIONS_PER_STEP:
+            return _invalid(
+                f"Vision response has {len(raw_actions)} actions "
+                f"(max {COMMAND_MAX_ACTIONS_PER_STEP})."
+            )
+        if not done_flag and not raw_actions:
+            return _invalid("Vision response is neither done nor carries actions.")
+        raw_note = raw_json.get("note")
+        note = raw_note.strip()[:200] if isinstance(raw_note, str) and raw_note.strip() else None
+        field_map = _action_field_map()
+        visible_size = _frame_visible_size(frame_geometry)
+        actions: list[dict[str, Any]] = []
+        for raw_action in raw_actions:
+            if not isinstance(raw_action, Mapping):
+                return _invalid("Vision response action must be an object.")
+            kind = raw_action.get("kind")
+            if not isinstance(kind, str) or not kind.strip():
+                return _invalid("Vision response action missing string 'kind'.")
+            try:
+                actions.append(
+                    _project_command_action(
+                        raw_action,
+                        declared_fields=field_map.get(kind.strip(), frozenset()),
+                        visible_size=visible_size,
+                        observation_id=observation_id,
+                        frame_id=frame_id,
+                    )
+                )
+            except ValueError as exc:
+                return _invalid(f"Vision response action {kind!r}: {exc}")
+        return CommandStepDecision(
+            done=done_flag,
+            actions=actions,
+            note=note,
+            vendor=vendor,
+            model=model,
+            latency_ms=latency_ms,
+            cost_usd=cost_usd,
+            fallback_trace=trace,
+        )
+
     # -- action vetting --------------------------------------------------------
 
     async def vet_action(
@@ -1087,10 +1344,12 @@ class System1VisualAdapter:
 
 __all__ = [
     "ACTION_KINDS",
+    "COMMAND_MAX_ACTIONS_PER_STEP",
     "NormalizedBox",
     "System1VisualAdapter",
     "VisualGroundingResult",
     "ActionVetResult",
+    "CommandStepDecision",
     "map_normalized_box",
     "map_normalized_box_to_frame_point",
     "suggested_drag_action",
