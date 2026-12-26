@@ -692,7 +692,12 @@ MEASURED_TOKENS: dict[str, int] = {
     # rendered doc to 8,341 chars, over the soft cap): trimmed the purpose line,
     # the pointer_history_s description and the computer notes back to 8,171
     # chars; 2157 -> 2161 deferred tokens; no other tool moved.
-    "computer": 2161,
+    # RE-MEASURED 2026-12-26 via this ledger (PR #5937 typed ComputerParams.mode as
+    # ObserveMode | LeaseMode | None, pushing the rendered doc to 8,393 chars over
+    # the 8,192-char soft cap): trimmed redundant enum repetition in mode and
+    # duplicate prose in build_computer_tool back under 8,192 chars; 2161 -> 2166
+    # deferred tokens; no other tool moved.
+    "computer": 2166,
     "console": 1228,
     # The ordered-hunks and anchor-line descriptions were shortened without
     # changing their contract; this is the measured tool://edit cost (347 -> 326).
