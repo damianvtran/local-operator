@@ -7,6 +7,8 @@
   "providers.openrouter.usage.credits_balance": "点数余额",
   "providers.openrouter.usage.key_limit": "密钥限额",
   "providers.openrouter.usage.key_spend": "密钥支出",
+  "providers.openrouter.usage.total_spend": "总支出",
+  "providers.openrouter.usage.purchased_total": "{amount}已购",
   "providers.openrouter.usage.available": "{amount}可用",
   "providers.openrouter.usage.grant_remaining": "赠送点数剩余：{amount}（可能过期）",
   "providers.openrouter.usage.spend_periods": "{daily}今天 · {weekly}本周 · {monthly}本月",
