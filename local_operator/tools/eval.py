@@ -651,6 +651,53 @@ def _is_no_host_site_packages(env: Mapping[str, str]) -> bool:
     return str(raw).strip().lower() in {"1", "true", "yes"}
 
 
+def _is_venv_prefix(prefix: Path) -> bool:
+    """Return True when ``prefix`` is a virtual or conda environment root."""
+    try:
+        return (
+            (prefix / "pyvenv.cfg").is_file()
+            or (prefix / "conda-meta").is_dir()
+            or (prefix / "bin" / "activate").is_file()
+            or (prefix / "Scripts" / "activate").is_file()
+        )
+    except OSError:
+        return False
+
+
+def _pyvenv_cfg_version(prefix: Path) -> tuple[int, int] | None:
+    """Parse ``(major, minor)`` from PEP 405 ``pyvenv.cfg`` when declared."""
+    cfg = prefix / "pyvenv.cfg"
+    try:
+        if not cfg.is_file():
+            return None
+        raw = cfg.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in raw.splitlines():
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        if key.strip().lower() not in {"version", "version_info"}:
+            continue
+        match = re.match(r"^\s*(\d+)\.(\d+)\b", val)
+        if match is not None:
+            return (int(match.group(1)), int(match.group(2)))
+    return None
+
+
+def _windows_venv_matches_abi(prefix: Path, target_version: tuple[int, int]) -> bool:
+    """Verify a Windows venv's Python ``(major, minor)`` ABI matches ``target_version``."""
+    venv_py = _venv_python_executable(str(prefix))
+    if venv_py:
+        probed = _probe_python_interpreter(venv_py)
+        if probed is not None:
+            return probed[0] == target_version
+    cfg_ver = _pyvenv_cfg_version(prefix)
+    if cfg_ver is not None:
+        return cfg_ver == target_version
+    return False
+
+
 def _discover_ro_extra_site_packages(
     resolved: _ResolvedPython,
     cwd: str,
@@ -661,12 +708,12 @@ def _discover_ro_extra_site_packages(
 
     When an external Python runs ``eval_worker.py`` directly (``not resolved.is_self``),
     the worker skips its own private site-package hook to keep C-extension ABIs
-    isolated. Surfacing exact ``(major, minor)`` user-site, workspace-venv, and
-    system ``site-packages``/``dist-packages`` via ``PYTHONPATH`` (with ``resolved``'s
-    own ``site-packages`` first, strictly outside ``ro_root`` and excluding ``lop``'s
-    private venv) lets both in-process imports and child subprocesses see packages
-    installed via ``pip install --user`` or system package managers without modifying
-    ``eval_worker.py``.
+    isolated. Surfacing exact ``(major, minor)`` venv, user-site, and system
+    ``site-packages``/``dist-packages`` via ``PYTHONPATH`` (strictly preserving
+    Python ``site.py`` precedence — venv first, then ``~/.local`` user-site, then
+    system prefixes — strictly outside ``ro_root`` and excluding ``lop``'s private
+    venv) lets both in-process imports and child subprocesses see installed packages
+    without modifying ``eval_worker.py``.
     """
     if _is_no_host_site_packages(env):
         return []
@@ -675,63 +722,102 @@ def _discover_ro_extra_site_packages(
     py_xy = f"python{major}.{minor}"
     candidates: list[Path] = []
 
-    def _add_prefix_sites(prefix_str: str) -> None:
+    # Collect ``resolved``'s own prefixes and split venv vs non-venv system prefixes
+    # so venv site-packages precede user-site while non-venv system prefixes follow
+    # user-site (matching Python ``site.py`` precedence).
+    resolved_own_prefixes: list[str] = []
+    probed_self = _probe_python_interpreter(resolved.executable)
+    if probed_self is not None and probed_self[1]:
+        resolved_own_prefixes.append(probed_self[1])
+    try:
+        exe_parent_prefix = str(Path(os.path.abspath(resolved.executable)).parent.parent)
+        if exe_parent_prefix:
+            resolved_own_prefixes.append(exe_parent_prefix)
+    except OSError:
+        pass
+
+    resolved_own_reals: set[str] = set()
+    resolved_venv_prefixes: list[str] = []
+    resolved_system_prefixes: list[str] = []
+    for prefix_str in resolved_own_prefixes:
+        try:
+            resolved_own_reals.add(os.path.realpath(prefix_str))
+        except OSError:
+            pass
+        if _is_venv_prefix(Path(prefix_str)):
+            resolved_venv_prefixes.append(prefix_str)
+        else:
+            resolved_system_prefixes.append(prefix_str)
+
+    def _add_prefix_sites(prefix_str: str, *, verify_nt_abi: bool = False) -> None:
         if not prefix_str:
             return
         prefix = Path(prefix_str)
         if os.name == "nt":
+            if verify_nt_abi:
+                try:
+                    prefix_real = os.path.realpath(prefix_str)
+                except OSError:
+                    prefix_real = prefix_str
+                if prefix_real not in resolved_own_reals and not _windows_venv_matches_abi(
+                    prefix, (major, minor)
+                ):
+                    return
             candidates.append(prefix / "Lib" / "site-packages")
         else:
             candidates.append(prefix / "lib" / py_xy / "site-packages")
             candidates.append(prefix / "lib64" / py_xy / "site-packages")
             candidates.append(prefix / "lib" / py_xy / "dist-packages")
 
-    # 1. Resolved interpreter's OWN site-packages first so venv packages are
+    # 1. Resolved interpreter's OWN venv site-packages first so venv packages are
     # never shadowed by older ambient user/system packages.
-    probed_self = _probe_python_interpreter(resolved.executable)
-    if probed_self is not None:
-        _add_prefix_sites(probed_self[1])
-    try:
-        exe_parent_prefix = str(Path(os.path.abspath(resolved.executable)).parent.parent)
-        _add_prefix_sites(exe_parent_prefix)
-    except OSError:
-        pass
+    for prefix_str in resolved_venv_prefixes:
+        _add_prefix_sites(prefix_str)
 
     # 2. Active VIRTUAL_ENV matching the exact Python (major, minor) ABI.
     venv_env = str(env.get("VIRTUAL_ENV") or "").strip()
     if venv_env:
-        _add_prefix_sites(venv_env)
+        _add_prefix_sites(venv_env, verify_nt_abi=True)
 
     # 3. Workspace venv (<cwd>/.venv, <cwd>/venv) requiring pyvenv.cfg.
     if cwd:
         for venv_name in (".venv", "venv"):
             venv_dir = Path(cwd) / venv_name
             if (venv_dir / "pyvenv.cfg").is_file():
-                _add_prefix_sites(str(venv_dir))
+                _add_prefix_sites(str(venv_dir), verify_nt_abi=True)
 
     # 4. User site-packages matching exact (major, minor) ABI.
-    try:
-        home_dir = Path.home()
-    except RuntimeError:
-        home_dir = None
+    # Read strictly from the passed ``env`` mapping (never direct ``os.environ``)
+    # so custom isolated environments never leak host APPDATA / HOME.
     if os.name == "nt":
-        appdata = str(env.get("APPDATA") or os.environ.get("APPDATA") or "").strip()
+        appdata = str(env.get("APPDATA") or "").strip()
         if appdata:
             candidates.append(Path(appdata) / "Python" / f"Python{major}{minor}" / "site-packages")
-    elif home_dir is not None:
-        candidates.append(home_dir / ".local" / "lib" / py_xy / "site-packages")
-        if sys.platform == "darwin":
-            candidates.append(
-                home_dir
-                / "Library"
-                / "Python"
-                / f"{major}.{minor}"
-                / "lib"
-                / "python"
-                / "site-packages"
-            )
+    else:
+        home_env = str(env.get("HOME") or "").strip()
+        if home_env:
+            home_dir: Path | None = Path(home_env)
+        else:
+            try:
+                home_dir = Path.home()
+            except RuntimeError:
+                home_dir = None
+        if home_dir is not None:
+            candidates.append(home_dir / ".local" / "lib" / py_xy / "site-packages")
+            if sys.platform == "darwin":
+                candidates.append(
+                    home_dir
+                    / "Library"
+                    / "Python"
+                    / f"{major}.{minor}"
+                    / "lib"
+                    / "python"
+                    / "site-packages"
+                )
 
-    # 5. POSIX system packages matching exact (major, minor) ABI.
+    # 5. Non-venv system prefixes AFTER user site-packages (preserving site.py precedence).
+    for prefix_str in resolved_system_prefixes:
+        _add_prefix_sites(prefix_str)
     if os.name != "nt":
         candidates.extend(
             (
@@ -784,18 +870,8 @@ def _apply_ro_pythonpath(
     ro_root: Path | None,
 ) -> None:
     """Expose exact-ABI read-only user/system site-packages in ``env`` for RO eval."""
-    if _is_no_host_site_packages(env):
-        return
-    # Ensure inherited PYTHONNOUSERSITE (e.g. from uv/venv launchers) never
-    # hides user-site packages installed with `pip install --user`.
-    env.pop("PYTHONNOUSERSITE", None)
-    if resolved.is_self:
-        return
-
-    extra_dirs = _discover_ro_extra_site_packages(resolved, cwd, env, ro_root)
-    if not extra_dirs:
-        return
-
+    # Always sanitize pre-existing PYTHONPATH segments inside ``ro_root`` first,
+    # even when ``extra_dirs`` is empty or host site-packages are opted out.
     ro_real = os.path.realpath(str(ro_root)) if ro_root is not None else None
     existing_raw = str(env.get("PYTHONPATH") or "")
     merged: list[str] = []
@@ -813,6 +889,24 @@ def _apply_ro_pythonpath(
         if entry_real not in seen_real:
             seen_real.add(entry_real)
             merged.append(cleaned)
+    if ro_real is not None and "PYTHONPATH" in env:
+        if merged:
+            env["PYTHONPATH"] = os.pathsep.join(merged)
+        else:
+            env.pop("PYTHONPATH", None)
+
+    if _is_no_host_site_packages(env):
+        return
+    # Ensure inherited PYTHONNOUSERSITE (e.g. from uv/venv launchers) never
+    # hides user-site packages installed with `pip install --user`.
+    env.pop("PYTHONNOUSERSITE", None)
+    if resolved.is_self:
+        return
+
+    extra_dirs = _discover_ro_extra_site_packages(resolved, cwd, env, ro_root)
+    if not extra_dirs:
+        return
+
     for extra in extra_dirs:
         try:
             extra_real = os.path.realpath(extra)

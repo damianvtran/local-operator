@@ -4732,7 +4732,8 @@ _PASS_UNRESOLVED_CONFESSION_RE = re.compile(
     re.IGNORECASE,
 )
 _PASS_UNRESOLVED_NEGATION_RE = re.compile(
-    r"\b(?:no|zero|none|0|without|all)\s+(?:remaining\s+|open\s+|known\s+|further\s+)?$",
+    r"\b(?:no|zero|none(?:\s+of(?:\s+(?:the|these|those))?)?|0|without|"
+    r"nothing(?:\s+is)?)\s+(?:remaining\s+|open\s+|known\s+|further\s+)?$",
     re.IGNORECASE,
 )
 _PASS_DISMISSIVE_RATIONALIZATION_RE = re.compile(

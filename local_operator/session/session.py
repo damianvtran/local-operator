@@ -51897,12 +51897,18 @@ class Session:
                     "[Earlier screenshot omitted — the view has moved on.]",
                 )
             )
-            try:
-                from local_operator.compaction.pruning import STALE_FRAME_NOTICE
+        _is_gui_capture_frame: Callable[..., bool] | None = None
+        try:
+            from local_operator.compaction.pruning import (
+                STALE_FRAME_NOTICE,
+                _is_captured_stream_frame_message,
+            )
 
+            if notice_override is None:
                 notice = STALE_FRAME_NOTICE
-            except Exception:  # noqa: BLE001 - optional pruning hook
-                pass
+            _is_gui_capture_frame = _is_captured_stream_frame_message
+        except Exception:  # noqa: BLE001 - optional pruning hook
+            pass
         from local_operator.compaction.tokens import invalidate_message_cache
 
         canonical_by_id: dict[str, Message] = {
@@ -51926,14 +51932,9 @@ class Session:
                 continue
             if protected_images == 0:
                 is_captured_gui_frame = (
-                    target.role == "tool"
-                    and not target.is_error
-                    and target.tool_name not in ("read", "read_file")
-                    and all(
-                        block.captured_frame is not None
-                        for pos, block in enumerate(target.content)
-                        if isinstance(block, ImageContent) and pos in positions
-                    )
+                    _is_gui_capture_frame(target, positions=positions)
+                    if _is_gui_capture_frame is not None
+                    else False
                 )
                 if is_captured_gui_frame:
                     folded = notice

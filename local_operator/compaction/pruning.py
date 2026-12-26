@@ -2929,21 +2929,127 @@ def prune_tool_outputs(
     return list(messages), changed
 
 
-def _is_captured_stream_frame_message(message: Message) -> bool:
-    """True when ``message`` is a non-error GUI capture stream frame (not a file ``read``).
+_GUI_CAPTURE_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "desktop_actions",
+        "desktop_screenshot",
+        "desktop_inspect_region",
+        "screenshot",
+        "computer",
+        "computer_use",
+        "episode_actions_apply_actions",
+    }
+)
+_GUI_CAPTURE_SCOPE_PREFIXES: tuple[str, ...] = (
+    "mcp:desktop",
+    "desktop:",
+    "computer:",
+    "screen:",
+)
+_GUI_CAPTURE_MCP_SERVERS: frozenset[str] = frozenset(
+    {
+        "desktop",
+        "computer",
+        "screen",
+        "episode-actions",
+        "episode_actions",
+    }
+)
+_GUI_CAPTURE_MCP_TOOLS: frozenset[str] = frozenset(
+    {
+        "desktop_actions",
+        "desktop_screenshot",
+        "desktop_inspect_region",
+        "screenshot",
+        "computer",
+        "computer_use",
+        "apply_actions",
+    }
+)
+_NON_GUI_PRESERVE_TEXT_TOOLS: frozenset[str] = frozenset({"eval", "read", "read_file"})
+_NON_GUI_PRESERVE_TEXT_SCOPES: frozenset[str] = frozenset({"builtin:eval", "builtin:read"})
 
-    GUI capture tools emit repetitive boilerplate geometry/sha256 text on every
-    screenshot frame; once the frame is superseded, dropping that redundant
-    metadata shrinks each pruned frame from ~78 to ~15 tokens while preserving
-    file-path captions on ``read`` / ``read_file`` and unstamped image reads.
-    """
-    if message.role != "tool" or message.is_error or message.tool_name in ("read", "read_file"):
+
+def _is_gui_capture_tool_name(tool_name: str) -> bool:
+    """Return True when ``tool_name`` names a desktop/GUI screen-capture tool."""
+    base = re.sub(r"_\d+$", "", tool_name.strip().lower())
+    if not base:
         return False
+    if base in _GUI_CAPTURE_TOOL_NAMES:
+        return True
+    return any(base.endswith(f"_{suffix}") for suffix in _GUI_CAPTURE_TOOL_NAMES)
+
+
+def _is_gui_capture_producer_scope(producer_scope: str) -> bool:
+    """Return True when ``producer_scope`` identifies a desktop/GUI capture stream.
+
+    Matches both short scopes (``mcp:desktop``, ``desktop:...``, ``computer:...``,
+    ``screen:...``) and the live MCP bridge format stamped by
+    ``tool_bridge.capture_producer_scope`` (``mcp:<session_id>:<server>:<tool>``
+    for ``desktop_mcp.py`` and ``action_server.py``).
+    """
+    low = producer_scope.strip().lower()
+    if not low or low in _NON_GUI_PRESERVE_TEXT_SCOPES or low.startswith("builtin:"):
+        return False
+    if low in ("mcp:desktop", "desktop", "computer", "screen") or low.startswith(
+        _GUI_CAPTURE_SCOPE_PREFIXES
+    ):
+        return True
+    parts = low.split(":")
+    if len(parts) >= 4 and parts[0] == "mcp":
+        server_part = parts[-2]
+        tool_part = parts[-1]
+        if server_part in _GUI_CAPTURE_MCP_SERVERS and (
+            tool_part in _GUI_CAPTURE_MCP_TOOLS or tool_part.endswith("_screenshot")
+        ):
+            return True
+        if tool_part in (
+            "desktop_actions",
+            "desktop_screenshot",
+            "desktop_inspect_region",
+            "computer_use",
+        ):
+            return True
+    return False
+
+
+def _is_captured_stream_frame_message(
+    message: Message,
+    *,
+    positions: Collection[int] | None = None,
+) -> bool:
+    """True when ``message`` is a non-error desktop/GUI capture stream frame.
+
+    Desktop/GUI capture tools (``mcp__desktop_actions``,
+    ``mcp__desktop_inspect_region``, ``mcp__episode_actions_apply_actions``,
+    etc.) emit repetitive boilerplate geometry/sha256 text on every screenshot
+    frame; once the frame is superseded, collapsing that boilerplate to
+    :data:`STALE_FRAME_NOTICE` shrinks each pruned frame from ~78 to ~15 tokens.
+
+    Non-GUI tools that attach ``captured_frame`` alongside substantive text —
+    specifically ``eval`` (``show_image`` with ``print(...)`` stdout),
+    ``read``/``read_file`` (file-path captions and contact sheets), and generic
+    non-GUI MCP tools — return ``False`` so their text is ALWAYS preserved.
+    """
+    if message.role != "tool" or message.is_error:
+        return False
+    tool_name = (message.tool_name or "").strip().lower()
+    if tool_name in _NON_GUI_PRESERVE_TEXT_TOOLS:
+        return False
+    tool_is_gui = _is_gui_capture_tool_name(tool_name)
     saw_image = False
-    for block in message.content:
+    for pos, block in enumerate(message.content):
+        if positions is not None and pos not in positions:
+            continue
         if isinstance(block, ImageContent):
             saw_image = True
-            if block.captured_frame is None:
+            frame = block.captured_frame
+            if frame is None:
+                return False
+            scope_low = frame.producer_scope.strip().lower()
+            if scope_low in _NON_GUI_PRESERVE_TEXT_SCOPES or scope_low.startswith("builtin:"):
+                return False
+            if not (tool_is_gui or _is_gui_capture_producer_scope(scope_low)):
                 return False
     return saw_image
 

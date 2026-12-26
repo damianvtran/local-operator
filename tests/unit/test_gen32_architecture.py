@@ -812,13 +812,20 @@ async def test_gen32_p1_r2_coupled_artifact_prompt_and_browser_peek_url_and_pref
                 self._queue.append(json.dumps({"id": mid, "sessionId": sid, "result": {}}))
             elif method == "Runtime.evaluate":
                 expr = str(params.get("expression") or "")
-                if expr == "document.readyState":
+                if "document.readyState" in expr:
                     self._queue.append(
                         json.dumps(
                             {
                                 "id": mid,
                                 "sessionId": sid,
-                                "result": {"result": {"value": "complete"}},
+                                "result": {
+                                    "result": {
+                                        "value": {
+                                            "ready": "complete",
+                                            "href": self._final_url,
+                                        }
+                                    }
+                                },
                             }
                         )
                     )
@@ -1864,3 +1871,519 @@ async def test_gen32_p4_gui_wait_clamp_inspect_region_tip_atomic_replace_and_562
     ):
         pass
     assert observed_seconds_uncapped == [360.0, 60.0]
+
+
+# ---------------------------------------------------------------------------
+# Wave 1 Remediation Regression Tests (B1, M1, M2, m1-m4)
+# ---------------------------------------------------------------------------
+
+
+def test_gen32_remediation_b1_m1_ro_pythonpath_isolation_sanitize_precedence_and_win_abi(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    major, minor = sys.version_info[0], sys.version_info[1]
+    py_xy = f"python{major}.{minor}"
+    ws = tmp_path / "ws_iso"
+    ws.mkdir()
+    ro_root = tmp_path / "ro_iso"
+    ro_root.mkdir()
+    evil_ro_site = ro_root / "injected_site"
+    evil_ro_site.mkdir()
+
+    # 1. [m1.1] Always scrub ro_root entries from PYTHONPATH even when extra_dirs is empty.
+    empty_home = tmp_path / "empty_home"
+    empty_home.mkdir()
+    env_empty_extra: dict[str, str] = {
+        "HOME": str(empty_home),
+        "PYTHONPATH": str(evil_ro_site),
+    }
+    monkeypatch.setattr(eval_tool, "_discover_ro_extra_site_packages", lambda *_a, **_kw: [])
+    resolved_fake = eval_tool._ResolvedPython(
+        executable=str(tmp_path / "no_such_bin" / "python3"),
+        version=(major, minor),
+        is_self=False,
+    )
+    eval_tool._apply_ro_pythonpath(
+        env_empty_extra, resolved=resolved_fake, cwd=str(ws), ro_root=ro_root
+    )
+    assert "PYTHONPATH" not in env_empty_extra
+
+    # Also preserves valid external entries while stripping only ro_root entries.
+    good_ext = tmp_path / "good_ext_site"
+    good_ext.mkdir()
+    env_mixed: dict[str, str] = {
+        "HOME": str(empty_home),
+        "PYTHONPATH": os.pathsep.join([str(evil_ro_site), str(good_ext)]),
+    }
+    eval_tool._apply_ro_pythonpath(env_mixed, resolved=resolved_fake, cwd=str(ws), ro_root=ro_root)
+    assert env_mixed.get("PYTHONPATH") == str(good_ext)
+    monkeypatch.undo()
+
+    # 2. [B1 + m1.3] POSIX env["HOME"] wins over Path.home(), AND non-venv system prefix
+    #    is placed AFTER ~/.local user-site (preserving Python site.py precedence),
+    #    while a venv prefix stays AHEAD of user-site!
+    if os.name != "nt":
+        host_home = tmp_path / "host_home"
+        host_user_site = host_home / ".local" / "lib" / py_xy / "site-packages"
+        host_user_site.mkdir(parents=True)
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: host_home))
+
+        iso_home = tmp_path / "isolated_home"
+        iso_user_site = iso_home / ".local" / "lib" / py_xy / "site-packages"
+        iso_user_site.mkdir(parents=True)
+
+        sys_prefix = tmp_path / "fake_sys_prefix"
+        sys_site = sys_prefix / "lib" / py_xy / "site-packages"
+        sys_site.mkdir(parents=True)
+        resolved_sys = eval_tool._ResolvedPython(
+            executable=str(sys_prefix / "bin" / "python3"),
+            version=(major, minor),
+            is_self=False,
+        )
+        discovered_sys = eval_tool._discover_ro_extra_site_packages(
+            resolved_sys, str(ws), {"HOME": str(iso_home)}, ro_root
+        )
+        real_sys_disc = [os.path.realpath(p) for p in discovered_sys]
+        assert os.path.realpath(str(host_user_site)) not in real_sys_disc
+        assert os.path.realpath(str(iso_user_site)) in real_sys_disc
+        assert os.path.realpath(str(sys_site)) in real_sys_disc
+        assert real_sys_disc.index(os.path.realpath(str(iso_user_site))) < real_sys_disc.index(
+            os.path.realpath(str(sys_site))
+        )
+
+        # Venv resolved prefix precedes ~/.local user-site.
+        venv_prefix = tmp_path / "fake_venv_prefix"
+        venv_site = venv_prefix / "lib" / py_xy / "site-packages"
+        venv_site.mkdir(parents=True)
+        (venv_prefix / "pyvenv.cfg").write_text(f"version = {major}.{minor}.1\n", encoding="utf-8")
+        resolved_venv = eval_tool._ResolvedPython(
+            executable=str(venv_prefix / "bin" / "python"),
+            version=(major, minor),
+            is_self=False,
+        )
+        discovered_venv = eval_tool._discover_ro_extra_site_packages(
+            resolved_venv, str(ws), {"HOME": str(iso_home)}, ro_root
+        )
+        real_venv_disc = [os.path.realpath(p) for p in discovered_venv]
+        assert real_venv_disc.index(os.path.realpath(str(venv_site))) < real_venv_disc.index(
+            os.path.realpath(str(iso_user_site))
+        )
+
+    # 3. [m1.2] Windows venv ABI verification helper rejects mismatched pyvenv.cfg
+    #    and accepts exact (major, minor) match.
+    win_bad = tmp_path / "win_venv_bad"
+    win_bad.mkdir()
+    (win_bad / "pyvenv.cfg").write_text("version = 3.11.9\n", encoding="utf-8")
+    assert eval_tool._windows_venv_matches_abi(win_bad, (3, 12)) is False
+
+    win_good = tmp_path / "win_venv_good"
+    win_good.mkdir()
+    (win_good / "pyvenv.cfg").write_text("version_info = 3.12.7.final.0\n", encoding="utf-8")
+    assert eval_tool._windows_venv_matches_abi(win_good, (3, 12)) is True
+
+    win_unverified = tmp_path / "win_venv_no_ver"
+    win_unverified.mkdir()
+    (win_unverified / "pyvenv.cfg").write_text("home = C:\\Python\n", encoding="utf-8")
+    assert eval_tool._windows_venv_matches_abi(win_unverified, (3, 12)) is False
+
+
+@pytest.mark.asyncio
+async def test_gen32_remediation_m1_preserve_eval_and_non_gui_mcp_text_collapse_gui_only(
+    tmp_path: Path,
+) -> None:
+    png_b64 = base64.b64encode(_make_png(100, 80)).decode("ascii")
+
+    # 1. eval + show_image (producer_scope="builtin:eval", stream_id="show_image")
+    #    MUST preserve print(...) stdout across BOTH _blank_frames AND
+    #    Session._prune_elided_duplicates_for_anchors!
+    def _make_eval_msg(msg_id: str) -> Message:
+        return Message(
+            id=msg_id,
+            role="tool",
+            tool_call_id=f"tc-{msg_id}",
+            tool_name="eval",
+            content=[
+                TextContent(text="TOTAL_REVENUE=42981.50\nINVOICE_ID=INV-9921\n[chart.png]"),
+                ImageContent(
+                    data=png_b64,
+                    mime_type="image/png",
+                    captured_frame=CapturedFrame(
+                        producer_scope="builtin:eval",
+                        stream_id="show_image",
+                        revision_id=f"{msg_id}:0",
+                    ),
+                ),
+            ],
+        )
+
+    # 2. Generic non-GUI MCP tool returning captured_frame + rich text MUST preserve text!
+    def _make_non_gui_mcp_msg(msg_id: str) -> Message:
+        return Message(
+            id=msg_id,
+            role="tool",
+            tool_call_id=f"tc-{msg_id}",
+            tool_name="mcp__analytics_render_report",
+            content=[
+                TextContent(text='{"rows": 42, "status": "verified", "delta": -0.04}'),
+                ImageContent(
+                    data=png_b64,
+                    mime_type="image/png",
+                    captured_frame=CapturedFrame(
+                        producer_scope="mcp:sess-42:analytics:render_report",
+                        stream_id="chart",
+                        revision_id=f"{msg_id}:0",
+                    ),
+                ),
+            ],
+        )
+
+    # 3. Real live GUI mcp__desktop_actions (capture_producer_scope format) DOES collapse!
+    def _make_live_desktop_msg(msg_id: str) -> Message:
+        return Message(
+            id=msg_id,
+            role="tool",
+            tool_call_id=f"tc-{msg_id}",
+            tool_name="mcp__desktop_actions",
+            content=[
+                TextContent(
+                    text=(
+                        "Executed 1 action(s). model_visible=1280x720, native=1920x1080, "
+                        "screen_changed=true, sha256=deadbeef1234."
+                    )
+                ),
+                ImageContent(
+                    data=png_b64,
+                    mime_type="image/png",
+                    captured_frame=CapturedFrame(
+                        producer_scope="mcp:sess-42:desktop:desktop_actions",
+                        stream_id="desktop",
+                        revision_id="frame-000001-deadbeef1234",
+                    ),
+                ),
+            ],
+        )
+
+    # 3b. Real live GUI mcp__desktop_inspect_region DOES collapse!
+    def _make_live_crop_msg(msg_id: str) -> Message:
+        return Message(
+            id=msg_id,
+            role="tool",
+            tool_call_id=f"tc-{msg_id}",
+            tool_name="mcp__desktop_inspect_region",
+            content=[
+                TextContent(text="Region crop: requested model_visible=(10,20,300x200)."),
+                ImageContent(
+                    data=png_b64,
+                    mime_type="image/png",
+                    captured_frame=CapturedFrame(
+                        producer_scope="mcp:sess-42:desktop:desktop_inspect_region",
+                        stream_id="desktop_crop",
+                        revision_id="crop-000001-abcdef123456",
+                    ),
+                ),
+            ],
+        )
+
+    # Verify via pruning._blank_frames
+    ev_blank = _make_eval_msg("ev-blank")
+    assert pruning._is_captured_stream_frame_message(ev_blank) is False
+    assert pruning._blank_frames(ev_blank) == 1
+    assert "TOTAL_REVENUE=42981.50" in ev_blank.text
+    assert "INVOICE_ID=INV-9921" in ev_blank.text
+    assert pruning.STALE_FRAME_NOTICE in ev_blank.text
+
+    mcp_blank = _make_non_gui_mcp_msg("mcp-blank")
+    assert pruning._is_captured_stream_frame_message(mcp_blank) is False
+    assert pruning._blank_frames(mcp_blank) == 1
+    assert '"rows": 42' in mcp_blank.text
+    assert pruning.STALE_FRAME_NOTICE in mcp_blank.text
+
+    gui_blank = _make_live_desktop_msg("gui-blank")
+    assert pruning._is_captured_stream_frame_message(gui_blank) is True
+    assert pruning._blank_frames(gui_blank) == 1
+    assert gui_blank.text == pruning.STALE_FRAME_NOTICE
+
+    crop_blank = _make_live_crop_msg("crop-blank")
+    assert pruning._is_captured_stream_frame_message(crop_blank) is True
+    assert pruning._blank_frames(crop_blank) == 1
+    assert crop_blank.text == pruning.STALE_FRAME_NOTICE
+
+    # Verify via Session._prune_elided_duplicates_for_anchors
+    model = ModelSpec(provider="anthropic", model_id="claude-sonnet-5.5", context_window=200_000)
+    sess = Session(
+        model=model,
+        stream_fn=_ForkableCaptureStream(lambda _r: []),
+        tools=[],
+        transcript=Transcript(tmp_path / "s_m1"),
+        cwd=str(tmp_path),
+        system_blocks_provider=lambda: ["stable"],
+    )
+    try:
+        ev_dup = _make_eval_msg("ev-dup")
+        mcp_dup = _make_non_gui_mcp_msg("mcp-dup")
+        gui_dup = _make_live_desktop_msg("gui-dup")
+        anchor = _make_live_desktop_msg("anchor-msg")
+        swept = [ev_dup, mcp_dup, gui_dup, anchor]
+        sess._context.messages = list(swept)
+        sess._duplicate_frame_wire_elisions = {
+            (ev_dup.id, 1): ("builtin:eval", "show_image", anchor.id),
+            (mcp_dup.id, 1): ("mcp:sess-42:analytics:render_report", "chart", anchor.id),
+            (gui_dup.id, 1): ("mcp:sess-42:desktop:desktop_actions", "desktop", anchor.id),
+        }
+        sess._prune_elided_duplicates_for_anchors(
+            swept,
+            {
+                (anchor.id, "builtin:eval", "show_image"),
+                (anchor.id, "mcp:sess-42:analytics:render_report", "chart"),
+                (anchor.id, "mcp:sess-42:desktop:desktop_actions", "desktop"),
+            },
+            pruning,
+            notice_override=None,
+        )
+        assert "TOTAL_REVENUE=42981.50" in ev_dup.text
+        assert pruning.STALE_FRAME_NOTICE in ev_dup.text
+        assert (ev_dup.provider_payload or {}).get("pruned") is True
+        assert '"rows": 42' in mcp_dup.text
+        assert pruning.STALE_FRAME_NOTICE in mcp_dup.text
+        assert (mcp_dup.provider_payload or {}).get("pruned") is True
+        assert gui_dup.text == pruning.STALE_FRAME_NOTICE
+        assert (gui_dup.provider_payload or {}).get("pruned") is True
+    finally:
+        await sess.dispose()
+
+
+@pytest.mark.asyncio
+async def test_gen32_remediation_m2_m4_peek_url_navigation_races_errors_and_exclusivity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tab = vb.CdpTabInfo(
+        index=0,
+        port=9222,
+        title="Home",
+        url="http://127.0.0.1:8080/index.html",
+        ws_url="ws://127.0.0.1:9222/devtools/page/1",
+    )
+    monkeypatch.setattr(vb, "_discover_loopback_cdp_tabs", lambda **_kw: ((tab,), (9222,), None))
+    monkeypatch.setattr(
+        vb,
+        "_fetch_browser_ws_url_loopback",
+        lambda _p, _t: ("ws://127.0.0.1:9222/devtools/browser/abc", None),
+    )
+
+    # [m4] Mutual exclusivity: peek_url + css_selector / same_origin_get rejected explicitly!
+    res_sel = await vb.inspect_local_browser("0", peek_url="/bookings.html", css_selector="#main")
+    assert not res_sel.ok
+    assert res_sel.not_dispatched is True
+    assert "mutually exclusive" in (res_sel.error or "").lower()
+
+    res_get = await vb.inspect_local_browser(
+        "0", peek_url="/bookings.html", same_origin_get="/api/state"
+    )
+    assert not res_get.ok
+    assert res_get.not_dispatched is True
+    assert "mutually exclusive" in (res_get.error or "").lower()
+
+    import websockets.asyncio.client as ws_client_mod
+
+    ws_calls: list[tuple[str, dict[str, Any]]] = []
+
+    class _RaceFakeWs:
+        def __init__(
+            self,
+            *,
+            nav_response: dict[str, Any] | None = None,
+            ready_sequence: list[dict[str, str]] | None = None,
+            dom_url: str = "http://127.0.0.1:8080/bookings.html",
+            dom_text: str = "BOOKINGS_READY_OK",
+        ) -> None:
+            self._nav_response = nav_response
+            self._ready_sequence = list(ready_sequence or [])
+            self._dom_url = dom_url
+            self._dom_text = dom_text
+            self._queue: list[str] = []
+            self.ready_polls = 0
+
+        async def __aenter__(self) -> _RaceFakeWs:
+            return self
+
+        async def __aexit__(self, *_a: Any) -> None:
+            return None
+
+        async def send(self, raw: str) -> None:
+            req = json.loads(raw)
+            mid = req["id"]
+            method = req["method"]
+            params = req.get("params") or {}
+            sid = req.get("sessionId")
+            ws_calls.append((method, params))
+            if method == "Target.createTarget":
+                self._queue.append(json.dumps({"id": mid, "result": {"targetId": "tmp-race-1"}}))
+            elif method == "Target.attachToTarget":
+                self._queue.append(json.dumps({"id": mid, "result": {"sessionId": "sess-r1"}}))
+            elif method in ("Page.enable", "Target.closeTarget"):
+                self._queue.append(json.dumps({"id": mid, "sessionId": sid, "result": {}}))
+            elif method == "Page.navigate":
+                payload = dict(self._nav_response or {"result": {"frameId": "F-1"}})
+                payload["id"] = mid
+                if sid is not None:
+                    payload["sessionId"] = sid
+                self._queue.append(json.dumps(payload))
+            elif method == "Runtime.evaluate":
+                expr = str(params.get("expression") or "")
+                if "document.readyState" in expr:
+                    self.ready_polls += 1
+                    val = (
+                        self._ready_sequence.pop(0)
+                        if self._ready_sequence
+                        else {"ready": "complete", "href": self._dom_url}
+                    )
+                    self._queue.append(
+                        json.dumps(
+                            {
+                                "id": mid,
+                                "sessionId": sid,
+                                "result": {"result": {"value": val}},
+                            }
+                        )
+                    )
+                else:
+                    self._queue.append(
+                        json.dumps(
+                            {
+                                "id": mid,
+                                "sessionId": sid,
+                                "result": {
+                                    "result": {
+                                        "value": {
+                                            "title": "Bookings",
+                                            "url": self._dom_url,
+                                            "text": self._dom_text,
+                                        }
+                                    }
+                                },
+                            }
+                        )
+                    )
+
+        async def recv(self) -> str:
+            return self._queue.pop(0)
+
+    # [M2a] Initial about:blank with readyState=="complete" MUST NOT exit early; waits for commit!
+    ws_calls.clear()
+    race_ws = _RaceFakeWs(
+        ready_sequence=[
+            {"ready": "complete", "href": "about:blank"},
+            {"ready": "loading", "href": "http://127.0.0.1:8080/bookings.html"},
+            {"ready": "complete", "href": "http://127.0.0.1:8080/bookings.html"},
+        ],
+        dom_url="http://127.0.0.1:8080/bookings.html",
+        dom_text="BOOKINGS_COMMITTED_DATA",
+    )
+    monkeypatch.setattr(ws_client_mod, "connect", lambda *_a, **_kw: race_ws)
+    res_commit = await vb.inspect_local_browser("0", peek_url="/bookings.html")
+    assert res_commit.ok, res_commit.summary
+    assert race_ws.ready_polls == 3
+    assert "BOOKINGS_COMMITTED_DATA" in res_commit.summary
+    assert any(m == "Target.closeTarget" and p.get("targetId") == "tmp-race-1" for m, p in ws_calls)
+
+    # [M2b] Page.navigate errorText returns explicit error BrowserInspectResult & closes target!
+    ws_calls.clear()
+    monkeypatch.setattr(
+        ws_client_mod,
+        "connect",
+        lambda *_a, **_kw: _RaceFakeWs(
+            nav_response={"result": {"frameId": "F-1", "errorText": "net::ERR_CONNECTION_REFUSED"}}
+        ),
+    )
+    res_nav_err = await vb.inspect_local_browser("0", peek_url="/down.html")
+    assert not res_nav_err.ok
+    assert res_nav_err.error is not None
+    assert "ERR_CONNECTION_REFUSED" in res_nav_err.error
+    assert "redirected off-origin" not in res_nav_err.summary.lower()
+    assert any(m == "Target.closeTarget" and p.get("targetId") == "tmp-race-1" for m, p in ws_calls)
+
+    # [M2c] chrome-error:// error page returns explicit error (NOT off-origin redirect!)
+    ws_calls.clear()
+    monkeypatch.setattr(
+        ws_client_mod,
+        "connect",
+        lambda *_a, **_kw: _RaceFakeWs(
+            ready_sequence=[{"ready": "complete", "href": "chrome-error://chromewebdata/"}],
+            dom_url="chrome-error://chromewebdata/",
+        ),
+    )
+    res_chrome_err = await vb.inspect_local_browser("0", peek_url="/broken.html")
+    assert not res_chrome_err.ok
+    assert res_chrome_err.error is not None
+    assert "chrome-error://" in res_chrome_err.error
+    assert "redirected off-origin" not in res_chrome_err.summary.lower()
+    assert any(m == "Target.closeTarget" and p.get("targetId") == "tmp-race-1" for m, p in ws_calls)
+
+
+def test_gen32_remediation_m2_pass_negation_and_m3_structural_diff_edges(tmp_path: Path) -> None:
+    # [m2] "All ..." confessions MUST be caught (not suppressed as negations).
+    for bad_summary in (
+        "All requirements are missing.",
+        "All items remain broken.",
+    ):
+        p_bad = cv._UnifiedVerdictPayload(
+            verdict="PASS",
+            summary=bad_summary,
+            passing_checks=["R1"],
+            defects=[],
+        )
+        v_bad = cv.validate_unified_submission(
+            p_bad,
+            inspection_calls=1,
+            images_inspected=0,
+            captured_outputs=("R1 PASS: ok",),
+            script_fail_lines=(),
+            allow_retry=True,
+        )
+        assert v_bad.outcome == "needs_rationalization_review", f"Missed: {bad_summary!r}"
+
+    # [m2] "Nothing ..." and "None of the/these ..." MUST NOT false-positive!
+    for clean_summary in (
+        "Nothing remains unresolved.",
+        "Nothing is left unresolved.",
+        "None of the items remain broken.",
+        "None of these issues remain unresolved.",
+    ):
+        p_ok = cv._UnifiedVerdictPayload(
+            verdict="PASS",
+            summary=clean_summary,
+            passing_checks=["R1"],
+            defects=[],
+        )
+        v_ok = cv.validate_unified_submission(
+            p_ok,
+            inspection_calls=1,
+            images_inspected=0,
+            captured_outputs=("R1 PASS: ok",),
+            script_fail_lines=(),
+            allow_retry=True,
+        )
+        assert v_ok.outcome == "pass", f"False trigger on: {clean_summary!r}"
+
+    # [m3] Relative backup_path resolves against cwd AND tiny max_chars strictly bounds length.
+    ws = tmp_path / "ws_m3"
+    bak_rel_dir = ws / ".backups"
+    bak_rel_dir.mkdir(parents=True)
+    (bak_rel_dir / "notes.md").write_text("# Intro\n## Findings\nBody\n", encoding="utf-8")
+    (ws / "notes.md").write_text("# Intro\n## Summary\nBody\n", encoding="utf-8")
+
+    diff_rel = ai.build_structural_preservation_diff(
+        {"notes.md": ".backups/notes.md"},
+        ["notes.md"],
+        cwd=ws,
+    )
+    assert "Findings" in diff_rel and "Summary" in diff_rel
+
+    for tiny_cap in (1, 5, 10, 14, 15, 16, 25):
+        truncated = ai.build_structural_preservation_diff(
+            {"notes.md": ".backups/notes.md"},
+            ["notes.md"],
+            cwd=ws,
+            max_chars=tiny_cap,
+        )
+        assert len(truncated) <= tiny_cap, f"cap={tiny_cap} got len={len(truncated)}"

@@ -2271,7 +2271,7 @@ async def _peek_url_via_cdp(
                 rem = overall_deadline - time.monotonic()
                 if rem <= 0:
                     raise asyncio.TimeoutError
-                await asyncio.wait_for(
+                nav_resp = await asyncio.wait_for(
                     _cdp_request(
                         ws,
                         _next_id(),
@@ -2281,8 +2281,38 @@ async def _peek_url_via_cdp(
                     ),
                     timeout=min(3.0, rem),
                 )
+                nav_err_obj = nav_resp.get("error") if isinstance(nav_resp, dict) else None
+                nav_res_obj = nav_resp.get("result") if isinstance(nav_resp, dict) else None
+                nav_error_text = (
+                    str(nav_res_obj.get("errorText") or "").strip()
+                    if isinstance(nav_res_obj, dict)
+                    else ""
+                )
+                if nav_err_obj or nav_error_text:
+                    safe_requested = scrub_url(resolved_url, secrets)
+                    detail = nav_error_text or (
+                        str(nav_err_obj.get("message") or nav_err_obj)
+                        if isinstance(nav_err_obj, dict)
+                        else str(nav_err_obj)
+                    )
+                    detail = scrub_secrets(detail, secrets)
+                    msg = f"Peek URL ({safe_requested}) navigation failed: {detail}"
+                    return BrowserInspectResult(
+                        images=[],
+                        summary=msg,
+                        tabs=(tab,),
+                        error=msg,
+                    )
 
-                # Bounded readyState poll (<=3.0s) + brief SPA hydration settle (<=0.35s).
+                # Bounded readiness poll (<=3.0s) verifying BOTH ``readyState === "complete"``
+                # AND navigation commit past ``about:blank`` (plus immediate abort on
+                # Chromium ``chrome-error://`` error pages), followed by brief SPA settle.
+                _peek_ready_js = (
+                    "(() => ({"
+                    "ready: String(document.readyState || ''), "
+                    "href: String((window.location && window.location.href) || '')"
+                    "}))()"
+                )
                 nav_deadline = min(overall_deadline - 0.5, time.monotonic() + 3.0)
                 while time.monotonic() < nav_deadline:
                     poll_rem = max(0.05, nav_deadline - time.monotonic())
@@ -2293,7 +2323,7 @@ async def _peek_url_via_cdp(
                                 _next_id(),
                                 "Runtime.evaluate",
                                 {
-                                    "expression": "document.readyState",
+                                    "expression": _peek_ready_js,
                                     "returnByValue": True,
                                     "awaitPromise": False,
                                 },
@@ -2306,8 +2336,32 @@ async def _peek_url_via_cdp(
                             if isinstance(ready_resp.get("result"), dict)
                             else None
                         )
-                        if r_val == "complete":
-                            break
+                        if isinstance(r_val, dict):
+                            r_state = str(r_val.get("ready") or "").strip().lower()
+                            r_href = str(r_val.get("href") or "").strip()
+                            r_href_low = r_href.lower()
+                            if r_href_low.startswith("chrome-error://"):
+                                safe_requested = scrub_url(resolved_url, secrets)
+                                safe_err_url = scrub_url(r_href, secrets)
+                                msg = (
+                                    f"Peek URL ({safe_requested}) failed to load "
+                                    f"(browser error page: {safe_err_url})."
+                                )
+                                return BrowserInspectResult(
+                                    images=[],
+                                    summary=msg,
+                                    tabs=(tab,),
+                                    error=msg,
+                                )
+                            still_blank = (
+                                not r_href
+                                or r_href_low == "about:blank"
+                                or r_href_low.startswith("about:blank#")
+                                or r_href_low.startswith("about:blank?")
+                                or _is_blank_browser_tab_url(r_href)
+                            )
+                            if r_state == "complete" and not still_blank:
+                                break
                     except (TimeoutError, asyncio.TimeoutError):
                         break
                     await asyncio.sleep(min(0.15, max(0.0, nav_deadline - time.monotonic())))
@@ -2367,9 +2421,34 @@ async def _peek_url_via_cdp(
             images=[], summary=msg, tabs=(tab,), error=msg, not_dispatched=True
         )
 
+    # Post-navigation error-page / uncommitted-navigation / same-origin guards.
+    # Reject Chromium error pages and uncommitted ``about:blank`` with an
+    # explicit error before checking cross-origin redirects so network failures
+    # are never misreported as off-origin redirects.
+    final_url = str(snapshot.get("url") or "").strip()
+    final_url_low = final_url.lower()
+    if final_url_low.startswith("chrome-error://"):
+        safe_requested = scrub_url(resolved_url, secrets)
+        safe_final = scrub_url(final_url, secrets)
+        msg = f"Peek URL ({safe_requested}) failed to load " f"(browser error page: {safe_final})."
+        return BrowserInspectResult(images=[], summary=msg, tabs=(tab,), error=msg)
+    if (
+        not final_url
+        or final_url_low == "about:blank"
+        or final_url_low.startswith("about:blank#")
+        or final_url_low.startswith("about:blank?")
+        or _is_blank_browser_tab_url(final_url)
+    ):
+        safe_requested = scrub_url(resolved_url, secrets)
+        safe_final = scrub_url(final_url, secrets) if final_url else "(unknown)"
+        msg = (
+            f"Peek URL ({safe_requested}) did not commit navigation "
+            f"(page remained on {safe_final})."
+        )
+        return BrowserInspectResult(images=[], summary=msg, tabs=(tab,), error=msg)
+
     # Post-navigation same-origin guard: discard DOM completely if server 3xx
     # redirected to a different origin (zero cross-origin exfiltration).
-    final_url = str(snapshot.get("url") or "").strip()
     final_origin = _origin_tuple(final_url) if final_url else None
     if final_origin != matched_origin:
         safe_requested = scrub_url(resolved_url, secrets)
@@ -2475,6 +2554,12 @@ async def inspect_local_browser(
     clean_peek_url, peek_err = validate_same_origin_get_url(peek_url)
     if peek_err is not None:
         msg = peek_err.replace("same_origin_get", "peek_url")
+        return BrowserInspectResult(images=[], summary=msg, error=msg, not_dispatched=True)
+    if clean_peek_url and (clean_selector or clean_get_url):
+        msg = (
+            "peek_url is mutually exclusive with css_selector and same_origin_get; "
+            "pass peek_url alone to inspect a same-origin page in a temporary tab."
+        )
         return BrowserInspectResult(images=[], summary=msg, error=msg, not_dispatched=True)
     if (clean_selector or clean_get_url or clean_peek_url) and cleaned.lower() in ("list", "all"):
         msg = (

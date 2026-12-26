@@ -8127,6 +8127,8 @@ def build_structural_preservation_diff(
         if not orig_path.is_absolute() and base_cwd is not None:
             orig_path = base_cwd / orig_path
         backup_path = Path(raw_backup).expanduser()
+        if not backup_path.is_absolute() and base_cwd is not None:
+            backup_path = base_cwd / backup_path
         orig_real = _resolve_real(orig_path)
         if orig_real in seen_reals:
             continue
@@ -8186,5 +8188,9 @@ def build_structural_preservation_diff(
         return ""
     combined = redaction_shapes.scrub_secrets("\n".join(lines), secrets)
     if len(combined) > max_chars:
-        combined = combined[: max(0, max_chars - 15)].rstrip() + "\n...[truncated]"
+        marker = "\n...[truncated]"
+        if max_chars <= len(marker):
+            combined = combined[:max_chars]
+        else:
+            combined = combined[: max_chars - len(marker)].rstrip() + marker
     return combined
