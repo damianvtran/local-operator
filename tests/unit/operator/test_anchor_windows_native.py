@@ -39,6 +39,11 @@ def _anchor() -> OperatorAnchor:
     return OperatorAnchor(key_id=key_id_for(spki), spki=spki, backend="file-only", presence=False)
 
 
+def _anchor_b() -> OperatorAnchor:
+    spki = b"\x04" + bytes(range(1, 65))
+    return OperatorAnchor(key_id=key_id_for(spki), spki=spki, backend="file-only", presence=False)
+
+
 def _icacls(*args: str) -> None:
     result = subprocess.run(["icacls", *args], capture_output=True, text=True, check=False)
     assert result.returncode == 0, (args, result.stdout, result.stderr)
@@ -394,3 +399,101 @@ def test_the_printed_line_names_powershell_by_full_path() -> None:
     expected = trust.windows_powershell_path()
     assert expected is not None and Path(expected).is_file()
     assert command[0][0] == expected and f"-FilePath '{expected}'" in command[0][-1]
+
+
+# ---------------------------------------------------------------------------
+# Issue #5952: confirming or replacing an ALREADY installed anchor (expected_old_hex
+# set) hashes it through the handle LopOpen returns, which therefore needs
+# FILE_READ_DATA. Exercised against the real hardened ACLs the script leaves behind.
+# ---------------------------------------------------------------------------
+
+
+def _stage_bytes(tmp_path: Path, anchor: OperatorAnchor, label: str) -> tuple[Path, bytes, str]:
+    data = anchor_bytes(anchor)
+    staged = tmp_path / label / "anchor.json"
+    staged.parent.mkdir(parents=True, exist_ok=True)
+    staged.write_bytes(data)
+    return staged, data, hashlib.sha256(data).hexdigest()
+
+
+def _install_target(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    operators = tmp_path / "ProgramData" / "local-operator" / "operators"
+    monkeypatch.setattr(trust, "_ANCHOR_ROOT_OVERRIDE", operators)
+    # The elevated script creates local-operator and operators beneath ProgramData.
+    operators.parent.parent.mkdir(parents=True, exist_ok=True)
+    return operators / "anchor.json"
+
+
+def _assert_hardened_anchor(target: Path, expected_bytes: bytes, expected: OperatorAnchor) -> None:
+    assert target.read_bytes() == expected_bytes
+    security = trust._windows_security(target)
+    assert security is not None
+    assert trust.windows_acl_refusal("anchor", security) is None
+    load = trust.load_anchor("anchor")
+    assert load.usable and load.root_owned, load.reason
+    assert load.anchor is not None and load.anchor.key_id == expected.key_id
+
+
+@pytest.mark.parametrize("rotate", [False, True], ids=["reconfirm-same", "replace-with-new"])
+def test_reinstall_over_existing_anchor_with_expected_old_succeeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rotate: bool
+) -> None:
+    """#5952: second install pinned to sha256(installed A) succeeds and stays hardened."""
+    target = _install_target(tmp_path, monkeypatch)
+    anchor_a, anchor_b = _anchor(), _anchor_b()
+    assert anchor_bytes(anchor_a) != anchor_bytes(anchor_b)
+
+    staged_a, bytes_a, digest_a = _stage_bytes(tmp_path, anchor_a, "stage-a")
+    first = _run_inner(trust.install_commands(staged_a, target, digest_a, trust.EXPECT_ABSENT))
+    print("first install -> rc", first.returncode, first.stderr.strip())
+    assert first.returncode == 0, (first.stdout, first.stderr)
+    _assert_hardened_anchor(target, bytes_a, anchor_a)
+
+    next_anchor = anchor_b if rotate else anchor_a
+    staged_next, bytes_next, digest_next = _stage_bytes(tmp_path, next_anchor, "stage-next")
+    second = _run_inner(trust.install_commands(staged_next, target, digest_next, digest_a))
+    print("second install (rotate=", rotate, ") -> rc", second.returncode, second.stderr.strip())
+    assert second.returncode == 0, (second.stdout, second.stderr)
+    _assert_hardened_anchor(target, bytes_next, next_anchor)
+
+
+def test_wrong_expected_old_refuses_cleanly_and_keeps_anchor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#5952: a mismatched pin reports the pin refusal, never Access denied/ComputeHash."""
+    target = _install_target(tmp_path, monkeypatch)
+    anchor_a, anchor_b = _anchor(), _anchor_b()
+    staged_a, bytes_a, digest_a = _stage_bytes(tmp_path, anchor_a, "stage-a")
+    first = _run_inner(trust.install_commands(staged_a, target, digest_a))
+    assert first.returncode == 0, (first.stdout, first.stderr)
+
+    wrong_hex = "00" * 32
+    assert wrong_hex != digest_a
+    staged_b, _, digest_b = _stage_bytes(tmp_path, anchor_b, "stage-b")
+    result = _run_inner(trust.install_commands(staged_b, target, digest_b, wrong_hex))
+
+    print("wrong expected_old -> rc", result.returncode, "|", result.stderr.strip())
+    assert result.returncode != 0
+    assert "the installed anchor changed after it was read; nothing was installed" in result.stderr
+    for noise in ("Access to the path", "denied", "ComputeHash"):
+        assert noise.lower() not in result.stderr.lower(), result.stderr
+    _assert_hardened_anchor(target, bytes_a, anchor_a)
+
+
+def test_expect_absent_refuses_when_an_anchor_appeared_and_keeps_anchor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pinning EXPECT_ABSENT over an existing anchor refuses cleanly, bytes untouched."""
+    target = _install_target(tmp_path, monkeypatch)
+    anchor_a, anchor_b = _anchor(), _anchor_b()
+    staged_a, bytes_a, digest_a = _stage_bytes(tmp_path, anchor_a, "stage-a")
+    first = _run_inner(trust.install_commands(staged_a, target, digest_a))
+    assert first.returncode == 0, (first.stdout, first.stderr)
+
+    staged_b, _, digest_b = _stage_bytes(tmp_path, anchor_b, "stage-b")
+    result = _run_inner(trust.install_commands(staged_b, target, digest_b, trust.EXPECT_ABSENT))
+
+    print("expect absent over existing -> rc", result.returncode, "|", result.stderr.strip())
+    assert result.returncode != 0
+    assert "an anchor was installed after it was read; nothing was installed" in result.stderr
+    _assert_hardened_anchor(target, bytes_a, anchor_a)
