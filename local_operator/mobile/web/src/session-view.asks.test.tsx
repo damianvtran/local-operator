@@ -182,6 +182,7 @@ describe("SessionScreen and queued asks", () => {
 		expect(sendCommand).toHaveBeenCalledWith(
 			"s1",
 			expect.objectContaining({ op: "prompt", text: "an ordinary message" }),
+			expect.any(Function), // The session-bound replay guard, never an ask answer.
 		);
 	});
 

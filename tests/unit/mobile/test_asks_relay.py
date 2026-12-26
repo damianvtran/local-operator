@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 import types
 from pathlib import Path
@@ -93,7 +94,94 @@ def _pending(patch: dict[str, object] | None = None) -> dict[str, object]:
 
 
 def test_the_aggregate_serves_nothing_before_anything_is_queued() -> None:
-    assert _client().get("/api/asks").json() == {"asks": []}
+    payload = _client().get("/api/asks").json()
+    assert payload == {"asks": [], "asks_truncated": False}
+    assert type(payload["asks_truncated"]) is bool
+
+
+def test_the_aggregate_reports_a_complete_scan_with_asks_truncated_false() -> None:
+    """A clean scan always ships an explicit boolean ``asks_truncated: false``."""
+    _session_dir(SESSION_A)
+    ask_store.write_entry(config_dir(), SESSION_A, cwd="/tmp/aaa", asks=[_pending()])
+
+    resp = _client().get("/api/asks")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert set(body) == {"asks", "asks_truncated"}
+    assert body["asks_truncated"] is False
+    assert type(body["asks_truncated"]) is bool
+    assert [row["ask_id"] for row in body["asks"]] == ["ask-open-1"]
+
+
+def test_the_aggregate_flags_a_corrupt_entry_without_dropping_readable_rows() -> None:
+    """One corrupt entry makes the scan partial: ``asks_truncated`` is True (never
+    a 500), while healthy sessions' rows still ride for the Asks UI."""
+    _session_dir(SESSION_A)
+    _session_dir(SESSION_B)
+    ask_store.write_entry(config_dir(), SESSION_A, cwd="/tmp/aaa", asks=[_pending()])
+    ask_store.write_entry(
+        config_dir(),
+        SESSION_B,
+        cwd="/tmp/bbb",
+        asks=[_pending({"ask_id": "ask-open-b"})],
+    )
+    corrupt = ask_store.entry_path(config_dir(), SESSION_B)
+    corrupt.write_bytes(b"{not json")
+
+    resp = _client().get("/api/asks")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["asks_truncated"] is True
+    assert type(body["asks_truncated"]) is bool
+    assert [row["ask_id"] for row in body["asks"]] == ["ask-open-1"]
+    assert "durable" in body["asks"][0]
+    assert body["asks"][0]["runtime_live"] is False
+
+
+def test_the_aggregate_flags_an_unreadable_entry_file() -> None:
+    if not hasattr(os, "geteuid") or os.geteuid() == 0:
+        pytest.skip("root reads 000 files")
+    _session_dir(SESSION_A)
+    _session_dir(SESSION_B)
+    ask_store.write_entry(config_dir(), SESSION_A, cwd="/tmp/aaa", asks=[_pending()])
+    locked = ask_store.write_entry(
+        config_dir(),
+        SESSION_B,
+        cwd="/tmp/bbb",
+        asks=[_pending({"ask_id": "ask-open-b"})],
+    )
+    assert locked is not None
+    locked.chmod(0o000)
+    try:
+        resp = _client().get("/api/asks")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["asks_truncated"] is True
+        assert [row["ask_id"] for row in body["asks"]] == ["ask-open-1"]
+    finally:
+        locked.chmod(0o600)
+
+
+def test_the_aggregate_fails_closed_when_the_asks_directory_cannot_be_listed() -> None:
+    """A ``chmod 000`` index directory used to answer HTTP 200 ``{"asks": []}`` —
+    indistinguishable from "every ask closed", dismissing still-open banners."""
+    if not hasattr(os, "geteuid") or os.geteuid() == 0:
+        pytest.skip("root reads 000 directories")
+    _session_dir(SESSION_A)
+    written = ask_store.write_entry(config_dir(), SESSION_A, cwd="/tmp/aaa", asks=[_pending()])
+    assert written is not None
+    directory = ask_store.asks_dir(config_dir())
+    directory.chmod(0o000)
+    try:
+        resp = _client().get("/api/asks")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert set(body) == {"asks", "asks_truncated"}
+        assert body["asks"] == []
+        assert body["asks_truncated"] is True
+        assert type(body["asks_truncated"]) is bool
+    finally:
+        directory.chmod(0o700)
 
 
 def test_the_aggregate_is_index_backed_and_names_each_row_s_own_session() -> None:

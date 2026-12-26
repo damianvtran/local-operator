@@ -302,6 +302,45 @@ def test_usage_join_and_turn_end_does_not_double_count_mixed_calls() -> None:
     ]
 
 
+def test_follower_reuses_only_unchanged_receipts_in_a_rolling_window() -> None:
+    store = FrontendStateStore(_state())
+    delivered: list[FrontendUpdate] = []
+    store.subscribe(delivered.append)
+
+    def apply(sequence: int, rows: list[Any]) -> list[FrontendUsage]:
+        store.apply_update_view(
+            FrontendUpdate(epoch="owner-a", sequence=sequence, changes={"usage_components": rows})
+        )
+        return store.state_reference().usage_components
+
+    row = {"input_tokens": 2, "cost_components": [], "future": 1}
+    before = apply(1, [{"input_tokens": 1}, row, dict(row)])
+    row["input_tokens"] = 99
+    same = {**row, "input_tokens": 2}
+    after = apply(2, [{**same, "future": True}, same, dict(same)])
+    # Retain distinct validated objects even when consecutive calls cost the same.
+    assert {id(item) for item in after[1:]} == {id(item) for item in before[1:]}
+    extra = after[0].model_extra
+    assert extra is not None and extra["future"] is True
+    assert delivered[-1].changes["usage_components"] == [{**same, "future": True}, same, same]
+    assert [item.input_tokens for item in before] == [1, 2, 2]
+    assert [item.input_tokens for item in after] == [2, 2, 2]
+    store.state.usage_components[1].input_tokens = 100
+    assert after[1].input_tokens == 2
+
+    # A bad new receipt cannot poison reuse, advance the sequence or notify readers.
+    with pytest.raises(ValueError):
+        apply(3, [same, {"input_tokens": "invalid"}])
+    assert len(delivered) == 2
+    nested = {"input_tokens": 5, "future": {"data": [1]}}
+    newest = apply(3, [same, nested])
+    nested["future"]["data"].append(2)
+    assert newest[0] is after[1] or newest[0] is after[2]
+    assert newest[1].model_extra == {"future": {"data": [1]}}
+    assert apply(4, []) == []
+    assert apply(5, [same])[0] is not newest[0]
+
+
 def test_usage_join_folds_cache_write_ttl_split() -> None:
     """The frontend's turn-end usage join folds the 5m/1h cache-write split
     wherever it folds ``cache_write_tokens`` (review F4) — the split prices

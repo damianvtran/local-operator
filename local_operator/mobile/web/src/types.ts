@@ -1193,7 +1193,7 @@ export interface Capabilities {
 	skill_invocation?: { available: boolean };
 	/** Creation keys are safe to replay only when this versioned contract is
 	    advertised. Older relays silently ignore unknown start-body fields. */
-	session_start?: { version: number; durable_idempotency: boolean; receipt_capacity: number };
+	session_start?: { version: number; durable_idempotency: boolean; receipt_capacity: number; accept_starting?: boolean };
 }
 
 export type CommandOp =

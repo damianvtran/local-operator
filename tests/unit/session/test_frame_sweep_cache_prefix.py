@@ -2310,8 +2310,8 @@ async def test_offline_openrouter_gpt_6_2_sol_keeps_warm_cache_at_30_and_82_fram
             )
             is False
         )
-        # At 82 stale frames (~82.3k wire growth -> 61.5k freed, ~20.8k surviving,
-        # breakeven ~8.45 turns <= 10.0), the economic gate flushes cleanly.
+        # At 82 stale frames (Gen 29 calibrated 1140 tok/img -> 93.5k freed at 88k ctx),
+        # the economic gate flushes cleanly.
         assert (
             await session._sweep_stale_outputs(
                 compaction_api,
@@ -2321,12 +2321,13 @@ async def test_offline_openrouter_gpt_6_2_sol_keeps_warm_cache_at_30_and_82_fram
             )
             is True
         )
-        # With high surviving wire growth (150k -> ~82.8k surviving, breakeven ~33.6 > 14.0),
-        # 82 stale frames MUST still defer until the hard ceiling (180 frames).
+        # With high surviving wire growth (185k -> ~85.8k surviving after 93.5k freed,
+        # exceeding STALE_FLUSH_HIGH_CONTEXT_MAX_REWRITE_TOKENS=72k), 82 stale frames
+        # MUST still defer until the hard ceiling (180 frames).
         session._last_usage = Usage(
-            input_tokens=150_000,
-            cache_read_tokens=140_000,
-            context_tokens=150_000,
+            input_tokens=185_000,
+            cache_read_tokens=175_000,
+            context_tokens=185_000,
             provider="openrouter",
             model_id="openai/gpt-6.2-sol",
         )

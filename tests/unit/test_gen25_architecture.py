@@ -916,7 +916,7 @@ async def test_pillar3_wall_300s_advisory_and_5622_uncapped_safety(
 
 
 def test_pillar4_clip_head_tail_long_json_retention_and_eval_limit() -> None:
-    assert builtin.EVAL_OUTPUT_LIMIT_CHARS == 8 * 1024
+    assert builtin.EVAL_OUTPUT_LIMIT_CHARS == 4 * 1024
     assert cv.UNIFIED_RO_EVAL_OUTPUT_LIMIT_CHARS == 8 * 1024
 
     wrapped = "--- stdout ---\n" + ("x" * 20_000) + "\n--- stderr ---\n(empty)"
@@ -952,20 +952,20 @@ async def test_pillar4_read_batch_auto_tiling_and_show_image_full_frame_guard() 
             details={"path": f"/tmp/{name}"},
         )
 
-    # 2 reads -> stay untouched (2 individual ImageContent blocks).
-    ctx2 = loop_mod.LoopContext(messages=[], tools=[])
-    new2: list[Any] = []
-    await loop._append_results(ctx2, [_read_res("r1", "a.png"), _read_res("r2", "b.png")], new2)
-    imgs2 = [
+    # 1 read -> stays untouched (1 individual ImageContent block).
+    ctx1 = loop_mod.LoopContext(messages=[], tools=[])
+    new1: list[Any] = []
+    await loop._append_results(ctx1, [_read_res("r1", "a.png")], new1)
+    imgs1 = [
         b
-        for m in ctx2.messages
+        for m in ctx1.messages
         if isinstance(m, Message)
         for b in m.content
         if isinstance(b, ImageContent)
     ]
-    assert len(imgs2) == 2
+    assert len(imgs1) == 1
 
-    # Gen 26: parallel read image batches stay crisp and individual (no silent auto-tiling).
+    # Gen 29 P1.2: >=2 parallel un-zoomed read image batches auto-tile into ONE 1568px sheet!
     ctx3 = loop_mod.LoopContext(messages=[], tools=[])
     new3: list[Any] = []
     await loop._append_results(
@@ -981,7 +981,7 @@ async def test_pillar4_read_batch_auto_tiling_and_show_image_full_frame_guard() 
         for b in m.content
         if isinstance(b, ImageContent)
     ]
-    assert len(imgs3) == 3
+    assert len(imgs3) == 1
 
     # 2. eval._process_eval_images: >=5 without max_edge auto-tiles at 1568px;
     #    explicit max_edge=1280 stays individual (never overridden)!

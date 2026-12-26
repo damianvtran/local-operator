@@ -141,6 +141,22 @@ async function sendWaking(view: ReturnType<typeof mount>) {
 	expect(localStorage.getItem(STORAGE_KEY)).toContain(COMMAND_ID);
 }
 
+it("rejoins an in-flight handoff without retrying or clearing a newer draft on ack", async () => {
+	let ack!: (receipt: api.CommandReceipt) => void;
+	vi.mocked(api.sendCommand).mockImplementationOnce(() => new Promise(resolve => { ack = resolve; }));
+	const view = mount();
+	fireEvent.change(await composer(), { target: { value: SENT } });
+	fireEvent.click(screen.getByRole("button", { name: "send" }));
+	switchAway(view);
+	expect(screen.queryByRole("button", { name: "Retry earlier instruction" })).toBeNull();
+	fireEvent.change(await composer(), { target: { value: "new draft" } });
+	await act(async () => ack({ ok: true, detail: "queued" }));
+	expect(api.sendCommand).toHaveBeenCalledOnce();
+	expect(localStorage.getItem(STORAGE_KEY)).toBeNull();
+	expect(localStorage.getItem("lo-mobile-draft:s1")).toBe("new draft");
+	expect(screen.queryByRole("alert")).toBeNull();
+});
+
 describe("a waking row that outlived its composer (M1)", () => {
 	it("fails the send on the wake's marker after a session switch", async () => {
 		const view = mount();

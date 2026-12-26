@@ -1421,6 +1421,12 @@ class ChildSurface:
     #: warm host affinity) when a non-pinned child stays on the parent's provider
     #: (e.g. a ``ComputerUseWorker`` running the same provider's ``mid`` tier).
     share_provider_lineage: bool = False
+    #: Optional explicit static prompt-cache routing key (e.g. cold verifier
+    #: static system+tools hash ``lop-cv-<16hex>``) passed as
+    #: ``cache_lineage_id`` when forking the child stream so identical static
+    #: child prefixes reuse warm provider cache slots across rounds and tasks.
+    #: Defaults to ``None`` so standard subagents retain per-session UUID keys.
+    prompt_cache_key: str | None = None
     #: Optional pure request-only context transform chained inside
     #: ``Session._compose_transform_context`` (e.g. rolling observation
     #: compaction for ``ComputerUseWorker`` children without mutating stored
@@ -6112,7 +6118,9 @@ async def _construct_child_session(
         same_provider and effective_child_model.model_id == parent_session.model.model_id
     )
     child_cache_lineage: str | None = None
-    if not pin_model and same_provider and surface is not None and surface.share_provider_lineage:
+    if surface is not None and surface.prompt_cache_key:
+        child_cache_lineage = surface.prompt_cache_key
+    elif not pin_model and same_provider and surface is not None and surface.share_provider_lineage:
         lineage = getattr(parent_stream, "_cache_lineage_id", None)
         if isinstance(lineage, str) and lineage:
             child_cache_lineage = lineage

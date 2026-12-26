@@ -244,7 +244,7 @@ describe("AgentConversation", () => {
 			   typed draft is "typed" (absence remains the legacy reading for
 			   producers that know nothing of the vocabulary). */
 			input_mode: "typed",
-		});
+		}, expect.any(Function));
 		expect(location.hash).toBe("#/s/root");
 		history.back();
 		window.dispatchEvent(new PopStateEvent("popstate"));

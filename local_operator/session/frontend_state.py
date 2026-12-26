@@ -12,6 +12,7 @@ import copy
 import itertools
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -52,6 +53,7 @@ from pydantic import (
 from pydantic_core import (
     PydanticSerializationError,
     PydanticUndefined,
+    to_json,
     to_jsonable_python,
 )
 
@@ -3793,6 +3795,33 @@ class FrontendUsage(Usage):
     """Lossless wire usage, including future cost component metadata."""
 
     model_config = ConfigDict(extra="allow")
+
+
+_RECEIPT_SCALARS = frozenset({str, int, bool, type(None)})
+
+
+def _receipt_key(row: Any) -> bytes | None:
+    """Exact detached key for a flat wire receipt; validate everything else as usual.
+
+    The follower receives the rolling usage window on every accounting tick. A
+    Python dict comparison conflates 1, True and 1.0 in future fields, and the
+    producer or a subscriber can mutate the input dict after publication. Only
+    key values that JSON represents losslessly, including empty component lists.
+    """
+    if type(row) is not dict:
+        return None
+    for name, value in row.items():
+        if type(name) is not str:
+            return None
+        kind = type(value)
+        if kind in _RECEIPT_SCALARS or (kind is list and not value):
+            continue
+        if kind is not float or not math.isfinite(value):
+            return None
+    try:
+        return to_json(row)
+    except (ValueError, OverflowError):
+        return None
 
 
 class _FrozenUsage(Usage):
@@ -8086,6 +8115,8 @@ class FrontendStateStore:
         #: :meth:`_reusable_job`. Owned beside ``_follower_windows`` and reset on
         #: exactly the same paths, because it describes the same installed rows.
         self._follower_job_bodies: dict[str, tuple[dict[str, Any], JobState]] = {}
+        self._receipt_keys: list[bytes | None] = []
+        self._receipt_window: list[FrontendUsage] | None = None
 
     @property
     def state(self) -> FrontendSessionState:
@@ -8572,6 +8603,8 @@ class FrontendStateStore:
         self._released_rows.clear()
         self._live_rows.clear()
         self._follower_windows.reset(state.epoch)
+        self._receipt_keys = []
+        self._receipt_window = None
         # Same lineage argument as the window memo: a re-seated state's rows are
         # freshly parsed objects, so no body recorded against the old ones may
         # vouch for them.
@@ -8796,9 +8829,33 @@ class FrontendStateStore:
         # The roster is copied PER ROW below, and only for rows that changed: a
         # whole-``changes`` deep copy was ~2.5 ms of a 252-row delta on its own,
         # almost all of it rows the delta merely repeated.
-        changes = copy.deepcopy(
-            {key: value for key, value in update.changes.items() if key != "jobs"}
-        )
+        raw_changes = {key: value for key, value in update.changes.items() if key != "jobs"}
+        receipts = raw_changes.get("usage_components")
+        receipt_keys: list[bytes | None] = []
+        receipt_plan: list[FrontendUsage | int] = []
+        if type(receipts) is list and 0 < len(receipts) <= USAGE_COMPONENT_CAP:
+            # A long-running session repeats up to 199 of 200 validated receipts
+            # per tick, on the same event loop that accepts sends and opens. Reuse
+            # only our own canonical rows, once each, even for duplicate receipts.
+            prior_rows: dict[bytes, list[FrontendUsage]] = {}
+            if self._receipt_window is self._state.usage_components:
+                for fingerprint, component in zip(
+                    self._receipt_keys, self._state.usage_components, strict=True
+                ):
+                    if fingerprint is not None:
+                        prior_rows.setdefault(fingerprint, []).append(component)
+            unseen: list[Any] = []
+            for receipt in receipts:
+                fingerprint = _receipt_key(receipt)
+                receipt_keys.append(fingerprint)
+                matches = prior_rows.get(fingerprint) if fingerprint is not None else None
+                if matches:
+                    receipt_plan.append(matches.pop())
+                else:
+                    receipt_plan.append(len(unseen))
+                    unseen.append(receipt)
+            raw_changes["usage_components"] = unseen
+        changes = copy.deepcopy(raw_changes)
         # A malformed field later in a jobs delta must not advance a plan's
         # watermark: validation either installs the entire update or nothing.
         todo_sequences = dict(self._todo_sequences)
@@ -8971,6 +9028,11 @@ class FrontendStateStore:
             if name in FrontendSessionState.model_fields
         }
         normalized.update(patch.model_extra or {})
+        if receipt_plan:
+            normalized["usage_components"] = [
+                patch.usage_components[item] if isinstance(item, int) else item
+                for item in receipt_plan
+            ]
         if windows or job_delta:
             # ``model_copy`` does not re-coerce (so the retained rows survive as
             # the objects they already were) and ``_freeze_value`` returns an
@@ -8997,6 +9059,9 @@ class FrontendStateStore:
         # case — a delta that did not touch the roster, whose jobs are the ones
         # canonical state already holds.
         subscribers = self._install(_freeze_state_jobs(candidate, jobs_are_canonical=True))
+        if "usage_components" in changes:
+            self._receipt_keys = receipt_keys
+            self._receipt_window = self._state.usage_components if receipt_keys else None
         # Record what canonical state now HOLDS, so the next delta can prove
         # those windows by identity. Done after the install rather than beside
         # the loop above: a delta that fails validation never reaches here, and a

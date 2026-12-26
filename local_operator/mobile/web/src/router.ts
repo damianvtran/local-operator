@@ -10,7 +10,19 @@
  * stale in-app link must land somewhere sensible — so `/new` parses as the
  * list, exactly like an unknown path.
  */
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+
+/** Delivery belongs to the original session; focus/navigation belongs only
+ * to the screen that requested it. Hash changes precede React's unmount. */
+export function useRouteGuard() {
+	const mounted = useRef(true);
+	useLayoutEffect(() => {
+		mounted.current = true;
+		return () => { mounted.current = false; };
+	}, []);
+	const hash = location.hash;
+	return () => mounted.current && location.hash === hash;
+}
 
 export type Route =
 	| { name: "list" }

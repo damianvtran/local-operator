@@ -321,20 +321,21 @@ def result_inline_limit(context: ToolContext | None) -> int:
     return UNREADABLE_SPILL_INLINE_LIMIT_CHARS
 
 
-#: Inline output budget for ``bash`` command execution (8 KiB, matching
-#: :data:`TOOL_OUTPUT_LIMIT_CHARS` and :data:`EVAL_OUTPUT_LIMIT_CHARS`) while
+#: Inline output budget for ``bash`` command execution (4 KiB, cutting verbose
+#: stdout prefix carry in half while keeping routine summaries inline) while
 #: remaining 100% lossless via ``spill://`` handles.
-EXEC_OUTPUT_LIMIT_CHARS = 8 * 1024
+EXEC_OUTPUT_LIMIT_CHARS = 4 * 1024
 
 #: Back-compat name for the bash-specific budget.
 BASH_OUTPUT_LIMIT_CHARS = EXEC_OUTPUT_LIMIT_CHARS
 
 #: Inline output budget for the Python ``eval`` tool on successful execution
-#: (8 KiB, aligned with ``TOOL_OUTPUT_LIMIT_CHARS`` and
-#: ``UNIFIED_RO_EVAL_OUTPUT_LIMIT_CHARS``). Structured ``FAIL:`` /
-#: ``UNCHECKED:`` / ``PASS:`` outputs are priority-preserved inside ``eval.py``
-#: while full stdout stays 100% lossless via ``spill://`` handles.
-EVAL_OUTPUT_LIMIT_CHARS = 8 * 1024
+#: (4 KiB; ``UNIFIED_RO_EVAL_OUTPUT_LIMIT_CHARS`` stays at 8 KiB for short-lived
+#: cold verifiers and ``EVAL_ERROR_OUTPUT_LIMIT_CHARS`` stays at 6 KiB for full
+#: tracebacks). Structured ``FAIL:`` / ``UNCHECKED:`` / ``PASS:`` outputs are
+#: priority-preserved inside ``eval.py`` while full stdout stays 100% lossless
+#: via ``spill://`` handles.
+EVAL_OUTPUT_LIMIT_CHARS = 4 * 1024
 
 #: Inline output budget for ``eval`` error/traceback results (6 KiB) so Python
 #: stack traces and assertion diffs remain generous without cutting mid-trace.
@@ -8184,9 +8185,9 @@ async def _execute_bash(
 
         msg = (  # i18n: ignore model-facing tool result
             f"[Still running after {detach_s:g}s — detached (NOT killed) to preserve "
-            f"5m prompt cache: pid={process.pid}, log={log_path}. Check progress with "
-            f"'ps -p {process.pid} && tail -n 30 {log_path}' or "
-            f"'sleep 60 && ps -p {process.pid} && tail -n 30 {log_path}'.]"
+            f"5m prompt cache: pid={process.pid}, log={log_path}. Check progress at ~60s "
+            f"intervals with 'sleep 60 && ps -p {process.pid} && tail -n 30 {log_path}' "
+            f"(or 'ps -p {process.pid} && tail -n 30 {log_path}').]"
         )
         return ToolResult(
             tool_call_id=tool_call_id,
@@ -13212,9 +13213,10 @@ def build_read_tool() -> AgentTool:
         label="Read",
         description=(
             "Read a file, line range, or internal URL (skill://, guide://, mcp://, "
-            "scratchpad://, tool://). Images viewable — shown to the user in this "
-            "session; PDF/Office/video/ICS extract text (visual=true renders images). "
-            "Whole .py returns summary (range/raw=true for verbatim)."
+            "scratchpad://, tool://). View local images directly (no OCR scripts "
+            "needed; shown in session); PDF/Office/video/ICS extract text "
+            "(visual=true renders images). Whole .py returns summary "
+            "(range/raw=true for verbatim)."
         ),
         parameters=ReadParams.model_json_schema(),
         approval_tier="read",
@@ -14585,7 +14587,9 @@ def build_edit_tool() -> AgentTool:
         description=(
             "Apply ordered SEARCH/REPLACE hunks ('edits' list for multiple edits; "
             "exact then whitespace-tolerant; anchor_line disambiguates). Unmatched "
-            "hunks write nothing and show closest lines. Scratch: scratchpad://<name>."
+            "hunks write nothing and show closest lines. Fix root causes cleanly; "
+            "keep standard app routing/auth/checkout plumbing intact. Scratch: "
+            "scratchpad://<name>."
         ),
         parameters=EditParams.model_json_schema(),
         approval_tier="write",
@@ -40557,7 +40561,13 @@ class JobsParams(BaseModel):
 #: Formatted status text shared by ``wait``'s settled return and its detail
 #: payload.  A child report can dwarf an ordinary tool result, so it uses the
 #: same bounded, lossless spill path as every other verbose tool.
-def _job_summary(job: Any, context: ToolContext | None = None) -> tuple[str, dict[str, Any] | None]:
+def _job_summary(
+    job: Any,
+    context: ToolContext | None = None,
+    *,
+    image_hint: str = "",
+    image_paths: list[str] | None = None,
+) -> tuple[str, dict[str, Any] | None]:
     """Return a context-bounded handoff while keeping the full report readable.
 
     A task job's header names the model the child ran on, as recorded by the
@@ -40569,6 +40579,12 @@ def _job_summary(job: Any, context: ToolContext | None = None) -> tuple[str, dic
     that launched the child. It is deliberately the harness's record and not
     anything the child said about itself, which is what makes it evidence
     when the question is whether a review was independent.
+
+    ``image_hint``/``image_paths`` carry a completed child's recent screenshot
+    paths so a parent that only receives its text report can ``read`` them into
+    its own session and embed them. Both are optional so direct callers and
+    non-task jobs stay byte-identical, and they are appended BEFORE
+    ``spill_truncate`` so they share the one bounded result budget.
     """
     text = f"job {job.id} ({job.label}) [{job.status}]"
     model_label = str(getattr(job, "model_label", "") or "").strip()
@@ -40591,7 +40607,36 @@ def _job_summary(job: Any, context: ToolContext | None = None) -> tuple[str, dic
         text += f"\n{job.result_text}"
     if job.status == "failed" and job.error_text:
         text += f"\n{job.error_text}"
-    return spill_truncate(text, "wait", context)
+    if image_hint:
+        text += f"\n{image_hint}"
+    text_out, spill_details = spill_truncate(text, "wait", context)
+    details: dict[str, Any] = dict(spill_details) if spill_details else {}
+    if image_paths:
+        details["image_paths"] = list(image_paths)
+    return text_out, details or None
+
+
+async def _child_image_hint(context: ToolContext | None, job_id: str) -> tuple[str, list[str]]:
+    """Best-effort ``(hint, paths)`` for a completed task child's recent frames.
+
+    Transcript parsing runs off the event loop in ``asyncio.to_thread`` (a long
+    child's transcript is megabytes, and ``wait`` shares the session loop).
+    Never raises and does zero work when the host has no subagent comms or the
+    child has no session directory.
+    """
+    comms = getattr(context, "subagent_comms", None) if context is not None else None
+    session_dir_of = getattr(comms, "session_dir_of", None)
+    if not callable(session_dir_of):
+        return "", []
+    try:
+        session_dir = session_dir_of(job_id)
+        if not isinstance(session_dir, (str, Path)) or not str(session_dir).strip():
+            return "", []
+        from local_operator.harness.comms import child_image_hint_for_session_dir
+
+        return await asyncio.to_thread(child_image_hint_for_session_dir, session_dir)
+    except Exception:  # noqa: BLE001 — frame hints must never fail a wait
+        return "", []
 
 
 def _job_model_label(context: ToolContext | None, job_id: str) -> str:
@@ -41357,7 +41402,12 @@ async def execute_wait(
         else:
             # Older hosts have no cross-owner handoff to settle.
             cast(Any, jobs).mark_consumed(job.id)
-        text, spill_details = _job_summary(job, context)
+        image_hint, image_paths = "", None
+        if getattr(job, "type", "") == "task" and getattr(job, "status", "") == "completed":
+            image_hint, image_paths = await _child_image_hint(context, job.id)
+        text, summary_details = _job_summary(
+            job, context, image_hint=image_hint, image_paths=image_paths
+        )
         if len(job_ids) > 1:
             still = [
                 job_id
@@ -41369,8 +41419,8 @@ async def execute_wait(
             if still:
                 text += f"\n({len(still)} still running: {', '.join(still)})"
         details = {"job_id": job.id, "status": job.status}
-        if spill_details:
-            details.update(spill_details)
+        if summary_details:
+            details.update(summary_details)
         return _text(
             tool_call_id,
             "wait",
