@@ -12,5 +12,10 @@
   "operator.pairing.refusal.withdraw_forbidden": "Цей підпис не належить телефону, який запросив спарювання. Нічого не відкликано.",
   "operator.pairing.refusal.in_progress": "Ваш комп’ютер уже підтверджує це спарювання, тому скасувати його з телефона зараз не можна. Натомість відхиліть його на комп’ютері.",
   "operator.pairing.refusal.bad_device_id": "Це не ID пристрою, який видає цей комп’ютер.",
-  "operator.pairing.revoke.unfinished": "Цей телефон більше не може тут схвалювати дії чи отримувати сповіщення, але видалення зі списку операторів не завершено. Виконайте ту саму команду ще раз, щоб завершити видалення."
+  "operator.pairing.revoke.unfinished": "Цей телефон більше не може тут схвалювати дії чи отримувати сповіщення, але видалення зі списку операторів не завершено. Виконайте ту саму команду ще раз, щоб завершити видалення.",
+  "operator.pairing.prompt.window_touch_id_reason": "Схвалити дії в Local Operator на цьому Mac",
+  "operator.pairing.prompt.uac_prelude_title": "Local Operator — Схвалення адміністратора",
+  "operator.pairing.prompt.uac_prelude_body": "Local Operator збирається використати згоду адміністратора Windows, щоб оновити налаштування безпеки оператора. У запиті Windows, що відкриється далі, перевірте: Program: Windows PowerShell (Програма: Windows PowerShell) та Verified publisher: Microsoft Windows (Перевірений видавець: Microsoft Windows) — це вбудований запит Windows, який використовує Local Operator.",
+  "operator.pairing.prompt.polkit_policy_description": "Керування налаштуваннями безпеки оператора в Local Operator на цьому комп’ютері",
+  "operator.pairing.prompt.polkit_policy_message": "Local Operator потребує дозволу адміністратора, щоб встановити або оновити якір оператора, що належить root. Це підтверджує, що за комп’ютером є людина."
 }

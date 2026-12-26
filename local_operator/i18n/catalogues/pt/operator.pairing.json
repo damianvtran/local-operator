@@ -12,5 +12,10 @@
   "operator.pairing.refusal.withdraw_forbidden": "Essa assinatura não é do celular que pediu o pareamento. Nada foi cancelado.",
   "operator.pairing.refusal.in_progress": "Seu computador já está confirmando este pareamento, então ele não pode ser cancelado pelo celular agora. Negue-o no computador.",
   "operator.pairing.refusal.bad_device_id": "Esse não é um ID de dispositivo emitido por este computador.",
-  "operator.pairing.revoke.unfinished": "Este celular não pode mais aprovar aqui nem receber notificações, mas a remoção dele da lista de operadores não foi concluída. Execute o mesmo comando de novo para concluir a remoção."
+  "operator.pairing.revoke.unfinished": "Este celular não pode mais aprovar aqui nem receber notificações, mas a remoção dele da lista de operadores não foi concluída. Execute o mesmo comando de novo para concluir a remoção.",
+  "operator.pairing.prompt.window_touch_id_reason": "Aprovar ações no Local Operator neste Mac",
+  "operator.pairing.prompt.uac_prelude_title": "Local Operator — Aprovação de administrador",
+  "operator.pairing.prompt.uac_prelude_body": "O Local Operator vai usar o consentimento de administrador do Windows para atualizar suas configurações de segurança do operador. Na solicitação do Windows que abrir em seguida, verifique Program: Windows PowerShell (Programa: Windows PowerShell) e Verified publisher: Microsoft Windows (Editor verificado: Microsoft Windows) — essa é a solicitação de consentimento integrada do Windows usada pelo Local Operator.",
+  "operator.pairing.prompt.polkit_policy_description": "Gerenciar as configurações de segurança do operador do Local Operator neste computador",
+  "operator.pairing.prompt.polkit_policy_message": "O Local Operator precisa de autorização de administrador para instalar ou atualizar sua âncora do operador pertencente ao root. Isso confirma que há uma pessoa neste computador."
 }

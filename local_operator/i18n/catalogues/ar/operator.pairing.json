@@ -12,5 +12,10 @@
   "operator.pairing.refusal.withdraw_forbidden": "هذا التوقيع ليس من الهاتف الذي طلب الاقتران. لم يتم سحب أي شيء.",
   "operator.pairing.refusal.in_progress": "يؤكد الكمبيوتر هذا الاقتران بالفعل، لذا لا يمكن إلغاؤه من الهاتف الآن. ارفضه على الكمبيوتر بدلًا من ذلك.",
   "operator.pairing.refusal.bad_device_id": "هذا ليس معرّف جهاز يصدره هذا الكمبيوتر.",
-  "operator.pairing.revoke.unfinished": "لم يعد بإمكان هذا الهاتف الموافقة هنا أو تلقي الإشعارات، لكن إزالته من قائمة المشغّل لم تكتمل. شغّل الأمر نفسه مرة أخرى لإكمال إزالته."
+  "operator.pairing.revoke.unfinished": "لم يعد بإمكان هذا الهاتف الموافقة هنا أو تلقي الإشعارات، لكن إزالته من قائمة المشغّل لم تكتمل. شغّل الأمر نفسه مرة أخرى لإكمال إزالته.",
+  "operator.pairing.prompt.window_touch_id_reason": "الموافقة على الإجراءات في Local Operator على هذا Mac",
+  "operator.pairing.prompt.uac_prelude_title": "Local Operator — موافقة المسؤول",
+  "operator.pairing.prompt.uac_prelude_body": "Local Operator على وشك استخدام موافقة مسؤول Windows لتحديث إعدادات أمان المشغّل. في موجّه Windows الذي سيفتح بعد ذلك، تحقق من Program: Windows PowerShell (البرنامج: Windows PowerShell) و Verified publisher: Microsoft Windows (الناشر الموثوق: Microsoft Windows) — فهذا هو موجّه الموافقة المدمج في Windows الذي يستخدمه Local Operator.",
+  "operator.pairing.prompt.polkit_policy_description": "إدارة إعدادات أمان المشغّل في Local Operator على هذا الكمبيوتر",
+  "operator.pairing.prompt.polkit_policy_message": "يحتاج Local Operator إلى تخويل المسؤول لتثبيت مرساة المشغّل الخاصة بالمستخدم root أو تحديثها. يثبت ذلك أن شخصًا ما موجود أمام هذا الكمبيوتر."
 }
