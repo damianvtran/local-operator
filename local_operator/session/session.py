@@ -46488,6 +46488,11 @@ class Session:
         if self._turn_pre_cv_abandoned_tx_attempted:
             self._finalize_active_pre_cv_abandoned_tx()
             return []
+        # Only intercept pre-CV when Step 2.35 Cold Verifier would actually run
+        # on this turn; below CV eligibility, Step 2.45 handles Pattern 5 once
+        # with its standard ``skipped-verification-gate`` scope and telemetry.
+        if not self._can_run_contract_verification():
+            return []
         if (
             self._turn_completion_verified
             or self._turn_completion_rounds > 0
@@ -46597,6 +46602,7 @@ class Session:
             or self._turn_post_mutation_verify_triggered
             or self._turn_contract_repair_triggered
             or self._turn_contract_verify_triggered
+            or self._turn_pre_cv_abandoned_tx_attempted
             or self._integrity_gate_budget_hit
             or self._visual_gate_budget_hit
             or self._post_mutation_verify_budget_hit

@@ -1605,10 +1605,16 @@ async def test_gen32_p4_repair_rule5_scope_progress_grace_and_pre_cv_abandoned_t
             "No payment was submitted.", no_ask=False, only_abandoned_transaction=True
         )
 
-        # Fires pre-CV continuation and installs pre-cv-abandoned-tx budget
-        # (enforced only if explicitly capped).
+        # Below CV eligibility, pre-CV defers cleanly to Step 2.45 (no double-gate).
         sess._turn_pre_cv_abandoned_tx_attempted = False
         sess._turn_contract_verify_attempted = False
+        sess._turn_executed_tool_calls = 1
+        assert await sess._pre_cv_abandoned_tx_continuation() == []
+
+        # Once CV-eligible, fires pre-CV continuation BEFORE Step 2.35 and installs
+        # pre-cv-abandoned-tx budget (enforced only if explicitly capped), while
+        # suppressing Step 2.45 so Pattern 5 never double-fires on the same turn.
+        sess._turn_executed_tool_calls = cv.CONTRACT_VERIFY_MIN_TOOL_CALLS
         pre_cv_msgs = await sess._pre_cv_abandoned_tx_continuation()
         assert len(pre_cv_msgs) == 1
         assert sess._turn_pre_cv_abandoned_tx_attempted is True
@@ -1616,8 +1622,9 @@ async def test_gen32_p4_repair_rule5_scope_progress_grace_and_pre_cv_abandoned_t
         assert sess._turn_pre_cv_abandoned_tx_budget is not None
         assert sess._turn_pre_cv_abandoned_tx_budget.scope == "pre-cv-abandoned-tx"
         assert sess._turn_pre_cv_abandoned_tx_budget.enforced is False  # uncapped #5622!
-        # Hard 1/turn latch: second call returns [].
+        # Hard 1/turn latch: second call returns [] and Step 2.45 is suppressed.
         assert await sess._pre_cv_abandoned_tx_continuation() == []
+        assert await sess._skipped_verification_continuation() == []
     finally:
         await sess.dispose()
 
