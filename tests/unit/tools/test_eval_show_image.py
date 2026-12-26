@@ -114,10 +114,12 @@ async def test_show_image_accepts_str_and_path_and_propagates_source_sha256(
     path_a.write_bytes(png_a)
     path_b.write_bytes(png_b)
 
+    # Pass explicit max_edge so both images emit individually (Gen 29 auto-tiles >=2
+    # un-zoomed images into a contact sheet) while verifying str/Path & source_sha256.
     code = (
         "from pathlib import Path\n"
-        f"r1 = show_image({str(path_a)!r}, 'Revenue A')\n"
-        f"r2 = show_image(Path({str(path_b)!r}), 'Revenue B')\n"
+        f"r1 = show_image({str(path_a)!r}, 'Revenue A', max_edge=1280)\n"
+        f"r2 = show_image(Path({str(path_b)!r}), 'Revenue B', max_edge=1280)\n"
         "(r1, r2)\n"
     )
     result = await _call(context, code)
@@ -580,9 +582,10 @@ async def test_show_image_caption_scrubs_multiline_and_boundary_straddling_secre
     )
     result = await _call(ctx, code)
     assert result.is_error is False, result.text
-    # Gen 26: 3 queued images (<5 auto-tile threshold) stay individual, with all
-    # captions scrubbed prior to emission.
-    assert len(_image_blocks(result)) == 3
+    # Gen 29: 3 un-zoomed queued images (>=2 auto-tile threshold) collapse into 1
+    # contact sheet while preserving scrubbed per-image captions in result.text.
+    assert len(_image_blocks(result)) == 1
+    assert (result.details or {}).get("image_count") == 1
 
     for leaked_fragment in (
         "MULTI_LINE_BEGIN",
@@ -758,10 +761,12 @@ async def test_show_image_stamps_captured_frame_provenance_and_bounds_long_call_
     b64_a = base64.b64encode(png_a).decode("ascii")
     b64_b = base64.b64encode(png_b).decode("ascii")
 
+    # Pass explicit max_edge to emit 2 individual frames (Gen 29 auto-tiles >=2
+    # un-zoomed images) so 0-based CapturedFrame :0 / :1 provenance is verified.
     code = (
         "import base64\n"
-        f"show_image(base64.b64decode({b64_a!r}), 'first')\n"
-        f"show_image(base64.b64decode({b64_b!r}), 'second')\n"
+        f"show_image(base64.b64decode({b64_a!r}), 'first', max_edge=1280)\n"
+        f"show_image(base64.b64decode({b64_b!r}), 'second', max_edge=1280)\n"
     )
     tool = eval_tool.build_eval_tool()
     assert tool.execute is not None
@@ -914,8 +919,8 @@ async def test_eval_captured_frame_participates_in_pruning_downscaling_and_sessi
             "code": (
                 "import base64\n"
                 f"raw = base64.b64decode({dup_b64!r})\n"
-                "show_image(raw, 'slot 0')\n"
-                "show_image(raw, 'slot 1')\n"
+                "show_image(raw, 'slot 0', max_edge=1280)\n"
+                "show_image(raw, 'slot 1', max_edge=1280)\n"
             )
         },
         None,
@@ -1028,8 +1033,8 @@ async def test_show_image_then_cell_exception_returns_text_only_error_and_valid_
 
     # 2. Plural queued images before exception preserve all images with plural banner.
     plural_code = (
-        f"show_image({str(img_path)!r}, 'first')\n"
-        f"show_image({str(img_path)!r}, 'second')\n"
+        f"show_image({str(img_path)!r}, 'first', max_edge=1280)\n"
+        f"show_image({str(img_path)!r}, 'second', max_edge=1280)\n"
         "1 / 0\n"
     )
     plural_result = await _call(context, plural_code)
