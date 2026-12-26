@@ -1049,10 +1049,15 @@ latest checklist, **↑/↓** to move, **Space/Enter** to check or uncheck and
   or `[X]` state. A cleared override retains its revision to reject late retries.
 * PUT takes `{message_id, index, source, checked, expected_revision}`. Send the
   **desired boolean**, not a toggle; use the item's own last revision (0 if
-  absent). A repeat is a no-op; a stale contrary edit or source returns 409.
-  Success returns the complete GET shape. Missing messages and non-assistant
-  rows return 404; malformed input returns 422. Older hosts without the route
-  keep the authored state read-only. No peer row is saved on a viewing device.
+  absent). A repeat is a no-op; a stale edit or source returns 409 carrying
+  additive fields `reason` (`"index" | "source" | "revision"`), `source` (the
+  final persisted marker stamp, or `null` for `reason: "index"`), and `revision`
+  (the current item revision). Older clients ignoring those fields still see
+  the same status and `error`/`code` (`checklist_conflict`). Success returns
+  the complete GET shape. Missing messages (journal row not persisted yet)
+  and non-assistant rows return 404 (`unknown_message`); malformed input
+  returns 422. Older hosts without the route keep the authored state read-only.
+  No peer row is saved on a viewing device.
 * Use the durable **assistant entry id**, not a label or turn id. `index` is
   zero-based across all physical marker candidates in the message's projected
   Markdown, before splitting around widgets. Include examples in this count
@@ -1065,6 +1070,23 @@ latest checklist, **↑/↓** to move, **Space/Enter** to check or uncheck and
 * Visible lists refresh independently of transcript SSE: a checklist-only
   write does not change that feed. Clients ignore older snapshots, retain
   local pending choices during a write, and reconcile on failure.
+
+On mobile web, task items render as interactive checkboxes live during
+streaming (keyed locally by durable message id and candidate index, not the
+churning source stamp). Journal rows are append-only once written after
+`MessageEndEvent`, so once a message id is in the journal its marker stamp
+is final forever. Unflushed live toggles persist durably to the same sidecar
+while optimistic checked state stays on screen: 404 `unknown_message`
+retries with gentle capped backoff (never dropping local checks), a 409 with
+`reason: "source"` retries immediately with the returned final stamp and
+unchanged `expected_revision`, `reason: "index"` drops a vanished candidate
+quietly, and `reason: "revision"` reconciles to server state. Unflushed
+desired booleans are also cached in browser `localStorage` (`{message_id:
+index -> {checked, at}}` — booleans and timestamps only, never labels or
+answer text, 24h expiry, 500-item cap) so an unflushed tap survives reload
+and flushes once the message is durable. Frame-cap-truncated prefixes
+(`text_complete: false`) keep withheld `messageId` and render non-persisted,
+read-only text without toggles.
 
 ### Conversation tags — central registry, rendered on the phone
 

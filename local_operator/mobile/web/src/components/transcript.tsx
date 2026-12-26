@@ -552,7 +552,10 @@ function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = 
 			   report). */
 			return (
 				<div className="min-w-0 text-body leading-normal break-words">
-					<AssistantContent rowId={entry.id} messageId={entry.final && entry.text_complete !== false ? entry.id : undefined} text={entry.text} overlay={overlay} live={liveText} askChips={askChips} sessionChips={sessionChips} />
+					{/* entry.id is durable from the first streamed frame. Withhold messageId only
+					    for frame-cap-truncated prefixes (text_complete === false) whose whole-message
+					    candidate indices are not authoritative yet. */}
+					<AssistantContent rowId={entry.id} messageId={entry.text_complete !== false ? entry.id : undefined} streaming={!entry.final} text={entry.text} overlay={overlay} live={liveText} askChips={askChips} sessionChips={sessionChips} />
 					{entry.final && !!entry.images?.length && (
 						<div className="flex flex-wrap gap-1.5 pt-2">
 							{entry.images.map((img) => (
@@ -1137,7 +1140,7 @@ export function Transcript({
 	   never arrives over SSE — it is paged in from the transcript on disk as
 	   the user scrolls up. */
 	const [older, setOlder] = useState<TranscriptEntry[]>([]);
-	const checklist = useMemo(() => jobId ? null : createChecklist(change => sessionChecklist(pid, change)), [pid, jobId]);
+	const checklist = useMemo(() => jobId ? null : createChecklist(change => sessionChecklist(pid, change), undefined, `lop:checklist-live:${pid}`), [pid, jobId]);
 	// A held overlay belongs to the actual row snapshot, not just its id.
 	// A current live row lacking an overlay must not inherit one from a page,
 	// while a settled row scrolling out of the live tail may keep its last view.

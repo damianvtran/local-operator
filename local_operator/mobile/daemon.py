@@ -10853,8 +10853,16 @@ def build_app(daemon: MobileDaemon):
             return JSONResponse({"error": "invalid_checklist"}, status_code=422)
         except KeyError:
             return JSONResponse({"error": "unknown_message"}, status_code=404)
-        except checklist.Conflict:
-            return JSONResponse({"error": "checklist_conflict"}, status_code=409)
+        except checklist.Conflict as exc:
+            return JSONResponse(
+                {
+                    "error": "checklist_conflict",
+                    "reason": exc.reason,
+                    "source": exc.source,
+                    "revision": exc.revision,
+                },
+                status_code=409,
+            )
         except (OSError, compression.ArchiveError):
             return JSONResponse({"error": "checklist_unavailable"}, status_code=503)
         return JSONResponse(state.model_dump(), headers={"Cache-Control": "no-store"})
