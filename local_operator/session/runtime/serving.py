@@ -2984,7 +2984,7 @@ class ServingSessionHandle(SessionHandle):
                 command.admitted.set_exception(
                     RuntimeError("session closed before the prompt was admitted")
                 )
-                self._fold.note_prompt_rejected("session closed before the prompt was admitted")
+            self._fold.note_prompt_rejected("session closed before the prompt was admitted")
         self._notify()
         # A grant parked on a browser round trip would otherwise outlive the
         # session it authenticates: it holds the loopback redirect port and a

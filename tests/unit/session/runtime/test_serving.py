@@ -540,16 +540,20 @@ async def test_terminal_steer_rejection_releases_identity(tmp_path: Path) -> Non
 
 
 @pytest.mark.asyncio
-async def test_prompt_streaming_rejection_transfers_identity_to_steer(tmp_path: Path) -> None:
+async def test_refused_prompt_releases_identity_for_steer(tmp_path: Path) -> None:
+    """A NON-TurnInFlight refusal still fails immediately and releases the id so
+    the phone relay's same-id steer fallback can claim it. (TurnInFlight inside
+    the queue is retried then spooled durably by the drain instead — pinned in
+    test_prompt_admission_race.py and below.)"""
     handle, session = make_handle(directory=tmp_path / "sess")
 
     async def reject_prompt(  # noqa: ANN202
         text, images=None, *, message_id=None, admitted=None  # noqa: ANN001
     ):
-        raise RuntimeError("session is already streaming; use steer() to inject mid-turn")
+        raise RuntimeError("prompt refused: model busy elsewhere")
 
     session.prompt = reject_prompt  # type: ignore[method-assign]
-    with pytest.raises(RuntimeError, match="already streaming"):
+    with pytest.raises(RuntimeError, match="model busy elsewhere"):
         await handle.prompt("raced", command_id="fallback-id")
     assert await handle.steer("raced", command_id="fallback-id") == "steering queued"
     assert await handle.steer("raced", command_id="fallback-id") == "already admitted"
@@ -557,18 +561,21 @@ async def test_prompt_streaming_rejection_transfers_identity_to_steer(tmp_path: 
 
 
 @pytest.mark.asyncio
-async def test_a_refused_prompt_retried_as_a_prompt_is_really_admitted() -> None:
-    """QA on PR #1528, Q1-5: the retry of a refused id is RUN, never swallowed.
+async def test_a_turn_in_flight_race_is_retried_in_place_and_then_deduped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pre-durable ``TurnInFlight`` in the drain self-heals without losing id dedupe.
 
-    A prompt refused with ``TurnInFlight`` after the drain took it used to park
-    its id as ``prompt-transfer``. The desktop's receipt journal and the phone
-    retry a failed send with the SAME id as a PROMPT, and that retry answered
-    "already admitted" without queueing anything: the message reached no
-    transcript while the client was told it had. Here the retry must reach the
-    session a second time and its receipt must be the real admission.
+    Historically a queue ``TurnInFlight`` failed ``command.admitted`` (and parked
+    or released identity) so a client that timed out lost the prompt. The drain
+    now retries the SAME FIFO command in place and admits on the next attempt;
+    a subsequent same-id prompt is still answered ``already admitted`` by the
+    reservation/transcript index rather than appended twice.
     """
     from local_operator.session.errors import TURN_IN_FLIGHT, TurnInFlight
 
+    monkeypatch.setattr(serving_mod, "_TURN_IN_FLIGHT_RETRY_BASE_S", 0.0)
+    monkeypatch.setattr(serving_mod, "_TURN_IN_FLIGHT_RETRY_CAP_S", 0.0)
     handle, session = make_handle()
     delivered: list[str] = []
 
@@ -584,10 +591,8 @@ async def test_a_refused_prompt_retried_as_a_prompt_is_really_admitted() -> None
         admitted.set_result(None)
 
     session.prompt = refuse_then_admit  # type: ignore[method-assign]
-    with pytest.raises(TurnInFlight):
-        await handle.prompt("raced", command_id="retried-id")
     assert await handle.prompt("raced", command_id="retried-id") == "prompt admitted"
-    assert delivered == ["refused", "raced"], "the retry never reached the session"
+    assert delivered == ["refused", "raced"], "the drain did not retry the raced command"
     # And from then on the durable index answers, so a THIRD send is the dedupe.
     assert await handle.prompt("raced", command_id="retried-id") == "already admitted"
     assert delivered == ["refused", "raced"]
