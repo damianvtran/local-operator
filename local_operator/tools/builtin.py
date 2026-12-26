@@ -7974,14 +7974,22 @@ async def _execute_bash(
             ).decode("utf-8", errors="replace")
             if already:
                 appender(bg_job_id, _redact_tool_text(already, context))
+        full_text = f"job {bg_job_id}: {headline}\ncommand: {command}\n{partial}"
+        # Detach handoff echoes the whole command (often a multi-KB heredoc) plus
+        # partial output; left unbounded that blew up tool result tokens with no
+        # recovery route. Bound inline display through the shared spill path:
+        # small results pass through byte-identically and keep `details` intact,
+        # while oversized full text stays lossless behind `spill://`.
+        text, spill_details = spill_truncate(full_text, "bash", context)
         return _text(
             tool_call_id,
             "bash",
-            f"job {bg_job_id}: {headline}\ncommand: {command}\n{partial}",
+            text,
             details={
                 "job_id": bg_job_id,
                 "backgrounded": True,
                 **({"scoped": True} if service else {}),
+                **(spill_details or {}),
             },
         )
 
