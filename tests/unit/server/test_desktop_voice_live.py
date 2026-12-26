@@ -17,6 +17,9 @@ Pinned (plan §6.2 row 7 and the brief):
   ``live_transcription_disabled`` (and the local override) closes 4501;
 * a 1012 rotation re-delivering a segment admits it once; a second daemon-side
   stream re-delivering it replays the receipt instead of admitting again;
+* a hub reconnect carries an open verifying turn across
+  ``session.reconnecting`` / ``session.ready``: the utterance still admits once
+  after the resume or still ends with the visible ``turn_timeout`` outcome;
 * the handshake applies the desktop bearer; nothing secret reaches a log.
 """
 
@@ -1394,6 +1397,190 @@ def test_late_hub_transcript_after_fallback_admission_dispatches_once(
         assert ws.receive_json() == {"type": "pong", "ts_ms": 9}
 
     assert [row["text"] for row in live.pool.remote.admissions] == ["Open Steam"]
+
+
+# -- hub reconnect carries an open verifying turn (never a silent HUD reset) ----
+
+
+def _collect_until(ws: Any, predicate: Any) -> list[dict[str, Any]]:
+    """Read desktop frames until one satisfies ``predicate`` (inclusive)."""
+    frames: list[dict[str, Any]] = []
+    while True:
+        frame = ws.receive_json()
+        frames.append(frame)
+        if predicate(frame):
+            return frames
+
+
+def _turn_timeout_outcomes(frames: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [frame for frame in frames if frame.get("reason") == "turn_timeout"]
+
+
+def test_hub_reconnect_during_verifying_still_ends_with_the_visible_timeout_outcome(
+    live: Any, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    """Gap B: the hub socket rotates right at speech end (1012 while verifying).
+
+    The desktop WS stays up across ``session.reconnecting`` / ``session.ready``,
+    so the open verifying turn is carried across the reconnect with its original
+    deadline. When no transcript can arrive anymore (the resumed session has
+    none), the turn ends with the visible ``listening`` + ``reason: turn_timeout``
+    outcome the desktop renders as its retry note — never a silent HUD reset.
+    """
+    import time
+
+    monkeypatch.setattr(desktop_voice, "_LIVE_TURN_DEADLINE_S", 0.6)
+
+    async def first(conn: FakeConn) -> None:
+        await conn.ready()
+        await conn.receive_until(lambda item: isinstance(item, bytes))
+        await conn.send({"type": "status", "state": "speech_detected", "episode_id": 1})
+        await conn.send({"type": "status", "state": "verifying", "episode_id": 1})
+        await conn.close(1012, reason="server_shutdown")
+
+    async def second(conn: FakeConn) -> None:
+        await conn.ready()
+        await conn.drain()
+
+    live.hub.scripts.extend([first, second])
+    with live.client.websocket_connect(_url(), headers=AUTH) as ws:
+        assert ws.receive_json()["type"] == "session.ready"
+        ws.send_bytes(audio(0))
+        assert ws.receive_json() == {"type": "status", "state": "speech_detected", "episode_id": 1}
+        assert ws.receive_json() == {"type": "status", "state": "verifying", "episode_id": 1}
+        assert ws.receive_json()["type"] == "session.reconnecting"
+        frames = _collect_until(ws, lambda f: f["type"] == "session.ready")
+        assert frames[-1]["resumed"] is True
+        time.sleep(1.0)  # past the 0.6 s turn deadline from speech end
+        ws.send_text(json.dumps({"type": "ping", "ts_ms": 11}))
+        # Past the deadline the visible outcome is already queued ahead of the
+        # pong; a silent drop would leave the pong as the next frame.
+        frames += _collect_until(ws, lambda f: f["type"] == "pong")
+    assert _turn_timeout_outcomes(frames) == [
+        {
+            "type": "status",
+            "state": "listening",
+            "episode_id": 1,
+            "reason": "turn_timeout",
+        }
+    ]
+    assert live.pool.remote.admissions == []
+
+
+def test_hub_reconnect_while_fallback_stt_is_in_flight_still_ends_the_turn(
+    live: Any, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    """Gap B with the short-utterance fallback STT still in flight across the
+    hub rotation: the carried verifying turn keeps its deadline, so an STT stage
+    that outlives the budget still ends the turn visibly (and is cancelled)
+    instead of vanishing behind the reconnect's HUD reset."""
+    import time
+
+    from local_operator.server.dependencies import get_provider_auth_store
+    from local_operator.stt import AudioPath, SttOutcome
+
+    _choose(live, "radient")
+    live.app.dependency_overrides[get_provider_auth_store] = lambda: object()
+    monkeypatch.setattr(desktop_voice, "_LIVE_TURN_DEADLINE_S", 0.8)
+
+    stt_started = threading.Event()
+    stt_cancelled = threading.Event()
+
+    async def hung_transcribe(path: Path, **kwargs: Any) -> SttOutcome:
+        del path, kwargs
+        stt_started.set()
+        try:
+            await asyncio.sleep(30.0)
+        except asyncio.CancelledError:
+            stt_cancelled.set()
+            raise
+        return SttOutcome(
+            text="Open Steam",
+            path=AudioPath.PROVIDER_STT_RADIENT,
+            attempts=(),
+            provider="elevenlabs",
+        )
+
+    monkeypatch.setattr("local_operator.stt.cascade.transcribe_audio", hung_transcribe)
+    frames, _ = _voiced_pcm_frames(duration_ms=400, sample_value=1500)
+
+    async def first(conn: FakeConn) -> None:
+        await conn.ready()
+        for _ in frames:
+            await conn.receive_until(lambda item: isinstance(item, bytes))
+        await conn.send({"type": "status", "state": "speech_detected", "episode_id": 1})
+        await conn.send({"type": "status", "state": "verifying", "episode_id": 1})
+        await conn.send({"type": "status", "state": "insufficient_audio", "episode_id": 1})
+        assert await asyncio.to_thread(stt_started.wait, 5.0)
+        await conn.close(1012, reason="server_shutdown")
+
+    async def second(conn: FakeConn) -> None:
+        await conn.ready()
+        await conn.drain()
+
+    live.hub.scripts.extend([first, second])
+    with live.client.websocket_connect(_url(), headers=AUTH) as ws:
+        assert ws.receive_json()["type"] == "session.ready"
+        for frame in frames:
+            ws.send_bytes(frame)
+        assert ws.receive_json() == {"type": "status", "state": "speech_detected", "episode_id": 1}
+        assert ws.receive_json() == {"type": "status", "state": "verifying", "episode_id": 1}
+        assert ws.receive_json()["type"] == "session.reconnecting"
+        seen = _collect_until(ws, lambda f: f["type"] == "session.ready")
+        time.sleep(1.2)  # past the 0.8 s turn deadline from speech end
+        ws.send_text(json.dumps({"type": "ping", "ts_ms": 12}))
+        seen += _collect_until(ws, lambda f: f["type"] == "pong")
+        assert stt_cancelled.wait(5.0), "fallback STT was not cancelled with the turn deadline"
+    assert _turn_timeout_outcomes(seen) == [
+        {
+            "type": "status",
+            "state": "listening",
+            "episode_id": 1,
+            "reason": "turn_timeout",
+        }
+    ]
+    assert live.pool.remote.admissions == []
+
+
+def test_hub_reconnect_during_verifying_still_admits_the_transcript_once_when_resumed(
+    live: Any, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    """Gap B, preferred path: the rotated hub session re-delivers the pending
+    transcript after the resume. The carried turn keeps its generation, so the
+    transcript is admitted exactly once and no ``turn_timeout`` follows it."""
+    import time
+
+    monkeypatch.setattr(desktop_voice, "_LIVE_TURN_DEADLINE_S", 1.2)
+
+    async def first(conn: FakeConn) -> None:
+        await conn.ready()
+        await conn.receive_until(lambda item: isinstance(item, bytes))
+        await conn.send({"type": "status", "state": "speech_detected", "episode_id": 1})
+        await conn.send({"type": "status", "state": "verifying", "episode_id": 1})
+        await conn.close(1012, reason="server_shutdown")
+
+    async def second(conn: FakeConn) -> None:
+        await conn.ready()
+        await asyncio.sleep(0.1)
+        await conn.send(verified(conn.session_id, 1, "open notes", episode_id=1))
+        await conn.drain()
+
+    live.hub.scripts.extend([first, second])
+    with live.client.websocket_connect(_url(), headers=AUTH) as ws:
+        assert ws.receive_json()["type"] == "session.ready"
+        ws.send_bytes(audio(0))
+        assert ws.receive_json() == {"type": "status", "state": "speech_detected", "episode_id": 1}
+        assert ws.receive_json() == {"type": "status", "state": "verifying", "episode_id": 1}
+        assert ws.receive_json()["type"] == "session.reconnecting"
+        frames = _collect_until(ws, lambda f: f["type"] == "transcript.admitted")
+        assert [f["type"] for f in frames] == ["session.ready", "transcript.admitted"]
+        admitted = frames[-1]
+        assert admitted["text"] == "open notes"
+        assert admitted["episode_id"] == 1
+        time.sleep(1.5)  # past the 1.2 s turn deadline: the turn already settled
+        ws.send_text(json.dumps({"type": "ping", "ts_ms": 13}))
+        assert ws.receive_json() == {"type": "pong", "ts_ms": 13}
+    assert [row["text"] for row in live.pool.remote.admissions] == ["open notes"]
 
 
 @pytest.mark.parametrize("park_when", ["before_stt", "during_stt"])
