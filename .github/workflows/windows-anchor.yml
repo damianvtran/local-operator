@@ -66,8 +66,8 @@ jobs:
           New-Item -ItemType Directory -Force $env:HOME | Out-Null
           # Single pass (eliminating the former duplicate back-to-back pytest
           # run): `-rA -s` preserves full per-test reason lines while `Tee-Object`
-          # captures output to verify the exact `13 passed in ` summary line.
+          # captures output to verify the exact `17 passed in ` summary line.
           python -m pytest tests/unit/operator/test_anchor_windows_native.py -n0 -rA -s -p no:cacheprovider --basetemp (Join-Path $env:RUNNER_TEMP "anchor-pytest") | Tee-Object -Variable out
           $rc = $LASTEXITCODE
           if ($rc -ne 0) { exit $rc }
-          if (-not ($out | Where-Object { $_ -match '(^|\s)13 passed in ' })) { Write-Error "expected exactly 13 native tests to pass"; exit 1 }
+          if (-not ($out | Where-Object { $_ -match '(^|\s)17 passed in ' })) { Write-Error "expected exactly 17 native tests to pass"; exit 1 }
