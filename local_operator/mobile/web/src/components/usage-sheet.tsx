@@ -82,6 +82,7 @@ function familyWord(family: PhoneUsageLimit["family"]): string {
 }
 
 function rowLabel(row: UsageRow): string {
+	if (typeof row.limit.label === "string" && row.limit.label !== "") return row.limit.label;
 	if (row.kind === "family") return t("relay.shell.usage.row_label_family", { family: familyWord(row.limit.family), window: windowWord(row.limit.window) });
 	if (row.kind === "paid") return t("relay.shell.usage.paid");
 	return windowWord(row.limit.window);

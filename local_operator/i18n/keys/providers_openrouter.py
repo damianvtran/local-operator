@@ -69,11 +69,19 @@ def usage_member_budget() -> Msg:
     return Msg("providers.openrouter.usage.member_budget", {})
 
 
+def usage_purchased_total(*, amount: str) -> Msg:
+    return Msg("providers.openrouter.usage.purchased_total", {"amount": amount})
+
+
 def usage_spend_periods(*, daily: str, weekly: str, monthly: str) -> Msg:
     return Msg(
         "providers.openrouter.usage.spend_periods",
         {"daily": daily, "weekly": weekly, "monthly": monthly},
     )
+
+
+def usage_total_spend() -> Msg:
+    return Msg("providers.openrouter.usage.total_spend", {})
 
 
 def usage_workspace_budget() -> Msg:

@@ -39,6 +39,16 @@
     "tone": "plain",
     "note": "Usage row label for total credits consumed by this OpenRouter API key across all time, with daily/weekly/monthly figures in its detail line. Keep concise."
   },
+  "providers.openrouter.usage.total_spend": {
+    "role": "label",
+    "tone": "plain",
+    "note": "Usage row label for total lifetime credit spend across the whole OpenRouter account/organization wallet (total_usage from /api/v1/credits), shown alongside Key spend which covers only the single API key. Keep concise (roughly 12-16 characters or a natural short equivalent)."
+  },
+  "providers.openrouter.usage.purchased_total": {
+    "role": "annotation",
+    "tone": "plain",
+    "note": "Fragment under the Credits balance row stating cumulative lifetime credits purchased/topped up into the account/organization wallet (total_credits from /api/v1/credits), which grows with auto top-ups and is not a fixed quota. {amount} is a preformatted USD amount such as $43650.00; keep {amount} in a natural position. Keep concise for narrow usage panels."
+  },
   "providers.openrouter.usage.available": {
     "role": "annotation",
     "tone": "plain",

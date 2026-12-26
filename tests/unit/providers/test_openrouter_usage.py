@@ -20,11 +20,13 @@ from local_operator.i18n.messages import render_resolved
 from local_operator.providers.auth_store import AuthStore, credential_identity
 from local_operator.providers.controller import ProviderController
 from local_operator.providers.usage import (
+    UsageAmount,
     UsageLimit,
     UsageReport,
     fetch_openrouter,
     fetch_usage,
     passive_usage_note,
+    phone_usage_label,
     usage_health,
     usage_kinds,
     usage_report_state,
@@ -34,6 +36,7 @@ from local_operator.providers.usage_cache import (
     report_from_dict,
     report_to_dict,
 )
+from local_operator.tui.widgets.usage_panel import binding_limit, format_amount
 
 KEY_OAUTH = "sk-or-v1-" + "b" * 64
 KEY_PASTED = "sk-or-v1-" + "c" * 64
@@ -254,11 +257,16 @@ async def test_unlimited_key_with_account_balance_and_consumption_detail() -> No
     balance = rows["openrouter:balance"]
     assert balance.label == "Credits balance"
     assert balance.window == "lifetime"
-    assert balance.amount.used == pytest.approx(25.75)
-    assert balance.amount.limit == pytest.approx(100.5)
+    assert balance.amount.used is None
+    assert balance.amount.limit is None
     assert balance.amount.remaining == pytest.approx(74.75)
+    assert balance.amount.used_fraction is None
+    assert balance.amount.fraction() is None
     assert balance.amount.unit == "usd"
-    assert balance.detail == "$74.75 available"
+    assert render_resolved(k.usage_purchased_total(amount="$100.50")) in balance.detail
+    assert balance.detail == "$100.50 purchased"
+    assert "$74.75 available" not in balance.detail
+    assert balance.status == "ok"
     assert balance.effective_status() == "ok"
 
     spend = rows["openrouter:spend"]
@@ -269,10 +277,84 @@ async def test_unlimited_key_with_account_balance_and_consumption_detail() -> No
     assert spend.amount.fraction() is None
     assert spend.detail == "$1.25 today · $4.50 this week · $9.75 this month"
 
-    # Healthy positive credits -> usable by preflight/quota health and report state.
+    total_spend = rows["openrouter:total-spend"]
+    assert total_spend.label == "Total spend"
+    assert total_spend.label == render_resolved(k.usage_total_spend())
+    assert total_spend.window == "lifetime"
+    assert total_spend.amount.used == pytest.approx(25.75)
+    assert total_spend.amount.limit is None
+    assert total_spend.amount.remaining is None
+    assert total_spend.amount.fraction() is None
+    assert total_spend.detail == ""
+    assert total_spend.status is None
+    # Row order: balance -> key spend -> total spend.
+    assert [lim.id for lim in report.limits] == [
+        "openrouter:balance",
+        "openrouter:spend",
+        "openrouter:total-spend",
+    ]
+
+    # Balance and spend rows carry no fraction denominator, so nothing binds a
+    # bogus header percentage and preflight fails open rather than "reserve".
+    assert binding_limit(report) is None
     assert usage_report_state(report) == "available"
-    assert usage_health(report, "anthropic/claude-opus-5.5").state == "healthy"
+    health_state = usage_health(report, "anthropic/claude-opus-5.5").state
+    assert health_state not in ("reserve", "depleted")
+    assert health_state == "unknown"
     assert passive_usage_note(report) in ("", None)
+
+
+@pytest.mark.asyncio
+async def test_cumulative_topups_report_remaining_wallet_not_used_over_limit() -> None:
+    """Exact reported shape: $43,650 lifetime top-ups, $41,780.82 wallet spend,
+    $8,867.36 single-key spend, no key cap. Remaining wallet is ~$1,869.18 —
+    never $41,780.82 / $43,650 (~96% used, near-limit reserve)."""
+    async with _client(
+        _key_data(usage=8867.36, limit=None, limit_remaining=None, effective_budget=None),
+        (200, {"data": {"total_credits": 43650.0, "total_usage": 41780.82}}),
+    ) as client:
+        report = await fetch_openrouter(client, KEY_OAUTH)
+    assert report is not None
+    rows = _by_id(report)
+
+    balance = rows["openrouter:balance"]
+    assert balance.amount.used is None
+    assert balance.amount.limit is None
+    assert balance.amount.used_fraction is None
+    assert balance.amount.remaining == pytest.approx(1869.18)
+    assert balance.amount.fraction() is None
+    assert balance.status == "ok"
+    assert balance.effective_status() == "ok"
+
+    assert rows["openrouter:total-spend"].amount.used == pytest.approx(41780.82)
+    assert rows["openrouter:total-spend"].amount.fraction() is None
+    assert rows["openrouter:spend"].amount.used == pytest.approx(8867.36)
+    assert rows["openrouter:spend"].amount.fraction() is None
+
+    health = usage_health(report, "openrouter/test-model")
+    assert health.state not in ("reserve", "depleted")
+    assert health.state == "unknown"
+
+    rendered = format_amount(balance.amount)
+    assert "1869.18" in rendered
+    assert "left" in rendered
+    assert "41780" not in rendered
+    assert binding_limit(report) is None
+
+    # Cache/wire roundtrip (same `asdict` serializer desktop cards read) keeps
+    # remaining-only balance and the new total-spend row intact.
+    restored = report_from_dict(report_to_dict(report))
+    assert restored is not None
+    rrows = _by_id(restored)
+    assert set(rrows) == set(rows)
+    assert rrows["openrouter:balance"].amount.used is None
+    assert rrows["openrouter:balance"].amount.limit is None
+    assert rrows["openrouter:balance"].amount.remaining == pytest.approx(1869.18)
+    assert rrows["openrouter:balance"].amount.fraction() is None
+    assert rrows["openrouter:balance"].effective_status() == "ok"
+    assert rrows["openrouter:total-spend"].label == "Total spend"
+    assert rrows["openrouter:total-spend"].amount.used == pytest.approx(41780.82)
+    assert rrows["openrouter:total-spend"].amount.fraction() is None
 
 
 @pytest.mark.asyncio
@@ -294,14 +376,19 @@ async def test_grants_remainder_surfaces_without_double_counting_into_balance() 
         report = await fetch_openrouter(client, KEY_OAUTH)
     assert report is not None and report.notes is None
     balance = _by_id(report)["openrouter:balance"]
-    # total_credits/total_usage already include grant pools in OpenRouter's
-    # account ledger; adding grant_credits on top would double-count ($90 vs $60).
+    # Adding grant_credits on top of purchased remaining would double-count
+    # ($90 vs $60); grants stay a detail annotation beside purchased headroom.
     assert balance.amount.remaining == pytest.approx(60.0)
-    assert balance.amount.limit == pytest.approx(100.0)
-    assert balance.detail is not None
-    assert "$60.00 available" in balance.detail
+    assert balance.amount.used is None
+    assert balance.amount.limit is None
+    assert balance.amount.fraction() is None
+    assert balance.status == "ok"
+    assert balance.effective_status() == "ok"
+    assert "$100.00 purchased" in balance.detail
     assert "$30.00 grant credit left" in balance.detail
+    assert "$60.00 available" not in balance.detail
     assert "$90.00" not in balance.detail
+    assert _by_id(report)["openrouter:total-spend"].amount.used == pytest.approx(40.0)
 
 
 @pytest.mark.asyncio
@@ -315,6 +402,7 @@ async def test_total_credits_zero_free_only_and_zero_paid_balance_no_division_by
     assert free_report is not None and free_report.notes
     assert "free" in free_report.notes.lower()
     assert "openrouter:balance" not in _by_id(free_report)
+    assert "openrouter:total-spend" not in _by_id(free_report)
     _assert_all_numbers_finite(free_report)
 
     # Free-only tier with live grant credits: show grant headroom, never claim $0.
@@ -336,8 +424,45 @@ async def test_total_credits_zero_free_only_and_zero_paid_balance_no_division_by
     assert grant_report is not None
     gbal = _by_id(grant_report)["openrouter:balance"]
     assert gbal.amount.remaining == pytest.approx(3.5)
+    assert gbal.amount.used is None
+    assert gbal.amount.limit is None
     assert gbal.amount.fraction() is None
+    assert gbal.status == "ok"
+    assert gbal.effective_status() == "ok"
+    assert "$3.50 grant credit left" in gbal.detail
+    assert "$0.00 purchased" not in gbal.detail
+    assert "available" not in gbal.detail
+    assert "openrouter:total-spend" not in _by_id(grant_report)
     assert usage_health(grant_report, "m").state != "depleted"
+
+    # Purchased pool spent to zero while grants still pay: report grant headroom
+    # (not 0 purchased remaining) and keep status ok.
+    async with _client(
+        _key_data(is_free_tier=False),
+        (
+            200,
+            {
+                "data": {
+                    "total_credits": 100.0,
+                    "total_usage": 100.0,
+                    "grant_credits": 20.0,
+                    "grant_usage": 5.0,
+                }
+            },
+        ),
+    ) as c2b:
+        depleted_paid_grant_report = await fetch_openrouter(c2b, KEY_OAUTH)
+    assert depleted_paid_grant_report is not None
+    dgb = _by_id(depleted_paid_grant_report)["openrouter:balance"]
+    assert dgb.amount.remaining == pytest.approx(15.0)
+    assert dgb.amount.used is None
+    assert dgb.amount.fraction() is None
+    assert dgb.effective_status() == "ok"
+    assert dgb.detail == (
+        "$100.00 purchased · " + render_resolved(k.usage_grant_remaining(amount="$15.00"))
+    )
+    total_spend_row = _by_id(depleted_paid_grant_report)["openrouter:total-spend"]
+    assert total_spend_row.amount.used == pytest.approx(100.0)
 
     # Non-free tier with $0 purchased pool, no grants: explicit 0 remaining, no
     # `limit=0` denominator (`limit` stays None, explicit `used_fraction=1.0`),
@@ -350,10 +475,16 @@ async def test_total_credits_zero_free_only_and_zero_paid_balance_no_division_by
     assert empty_report is not None and empty_report.notes is None
     ebal = _by_id(empty_report)["openrouter:balance"]
     assert ebal.amount.remaining == 0.0
+    assert ebal.amount.used is None
     assert ebal.amount.limit is None
+    assert ebal.amount.used_fraction == 1.0
     assert ebal.amount.fraction() == 1.0
+    assert ebal.status == "exhausted"
     assert ebal.effective_status() == "exhausted"
+    assert ebal.detail == ""
+    assert format_amount(ebal.amount) == "0.00 USD left"
     assert usage_health(empty_report, "m").state == "depleted"
+    assert _by_id(empty_report)["openrouter:total-spend"].amount.used == pytest.approx(2.5)
 
 
 @pytest.mark.asyncio
@@ -537,6 +668,7 @@ async def test_credits_failure_reports_key_spend_and_honest_note_never_zero(
     assert report is not None
     rows = _by_id(report)
     assert "openrouter:balance" not in rows
+    assert "openrouter:total-spend" not in rows
     assert rows["openrouter:spend"].amount.used == pytest.approx(15.5)
     assert rows["openrouter:spend"].detail == "$2.00 today · $5.00 this week · $10.00 this month"
     expected_note = render_resolved(k.usage_credits_unavailable())
@@ -557,6 +689,7 @@ async def test_credits_failure_with_key_limit_still_shows_limit_and_note() -> No
     assert report is not None and report.notes
     rows = _by_id(report)
     assert "openrouter:balance" not in rows
+    assert "openrouter:total-spend" not in rows
     assert rows["openrouter:credits"].amount.remaining == pytest.approx(40.0)
     # Never synthesize a $0 remaining balance row on /credits failure.
     assert all(lim.amount.remaining != 0.0 for lim in report.limits)
@@ -599,7 +732,10 @@ async def test_key_failure_returns_none_and_cache_preserves_last_good(
         assert last_good is not None
         restored = _by_id(last_good[0])["openrouter:balance"]
         assert restored.amount.remaining == pytest.approx(74.75)
-        assert restored.detail == "$74.75 available"
+        assert restored.amount.used is None
+        assert restored.amount.limit is None
+        assert restored.status == "ok"
+        assert restored.detail == "$100.50 purchased"
     finally:
         cache.close()
 
@@ -624,12 +760,15 @@ async def test_report_wire_roundtrip_preserves_openrouter_fields_and_identities(
     assert restored.notes == "note"
     assert [limit.id for limit in restored.limits] == [limit.id for limit in r1.limits]
     for orig, rt in zip(r1.limits, restored.limits):
+        assert rt.label == orig.label
         assert rt.detail == orig.detail
         assert rt.window == orig.window
+        assert rt.status == orig.status
         assert rt.resets_at_ms == orig.resets_at_ms
         assert rt.amount.used == orig.amount.used
         assert rt.amount.limit == orig.amount.limit
         assert rt.amount.remaining == orig.amount.remaining
+        assert rt.amount.used_fraction == orig.amount.used_fraction
 
 
 @pytest.mark.asyncio
@@ -646,10 +785,12 @@ async def test_bool_nan_inf_and_negative_inputs_never_fabricate_or_crash() -> No
     _assert_all_numbers_finite(report)
     rows = _by_id(report)
     assert "openrouter:balance" not in rows
+    assert "openrouter:total-spend" not in rows
     assert "openrouter:effective-budget" not in rows
     assert "openrouter:credits" not in rows
     assert report.notes == render_resolved(k.usage_credits_unavailable())
     assert rows["openrouter:spend"].amount.used == 0.0
+    assert rows["openrouter:spend"].amount.fraction() is None
 
     raw_nan_rem = (
         b'{"data": {"usage": 12.5, "usage_weekly": 7.0, "limit": 50.0, '
@@ -674,3 +815,33 @@ async def test_zero_credit_balance_not_masked_by_unused_key_limit() -> None:
     assert report is not None
     assert _by_id(report)["openrouter:balance"].effective_status() == "exhausted"
     assert usage_health(report, "openrouter/test-model").state == "depleted"
+
+
+def test_phone_usage_label_allowlists_only_local_openrouter_labels() -> None:
+    allowed_labels = [
+        render_resolved(k.usage_credits_balance()),
+        render_resolved(k.usage_key_limit()),
+        render_resolved(k.usage_key_spend()),
+        render_resolved(k.usage_total_spend()),
+        render_resolved(k.usage_workspace_budget()),
+        render_resolved(k.usage_member_budget()),
+        render_resolved(k.usage_guardrail_budget()),
+        render_resolved(k.usage_budget_fallback()),
+    ]
+    or_report = UsageReport(provider="openrouter")
+    for label in allowed_labels:
+        lim = UsageLimit("x", label, UsageAmount(unit="usd"))
+        assert phone_usage_label(or_report, lim) == label
+
+    for spoofed in ("Vendor Workspace org_123", "Lifetime", "$5 left", ""):
+        assert (
+            phone_usage_label(or_report, UsageLimit("x", spoofed, UsageAmount(unit="usd"))) is None
+        )
+
+    # Even an exact local OpenRouter label is withheld for non-OpenRouter reports.
+    for provider in ("deepseek", "openai", "anthropic"):
+        other = UsageReport(provider=provider)
+        assert (
+            phone_usage_label(other, UsageLimit("x", "Credits balance", UsageAmount(unit="usd")))
+            is None
+        )

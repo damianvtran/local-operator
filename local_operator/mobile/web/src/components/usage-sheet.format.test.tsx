@@ -172,3 +172,50 @@ it("uses EN formatting when the backend preference has no complete owned bundle"
 	expect(await screen.findByText(/123.5 credits left/)).toBeTruthy();
 	expect(screen.getByText(/As of Jan 2, 2026, 3:04/)).toBeTruthy();
 });
+
+it("renders daemon-provided OpenRouter labels, remaining USD balance, and dotted rule", async () => {
+	select("en", false);
+	load([
+		{
+			...base, window: "lifetime", label: "Credits balance", tone: "ok", remaining_fraction: null,
+			amount: { ...base.amount, remaining: 1869.18, unit: "usd" },
+		},
+		{
+			...base, window: "lifetime", label: "Key spend", tone: "unknown", remaining_fraction: null,
+			amount: { ...base.amount, used: 8867.36, unit: "usd" },
+		},
+		{
+			...base, window: "lifetime", label: "Total spend", tone: "unknown", remaining_fraction: null,
+			amount: { ...base.amount, used: 41780.82, unit: "usd" },
+		},
+	]);
+	expect(await screen.findByText("Credits balance")).toBeTruthy();
+	expect(screen.getByText("Key spend")).toBeTruthy();
+	expect(screen.getByText("Total spend")).toBeTruthy();
+	// None of the three rows collapses to the shared window label.
+	expect(screen.queryByText("Lifetime")).toBeNull();
+
+	const remainingLabel = `${new Intl.NumberFormat("en").format(1869.18)} USD left`;
+	expect(screen.getByText(remainingLabel)).toBeTruthy();
+	// Remaining-only balance with tone ok and null remaining_fraction draws a
+	// dotted rule (not an empty/filled quota bar and not a 96%/4% reading).
+	const bars = screen.getAllByRole("progressbar");
+	const balanceBar = bars.find((el) => el.getAttribute("aria-valuetext")?.includes("Credits balance"));
+	expect(balanceBar).toBeTruthy();
+	expect(balanceBar!.className).toContain("border-dotted");
+	expect(balanceBar!.hasAttribute("aria-valuenow")).toBe(false);
+	expect(balanceBar!.getAttribute("aria-valuetext")).toContain(remainingLabel);
+	expect(document.body.textContent).not.toContain("96%");
+	expect(document.body.textContent).not.toContain("4% left");
+});
+
+it("falls back to Lifetime window label when daemon omits label (older daemon)", async () => {
+	select("en", false);
+	load([
+		{ ...base, window: "lifetime", amount: { ...base.amount, remaining: 10, unit: "usd" } },
+		{ ...base, window: "lifetime", label: null, amount: { ...base.amount, used: 5, unit: "usd" } },
+		{ ...base, window: "lifetime", label: "", amount: { ...base.amount, used: 3, unit: "usd" } },
+	]);
+	expect((await screen.findAllByText("Lifetime")).length).toBe(3);
+	expect(screen.queryByText("Credits balance")).toBeNull();
+});
