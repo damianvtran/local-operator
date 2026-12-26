@@ -28,6 +28,18 @@ _FILE = "checklist.json"
 class Conflict(Exception):
     """The source changed or another surface changed this item first."""
 
+    def __init__(
+        self,
+        *args: object,
+        reason: str = "revision",
+        source: str | None = None,
+        revision: int = 0,
+    ) -> None:
+        super().__init__(*args or ("checklist conflict",))
+        self.reason = reason
+        self.source = source
+        self.revision = revision
+
 
 class Change(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
@@ -125,9 +137,13 @@ def update(directory: Path, change: Change) -> State:
         source_version=message._inline_ui_source_version,
         capabilities=frozenset(),
     )["text"]
-    marker = next((m for m in markers(text).values() if m.index == change.index), None)
-    if marker is None or marker.source != change.source:
-        raise Conflict
+    # Journal rows are append-only once persisted, so marker.source here is
+    # final. Name the conflict kind so clients can heal their own stale stamp
+    # without rebasing another device's revision edit.
+    all_markers = markers(text)
+    marker = next((m for m in all_markers.values() if m.index == change.index), None)
+    if marker is None:
+        raise Conflict("checklist conflict", reason="index")
 
     # Reuse the kernel + thread lock, scoped to this conversation, not the
     # profile. Only the short read/modify/replace transaction is serialized.
@@ -137,11 +153,20 @@ def update(directory: Path, change: Change) -> State:
         item = state.items.get(change.message_id, {}).get(key)
         if item and item.source != marker.source:
             item = None
+        current_rev = item.revision if item else 0
         override = None if change.checked == marker.initial else change.checked
-        if (item.checked if item else None) == override:
+        if marker.source == change.source and (item.checked if item else None) == override:
             return state
-        if change.expected_revision != (item.revision if item else 0):
-            raise Conflict
+        if change.expected_revision != current_rev:
+            raise Conflict(
+                "checklist conflict", reason="revision", source=marker.source, revision=current_rev
+            )
+        if marker.source != change.source:
+            raise Conflict(
+                "checklist conflict", reason="source", source=marker.source, revision=current_rev
+            )
+        # Keep a revision even when restoring the authored default: otherwise
+        # a delayed retry could resurrect an earlier override (the ABA race).
         state.revision += 1
         # Keep a revision even when restoring the authored default: otherwise
         # a delayed retry could resurrect an earlier override (the ABA race).

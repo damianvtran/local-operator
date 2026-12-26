@@ -614,3 +614,22 @@ def test_checklist_requires_login_and_round_trips_an_external_write() -> None:
     change = checklist.Change.model_validate(body | {"checked": False, "expected_revision": 1})
     checklist.update(directory, change)
     assert client.get(path).json()["items"]["row"]["0"]["checked"] is None
+
+    pre_journal = client.put(path, json=body | {"message_id": "u-pre-journal"})
+    assert pre_journal.status_code == 404
+    assert pre_journal.json()["error"] == "unknown_message"
+
+    rev = client.get(path).json()["items"]["row"]["0"]["revision"]
+    final_source = checklist.markers(text)[0].source
+    stale = client.put(path, json=body | {"source": "ffffffff", "expected_revision": rev})
+    assert stale.status_code == 409
+    body409 = stale.json()
+    assert body409["reason"] == "source"
+    assert body409["source"] == final_source
+    assert body409["revision"] == rev
+    # Client recovers a partial-stream stamp using 409's source + same revision.
+    healed = client.put(
+        path, json=body | {"source": body409["source"], "expected_revision": body409["revision"]}
+    )
+    assert healed.status_code == 200
+    assert healed.json()["items"]["row"]["0"]["checked"] is True
