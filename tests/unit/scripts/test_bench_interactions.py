@@ -171,6 +171,7 @@ def test_probe_ignores_argv_and_embedded_environment_observers(monkeypatch, plat
 
         monkeypatch.setattr(procstate, "_sysctl_read", block)
     else:
+
         def proc_file(path):
             return SimpleNamespace(read_bytes=lambda: environments[int(path.split("/")[2])])
 
