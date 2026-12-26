@@ -80,7 +80,7 @@ describe("the roster row for a child off its pin", () => {
 		// The metadata line still carries `role · effort`, and the badge line
 		// rides beside it rather than being folded away.
 		expect(screen.getByText(BADGE)).toBeTruthy();
-		expect(screen.getByText(/Designer · hi/)).toBeTruthy();
+		expect(screen.getByText((_, el) => el?.tagName === "SPAN" && el.textContent === "Designer · hi")).toBeTruthy();
 	});
 
 	it("leaves a child on its pin — and an older payload without the field — exactly as it was", () => {

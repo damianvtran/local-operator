@@ -68,7 +68,7 @@ export function AgentRow({
 }) {
 	// Subscribe to locale moves so role labels repaint on a live language flip.
 	useLocaleSnapshot();
-	const metadata = `${roleLabel(messageRuntime.t, agent.agent)}${agent.effort ? ` · ${agent.effort}` : ""}`;
+	const label = roleLabel(messageRuntime.t, agent.agent);
 	return (
 		<button
 			type="button"
@@ -107,8 +107,8 @@ export function AgentRow({
 					<span className="break-words text-meta text-warning">{agent.model_label}</span>
 				) : null}
 				{showMetadata ? (
-					<span dir={contentDir(metadata)} className="truncate text-meta text-ink-dim">
-						{metadata}
+					<span dir={contentDir(label)} className="truncate text-meta text-ink-dim">
+						<bdi>{label}</bdi>{agent.effort ? ` · ${agent.effort}` : ""}
 					</span>
 				) : null}
 			</span>

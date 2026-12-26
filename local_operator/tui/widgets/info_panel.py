@@ -53,11 +53,11 @@ from local_operator.info.copy import (
     info_duration,
     info_leaving,
     info_plural,
+    info_record_text,
     info_state,
 )
 from local_operator.info.copy import info_text as _i
 from local_operator.info.copy import (
-    info_record_text,
     info_update,
     info_wrap_end,
     join_info,

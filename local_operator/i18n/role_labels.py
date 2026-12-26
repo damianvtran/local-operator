@@ -21,13 +21,6 @@ from functools import lru_cache
 
 from rich.cells import cell_len
 
-from local_operator.display_labels import (
-    AGENT_LISTING_CAP,
-    bounded_form,
-    default_label,
-    display_form,
-)
-
 from .display import isolated_status_text
 from .keys import tui_roles
 from .messages import Msg, RenderedMessage
@@ -129,6 +122,9 @@ def _seed_label(role_id: str) -> str:
     Caches only the English frontmatter ``label`` — never localized output — so
     repeated listing paints do not re-glob and re-parse seed files every frame.
     """
+    # Lazy import: eager display_labels pulls the org_chart closure onto tui.app.
+    from local_operator.display_labels import default_label
+
     if role_id not in BUILTIN_ROLE_IDS:
         return ""
     try:
@@ -152,6 +148,8 @@ def is_unretitled_role_label(role_id: str, label: str) -> bool:
         return False
     if not label:
         return True
+    from local_operator.display_labels import default_label
+
     folded = label.casefold()
     return folded in {
         _seed_label(role_id).casefold(),
@@ -168,18 +166,33 @@ def localized_role_form(name: str, label: str) -> str:
     :func:`local_operator.display_labels.display_form` untouched.
     """
     if is_unretitled_role_label(name, label):
-        localized = role_display_label(name)
+        # Paint-ready form isolates an RTL label (RLI…PDI) without touching
+        # ``(name)``, which stays outside the isolate for LTR readers and bidi.
+        localized = role_paint_text(name)
         if localized and localized != name:
             return f"{localized} ({name})"
         return name
+    from local_operator.display_labels import display_form
+
     return display_form(name, label)
 
 
-def localized_role_listing_form(
-    name: str, label: str, *, cap: int = AGENT_LISTING_CAP
-) -> str:
+def localized_role_listing_form(name: str, label: str, *, cap: int | None = None) -> str:
     """``bounded_form`` over :func:`localized_role_form` keeping ``(name)`` on the line."""
-    return bounded_form(localized_role_form(name, label), name, cap=cap)
+    from local_operator.display_labels import AGENT_LISTING_CAP, bounded_form
+
+    if cap is None:
+        cap = AGENT_LISTING_CAP
+    bounded = bounded_form(localized_role_form(name, label), name, cap=cap)
+    # ``bounded_form`` slices ``form[:room]`` by code point and can cut an RTL
+    # label between RLI and PDI. Close only a cut isolate (net open depth) before
+    # the ellipsis so the pair stays balanced and ``(name)`` stays outside it.
+    net = sum(bounded.count(c) for c in ("\u2066", "\u2067", "\u2068")) - bounded.count("\u2069")
+    if net > 0 and "…" in bounded:
+        head, sep, tail = bounded.partition("…")
+        closing = "\u2069" * net
+        return f"{head}{closing}{sep}{tail}"
+    return bounded
 
 
 class LocalizedRoleText(str):
@@ -199,6 +212,11 @@ class LocalizedRoleText(str):
         obj.role_name = name
         obj.role_label = label
         return obj
+
+    def __getnewargs__(self) -> tuple[str, str, str]:
+        # str subclasses need __getnewargs__ to reconstruct via __new__ on
+        # copy.deepcopy / pickle instead of failing on __new__'s extra args.
+        return (str(self), self.role_name, self.role_label)
 
 
 def relocalized_agent_display(value: str) -> str:

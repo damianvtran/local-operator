@@ -8,7 +8,9 @@ patched loader overrides in-memory without touching files on disk).
 
 from __future__ import annotations
 
+import copy
 import json
+import pickle
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Iterator
@@ -16,13 +18,12 @@ from typing import Any, Iterator
 import pytest
 from rich.cells import cell_len
 
-from local_operator.info.collect import LiveState
-from local_operator.info.model import SubagentLine
 from local_operator.i18n import catalogues, text
 from local_operator.i18n.catalogues import context_entry_problem
 from local_operator.i18n.keys import tui_roles
 from local_operator.i18n.role_labels import (
     BUILTIN_ROLE_IDS,
+    LocalizedRoleText,
     capped_role_text,
     is_unretitled_role_label,
     localized_role_form,
@@ -32,6 +33,8 @@ from local_operator.i18n.role_labels import (
     role_paint_text,
     role_rendered,
 )
+from local_operator.info.collect import LiveState
+from local_operator.info.model import SubagentLine
 from local_operator.tui.app import OperatorApp
 from local_operator.tui.i18n_status import strip_display_controls
 from local_operator.tui.widgets.info_panel import build_info_report
@@ -43,6 +46,7 @@ from local_operator.tui.widgets.subagent_panel import (
     row_facts,
 )
 from local_operator.tui.widgets.subagent_view import SubagentView
+from local_operator.tui.widgets.tool_card import truncate_cells
 from tests.unit.i18n import synthetic_locale
 
 RLI, LRI, PDI = "\u2067", "\u2066", "\u2069"
@@ -273,8 +277,12 @@ def test_unretitled_label_detection_and_listing_forms() -> None:
     # Unretitled built-ins pair localized label with the addressable raw key (N1).
     assert localized_role_form("ux-reviewer", "UX Reviewer") == "UX Reviewer (ux-reviewer)"
     assert localized_role_listing_form("ux-reviewer", "UX Reviewer") == "UX Reviewer (ux-reviewer)"
-    assert OperatorApp._agent_display_form("ux-reviewer", "UX Reviewer") == "UX Reviewer (ux-reviewer)"
-    assert OperatorApp._agent_listing_form("ux-reviewer", "UX Reviewer") == "UX Reviewer (ux-reviewer)"
+    assert (
+        OperatorApp._agent_display_form("ux-reviewer", "UX Reviewer") == "UX Reviewer (ux-reviewer)"
+    )
+    assert (
+        OperatorApp._agent_listing_form("ux-reviewer", "UX Reviewer") == "UX Reviewer (ux-reviewer)"
+    )
     # Custom retitle and non-builtin labels keep the shared display_form verbatim.
     assert OperatorApp._agent_display_form("coder", "Staff Eng") == "Staff Eng (coder)"
     # ``Changelog Writer`` IS changelog-writer's derived default -> label alone.
@@ -332,11 +340,14 @@ def test_listing_form_under_synthetic_french_keeps_raw_key(monkeypatch: pytest.M
     )
 
 
-def test_agent_role_display_and_band_caps_and_custom_retitles(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_agent_role_display_and_band_caps_and_custom_retitles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     app = _app_double({"coder": "Cap", "architect": "A" * 60})
     text.set_active_locale("en")
     assert OperatorApp._agent_role_display(app, "coder") == "Coder"
     assert OperatorApp._agent_role_display(app, "") == ""
+    assert OperatorApp._agent_role_display(app, "task") == "task"
     assert OperatorApp._agent_role_display(app, "team:foo") == "team:foo"
     assert OperatorApp._agent_role_display(app, "custom-role") == "custom-role"
 
@@ -349,6 +360,7 @@ def test_agent_role_display_and_band_caps_and_custom_retitles(monkeypatch: pytes
     text._sources.cache_clear()
     text.set_active_locale("fr")
     assert OperatorApp._agent_role_display(app, "coder") == FR_FIXTURE["tui.roles.coder"]
+    assert OperatorApp._agent_role_display(app, "task") == "task"
     # Custom retitle never replaced by role label even in non-English locale.
     assert OperatorApp._agent_band_text(app, "coder") == "Cap (coder)"
 
@@ -359,6 +371,7 @@ def test_agent_role_display_and_band_caps_and_custom_retitles(monkeypatch: pytes
     text.set_active_locale("ar")
     assert cell_len("م" * 30) > ROLE_CEILING
     assert OperatorApp._agent_role_display(app, "architect") == "architect"
+    assert OperatorApp._agent_role_display(app, "task") == "task"
     # Over-cap custom dock form also keeps its previous capped_display_form fallback.
     app_long = _app_double({"my-specialist": "S" * 30})
     assert OperatorApp._agent_role_display(app_long, "my-specialist") == "my-specialist"
@@ -376,7 +389,9 @@ def _job(agent_role: str, label: str = "task-label", progress: str = "working") 
     )
 
 
-def test_subagent_panel_row_facts_and_compose_row_localization(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_subagent_panel_row_facts_and_compose_row_localization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     synthetic_locale.install(monkeypatch, "fr", "tui.roles", FR_FIXTURE)
     text._sources.cache_clear()
     text.set_active_locale("fr")
@@ -387,7 +402,9 @@ def test_subagent_panel_row_facts_and_compose_row_localization(monkeypatch: pyte
     )
     assert row_facts(_job("task"), fallback_id="j1", current=False).agent_role == ""
     assert row_facts(_job("team:pod"), fallback_id="j1", current=False).agent_role == "team:pod"
-    assert row_facts(_job("custom-spec"), fallback_id="j1", current=False).agent_role == "custom-spec"
+    assert (
+        row_facts(_job("custom-spec"), fallback_id="j1", current=False).agent_role == "custom-spec"
+    )
 
     # App-supplied role_display callback still wins when provided.
     resolved_cb = row_facts(
@@ -496,7 +513,9 @@ def test_info_panel_role_localization_and_bidi_isolation(monkeypatch: pytest.Mon
     custom = SubagentLine(
         job_id="j2", label="job-two", status="running", agent_role="dashboard-specialist"
     )
-    same_label = SubagentLine(job_id="j3", label="reviewer", status="running", agent_role="reviewer")
+    same_label = SubagentLine(
+        job_id="j3", label="reviewer", status="running", agent_role="reviewer"
+    )
     out_fr = _info_text_for_tree((node, custom, same_label))
     fr_lines = out_fr.splitlines()
     line_audit = next(line for line in fr_lines if "audit-mr-301" in line)
@@ -504,11 +523,16 @@ def test_info_panel_role_localization_and_bidi_isolation(monkeypatch: pytest.Mon
     line_same = next(
         line
         for line in fr_lines
-        if "reviewer" in line and "audit-mr-301" not in line and FR_FIXTURE["tui.roles.reviewer"] not in line
+        if "reviewer" in line
+        and "audit-mr-301" not in line
+        and FR_FIXTURE["tui.roles.reviewer"] not in line
     )
     assert FR_FIXTURE["tui.roles.reviewer"] in line_audit  # role localized
     assert "audit-mr-301" in line_audit  # task label literal
-    assert "dashboard-specialist" in line_custom and FR_FIXTURE["tui.roles.reviewer"] not in line_custom
+    assert (
+        "dashboard-specialist" in line_custom
+        and FR_FIXTURE["tui.roles.reviewer"] not in line_custom
+    )
     assert line_same.count("reviewer") == 1  # agent_role == label stays label literal, once
 
     text.set_active_locale("en")
@@ -541,3 +565,56 @@ def test_info_panel_role_localization_and_bidi_isolation(monkeypatch: pytest.Mon
     fb_role_part = fb_line.split(" · ", 1)[0]
     assert "Coder" in fb_role_part
     assert RLI not in fb_role_part and PDI not in fb_role_part
+
+
+def test_localized_role_text_deepcopy_and_pickle_round_trip() -> None:
+    original = LocalizedRoleText("Coder (coder)", "coder", "Coder")
+    for clone in (copy.deepcopy(original), pickle.loads(pickle.dumps(original))):
+        assert type(clone) is LocalizedRoleText
+        assert clone == original
+        assert (clone.role_name, clone.role_label) == ("coder", "Coder")
+        assert relocalized_agent_display(clone) == "Coder (coder)"
+
+
+def test_listing_forms_isolate_balance_and_no_controls_for_ltr(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Real shipped ar/ur catalogues: every built-in label is isolated while the
+    # addressable `(name)` stays outside RLI…PDI, and every truncation width
+    # (settings pane truncate_cells / listing bounded_form) keeps pairs closed.
+    for loc in ("ar", "ur"):
+        text.set_active_locale(loc)
+        for role_id in BUILTIN_ROLE_IDS:
+            raw = role_display_label(role_id)
+            form = OperatorApp._agent_listing_form(role_id, "")
+            assert form == f"{RLI}{raw}{PDI} ({role_id})"
+            _assert_balanced_isolates(form)
+            relocalized = relocalized_agent_display(OperatorApp._agent_display_form(role_id, ""))
+            assert relocalized == form
+            _assert_balanced_isolates(relocalized)
+            for width in (1, 2, 3, 5, 8, 12, 24, 48):
+                _assert_balanced_isolates(truncate_cells(relocalized, width))
+            _assert_balanced_isolates(localized_role_listing_form(role_id, "", cap=20))
+
+    # Over-cap RTL label cuts inside bounded_form's room: the cut isolate is
+    # closed before the ellipsis rather than leaking onto `(name)`.
+    synthetic_locale.install(monkeypatch, "ar", "tui.roles", {"tui.roles.copy_reviewer": "م" * 90})
+    text._sources.cache_clear()
+    text.set_active_locale("ar")
+    bounded = OperatorApp._agent_listing_form("copy-reviewer", "Copy Reviewer")
+    _assert_balanced_isolates(bounded)
+    assert bounded.endswith("… (copy-reviewer)")
+
+    # LTR locales carry zero bidi isolate controls on every built-in listing form.
+    for loc in ("en", "fr", "zh-CN"):
+        text.set_active_locale(loc)
+        for role_id in BUILTIN_ROLE_IDS:
+            for value in (
+                OperatorApp._agent_listing_form(role_id, ""),
+                relocalized_agent_display(OperatorApp._agent_display_form(role_id, "")),
+            ):
+                assert not any(c in value for c in ("\u2066", "\u2067", "\u2068", PDI)), (
+                    loc,
+                    role_id,
+                    repr(value),
+                )

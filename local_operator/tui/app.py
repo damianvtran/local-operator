@@ -23366,7 +23366,10 @@ class OperatorApp(App[None]):
         composes here -- the shared ``display_form`` itself also serves
         model-facing callers and stays locale-neutral.
         """
-        from local_operator.i18n.role_labels import LocalizedRoleText, localized_role_form
+        from local_operator.i18n.role_labels import (
+            LocalizedRoleText,
+            localized_role_form,
+        )
 
         return LocalizedRoleText(localized_role_form(name, label), name, label)
 
@@ -23450,6 +23453,12 @@ class OperatorApp(App[None]):
         shared ``capped_display_form`` behaviour.
         """
         if not role:
+            return role
+        if role == "task":
+            # The default delegation role is suppressed by SubagentView's title
+            # and SubagentPanel's rows only when it stays the literal "task";
+            # resolving it to "Task"/"Tâche" would print a noise word on every
+            # ordinary task(...). Keep tui.roles.task for other surfaces.
             return role
         from local_operator.display_labels import capped_display_form
         from local_operator.i18n.role_labels import BUILTIN_ROLE_IDS, capped_role_text
@@ -51084,6 +51093,11 @@ class OperatorApp(App[None]):
         # ``_sync_agent_band`` calls; re-derive it so a built-in agent role
         # label follows the move without waiting for a profile re-attach.
         self._sync_agent_band()
+        # The subagent page's title also holds a role label resolved at ``show``
+        # time (``_agent_role_display``). Re-run the ledger refresh the 1 Hz poll
+        # already uses so an open page repaints now, without waiting a poll tick.
+        if getattr(self, "_subagent_view", None) is not None:
+            self._refresh_subagent_view()
         # /info owns painted Statics, not render-time lookups. Repaint the
         # existing presentation through this shared command/config-watch hook:
         # re-opening it would lose its snapshot/scroll and re-run costly probes.
