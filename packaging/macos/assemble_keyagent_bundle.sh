@@ -129,10 +129,12 @@ if [ -z "$BINARY" ]; then
   BINARY="$STAGE/lop-keyagent"
   if [ "$ASAN" = "1" ]; then
     clang -fsanitize=address -g -O1 -arch arm64 -arch x86_64 -mmacosx-version-min=11 \
-      -o "$BINARY" "$SOURCE" -framework Security -framework CoreFoundation
+      -o "$BINARY" "$SOURCE" -framework Security -framework CoreFoundation \
+      -framework Foundation -framework LocalAuthentication
   else
     clang -O2 -arch arm64 -arch x86_64 -mmacosx-version-min=11 \
-      -o "$BINARY" "$SOURCE" -framework Security -framework CoreFoundation
+      -o "$BINARY" "$SOURCE" -framework Security -framework CoreFoundation \
+      -framework Foundation -framework LocalAuthentication
   fi
 fi
 [ -f "$BINARY" ] || { echo "no binary at $BINARY" >&2; exit 2; }
@@ -171,6 +173,17 @@ chmod 0755 "$APP/Contents/MacOS/lop-keyagent"
 # by the kernel rather than refused, so it is copied here and never optional.
 cp "$PROFILE" "$APP/Contents/embedded.provisionprofile"
 chmod 0644 "$APP/Contents/embedded.provisionprofile"
+# Brand icon sealed into Resources so macOS SecurityAgent shows the Local Operator
+# squircle on Touch ID sheets (`CFBundleIconFile` = `icon`). LSUIElement stays true,
+# so bundling an icon adds NO Dock icon and opens NO window.
+ICON_SRC="$HERE/../../local_operator/tui/notifier_app/icon.icns"
+if [ ! -f "$ICON_SRC" ]; then
+  echo "assemble_keyagent_bundle.sh: brand icon not found at $ICON_SRC" >&2
+  exit 2
+fi
+mkdir -p "$APP/Contents/Resources"
+cp "$ICON_SRC" "$APP/Contents/Resources/icon.icns"
+chmod 0644 "$APP/Contents/Resources/icon.icns"
 
 # --- 3. the profile must authorize exactly what we claim --------------------
 # Read with python3 + plistlib rather than `plutil -extract Entitlements.

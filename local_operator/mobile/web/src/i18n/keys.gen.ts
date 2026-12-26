@@ -2086,6 +2086,8 @@ export type MessageParams = {
   "wire.settings.network_sync_tick_s.label": undefined;
   "wire.settings.openrouter.description": undefined;
   "wire.settings.openrouter.title": undefined;
+  "wire.settings.operator_presence_window_s.help": undefined;
+  "wire.settings.operator_presence_window_s.label": undefined;
   "wire.settings.proactive.description": undefined;
   "wire.settings.proactive.title": undefined;
   "wire.settings.proactive_patience_backoff.help": undefined;

@@ -96,7 +96,7 @@ from typing import Any
 
 from local_operator.operator.macos import keyagent
 from local_operator.operator.macos.keyagent import USAGE_REFUSED
-from local_operator.operator.verify import key_id_for
+from local_operator.operator.verify import WINDOW_APPLICATION_TAG, key_id_for
 
 #: Backend names, in the order the presence ladder prefers them.
 #:
@@ -117,6 +117,10 @@ FILE_ONLY = "file-only"
 #: key than the anchor names.
 APPLICATION_TAG = "com.local-operator.operator.v1"
 KEY_LABEL = "local-operator operator key"
+# WINDOW_APPLICATION_TAG is re-exported above from verify.py (ONE canonical value,
+# no cycle: verify.py never imports keychain). It names ONLY the non-presence
+# approval-window key; `load()` and `create()` stay on APPLICATION_TAG so phone
+# pairing, device certs, refresh/release and main-key signatures never move.
 
 
 @dataclass(frozen=True)
@@ -847,32 +851,125 @@ class SecureEnclaveBackend:
                 presence=True,
             ),
             tag=APPLICATION_TAG,
+            reason=_main_touch_id_reason(),
+        )
+
+    def _window_client(self, bundle: Path | None = None) -> "keyagent.KeyagentClient":
+        """A key agent client pinned to the dedicated WINDOW tag.
+
+        Separate from ``_client()`` so the main operator key's tag and the window
+        key's tag can never be confused by patching one seam.
+        """
+        return keyagent.KeyagentClient(tag=WINDOW_APPLICATION_TAG, bundle=bundle)
+
+    def ensure_window_key(self, *, bundle: Path | None = None) -> KeyHandle:
+        """Ensure the NON-presence window key exists and return its handle.
+
+        Prompt-free: `KeyagentClient.ensure_window` invokes `window-ensure`, whose
+        C ACL carries only `kSecAccessControlPrivateKeyUsage`. The returned
+        `KeyHandle` carries ``presence=False`` honestly — this key does NOT gate
+        each signature on a finger; only a valid `WindowGrant` makes its
+        signatures count, and that grant cost a main-key Touch ID gesture.
+        """
+        try:
+            created = self._window_client(bundle).ensure_window()
+        except keyagent.KeyagentError as exc:
+            raise KeyBackendError(keyagent_refusal_message(exc), status=exc.status) from exc
+        return KeyHandle(
+            backend=SECURE_ENCLAVE,
+            key_id=key_id_for(created.point),
+            spki=created.point,
+            presence=False,
+            reused=created.reused,
+            rung=created.rung,
+        )
+
+    def window_signer(
+        self,
+        spki: bytes,
+        *,
+        bundle: Path | None = None,
+        timeout: float | None = None,
+    ) -> Signer:
+        """A signer for the NON-presence window key at ``spki`` under its tag.
+
+        Callers (`sign.py`) MUST pass a short timeout (~5 s) on every sign so a
+        window key that somehow lacked its expected ACL could never park on an
+        unobserved Touch ID sheet. `load()` above is deliberately untouched and
+        still returns the MAIN presence-gated signer.
+        """
+        return _KeyagentSigner(
+            KeyHandle(
+                backend=SECURE_ENCLAVE,
+                key_id=key_id_for(spki),
+                spki=spki,
+                presence=False,
+            ),
+            tag=WINDOW_APPLICATION_TAG,
+            timeout=timeout,
+            bundle=bundle,
+            reason=None,
         )
 
 
-class _KeyagentSigner(Signer):
-    """Signs through the key agent. EVERY call raises the presence prompt.
+def _main_touch_id_reason() -> str | None:
+    """Localized `LAContext.localizedReason` for the main key (best-effort).
 
-    The prompt is the tier: it is raised by the OS inside the entitled process, so no
+    Rendered lazily on each main-key signer load so a locale switch takes effect
+    and a catalogue/i18n hiccup degrades to `None` (default helper reason) rather
+    than ever breaking signing.
+    """
+    try:
+        from local_operator.i18n.keys import operator_pairing as copy
+        from local_operator.i18n.messages import render_resolved
+
+        text = render_resolved(copy.prompt_window_touch_id_reason())
+        return text if isinstance(text, str) and text else None
+    except Exception:
+        return None
+
+
+class _KeyagentSigner(Signer):
+    """Signs through the key agent under ``self._tag``.
+
+    For ``APPLICATION_TAG`` (``UserPresence`` ACL) EVERY call raises the presence
+    prompt. The prompt is the tier: it is raised by the OS inside the entitled process, so no
     caller of this — in-process, in a subprocess, or a model's tool child — can obtain a
-    signature without a human gesture. The sheet cannot carry this project's copy
-    (``SecKeyCreateSignature`` takes no parameters dictionary and ``kSecUseOperationPrompt``
-    was deprecated in macOS 11), so what names the session and the effect is the caller's
-    own line on stderr (``sign.py``); what this adds is the bound — past its ``timeout``
-    the helper is killed and nothing is signed.
+    signature without a human gesture. The sheet's reason line now carries a concise
+    localized purpose via `LAContext.localizedReason` (passed as `--reason` and applied
+    with `kSecUseAuthenticationContext` on `SecItemCopyMatching` on macOS 11+;
+    `kSecUseOperationPrompt` remains unused because it was deprecated in macOS 11).
+    The exact session and effect still come from the caller's `effect_copy` line
+    on stderr/UI (`sign.py`), and what this class adds is the bound — past its
+    ``timeout`` the helper is killed and nothing is signed.
+
+    For ``WINDOW_APPLICATION_TAG`` (no ``UserPresence`` ACL) calls are prompt-free
+    (``reason=None``) and the caller supplies a short timeout (`sign.py` caps at 5 s).
     """
 
-    def __init__(self, handle: KeyHandle, *, tag: str, timeout: float | None = None) -> None:
+    def __init__(
+        self,
+        handle: KeyHandle,
+        *,
+        tag: str,
+        timeout: float | None = None,
+        bundle: Path | None = None,
+        reason: str | None = None,
+    ) -> None:
         super().__init__(handle)
         self._tag = tag
         self._timeout = timeout if timeout is not None else keyagent.SIGN_TIMEOUT_SECONDS
+        self._bundle = bundle
+        self._reason = reason
 
     def sign(self, message: bytes, *, timeout: float | None = None) -> bytes:
-        """Sign exactly these bytes through the entitled process. THIS PROMPTS."""
+        """Sign exactly these bytes through the entitled process."""
+        bound = timeout if timeout is not None else self._timeout
+        client = keyagent.KeyagentClient(tag=self._tag, bundle=self._bundle)
         try:
-            return keyagent.KeyagentClient(tag=self._tag).sign(
-                message, timeout=timeout if timeout is not None else self._timeout
-            )
+            if self._reason is None or self._tag == WINDOW_APPLICATION_TAG:
+                return client.sign(message, timeout=bound)
+            return client.sign(message, timeout=bound, reason=self._reason)
         except keyagent.KeyagentError as exc:
             raise KeyBackendError(
                 keyagent_refusal_message(exc), status=exc.status, phase="sign"

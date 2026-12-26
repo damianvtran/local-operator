@@ -11,7 +11,7 @@
         }
       ],
       "references": {
-        "settings_io.py": 908,
+        "settings_io.py": 910,
         "tui/app.py": 1
       }
     },

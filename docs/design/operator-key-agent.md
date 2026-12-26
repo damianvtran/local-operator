@@ -127,11 +127,29 @@ The verbs, and what each answers:
 | `create` | no (creation does not raise user presence) | `{"ok":true,"protocol":1,"spki":"<b64url>","reused":false,"rung":"…"}` |
 | `public` | no | `{"ok":true,"protocol":1,"spki":"…"}` |
 | `exists` | no | `{"ok":true,"protocol":1,"present":true}` |
-| `sign` | **yes, every call** | `{"ok":true,"protocol":1,"signature":"<b64url DER>"}` |
+| `sign` | **yes, on `UserPresence` keys** (no on the `WINDOW_TAG` non-presence key) | `{"ok":true,"protocol":1,"signature":"<b64url DER>"}` |
+| `window-ensure` | no | `{"ok":true,"protocol":1,"spki":"<b64url>","reused":…,"rung":"…"}` |
 | `doctor` | no (it creates ONE item under `<tag>.<pid>` and deletes it again) | `{"ok":true,…,"rung":"…","keychain":"ok","keychain_status":0,"profile":"ok","generation":"ok","generation_status":0}` |
 | `selftest` | no | `{"ok":true,…,"checks":[{"name":…,"expected":…,"actual":…}]}` |
 | `purge` | no | `{"ok":true,"protocol":1,"deleted":<OSStatus>}` |
 
+* **`window-ensure` is the only non-presence key path and is tag-locked in C.** It
+  accepts ONLY `--tag com.local-operator.operator.window.v1` (`WINDOW_TAG`); any
+  other tag — including the main `com.local-operator.operator.v1` tag — is refused
+  with exit `5` (`site: "usage"`) BEFORE any keychain call. Symmetrically, `create`
+  refuses `WINDOW_TAG` with exit `5` before `CFDataCreate`, so no caller can invert
+  the tag↔ACL pairing in either direction. Window keys are created with
+  `SecAccessControlCreateWithFlags(NULL, kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+  WINDOW_ACCESS_FLAGS, …)` where `WINDOW_ACCESS_FLAGS` is `kSecAccessControlPrivateKeyUsage`
+  ONLY (symbolic, NO `UserPresence`). The window key never signs a bare action
+  accepted by the runtime on its own: its signatures count only alongside a valid
+  `WindowGrant` signed by the main `UserPresence` key (see
+  `docs/design/approval-authority.md` §2.4). `sign.py` caps window-key `sign` calls
+  at 5 s and falls back to cold mint on failure. Status output reports
+  `presence per signature : False (approvals use a 15-minute Touch ID window once
+  approved; pairing still asks every time)` while `operator.presence_window_s > 0`
+  on an SE `presence` anchor, and the exact legacy lines when the window is `0` or
+  not applicable.
 * **`create` is idempotent** (`reused`), which is what makes a second
   `lop operator init` a report rather than a second key — and a second key would
   invalidate every device certificate signed under the first anchor. The **tag is

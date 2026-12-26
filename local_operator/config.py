@@ -869,6 +869,12 @@ DEFAULT_CONFIG = Config(
             # none — and it is why the resolution rule lives in
             # ``approval_policy.resolve_effective`` rather than in each reader.
             "tool_approval_mode": DEFAULT_TOOL_APPROVAL_MODE,
+            # Touch ID presence window for operator approvals on Secure Enclave
+            # presence anchors (`operator.presence_window_s`, seconds). Default
+            # 900 = 15 minutes, matching `operator/verify.py`'s `PRESENCE_WINDOW_S`
+            # hard ceiling (literal here so config.py never imports the operator
+            # package at module load). 0 requires Touch ID per approval.
+            "operator": {"presence_window_s": 900},
             # Direct OpenAI GPT-5 calls use the public Responses API by default.
             # Set `providers.openai.api` to `chat_completions` for an explicit
             # compatibility opt-out; other OpenAI-shaped providers never read it.

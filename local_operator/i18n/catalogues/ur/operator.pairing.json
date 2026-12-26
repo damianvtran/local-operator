@@ -12,5 +12,10 @@
   "operator.pairing.refusal.withdraw_forbidden": "یہ دستخط اُس فون کا نہیں جس نے جڑنے کی درخواست کی تھی۔ کچھ واپس نہیں لیا گیا۔",
   "operator.pairing.refusal.in_progress": "آپ کا کمپیوٹر پہلے ہی اس جوڑنے کی تصدیق کر رہا ہے، اس لیے اب اسے فون سے منسوخ نہیں کیا جا سکتا۔ اس کے بجائے کمپیوٹر پر اسے مسترد کریں۔",
   "operator.pairing.refusal.bad_device_id": "یہ ایسی ڈیوائس شناخت نہیں جو یہ کمپیوٹر جاری کرتا ہو۔",
-  "operator.pairing.revoke.unfinished": "یہ فون اب یہاں منظوری نہیں دے سکتا اور نہ ہی اطلاعات پا سکتا ہے، لیکن آپریٹر کی ڈیوائس فہرست سے اسے ہٹانے کا عمل مکمل نہیں ہوا۔ ہٹانا مکمل کرنے کے لیے وہی کمانڈ دوبارہ چلائیں۔"
+  "operator.pairing.revoke.unfinished": "یہ فون اب یہاں منظوری نہیں دے سکتا اور نہ ہی اطلاعات پا سکتا ہے، لیکن آپریٹر کی ڈیوائس فہرست سے اسے ہٹانے کا عمل مکمل نہیں ہوا۔ ہٹانا مکمل کرنے کے لیے وہی کمانڈ دوبارہ چلائیں۔",
+  "operator.pairing.prompt.window_touch_id_reason": "اس Mac پر Local Operator میں کارروائیاں منظور کریں",
+  "operator.pairing.prompt.uac_prelude_title": "Local Operator — ایڈمن منظوری",
+  "operator.pairing.prompt.uac_prelude_body": "Local Operator اپنی سیکیورٹی ترتیبات اپ ڈیٹ کرنے کے لیے Windows کی ایڈمن رضامندی استعمال کرنے جا رہا ہے۔ اگلی کھلنے والی Windows پرامپٹ میں Program: Windows PowerShell (پروگرام: Windows PowerShell) اور Verified publisher: Microsoft Windows (تصدیق شدہ پبلشر: Microsoft Windows) جانچ کریں — یہی Windows کی اپنی رضامندی پرامپٹ ہے جسے Local Operator استعمال کرتا ہے۔",
+  "operator.pairing.prompt.polkit_policy_description": "اس کمپیوٹر پر Local Operator کی سیکیورٹی ترتیبات کا انتظام کریں",
+  "operator.pairing.prompt.polkit_policy_message": "Local Operator کو ایڈمن کی اجازت درکار ہے تاکہ وہ اپنے root کے زیرِ ملکیت آپریٹر anchor کو انسٹال یا اپ ڈیٹ کر سکے۔ یہ ثابت کرتا ہے کہ اس کمپیوٹر پر کوئی شخص موجود ہے۔"
 }

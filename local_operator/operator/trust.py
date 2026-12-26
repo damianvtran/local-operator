@@ -1563,8 +1563,10 @@ def admission_sentence(anchor: OperatorAnchor | None) -> str:
         return "no operator anchor installed — nothing to confirm or refuse yet"
     if anchor.presence:
         # THE EXEMPTION, NAMED WHERE THE OPERATOR READS THE RULE. The presence
-        # backends cost a human gesture per signature, so an unlisted phone IS
-        # admitted on such a host; a sentence claiming otherwise would be the same
+        # backends gate pairing's device-certificate signature on a human gesture
+        # (the main UserPresence key, never a warm-window approval key), so an
+        # unlisted phone IS admitted on such a host; a sentence claiming otherwise
+        # would be the same
         # over-claim the enforcement copy exists to remove, in the other direction.
         #
         # THE GESTURE IS NAMED PER HOST, ONE NAME AND NEVER BOTH (design round 1,
@@ -1625,9 +1627,10 @@ def device_is_admitted(anchor: OperatorAnchor, device_id: str, spki: bytes) -> b
       so only a hand-forged statement can fail the check.
     * **the anchor lists it**, unless this host does not need a list. TWO exemptions,
       both facts written by a root-owned step rather than by anything the gated uid
-      can reach: ``presence`` (a backend that costs a human gesture per signature —
-      the signature IS the confirmation, so asking for a second touch buys no
-      security) and a MISSING marker (the migration guard, below).
+      can reach: ``presence`` (a backend whose main-key device-cert signature
+      costs a human gesture — the pairing signature IS the confirmation, and it
+      never uses a warm-window key, so asking for a second touch buys no security)
+      and a MISSING marker (the migration guard, below).
 
     THE MIGRATION GUARD IS WHY A PAIRED PHONE SURVIVES THE UPGRADE. Hosts whose
     anchor carries no ``admission`` marker are statements written before the rule,
@@ -1642,7 +1645,9 @@ def device_is_admitted(anchor: OperatorAnchor, device_id: str, spki: bytes) -> b
     applies.
 
     ``presence: true`` with an UNLISTED device is admitted BY DESIGN (see above):
-    the presence backends are the ones whose signature already costs a gesture.
+    the presence backends are the ones whose pairing signature already costs a
+    gesture on the main ``UserPresence`` key (an approval Touch ID window only
+    covers local approval challenges and never device certification).
     """
     if device_is_revoked(anchor, device_id):
         return False
@@ -1656,7 +1661,7 @@ def device_is_admitted(anchor: OperatorAnchor, device_id: str, spki: bytes) -> b
 
 
 def is_presence_backend(backend: str) -> bool:
-    """Whether this backend raises a human gesture per signature.
+    """Whether this backend's main key raises a human gesture on signature.
 
     The only two that do; ``file-only`` is the one the level report calls
     not-a-boundary, and it is spelled as a positive list so a future backend has

@@ -130,7 +130,7 @@ claim:
 
 | platform | private half | presence per signature | guarantee |
 | --- | --- | --- | --- |
-| macOS | Secure Enclave P-256, `SecAccessControlCreateWithFlags(… kSecAccessControlPrivateKeyUsage \| kSecAccessControlUserPresence)` via `ctypes` on Security.framework | every `SecKeyCreateSignature` raises Touch ID / login-password | strong |
+| macOS | Secure Enclave P-256 main key (`com.local-operator.operator.v1`) with `kSecAccessControlPrivateKeyUsage \| kSecAccessControlUserPresence`, plus (when `operator.presence_window_s > 0`, default 900) a dedicated NON-presence SE window key (`com.local-operator.operator.window.v1`, `kSecAccessControlPrivateKeyUsage` only) | main key: every `SecKeyCreateSignature` raises Touch ID. **Approvals** (`approve`/`loosen`/non-site `decide`): one Touch ID opens a fixed window of up to `operator.presence_window_s` seconds (default 900 = 15 min, hard ceiling 900 s, `0` = strict per-signature). Pairing, device certs, credential/refresh/release signatures, ask-answer proofs and site-card proofs always use the main key and ask every time | strong (see fixed-window trade-off below) |
 | Windows | CNG key in the Microsoft Software KSP with `NCRYPT_UI_POLICY` / `NCRYPT_UI_PROTECT_KEY_FLAG` — **not implemented on this build** | none on this build | **`file-only`, which is NOT a boundary** (below) |
 | Linux | no presence store implemented yet — see below | none | **`file-only`, which is NOT a boundary** |
 
@@ -248,22 +248,63 @@ graph and gains one function that takes a **verdict**.
 `_authority_admitted` admits any of:
 
 1. the **spawn capability** — unchanged, no prompt (the common interactive case);
-2. an **operator signature** (presence-gated), obtained through the one signing
-   entry point — `lop operator sign --challenge … --purpose … [--session …]` →
-   `{sig, key_id}`. In-process use is allowed for the TUI and the desktop backend
-   because the presence enforcement is in the OS call, so a caller in this process
-   gets the same prompt a subprocess would;
+2. an **operator signature** (presence-gated, or window-key gated inside a fixed
+   Touch ID window), obtained through the one signing entry point — `lop operator
+   sign --challenge … --purpose … [--session …]` → `{sig, key_id}` (plus
+   `window_cert` only when a window key signed it). In-process use is allowed for
+   the TUI and the desktop backend; outside a warm window the main-key path
+   enforces presence in the OS call, so a caller in this process gets the same
+   prompt a subprocess would.
+
+   **Touch ID presence window (`operator.presence_window_s`, macOS SE `presence`
+   anchors only).** When Touch ID is enrolled as this computer's operator presence
+   backend (`anchor.backend == "secure-enclave"` and `anchor.presence is True`) and
+   `operator.presence_window_s > 0` (default `900`, clamped to `[0, 900]`), one
+   main-key Touch ID gesture signs a `WindowGrant`
+   (`WINDOW_DOMAIN = b"lop-operator-window-v1\\x00"` + canonical JSON naming
+   `anchor_key_id`, window `spki`, `issued_at`, `not_after`, `v: 1`, signed over
+   the domain-prefixed payload bytes and bounded by `MAX_WINDOW_CERT_BYTES = 4096`)
+   certifying a dedicated Secure Enclave window key. The window is **fixed, never
+   sliding**: `not_after - issued_at` is minted at `effective_window_s` and use
+   never extends it; only a new Touch ID gesture mints a new grant. The verifier
+   enforces `0 < ttl <= min(window_s, PRESENCE_WINDOW_S)` independently of
+   `config.yml` (config is uid-501-writable and can never stretch a grant past
+   900 s). **Setting `operator.presence_window_s: 0` disables window acceptance
+   immediately on every live runtime**: `server._presence_window_s` re-reads
+   `config.yml` through `read_config_values` (fstat-memoised, no TTL lag) on both
+   `operator_challenge` (`ack.presence_window_s`) and `_operator_signature_check`,
+   so warm grants already on disk stop being honoured on the next check without
+   waiting for their `not_after`.
+
+   Negotiation is backward-compatible: `operator_challenge` acks carry
+   `presence_window_s`, `AttachClient` passes it to `sign_challenge`, and older
+   runtimes whose ack lacks it yield `window_s=0` (legacy main-key signature, no
+   `operator_window_cert` field). Frame validation bounds `operator_window_cert`
+   to `1..4096` string chars (`mobile/types.validate_signature_fields`), and the
+   phone relay passes it verbatim without minting anything.
+
+   Why a dedicated SE window key rather than `LAContext` / keychain reuse:
+   Security.framework's `LAContext` Touch ID reuse is **per-process** and capped by
+   macOS at ~5 minutes, so it cannot span the separate processes (attached pane,
+   desktop backend, CLI one-shots, runtime sessions) that need to share one
+   gesture. A dedicated non-presence SE key + anchor-signed `WindowGrant` carries
+   authority across processes while keeping every per-request ECDSA signature
+   over `(action, session_id, request_id, challenge)` fresh and every challenge
+   single-use (popped before verification, per-connection cap unchanged).
 3. a **device signature** under an operator-signed certificate (the phone —
    stage D);
 4. the **run-scoped supervisor credential** (stage E).
 
 **One signing entry point, and the prompt names the session and the effect.**
-Anything on the machine may invoke it, including a model's tool child — and it
-always prompts. That is the boundary: not the caller's identity but "only a human
-can answer this". Prompts are rate-limited by construction: one signature per
-action, because the memo is **popped** by the frame that uses it, and the number
-of live challenges is bounded per connection and in aggregate
-(`server._MAX_CHALLENGES_PER_CONN`, `server._MAX_LIVE_CHALLENGES`).
+Anything on the machine may invoke it, including a model's tool child. Outside a
+warm window it always prompts; inside a warm window (up to `operator.presence_window_s`
+after a gesture, on SE `presence` anchors only) eligible approvals do not raise a
+new sheet. One ECDSA signature per action still holds (the challenge memo is
+**popped** by the frame that uses it, so a captured signature cannot be replayed),
+and the number of live challenges stays bounded per connection and in aggregate
+(`server._MAX_CHALLENGES_PER_CONN`, `server._MAX_LIVE_CHALLENGES` — window keys do
+not bypass challenge mint bounds). What the window trades is per-action *finger*
+presence for a bounded machine-wide window after one verified gesture.
 
 **WHERE THAT COPY ACTUALLY REACHES A HUMAN — corrected, because this paragraph
 used to claim more than the code did.** The copy is built once
@@ -320,8 +361,8 @@ constrained subject cannot mint, verified against a root-owned anchor.
 | --- | --- | --- | --- |
 | TUI pane that OWNS the session (gate in-process) | yes, unchanged | yes | the human's keystroke; nothing crosses the wire |
 | pane / CLI / desktop that SPAWNED the runtime | yes, unchanged, **no prompt** | yes | the spawn capability |
-| pane ATTACHED to a runtime another process started | **yes — one presence prompt** | yes | `lop operator sign`, forwarded by `AttachClient` |
-| desktop app, **any** session | **yes — one presence prompt** | yes | operator signature via the backend |
+| pane ATTACHED to a runtime another process started | **yes — one Touch ID prompt per 15-minute window by default** (per prompt when `operator.presence_window_s: 0`) | yes | operator signature via `AttachClient` (window key + `window_cert` inside a warm window, else main `UserPresence` key). Spawn-capable consoles still use `operator_cap` (0 prompts) |
+| desktop app, **any** session it did not spawn | **yes — one Touch ID prompt per 15-minute window by default** (per prompt when `operator.presence_window_s: 0`) | yes | operator signature via the backend (window key inside a warm window, else main `UserPresence` key; spawned sessions still use `operator_cap` with 0 prompts) |
 | phone / relay, **any** session (spawn-independent) | **yes** | **yes** | device signature under an operator-signed certificate (`lop pair`; the portal signs with a non-extractable WebCrypto key). The relay mints nothing: `POST /api/sessions/<id>/operator/challenge` forwards one ordinary frame and carries `operator_sig`/`operator_key_id`/`operator_cert` back |
 | `lop exec --control` supervisor | **yes** with `--supervisor-fd N` | **yes** | run-scoped supervisor credential: the run mints its own capability, writes it UP the inherited descriptor, and closes it |
 | `lop exec --background --control` (launcher gone) | from a human surface only | yes | operator/device signature |
@@ -594,10 +635,11 @@ Also deliberately not fixed here, recorded so it is not mistaken for covered:
     the named follow-up;
   - **the prompt itself is an attack surface.** A model can TRIGGER a presence
     prompt; only a human can answer it, but prompts can be spammed and misread.
-    Mitigations that ARE in place: one signature per action (the memo is popped by
-    the frame that uses it), copy that names the session and the effect, and a
-    per-connection challenge cap. Prompt-rate limiting beyond that is not
-    implemented;
+    Mitigations that ARE in place: one fresh ECDSA signature per action over a
+    single-use popped challenge (even inside a warm window — window reuse never
+    replays a signature), copy that names the session and the effect, and a
+    per-connection challenge cap. During a cold-mint prompt spam still applies
+    when no window is warm (or when the window is disabled / on non-approvals).
   - **`root`/`sudo` defeats any userland scheme**, exactly as it did before;
   - **the harness install tree stays user-writable**
     (`~/.local/share/uv/tools/local-operator`). The anchor is root-owned, but the
@@ -608,10 +650,30 @@ Also deliberately not fixed here, recorded so it is not mistaken for covered:
   - **availability is not protected**: an attacker can delete the operator's key,
     delete device certificates, or flood prompts. That is denial rather than
     escalation, and it is stated rather than implied;
-  - **a tool child CAN shell out to `lop operator sign`.** It gets a real prompt
-    naming the session and the effect, and a signature only if a human answers —
-    which is the boundary working as designed, recorded because it looks alarming
-    and is not;
+  - **a tool child CAN shell out to `lop operator sign` — and during a warm
+    Touch ID window it can get approval signatures with NO new finger.** Outside
+    a warm window it gets a real Touch ID prompt and a signature only if a human
+    answers. **During an active Touch ID window (up to 15 minutes after a
+    gesture by default, configurable via `operator.presence_window_s`), local
+    uid-501 processes — including a model's tool child — can obtain window-key
+    approval signatures for `approve`/`loosen`/non-site `decide` without a fresh
+    finger**, either by calling `sign_challenge` or by invoking
+    `lop-keyagent sign --tag com.local-operator.operator.window.v1` directly on
+    a challenge it minted itself over the control socket. This is an explicit,
+    operator-requested policy widening (one Touch ID covers all sessions'
+    approvals on this Mac so five approvals do not mean five sheets). Hard
+    bounds: the window is fixed at mint and never sliding-extended (every reuse
+    requires a new Touch ID), its TTL is verifier-capped at
+    `min(operator.presence_window_s, 900)` s regardless of config edits, setting
+    `operator.presence_window_s: 0` stops all runtimes from accepting warm
+    window grants on their next config read, rotating the anchor or deleting the
+    window key invalidates it, and it NEVER applies to phone pairing
+    (`issue_device_cert`), device-certificate issuance, credential/refresh/
+    release signatures, phone ask-answer proofs, or headless site-card
+    `bridge_decide` proof signing to external extensions (all of which stay on
+    the main `UserPresence` key or the device key). For a strict per-approval
+    Touch ID boundary set `operator.presence_window_s: 0`; for strict 0-prompt
+    operation prefer the spawn capability of a console that started its runtime.
   - **the phone's ordinary login is still a password this machine stores**
     (`mobile/auth.py`). Moving it to a device challenge-response is the natural
     next ticket, and stage D's device certificate is the groundwork for it rather

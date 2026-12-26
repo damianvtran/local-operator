@@ -1305,6 +1305,22 @@ def _keyagent_state(backend: str) -> tuple[bool, str] | None:
     return SecureEnclaveBackend().health()
 
 
+def _reported_window_s(report: dict[str, Any]) -> int:
+    """Window seconds to report on `_status`, or `0` when not an SE window."""
+    raw = report.get("presence_window_s")
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return 0
+    if report.get("backend") != SECURE_ENCLAVE or not (0 < raw <= 900):
+        return 0
+    return raw
+
+
+def _window_adjective(window_s: int) -> str:
+    if window_s >= 60 and window_s % 60 == 0:
+        return f"{window_s // 60}-minute"
+    return f"{window_s}-second"
+
+
 def _status() -> int:
     report = operator_authority_report()
     staged = staging_path(config_dir())
@@ -1323,7 +1339,17 @@ def _status() -> int:
         # it says a key exists and what the one pending step is.
         backend_field = "(none — an operator key is staged; the install step has not run yet)"
     print(f"private-half backend   : {backend_field}")
-    print(f"presence per signature : {report['presence_enforced_by_os']}")
+    window_s = _reported_window_s(report)
+    if window_s > 0 and report["level"] == LEVEL_OPERATOR_PRESENCE:
+        # Honest about WHAT changed: approvals share one Touch ID per window,
+        # while main-key OS facts and phone pairing still ask every time.
+        adj = _window_adjective(window_s)
+        print(  # i18n: ignore operator CLI status field (operator CLI internals)
+            f"presence per signature : False (approvals use a {adj} Touch ID window "
+            "once approved; pairing still asks every time)"
+        )
+    else:
+        print(f"presence per signature : {report['presence_enforced_by_os']}")
     # THE RULE, STATED WHERE AN OPERATOR WILL READ IT. One sentence shared with
     # `lop operator devices` (`trust.admission_sentence`), because two hand-written
     # copies of one rule drifted exactly where nobody could check them: both claimed
@@ -1382,7 +1408,13 @@ def _status() -> int:
     if staged_here:
         print(f"staged anchor          : {staged} (not trusted yet — the install step has not run)")
     if report["level"] == LEVEL_OPERATOR_PRESENCE:
-        print("loosening: authorised by a signature that costs a human gesture")
+        if window_s > 0:
+            print(  # i18n: ignore operator CLI status field (operator CLI internals)
+                f"loosening: authorised by Touch ID once per {_window_adjective(window_s)} "
+                "window (phone pairing always asks)"
+            )
+        else:
+            print("loosening: authorised by a signature that costs a human gesture")
     elif report["level"] == LEVEL_OPERATOR_FILE_ONLY:
         print("loosening: authorised by a key ANY process running as you can read — not a boundary")
     elif report["level"] == LEVEL_ANCHOR_UNPINNED:
@@ -1485,7 +1517,7 @@ def _sign(args: argparse.Namespace) -> int:
     # parameters dictionary and `kSecUseOperationPrompt` was deprecated in macOS 11
     # (see `operator/keychain._KeyagentSigner`). Printing the sentence
     # before the gesture is what makes the human's decision an informed one.
-    from local_operator.operator.sign import effect_copy
+    from local_operator.operator.sign import effect_copy, window_prompt_notice
 
     print(
         effect_copy(
@@ -1495,6 +1527,13 @@ def _sign(args: argparse.Namespace) -> int:
         ),
         file=sys.stderr,
     )
+    notice = window_prompt_notice(
+        purpose=args.purpose,
+        config_root=root,
+        request_id=getattr(args, "request_id", "") or "",
+    )
+    if notice:
+        print(notice, file=sys.stderr)  # i18n: ignore operator CLI prompt notice
     try:
         signature = sign_challenge(
             challenge=args.challenge,

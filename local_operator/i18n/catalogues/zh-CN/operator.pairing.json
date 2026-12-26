@@ -12,5 +12,10 @@
   "operator.pairing.refusal.withdraw_forbidden": "该签名并非来自发起配对的手机。未撤回任何内容。",
   "operator.pairing.refusal.in_progress": "电脑已在确认此配对，因此现在无法从手机取消。请改为在电脑上拒绝。",
   "operator.pairing.refusal.bad_device_id": "这不是这台电脑签发的设备ID。",
-  "operator.pairing.revoke.unfinished": "此手机已无法在这里批准，也收不到通知，但从操作员设备列表中移除的步骤没有完成。请再次运行同一命令以完成移除。"
+  "operator.pairing.revoke.unfinished": "此手机已无法在这里批准，也收不到通知，但从操作员设备列表中移除的步骤没有完成。请再次运行同一命令以完成移除。",
+  "operator.pairing.prompt.window_touch_id_reason": "批准Local Operator在此Mac上的操作",
+  "operator.pairing.prompt.uac_prelude_title": "Local Operator — 管理员审批",
+  "operator.pairing.prompt.uac_prelude_body": "Local Operator即将使用Windows管理员同意更新其安全设置。在接下来打开的Windows提示中，请检查Program: Windows PowerShell（程序：Windows PowerShell）和Verified publisher: Microsoft Windows（已验证的发布者：Microsoft Windows）——这是Local Operator使用的Windows内置同意提示。",
+  "operator.pairing.prompt.polkit_policy_description": "管理这台电脑上Local Operator的安全设置",
+  "operator.pairing.prompt.polkit_policy_message": "Local Operator需要管理员授权，才能安装或更新归root所有的操作者锚点。这证明有人就在这台电脑前。"
 }

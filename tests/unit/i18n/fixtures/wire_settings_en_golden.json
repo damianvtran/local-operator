@@ -1234,5 +1234,7 @@
  "wire.settings.vpn_prevent_idle_sleep.label": "Prevent idle sleep (macOS)",
  "wire.settings.vpn_profiles.help": "Comma-separated VPN profile names to keep connected (for example, Corp Prod, Eng Staging). Run lop vpn discover to list installed AWS VPN Client profiles.",
  "wire.settings.vpn_profiles.label": "VPN profiles to watch",
- "wire.settings.vpn_profiles.placeholder": "Corp Prod, Eng Staging"
+ "wire.settings.vpn_profiles.placeholder": "Corp Prod, Eng Staging",
+ "wire.settings.operator_presence_window_s.label": "Approval Touch ID window (s)",
+ "wire.settings.operator_presence_window_s.help": "After one Touch ID, allow approvals in all sessions on this Mac for up to 15 minutes without another prompt. Set to 0 to require Touch ID on every approval. Pairing a phone always asks for Touch ID."
 }

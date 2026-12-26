@@ -16,6 +16,18 @@ the desktop backend and the CLI — and each of those is a different process wit
 its own idea of what it is doing. One function, with the copy built from the
 purpose it was given, is the only shape in which they cannot drift.
 
+TOUCH ID PRESENCE WINDOW (macOS Secure Enclave anchors with `presence` enrolled).
+`sign_challenge` for `approve`/`loosen`/non-site `decide` on a configured window
+(`operator.presence_window_s`, default 900 s, hard ceiling 900 s, `0` disables)
+signs an anchor-bound `WindowGrant` ONCE with the main `UserPresence` key (one
+Touch ID sheet) and then signs each request's `(action, session_id, request_id,
+challenge)` message with a dedicated NON-presence Secure Enclave window key
+(`WINDOW_APPLICATION_TAG`). The window is FIXED per grant — use never slides it —
+and a config change to `0` disables warm acceptance on the next check. Phone
+pairing (`issue_device_cert`), credential/refresh/release signing (`load_signer`
++ `sign_message` callers), phone ask-answer proofs and site-card `decide` proofs
+never touch this path; they stay on the main presence-gated key every time.
+
 IN-PROCESS USE IS ALLOWED, AND IS NOT A HOLE. The TUI and the desktop backend
 call this directly instead of shelling out to the CLI. That is safe for exactly
 one reason: the presence enforcement is in the OS call (``SecKeyCreateSignature``
@@ -29,16 +41,23 @@ can be spammed and misread, only a human can answer it.
 
 from __future__ import annotations
 
+import json
+import logging
+import os
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from local_operator.operator import trust
 from local_operator.operator.keychain import (
     FILE_ONLY,
+    SECURE_ENCLAVE,
     KeyBackendError,
     KeyHandle,
+    SecureEnclaveBackend,
     Signer,
     choose_backend,
 )
@@ -49,9 +68,41 @@ from local_operator.operator.trust import (
 )
 from local_operator.operator.verify import (
     ACTIONS,
+    MAX_WINDOW_CERT_BYTES,
+    PRESENCE_WINDOW_S,
+    WindowGrant,
     decode_point,
     key_id_for,
+    read_window_grant,
     signed_message,
+    verify_window_grant,
+    window_action_allowed,
+)
+from local_operator.operator.window_config import effective_config_window_s
+
+logger = logging.getLogger(__name__)
+
+#: Seconds of remaining grant lifetime below which a cached window grant is
+#: refreshed (under a new main-key Touch ID gesture) rather than used warm. A warm
+#: approval signs in well under a second; 30 s absorbs slow round-trips without
+#: ever extending the grant's own fixed `not_after`.
+WINDOW_REFRESH_MARGIN_S = 30
+
+#: Hard per-call timeout on the NON-presence window key, in seconds. The window
+#: key carries no UserPresence ACL, so a sign must finish in milliseconds; capping
+#: the wait at 5 s guarantees a window-key call can never hang on an unobserved
+#: sheet or a wedged helper — and on failure we fall back to the main key path.
+WINDOW_SIGN_TIMEOUT_S = 5.0
+
+#: Serialises cold window minting WITHIN one process (several sessions in one
+#: TUI/desktop process share a loop/threadpool). Cross-process exclusion is
+#: `fcntl.flock` on `presence-window.lock`. Always acquired in this order
+#: (process lock, then file lock) so the pair cannot deadlock.
+_WINDOW_PROCESS_LOCK = threading.Lock()
+
+_NO_KEY_MESSAGE = (
+    "no operator key on this machine — ask Local Operator to set up operator "
+    "authority (one approval and one admin password prompt)"
 )
 
 
@@ -61,14 +112,22 @@ class Signature:
 
     ``key_id`` travels with it so the runtime can refuse a signature whose key
     does not match the anchor BEFORE it spends a verification on it, and so a
-    refusal can name the key it did not recognise.
+    refusal can name the key it did not recognise. ``window_cert`` is present ONLY
+    when a Secure Enclave presence window key produced ``sig``: ``key_id`` then
+    names that window key and ``window_cert`` carries the anchor-signed
+    `WindowGrant` admitting it. Non-window callers get the exact legacy JSON
+    shape (`{"sig", "key_id"}`).
     """
 
     sig: str
     key_id: str
+    window_cert: str = ""
 
     def as_json(self) -> dict[str, str]:
-        return {"sig": self.sig, "key_id": self.key_id}
+        body = {"sig": self.sig, "key_id": self.key_id}
+        if self.window_cert:
+            body["window_cert"] = self.window_cert
+        return body
 
 
 def effect_copy(*, purpose: str, session_id: str, request_id: str = "") -> str:
@@ -140,6 +199,259 @@ def resolve_backend_name(config_root: Path) -> str:
     return "auto"
 
 
+def _clamp_explicit_window_s(window_s: object) -> int:
+    """Clamp a caller-negotiated `window_s` (from an `operator_challenge` ack).
+
+    Non-int / `bool` / negative values fail safe to `0` (main key per signature).
+    The runtime's ack already applied its own anchor/config policy; a client that
+    gets no `presence_window_s` from an older runtime passes `0` here and never
+    mints a window grant against it.
+    """
+    if isinstance(window_s, bool) or not isinstance(window_s, int) or window_s < 0:
+        return 0
+    return min(window_s, PRESENCE_WINDOW_S)
+
+
+def _window_se_anchor(
+    *, config_root: Path, backend_name: str | None
+) -> tuple[OperatorAnchor, str] | None:
+    """`(anchor, resolved_backend)` when this host can run an SE presence window.
+
+    Strictly `secure-enclave` with `anchor.presence is True` and a usable
+    installed anchor on macOS. `file-only`, `cng-presence`, unusable/absent
+    anchors, non-macOS hosts and any non-SE resolved backend all return `None`
+    so the caller takes the unchanged main-key path.
+    """
+    if sys.platform != "darwin":
+        return None
+    loaded = trust.load_anchor()
+    anchor = loaded.anchor if loaded.usable else None
+    if anchor is None or anchor.backend != SECURE_ENCLAVE or anchor.presence is not True:
+        return None
+    resolved = backend_name or resolve_backend_name(config_root)
+    if resolved != SECURE_ENCLAVE:
+        return None
+    return anchor, resolved
+
+
+def _ensure_window_key() -> KeyHandle:
+    """Ensure the SE non-presence window key exists (injection seam for tests/QA)."""
+    return SecureEnclaveBackend().ensure_window_key()
+
+
+def _window_signer(spki: bytes) -> Signer:
+    """A signer for the SE non-presence window key (injection seam for tests/QA)."""
+    return SecureEnclaveBackend().window_signer(spki, timeout=WINDOW_SIGN_TIMEOUT_S)
+
+
+def _read_cached_window_token(cache_path: Path) -> str:
+    """Read the cached `window_cert` string, or `""` on any read/shape problem."""
+    try:
+        with open(cache_path, "rb") as handle:
+            raw = handle.read(MAX_WINDOW_CERT_BYTES + 256)
+        doc = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return ""
+    if not isinstance(doc, dict):
+        return ""
+    token = doc.get("window_cert")
+    return token if isinstance(token, str) else ""
+
+
+def _valid_warm_token(*, cache_path: Path, anchor_spki: bytes, effective_window_s: int) -> str:
+    """A verified, unexpired cached grant with >= margin left, or `""`."""
+    token = _read_cached_window_token(cache_path)
+    if not token:
+        return ""
+    now = int(time.time())
+    if (
+        verify_window_grant(token, anchor_spki=anchor_spki, now=now, window_s=effective_window_s)
+        is None
+    ):
+        return ""
+    parsed = read_window_grant(token)
+    if parsed is None or parsed[0].not_after - now < WINDOW_REFRESH_MARGIN_S:
+        return ""
+    return token
+
+
+def _sign_with_window_key(wspki: bytes, message: bytes, token: str) -> Signature:
+    signer = _window_signer(wspki)
+    try:
+        raw = signer.sign(message, timeout=WINDOW_SIGN_TIMEOUT_S)
+    finally:
+        signer.close()
+    return Signature(sig=raw.hex(), key_id=key_id_for(wspki), window_cert=token)
+
+
+def _try_warm_window(
+    *,
+    cache_path: Path,
+    message: bytes,
+    anchor: OperatorAnchor,
+    effective_window_s: int,
+) -> Signature | None:
+    """Warm fast path: no lock, NO main-key touch. `None` falls through to cold."""
+    token = _valid_warm_token(
+        cache_path=cache_path, anchor_spki=anchor.spki, effective_window_s=effective_window_s
+    )
+    if not token:
+        return None
+    wspki = verify_window_grant(
+        token, anchor_spki=anchor.spki, now=int(time.time()), window_s=effective_window_s
+    )
+    if wspki is None:
+        return None
+    try:
+        return _sign_with_window_key(wspki, message, token)
+    except KeyBackendError as exc:
+        # A purged/lost window key (or a wedged helper) must never cost the user
+        # their approval: fall through to a fresh main-key-gated cold mint.
+        logger.debug("operator: warm window key could not sign, re-minting: %s", exc)
+        return None
+
+
+def window_prompt_notice(
+    *,
+    purpose: str,
+    config_root: Path,
+    request_id: str = "",
+    window_s: int | None = None,
+    backend_name: str | None = None,
+) -> str:
+    """Pre-gesture notice for a COLD window mint, or `""` when none is needed.
+
+    `effect_copy` keeps its exact legacy format (callers and tests pin it); this
+    companion line is emitted only when this call will ask for Touch ID AND mint
+    a shared window grant, so the human knows one gesture covers other sessions'
+    approvals on this Mac for up to the configured window — and never pairing.
+    """
+    effective_window_s = (
+        effective_config_window_s(config_root)
+        if window_s is None
+        else _clamp_explicit_window_s(window_s)
+    )
+    if (
+        effective_window_s <= 0
+        or purpose not in ACTIONS
+        or not window_action_allowed(purpose, request_id)
+    ):
+        return ""
+    info = _window_se_anchor(config_root=config_root, backend_name=backend_name)
+    if info is None:
+        return ""
+    anchor = info[0]
+    cache_path = Path(config_root) / "operator" / "presence-window.json"
+    if _valid_warm_token(
+        cache_path=cache_path, anchor_spki=anchor.spki, effective_window_s=effective_window_s
+    ):
+        return ""
+    span = (
+        f"{effective_window_s // 60} minutes"
+        if effective_window_s % 60 == 0
+        else f"{effective_window_s} seconds"
+    )
+    subject = "Team Bridge decisions" if purpose == "decide" else "approvals"
+    return (
+        f"Effect: this Touch ID also authorises {subject} on this Mac for the next {span} "
+        "(no further Touch ID prompts for these until then; phone pairing and headless site "
+        "approvals still ask every time)."
+    )
+
+
+def _window_challenge_signature(
+    *,
+    message: bytes,
+    config_root: Path,
+    anchor: OperatorAnchor,
+    resolved_backend: str,
+    effective_window_s: int,
+    timeout: float | None,
+) -> Signature:
+    """Sign `message` inside a fixed Touch ID window, minting it cold if needed.
+
+    Cold mint is single-flight across processes (`fcntl.flock`) and threads
+    (`_WINDOW_PROCESS_LOCK`): only ONE process pays the main-key gesture and
+    everyone else re-checks the cache INSIDE the lock and reuses its grant.
+    """
+    # Windows/macOS POSIX ratchet scans ASTs without following caller guards:
+    # refuse non-darwin explicitly before `import fcntl` (SE windows are macOS-only).
+    if sys.platform != "darwin":
+        raise KeyBackendError("operator approval presence window requires macOS Secure Enclave")
+    import fcntl
+
+    from local_operator.atomic_files import atomic_write_text
+
+    operator_dir = Path(config_root) / "operator"
+    cache_path = operator_dir / "presence-window.json"
+    lock_path = operator_dir / "presence-window.lock"
+
+    warm = _try_warm_window(
+        cache_path=cache_path,
+        message=message,
+        anchor=anchor,
+        effective_window_s=effective_window_s,
+    )
+    if warm is not None:
+        return warm
+
+    operator_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with _WINDOW_PROCESS_LOCK:
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            # Re-check INSIDE the lock before touching the main key: whichever
+            # racer won the gesture wrote a grant we can use immediately.
+            warm = _try_warm_window(
+                cache_path=cache_path,
+                message=message,
+                anchor=anchor,
+                effective_window_s=effective_window_s,
+            )
+            if warm is not None:
+                return warm
+
+            w_handle = _ensure_window_key()
+            wspki = w_handle.spki
+            if not wspki or decode_point(wspki) is None:
+                raise KeyBackendError("window key agent returned an invalid public point")
+            now = int(time.time())
+            grant = WindowGrant(
+                # Derived from `anchor.spki` to match verify_window_grant's exact check.
+                anchor_key_id=key_id_for(anchor.spki),
+                spki=wspki,
+                issued_at=now,
+                not_after=now + effective_window_s,
+            )
+            # THE ONE TOUCH ID PROMPT: main UserPresence key signs ONLY the grant.
+            # `_KeyagentSigner.sign` maps helper refusals/cancels/timeouts to
+            # `KeyBackendError` with `.status`, identical to the legacy path.
+            main_signer = load_signer(config_root=config_root, backend_name=resolved_backend)
+            if main_signer is None:
+                raise KeyBackendError(_NO_KEY_MESSAGE)
+            try:
+                grant_sig = main_signer.sign(grant.payload(), timeout=timeout)
+            finally:
+                main_signer.close()
+            token = grant.encode(signature=grant_sig)
+
+            envelope = json.dumps({"v": 1, "window_cert": token}, separators=(",", ":")) + "\n"
+            try:
+                atomic_write_text(cache_path, envelope, mode=0o600, fsync=True)
+            except OSError as exc:
+                # Cache persistence is best-effort across processes: we already
+                # hold a valid freshly signed grant and must still authorise THIS
+                # approval rather than discarding the gesture we just collected.
+                logger.debug("operator: could not persist window grant cache: %s", exc)
+
+            return _sign_with_window_key(wspki, message, token)
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+
 def sign_challenge(
     *,
     challenge: str,
@@ -149,8 +461,16 @@ def sign_challenge(
     request_id: str = "",
     backend_name: str | None = None,
     timeout: float | None = None,
+    window_s: int | None = None,
 ) -> Signature:
-    """Sign the runtime's challenge for one action. This call prompts.
+    """Sign the runtime's challenge for one action. Prompts once per window.
+
+    On a Secure Enclave `presence` anchor with a positive effective window
+    (``window_s`` argument when negotiated via `operator_challenge` ack, else
+    ``operator.presence_window_s`` from config), `approve`/`loosen`/non-site
+    `decide` calls ride a fixed window up to `PRESENCE_WINDOW_S` (900 s) after one
+    Touch ID gesture. Everything else (`window_s=0`, `file-only`, `cng-presence`,
+    disallowed action) takes the unchanged main-key path, which prompts per call.
 
     Raises :class:`KeyBackendError` when there is no usable key or when the OS
     refuses the gesture — never a silent ``None``, because the surfaces that call
@@ -165,21 +485,35 @@ def sign_challenge(
         raise KeyBackendError(f"unknown signing purpose {purpose!r}")
     if not challenge:
         raise KeyBackendError("no challenge to sign")
-    signer = load_signer(
-        config_root=config_root,
-        backend_name=backend_name or resolve_backend_name(config_root),
+    effective_window_s = (
+        effective_config_window_s(config_root)
+        if window_s is None
+        else _clamp_explicit_window_s(window_s)
     )
-    if signer is None:
-        raise KeyBackendError(
-            "no operator key on this machine — ask Local Operator to set up operator "
-            "authority (one approval and one admin password prompt)"
-        )
     message = signed_message(
         action=purpose,
         session_id=session_id,
         request_id=request_id,
         challenge=challenge,
     )
+    if effective_window_s > 0 and window_action_allowed(purpose, request_id):
+        info = _window_se_anchor(config_root=config_root, backend_name=backend_name)
+        if info is not None:
+            anchor, resolved_backend = info
+            return _window_challenge_signature(
+                message=message,
+                config_root=config_root,
+                anchor=anchor,
+                resolved_backend=resolved_backend,
+                effective_window_s=effective_window_s,
+                timeout=timeout,
+            )
+    signer = load_signer(
+        config_root=config_root,
+        backend_name=backend_name or resolve_backend_name(config_root),
+    )
+    if signer is None:
+        raise KeyBackendError(_NO_KEY_MESSAGE)
     try:
         return sign_message(signer, message, timeout=timeout)
     finally:

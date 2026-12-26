@@ -188,8 +188,25 @@ def operator_authority_report(*, uid: int | str | None = None) -> dict[str, Any]
     migration guard is what admits its already-paired phones (see
     :func:`admission_enforced`) — the host's own truth, not an error, and not a
     switch an operator has to find.
+
+    ``presence_enforced_by_os`` stays the MAIN operator key's OS backend fact
+    (consumed by `authority_setup.py` for phone pairing reporting: pairing a
+    phone always costs a main-key Touch ID gesture). ``presence_window_s`` and
+    ``presence_window`` describe the APPROVAL Touch ID window separately: on a
+    Secure Enclave `presence` anchor, how many seconds one Touch ID covers local
+    approvals (`operator.presence_window_s`, default 900, `0` = per-signature).
     """
     level, loaded = authority_level_load(uid=uid)
+    window_s = 0
+    if (
+        loaded.usable
+        and loaded.anchor is not None
+        and loaded.anchor.backend == SECURE_ENCLAVE
+        and loaded.anchor.presence is True
+    ):
+        from local_operator.operator.window_config import effective_config_window_s
+
+        window_s = effective_config_window_s()
     return {
         "level": level,
         "reason": loaded.reason,
@@ -204,6 +221,8 @@ def operator_authority_report(*, uid: int | str | None = None) -> dict[str, Any]
         "presence_enforced_by_os": bool(
             loaded.anchor and is_presence_backend(loaded.anchor.backend)
         ),
+        "presence_window_s": window_s,
+        "presence_window": window_s > 0,
     }
 
 
