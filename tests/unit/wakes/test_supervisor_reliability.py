@@ -552,13 +552,19 @@ class _Fleet:
         aged: dict[str, int] | None = None,
         poison: bool = False,
         engage_turns: int = 1,
+        step_ms: int = SLICE_MS,
+        failing_monitors: dict[str, int] | None = None,
     ) -> None:
         self.config_dir = tmp_path
         self.stuck = set(stuck or {})
         self.fresh = set(fresh or {})
+        self.step_ms = step_ms
+        self.failing_monitors = set(failing_monitors or {})
         due_by_id = {**(stuck or {}), **(fresh or {}), **(aged or {})}
         self.index = {sid: _entry(due) for sid, due in due_by_id.items()}
         self.monitors = {"poison": _monitor(NOW - 5 * 24 * HOUR_MS)} if poison else {}
+        for sid, due in (failing_monitors or {}).items():
+            self.monitors[sid] = _monitor(due)
         # An ``aged`` row is an owed retry whose backoff expired long ago.
         self.deliveries = {sid: _retry(due, eligible_ms=due) for sid, due in (aged or {}).items()}
         self.engage_turns = engage_turns
@@ -605,7 +611,7 @@ class _Fleet:
             for _ in range(self.engage_turns):
                 await asyncio.sleep(0)
             outcome = kwargs["on_outcome"]
-            if session_id == "poison":
+            if session_id == "poison" or session_id in self.failing_monitors:
                 outcome("failed")
                 return False
             if session_id in self.stuck:
@@ -618,7 +624,7 @@ class _Fleet:
             self.running.discard(key)
 
     async def sweep(self, *, settle: bool = True) -> int:
-        moment = NOW + self.sweep_no * SLICE_MS
+        moment = NOW + self.sweep_no * self.step_ms
         self.sweeper._now_ms = moment
         free = sup._MAX_CONCURRENT_ENGAGES - self.sweeper.in_flight
         launched = self.sweeper.sweep(
@@ -888,5 +894,291 @@ async def test_replay_of_the_incident_shape_serves_every_due_row_within_the_boun
             "live-1",
             "live-2",
         }
+    finally:
+        await fleet.close()
+
+
+# --------------------------------------------------------------------------
+# Monitor vs fresh-wake queue ordering and attempt stamps across backoff
+#
+# Monitors keep their original schedule due_ms as eligibility (often hours or
+# days old) and back off in memory after a failed engage.  Two defects starved
+# fresh daily wakes behind monitor probes (Dec 22): untried monitors sorted at
+# the head of "fresh" by that ancient due time, and _attempted stamps were
+# deleted on every sweep a monitor sat in backoff, so each backoff expiry
+# rejoined it as brand-new untried work ahead of untried wakes.
+# --------------------------------------------------------------------------
+
+
+def test_fresh_scheduled_wakes_precede_untried_monitors_without_changing_lane_rotation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sup, "_monitor_backoff", sup._MonitorBackoff())
+    monitors = {f"mon-{i}": _monitor(NOW - (2 + i) * HOUR_MS, f"m{i}") for i in range(8)}
+    mon_ids_oldest = [f"mon-{i}" for i in reversed(range(8))]  # mon-7 (9 h) .. mon-0 (2 h)
+
+    # A wake that came due 1 s ago leads all 8 monitors due 2-9 h ago; within
+    # monitor rows oldest-first by due_ms is preserved.
+    ordered = [
+        row[0]
+        for row in _due_sessions(
+            {"daily-wake": _entry(NOW - 1_000)}, NOW, monitors=monitors, _dispatch_sequence=0
+        )
+    ]
+    assert ordered == ["daily-wake", *mon_ids_oldest]
+
+    # Non-monitor fresh rows also keep oldest-first order among themselves and
+    # all precede monitor rows (spooled and triggers stay non-monitor "fresh").
+    mixed_producers = _due_sessions(
+        {"wake": _entry(NOW - 1_000)},
+        NOW,
+        monitors={"mon": _monitor(NOW - 9 * HOUR_MS)},
+        spooled={"spooled-1": {"cwd": "", "noted_at_ms": NOW - 3_000, "attempts": 0}},
+        triggers={"trig-1": {"cwd": "", "noted_at_ms": NOW - 4_000, "attempts": 0}},
+        _dispatch_sequence=0,
+    )
+    assert [row[0] for row in mixed_producers] == ["trig-1", "spooled-1", "wake", "mon"]
+
+    # Monitor-only input order is unchanged for every fresh/aged parity.
+    for seq in range(4):
+        mon_only = _due_sessions({}, NOW, monitors=monitors, _dispatch_sequence=seq)
+        assert [row[0] for row in mon_only] == mon_ids_oldest
+        assert [row[2] for row in mon_only] == sorted(
+            (NOW - (2 + i) * HOUR_MS for i in range(8)),
+        )
+
+    # Non-monitor-only input order is unchanged: oldest fresh first, 1:1
+    # fresh/aged alternation from the leading lane, young after both, tried last.
+    non_mon_index = {
+        "fresh-a": _entry(NOW - 1_000),
+        "fresh-b": _entry(NOW - 2_000),
+        "aged-1": _entry(NOW - 300_000),
+        "aged-2": _entry(NOW - 240_000),
+        "young-1": _entry(NOW - 60_000),
+    }
+    non_mon_deliveries = {
+        "aged-1": _retry(NOW - 300_000, eligible_ms=NOW - 300_000),
+        "aged-2": _retry(NOW - 240_000, eligible_ms=NOW - 240_000),
+        "young-1": _retry(NOW - 60_000, eligible_ms=NOW - 60_000),
+    }
+    attempted = {("fresh-a", NOW - 1_000): 11}
+    assert [
+        row[0]
+        for row in _due_sessions(
+            non_mon_index,
+            NOW,
+            deliveries=non_mon_deliveries,
+            _attempted=attempted,
+            _dispatch_sequence=0,
+        )
+    ] == ["fresh-b", "aged-1", "aged-2", "young-1", "fresh-a"]
+    assert [
+        row[0]
+        for row in _due_sessions(
+            non_mon_index,
+            NOW,
+            deliveries=non_mon_deliveries,
+            _attempted=attempted,
+            _dispatch_sequence=1,
+        )
+    ] == ["aged-1", "fresh-b", "aged-2", "young-1", "fresh-a"]
+
+    # With monitors mixed in, monitors stay on the fresh side of the 1:1
+    # fresh/aged alternation, ahead of young retries and ahead of tried rows.
+    mon_pair = {
+        "mon-old": _monitor(NOW - 6 * HOUR_MS),
+        "mon-new": _monitor(NOW - 2 * HOUR_MS),
+    }
+    attempted_with_mon = {
+        ("fresh-a", NOW - 1_000): 11,
+        ("mon-new", NOW - 2 * HOUR_MS): 12,
+    }
+    assert [
+        row[0]
+        for row in _due_sessions(
+            non_mon_index,
+            NOW,
+            deliveries=non_mon_deliveries,
+            monitors=mon_pair,
+            _attempted=attempted_with_mon,
+            _dispatch_sequence=0,
+        )
+    ] == ["fresh-b", "aged-1", "mon-old", "aged-2", "young-1", "fresh-a", "mon-new"]
+    assert [
+        row[0]
+        for row in _due_sessions(
+            non_mon_index,
+            NOW,
+            deliveries=non_mon_deliveries,
+            monitors=mon_pair,
+            _attempted=attempted_with_mon,
+            _dispatch_sequence=1,
+        )
+    ] == ["aged-1", "fresh-b", "aged-2", "mon-old", "young-1", "fresh-a", "mon-new"]
+
+
+@pytest.mark.asyncio
+async def test_failed_monitor_keeps_attempt_stamp_across_backoff_and_rejoins_tried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 2 s virtual step so the real 10 s -> 20 s _MonitorBackoff windows span
+    # several whole sweeps; engagements settle in counted loop turns (_Fleet).
+    fleet = _Fleet(tmp_path, monkeypatch, poison=True, step_ms=2_000)
+    poison_due = NOW - 5 * 24 * HOUR_MS
+    poison_key = ("poison", poison_due)
+    try:
+        # Sweep 0 (t=0): poison is the only due row and is launched once; it
+        # fails ("failed") and enters its first 10 s monitor backoff.
+        assert await fleet.sweep() == 1
+        assert fleet.sweeps_of("poison") == [0]
+        assert poison_key in fleet.sweeper._attempted
+
+        # Sweeps 1-4 (t=2s..8s): poison is held in backoff and absent from
+        # ``rows``. Its stamp must survive every one of those sweeps.
+        for sweep_index in range(1, 5):
+            moment = NOW + sweep_index * fleet.step_ms
+            assert sup._monitor_backoff.holds("poison", moment)
+            assert await fleet.sweep() == 0
+            assert poison_key in fleet.sweeper._attempted
+            assert fleet.sweeps_of("poison") == [0]
+
+        # Backoff expires at t=10 s (sweep 5). Untried wakes are due that never
+        # advanced: fresh non-monitor wakes, an aged retry and a young retry.
+        fleet.index.update(
+            {
+                "fresh-a": _entry(NOW - 1_000),
+                "fresh-b": _entry(NOW - 2_000),
+                "aged-1": _entry(NOW - 200_000),
+                "young-1": _entry(NOW - 50_000),
+            }
+        )
+        fleet.deliveries.update(
+            {
+                "aged-1": _retry(NOW - 200_000, eligible_ms=NOW - 200_000),
+                "young-1": _retry(NOW - 50_000, eligible_ms=NOW - 50_000),
+            }
+        )
+        moment = NOW + 5 * fleet.step_ms
+        assert not sup._monitor_backoff.holds("poison", moment)
+        assert poison_key in fleet.sweeper._attempted
+
+        # (ii) The already-failed monitor rejoins in the ``tried`` tail: behind
+        # every untried wake AND behind aged/young retries (an untried fresh
+        # monitor row would sit ahead of aged/young instead).
+        rejoin_ids = [
+            row[0]
+            for row in _due_sessions(
+                fleet.index,
+                moment,
+                deliveries=fleet.deliveries,
+                monitors=fleet.monitors,
+                _dispatch_sequence=fleet.sweeper._dispatch_sequence,
+                _attempted=fleet.sweeper._attempted,
+            )
+        ]
+        assert rejoin_ids == ["aged-1", "fresh-b", "fresh-a", "young-1", "poison"]
+
+        # Real sweep proof under contention: one slot held by a goal blocker
+        # leaves exactly one launch, which an untried fresh wake must win over
+        # the older already-failed monitor.
+        fleet.index = {"fresh-b": _entry(NOW - 2_000), "fresh-a": _entry(NOW - 1_000)}
+        fleet.deliveries = {}
+        assert fleet.sweeper.engage(tmp_path, "blocker", "", NOW, moment, schedule_id="goal")
+        await _turns_until(lambda: fleet.held() == 1)
+        assert await fleet.sweep() == 1  # sweep 5 at t=10s
+        assert fleet.sweeps_of("fresh-b") == [5]
+        assert fleet.sweeps_of("poison") == [0]
+
+        # Positive control: tried monitors still get spare slots and are not
+        # starved forever. Release the blocker: sweep 6 has 2 free slots and
+        # only fresh-a (untried) + poison (tried), so both launch and poison's
+        # second failure starts a real 20 s backoff.
+        fleet.release.set()
+        await fleet.sweeper.drain()
+        assert await fleet.sweep() == 2  # sweep 6 at t=12s
+        assert fleet.sweeps_of("fresh-a") == [6]
+        assert fleet.sweeps_of("poison") == [0, 6]
+        assert fleet.index == {}
+        assert sup._monitor_backoff.holds("poison", NOW + 12_001)
+
+        # Across the 20 s backoff (sweeps 7..15, t=14s..30s) the stamp survives
+        # again and poison is not engaged while its backoff holds.
+        for _ in range(9):
+            moment_next = NOW + fleet.sweep_no * fleet.step_ms
+            assert moment_next < NOW + 32_000
+            assert sup._monitor_backoff.holds("poison", moment_next)
+            assert await fleet.sweep() == 0
+            assert poison_key in fleet.sweeper._attempted
+        assert fleet.sweeps_of("poison") == [0, 6]
+
+        # Sweep 16 at t=32s: backoff has just expired and all slots are idle,
+        # so poison is engaged on the very first eligible sweep.
+        assert NOW + fleet.sweep_no * fleet.step_ms == NOW + 32_000
+        assert await fleet.sweep() == 1
+        assert fleet.sweeps_of("poison") == [0, 6, 16]
+        assert not fleet.duplicates
+        assert fleet.peak <= sup._MAX_CONCURRENT_ENGAGES
+    finally:
+        await fleet.close()
+
+
+@pytest.mark.asyncio
+async def test_failing_monitor_backoff_cycles_serve_fresh_wakes_within_rotation_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Four failing monitors older than every wake (5+ days due) plus fresh wake
+    # waves arriving across repeated fail/backoff cycles (10 s, 20 s, 40 s, 80 s).
+    failing = {f"pm-{i}": NOW - (5 * 24 + i) * HOUR_MS for i in range(4)}
+    fleet = _Fleet(tmp_path, monkeypatch, failing_monitors=failing, step_ms=2_000, engage_turns=1)
+    waves = [(0, 8), (8, 6), (20, 6), (35, 6)]
+    wave_ids: dict[int, set[str]] = {w: set() for w, _ in enumerate(waves)}
+    bounds: dict[int, int] = {}
+    starts: dict[int, int] = {}
+    try:
+        for sweep_index in range(60):
+            for w_idx, (start_sweep, count) in enumerate(waves):
+                if start_sweep == sweep_index:
+                    ids = {f"wave-{w_idx}-{i}" for i in range(count)}
+                    wave_ids[w_idx] = ids
+                    wave_due = NOW + sweep_index * fleet.step_ms - 1_000
+                    for offset, sid in enumerate(sorted(ids)):
+                        fleet.index[sid] = _entry(wave_due - offset)
+                    starts[w_idx] = sweep_index
+                    # The #5504 bound for the due set competing at wave arrival.
+                    bounds[w_idx] = math.ceil(fleet.due_rows / sup._MAX_CONCURRENT_ENGAGES)
+            await fleet.sweep()
+
+        # Across every fail/backoff cycle each fresh wave was served within the
+        # #5504 ceil(due / slots) bound, and every fresh wake actually settled.
+        for w_idx, ids in wave_ids.items():
+            firsts = [min(fleet.sweeps_of(sid), default=None) for sid in ids]
+            assert all(
+                first is not None for first in firsts
+            ), f"wave {w_idx} starved across monitor backoff cycles"
+            used = max(first for first in firsts if first is not None) - starts[w_idx] + 1
+            assert (
+                used <= bounds[w_idx]
+            ), f"wave {w_idx} took {used} sweeps, exceeds #5504 bound {bounds[w_idx]}"
+            assert not (ids & fleet.index.keys())
+
+        # Positive control: failing monitors are retried repeatedly (not
+        # dropped after one failure), and once fresh waves drain they keep
+        # being served whenever a backoff expires and a slot is free.
+        for mon_sid in failing:
+            attempts = fleet.sweeps_of(mon_sid)
+            assert len(attempts) >= 3, (mon_sid, attempts)
+        # Once all fresh waves have settled (fleet.index empty), idle slots
+        # still serve monitors: every failing monitor is engaged again as its
+        # backoff expires.
+        assert fleet.index == {}
+        prior_attempts = {sid: len(fleet.sweeps_of(sid)) for sid in failing}
+        for _ in range(200):
+            if all(len(fleet.sweeps_of(sid)) > n for sid, n in prior_attempts.items()):
+                break
+            await fleet.sweep()
+        for mon_sid, prior in prior_attempts.items():
+            assert len(fleet.sweeps_of(mon_sid)) > prior, (mon_sid, fleet.sweeps_of(mon_sid))
+        assert fleet.duplicates == []
+        assert fleet.peak <= sup._MAX_CONCURRENT_ENGAGES
     finally:
         await fleet.close()

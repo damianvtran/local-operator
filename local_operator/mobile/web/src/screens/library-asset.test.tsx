@@ -8,6 +8,8 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { LibraryAsset } from "../types";
+import { clearPrivateSessionStorage } from "../private-storage";
+import { getPendingContinuation } from "../continuation-command";
 
 const getLibraryAsset = vi.fn();
 const startSession = vi.fn();
@@ -112,6 +114,7 @@ beforeEach(() => {
 afterEach(() => {
 	vi.unstubAllGlobals();
 	cleanup();
+	clearPrivateSessionStorage();
 	vi.clearAllMocks();
 	history.replaceState(null, "", "#/");
 });
@@ -153,6 +156,45 @@ describe("library asset detail", () => {
 		await waitFor(() => expect(location.hash).toBe("#/s/bbbbbbbbbbbb"));
 	});
 
+	it.each([false, true])("after leaving during Start, finish only in the original auth scope (logout: %s)", async logout => {
+		let resolve!: (value: unknown) => void;
+		startSession.mockImplementationOnce(() => new Promise(done => { resolve = done; }));
+		const view = render(<LibraryAssetScreen assetId="la_0123456789abcdef" />);
+		await screen.findByText("launch notes");
+		fireEvent.change(screen.getByLabelText("ask about this asset"), { target: { value: "summarize" } });
+		fireEvent.click(screen.getByRole("button", { name: "ask" }));
+		view.unmount();
+		history.replaceState(null, "", "#/s/elsewhere");
+		if (logout) clearPrivateSessionStorage();
+		resolve({ ok: true, starting: true, session_id: "aaaaaaaaaaaa" });
+		await startSession.mock.results[0]!.value;
+		if (!logout) await waitFor(() => expect(linkLibraryChat).toHaveBeenCalledOnce());
+		expect(sendCommand).toHaveBeenCalledTimes(logout ? 0 : 1);
+		expect(location.hash).toBe("#/s/elsewhere");
+		expect(setDraft).not.toHaveBeenCalled();
+	});
+
+	it.each(["", "later draft"])("rejoins one asset intent without losing edits on return (%s)", async newer => {
+		let finish!: (result: unknown) => void;
+		startSession.mockImplementationOnce(() => new Promise(done => { finish = done; }));
+		const first = render(<LibraryAssetScreen assetId="la_0123456789abcdef" />);
+		const field = () => screen.getByLabelText("ask about this asset") as HTMLTextAreaElement;
+		await screen.findByText("launch notes");
+		fireEvent.change(field(), { target: { value: "original" } });
+		fireEvent.click(screen.getByRole("button", { name: "ask" }));
+		first.unmount();
+		render(<LibraryAssetScreen assetId="la_0123456789abcdef" />);
+		await screen.findByText("launch notes");
+		if (newer) fireEvent.change(field(), { target: { value: newer } });
+		fireEvent.click(screen.getByRole("button", { name: /ask|…/ }));
+		finish({ ok: true, session_id: "aaaaaaaaaaaa", starting: true });
+		await waitFor(() => expect(linkLibraryChat).toHaveBeenCalled());
+		expect(startSession).toHaveBeenCalledOnce();
+		expect(sendCommand).toHaveBeenCalledOnce();
+		expect(field().value).toBe(newer);
+		expect(location.hash).toBe("#/");
+	});
+
 	it("keeps the words as that session's draft when the send fails", async () => {
 		sendCommand.mockRejectedValue(new Error("session not ready"));
 		render(<LibraryAssetScreen assetId="la_0123456789abcdef" />);
@@ -163,6 +205,7 @@ describe("library asset detail", () => {
 		const [sessionId, text] = setDraft.mock.calls[0] as [string, string];
 		expect(sessionId).toBe("aaaaaaaaaaaa");
 		expect(text).toContain("look at this");
+		expect(getPendingContinuation(sessionId)?.command_id).toBe(sendCommand.mock.calls[0]![1].command_id);
 		await waitFor(() => expect(location.hash).toBe("#/s/aaaaaaaaaaaa"));
 	});
 

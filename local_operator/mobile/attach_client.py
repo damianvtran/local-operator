@@ -2339,7 +2339,9 @@ class AttachClient:
         self._raise_for_reply_error(reply)
         return str(reply.get("detail", ""))
 
-    async def request_ack_with_duplicate(self, op: str, **fields: Any) -> tuple[str, bool]:
+    async def request_ack_with_duplicate(
+        self, op: str, *, deadline_s: float = ACK_TIMEOUT_S, **fields: Any
+    ) -> tuple[str, bool]:
         """Send one op and report ``(detail, duplicate)`` from its ack.
 
         The idempotency seam for :func:`session.runtime.launch.engage_runtime`.
@@ -2349,8 +2351,15 @@ class AttachClient:
         transcript already owns and the caller reports "already delivered"
         rather than delivering again. An older runtime simply omits the field,
         which reads as False — the pre-idempotency behaviour.
+
+        ``deadline_s`` is the caller's own budget for THIS acknowledgement and
+        is never a frame field: the waiter raises :class:`OwnerAckTimeout` when
+        it expires. Defaults to the shared ``ACK_TIMEOUT_S`` (15 s), so a
+        caller with a shorter honest window (live voice admission's 2 s —
+        after which the route's inbox spool answers ``queued``) can pass its
+        own without changing the wire.
         """
-        reply = await self._request_frame(op, **fields)
+        reply = await self._request_frame(op, deadline_s=deadline_s, **fields)
         self._raise_for_reply_error(reply)
         return str(reply.get("detail", "")), bool(reply.get("duplicate", False))
 

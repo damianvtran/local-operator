@@ -40,7 +40,7 @@ from local_operator.jobs import JobManager
 from local_operator.logger import get_logger, quiet_wire_clients
 from local_operator.scheduler_service import SchedulerService
 from local_operator.serve_logging import ServeLogHandler, configure_serve_logging
-from local_operator.server import early_paint_hold
+from local_operator.server import early_paint_hold, interaction_timing
 from local_operator.server import loop_watchdog as serve_loop_watchdog
 from local_operator.server import registry as serve_registry
 from local_operator.server import reload as serve_reload
@@ -2382,6 +2382,7 @@ app.add_middleware(DesktopSupplementResponsePolicyMiddleware)
 # and the handoff contract are in ``server/early_paint_hold.py``). Anything
 # added after this line would run before the hold exists -- the test
 # ``test_the_real_app_takes_the_early_hold_outermost`` pins the position.
+app.add_middleware(interaction_timing.InteractionTiming)
 app.add_middleware(early_paint_hold.EarlyPaintHoldMiddleware)
 
 

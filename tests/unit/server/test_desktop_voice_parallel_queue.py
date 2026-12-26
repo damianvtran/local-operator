@@ -66,6 +66,7 @@ def test_parallel_non_blocking_admission_preserves_fifo_order(
         *,
         check_card: bool = False,
         capture: Any = None,
+        owner_ack_timeout_s: float | None = None,
     ) -> dict[str, Any]:
         admit_order.append(text)
         if text == "first phrase":
@@ -80,6 +81,7 @@ def test_parallel_non_blocking_admission_preserves_fifo_order(
             path,
             check_card=check_card,
             capture=capture,
+            owner_ack_timeout_s=owner_ack_timeout_s,
         )
 
     monkeypatch.setattr(desktop_voice, "_admit", gated_admit)
@@ -157,6 +159,7 @@ def test_bounded_admission_timeout_refuses_504_and_drains_next_utterance(
         *,
         check_card: bool = False,
         capture: Any = None,
+        owner_ack_timeout_s: float | None = None,
     ) -> dict[str, Any]:
         if text == "wedged first phrase":
             await asyncio.sleep(5.0)
@@ -168,6 +171,7 @@ def test_bounded_admission_timeout_refuses_504_and_drains_next_utterance(
             path,
             check_card=check_card,
             capture=capture,
+            owner_ack_timeout_s=owner_ack_timeout_s,
         )
 
     monkeypatch.setattr(desktop_voice, "_admit", slow_first_admit)
@@ -1078,6 +1082,7 @@ def test_admit_queue_saturation_emits_429_refusal_without_crashing(
         *,
         check_card: bool = False,
         capture: Any = None,
+        owner_ack_timeout_s: float | None = None,
     ) -> dict[str, Any]:
         if text == "phrase 1":
             first_entered.set()
@@ -1091,6 +1096,7 @@ def test_admit_queue_saturation_emits_429_refusal_without_crashing(
             path,
             check_card=check_card,
             capture=capture,
+            owner_ack_timeout_s=owner_ack_timeout_s,
         )
 
     monkeypatch.setattr(desktop_voice, "_admit", gated_admit)

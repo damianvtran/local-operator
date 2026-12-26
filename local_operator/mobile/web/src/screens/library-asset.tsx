@@ -26,9 +26,10 @@ import {
 	libraryBytesUrl,
 	libraryWaveformUrl,
 	linkLibraryChat,
-	sendCommand,
-	startSession,
 } from "../api";
+import { useSessionStart } from "../lib/session-start";
+import { hasPendingContinuation, submitContinuation } from "../continuation-command";
+import { capturePrivateScope } from "../private-storage";
 import { MetadataSheet } from "../components/library/metadata-sheet";
 import { SoundPlayer, useWaveformPeaks } from "../components/sound-player";
 import { Button } from "../components/ui/button";
@@ -37,8 +38,8 @@ import { columnCap } from "../lib/column";
 import { cn } from "../lib/cn";
 import { assetPrompt, formatBytes, kindLabel, originLabel } from "../lib/library";
 import { formatRelative } from "../lib/format";
-import { navigate, navigateUp } from "../router";
-import { setDraft, useLocaleSnapshot } from "../store";
+import { navigate, navigateUp, useRouteGuard } from "../router";
+import { getDraft, messageRuntime, setDraft, useDraft, useLocaleSnapshot } from "../store";
 import type { LibraryAsset } from "../types";
 
 const TEXT_PREVIEW_LIMIT = 32_000;
@@ -188,9 +189,17 @@ function Preview({ asset }: { asset: LibraryAsset }) {
 	);
 }
 
-function commandId(): string {
-	if (typeof globalThis.crypto?.randomUUID === "function") return globalThis.crypto.randomUUID();
-	return `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+// The work belongs to the asset, not a particular visit to the reader.
+// Only the initiating visit may navigate; a rejoining visit observes the
+// result and updates its draft and target without issuing a second Start.
+interface AssetFlight {
+	sameScope: ReturnType<typeof capturePrivateScope>;
+	done: Promise<{ sessionId?: string; notice?: string }>;
+}
+const assetFlights = new Map<string, AssetFlight>();
+function flightFor(id: string) {
+	const flight = assetFlights.get(id);
+	return flight?.sameScope(true) ? flight : undefined;
 }
 
 export function LibraryAssetScreen({ assetId }: { assetId: string }) {
@@ -200,10 +209,14 @@ export function LibraryAssetScreen({ assetId }: { assetId: string }) {
 	const [loading, setLoading] = useState(true);
 	const [error, setError] = useState("");
 	const [editOpen, setEditOpen] = useState(false);
-	const [draft, setDraftText] = useState("");
-	const [sending, setSending] = useState(false);
+	const draftKey = `library:${assetId}`;
+	const [draft, setDraftText] = useDraft(draftKey);
+	const [sending, setSending] = useState(() => !!flightFor(assetId));
+	const [target, setTarget] = useState("");
 	const [notice, setNotice] = useState("");
 	const composerRef = useRef<HTMLTextAreaElement>(null);
+	const { start: startSession, held, openHeld } = useSessionStart(draftKey);
+	const stillHere = useRouteGuard();
 
 	const load = async (id: string) => {
 		setLoading(true);
@@ -221,37 +234,71 @@ export function LibraryAssetScreen({ assetId }: { assetId: string }) {
 		void load(assetId);
 	}, [assetId]);
 
-	const ask = async () => {
-		const question = draft.trim();
-		if (!asset || !question || sending) return;
-		setSending(true);
-		setNotice("");
-		let sessionId = asset.chat?.session_id ?? "";
+	useEffect(() => {
+		const flight = flightFor(assetId);
+		if (!flight) return;
+		let watching = true;
+		void flight.done.then(result => {
+			if (!watching || !flight.sameScope(true)) return;
+			setSending(false);
+			setTarget(result.sessionId ?? "");
+			setNotice(result.notice ?? "");
+			// Read through: the original visit only cleared its own submission.
+			setDraftText(getDraft(draftKey));
+		});
+		return () => { watching = false; };
+	}, [assetId]);
+
+	const deliver = async (asset: LibraryAsset, sameScope: AssetFlight["sameScope"]) => {
+		const text = assetPrompt(asset, draft.trim());
+		let sessionId = asset.chat?.session_id || target;
 		try {
 			if (!sessionId) {
 				sessionId = (await startSession()).session_id;
+				if (!sameScope(true)) return { notice: messageRuntime.t("relay.pairing.error.network") };
 			}
-			await sendCommand(sessionId, {
-				op: "prompt",
-				command_id: commandId(),
-				text: assetPrompt(asset, question),
-			});
+			// Library is always a fresh question, never consent to retry a
+			// different instruction the chat composer retained.
+			if (hasPendingContinuation(sessionId)) {
+				if (!getDraft(sessionId)) setDraft(sessionId, text);
+				return { sessionId };
+			}
+			await submitContinuation(sessionId, "prompt", text);
+			if (!sameScope(true)) return {};
 			if (!asset.chat) {
 				/* The link is recorded only after a REAL session exists; a failure
 				   here must not lose the conversation the reader is heading to. */
-				await linkLibraryChat(asset.id, sessionId).catch(() => undefined);
+				void linkLibraryChat(asset.id, sessionId).catch(() => undefined);
 			}
-			navigate(`/s/${encodeURIComponent(sessionId)}`);
+			if (getDraft(draftKey) === draft) setDraftText("");
+			return { sessionId };
 		} catch (e) {
+			if (!sameScope(true)) return {};
 			if (sessionId) {
 				/* The composer's own convention: a send that cannot be proven leaves
 				   the words in that session's draft rather than dropping them. */
-				setDraft(sessionId, assetPrompt(asset, question));
-				navigate(`/s/${encodeURIComponent(sessionId)}`);
-			} else {
-				setNotice(String((e as Error).message ?? e));
-				setSending(false);
+				if (!getDraft(sessionId)) setDraft(sessionId, text);
+				return { sessionId };
 			}
+			return { notice: String((e as Error).message ?? e) };
+		}
+	};
+
+	const ask = async () => {
+		if (!asset || !draft.trim() || sending || flightFor(assetId)) return;
+		setSending(true);
+		setNotice("");
+		const sameScope = capturePrivateScope();
+		const flight: AssetFlight = { sameScope, done: deliver(asset, sameScope) };
+		assetFlights.set(assetId, flight);
+		try {
+			const result = await flight.done;
+			if (!sameScope() || !stillHere()) return;
+			if (result.sessionId) navigate(`/s/${encodeURIComponent(result.sessionId)}`);
+			else setNotice(result.notice ?? "");
+		} finally {
+			if (assetFlights.get(assetId) === flight) assetFlights.delete(assetId);
+			setSending(false);
 		}
 	};
 
@@ -409,17 +456,17 @@ export function LibraryAssetScreen({ assetId }: { assetId: string }) {
 					/>
 					<button
 						type="button"
-						onClick={() => void ask()}
-						disabled={sending || !draft.trim()}
+						onClick={held ? openHeld : () => void ask()}
+						disabled={sending || (!held && !draft.trim())}
 						aria-busy={sending}
 						className={cn(
 							"flex min-h-11 min-w-11 items-center justify-center rounded-md text-body-sm font-medium",
-							sending || !draft.trim()
+							sending || (!held && !draft.trim())
 								? "bg-sunken text-ink-disabled"
 								: "bg-accent text-on-accent active:bg-accent-active",
 						)}
 					>
-						{sending ? "…" : "ask"}
+						{sending ? "…" : held ? messageRuntime.t("relay.chrome.row.open") : "ask"}
 					</button>
 				</div>
 			</div>

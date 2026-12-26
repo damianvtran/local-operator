@@ -25,7 +25,8 @@
 import { contentDir } from "../lib/content-direction";
 import { flushSync } from "react-dom";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { HttpError, setSessionPin, setSessionTemporary, startSession } from "../api";
+import { HttpError, setSessionPin, setSessionTemporary } from "../api";
+import { useSessionStart } from "../lib/session-start";
 import { AskDock } from "../components/ask-dock";
 import { ReplyDock, ReplyHost } from "../components/inline-replies";
 import { AskChipHostProvider } from "../components/ask-id";
@@ -48,7 +49,7 @@ import { Sheet } from "../components/ui/sheet";
 import { Chip } from "../components/ui/chip";
 import { cn } from "../lib/cn";
 import { COLUMN_HEIGHT_VAR, COLUMN_TOP_VAR, SHORT_COLUMN_PX } from "../lib/column";
-import { navigate } from "../router";
+import { navigate, useRouteGuard } from "../router";
 import { consumePendingFocus, markPendingFocus } from "../lib/pending-focus";
 import { clampRefusalReason, refusalReason } from "../lib/refusal";
 import {
@@ -1103,6 +1104,8 @@ export function SessionScreen({
     loss this screen can prevent. */
 export function TemporaryTombstone({ sessionId }: { sessionId: string }) {
 	const enabled = temporaryChatsEnabled(useCapabilities());
+	const stillHere = useRouteGuard();
+	const { start: startTemporary, held, openHeld } = useSessionStart(`temporary:${sessionId}`, true);
 	const [draft] = useState(() => getDraft(sessionId));
 	const [starting, setStarting] = useState(false);
 	const [error, setError] = useState("");
@@ -1111,7 +1114,8 @@ export function TemporaryTombstone({ sessionId }: { sessionId: string }) {
 		setStarting(true);
 		setError("");
 		try {
-			const res = await startSession({ temporary: true });
+			const res = await startTemporary();
+			if (!stillHere()) return;
 			if (draft) setDraft(res.session_id, draft);
 			setDraft(sessionId, "");
 			markPendingFocus(res.session_id);
@@ -1147,13 +1151,13 @@ export function TemporaryTombstone({ sessionId }: { sessionId: string }) {
 					{enabled ? (
 						<button
 							type="button"
-							onClick={() => void startNew()}
+							onClick={held ? openHeld : () => void startNew()}
 							disabled={starting}
 							aria-busy={starting}
 							className="flex min-h-11 items-center justify-center gap-2 rounded-sm bg-accent-wash px-4 text-body font-medium text-accent"
 						>
 							<ChromeIcon name="temporary" size={16} />
-							{messageRuntime.t("relay.session.temporary_new")}
+							{held ? messageRuntime.t("relay.session_mentions.pill_label_unknown", { name: held }) : messageRuntime.t("relay.session.temporary_new")}
 						</button>
 					) : null}
 					<button type="button" onClick={() => navigate("/")} className="min-h-11 px-4 text-body text-ink-muted">

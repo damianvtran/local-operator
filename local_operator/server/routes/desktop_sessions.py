@@ -56,7 +56,7 @@ from local_operator.network.projection import ProjectionRefusal
 
 # Preserve the private import surface while sharing cancellation-safe ownership.
 from local_operator.owned_tasks import join_owned as _join_owned
-from local_operator.server import early_paint_hold
+from local_operator.server import early_paint_hold, interaction_timing
 from local_operator.server.desktop import require_desktop
 from local_operator.server.models.desktop_mesh import MESH_ID_PATTERN
 from local_operator.server.models.desktop_sessions import (
@@ -135,7 +135,7 @@ from local_operator.server.utils.desktop_sessions import (
     resolve_working_directory,
     temporary_deleted_refusal,
 )
-from local_operator.server.utils.executors import run_interactive
+from local_operator.server.utils.executors import run_interactive, run_snapshot
 from local_operator.server.utils.store_failures import (
     STORE_BUSY,
     STORE_OUT_OF_SPACE,
@@ -1880,6 +1880,29 @@ def host(request: Request) -> DesktopSessions:
         )
         request.app.state.desktop_sessions = pool
     return pool
+
+
+#: ``request.state`` attribute carrying ONE request's owner-ACK budget for
+#: ``prompt``'s admission. Set — and always cleared — by
+#: ``desktop_voice._admit`` around a live voice admission only (the short
+#: ``_LIVE_OWNER_ACK_TIMEOUT_S`` budget); absent for every other route and
+#: request, which keep the generic ``attach_client.ACK_TIMEOUT_S`` (15 s).
+#: Live voice ran on the generic envelope once and a loaded host's ~17 s
+#: acknowledgement turned "Open Slack." into a 15.1 s stall before the inbox
+#: spool even answered ``queued`` (2026-12-25).
+ADMISSION_ACK_TIMEOUT_STATE_ATTR = "_admission_ack_timeout_s"
+
+
+def admission_ack_budget(request: Request) -> dict[str, float]:
+    """The per-request ``ack_timeout_s`` kwarg for ``admit_prompt``, or nothing.
+
+    Empty for every request without the override, so a default send spreads
+    nothing new into the admission call and its frame stays byte-identical.
+    """
+    timeout_s = getattr(request.state, ADMISSION_ACK_TIMEOUT_STATE_ATTR, None)
+    if timeout_s is None:
+        return {}
+    return {"ack_timeout_s": float(timeout_s)}
 
 
 def receipts(request: Request) -> DesktopReceipts:
@@ -5716,6 +5739,12 @@ async def prompt(session_id: str, body: Prompt, request: Request):
                             # from before the modes never sees the key.
                             delivery=body.delivery,
                             **inline_ui_opt_in(inline_ui),
+                            # Live voice's short owner-ACK budget: a per-request
+                            # override only ``desktop_voice._admit`` sets (and
+                            # always clears) around THIS admission. Absent for
+                            # every other caller, who keep the generic 15 s
+                            # ``attach_client.ACK_TIMEOUT_S``; never a frame key.
+                            **admission_ack_budget(request),
                         )
                         admitted = True
                         if isinstance(admission_outcome, dict):
@@ -6057,6 +6086,8 @@ async def command(session_id: str, body: Command, request: Request):
     spec = slash_command_for("/goal" if goal_receipt else "/" + body.command.removeprefix("/"))
     if spec is None or not spec.desktop_destination:
         raise HTTPException(422, _wd.unknown_command().envelope())
+    if _is_deferrable_setting_switch(spec.name, body.args):
+        interaction_timing.note_pick(request, spec.name)
     if spec.name == "credential" and body.args:
         # The ONE command whose trailing text this route REFUSES rather than
         # consumes, because the secret is entered in the masked form. Left as its
@@ -6200,10 +6231,14 @@ async def command(session_id: str, body: Command, request: Request):
                 )
                 target = _resolved_model_selector(raw_target)
                 if kind == "model":
-                    await desktop_settings_intents._validate_model(str(value), effort_arg)
+                    await desktop_settings_intents._validate_model(
+                        str(value), effort_arg, executors=request.app
+                    )
                 elif kind == "effort":
                     if target is not None:
-                        await desktop_settings_intents._validate_model(target, str(value))
+                        await desktop_settings_intents._validate_model(
+                            target, str(value), executors=request.app
+                        )
                     elif str(value) not in TIER_EFFORTS:
                         raise HTTPException(
                             422,
@@ -6215,7 +6250,7 @@ async def command(session_id: str, body: Command, request: Request):
                         )
                 elif kind == "fast" and value is True:
                     if target is not None:
-                        await desktop_settings_intents._validate_fast(target)
+                        await desktop_settings_intents._validate_fast(target, executors=request.app)
                 cold_submit = (applier, kind, value, effort_arg, current.of(kind))
 
         async def execute():
@@ -8685,7 +8720,7 @@ async def events(
                             # large session's open does not spend loop time here
                             # (serve stall, 2026-11-15). Sequential with the
                             # other yields, so frame order is unchanged.
-                            text = await asyncio.to_thread(_sse_data, frame)
+                            text = await run_snapshot(request.app, _sse_data, frame)
                         else:
                             text = _sse_data(frame)
                         if ser_at:
@@ -8713,6 +8748,7 @@ async def events(
                             # Written: the first paint (or snapshot-free delta
                             # resume) no longer needs the GIL to itself, so a
                             # deferred scan may start now.
+                            interaction_timing.painted(scope)
                             release_paint()
                 except RemoteViewDenied:
                     # The owner ended the view under an open response, which has no

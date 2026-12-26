@@ -538,6 +538,68 @@ def test_projection_derives_tone_fraction_state_and_account_positions():
     assert [(r["account_index"], r["account_count"]) for r in fallback] == [(0, 2), (1, 2), (0, 1)]
 
 
+def test_projection_emits_allowlisted_openrouter_labels_and_balance_tone():
+    from local_operator.providers.usage import fetch_openrouter
+
+    async def build_report():
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/v1/key":
+                return httpx.Response(
+                    200, json={"data": {"usage": 8867.36, "limit": None, "is_free_tier": False}}
+                )
+            if request.url.path == "/api/v1/credits":
+                return httpx.Response(
+                    200, json={"data": {"total_credits": 43650.0, "total_usage": 41780.82}}
+                )
+            raise AssertionError(f"unexpected path {request.url.path}")
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            report = await fetch_openrouter(client, "sk-or-test")
+        assert report is not None
+        # A non-allowlisted label on an OpenRouter report must never cross.
+        report.limits.append(
+            UsageLimit(
+                "openrouter:extra",
+                "Vendor Workspace org_secret",
+                UsageAmount(remaining=1.0, unit="usd"),
+                "lifetime",
+                status="ok",
+            )
+        )
+        return report
+
+    or_report = asyncio.run(build_report())
+    other_report = UsageReport(
+        provider="deepseek",
+        limits=[
+            UsageLimit(
+                "deepseek:balance:usd", "Credits balance", UsageAmount(remaining=10, unit="usd")
+            )
+        ],
+    )
+    rows = mobile._phone_usage_projection([or_report, other_report])
+    by_id = {orig.id: proj for orig, proj in zip(or_report.limits, rows[0]["limits"])}
+
+    bal = by_id["openrouter:balance"]
+    assert bal["label"] == "Credits balance"
+    assert bal["tone"] == "ok"
+    assert bal["remaining_fraction"] is None
+    assert bal["amount"]["remaining"] == pytest.approx(1869.18)
+    assert bal["amount"]["used"] is None
+    assert bal["amount"]["limit"] is None
+
+    assert by_id["openrouter:spend"]["label"] == "Key spend"
+    assert by_id["openrouter:spend"]["tone"] == "unknown"
+    assert by_id["openrouter:spend"]["amount"]["used"] == pytest.approx(8867.36)
+
+    assert by_id["openrouter:total-spend"]["label"] == "Total spend"
+    assert by_id["openrouter:total-spend"]["tone"] == "unknown"
+    assert by_id["openrouter:total-spend"]["amount"]["used"] == pytest.approx(41780.82)
+
+    assert "label" not in by_id["openrouter:extra"]
+    assert all("label" not in lim for lim in rows[1]["limits"])
+
+
 def test_get_keeps_original_keys_and_adds_only(monkeypatch):
     """Older phone builds read only the first-release keys; none may change."""
     report = UsageReport(

@@ -7,6 +7,8 @@
   "providers.openrouter.usage.credits_balance": "क्रेडिट बैलेंस",
   "providers.openrouter.usage.key_limit": "कुंजी की सीमा",
   "providers.openrouter.usage.key_spend": "कुंजी का खर्च",
+  "providers.openrouter.usage.total_spend": "कुल खर्च",
+  "providers.openrouter.usage.purchased_total": "खरीद: {amount}",
   "providers.openrouter.usage.available": "{amount} उपलब्ध",
   "providers.openrouter.usage.grant_remaining": "शेष प्रोमोशनल क्रेडिट: {amount} (समाप्त हो सकता है)",
   "providers.openrouter.usage.spend_periods": "{daily} आज · {weekly} इस हफ़्ते · {monthly} इस महीने",

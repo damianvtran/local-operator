@@ -56,7 +56,7 @@ import re
 import sys
 import time
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence, cast
 
 from local_operator.asks import policy, render, store
 from local_operator.asks.surfaces import (
@@ -77,6 +77,7 @@ from local_operator.harness.types import (
     ImageContent,
     ask_command_problem,
 )
+from local_operator.stat_cache import clone_json
 from local_operator.team_bridge.ask_issuance import bridge_scope_digest
 
 logger = logging.getLogger(__name__)
@@ -362,8 +363,8 @@ class AskQueue:
         into record values. Caching over that exact ``[valid_low, valid_high)``
         window skips redundant folds during one answer -> refresh -> reconcile
         cycle while re-folding immediately when any deadline crosses, any
-        transcript row lands, or ``asks.jsonl`` changes on disk. Always returns
-        fresh deep copies so callers and relay derivation cannot mutate the cache.
+        transcript row lands, or ``asks.jsonl`` changes on disk. Returns the private
+        read-only fold; ``_fold_state`` owns detachment before relay derivation.
         """
         stat_sig = self._events_stat
         present_key = frozenset(present)
@@ -375,7 +376,7 @@ class AskQueue:
             and cached[1] == present_key
             and cached[2] <= now_ms < cached[3]
         ):
-            return copy.deepcopy(cached[4])
+            return cached[4]
         records = store.fold(events, now_ms, present_ids=present)
         if stat_sig is not None:
             valid_low, valid_high = _fold_validity_window(records, now_ms)
@@ -384,7 +385,7 @@ class AskQueue:
                 present_key,
                 valid_low,
                 valid_high,
-                copy.deepcopy(records),
+                records,
             )
         return records
 
@@ -410,7 +411,9 @@ class AskQueue:
                         pass
         return seen
 
-    def _fold_state(self, now_ms: int) -> tuple[list[dict[str, Any]], set[str]]:
+    def _fold_state(
+        self, now_ms: int, *, borrow: bool = False
+    ) -> tuple[list[dict[str, Any]], set[str]]:
         """``(records, present row ids)`` from ONE read of the log.
 
         Relay rows are resolved AFTER the local fold (#2520): their status,
@@ -423,6 +426,11 @@ class AskQueue:
         events = self._read_local_events()
         present = self._present_row_ids(events)
         records = self._fold_local_events(events, present, now_ms)
+        # A single answer refreshes the wire and index repeatedly. The bounded
+        # projection and single-id lookup need not copy the entire log each time.
+        # Only those readers borrow local rows and detach what escapes. Relays
+        # are always private: derivation mutates them and rereads their origins.
+        records = [clone_json(r) if not borrow or "relay" in r else r for r in records]
         self._apply_relay_derivation(records, now_ms, present)
         return records, present
 
@@ -2899,8 +2907,9 @@ class AskQueue:
         """
         stamp = now_ms if now_ms is not None else self._now()
         horizon_ms = store.LATE_WINDOW_S * 1000
-        rows: list[dict[str, Any]] = []
-        for record in self.records(stamp):
+        visible: list[dict[str, Any]] = []
+        records, _ = self._fold_state(stamp, borrow=True)
+        for record in records:
             # Exclude before the cap so hidden requests cannot displace visible asks.
             if conversation_only and store.is_native_bridge_request(record):
                 continue
@@ -2924,6 +2933,14 @@ class AskQueue:
                 continue
             if store.lapsed_hidden(status, expires_at, stamp, lapsed_visible_ms):
                 continue
+            visible.append(record)
+        # Preserve stable ties and open-first order, but build only rows that
+        # survive the cap. pending_row itself shallow-copies nested options.
+        visible.sort(
+            key=lambda row: (row.get("status") != store.STATUS_OPEN, -row.get("created_at", 0))
+        )
+        rows: list[dict[str, Any]] = []
+        for record in visible[: policy.PROJECTION_CAP]:
             # A DRAFT IS PUBLISHED ONLY FOR AN OPEN ASK (review round 2's one new
             # minor). Two reasons, and the first is the one that shows on the
             # wire: the mirrored card that consumes this field is open-only, so
@@ -2934,7 +2951,7 @@ class AskQueue:
             # in-flight answer for an ask the user can no longer answer.
             draft = (
                 self._drafts.get(str(record.get("ask_id")))
-                if drafts and status == store.STATUS_OPEN
+                if drafts and record["status"] == store.STATUS_OPEN
                 else None
             )
             # SA-D7 (2026-10-23): the card's context line — "3 messages from you
@@ -2946,19 +2963,13 @@ class AskQueue:
             since, last_user_at = self._card_context(record)
             rows.append(
                 store.pending_row(
-                    record,
+                    clone_json(record),
                     draft,
                     user_messages_since=since,
                     last_user_message_at=last_user_at,
                 )
             )
-        rows.sort(
-            key=lambda row: (
-                row.get("status") != store.STATUS_OPEN,
-                -row.get("created_at", 0),
-            )
-        )
-        return rows[: policy.PROJECTION_CAP]
+        return rows
 
     def _card_context(self, record: Mapping[str, Any]) -> tuple[int | None, int | None]:
         """The ask card's context pair, from the session's user-message stamp.
@@ -3264,9 +3275,10 @@ class AskQueue:
         answered", which would be a claim about work nobody did.
         """
         now = now_ms if now_ms is not None else self._now()
-        for record in self.records(now):
+        records, _ = self._fold_state(now, borrow=True)
+        for record in records:
             if record["ask_id"] == ask_id:
-                return record
+                return cast(dict[str, Any], clone_json(record))
         return None
 
     def _find(self, ask_id: str, now_ms: int) -> dict[str, Any] | None:
