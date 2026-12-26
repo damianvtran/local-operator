@@ -283,3 +283,114 @@ async def test_default_invocation_writes_its_receipt_outside_the_scratch_root(
     assert run.exit_code == 0
     # The scratch root, not the receipt, is what goes away at the end of the run.
     assert not run.receipts_dir.is_relative_to(Path(os.environ["LOCAL_OPERATOR_CONFIG_DIR"]))
+
+
+@pytest.mark.asyncio
+async def test_lease_contention_refuses_conflicts_without_preempting(
+    bench_script: ModuleType, isolated_env: Path
+) -> None:
+    """Native lease semantics end to end: refusal, not preemption."""
+    run = await bench_script.run_bench(
+        scenarios=["lease_contention"],
+        workdir=isolated_env / "home",
+        receipts_dir=isolated_env / "receipts",
+    )
+    row = _rows(run.receipt)["lease_contention"]
+    assert row["status"] == "passed", row["notes"]
+    assert "desktop_busy" in row["notes"]
+    assert run.exit_code == 0
+
+
+def test_fake_companion_lease_conflicts_mirror_native_refusal(
+    bench_script: ModuleType, tmp_path: Path
+) -> None:
+    """Background leases coexist; conflicting acquires are refused desktop_busy."""
+    companion = bench_script.FakeCompanion(tmp_path)
+
+    def acquire(
+        mode: str,
+        app_id: str,
+        window_id: str | None = None,
+        *,
+        session: str,
+    ) -> tuple[int, dict[str, Any]]:
+        target: dict[str, Any] = {"app_id": app_id}
+        if window_id is not None:
+            target["window_id"] = window_id
+        return companion._lease(
+            "req", {"operation": "acquire", "mode": mode, "target": target}, session, None
+        )
+
+    status_a, body_a = acquire("background", "com.example.Notes", "w1", session="sess-a")
+    status_b, body_b = acquire("background", "com.example.Mail", "w2", session="sess-b")
+    assert (status_a, body_a["ok"]) == (200, True)
+    assert (status_b, body_b["ok"]) == (200, True)
+    held_a = body_a["result"]["lease_id"]
+    held_b = body_b["result"]["lease_id"]
+    assert set(companion.leases) == {held_a, held_b}
+
+    # A device (input) lease conflicts with everything held.
+    status, refusal = acquire("input", "com.example.Notes", session="sess-c")
+    assert status == 409 and refusal["error"]["code"] == "desktop_busy"
+    assert refusal["error"]["retryable"] is True
+    expires_in = refusal["error"]["details"]["expires_in_s"]
+    assert 0 < float(expires_in) <= 300
+
+    # Same app, same window, and same window on another app all conflict.
+    for app_id, window_id in (
+        ("com.example.Notes", "w1"),
+        ("com.example.Notes", "w9"),
+        ("com.example.Other", "w2"),
+    ):
+        status, refusal = acquire("background", app_id, window_id, session="sess-c")
+        assert status == 409, (app_id, window_id, refusal)
+        assert refusal["error"]["code"] == "desktop_busy"
+        assert refusal["error"]["details"]["expires_in_s"] > 0
+
+    # Distinct app/window background leases still coexist (no preemption of the held two).
+    status, body_other = acquire("background", "com.example.Other", "w3", session="sess-c")
+    assert (status, body_other["ok"]) == (200, True)
+    assert {held_a, held_b} < set(companion.leases)
+
+    # The held leases survive the refusals and renew in place.
+    pre_renew_expires_at = companion.leases[held_a]["expires_at"]
+    renewed_status, renewed = companion._lease(
+        "req", {"operation": "update", "action": "renew", "ttl_s": 120}, "sess-a", held_a
+    )
+    assert renewed_status == 200 and renewed["ok"]
+    renewed_lease = renewed["result"]["lease"]
+    assert renewed_lease["lease_id"] == held_a
+    assert renewed_lease["ttl_s"] == 120
+    assert renewed_lease["expires_at"] > pre_renew_expires_at
+
+    # Renewing without ttl_s resets to the mode default (30 s), like native renew.
+    default_status, default_renewed = companion._lease(
+        "req", {"operation": "update", "action": "renew"}, "sess-a", held_a
+    )
+    assert default_status == 200 and default_renewed["ok"]
+    assert default_renewed["result"]["lease"]["ttl_s"] == 30
+
+    # Release is owner-checked like native; wrong session or unknown id is refused.
+    wrong_status, wrong = companion._lease(
+        "req", {"operation": "release", "lease_id": held_a}, "sess-b", held_a
+    )
+    assert wrong_status == 409 and wrong["error"]["code"] == "lease_owner_mismatch"
+    missing_status, missing = companion._lease(
+        "req", {"operation": "release", "lease_id": "no-such-lease"}, "sess-a", None
+    )
+    assert missing_status == 409 and missing["error"]["code"] == "lease_expired"
+
+    # Release everything the held sessions own, then the desktop acquire succeeds.
+    for lease_id, session in (
+        (held_a, "sess-a"),
+        (held_b, "sess-b"),
+        (body_other["result"]["lease_id"], "sess-c"),
+    ):
+        status, released = companion._lease(
+            "req", {"operation": "release", "lease_id": lease_id}, session, lease_id
+        )
+        assert status == 200 and released["ok"]
+    assert companion.leases == {}
+    status, body_desktop = acquire("input", "com.example.Notes", session="sess-c")
+    assert (status, body_desktop["ok"]) == (200, True)
+    assert body_desktop["result"]["lease"]["mode"] == "input"
