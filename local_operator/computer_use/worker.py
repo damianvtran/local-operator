@@ -3462,7 +3462,12 @@ class ComputerUseWorkerController:
         turn_id: str | None = None,
         cancel_workers: bool = False,
     ) -> None:
-        """Attention-turn teardown hook: release direct leases and optionally cancel workers."""
+        """Attention-turn teardown hook: release direct leases and optionally cancel workers.
+
+        The direct-lease release is awaited shielded in ``_lease_release_tasks`` so a
+        user stop mid-turn still clears the agent cursor's "Thinking..." label on
+        completion instead of leaving the lease to the 15 s heartbeat TTL.
+        """
         lease = self.direct_lease
         self.direct_interrupted = False
         self.pending_direct_cursor_scope = None

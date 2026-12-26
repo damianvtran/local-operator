@@ -2561,7 +2561,10 @@ class ComputerSession(Session):
                 return
             # Tier resolution probes the auth store, secret store and usage
             # cache (blocking sqlite/secret RPCs): run it off the event loop so
-            # a cold resolve can never stall HUD/stream traffic.
+            # a cold resolve can never stall HUD/stream traffic. This await runs
+            # before the Lane-1 and directive-listener tasks are created, so its
+            # yield cannot reorder them; a yield inside _run_reflex_lane would
+            # let the directive listener claim the directive first.
             tiers = await asyncio.to_thread(self.resolve_model_tiers)
 
             track, _ack_step = classify_launch_track(

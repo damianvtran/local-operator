@@ -639,6 +639,8 @@ def rank_fast_tier_candidates(provider: str, models: Sequence[ModelMetadata]) ->
         cost = model.cost
         family = derive_model_family(model)
         speed_class, speed_value = _speed_key(model)
+        # Free/promo routes ($0 aggregator pseudo-models) sort behind any priced
+        # roster model so the reflex lane tries a real fast model first.
         return (
             _tier_hint_rank(model.tier_hint),
             1 if _is_free_route(model) else 0,

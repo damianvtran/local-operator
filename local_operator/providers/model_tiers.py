@@ -134,6 +134,9 @@ MINI_TIER_ROSTER: Mapping[str, tuple[tuple[str, str | None], ...]] = {
         ("deepseek/deepseek-v4-flash", None),
     ),
     "radient": (
+        # Provider-agnostic System 1 fallback: when the logged-in default
+        # provider exposes no fast/mini tier, the reflex lane can still rank
+        # Radiant's fast tier from this roster.
         ("openai/gpt-4.1-mini", None),
         ("auto", None),
     ),
