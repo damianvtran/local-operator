@@ -10,12 +10,18 @@ primitive, its pure formatter, and both parent delivery paths.
 from __future__ import annotations
 
 import asyncio
+import os
+import select
+import subprocess
+import sys
+import time
 from pathlib import Path
 from types import MethodType, SimpleNamespace
 from typing import Any
 
 import pytest
 
+from local_operator.harness import comms as comms_module
 from local_operator.harness.comms import (
     CHILD_IMAGE_HINT_MAX_CHARS,
     _peek_image_paths,
@@ -31,10 +37,16 @@ from local_operator.harness.types import (
     ToolCall,
     ToolContext,
 )
-from local_operator.session.session import Session
+from local_operator.session import compression
+from local_operator.session.session import Session, _job_delivery_image_hint_for
 from local_operator.session.transcript import Transcript
 from local_operator.tools import builtin as builtin_module
 from local_operator.tools.builtin import _job_summary, execute_wait
+
+EXPECTED_GUIDANCE = (
+    "`read` key frames here to display them in this session, and embed them inline as "
+    "`![caption](/abs/path.png)`."
+)
 
 
 def _entry(payload: Any, entry_type: str = "message") -> Any:
@@ -86,44 +98,48 @@ async def _write_child_transcript(directory: Path, image_paths: list[str], bash_
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "created_at.json").write_text("1700000000.0", encoding="utf-8")
     journal = Transcript(directory)
-
-    await journal.append_message(Message.user("check the UI and run tests"))
-    for idx, path in enumerate(image_paths):
-        call_id = f"shot-{idx}"
-        await journal.append_message(
-            Message.assistant(
-                "", tool_calls=[ToolCall(id=call_id, name="read", arguments={"path": path})]
+    try:
+        await journal.append_message(Message.user("check the UI and run tests"))
+        for idx, path in enumerate(image_paths):
+            call_id = f"shot-{idx}"
+            await journal.append_message(
+                Message.assistant(
+                    "", tool_calls=[ToolCall(id=call_id, name="read", arguments={"path": path})]
+                )
             )
-        )
-        await journal.append_message(
-            Message(
-                role="tool",
-                tool_name="read",
-                tool_call_id=call_id,
-                content=[
-                    TextContent(text=f"Image {path} (1440x900 PNG, 20 KB)"),
-                    ImageContent(data="aGVsbG8=", mime_type="image/png"),
-                ],
+            await journal.append_message(
+                Message(
+                    role="tool",
+                    tool_name="read",
+                    tool_call_id=call_id,
+                    content=[
+                        TextContent(text=f"Image {path} (1440x900 PNG, 20 KB)"),
+                        ImageContent(data="aGVsbG8=", mime_type="image/png"),
+                    ],
+                )
             )
-        )
-    # Long tail of text-only test/git steps after the early screenshots.
-    for step in range(bash_steps):
-        call_id = f"bash-{step}"
-        await journal.append_message(
-            Message.assistant(
-                "",
-                tool_calls=[ToolCall(id=call_id, name="bash", arguments={"command": "pytest -q"})],
+        # Long tail of text-only test/git steps after the early screenshots.
+        for step in range(bash_steps):
+            call_id = f"bash-{step}"
+            await journal.append_message(
+                Message.assistant(
+                    "",
+                    tool_calls=[
+                        ToolCall(id=call_id, name="bash", arguments={"command": "pytest -q"})
+                    ],
+                )
             )
-        )
-        await journal.append_message(
-            Message(
-                role="tool",
-                tool_name="bash",
-                tool_call_id=call_id,
-                content=[TextContent(text=f"tests passed {step}")],
+            await journal.append_message(
+                Message(
+                    role="tool",
+                    tool_name="bash",
+                    tool_call_id=call_id,
+                    content=[TextContent(text=f"tests passed {step}")],
+                )
             )
-        )
-    await journal.append_message(Message.assistant("All checks finished."))
+        await journal.append_message(Message.assistant("All checks finished."))
+    finally:
+        journal.close()
 
 
 def test_recent_child_image_paths_last_n_distinct_and_odd_rows() -> None:
@@ -191,7 +207,7 @@ def test_format_child_image_hint_empty_two_lines_and_hard_cap() -> None:
     lines = hint.splitlines()
     assert len(lines) == 2
     assert lines[0] == "subagent image frames: /tmp/a.png, /tmp/b.png (+3 more)"
-    assert "`read`" in lines[1] and "`![caption](/abs/...)`" in lines[1]
+    assert lines[1] == EXPECTED_GUIDANCE
     assert len(hint) <= CHILD_IMAGE_HINT_MAX_CHARS
 
     # Four huge paths plus many omitted frames must ellipsize, never exceed cap,
@@ -203,7 +219,7 @@ def test_format_child_image_hint_empty_two_lines_and_hard_cap() -> None:
     assert len(cap_lines) == 2
     assert cap_lines[0].startswith("subagent image frames: ")
     assert "more)" in cap_lines[0] or "…" in cap_lines[0]
-    assert cap_lines[1].endswith("in your progress/final walkthrough.")
+    assert cap_lines[1] == EXPECTED_GUIDANCE
 
 
 def test_job_summary_optional_image_hint_preserves_spill(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -428,11 +444,227 @@ async def test_background_delivery_appends_hint_and_keeps_text_consistent(
             def session_dir_of(self, job_id: str) -> Path:
                 raise RuntimeError("ledger gone")
 
-        raising_stub = SimpleNamespace(_subagent_comms=_RaisingComms())
-        assert await Session._job_delivery_image_hint(raising_stub, missing_job) == ("", [])
+        raising_comms = _RaisingComms()
+        assert await _job_delivery_image_hint_for(raising_comms, missing_job) == ("", [])
+        # Non-path session_dir values from a duck-typed comms object are ignored.
+        assert await _job_delivery_image_hint_for(
+            SimpleNamespace(session_dir_of=lambda _jid: ""), missing_job
+        ) == ("", [])
         calls_before = list(comms.calls)
         bash_job = SimpleNamespace(id="b1", type="bash", status="completed")
         assert await Session._job_delivery_image_hint(stub, bash_job) == ("", [])
         assert comms.calls == calls_before
     finally:
         await manager.dispose()
+
+
+def _task_job(job_id: str, label: str) -> SimpleNamespace:
+    return SimpleNamespace(
+        id=job_id,
+        label=label,
+        type="task",
+        status="completed",
+        result_text=f"{label} report",
+        model_label="",
+        requested_model_label="",
+        consumed=False,
+    )
+
+
+def _stub_delivery_batch(
+    comms: Any,
+    *,
+    on_disk_ids: set[str],
+) -> tuple[Any, list[Any], list[Any], list[Any], list[Any]]:
+    stub = SimpleNamespace()
+    stub._subagent_comms = comms
+    stub._leaving_deliveries = False
+    stub._job_id = None
+    stub._disposed = False
+    stub._deferred_job_results = {}
+    delivered: list[Any] = []
+    held_calls: list[Any] = []
+    tasks: list[Any] = []
+    hint_calls: list[Any] = []
+
+    async def _counting_hint(self: Any, job: Any) -> tuple[str, list[str]]:
+        hint_calls.append(job)
+        return await Session._job_delivery_image_hint(self, job)
+
+    async def _prompt_messages(messages: list[Any], *, opener: str = "") -> None:
+        delivered.append((list(messages), opener))
+
+    def _spawn_background(coro: Any) -> None:
+        tasks.append(asyncio.get_running_loop().create_task(coro))
+
+    async def _hold(results: Any, held: Any) -> None:
+        held_calls.append((list(results), list(held)))
+
+    stub._transcript = SimpleNamespace(has_entry=lambda mid: mid in on_disk_ids)
+    stub._job_delivery_image_hint = MethodType(_counting_hint, stub)
+    stub._job_result_message = Session._job_result_message
+    stub._prompt_messages = _prompt_messages
+    stub._spawn_background = _spawn_background
+    stub._hold_job_results_for_next_turn = _hold
+    return stub, delivered, held_calls, tasks, hint_calls
+
+
+@pytest.mark.asyncio
+async def test_deliver_job_results_only_reads_hints_for_minted_rows(tmp_path: Path) -> None:
+    shot = str(tmp_path / "shots" / "minted.png")
+    child_dir = tmp_path / "child-minted"
+    await _write_child_transcript(child_dir, [shot], bash_steps=2)
+    jobs = [_task_job("j1", "one"), _task_job("j2", "two")]
+    results = [("j1", "one report", jobs[0]), ("j2", "two report", jobs[1])]
+    comms = _FakeComms({"j1": child_dir, "j2": child_dir})
+    m1 = Session._job_result_message("j1", "one report", jobs[0])
+    m2 = Session._job_result_message("j2", "two report", jobs[1])
+
+    # Case 1: live delivery with prebuilt messages never mints rows -> zero hint reads.
+    stub, delivered, held_calls, tasks, hint_calls = _stub_delivery_batch(comms, on_disk_ids=set())
+    await Session._deliver_job_results(stub, results, messages=[m1, m2])
+    if tasks:
+        await asyncio.gather(*tasks)
+        tasks.clear()
+    assert hint_calls == []
+    assert delivered[-1] == ([m1, m2], "job_result")
+
+    # Empty batch early-outs before any hint read.
+    await Session._deliver_job_results(stub, [])
+    assert hint_calls == []
+
+    # Case 2: leaving latch with all rows already on transcript reuses them verbatim.
+    stub._leaving_deliveries = True
+    stub._transcript = SimpleNamespace(has_entry=lambda mid: True)
+    await Session._deliver_job_results(stub, results, messages=[m1, m2])
+    assert hint_calls == []
+    assert held_calls[-1][1] == [m1, m2]
+
+    # Case 3: leaving latch with one unjournaled row reads hints ONLY for that row.
+    stub._transcript = SimpleNamespace(has_entry=lambda mid: mid == m1.id)
+    await Session._deliver_job_results(stub, results, messages=[m1, m2])
+    assert hint_calls == [jobs[1]]
+    held = held_calls[-1][1]
+    assert held[0] is m1
+    assert held[1].details["held"] is True
+    assert held[1].details["image_paths"] == [shot]
+
+    # Case 4: live delivery minting fresh rows still attaches every hint.
+    stub._leaving_deliveries = False
+    hint_calls.clear()
+    await Session._deliver_job_results(stub, results)
+    if tasks:
+        await asyncio.gather(*tasks)
+        tasks.clear()
+    assert hint_calls == [jobs[0], jobs[1]]
+    fresh_messages = delivered[-1][0]
+    assert all(msg.details["image_paths"] == [shot] for msg in fresh_messages)
+
+
+@pytest.mark.asyncio
+async def test_deliver_deferred_job_results_discards_without_image_hint_reads() -> None:
+    job = _task_job("j1", "deferred")
+    message = Session._job_result_message("j1", job.result_text, job)
+    stub, delivered, _held, tasks, hint_calls = _stub_delivery_batch(
+        _FakeComms({}), on_disk_ids=set()
+    )
+
+    # Discarded path 1: a child session's leftovers are already in its own transcript.
+    stub._job_id = "child-1"
+    stub._deferred_job_results = {"j1": (job, job.result_text, message)}
+    await Session._deliver_deferred_job_results(stub)
+    assert hint_calls == [] and delivered == [] and stub._deferred_job_results == {}
+
+    # Discarded path 2: disposed session off the leaving latch delivers nothing.
+    stub._job_id = None
+    stub._disposed = True
+    stub._deferred_job_results = {"j1": (job, job.result_text, message)}
+    await Session._deliver_deferred_job_results(stub)
+    assert hint_calls == [] and delivered == []
+
+    # Discarded path 3: every leftover was consumed via wait -> empty batch early-out.
+    stub._disposed = False
+    job.consumed = True
+    stub._deferred_job_results = {"j1": (job, job.result_text, message)}
+    await Session._deliver_deferred_job_results(stub)
+    assert hint_calls == [] and delivered == []
+    if tasks:
+        await asyncio.gather(*tasks)
+
+
+def test_child_image_hint_read_only_skips_writer_lock(tmp_path: Path) -> None:
+    """A live child holding the writer lock never delays our hint read (no 5s wait)."""
+    shot = str(tmp_path / "shots" / "locked.png")
+    child_dir = tmp_path / "child-locked"
+    asyncio.run(_write_child_transcript(child_dir, [shot], bash_steps=3))
+    expected_count = 1 + 2 * 1 + 2 * 3 + 1
+    assert compression.writer_holders(child_dir) == 0
+
+    repo_root = str(Path(comms_module.__file__).resolve().parents[2])
+    env = dict(os.environ)
+    env["PYTHONPATH"] = repo_root + (
+        os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
+    )
+    env["LOCAL_OPERATOR_CONFIG_DIR"] = str(tmp_path / "writer-config")
+    writer_code = (
+        "import sys\n"
+        "from local_operator.session.transcript import Transcript\n"
+        "writer = Transcript(sys.argv[1])\n"
+        "print('locked' if writer._writer_lock_held else 'unlocked', flush=True)\n"
+        "sys.stdin.read()\n"
+        "writer.close()\n"
+    )
+    started = time.monotonic()
+    proc = subprocess.Popen(
+        [sys.executable, "-c", writer_code, str(child_dir)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    ro_ids: list[str] = []
+    try:
+        assert proc.stdout is not None
+        ready, _, _ = select.select([proc.stdout], [], [], 15.0)
+        assert ready, "writer-lock subprocess failed to open Transcript"
+        line = proc.stdout.readline().strip()
+        assert line == "locked", f"unexpected writer lock status: {line!r}"
+
+        # Subprocess holds the OS flock; parent has 0 holds before and after our read.
+        assert compression.writer_holders(child_dir) == 0
+        read_start = time.monotonic()
+        hint, paths = child_image_hint_for_session_dir(child_dir)
+        read_elapsed = time.monotonic() - read_start
+        assert paths == [shot] and shot in hint
+        assert read_elapsed < 2.0, f"hint read blocked on writer lock for {read_elapsed:.2f}s"
+        assert compression.writer_holders(child_dir) == 0
+
+        view = Transcript(child_dir, read_only=True)
+        try:
+            assert view._prefix is None
+            ro_ids = [entry.id for entry in view.entries()]
+        finally:
+            view.close()
+        assert len(ro_ids) == expected_count
+        assert compression.writer_holders(child_dir) == 0
+    finally:
+        if proc.stdin is not None and not proc.stdin.closed:
+            proc.stdin.close()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                pipe.close()
+
+    # Once the subprocess releases its writer lock, writer and read-only views match.
+    writer_view = Transcript(child_dir)
+    try:
+        assert [entry.id for entry in writer_view.entries()] == ro_ids
+    finally:
+        writer_view.close()
+    assert compression.writer_holders(child_dir) == 0
+    assert time.monotonic() - started < 3.0, "lock-contention test must stay fast (<3s)"

@@ -5706,8 +5706,8 @@ def _peek_image_paths(entries: list[Any], first: int, last: int) -> tuple[list[s
 CHILD_IMAGE_HINT_MAX_CHARS = 600
 
 _CHILD_IMAGE_HINT_GUIDANCE = (
-    "`read` paths above here to display them in this session, and embed key ones as "
-    "`![caption](/abs/...)` in your progress/final walkthrough."
+    "`read` key frames here to display them in this session, and embed them inline as "
+    "`![caption](/abs/path.png)`."
 )
 
 
@@ -5781,9 +5781,10 @@ def child_image_hint_for_session_dir(
     """Synchronous ``(hint, paths)`` for a child transcript directory.
 
     Runs off the event loop via ``asyncio.to_thread`` from ``wait`` and background
-    job delivery. Reads through a FRESH ``Transcript`` (tolerant of a half-written
-    final line, matching ``SubagentComms.peek``), guards missing directories so
-    ``Transcript`` never ``mkdir``s a vanished session, and never raises.
+    job delivery. Reads through a FRESH read-only ``Transcript`` (tolerant of a
+    half-written final line, with no writer lock, ``WRITER_LOCK_WAIT_S`` wait, or
+    ``restore_for_write``), guards missing directories so ``Transcript`` never
+    ``mkdir``s a vanished session, and never raises.
     """
     if session_dir is None:
         return "", []
@@ -5793,7 +5794,7 @@ def child_image_hint_for_session_dir(
             return "", []
         from local_operator.session.transcript import Transcript
 
-        entries = Transcript(directory).entries()
+        entries = Transcript(directory, read_only=True).entries()
         paths, total = recent_child_image_paths(entries, limit=limit)
         return format_child_image_hint(paths, total), paths
     except Exception:  # noqa: BLE001 — frame hints never fail wait/delivery

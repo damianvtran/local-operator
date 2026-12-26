@@ -40604,7 +40604,7 @@ async def _child_image_hint(context: ToolContext | None, job_id: str) -> tuple[s
         return "", []
     try:
         session_dir = session_dir_of(job_id)
-        if session_dir is None:
+        if not isinstance(session_dir, (str, Path)) or not str(session_dir).strip():
             return "", []
         from local_operator.harness.comms import child_image_hint_for_session_dir
 
