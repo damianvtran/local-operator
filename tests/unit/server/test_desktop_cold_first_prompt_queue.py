@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import gzip
+import json
 import struct
 import time
 import uuid
@@ -34,6 +35,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+import pytest_asyncio
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
@@ -95,6 +97,17 @@ def _isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[tuple[Pat
         lambda config_dir, session_id: raised.append((Path(config_dir), session_id)),
     )
     return raised
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def _cleanup_held_warm_tasks() -> Any:
+    """Never let a held-warm monitor leak into the next test or pool close."""
+    yield
+    tasks = list(desktop_sessions._COLD_QUEUE_WARM_TASKS)
+    for t in tasks:
+        t.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 class _ColdHarness:
@@ -495,11 +508,14 @@ async def test_an_absent_or_zero_byte_transcript_is_still_a_new_conversation(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["non-empty", "compressed"])
-async def test_a_cold_existing_conversation_queues_followups_without_blocking(
+async def test_a_cold_existing_conversation_falls_through_to_direct_admission(
     tmp_path: Path, kind: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Cold follow-ups (non-empty plain OR compressed transcript) queue inbox-first:
-    admit_prompt is NEVER called and the response returns while bind is parked."""
+    """Non-empty cold follow-ups stay on direct admission (NOT cold inbox queue):
+    same ``_cold_queue_session_eligible`` predicate drives ``control_only=False``
+    at the door and ``_queue_cold_first_prompt`` returning ``None``."""
+    from local_operator.session.attached import AttachedSession
+
     async with _ColdHarness(tmp_path) as harness:
         journal = Transcript(harness.directory)
         await journal.append_message(Message.user("an earlier question"))
@@ -507,34 +523,40 @@ async def test_a_cold_existing_conversation_queues_followups_without_blocking(
             raw = (harness.directory / "transcript.jsonl").read_bytes()
             (harness.directory / "transcript.jsonl.gz").write_bytes(gzip.compress(raw))
             (harness.directory / "transcript.jsonl").unlink()
-        calls, admit = _admit_recorder()
-        boot = _ParkedBoot()
-        request_id = str(uuid.uuid4())
-        async with harness.pool.session(harness.session_id) as bridge:
-            assert bridge.remote is not None and bridge.remote.is_cold
-            monkeypatch.setattr(bridge.remote, "admit_prompt", admit)
-            bridge.remote._ensure_bound = boot.bind_instance  # type: ignore[method-assign]
-            response = await asyncio.wait_for(
-                harness.post({"request_id": request_id, "text": "follow up"}),
-                DEADLOCK_GUARD_S,
-            )
-            assert response.status_code == 200, response.text
-            result = response.json()["result"]
-            assert result["status"] == "queued", result
-            assert result["detail"] == SPOOL_RECEIPT_PROMPT
-            assert calls == [], "cold queue must not call admit_prompt"
-            assert len(peek_inbox(harness.directory)) == 1
-            assert not boot.release.is_set()
-            boot.release.set()
-            if bridge.warm_task is not None:
-                await asyncio.wait_for(bridge.warm_task, timeout=5)
 
-            again = await asyncio.wait_for(
-                harness.post({"request_id": request_id, "text": "follow up"}),
-                DEADLOCK_GUARD_S,
+        body_model = desktop_sessions.Prompt(request_id=str(uuid.uuid4()), text="follow up")
+        assert (
+            await desktop_sessions._cold_queue_session_eligible(
+                harness.root, harness.session_id, body_model
             )
-            assert again.json()["result"]["replayed"] is True
-            assert len(peek_inbox(harness.directory)) == 1
+            is False
+        )
+
+        seen_control: list[bool] = []
+        real_session = DesktopSessions.session
+
+        def spy_session(self: DesktopSessions, sid: str, *a: Any, **kw: Any) -> Any:
+            seen_control.append(bool(kw.get("control_only")))
+            return real_session(self, sid, *a, **kw)
+
+        monkeypatch.setattr(DesktopSessions, "session", spy_session)
+        boot = _ParkedBoot()
+        monkeypatch.setattr(AttachedSession, "_ensure_bound", boot.bind_class)
+
+        pending = asyncio.create_task(
+            harness.post({"request_id": body_model.request_id, "text": "follow up"})
+        )
+        try:
+            for _ in range(200):
+                if seen_control:
+                    break
+                await asyncio.sleep(0.01)
+            assert seen_control == [False], seen_control
+            assert peek_inbox(harness.directory) == [], "non-empty follow-up was inbox-spooled"
+        finally:
+            boot.release.set()
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -543,8 +565,6 @@ async def test_a_prewarmed_runtime_record_and_pid_still_queue_subsecond(
 ) -> None:
     """Desktop prewarm publishes a runtime record/owner_pid before send: that must
     NOT push a cold viewer into blocking admit_prompt."""
-    import os
-
     from local_operator.server.utils.desktop_sessions import DesktopSessionBridge
     from local_operator.session.attached import AttachedSession
     from local_operator.session.runtime import registry
@@ -556,10 +576,10 @@ async def test_a_prewarmed_runtime_record_and_pid_still_queue_subsecond(
         # on its published record; patch live_inbox_owner to None to model the
         # boot window where the viewer's drain has not been classified ready.
         rec = _record(harness.session_id, 59911, cwd=harness.workspace)
-        rec.pid = os.getpid()
+        rec.pid = 4242
         rec.capabilities = [*rec.capabilities, LIVE_INBOX_CAPABILITY]
         registry.publish(rec, harness.root)
-        (harness.directory / ".session.pid").write_text(str(os.getpid()))
+        (harness.directory / ".session.pid").write_text("4242")
         monkeypatch.setattr(inbox_module, "live_inbox_owner", lambda *_a: None)
 
         admit_mock_calls: list[Any] = []
@@ -874,43 +894,210 @@ async def test_a_live_inbox_owner_or_runtime_record_does_not_disqualify_cold_bri
                 )
                 assert result is not None and result["status"] == "queued", result
             assert len(peek_inbox(harness.directory)) == 2
+            for _ in range(100):
+                if len(warmed) == 2:
+                    break
+                await asyncio.sleep(0.02)
             assert len(warmed) == 2
 
 
 @pytest.mark.asyncio
-async def test_without_a_bridge_holder_the_row_and_owed_turn_outlive_the_cancelled_warm(
+async def test_without_an_sse_holder_the_held_warm_delivers_and_releases_the_bridge(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A probe/one-shot sender still gets a durable promise: wake=True's obligation.
+    """MAJOR-1: with NO SSE viewer and no external bridge holder, the route's
+    own ``bridge.release()`` on request exit must NOT cancel ``warm_task``.
 
-    The bridge is reference-counted and its detach cancels the fire-and-forget
-    warm. That is why the row is written BEFORE the warm and carries
-    ``wake=True``: the owed-turn record is what lets the wake supervisor raise
-    a runtime when the bridge's own warm cannot outlive the request.
+    Uses the REAL ``DesktopSessionBridge`` acquire/release/_detach/warm_task
+    lifecycle and REAL ``bridge.warm()``; fakes ONLY ``remote.warm_runtime()``
+    (gated on an event so the request returns while warm is still in flight,
+    proving ``users`` stays >0 via the held reference, then drains the row).
     """
     from local_operator.session.attached import AttachedSession
 
+    cancelled: list[bool] = []
+    warm_started = asyncio.Event()
+    allow_finish = asyncio.Event()
+
     async with _ColdHarness(tmp_path) as harness:
-        boot = _ParkedBoot()
-        monkeypatch.setattr(AttachedSession, "_ensure_bound", boot.bind_class)
+        request_id = str(uuid.uuid4())
+
+        async def fake_warm_runtime(self: AttachedSession, *a: Any, **kw: Any) -> None:
+            warm_started.set()
+            try:
+                await asyncio.wait_for(allow_finish.wait(), timeout=15)
+            except asyncio.CancelledError:
+                cancelled.append(True)
+                raise
+            for r in list(peek_inbox(harness.directory)):
+                inbox_module.remove_owner_row(harness.directory, r.command_id)
+
+        monkeypatch.setattr(AttachedSession, "warm_runtime", fake_warm_runtime)
         response = await asyncio.wait_for(
-            harness.post({"request_id": str(uuid.uuid4()), "text": "from a one-shot probe"}),
+            harness.post({"request_id": request_id, "text": "from a probe with no viewer"}),
             DEADLOCK_GUARD_S,
         )
         assert response.status_code == 200, response.text
         assert response.json()["result"]["status"] == "queued", response.text
+        await asyncio.wait_for(warm_started.wait(), timeout=5)
 
-        # The request's own bridge was the last holder, so its warm was bound
-        # to it and cancelled on release (possibly before its first step ran);
-        # the row and obligation remain regardless.
-        assert boot.calls in ([], [False]), boot.calls
-        assert not boot.release.is_set(), "the warm was never allowed to finish"
-        rows = peek_inbox(harness.directory)
-        assert [row.text for row in rows] == ["from a one-shot probe"]
-        obligation = read_spooled_turn(harness.root, harness.session_id)
-        assert obligation is not None, "wake=True must leave an owed-turn record"
-        assert obligation["rows"] == 1
-        assert obligation["cwd"] == str(harness.workspace)
+        bridge = harness.pool.bridges[harness.session_id]
+        assert bridge.users >= 1, f"bridge ref dropped before delivery: users={bridge.users}"
+        assert bridge.warm_task is not None and not bridge.warm_task.cancelled()
+        assert cancelled == [], "warm_runtime was cancelled on request release without SSE"
+
+        allow_finish.set()
+        for _ in range(250):
+            if bridge.users == 0 and not desktop_sessions._COLD_QUEUE_WARM_TASKS:
+                break
+            await asyncio.sleep(0.02)
+        assert cancelled == []
+        assert peek_inbox(harness.directory) == []
+        assert bridge.users == 0, f"leaked bridge ref after delivery: {bridge.users}"
+
+
+@pytest.mark.asyncio
+async def test_boot_transition_queue_holds_real_bridge_until_delivery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``_queue_or_refuse`` boot_transition arm holds the bridge ref across the
+    caller's release (real bridge lifecycle, fake only warm_runtime)."""
+    from types import SimpleNamespace
+
+    from local_operator.session.attached import (
+        AttachedSession,
+        RuntimeUnresponsiveError,
+    )
+    from local_operator.session.runtime.types import LIVE_INBOX_CAPABILITY
+
+    cancelled: list[bool] = []
+    warm_started = asyncio.Event()
+    allow_finish = asyncio.Event()
+
+    async with _ColdHarness(tmp_path) as harness:
+        body = desktop_sessions.Prompt(request_id=str(uuid.uuid4()), text="boot transition row")
+        (harness.directory / ".session.pid").write_text("4242")
+        monkeypatch.setattr(
+            "local_operator.session.runtime.inbox.live_inbox_owner", lambda *_a: None
+        )
+        monkeypatch.setattr(
+            attach_client,
+            "find_runtime_record",
+            lambda *_a, **_k: (
+                SimpleNamespace(pid=4242, capabilities=(LIVE_INBOX_CAPABILITY,)),
+                4242,
+            ),
+        )
+
+        async def fake_warm_runtime(self: AttachedSession, *a: Any, **kw: Any) -> None:
+            warm_started.set()
+            try:
+                await asyncio.wait_for(allow_finish.wait(), timeout=15)
+            except asyncio.CancelledError:
+                cancelled.append(True)
+                raise
+            for r in list(peek_inbox(harness.directory)):
+                inbox_module.remove_owner_row(harness.directory, r.command_id)
+
+        monkeypatch.setattr(AttachedSession, "warm_runtime", fake_warm_runtime)
+        async with harness.pool.session(harness.session_id, control_only=True) as bridge:
+            out = await desktop_sessions._queue_or_refuse(
+                _fake_request(harness.root),
+                harness.session_id,
+                body,
+                RuntimeUnresponsiveError("owner is still starting"),
+                bridge=bridge,
+            )
+            assert out["status"] == "queued"
+            await asyncio.wait_for(warm_started.wait(), timeout=5)
+
+        # Caller (route stand-in) released its ref and NO SSE is open.
+        bridge = harness.pool.bridges[harness.session_id]
+        assert bridge.users >= 1, "boot_transition hold dropped with caller release"
+        assert cancelled == []
+        assert len(peek_inbox(harness.directory)) == 1
+
+        allow_finish.set()
+        for _ in range(250):
+            if bridge.users == 0 and not desktop_sessions._COLD_QUEUE_WARM_TASKS:
+                break
+            await asyncio.sleep(0.02)
+        assert cancelled == []
+        assert peek_inbox(harness.directory) == []
+        assert bridge.users == 0
+
+
+@pytest.mark.asyncio
+async def test_cold_queue_excludes_attachment_and_prebinding_sidecars(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``attachment.json`` (team OR agent, or unreadable) and half-written
+    ``local-team-binding.json`` stay on direct admission; prewarm record WITH
+    ``live-inbox-v1`` on a clean empty chat still queues."""
+    from types import SimpleNamespace
+
+    from local_operator.session.runtime.types import LIVE_INBOX_CAPABILITY
+
+    async with _ColdHarness(tmp_path) as harness:
+        req = SimpleNamespace(
+            app=SimpleNamespace(
+                state=SimpleNamespace(config_manager=SimpleNamespace(config_dir=harness.root))
+            )
+        )
+
+        async def eligible_now(text: str) -> bool:
+            return await desktop_sessions._cold_queue_session_eligible(
+                harness.root,
+                harness.session_id,
+                desktop_sessions.Prompt(request_id=str(uuid.uuid4()), text=text),
+            )
+
+        assert await eligible_now("clean new chat") is True
+
+        cases = [
+            ("team", {"team": "lopdev", "agent": "", "goal": ""}),
+            ("agent", {"team": "", "agent": "researcher", "goal": ""}),
+        ]
+        for label, payload in cases:
+            (harness.directory / "attachment.json").write_text(
+                json.dumps(payload), encoding="utf-8"
+            )
+            assert await eligible_now(label) is False, label
+
+            async with harness.pool.session(harness.session_id, control_only=True) as bridge:
+                out = await desktop_sessions._queue_cold_first_prompt(
+                    cast(Any, req),
+                    harness.session_id,
+                    desktop_sessions.Prompt(request_id=str(uuid.uuid4()), text=label),
+                    bridge,
+                    inline_ui=False,
+                )
+            assert out is None, label
+            assert peek_inbox(harness.directory) == []
+
+        (harness.directory / "attachment.json").write_text("{broken", encoding="utf-8")
+        assert await eligible_now("corrupt attachment") is False
+        (harness.directory / "attachment.json").unlink()
+
+        (harness.directory / "local-team-binding.json").write_text(
+            json.dumps({"name": "lopdev"}), encoding="utf-8"
+        )
+        assert await eligible_now("half binding") is False
+        (harness.directory / "local-team-binding.json").unlink()
+
+        # Clean empty transcript + prewarm record with live-inbox-v1 IS eligible.
+        monkeypatch.setattr(
+            attach_client,
+            "find_runtime_record",
+            lambda *_a, **_k: (
+                SimpleNamespace(pid=4242, capabilities=(LIVE_INBOX_CAPABILITY,)),
+                4242,
+            ),
+        )
+        monkeypatch.setattr(
+            "local_operator.session.runtime.inbox.live_inbox_owner", lambda *_a: None
+        )
+        assert await eligible_now("prewarmed clean chat") is True
 
 
 @pytest.mark.asyncio

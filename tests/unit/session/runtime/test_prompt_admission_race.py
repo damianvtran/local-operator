@@ -936,6 +936,14 @@ async def test_dispose_spools_queued_prompts_and_explicit_stop_never_wakes(
 
     # Case A: non-user-stop dispose (e.g. build retirement) spools queued prompts.
     session1, handle1, _ = await _idle_real_session(tmp_path / "one")
+    rejected1: list[str] = []
+    orig_reject1 = handle1._fold.note_prompt_rejected
+
+    def spy_reject1(reason: str) -> Any:
+        rejected1.append(reason)
+        return orig_reject1(reason)
+
+    monkeypatch.setattr(handle1._fold, "note_prompt_rejected", spy_reject1)
     dir1 = tmp_path / "one" / "sess"
     gate = asyncio.Event()
 
@@ -966,10 +974,21 @@ async def test_dispose_spools_queued_prompts_and_explicit_stop_never_wakes(
     assert not handle1._command_reservations.holds("dispose-q1")
     assert not handle1._command_reservations.holds("dispose-q2")
     assert raised == [dir1.name, dir1.name], raised
+    # MINOR-1: a dispose-SPOOLED prompt was accepted durably -> never paint
+    # "not sent: session closed before the prompt was admitted" on it.
+    assert rejected1 == [], rejected1
 
     # Case B: explicit user session stop fails cleanly and never wakes.
     raised.clear()
     session2, handle2, _ = await _idle_real_session(tmp_path / "two")
+    rejected2: list[str] = []
+    orig_reject2 = handle2._fold.note_prompt_rejected
+
+    def spy_reject2(reason: str) -> Any:
+        rejected2.append(reason)
+        return orig_reject2(reason)
+
+    monkeypatch.setattr(handle2._fold, "note_prompt_rejected", spy_reject2)
     dir2 = tmp_path / "two" / "sess"
     gate2 = asyncio.Event()
 
@@ -993,3 +1012,5 @@ async def test_dispose_spools_queued_prompts_and_explicit_stop_never_wakes(
     assert peek_inbox(dir2) == [], "explicit user stop must not spool wake work"
     assert raised == []
     assert not handle2._command_reservations.holds("stop-q1")
+    # Unspooled + unadmitted prompts still get the honest rejection notice.
+    assert any("session closed" in reason for reason in rejected2), rejected2

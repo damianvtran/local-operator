@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import pytest_asyncio
 
 from local_operator.mobile import attach_client
 from local_operator.session.inline_ui_text import INLINE_UI_V1
@@ -768,6 +769,7 @@ async def test_queue_or_refuse_during_boot_queues_with_raise_reader_and_warm(
 
     from local_operator.server.routes import desktop_sessions as ds
     from local_operator.session.attached import RuntimeUnresponsiveError
+    from local_operator.session.runtime import inbox as inbox_module
     from local_operator.session.runtime.inbox import SPOOL_RECEIPT_PROMPT
     from local_operator.wakes import spooled as spooled_module
 
@@ -809,19 +811,30 @@ async def test_queue_or_refuse_during_boot_queues_with_raise_reader_and_warm(
             cwd = str(harness.inputs)
             remote = _Remote()
 
+            def __init__(self) -> None:
+                self.users = 1
+
+            async def acquire(self, **_kw: Any) -> Any:
+                self.users += 1
+                return self.remote
+
+            async def release(self) -> None:
+                self.users -= 1
+
             async def warm(self) -> str:
                 warm_calls.append(1)
                 return "warming"
 
         body = ds.Prompt(request_id=str(uuid.uuid4()), text="queued while booting")
         err = RuntimeUnresponsiveError("owner is still starting")
+        bridge_obj = _Bridge()
         out = await ds._queue_or_refuse(
-            _fake_req(tmp_path), harness.session_id, body, err, bridge=_Bridge()
+            _fake_req(tmp_path), harness.session_id, body, err, bridge=bridge_obj
         )
         assert out["status"] == "queued" and out["detail"] == SPOOL_RECEIPT_PROMPT
         rows = peek_inbox(directory)
         assert len(rows) == 1 and rows[0].command_id == body.request_id
-        assert warm_calls == [1]
+
         assert len(raised) == 1 and raised[0][1] == harness.session_id
 
         # Pinned delivery and stopped sessions keep the refusal, unchanged.
@@ -831,6 +844,19 @@ async def test_queue_or_refuse_during_boot_queues_with_raise_reader_and_warm(
                 _fake_req(tmp_path), harness.session_id, pinned, err, bridge=_Bridge()
             )
         assert len(peek_inbox(directory)) == 1
+        for _ in range(100):
+            if warm_calls == [1]:
+                break
+            await asyncio.sleep(0.02)
+        assert warm_calls == [1]
+        assert bridge_obj.users == 2
+        # Simulate successor drain consuming the row -> hold task releases its ref.
+        inbox_module.remove_owner_row(directory, body.request_id)
+        for _ in range(200):
+            if bridge_obj.users == 1 and not ds._COLD_QUEUE_WARM_TASKS:
+                break
+            await asyncio.sleep(0.02)
+        assert bridge_obj.users == 1, f"hold ref not released after drain: {bridge_obj.users}"
 
 
 def _fake_req(root: Path) -> Any:
@@ -839,3 +865,15 @@ def _fake_req(root: Path) -> Any:
     return SimpleNamespace(
         app=SimpleNamespace(state=SimpleNamespace(config_manager=SimpleNamespace(config_dir=root)))
     )
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def _cleanup_cold_queue_warm_tasks() -> Any:
+    from local_operator.server.routes import desktop_sessions as ds
+
+    yield
+    tasks = list(ds._COLD_QUEUE_WARM_TASKS)
+    for t in tasks:
+        t.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)

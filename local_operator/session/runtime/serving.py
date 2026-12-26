@@ -2984,7 +2984,11 @@ class ServingSessionHandle(SessionHandle):
                 command.admitted.set_exception(
                     RuntimeError("session closed before the prompt was admitted")
                 )
-            self._fold.note_prompt_rejected("session closed before the prompt was admitted")
+            # A prompt handed to the durable successor inbox WAS accepted:
+            # painting "not sent: session closed" on it tells the user a lie
+            # about a message that will run on the next runtime.
+            if command.spooled_receipt is None:
+                self._fold.note_prompt_rejected("session closed before the prompt was admitted")
         self._notify()
         # A grant parked on a browser round trip would otherwise outlive the
         # session it authenticates: it holds the loopback redirect port and a

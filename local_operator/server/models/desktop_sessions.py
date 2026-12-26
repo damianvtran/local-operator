@@ -1491,8 +1491,9 @@ class MessageAdmission(BaseModel):
     inheritance would advertise ``pending``/``failed`` on a route that awaits its
     acknowledgement to completion and can therefore answer neither — it returns
     ``admitted``, ``queued`` (a busy owner's inbox, or a brand-new empty local
-    conversation whose first prompt was queued rather than held across its cold
-    boot) or raises the 503 ladder in ``errors()``. A field type here is
+    conversation with no pending team/agent attachment whose first prompt was
+    queued rather than held across its cold boot) or raises the 503 ladder in
+    ``errors()``. A field type here is
     the API contract for the Electron implementers, so it states what this route
     can actually produce.
     """
@@ -1500,8 +1501,9 @@ class MessageAdmission(BaseModel):
     #: ``queued`` is the durable inbox answer, from one of two doors: a busy
     #: owner that did not acknowledge inside the control envelope
     #: (``routes.desktop_sessions._queue_or_refuse``), or a brand-new empty local
-    #: conversation whose first prompt is queued before its runtime boots
-    #: (``_queue_cold_first_prompt``). Not in the transcript yet -- the renderer
+    #: conversation with no pending team/agent attachment whose first prompt is
+    #: queued before its runtime boots (``_queue_cold_first_prompt``). Not in the
+    #: transcript yet -- the renderer
     #: paints it pending, never failed -- and a retry of the same request id
     #: replays this receipt rather than queueing twice. The cold-start door's
     #: detail is "queued for the next runtime — it will run it", not the busy

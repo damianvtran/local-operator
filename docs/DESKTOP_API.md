@@ -2240,29 +2240,38 @@ attaches to it BOUNDED (see "A read never needs an answering owner" above),
 never starts one, and answers from disk if it does not.
 HTTP shutdown/last-reader cleanup only disposes the viewer; it never stops work.
 
-**A local conversation whose runtime is cold or not yet ready is queued
-inbox-first, not awaited across the bind.** When the bridge is local and not a
-peer row, `remote.is_cold` or `not remote.owner_reachable` or `remote.recovering`
-holds, the session is not explicitly stopped, and the request is an ordinary
-`mode="prompt"` with no raw `audio`, pinned `queue`/`both` delivery or on-screen
-Computer directive, `POST .../{id}/messages` writes the durable `inbox.jsonl`
-row up front (`wake=True`, `source=user`, `command_id=request_id`, staged
-`image_refs`/`file_refs`, and `input_mode`/`input_path` carried on the row),
-starts or joins the background `warm()`, and answers
-`200 {status:"queued", detail:"queued for the next runtime — it will run it"}`
-immediately — whether or not a transcript already exists, and whether or not a
-prewarmed runtime record or `owner_pid` is already published. Dictated/mixed
-`input_mode` and `stt_receipt_ids` ARE eligible: `input_mode`/`input_path` ride
-the spool row into `handle.prompt` on the boot/live drain, and `stt_receipt_ids`
+**A brand-new local conversation's first prompt is queued inbox-first, not awaited
+across the bind.** When the bridge is local and not a peer row, `remote.is_cold` or
+`not remote.owner_reachable` or `remote.recovering` holds, the session is not
+explicitly stopped, the transcript is empty (absent or zero-byte plain file, no
+archive), there is NO `attachment.json` or `local-team-binding.json`/unbound `mesh.json` stamp (so no
+pending team/agent restore or authority re-authorization), and the request is an
+ordinary `mode="prompt"` with no raw `audio`, pinned `queue`/`both` delivery or
+on-screen Computer directive, `POST .../{id}/messages` writes the durable
+`inbox.jsonl` row up front (`wake=True`, `source=user`, `command_id=request_id`,
+staged `image_refs`/`file_refs`, and `input_mode`/`input_path` carried on the row),
+and answers `200 {status:"queued", detail:"queued for the next runtime — it will run it"}`
+immediately. A prewarmed runtime record or spawning `owner_pid` does NOT disqualify
+an empty first prompt. To keep the fire-and-forget warm alive when no SSE viewer
+holds the bridge, the route takes one extra `bridge.acquire(control_only=True)`
+reference BEFORE writing the row and a background monitor holds it until the row
+leaves `inbox.jsonl` (bounded by a 60s deadline, warm-failure grace or explicit
+stop), releasing it in `finally`; the runtime child then finishes the turn in the
+background and normal residency rules reclaim idle runtimes. Dictated/mixed
+`input_mode` and `stt_receipt_ids` ARE eligible on this path: `input_mode`/`input_path`
+ride the spool row into `handle.prompt` on the boot/live drain, and `stt_receipt_ids`
 are claimed once after the durable queue write (replays only run `replay=True`
-handoff repair and never double-claim). When `live_inbox_owner` is absent only
-because the runtime is still booting/transitioning (record/pid or cold/warming
-bridge, and not stopped), `_queue_or_refuse` likewise writes with
-`raise_reader=True` plus background `warm()` instead of returning a 503; healthy
-live owners keep `raise_reader=False`. Only a warm, reachable, non-recovering
-local owner falls through to direct `admit_prompt`. Still never queued:
-`steer`, raw audio, pinned delivery modes, an on-screen Computer turn, peer
-bridges, or a stopped session. Post-admission bookkeeping after the owner has
+handoff repair and never double-claim). Non-empty follow-ups, pre-binding or
+team/agent-attached sessions, and warm/reachable owners take direct `admit_prompt`
+through normal `join_warm`/`attach_existing` acquisition and return `"admitted"`
+(backed by in-queue `TurnInFlight` retry and dispose-time spool, so an admitted
+prompt is never lost to a cold/busy race or session rotation). When
+`live_inbox_owner` is absent only because a runtime is still booting/transitioning
+(record/pid or cold/warming bridge, and not stopped), `_queue_or_refuse` likewise
+writes with `raise_reader=True` plus the held-reference background `warm()` instead
+of returning a 503; healthy live owners keep `raise_reader=False`. Still never
+cold-queued: `steer`, raw audio, pinned delivery modes, an on-screen Computer turn,
+peer bridges, or a stopped session. Post-admission bookkeeping after the owner has
 accepted a turn is best-effort and never turns an owned turn into a 5xx.
 
 The private0600 `desktop-receipts.db` stores request fingerprints and completed
