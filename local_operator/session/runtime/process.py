@@ -6006,6 +6006,13 @@ async def _run_owner_prompt(
     mesh_origin = _spooled_mesh_origin(line)
     if "mesh_origin" in parameters and mesh_origin is not None:
         fields["mesh_origin"] = mesh_origin
+    # Silent dictation/route input provenance rides the spool row so a queued
+    # voice prompt keeps its voice-summary / input-path behaviour on replay.
+    # Empty (legacy row) omits the key so the call shape stays unchanged.
+    if "input_mode" in parameters and getattr(line, "input_mode", ""):
+        fields["input_mode"] = line.input_mode
+    if "input_path" in parameters and getattr(line, "input_path", ""):
+        fields["input_path"] = line.input_path
     if "input_surface" in parameters:
         # ADR 0009: a prompt spooled across a runtime swap keeps the surface it
         # was typed on, so a phone prompt replayed by the successor still routes
@@ -6099,6 +6106,10 @@ async def _run_owner_prompt(
             steer_fields["machine_input"] = True
         if "mesh_origin" in inspect.signature(steer).parameters and mesh_origin is not None:
             steer_fields["mesh_origin"] = mesh_origin
+        if "input_mode" in inspect.signature(steer).parameters and getattr(line, "input_mode", ""):
+            steer_fields["input_mode"] = line.input_mode
+        if "input_path" in inspect.signature(steer).parameters and getattr(line, "input_path", ""):
+            steer_fields["input_path"] = line.input_path
         if "input_surface" in inspect.signature(steer).parameters:
             from local_operator.session.session import spooled_input_surface
 

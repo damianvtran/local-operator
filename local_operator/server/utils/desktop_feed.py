@@ -946,6 +946,14 @@ class DesktopFeed:
         #: When the authoritative status probe last ran. Monotonic, and
         #: initialised to 0 so the FIRST tick pays for it.
         self._status_probed_at = 0.0
+        #: ``session_id -> (st_mtime_ns, st_size) | None`` for ``title.json`` of the
+        #: live-record sessions only. ``title.json`` is atomically replaced in
+        #: place and ``write_session_title`` preserves directory mtimes, so none
+        #: of ``_catalogue_probe``'s terms (sessions/ mtime, name set, session/
+        #: dir mtime) moves when a title lands. Statting ONLY live record ids on
+        #: the status clock keeps the read O(live records) rather than walking
+        #: thousands of cold session directories every second.
+        self._title_stamps: dict[str, tuple[int, int] | None] = {}
         #: When the unattributed-move FALLBACK last probed, on its own clock
         #: rather than the probe's (review NIT 1). See
         #: ``_maybe_probe_unattributed``: the fallback is what carries a
@@ -3350,13 +3358,19 @@ class DesktopFeed:
         dict[str, tuple[Any, str]],
         dict[str, Path],
         dict[str, tuple[int, int, int] | None],
+        dict[str, tuple[int, int] | None],
     ]:
-        """Run ``is_dir()``, ``registry.scan``, and per-record stats in one worker hop."""
+        """Run ``is_dir()``, ``registry.scan``, and per-record stats in one worker hop.
+
+        Also stats ``title.json`` for the live record ids ONLY (never a walk of
+        ``sessions/``): the loop side compares and commits the returned stamps.
+        """
         records: dict[str, tuple[Any, str]] = {}
         paths: dict[str, Path] = {}
         fingerprints: dict[str, tuple[int, int, int] | None] = {}
+        title_stamps: dict[str, tuple[int, int] | None] = {}
         if not self._registry_dir.is_dir():
-            return records, paths, fingerprints
+            return records, paths, fingerprints, title_stamps
         scanned = registry.scan(self.root, check_zombie=None, reap=False)
         for record, state in scanned:
             session_id = str(getattr(record, "session_id", "") or "")
@@ -3367,7 +3381,23 @@ class DesktopFeed:
             records[session_id] = (record, state)
             paths[session_id] = path
             fingerprints[session_id] = _fingerprint(path)
-        return records, paths, fingerprints
+        for session_id in records:
+            try:
+                info = os.stat(self.sessions_dir / session_id / "title.json")
+            except OSError:
+                title_stamps[session_id] = None
+            else:
+                title_stamps[session_id] = (info.st_mtime_ns, info.st_size)
+        return records, paths, fingerprints, title_stamps
+
+    def invalidate_catalogue(self) -> None:
+        """Mark the sidebar catalogue stale so the next tick emits one invalidation.
+
+        Coalesced with every other cause by ``_maybe_emit_catalogue``'s
+        once-per-tick guard; used by writers (e.g. a manual rename) that may
+        not touch a live ``run/mobile`` record's status pair.
+        """
+        self._catalogue_invalidated = True
 
     async def _probe_status(self) -> None:
         """The authoritative status read: the transitions no write announces.
@@ -3414,10 +3444,12 @@ class DesktopFeed:
         case this clock exists for.
         """
         self._status_probed_at = time.monotonic()
-        (records, paths, fingerprints), wake_index, monitor_index = await asyncio.gather(
-            run_background(self._executors, self._scan_registry_off_loop),
-            run_background(self._executors, read_index, self.root),
-            run_background(self._executors, read_monitor_index, self.root),
+        (records, paths, fingerprints, title_stamps), wake_index, monitor_index = (
+            await asyncio.gather(
+                run_background(self._executors, self._scan_registry_off_loop),
+                run_background(self._executors, read_index, self.root),
+                run_background(self._executors, read_monitor_index, self.root),
+            )
         )
         vanished = [session_id for session_id in self._records if session_id not in records]
         disarmed = [session_id for session_id in self._wake_index if session_id not in wake_index]
@@ -3439,6 +3471,18 @@ class DesktopFeed:
         ]
         if candidates:
             await self._publish_status_changes(candidates)
+        # COMMIT LAST, stamps and flag together: a vanished id is pruned so a
+        # recreated session is never compared against a dead runtime's title,
+        # and a first sighting only baselines (no connect/restart stampede).
+        # ``_tick`` calls ``_maybe_emit_catalogue`` right after this probe, so
+        # the invalidation rides THIS tick (or the next, if already emitted).
+        titles_moved = False
+        for session_id, stamp in title_stamps.items():
+            if session_id in self._title_stamps and self._title_stamps[session_id] != stamp:
+                titles_moved = True
+        self._title_stamps = title_stamps
+        if titles_moved:
+            self._catalogue_invalidated = True
 
     async def _publish_status_changes(
         self, session_ids: list[str], states: dict[str, dict[str, Any]] | None = None
