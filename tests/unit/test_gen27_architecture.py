@@ -816,7 +816,7 @@ async def test_gen27_a3_incomplete_coverage_pass_rejection_and_r_prefixed_ground
     tmp_path: Path,
 ) -> None:
     assert cv.COLD_VERIFIER_TARGET_EFFORT == "medium"
-    assert cv.COLD_VERIFIER_MAX_REQUESTS == 6
+    assert cv.COLD_VERIFIER_MAX_REQUESTS == 7
     assert "unverified_requirements" in cv._UNIFIED_COLD_SUBMIT_VERDICT_PARAMETERS["properties"]
 
     # 1. R<k> PASS: and R<k> FAIL: parsing & check-name extraction.

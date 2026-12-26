@@ -24,6 +24,7 @@ import base64
 import contextlib
 import hashlib
 import inspect
+import io
 import json
 import logging
 import math
@@ -34,6 +35,7 @@ import shlex
 import struct
 import sys
 import time
+import tokenize
 import unicodedata
 import uuid
 from collections import Counter, deque
@@ -1308,6 +1310,8 @@ GUI_SINGLE_ACTION_BATCH_NUDGE_PROMPT = (
 GUI_PRESERVING_BATCH_WINDOW = 6
 GUI_PRESERVING_BATCH_MAX_AVG_ACTIONS = 2.0
 GUI_REDUNDANT_TRAILING_SCREENSHOT_THRESHOLD = 4
+GUI_PRESERVING_BATCH_REARM_GUI_TURNS = 40
+GUI_PRESERVING_BATCH_MAX_FIRES = 3
 GUI_PRESERVING_BATCH_HINT_PROMPT = (
     "GUI efficiency tip: recent GUI turns averaged <=2 actions per call or "
     "appended redundant trailing `screenshot` actions. Stay on your working "
@@ -1316,27 +1320,85 @@ GUI_PRESERVING_BATCH_HINT_PROMPT = (
     "`actions` call and omit trailing `screenshot` actions when the tool "
     "already returns an updated screenshot automatically."
 )
+GUI_CUMULATIVE_WAIT_ADVISORY_S = 300.0
+GUI_CUMULATIVE_WAIT_ADVISORY_PROMPT = (
+    "Efficiency tip: this session has accumulated >=5 minutes of explicit GUI "
+    "`wait` actions across tool calls. Trim unnecessary fixed `wait` padding "
+    "(or use shorter 0.2-0.5s pauses only where an animation/load truly requires it) "
+    "so long interactive sessions finish faster without risking wall-time exhaustion."
+)
 SCRIPTED_GUI_LOOP_ADVISORY_TURNS = 3
+SCRIPTED_GUI_LOOP_WINDOW_TURNS = 6
 RAPID_POLL_BACKOFF_MIN_TURNS = 3
 RAPID_POLL_BACKOFF_WINDOW_S = 90.0
-RAPID_POLL_MAX_SLEEP_S = 30.0
+RAPID_POLL_MAX_SLEEP_S = 45.0
 _LOCAL_OCR_TOOL_RE = re.compile(
     r"\b(?:tesseract|pytesseract|easyocr|paddleocr|rapidocr)\b", re.IGNORECASE
 )
 _LOCAL_IMAGE_EXT_OR_INSTALL_RE = re.compile(
-    r"\.(?:png|jpe?g|webp|bmp|gif|tiff?)\b|" r"\b(?:pip3?|uv\s+pip|apt(?:-get)?|brew)\s+install\b",
+    r"\.(?:png|jpe?g|webp|bmp|gif|tiff?)\b|"
+    r"\b(?:pip3?|uv\s+pip|apt(?:-get)?|brew)\s+(?:install|download)\b",
     re.IGNORECASE,
 )
 _OCR_PDF_EXT_RE = re.compile(r"\.pdf\b", re.IGNORECASE)
-_OCR_INSTALL_RE = re.compile(r"\b(?:pip3?|uv\s+pip|apt(?:-get)?|brew)\s+install\b", re.IGNORECASE)
+_OCR_INSTALL_RE = re.compile(
+    r"\b(?:pip3?|uv\s+pip|apt(?:-get)?|brew)\s+(?:install|download)\b", re.IGNORECASE
+)
 _PROMPT_EXPLICIT_OCR_RE = re.compile(
     r"\b(?:ocr|tesseract|pytesseract|easyocr|paddleocr|optical\s+character)\b",
     re.IGNORECASE,
 )
-_SCRIPTED_GUI_CAPTURE_RE = re.compile(
-    r"\b(?:pyautogui|pynput|ImageGrab\.grab|mss\.mss|xdotool|xte|ydotool|"
-    r"cliclick|scrot|gnome-screenshot)\b|import\s+-window\b"
+_ACTIVE_PYTHON_GUI_SCRIPT_RE = re.compile(
+    r"\b(?:pyautogui\.\w+\s*\("
+    r"|pynput\.(?:mouse|keyboard)\b"
+    r"|ImageGrab\.grab\s*\("
+    r"|mss\.mss\s*\("
+    r")|"
+    r"(?:xdotool['\"\s,]+(?:click|mousemove|mousemove_relative|mousedown|mouseup|"
+    r"key|keydown|keyup|type)\b)"
 )
+_PASSIVE_PROBE_SHELL_HEADS: frozenset[str] = frozenset(
+    {
+        "command",
+        "which",
+        "type",
+        "whereis",
+        "ls",
+        "dpkg",
+        "dpkg-query",
+        "rpm",
+        "apt",
+        "apt-cache",
+        "find",
+        "stat",
+        "file",
+        "grep",
+        "rg",
+        "awk",
+        "sed",
+        "echo",
+        "printf",
+        "test",
+        "[",
+    }
+)
+_XDOTOOL_ACTIVE_SUBCMDS: frozenset[str] = frozenset(
+    {
+        "click",
+        "mousemove",
+        "mousemove_relative",
+        "mousedown",
+        "mouseup",
+        "key",
+        "keydown",
+        "keyup",
+        "type",
+    }
+)
+_ACTIVE_GUI_CAPTURE_SHELL_HEADS: frozenset[str] = frozenset(
+    {"ydotool", "xte", "cliclick", "scrot", "gnome-screenshot"}
+)
+_HELP_VERSION_FLAGS: frozenset[str] = frozenset({"--help", "-h", "--version", "-v"})
 _PROMPT_EXPLICIT_GUI_SCRIPT_RE = re.compile(
     r"\b(?:pyautogui|pynput|xdotool|ydotool|scrot|ImageGrab)\b", re.IGNORECASE
 )
@@ -1344,6 +1406,12 @@ LOCAL_IMAGE_OCR_ADVISORY_PROMPT = (
     "Tip: local image files can be viewed directly with `read(path=...)` in "
     "this session (images render directly to your vision input — no need to "
     "install or script CLI OCR tools just to read text from a local image)."
+)
+LOCAL_IMAGE_OCR_INSTALL_ADVISORY_PROMPT = (
+    "Reminder: do NOT spend turns downloading or installing OCR packages "
+    "(`tesseract`/`pytesseract`/`easyocr`) to read local images or screenshots — "
+    "call `read(path=...)` directly (or crop a tight region with PIL and `read` "
+    "it) so your own vision input reads the text immediately."
 )
 SCRIPTED_GUI_LOOP_ADVISORY_PROMPT = (
     "Tip: you ran 3+ turns of scripted screen-capture/input commands via "
@@ -2857,7 +2925,20 @@ _RAPID_POLL_ACTIVE_HEADS: frozenset[str] = frozenset(
     {"ps", "pgrep", "pidof", "tail", "ls", "stat", "jobs", "nvidia-smi", "kill"}
 )
 _RAPID_POLL_ALLOWED_HEADS: frozenset[str] = _PASSIVE_POLL_SHELL_COMMANDS | frozenset(
-    {"pidof", "jobs", "nvidia-smi", "sleep"}
+    {
+        "pidof",
+        "jobs",
+        "nvidia-smi",
+        "sleep",
+        "tr",
+        "cut",
+        "head",
+        "wc",
+        "sort",
+        "uniq",
+        "awk",
+        "sed",
+    }
 )
 
 
@@ -3029,19 +3110,144 @@ def _initial_user_prompt_text(
     return ""
 
 
+def _strip_python_comments(code: str) -> str:
+    # Strip Python comments without altering non-comment syntax or spacing so
+    # commented-out examples never trigger active scripted-GUI detection.
+    lines = code.splitlines(keepends=True)
+    try:
+        comment_ranges: list[tuple[int, int, int]] = []
+        for tok in tokenize.generate_tokens(io.StringIO(code).readline):
+            if tok.type == tokenize.COMMENT:
+                comment_ranges.append((tok.start[0] - 1, tok.start[1], tok.end[1]))
+    except (tokenize.TokenError, IndentationError):
+        return "\n".join(ln for ln in code.splitlines() if not ln.lstrip().startswith("#"))
+    if not comment_ranges:
+        return code
+    for line_idx, col_start, col_end in reversed(comment_ranges):
+        if 0 <= line_idx < len(lines):
+            ln = lines[line_idx]
+            lines[line_idx] = ln[:col_start] + ln[col_end:]
+    return "".join(lines)
+
+
+def _split_shell_segments_loose(cmd: str) -> list[list[str]]:
+    # Split shell commands into argv segments for active scripted-GUI detection,
+    # falling back cleanly when redirections/subshells cause strict parsing to return None.
+    strict = _split_safe_readonly_shell_segments(cmd)
+    if strict:
+        return strict
+    segments: list[list[str]] = []
+    for raw_seg in re.split(r"(?:&&|\|\||[;|\n])", cmd):
+        part = raw_seg.strip()
+        if not part:
+            continue
+        try:
+            argv = shlex.split(part)
+        except ValueError:
+            argv = part.split()
+        if argv:
+            segments.append(argv)
+    return segments
+
+
+def _matches_active_scripted_gui_invocation(call: ToolCall) -> bool:
+    # Match ONLY active scripted screen-capture/input execution in bash/eval
+    # (ignoring passive existence probes like command -v / which / ls / --help
+    # and Python comments/imports).
+    norm_name = _normalize_tool_name(call.name)
+    if norm_name == "eval":
+        args = call.arguments
+        if isinstance(args, Mapping):
+            code = args.get("code")
+            if isinstance(code, str) and code.strip():
+                return _ACTIVE_PYTHON_GUI_SCRIPT_RE.search(_strip_python_comments(code)) is not None
+        return False
+    cmd = _sleep_poll_command_text(call)
+    if not cmd:
+        return False
+    for raw_seg in _split_shell_segments_loose(cmd):
+        seg = list(raw_seg)
+        while seg and seg[0] in ("!", "env"):
+            seg = seg[1:]
+        while (
+            seg
+            and "=" in seg[0]
+            and not seg[0].startswith(("=", "/"))
+            and seg[0].split("=", 1)[0].isidentifier()
+        ):
+            seg = seg[1:]
+        if not seg:
+            continue
+        head = seg[0].rsplit("/", 1)[-1]
+        if head in _PASSIVE_PROBE_SHELL_HEADS:
+            continue
+        if any(tok in _HELP_VERSION_FLAGS for tok in seg[1:]):
+            continue
+        if head == "xdotool" and any(tok in _XDOTOOL_ACTIVE_SUBCMDS for tok in seg[1:]):
+            return True
+        if head in _ACTIVE_GUI_CAPTURE_SHELL_HEADS:
+            return True
+        if head == "import" and "-window" in seg[1:]:
+            return True
+        if head in ("python", "python3"):
+            for i, tok in enumerate(seg[1:], start=1):
+                if tok == "-c" and i + 1 < len(seg):
+                    inline_code = _strip_python_comments(seg[i + 1])
+                    if _ACTIVE_PYTHON_GUI_SCRIPT_RE.search(inline_code) is not None:
+                        return True
+    return False
+
+
+def _gui_actions_explicit_wait_seconds(call: ToolCall) -> float:
+    # Sum explicit GUI `wait` action seconds for one tool call, ignoring drag
+    # durations or typing intervals so only real sleep padding is coached.
+    if not _is_gui_tool_name(call.name):
+        return 0.0
+    args = call.arguments
+    if not isinstance(args, Mapping):
+        return 0.0
+    actions = args.get("actions")
+    if not isinstance(actions, list):
+        return 0.0
+    total = 0.0
+    for act in actions:
+        if not isinstance(act, Mapping):
+            continue
+        act_type = str(act.get("type") or act.get("kind") or "").strip().lower()
+        if act_type != "wait":
+            continue
+        secs = act.get("seconds")
+        if (
+            isinstance(secs, (int, float))
+            and not isinstance(secs, bool)
+            and math.isfinite(secs)
+            and secs > 0.0
+        ):
+            total += float(secs)
+    return total
+
+
 @dataclass
 class _RuntimeAdvisoryTracker:
-    # Run-scoped once-per-run coaching advisories (strictly gated on
+    # Run-scoped coaching advisories (strictly gated on
     # config.autonomous_checkpoints; zero hard caps or tool refusals).
     initial_user_prompt: str
     gui_preserving_batch_hint_fired: bool = False
+    gui_preserving_batch_fires: int = 0
+    gui_turns_since_batch_hint: int = 0
+    trailing_shots_since_batch_hint: int = 0
     ocr_advisory_fired: bool = False
+    ocr_install_advisory_fired: bool = False
     scripted_gui_advisory_fired: bool = False
-    scripted_gui_loop_turns: int = 0
+    scripted_gui_recent_window: deque[bool] = field(
+        default_factory=lambda: deque(maxlen=SCRIPTED_GUI_LOOP_WINDOW_TURNS)
+    )
     rapid_poll_backoff_fired: bool = False
     rapid_poll_timestamps: deque[float] = field(
         default_factory=lambda: deque(maxlen=RAPID_POLL_BACKOFF_MIN_TURNS)
     )
+    cumulative_gui_wait_s: float = 0.0
+    gui_cumulative_wait_advisory_fired: bool = False
 
     def collect_prompts(
         self,
@@ -3054,25 +3260,75 @@ class _RuntimeAdvisoryTracker:
         now_s: float | None = None,
     ) -> list[str]:
         prompts: list[str] = []
-        if gui_preserving_batch_hint and not self.gui_preserving_batch_hint_fired:
+        has_errors = any(r.is_error for r in results)
+
+        if self.gui_preserving_batch_fires == 0 and gui_preserving_batch_hint:
             self.gui_preserving_batch_hint_fired = True
+            self.gui_preserving_batch_fires = 1
+            self.gui_turns_since_batch_hint = 0
+            self.trailing_shots_since_batch_hint = 0
             prompts.append(GUI_PRESERVING_BATCH_HINT_PROMPT)
+        elif (
+            1 <= self.gui_preserving_batch_fires < GUI_PRESERVING_BATCH_MAX_FIRES
+            and calls
+            and not has_errors
+        ):
+            gui_driving_calls = _collect_gui_driving_calls(calls, results)
+            if gui_driving_calls:
+                self.gui_turns_since_batch_hint += 1
+                if any(_gui_call_action_stats(gcall)[1] for gcall in gui_driving_calls):
+                    self.trailing_shots_since_batch_hint += 1
+                if (
+                    self.gui_turns_since_batch_hint >= GUI_PRESERVING_BATCH_REARM_GUI_TURNS
+                    and self.trailing_shots_since_batch_hint
+                    >= GUI_REDUNDANT_TRAILING_SCREENSHOT_THRESHOLD
+                ):
+                    self.gui_preserving_batch_fires += 1
+                    self.gui_preserving_batch_hint_fired = True
+                    self.gui_turns_since_batch_hint = 0
+                    self.trailing_shots_since_batch_hint = 0
+                    prompts.append(GUI_PRESERVING_BATCH_HINT_PROMPT)
 
         if not calls:
             self.rapid_poll_timestamps.clear()
             return prompts
 
+        # Accumulate explicit GUI `wait` padding on non-error calls and coach once >= 300s.
+        error_call_ids = {r.tool_call_id for r in results if r.is_error}
+        for call in calls:
+            if call.id not in error_call_ids:
+                self.cumulative_gui_wait_s += _gui_actions_explicit_wait_seconds(call)
         if (
-            not self.ocr_advisory_fired
-            and bool(getattr(model, "supports_images", False))
+            not self.gui_cumulative_wait_advisory_fired
+            and self.cumulative_gui_wait_s >= GUI_CUMULATIVE_WAIT_ADVISORY_S
+        ):
+            self.gui_cumulative_wait_advisory_fired = True
+            prompts.append(GUI_CUMULATIVE_WAIT_ADVISORY_PROMPT)
+
+        ocr_eligible = (
+            bool(getattr(model, "supports_images", False))
             and any(t.name == "read" for t in tools)
             and _PROMPT_EXPLICIT_OCR_RE.search(self.initial_user_prompt) is None
-        ):
+        )
+        if ocr_eligible and not self.ocr_advisory_fired:
             for call in calls:
                 code_text = _shell_or_eval_code_text(call)
                 if code_text and _matches_local_image_ocr_antipattern(code_text):
                     self.ocr_advisory_fired = True
+                    if _OCR_INSTALL_RE.search(code_text) is not None:
+                        self.ocr_install_advisory_fired = True
                     prompts.append(LOCAL_IMAGE_OCR_ADVISORY_PROMPT)
+                    break
+        elif ocr_eligible and self.ocr_advisory_fired and not self.ocr_install_advisory_fired:
+            for call in calls:
+                code_text = _shell_or_eval_code_text(call)
+                if (
+                    code_text
+                    and _LOCAL_OCR_TOOL_RE.search(code_text) is not None
+                    and _OCR_INSTALL_RE.search(code_text) is not None
+                ):
+                    self.ocr_install_advisory_fired = True
+                    prompts.append(LOCAL_IMAGE_OCR_INSTALL_ADVISORY_PROMPT)
                     break
 
         if (
@@ -3081,17 +3337,13 @@ class _RuntimeAdvisoryTracker:
             and _PROMPT_EXPLICIT_GUI_SCRIPT_RE.search(self.initial_user_prompt) is None
         ):
             matched_gui_script = any(
-                (code_text := _shell_or_eval_code_text(call)) is not None
-                and _SCRIPTED_GUI_CAPTURE_RE.search(code_text) is not None
-                for call in calls
+                _matches_active_scripted_gui_invocation(call) for call in calls
             )
-            if matched_gui_script:
-                self.scripted_gui_loop_turns += 1
-                if self.scripted_gui_loop_turns >= SCRIPTED_GUI_LOOP_ADVISORY_TURNS:
-                    self.scripted_gui_advisory_fired = True
-                    prompts.append(SCRIPTED_GUI_LOOP_ADVISORY_PROMPT)
+            self.scripted_gui_recent_window.append(matched_gui_script)
+            if sum(self.scripted_gui_recent_window) >= SCRIPTED_GUI_LOOP_ADVISORY_TURNS:
+                self.scripted_gui_advisory_fired = True
+                prompts.append(SCRIPTED_GUI_LOOP_ADVISORY_PROMPT)
 
-        has_errors = any(r.is_error for r in results)
         all_rapid_polls = not has_errors and all(
             (cmd := _sleep_poll_command_text(call)) is not None
             and _is_non_mutating_status_poll_cmd(cmd)
@@ -3108,7 +3360,7 @@ class _RuntimeAdvisoryTracker:
             ):
                 self.rapid_poll_backoff_fired = True
                 prompts.append(RAPID_POLL_BACKOFF_ADVISORY_PROMPT)
-        else:
+        elif not (not has_errors and all(_normalize_tool_name(c.name) == "read" for c in calls)):
             self.rapid_poll_timestamps.clear()
 
         return prompts

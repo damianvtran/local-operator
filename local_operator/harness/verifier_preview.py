@@ -73,6 +73,11 @@ DEFAULT_MAX_PREVIEW_PAGES = 24
 CONTACT_SHEET_ROWS = 2
 CONTACT_SHEET_COLS = 3
 CONTACT_SHEET_CELLS = CONTACT_SHEET_ROWS * CONTACT_SHEET_COLS
+#: Dense preflight contact-sheet geometry (3 rows x 3 cols = 9 labeled cells)
+#: activated ONLY when preflight has >18 pages so up to 27 pages fit inside
+#: the existing 3 Turn-1 inline images at $0 extra vision cost.
+CONTACT_SHEET_DENSE_ROWS = 3
+CONTACT_SHEET_DENSE_CELLS = CONTACT_SHEET_DENSE_ROWS * CONTACT_SHEET_COLS
 #: Default per-preview wall timeout (seconds).
 DEFAULT_PREVIEW_TIMEOUT_S = 20.0
 #: Bounded timeout for ``ffprobe`` metadata inspection (seconds).
@@ -150,6 +155,8 @@ _EXTENDED_POSIX_BIN_DIRS: tuple[str, ...] = (
 #: Hard upper bound on inline Turn-1 preflight contact sheets attached to the
 #: cold adversarial verifier.
 MAX_PREFLIGHT_INITIAL_IMAGES = 3
+#: Maximum pages pre-rendered during host preflight (3 dense 3x3 sheets = 27).
+MAX_PREFLIGHT_PREVIEW_PAGES = MAX_PREFLIGHT_INITIAL_IMAGES * CONTACT_SHEET_DENSE_CELLS
 #: Hard upper bound on deliverables pre-rendered/validated during host preflight.
 MAX_PREFLIGHT_DELIVERABLES = 8
 #: Hard character cap on the secret-scrubbed host preflight digest text.
@@ -458,20 +465,24 @@ def _compose_labeled_contact_sheets(
     crop: tuple[float, float, float, float] | None = None,
     compact_cols: bool = False,
     span_formatter: Callable[[Sequence[str]], str] | None = None,
+    grid_rows: int = CONTACT_SHEET_ROWS,
 ) -> tuple[list[ImageContent], list[str]]:
-    """Pack labeled raster frames/pages into 2x3 contact-sheet grids."""
+    """Pack labeled raster frames/pages into contact-sheet grids (default 2x3)."""
     image_mod = pillow_image_module()
     if image_mod is None:
         raise ValueError("Pillow is required to compose contact-sheet previews")
     from PIL import ImageDraw, ImageOps
 
+    effective_grid_rows = max(1, int(grid_rows))
+    cells_per_grid = effective_grid_rows * CONTACT_SHEET_COLS
+    cell_h_cap = 400 if effective_grid_rows >= 3 else 560
     grids: list[ImageContent] = []
     grid_notes: list[str] = []
     resampling = getattr(getattr(image_mod, "Resampling", image_mod), "LANCZOS", 1)
     font = _load_badge_font(18)
 
-    for grid_index, start in enumerate(range(0, len(labeled_rasters), CONTACT_SHEET_CELLS), 1):
-        chunk = labeled_rasters[start : start + CONTACT_SHEET_CELLS]
+    for grid_index, start in enumerate(range(0, len(labeled_rasters), cells_per_grid), 1):
+        chunk = labeled_rasters[start : start + cells_per_grid]
         decoded_cells: list[tuple[str, object]] = []
         aspect_ratios: list[float] = []
         for label, raw_bytes in chunk:
@@ -497,7 +508,7 @@ def _compose_labeled_contact_sheets(
         # crisp inside the 1280px long-edge budget with zero extra downscale.
         cell_w = 408
         median_ratio = sorted(aspect_ratios)[len(aspect_ratios) // 2] if aspect_ratios else 0.75
-        cell_h = min(560, max(240, int(round(cell_w * median_ratio))))
+        cell_h = min(cell_h_cap, max(240, int(round(cell_w * median_ratio))))
         margin = 10
         gap = 10
         cols = (
@@ -505,7 +516,7 @@ def _compose_labeled_contact_sheets(
             if compact_cols
             else CONTACT_SHEET_COLS
         )
-        rows = 1 if len(decoded_cells) <= cols else CONTACT_SHEET_ROWS
+        rows = min(effective_grid_rows, max(1, math.ceil(len(decoded_cells) / cols)))
         canvas_w = margin * 2 + cols * cell_w + (cols - 1) * gap
         canvas_h = margin * 2 + rows * cell_h + (rows - 1) * gap
 
@@ -563,8 +574,9 @@ def _compose_contact_sheets(
     page_rasters: Sequence[tuple[int, bytes]],
     *,
     max_edge: int = IMAGE_SCREEN_MAX_EDGE,
+    grid_rows: int = CONTACT_SHEET_ROWS,
 ) -> tuple[list[ImageContent], list[str]]:
-    """Pack rendered pages into labeled 2x3 contact-sheet grids (at most 4 grids)."""
+    """Pack rendered pages into labeled contact-sheet grids (default 2x3)."""
 
     def _page_span(labels: Sequence[str]) -> str:
         nums = [int(lbl[1:]) for lbl in labels]
@@ -576,7 +588,11 @@ def _compose_contact_sheets(
 
     labeled = [(f"P{page_num}", raw_bytes) for page_num, raw_bytes in page_rasters]
     return _compose_labeled_contact_sheets(
-        labeled, max_edge=max_edge, compact_cols=False, span_formatter=_page_span
+        labeled,
+        max_edge=max_edge,
+        compact_cols=False,
+        span_formatter=_page_span,
+        grid_rows=grid_rows,
     )
 
 
@@ -2477,8 +2493,15 @@ def _build_preflight_page_sheets(
                 continue
         return sheet_paths, inline_candidates
     rasters = [(idx, p_path.read_bytes()) for idx, p_path in enumerate(saved_pages, start=1)]
+    grid_rows = (
+        CONTACT_SHEET_DENSE_ROWS
+        if len(saved_pages) > CONTACT_SHEET_CELLS * MAX_PREFLIGHT_INITIAL_IMAGES
+        else CONTACT_SHEET_ROWS
+    )
     try:
-        grids, grid_notes = _compose_contact_sheets(rasters, max_edge=IMAGE_SCREEN_MAX_EDGE)
+        grids, grid_notes = _compose_contact_sheets(
+            rasters, max_edge=IMAGE_SCREEN_MAX_EDGE, grid_rows=grid_rows
+        )
         for g_idx, g_img in enumerate(grids, start=1):
             saved_sheet = _save_image_content(g_img, art_dir / f"sheet-{g_idx:02d}")
             sheet_paths.append(str(saved_sheet))
@@ -4097,7 +4120,7 @@ async def pre_capture_verifier_artifacts(
     per_file_budget_s: float = 45.0,
     max_deliverables: int = MAX_PREFLIGHT_DELIVERABLES,
     max_initial_images: int = MAX_PREFLIGHT_INITIAL_IMAGES,
-    max_pages: int = DEFAULT_MAX_PREVIEW_PAGES,
+    max_pages: int = MAX_PREFLIGHT_PREVIEW_PAGES,
     render_dpi: int = CONTACT_SHEET_DPI,
     browser_ports: Sequence[int] | None = None,
 ) -> HostPreflightBundle:

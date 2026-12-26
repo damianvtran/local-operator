@@ -201,11 +201,11 @@ _TEST_MODEL = ModelSpec(
 async def test_gen28_p1_lean_cold_verifier_budgets_and_adaptive_fail_confirm(
     tmp_path: Path,
 ) -> None:
-    # 1. Exact Gen 30 constant pins.
+    # 1. Exact Gen 31 constant pins.
     assert cv.COLD_VERIFIER_TARGET_EFFORT == "medium"
     assert cv.COLD_VERIFIER_MAX_INSPECTION_TURNS == 2
-    assert cv.COLD_VERIFIER_MAX_REQUESTS == 6
-    assert cv.MAX_BROWSER_INSPECT_BONUS_TURNS == 0
+    assert cv.COLD_VERIFIER_MAX_REQUESTS == 7
+    assert cv.MAX_BROWSER_INSPECT_BONUS_TURNS == 1
     assert cv.COLD_DELTA_RECHECK_MAX_REQUESTS == 4
 
     # 2. Deleted needs_complete_coverage PASS rejection gate; core gates preserved.
@@ -393,8 +393,8 @@ async def test_gen28_p1_lean_cold_verifier_budgets_and_adaptive_fail_confirm(
     finally:
         await sess2.dispose()
 
-    # 5. Wave-1 mid-cell PermissionError AFTER PASS: does NOT grant recovery
-    #    (effective_inspection_turns stays 2 -> Turn 3 eval refused!).
+    # 5. Gen 31: Wave-1 mid-cell PermissionError AFTER PASS: grants 1-shot
+    #    mid-cell recovery (base=2 + 1 = 3 -> Turn 4 eval refused, strictly capped at 1).
     t_perm = 0
     perm_refused_turn: int | None = None
 
@@ -444,7 +444,7 @@ async def test_gen28_p1_lean_cold_verifier_budgets_and_adaptive_fail_confirm(
             mutated_entries=["out.txt (9 B, created)"],
         )
         assert out3.merged_verdict == "PASS"
-        assert perm_refused_turn == 3  # base=2, ZERO recovery on mid-cell PermissionError!
+        assert perm_refused_turn == 4  # base=2 + 1-shot mid-cell recovery -> Turn 4 refused!
         cv.cleanup_contract_dir(out3.contract_dir)
     finally:
         await sess3.dispose()

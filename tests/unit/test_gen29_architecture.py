@@ -1214,8 +1214,8 @@ def test_gen29_p2_2_incomplete_inspection_defect_filter() -> None:
 async def test_gen29_p2_3_parallel_browser_bonus_and_truncation_unverified_bonus(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert cv.COLD_VERIFIER_MAX_REQUESTS == 6
-    assert cv.MAX_BROWSER_INSPECT_BONUS_TURNS == 0
+    assert cv.COLD_VERIFIER_MAX_REQUESTS == 7
+    assert cv.MAX_BROWSER_INSPECT_BONUS_TURNS == 1
     assert cv.parse_contract_script_unverified_lines(
         "R1 PASS: a\nR2 UNVERIFIED: second file pending\nUNVERIFIED: tab check"
     ) == ("second file pending", "tab check")
@@ -1302,7 +1302,7 @@ async def test_gen29_p2_3_parallel_browser_bonus_and_truncation_unverified_bonus
         assert out1.merged_verdict == "PASS"
         assert (
             turns_1["refused"] == 3
-        )  # Gen 30: MAX_BROWSER_INSPECT_BONUS_TURNS == 0 -> Turn 3 refused
+        )  # Gen 31: batched eval + browser_inspect gets 0 bonus turns -> Turn 3 refused
         assert out1.h1.requests <= cv.COLD_VERIFIER_MAX_REQUESTS
         cv.cleanup_contract_dir(out1.contract_dir)
     finally:
