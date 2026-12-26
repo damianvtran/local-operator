@@ -232,8 +232,8 @@ async def test_gen30_p1_1_8kib_stdout_inline_and_10kib_spill(tmp_path: Path) -> 
 async def test_gen30_p1_2_cv_budget_reversion_and_turn2_only_truncation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert cv.COLD_VERIFIER_MAX_REQUESTS == 7
-    assert cv.COLD_VERIFIER_MAX_INSPECTION_TURNS == 2
+    assert cv.COLD_VERIFIER_MAX_REQUESTS == 9
+    assert cv.COLD_VERIFIER_MAX_INSPECTION_TURNS == 4
     assert cv.MAX_BROWSER_INSPECT_BONUS_TURNS == 1
     assert cv.COLD_VERIFIER_TARGET_EFFORT == "medium"
     assert cv.CONTRACT_REPAIR_BASE_REQUESTS == 8
@@ -299,7 +299,7 @@ async def test_gen30_p1_2_cv_budget_reversion_and_turn2_only_truncation(
             mutated_entries=["out.txt (3 B)"],
         )
         assert out1.merged_verdict == "PASS"
-        assert t1_state["refused"] == 3
+        assert t1_state["refused"] == 5
         assert out1.h1.requests <= cv.COLD_VERIFIER_MAX_REQUESTS
         # Static lop-cv-<16hex> cache_lineage_id preserved on child fork.
         assert any(
@@ -339,8 +339,8 @@ async def test_gen30_p1_2_cv_budget_reversion_and_turn2_only_truncation(
                     )
                 ]
             )
-        if t == 2:
-            return _tool_turn([("eval", {"code": "print('B' * 20000)"}, "e2")])
+        if t == 4:
+            return _tool_turn([("eval", {"code": "print('B' * 20000)"}, "e4")])
         return _tool_turn([("eval", {"code": f"print('R{t} PASS: ok')"}, f"e{t}")])
 
     sess2 = Session(
@@ -358,7 +358,7 @@ async def test_gen30_p1_2_cv_budget_reversion_and_turn2_only_truncation(
             mutated_entries=["out.txt (3 B)"],
         )
         assert out2.merged_verdict == "PASS"
-        assert t2_state["refused"] == 4
+        assert t2_state["refused"] == 6
         assert out2.h1.requests <= cv.COLD_VERIFIER_MAX_REQUESTS
         cv.cleanup_contract_dir(out2.contract_dir)
     finally:

@@ -22,6 +22,7 @@ and it will instead ask the broker, with this layer unchanged.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import hmac
 import json
 import os
@@ -410,6 +411,62 @@ def _write_meta_int(connection: sqlite3.Connection, key: str, value: int) -> Non
         "INSERT INTO meta(k, v) VALUES(?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
         (key, str(value).encode("ascii")),
     )
+
+
+#: Columns that make up a credential's content. ``last_used_at`` is left out on
+#: purpose: every :meth:`SecretStore.get` commits a read-touch update to it (and
+#: an audit row), so including it would make a read look like a write.
+_CREDENTIAL_STAMP_SQL = (
+    "SELECT id, name_index, key_generation, format_version, nonce, ciphertext, kind,"
+    " created_at, updated_at FROM secrets ORDER BY id"
+)
+
+
+def credential_content_stamp(path: Path) -> tuple[str, tuple[int, int] | None] | None:
+    """Cheap fingerprint of the credential rows a cache needs to notice changing.
+
+    Filesystem stamps cannot answer this store's write question. The store runs
+    in WAL mode, where the database header's change counter (offset 24) is a
+    rollback-journal field that never moves on commit, and a retrieval commits
+    its own ``last_used_at``/audit writes, so mtimes move on reads as well as
+    writes. Instead this hashes the credential rows themselves — ids, sealed
+    payloads and metadata, nothing decrypted, nothing named returned — with
+    ``last_used_at`` and the audit table excluded, so storing, updating,
+    deleting or rotating a secret moves the digest while a read-touch does not.
+
+    The main file is read ``immutable`` so the probe creates no ``-wal``/``-shm``
+    sidecars in the secrets directory. A commit that is still only in a live
+    writer's WAL is invisible to that read, so the ``-wal`` sidecar's stat is
+    folded in: it moves on every commit (append or reset) and differs again when
+    the file checkpoints and disappears.
+
+    Returns ``None`` when no store exists. Raises on an unreadable or damaged
+    file; callers treat any exception as "state unknown" and re-resolve.
+    """
+    if not path.is_file():
+        return None
+    digest = hashlib.sha256()
+    connection = sqlite3.connect(path.absolute().as_uri() + "?mode=ro&immutable=1", uri=True)
+    try:
+        for row in connection.execute(_CREDENTIAL_STAMP_SQL):
+            for value in row:
+                if isinstance(value, (bytes, bytearray, memoryview)):
+                    blob = bytes(value)
+                elif value is None:
+                    blob = b"\x00none"
+                else:
+                    blob = repr(value).encode("utf-8", "surrogatepass")
+                digest.update(len(blob).to_bytes(8, "big"))
+                digest.update(blob)
+    finally:
+        connection.close()
+    wal = path.with_name(path.name + "-wal")
+    try:
+        wal_stat = wal.stat()
+        wal_marker: tuple[int, int] | None = (wal_stat.st_mtime_ns, wal_stat.st_size)
+    except OSError:
+        wal_marker = None
+    return (digest.hexdigest(), wal_marker)
 
 
 #: Bounds for the mesh-copy ``origin`` marker. Small on purpose: it names a

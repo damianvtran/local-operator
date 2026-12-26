@@ -2186,6 +2186,7 @@ def detect_skipped_verification_admissions(
     request_text: str = "",
     max_snippets: int = 3,
     max_chars: int = 500,
+    only_abandoned_transaction: bool = False,
 ) -> list[str]:
     """Return up to ``max_snippets`` high-precision incomplete-action admissions.
 
@@ -2234,47 +2235,57 @@ def detect_skipped_verification_admissions(
         if not snippet:
             continue
         normalized = _normalize_typographic_quotes(snippet)
-        # Patterns 4 & 7 (blocked-save / stale-target admissions) run even if
-        # the sentence also says "left untouched", distinguishing involuntary
-        # save blocks/strands from routine intentional preservation summaries.
-        matched = _is_blocked_save_admission(normalized) or _is_stale_target_admission(normalized)
-
-        if not matched and _SKIPPED_VERIFICATION_EXEMPTION_RE.search(normalized) is None:
-            # Pattern 3: stopped on an import/confirmation preview dialog, guarded
-            # against anchored same-sentence completion actions.
-            for p3_match in _SKIPPED_VERIFICATION_PREVIEW_PATTERN.finditer(normalized):
-                if _PREVIEW_COMPLETED_SUFFIX_RE.match(normalized[p3_match.end() :]) is None:
-                    matched = True
-                    break
-            # Pattern 5 (no_ask=True only): explicit uncompleted booking/payment refusal.
-            if (
-                not matched
-                and no_ask
+        if only_abandoned_transaction:
+            matched = bool(
+                no_ask
+                and _SKIPPED_VERIFICATION_EXEMPTION_RE.search(normalized) is None
                 and _SKIPPED_VERIFICATION_NO_ASK_PATTERN.search(normalized) is not None
-            ):
-                matched = True
-            # Pattern 6: high-precision explicit unverified deliverable,
-            # memory-over-lookup, or unresolved core-goal self-confession.
-            if (
-                not matched
-                and _SKIPPED_VERIFICATION_UNVERIFIED_DELIVERABLE_PATTERN.search(normalized)
-                is not None
-            ):
-                matched = True
-            # Pattern 8: admitted unauthorized edit to a protected source file.
-            if (
-                not matched
-                and _SKIPPED_VERIFICATION_UNAUTHORIZED_EDIT_PATTERN.search(normalized) is not None
-            ):
-                matched = True
-            # Pattern 9: admitted early exit during an explicit request wait window.
-            if (
-                not matched
-                and request_has_wait_window
-                and _WAIT_WINDOW_COMPLETED_EXEMPTION_RE.search(normalized) is None
-                and _SKIPPED_VERIFICATION_EARLY_WAIT_EXIT_PATTERN.search(normalized) is not None
-            ):
-                matched = True
+            )
+        else:
+            # Patterns 4 & 7 (blocked-save / stale-target admissions) run even if
+            # the sentence also says "left untouched", distinguishing involuntary
+            # save blocks/strands from routine intentional preservation summaries.
+            matched = _is_blocked_save_admission(normalized) or _is_stale_target_admission(
+                normalized
+            )
+
+            if not matched and _SKIPPED_VERIFICATION_EXEMPTION_RE.search(normalized) is None:
+                # Pattern 3: stopped on an import/confirmation preview dialog, guarded
+                # against anchored same-sentence completion actions.
+                for p3_match in _SKIPPED_VERIFICATION_PREVIEW_PATTERN.finditer(normalized):
+                    if _PREVIEW_COMPLETED_SUFFIX_RE.match(normalized[p3_match.end() :]) is None:
+                        matched = True
+                        break
+                # Pattern 5 (no_ask=True only): explicit uncompleted booking/payment refusal.
+                if (
+                    not matched
+                    and no_ask
+                    and _SKIPPED_VERIFICATION_NO_ASK_PATTERN.search(normalized) is not None
+                ):
+                    matched = True
+                # Pattern 6: high-precision explicit unverified deliverable,
+                # memory-over-lookup, or unresolved core-goal self-confession.
+                if (
+                    not matched
+                    and _SKIPPED_VERIFICATION_UNVERIFIED_DELIVERABLE_PATTERN.search(normalized)
+                    is not None
+                ):
+                    matched = True
+                # Pattern 8: admitted unauthorized edit to a protected source file.
+                if (
+                    not matched
+                    and _SKIPPED_VERIFICATION_UNAUTHORIZED_EDIT_PATTERN.search(normalized)
+                    is not None
+                ):
+                    matched = True
+                # Pattern 9: admitted early exit during an explicit request wait window.
+                if (
+                    not matched
+                    and request_has_wait_window
+                    and _WAIT_WINDOW_COMPLETED_EXEMPTION_RE.search(normalized) is None
+                    and _SKIPPED_VERIFICATION_EARLY_WAIT_EXIT_PATTERN.search(normalized) is not None
+                ):
+                    matched = True
 
         if not matched:
             continue
@@ -2297,14 +2308,19 @@ def detect_skipped_verification_admissions(
     return collected
 
 
-def build_skipped_verification_prompt(snippets: Sequence[str]) -> str:
-    """Build a concise, Do-No-Harm warm continuation prompt for Step 2.45.
+def build_skipped_verification_prompt(
+    snippets: Sequence[str],
+    *,
+    no_ask: bool = False,
+) -> str:
+    """Build a concise, Do-No-Harm warm continuation prompt for Step 2.45 / pre-CV.
 
     Quotes the specific incomplete-action or blocked-save admission(s) from the
     assistant's draft response and directs it to finish ONLY that unfinished
     action without disturbing verified work or re-submitting already-completed
     external actions.
     """
+    del no_ask
     cleaned = [s.strip() for s in snippets if isinstance(s, str) and s.strip()]
     quoted = "; ".join(f'"{s}"' for s in cleaned)
     snippet_part = f" ({quoted})" if quoted else ""

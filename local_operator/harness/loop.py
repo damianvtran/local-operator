@@ -51,7 +51,7 @@ from collections.abc import (
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Literal, TypedDict, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, TypedDict, TypeGuard, TypeVar, cast
 
 if TYPE_CHECKING:
     from local_operator.guardrails.removals import Observation
@@ -1129,6 +1129,10 @@ READ_BATCH_CONTACT_SHEET_MAX_EDGE = 1280
 #: None`` and ``config.autonomous_checkpoints`` -> 100% no-op on uncapped
 #: #5622 sessions).
 WALL_BASELINE_FINAL_ADVISORY_S = 300.0
+#: Remaining wall-clock threshold (seconds) below which the final wall advisory
+#: fires even when a deliverable already exists, warning against in-place `rm`
+#: or truncation (strictly behind ``remaining_wall_s_provider`` + ``autonomous_checkpoints``).
+WALL_ATOMIC_REPLACE_ADVISORY_S = 180.0
 _FILE_MUTATION_TOOL_NAMES = frozenset({"write", "write_file", "edit", "edit_file"})
 _COMPUTE_LOOP_TOOL_NAMES = frozenset({"bash", "shell", "eval"})
 #: Cumulative fruitless passive wait duration thresholds (seconds) for the
@@ -1326,6 +1330,21 @@ GUI_CUMULATIVE_WAIT_ADVISORY_PROMPT = (
     "`wait` actions across tool calls. Trim unnecessary fixed `wait` padding "
     "(or use shorter 0.2-0.5s pauses only where an animation/load truly requires it) "
     "so long interactive sessions finish faster without risking wall-time exhaustion."
+)
+GUI_WAIT_CLAMP_THRESHOLD_S = GUI_CUMULATIVE_WAIT_ADVISORY_S
+GUI_WAIT_CLAMP_HARD_THRESHOLD_S = 360.0
+GUI_WAIT_CLAMP_MAX_SINGLE_S = 3.0
+GUI_WAIT_CLAMP_NOTICE_TEMPLATE = (
+    "[Wall-budget guard: explicit GUI wait clamped from {requested:.1f}s to "
+    "{clamped:.1f}s after {cumulative:.0f}s cumulative wait. Stop polling the same "
+    "screen — pivot strategy, check alternate routes/pages/APIs, or finalize now.]"
+)
+FULL_SCREEN_INSPECT_REGION_THRESHOLD = 4
+FULL_SCREEN_INSPECT_REGION_AREA_FRAC = 0.85
+FULL_SCREEN_INSPECT_REGION_ADVISORY_PROMPT = (
+    "Efficiency tip: you called `desktop_inspect_region` on near-full-screen boxes "
+    "multiple times, duplicating the screenshot already returned by `desktop_actions`. "
+    "Reserve `desktop_inspect_region` for tight zoomed crops of small text/controls."
 )
 SCRIPTED_GUI_LOOP_ADVISORY_TURNS = 3
 SCRIPTED_GUI_LOOP_WINDOW_TURNS = 6
@@ -2116,6 +2135,8 @@ class _PlannedCall:
     # A skipped/failed-open checkpoint and an enabled check that allowed the
     # call both return None. Only the latter belongs in the safety denominator.
     guard_checked: bool = field(default=False, repr=False, compare=False)
+    gui_wait_clamp_notice: str | None = field(default=None, repr=False)
+    gui_wait_effective_s: float | None = field(default=None, repr=False)
 
 
 #: Appended to a bash TIMEOUT whose command the guardrail classified as
@@ -3255,6 +3276,129 @@ def _gui_actions_explicit_wait_seconds(call: ToolCall) -> float:
     return total
 
 
+def _clamp_gui_wait_actions(
+    args: Mapping[str, Any],
+    *,
+    max_single_wait_s: float = GUI_WAIT_CLAMP_MAX_SINGLE_S,
+) -> tuple[dict[str, Any], float, float]:
+    """Clamp oversized explicit ``wait`` steps inside GUI ``actions[]`` without mutating input.
+
+    Returns ``(effective_args, requested_wait_s, clamped_wait_s)``. Copies only
+    when at least one finite ``wait`` step exceeds ``max_single_wait_s`` so the
+    stored assistant ``ToolCall.arguments`` stays 100% immutable.
+    """
+    actions = args.get("actions")
+    if not isinstance(actions, list):
+        return dict(args), 0.0, 0.0
+
+    requested_s = 0.0
+    clamped_s = 0.0
+    needs_clamp = False
+    for act in actions:
+        if not isinstance(act, Mapping):
+            continue
+        act_type = str(act.get("type") or act.get("kind") or "").strip().lower()
+        if act_type != "wait":
+            continue
+        secs = act.get("seconds")
+        if (
+            isinstance(secs, (int, float))
+            and not isinstance(secs, bool)
+            and math.isfinite(secs)
+            and secs > 0.0
+        ):
+            val = float(secs)
+            requested_s += val
+            if val > max_single_wait_s:
+                needs_clamp = True
+                clamped_s += float(max_single_wait_s)
+            else:
+                clamped_s += val
+
+    if not needs_clamp:
+        return dict(args), requested_s, requested_s
+
+    new_actions: list[Any] = []
+    for act in actions:
+        if isinstance(act, Mapping):
+            act_type = str(act.get("type") or act.get("kind") or "").strip().lower()
+            secs = act.get("seconds")
+            if (
+                act_type == "wait"
+                and isinstance(secs, (int, float))
+                and not isinstance(secs, bool)
+                and math.isfinite(secs)
+                and float(secs) > max_single_wait_s
+            ):
+                cloned = dict(act)
+                cloned["seconds"] = float(max_single_wait_s)
+                new_actions.append(cloned)
+                continue
+        new_actions.append(act)
+
+    effective = dict(args)
+    effective["actions"] = new_actions
+    return effective, requested_s, clamped_s
+
+
+def _is_finite_number(val: Any) -> TypeGuard[int | float]:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+
+
+def _is_full_screen_inspect_region_call(call: ToolCall) -> bool:
+    """True when ``desktop_inspect_region`` requests a near-full-screen box (>=85% area)."""
+    if _normalize_tool_name(call.name) != "desktop_inspect_region":
+        return False
+    args = call.arguments
+    if not isinstance(args, Mapping):
+        return False
+
+    coords: tuple[float, float, float, float] | None = None
+    for k_x1, k_y1, k_x2, k_y2 in (
+        ("x1", "y1", "x2", "y2"),
+        ("left", "top", "right", "bottom"),
+    ):
+        v1, v2, v3, v4 = args.get(k_x1), args.get(k_y1), args.get(k_x2), args.get(k_y2)
+        if (
+            _is_finite_number(v1)
+            and _is_finite_number(v2)
+            and _is_finite_number(v3)
+            and _is_finite_number(v4)
+        ):
+            coords = (float(v1), float(v2), float(v3), float(v4))
+            break
+    if coords is None:
+        for box_key in ("bbox", "box", "region"):
+            raw_box = args.get(box_key)
+            if (
+                isinstance(raw_box, (list, tuple))
+                and len(raw_box) == 4
+                and all(_is_finite_number(v) for v in raw_box)
+            ):
+                coords = (
+                    float(raw_box[0]),
+                    float(raw_box[1]),
+                    float(raw_box[2]),
+                    float(raw_box[3]),
+                )
+                break
+    if coords is not None:
+        x1, y1, x2, y2 = coords
+        area = abs(x2 - x1) * abs(y2 - y1)
+        if max(abs(x1), abs(y1), abs(x2), abs(y2)) <= 1.0:
+            return area >= FULL_SCREEN_INSPECT_REGION_AREA_FRAC
+        return area >= (FULL_SCREEN_INSPECT_REGION_AREA_FRAC * 1280.0 * 720.0)
+
+    for k_w, k_h in (("width", "height"), ("w", "h")):
+        vw, vh = args.get(k_w), args.get(k_h)
+        if _is_finite_number(vw) and _is_finite_number(vh):
+            w_val, h_val = abs(float(vw)), abs(float(vh))
+            if max(w_val, h_val) <= 1.0:
+                return (w_val * h_val) >= FULL_SCREEN_INSPECT_REGION_AREA_FRAC
+            return (w_val * h_val) >= (FULL_SCREEN_INSPECT_REGION_AREA_FRAC * 1280.0 * 720.0)
+    return False
+
+
 @dataclass
 class _RuntimeAdvisoryTracker:
     # Run-scoped coaching advisories (strictly gated on
@@ -3276,6 +3420,8 @@ class _RuntimeAdvisoryTracker:
     )
     cumulative_gui_wait_s: float = 0.0
     gui_cumulative_wait_advisory_fired: bool = False
+    full_screen_inspect_region_count: int = 0
+    full_screen_inspect_region_advisory_fired: bool = False
 
     def collect_prompts(
         self,
@@ -3325,17 +3471,35 @@ class _RuntimeAdvisoryTracker:
             self.rapid_poll_timestamps.clear()
             return prompts
 
-        # Accumulate explicit GUI `wait` padding on non-error calls and coach once >= 300s.
+        # Accumulate explicit GUI `wait` padding on non-error calls (charging the
+        # clamped duration truthfully when the wall-budget clamp intervened) and
+        # coach once >= 300s.
+        result_by_call_id = {r.tool_call_id: r for r in results}
         error_call_ids = {r.tool_call_id for r in results if r.is_error}
         for call in calls:
             if call.id not in error_call_ids:
-                self.cumulative_gui_wait_s += _gui_actions_explicit_wait_seconds(call)
+                res = result_by_call_id.get(call.id)
+                clamped_wait = (
+                    (res.details or {}).get("gui_wait_clamped_seconds") if res is not None else None
+                )
+                if _is_finite_number(clamped_wait) and float(clamped_wait) >= 0.0:
+                    self.cumulative_gui_wait_s += float(clamped_wait)
+                else:
+                    self.cumulative_gui_wait_s += _gui_actions_explicit_wait_seconds(call)
+                if _is_full_screen_inspect_region_call(call):
+                    self.full_screen_inspect_region_count += 1
         if (
             not self.gui_cumulative_wait_advisory_fired
             and self.cumulative_gui_wait_s >= GUI_CUMULATIVE_WAIT_ADVISORY_S
         ):
             self.gui_cumulative_wait_advisory_fired = True
             prompts.append(GUI_CUMULATIVE_WAIT_ADVISORY_PROMPT)
+        if (
+            not self.full_screen_inspect_region_advisory_fired
+            and self.full_screen_inspect_region_count >= FULL_SCREEN_INSPECT_REGION_THRESHOLD
+        ):
+            self.full_screen_inspect_region_advisory_fired = True
+            prompts.append(FULL_SCREEN_INSPECT_REGION_ADVISORY_PROMPT)
 
         ocr_eligible = (
             bool(getattr(model, "supports_images", False))
@@ -6551,6 +6715,19 @@ class AgentLoop:
                             and no_progress.cumulative_fruitless_wait_s
                             >= WAIT_CIRCUIT_BREAKER_HARD_S
                         )
+                        gui_wait_clamp_armed = (
+                            config.remaining_wall_s_provider is not None
+                            and config.autonomous_checkpoints
+                            and (
+                                runtime_advisories.cumulative_gui_wait_s
+                                >= GUI_WAIT_CLAMP_HARD_THRESHOLD_S
+                                or (
+                                    runtime_advisories.cumulative_gui_wait_s
+                                    >= GUI_WAIT_CLAMP_THRESHOLD_S
+                                    and no_progress.visual_stagnation_streak >= 1
+                                )
+                            )
+                        )
                         async for event in self._execute_tool_calls(
                             assistant.tool_calls,
                             context,
@@ -6559,6 +6736,8 @@ class AgentLoop:
                             tool_results,
                             injected_intents=injected_intents,
                             wait_circuit_breaker_active=wait_breaker_armed,
+                            gui_wait_clamp_active=gui_wait_clamp_armed,
+                            cumulative_gui_wait_s=runtime_advisories.cumulative_gui_wait_s,
                             soft_detached_pids=no_progress.soft_detached_jobs,
                             soft_detached_logs=no_progress.soft_detached_logs,
                             exited_soft_detached_pids=no_progress.exited_soft_detached_pids,
@@ -7160,7 +7339,10 @@ class AgentLoop:
                                         f"[Wall-time checkpoint (80% elapsed, ~{rem_min}m "
                                         "left): prioritize exporting/saving the complete "
                                         "requested deliverable to its final path and "
-                                        "verifying it on disk NOW.]"
+                                        "verifying it on disk NOW. Never `rm` or truncate "
+                                        "an existing target deliverable in place — write or "
+                                        "render to a temporary file and atomically `mv` it "
+                                        "into place only after completion.]"
                                     )
                                     wall_msg = Message.user(
                                         wall_text,
@@ -7180,7 +7362,11 @@ class AgentLoop:
                                 not wall_emitted_this_step
                                 and not final_300s_advisory_fired
                                 and 0.0 < float(rem_wall_val) <= WALL_BASELINE_FINAL_ADVISORY_S
-                                and (not has_deliverable or stale_compute_loop)
+                                and (
+                                    not has_deliverable
+                                    or stale_compute_loop
+                                    or float(rem_wall_val) <= WALL_ATOMIC_REPLACE_ADVISORY_S
+                                )
                             ):
                                 from local_operator.compaction.cutpoint import (
                                     RENDERED_INJECTION_KEY,
@@ -7190,7 +7376,10 @@ class AgentLoop:
                                 advisory_300s_text = (  # i18n: ignore model-facing prompt
                                     "[Wall-time advisory (<=5m left): persist and verify a "
                                     "complete baseline deliverable at the target output path "
-                                    "NOW before any further optimization or exploration.]"
+                                    "NOW before any further optimization or exploration. "
+                                    "Never `rm` or truncate an existing target deliverable in "
+                                    "place — write or render to a temporary file and "
+                                    "atomically `mv` it into place only after completion.]"
                                 )
                                 advisory_300s_msg = Message.user(
                                     advisory_300s_text,
@@ -8999,6 +9188,8 @@ class AgentLoop:
         results: list[ToolResult],
         injected_intents: list[bool] | None = None,
         wait_circuit_breaker_active: bool = False,
+        gui_wait_clamp_active: bool = False,
+        cumulative_gui_wait_s: float = 0.0,
         soft_detached_pids: Mapping[int, bool] | AbstractSet[int] = frozenset(),
         soft_detached_logs: AbstractSet[str] = frozenset(),
         exited_soft_detached_pids: AbstractSet[int] = frozenset(),
@@ -9077,7 +9268,15 @@ class AgentLoop:
                     )
                 )
                 continue
-            plan.append(await self._plan_call(call, context, config))
+            plan.append(
+                await self._plan_call(
+                    call,
+                    context,
+                    config,
+                    gui_wait_clamp_active=gui_wait_clamp_active,
+                    cumulative_gui_wait_s=cumulative_gui_wait_s,
+                )
+            )
         for index, item in enumerate(plan):
             if injected_intents is not None:
                 # Resolve once: fallback tools need not be in context.tools, and
@@ -9221,7 +9420,13 @@ class AgentLoop:
             first_slot = False
 
     async def _plan_call(
-        self, call: ToolCall, context: LoopContext, config: LoopConfig
+        self,
+        call: ToolCall,
+        context: LoopContext,
+        config: LoopConfig,
+        *,
+        gui_wait_clamp_active: bool = False,
+        cumulative_gui_wait_s: float = 0.0,
     ) -> _PlannedCall:
         """Resolve + validate one call. Approval is deliberately NOT here: it"""
         # happens inside the runner after ``tool_execution_start`` so skipped
@@ -9345,6 +9550,18 @@ class AgentLoop:
                     },
                 ),
             )
+        gui_wait_clamp_notice: str | None = None
+        gui_wait_effective_s: float | None = None
+        if gui_wait_clamp_active and _is_gui_tool_name(call.name):
+            clamped_args, req_wait_s, eff_wait_s = _clamp_gui_wait_actions(args)
+            if req_wait_s > eff_wait_s:
+                args = clamped_args
+                gui_wait_effective_s = eff_wait_s
+                gui_wait_clamp_notice = GUI_WAIT_CLAMP_NOTICE_TEMPLATE.format(
+                    requested=req_wait_s,
+                    clamped=eff_wait_s,
+                    cumulative=cumulative_gui_wait_s,
+                )
         # A tool's OWN plan-time refusal, after the schema check: the ordering
         # above states why the gate is not here, and this is the other half of
         # it — a call the tool will not run must not reach the gate either, or
@@ -9411,6 +9628,8 @@ class AgentLoop:
             intent=intent,
             intent_source=intent_source,
             resources=resources,
+            gui_wait_clamp_notice=gui_wait_clamp_notice,
+            gui_wait_effective_s=gui_wait_effective_s,
         )
 
     @classmethod
@@ -10649,6 +10868,21 @@ class AgentLoop:
                 hinted = self._with_deferred_hint(result.text, item.tool.name, config)
                 if hinted != result.text:
                     result.content = [*result.content, TextContent(text=hinted[len(result.text) :])]
+            if item.gui_wait_clamp_notice and not result.is_error:
+                result.content = [*result.content, TextContent(text=item.gui_wait_clamp_notice)]
+                if item.gui_wait_effective_s is not None:
+                    merged_details = dict(result.details or {})
+                    merged_details["gui_wait_clamped_seconds"] = item.gui_wait_effective_s
+                    result.details = merged_details
+                if (
+                    event_result is not None
+                    and event_result is not result
+                    and not event_result.is_error
+                ):
+                    event_result.content = [
+                        *event_result.content,
+                        TextContent(text=item.gui_wait_clamp_notice),
+                    ]
             results_by_slot[slot] = result
             # A call that never STARTED never gets an end. Planning failures —
             # an unknown tool, or a duplicate id whose twin won the slot — are
