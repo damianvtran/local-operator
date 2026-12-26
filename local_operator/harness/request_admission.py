@@ -64,6 +64,7 @@ class ScopedRequestBudget:
         self.tool_calls_refused = 0
         self._wrapup_notice_sent = False
         self._save_commit_grace_used = False
+        self._repair_progress_grace_used = False
         self._soft_detach_poll_extensions = 0
 
     @property
@@ -155,6 +156,43 @@ class ScopedRequestBudget:
         self.max_requests += extra_requests
         self._save_commit_grace_used = True
         return True
+
+    def grant_repair_progress_grace(
+        self,
+        extra_requests: int = 4,
+        *,
+        max_cap: int = 16,
+    ) -> int:
+        """Grant a bounded one-shot active-progress grace on an enforced repair budget.
+
+        Strictly returns ``0`` (no-op) on unenforced (#5622) budgets, once used,
+        when ``max_requests >= max_cap``, or for invalid ``extra_requests``.
+        """
+        if (
+            not self.enforced
+            or self._repair_progress_grace_used
+            or isinstance(extra_requests, bool)
+            or not isinstance(extra_requests, int)
+            or extra_requests < 1
+            or isinstance(max_cap, bool)
+            or not isinstance(max_cap, int)
+            or self.max_requests >= max_cap
+        ):
+            return 0
+        grant = min(extra_requests, max_cap - self.max_requests)
+        if grant < 1:
+            return 0
+        self.max_requests += grant
+        self._repair_progress_grace_used = True
+        return grant
+
+    def repair_progress_grace_notice(self, extra_requests: int) -> str:
+        """Model-facing reminder injected once after granting repair progress grace."""
+        return (  # i18n: ignore model-facing prompt
+            f"[Repair progress grace (+{extra_requests} requests): active progress "
+            "detected — complete the final commit/checkout/verification step now and "
+            "summarize.]"
+        )
 
     def grant_soft_detach_poll_extension(
         self, max_extensions: int = SOFT_DETACH_POLL_MAX_EXTENSIONS
@@ -298,7 +336,9 @@ class ScopedRequestBudget:
                 f"{self.max_requests} requests used): stop calling tools and present your "
                 "concise final summary now."
             )
-        if self.scope.startswith("skipped-verification-gate"):
+        if self.scope.startswith("skipped-verification-gate") or self.scope.startswith(
+            "pre-cv-abandoned-tx"
+        ):
             return (
                 f"Skipped-verification check request budget reached ({self.used} of "
                 f"{self.max_requests} requests used): stop calling tools and present your "

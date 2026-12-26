@@ -201,10 +201,10 @@ _TEST_MODEL = ModelSpec(
 async def test_gen28_p1_lean_cold_verifier_budgets_and_adaptive_fail_confirm(
     tmp_path: Path,
 ) -> None:
-    # 1. Exact Gen 31 constant pins.
+    # 1. Exact Gen 32 constant pins.
     assert cv.COLD_VERIFIER_TARGET_EFFORT == "medium"
-    assert cv.COLD_VERIFIER_MAX_INSPECTION_TURNS == 2
-    assert cv.COLD_VERIFIER_MAX_REQUESTS == 7
+    assert cv.COLD_VERIFIER_MAX_INSPECTION_TURNS == 4
+    assert cv.COLD_VERIFIER_MAX_REQUESTS == 9
     assert cv.MAX_BROWSER_INSPECT_BONUS_TURNS == 1
     assert cv.COLD_DELTA_RECHECK_MAX_REQUESTS == 4
 
@@ -267,18 +267,18 @@ async def test_gen28_p1_lean_cold_verifier_budgets_and_adaptive_fail_confirm(
     ws.mkdir()
     (ws / "out.txt").write_text("value=42\n", encoding="utf-8")
 
-    # 3. Clean Wave-1 PASS finishes in 3 requests (stop footer on Turn 2).
+    # 3. Clean Wave-1 PASS exhausting base=4 turns finishes in 5 requests (stop footer on Turn 4).
     t_pass = 0
-    saw_footer_on_turn2 = False
+    saw_footer_on_turn4 = False
 
     def _clean_pass_handler(req: ChatRequest) -> list[Any]:
-        nonlocal t_pass, saw_footer_on_turn2
+        nonlocal t_pass, saw_footer_on_turn4
         t_pass += 1
-        if t_pass == 3:
+        if t_pass == 5:
             for m in req.messages:
                 if isinstance(m, Message) and m.role == "tool":
                     if cv._CHILD_INSPECTION_COMPLETE_FOOTER in (m.text or ""):
-                        saw_footer_on_turn2 = True
+                        saw_footer_on_turn4 = True
             return _tool_turn(
                 "submit_verdict",
                 {
@@ -308,47 +308,49 @@ async def test_gen28_p1_lean_cold_verifier_budgets_and_adaptive_fail_confirm(
             mutated_entries=["out.txt (9 B, created)"],
         )
         assert out1.merged_verdict == "PASS"
-        assert out1.h1.requests == 3
-        assert saw_footer_on_turn2 is True
+        assert out1.h1.requests == 5
+        assert saw_footer_on_turn4 is True
         cv.cleanup_contract_dir(out1.contract_dir)
     finally:
         await sess1.dispose()
 
-    # 4. Adaptive +1 FAIL-confirmation turn on Wave 1: Turn 2 FAIL: suppresses
-    #    stop footer (runs BEFORE transition_footer), unlocks Turn 3 confirm,
-    #    capped at +1 even if Turn 3 also prints FAIL: (Turn 3 gets stop footer).
+    # 4. Adaptive +1 FAIL-confirmation turn on Wave 1: Turn 4 FAIL: suppresses
+    #    stop footer (runs BEFORE transition_footer), unlocks Turn 5 confirm,
+    #    capped at +1 even if Turn 5 also prints FAIL: (Turn 5 gets stop footer).
     t_fail = 0
-    saw_footer_after_t2 = False
-    saw_footer_after_t3 = False
+    saw_footer_after_t4 = False
+    saw_footer_after_t5 = False
 
     def _fail_confirm_handler(req: ChatRequest) -> list[Any]:
-        nonlocal t_fail, saw_footer_after_t2, saw_footer_after_t3
+        nonlocal t_fail, saw_footer_after_t4, saw_footer_after_t5
         t_fail += 1
         last_tool_texts = [
             m.text or "" for m in req.messages[-2:] if isinstance(m, Message) and m.role == "tool"
         ]
-        if t_fail == 3:
-            saw_footer_after_t2 = any(
+        if t_fail == 5:
+            saw_footer_after_t4 = any(
                 cv._CHILD_INSPECTION_COMPLETE_FOOTER in txt for txt in last_tool_texts
+            )
+        if t_fail == 6:
+            saw_footer_after_t5 = any(
+                cv._CHILD_INSPECTION_COMPLETE_FOOTER in txt for txt in last_tool_texts
+            )
+        if t_fail <= 3:
+            return _tool_turn(
+                "eval", {"code": f"print('R{t_fail} PASS: file exists')"}, call_id=f"fc-{t_fail}"
             )
         if t_fail == 4:
-            saw_footer_after_t3 = any(
-                cv._CHILD_INSPECTION_COMPLETE_FOOTER in txt for txt in last_tool_texts
-            )
-        if t_fail == 1:
-            return _tool_turn("eval", {"code": "print('R1 PASS: file exists')"}, call_id="fc-1")
-        if t_fail == 2:
             return _tool_turn(
                 "eval",
                 {"code": "print('R2 FAIL: wrong_val | EXPECTED=99 | ACTUAL=42')"},
-                call_id="fc-2",
+                call_id="fc-4",
             )
-        if t_fail == 3:
+        if t_fail == 5:
             # Repeated FAIL: must NOT grant a second adaptive turn.
             return _tool_turn(
                 "eval",
                 {"code": "print('R2 FAIL: confirmed_wrong_val | EXPECTED=99 | ACTUAL=42')"},
-                call_id="fc-3",
+                call_id="fc-5",
             )
         return _tool_turn(
             "submit_verdict",
@@ -386,15 +388,15 @@ async def test_gen28_p1_lean_cold_verifier_budgets_and_adaptive_fail_confirm(
             mutated_entries=["out.txt (9 B, created)"],
         )
         assert out2.merged_verdict == "FAIL"
-        assert out2.h1.requests == 4 <= cv.COLD_VERIFIER_MAX_REQUESTS
-        assert saw_footer_after_t2 is False  # +1 granted BEFORE transition_footer!
-        assert saw_footer_after_t3 is True  # capped at +1 -> stop footer on Turn 3!
+        assert out2.h1.requests == 6 <= cv.COLD_VERIFIER_MAX_REQUESTS
+        assert saw_footer_after_t4 is False  # +1 granted BEFORE transition_footer!
+        assert saw_footer_after_t5 is True  # capped at +1 -> stop footer on Turn 5!
         cv.cleanup_contract_dir(out2.contract_dir)
     finally:
         await sess2.dispose()
 
-    # 5. Gen 31: Wave-1 mid-cell PermissionError AFTER PASS: grants 1-shot
-    #    mid-cell recovery (base=2 + 1 = 3 -> Turn 4 eval refused, strictly capped at 1).
+    # 5. Gen 32: Wave-1 mid-cell PermissionError AFTER PASS: grants 1-shot
+    #    mid-cell recovery (base=4 + 1 = 5 -> Turn 6 eval refused, strictly capped at 1).
     t_perm = 0
     perm_refused_turn: int | None = None
 
@@ -444,7 +446,7 @@ async def test_gen28_p1_lean_cold_verifier_budgets_and_adaptive_fail_confirm(
             mutated_entries=["out.txt (9 B, created)"],
         )
         assert out3.merged_verdict == "PASS"
-        assert perm_refused_turn == 4  # base=2 + 1-shot mid-cell recovery -> Turn 4 refused!
+        assert perm_refused_turn == 6  # base=4 + 1-shot mid-cell recovery -> Turn 6 refused!
         cv.cleanup_contract_dir(out3.contract_dir)
     finally:
         await sess3.dispose()

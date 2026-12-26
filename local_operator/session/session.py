@@ -9014,9 +9014,14 @@ class Session:
             str, tuple[tuple[str, int, int], ...]
         ] = {}
         self._turn_contract_verify_repair_start_git_writes: int = 0
+        self._recent_repair_mutation_steps: deque[bool] = deque(maxlen=3)
         self._turn_active_repair_gate_start_ns: int = 0
         self._turn_staged_publish_seen: dict[str, int] = {}
         self._turn_integrity_gate_recheck_ctx: dict[str, Any] | None = None
+        self._turn_pre_cv_abandoned_tx_attempted: bool = False
+        self._turn_in_pre_cv_abandoned_tx: bool = False
+        self._turn_pre_cv_abandoned_tx_budget: Any = None
+        self._turn_pre_cv_abandoned_tx_uninstall: Callable[[], None] | None = None
         self._turn_skipped_verification_attempted: bool = False
         self._turn_in_skipped_verification: bool = False
         self._turn_skipped_verification_budget: Any = None
@@ -24732,6 +24737,59 @@ class Session:
                                         grace_notice = grace_notice_fn(2)
                                     if isinstance(grace_notice, str) and grace_notice:
                                         return grace_notice
+                    # Scoped 1-shot +4 active-progress repair grace (up to cap 16)
+                    # strictly on enforced <100k contract-verify-repair budgets
+                    # when active file/GUI progress occurred recently (>=45s wall).
+                    if (
+                        scope == "contract-verify-repair"
+                        and rem_tools == 0
+                        and not bool(getattr(budget, "_repair_progress_grace_used", False))
+                        and callable(getattr(budget, "grant_repair_progress_grace", None))
+                    ):
+                        from local_operator.harness.contract_verifier import (
+                            CONTRACT_REPAIR_HIGH_CONTEXT_MIN_TOKENS,
+                            CONTRACT_REPAIR_PROGRESS_GRACE_CAP,
+                            CONTRACT_REPAIR_PROGRESS_GRACE_REQUESTS,
+                        )
+
+                        last_usage = getattr(self, "_last_usage", None)
+                        ctx_tok_raw = getattr(last_usage, "context_tokens", None)
+                        under_high_ctx = (
+                            ctx_tok_raw is None
+                            or isinstance(ctx_tok_raw, bool)
+                            or not isinstance(ctx_tok_raw, (int, float))
+                            or int(ctx_tok_raw) < CONTRACT_REPAIR_HIGH_CONTEXT_MIN_TOKENS
+                        )
+                        rem_wall_grace = self._remaining_wall_s()
+                        has_wall = rem_wall_grace is None or (
+                            math.isfinite(rem_wall_grace) and rem_wall_grace >= 45.0
+                        )
+                        ledger_grace = getattr(self, "_turn_artifact_ledger", None)
+                        progressed = False
+                        if ledger_grace is not None:
+                            cur_file_mut = int(getattr(ledger_grace, "file_mutation_count", 0) or 0)
+                            cur_gui_mut = int(getattr(ledger_grace, "gui_mutation_count", 0) or 0)
+                            progressed = (
+                                cur_file_mut
+                                > self._turn_contract_verify_repair_start_file_mutations
+                                or cur_gui_mut
+                                > self._turn_contract_verify_repair_start_gui_mutations
+                            )
+                        has_recent_mut = any(
+                            bool(step)
+                            for step in (getattr(self, "_recent_repair_mutation_steps", ()) or ())
+                        )
+                        if under_high_ctx and has_wall and progressed and has_recent_mut:
+                            granted = budget.grant_repair_progress_grace(
+                                CONTRACT_REPAIR_PROGRESS_GRACE_REQUESTS,
+                                max_cap=CONTRACT_REPAIR_PROGRESS_GRACE_CAP,
+                            )
+                            if granted > 0:
+                                rp_notice_fn = getattr(budget, "repair_progress_grace_notice", None)
+                                if callable(rp_notice_fn):
+                                    rp_notice = rp_notice_fn(granted)
+                                    if isinstance(rp_notice, str) and rp_notice:
+                                        return rp_notice
                 notice_fn = getattr(budget, "consume_wrapup_notice", None)
                 if callable(notice_fn):
                     notice = notice_fn()
@@ -42552,9 +42610,14 @@ class Session:
         self._turn_contract_verify_repair_start_target_stats = {}
         self._turn_contract_verify_repair_start_dir_entries = {}
         self._turn_contract_verify_repair_start_git_writes = 0
+        self._recent_repair_mutation_steps.clear()
         self._turn_active_repair_gate_start_ns = 0
         self._turn_staged_publish_seen = {}
         self._turn_integrity_gate_recheck_ctx = None
+        self._turn_pre_cv_abandoned_tx_attempted = False
+        self._turn_in_pre_cv_abandoned_tx = False
+        self._turn_pre_cv_abandoned_tx_budget = None
+        self._turn_pre_cv_abandoned_tx_uninstall = None
         self._turn_skipped_verification_attempted = False
         self._turn_in_skipped_verification = False
         self._turn_skipped_verification_budget = None
@@ -42838,6 +42901,17 @@ class Session:
                 from local_operator.harness.loop import _is_explicitly_read_only
 
                 mcp_read_only = _is_explicitly_read_only(self._resolve_monitor_tool(tool_name))
+            prev_repair_mut = (
+                int(getattr(ledger, "file_mutation_count", 0) or 0)
+                + int(getattr(ledger, "gui_mutation_count", 0) or 0)
+                if self._turn_in_contract_verify_repair
+                else 0
+            )
+            prev_repair_gui = (
+                int(getattr(ledger, "gui_tool_calls", 0) or 0)
+                if self._turn_in_contract_verify_repair
+                else 0
+            )
             ledger.record_tool_execution(
                 tool_name,
                 tool_args,
@@ -42849,6 +42923,15 @@ class Session:
                 prompt_paths=self._turn_prompt_paths,
                 mcp_read_only=mcp_read_only,
             )
+            if self._turn_in_contract_verify_repair:
+                after_repair_mut = int(getattr(ledger, "file_mutation_count", 0) or 0) + int(
+                    getattr(ledger, "gui_mutation_count", 0) or 0
+                )
+                after_repair_gui = int(getattr(ledger, "gui_tool_calls", 0) or 0)
+                self._recent_repair_mutation_steps.append(
+                    (not is_error)
+                    and (after_repair_mut > prev_repair_mut or after_repair_gui > prev_repair_gui)
+                )
         except Exception:  # noqa: BLE001 — ledger tracking must never fail a tool step
             logger.debug("artifact ledger tool tracking failed", exc_info=True)
 
@@ -43147,6 +43230,22 @@ class Session:
         self._turn_contract_verify_recheck_requests = 0
         self._turn_active_repair_gate_start_ns = 0
         self._turn_staged_publish_seen.clear()
+        self._recent_repair_mutation_steps.clear()
+        return budget_hit
+
+    def _finalize_active_pre_cv_abandoned_tx(self) -> bool:
+        """Uninstall any active pre-CV abandoned-transaction scoped budget once."""
+        budget = self._turn_pre_cv_abandoned_tx_budget
+        uninstall = self._turn_pre_cv_abandoned_tx_uninstall
+        self._turn_pre_cv_abandoned_tx_budget = None
+        self._turn_pre_cv_abandoned_tx_uninstall = None
+        if callable(uninstall):
+            try:
+                uninstall()
+            except Exception:  # noqa: BLE001 — cleanup must never raise
+                logger.debug("pre-CV abandoned-tx budget uninstall failed", exc_info=True)
+        budget_hit = _scoped_budget_hit(budget)
+        self._turn_in_pre_cv_abandoned_tx = False
         return budget_hit
 
     def _finalize_active_skipped_verification_gate(self) -> bool:
@@ -43221,6 +43320,7 @@ class Session:
         self._finalize_active_post_mutation_verify_gate()
         self._finalize_active_contract_verify_gate()
         self._cleanup_turn_contract_verify_dir()
+        self._finalize_active_pre_cv_abandoned_tx()
         self._finalize_active_skipped_verification_gate()
         self._finalize_active_self_confession_fix()
         self._finalize_active_warm_verify()
@@ -46346,6 +46446,7 @@ class Session:
             )
         )
         self._turn_contract_verify_repair_start_git_writes = self._count_ledger_git_writes(ledger)
+        self._recent_repair_mutation_steps.clear()
 
         total_defects = sum(
             1
@@ -46403,6 +46504,114 @@ class Session:
             )
         ]
 
+    def _is_autonomous_checkpoints_enabled(self) -> bool:
+        """Whether this session runs autonomous non-ask checkpoints (never interactive TUI/UI)."""
+        override = getattr(self, "_autonomous_checkpoints", None)
+        if isinstance(override, bool):
+            return override
+        return self._ask_user is None and (
+            self.interactivity() is not True or bool(self._parent_session_id)
+        )
+
+    async def _pre_cv_abandoned_tx_continuation(self) -> list[AgentMessage]:
+        """$0 pre-CV Pattern-5 check catching abandoned checkout/payment confessions before CV."""
+        if self._completion_verification_mode == "off":
+            return []
+        if self._completion_verification_strategy != "deterministic":
+            return []
+        if not self.has_workspace_tools():
+            return []
+        if not self._is_autonomous_checkpoints_enabled() or not self._is_no_ask_session():
+            return []
+        if self._turn_pre_cv_abandoned_tx_attempted:
+            self._finalize_active_pre_cv_abandoned_tx()
+            return []
+        # Only intercept pre-CV when Step 2.35 Cold Verifier would actually run
+        # on this turn; below CV eligibility, Step 2.45 handles Pattern 5 once
+        # with its standard ``skipped-verification-gate`` scope and telemetry.
+        if not self._can_run_contract_verification():
+            return []
+        if (
+            self._turn_completion_verified
+            or self._turn_completion_rounds > 0
+            or self._turn_in_completion_repair
+            or self._turn_contract_verify_attempted
+            or self._turn_contract_verify_triggered
+            or self._turn_contract_repair_triggered
+            or self._turn_skipped_verification_attempted
+            or self._integrity_gate_budget_hit
+            or self._visual_gate_budget_hit
+            or self._post_mutation_verify_budget_hit
+            or self._turn_contract_repair_budget_hit
+            or self._turn_contract_recheck_budget_hit
+            or self._has_active_scoped_request_budget()
+        ):
+            return []
+        if not self._completion_turn_ended_cleanly():
+            return []
+        ledger = self._turn_artifact_ledger
+        if ledger is None:
+            return []
+        mutation_count = int(getattr(ledger, "mutation_count", 0) or 0)
+        gui_tool_calls = int(getattr(ledger, "gui_tool_calls", 0) or 0)
+        if mutation_count < 1 and gui_tool_calls < 1:
+            return []
+
+        from local_operator.harness.completion_gate import (
+            SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS,
+            SKIPPED_VERIFICATION_GATE_MIN_USD,
+            SKIPPED_VERIFICATION_GATE_MIN_WALL_S,
+            build_skipped_verification_prompt,
+            detect_skipped_verification_admissions,
+        )
+
+        remaining_wall_s = self._remaining_wall_s()
+        if remaining_wall_s is not None and (
+            not math.isfinite(remaining_wall_s)
+            or remaining_wall_s < SKIPPED_VERIFICATION_GATE_MIN_WALL_S
+        ):
+            return []
+        remaining_usd = self._remaining_usd()
+        if remaining_usd is not None and (
+            not math.isfinite(remaining_usd) or remaining_usd < SKIPPED_VERIFICATION_GATE_MIN_USD
+        ):
+            return []
+
+        final_text = self._last_turn_assistant_text() or ""
+        if not final_text.strip():
+            return []
+
+        from local_operator.redaction_shapes import scrub_secrets
+
+        secrets = self._verification_secrets()
+        scrubbed_final_text = scrub_secrets(final_text, secrets)
+        clean_request_text = _strip_runtime_kickoff_preamble(self._verification_request_context())
+        admissions = detect_skipped_verification_admissions(
+            scrubbed_final_text,
+            no_ask=True,
+            request_text=clean_request_text,
+            only_abandoned_transaction=True,
+        )
+        if not admissions:
+            return []
+
+        self._turn_pre_cv_abandoned_tx_attempted = True
+        scrubbed_admissions = [scrub_secrets(snippet, secrets) for snippet in admissions]
+        pre_cv_budget, uninstall = self._install_completion_check_budget(
+            SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS,
+            scope="pre-cv-abandoned-tx",
+        )
+        self._turn_pre_cv_abandoned_tx_budget = pre_cv_budget
+        self._turn_pre_cv_abandoned_tx_uninstall = uninstall
+        self._turn_in_pre_cv_abandoned_tx = True
+
+        return [
+            Message.user(
+                build_skipped_verification_prompt(scrubbed_admissions, no_ask=True),
+                provider_payload={RENDERED_INJECTION_KEY: True},
+            )
+        ]
+
     async def _skipped_verification_continuation(self) -> list[AgentMessage]:
         """Step 2.45 of ``_guardrail_continuations``: structural incomplete-action fallback gate."""
         # Runs under ``strategy == "deterministic"`` ONLY (right after Step 2.35
@@ -46431,6 +46640,7 @@ class Session:
             or self._turn_post_mutation_verify_triggered
             or self._turn_contract_repair_triggered
             or self._turn_contract_verify_triggered
+            or self._turn_pre_cv_abandoned_tx_attempted
             or self._integrity_gate_budget_hit
             or self._visual_gate_budget_hit
             or self._post_mutation_verify_budget_hit
@@ -47568,6 +47778,8 @@ class Session:
                 or self._turn_contract_recheck_budget_hit
             ):
                 return []
+        if self._turn_in_pre_cv_abandoned_tx:
+            self._finalize_active_pre_cv_abandoned_tx()
         if self._turn_in_skipped_verification:
             self._finalize_active_skipped_verification_gate()
         if self._turn_in_self_confession_fix:
@@ -47601,6 +47813,11 @@ class Session:
         visual_check = await self._visual_inspection_continuation()
         if visual_check:
             return visual_check
+        pre_cv_abandoned_tx = await self._pre_cv_abandoned_tx_continuation()
+        if self._has_queued_operator_steer():
+            return []
+        if pre_cv_abandoned_tx:
+            return pre_cv_abandoned_tx
         contract_verify = await self._contract_verification_continuation()
         if self._has_queued_operator_steer():
             # Step 2.35 can block on a cold verifier child (contract_verifier
@@ -51132,40 +51349,23 @@ class Session:
             if warm_protected_dup_indices and not is_idle_sweep:
                 prune_target: list[Message] = []
                 mapped_protected: set[int] = set()
-                swept_to_target_idx: dict[int, int] = {}
                 for idx, msg in enumerate(swept):
                     if idx in warm_protected_dup_indices:
                         continue
-                    swept_to_target_idx[idx] = len(prune_target)
                     if idx in elided_only_anchor_indices:
                         mapped_protected.add(len(prune_target))
                     prune_target.append(msg)
             else:
                 prune_target = swept
                 mapped_protected = set(elided_only_anchor_indices)
-                swept_to_target_idx = {}
             if flush and mapped_protected and _accepts_kwarg(prune_outputs, "protected_indices"):
                 prune_extra["protected_indices"] = mapped_protected
-            if flush and stale is not None and _accepts_kwarg(prune_outputs, "piggyback_min_index"):
-                # Keep Pass (d)/(e) strictly at idx >= earliest_victim so the
-                # pre-victim warm prompt-cache prefix stays byte-identical.
-                victim_indices_fn: Any = getattr(stale, "indices", None)
-                victim_indices_raw: Any = victim_indices_fn() if callable(victim_indices_fn) else ()
-                if victim_indices_raw:
-                    raw_earliest = int(victim_indices_raw[0])
-                    if warm_protected_dup_indices and not is_idle_sweep:
-                        mapped_earliest = next(
-                            (
-                                target_pos
-                                for orig_idx, target_pos in swept_to_target_idx.items()
-                                if orig_idx >= raw_earliest
-                            ),
-                            len(prune_target),
-                        )
-                    else:
-                        mapped_earliest = raw_earliest
-                    if mapped_earliest > 0:
-                        prune_extra["piggyback_min_index"] = mapped_earliest
+            # Gen 32 Pillar 3.3: during an already-triggered flush=True rewrite,
+            # leave ``piggyback_min_index`` at its default 0 so pre-victim aged
+            # Pass (d)/(e) items in ``swept = llm_history[frontier:]`` are not
+            # stranded at full cw price (Radient Saver's frozen prefix is already
+            # sliced out before ``swept``, and messages[0] user prompt is never
+            # touched by Pass d/e).
             try:
                 prune_outputs(prune_target, now_ms, last_ms, **prune_extra)
             except (ImportError, AttributeError):
@@ -51741,12 +51941,18 @@ class Session:
                     "[Earlier screenshot omitted — the view has moved on.]",
                 )
             )
-            try:
-                from local_operator.compaction.pruning import STALE_FRAME_NOTICE
+        _is_gui_capture_frame: Callable[..., bool] | None = None
+        try:
+            from local_operator.compaction.pruning import (
+                STALE_FRAME_NOTICE,
+                _is_captured_stream_frame_message,
+            )
 
+            if notice_override is None:
                 notice = STALE_FRAME_NOTICE
-            except Exception:  # noqa: BLE001 - optional pruning hook
-                pass
+            _is_gui_capture_frame = _is_captured_stream_frame_message
+        except Exception:  # noqa: BLE001 - optional pruning hook
+            pass
         from local_operator.compaction.tokens import invalidate_message_cache
 
         canonical_by_id: dict[str, Message] = {
@@ -51769,10 +51975,18 @@ class Session:
             if dropped == 0:
                 continue
             if protected_images == 0:
-                text = "".join(
-                    block.text for block in target.content if isinstance(block, TextContent)
-                ).strip()
-                folded = f"{text}\n{notice}" if text else notice
+                is_captured_gui_frame = (
+                    _is_gui_capture_frame(target, positions=positions)
+                    if _is_gui_capture_frame is not None
+                    else False
+                )
+                if is_captured_gui_frame:
+                    folded = notice
+                else:
+                    text = "".join(
+                        block.text for block in target.content if isinstance(block, TextContent)
+                    ).strip()
+                    folded = f"{text}\n{notice}" if text else notice
                 new_content: list[Content] = [TextContent(text=folded)]
                 new_payload = {**(target.provider_payload or {}), "pruned": True}
                 target.content = new_content

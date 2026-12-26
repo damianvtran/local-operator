@@ -3181,6 +3181,11 @@ def _count_mlt_unmuted_audio_tracks(root: ET.Element) -> int:
 _MLT_CLOCK_TIMECODE_RE = re.compile(r"^(?:(?P<h>\d+):)?(?P<m>\d{1,2}):(?P<s>\d{1,2}(?:[.,]\d+)?)$")
 _MLT_FRAME_INT_RE = re.compile(r"^-?\d+$")
 _MLT_SYNTHETIC_PRODUCER_IDS: frozenset[str] = frozenset({"black", "background", "bg"})
+_MLT_TIMELINE_MARKER_PROP = "shotcut"
+_MLT_TRACK_TYPE_PROPS: frozenset[str] = frozenset(
+    {"shotcut:video", "shotcut:trackVideo", "shotcut:audio", "shotcut:trackAudio"}
+)
+_MLT_BACKGROUND_PLAYLIST_IDS: frozenset[str] = frozenset({"background", "black", "bg", "main_bin"})
 
 
 def _parse_mlt_timecode(raw: str) -> tuple[str, float]:
@@ -3503,6 +3508,90 @@ def _check_mlt_integrity(
                     )
         except (OSError, ET.ParseError, ValueError):
             pass
+
+    # Marked timeline track & producer-bound schema validation: runs ONLY when
+    # the MLT document carries native timeline marker properties so unmarked
+    # generic MLT fixtures produce zero false positives.
+    has_timeline_marker = any(
+        _local_name(p.tag) == "property"
+        and (
+            (
+                (p.attrib.get("name") or "").strip() == _MLT_TIMELINE_MARKER_PROP
+                and (p.text or "").strip().lower() in {"1", "true"}
+            )
+            or (p.attrib.get("name") or "").strip().startswith("shotcut:")
+        )
+        for p in root.iter()
+    )
+    if has_timeline_marker:
+        schema_issues: list[str] = []
+        playlist_by_id: dict[str, ET.Element] = {}
+        track_producers: list[str] = []
+        seen_track_producers: set[str] = set()
+        for elem in root.iter():
+            tag = _local_name(elem.tag)
+            if tag == "playlist":
+                pl_id = (elem.attrib.get("id") or "").strip()
+                if pl_id:
+                    playlist_by_id[pl_id] = elem
+            elif tag == "tractor":
+                for sub in elem.iter():
+                    if _local_name(sub.tag) == "track":
+                        pref = (sub.attrib.get("producer") or "").strip()
+                        if pref and pref not in seen_track_producers:
+                            seen_track_producers.add(pref)
+                            track_producers.append(pref)
+
+        for pid in track_producers:
+            if pid.lower() in _MLT_BACKGROUND_PLAYLIST_IDS or pid not in playlist_by_id:
+                continue
+            pl_elem = playlist_by_id[pid]
+            has_entry = any(_local_name(ch.tag) == "entry" for ch in pl_elem)
+            if not has_entry:
+                continue
+            pl_props = _mlt_producer_properties(pl_elem)
+            if not any(k in pl_props for k in _MLT_TRACK_TYPE_PROPS):
+                schema_issues.append(f"playlist '{pid}' missing video/audio track-type property")
+
+        # Flag ANY <producer> or <chain> declaring out="..." without in="..."
+        # (including color/generator/synthetic producers — valid marked MLT
+        # projects require explicit in="..." whenever out="..." is set).
+        for elem in root.iter():
+            tag = _local_name(elem.tag)
+            if tag not in ("producer", "chain"):
+                continue
+            raw_out = (elem.attrib.get("out") or "").strip()
+            raw_in = (elem.attrib.get("in") or "").strip()
+            if raw_out and not raw_in:
+                prod_id = (elem.attrib.get("id") or "unknown").strip()
+                schema_issues.append(f"{tag} '{prod_id}' declares out='{raw_out}' without in='...'")
+
+        if schema_issues:
+            shown_schema = "; ".join(schema_issues[:MAX_FINDING_SAMPLES])
+            extra_schema = (
+                f" (+{len(schema_issues) - MAX_FINDING_SAMPLES} more)"
+                if len(schema_issues) > MAX_FINDING_SAMPLES
+                else ""
+            )
+            findings.append(
+                IntegrityFinding(
+                    code="MLT_INVALID_TRACK_SCHEMA",
+                    severity="error",
+                    path=str(target),
+                    location=schema_issues[0],
+                    message=(
+                        f"MLT timeline project has invalid track/producer schema: "
+                        f"{shown_schema}{extra_schema}."
+                    ),
+                    remediation_hint=(
+                        "Preserve standard MLT video/audio track metadata properties on every "
+                        "non-background timeline <playlist> track and declare explicit "
+                        'in="..." alongside out="..." bounds on every <producer>/<chain> element.'
+                    ),
+                    blocking=True,
+                    affected_count=len(schema_issues),
+                )
+            )
 
     return findings
 
@@ -7651,3 +7740,457 @@ def check_git_tracked_credentials(
             )
         )
     return findings
+
+
+# ---------------------------------------------------------------------------
+# Gen 32 Pillar 2.2: $0 Deterministic Pre-Mutation Structural Preservation Diff
+# ---------------------------------------------------------------------------
+
+#: Hard ceiling on formatted structural diff digest injected into Cold Verifier Turn 1.
+MAX_STRUCTURAL_DIFF_CHARS = 2_048
+_STRUCTURAL_DIFF_MAX_FILES = 6
+_STRUCTURAL_DIFF_MAX_XLSX_SHEETS = 12
+_STRUCTURAL_DIFF_MAX_XLSX_ROWS = 40
+_STRUCTURAL_DIFF_MAX_LABEL_SAMPLES = 8
+_STRUCTURAL_DIFF_MAX_MARKUP_BYTES = 2 * 1024 * 1024
+
+_TEX_SECTION_HEADING_RE = re.compile(r"\\((?:sub){0,2}section)\*?\s*(?:\[[^\]]*\])?\s*\{([^{}]*)\}")
+_TEX_LAYOUT_WRAPPER_RE = re.compile(r"\\begin\s*\{(samepage|minipage|KeepTogether)\}|\\needspace\b")
+_MD_FENCE_BLOCK_RE = re.compile(
+    r"(?m)^[ \t]*(`{3,}|~{3,})[^\n]*\n.*?^[ \t]*\1[ \t]*$",
+    re.DOTALL,
+)
+_MD_ATX_HEADING_RE = re.compile(r"(?m)^(#{1,4})[ \t]+(.+?)[ \t]*#*[ \t]*$")
+
+
+def _extract_xlsx_structural_snapshot(
+    path: Path,
+) -> tuple[list[str], dict[str, tuple[int, dict[str, str], dict[int, str]]]] | None:
+    """Extract sheet names, row counts, Row-1/2 string headers, and Col-A labels."""
+    budget = XmlReadBudget()
+    with zipfile.ZipFile(path, "r") as zf:
+        member_map = _validate_zip_archive(zf)
+        wb_info = _lookup_member(member_map, "xl/workbook.xml")
+        if wb_info is None:
+            return None
+        wb_root = safe_parse_xml_bytes(
+            safe_read_zip_member(zf, wb_info, budget=budget),
+            context="xl/workbook.xml",
+        )
+        wb_rels = _parse_rels(zf, member_map, "xl/workbook.xml", budget)
+        rel_by_id = {r.rel_id: r for r in wb_rels if not r.external}
+
+        shared_strings: list[str] = []
+        ss_info = _lookup_member(member_map, "xl/sharedStrings.xml")
+        if ss_info is not None:
+            try:
+                ss_root = safe_parse_xml_bytes(
+                    safe_read_zip_member(zf, ss_info, budget=budget),
+                    context="xl/sharedStrings.xml",
+                )
+                shared_strings = _extract_shared_strings(ss_root)
+            except (ET.ParseError, OoxmlSafetyError):
+                shared_strings = []
+
+        sheet_order: list[str] = []
+        sheet_entries: list[tuple[str, str]] = []
+        for elem in wb_root.iter():
+            if _local_name(elem.tag) != "sheet":
+                continue
+            s_name = (elem.attrib.get("name") or "Sheet").strip() or "Sheet"
+            sheet_order.append(s_name)
+            rel = rel_by_id.get(_rel_id_attr(elem))
+            if rel is not None:
+                sheet_entries.append((s_name, rel.resolved_target))
+        if not sheet_entries:
+            fallback_members = sorted(
+                (
+                    name
+                    for name in member_map
+                    if re.match(r"^xl/worksheets/sheet\d+\.xml$", name, re.IGNORECASE)
+                ),
+                key=_natural_sort_key,
+            )
+            sheet_entries = [
+                (
+                    sheet_order[idx] if idx < len(sheet_order) else f"Sheet{idx + 1}",
+                    member,
+                )
+                for idx, member in enumerate(fallback_members)
+            ]
+            if not sheet_order:
+                sheet_order = [name for name, _m in sheet_entries]
+
+        per_sheet: dict[str, tuple[int, dict[str, str], dict[int, str]]] = {}
+        for s_name, member in sheet_entries[:_STRUCTURAL_DIFF_MAX_XLSX_SHEETS]:
+            ws_info = _lookup_member(member_map, member)
+            if ws_info is None:
+                continue
+            ws_root = safe_parse_xml_bytes(
+                safe_read_zip_member(zf, ws_info, budget=budget),
+                context=member,
+            )
+            row_count = 0
+            headers: dict[str, str] = {}
+            col_a: dict[int, str] = {}
+            for row_elem in ws_root.iter():
+                if _local_name(row_elem.tag) != "row":
+                    continue
+                row_has_cell = False
+                raw_r_idx = (row_elem.attrib.get("r") or "").strip()
+                row_idx_hint = int(raw_r_idx) if raw_r_idx.isdigit() else 0
+                for c_elem in row_elem:
+                    if _local_name(c_elem.tag) != "c":
+                        continue
+                    cell_type = (c_elem.attrib.get("t") or "").strip()
+                    cell_ref = (c_elem.attrib.get("r") or "").strip()
+                    parsed_ref = _parse_cell_ref(cell_ref) if cell_ref else None
+                    col_idx = parsed_ref[0] if parsed_ref is not None else 0
+                    row_idx = parsed_ref[1] if parsed_ref is not None else row_idx_hint
+
+                    val_str: str | None = None
+                    is_string_label = False
+                    if cell_type == "s":
+                        v_elem = next(
+                            (ch for ch in c_elem if _local_name(ch.tag) == "v"),
+                            None,
+                        )
+                        if v_elem is not None and v_elem.text and v_elem.text.strip().isdigit():
+                            s_idx = int(v_elem.text.strip())
+                            if 0 <= s_idx < len(shared_strings):
+                                val_str = shared_strings[s_idx]
+                                is_string_label = True
+                    elif cell_type == "inlineStr":
+                        is_elem = next(
+                            (ch for ch in c_elem if _local_name(ch.tag) == "is"),
+                            None,
+                        )
+                        if is_elem is not None:
+                            val_str = _extract_inline_string(is_elem)
+                            is_string_label = True
+                    elif cell_type == "str":
+                        v_elem = next(
+                            (ch for ch in c_elem if _local_name(ch.tag) == "v"),
+                            None,
+                        )
+                        if v_elem is not None and v_elem.text is not None:
+                            val_str = v_elem.text
+                            is_string_label = True
+                    else:
+                        v_elem = next(
+                            (ch for ch in c_elem if _local_name(ch.tag) in ("v", "f")),
+                            None,
+                        )
+                        if v_elem is not None and (v_elem.text or "").strip():
+                            row_has_cell = True
+
+                    if is_string_label and val_str is not None:
+                        cleaned_lbl = " ".join(val_str.split())
+                        if cleaned_lbl:
+                            row_has_cell = True
+                            if 1 <= row_idx <= 2:
+                                ref_key = cell_ref or f"R{row_idx}C{col_idx}"
+                                headers[ref_key] = cleaned_lbl[:80]
+                            if col_idx == 1 and 1 <= row_idx <= _STRUCTURAL_DIFF_MAX_XLSX_ROWS:
+                                col_a[row_idx] = cleaned_lbl[:80]
+                if row_has_cell:
+                    row_count += 1
+            per_sheet[s_name] = (row_count, headers, col_a)
+        return sheet_order, per_sheet
+
+
+def _diff_xlsx_structure(pre_path: Path, post_path: Path) -> list[str]:
+    pre_snap = _extract_xlsx_structural_snapshot(pre_path)
+    post_snap = _extract_xlsx_structural_snapshot(post_path)
+    if pre_snap is None or post_snap is None:
+        return []
+    pre_order, pre_sheets = pre_snap
+    post_order, post_sheets = post_snap
+    pre_set = set(pre_order)
+    post_set = set(post_order)
+
+    deltas: list[str] = []
+    deleted_sheets = [s for s in pre_order if s not in post_set]
+    added_sheets = [s for s in post_order if s not in pre_set]
+    if deleted_sheets:
+        deltas.append(f"deleted sheets: {deleted_sheets[:6]}")
+    if added_sheets:
+        deltas.append(f"added sheets: {added_sheets[:6]}")
+
+    for s_name in pre_order:
+        if s_name not in post_sheets or s_name not in pre_sheets:
+            continue
+        pre_rows, pre_hdr, pre_a = pre_sheets[s_name]
+        post_rows, post_hdr, post_a = post_sheets[s_name]
+        sheet_notes: list[str] = []
+        if pre_rows != post_rows:
+            sheet_notes.append(f"rows {pre_rows}->{post_rows}")
+
+        post_hdr_vals = set(post_hdr.values())
+        hdr_changes: list[str] = []
+        for ref, old_lbl in pre_hdr.items():
+            if old_lbl in post_hdr_vals:
+                continue
+            new_lbl = post_hdr.get(ref)
+            if new_lbl and new_lbl != old_lbl:
+                hdr_changes.append(f"{ref} {old_lbl!r}->{new_lbl!r}")
+            else:
+                hdr_changes.append(f"{ref} deleted {old_lbl!r}")
+        if hdr_changes:
+            extra = (
+                f" (+{len(hdr_changes) - _STRUCTURAL_DIFF_MAX_LABEL_SAMPLES} more)"
+                if len(hdr_changes) > _STRUCTURAL_DIFF_MAX_LABEL_SAMPLES
+                else ""
+            )
+            sheet_notes.append(
+                "row1-2 headers changed: "
+                + ", ".join(hdr_changes[:_STRUCTURAL_DIFF_MAX_LABEL_SAMPLES])
+                + extra
+            )
+
+        post_a_vals = set(post_a.values())
+        col_a_changes: list[str] = []
+        for r_idx in sorted(pre_a):
+            old_lbl = pre_a[r_idx]
+            if old_lbl in post_a_vals:
+                continue
+            new_lbl = post_a.get(r_idx)
+            if new_lbl and new_lbl != old_lbl:
+                col_a_changes.append(f"A{r_idx} {old_lbl!r}->{new_lbl!r}")
+            else:
+                col_a_changes.append(f"A{r_idx} deleted {old_lbl!r}")
+        if col_a_changes:
+            extra = (
+                f" (+{len(col_a_changes) - _STRUCTURAL_DIFF_MAX_LABEL_SAMPLES} more)"
+                if len(col_a_changes) > _STRUCTURAL_DIFF_MAX_LABEL_SAMPLES
+                else ""
+            )
+            sheet_notes.append(
+                "col-A labels changed: "
+                + ", ".join(col_a_changes[:_STRUCTURAL_DIFF_MAX_LABEL_SAMPLES])
+                + extra
+            )
+
+        if sheet_notes:
+            deltas.append(f"sheet {s_name!r}: " + "; ".join(sheet_notes))
+    return deltas
+
+
+def _extract_markup_sections(text: str, suffix: str) -> tuple[list[tuple[str, str]], int]:
+    """Return ordered ``[(heading_title, body_sha16)]`` and layout-wrapper count."""
+    if suffix == ".tex":
+        cleaned = _strip_tex_comments_and_verbatim(text)
+        matches = list(_TEX_SECTION_HEADING_RE.finditer(cleaned))
+        wrapper_count = len(_TEX_LAYOUT_WRAPPER_RE.findall(cleaned))
+        title_group = 2
+    else:
+        cleaned = _MD_FENCE_BLOCK_RE.sub("", text)
+        matches = list(_MD_ATX_HEADING_RE.finditer(cleaned))
+        wrapper_count = 0
+        title_group = 2
+
+    sections: list[tuple[str, str]] = []
+    for idx, match in enumerate(matches):
+        title = " ".join((match.group(title_group) or "").split())[:80]
+        if not title:
+            continue
+        body_start = match.end()
+        body_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(cleaned)
+        norm_body = " ".join(cleaned[body_start:body_end].split())
+        body_hash = hashlib.sha256(norm_body.encode("utf-8", errors="replace")).hexdigest()[:16]
+        sections.append((title, body_hash))
+    return sections, wrapper_count
+
+
+def _diff_markup_structure(
+    pre_path: Path,
+    post_path: Path,
+    suffix: str,
+    *,
+    max_file_bytes: int,
+) -> list[str]:
+    limit = min(max_file_bytes, _STRUCTURAL_DIFF_MAX_MARKUP_BYTES)
+    pre_st = pre_path.stat()
+    post_st = post_path.stat()
+    if pre_st.st_size > limit or post_st.st_size > limit:
+        return []
+    pre_text = pre_path.read_text(encoding="utf-8", errors="replace")
+    post_text = post_path.read_text(encoding="utf-8", errors="replace")
+
+    pre_secs, pre_wrap = _extract_markup_sections(pre_text, suffix)
+    post_secs, post_wrap = _extract_markup_sections(post_text, suffix)
+
+    pre_titles = [t for t, _h in pre_secs]
+    post_titles = [t for t, _h in post_secs]
+    pre_title_set = set(pre_titles)
+    post_title_set = set(post_titles)
+
+    deltas: list[str] = []
+    deleted = [t for t in pre_titles if t not in post_title_set]
+    added = [t for t in post_titles if t not in pre_title_set]
+    if deleted:
+        deltas.append(f"deleted headings: {deleted[:6]}")
+    if added:
+        deltas.append(f"added headings: {added[:6]}")
+    if suffix == ".tex" and post_wrap > pre_wrap:
+        deltas.append(f"layout wrappers {pre_wrap}->{post_wrap}")
+
+    pre_hashes: dict[str, list[str]] = {}
+    for t, h in pre_secs:
+        pre_hashes.setdefault(t, []).append(h)
+    post_hashes: dict[str, list[str]] = {}
+    for t, h in post_secs:
+        post_hashes.setdefault(t, []).append(h)
+
+    retained: list[str] = []
+    seen_retained: set[str] = set()
+    modified: list[str] = []
+    for t in pre_titles:
+        if t in post_title_set and t not in seen_retained:
+            seen_retained.add(t)
+            retained.append(t)
+            if pre_hashes.get(t) != post_hashes.get(t):
+                modified.append(t)
+    if modified:
+        extra = f" (+{len(modified) - 6} more)" if len(modified) > 6 else ""
+        deltas.append(
+            f"modified sections ({len(modified)}/{len(retained)}): "
+            f"[{', '.join(repr(t) for t in modified[:6])}{extra}]"
+        )
+    return deltas
+
+
+def _diff_pptx_structure(pre_path: Path, post_path: Path) -> list[str]:
+    pre_fp = _fingerprint_pptx(pre_path)
+    post_fp = _fingerprint_pptx(post_path)
+    if pre_fp is None or post_fp is None:
+        return []
+    deltas: list[str] = []
+    if pre_fp.slide_count != post_fp.slide_count:
+        deltas.append(f"slides {pre_fp.slide_count}->{post_fp.slide_count}")
+    slide_losses: list[str] = []
+    for idx in range(min(len(pre_fp.slide_metrics), len(post_fp.slide_metrics))):
+        pre_s, pre_c, pre_img, _pre_t = pre_fp.slide_metrics[idx]
+        post_s, post_c, post_img, _post_t = post_fp.slide_metrics[idx]
+        if post_s < pre_s or post_img < pre_img or post_c < pre_c:
+            slide_losses.append(
+                f"Slide {idx + 1}: shapes {pre_s}->{post_s}, "
+                f"images {pre_img}->{post_img}, charts {pre_c}->{post_c}"
+            )
+    if slide_losses:
+        extra = f" (+{len(slide_losses) - 8} more)" if len(slide_losses) > 8 else ""
+        deltas.append("; ".join(slide_losses[:8]) + extra)
+    return deltas
+
+
+def build_structural_preservation_diff(
+    pre_mutation_backups: Mapping[str, str | Path] | None,
+    modified_paths: Sequence[str | Path] = (),
+    *,
+    cwd: Path | str | None = None,
+    secrets: Sequence[str] = (),
+    max_chars: int = MAX_STRUCTURAL_DIFF_CHARS,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+) -> str:
+    """Build a bounded ($0, <=2 KiB) factual structural diff against pre-mutation backups.
+
+    Compares backed-up originals vs mutated deliverables for ``.xlsx``/``.xlsm``
+    (sheets, row counts, Row-1/2 headers, Col-A row labels), ``.tex``/``.md``
+    (headings, LaTeX layout wrappers, retained-section body drift), and ``.pptx``
+    (slide count and per-slide shape/image/chart losses). Strictly factual and
+    fail-open: returns ``""`` when nothing changed structurally or backups are absent.
+    """
+    if not pre_mutation_backups or max_chars <= 0:
+        return ""
+
+    base_cwd = Path(cwd).expanduser().resolve() if cwd else None
+
+    def _resolve_real(raw_path: str | Path) -> str:
+        p = Path(raw_path).expanduser()
+        if not p.is_absolute() and base_cwd is not None:
+            p = base_cwd / p
+        try:
+            return os.path.realpath(str(p))
+        except OSError:
+            return str(p)
+
+    filter_reals: set[str] | None = None
+    if modified_paths:
+        filter_reals = {_resolve_real(p) for p in modified_paths if str(p).strip()}
+
+    pairs: list[tuple[Path, Path]] = []
+    seen_reals: set[str] = set()
+    for raw_orig, raw_backup in pre_mutation_backups.items():
+        if not raw_orig or not raw_backup:
+            continue
+        orig_path = Path(raw_orig).expanduser()
+        if not orig_path.is_absolute() and base_cwd is not None:
+            orig_path = base_cwd / orig_path
+        backup_path = Path(raw_backup).expanduser()
+        if not backup_path.is_absolute() and base_cwd is not None:
+            backup_path = base_cwd / backup_path
+        orig_real = _resolve_real(orig_path)
+        if orig_real in seen_reals:
+            continue
+        if filter_reals is not None and orig_real not in filter_reals:
+            continue
+        suffix = orig_path.suffix.lower()
+        if suffix not in (".xlsx", ".xlsm", ".tex", ".md", ".pptx"):
+            continue
+        seen_reals.add(orig_real)
+        pairs.append((orig_path, backup_path))
+        if len(pairs) >= _STRUCTURAL_DIFF_MAX_FILES:
+            break
+
+    lines: list[str] = []
+    for orig_path, backup_path in pairs:
+        try:
+            if (
+                is_link(orig_path)
+                or is_link(backup_path)
+                or not orig_path.is_file()
+                or not backup_path.is_file()
+            ):
+                continue
+            orig_st = orig_path.stat()
+            bak_st = backup_path.stat()
+            if (
+                orig_st.st_size <= 0
+                or orig_st.st_size > max_file_bytes
+                or bak_st.st_size <= 0
+                or bak_st.st_size > max_file_bytes
+            ):
+                continue
+            suffix = orig_path.suffix.lower()
+            if suffix in (".xlsx", ".xlsm"):
+                deltas = _diff_xlsx_structure(backup_path, orig_path)
+            elif suffix in (".tex", ".md"):
+                deltas = _diff_markup_structure(
+                    backup_path, orig_path, suffix, max_file_bytes=max_file_bytes
+                )
+            elif suffix == ".pptx":
+                deltas = _diff_pptx_structure(backup_path, orig_path)
+            else:
+                deltas = []
+        except Exception:  # noqa: BLE001 — structural diff is strictly fail-open
+            continue
+        if not deltas:
+            continue
+        display_name = orig_path.name
+        if base_cwd is not None:
+            try:
+                display_name = str(orig_path.resolve().relative_to(base_cwd))
+            except ValueError:
+                display_name = orig_path.name
+        lines.append(f"- {display_name}: " + "; ".join(deltas))
+
+    if not lines:
+        return ""
+    combined = redaction_shapes.scrub_secrets("\n".join(lines), secrets)
+    if len(combined) > max_chars:
+        marker = "\n...[truncated]"
+        if max_chars <= len(marker):
+            combined = combined[:max_chars]
+        else:
+            combined = combined[: max_chars - len(marker)].rstrip() + marker
+    return combined

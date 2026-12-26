@@ -1214,7 +1214,7 @@ def test_gen29_p2_2_incomplete_inspection_defect_filter() -> None:
 async def test_gen29_p2_3_parallel_browser_bonus_and_truncation_unverified_bonus(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert cv.COLD_VERIFIER_MAX_REQUESTS == 7
+    assert cv.COLD_VERIFIER_MAX_REQUESTS == 9
     assert cv.MAX_BROWSER_INSPECT_BONUS_TURNS == 1
     assert cv.parse_contract_script_unverified_lines(
         "R1 PASS: a\nR2 UNVERIFIED: second file pending\nUNVERIFIED: tab check"
@@ -1301,8 +1301,8 @@ async def test_gen29_p2_3_parallel_browser_bonus_and_truncation_unverified_bonus
         )
         assert out1.merged_verdict == "PASS"
         assert (
-            turns_1["refused"] == 3
-        )  # Gen 31: batched eval + browser_inspect gets 0 bonus turns -> Turn 3 refused
+            turns_1["refused"] == 5
+        )  # Gen 32: base=4, batched eval + browser_inspect gets 0 bonus -> Turn 5 refused
         assert out1.h1.requests <= cv.COLD_VERIFIER_MAX_REQUESTS
         cv.cleanup_contract_dir(out1.contract_dir)
     finally:
@@ -1364,8 +1364,8 @@ async def test_gen29_p2_3_parallel_browser_bonus_and_truncation_unverified_bonus
         )
         assert out2.merged_verdict == "PASS"
         assert (
-            turns_2["refused"] == 3
-        )  # Gen 30: multi-target Turn-1 UNVERIFIED bonus removed -> Turn 3 refused
+            turns_2["refused"] == 5
+        )  # Gen 32: base=4, multi-target Turn-1 UNVERIFIED bonus removed -> Turn 5 refused
         cv.cleanup_contract_dir(out2.contract_dir)
     finally:
         await sess2.dispose()
@@ -1399,8 +1399,8 @@ async def test_gen29_p2_3_parallel_browser_bonus_and_truncation_unverified_bonus
                     )
                 ]
             )
-        if t == 2:
-            return _tool_turn([("eval", {"code": "print('x' * 20000)"}, "et-2")])
+        if t == 4:
+            return _tool_turn([("eval", {"code": "print('x' * 20000)"}, "et-4")])
         return _tool_turn([("eval", {"code": f"print('R{t} PASS: ok')"}, f"et-{t}")])
 
     sess3 = Session(
@@ -1418,7 +1418,8 @@ async def test_gen29_p2_3_parallel_browser_bonus_and_truncation_unverified_bonus
             mutated_entries=["a.txt (6 B)"],
         )
         assert out3.merged_verdict == "PASS"
-        assert turns_3["refused"] == 4  # base 2 + 1 truncation bonus = 3 -> Turn 4 refused
+        # base 4 + 1 final-base truncation bonus = 5 -> Turn 6 refused
+        assert turns_3["refused"] == 6
         cv.cleanup_contract_dir(out3.contract_dir)
     finally:
         await sess3.dispose()
@@ -1473,8 +1474,8 @@ async def test_gen29_p2_3_parallel_browser_bonus_and_truncation_unverified_bonus
         )
         assert out4.merged_verdict == "PASS"
         assert (
-            turns_4["refused"] == 3
-        )  # single artifact + no truncation -> base 2 -> Turn 3 refused!
+            turns_4["refused"] == 5
+        )  # single artifact + no truncation -> base 4 -> Turn 5 refused!
         cv.cleanup_contract_dir(out4.contract_dir)
     finally:
         await sess4.dispose()
