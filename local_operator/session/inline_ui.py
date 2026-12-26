@@ -11,12 +11,16 @@ from typing import TypedDict
 # all). Non-chart component shapes stay on demand via guide://inline-ui.
 INSTRUCTIONS = (
     "Inline visuals are available: a top-level lop-ui fenced JSON block renders charts "
-    "(bar, line, pie, scatter, histogram, heatmap, series), tables, spreadsheets and cards. "
+    "(bar, line, pie, scatter, histogram, heatmap, series), tables, spreadsheets, "
+    "labeled image grids and cards. "
     "Prefer a visual over a Markdown table or long numeric prose for progress metrics, "
     "comparisons, benchmarks, trends or rankings; highlight what the user asked about. "
     'Shapes: chart {"type":"bar","title":"...","data":[["A",1],["B",2]],"highlight":["A"]} '
     '(line for trends); table {"type":"table","title":"...","columns":["Name","Score"],'
-    '"rows":[["A",1]]}. Other types: guide://inline-ui. Keep the takeaway in prose.'
+    '"rows":[["A",1]]}; image grid {"type":"image_grid","title":"Before and after","columns":2,'
+    '"images":[{"src":"/abs/b1.png","label":"Before"},{"src":"/abs/a1.png","label":"After"}]} '
+    "(local absolute paths; row-major pairs). Other types: guide://inline-ui. "
+    "Keep the takeaway in prose."
 )
 
 
@@ -43,3 +47,12 @@ class InlineUiProviderLoginOptIn(TypedDict, total=False):
 def inline_ui_provider_login_opt_in(enabled: bool | int) -> InlineUiProviderLoginOptIn:
     """Omit the provider reader declaration unless every viewer gate enabled it."""
     return {"inline_ui_provider_login": True} if enabled else {}
+
+
+class InlineUiImageGridOptIn(TypedDict, total=False):
+    inline_ui_image_grid: bool
+
+
+def inline_ui_image_grid_opt_in(enabled: bool | int) -> InlineUiImageGridOptIn:
+    """Omit the image-grid reader declaration unless base and grid gates enabled it."""
+    return {"inline_ui_image_grid": True} if enabled else {}

@@ -73,9 +73,9 @@ from local_operator.harness.types import (
 )
 from local_operator.session.inline_ui_text import (
     INLINE_UI_V1,
+    extract_image_grids_overlay,
+    extract_terminal_image_grids,
     project_inline_ui,
-    terminal_inline_ui,
-    terminal_inline_ui_overlay,
 )
 from local_operator.session.runtime.types import EVENT_MUTE_DROP_TYPES
 from local_operator.tui.widgets.transcript import NoticeKind
@@ -233,9 +233,12 @@ class TurnBoundaryEnd(SessionEvent):
 class AssistantDelta(SessionEvent):
     """Flushed, coalesced assistant text (full accumulated text)."""
 
-    def __init__(self, text: str) -> None:
+    def __init__(self, text: str, *, grids: tuple[dict[str, Any], ...] = ()) -> None:
         super().__init__()
         self.text = text
+        # Validated image_grid payloads lifted out of ``text`` (which carries
+        # prose only, never fallback F links) in source/offset order.
+        self.grids = grids
 
 
 class ReasoningDelta(SessionEvent):
@@ -323,6 +326,7 @@ class AssistantMessageEnd(SessionEvent):
         has_tool_calls: bool = False,
         retract_inline_ui: bool = False,
         replies: tuple[dict[str, Any], ...] = (),
+        grids: tuple[dict[str, Any], ...] = (),
     ) -> None:
         super().__init__()
         self.text = text
@@ -337,6 +341,7 @@ class AssistantMessageEnd(SessionEvent):
         self.has_tool_calls = has_tool_calls
         self.retract_inline_ui = retract_inline_ui
         self.replies = replies
+        self.grids = grids
 
 
 class HistoryRowsSettled(SessionEvent):
@@ -738,6 +743,7 @@ class EventController:
         self._assistant_source_version: int | None = None
         self._assistant_inline_ui: tuple[str, object] = ("", None)
         self._assistant_seen: str = ""
+        self._assistant_grids_seen: tuple[dict[str, Any], ...] = ()
         #: The reasoning channel's buffer, flushed on the same 30 Hz tick as the
         #: assistant text and for the same reason: a reasoning model emits a
         #: fragment per token, and posting one session event per fragment would
@@ -846,6 +852,7 @@ class EventController:
             self._assistant_source_version = None
             self._assistant_inline_ui = ("", None)
             self._assistant_seen = ""
+            self._assistant_grids_seen = ()
             # The reasoning buffer too. Not because it could have grown while
             # parked -- the drop above means no fragment reaches the handler --
             # but so a reveal cannot paint a stale partial phase inherited from
@@ -987,6 +994,7 @@ class EventController:
         self._assistant_source_version = None
         self._assistant_inline_ui = ("", None)
         self._assistant_seen = ""
+        self._assistant_grids_seen = ()
         # And the reasoning buffer: a new turn's first model call starts a new
         # thinking phase, and a fragment inherited from the previous turn would
         # be painted as this one's.
@@ -1176,6 +1184,7 @@ class EventController:
         self._assistant_source_version = None
         self._assistant_inline_ui = ("", None)
         self._assistant_seen = ""
+        self._assistant_grids_seen = ()
         self._post(AssistantMessageStart())
 
     def _handle_reasoning_delta(self, event: AgentEvent) -> None:
@@ -1246,10 +1255,12 @@ class EventController:
         self._assistant_source_version = getattr(event.message, "_inline_ui_source_version", None)
         self._assistant_inline_ui = (message_id, envelope)
         replies: list[dict[str, Any]] = []
-        text = self._assistant_display_text(streaming=False, replies=replies)
+        text, grids = self._assistant_display_with_grids(streaming=False, replies=replies)
+        if retract and not text.strip():
+            grids = ()
         # The final prose and action set must come from the *same* validated
         # lowering, including when a stale overlay was rejected.
-        self._flush_assistant(final_text=text)
+        self._flush_assistant(final_text=text, grids=grids)
         # The model has stopped thinking for this call: flush whatever reasoning
         # is still buffered and close the phase, BEFORE the assistant end event
         # so the app sees the reasoning complete before the answer's block
@@ -1276,6 +1287,7 @@ class EventController:
                     if not retract and getattr(message, "role", None) == "assistant"
                     else ()
                 ),
+                grids=grids,
             )
         )
         # Keep the context reading live THROUGH the turn, not just after it.
@@ -1555,27 +1567,46 @@ class EventController:
             self._flush_timer.stop()
             self._flush_timer = None
 
-    def _assistant_display_text(
+    def _assistant_display_with_grids(
         self, *, streaming: bool, replies: list[dict[str, Any]] | None = None
-    ) -> str:
+    ) -> tuple[str, tuple[dict[str, Any], ...]]:
         # In-process events carry private source provenance. Attached events
         # carry only prose plus the negotiated typed overlay, never raw JSON.
         if type(self._assistant_source_version) is int and self._assistant_source_version == 1:
-            return terminal_inline_ui(self._assistant_buffer, streaming=streaming, replies=replies)
+            text, grids = extract_terminal_image_grids(
+                self._assistant_buffer, streaming=streaming, replies=replies
+            )
+            return text, tuple(grids)
         message_id, overlay = self._assistant_inline_ui
-        return terminal_inline_ui_overlay(
+        text, grids = extract_image_grids_overlay(
             self._assistant_buffer, message_id, overlay, replies=replies
         )
+        return text, tuple(grids)
 
-    def _flush_assistant(self, *, final_text: str | None = None) -> None:
-        """Post the buffered assistant display. Widget-only updates also count."""
-        text = (
-            final_text if final_text is not None else self._assistant_display_text(streaming=True)
-        )
-        if text == self._assistant_seen:
+    def _assistant_display_text(
+        self, *, streaming: bool, replies: list[dict[str, Any]] | None = None
+    ) -> str:
+        return self._assistant_display_with_grids(streaming=streaming, replies=replies)[0]
+
+    def _flush_assistant(
+        self,
+        *,
+        final_text: str | None = None,
+        grids: tuple[dict[str, Any], ...] | None = None,
+    ) -> None:
+        """Post the buffered assistant display. Grid-only updates also count."""
+        if final_text is not None:
+            text = final_text
+            next_grids = () if grids is None else grids
+        else:
+            text, next_grids = self._assistant_display_with_grids(streaming=True)
+            if grids is not None:
+                next_grids = grids
+        if text == self._assistant_seen and next_grids == self._assistant_grids_seen:
             return
         self._assistant_seen = text
-        self._post(AssistantDelta(text))
+        self._assistant_grids_seen = next_grids
+        self._post(AssistantDelta(text, grids=next_grids))
 
     def _flush_reasoning(self) -> None:
         """Post the buffered reasoning text, guarded by equality.

@@ -31167,6 +31167,7 @@ class Session:
         display_window=False,
         inline_ui_sidecars: bool = False,
         inline_ui_provider_login: bool = False,
+        inline_ui_image_grid: bool = False,
     ):
         """Atomically refresh, snapshot and subscribe on the session loop.
 
@@ -31191,6 +31192,7 @@ class Session:
                     "through_id": sync.live_cursor,
                     "inline_ui_sidecars": inline_ui_sidecars,
                     "inline_ui_provider_login": inline_ui_provider_login,
+                    "inline_ui_image_grid": inline_ui_image_grid,
                     "durable_seed_tools": frozenset(
                         str(event.get("tool_call_id", ""))
                         for event in sync.snapshot.live_events
@@ -31233,6 +31235,7 @@ class Session:
         bound_oversized: bool = False,
         inline_ui_sidecars: bool = False,
         inline_ui_provider_login: bool = False,
+        inline_ui_image_grid: bool = False,
     ):
         """Authenticated reads reuse the resident replay at the signed sync cut.
 
@@ -31253,6 +31256,7 @@ class Session:
             bound_oversized=bound_oversized,
             inline_ui_sidecars=inline_ui_sidecars,
             inline_ui_provider_login=inline_ui_provider_login,
+            inline_ui_image_grid=inline_ui_image_grid,
         ).model_dump(mode="json")
 
     def refresh_frontend_state(self) -> None:

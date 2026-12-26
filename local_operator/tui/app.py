@@ -500,6 +500,7 @@ from local_operator.tui.widgets.harness_import_view import (
 )
 from local_operator.tui.widgets.hub_links_panel import HubLinksPanel
 from local_operator.tui.widgets.image_block import ImageBlock
+from local_operator.tui.widgets.image_grid_block import ImageGridBlock
 from local_operator.tui.widgets.inline_replies import InlineReplies, ReplySheet
 from local_operator.tui.widgets.keys_legend import KeysLegend, KeysLegendDismissed
 from local_operator.tui.widgets.library_view import (
@@ -5722,6 +5723,7 @@ class OperatorApp(App[None]):
         #: site that resets ``_turn_open`` resets this too.
         self._turn_notified = False
         self._streaming_block: AssistantBlock | None = None
+        self._streaming_grid_blocks: list[ImageGridBlock] = []
         #: The live reasoning phase's block, mounted on the first reasoning
         #: fragment and retired when the answer starts (see
         #: ``widgets/reasoning.py``). One per model call: a tool-loop turn can
@@ -10904,6 +10906,9 @@ class OperatorApp(App[None]):
                 if self._streaming_block is not None:
                     self._transcript_view().remove_block(self._streaming_block)
                     self._streaming_block = None
+                for stale_grid in self._streaming_grid_blocks:
+                    self._transcript_view().remove_block(stale_grid)
+                self._streaming_grid_blocks = []
                 if self._working_block is not None:
                     self._transcript_view().remove_block(self._working_block)
                     self._working_block = None
@@ -33811,6 +33816,7 @@ class OperatorApp(App[None]):
         self._stop_all_listing = None
         self._stop_all_armed_at = None
         self._streaming_block = None
+        self._streaming_grid_blocks = []
         # The reasoning phase goes with the streaming block and for the same
         # reason: `clear_blocks` has just removed the widget, so keeping the
         # reference would leave `retire()`'s claim that "the OWNER removes the
@@ -66998,6 +67004,9 @@ class OperatorApp(App[None]):
         no state of its own before it has text, so there is nothing to hold.
         """
         self._streaming_block = None
+        # Prior message's grids are settled transcript companions and stay
+        # mounted; only forget the streaming tracking list.
+        self._streaming_grid_blocks = []
 
     def _ensure_streaming_block(self, text: str) -> AssistantBlock:
         """The block for the message being streamed, with ``text`` applied.
@@ -67023,6 +67032,51 @@ class OperatorApp(App[None]):
             return block
         block.update_text(text)
         return block
+
+    def _reconcile_streaming_grids(
+        self, anchor: AssistantBlock | None, grids: tuple[dict[str, Any], ...]
+    ) -> list[ImageGridBlock]:
+        """Mount the active message's grids once right after its prose block.
+
+        Prose deltas arrive at 30 Hz; once a grid's fence closes its payload is
+        fixed, so the common delta compares equal and touches zero widgets.
+        Only a change in the completed grid set removes stale provisional grids
+        and mounts the current set (in source order) after ``anchor``.
+        """
+        view = self._transcript_view()
+        tracked = list(self._streaming_grid_blocks)
+        live = [gb for gb in tracked if gb in view.blocks()]
+        payloads = [gb.grid_payload for gb in live]
+        if len(live) == len(tracked) and payloads == list(grids):
+            self._streaming_grid_blocks = live
+            return live
+        for gb in live:
+            view.remove_block(gb)
+        if not grids:
+            self._streaming_grid_blocks = []
+            return []
+        mounted: list[ImageGridBlock] = []
+        after: Any | None = anchor if anchor is not None and anchor in view.blocks() else None
+        anchor_id = after.navigation_anchor_id if after is not None else ""
+        base_part = int(after.navigation_anchor_part or 0) if after is not None else 0
+        fold_width = after.fold_width(80) if after is not None else (view.size.width or 80)
+        for index, payload in enumerate(grids):
+            try:
+                gb = ImageGridBlock(payload, fold_width=fold_width)
+            except Exception:
+                logger.debug("image grid block construction failed", exc_info=True)
+                continue
+            if anchor_id:
+                gb.navigation_anchor_id = anchor_id
+                gb.navigation_anchor_part = base_part + index + 1
+            if after is not None:
+                self._insert_after(after, gb)
+            else:
+                self._append_block(gb)
+            after = gb
+            mounted.append(gb)
+        self._streaming_grid_blocks = mounted
+        return mounted
 
     def _ensure_reasoning_block(self) -> ReasoningBlock:
         """The block for the reasoning being streamed, mounted on first use.
@@ -67099,16 +67153,15 @@ class OperatorApp(App[None]):
         self._retire_reasoning_block()
 
     def on_assistant_delta(self, message: AssistantDelta) -> None:
-        # Empty deltas are not text: flushing one would mount a block that then
-        # sits blank until real content lands, which is the hole this avoids.
-        if not message.text:
+        # Empty deltas without grids are not text: flushing one would mount a
+        # blank block. A completed image_grid mounts even with no prose yet.
+        if not message.text and not getattr(message, "grids", ()):
             return
-        # The answer has started, so the thinking is over: retire the reasoning
-        # phase before the assistant block mounts, so the two rows are ordered
-        # thinking-then-answer in the transcript even when both updates land in
-        # the same frame.
         self._retire_reasoning_block()
-        self._ensure_streaming_block(message.text)
+        block = (
+            self._ensure_streaming_block(message.text) if message.text else self._streaming_block
+        )
+        self._reconcile_streaming_grids(block, getattr(message, "grids", ()) or ())
 
     def on_assistant_message_end(self, message: AssistantMessageEnd) -> None:
         # A tool-only call ends its message with no prose at all, so this is the
@@ -67117,6 +67170,9 @@ class OperatorApp(App[None]):
         self._retire_reasoning_block()
         if message.retract_inline_ui and not message.text.strip():
             block, self._streaming_block = self._streaming_block, None
+            for stale_grid in self._streaming_grid_blocks:
+                self._transcript_view().remove_block(stale_grid)
+            self._streaming_grid_blocks = []
             if block is not None:
                 self._transcript_view().remove_block(block)
             self._refresh_working_activity()
@@ -67129,7 +67185,9 @@ class OperatorApp(App[None]):
         # block has, and mount nothing when nothing streamed.
         if not message.text:
             block = self._streaming_block
+            self._reconcile_streaming_grids(block, getattr(message, "grids", ()) or ())
             self._streaming_block = None
+            self._streaming_grid_blocks = []
             if block is not None:
                 # MARKED before it is frozen: this branch is reached when the
                 # turn produced no authoritative text — an abort, or a provider
@@ -67187,7 +67245,9 @@ class OperatorApp(App[None]):
         if narration:
             block.mark_narration()
         block.finalize_text()
+        self._reconcile_streaming_grids(block, getattr(message, "grids", ()) or ())
         self._streaming_block = None
+        self._streaming_grid_blocks = []
         # `display.narration` OFF: this call finalized into TOOL CALLS, so the
         # prose it streamed was mid-turn narration, not the answer. Remove it
         # so the settled transcript reads `user -> tools -> answer`.
@@ -67247,6 +67307,7 @@ class OperatorApp(App[None]):
             self._reset_supplement_state()
             self._ask_gate_settled_calls = {}
             self._streaming_block = None
+            self._streaming_grid_blocks = []
             self._working_block = None
             # The reasoning block is cleared here for the reason
             # `_on_transcript_cleared` records: `clear_blocks` has removed the
@@ -69741,7 +69802,7 @@ def _is_viewer(session: Any) -> TypeGuard[ViewerSessionProtocol]:
 
     **Why a predicate and not ``isinstance(session, ViewerSessionProtocol)``.**
     The obvious conversion is the honest-looking one and it costs three orders
-    of magnitude (~10^3x): that protocol is ``runtime_checkable`` with 168
+    of magnitude (~10^3x): that protocol is ``runtime_checkable`` with 169
     public members, and a positive ``isinstance`` walks every one of them.
     (The figure is RECOMPUTED with ``len(typing._get_protocol_attrs(...))`` at
     the time of measurement rather than adjusted by the size of one's own

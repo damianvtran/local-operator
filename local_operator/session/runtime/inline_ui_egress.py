@@ -15,6 +15,7 @@ from local_operator.harness.types import (
     MessageUpdateEvent,
 )
 from local_operator.session.inline_ui_text import (
+    INLINE_UI_IMAGE_GRID_V1,
     INLINE_UI_PROVIDER_LOGIN_V1,
     INLINE_UI_V1,
     InlineUiProjection,
@@ -25,11 +26,18 @@ from local_operator.session.inline_ui_text import (
 
 
 def _project(
-    text: str, *, streaming: bool, sidecars: bool, provider_login: bool = False
+    text: str,
+    *,
+    streaming: bool,
+    sidecars: bool,
+    provider_login: bool = False,
+    image_grid: bool = False,
 ) -> InlineUiProjection:
     capabilities = {INLINE_UI_V1} if sidecars else set()
     if sidecars and provider_login:
         capabilities.add(INLINE_UI_PROVIDER_LOGIN_V1)
+    if sidecars and image_grid:
+        capabilities.add(INLINE_UI_IMAGE_GRID_V1)
     return project_inline_ui(
         text,
         streaming=streaming,
@@ -49,6 +57,7 @@ def _attach(
     include_text: bool = False,
     reconnect_seed: bool = False,
     provider_login: bool = False,
+    image_grid: bool = False,
 ) -> bool:
     envelope = projection.get("inline_ui")
     if not envelope and not reconnect_seed:
@@ -81,6 +90,7 @@ def _attach(
     marked = list(envelope["widgets"] if envelope else ())
     base_widgets: list[InlineWidgetPlacement] = []
     provider_widgets: list[InlineWidgetPlacement] = []
+    image_grid_widgets: list[InlineWidgetPlacement] = []
     for widget in marked:
         if (
             isinstance(widget, dict)
@@ -88,6 +98,12 @@ def _attach(
             and widget["payload"].get("type") == "provider-login"
         ):
             provider_widgets.append(widget)
+        elif (
+            isinstance(widget, dict)
+            and isinstance(widget.get("payload"), dict)
+            and widget["payload"].get("type") == "image_grid"
+        ):
+            image_grid_widgets.append(widget)
         else:
             base_widgets.append(widget)
     # Fit the complete base prefix first. An optional provider can never consume
@@ -103,8 +119,8 @@ def _attach(
         current_bytes += delta
         widgets.append(widget)
         attached = True
+    added_optional = False
     if provider_login:
-        added_provider = False
         for widget in provider_widgets:
             if not _valid_provider_placement(widget):
                 continue
@@ -113,12 +129,25 @@ def _attach(
                 break
             current_bytes += delta
             widgets.append(widget)
-            added_provider = True
+            added_optional = True
             attached = True
-        if added_provider:
-            # Stable sort keeps every base widget in its original relative order
-            # while inserting accepted provider placements at their UTF-16 offsets.
-            widgets.sort(key=_placement_order)
+    if image_grid:
+        # Grids are optional too: base sidecars keep their budget, and grids
+        # spend only what base and earlier optional placements left behind.
+        for widget in image_grid_widgets:
+            if not _valid_image_grid_placement(widget):
+                continue
+            delta = len(json.dumps(widget, separators=(",", ":"))) + (1 if widgets else 0)
+            if current_bytes + delta > _MAX_SIDECAR_BYTES:
+                break
+            current_bytes += delta
+            widgets.append(widget)
+            added_optional = True
+            attached = True
+    if added_optional:
+        # Stable sort keeps every base widget in its original relative order
+        # while inserting accepted optional placements at their UTF-16 offsets.
+        widgets.sort(key=_placement_order)
     if attached:
         data["inline_ui"] = candidate_with(widgets)
     return attached
@@ -180,9 +209,16 @@ class InlineUiEvents:
     raw provider delta. Turns have only one active assistant text stream.
     """
 
-    def __init__(self, *, sidecars: bool = False, provider_login: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        sidecars: bool = False,
+        provider_login: bool = False,
+        image_grid: bool = False,
+    ) -> None:
         self._sidecars = sidecars
         self._provider_login = sidecars and provider_login
+        self._image_grid = sidecars and image_grid
         self._message_id = ""
         self._source = ""
         self._visible = ""
@@ -202,6 +238,7 @@ class InlineUiEvents:
                     streaming=True,
                     sidecars=self._sidecars,
                     provider_login=self._provider_login,
+                    image_grid=self._image_grid,
                 )
                 # The provider may send a bare message shell or a cumulative
                 # copy. Reuse the streaming projection for the common latter
@@ -231,6 +268,7 @@ class InlineUiEvents:
                         include_text=True,
                         reconnect_seed=reconnect_seed and bool(visible),
                         provider_login=self._provider_login,
+                        image_grid=self._image_grid,
                     )
                 ):
                     self._published.add(message.id)
@@ -245,6 +283,7 @@ class InlineUiEvents:
                     streaming=False,
                     sidecars=self._sidecars,
                     provider_login=self._provider_login,
+                    image_grid=self._image_grid,
                 )
                 replace_text_content(data["message"], projection["text"])
                 if event.type == "message_end":
@@ -261,6 +300,7 @@ class InlineUiEvents:
                         streaming=False,
                         sidecars=self._sidecars,
                         provider_login=self._provider_login,
+                        image_grid=self._image_grid,
                     )
                     replace_text_content(payload, projection["text"])
                     self._finish(data, item.id, projection)
@@ -300,6 +340,7 @@ class InlineUiEvents:
             projection,
             include_text=True,
             provider_login=self._provider_login,
+            image_grid=self._image_grid,
         )
         if message_id in self._published:
             # A prior complete widget is provisional until the provider's
@@ -315,7 +356,11 @@ class InlineUiEvents:
 
 
 def journal_inline_ui(
-    entries: Iterable[Any], row_ids: set[str], *, provider_login: bool = False
+    entries: Iterable[Any],
+    row_ids: set[str],
+    *,
+    provider_login: bool = False,
+    image_grid: bool = False,
 ) -> dict[str, Any] | None:
     """Sidecar for served rows only; the durable payload already holds legacy prose.
 
@@ -333,6 +378,7 @@ def journal_inline_ui(
                 streaming=False,
                 sidecars=True,
                 provider_login=provider_login,
+                image_grid=image_grid,
             )
             _attach(
                 envelope,
@@ -340,12 +386,17 @@ def journal_inline_ui(
                 projection,
                 include_text=True,
                 provider_login=provider_login,
+                image_grid=image_grid,
             )
     return envelope.get("inline_ui")
 
 
 def attach_journal_inline_ui(
-    answer: dict[str, Any], entries: Iterable[Any], *, provider_login: bool = False
+    answer: dict[str, Any],
+    entries: Iterable[Any],
+    *,
+    provider_login: bool = False,
+    image_grid: bool = False,
 ) -> dict[str, Any]:
     """Augment one already bounded, negotiated journal page without changing its rows."""
     ids = {
@@ -353,7 +404,9 @@ def attach_journal_inline_ui(
         for row in answer.get("entries", [])
         if isinstance(row.get("id"), str) and not row.get("truncated")
     }
-    if sidecar := journal_inline_ui(entries, ids, provider_login=provider_login):
+    if sidecar := journal_inline_ui(
+        entries, ids, provider_login=provider_login, image_grid=image_grid
+    ):
         answer["inline_ui"] = sidecar
     return answer
 
@@ -403,23 +456,25 @@ def bound_event_with_inline_ui(
     *,
     session_id: str | None = None,
     provider_login: bool = False,
+    image_grid: bool = False,
 ) -> dict[str, Any]:
-    """Fit the base agent-end first, then admit optional provider placements."""
+    """Fit the base agent-end first, then admit optional provider/grid placements."""
     from local_operator.harness.wire import AGENT_END_FRAME_BUDGET_BYTES, _frame_bytes
 
-    base, original = partition_provider_carrier(payload)
+    base, original = partition_optional_carrier(payload)
     bounded = _bound_event_base_with_inline_ui(base, session_id=session_id)
-    # An elided transcript no longer establishes exact overlay offsets. Provider
+    # An elided transcript no longer establishes exact overlay offsets. Optional
     # restoration stays off in that case, just like base sidecar reattachment.
     exact_basis = not (
         "elided_tool_rows" in bounded
         or "clipped_tool_rows" in bounded
         or bounded.get("messages_omitted")
     )
-    return restore_provider_carrier(
+    return restore_optional_carrier(
         bounded,
         original,
-        capable=provider_login and exact_basis,
+        provider_login=provider_login and exact_basis,
+        image_grid=image_grid and exact_basis,
         fits=lambda candidate: _frame_bytes(candidate) <= AGENT_END_FRAME_BUDGET_BYTES,
     )
 
@@ -474,25 +529,57 @@ def _valid_provider_placement(item: Any) -> TypeGuard[InlineWidgetPlacement]:
     return validated is not None and validated["payload"] == payload
 
 
-def _filter_provider_widgets(widgets: Any, *, capable: bool) -> tuple[Any, bool]:
+def _valid_image_grid_placement(item: Any) -> TypeGuard[InlineWidgetPlacement]:
+    if not isinstance(item, dict) or set(item) != {"offset", "payload", "span"}:
+        return False
+    offset, span, payload = item["offset"], item["span"], item["payload"]
+    if (
+        type(offset) is not int
+        or offset < 0
+        or type(span) is not int
+        or span < 0
+        or not isinstance(payload, dict)
+    ):
+        return False
+    validated = _validate_widget(payload)
+    return (
+        validated is not None
+        and validated["payload"].get("type") == "image_grid"
+        and validated["payload"] == payload
+    )
+
+
+def _filter_typed_widgets(
+    widgets: Any,
+    *,
+    capable: bool,
+    widget_type: str,
+    valid_placement: Callable[[Any], bool],
+) -> tuple[Any, bool]:
     if not isinstance(widgets, list):
         return widgets, False
     filtered: list[Any] = []
     changed = False
     for item in widgets:
         payload = item.get("payload") if isinstance(item, dict) else None
-        if not isinstance(payload, dict) or payload.get("type") != "provider-login":
+        if not isinstance(payload, dict) or payload.get("type") != widget_type:
             filtered.append(item)
-        elif capable and _valid_provider_placement(item):
+        elif capable and valid_placement(item):
             filtered.append(item)
         else:
-            # Old viewers get no provider placement. A capable viewer also
+            # Old viewers get no optional placement. A capable viewer also
             # fails closed on a malformed one without losing valid siblings.
             changed = True
     return (filtered if changed else widgets), changed
 
 
-def _filter_provider_envelope(envelope: Any, *, capable: bool) -> tuple[Any, bool]:
+def _filter_typed_envelope(
+    envelope: Any,
+    *,
+    capable: bool,
+    widget_type: str,
+    valid_placement: Callable[[Any], bool],
+) -> tuple[Any, bool]:
     if not isinstance(envelope, dict) or not isinstance(envelope.get("messages"), dict):
         # No trustworthy row boundary exists in this optional shape. Drop the
         # sidecar, not any unrelated payload fields or other valid carriers.
@@ -511,11 +598,16 @@ def _filter_provider_envelope(envelope: Any, *, capable: bool) -> tuple[Any, boo
         if "widgets" not in row:
             filtered_messages[message_id] = row
             continue
-        widgets, widgets_changed = _filter_provider_widgets(row["widgets"], capable=capable)
+        widgets, widgets_changed = _filter_typed_widgets(
+            row["widgets"],
+            capable=capable,
+            widget_type=widget_type,
+            valid_placement=valid_placement,
+        )
         if not widgets_changed:
             if not isinstance(widgets, list):
                 # A malformed supplied widget collection cannot be allowed to
-                # smuggle a provider card past the viewer negotiation.
+                # smuggle an optional card past the viewer negotiation.
                 filtered_messages[message_id] = None
                 changed = True
             else:
@@ -526,6 +618,24 @@ def _filter_provider_envelope(envelope: Any, *, capable: bool) -> tuple[Any, boo
     if not changed:
         return envelope, False
     return {**envelope, "messages": filtered_messages}, True
+
+
+def _filter_provider_widgets(widgets: Any, *, capable: bool) -> tuple[Any, bool]:
+    return _filter_typed_widgets(
+        widgets,
+        capable=capable,
+        widget_type="provider-login",
+        valid_placement=_valid_provider_placement,
+    )
+
+
+def _filter_provider_envelope(envelope: Any, *, capable: bool) -> tuple[Any, bool]:
+    return _filter_typed_envelope(
+        envelope,
+        capable=capable,
+        widget_type="provider-login",
+        valid_placement=_valid_provider_placement,
+    )
 
 
 def filter_provider_login(payload: dict[str, Any], *, capable: bool = False) -> dict[str, Any]:
@@ -621,27 +731,89 @@ _CARRIER_DICT_KEYS = (
 )
 
 
-def filter_provider_carrier(value: Any, *, capable: bool = False) -> Any:
-    """Recursively filter provider placements in every known wire carrier."""
+def _filter_typed_carrier(
+    value: Any,
+    *,
+    capable: bool,
+    payload_filter: Callable[..., dict[str, Any]],
+) -> Any:
     if not isinstance(value, dict):
         return value
-    clean = filter_provider_login(value, capable=capable) if "inline_ui" in value else value
+    clean = payload_filter(value, capable=capable) if "inline_ui" in value else value
     for key in _CARRIER_DICT_KEYS:
         if key not in clean or not isinstance(clean[key], dict):
             continue
         child = clean[key]
-        filtered = filter_provider_carrier(child, capable=capable)
+        filtered = _filter_typed_carrier(child, capable=capable, payload_filter=payload_filter)
         if filtered is not child:
             clean = {**clean, key: filtered}
     events = clean.get("live_events")
     if isinstance(events, list):
         filtered_events = [
-            filter_provider_carrier(event, capable=capable) if isinstance(event, dict) else event
+            (
+                _filter_typed_carrier(event, capable=capable, payload_filter=payload_filter)
+                if isinstance(event, dict)
+                else event
+            )
             for event in events
         ]
         if any(new is not old for new, old in zip(filtered_events, events, strict=True)):
             clean = {**clean, "live_events": filtered_events}
     return clean
+
+
+def filter_provider_carrier(value: Any, *, capable: bool = False) -> Any:
+    """Recursively filter provider placements in every known wire carrier."""
+    return _filter_typed_carrier(value, capable=capable, payload_filter=filter_provider_login)
+
+
+def filter_image_grid(payload: dict[str, Any], *, capable: bool = False) -> dict[str, Any]:
+    """Filter only image_grid placements in one event/history payload, copy-on-write."""
+    if "inline_ui" not in payload:
+        return payload
+    envelope, changed = _filter_typed_envelope(
+        payload["inline_ui"],
+        capable=capable,
+        widget_type="image_grid",
+        valid_placement=_valid_image_grid_placement,
+    )
+    if not changed:
+        return payload
+    if envelope is None:
+        return {key: value for key, value in payload.items() if key != "inline_ui"}
+    return {**payload, "inline_ui": envelope}
+
+
+def filter_live_image_grid(state: dict[str, Any], *, capable: bool = False) -> dict[str, Any]:
+    """Filter image_grid placements from live state carriers, copy-on-write.
+
+    Recurses known carrier keys (``snapshot``, ``changes``, ``data``, ``payload``,
+    ``history``) and ``live_events`` so nested ``event["data"]["inline_ui"]``
+    envelopes never bypass a shallow top-level-only filter.
+    """
+    return _filter_typed_carrier(state, capable=capable, payload_filter=filter_image_grid)
+
+
+def filter_sync_image_grid(payload: dict[str, Any], *, capable: bool = False) -> dict[str, Any]:
+    """Cover direct-attach snapshot seeds and their display-history page."""
+    return _filter_typed_carrier(payload, capable=capable, payload_filter=filter_image_grid)
+
+
+def filter_desktop_image_grid(frame: dict[str, Any], *, capable: bool = False) -> dict[str, Any]:
+    """Filter Desktop frame carriers of image_grid placements, copy-on-write.
+
+    Filtering never touches ``text`` or any sibling placement's ``offset``: F
+    fallback Markdown stays in ``text`` for every viewer. Delegates to the
+    recursive typed-carrier walker so ``live_events[].data``/``payload``,
+    ``frontend.replace``/``snapshot``/``frontend.update`` history pages, and
+    ``type == "event"`` payloads are filtered identically without leaking.
+    """
+    return _filter_typed_carrier(frame, capable=capable, payload_filter=filter_image_grid)
+
+
+def filter_image_grid_carrier(value: Any, *, capable: bool = False) -> Any:
+    """Recursively filter image_grid placements in every known wire carrier."""
+    return _filter_typed_carrier(value, capable=capable, payload_filter=filter_image_grid)
 
 
 def partition_provider_carrier(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -733,9 +905,30 @@ def restore_provider_carrier(
     fits: Callable[[Any], bool],
 ) -> dict[str, Any]:
     """Add optional placements only when base content and the complete fit stay fixed."""
+    return _restore_typed_carrier(
+        base,
+        original,
+        widget_type="provider-login",
+        capable=capable,
+        valid_placement=_valid_provider_placement,
+        filter_carrier=filter_provider_carrier,
+        fits=fits,
+    )
+
+
+def _restore_typed_carrier(
+    base: dict[str, Any],
+    original: dict[str, Any],
+    *,
+    widget_type: str,
+    capable: bool,
+    valid_placement: Callable[[Any], bool],
+    filter_carrier: Callable[..., Any],
+    fits: Callable[[Any], bool],
+) -> dict[str, Any]:
     if not capable:
         return base
-    original_base = filter_provider_carrier(original, capable=False)
+    original_base = filter_carrier(original, capable=False)
     # One attempt per POSITION (carrier path, row, placement index), never per
     # object: ``copy.deepcopy`` and cached rows preserve aliasing, so two rows or
     # carriers that share one widget dict would otherwise count as a single
@@ -796,13 +989,13 @@ def restore_provider_carrier(
             }
             for index, widget in enumerate(original_row["widgets"]):
                 payload = widget.get("payload") if isinstance(widget, dict) else None
-                if not isinstance(payload, dict) or payload.get("type") != "provider-login":
+                if not isinstance(payload, dict) or payload.get("type") != widget_type:
                     continue
                 marker = (path, message_id, index)
                 if marker in attempted:
                     continue
                 attempted.add(marker)
-                if not _valid_provider_placement(widget):
+                if not valid_placement(widget):
                     continue
                 widget_key = json.dumps(widget, sort_keys=True, separators=(",", ":"))
                 if widget_key in seen_widgets:
@@ -900,7 +1093,7 @@ def restore_provider_carrier(
     # real frames, paying only one fit check and one base-invariant check.
     total = len(candidates)
     full_cand, full_exp = apply_prefix(total)
-    if fits(full_cand) and filter_provider_carrier(full_cand, capable=False) == full_exp:
+    if fits(full_cand) and filter_carrier(full_cand, capable=False) == full_exp:
         return full_cand
 
     # Tight-budget path: binary search the longest fitting prefix in O(log K)
@@ -918,9 +1111,115 @@ def restore_provider_carrier(
             hi = mid - 1
     if best_result is not None:
         best_cand, best_exp = best_result
-        if filter_provider_carrier(best_cand, capable=False) == best_exp:
+        if filter_carrier(best_cand, capable=False) == best_exp:
             return best_cand
     return base
+
+
+def restore_image_grid_carrier(
+    base: dict[str, Any],
+    original: dict[str, Any],
+    *,
+    capable: bool,
+    fits: Callable[[Any], bool],
+) -> dict[str, Any]:
+    """Add image_grid placements only when base/provider content and fit stay fixed."""
+    return _restore_typed_carrier(
+        base,
+        original,
+        widget_type="image_grid",
+        capable=capable,
+        valid_placement=_valid_image_grid_placement,
+        filter_carrier=filter_image_grid_carrier,
+        fits=fits,
+    )
+
+
+def partition_image_grid_carrier(
+    payload: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Return an independent base-fit payload and its preserved image_grid source."""
+    base = filter_image_grid_carrier(payload, capable=False)
+    if base is payload:
+        return payload, payload
+    original = copy.deepcopy(payload)
+    base = filter_image_grid_carrier(copy.deepcopy(payload), capable=False)
+    return base, original
+
+
+def fit_image_grid_carrier(
+    payload: dict[str, Any],
+    *,
+    capable: bool,
+    fit_base: Callable[[dict[str, Any]], dict[str, Any]],
+    fits: Callable[[Any], bool],
+) -> dict[str, Any]:
+    """Fit base content first, then spend only the remaining room on image_grid."""
+    base, original = partition_image_grid_carrier(payload)
+    fitted = fit_base(base)
+    return restore_image_grid_carrier(fitted, original, capable=capable, fits=fits)
+
+
+def partition_optional_carrier(
+    payload: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Partition out BOTH provider-login and image_grid so neither spends base budget."""
+    stripped = filter_image_grid_carrier(
+        filter_provider_carrier(payload, capable=False), capable=False
+    )
+    if stripped is payload:
+        return payload, payload
+    original = copy.deepcopy(payload)
+    base = filter_image_grid_carrier(
+        filter_provider_carrier(copy.deepcopy(payload), capable=False), capable=False
+    )
+    return base, original
+
+
+def restore_optional_carrier(
+    base: dict[str, Any],
+    original: dict[str, Any],
+    *,
+    provider_login: bool = False,
+    image_grid: bool = False,
+    fits: Callable[[Any], bool],
+) -> dict[str, Any]:
+    """Restore opted-in optional placements after base fit, provider-login first.
+
+    Each stage verifies both its byte ``fits`` budget and its base-preservation
+    invariant (stripping that optional type from the result reproduces the
+    pre-restoration input byte-for-byte). Provider cards win ties for tight
+    remaining budget; grids then spend only what provider restoration left.
+    """
+    out = base
+    if provider_login:
+        # Strip image_grid from provider restoration input so grid-only rows
+        # look like absent rows to provider restoration, not base rows to skip.
+        orig_prov = filter_image_grid_carrier(original, capable=False)
+        out = restore_provider_carrier(out, orig_prov, capable=True, fits=fits)
+    if image_grid:
+        out = restore_image_grid_carrier(out, original, capable=True, fits=fits)
+    return out
+
+
+def fit_optional_carrier(
+    payload: dict[str, Any],
+    *,
+    provider_login: bool = False,
+    image_grid: bool = False,
+    fit_base: Callable[[dict[str, Any]], dict[str, Any]],
+    fits: Callable[[Any], bool],
+) -> dict[str, Any]:
+    """Fit base content first, then admit opted-in provider and image_grid placements."""
+    base, original = partition_optional_carrier(payload)
+    fitted = fit_base(base)
+    return restore_optional_carrier(
+        fitted,
+        original,
+        provider_login=provider_login,
+        image_grid=image_grid,
+        fits=fits,
+    )
 
 
 def fit_provider_carrier(

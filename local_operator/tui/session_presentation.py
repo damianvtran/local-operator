@@ -23,8 +23,8 @@ from local_operator.harness.types import ImageContent
 from local_operator.i18n.keys import tui_small as copy
 from local_operator.i18n.text import tr
 from local_operator.session.inline_ui_text import (
-    terminal_inline_ui,
-    terminal_inline_ui_overlay,
+    extract_image_grids_overlay,
+    extract_terminal_image_grids,
 )
 from local_operator.team_bridge.card import bridge_card_sender, bridge_card_text
 from local_operator.tui.bridge_card_body import (
@@ -34,6 +34,7 @@ from local_operator.tui.bridge_card_body import (
 )
 from local_operator.tui.session_interaction import SessionDraft
 from local_operator.tui.widgets.image_block import ImageBlock
+from local_operator.tui.widgets.image_grid_block import ImageGridBlock
 from local_operator.tui.widgets.inline_replies import ReplySheet
 from local_operator.tui.widgets.transcript import (
     AskResponseBlock,
@@ -2137,11 +2138,14 @@ def project_settled_rows(
             # Project the untrimmed source before normalizing row padding:
             # leading columns can distinguish example code from a live task.
             replies: list[dict[str, Any]] = []
+            grids: list[dict[str, Any]] = []
             version = getattr(message, "_inline_ui_source_version", None)
             if type(version) is int and version == 1:
-                text = terminal_inline_ui(text, streaming=False, replies=replies)
+                text, grids = extract_terminal_image_grids(text, streaming=False, replies=replies)
             elif overlay := getattr(message, "_inline_ui_overlay", None):
-                text = terminal_inline_ui_overlay(text, message.id, overlay, replies=replies)
+                text, grids = extract_image_grids_overlay(
+                    text, message.id, overlay, replies=replies
+                )
             # HOISTED above the block gate: the same two fields the live path
             # classifies on have to be in hand BEFORE the block is created,
             # because the decision is whether to create it at all.
@@ -2166,6 +2170,7 @@ def project_settled_rows(
             )
             hidden = hide_narration and narration
             text = assistant_row_text(text)
+            assistant_body: Any | None = None
             if text and not hidden:
                 block = AssistantBlock()
                 if not narration:
@@ -2198,6 +2203,27 @@ def project_settled_rows(
                 # (`AssistantBlock.commit_text` has the measurement).
                 block.commit_text(text)
                 self._append_block(block)
+                assistant_body = block
+                appended = True
+            # Mount grids between the assistant prose and its tool cards, once
+            # per replayed message. _insert_after/_append_block both honor
+            # _block_sink for bounded resume pages.
+            after_grid: Any | None = assistant_body
+            for grid_payload in grids:
+                try:
+                    grid_block = ImageGridBlock(grid_payload, fold_width=fold_width)
+                except Exception:
+                    import logging
+
+                    logging.getLogger(__name__).debug(
+                        "replay image grid construction failed", exc_info=True
+                    )
+                    continue
+                if after_grid is not None:
+                    self._insert_after(after_grid, grid_block)
+                else:
+                    self._append_block(grid_block)
+                after_grid = grid_block
                 appended = True
             for call in tool_calls:
                 # A HIDDEN tool's row never paints (UX round 1, U2): the
