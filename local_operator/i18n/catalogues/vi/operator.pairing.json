@@ -12,5 +12,10 @@
   "operator.pairing.refusal.withdraw_forbidden": "Chữ ký đó không phải của điện thoại đã yêu cầu ghép nối. Không có gì bị rút lại.",
   "operator.pairing.refusal.in_progress": "Máy tính đang xác nhận việc ghép nối này, nên giờ không thể hủy từ điện thoại. Hãy từ chối trên máy tính.",
   "operator.pairing.refusal.bad_device_id": "Đó không phải mã định danh thiết bị do máy tính này cấp.",
-  "operator.pairing.revoke.unfinished": "Điện thoại này không còn phê duyệt ở đây hay nhận thông báo được nữa, nhưng việc gỡ nó khỏi danh sách thiết bị của người vận hành chưa hoàn tất. Hãy chạy lại cùng lệnh đó để gỡ xong."
+  "operator.pairing.revoke.unfinished": "Điện thoại này không còn phê duyệt ở đây hay nhận thông báo được nữa, nhưng việc gỡ nó khỏi danh sách thiết bị của người vận hành chưa hoàn tất. Hãy chạy lại cùng lệnh đó để gỡ xong.",
+  "operator.pairing.prompt.window_touch_id_reason": "Phê duyệt thao tác trong Local Operator trên Mac này",
+  "operator.pairing.prompt.uac_prelude_title": "Local Operator — phê duyệt quản trị",
+  "operator.pairing.prompt.uac_prelude_body": "Local Operator sắp sử dụng cơ chế đồng ý quản trị của Windows để cập nhật cài đặt bảo mật của mình. Trong hộp thoại Windows sắp mở, kiểm tra Program: Windows PowerShell (Chương trình: Windows PowerShell) và Verified publisher: Microsoft Windows (Nhà phát hành đã xác minh: Microsoft Windows) — đó là hộp thoại đồng ý tích hợp sẵn của Windows mà Local Operator sử dụng.",
+  "operator.pairing.prompt.polkit_policy_description": "Quản lý cài đặt bảo mật của Local Operator trên máy tính này",
+  "operator.pairing.prompt.polkit_policy_message": "Local Operator cần quyền quản trị để cài đặt hoặc cập nhật operator anchor do root sở hữu của mình. Điều này chứng minh có một người đang có mặt tại máy tính này."
 }

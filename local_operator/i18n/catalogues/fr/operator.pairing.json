@@ -12,5 +12,10 @@
   "operator.pairing.refusal.withdraw_forbidden": "Cette signature ne provient pas du téléphone qui a demandé l’appairage. Rien n’a été annulé.",
   "operator.pairing.refusal.in_progress": "Votre ordinateur est déjà en train de confirmer cet appairage, il ne peut donc plus être annulé depuis le téléphone. Refusez-le plutôt sur l’ordinateur.",
   "operator.pairing.refusal.bad_device_id": "Ce n’est pas un identifiant d’appareil émis par cet ordinateur.",
-  "operator.pairing.revoke.unfinished": "Ce téléphone ne peut plus approuver ici ni recevoir de notifications, mais son retrait de la liste des appareils de l’opérateur n’a pas abouti. Relancez la même commande pour terminer le retrait."
+  "operator.pairing.revoke.unfinished": "Ce téléphone ne peut plus approuver ici ni recevoir de notifications, mais son retrait de la liste des appareils de l’opérateur n’a pas abouti. Relancez la même commande pour terminer le retrait.",
+  "operator.pairing.prompt.window_touch_id_reason": "Approuver des actions dans Local Operator sur ce Mac",
+  "operator.pairing.prompt.uac_prelude_title": "Local Operator — approbation administrateur",
+  "operator.pairing.prompt.uac_prelude_body": "Local Operator est sur le point d’utiliser le consentement administrateur de Windows pour mettre à jour ses paramètres de sécurité. Dans l’invite Windows qui s’ouvre ensuite, vérifiez Program: Windows PowerShell (Programme : Windows PowerShell) et Verified publisher: Microsoft Windows (Éditeur vérifié : Microsoft Windows) — il s’agit de l’invite de consentement intégrée de Windows qu’utilise Local Operator.",
+  "operator.pairing.prompt.polkit_policy_description": "Gérer les paramètres de sécurité de Local Operator sur cet ordinateur",
+  "operator.pairing.prompt.polkit_policy_message": "Local Operator a besoin d’une autorisation d’administrateur pour installer ou mettre à jour l’ancre de l’opérateur, qui appartient à root. Cela prouve qu’une personne se trouve devant cet ordinateur."
 }

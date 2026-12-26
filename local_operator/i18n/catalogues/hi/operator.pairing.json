@@ -12,5 +12,10 @@
   "operator.pairing.refusal.withdraw_forbidden": "यह हस्ताक्षर उस फ़ोन का नहीं है जिसने जुड़ने का अनुरोध किया था। कुछ भी वापस नहीं लिया गया।",
   "operator.pairing.refusal.in_progress": "आपका कंप्यूटर पहले से इस जुड़ाव की पुष्टि कर रहा है, इसलिए अब इसे फ़ोन से रद्द नहीं किया जा सकता। इसके बजाय कंप्यूटर पर इसे अस्वीकार करें।",
   "operator.pairing.refusal.bad_device_id": "यह ऐसी डिवाइस आईडी नहीं है जो यह कंप्यूटर जारी करता हो।",
-  "operator.pairing.revoke.unfinished": "यह फ़ोन अब यहाँ स्वीकृति नहीं दे सकता और न ही सूचनाएँ पा सकता है, लेकिन ऑपरेटर की डिवाइस सूची से इसे हटाने का काम पूरा नहीं हुआ। हटाना पूरा करने के लिए वही कमांड फिर से चलाएँ।"
+  "operator.pairing.revoke.unfinished": "यह फ़ोन अब यहाँ स्वीकृति नहीं दे सकता और न ही सूचनाएँ पा सकता है, लेकिन ऑपरेटर की डिवाइस सूची से इसे हटाने का काम पूरा नहीं हुआ। हटाना पूरा करने के लिए वही कमांड फिर से चलाएँ।",
+  "operator.pairing.prompt.window_touch_id_reason": "इस Mac पर Local Operator में कार्रवाइयाँ स्वीकृत करें",
+  "operator.pairing.prompt.uac_prelude_title": "Local Operator — एडमिन स्वीकृति",
+  "operator.pairing.prompt.uac_prelude_body": "Local Operator अपनी सुरक्षा सेटिंग अपडेट करने के लिए Windows की एडमिन सहमति का इस्तेमाल करने जा रहा है। आगे खुलने वाली Windows प्रॉम्प्ट में Program: Windows PowerShell (प्रोग्राम: Windows PowerShell) और Verified publisher: Microsoft Windows (सत्यापित प्रकाशक: Microsoft Windows) जाँचें — यही Windows का अपना सहमति प्रॉम्प्ट है जिसे Local Operator इस्तेमाल करता है।",
+  "operator.pairing.prompt.polkit_policy_description": "इस कंप्यूटर पर Local Operator की सुरक्षा सेटिंग प्रबंधित करें",
+  "operator.pairing.prompt.polkit_policy_message": "Local Operator को अपना root के स्वामित्व वाला ऑपरेटर एंकर इंस्टॉल या अपडेट करने के लिए एडमिन अनुमति चाहिए। इससे साबित होता है कि इस कंप्यूटर पर कोई व्यक्ति मौजूद है।"
 }
