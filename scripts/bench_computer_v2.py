@@ -101,14 +101,40 @@ def _estimate_tokens(text: str) -> int:
 # Fake proto: 1 companion
 # ---------------------------------------------------------------------------
 
+_LEASE_MIN_TTL_S = 5
+_LEASE_MAX_TTL_S = 300
+_LEASE_DEFAULT_TTL_S = {"input": 30, "stream": 60, "background": 30}
+
+
+def _leases_conflict(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
+    """Mirror native ``LeaseInfo.conflicts(with:)``.
+
+    Any non-background (``input``/``stream``) lease conflicts with everything;
+    two background leases conflict only on the same app (case-insensitive) or
+    the same pinned window.  The fake has no per-process background owner, so
+    the native ``backgroundPID`` clause has no fixture analogue.
+    """
+    if a["mode"] != "background" or b["mode"] != "background":
+        return True
+    if (
+        str(a["target"].get("app_id", "")).casefold()
+        == str(b["target"].get("app_id", "")).casefold()
+    ):
+        return True
+    window_a = a["target"].get("window_id")
+    return window_a is not None and window_a == b["target"].get("window_id")
+
 
 class FakeCompanion:
     """Real loopback HTTP/1.1 fake companion with deterministic fixtures.
 
-    Leases: ``app``-scoped leases coexist; a ``desktop``-scoped lease preempts
-    every existing lease.  Faults are keyed off fixture app bundle ids
-    (``com.example.Covered`` / ``com.example.Hung``) and the
-    ``user_interrupt_next_act`` flag (physical input).
+    Leases mirror the native ``LeaseInfo.conflicts(with:)`` model: background
+    (per-app/per-window) leases coexist across distinct apps and windows; any
+    non-background (``input``/``stream``) lease conflicts with everything.  A
+    conflicting acquire is refused ``409 desktop_busy`` (retryable,
+    ``details.expires_in_s``) — there is no preemption.  Faults are keyed off
+    fixture app bundle ids (``com.example.Covered`` / ``com.example.Hung``) and
+    the ``user_interrupt_next_act`` flag (physical input).
     """
 
     def __init__(self, config_root: Path) -> None:
@@ -118,7 +144,6 @@ class FakeCompanion:
         self.requests: list[dict[str, Any]] = []
         self._lock = threading.Lock()
         self.leases: dict[str, dict[str, Any]] = {}
-        self.lease_scopes: dict[str, str] = {}
         self._obs_seq = 0
         self.png_b64 = _tiny_png_b64()
         self.permissions: dict[str, str] = {
@@ -177,34 +202,153 @@ class FakeCompanion:
 
     # -- lease helpers ------------------------------------------------------
 
-    def _active_lease(self) -> dict[str, Any] | None:
-        if not self.leases:
-            return None
-        return list(self.leases.values())[-1]
+    def reset_leases(self) -> None:
+        """Scenario-boundary reset: drop every lease the fake companion holds.
 
-    def _acquire_lease(
-        self, params: Mapping[str, Any], session_id: str | None, scope: str
-    ) -> dict[str, Any]:
-        target = params.get("target") or {}
-        ttl_s = int(params.get("ttl_s") or 60)
-        lease_id = f"bench-lease-{uuid.uuid4().hex[:8]}"
-        now = time.time()
-        lease = {
-            "lease_id": lease_id,
-            "mode": params.get("mode", "input"),
-            "session_id": session_id or "bench",
-            "worker_id": None,
-            "target": target,
-            "acquired_at": now,
-            "expires_at": now + ttl_s,
-            "ttl_s": ttl_s,
-        }
+        The fake models one machine shared by every scenario in a run; native
+        leases conflict instead of preempting, so a lease left by a previous
+        scenario's session would otherwise block the next scenario's acquire.
+        """
         with self._lock:
-            if scope == "desktop":
-                self.leases.clear()
-            self.leases[lease_id] = lease
-            self.lease_scopes[lease_id] = scope
-        return lease
+            self.leases.clear()
+
+    def _live_leases_locked(self, now: float | None = None) -> dict[str, dict[str, Any]]:
+        """Drop expired leases (native ``withLiveLeases`` purges on every access)."""
+        current = time.time() if now is None else now
+        for expired in [k for k, lease in self.leases.items() if lease["expires_at"] <= current]:
+            del self.leases[expired]
+        return self.leases
+
+    def _status_lease(
+        self, session_id: str | None, worker_id: str | None
+    ) -> dict[str, Any] | None:
+        """Native ``statusLease``: the caller's own lease, else a redacted busy slot."""
+        with self._lock:
+            live = self._live_leases_locked()
+            for lease in live.values():
+                if lease["session_id"] == session_id and lease["worker_id"] == worker_id:
+                    return {**lease, "target": dict(lease["target"])}
+            if not live:
+                return None
+            other = next(iter(live.values()))
+            return {
+                "lease_id": "busy",
+                "mode": other["mode"],
+                "session_id": "busy",
+                "target": {"app_id": "busy"},
+                "acquired_at": other["acquired_at"],
+                "expires_at": other["expires_at"],
+            }
+
+    @staticmethod
+    def _ttl_error(raw_ttl: Any) -> str | None:
+        if isinstance(raw_ttl, bool) or not isinstance(raw_ttl, int):
+            return f"Lease ttl_s {raw_ttl!r} must be within 5...300 seconds."
+        if raw_ttl < _LEASE_MIN_TTL_S or raw_ttl > _LEASE_MAX_TTL_S:
+            return (
+                f"Lease ttl_s {raw_ttl} must be within "
+                f"{_LEASE_MIN_TTL_S}...{_LEASE_MAX_TTL_S} seconds."
+            )
+        return None
+
+    def _lease(
+        self,
+        req_id: str,
+        params: Mapping[str, Any],
+        session_id: str | None,
+        lease_id: str | None,
+    ) -> tuple[int, dict[str, Any]]:
+        """``/lease`` route with the native conflict/refusal semantics."""
+        operation = params.get("operation")
+        if operation == "acquire":
+            mode = str(params.get("mode") or "input")
+            if mode not in _LEASE_DEFAULT_TTL_S:
+                return self._err(400, req_id, "invalid_params", f"Invalid lease mode {mode!r}.")
+            raw_target = params.get("target")
+            target = raw_target if isinstance(raw_target, Mapping) else {}
+            app_id = str(target.get("app_id") or "").strip()
+            window_id = str(target.get("window_id") or "").strip()
+            if not app_id or (mode == "background" and not window_id):
+                return self._err(400, req_id, "invalid_params", "Lease acquire requires a target.")
+            raw_ttl = params.get("ttl_s")
+            if raw_ttl is not None:
+                ttl_error = self._ttl_error(raw_ttl)
+                if ttl_error is not None:
+                    return self._err(400, req_id, "invalid_params", ttl_error)
+            ttl_s = int(raw_ttl) if raw_ttl is not None else _LEASE_DEFAULT_TTL_S[mode]
+            now = time.time()
+            clean_target: dict[str, Any] = {"app_id": app_id}
+            if window_id:
+                clean_target["window_id"] = window_id
+            lease = {
+                "lease_id": f"bench-lease-{uuid.uuid4().hex[:8]}",
+                "mode": mode,
+                "session_id": session_id or "bench",
+                "worker_id": None,
+                "target": clean_target,
+                "acquired_at": now,
+                "expires_at": now + float(ttl_s),
+                "ttl_s": ttl_s,
+                "interrupted": False,
+            }
+            with self._lock:
+                live = self._live_leases_locked(now)
+                conflict = next(
+                    (held for held in live.values() if _leases_conflict(lease, held)), None
+                )
+                if conflict is not None:
+                    return self._err(
+                        409,
+                        req_id,
+                        "desktop_busy",
+                        "Another desktop lease conflicts with this request.",
+                        retryable=True,
+                        details={"expires_in_s": max(0.0, conflict["expires_at"] - now)},
+                    )
+                self.leases[lease["lease_id"]] = lease
+            return self._ok(req_id, {"lease_id": lease["lease_id"], "lease": {**lease}})
+        if operation in ("renew", "update"):
+            action = params.get("action") or "renew"
+            # ``lease_update`` sends operation="update" + action="renew";
+            # ``lease_renew`` sends operation="renew".  Both need the lease.
+            if operation == "update" and action not in (
+                "renew",
+                "pause_stream",
+                "resume_stream",
+            ):
+                return self._err(
+                    400, req_id, "invalid_params", f"Unsupported lease action {action!r}."
+                )
+            target_id = str(params.get("lease_id") or lease_id or "")
+            with self._lock:
+                now = time.time()
+                live = self._live_leases_locked(now)
+                lease = live.get(target_id)
+                if lease is None:
+                    return self._err(
+                        409, req_id, "lease_expired", "lease is no longer active", retryable=True
+                    )
+                if session_id is not None and lease["session_id"] != session_id:
+                    return self._err(
+                        409, req_id, "lease_owner_mismatch", "Lease belongs to another session."
+                    )
+                if action == "renew":
+                    raw_ttl = params.get("ttl_s")
+                    if raw_ttl is not None:
+                        ttl_error = self._ttl_error(raw_ttl)
+                        if ttl_error is not None:
+                            return self._err(400, req_id, "invalid_params", ttl_error)
+                    ttl_s = int(raw_ttl) if raw_ttl is not None else int(lease["ttl_s"])
+                    lease["ttl_s"] = ttl_s
+                    lease["expires_at"] = now + float(ttl_s)
+                return self._ok(req_id, {"lease_id": lease["lease_id"], "lease": {**lease}})
+        if operation == "release":
+            target_id = str(params.get("lease_id") or lease_id or "")
+            with self._lock:
+                self._live_leases_locked()
+                self.leases.pop(target_id, None)
+            return self._ok(req_id, {"lease_id": target_id, "lease": None})
+        return self._ok(req_id, {"ok": True})
 
     # -- dispatch -----------------------------------------------------------
 
@@ -391,8 +535,11 @@ class FakeCompanion:
             with self._lock:
                 self.leases.clear()
             return self._err(409, req_id, "user_interrupted", "physical input detected")
-        if lease_id and lease_id not in self.leases:
-            return self._err(409, req_id, "lease_expired", "lease is no longer active")
+        if lease_id:
+            with self._lock:
+                lease_active = lease_id in self._live_leases_locked()
+            if not lease_active:
+                return self._err(409, req_id, "lease_expired", "lease is no longer active")
         action = params.get("action") or {}
         target = params.get("target") or {}
         app_id = (
@@ -433,6 +580,7 @@ class FakeCompanion:
         session_id: str | None,
         lease_id: str | None,
         cursor_scope: str,
+        worker_id: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
         self._record(path, params, cursor_scope)
         if path == "/status":
@@ -455,7 +603,7 @@ class FakeCompanion:
                             "scale_y": 2.0,
                         }
                     ],
-                    "active_lease": self._active_lease(),
+                    "active_lease": self._status_lease(session_id, worker_id),
                     "listening": False,
                     # Native user pointer: position in display points, display
                     # id, and the element under the pointer.
@@ -540,23 +688,7 @@ class FakeCompanion:
                 },
             )
         if path == "/lease":
-            operation = params.get("operation")
-            if operation == "acquire":
-                lease = self._acquire_lease(params, session_id, cursor_scope)
-                return self._ok(req_id, {"lease_id": lease["lease_id"], "lease": lease})
-            if operation in ("renew", "update"):
-                # ``lease_update`` sends operation="update" + action="renew";
-                # ``lease_renew`` sends operation="renew".  Both need the lease.
-                lease = self.leases.get(str(params.get("lease_id") or lease_id or ""))
-                if lease is None:
-                    return self._err(409, req_id, "lease_expired", "lease is no longer active")
-                return self._ok(req_id, {"lease_id": lease["lease_id"], "lease": lease})
-            if operation == "release":
-                target_id = str(params.get("lease_id") or lease_id or "")
-                with self._lock:
-                    self.leases.pop(target_id, None)
-                return self._ok(req_id, {"lease_id": target_id, "lease": None})
-            return self._ok(req_id, {"ok": True})
+            return self._lease(req_id, params, session_id, lease_id)
         if path == "/permissions/guide":
             permission = str(params.get("permission", "accessibility"))
             return self._ok(
@@ -624,6 +756,7 @@ class FakeCompanion:
                     envelope.get("session_id"),
                     envelope.get("lease_id"),
                     self.headers.get(_CURSOR_SCOPE_HEADER, "app"),
+                    envelope.get("worker_id"),
                 )
                 self._send_json(status, payload)
 
@@ -642,7 +775,7 @@ class FakeCompanion:
                 platform="darwin",
                 arch="arm64",
                 app_version="0.2.0-bench",
-                capabilities=sorted(state_store.KNOWN_CAPABILITIES),
+                capabilities=_known_capabilities(),
             ),
             self.config_root,
         )
@@ -664,7 +797,10 @@ class FakeCompanion:
 def _known_capabilities() -> list[str]:
     from local_operator.computer_use import state as state_store
 
-    return list(state_store.KNOWN_CAPABILITIES)
+    # The native companion advertises ``background_ax`` (Protocol.swift
+    # ``defaultCapabilities``), and ``lease_acquire(mode='background')`` gates on
+    # it, so the fake must advertise it too.
+    return sorted(set(state_store.KNOWN_CAPABILITIES) | {"background_ax"})
 
 
 # ---------------------------------------------------------------------------
@@ -881,6 +1017,8 @@ class ToolBenchEnv:
 
     def fresh(self, label: str) -> "ToolBenchEnv":
         safe = "".join(ch if (ch.isalnum() or ch in "-_") else "-" for ch in label)[:40]
+        # A new scenario starts from a clean host lease table (see reset_leases).
+        self._companion.reset_leases()
         return self.sibling(f"bench-{safe}-{uuid.uuid4().hex[:6]}")
 
     def sibling(self, session_id: str) -> "ToolBenchEnv":

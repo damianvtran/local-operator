@@ -79,7 +79,7 @@ Edge case reproduced while probing: `apps(list)` reported a TextEdit sheet as `w
 12. `findRunningApp(windowId:)` scans the whole window list repeatedly per request (`:3373-3391`, `:3406-3424`); `findWindowMetadata` does another scan.
 13. `addingMenus` walks the entire menu bar on every desktop-scope observe.
 14. `resolveChildren` size-probes the children of every large container (`:3272-3277`).
-15. The same session/worker cannot hold two background leases (`LeaseManager.swift:19`).
+15. Lease conflict is whole-lease: any non-background (`input`/`stream`) lease conflicts with everything, and two background leases conflict only on the same app (case-insensitive), window or pid; the first conflicting acquire is refused, nothing is preempted (`LeaseManager.swift:18-27, 308`).
 
 ### 2.2 Python control layer (`local_operator/computer_use`, ~25.9k lines)
 
@@ -160,7 +160,7 @@ What not to copy: the volume (a dozen modules, bespoke storage formats, custom s
 2. **The agent's default path must always work.** The `computer` tool is always advertised when the platform is supported; first use starts the companion if it is not running. Nothing is silently absent.
 3. **Boundaries, not blocklists.** Enforce real OS boundaries (Secure Input for typing, OS consent/security surfaces, the companion's own controls, the user's optional block list). Delete keyword, locale, role, action and app-name allowlists. If the user asked for it and the OS allows it, the agent may do it.
 4. **Observation is cheap by default.** Visible-first, depth- and node-bounded, deadline-bounded, cancellable, cached per (target, epoch), and diffed via notifications.
-5. **Leases express ownership, not permission.** One exclusive desktop owner; any number of parallel app/window owners; leases expire, preempt cleanly and never gate on unrelated subsystem health.
+5. **Leases express ownership, not permission.** Background (per-window/per-app) leases coexist across distinct apps and windows; any device (`input`/`stream`) or desktop lease conflicts with everything, and vice versa. A conflicting acquire is refused with a retryable 409 `desktop_busy` carrying `expires_in_s` (the holder's remaining TTL, ≤ 300 s) — no preemption or queue; waiting/retrying after release or expiry is the path. Leases expire and never gate on unrelated subsystem health.
 6. **Cooperation beats exclusivity.** Do not steal focus to act; when the human uses the machine, pause (not kill) and resume.
 7. **Two loops, one brain.** A light reflex loop answers in well under a second or hands off; a full background session does the thinking and tool work; both use the same `computer` tool and the same policy, and they communicate in both directions while running in parallel.
 8. **Every stage has a clock.** Nothing waits indefinitely on another process.
@@ -341,7 +341,7 @@ The existing `providers/model_tiers.py` already resolves `mini` / `mid` / `large
 A local, scriptable harness that proves the vision end to end and guards regressions:
 
 - **Driver:** a benchmark runner (extending the existing `scripts/bench_computer_core.py` / UI `bench-computer-slo.mjs` and the native action benchmark runner) that boots an isolated config root + companion, runs a scenario, and emits a JSON receipt of pass/fail, step count, and timings.
-- **Scenarios (deterministic fixtures first):** open app + type; cross-app (two apps, cross-app lease); locate-and-click (AX and screenshot/OCR paths); screen question answered by the reflex loop; a multi-step task handed to the background session; voice-turn playback through the real pipeline; lease contention (two sessions in parallel app leases, desktop preemption); human-interference (simulated physical input pauses and resumes); edge cases (sheet window, covered window, hung app, missing permission); provider failover (simulate 429/quota on the primary and assert the other provider serves both loops).
+- **Scenarios (deterministic fixtures first):** open app + type; cross-app (two apps, cross-app lease); locate-and-click (AX and screenshot/OCR paths); screen question answered by the reflex loop; a multi-step task handed to the background session; voice-turn playback through the real pipeline; lease contention (two sessions hold parallel background app leases; a conflicting desktop or same-app claim is refused 409 `desktop_busy` with `expires_in_s` until they are released); human-interference (simulated physical input pauses and resumes); edge cases (sheet window, covered window, hung app, missing permission); provider failover (simulate 429/quota on the primary and assert the other provider serves both loops).
 - **Metrics:** hotkey→mic, speech-end→transcript, transcript→first feedback, AX observe latency, action latency, task success, total model calls and cost per tier.
 - **Tiers:** a fast smoke set in CI (fake companion / recorded fixtures) and the real-machine suite run for release QA; results stored as receipts so a change is judged on numbers, not claims.
 - **Pointer scenarios:** current pointer + element under it resolve correctly on a known control; a scripted circling motion over one of two similar controls followed by "switch this one" resolves to the circled control; trail ring buffer unit tests (10 s window, hard point cap, down-sampling, synthetic agent points excluded, cleared on stop/hide).
@@ -362,7 +362,7 @@ The user points at things with the mouse while talking ("switch this and switch 
 
 ### Phase 1 — Unblock end-to-end (1–2 PRs per repo)
 1. Native: AX hot path (single IPC per node, lazy actions, split fallback, deadline + cancellation + single-flight, lower default cap, once-per-PID enhanced AX, cached window scans, settle deadline, sheet window resolution).
-2. Native: leases — emergency-stop registration best-effort; scoped interrupt; `app` leases in parallel; `desktop` preempts app leases cleanly; `needs_focus` remediation.
+2. Native: leases — emergency-stop registration best-effort; scoped interrupt; background (per-app/window) leases in parallel across distinct apps/windows; a conflicting device/desktop acquire is refused with retryable 409 `desktop_busy` + `expires_in_s` (no preemption; wait for release/expiry); `needs_focus` remediation.
 3. Native: policy trim — pane guard via identifiers (or dropped), Secure Input scoped, credential/web allowlists removed.
 4. Native: voice hotkey opens local capture immediately (host claim no longer on the critical path).
 5. Python: `computer` tool always advertised + auto-start companion; `act` without `observation_id` / with display coords; remove reflex allowlists and `parse_app_request`; default `cursor_scope="desktop"` with seamless lease switching; single policy check; remove `_ambient_speech`; add clipboard, `scroll_into_view`, `wait_for`.

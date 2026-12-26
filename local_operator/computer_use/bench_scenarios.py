@@ -516,28 +516,38 @@ async def _voice_turn_ingress(env: ScenarioEnv) -> ScenarioOutcome:
 
 
 async def _lease_contention(env: ScenarioEnv) -> ScenarioOutcome:
+    """Background leases coexist; conflicting acquires are refused, never preempted.
+
+    Native ``LeaseInfo.conflicts(with:)``: background (per-app/per-window) leases
+    coexist across distinct apps/windows, while any non-background (``input`` /
+    ``stream``) lease conflicts with everything.  A conflicting acquire fails
+    with retryable 409 ``desktop_busy`` + ``details.expires_in_s``; nothing is
+    preempted, so release/expiry and retry is the path.
+    """
     other = env.sibling("bench-contention-b")
     lease_a = await env.call(
         {
             "op": "lease_acquire",
-            "lease_mode": "input",
+            "lease_mode": "background",
             "app_id": APP_NOTES,
-            "cursor_scope": "app",
+            "window_id": "w1",
         }
     )
-    expect(not lease_a.is_error, f"session A app lease failed: {lease_a.summary()}")
+    expect(not lease_a.is_error, f"session A background lease failed: {lease_a.summary()}")
     lease_b = await other.call(
         {
             "op": "lease_acquire",
-            "lease_mode": "input",
+            "lease_mode": "background",
             "app_id": APP_MAIL,
-            "cursor_scope": "app",
+            "window_id": "w2",
         }
     )
-    expect(not lease_b.is_error, f"session B app lease failed: {lease_b.summary()}")
+    expect(not lease_b.is_error, f"session B background lease failed: {lease_b.summary()}")
     held_a = str(lease_a.details.get("lease_id") or "")
-    expect(bool(held_a), "session A lease returned no lease_id")
-    # A third session asks for the desktop: the companion preempts both app leases.
+    held_b = str(lease_b.details.get("lease_id") or "")
+    expect(bool(held_a) and bool(held_b), "background leases returned no lease_id")
+
+    # A desktop (device) lease conflicts with everything: refused, not preempted.
     desktop_holder = env.sibling("bench-contention-desktop")
     desktop = await desktop_holder.call(
         {
@@ -547,23 +557,92 @@ async def _lease_contention(env: ScenarioEnv) -> ScenarioOutcome:
             "cursor_scope": "desktop",
         }
     )
-    expect(not desktop.is_error, f"desktop preemption failed: {desktop.summary()}")
-    desktop_id = str(desktop.details.get("lease_id") or "")
-    status = await env.call({"op": "status"})
+    expect(
+        desktop.is_error and desktop.code == "desktop_busy",
+        f"desktop acquire was not refused desktop_busy: {desktop.summary()}",
+    )
+    refusal_details = desktop.details.get("details")
+    expires_in = (
+        refusal_details.get("expires_in_s") if isinstance(refusal_details, Mapping) else None
+    )
+    expect(
+        isinstance(expires_in, (int, float))
+        and not isinstance(expires_in, bool)
+        and 0 < float(expires_in) <= 300,
+        f"desktop_busy refusal lacked a bounded expires_in_s: {desktop.details!r}",
+    )
+
+    # No preemption: both background leases stay valid and renewable.
+    renewed_a = await env.call({"op": "lease_update", "lease_action": "renew", "lease_id": held_a})
+    expect(
+        not renewed_a.is_error,
+        f"session A's lease did not survive the refusal: {renewed_a.summary()}",
+    )
+    renewed_b = await other.call(
+        {"op": "lease_update", "lease_action": "renew", "lease_id": held_b}
+    )
+    expect(
+        not renewed_b.is_error,
+        f"session B's lease did not survive the refusal: {renewed_b.summary()}",
+    )
+    status_a = await env.call({"op": "status"})
+    expect(not status_a.is_error, f"status failed: {status_a.summary()}")
+    active_a = status_a.details.get("active_lease") or {}
+    expect(
+        isinstance(active_a, Mapping) and active_a.get("lease_id") == held_a,
+        f"session A's lease is no longer its active lease: {active_a!r}",
+    )
+
+    # A second claim on the same app/window is refused too (same app conflicts).
+    duplicate = await desktop_holder.call(
+        {
+            "op": "lease_acquire",
+            "lease_mode": "background",
+            "app_id": APP_NOTES,
+            "window_id": "w1",
+        }
+    )
+    expect(
+        duplicate.is_error and duplicate.code == "desktop_busy",
+        f"second claim on the same app/window was not refused: {duplicate.summary()}",
+    )
+
+    # Release frees the desktop: waiting/retrying after release (or expiry) works.
+    release_a = await env.call({"op": "lease_release", "lease_id": held_a})
+    expect(not release_a.is_error, f"session A lease release failed: {release_a.summary()}")
+    release_b = await other.call({"op": "lease_release", "lease_id": held_b})
+    expect(not release_b.is_error, f"session B lease release failed: {release_b.summary()}")
+    desktop_ok = await desktop_holder.call(
+        {
+            "op": "lease_acquire",
+            "lease_mode": "input",
+            "app_id": APP_NOTES,
+            "cursor_scope": "desktop",
+        }
+    )
+    expect(not desktop_ok.is_error, f"desktop acquire after release failed: {desktop_ok.summary()}")
+    desktop_id = str(desktop_ok.details.get("lease_id") or "")
+    expect(bool(desktop_id), "desktop lease returned no lease_id")
+    status = await desktop_holder.call({"op": "status"})
     expect(not status.is_error, f"status failed: {status.summary()}")
     active = status.details.get("active_lease") or {}
     expect(
         isinstance(active, Mapping) and active.get("lease_id") == desktop_id,
         f"desktop lease is not the active lease: {active!r}",
     )
-    # Independent observation that session A's app lease is gone at the host
-    # (not just that another lease is active): renewing it is refused.
-    stale = await env.call({"op": "lease_update", "lease_action": "renew", "lease_id": held_a})
-    expect(
-        stale.is_error and stale.code in ("lease_expired", "lease_required"),
-        f"session A's app lease survived the desktop preemption: {stale.summary()}",
+    release_desktop = await desktop_holder.call(
+        {"op": "lease_release", "lease_id": desktop_id}
     )
-    return ScenarioOutcome(notes="two app leases in parallel; the desktop lease preempted them")
+    expect(
+        not release_desktop.is_error,
+        f"desktop lease release failed: {release_desktop.summary()}",
+    )
+    return ScenarioOutcome(
+        notes=(
+            "two background leases coexisted; desktop and same-app claims were "
+            "refused desktop_busy with expires_in_s; desktop acquired after release"
+        )
+    )
 
 
 async def _human_interference(env: ScenarioEnv) -> ScenarioOutcome:
@@ -786,7 +865,10 @@ SCENARIOS: tuple[Scenario, ...] = (
     ),
     Scenario(
         name="lease_contention",
-        summary="two sessions hold app leases; a desktop lease preempts them",
+        summary=(
+            "background leases coexist; conflicting desktop/same-app claims are refused "
+            "desktop_busy until released"
+        ),
         run=_lease_contention,
     ),
     Scenario(
