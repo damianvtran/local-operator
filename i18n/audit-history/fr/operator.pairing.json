@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "fr",
   "namespace": "operator.pairing",
-  "history_sha256": "a502859fb191cb286df5ac202a1fabf764e47f7abcea518a9570c55fda987a63",
+  "history_sha256": "03e859282fcbf2287abd26ede17d1d205c98aa2e57bfd9fee9a516e6d332445b",
   "entries": [
     {
       "locale": "fr",
@@ -24,6 +24,58 @@
       },
       "status": "passed",
       "note": "Independent audit of all 14 operator.pairing keys at English source sha256 bd9cfbb8… (unchanged). Checked: key parity, prompt.* contain no double quotes (AppleScript literal), gesture.* say it is the computer's/Mac's/Windows' own confirmation and NOT the Radient password, refusal copy keeps 'nothing was approved/withdrawn', no `lop ` command in any value. Clean: 14/14 keys, vous register, no findings. Auditor edited no catalogue."
+    },
+    {
+      "locale": "fr",
+      "namespace": "operator.pairing",
+      "source_sha256": "ef533e3329aa8fb983dc71962ee93af439c918ef50a40bfd82e0f00441c153a2",
+      "context_sha256": "b93269be07cce65895685beebe48a64cce40fc05e1b32790ad81dfdcc6eaa97a",
+      "target_sha256": "a5012070e66feaeab71404e3dbaba895dcc9d7b522f138b469e8bd8c0082c5bf",
+      "translator": {
+        "agent": "i18n-translator subagent (lopdev, commit 549bdeac7e32; direct LLM translation, no MT service; independent of this auditor)",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-26"
+      },
+      "auditor": {
+        "agent": "i18n-auditor subagent (lopdev, independent audit, no MT service; session d7b1ad80c7a4; independent from translator)",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-26",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "independent_from_translator": true
+      },
+      "status": "passed",
+      "keys_reviewed": [
+        "operator.pairing.gesture.mac",
+        "operator.pairing.gesture.windows",
+        "operator.pairing.gesture.other",
+        "operator.pairing.prompt.confirm",
+        "operator.pairing.prompt.remove",
+        "operator.pairing.prompt.setup",
+        "operator.pairing.refusal.confirm_needs_code",
+        "operator.pairing.refusal.request_changed",
+        "operator.pairing.refusal.unknown_request",
+        "operator.pairing.refusal.withdraw_invalid",
+        "operator.pairing.refusal.withdraw_forbidden",
+        "operator.pairing.refusal.in_progress",
+        "operator.pairing.refusal.bad_device_id",
+        "operator.pairing.revoke.unfinished",
+        "operator.pairing.prompt.window_touch_id_reason",
+        "operator.pairing.prompt.uac_prelude_title",
+        "operator.pairing.prompt.uac_prelude_body",
+        "operator.pairing.prompt.polkit_policy_description",
+        "operator.pairing.prompt.polkit_policy_message"
+      ],
+      "references": {
+        "head_audited": "549bdeac7e32f6667dda5dfedfae5a88b584a43a",
+        "base": "a8aa96e2c44e8d879183999549bf19bce568005a",
+        "prior_passed_source_sha256": "bd9cfbb87ad8fc9e2cfd2dc530df6dafb3f1c0deffb337ff9694a65349435db0",
+        "prior_passed_target_sha256": null,
+        "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+        "style_guide_sha256": "5315e1ac10c2ce57aac631ba653d08de680ee70c9a022ed3a8345ce2f9902ee7"
+      },
+      "note": "Independent audit (19/19 keys, a5012070): Local Operator/Mac brand, vous register, U+2019 and U+202F typography; Program:/Verified publisher: verbatim + fr gloss; root-owned anchor kept; en 'operator operator' redundancy adapted idiomatically; 0 findings."
     }
   ]
 }
