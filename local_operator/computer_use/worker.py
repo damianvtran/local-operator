@@ -3464,19 +3464,49 @@ class ComputerUseWorkerController:
             lease_id = lease.lease_id
             self.direct_lease = None
             self.stop_cursor_heartbeat(lease_id)
-            try:
-                await self._client.lease_release(
+            # The release runs as its own task and is shielded from this caller's
+            # cancellation: a user-stop abort cancels the turn task while the
+            # release is in flight, and the bare await raised CancelledError out
+            # of the request — the daemon never heard the release, so the lease
+            # (and the desktop cursor overlay's "Thinking...") stayed painted
+            # until the heartbeat TTL (15 s) expired. Same shape as the reflex
+            # lease cleanup in ``tool.py``.
+            release = asyncio.ensure_future(
+                self._client.lease_release(
                     lease_id=lease_id,
                     session_id=self.session_id or "session",
                     turn_id=turn_id,
                     timeout_s=3.0,
                 )
+            )
+            # Strong reference: a second cancellation can detach this call from
+            # the still-running release, which must finish (and be collected).
+            self._bg_tasks.add(release)
+            release.add_done_callback(self._bg_tasks.discard)
+            cancelled: asyncio.CancelledError | None = None
+            try:
+                try:
+                    await asyncio.shield(release)
+                except asyncio.CancelledError as exc:
+                    # Cancellation landed on THIS caller, not the release. The
+                    # shielded request keeps going; wait for it to land below
+                    # and re-raise the cancellation once teardown is done.
+                    cancelled = exc
+                await release
+            except asyncio.CancelledError:
+                raise
             except Exception:  # noqa: BLE001 - teardown never raises
                 await release_session_lease_best_effort(
                     self.session_id,
                     root=self._config_dir,
                     lease_id=lease_id,
                 )
+            finally:
+                # Stop again after the release settles: nothing may keep painting
+                # "Thinking..." for a lease that is already gone.
+                self.stop_cursor_heartbeat(lease_id)
+            if cancelled is not None:
+                raise cancelled
 
         if cancel_workers:
             for worker_id, record in list(self._workers.items()):

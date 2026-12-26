@@ -35068,9 +35068,22 @@ class Session:
             # still propagates to the caller afterwards (it is never swallowed here).
             _friction.end_turn(self)
             _guard_friction_v1: dict[str, Any] | None = None
+            # A user-stop abort can cancel THIS task while the teardown below is
+            # mid-await (joining the keep-alive ping, evaluating Guard friction).
+            # Letting that CancelledError propagate from inside the finally
+            # unwound past the rest of the teardown — including
+            # ``_cleanup_computer_use_turn``, which releases the direct computer
+            # lease — leaving the desktop cursor overlay painted "Thinking..."
+            # until the 15 s heartbeat TTL expired (session b78fd6119b59). Defer
+            # the cancellation to the end of the finally so every teardown step
+            # still runs, then propagate it once.
+            _teardown_cancel: asyncio.CancelledError | None = None
             try:
-                await self._stop_in_turn_keepalive(clear_tools=True)
-                if _guard_ctx_token is not None:
+                try:
+                    await self._stop_in_turn_keepalive(clear_tools=True)
+                except asyncio.CancelledError as exc:
+                    _teardown_cancel = exc
+                if _guard_ctx_token is not None and _teardown_cancel is None:
                     try:
                         from local_operator.guard import work_runtime as _guard_rt
 
@@ -35101,8 +35114,9 @@ class Session:
                                     enrichment={"tool_call_count": _guard_turn_tool_calls},
                                     team_id=_pre_live_team_id or None,
                                 )
-                    except asyncio.CancelledError:
-                        raise
+                    except asyncio.CancelledError as exc:
+                        _teardown_cancel = exc
+                        _guard_friction_v1 = None
                     except Exception:  # noqa: BLE001 -- Guard friction never blocks turn close
                         _guard_friction_v1 = None
             finally:
@@ -35290,6 +35304,8 @@ class Session:
             # ...and whatever a busy latch parked for "the next boundary" on a
             # turn that never reached one again (see ``_flush_parked_deliveries``).
             await self._flush_parked_deliveries()
+            if _teardown_cancel is not None:
+                raise _teardown_cancel
 
     async def _spool_parked_for_successor(self, *, disposing: bool = False) -> None:
         """Hand peer messages and wakes parked past the last boundary to the successor.
