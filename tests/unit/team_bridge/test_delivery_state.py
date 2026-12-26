@@ -155,7 +155,7 @@ _DELIVERY_PENDING = {
 # owner-review and work-scope holds), or the hold is terminal and fail-closed so
 # only the owner can move it — claiming a transient delay would be false.
 _AWAITING_REVIEW = {
-    # a person decides (``screening_failed`` is a Discard-only review code)
+    # a person decides (``screening_failed``: Deliver via S-8 re-screen, or Discard)
     "screening_failed",
     # card hand-off identity refusals no retry clears on its own: a legacy row
     # with no provenance (never auto-replayed), a binding that no longer matches

@@ -263,8 +263,9 @@ def list_holds(config_dir: Path, owner: Any, *, now: float | None = None) -> dic
             eligible
             and deliver_until is not None
             and now <= deliver_until
-            # Discard-only rows: S-13's code, and a conflict whose current
-            # pass rejected (#4546 S-2; ``hold_release.deliver_refused``).
+            # Deliver refused only for a conflict whose current pass rejected
+            # (#4546 S-2; ``hold_release.deliver_refused``). ``screening_failed``
+            # offers Deliver, which re-screens once via S-8 before delivering.
             and decision is not None
             and not hr.deliver_refused(decision)
         )
@@ -554,9 +555,9 @@ def decide(
     if word == "deliver" and now > float(decision["created_at"]) + hr.DELIVER_WINDOW_S:
         raise HoldRefused(409, "deliver_expired")
     if word == "deliver" and hr.deliver_refused(decision):
-        # PR #4212 round 3 (S-13): every screener failed on THIS message while
-        # others screened; nothing read it, so only Discard is offered. #4546
-        # S-2: a conflict whose current pass rejected is Discard-only too.
+        # Deliver is refused only where ``deliver_refused`` says so (#4546 S-2:
+        # a conflict whose current pass rejected). ``screening_failed`` allows
+        # Deliver, which the connector re-screens once via S-8 before delivering.
         raise HoldRefused(409, "hold_not_releasable")
     if not hr.owner_reviewable(
         store,

@@ -450,6 +450,78 @@ def _verified_local_terminal(
     ) == int(owner.enrollment_generation)
 
 
+def _wake_for_auto_rescreen_or_allowlist(
+    store: Any,
+    owner: Any,
+    bare_id: str,
+    d_code: str,
+    row_code: str,
+    decision: Any,
+    config_dir: Path,
+    now: float,
+    *,
+    policy: Any = None,
+) -> bool:
+    """Shared wake predicate for ``_unpark_stale_review_holds`` and pre-hub pass.
+
+    True ONLY when the row is an undecided, eligible review/work-scope hold with
+    ``d_code == row_code``, ``review_held`` on and matching live policy epoch &
+    template, AND either:
+
+    * ``d_code == screening_failed`` and an automatic re-screen slot is due
+      (``Store.screening_auto_rescreen_due`` — at most 2 lifetime, >=10 min apart), OR
+    * ``d_code`` in ``(work_scope_hold, model_hold)`` and the message's committed
+      ``screening_receipts`` sender fields match ``allowed_integration_senders``.
+
+    The allowlist arm is a WAKE HINT ONLY (``is_external=False`` because
+    ``screening_receipts`` has no ``is_external`` column): the authoritative gate
+    on the fetched envelope (``_admit_allowlisted_integration``) re-checks
+    ``envelope.is_external`` and every envelope field before admitting anything,
+    so a non-matching wake costs at most one ``GET /body`` before re-parking.
+    """
+
+    from local_operator.team_bridge import hold_release as hr
+    from local_operator.team_bridge.settings import (
+        allowed_integration_senders,
+        is_allowlisted_integration_sender,
+    )
+    from local_operator.team_bridge.store import StoreRefused
+
+    try:
+        if not hr.review_enabled(config_dir) or not decision.get("eligible") or d_code != row_code:
+            return False
+        if policy is None:
+            policy = store.current_screening_policy(owner)
+        if policy is None:
+            return False
+        policy_same = int(decision.get("policy_epoch") or -1) == int(policy["epoch"]) and str(
+            decision.get("template_sha256") or ""
+        ) == str(policy["template_sha256"] or "")
+        if not policy_same:
+            return False
+        if d_code == hr.SCREENING_FAILED_HOLD:
+            return bool(store.screening_auto_rescreen_due(owner, bare_id, now=now))
+        if d_code in (hr.WORK_SCOPE_HOLD, "model_hold"):
+            sender = store.hold_receipt_sender(owner, bare_id)
+            if sender is None:
+                return False
+            account, prompt_kind, conv = sender
+            if not account or not prompt_kind:
+                return False
+            return is_allowlisted_integration_sender(
+                sender_account=account,
+                sender_kind="",
+                prompt_sender_kind=prompt_kind,
+                conversation_id=conv,
+                is_external=False,  # wake hint only; envelope gate checks real value
+                owner_tenant_id=str(getattr(owner, "tenant_id", "") or "") or None,
+                entries=allowed_integration_senders(config_dir),
+            )
+    except (StoreRefused, KeyError, TypeError, ValueError):
+        return False
+    return False
+
+
 def _unpark_stale_review_holds(store: Any, owner: Any, config_dir: Path, *, now: float) -> None:
     """Wake parked holds whose reason for staying parked has changed.
 
@@ -518,6 +590,18 @@ def _unpark_stale_review_holds(store: Any, owner: Any, config_dir: Path, *, now:
                     keep_parked = not bounce_origin and past_window and hr.enabled(config_dir)
                 elif d_code == hr.WORK_SCOPE_HOLD and decision.get("eligible"):
                     keep_parked = d_code == row_code and hr.enabled(config_dir)
+                    if keep_parked and _wake_for_auto_rescreen_or_allowlist(
+                        store,
+                        owner,
+                        bare_id,
+                        d_code,
+                        row_code,
+                        decision,
+                        config_dir,
+                        now,
+                        policy=policy,
+                    ):
+                        keep_parked = False
                 elif (
                     d_code in hr.REVIEW_HOLD_CODES
                     and d_code != hr.WRITE_ONCE_CONFLICT_HOLD
@@ -531,6 +615,18 @@ def _unpark_stale_review_holds(store: Any, owner: Any, config_dir: Path, *, now:
                     keep_parked = (
                         d_code == row_code and hr.review_enabled(config_dir) and policy_same
                     )
+                    if keep_parked and _wake_for_auto_rescreen_or_allowlist(
+                        store,
+                        owner,
+                        bare_id,
+                        d_code,
+                        row_code,
+                        decision,
+                        config_dir,
+                        now,
+                        policy=policy,
+                    ):
+                        keep_parked = False
         if not keep_parked:
             try:
                 store.make_message_hold_due(owner, bare_id, now=now)
@@ -787,6 +883,22 @@ async def _pre_hub_hold_disposition(
                 == str(policy["template_sha256"] or "")
             )
             if idle_work_scope or idle_review:
+                if (idle_review or idle_work_scope) and _wake_for_auto_rescreen_or_allowlist(
+                    store,
+                    owner,
+                    bare_id,
+                    d_code,
+                    str(row["hold_code"]),
+                    decision,
+                    config_dir,
+                    now,
+                    policy=policy,
+                ):
+                    # Undecided (``release is None`` above) and due for a bounded
+                    # auto-rescreen or allowlist admission: let it reach
+                    # ``GET /body`` and screening instead of re-parking here.
+                    remaining.append(row)
+                    continue
                 try:
                     store.park_holds_for_message(owner, bare_id)
                 except StoreRefused:

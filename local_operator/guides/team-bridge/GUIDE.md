@@ -569,9 +569,38 @@ sidebar badge already shows them. It has no
 receiver re-reads it without a restart. `lop team-bridge receiver status` shows
 what is held.
 
+### Allowlisted alert integrations
+
+By default every non-owner sender's messages are screened by a model. To admit
+a specific server's integration app (for example Vector security alerts or a
+Prometheus alert bot) without a model call or screening budget charge, run
+`lop config open` and add `allowed_integration_senders` under `values:` >
+`team_bridge:` (there is no `/settings` row; the list defaults to `[]`, off):
+
+```yaml
+values:
+  team_bridge:
+    allowed_integration_senders:
+      - "iap_0123456789abcdef0123456789abcdef"            # app id anywhere in your org
+      - "iap_1123456789abcdef0123456789abcdef:bcv_0123456789abcdef0123456789abcdef"  # or scoped to one channel
+```
+
+(Illustrative hex only.) Each entry is an exact integration app id (`iap_` plus
+32 lowercase hex), optionally followed by `:<conversation_id>` (`bcv_` plus 32
+lowercase hex) to scope it to one channel. The receiver re-reads the list on
+every poll, so edits take effect without a restart. Matching requires the hub's
+server-verified integration sender class (`sender_class: "integration"`, no
+participant kind), that exact app id, same-tenant non-external provenance, and an
+allowed channel when the entry names one — never a display name, body text,
+human or agent account, or external sender. Your own signed **Deliver** or
+**Discard** in Approvals always runs first and outranks the allowlist, so an
+owner Discard is never overridden. Only the message text is admitted this way;
+attachments are not granted by the allowlist and stay withheld unless screened
+on another path.
+
 ### Which held messages clear on their own, and which wait for a person
 
-Every hold ends in one of two ways; none waits forever:
+Holds end in one of these ways; none waits forever:
 
 - **Retried automatically** (the sender sees "screening temporarily
   unavailable"): provider errors, an open breaker, a spent budget, and a reply
@@ -606,6 +635,21 @@ Every hold ends in one of two ways; none waits forever:
   is neither on nor off reads on, and the receiver logs that once.
   A screener outside the preferred allowlist (a fallback after the preferred
   models fail) still rejects these requests.
+- **No screener verdict** (`screening_failed`): no model produced a verdict for
+  this message (for example a post-send 4xx content/auth refusal on a healthy
+  route, or an older hold from before screening recovered). With
+  `team_bridge.review_held` on it is published as "awaiting review" and offers
+  **Deliver** and **Discard**. **Deliver** never sends an unscreened body while
+  a screener can read it: the connector screens it once first and delivers only
+  if the screener allows it (or honours Deliver when a fresh check corroborates
+  a route outage). If the screener answers hold, that screened hold replaces
+  the old row with its own Deliver/Discard. Undecided parked `screening_failed`
+  rows also get at most **two** automatic model re-screens, at least **10 minutes**
+  apart (recorded durably across restarts, never a retry loop, and never
+  deleting a signed owner word). Non-content failures on a healthy route
+  (timeouts, pre-send guard refusals) do not create `screening_failed` at all:
+  they retry on a bounded timer without opening the breaker and age into a
+  Deliverable unscreened `model_hold`.
 
 The owner's own posts are never screened by their own agent: a message whose
 server-recorded sender is the owner's account, posting as a person, is

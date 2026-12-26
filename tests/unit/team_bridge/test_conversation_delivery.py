@@ -2514,7 +2514,8 @@ def test_an_unscreened_deliver_is_refused_when_others_screen_fine(review_rig, mo
     assert screener.calls == 2, "the message, then the route canary"
     assert all(not rows for rows in transcripts.values()) and server.admits == []
     # S-13 + Q3: the route works and this message fails every hop — the item
-    # becomes the Discard-only terminal state, and no Deliver remains.
+    # becomes ``screening_failed`` review (Discard, or Deliver via a fresh S-8
+    # re-screen — never a direct unscreened Deliver).
     decision = store.work_scope_decision(owner, MESSAGE_ID)
     assert decision is not None and decision["hold_code"] == "screening_failed"
     assert store.owner_release(owner, MESSAGE_ID) is None
@@ -2554,10 +2555,12 @@ def test_a_message_every_hop_fails_while_others_screen_ends_discard_only(
     review_rig, monkeypatch
 ) -> None:
     """S-13 / R3-1 / Q4: the route works (others screen) and THIS message fails
-    every hop. Past the threshold it is the terminal ``screening_failed``: Discard
-    only, published as awaiting review, never re-dispatched, never a Deliver."""
+    every hop. Past the threshold it is ``screening_failed``, published as
+    awaiting review with Deliver (via S-8 re-screen first) and Discard; bounded
+    auto re-screen never hot-loops and never delivers unscreened."""
 
     from local_operator.server.utils import desktop_team_bridge_holds as holds
+    from local_operator.team_bridge import hold_release as hr
     from local_operator.team_bridge.store import delivery_hold_class
 
     config_dir, store, owner = review_rig
@@ -2573,25 +2576,42 @@ def test_a_message_every_hop_fails_while_others_screen_ends_discard_only(
         i for i in holds.list_holds(config_dir, owner)["items"] if i["message_id"] == MESSAGE_ID
     )
     assert listed["hold_code"] == "screening_failed"
-    assert listed["can_discard"] and not listed["can_deliver"]
+    assert listed["can_discard"] and listed["can_deliver"] and listed["actionable"]
     decision = store.work_scope_decision(owner, MESSAGE_ID)
     assert decision is not None and decision["screener_model"] == ""
-    with pytest.raises(holds.HoldRefused) as refused:
-        holds.decide(
-            config_dir,
-            owner,
-            message_id=MESSAGE_ID,
-            conversation_id=str(decision["conversation_id"]),
-            body_sha256=str(decision["body_sha256"]),
-            word="deliver",
-            account_id=owner.account_id,
-        )
-    assert refused.value.code == "hold_not_releasable"
     calls = sum(r.calls for r in built)
+
+    # Bounded automatic re-screen while route still fails: slot 1 dispatches
+    # once, NEVER delivers unscreened, keeps ``screening_failed`` coherent on
+    # both decision and hold rows, and within 10 min does not re-dispatch.
     clock.now += 3 * 3600
-    assert _handled_code(_run(owner, config_dir)) == "screening_failed"
-    assert sum(r.calls for r in built) == calls, "terminal: no further dispatch"
+    _run(owner, config_dir)
+    after_slot1 = sum(r.calls for r in built)
+    assert after_slot1 > calls
+    _run(owner, config_dir)
+    assert sum(r.calls for r in built) == after_slot1, "no unbounded auto-retry inside gap"
     assert all(not rows for rows in transcripts.values()) and server.admits == []
+    assert store.receipt_for_message(owner, MESSAGE_ID) is None
+    decision = store.work_scope_decision(owner, MESSAGE_ID)
+    assert decision is not None and decision["hold_code"] == "screening_failed"
+    hold = store.screening_hold(owner, MESSAGE_ID)
+    assert hold is not None and hold["hold_code"] == "screening_failed"
+
+    # Owner signed Deliver now succeeds and signs a verifiable release.
+    signed = holds.decide(
+        config_dir,
+        owner,
+        message_id=MESSAGE_ID,
+        conversation_id=str(decision["conversation_id"]),
+        body_sha256=str(decision["body_sha256"]),
+        word="deliver",
+        account_id=owner.account_id,
+        now=clock.now,
+    )
+    assert signed["state"] == "released"
+    release = store.owner_release(owner, MESSAGE_ID)
+    assert release is not None and release["word"] == "deliver"
+    assert hr.verify_row(release, hr.anchor_spki(config_dir)[0])
 
 
 def test_owner_action_time_never_counts_toward_the_screening_review(

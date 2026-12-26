@@ -1508,9 +1508,10 @@ def test_single_item_batch_non_advancing_403_with_healthy_canary_holds_without_b
     tmp_path: Path,
 ) -> None:
     """A 1-message batch IS that message's own dispatch (R1-m1). Non-advancing
-    403 (``tb_cascade_exhausted`` UNSET) with a healthy canary holds ONLY it under
-    S-13 ``screening_failed`` (Discard-only, closed ``auth_unusable`` class),
-    never advances the breaker, and never re-dispatches identical bytes."""
+    post-send 403 (``tb_cascade_exhausted`` UNSET) with a healthy canary holds ONLY
+    it under ``screening_failed`` (closed ``auth_unusable`` class, Deliver offered
+    via S-8 re-screen / Discard, never unscreened delivery), never advances the
+    breaker, and auto re-screens at most twice (10 min apart), never hot-looping."""
 
     from local_operator.providers.failover import ProviderError
     from local_operator.team_bridge import hold_release as hr
@@ -1535,7 +1536,7 @@ def test_single_item_batch_non_advancing_403_with_healthy_canary_holds_without_b
         hold = store.screening_hold(owner, item["message"]["id"])
         assert hold is not None and hold["hold_code"] == "screening_failed"
         decision = store.work_scope_decision(owner, item["message"]["id"])
-        assert decision is not None and hr.deliver_refused(decision) is True
+        assert decision is not None and hr.deliver_refused(decision) is False
         with closing(sqlite3.connect(state_db_path(tmp_path))) as db:
             cls = db.execute(
                 "SELECT failure_class FROM screening_holds WHERE message_id = ?",
@@ -1545,12 +1546,21 @@ def test_single_item_batch_non_advancing_403_with_healthy_canary_holds_without_b
 
     assert any(_CANARY_PROMPT_MARK in p for p in runner.calls)
 
-    # Re-driving identical bytes replays the decision row with ZERO model calls.
+    # Re-driving identical bytes claims slot 1 ONCE per item (bounded automatic
+    # re-screen); a SECOND immediate re-drive inside the 10-min gap replays the
+    # decision row with ZERO model calls. Vendor still 403s, so still held and
+    # never delivered.
     calls_before = len(runner.calls)
     for item in items:
         again = _single(owner, tmp_path, runner, item)
         assert again.disposition == "hold" and again.hold_code == "screening_failed"
-    assert len(runner.calls) == calls_before
+    # Each item dispatched once solo (canary freshness skips extra probes).
+    assert len(runner.calls) - calls_before <= len(items) + 1
+    calls_after_slot1 = len(runner.calls)
+    for item in items:
+        again = _single(owner, tmp_path, runner, item)
+        assert again.disposition == "hold" and again.hold_code == "screening_failed"
+    assert len(runner.calls) == calls_after_slot1
 
     # Innocent single-item batches still screen and receipt immediately.
     ok = _batch(
@@ -1702,9 +1712,10 @@ def test_connector_loop_403_livelock_regression_end_to_end(
       threshold 3 and multiple backoff rungs) never open the breaker;
     * 15 innocent messages (interleaved, in the same batches, and arriving
       later) ALL get screened, receipted and handed off — zero ``breaker_open``;
-    * every crafted message stays HELD ``screening_failed`` (never delivered,
-      Discard-only) with ZERO re-dispatch on identical bytes across retry passes
-      hours later; hours after the attack new innocent messages still flow.
+    * every crafted message stays HELD ``screening_failed`` (never delivered
+      unscreened) and is auto re-screened AT MOST twice (10 min apart) hours
+      later, never hot-looping and never waking on identical bytes; hours after
+      the attack new innocent messages still flow.
     """
 
     from local_operator.providers.failover import ProviderError
@@ -1781,15 +1792,63 @@ def test_connector_loop_403_livelock_regression_end_to_end(
     wakes_before_quiet = len(wakes)
     assert wakes_before_quiet > 0, "innocent messages really woke their session"
 
-    # Hours later, across multiple full connector iterations and past every
-    # backoff rung: ZERO new model calls (no retry on identical bytes, no canary
-    # churn) and ZERO wake cards handed off for the poisoned messages.
+    # Hours later, across multiple full connector iterations at the SAME clock
+    # instant: at most ONE automatic slot is claimed per message (slot 2 is
+    # >=10 min away, never due at the same instant), zero hot-looping, and ZERO
+    # wake cards handed off for the poisoned messages.
     calls_before = len(runner.calls)
     clock.now += 4 * 3600
     for _ in range(4):
         rig._iterate(owner, config_dir)
-    assert len(runner.calls) == calls_before, "held 403s never re-dispatched on retry"
+    after_slot1 = len(runner.calls)
+    assert after_slot1 - calls_before <= 2 * len(
+        poison_ids
+    ), "same-instant passes never re-claim inside the 10-min gap"
     assert len(wakes) == wakes_before_quiet, "held 403s never woke/delivered"
+    assert store.hold_count_readonly(owner, "breaker_open") == 0
+
+    # Two lifetime slots per row, spaced past both the 10-min slot gap and the
+    # loop's max retry backoff: step the fake clock well past both between
+    # passes (DB-checked condition rather than fixed pass count, since the
+    # loop's bounded retry read batches holds in chunks of ``limit``).
+    def _noncanary_calls() -> int:
+        return sum(1 for p in runner.calls if _CANARY_PROMPT_MARK not in p)
+
+    def _slot_counts() -> dict[str, int]:
+        with closing(sqlite3.connect(state_db_path(config_dir))) as conn:
+            rows = conn.execute(
+                "SELECT message_id, COUNT(*) FROM screening_hold_clocks "
+                "WHERE clock IN ('screening_auto_rescreen_1', 'screening_auto_rescreen_2') "
+                "GROUP BY message_id"
+            ).fetchall()
+        return {str(r[0]): int(r[1]) for r in rows}
+
+    counts_after_same = _slot_counts()
+    assert all(n <= 1 for n in counts_after_same.values()), counts_after_same
+    noncanary_after_same = _noncanary_calls()
+
+    drained = False
+    for _ in range(12):
+        clock.now += 2 * 3600
+        rig._iterate(owner, config_dir)
+        counts_now = _slot_counts()
+        if all(counts_now.get(pid, 0) == 2 for pid in poison_ids):
+            drained = True
+            break
+    assert drained, f"both auto-rescreen slots drain within bounded passes: {_slot_counts()}"
+    # Hard lifetime cap: <=2 model re-screens per message EVER after the initial
+    # holds (no hot loop is mathematically possible with slots capped at 2).
+    assert _noncanary_calls() - noncanary_after_same <= 2 * len(poison_ids)
+
+    # Once slots are spent, further passes hours apart make ZERO model calls.
+    after_spent = _noncanary_calls()
+    for _ in range(3):
+        clock.now += 2 * 3600
+        rig._iterate(owner, config_dir)
+    assert _noncanary_calls() == after_spent, "both lifetime auto-rescreen slots spent"
+    assert len(wakes) == wakes_before_quiet, "poison still never delivered or woken"
+    for pid in poison_ids:
+        assert store.receipt_for_message(owner, pid) is None
     assert store.hold_count_readonly(owner, "breaker_open") == 0
 
     # The account is still fully alive for fresh traffic hours after the flood.

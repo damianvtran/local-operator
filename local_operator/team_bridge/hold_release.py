@@ -103,11 +103,14 @@ WORK_SCOPE_HOLD = "work_scope_hold"
 #: spends no sender budget: those gates exist because a work-scope conversion
 #: TRUSTS the screener's category to offer a release, while a review hold trusts
 #: only the person, and a hold with no exit is the failure this closes.
-#: Terminal owner state for a message EVERY screener failed on while the account
-#: screened other messages fine (PR #4212 round 3, S-13 / R3-1 / Q4). Nothing read
-#: it and the failure is the message's own, so it is DISCARD-ONLY: the owner can
-#: end it, never deliver it (:data:`DISCARD_ONLY_HOLD_CODES`). A review code so it
-#: has a decision row, a notice and a replay with no further dispatch.
+#: Review state for "no screener produced a verdict for this message" (content
+#: refusal with a healthy route, or a pre-upgrade unscreened hold; PR #4212 S-13
+#: widened for teammate messages and alert backlogs). It has a decision row so
+#: the owner can Discard OR Deliver: Deliver on an unscreened decision ALWAYS
+#: screens once first via S-8 (``_consume_owner_release`` ``_decision_unscreened``
+#: branch -> ``_settle_rescreen``) and delivers only on a real screener ``allow``
+#: (or a corroborated outage). Unscreened parked rows also get at most two bounded
+#: automatic re-screens, 10 minutes apart.
 SCREENING_FAILED_HOLD = "screening_failed"
 
 #: A message whose committed screening receipt conflicts with a later pass
@@ -147,10 +150,13 @@ REVIEW_HOLD_CODES = frozenset(
         EDIT_REVIEW_HOLD,
     }
 )
-#: Review codes whose only word is Discard. Enforced where a Deliver could be
-#: signed (the desktop decide route) AND where one is consumed (the connector),
-#: so a hand-written release row cannot deliver one either.
-DISCARD_ONLY_HOLD_CODES = frozenset({SCREENING_FAILED_HOLD})
+#: Review codes whose only word is Discard. Kept exported (now EMPTY) for import
+#: compatibility: ``screening_failed`` is no longer Discard-only — owner Deliver
+#: is offered and ALWAYS routes through the S-8 re-screen-before-deliver branch,
+#: so no unscreened message is ever delivered while a screener can read it.
+#: (Only ``deliver_refused``'s write-once-conflict-over-reject rule still refuses
+#: a Deliver on its own merits.)
+DISCARD_ONLY_HOLD_CODES = frozenset()
 #: Review codes whose Discard is ALWAYS settled as a local terminal
 #: (``Store.record_owner_release_local_terminal``), in or out of the Deliver
 #: window, body-bound or receipt-bound. A write-once conflict's Discard can
@@ -634,7 +640,8 @@ def deliver_refused(decision: Mapping[str, Any]) -> bool:
     the connector's ``_consume_owner_release`` — so a hand-written release row
     cannot deliver what the list never offered.
 
-    * :data:`DISCARD_ONLY_HOLD_CODES` (PR #4212 round 3, S-13).
+    * :data:`DISCARD_ONLY_HOLD_CODES` (empty today; ``screening_failed`` allows
+      Deliver, which re-screens once via S-8 before delivering).
     * A :data:`WRITE_ONCE_CONFLICT_HOLD` row whose CONFLICTING (current) pass
       did not also allow (#4546 security round 1, S-2). The committed receipt
       is a stale allow either way, but when the current screener bounced the

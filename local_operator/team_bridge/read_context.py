@@ -72,7 +72,12 @@ from local_operator.harness.message_types import DISPLAY_CONTEXT_BOUNDS
 from local_operator.team_bridge import pull
 from local_operator.team_bridge.pull import PullRefused
 from local_operator.team_bridge.screening import HOLD_CODES, Envelope, validate_envelope
+from local_operator.team_bridge.settings import (
+    allowed_integration_senders,
+    is_allowlisted_integration_sender,
+)
 from local_operator.team_bridge.store import (
+    INTEGRATION_ALLOWLIST_SHA256,
     RECEIPT_CORRUPT,
     Store,
     StoreRefused,
@@ -259,9 +264,18 @@ class ContentAdmission:
 
 
 def admit_read_content(
-    context: ReadContext, item: Mapping[str, Any], proof: Mapping[str, Any] | None
+    context: ReadContext,
+    item: Mapping[str, Any],
+    proof: Mapping[str, Any] | None,
+    *,
+    config_dir: Path | str | None = None,
 ) -> ContentAdmission:
-    """THE shared content-admission predicate (S-RSA-3) — PURE: no I/O, no await.
+    """THE shared content-admission predicate (S-RSA-3) — pure over ``proof`` rows.
+
+    No store I/O and no await: ``config.yml`` is read ONLY when the committed
+    receipt is the integration-allowlist sentinel (and ``config_dir`` was given);
+    omitted ``config_dir`` fails that sentinel closed. All model/owner-principal
+    receipts perform zero file I/O here.
 
     Every term is required, and the ORDER is part of the contract: the envelope is
     authenticated against the FETCHED bytes first, so no stored row can be used to
@@ -306,6 +320,22 @@ def admit_read_content(
     intent = proof.get("intent")
     if not isinstance(policy, Mapping) or not isinstance(receipt, Mapping):
         return ContentAdmission(False, "proof_missing")
+    # An integration-allowlist receipt is likewise authorised by the VALIDATED
+    # envelope's hub-verified sender class and app id against the live allowlist
+    # entries — never by the stored receipt row or display label. Non-sentinel
+    # receipts skip this branch entirely (zero file reads).
+    allowlisted_integration = False
+    if config_dir is not None and receipt.get("template_sha256") == INTEGRATION_ALLOWLIST_SHA256:
+        allowlisted_integration = is_allowlisted_integration_sender(
+            sender_account=envelope.sender_account,
+            sender_kind=envelope.sender_kind,
+            prompt_sender_kind=envelope.prompt_sender_kind,
+            conversation_id=envelope.conversation_id,
+            is_external=envelope.is_external,
+            sender_tenant_id=envelope.sender_tenant_id or None,
+            owner_tenant_id=context.owner.tenant_id,
+            entries=allowed_integration_senders(Path(config_dir)),
+        )
     authority, damage, _note = receipt_authority(
         context.owner,
         policy,
@@ -320,6 +350,7 @@ def admit_read_content(
             envelope.sender_tenant_id,
             envelope.is_external,
         ),
+        allowlisted_integration=allowlisted_integration,
     )
     if authority is None:
         # ``_note`` is the write-side diagnostic (R-8) and is deliberately not
@@ -669,7 +700,7 @@ async def read_inbox_page(
     # under the old owner's standing.
     _recheck(context, store)
     rows = tuple(
-        _row(context, item, raw, proofs.get(item.message_id))
+        _row(context, item, raw, proofs.get(item.message_id), config_dir=config_dir)
         for item, raw in zip(page.items, raw_items)
     )
     return ReadInbox(
@@ -730,6 +761,7 @@ def _row(
     proof: Mapping[str, Any] | None,
     *,
     excerpt: bool = True,
+    config_dir: Path | str | None = None,
 ) -> Mapping[str, Any]:
     """One allowlisted row: ids, states, coarse codes, and admitted content.
 
@@ -740,7 +772,7 @@ def _row(
     text" instead of an empty payload.
     """
 
-    admission = admit_read_content(context, raw, proof)
+    admission = admit_read_content(context, raw, proof, config_dir=config_dir)
     vault_pills = parse_vault_item_pills(raw.get("vault_items"))
     row: dict[str, Any] = {
         "message_id": item.message_id,
@@ -857,7 +889,9 @@ async def read_message_detail(
     return ReadDetail(
         context=context,
         item=item,
-        row=_row(context, item, raw, proofs.get(item.message_id), excerpt=False),
+        row=_row(
+            context, item, raw, proofs.get(item.message_id), excerpt=False, config_dir=config_dir
+        ),
     )
 
 
