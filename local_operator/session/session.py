@@ -51210,11 +51210,14 @@ class Session:
                 self._prune_elided_duplicates_for_anchors(
                     swept, frame_pruned_anchors, compaction_api
                 )
-        await self._journal_prunes(
-            llm_history,
-            pruned_before,
-            tool_args_pruned_before=tool_args_pruned_before,
-        )
+        if _accepts_kwarg(self._journal_prunes, "tool_args_pruned_before"):
+            await self._journal_prunes(
+                llm_history,
+                pruned_before,
+                tool_args_pruned_before=tool_args_pruned_before,
+            )
+        else:
+            await self._journal_prunes(llm_history, pruned_before)
         return flush
 
     def _sync_pruned_swept_copies_to_canonical(
