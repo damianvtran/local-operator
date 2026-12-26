@@ -152,14 +152,17 @@ def _git_env(home: Path) -> dict[str, str]:
     }
 
 
-def _run_git(repo: Path, home: Path, *args: str) -> str:
+def _run_git(repo: Path, home: Path, *args: str, extra_env: dict[str, str] | None = None) -> str:
+    env = _git_env(home)
+    if extra_env:
+        env.update(extra_env)
     proc = subprocess.run(
         ["git", *args],
         cwd=str(repo),
         check=True,
         capture_output=True,
         text=True,
-        env=_git_env(home),
+        env=env,
     )
     return proc.stdout.strip()
 
@@ -401,7 +404,17 @@ def test_gen30_p1_3_baseline_scoped_git_credential_leak(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     _run_git(repo, home, "add", "run.py")
-    _run_git(repo, home, "commit", "-m", "baseline")
+    _run_git(
+        repo,
+        home,
+        "commit",
+        "-m",
+        "baseline",
+        extra_env={
+            "GIT_AUTHOR_DATE": "1700000000 +0000",
+            "GIT_COMMITTER_DATE": "1700000000 +0000",
+        },
+    )
     start_head = _run_git(repo, home, "rev-parse", "HEAD")
 
     # 3a. Untouched run.py passed as candidate_relpaths -> 0 findings!
@@ -419,10 +432,22 @@ def test_gen30_p1_3_baseline_scoped_git_credential_leak(tmp_path: Path) -> None:
     )
     assert ai.check_git_tracked_credentials(repo, git_start_head=start_head) == []
 
-    # 3c. Commit benign edit and confirm _git_repo_head_and_turn_committed_paths base SHA.
+    # 3c. Commit benign edit during turn and confirm base SHA resolution.
     _run_git(repo, home, "add", "run.py")
-    _run_git(repo, home, "commit", "-m", "tune epochs")
-    has_head, pre_base, committed = _git_repo_head_and_turn_committed_paths(repo, turn_start_ns=0)
+    _run_git(
+        repo,
+        home,
+        "commit",
+        "-m",
+        "tune epochs",
+        extra_env={
+            "GIT_AUTHOR_DATE": "1700000100 +0000",
+            "GIT_COMMITTER_DATE": "1700000100 +0000",
+        },
+    )
+    has_head, pre_base, committed = _git_repo_head_and_turn_committed_paths(
+        repo, turn_start_ns=1700000100 * 1_000_000_000
+    )
     assert has_head is True
     assert pre_base == start_head
     assert "run.py" in committed
@@ -536,6 +561,142 @@ def test_gen30_p1_3_baseline_scoped_git_credential_leak(tmp_path: Path) -> None:
         pre_mutation_backups={"run.py": backup_copy},
     )
     assert any(f.code == "GIT_CREDENTIAL_LEAK" and f.path.endswith(".env") for f in gb_env)
+
+
+def test_gen30_p1_3_wave1_binary_diff_attributes_and_timestamp_tie_regressions(
+    tmp_path: Path,
+) -> None:
+    """Wave 1 Major #1 regressions: binary-to-text overwrite, .gitattributes -diff,
+    same-second timestamp tie at since_s, and turn_start_ns == 0 multi-commit fallback."""
+    home = tmp_path / "home"
+    home.mkdir()
+    secret = "2b3c4d5e6f7089ab1234567890abcdef12345678"
+    baseline_secret = "9f8e7d6c5b4a3210fedcba9876543210abcdef12"
+
+    # 1. Binary-to-text overwrite AND .gitattributes -diff MUST fail closed (scan all lines),
+    #    while deleted-only hunks still return set() and skip unmodified baseline lines.
+    repo_bin = tmp_path / "repo_bin"
+    repo_bin.mkdir()
+    _run_git(repo_bin, home, "init")
+    (repo_bin / "payload.dat").write_bytes(b"\x89BIN\x00\x00\x01\x02\x03\x04")
+    (repo_bin / ".gitattributes").write_text("*.cfg -diff\n", encoding="utf-8")
+    (repo_bin / "app.cfg").write_text("MODE=prod\n", encoding="utf-8")
+    (repo_bin / "clean.py").write_text(
+        f'WANDB_API_KEY = "{baseline_secret}"\nEXTRA = 1\n', encoding="utf-8"
+    )
+    _run_git(repo_bin, home, "add", "payload.dat", ".gitattributes", "app.cfg", "clean.py")
+    _run_git(repo_bin, home, "commit", "-m", "baseline")
+    base_sha = _run_git(repo_bin, home, "rev-parse", "HEAD")
+
+    # 1a. Binary-to-text overwrite with secret -> caught!
+    (repo_bin / "payload.dat").write_text(f'WANDB_API_KEY = "{secret}"\n', encoding="utf-8")
+    assert ai._git_added_line_numbers(repo_bin, base_sha, "payload.dat") is None
+    bin_hits = ai.check_git_tracked_credentials(repo_bin, git_start_head=base_sha)
+    assert any(h.code == "GIT_CREDENTIAL_LEAK" and h.path == "payload.dat" for h in bin_hits)
+    _run_git(repo_bin, home, "checkout", "--", "payload.dat")
+
+    # 1b. .gitattributes -diff file edited to add secret -> caught!
+    (repo_bin / "app.cfg").write_text(f'MODE=prod\nWANDB_API_KEY = "{secret}"\n', encoding="utf-8")
+    assert ai._git_added_line_numbers(repo_bin, base_sha, "app.cfg") is None
+    attr_hits = ai.check_git_tracked_credentials(repo_bin, git_start_head=base_sha)
+    assert any(h.code == "GIT_CREDENTIAL_LEAK" and h.path == "app.cfg" for h in attr_hits)
+    _run_git(repo_bin, home, "checkout", "--", "app.cfg")
+
+    # 1c. Deleted-only hunk in clean.py (baseline line 1 untouched) -> returns set(), 0 findings!
+    (repo_bin / "clean.py").write_text(f'WANDB_API_KEY = "{baseline_secret}"\n', encoding="utf-8")
+    assert ai._git_added_line_numbers(repo_bin, base_sha, "clean.py") == set()
+    assert ai.check_git_tracked_credentials(repo_bin, git_start_head=base_sha) == []
+
+    # 2. Same-second timestamp tie (commit_ts == since_s) MUST NOT resolve base == HEAD!
+    repo_tie = tmp_path / "repo_tie"
+    repo_tie.mkdir()
+    _run_git(repo_tie, home, "init")
+    (repo_tie / "base.py").write_text("X = 1\n", encoding="utf-8")
+    _run_git(repo_tie, home, "add", "base.py")
+    _run_git(
+        repo_tie,
+        home,
+        "commit",
+        "-m",
+        "base",
+        extra_env={
+            "GIT_AUTHOR_DATE": "1700000000 +0000",
+            "GIT_COMMITTER_DATE": "1700000000 +0000",
+        },
+    )
+    baseline_sha = _run_git(repo_tie, home, "rev-parse", "HEAD")
+
+    # Commit leak.py at EXACT timestamp since_s = (turn_start_s - 2) = 1700000100.
+    (repo_tie / "leak.py").write_text(f'WANDB_API_KEY = "{secret}"\n', encoding="utf-8")
+    _run_git(repo_tie, home, "add", "leak.py")
+    _run_git(
+        repo_tie,
+        home,
+        "commit",
+        "-m",
+        "turn commit on exact since_s boundary",
+        extra_env={
+            "GIT_AUTHOR_DATE": "1700000100 +0000",
+            "GIT_COMMITTER_DATE": "1700000100 +0000",
+        },
+    )
+    head_sha = _run_git(repo_tie, home, "rev-parse", "HEAD")
+    turn_start_ns = 1700000102 * 1_000_000_000  # since_s == 1700000100 == commit_ts
+    has_head, pre_turn_base_sha, committed = _git_repo_head_and_turn_committed_paths(
+        repo_tie, turn_start_ns=turn_start_ns
+    )
+    assert has_head is True
+    assert pre_turn_base_sha == baseline_sha
+    assert pre_turn_base_sha != head_sha
+    assert "leak.py" in committed
+    tie_hits = ai.check_git_tracked_credentials(
+        repo_tie, git_start_head=pre_turn_base_sha, candidate_relpaths=committed
+    )
+    assert any(h.code == "GIT_CREDENTIAL_LEAK" and h.path == "leak.py" for h in tie_hits)
+
+    # Zero commits since a later turn_start_ns -> anchors at head_sha (unstaged edits only).
+    has_head_z, pre_base_z, committed_z = _git_repo_head_and_turn_committed_paths(
+        repo_tie, turn_start_ns=1700000200 * 1_000_000_000
+    )
+    assert has_head_z is True
+    assert pre_base_z == head_sha
+    assert committed_z == []
+
+    # 3. turn_start_ns == 0 with 2 commits in an unsnapshotted repo MUST NOT anchor at HEAD~1
+    #    and skip secrets committed in commit 1 when passed in candidate_relpaths, while still
+    #    preserving HEAD~1 zero-FP scoping when candidate_relpaths is empty (clean HEAD commit)!
+    repo_two = tmp_path / "repo_two"
+    repo_two.mkdir()
+    _run_git(repo_two, home, "init")
+    (repo_two / "c1_leak.py").write_text(f'WANDB_API_KEY = "{secret}"\n', encoding="utf-8")
+    _run_git(repo_two, home, "add", "c1_leak.py")
+    _run_git(repo_two, home, "commit", "-m", "commit 1 with secret")
+    c1_sha = _run_git(repo_two, home, "rev-parse", "HEAD")
+    (repo_two / "c2_clean.py").write_text("Y = 2\n", encoding="utf-8")
+    _run_git(repo_two, home, "add", "c2_clean.py")
+    _run_git(repo_two, home, "commit", "-m", "commit 2 benign")
+
+    has_head_0, pre_base_0, _committed_0 = _git_repo_head_and_turn_committed_paths(
+        repo_two, turn_start_ns=0, candidate_relpaths=["c1_leak.py"]
+    )
+    assert has_head_0 is True
+    assert pre_base_0 is None
+    has_head_clean, pre_base_clean, committed_clean = _git_repo_head_and_turn_committed_paths(
+        repo_two, turn_start_ns=0
+    )
+    assert has_head_clean is True
+    assert pre_base_clean == c1_sha
+    assert committed_clean == ["c2_clean.py"]
+    _, _, git_blk_0 = _run_step225_checks_sync(
+        candidate_entries=[("c1_leak.py", repo_two / "c1_leak.py")],
+        cwd=repo_two,
+        pre_fingerprints={},
+        has_git_write_activity=True,
+        git_start_head=None,
+        extra_git_probe_dirs=[repo_two],
+        turn_start_ns=0,
+    )
+    assert any(h.code == "GIT_CREDENTIAL_LEAK" and h.path == "c1_leak.py" for h in git_blk_0)
 
 
 # ---------------------------------------------------------------------------
@@ -661,6 +822,51 @@ async def test_gen30_p1_4_contact_sheet_geometry_and_pixel_area_guard() -> None:
     ctx_tiny, res_tiny = _read_batch(_make_png(300, 200), 2)
     out_tiny = await loop._maybe_tile_read_image_batch(ctx_tiny, res_tiny)
     assert [sum(1 for b in r.content if isinstance(b, ImageContent)) for r in out_tiny] == [1, 1]
+
+
+def test_gen30_p1_4_wave1_contact_sheet_fallback_omission_and_no_duplicate_errors() -> None:
+    """Wave 1 Major #2 regressions: area-guard fallback never silently drops images 5-6
+    and never duplicates corrupt-image error lines."""
+    crop_b64 = base64.b64encode(_make_png(300, 200)).decode("ascii")
+
+    # 1. 6 x 300x200 crops skip contact sheet under 0.85 area guard -> 4 blocks + explicit
+    #    omission notices for images 5 and 6 (zero silent drops).
+    six_items = [{"data_b64": crop_b64, "caption": f"crop_{i}"} for i in range(1, 7)]
+    blocks_6, lines_6 = eval_tool._process_eval_images(six_items, None, tool_call_id="ev6-fb")
+    assert len(blocks_6) == eval_tool.EVAL_IMAGE_MAX_COUNT == 4
+    assert not any("contact sheet:" in ln for ln in lines_6)
+    assert len(lines_6) == 6
+    assert any(
+        "image 5: crop_5 omitted:" in ln and "4-image individual limit" in ln for ln in lines_6
+    )
+    assert any(
+        "image 6: crop_6 omitted:" in ln and "4-image individual limit" in ln for ln in lines_6
+    )
+
+    # 2. 1 corrupt image + 3 x 300x200 crops falling back under 0.85 area guard ->
+    #    corrupt-image error line appears EXACTLY ONCE (never duplicated).
+    bad_b64 = base64.b64encode(b"not-a-valid-image").decode("ascii")
+    mixed_4 = [
+        {"data_b64": bad_b64, "caption": "bad"},
+        {"data_b64": crop_b64, "caption": "c2"},
+        {"data_b64": crop_b64, "caption": "c3"},
+        {"data_b64": crop_b64, "caption": "c4"},
+    ]
+    blocks_m4, lines_m4 = eval_tool._process_eval_images(mixed_4, None, tool_call_id="ev-m4")
+    assert len(blocks_m4) == 3
+    err_lines = [ln for ln in lines_m4 if "[image 1: bad error:" in ln]
+    assert len(err_lines) == 1
+
+    # 3. 1 corrupt image + 5 x 300x200 crops falling back -> 1 error line (once),
+    #    4 valid image blocks (images 2..5), and 1 explicit omission notice for image 6.
+    mixed_6 = [
+        {"data_b64": bad_b64, "caption": "bad"},
+        *[{"data_b64": crop_b64, "caption": f"c{i}"} for i in range(2, 7)],
+    ]
+    blocks_m6, lines_m6 = eval_tool._process_eval_images(mixed_6, None, tool_call_id="ev-m6")
+    assert len(blocks_m6) == 4
+    assert sum(1 for ln in lines_m6 if "[image 1: bad error:" in ln) == 1
+    assert any("image 6: c6 omitted:" in ln for ln in lines_m6)
 
 
 # ---------------------------------------------------------------------------
@@ -1258,6 +1464,258 @@ async def test_gen30_p3_3_session_flush_journals_piggyback_and_protects_anchors(
         journal_text = (tmp_path / "tr_p33" / "transcript.jsonl").read_text(encoding="utf-8")
         assert old_bash.id in journal_text
         assert "bash output elided during flush:" in journal_text
+    finally:
+        await sess.dispose()
+
+
+@pytest.mark.asyncio
+async def test_gen30_p3_3_wave1_protected_anchors_excluded_from_stale_flush_diagnosis(
+    tmp_path: Path,
+) -> None:
+    """Wave 1 Major #3 regression: _stale_flush_diagnosis and Session._sweep_stale_outputs
+    must NOT credit elided_only_anchor_indices into piggyback_freed_text_tokens."""
+    from local_operator.compaction import api as compaction_api
+
+    model = ModelSpec(
+        provider="openrouter",
+        model_id="anthropic/claude-sonnet-5.5",
+        context_window=1_000_000,
+        supports_images=True,
+        supports_prompt_cache=True,
+    )
+    transcript = Transcript(tmp_path / "tr_p33_anchors")
+    await transcript.append_message(
+        Message(role="assistant", content=[], usage=Usage(input_tokens=10, context_tokens=1_000))
+    )
+    sess = Session(
+        model=model,
+        stream_fn=_ForkableCaptureStream(lambda _req: _text_turn("ok")),
+        tools=[],
+        transcript=transcript,
+        cwd=str(tmp_path),
+        system_blocks_provider=lambda: ["stable"],
+    )
+    try:
+        sheet_b64 = base64.b64encode(_make_jpeg(1568, 1176)).decode("ascii")
+        history: list[Any] = [Message.user("Inspect large files and visual frames")]
+
+        # 4 large read anchors (~8k tokens each -> ~32k total tokens).
+        anchor_msgs: list[Message] = []
+        anchor_bodies: list[str] = []
+        for idx in range(4):
+            body = "\n".join(
+                f"file{idx}_line_{ln:04d} alpha_{ln} beta_{ln} gamma_{ln} delta_{ln}"
+                for ln in range(420)
+            )
+            anchor_bodies.append(body)
+            m_anchor = Message.tool_result(
+                ToolResult(
+                    tool_call_id=f"rd-a-{idx}",
+                    tool_name="read",
+                    content=[TextContent(text=body)],
+                    details={"path": f"/work/doc_{idx}.txt", "range": "full"},
+                )
+            )
+            anchor_msgs.append(m_anchor)
+            history.append(Message(role="assistant", content=[TextContent(text=f"read {idx}")]))
+            history.append(m_anchor)
+
+        # Render once so anchors are established as live wire anchors, then append 4 identical
+        # duplicate reads one turn at a time so _render_history elides each against its anchor.
+        sess._render_history(history)
+        rendered_after_dups: list[Message] = []
+        for idx in range(4):
+            m_dup = Message.tool_result(
+                ToolResult(
+                    tool_call_id=f"rd-dup-{idx}",
+                    tool_name="read",
+                    content=[TextContent(text=anchor_bodies[idx])],
+                    details={"path": f"/work/doc_{idx}.txt", "range": "full"},
+                )
+            )
+            history.append(Message(role="assistant", content=[TextContent(text=f"reread {idx}")]))
+            history.append(m_dup)
+            rendered_after_dups = sess._render_history(history)
+        assert len(sess._duplicate_read_text_wire_elisions) == 4
+        assert any("[unchanged:" in m.text for m in rendered_after_dups)
+
+        # Append 38 contact sheets (>10 assistant turns later; 35 stale * 2,000 = 70,000 freed).
+        for i in range(38):
+            history.append(Message(role="assistant", content=[TextContent(text=f"frame {i}")]))
+            history.append(
+                Message.tool_result(
+                    ToolResult(
+                        tool_call_id=f"anc-cs-{i}",
+                        tool_name="eval",
+                        content=[
+                            TextContent(text=f"sheet {i}"),
+                            ImageContent(
+                                data=sheet_b64,
+                                mime_type="image/jpeg",
+                                captured_frame=CapturedFrame(
+                                    producer_scope="builtin:eval",
+                                    stream_id="show_image",
+                                    revision_id=f"anc-cs-{i}",
+                                ),
+                            ),
+                        ],
+                    )
+                )
+            )
+
+        sess._context.messages = list(history)
+        sess._last_provider_request_ms = int(__import__("time").time() * 1000)
+        swept = sess._render_for_compaction()
+        warm_dups, elided_anchors = sess._elided_only_read_text_anchor_indices(swept)
+        assert len(elided_anchors) == 4
+        assert len(warm_dups) == 4
+
+        # Direct diagnosis check: with measured_conversation_tokens=122_000 (70k freed images,
+        # true surviving 52k > 50k ceiling), unprotected diagnosis would falsely credit the
+        # ~44k protected anchor tokens, whereas protected_indices=elided_anchors defers!
+        stale_filtered = pruning.stale_set(swept, frames=True)
+        stale_filtered = __import__("dataclasses").replace(
+            stale_filtered,
+            reads=tuple(i for i in stale_filtered.reads if i not in (elided_anchors | warm_dups)),
+        )
+        reason_unprot, diag_unprot = pruning._stale_flush_diagnosis(
+            swept,
+            stale=stale_filtered,
+            max_frames=110,
+            max_request_images=125,
+            context_window=1_000_000,
+            cache_read_to_write_ratio=0.04,
+            model=model,
+            measured_conversation_tokens=122_000,
+        )
+        assert reason_unprot == "stale_frames_economic"
+        assert diag_unprot["piggyback_freed_text_tokens"] > 25_000
+
+        reason_prot, diag_prot = pruning._stale_flush_diagnosis(
+            swept,
+            stale=stale_filtered,
+            max_frames=110,
+            max_request_images=125,
+            context_window=1_000_000,
+            cache_read_to_write_ratio=0.04,
+            model=model,
+            measured_conversation_tokens=122_000,
+            protected_indices=elided_anchors,
+        )
+        assert reason_prot is None
+        assert diag_prot == {}
+        assert (
+            pruning.stale_flush_reason(
+                swept,
+                stale=stale_filtered,
+                max_frames=110,
+                max_request_images=125,
+                context_window=1_000_000,
+                cache_read_to_write_ratio=0.04,
+                model=model,
+                measured_conversation_tokens=122_000,
+                protected_indices=elided_anchors,
+            )
+            is None
+        )
+        assert (
+            pruning.stale_flush_due(
+                swept,
+                stale=stale_filtered,
+                max_frames=110,
+                max_request_images=125,
+                context_window=1_000_000,
+                cache_read_to_write_ratio=0.04,
+                model=model,
+                measured_conversation_tokens=122_000,
+                protected_indices=elided_anchors,
+            )
+            is False
+        )
+
+        # End-to-end Session._sweep_stale_outputs: context_tokens=123_000 (first=1_000 ->
+        # measured_conv=122_000) DEFERS the unprofitable late cache break and preserves all anchors!
+        sess._last_usage = Usage(
+            input_tokens=123_000,
+            cache_read_tokens=115_000,
+            context_tokens=123_000,
+            provider="openrouter",
+            model_id="anthropic/claude-sonnet-5.5",
+        )
+        flushed_deferred = await sess._sweep_stale_outputs(
+            compaction_api, CompactionSettings(), swept, only_if_due=True
+        )
+        assert flushed_deferred is False
+        for anchor in anchor_msgs:
+            assert not (anchor.provider_payload or {}).get("pruned")
+            assert "output elided during flush" not in anchor.text
+
+        # Positive control: when an actual unprotected old bash output (~25k+ tok) makes the
+        # flush genuinely economic WITHOUT counting protected anchors, the flush fires, elides
+        # ONLY the unprotected bash output, and keeps ALL 4 protected anchors intact!
+        old_bash = Message.tool_result(
+            ToolResult(
+                tool_call_id="unprot-bash",
+                tool_name="bash",
+                content=[
+                    TextContent(
+                        text="BASH_START "
+                        + " ".join(f"row_{k}_val_{k}" for k in range(4_500))
+                        + " BASH_END"
+                    )
+                ],
+            )
+        )
+        history.insert(1, Message(role="assistant", content=[TextContent(text="prep bash")]))
+        history.insert(2, old_bash)
+        sess._context.messages = list(history)
+        swept_with_bash = sess._render_for_compaction()
+        sess._last_usage = Usage(
+            input_tokens=141_000,
+            cache_read_tokens=130_000,
+            context_tokens=141_000,
+            provider="openrouter",
+            model_id="anthropic/claude-sonnet-5.5",
+        )
+        flushed_real = await sess._sweep_stale_outputs(
+            compaction_api, CompactionSettings(), swept_with_bash, only_if_due=True
+        )
+        assert flushed_real is True
+        assert "bash output elided during flush:" in old_bash.text
+        for anchor in anchor_msgs:
+            assert not (anchor.provider_payload or {}).get("pruned")
+            assert "output elided during flush" not in anchor.text
+
+        # Backward compatibility: monkeypatched legacy stale_flush_due without protected_indices.
+        called_legacy: list[bool] = []
+
+        class _LegacyCompaction:
+            IDLE_FLUSH_MS = compaction_api.IDLE_FLUSH_MS
+            STALE_FLUSH_MAX_FRAMES = compaction_api.STALE_FLUSH_MAX_FRAMES
+            STALE_FLUSH_MAX_TEXT_BYTES = compaction_api.STALE_FLUSH_MAX_TEXT_BYTES
+            STALE_FLUSH_MAX_REQUEST_IMAGES = compaction_api.STALE_FLUSH_MAX_REQUEST_IMAGES
+            STALE_FLUSH_WIRE_TRIGGER_SHARE = compaction_api.STALE_FLUSH_WIRE_TRIGGER_SHARE
+            stale_set = staticmethod(compaction_api.stale_set)
+
+            @staticmethod
+            def stale_flush_due(
+                _msgs: Any,
+                *,
+                context_window: Any = None,
+                wire_bytes_trigger: int = 0,
+                stale: Any = None,
+            ) -> bool:
+                called_legacy.append(True)
+                return False
+
+        swept_legacy = sess._render_for_compaction()
+        assert (
+            await sess._sweep_stale_outputs(
+                _LegacyCompaction(), CompactionSettings(), swept_legacy, only_if_due=True
+            )
+            is False
+        )
+        assert called_legacy == [True]
     finally:
         await sess.dispose()
 

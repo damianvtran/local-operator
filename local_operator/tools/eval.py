@@ -2869,8 +2869,8 @@ def _process_eval_images(
         and not any_explicit_edge
     )
 
+    contact_sheet_skipped = False
     if can_auto_tile:
-        lines.extend(msg for _idx, msg in entry_errors)
         tiles_input = [
             (raw, caption, info.width or 0, info.height or 0)
             for _slot, caption, _label, raw, info, _edge in decoded_entries
@@ -2883,6 +2883,7 @@ def _process_eval_images(
             individual_max_edge=EVAL_IMAGE_BATCH_DEFAULT_EDGE,
         )
         if composed is not None:
+            lines.extend(msg for _idx, msg in entry_errors)
             sheet_payload, sheet_mime, (sheet_w, sheet_h) = composed
             sheet_hasher = hashlib.sha256()
             for _slot, caption, _label, raw, _info, _edge in decoded_entries:
@@ -2913,13 +2914,23 @@ def _process_eval_images(
                 f"to zoom any tile: {', '.join(tile_summaries)}]"
             )
             return blocks, lines
+        contact_sheet_skipped = True
 
-    # Non-tiled path (1 image, explicit max_edge zoom crops, tool-level
-    # zoom override, or Pillow fallback): emit up to EVAL_IMAGE_MAX_COUNT blocks.
-    lines.extend(msg for idx, msg in entry_errors if idx < EVAL_IMAGE_MAX_COUNT)
-    individual_entries = [entry for entry in decoded_entries if entry[0] < EVAL_IMAGE_MAX_COUNT][
-        :EVAL_IMAGE_MAX_COUNT
-    ]
+    # Non-tiled path (1..2 images, explicit max_edge zoom crops, tool-level
+    # zoom override, or contact-sheet fallback): emit up to EVAL_IMAGE_MAX_COUNT blocks.
+    # When auto-tiling fell back (e.g. pixel-area guard skipped tiling), emit every
+    # error line once and attach an explicit omission notice for queued valid images
+    # beyond EVAL_IMAGE_MAX_COUNT so visuals are never dropped silently.
+    if contact_sheet_skipped:
+        lines.extend(msg for _idx, msg in entry_errors)
+        individual_entries = decoded_entries[:EVAL_IMAGE_MAX_COUNT]
+        omitted_entries = decoded_entries[EVAL_IMAGE_MAX_COUNT:]
+    else:
+        lines.extend(msg for idx, msg in entry_errors if idx < EVAL_IMAGE_MAX_COUNT)
+        individual_entries = [
+            entry for entry in decoded_entries if entry[0] < EVAL_IMAGE_MAX_COUNT
+        ][:EVAL_IMAGE_MAX_COUNT]
+        omitted_entries = []
     is_batch = len(individual_entries) >= 2
     for slot_index, _caption, label, raw, info, explicit_edge in individual_entries:
         if has_tool_default_edge:
@@ -3006,6 +3017,13 @@ def _process_eval_images(
             )
         )
         lines.append(f"[{label} ({summary})]")
+
+    for _slot_index, _caption, label, _raw, _info, _explicit_edge in omitted_entries:
+        lines.append(  # i18n: ignore model-facing tool result
+            f"[{label} omitted: exceeded {EVAL_IMAGE_MAX_COUNT}-image individual limit "
+            "after contact sheet skipped (no pixel-area reduction); "
+            "pass max_edge or call show_image in smaller batches]"
+        )
 
     return blocks, lines
 

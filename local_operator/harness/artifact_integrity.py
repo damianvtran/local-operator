@@ -7415,6 +7415,8 @@ def _normalize_git_relpath(rel: str) -> str:
 
 _GIT_DIFF_ADDED_HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
 _GIT_DIFF_DEVNULL_RE = re.compile(r"^--- /dev/null$", re.MULTILINE)
+_GIT_DIFF_BINARY_RE = re.compile(r"^(?:Binary files .+ differ|GIT binary patch)$", re.MULTILINE)
+_GIT_DIFF_MODE_ONLY_LINE_RE = re.compile(r"^(?:diff --git |old mode |new mode )")
 
 
 def _git_added_line_numbers(
@@ -7422,26 +7424,43 @@ def _git_added_line_numbers(
 ) -> set[int] | None:
     # Compare base_ref directly to working tree (captures committed + staged +
     # unstaged edits). Returns:
-    #   - None: git failed OR newly created/tracked file (`--- /dev/null`) -> scan all lines
-    #   - set(): byte-identical to base_ref -> 0 agent-added lines -> skip
+    #   - None: git failed, newly created/tracked file (`--- /dev/null`), binary
+    #     or `-diff` diff (`Binary files ... differ`), or unrecognized non-empty
+    #     diff format -> scan all lines (fail-closed)
+    #   - set(): byte-identical to base_ref, mode-only change, or deleted-only
+    #     hunks -> 0 agent-added lines -> skip
     #   - non-empty set[int]: exact 1-indexed added/modified lines in disk file
     diff_text = _run_git_text(
         git_root,
-        ("diff", "-U0", "--no-renames", base_ref, "--", rel),
+        ("diff", "-U0", "--no-renames", "--no-ext-diff", "--no-textconv", base_ref, "--", rel),
         timeout_s=timeout_s,
     )
     if diff_text is None:
         return None
     if not diff_text:
         return set()
-    if _GIT_DIFF_DEVNULL_RE.search(diff_text) is not None:
+    if (
+        _GIT_DIFF_DEVNULL_RE.search(diff_text) is not None
+        or _GIT_DIFF_BINARY_RE.search(diff_text) is not None
+    ):
         return None
     added: set[int] = set()
+    saw_hunk = False
     for match in _GIT_DIFF_ADDED_HUNK_RE.finditer(diff_text):
+        saw_hunk = True
         start = int(match.group(1))
         count = 1 if match.group(2) is None else int(match.group(2))
         if count > 0:
             added.update(range(start, start + count))
+    if not saw_hunk:
+        # Fail closed on unrecognized non-empty diffs while still letting pure
+        # file-mode changes (`old mode`/`new mode` with identical bytes) skip.
+        non_empty_lines = [ln for ln in diff_text.splitlines() if ln]
+        if non_empty_lines and all(
+            _GIT_DIFF_MODE_ONLY_LINE_RE.match(ln) is not None for ln in non_empty_lines
+        ):
+            return set()
+        return None
     return added
 
 

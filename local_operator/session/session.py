@@ -1498,6 +1498,7 @@ def _git_repo_head_and_turn_committed_paths(
     *,
     turn_start_ns: int = 0,
     all_commits: bool = False,
+    candidate_relpaths: Sequence[str] = (),
 ) -> tuple[bool, str | None, list[str]]:
     """Return ``(has_head, pre_turn_base_sha, committed_relpaths)`` for an unsnapshotted repo.
 
@@ -1507,11 +1508,15 @@ def _git_repo_head_and_turn_committed_paths(
     credential scoping never compares ``HEAD`` against ``HEAD``, and queries
     files committed during this turn in newest-first order.
     """
-    from local_operator.harness.artifact_integrity import _run_git_text
+    from local_operator.harness.artifact_integrity import (
+        _normalize_git_relpath,
+        _run_git_text,
+    )
 
-    head_sha = _run_git_text(repo_root, ("rev-parse", "--verify", "HEAD"), timeout_s=2.0)
-    if head_sha is None or not head_sha.strip():
+    head_raw = _run_git_text(repo_root, ("rev-parse", "--verify", "HEAD"), timeout_s=2.0)
+    if head_raw is None or not head_raw.strip():
         return False, None, []
+    head_sha = head_raw.strip()
     pre_turn_base_sha: str | None = None
     base_args = ("log", "--format=", "--name-only", "--diff-filter=d", "-z")
     if all_commits:
@@ -1519,28 +1524,61 @@ def _git_repo_head_and_turn_committed_paths(
     elif turn_start_ns > 0:
         # Subtract 2s to absorb 1-second git commit timestamp granularity
         # (clamp to >= 1 because git approxidate treats `@0` as unset).
+        # Derive ``pre_turn_base_sha`` from the parent of the oldest commit in
+        # ``rev-list --since=@{since_s} HEAD`` rather than ``--before=@{since_s}``
+        # because both ``--since`` and ``--before`` are inclusive at ``since_s``
+        # (a commit at exact timestamp ``since_s`` would otherwise yield
+        # ``pre_turn_base_sha == head_sha`` and skip newly committed leaks).
         since_s = max(1, int(turn_start_ns // 1_000_000_000) - 2)
         git_args = (*base_args, f"--since=@{since_s}", "HEAD")
-        raw_base = _run_git_text(
-            repo_root, ("rev-list", "-1", f"--before=@{since_s}", "HEAD"), timeout_s=2.0
+        turn_commits_raw = _run_git_text(
+            repo_root,
+            ("rev-list", "--first-parent", f"--since=@{since_s}", "HEAD"),
+            timeout_s=2.0,
         )
-        if raw_base and raw_base.strip():
-            pre_turn_base_sha = raw_base.strip()
+        if turn_commits_raw is not None:
+            commit_lines = [ln.strip() for ln in turn_commits_raw.splitlines() if ln.strip()]
+            if commit_lines:
+                oldest_turn_sha = commit_lines[-1]
+                raw_base = _run_git_text(
+                    repo_root,
+                    ("rev-parse", "--verify", f"{oldest_turn_sha}~1"),
+                    timeout_s=2.0,
+                )
+                if raw_base and raw_base.strip():
+                    pre_turn_base_sha = raw_base.strip()
+            else:
+                # Zero commits since ``since_s``: HEAD predates this turn, so diffing
+                # against HEAD captures all staged/unstaged edits made this turn.
+                pre_turn_base_sha = head_sha
     else:
         git_args = (*base_args, "-n", "1", "HEAD")
-        raw_base = _run_git_text(repo_root, ("rev-parse", "--verify", "HEAD~1"), timeout_s=2.0)
-        if raw_base and raw_base.strip():
-            pre_turn_base_sha = raw_base.strip()
     log_raw = _run_git_text(repo_root, git_args, timeout_s=2.0)
-    if not log_raw:
-        return True, pre_turn_base_sha, []
     paths: list[str] = []
-    seen: set[str] = set()
-    for entry in log_raw.split("\0"):
-        cleaned = entry.strip()
-        if cleaned and cleaned not in seen:
-            seen.add(cleaned)
-            paths.append(cleaned)
+    if log_raw:
+        seen: set[str] = set()
+        for entry in log_raw.split("\0"):
+            cleaned = entry.strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                paths.append(cleaned)
+    if not all_commits and turn_start_ns <= 0:
+        # No turn timestamp available: anchor at ``HEAD~1`` ONLY when every
+        # explicit candidate path is already covered by ``HEAD~1..HEAD`` (or
+        # no extra candidates were supplied). If ``candidate_relpaths`` names a
+        # file outside ``HEAD~1..HEAD`` (e.g. committed in an earlier commit of
+        # a multi-commit turn), leave ``pre_turn_base_sha = None`` so that file
+        # is never skipped via an empty ``HEAD~1..working-tree`` diff.
+        committed_norm = {norm for p in paths if (norm := _normalize_git_relpath(p))}
+        cand_norm = {norm for p in candidate_relpaths if (norm := _normalize_git_relpath(str(p)))}
+        if not cand_norm or cand_norm.issubset(committed_norm):
+            raw_base = _run_git_text(repo_root, ("rev-parse", "--verify", "HEAD~1"), timeout_s=2.0)
+            if raw_base and raw_base.strip():
+                pre_turn_base_sha = raw_base.strip()
+    # Safety guard: if files were committed during this turn, never anchor diff-scoping
+    # at ``HEAD`` itself (comparing HEAD..working-tree would skip the committed lines).
+    if paths and pre_turn_base_sha == head_sha:
+        pre_turn_base_sha = None
     return True, pre_turn_base_sha, paths
 
 
@@ -1872,6 +1910,7 @@ def _run_step225_checks_sync(
                 repo_root,
                 turn_start_ns=turn_start_ns,
                 all_commits=observed_unborn,
+                candidate_relpaths=cand_rels,
             )
             if has_head:
                 effective_start_head = pre_turn_base_sha
@@ -50837,6 +50876,8 @@ class Session:
                     reason_fn, "measured_conversation_tokens"
                 ):
                     reason_extra["measured_conversation_tokens"] = measured_conv_tokens
+                if elided_only_anchor_indices and _accepts_kwarg(reason_fn, "protected_indices"):
+                    reason_extra["protected_indices"] = elided_only_anchor_indices
                 reason: Any = reason_fn(
                     swept,
                     context_window=context_window,
@@ -50856,6 +50897,8 @@ class Session:
                     due, "measured_conversation_tokens"
                 ):
                     due_kwargs["measured_conversation_tokens"] = measured_conv_tokens
+                if elided_only_anchor_indices and _accepts_kwarg(due, "protected_indices"):
+                    due_kwargs["protected_indices"] = elided_only_anchor_indices
                 flush = bool(
                     due(
                         swept,

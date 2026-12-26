@@ -1795,6 +1795,7 @@ def _stale_flush_diagnosis(
     model: Any | None = None,
     cache_read_to_write_ratio: float | None = None,
     measured_conversation_tokens: int | None = None,
+    protected_indices: Collection[int] = (),
 ) -> tuple[str | None, dict[str, int]]:
     """Return ``(reason, metrics)`` for the first crossed batch-flush ceiling."""
     if stale is None:
@@ -1908,11 +1909,16 @@ def _stale_flush_diagnosis(
                     )
                 # Credit older text-only tool outputs that Pass (d) will elide
                 # on this exact flush=True rewrite (zero extra cache breaks),
-                # while keeping effective_ctx_tokens at the pre-flush context size.
+                # while keeping effective_ctx_tokens at the pre-flush context size
+                # and excluding protected anchor indices that prune_tool_outputs
+                # will intentionally preserve.
                 piggyback_freed_text_tokens = sum(
                     saved_tok
                     for _pidx, _stub, saved_tok in _piggyback_stale_text_candidates(
-                        messages, excluded=read_indices, measure_tokens=True
+                        messages,
+                        excluded=read_indices,
+                        protected_indices=protected_indices,
+                        measure_tokens=True,
                     )
                 )
                 surviving_rewrite_tokens = max(
@@ -2057,6 +2063,7 @@ def stale_flush_reason(
     model: Any | None = None,
     cache_read_to_write_ratio: float | None = None,
     measured_conversation_tokens: int | None = None,
+    protected_indices: Collection[int] = (),
 ) -> str | None:
     """Name the first batch-flush ceiling crossed, or ``None`` if below all.
 
@@ -2076,6 +2083,7 @@ def stale_flush_reason(
         model=model,
         cache_read_to_write_ratio=cache_read_to_write_ratio,
         measured_conversation_tokens=measured_conversation_tokens,
+        protected_indices=protected_indices,
     )
     return reason
 
@@ -2094,6 +2102,7 @@ def stale_flush_due(
     model: Any | None = None,
     cache_read_to_write_ratio: float | None = None,
     measured_conversation_tokens: int | None = None,
+    protected_indices: Collection[int] = (),
 ) -> bool:
     """Whether the retained stale set has crossed a batch-flush ceiling.
 
@@ -2149,6 +2158,7 @@ def stale_flush_due(
         model=model,
         cache_read_to_write_ratio=cache_read_to_write_ratio,
         measured_conversation_tokens=measured_conversation_tokens,
+        protected_indices=protected_indices,
     )
     if reason is not None:
         logger.debug(
