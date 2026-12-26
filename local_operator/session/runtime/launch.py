@@ -1830,6 +1830,16 @@ async def engage_runtime(
                     memory_guard.admission_check, "a session runtime"
                 )
                 if not admission.admitted:
+                    from local_operator.session.runtime import standby
+
+                    # Speculation may have consumed the last headroom since the
+                    # hint. Give it back before refusing real work, never bypass
+                    # the gate or count a spare's estimated RSS as available.
+                    if await asyncio.to_thread(standby.reclaim_on_pressure):
+                        admission = await asyncio.to_thread(
+                            memory_guard.admission_check, "a session runtime"
+                        )
+                if not admission.admitted:
                     logger.warning("engage: %s refused: %s", session_id, admission.reason)
                     raise RuntimeStartupError(admission.reason, actionable=admission.reason)
                 logger.debug("engage: spawning a runtime for %s", session_id)

@@ -1665,6 +1665,8 @@ def test_phone_standby_only_serves_one_ready_spawn(
 ) -> None:
     """No blocking behind a pending fork, cross-surface theft, or automatic refill."""
     _point_config_dir_at(monkeypatch, root)
+    # The machine's unrelated load must not decide this lifecycle test.
+    monkeypatch.setenv("LOCAL_OPERATOR_ADMISSION_FLOOR_MB", "0")
     entered, release = threading.Event(), threading.Event()
     proc = _FakeProc()
     reply = {"reason": "other-venv"} if outcome == "refused" else {"ok": True}
@@ -1738,6 +1740,92 @@ def test_phone_standby_only_serves_one_ready_spawn(
     assert calls == [(root, standby._PHONE_IDLE_S)]
     assert bool(proc.signals) is (outcome in ("idle", "refused"))
     assert not standby._SLOTS and not standby._POOL
+
+
+@pytest.mark.parametrize("available", [None, 320, 480])
+def test_phone_hint_preserves_foreground_headroom(root, monkeypatch, clean_slots, available):
+    from local_operator import memory_guard
+
+    _point_config_dir_at(monkeypatch, root)
+    monkeypatch.setattr(memory_guard, "_available_memory_mb", lambda _: available)
+    monkeypatch.setattr(memory_guard, "_free_swap_mb", lambda _: 0)
+    forks = []
+    monkeypatch.setattr(standby, "_spawn_standby", lambda *a, **kw: forks.append(a))
+    spare = standby.OnDemandStandby()
+    spare.hint()
+    assert spare._worker is not None
+    spare._worker.join(10)
+    assert not spare._worker.is_alive() and not forks and not standby._SLOTS
+    # 480 MiB fits the foreground floor, but not after a 128 MiB spare.
+    assert memory_guard.admission_check("a session runtime").admitted is (available != 320)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ready", [False, True])
+@pytest.mark.parametrize("after_reap", [320, 480])
+async def test_phone_pressure_reclaims_then_rechecks_before_spawn(
+    root, monkeypatch, clean_slots, ready, after_reap
+):
+    from local_operator import memory_guard
+    from local_operator.session.runtime import launch
+
+    _point_config_dir_at(monkeypatch, root)
+    proc = _FakeProc()
+    parent, child = socket.socketpair()
+    started = threading.Event()
+    samples = []
+
+    def available(_):
+        # Other activity consumed memory since the hint. The standby's 128
+        # MiB only makes the difference in the 480 MiB case.
+        free = after_reap - (128 if proc.poll() is None else 0) if started.is_set() else 1024
+        samples.append(free)
+        return free
+
+    def spawn(directory, interpreter, slot, **kw):
+        started.set()
+        return standby._Standby(cast(Any, proc), parent, directory, slot)
+
+    class ReachedSpawn(Exception):
+        pass
+
+    def foreground(*args, **kwargs):
+        raise ReachedSpawn
+
+    monkeypatch.setattr(memory_guard, "_available_memory_mb", available)
+    monkeypatch.setattr(memory_guard, "_free_swap_mb", lambda _: 0)
+    monkeypatch.setattr(standby, "_spawn_standby", spawn)
+    monkeypatch.setattr(launch, "_spawn_runtime", foreground)
+    spare = standby.OnDemandStandby()
+    try:
+        spare.hint()
+        assert await asyncio.to_thread(started.wait, 10)
+        if ready:
+            child.sendall(standby._READY)
+            async with asyncio.timeout(10):
+                while not spare.adoption_possible():
+                    await asyncio.sleep(0.005)
+        expected = ReachedSpawn if after_reap == 480 else launch.RuntimeStartupError
+        with spare.for_engage(), pytest.raises(expected):
+            await launch.engage_runtime(
+                "cafefeed0123", str(root), launch.WarmErrand(), config_dir=root
+            )
+        assert samples == [1024, after_reap - 128, after_reap]
+        assert proc.signals == [signal.SIGTERM] and not spare.adoption_possible()
+        assert not standby._SLOTS
+    finally:
+        await asyncio.to_thread(spare.close)
+        parent.close()
+        child.close()
+
+
+def test_no_descriptor_transport_means_no_adoption(root, monkeypatch):
+    monkeypatch.delattr(socket, "send_fds")
+    assert standby.disabled()
+    sock = _FakeSock()
+    warm = standby._Standby(cast(Any, _FakeProc()), cast(Any, sock), root)
+    assert standby._exchange_adoption(warm, sys.executable, {}, None, None, 1) is None
+    assert not sock.sent
 
 
 class _SupervisorHarness:
@@ -2219,12 +2307,20 @@ def test_the_spawned_child_carries_the_slots_idle_window(
 
     from local_operator.wakes.owned_runtimes import OWNER_ENV, SUPERVISOR_PID_ENV
 
-    monkeypatch.setenv(OWNER_ENV, "inherited")
-    monkeypatch.setenv(SUPERVISOR_PID_ENV, "-1")
+    inherited = {
+        OWNER_ENV,
+        SUPERVISOR_PID_ENV,
+        "LOP_MOBILE_PASSWORD",
+        "LOCAL_OPERATOR_SESSION_ID",
+        "LOCAL_OPERATOR_SCRATCHPAD",
+        "LOP_RUNTIME_GOAL_WAKE_DUE",
+    }
+    for key in inherited:
+        monkeypatch.setenv(key, "inherited")
     monkeypatch.setattr(macos_disclaim, "spawn_disclaimed", _popen)
     daemon_spare = standby._spawn_standby(tmp_path, sys.executable, standby.SLOT_DAEMON)
     assert seen["env"][standby.STANDBY_IDLE_ENV] == "0"
-    assert OWNER_ENV not in seen["env"] and SUPERVISOR_PID_ENV not in seen["env"]
+    assert inherited.isdisjoint(seen["env"])
     daemon_spare.close()
     tui_spare = standby._spawn_standby(tmp_path, sys.executable, standby.SLOT_TUI)
     assert seen["env"][standby.STANDBY_IDLE_ENV] == str(int(standby.IDLE_REAP_S))

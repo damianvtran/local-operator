@@ -445,7 +445,7 @@ def disabled() -> bool:
     its inheritance rules would hand the console's descriptor to any child it
     starts. Windows therefore keeps the cold spawn.
     """
-    if os.name != "posix":
+    if os.name != "posix" or not hasattr(socket, "send_fds"):
         return True
     # THE SESSION HOST ROUTE SWITCHES WARMING OFF, and this is the one place that
     # does it because ``disabled()`` is consulted by every entry point
@@ -1162,7 +1162,15 @@ def _spawn_standby(
     console_end, child_end = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     child_fd = child_end.fileno()
     env = dict(os.environ)
-    for key in CONTRACT_KEYS + ("LOP_RUNTIME_ADOPT_SESSION",):
+    # A spare is not a session. Keep the relay password and inherited session
+    # attribution out of its exec image (ps -E survives the adoption env swap).
+    for key in CONTRACT_KEYS + (
+        "LOP_RUNTIME_ADOPT_SESSION",
+        "LOP_RUNTIME_GOAL_WAKE_DUE",
+        "LOP_MOBILE_PASSWORD",
+        "LOCAL_OPERATOR_SESSION_ID",
+        "LOCAL_OPERATOR_SCRATCHPAD",
+    ):
         env.pop(key, None)
     # A warm BECOMES a session runtime, and adoption cannot repair the `ps -E` view of
     # its launch environment (``_apply_environment``), so the desktop plane's bearer is
@@ -1270,6 +1278,9 @@ class AdoptedRuntime:
 _PHONE_SLOT = "phone"
 _PHONE_IDLE_S = 120.0
 _PHONE_RETRY_S = 10.0
+# One warm interpreter (~130–200 MiB per memory_guard) plus import headroom,
+# ABOVE the configured foreground floor. Recheck on Send: pressure can change.
+_PHONE_RESERVE_MB = 256
 _ON_DEMAND: ContextVar[OnDemandStandby | None] = ContextVar("on_demand_standby", default=None)
 
 
@@ -1321,6 +1332,17 @@ class OnDemandStandby:
             return
         warm = None
         try:
+            from local_operator import memory_guard
+
+            admission = memory_guard.admission_check("a phone standby")
+            headroom = (admission.available_mb or 0) + (admission.swap_free_mb or 0)
+            # Unlike a real start, speculation can skip an unknown sample.
+            if not admission.admitted or (
+                admission.floor_mb and headroom < admission.floor_mb + _PHONE_RESERVE_MB
+            ):
+                return
+            if self._done.is_set():
+                return
             warm = _spawn_standby(root, sys.executable, _PHONE_SLOT, idle_s=_PHONE_IDLE_S)
             # Only publish READY. A short socket timeout also makes shutdown
             # interruptible while imports run; no executor thread is held.
@@ -1335,6 +1357,8 @@ class OnDemandStandby:
             else:
                 return
             with self._lock:
+                if self._done.is_set():
+                    return
                 self._ready = warm
             expires = _now() + _PHONE_IDLE_S
             while not self._done.wait(min(1.0, max(0.0, expires - _now()))):
@@ -1351,6 +1375,20 @@ class OnDemandStandby:
                     _retire(warm)
                     warm.proc.wait()
             _release_slot(root, _PHONE_SLOT)
+
+    def _reclaim(self) -> bool:
+        """Withdraw a ready or still-importing child after a foreground refusal."""
+        with self._lock:
+            worker = self._worker
+            if worker is None or not worker.is_alive():
+                return False
+            self._ready = None
+            self._done.set()
+        # Only a refused start waits, and only for retirement, never for READY.
+        # A stuck fork must not hold the request indefinitely. The fresh admission
+        # sample, NOT an assumption about how much we freed, decides the retry.
+        worker.join(timeout=ADOPT_TIMEOUT_S)
+        return True
 
     @contextmanager
     def for_engage(self) -> Iterator[None]:
@@ -1393,6 +1431,12 @@ class OnDemandStandby:
             return None
         finally:
             self._lock.release()
+
+
+def reclaim_on_pressure() -> bool:
+    """Only the phone prompt's own spare, never a supervised or adopted runtime."""
+    demand = _ON_DEMAND.get()
+    return demand is not None and demand._reclaim()
 
 
 def adoption_possible() -> bool:
@@ -1451,10 +1495,9 @@ def _exchange_adoption(
     # prefix.
     body = json.dumps(request).encode("utf-8")
     payload = len(body).to_bytes(4, "big") + body
-    if cap_fd is not None:
-        socket.send_fds(warm.sock, [payload], [cap_fd])
-    else:
-        socket.send_fds(warm.sock, [payload], [])
+    if not hasattr(socket, "send_fds"):
+        return None  # no descriptor transport: fall back to the ordinary cold spawn
+    socket.send_fds(warm.sock, [payload], [cap_fd] if cap_fd is not None else [])
     return _recv(warm.sock)
 
 
