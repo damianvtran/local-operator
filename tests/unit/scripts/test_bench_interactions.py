@@ -1,7 +1,10 @@
 """Test the monitor at its input/output boundary without starting a server."""
 
 import json
+import os
+import signal
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -76,3 +79,99 @@ def test_monitor_exit_codes(monkeypatch, capsys, rows, code):
     result = json.loads(capsys.readouterr().out)
     assert set(result) == {"status", "regressions", "insufficient"}
     assert result["status"] == ("ok", "regression", "insufficient")[code]
+
+
+def test_probe_reaps_late_and_detached_children_even_on_failure(monkeypatch, tmp_path):
+    from local_operator.session.runtime import reclaim
+    from scripts import bench_desktop_open_attach_fixtures as fixtures
+    from scripts.bench_desktop_open_attach import Server
+
+    events = []
+    harness = {os.getpid(): "probe"}
+    stamp = ""
+
+    async def build(*args):
+        return "fixture"
+
+    def start(server):
+        nonlocal stamp
+        stamp = "LOCAL_OPERATOR_BENCH_OWNER=" + server.env()["LOCAL_OPERATOR_BENCH_OWNER"]
+        events.append("start")
+        raise SystemExit("boot failed")
+
+    def stop(server):
+        events.append("stop")
+        # A queued owner launches during shutdown, without a registry row.
+        snapshots.extend(
+            [
+                {101: stamp, 102: stamp, 103: stamp + "-other", 104: "OTHER_" + stamp},
+                {101: stamp, 105: stamp},
+                {101: stamp},
+                {},
+            ]
+        )
+        raise RuntimeError("stop failed")
+
+    snapshots = []
+    clock = iter([0, 0.1, 1.1, 1.1, 1.2])
+    monkeypatch.setattr(fixtures, "build", build)
+    monkeypatch.setattr(Server, "start", start)
+    monkeypatch.setattr(Server, "stop", stop)
+    monkeypatch.setattr(reclaim, "process_envs", lambda: harness | snapshots.pop(0))
+    # PID 102 changed hands between enumeration and signal.
+    monkeypatch.setattr(reclaim, "pid_environment", lambda pid: "other" if pid == 102 else stamp)
+    monkeypatch.setattr(
+        bench, "time", SimpleNamespace(monotonic=clock.__next__, sleep=lambda _: None)
+    )
+    monkeypatch.setattr(os, "kill", lambda pid, sig: events.append((pid, sig)))
+    with pytest.raises(RuntimeError, match="stop failed"):
+        bench.probe(tmp_path, 1)
+    assert not snapshots
+    assert events == [
+        "start",
+        "stop",
+        (101, signal.SIGTERM),
+        (105, signal.SIGTERM),
+        (101, signal.SIGKILL),
+    ]
+
+
+def test_probe_does_not_report_unreadable_census_as_clean(monkeypatch):
+    from local_operator.session.runtime import reclaim
+
+    monkeypatch.setattr(reclaim, "process_envs", lambda: {})
+    with pytest.raises(RuntimeError, match="census unavailable"):
+        bench._reap_detached("synthetic")
+
+
+def test_probe_rejects_survivor_without_waiting_forever(monkeypatch):
+    from local_operator.session.runtime import reclaim
+
+    stamp = "LOCAL_OPERATOR_BENCH_OWNER=fixture"
+    clock = iter([0, 2, 2, 7])
+    signals = []
+    monkeypatch.setattr(reclaim, "process_envs", lambda: {os.getpid(): "probe", 101: stamp})
+    monkeypatch.setattr(reclaim, "pid_environment", lambda pid: stamp)
+    monkeypatch.setattr(
+        bench, "time", SimpleNamespace(monotonic=clock.__next__, sleep=lambda _: None)
+    )
+    monkeypatch.setattr(os, "kill", lambda pid, sig: signals.append(sig))
+    with pytest.raises(RuntimeError, match="still present"):
+        bench._reap_detached("fixture")
+    assert signals == [signal.SIGTERM, signal.SIGKILL]
+
+
+@pytest.mark.parametrize("initial_owner", [True, False])
+def test_per_sample_cleanup_rechecks_registry_pid(monkeypatch, tmp_path, initial_owner):
+    from local_operator.mobile import attach_client
+    from scripts import bench_cold_send_http as cold
+
+    signals = []
+    ownership = iter([initial_owner, False])
+    monkeypatch.setattr(
+        attach_client, "find_runtime_record", lambda *_: (SimpleNamespace(pid=101), None)
+    )
+    monkeypatch.setattr(cold, "time", SimpleNamespace(sleep=lambda _: None))
+    monkeypatch.setattr(os, "kill", lambda pid, sig: signals.append(sig) if sig else None)
+    cold._kill_runtime(tmp_path, "fixture", owns=lambda pid: next(ownership))
+    assert signals == ([signal.SIGTERM] if initial_owner else [])

@@ -162,14 +162,55 @@ def _switch(client: Any, sid: str) -> tuple[float, int]:
     return round((time.monotonic() - start) * 1000, 1), 504
 
 
+def _owns(owner: str, pid: int) -> bool:
+    from local_operator.session.runtime.reclaim import pid_environment
+
+    # Re-read at signal time: neither a registry row nor an earlier census
+    # establishes that the pid still belongs to this invocation.
+    return (
+        pid > 1
+        and pid != os.getpid()
+        and f"LOCAL_OPERATOR_BENCH_OWNER={owner}" in pid_environment(pid).split()
+    )
+
+
+def _reap_detached(owner: str) -> None:
+    from local_operator.session.runtime.reclaim import process_envs
+
+    # Ingress must be down first. A queued admission may fork *during* stop,
+    # before publishing a row, and a standby may change its argv on adoption.
+    # Neither PPID nor the daemon's process group survives that transition.
+    stamp = f"LOCAL_OPERATOR_BENCH_OWNER={owner}"
+
+    def census() -> set[int]:
+        envs = process_envs()
+        if os.getpid() not in envs:
+            raise RuntimeError("probe process census unavailable")
+        return {pid for pid, env in envs.items() if stamp in env and stamp in env.split()}
+
+    remaining = census()
+    for sig, grace in ((signal.SIGTERM, 1.0), (signal.SIGKILL, 4.0)):
+        deadline = time.monotonic() + grace
+        signalled: set[int] = set()
+        while remaining:
+            for pid in remaining - signalled:
+                if _owns(owner, pid):
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(pid, sig)
+                    signalled.add(pid)
+            time.sleep(0.05)
+            remaining = census()
+            if time.monotonic() >= deadline:
+                break
+        if not remaining:
+            return
+    raise RuntimeError("probe descendants still present after teardown")
+
+
 def probe(home: Path, count: int) -> Samples:
     import httpx
 
-    from scripts.bench_cold_send_http import (
-        _kill_runtime,
-        _runtime_children,
-        _standby_children,
-    )
+    from scripts.bench_cold_send_http import _kill_runtime
     from scripts.bench_desktop_open_attach import Server
     from scripts.bench_desktop_open_attach_fixtures import build
 
@@ -179,6 +220,8 @@ def probe(home: Path, count: int) -> Samples:
     base = "/v1/desktop/sessions"
     try:
         server.start()
+        if not server.proc or not _owns(server.owner, server.proc.pid):
+            raise RuntimeError("cannot verify probe server ownership")
         with server.client() as client, ThreadPoolExecutor(max_workers=1) as worker:
             for i in range(count):
                 handoff = time.monotonic()
@@ -224,19 +267,16 @@ def probe(home: Path, count: int) -> Samples:
                         )
                 finally:
                     if sid:
-                        _kill_runtime(server.config_dir, sid)
+                        _kill_runtime(
+                            server.config_dir, sid, owns=lambda pid: _owns(server.owner, pid)
+                        )
                 if switch is not None:
                     samples["switch"].append(switch.result())
     finally:
-        # An admission may have timed out before the detached owner published
-        # its record. Reap only this disposable daemon's remaining children.
-        with contextlib.suppress(OSError):
-            if server.proc and server.proc.poll() is None:
-                pid = server.proc.pid
-                for child_pid in _runtime_children(pid) + _standby_children(pid):
-                    with contextlib.suppress(ProcessLookupError):
-                        os.kill(child_pid, signal.SIGTERM)
-        server.stop()
+        try:
+            server.stop()
+        finally:
+            _reap_detached(server.owner)
     # The standard mock has no effort ladder. Reuse the existing scripted busy
     # runtime instead of timing a validation refusal or enabling a real model.
     output = home / "rpc.json"
