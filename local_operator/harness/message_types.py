@@ -774,6 +774,10 @@ OWED_REPLY_REMINDER_MESSAGE_TYPE = "owed_reply_reminder"
 #: queue's own module imports the tool layer, which the renderer may not.
 ASK_RESPONSE_MESSAGE_TYPE = "ask_response"
 
+#: Location broker continuation / bookkeeping row (coord-free, handle-only text).
+#: Sensor-derived, never a person answer to a gate.
+LOCATION_RESPONSE_MESSAGE_TYPE = "location_response"
+
 #: The custom-message type of a queued ask's DEADLINE NOTICE. Always
 #: ``status == "timed_out"``, attribution ``"system"``: nobody denied anything,
 #: the window closed. ``hidden`` in the wake sense — a human surface shows the
@@ -927,6 +931,7 @@ MODEL_VISIBLE_INJECTED_TYPES = frozenset(
         TEAM_BRIDGE_TRANSFER_NOTICE_MESSAGE_TYPE,
         ASK_RELAY_MESSAGE_TYPE,
         ASK_RESPONSE_MESSAGE_TYPE,
+        LOCATION_RESPONSE_MESSAGE_TYPE,
         ASK_TIMEOUT_MESSAGE_TYPE,
         TODO_REMINDER_MESSAGE_TYPE,
         PROJECT_REMINDER_MESSAGE_TYPE,

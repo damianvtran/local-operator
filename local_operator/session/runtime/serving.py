@@ -5044,12 +5044,18 @@ class ServingSessionHandle(SessionHandle):
         )
         unsubscribe_fork = bind_owner_fork_point(self._fold, self._session, on_projection)
         unsubscribe_identity = bind_owner_identity(self._fold, self._session, on_projection)
+        from local_operator.mobile.projection import bind_location_prompt
+
+        unsubscribe_location_prompt = bind_location_prompt(
+            self._fold, self._session, on_projection
+        )
         unsubscribe_events = self._session.subscribe(handler)
 
         def unsubscribe() -> None:
             unsubscribe_peer_source()
             unsubscribe_fork()
             unsubscribe_identity()
+            unsubscribe_location_prompt()
             unsubscribe_events()
 
         try:
@@ -9125,6 +9131,39 @@ class ServingSessionHandle(SessionHandle):
             raise ValueError("approval needs a boolean answer")
         await self._resolve_pending(request_id, approved, kind="approval")
         return "approved" if approved else "denied"
+
+    @_on_session_loop
+    async def submit_location_fix(
+        self,
+        frame: dict[str, Any],
+        *,
+        auth_device_id: str | None = None,
+        cert_device_id: str | None = None,
+        local_authority: bool = False,
+    ) -> dict[str, Any]:
+        submit = getattr(self._session, "submit_location_fix", None)
+        if not callable(submit):
+            return {
+                "ok": False,
+                "status": "location_unavailable",
+                "error": "location_unavailable",
+                "http_status": 503,
+            }
+        return await submit(
+            frame,
+            auth_device_id=auth_device_id,
+            cert_device_id=cert_device_id,
+            local_authority=local_authority,
+        )
+
+    @_on_session_loop
+    async def cancel_location_request(
+        self, request_id: str, *, reason: str = "cancelled", by_device_id: str | None = None
+    ) -> dict[str, Any]:
+        cancel = getattr(self._session, "cancel_location_request", None)
+        if not callable(cancel):
+            return {"ok": True, "status": "cancelled"}
+        return await cancel(request_id, reason=reason, by_device_id=by_device_id)
 
     def note_answer_surface(self, ask_id: str | None, surface: str) -> Callable[[], None] | None:
         """ADR 0009 R10: record which surface answered, before the answer lands.

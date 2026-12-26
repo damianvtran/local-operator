@@ -143,6 +143,7 @@ from local_operator.harness.loop import (
 from local_operator.harness.message_types import (
     ASK_RELAY_MESSAGE_TYPE,
     ASK_RESPONSE_MESSAGE_TYPE,
+    LOCATION_RESPONSE_MESSAGE_TYPE,
     ASK_TIMEOUT_MESSAGE_TYPE,
     ASK_WITHDRAWN_MESSAGE_TYPE,
     DIVERGENCE_NOTICE_MESSAGE_TYPE,
@@ -2773,6 +2774,7 @@ TURN_OPENERS = frozenset(
         "continuation",
         "quiet_refusal_correction",
         "job_result",
+        "location_grant",
         "other",
     }
 )
@@ -8267,6 +8269,9 @@ class Session:
         # settle events. Owned by the session because the ToolContext is
         # rebuilt every turn and this has to outlive one.
         self._peer_arrival = _PeerArrival()
+        self._places_broker: Any = None
+        self._location_turn_seq: int = 0
+        self._delivered_location_outcomes: set[tuple[str, str, str]] = set()
         # Host-registered teardown (see add_dispose_hook): resources the
         # composition root owns but the session's lifetime governs.
         self._dispose_hooks: list[Callable[[], Awaitable[None] | None]] = []
@@ -18464,6 +18469,13 @@ class Session:
         stamped = _input_surface_of(message)
         if stamped is not None and getattr(message, "role", None) == "user":
             self._run_input_surface = stamped
+            self._location_turn_seq = getattr(self, "_location_turn_seq", 0) + 1
+            broker = getattr(self, "_places_broker", None)
+            if broker is not None:
+                try:
+                    broker.supersede(reason="new_user_turn")
+                except Exception:  # noqa: BLE001
+                    pass
             self._run_inline_ui_viewer_capable = (
                 stamped in {"desktop", "mobile", "tui"}
                 and getattr(message, "_inline_ui_viewer_capable", False) is True
@@ -19195,6 +19207,183 @@ class Session:
             await self._hold_deliveries_at_admission(list(messages))
             return
         self._spawn_background(self._prompt_messages(list(messages), opener="ask"))
+
+
+    # -- Location broker (Radient ``places`` tool, RAM-only coordinates) ---------
+
+    def _location_origin_for_turn(self) -> dict[str, Any]:
+        surface = str(getattr(self, "_run_input_surface", "") or "").lower()
+        if surface == "mobile":
+            return {"kind": "mobile", "label": "your phone"}
+        if surface in ("web", "browser"):
+            return {"kind": "web", "label": "this browser"}
+        return {"kind": "desktop", "label": "this Mac"}
+
+    def _publish_location_prompt(self, prompt: dict[str, Any] | None) -> None:
+        """Publish ``location_prompt`` to session state (post-Layer-1 remote only)."""
+        store = getattr(self, "_frontend_state_store", None)
+        if store is not None and hasattr(store, "mutate"):
+            try:
+                store.mutate(location_prompt=dict(prompt) if prompt is not None else None)
+            except Exception:  # noqa: BLE001 — prompt projection must never kill broker
+                logger.debug("location_prompt projection failed", exc_info=True)
+
+    async def _dispose_location_broker(self) -> None:
+        broker = getattr(self, "_places_broker", None)
+        self._places_broker = None
+        if broker is not None:
+            try:
+                await broker.aclose()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _ensure_location_broker(self) -> Any:
+        broker = getattr(self, "_places_broker", None)
+        if broker is not None:
+            return broker
+        from local_operator.places.broker import LocationBroker
+        from local_operator.paths import config_dir as _default_config_dir
+
+        broker = LocationBroker(
+            self.session_id,
+            Path(_default_config_dir()),
+            # Raw host person gate (same seam as ToolContext.person_approval):
+            # never the auto-approving tool wrapper, so only a person's Allow
+            # can cause ``record_grant`` to persist a device receipt.
+            approval_gate=self._request_approval,
+            origin_provider=self._location_origin_for_turn,
+            turn_seq_provider=lambda: int(getattr(self, "_location_turn_seq", 0)),
+            deliver_callback=self.deliver_location_messages,
+            hold_callback=self._hold_deliveries_at_admission,
+            publish_prompt=self._publish_location_prompt,
+        )
+        self._places_broker = broker
+        self.add_dispose_hook(self._dispose_location_broker)
+        return broker
+
+    async def deliver_location_messages(self, messages: list[Any]) -> None:
+        """Deliver coord-free ``location_response`` rows; wake only ``ready`` once.
+
+        Sensor events NEVER call ``_admit_owner_turn_input`` or release a user's
+        Stop. Bookkeeping (expiry/supersede/cancel/revoke/decline) rows are held
+        durably with no model wake via ``_hold_deliveries_at_admission``.
+        """
+        if self._disposed or not messages:
+            return
+        batch = [
+            m for m in messages
+            if getattr(m, "custom_type", None) == LOCATION_RESPONSE_MESSAGE_TYPE
+            and isinstance(getattr(m, "details", None), dict)
+        ]
+        if not batch:
+            return
+        seen = self._delivered_location_outcomes
+        if len(seen) > 4096:
+            seen.clear()
+        fresh: list[Any] = []
+        for m in batch:
+            d = m.details or {}
+            key = (
+                str(m.custom_type),
+                str(d.get("request_id") or ""),
+                str(d.get("outcome_id") or d.get("handle") or ""),
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            fresh.append(m)
+        if not fresh:
+            return
+        ready = [m for m in fresh if str((m.details or {}).get("status") or "") == "ready"]
+        bookkeeping = [m for m in fresh if str((m.details or {}).get("status") or "") != "ready"]
+        if bookkeeping:
+            await self._hold_deliveries_at_admission(list(bookkeeping))
+        if not ready or self._disposed:
+            return
+        # Never clear a human Stop or impersonate owner prompt input.
+        if self._is_streaming:
+            for m in ready:
+                self._courtesy_wake_count += 1
+                self._steering_queue.put_nowait(m)
+            self._peer_arrival.mark(ready[-1].custom_type)
+            return
+        self._spawn_background(self._prompt_messages(list(ready), opener="location_grant"))
+
+    async def submit_location_fix(
+        self,
+        frame: dict[str, Any],
+        *,
+        auth_device_id: str | None = None,
+        cert_device_id: str | None = None,
+        local_authority: bool = False,
+    ) -> dict[str, Any]:
+        """Consume one validated fix into the session broker (session loop)."""
+        from local_operator.places.broker import LocationSubmitError
+
+        broker = self._ensure_location_broker()
+        cur_loop = asyncio.get_running_loop()
+        broker_loop = getattr(broker, "_loop", None)
+        if broker_loop is not None and broker_loop.is_running() and broker_loop is not cur_loop:
+            async def _hop() -> dict[str, Any]:
+                return await self.submit_location_fix(
+                    frame,
+                    auth_device_id=auth_device_id,
+                    cert_device_id=cert_device_id,
+                    local_authority=local_authority,
+                )
+
+            return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(_hop(), broker_loop))
+        relay_dev = frame.get("relay_auth_device_id")
+        try:
+            out = broker.submit_fix(
+                request_id=str(frame.get("request_id") or ""),
+                nonce=str(frame.get("nonce") or ""),
+                lat=frame.get("lat"),
+                lng=frame.get("lng"),
+                accuracy_m=frame.get("accuracy_m"),
+                recorded_at_ms=frame.get("recorded_at_ms"),
+                source=str(frame.get("source") or "ios_corelocation"),
+                auth_device_id=auth_device_id,
+                transport_device_id=relay_dev if isinstance(relay_dev, str) else None,
+                cert_device_id=cert_device_id,
+                local_authority=bool(local_authority),
+                os_reduced_accuracy=bool(frame.get("os_reduced_accuracy") or False),
+            )
+        except LocationSubmitError as exc:
+            already = exc.http_status == 409 and str(exc) == "already_settled"
+            code = "already_settled" if already else exc.code
+            return {
+                "ok": False,
+                "consumed": False,
+                "status": code,
+                "error": code,
+                "code": code,
+                "http_status": exc.http_status,
+                "request_id": str(frame.get("request_id") or ""),
+                **({"already_settled": True} if already else {}),
+            }
+        return out
+
+    async def cancel_location_request(
+        self,
+        request_id: str,
+        *,
+        reason: str = "cancelled",
+        by_device_id: str | None = None,
+    ) -> dict[str, Any]:
+        broker = self._ensure_location_broker()
+        cur_loop = asyncio.get_running_loop()
+        broker_loop = getattr(broker, "_loop", None)
+        if broker_loop is not None and broker_loop.is_running() and broker_loop is not cur_loop:
+            async def _hop_cancel() -> dict[str, Any]:
+                return await self.cancel_location_request(
+                    request_id, reason=reason, by_device_id=by_device_id
+                )
+
+            return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(_hop_cancel(), broker_loop))
+        return broker.cancel_request(
+            str(request_id or ""), reason=str(reason or "cancelled"), by_device_id=by_device_id
+        )
 
     async def _hydrate_deferred_images(
         self, messages: list[AgentMessage], *, strict: bool = False
@@ -22711,6 +22900,12 @@ class Session:
         what the ``abort`` control op now does.
         """
         self._abort_requested = True
+        broker = getattr(self, "_places_broker", None)
+        if broker is not None:
+            try:
+                broker.supersede(reason="user_abort")
+            except Exception:  # noqa: BLE001
+                pass
         # A person pressing stop has withdrawn the question: forcing a reply
         # to it on the next turn would answer something they cancelled.
         self._owed_reply.clear()
@@ -29349,6 +29544,7 @@ class Session:
         # runs) and actual errors.
         routine_input_types = {
             ASK_RESPONSE_MESSAGE_TYPE,
+            LOCATION_RESPONSE_MESSAGE_TYPE,
             JOB_RESULT_MESSAGE_TYPE,
             SESSION_INCIDENT_MESSAGE_TYPE,
             SESSION_MODEL_SWITCH_MESSAGE_TYPE,

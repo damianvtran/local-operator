@@ -60,6 +60,17 @@ from local_operator.web_search.read_tool import build_web_read_tool
 from local_operator.web_search.tool import build_web_search_tool
 
 
+def _build_places_tool(context: ToolContext) -> AgentTool | None:
+    """createIf: ``places`` exists only where Radient is signed in.
+
+    Lazy import so signed-out sessions never import the Maps broker/httpx stack
+    and never pay startup time for a tool they cannot use.
+    """
+    from local_operator.places.tool import build_places_tool
+
+    return build_places_tool(context)
+
+
 def _build_plugins_tool(context: ToolContext) -> AgentTool | None:
     if context.plugin_setup_authority is None:
         return None
@@ -277,6 +288,9 @@ TOOL_BUILDERS: dict[str, Callable[[ToolContext], AgentTool | None]] = {
     # Deferred and appended at END so existing provider schema prefixes remain
     # untouched and sessions never pay upfront schema tokens for it.
     "overview": lambda context: build_overview_tool(context),
+    # createIf-gated on Radient sign-in (``places``): deferred via DEFERRED_TOOLS.
+    # Appended at the END of both tables so the provider schema prefix never shifts.
+    "places": lambda context: _build_places_tool(context),
 }
 
 #: Tool set used when the session does not restrict the names. Kept explicit
@@ -351,6 +365,8 @@ DEFAULT_TOOL_NAMES: list[str] = [
     "upload_music_reference",
     "computer",
     "overview",
+    # createIf-gated on Radient login (``places``): deferred via DEFERRED_TOOLS.
+    "places",
 ]
 
 

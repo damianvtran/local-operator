@@ -326,6 +326,8 @@ GOOGLE_WORKSPACE_CONSENT_GATE = "google workspace data access"
 #: Removing a credential is irreversible even when it is only held in this
 #: session. A standing tool grant is not consent to lose this specific copy.
 CREDENTIAL_DELETE_GATE = "credential delete"
+#: Layer-1 location consent card (per-device receipt + notice_sha256 binding).
+LOCATION_CONSENT_GATE = "location data access"
 
 #: Ask reviews the exact bytes and measured fee once, in the tool, not at
 #: dispatch. Unlike a person-only gate this follows the live conversation mode.
@@ -365,6 +367,12 @@ GATE_SPECS: Mapping[str, ApprovalGateSpec] = MappingProxyType(
         ),
         CREDENTIAL_DELETE_GATE: ApprovalGateSpec(
             name=CREDENTIAL_DELETE_GATE,
+            person_only=True,
+            plain_text_detail=True,
+            detail_review=True,
+        ),
+        LOCATION_CONSENT_GATE: ApprovalGateSpec(
+            name=LOCATION_CONSENT_GATE,
             person_only=True,
             plain_text_detail=True,
             detail_review=True,
@@ -706,7 +714,7 @@ def transition_authority(command: str, args: str, *, approved: bool | None = Non
 #: from ``server.py``'s own dispatch source and asserts the two are equal, so a
 #: coder who adds an op that reaches a sink fails the suite rather than shipping
 #: an unguarded way to loosen a running gate.
-AUTHORITY_OPS = frozenset({"slash", "slash_result", "approval_answer", "bridge_decide"})
+AUTHORITY_OPS = frozenset({"slash", "slash_result", "approval_answer", "bridge_decide", "location_provide"})
 
 #: The control ops that ANSWER a queued ask (or its legacy mirrored card).
 #:
@@ -752,6 +760,11 @@ def frame_authority(frame: dict[str, Any]) -> Authority | None:
         # the operator's will to a third party that can suppress a legitimate
         # request — so a deny carries exactly the authority an approve does.
         return transition_authority("", "", approved=True)
+    if op == "location_provide":
+        # Supplying device GPS coordinates is authority-increasing (reveals a
+        # person's location and triggers map lookups). ``location_cancel``
+        # carries no location and stays ordinary (absent from AUTHORITY_OPS).
+        return transition_authority("", "", approved=True)
     return transition_authority(str(frame.get("command", "")), str(frame.get("args", "")))
 
 
@@ -789,6 +802,8 @@ def signature_target(frame: dict[str, Any]) -> tuple[str, str] | None:
             return "decide", ""
         return "decide", f"{ask_id}#{question_id}#{word}"
     request_id = frame.get("request_id")
+    if frame.get("op") == "location_provide":
+        return "location", request_id if isinstance(request_id, str) else ""
     action = "approve" if frame.get("op") == "approval_answer" else "loosen"
     return action, request_id if isinstance(request_id, str) else ""
 
@@ -1973,6 +1988,7 @@ __all__ = [
     "OPERATOR_AUTHORITY_REQUIRED_NOTICE",
     "OPERATOR_FD_FLAG",
     "CREDENTIAL_DELETE_GATE",
+    "LOCATION_CONSENT_GATE",
     "GOOGLE_WORKSPACE_CONSENT_GATE",
     "MUSIC_UPLOAD_GATE",
     "PLUGIN_SEND_CONFIRM_GATE",

@@ -1158,6 +1158,7 @@ def _make_request_approval(
             COMMUNITY_POST_GATE,
             CREDENTIAL_DELETE_GATE,
             GOOGLE_WORKSPACE_CONSENT_GATE,
+            LOCATION_CONSENT_GATE,
             MUSIC_UPLOAD_GATE,
             VAULT_SHARE_GATE,
         )
@@ -1170,7 +1171,7 @@ def _make_request_approval(
                 from local_operator.i18n.messages import render_resolved
 
                 print(render_resolved(wire_music_upload.not_sent()), file=sys.stderr)
-            elif tool_name != CREDENTIAL_DELETE_GATE:
+            elif tool_name not in (CREDENTIAL_DELETE_GATE, LOCATION_CONSENT_GATE):
                 # The credential tool reports this refusal itself; --yolo is
                 # never a remedy for a one-time deletion decision.
                 print(
@@ -1214,6 +1215,7 @@ def _make_request_approval(
             COMMUNITY_POST_GATE,
             CREDENTIAL_DELETE_GATE,
             GOOGLE_WORKSPACE_CONSENT_GATE,
+            LOCATION_CONSENT_GATE,
             MUSIC_UPLOAD_GATE,
             VAULT_SHARE_GATE,
         ):
@@ -1245,6 +1247,8 @@ def _make_request_approval(
                 question = "[y/N] "
             elif tool_name == GOOGLE_WORKSPACE_CONSENT_GATE:
                 question = "Continue to Google Workspace sign-in as shown above? [y/N] "
+            elif tool_name == LOCATION_CONSENT_GATE:
+                question = "Share this device's location as described above? [y/N] "
             else:
                 from local_operator.secrets.approval_copy import delete_confirmation
 
@@ -4604,6 +4608,51 @@ def _query_has_review_remediation_intent(
     return False
 
 
+def _guide_recommendation_eligible(
+    name: str,
+    kind: str = "guide",
+    *,
+    tool_names: frozenset[str] | set[str] | None = None,
+) -> bool:
+    """Whether ``guide://<name>`` may be auto-recommended given live ``tool_names``.
+
+    ``guide://places`` is gated on the ``places`` tool being in the session's
+    live inventory: when signed out, ``places`` is createIf-gated out of tools,
+    so it can never be recommended or route classifier slots away. Fails closed
+    when ``tool_names`` is unknown (``None``) for ``places``.
+    """
+    if kind == "guide" and name == "places":
+        return tool_names is not None and "places" in tool_names
+    return True
+
+
+def _filter_recommendations_for_tools(
+    candidates: Any,
+    *,
+    tool_names: frozenset[str] | set[str] | None,
+    inline_ui_eligible: bool = False,
+    query: str = "",
+    hooks: Any = None,
+) -> tuple[Any, ...]:
+    """Filter guide/skill recommendation candidates by live ``tool_names``.
+
+    ``_is_recommendation_eligible`` delegates ``guide://places`` to
+    ``_guide_recommendation_eligible``, so ``places`` is recommended only when
+    the session's built tool set contains ``places`` (never when signed out).
+    """
+    return tuple(
+        item
+        for item in (candidates or ())
+        if _is_recommendation_eligible(
+            item,
+            query=query,
+            tool_names=frozenset(tool_names) if tool_names is not None else None,
+            inline_ui_eligible=inline_ui_eligible,
+            hooks=hooks,
+        )
+    )
+
+
 def _is_recommendation_eligible(
     resource: Any,
     *,
@@ -4635,6 +4684,8 @@ def _is_recommendation_eligible(
             # Semantic routing and the shared knowledge snapshot cannot witness
             # local operator input. Session may attach a live request-only hint.
             return False
+        if name == "places":
+            return _guide_recommendation_eligible(name, kind="guide", tool_names=tool_names)
         if name == "inline-ui":
             return inline_ui_eligible
         if name == "browser":
@@ -4659,21 +4710,16 @@ def _filter_eligible_candidates(
     if not candidates:
         return candidates
     inline_ui_ok = _resolve_inline_ui_eligible(hooks)
-    tool_names = hooks.tool_names
-    filtered = [
-        row
-        for row in candidates
-        if _is_recommendation_eligible(
-            row,
-            query=query,
-            tool_names=tool_names,
-            inline_ui_eligible=inline_ui_ok,
-            hooks=hooks,
-        )
-    ]
+    filtered = _filter_recommendations_for_tools(
+        candidates,
+        tool_names=hooks.tool_names,
+        inline_ui_eligible=inline_ui_ok,
+        query=query,
+        hooks=hooks,
+    )
     if len(filtered) == len(candidates):
         return candidates
-    return tuple(filtered)
+    return filtered
 
 
 def _select_accepts_eligible(select_fn: Any) -> bool:

@@ -1,0 +1,102 @@
+{
+  "places.settings.description": {
+    "note": "Keep Location access and privacy meaning exact; never imply GPS is read before consent.",
+    "role": "settings section description",
+    "tone": "plain, precise, non-alarmist"
+  },
+  "places.settings.location_access_choice_allow_description": {
+    "note": "Keep Location access and privacy meaning exact; never imply GPS is read before consent.",
+    "role": "settings choice label or description",
+    "tone": "plain, precise, non-alarmist"
+  },
+  "places.settings.location_access_choice_allow_label": {
+    "note": "Keep Location access and privacy meaning exact; never imply GPS is read before consent.",
+    "role": "settings row label",
+    "tone": "plain, precise, non-alarmist"
+  },
+  "places.settings.location_access_choice_ask_description": {
+    "note": "Keep Location access and privacy meaning exact; never imply GPS is read before consent.",
+    "role": "settings choice label or description",
+    "tone": "plain, precise, non-alarmist"
+  },
+  "places.settings.location_access_choice_ask_label": {
+    "note": "Keep Location access and privacy meaning exact; never imply GPS is read before consent.",
+    "role": "settings row label",
+    "tone": "plain, precise, non-alarmist"
+  },
+  "places.settings.location_access_choice_deny_description": {
+    "note": "Keep Location access and privacy meaning exact; never imply GPS is read before consent.",
+    "role": "settings choice label or description",
+    "tone": "plain, precise, non-alarmist"
+  },
+  "places.settings.location_access_choice_deny_label": {
+    "note": "Keep Location access and privacy meaning exact; never imply GPS is read before consent.",
+    "role": "settings row label",
+    "tone": "plain, precise, non-alarmist"
+  },
+  "places.settings.location_access_help": {
+    "note": "Keep Location access and privacy meaning exact; never imply GPS is read before consent.",
+    "role": "settings help text",
+    "tone": "plain, precise, non-alarmist"
+  },
+  "places.settings.location_access_label": {
+    "note": "Keep Location access and privacy meaning exact; never imply GPS is read before consent.",
+    "role": "settings row label",
+    "tone": "plain, precise, non-alarmist"
+  },
+  "places.settings.location_ip_fallback_help": {
+    "note": "Keep Location access and privacy meaning exact; never imply GPS is read before consent.",
+    "role": "settings help text",
+    "tone": "plain, precise, non-alarmist"
+  },
+  "places.settings.location_ip_fallback_label": {
+    "note": "Keep Location access and privacy meaning exact; never imply GPS is read before consent.",
+    "role": "settings row label",
+    "tone": "plain, precise, non-alarmist"
+  },
+  "places.settings.location_precision_choice_balanced_description": {
+    "note": "Keep Location access and privacy meaning exact; never imply GPS is read before consent.",
+    "role": "settings choice label or description",
+    "tone": "plain, precise, non-alarmist"
+  },
+  "places.settings.location_precision_choice_balanced_label": {
+    "note": "Keep Location access and privacy meaning exact; never imply GPS is read before consent.",
+    "role": "settings row label",
+    "tone": "plain, precise, non-alarmist"
+  },
+  "places.settings.location_precision_choice_coarse_description": {
+    "note": "Keep Location access and privacy meaning exact; never imply GPS is read before consent.",
+    "role": "settings choice label or description",
+    "tone": "plain, precise, non-alarmist"
+  },
+  "places.settings.location_precision_choice_coarse_label": {
+    "note": "Keep Location access and privacy meaning exact; never imply GPS is read before consent.",
+    "role": "settings row label",
+    "tone": "plain, precise, non-alarmist"
+  },
+  "places.settings.location_precision_choice_precise_description": {
+    "note": "Keep Location access and privacy meaning exact; never imply GPS is read before consent.",
+    "role": "settings choice label or description",
+    "tone": "plain, precise, non-alarmist"
+  },
+  "places.settings.location_precision_choice_precise_label": {
+    "note": "Keep Location access and privacy meaning exact; never imply GPS is read before consent.",
+    "role": "settings row label",
+    "tone": "plain, precise, non-alarmist"
+  },
+  "places.settings.location_precision_help": {
+    "note": "Keep Location access and privacy meaning exact; never imply GPS is read before consent.",
+    "role": "settings help text",
+    "tone": "plain, precise, non-alarmist"
+  },
+  "places.settings.location_precision_label": {
+    "note": "Keep Location access and privacy meaning exact; never imply GPS is read before consent.",
+    "role": "settings row label",
+    "tone": "plain, precise, non-alarmist"
+  },
+  "places.settings.title": {
+    "note": "Keep Location access and privacy meaning exact; never imply GPS is read before consent.",
+    "role": "settings section title",
+    "tone": "plain, precise, non-alarmist"
+  }
+}

@@ -124,6 +124,16 @@ class ToolDocNotes:
 #: absent from the wire), so a later "cleanup" that deletes a note fails there
 #: with the phrase named, instead of silently re-opening the gap.
 TOOL_NOTES: dict[str, ToolDocNotes] = {
+    "places": ToolDocNotes(
+        notes=(
+            "## Places usage & privacy notes\n\n"
+            "- Explicit beats device location: pass `near`/`origin` as an address, landmark or `place:<place_id>` whenever the user named a place. Pass `me` only for current-position intent (`near me`, `from here`, `closest right now`).\n"
+            "- `nearby`/`search` accept only `detail='basic'` or `'rich'`. `open_now` is for `search` only. On `details`, `detail='address'` returns address-only rows with no `name`; omitting `detail` uses `pro` (includes `name`).\n"
+            "- Compacted rows in history carry `card_stub: true` and `place_ids` only: call `action='details'` with those `place_ids` to refresh live details instead of guessing names or hours from stale memory.\n"
+            "- When a result has `status='location_pending'`, tell the user once you are waiting for location approval on their device and END your turn — never poll. LOP injects a `location_response` continuation with an opaque `handle` (`near='handle:...'`) once ready.\n"
+            "- Location settings (`privacy.location_*`) are operator-only (`Settings > Privacy > Location access` / `lop config edit`); never try to write them or edit receipt files via shell. Results are visual only (`tts_safe=false`): never read Google place details aloud."
+        )
+    ),
     # -- agent --------------------------------------------------------------
     # Wire cut: the op field's per-op exegesis (~360 chars, every request);
     # kind/action_class tails. The tool description and the enum literals stay.

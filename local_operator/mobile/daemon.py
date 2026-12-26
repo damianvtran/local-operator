@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import contextvars
 import contextlib
 import copy
 import functools
@@ -167,6 +168,7 @@ from local_operator.tui.sidebar_pins import PINS_FILE, read_pins, set_pin
 # stdlib-only module (no httpx/starlette), unlike `tunnels.gateway` below.
 from local_operator.tunnels.request_log import note_reason
 
+_COMMAND_HTTP_HEADERS = contextvars.ContextVar("lop_cmd_http_headers", default=None)
 logger = logging.getLogger(__name__)
 #: The gateway's own spelling (``tunnels.gateway.STREAM_CLEANUP_FAILED``): one
 #: name for the one failure class, with the logger name carrying the surface.
@@ -3773,6 +3775,12 @@ def _operator_request_proof(entry: SessionEntry, op: str, fields: dict[str, Any]
     what an older runtime served — and every connection whose runtime never
     proved it holds the same capability.
     """
+    if op == "location_provide":
+        # P6 §15.3/§C.3: the daemon is a COURIER for location proofs, never a
+        # signer. Attaching the daemon's local spawn capability here would admit
+        # an unsigned HTTP caller's GPS under the daemon's machine authority;
+        # `location_provide` is admitted only by a verified device signature.
+        return None
     if not entry.authority_bearing or entry.operator_cap is None:
         return None
     if frame_authority({"op": op, **fields}) != "authority-increasing":
@@ -9520,6 +9528,18 @@ def build_app(daemon: MobileDaemon):
                 # relay ignores the parameter and keeps the send-time slot, so a
                 # client must feature-detect rather than assume the order.
                 "steer_journal_order": {"available": True},
+                # Phone advertises `X-Lop-App-Capabilities: location_sensor_v1` on SSE/consent calls.
+                "location_sensor": {
+                    "available": True,
+                    "version": 1,
+                    # Direct HTTP POST /api/location-provide needs no challenge
+                    # (1 round trip, transport device id + nonce verified).
+                    # Only /api/sessions/{id}/command op=location_provide needs
+                    # an operator signature with action="location" (mint upfront).
+                    "challenge_action": "location",
+                    "location_challenge_required": True,
+                    "http_fix_endpoint": "/api/location-provide",
+                },
                 # Per-device push preferences (Settings → Notifications): the
                 # register body accepts ``preferences`` and the push worker
                 # gates emits on them (``push_devices.PREFERENCE_KEYS``). A
@@ -9767,6 +9787,18 @@ def build_app(daemon: MobileDaemon):
         if denied is not None:
             return denied
         session_id = str(request.path_params["session_id"])
+        from local_operator.paths import config_dir as _sse_config_dir
+        from local_operator.places.http_api import (
+            app_caps_from_headers,
+            canonical_device_id_from_headers,
+            mark_sensor_disconnected,
+            record_caller_sensor,
+        )
+
+        _sse_cfg = _sse_config_dir()
+        _sse_dev = canonical_device_id_from_headers(request.headers, fallback="")
+        _sse_caps = app_caps_from_headers(request.headers)
+        await record_caller_sensor(_sse_cfg, request.headers, fallback_device_id=_sse_dev)
         # STEER JOURNAL ORDER (``capabilities.steer_journal_order``): a client
         # that declares it gets each delivered phone steer at its journal slot,
         # so the live frame agrees with ``/history``. Absent, the frame is the
@@ -9881,6 +9913,16 @@ def build_app(daemon: MobileDaemon):
             already gone and returns, so ``leave_phone_view``'s grace timer is
             armed exactly once.
             """
+            if _sse_dev:
+                try:
+                    loop = asyncio.get_running_loop()
+                    loop.create_task(
+                        asyncio.to_thread(
+                            mark_sensor_disconnected, _sse_cfg, _sse_dev, caps=_sse_caps
+                        )
+                    )
+                except RuntimeError:
+                    pass
             current = daemon.table.session_subscribers.get(session_id)
             if current is None or queue not in current:
                 return
@@ -10047,6 +10089,202 @@ def build_app(daemon: MobileDaemon):
                 "X-Accel-Buffering": "no",
             },
         )
+
+    # -- location consent, sensor status, location fix and Maps proxy (P4/P6) ----
+
+    def _loc_caller(request: Request) -> str:
+        # Pure header lookup (NO sensor write on GET / consent POST): returns
+        # the exact canonical this_device_id string `record_caller_sensor`
+        # records and `revoke_device` keys on, so summary, revoke and fix
+        # target matching all agree on one id.
+        from local_operator.places.http_api import canonical_device_id_from_headers
+
+        return canonical_device_id_from_headers(request.headers, fallback="relay-client")
+
+    async def _loc_json_body(request: Request) -> tuple[Any, Response | None]:
+        raw_len = request.headers.get("content-length")
+        if raw_len is not None:
+            try:
+                if int(raw_len) > 32768:
+                    return None, JSONResponse({"error": "body_too_large"}, status_code=413)
+            except ValueError:
+                return None, JSONResponse({"error": "invalid_fields"}, status_code=422)
+        try:
+            raw = await request.body()
+        except Exception:  # noqa: BLE001
+            return None, JSONResponse({"error": "invalid_fields"}, status_code=400)
+        if len(raw) > 32768:
+            return None, JSONResponse({"error": "body_too_large"}, status_code=413)
+        if not raw.strip():
+            return {}, None
+        import json as _json
+
+        try:
+            data = _json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return None, JSONResponse({"error": "invalid_fields"}, status_code=422)
+        return data, None
+
+    async def api_location_consent_get(request: Request) -> Response:
+        denied = gate(request)
+        if denied is not None:
+            return denied
+        from local_operator.paths import config_dir as _p_cd
+        from local_operator.places.http_api import full_redacted_summary
+
+        cd = _p_cd()
+        dev = _loc_caller(request)
+        return JSONResponse(full_redacted_summary(cd, this_device_id=dev, active_prompt=None))
+
+    async def api_location_consent_post(request: Request) -> Response:
+        denied = gate(request)
+        if denied is not None:
+            return denied
+        from local_operator.paths import config_dir as _p_cd
+        from local_operator.places.http_api import daemon_post_consent
+
+        body, err = await _loc_json_body(request)
+        if err is not None:
+            return err
+        dev = _loc_caller(request)
+        return daemon_post_consent(_p_cd(), body, caller_device_id=dev)
+
+    async def api_location_consent_revoke(request: Request) -> Response:
+        denied = gate(request)
+        if denied is not None:
+            return denied
+        from local_operator.paths import config_dir as _p_cd
+        from local_operator.places.http_api import daemon_post_revoke
+
+        body, err = await _loc_json_body(request)
+        if err is not None:
+            return err
+        dev = _loc_caller(request)
+        return daemon_post_revoke(_p_cd(), body, caller_device_id=dev)
+
+    async def api_location_sensor_status(request: Request) -> Response:
+        denied = gate(request)
+        if denied is not None:
+            return denied
+        from local_operator.paths import config_dir as _p_cd
+        from local_operator.places.http_api import sensor_status_payload
+
+        return JSONResponse(sensor_status_payload(_p_cd()))
+
+    async def api_maps_details(request: Request) -> Response:
+        denied = gate(request)
+        if denied is not None:
+            return denied
+        from local_operator.paths import config_dir as _p_cd
+        from local_operator.places.http_api import proxy_maps_details
+
+        body, err = await _loc_json_body(request)
+        if err is not None:
+            return err
+        return await proxy_maps_details(_p_cd(), body)
+
+    async def api_maps_staticmap(request: Request) -> Response:
+        denied = gate(request)
+        if denied is not None:
+            return denied
+        from local_operator.paths import config_dir as _p_cd
+        from local_operator.places.http_api import proxy_maps_staticmap
+
+        body, err = await _loc_json_body(request)
+        if err is not None:
+            return err
+        return await proxy_maps_staticmap(_p_cd(), body)
+
+    async def api_location_provide_http(request: Request) -> Response:
+        denied = gate(request)
+        if denied is not None:
+            return denied
+        from local_operator.places.http_api import (
+            fix_result_response,
+            validate_fix_submission_body,
+        )
+
+        body, err = await _loc_json_body(request)
+        if err is not None:
+            return err
+        clean, verr = validate_fix_submission_body(body, path_session_id=None)
+        if verr is not None:
+            return verr
+        assert clean is not None
+        sid = body.get("session_id")
+        if not isinstance(sid, str) or not sid.strip() or len(sid) > 128:
+            return JSONResponse({"error": "invalid_session_id"}, status_code=422)
+        sid = sid.strip()
+        from local_operator.paths import config_dir as _p_cd
+        from local_operator.places.http_api import record_caller_sensor
+
+        # Actual fix submission DOES record the phone sensor capability/heartbeat
+        # and returns the identical canonical device id as `_loc_caller`.
+        dev = await record_caller_sensor(_p_cd(), request.headers, fallback_device_id="relay-client")
+
+        from local_operator.session.session import find_live_session
+
+        sess = find_live_session(sid)
+        if sess is not None:
+            out = await sess.submit_location_fix(
+                clean, auth_device_id=dev, local_authority=True
+            )
+            return fix_result_response(out)
+
+        entry = _entry_for_session(daemon, sid)
+        if entry is None:
+            return JSONResponse({"error": "unknown_or_closed_request"}, status_code=404)
+        try:
+            reply = await daemon.request(
+                entry.record.pid,
+                "location_provide_local",
+                **clean,
+                local_device_id=dev,
+            )
+        except KeyError:
+            return JSONResponse({"error": "unknown_or_closed_request"}, status_code=404)
+        except TimeoutError:
+            return JSONResponse({"error": "location_timeout"}, status_code=504)
+        except (ConnectionError, OSError):
+            return JSONResponse({"error": "session_not_connected"}, status_code=503)
+        except ValueError as exc:
+            code = getattr(exc, "code", "") or "invalid_fix"
+            return JSONResponse({"error": str(code), "code": str(code)}, status_code=422)
+        except RuntimeError as exc:
+            return JSONResponse({"error": str(exc)[:80] or "location_unavailable"}, status_code=503)
+        return fix_result_response(reply)
+
+    async def api_location_cancel_http(request: Request) -> Response:
+        denied = gate(request)
+        if denied is not None:
+            return denied
+        body, err = await _loc_json_body(request)
+        if err is not None:
+            return err
+        if not isinstance(body, dict) or not set(body) <= {"session_id", "request_id", "reason"}:
+            return JSONResponse({"error": "invalid_fields"}, status_code=422)
+        sid = body.get("session_id")
+        rid = body.get("request_id")
+        reason = body.get("reason", "cancelled")
+        if not isinstance(sid, str) or not sid or not isinstance(rid, str) or not rid or not isinstance(reason, str):
+            return JSONResponse({"error": "invalid_input"}, status_code=422)
+        _loc_caller(request)
+        from local_operator.session.session import find_live_session
+
+        sess = find_live_session(sid)
+        if sess is not None:
+            out = await sess.cancel_location_request(rid, reason=reason or "cancelled")
+            return JSONResponse(out if isinstance(out, dict) else {"ok": True, "status": "cancelled"})
+        entry = _entry_for_session(daemon, sid)
+        if entry is None:
+            return JSONResponse({"ok": True, "status": "cancelled"})
+        try:
+            await daemon.request(
+                entry.record.pid, "location_cancel_local", request_id=rid, reason=reason or "cancelled"
+            )
+        except Exception:  # noqa: BLE001 — idempotent cancel
+            pass
+        return JSONResponse({"ok": True, "status": "cancelled"})
 
     async def api_account_routing(request: Request) -> Response:
         """The authenticated phone may edit ONE non-security routing setting.
@@ -12156,7 +12394,11 @@ def build_app(daemon: MobileDaemon):
                 return JSONResponse(answer)
         except (RemoteSessionError, MeshRefusal) as exc:
             return remote_failure(exc, command=True)
-        return await _local_command(session_id, body, request if binary else None)
+        _hdr_tok = _COMMAND_HTTP_HEADERS.set(request.headers)
+        try:
+            return await _local_command(session_id, body, request if binary else None)
+        finally:
+            _COMMAND_HTTP_HEADERS.reset(_hdr_tok)
 
     async def _resolve_photo(
         upload: Request | None,
@@ -12655,6 +12897,74 @@ def build_app(daemon: MobileDaemon):
                     if outcome.get("code") != "ask_owner_present":
                         raise ValueError(str(outcome.get("error") or "the dismissal was refused"))
                 return await _answer_cold(session_id, op, body, dropped_proof)
+            if op in ("location_provide", "location_cancel"):
+                # Sensor frames never cold-wake or ride prompt continuation paths.
+                # Guard session seal above already applied to both ops.
+                from local_operator.paths import config_dir as _loc_cfg_dir
+                from local_operator.places.broker import record_phone_sensor as _rp_sensor
+                from local_operator.places.http_api import (
+                    app_caps_from_headers,
+                    canonical_device_id_from_headers,
+                )
+
+                hdrs = _COMMAND_HTTP_HEADERS.get()
+                caller_dev = (
+                    canonical_device_id_from_headers(hdrs, fallback="")
+                    if hdrs is not None
+                    else ""
+                )
+                caps = app_caps_from_headers(hdrs) if hdrs is not None else []
+                if caller_dev:
+                    _rp_sensor(_loc_cfg_dir(), caller_dev, app_capabilities=caps, connected=True)
+                forward = {
+                    k: v
+                    for k, v in body.items()
+                    if k
+                    not in (
+                        "device_id",
+                        "auth_device_id",
+                        "relay_auth_device_id",
+                        "local_device_id",
+                        "session_id",
+                        "req",
+                    )
+                }
+                if entry is None or entry.writer is None:
+                    return JSONResponse(
+                        {"error": "session not connected", "code": "session_not_connected"},
+                        status_code=409,
+                    )
+                if caller_dev:
+                    forward["relay_auth_device_id"] = caller_dev
+                try:
+                    reply = await daemon.request(entry.record.pid, op, **forward)
+                except KeyError:
+                    return JSONResponse(
+                        {"error": "session not connected", "code": "session_not_connected"},
+                        status_code=409,
+                    )
+                if op == "location_cancel":
+                    return JSONResponse(
+                        {
+                            "ok": True,
+                            "status": reply.get("status") or "cancelled",
+                            "detail": reply.get("detail") or "cancelled",
+                        }
+                    )
+                if reply.get("ok") is True:
+                    return JSONResponse(
+                        {
+                            "ok": True,
+                            "status": reply.get("status") or "accepted",
+                            "request_id": reply.get("request_id") or str(forward.get("request_id") or ""),
+                            "detail": reply.get("detail") or "accepted",
+                        }
+                    )
+                code = str(reply.get("error") or reply.get("code") or "location_error")
+                hstatus = int(reply.get("http_status") or 422)
+                if not (400 <= hstatus <= 599):
+                    hstatus = 422
+                return JSONResponse({"ok": False, "error": code, "code": code}, status_code=hstatus)
             if entry is None:
                 raise KeyError(session_id)
             if resolved is not None:
@@ -12814,9 +13124,10 @@ def build_app(daemon: MobileDaemon):
         action = body.pop("action", None)
         # ``answer`` (an ask answer, ``request_id`` = the ask id) is minted under its
         # own action so the signature it leads to can never approve a tool call.
-        if action not in ("loosen", "approve", answer_proof.CHALLENGE_ACTION):
+        if action not in ("loosen", "approve", answer_proof.CHALLENGE_ACTION, "location"):
             return JSONResponse(
-                {"error": "action must be 'loosen', 'approve' or 'answer'"}, status_code=422
+                {"error": "action must be 'loosen', 'approve', 'answer' or 'location'"},
+                status_code=422,
             )
         request_id = body.pop("request_id", "")
         if not isinstance(request_id, str):
@@ -16540,6 +16851,30 @@ def build_app(daemon: MobileDaemon):
             api_session_supplement_file,
         ),
         Route("/api/sessions/{session_id:str}/command", api_command, methods=["POST"]),
+        Route("/api/location-consent", api_location_consent_get, methods=["GET"]),
+        Route("/api/location-consent", api_location_consent_post, methods=["POST"]),
+        Route(
+            "/api/location-consent/revoke",
+            api_location_consent_revoke,
+            methods=["POST"],
+        ),
+        Route(
+            "/api/location-sensor/status",
+            api_location_sensor_status,
+            methods=["GET"],
+        ),
+        Route("/api/maps/details", api_maps_details, methods=["POST"]),
+        Route("/api/maps/staticmap", api_maps_staticmap, methods=["POST"]),
+        Route(
+            "/api/location-provide",
+            api_location_provide_http,
+            methods=["POST"],
+        ),
+        Route(
+            "/api/location-cancel",
+            api_location_cancel_http,
+            methods=["POST"],
+        ),
         Route("/api/sessions/{session_id:str}/image-chunk", api_image_chunk, methods=["POST"]),
         Route("/api/sessions/{session_id:str}/image-command", api_image_command, methods=["POST"]),
         Route(

@@ -101,6 +101,7 @@ from local_operator.server.routes import (
     desktop_wakes,
     health,
     i18n,
+    location,
     jobs,
     models,
     notification_sounds,
@@ -1825,6 +1826,7 @@ app.include_router(desktop_librarian.router)
 app.include_router(desktop_claim.router)
 app.include_router(auth.router)
 app.include_router(settings.router)
+app.include_router(location.router)
 app.include_router(desktop_sessions.router)
 app.include_router(desktop_settings_intents.router)
 app.include_router(desktop_catalogues.router)

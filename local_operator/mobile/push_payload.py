@@ -844,6 +844,49 @@ def ask_payload(
     )
 
 
+def location_emit_key(session_id: str, request_id: str) -> str:
+    """Idempotency key for one location-request push emit (sibling of ask_emit_key)."""
+    recipe = f"lo-push-v1:location:{session_id}:{request_id}"
+    return hashlib.sha256(recipe.encode("utf-8")).hexdigest()
+
+
+def location_request_payload(
+    *,
+    session_id: str,
+    request_id: str,
+    computer: str = "",
+    conversation: str = "",
+    emit_id: str = "",
+    sound: str = "default",
+) -> dict[str, Any]:
+    """Generic background nudge for a pending location request.
+
+    Carries ONLY opaque ids and static copy: never query text, place names,
+    coordinates, or transcripts. Tap opens the session screen and re-pulls state
+    (``location_prompt`` in ``FrontendSessionState``), never silent background GPS.
+    Kept outside ``PUSH_KINDS`` so the completion-kind contract fixture is unchanged.
+    """
+    alert = {"title": "Location requested", "body": "Approve sharing your location for your Local Operator session"}
+    payload: dict[str, Any] = {
+        "v": PAYLOAD_VERSION,
+        "type": TYPE_COMPLETION,
+        "kind": "location_request",
+        "session_id": str(session_id),
+        "request_id": str(request_id),
+        "completion_token": f"location:{request_id}",
+        "emit_id": emit_id or location_emit_key(session_id, request_id),
+        "title": alert["title"],
+        "body": alert["body"],
+        ALERT_FIELD: alert,
+        SOUND_FIELD: _checked_sound(sound),
+    }
+    if computer:
+        payload["computer"] = computer
+    if conversation:
+        payload["conversation"] = conversation
+    return payload
+
+
 def attention_payload(
     *,
     computer: str,

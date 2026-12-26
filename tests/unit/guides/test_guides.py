@@ -78,6 +78,7 @@ def test_packaged_catalog_is_small_and_descriptions_are_prompt_sized() -> None:
         "org-hub",
         "peer-messaging",
         "permissions",
+        "places",
         "plugins",
         "projects",
         "qwencloud",
@@ -1420,6 +1421,8 @@ def test_org_hub_guide_is_gated_on_the_radient_team_predicate(tmp_path) -> None:
         "credential-sharing": "radient-team",
         "org-hub": "radient-team",
         "radient-vault": "radient-vault",
+        # Radient Maps places guide: Radient sign-in (same gate as `places` tool).
+        "places": "radient-maps",
         # The bridge guide advertises a Radient-organization feature, so it
         # rides the same predicate: a solo or signed-out session must have no
         # trace of it (operator constraint, Team Bridge discoverability).

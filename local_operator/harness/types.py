@@ -2921,6 +2921,9 @@ class ToolContext(BaseModel):
     #: ``None`` on hosts that do not set it; callers fall back to
     #: ``request_approval``. Host state, never serialized.
     person_approval: ApprovalGate | None = Field(default=None, exclude=True, repr=False)
+    #: Lazy session-scoped LocationBroker provider for the Radient-only ``places`` tool.
+    #: Host state, never serialized.
+    places_broker_provider: Callable[[], Any] | None = Field(default=None, exclude=True, repr=False)
     # THE DURABLE-WRITE CONSENT SEAM (LOH-9 S2). A tool may create/update/delete
     # a CONVERSATION-scoped role or team on its own; changing the user's ACCOUNT
     # store is a user decision, and a model must not be able to stamp its own

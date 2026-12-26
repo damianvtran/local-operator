@@ -56,6 +56,7 @@ from local_operator.harness.message_types import (
 )
 from local_operator.harness.message_types import (
     ASK_RESPONSE_MESSAGE_TYPE as ASK_RESPONSE_CUSTOM_TYPE,
+    LOCATION_RESPONSE_MESSAGE_TYPE,
 )
 from local_operator.harness.message_types import (
     ASK_TIMEOUT_MESSAGE_TYPE as ASK_TIMEOUT_CUSTOM_TYPE,
@@ -457,6 +458,27 @@ def _default_convert_to_llm(
                     OPERATOR_ANSWER_KEY: values,
                 }
             out.append(answer)
+        elif message.custom_type == LOCATION_RESPONSE_MESSAGE_TYPE:
+            # Location broker continuation / cleanup row. Sensor status, NEVER
+            # a person answer to a gate, so never attach OPERATOR_ANSWER_KEY.
+            # Text is broker-authored and coordinate-free (handle + ids only).
+            details = message.details if isinstance(message.details, dict) else {}
+            text = details.get("text")
+            if not isinstance(text, str) or not text.strip():
+                status = str(details.get("status") or "closed")
+                req_id = str(details.get("request_id") or "")
+                handle = str(details.get("handle") or "")
+                if status == "ready" and handle:
+                    text = (
+                        f"[location-response] status=ready request_id={req_id} handle={handle}. "
+                        f'Call places with near="handle:{handle}" to finish the earlier request now.'
+                    )
+                else:
+                    text = f"[location-response] status={status} request_id={req_id}; no coordinates delivered."
+            rendered = _injected_user_message(text, message.id)
+            if getattr(message, "_ephemeral", False):
+                rendered._ephemeral = True
+            out.append(rendered)
         elif message.custom_type == GATE_TIMEOUT_CUSTOM_TYPE:
             # An unattended gate that expired is NOT a user decision, and the
             # difference is the whole reason the row exists: without it the

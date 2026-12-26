@@ -1516,7 +1516,23 @@ ASK_LANE_CAPABILITY = "ask-lane-v1"
 #: Everything else keeps its place in the chain, because ordering is what stops
 #: two mutations interleaving. An exempt op never becomes the chain head — see
 #: :meth:`RuntimeServer._dispatch_frame`.
-_UNCHAINED_OPS = frozenset({"ping", "abort", "approval_answer", "ask_answer", "operator_challenge"})
+# Location provide/cancel are prompt-settlement control ops (they never start
+# model turns or write prompt-journal entries), so like ``approval_answer``
+# they must reach ``broker.submit_fix`` / ``cancel_location_request`` promptly
+# rather than head-of-line queue behind a slow chained op on ``conn.op_chain``.
+_UNCHAINED_OPS = frozenset(
+    {
+        "ping",
+        "abort",
+        "approval_answer",
+        "ask_answer",
+        "operator_challenge",
+        "location_provide",
+        "location_cancel",
+        "location_provide_local",
+        "location_cancel_local",
+    }
+)
 
 #: Queued-ask control mutations routed onto :attr:`_ClientConn.ask_chain`.
 #:
@@ -8275,6 +8291,35 @@ class RuntimeServer:
         loaded = self._anchor_cache.get()
         anchor = loaded.anchor if loaded.usable else None
         device_spki = self._device_cert_point(frame.get("operator_cert"), anchor)
+        # A location signature binds the fix itself, not just the request id:
+        # mobile signs DOMAIN + lp(action) + lp(sid) + lp(rid) + lp(challenge)
+        # + lp(location_digest). Recompute the digest from the SERVER-RECEIVED
+        # fix fields (never trust a client-supplied location_digest string) and
+        # append it as ``extra`` so changing any coordinate by 1e-7 fails the
+        # signature. Challenge is already consumed above either way.
+        loc_extra = ""
+        if action == "location" and frame.get("op") == "location_provide":
+            from local_operator.places.broker import (
+                compute_location_digest,
+                valid_location_digest_inputs,
+            )
+
+            _lat, _lng, _acc = frame.get("lat"), frame.get("lng"), frame.get("accuracy_m")
+            _nonce, _rm = frame.get("nonce"), frame.get("recorded_at_ms")
+            try:
+                if not valid_location_digest_inputs(
+                    lat=_lat, lng=_lng, accuracy_m=_acc, nonce=_nonce, recorded_at_ms=_rm
+                ):
+                    return False, str(challenge)
+                loc_extra = compute_location_digest(
+                    lat=_lat,
+                    lng=_lng,
+                    accuracy_m=_acc,
+                    nonce=_nonce,
+                    recorded_at_ms=_rm,
+                )
+            except Exception:  # noqa: BLE001 — fail closed, challenge spent
+                return False, str(challenge)
         verdict = operator_verify.signature_verdict(
             action=action,
             session_id=self._record.session_id,
@@ -8289,6 +8334,7 @@ class RuntimeServer:
             window_cert=frame.get("operator_window_cert"),
             window_s=self._presence_window_s(action=action, request_id=request_id, anchor=anchor),
             anchor_backend=anchor.backend if anchor is not None else "",
+            extra=loc_extra,
         )
         return verdict, str(challenge)
 
@@ -9148,8 +9194,8 @@ class RuntimeServer:
                 # loosening is whatever the client chose. All four are baked into
                 # the signed message, so a challenge cannot be moved between them.
                 action = str(frame.get("action") or "")
-                if action not in ("loosen", "approve", "decide", answer_proof.CHALLENGE_ACTION):
-                    raise ValueError("action must be 'loosen', 'approve', 'decide' or 'answer'")
+                if action not in ("loosen", "approve", "decide", "location", answer_proof.CHALLENGE_ACTION):
+                    raise ValueError("action must be 'loosen', 'approve', 'decide', 'location' or 'answer'")
                 if action == answer_proof.CHALLENGE_ACTION and not _is_phone_relay(conn):
                     # A signed answer counts only on the phone relay's own
                     # connection, so a challenge for one is worth nothing anywhere
@@ -10665,6 +10711,12 @@ class RuntimeServer:
             )
         if deliver is not None and _accepts_kw(self._dispatch, "deliver"):
             kwargs["deliver"] = deliver
+        if op in ("location_provide", "location_cancel"):
+            # Only this daemon's own phone-relay socket may carry daemon-stamped
+            # transport device identity; a body-supplied copy on any other
+            # connection kind is stripped before _dispatch sees it.
+            if conn.kind != "daemon" and "relay_auth_device_id" in frame:
+                frame = {k: v for k, v in frame.items() if k != "relay_auth_device_id"}
         return await self._dispatch(op, frame, **kwargs)
 
     async def _dispatch(
@@ -11152,6 +11204,76 @@ class RuntimeServer:
                     frame.get("remember", False),
                 ),
             )
+        if op in ("location_provide", "location_provide_local"):
+            is_local_http = op == "location_provide_local"
+            submit = getattr(h, "submit_location_fix", None)
+            if not callable(submit):
+                return AckDetail(
+                    "location_unavailable",
+                    {},
+                    {"ok": False, "status": "location_unavailable", "error": "location_unavailable", "code": "location_unavailable", "http_status": 503},
+                )
+            if is_local_http:
+                raw_local_dev = frame.get("local_device_id")
+                auth_dev = raw_local_dev if isinstance(raw_local_dev, str) and raw_local_dev else (frame.get("relay_auth_device_id") if isinstance(frame.get("relay_auth_device_id"), str) and frame.get("relay_auth_device_id") else None)
+            else:
+                raw_dev = frame.get("relay_auth_device_id")
+                auth_dev = raw_dev if isinstance(raw_dev, str) and raw_dev else None
+            cert_dev = None
+            if not is_local_http and isinstance(frame.get("operator_cert"), str):
+                try:
+                    cert_obj = operator_verify.read_device_cert(frame["operator_cert"])
+                    cd_val = getattr(cert_obj, "device_id", None)
+                    cert_dev = cd_val if isinstance(cd_val, str) else None
+                except Exception:  # noqa: BLE001 — cert chain already gated in signature check
+                    cert_dev = None
+            call_kw: dict[str, Any] = {}
+            if _accepts_kw(submit, "auth_device_id"):
+                call_kw["auth_device_id"] = auth_dev
+            if _accepts_kw(submit, "cert_device_id"):
+                call_kw["cert_device_id"] = cert_dev
+            if _accepts_kw(submit, "local_authority"):
+                call_kw["local_authority"] = bool(is_local_http)
+            out = await submit(frame, **call_kw)
+            out_d: dict[str, Any] = dict(out) if isinstance(out, dict) else {}
+            out_d.pop("attention", None)
+            if is_local_http:
+                fields = {k: v for k, v in out_d.items() if k != "detail"}
+                return AckDetail(str(out_d.get("status") or "accepted"), {}, fields)
+            if out_d.get("ok") is True:
+                fields = {k: v for k, v in out_d.items() if k != "detail"}
+                return AckDetail("accepted", {}, fields)
+            st = str(out_d.get("status") or "")
+            if st in ("already_settled", "unknown_or_closed_request"):
+                return AckDetail(
+                    "ignored_stale",
+                    {},
+                    {"ok": True, "status": "ignored_stale", "request_id": str(frame.get("request_id") or "")},
+                )
+            code = str(out_d.get("error") or out_d.get("code") or st or "location_refused")
+            return AckDetail(
+                code,
+                {},
+                {
+                    "ok": False,
+                    "status": code,
+                    "error": code,
+                    "code": code,
+                    "http_status": int(out_d.get("http_status") or 422),
+                    "request_id": str(frame.get("request_id") or ""),
+                },
+            )
+        if op in ("location_cancel", "location_cancel_local"):
+            cancel = getattr(h, "cancel_location_request", None)
+            if not callable(cancel):
+                return AckDetail("cancelled", {}, {"ok": True, "status": "cancelled"})
+            ckw: dict[str, Any] = {}
+            if _accepts_kw(cancel, "reason"):
+                ckw["reason"] = str(frame.get("reason") or "cancelled")
+            out = await cancel(str(frame.get("request_id") or ""), **ckw)
+            out_d = dict(out) if isinstance(out, dict) else {"ok": True, "status": "cancelled"}
+            out_d.pop("attention", None)
+            return AckDetail("cancelled", {}, {k: v for k, v in out_d.items() if k != "detail"})
         if op == "recall_steer":
             # v4: follower Esc-recall parity. Optional capability — an owner
             # host that predates it answers with the unknown-op error, which

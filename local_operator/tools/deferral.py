@@ -54,6 +54,7 @@ from collections.abc import Collection, Mapping
 # Correct reachability is worth its measured 573-billed-token publication cost.
 DEFERRED_TOOLS: frozenset[str] = frozenset(
     {
+        "places",
         "console",
         # ``network`` was deferred and was RE-ADMITTED after measurement: QA
         # round 1 (Q1) ran the same prompt 3x on each arm and the deferred arm
@@ -184,6 +185,7 @@ DEFERRED_TOOLS: frozenset[str] = frozenset(
 #: no entry still renders (by name alone), so a missing phrase degrades rather
 #: than hiding a tool; ``test_every_deferred_tool_has_a_purpose`` pins the map.
 DEFERRED_TOOL_PURPOSES: Mapping[str, str] = {
+        "places": "nearby places, routes, ETAs and addresses via Radient Maps",
     "console": "drive an interactive terminal",
     "team": "author or list teams",
     "lsp": "code intelligence",
