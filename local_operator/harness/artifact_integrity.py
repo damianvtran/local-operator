@@ -6054,9 +6054,12 @@ def check_structural_preservation(
     #    (a) >= max(2, ceil(0.35 * pre.slide_count)) slides dropped or lost >=50%
     #        non-text visuals (when >=1) or >=60% shapes (when >=5); OR
     #    (b) shape-ID turnover: when pre.slide_count >= 2 (any slide-count delta
-    #        via best-match slide pairing), >= 2 slides with >= 4 original shape
-    #        IDs retain < 50% of those IDs (catches clearing slide spTrees and
-    #        redrawing shapes from scratch even when slide/shape counts change).
+    #        via best-match slide pairing), >= 2 surviving slides (discounting
+    #        ``dropped_slides = max(0, pre.slide_count - post.slide_count)``)
+    #        with >= 4 original shape IDs retain < 50% of those IDs (catches
+    #        clearing slide spTrees and redrawing shapes from scratch even when
+    #        slide/shape counts change, without false-triggering on legitimate
+    #        slide deletions where all surviving slides remain intact).
     template_wiped_emitted = False
     if pre.kind == "pptx" and pre.slide_count >= 3:
         min_affected = max(2, math.ceil(0.35 * pre.slide_count))
@@ -6175,8 +6178,14 @@ def check_structural_preservation(
                 rebuilt_slides.append(  # i18n: ignore model-facing prompt
                     f"Slide {idx + 1} ({preserved}/{len(pre_set)} original shape IDs preserved)"
                 )
-        if len(rebuilt_slides) >= 2:
+        # Discount genuinely dropped slides so legitimately deleting >= 2 slides
+        # from a >= 6-slide deck (with all surviving slides intact) never
+        # false-triggers, while wiping >= 2 surviving slides still fires.
+        dropped_slides = max(0, pre.slide_count - post.slide_count)
+        effective_rebuilt = len(rebuilt_slides) - dropped_slides
+        if effective_rebuilt >= 2:
             samples = rebuilt_slides[:MAX_FINDING_SAMPLES]
+            surviving_denom = min(pre.slide_count, post.slide_count)
             findings.append(
                 IntegrityFinding(
                     code="PPTX_TEMPLATE_WIPED",
@@ -6185,7 +6194,8 @@ def check_structural_preservation(
                     location="; ".join(samples),
                     message=(  # i18n: ignore model-facing prompt
                         f"Original slide template shapes were wiped and replaced on "
-                        f"{len(rebuilt_slides)}/{pre.slide_count} slide(s): {'; '.join(samples)}."
+                        f"{effective_rebuilt}/{surviving_denom} slide(s): "
+                        f"{'; '.join(samples)}."
                     ),
                     remediation_hint=(  # i18n: ignore model-facing prompt
                         "Restore the original template slides and edit existing shapes in place "
@@ -6196,7 +6206,7 @@ def check_structural_preservation(
                         f"{backup_hint_suffix}"
                     ),
                     blocking=True,
-                    affected_count=len(rebuilt_slides),
+                    affected_count=effective_rebuilt,
                 )
             )
 
@@ -6953,16 +6963,33 @@ def _check_xlsx_baseline_diff(
             post_sh = post_sheets.get(sheet_name)
             if post_sh is None:
                 continue
-            post_label_set = set(post_sh.abc_labels.values())
-            for r_num, norm_lbl in sorted(pre_sh.abc_labels.items()):
-                if _XLSX_STRICT_SUMMARY_LABEL_RE.search(norm_lbl) is None:
-                    continue
-                has_summary_data = (
+            pre_summary_rows = [
+                (r_num, norm_lbl)
+                for r_num, norm_lbl in sorted(pre_sh.abc_labels.items())
+                if _XLSX_STRICT_SUMMARY_LABEL_RE.search(norm_lbl) is not None
+                and (
                     pre_sh.row_formula_counts.get(r_num, 0) >= 1
                     or pre_sh.row_numeric_counts.get(r_num, 0) >= 2
                 )
-                if not has_summary_data:
-                    continue
+            ]
+            if not pre_summary_rows:
+                continue
+            post_summary_count = sum(
+                1
+                for r_num, norm_lbl in post_sh.abc_labels.items()
+                if _XLSX_STRICT_SUMMARY_LABEL_RE.search(norm_lbl) is not None
+                and (
+                    post_sh.row_formula_counts.get(r_num, 0) >= 1
+                    or post_sh.row_numeric_counts.get(r_num, 0) >= 2
+                )
+            )
+            # If the retained sheet still holds at least as many populated
+            # strict-summary rows (formulas or >=2 numeric values), a label
+            # rename such as "Total" -> "Grand Total" is not a deletion.
+            if post_summary_count >= len(pre_summary_rows):
+                continue
+            post_label_set = set(post_sh.abc_labels.values())
+            for r_num, norm_lbl in pre_summary_rows:
                 if norm_lbl not in post_label_set:
                     raw_lbl = pre_sh.abc_raw_labels.get(r_num, norm_lbl)
                     deleted_summaries.append(f"{sheet_name}!row {r_num} ({raw_lbl})")

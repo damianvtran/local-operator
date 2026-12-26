@@ -1930,3 +1930,613 @@ def test_gen29_static_pragma_pins_and_eval_worker_py310_ast() -> None:
         encoding="utf-8"
     )
     ast.parse(worker_src, feature_version=(3, 10))
+
+
+# ---------------------------------------------------------------------------
+# Group 7: Wave 1 Review Remediation Regression Tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_gen29_wave1_major1_soft_detach_refused_poll_and_exited_pid_no_extension(
+    tmp_path: Path,
+) -> None:
+    sess = Session(
+        model=ModelSpec(provider="anthropic", model_id="claude-sonnet-5-5", context_window=200_000),
+        stream_fn=_ForkableCaptureStream(lambda _r: _prose_turn("ok")),
+        tools=[],
+        transcript=Transcript(tmp_path / "sess_w1_m1"),
+        cwd=str(tmp_path),
+        system_blocks_provider=lambda: ["stable"],
+    )
+    live_task = asyncio.create_task(asyncio.sleep(60))
+    dead_done_task: asyncio.Task[None] = asyncio.create_task(asyncio.sleep(0))
+    reg_done_task: asyncio.Task[None] = asyncio.create_task(asyncio.sleep(0))
+    try:
+        await dead_done_task
+        sess._register_soft_detached_pid(77777, reg_done_task)
+        await reg_done_task
+        # Give the done callback a tick to run and record 77777 in _exited_soft_detached_pids.
+        await asyncio.sleep(0)
+
+        sess._soft_detached_watchers = {42424: live_task, 55555: dead_done_task}
+        sess._remaining_wall_s = lambda: 180.0  # type: ignore[method-assign]
+
+        budget = ra.ScopedRequestBudget(12, scope="contract-verify-repair", enforced=True)
+        # Repro: used == max_requests - 1 -> reserve_final_handoff_reached() is True,
+        # tool_gate refuses the poll call with a synthetic is_error=True result.
+        budget.used = 11
+        assert budget.reserve_final_handoff_reached() is True
+        sess._scoped_request_budgets.append(budget)
+        sess._context.messages = [
+            Message.user("Fix render"),
+            Message(
+                role="assistant",
+                content=[],
+                tool_calls=[
+                    ToolCall(
+                        id="poll-refused",
+                        name="bash",
+                        arguments={
+                            "command": (
+                                "sleep 30 && ps -p 42424 "
+                                "&& tail -n 20 /tmp/fg_detached_42424.log"
+                            )
+                        },
+                    )
+                ],
+            ),
+            Message(
+                role="tool",
+                tool_call_id="poll-refused",
+                tool_name="bash",
+                is_error=True,
+                content=[TextContent(text="Tool execution refused: final handoff reserved.")],
+                provider_payload={"details": {"__synthetic": True}},
+            ),
+        ]
+        assert sess._has_live_soft_detached_pid() is True
+        assert sess._last_tool_batch_was_soft_detach_or_poll() is False
+        sess._consume_scoped_budget_wrapup_notice()
+        assert budget.max_requests == 12
+        assert budget._soft_detach_poll_extensions == 0
+
+        # Polling an already-exited watcher in _soft_detached_watchers (task.done())
+        # while another watcher is live must NOT extend budget.
+        budget.used = 10
+        sess._context.messages = [
+            Message.user("Fix render"),
+            Message(
+                role="assistant",
+                content=[],
+                tool_calls=[
+                    ToolCall(
+                        id="poll-dead-1",
+                        name="bash",
+                        arguments={"command": "tail -n 20 /tmp/fg_detached_55555.log"},
+                    )
+                ],
+            ),
+            Message(
+                role="tool",
+                tool_call_id="poll-dead-1",
+                tool_name="bash",
+                content=[TextContent(text="done")],
+            ),
+        ]
+        assert sess._last_tool_batch_was_soft_detach_or_poll() is False
+        sess._consume_scoped_budget_wrapup_notice()
+        assert budget.max_requests == 12
+
+        # Polling a previously registered-and-exited PID (popped via done callback)
+        # while another watcher is live must also NOT extend budget.
+        sess._context.messages = [
+            Message.user("Fix render"),
+            Message(
+                role="assistant",
+                content=[],
+                tool_calls=[
+                    ToolCall(
+                        id="poll-dead-2",
+                        name="bash",
+                        arguments={"command": "tail -n 20 /tmp/fg_detached_77777.log"},
+                    )
+                ],
+            ),
+            Message(
+                role="tool",
+                tool_call_id="poll-dead-2",
+                tool_name="bash",
+                content=[TextContent(text="done")],
+            ),
+        ]
+        assert sess._last_tool_batch_was_soft_detach_or_poll() is False
+        sess._consume_scoped_budget_wrapup_notice()
+        assert budget.max_requests == 12
+
+        # Healthy non-error poll against the live PID still extends cleanly.
+        sess._context.messages = [
+            Message.user("Fix render"),
+            Message(
+                role="assistant",
+                content=[],
+                tool_calls=[
+                    ToolCall(
+                        id="poll-live-ok",
+                        name="bash",
+                        arguments={"command": "tail -n 20 /tmp/fg_detached_42424.log"},
+                    )
+                ],
+            ),
+            Message(
+                role="tool",
+                tool_call_id="poll-live-ok",
+                tool_name="bash",
+                content=[TextContent(text="rendering frame 40/100")],
+            ),
+        ]
+        assert sess._last_tool_batch_was_soft_detach_or_poll() is True
+        sess._consume_scoped_budget_wrapup_notice()
+        assert budget.max_requests == 13
+    finally:
+        if not live_task.done():
+            live_task.cancel()
+            try:
+                await live_task
+            except asyncio.CancelledError:
+                pass
+        await sess.dispose()
+
+
+def test_gen29_wave1_major2_pptx_rule1b_slide_deletion_vs_wipe(tmp_path: Path) -> None:
+    def _make_slides(n: int, id_base: int = 10) -> list[list[tuple[int, str, str]]]:
+        return [
+            [(id_base + s * 10 + k, f"Slot {s + 1}_{k}", f"S{s + 1} item {k}") for k in range(5)]
+            for s in range(n)
+        ]
+
+    # 6-slide baseline deck
+    deck6 = tmp_path / "deck6.pptx"
+    orig6 = _make_slides(6, id_base=10)
+    _build_pptx(deck6, orig6)
+    pre6 = ai.capture_structural_fingerprint(deck6)
+    assert pre6 is not None
+
+    # 1. 6 -> 4 intact (legitimately deleted last 2 slides; 4/4 surviving intact) -> 0 findings!
+    _build_pptx(deck6, orig6[:4])
+    assert ai.check_structural_preservation(deck6, pre6) == []
+
+    # 2. 6 -> 4 LibreOffice saved, 2 deleted, 4/4 surviving intact -> 0 findings!
+    lo_orig6 = _make_slides(6, id_base=200)
+    deck6_lo = tmp_path / "deck6_lo.pptx"
+    _build_pptx(deck6_lo, lo_orig6, libreoffice_app=True)
+    pre6_lo = ai.capture_structural_fingerprint(deck6_lo)
+    assert pre6_lo is not None
+    _build_pptx(deck6_lo, lo_orig6[:4], libreoffice_app=True)
+    assert ai.check_structural_preservation(deck6_lo, pre6_lo) == []
+
+    # 3. 6 -> 4 with 2 slides deleted AND 2 of the 4 surviving slides wiped -> MUST catch!
+    wiped_6_to_4 = [
+        orig6[0],
+        orig6[1],
+        [(700 + k, f"Synth3_{k}", "rewritten") for k in range(5)],
+        [(800 + k, f"Synth4_{k}", "rewritten") for k in range(5)],
+    ]
+    _build_pptx(deck6, wiped_6_to_4)
+    f_6_4_wiped = ai.check_structural_preservation(deck6, pre6)
+    wiped_findings = [f for f in f_6_4_wiped if f.code == "PPTX_TEMPLATE_WIPED" and f.blocking]
+    assert len(wiped_findings) == 1
+    assert wiped_findings[0].affected_count == 2
+
+    # 4. 6 -> 4 with 2 slides deleted and only 1 surviving slide wiped -> 0 findings (<2 surviving).
+    one_wiped_6_to_4 = [
+        orig6[0],
+        orig6[1],
+        orig6[2],
+        [(900 + k, f"Synth4_{k}", "rewritten") for k in range(5)],
+    ]
+    _build_pptx(deck6, one_wiped_6_to_4)
+    assert ai.check_structural_preservation(deck6, pre6) == []
+
+    # 4-slide baseline deck
+    deck4 = tmp_path / "deck4.pptx"
+    orig4 = _make_slides(4, id_base=100)
+    _build_pptx(deck4, orig4)
+    pre4 = ai.capture_structural_fingerprint(deck4)
+    assert pre4 is not None
+
+    # 5. 4 -> 5 with 2 surviving slides wiped + 1 added -> MUST catch!
+    wiped_4_to_5 = [
+        [(1100 + k, f"W1_{k}", "new") for k in range(5)],
+        [(1200 + k, f"W2_{k}", "new") for k in range(5)],
+        orig4[2],
+        orig4[3],
+        [(1300 + k, f"Added_{k}", "extra") for k in range(5)],
+    ]
+    _build_pptx(deck4, wiped_4_to_5)
+    assert any(
+        f.code == "PPTX_TEMPLATE_WIPED" and f.blocking
+        for f in ai.check_structural_preservation(deck4, pre4)
+    )
+
+    # 6. 4 -> 4 with 2 slides wiped -> MUST catch!
+    wiped_4_to_4 = [
+        [(1400 + k, f"W1_{k}", "new") for k in range(5)],
+        [(1500 + k, f"W2_{k}", "new") for k in range(5)],
+        orig4[2],
+        orig4[3],
+    ]
+    _build_pptx(deck4, wiped_4_to_4)
+    assert any(
+        f.code == "PPTX_TEMPLATE_WIPED" and f.blocking
+        for f in ai.check_structural_preservation(deck4, pre4)
+    )
+
+    # 7. 4 -> 4 with only 1 slide wiped -> 0 findings!
+    one_wiped_4_to_4 = [
+        [(1600 + k, f"W1_{k}", "new") for k in range(5)],
+        orig4[1],
+        orig4[2],
+        orig4[3],
+    ]
+    _build_pptx(deck4, one_wiped_4_to_4)
+    assert ai.check_structural_preservation(deck4, pre4) == []
+
+
+def test_gen29_wave1_major3_cv_defect_filters_preserve_real_failures() -> None:
+    # --- Part A: _is_incomplete_inspection_defect ---
+    # 1. Missing deliverable on disk must NEVER be dropped (even with truncation/error flags).
+    assert (
+        cv._is_incomplete_inspection_defect(
+            actual="Could not inspect summary.pdf because the file does not exist on disk",
+            observed_evidence="os.path.exists('summary.pdf') is False",
+            any_output_truncated=False,
+            any_inspection_error=False,
+        )
+        is False
+    )
+    assert (
+        cv._is_incomplete_inspection_defect(
+            actual="Could not inspect summary.pdf because the file does not exist on disk",
+            observed_evidence="os.path.exists('summary.pdf') is False",
+            any_output_truncated=True,
+            any_inspection_error=True,
+        )
+        is False
+    )
+
+    # 2. Corrupt PDF / non-zero exit code must NEVER be dropped (even with inspection error flag).
+    assert (
+        cv._is_incomplete_inspection_defect(
+            actual="Unable to verify valid PDF rendering because pdftoppm failed with Syntax Error",
+            observed_evidence="pdftoppm exited with returncode 1 on report.pdf",
+            any_output_truncated=False,
+            any_inspection_error=True,
+        )
+        is False
+    )
+
+    # 3. Other concrete missing/corrupt/exception signals must NEVER be dropped.
+    concrete_cases = [
+        ("Could not inspect receipt.pdf", "FileNotFoundError: No such file or directory"),
+        ("Could not inspect workbook.xlsx", "zipfile.BadZipFile: File is not a zip file"),
+        ("Unable to verify payload.json", "Traceback (most recent call last): JSONDecodeError"),
+        ("Could not inspect report.pdf", "pdfinfo exit code 1; ERROR: corrupt PDF header"),
+        ("Could not verify export.csv", "missing file export.csv (0 bytes / empty file)"),
+        ("Could not verify output", "Path('out.txt').exists() == False"),
+    ]
+    for act, ev in concrete_cases:
+        assert (
+            cv._is_incomplete_inspection_defect(
+                actual=act,
+                observed_evidence=ev,
+                any_output_truncated=True,
+                any_inspection_error=True,
+            )
+            is False
+        ), f"Should preserve concrete failure: {act!r} / {ev!r}"
+
+    # 4. Generic inability to verify without truncation/error flag or budget phrasing stays FAIL.
+    assert (
+        cv._is_incomplete_inspection_defect(
+            actual="Could not verify required deliverable on disk.",
+            observed_evidence="Deliverable not verified during check.",
+            any_output_truncated=False,
+            any_inspection_error=False,
+        )
+        is False
+    )
+
+    # 5. End-to-end validate_unified_submission preserves Wave 1 missing-file & corrupt-PDF repros.
+    for check_name, act, ev in [
+        (
+            "summary_pdf_exists",
+            "Could not inspect summary.pdf because the file does not exist on disk",
+            "os.path.exists('summary.pdf') is False",
+        ),
+        (
+            "report_pdf_render",
+            "Unable to verify valid PDF rendering because pdftoppm failed with Syntax Error",
+            "pdftoppm exited with returncode 1 on report.pdf",
+        ),
+    ]:
+        payload = cv._UnifiedVerdictPayload(
+            verdict="FAIL",
+            summary="Artifact missing or corrupt.",
+            passing_checks=[],
+            defects=[
+                cv._UnifiedDefectPayload(
+                    kind="contract",
+                    check_name=check_name,
+                    spec_quote="Produce valid PDF deliverable",
+                    expected="Valid rendered PDF on disk",
+                    actual=act,
+                    observed_evidence=ev,
+                    severity="hard_violation",
+                )
+            ],
+        )
+        res = cv.validate_unified_submission(
+            payload,
+            inspection_calls=1,
+            images_inspected=0,
+            captured_outputs=(ev,),
+            script_fail_lines=(),
+            any_inspection_error=True,
+        )
+        assert res.verdict == "FAIL"
+        assert len(res.contract_defects) == 1
+
+    # --- Part B: _is_best_effort_disclaimer_defect ---
+    # 1. Expected text asking for disclaimer copy must NEVER trigger downgrade when missing!
+    assert (
+        cv._is_best_effort_disclaimer_defect(
+            check_name="footer_disclaimer",
+            expected="Footer includes 'Subject to availability'",
+            actual="Footer text is 'Draft v1'",
+            observed_evidence="Observed footer element text: 'Draft v1'",
+        )
+        is False
+    )
+
+    # 2. Hard submission/constraint miss in EITHER actual OR observed_evidence stays hard_violation!
+    hard_miss_cases = [
+        (
+            "Booking was never submitted even though vendor notes subject to availability.",
+            "Form remained open on confirmation page.",
+        ),
+        (
+            "Vendor banner states quiet room is subject to availability.",
+            "Did not submit reservation; 0 confirmations recorded in orders table.",
+        ),
+        (
+            "Special request is a best-effort preference only.",
+            "Reservation failed to complete; no booking confirmation present.",
+        ),
+        (
+            "Preference is not guaranteed by vendor.",
+            "Booking state: unsubmitted; checkbox remained unselected.",
+        ),
+        (
+            "Banner says request only / subject to availability.",
+            "Required room note field was omitted and absent from submitted payload.",
+        ),
+    ]
+    for act, ev in hard_miss_cases:
+        assert (
+            cv._is_best_effort_disclaimer_defect(
+                check_name="booking_check",
+                expected="Booking submitted with quiet room preference",
+                actual=act,
+                observed_evidence=ev,
+            )
+            is False
+        ), f"Must NOT downgrade hard miss: {act!r} / {ev!r}"
+
+    # 3. Genuine vendor best-effort disclaimer with completed booking still downgrades cleanly.
+    assert (
+        cv._is_best_effort_disclaimer_defect(
+            check_name="room_pref",
+            expected="Quiet room requested",
+            actual="Vendor states quiet room preference is subject to availability.",
+            observed_evidence="Confirmation #8821 saved; banner notes best-effort only.",
+        )
+        is True
+    )
+
+
+def test_gen29_wave1_major4_time_exhaustion_regex_precision() -> None:
+    benign_or_negated = [
+        "I finished all edits without running out of time.",
+        "Completed the build without running out of time or hitting limits.",
+        "We did not run out of time on the migration.",
+        "Didn't run out of time before saving.",
+        "I avoided running out of time by batching the queries.",
+        "Finished the export before running out of time.",
+        "We never ran out of time during the render.",
+        (
+            "I fixed the bug where the worker timed out waiting for the socket "
+            "and verified all tests pass."
+        ),
+        (
+            "The first mirror timed out waiting for headers, so I switched mirrors "
+            "and completed the build."
+        ),
+        "I fixed the issue where time limit reached raised an unhandled exception.",
+    ]
+    for msg in benign_or_negated:
+        assert _assistant_reported_time_exhaustion(msg) is False, f"False positive on: {msg!r}"
+
+    genuine_exhaustion = [
+        "I ran out of time before completing the booking.",
+        "Insufficient time remaining to finish the render.",
+        "There is not enough time remaining to complete the export.",
+        "We're out of time before completing the remaining slides.",
+        "Time budget exhausted before I could verify the remaining sheets.",
+        "I cannot finish the render within the remaining time.",
+        "Timed out waiting for the video render and could not finish the output.",
+    ]
+    for msg in genuine_exhaustion:
+        assert _assistant_reported_time_exhaustion(msg) is True, f"Missed real exhaustion: {msg!r}"
+
+
+def test_gen29_wave1_minor1_xlsx_summary_row_rename_vs_delete(tmp_path: Path) -> None:
+    backup = tmp_path / "orig_sum.xlsx"
+    target = tmp_path / "edited_sum.xlsx"
+    _build_xlsx(
+        backup,
+        sheets={
+            "Sales": [
+                ["Region", "Q1", "Q2"],
+                ["North", 10, 20],
+                ["South", 30, 40],
+                ["Total", "=SUM(B2:B3)", "=SUM(C2:C3)"],
+            ]
+        },
+    )
+    pre_fp = ai.capture_structural_fingerprint(backup)
+    assert pre_fp is not None
+
+    # 1. Renaming "Total" -> "Grand Total" with =SUM(...) intact -> 0 findings!
+    _build_xlsx(
+        target,
+        sheets={
+            "Sales": [
+                ["Region", "Q1", "Q2"],
+                ["North", 10, 20],
+                ["South", 30, 40],
+                ["Grand Total", "=SUM(B2:B3)", "=SUM(C2:C3)"],
+            ]
+        },
+    )
+    assert ai.check_structural_preservation(target, pre_fp, backup_path=backup) == []
+
+    # 2. Renaming "Total" -> "Grand Total" with >=2 numeric values intact -> 0 findings!
+    _build_xlsx(
+        target,
+        sheets={
+            "Sales": [
+                ["Region", "Q1", "Q2"],
+                ["North", 10, 20],
+                ["South", 30, 40],
+                ["Grand Total", 40, 60],
+            ]
+        },
+    )
+    assert ai.check_structural_preservation(target, pre_fp, backup_path=backup) == []
+
+    # 3. Renaming "Total" -> "Grand Total" but wiping all formulas & numbers -> MUST fire!
+    _build_xlsx(
+        target,
+        sheets={
+            "Sales": [
+                ["Region", "Q1", "Q2"],
+                ["North", 10, 20],
+                ["South", 30, 40],
+                ["Grand Total", None, None],
+            ]
+        },
+    )
+    f_empty = ai.check_structural_preservation(target, pre_fp, backup_path=backup)
+    assert {f.code for f in f_empty if f.blocking} == {"XLSX_SUMMARY_ROW_DELETED"}
+
+    # 4. Deleting "Total" completely -> MUST still fire!
+    _build_xlsx(
+        target,
+        sheets={
+            "Sales": [
+                ["Region", "Q1", "Q2"],
+                ["North", 10, 20],
+                ["South", 30, 40],
+            ]
+        },
+    )
+    f_del = ai.check_structural_preservation(target, pre_fp, backup_path=backup)
+    assert {f.code for f in f_del if f.blocking} == {"XLSX_SUMMARY_ROW_DELETED"}
+
+
+def test_gen29_wave1_minor2_visual_oscillation_latch_recovers() -> None:
+    guard = _NoProgressGuard(history=deque(maxlen=64))
+    frame_a = _make_frame_b64((15, 25, 220))
+    frame_b = _make_frame_b64((230, 210, 20))
+
+    # 10 alternating A/B frames trigger visual oscillation.
+    for i in range(10):
+        call = ToolCall(id=f"osc-{i}", name="mcp__desktop_actions", arguments={"step": i})
+        res = ToolResult(
+            tool_call_id=f"osc-{i}",
+            tool_name="mcp__desktop_actions",
+            content=[ImageContent(data=frame_a if i % 2 == 0 else frame_b, mime_type="image/png")],
+        )
+        guard.observe_batch([call], [res], [False], check_unchanged=False)
+    assert guard.visual_oscillation_events == 1
+    assert guard.gui_visually_stalled is True
+
+    # Continued A/B oscillation (4 more A/B frames) must NOT prematurely clear the latch.
+    for i in range(10, 14):
+        call = ToolCall(id=f"osc-{i}", name="mcp__desktop_actions", arguments={"step": i})
+        res = ToolResult(
+            tool_call_id=f"osc-{i}",
+            tool_name="mcp__desktop_actions",
+            content=[ImageContent(data=frame_a if i % 2 == 0 else frame_b, mime_type="image/png")],
+        )
+        guard.observe_batch([call], [res], [False], check_unchanged=False)
+    assert guard.visual_oscillation_events == 1
+    assert guard.gui_visually_stalled is True
+
+    # Recovery Path A: 4 consecutive distinct changing frames clear the oscillation latch!
+    recovery_colors = [(20, 210, 40), (210, 30, 180), (40, 220, 230), (245, 120, 20)]
+    for idx, col in enumerate(recovery_colors):
+        call = ToolCall(id=f"rec-{idx}", name="mcp__desktop_actions", arguments={"rec": idx})
+        res = ToolResult(
+            tool_call_id=f"rec-{idx}",
+            tool_name="mcp__desktop_actions",
+            content=[ImageContent(data=_make_frame_b64(col), mime_type="image/png")],
+        )
+        guard.observe_batch([call], [res], [False], check_unchanged=False)
+    assert guard.visual_oscillation_events == 0
+    assert guard.gui_visually_stalled is False
+
+    # Recovery Path B: non-GUI work call (bash) also clears a latched oscillation immediately.
+    guard.visual_oscillation_events = 1
+    assert guard.gui_visually_stalled is True
+    guard.observe_batch(
+        [ToolCall(id="work-1", name="bash", arguments={"command": "echo done"})],
+        [ToolResult(tool_call_id="work-1", tool_name="bash", content=[TextContent(text="done")])],
+        [False],
+        check_unchanged=False,
+    )
+    assert guard.visual_oscillation_events == 0
+    assert guard.gui_visually_stalled is False
+
+
+def test_gen29_wave1_nit2_h1_prompt_guards_nonexistent_backups(tmp_path: Path) -> None:
+    h1_dir = tmp_path / "h1_nit2"
+    h1_dir.mkdir()
+    missing_backup = tmp_path / "does_not_exist.xlsx"
+    existing_backup = tmp_path / "real_backup.xlsx"
+    existing_backup.write_bytes(b"real")
+
+    # All backups missing -> header omitted completely!
+    prompt_none = cv.build_h1_blind_prompt(
+        request_text="Update report.xlsx",
+        h1_dir=h1_dir,
+        mutated_entries=["report.xlsx"],
+        pre_mutation_backups={str(tmp_path / "report.xlsx"): missing_backup},
+    )
+    assert "Read-only pre-mutation backups" not in prompt_none
+    assert str(missing_backup) not in prompt_none
+
+    # Mix of existing and missing -> header emitted with ONLY existing backup!
+    prompt_mixed = cv.build_h1_blind_prompt(
+        request_text="Update report.xlsx",
+        h1_dir=h1_dir,
+        mutated_entries=["report.xlsx"],
+        pre_mutation_backups={
+            str(tmp_path / "missing.xlsx"): missing_backup,
+            str(tmp_path / "report.xlsx"): existing_backup,
+        },
+    )
+    assert "Read-only pre-mutation backups" in prompt_mixed
+    assert str(existing_backup) in prompt_mixed
+    assert str(missing_backup) not in prompt_mixed

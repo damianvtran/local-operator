@@ -3101,7 +3101,8 @@ class _NoProgressGuard:
         - Current stagnation streak ``>= 2``, OR
         - At least 4 of the last 10 frames (``>= 40%``) were perceptually
           unchanged, OR
-        - Visual A/B oscillation has fired.
+        - Visual A/B oscillation has fired and has not yet cleared via non-GUI
+          workspace progress or sustained visual recovery.
 
         Returns ``False`` when screenshots are actively advancing (e.g.
         ``>= 70%`` of recent frames changed and not currently stuck).
@@ -3198,6 +3199,7 @@ class _NoProgressGuard:
             if had_non_gui_work_call:
                 self._recent_visual_digests.clear()
                 self._recent_visual_states.clear()
+                self.visual_oscillation_events = 0
             had_prior_visual = self.last_visual_digest is not None
             is_same_screen = False
             visual_mad = 0.0
@@ -3279,6 +3281,21 @@ class _NoProgressGuard:
                             self.visual_oscillation_events += 1
                             self._recent_visual_digests.clear()
                             self._recent_visual_states.clear()
+                # Clear a prior oscillation latch once the agent sustains 4
+                # consecutive changing frames across > VISUAL_OSCILLATION_MAX_STATES
+                # distinct visual states (proving genuine forward progress rather
+                # than continued A/B toggling).
+                if (
+                    self.visual_oscillation_events > 0
+                    and not batch.visual_oscillation_warn
+                    and self.visual_stagnation_streak < 2
+                    and len(self.recent_gui_visual_changed) >= 4
+                    and all(list(self.recent_gui_visual_changed)[-4:])
+                    and len(self._recent_visual_digests) >= 4
+                    and len(set(list(self._recent_visual_digests)[-4:]))
+                    > VISUAL_OSCILLATION_MAX_STATES
+                ):
+                    self.visual_oscillation_events = 0
             sleep_sigs = [_sleep_poll_signature(call) for call in calls]
             sleep_durs = [_sleep_poll_duration_seconds(call) for call in calls]
             has_errors = any(r.is_error for r in results)

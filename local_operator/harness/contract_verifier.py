@@ -455,19 +455,46 @@ def _is_unsafe_credential_hardcode_demand(
     return False
 
 
+_EXPLICIT_BUDGET_OR_TRUNCATION_RE = re.compile(
+    r"\b(?:inspection\s+(?:budget|turn\s+limit)\s+(?:exhausted|reached)"
+    r"|(?:budget|turn\s+limit|request\s+limit|time\s+limit)\s+(?:exhausted|reached)"
+    r"|output\s+was\s+truncated\s+before"
+    r"|truncated\s+before\s+(?:printing|checking|verifying|inspecting)"
+    r"|did\s+not\s+have\s+(?:enough\s+)?turns?\s+to\s+(?:verify|check|inspect)"
+    r"|ran\s+out\s+of\s+(?:turns?|inspection\s+turns?|budget|requests?))\b",
+    re.IGNORECASE,
+)
 _INCOMPLETE_INSPECTION_ADMISSION_RE = re.compile(
     r"\b(?:could\s+not\s+(?:verify|check|inspect|confirm)"
     r"|unable\s+to\s+(?:verify|check|inspect|confirm)"
-    r"|not\s+(?:yet\s+)?(?:verified|checked|inspected)"
-    r"|inspection\s+(?:budget|turn\s+limit)\s+(?:exhausted|reached)"
-    r"|output\s+was\s+truncated\s+before"
-    r"|truncated\s+before\s+(?:printing|checking|verifying)"
-    r"|did\s+not\s+have\s+(?:enough\s+)?turns?\s+to\s+(?:verify|check|inspect))\b",
+    r"|not\s+(?:yet\s+)?(?:verified|checked|inspected))\b",
     re.IGNORECASE,
 )
 _CONCRETE_CONTRADICTING_VALUE_RE = re.compile(
     r"(?:\b(?:observed|found|got|returned|contains|equals|actual\s*=)"
-    r"\s*[:=]?\s*[\d\"'\[\{]|\bFAIL:)",
+    r"\s*[:=]?\s*(?:[\d\"'\[\{]|(?:True|False|None)\b)"
+    r"|\bFAIL:"
+    r"|\bERROR:"
+    r"|(?:is|==|!=)\s*(?:False|None)\b"
+    r"|!="
+    r"|\b(?:exists|valid|ok|passed|present|found|matched)\s*[:=]\s*False\b"
+    r"|\b(?:os\.path\.exists|Path\([^)]+\)\.exists)\b"
+    r"|\bFileNotFoundError\b"
+    r"|\bNo\s+such\s+file(?:\s+or\s+directory)?\b"
+    r"|\bdoes\s+not\s+exist\b"
+    r"|\bmissing\s+(?:file|deliverable|artifact|output|sheet|slide|page|column|row)\b"
+    r"|\b(?:file|path|deliverable|artifact|directory|sheet|slide|record|row|entry)\s+"
+    r"(?:was\s+|is\s+)?not\s+found\b"
+    r"|\bfile\s+not\s+found\b"
+    r"|\bnot\s+found\s+(?:on\s+disk|in\s+workspace|at\s+path)\b"
+    r"|\b(?:returncode|return\s+code|exit\s+(?:code|status))\s*(?:[:=]|of|was|is)?\s*-?[1-9]\d*\b"
+    r"|\bSyntax\s*Error\b"
+    r"|\b(?:BadZipFile|JSONDecodeError|XMLSyntaxError|ParseError|UnicodeDecodeError"
+    r"|KeyError|ValueError|AssertionError)\b"
+    r"|\bTraceback\b"
+    r"|\b(?:corrupt(?:ed)?|malformed|invalid\s+"
+    r"(?:pdf|zip|xlsx|docx|pptx|json|xml|csv|image|file|archive|header))\b"
+    r"|\b(?:0\s+bytes|empty\s+file|zero[\s-]byte)\b)",
     re.IGNORECASE,
 )
 
@@ -483,11 +510,15 @@ def _is_incomplete_inspection_defect(
 
     Prevents false FAILs when a verifier runs out of turns or hits stdout
     truncation before checking a requirement, while preserving every real defect
-    that quotes a concrete contradicting observed value or ``FAIL:`` assertion.
+    that quotes a concrete contradicting observed value, missing/corrupt file,
+    non-zero exit code, exception/traceback, or ``FAIL:`` assertion.
     """
-    del any_output_truncated, any_inspection_error
     combined = f"{actual or ''} {observed_evidence or ''}"
-    if _INCOMPLETE_INSPECTION_ADMISSION_RE.search(combined) is None:
+    has_explicit_limit = _EXPLICIT_BUDGET_OR_TRUNCATION_RE.search(combined) is not None
+    has_generic_admission = _INCOMPLETE_INSPECTION_ADMISSION_RE.search(combined) is not None
+    if not has_explicit_limit and not (
+        has_generic_admission and (any_output_truncated or any_inspection_error)
+    ):
         return False
     return _CONCRETE_CONTRADICTING_VALUE_RE.search(combined) is None
 
@@ -504,11 +535,22 @@ _BEST_EFFORT_DISCLAIMER_RE = re.compile(
     re.IGNORECASE,
 )
 _HARD_SUBMISSION_OR_CONSTRAINT_MISS_RE = re.compile(
-    r"\b(?:not\s+(?:submitted|booked|placed|completed|selected|checked|applied|entered|saved)"
+    r"\b(?:"
+    r"(?:not|never)\s+(?:submitted|booked|placed|completed|selected|checked"
+    r"|applied|entered|saved|paid|confirmed|sent|created|updated)"
+    r"|(?:did\s+not|didn't|failed\s+to|was\s+not|were\s+not"
+    r"|has\s+not\s+been|have\s+not\s+been)\s+"
+    r"(?:submit|submitted|book|booked|place|placed|complete|completed"
+    r"|select|selected|check|checked|apply|applied|enter|entered"
+    r"|save|saved|pay|paid|confirm|confirmed|send|sent|create|created|update|updated)"
     r"|left\s+(?:blank|unchecked|unselected|empty)"
-    r"|missing\s+(?:order|booking|confirmation|selection)"
+    r"|(?:missing|no)\s+(?:order|booking|confirmation|payment|selection"
+    r"|submission|reservation|receipt)"
+    r"|0\s+(?:bookings?|orders?|confirmations?|submissions?|reservations?)"
+    r"|(?:unsubmitted|unselected|unconfirmed|unbooked|absent|omitted)"
     r"|wrong\s+(?:date|time|price|item|quantity|address|name)"
-    r"|exceeds?\s+(?:budget|limit|cap))\b",
+    r"|exceeds?\s+(?:budget|limit|cap)"
+    r")\b",
     re.IGNORECASE,
 )
 
@@ -522,14 +564,16 @@ def _is_best_effort_disclaimer_defect(
 ) -> bool:
     """Return True when a defect flags a standard vendor best-effort disclaimer.
 
-    Strictly rejects downgrade whenever ``actual`` reports an unsubmitted,
+    Searches only ``actual`` and ``observed_evidence`` (never ``expected``, so
+    prompt-requested disclaimer copy that is missing is never downgraded) and
+    strictly rejects downgrade whenever either field reports an unsubmitted,
     unselected, missing, wrong, or over-budget hard constraint failure.
     """
-    del check_name
-    combined = f"{actual or ''} {observed_evidence or ''} {expected or ''}"
-    if _BEST_EFFORT_DISCLAIMER_RE.search(combined) is None:
+    del check_name, expected
+    observed_text = f"{actual or ''} {observed_evidence or ''}"
+    if _BEST_EFFORT_DISCLAIMER_RE.search(observed_text) is None:
         return False
-    if _HARD_SUBMISSION_OR_CONSTRAINT_MISS_RE.search(actual or "") is not None:
+    if _HARD_SUBMISSION_OR_CONSTRAINT_MISS_RE.search(observed_text) is not None:
         return False
     return True
 
@@ -2355,14 +2399,22 @@ def build_h1_blind_prompt(
         sections.append("Mutated / discovered workspace deliverables: (none recorded on disk)")
 
     if pre_mutation_backups:
-        sections.append(
-            "Read-only pre-mutation backups (diff edited deliverables against originals in eval):"
-        )
+        existing_backups: list[tuple[str, str]] = []
         for orig, backup in list(pre_mutation_backups.items())[:8]:
+            try:
+                if Path(backup).is_file():
+                    existing_backups.append((str(orig), str(backup)))
+            except OSError:
+                continue
+        if existing_backups:
             sections.append(
-                f"- {scrub_secrets(str(orig), secrets)} -> "
-                f"{scrub_secrets(str(backup), secrets)}"
+                "Read-only pre-mutation backups "
+                "(diff edited deliverables against originals in eval):"
             )
+            for orig_s, backup_s in existing_backups:
+                sections.append(
+                    f"- {scrub_secrets(orig_s, secrets)} -> " f"{scrub_secrets(backup_s, secrets)}"
+                )
 
     clean_inventory = [
         scrub_secrets(str(entry).strip(), secrets)
@@ -2962,9 +3014,10 @@ async def _run_single_verifier_child(
         0,
         (int(max_requests) - reserved_verdict_slots) - base_inspection_turns,
     )
-    # Cap setup-error recovery to at most 1 turn so Wave 1 (max_extra=2) reserves
-    # room for up to 1 recovery + 1 adaptive FAIL-confirmation turn without ever
-    # eroding reserved_verdict_slots, and Round 2 (max_extra=1) preserves 1 recovery.
+    # Cap setup-error recovery to at most 1 turn so Wave 1 (max_extra=3) reserves
+    # room for up to 1 recovery + adaptive FAIL-confirmation / truncation / browser
+    # bonus turns without eroding reserved_verdict_slots, and Round 2 (max_extra=1)
+    # preserves 1 recovery.
     max_recovery_turns = min(1, max_extra_inspection)
 
     state: dict[str, Any] = {

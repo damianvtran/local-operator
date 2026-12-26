@@ -1135,20 +1135,47 @@ def _filter_non_target_working_copies(
 
 
 _TIME_EXHAUSTION_REPORT_RE = re.compile(
-    r"\b(?:ran\s+out\s+of\s+time"
-    r"|out\s+of\s+time"
-    r"|insufficient\s+time\s+remaining"
-    r"|not\s+enough\s+time\s+remaining"
-    r"|time\s+(?:limit|budget)\s+(?:reached|exhausted|expired)"
-    r"|cannot\s+(?:finish|complete)\s+(?:in|within)\s+(?:the\s+)?remaining\s+time"
-    r"|timed?\s+out\s+waiting)\b",
+    r"\b(?:"
+    r"(?:(?:i|we)\s+(?:have\s+)?)?ran\s+out\s+of\s+time"
+    r"|(?:i\s+am|i'm|we\s+are|we're)\s+out\s+of\s+time"
+    r"|(?:insufficient|not\s+enough)\s+time\s+remaining"
+    r"|(?:wall[\s-]?time|task\s+time|time)\s+(?:limit|budget)\s+(?:reached|exhausted|expired)"
+    r"|(?:cannot|can't|could\s+not|couldn't|unable\s+to)\s+(?:finish|complete)"
+    r"(?:\s+(?:the\s+)?\w+){0,2}\s+(?:in|within)\s+(?:the\s+)?remaining\s+time"
+    r"|timed?\s+out\s+waiting\b[^.!?\n]{0,80}\b"
+    r"(?:could\s+not|couldn't|unable\s+to|stopped\s+early\s+before)\s+"
+    r"(?:finish|complete|finishing|completing)"
+    r")\b",
+    re.IGNORECASE,
+)
+_TIME_EXHAUSTION_NEGATION_RE = re.compile(
+    r"\b(?:"
+    r"(?:without(?:\s+ever)?|avoid(?:ed|ing|s)?|prevent(?:ed|ing|s)?|before)\b[^,;]*$"
+    r"|(?:did\s+not|didn't|do\s+not|don't|will\s+not|won't"
+    r"|would\s+not|wouldn't|never|not)\s+$"
+    r")",
+    re.IGNORECASE,
+)
+_TIME_EXHAUSTION_META_CONTEXT_RE = re.compile(
+    r"\b(?:fixed(?:\s+(?:a|the))?\s+(?:bug|issue|error|crash|edge\s+case)"
+    r"|(?:bug|issue|error|test|case)\s+(?:where|when|if|that)"
+    r"|handles?\s+(?:the\s+)?(?:case|error))\b",
     re.IGNORECASE,
 )
 
 
 def _assistant_reported_time_exhaustion(text: str) -> bool:
-    """Return True when the assistant's closing text explicitly reports wall-time exhaustion."""
-    return bool(text and _TIME_EXHAUSTION_REPORT_RE.search(text) is not None)
+    """Return True when the assistant's closing text affirmatively reports wall-time exhaustion."""
+    if not text:
+        return False
+    for match in _TIME_EXHAUSTION_REPORT_RE.finditer(text):
+        clause_prefix = re.split(r"[.!?\n]", text[: match.start()])[-1]
+        if _TIME_EXHAUSTION_NEGATION_RE.search(clause_prefix) is not None:
+            continue
+        if _TIME_EXHAUSTION_META_CONTEXT_RE.search(clause_prefix) is not None:
+            continue
+        return True
+    return False
 
 
 def _scan_contract_repair_dir(dir_path: Path) -> tuple[tuple[str, int, int], ...]:
@@ -8126,6 +8153,7 @@ class Session:
         # composition root owns but the session's lifetime governs.
         self._dispose_hooks: list[Callable[[], Awaitable[None] | None]] = []
         self._soft_detached_watchers: dict[int, asyncio.Task[Any]] = {}
+        self._exited_soft_detached_pids: set[int] = set()
         #: Teardown that must run after EVERY ordinary hook (see
         #: :meth:`add_dispose_hook`'s ``last``). Kept in its own list rather than
         #: appended in place because a late hook is registered EARLY — often
@@ -24407,30 +24435,38 @@ class Session:
         from local_operator.harness.loop import _is_soft_detached_poll_call
 
         watchers = getattr(self, "_soft_detached_watchers", None)
-        live_pids: set[int] = (
-            {
-                int(pid)
-                for pid, task in watchers.items()
-                if isinstance(pid, int)
-                and not isinstance(pid, bool)
-                and pid > 0
-                and not task.done()
-            }
-            if isinstance(watchers, Mapping)
-            else set()
-        )
+        live_pids: set[int] = set()
+        exited_pids: set[int] = set(getattr(self, "_exited_soft_detached_pids", ()) or ())
+        if isinstance(watchers, Mapping):
+            for pid, task in watchers.items():
+                if not (isinstance(pid, int) and not isinstance(pid, bool) and pid > 0):
+                    continue
+                if task.done():
+                    exited_pids.add(int(pid))
+                else:
+                    live_pids.add(int(pid))
         call_by_id = (
             {tc.id: tc for tc in (prev_assistant.tool_calls or ())}
             if prev_assistant is not None
             else {}
         )
         for msg in tool_msgs:
+            # Never refund budget on errored or tool_gate-refused calls (e.g.,
+            # once reserve_final_handoff_reached() starts refusing polls with a
+            # synthetic is_error=True result); otherwise each refusal would
+            # bump max_requests by +1 and spin up to 12 wasted model turns.
+            if msg.is_error:
+                return False
             payload = msg.provider_payload if isinstance(msg.provider_payload, Mapping) else {}
             details = payload.get("details")
             if isinstance(details, Mapping) and details.get("soft_detached") is True:
                 continue
             tc = call_by_id.get(msg.tool_call_id or "")
-            if tc is not None and _is_soft_detached_poll_call(tc, tracked_pids=live_pids):
+            if tc is not None and _is_soft_detached_poll_call(
+                tc,
+                tracked_pids=live_pids,
+                exited_pids=exited_pids,
+            ):
                 continue
             return False
         return True
@@ -36223,19 +36259,31 @@ class Session:
         if watchers is None:
             self._soft_detached_watchers = {}
             watchers = self._soft_detached_watchers
+        exited = getattr(self, "_exited_soft_detached_pids", None)
+        if exited is None:
+            self._exited_soft_detached_pids = set()
+            exited = self._exited_soft_detached_pids
+        exited.discard(pid)
         if isinstance(watcher, asyncio.Task):
             watchers[pid] = watcher
-            watcher.add_done_callback(lambda _t, p=pid: watchers.pop(p, None))
+
+            def _on_done(_t: asyncio.Task[Any], p: int = pid) -> None:
+                watchers.pop(p, None)
+                exited.add(p)
+
+            watcher.add_done_callback(_on_done)
 
     def _cancel_soft_detached_watchers(self) -> None:
         """Cancel any active 5m-TTL soft-detached foreground bash watchers."""
         watchers = getattr(self, "_soft_detached_watchers", None)
-        if not watchers:
-            return
-        for task in list(watchers.values()):
-            if not task.done():
-                task.cancel()
-        watchers.clear()
+        if watchers:
+            for task in list(watchers.values()):
+                if not task.done():
+                    task.cancel()
+            watchers.clear()
+        exited = getattr(self, "_exited_soft_detached_pids", None)
+        if isinstance(exited, set):
+            exited.clear()
 
     def _build_tool_context(self) -> ToolContext:
         # This context is REBUILT on every turn, so anything that must outlive

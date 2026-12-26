@@ -2858,7 +2858,7 @@ def _process_eval_images(
             and max(w, h) >= EVAL_IMAGE_FULL_FRAME_MIN_LONG_EDGE
         )
 
-    # Auto-tile >=5 valid images only when no explicit max_edge was supplied,
+    # Auto-tile >=2 valid images only when no explicit max_edge was supplied,
     # respecting explicit zoom/resolution requests.
     can_auto_tile = (
         might_auto_tile
@@ -2910,7 +2910,7 @@ def _process_eval_images(
             )
             return blocks, lines
 
-    # Non-tiled path (1..2 images, explicit max_edge zoom crops, tool-level
+    # Non-tiled path (1 image, explicit max_edge zoom crops, tool-level
     # zoom override, or Pillow fallback): emit up to EVAL_IMAGE_MAX_COUNT blocks.
     lines.extend(msg for idx, msg in entry_errors if idx < EVAL_IMAGE_MAX_COUNT)
     individual_entries = [entry for entry in decoded_entries if entry[0] < EVAL_IMAGE_MAX_COUNT][
