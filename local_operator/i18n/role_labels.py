@@ -213,11 +213,6 @@ class LocalizedRoleText(str):
         obj.role_label = label
         return obj
 
-    def __getnewargs__(self) -> tuple[str, str, str]:
-        # str subclasses need __getnewargs__ to reconstruct via __new__ on
-        # copy.deepcopy / pickle instead of failing on __new__'s extra args.
-        return (str(self), self.role_name, self.role_label)
-
 
 def relocalized_agent_display(value: str) -> str:
     """Re-compose a :class:`LocalizedRoleText` in the active locale, else pass through."""

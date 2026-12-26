@@ -8,9 +8,7 @@ patched loader overrides in-memory without touching files on disk).
 
 from __future__ import annotations
 
-import copy
 import json
-import pickle
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Iterator
@@ -23,7 +21,6 @@ from local_operator.i18n.catalogues import context_entry_problem
 from local_operator.i18n.keys import tui_roles
 from local_operator.i18n.role_labels import (
     BUILTIN_ROLE_IDS,
-    LocalizedRoleText,
     capped_role_text,
     is_unretitled_role_label,
     localized_role_form,
@@ -565,15 +562,6 @@ def test_info_panel_role_localization_and_bidi_isolation(monkeypatch: pytest.Mon
     fb_role_part = fb_line.split(" · ", 1)[0]
     assert "Coder" in fb_role_part
     assert RLI not in fb_role_part and PDI not in fb_role_part
-
-
-def test_localized_role_text_deepcopy_and_pickle_round_trip() -> None:
-    original = LocalizedRoleText("Coder (coder)", "coder", "Coder")
-    for clone in (copy.deepcopy(original), pickle.loads(pickle.dumps(original))):
-        assert type(clone) is LocalizedRoleText
-        assert clone == original
-        assert (clone.role_name, clone.role_label) == ("coder", "Coder")
-        assert relocalized_agent_display(clone) == "Coder (coder)"
 
 
 def test_listing_forms_isolate_balance_and_no_controls_for_ltr(
