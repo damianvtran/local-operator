@@ -242,10 +242,7 @@ class ComputerParams(BaseModel):
     # Observe / lease fields
     mode: ObserveMode | LeaseMode | None = Field(
         default=None,
-        description=(
-            "observe mode: ax, ax_diff, window_screenshot, screenshot, stream_frames or ocr; "
-            "legacy lease_acquire alias for lease_mode (prefer lease_mode)."
-        ),
+        description="Observe mode; legacy lease_acquire alias (prefer lease_mode).",
     )
     base_observation_id: str | None = Field(
         default=None, description="Base observation_id for ax_diff."
@@ -6116,16 +6113,13 @@ def build_computer_tool(
         label="Computer",
         describe_approval=_describe_computer_approval,
         description=(
-            "Drive native desktop apps via the Local Operator Computer companion (auto-starts). "
-            "AX-first with sparse-AX auto-screenshot, "
-            "pointer/key/type actions, batches. No prior observe: type/key and "
-            "click/double_click/scroll/drag take screen coordinates (top-left display points) "
-            "without observation_id/frame_id on hosts with 'direct_actions' (older hosts: "
-            "observe first). "
-            "cursor_scope defaults to 'desktop'. Leases; steerable workers with "
-            "executive_session_id/ask_executive. Use `browser` for web (never bypass denial), "
-            "`bash`/`console` for terminals. background=one-window AX; input=foreground. "
-            "Keep `i` public. Playbook: `guide://computer`."
+            "Drive native desktop apps via Computer companion (auto-starts). "
+            "AX-first (auto-screenshots sparse AX), pointer/key/type actions, batches. "
+            "No prior observe: type/key and click/double_click/scroll/drag take display coords "
+            "on hosts with 'direct_actions' (else observe first). "
+            "Leases; steerable workers (executive_session_id/ask_executive). "
+            "Use `browser` for web, `bash`/`console` for terminals. "
+            "background=one-window AX; input=foreground. Keep `i` public. `guide://computer`."
         ),
         parameters=schema,
         approval_tier="exec",
