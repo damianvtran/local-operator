@@ -1545,7 +1545,7 @@ def test_pruning_dimension_aware_image_tokens_and_32k_rewrite_cap() -> None:
 
 @pytest.mark.asyncio
 async def test_eval_output_caps_and_smart_single_vs_batch_image_scaling(tmp_path: Path) -> None:
-    assert builtin.EVAL_OUTPUT_LIMIT_CHARS == 4 * 1024
+    assert builtin.EVAL_OUTPUT_LIMIT_CHARS == 8 * 1024
     assert builtin.EVAL_ERROR_OUTPUT_LIMIT_CHARS == 6 * 1024
     assert builtin.TOOL_OUTPUT_LIMIT_CHARS == 8 * 1024
     assert builtin.READ_OUTPUT_LIMIT_CHARS == 8 * 1024
@@ -1606,12 +1606,23 @@ async def test_eval_output_caps_and_smart_single_vs_batch_image_scaling(tmp_path
     with Image.open(io.BytesIO(base64.b64decode(single_tall[0].data))) as im:
         assert max(im.size) == 1280
 
-    # Gen 29 P1.2: 2-image batch without max_edge auto-tiles into ONE 1568px sheet;
-    # explicit max_edge=1280 stays un-tiled!
+    # Gen 30 P1.4: 2-image eval batch stays un-tiled (min_count == 3); 3 images
+    # without max_edge auto-tile into ONE tight <=1280px sheet!
+    batch_2, _ = eval_tool._process_eval_images(
+        [
+            {"data_b64": slide_b64, "caption": "slide"},
+            {"data_b64": tall_b64, "caption": "doc"},
+        ],
+        context=None,
+        tool_call_id="tc-b1-pair",
+    )
+    assert len(batch_2) == 2
+
     batch_blks, _ = eval_tool._process_eval_images(
         [
             {"data_b64": slide_b64, "caption": "slide"},
             {"data_b64": tall_b64, "caption": "doc"},
+            {"data_b64": slide_b64, "caption": "slide2"},
         ],
         context=None,
         tool_call_id="tc-b1",

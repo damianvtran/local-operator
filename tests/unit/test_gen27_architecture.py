@@ -816,7 +816,7 @@ async def test_gen27_a3_incomplete_coverage_pass_rejection_and_r_prefixed_ground
     tmp_path: Path,
 ) -> None:
     assert cv.COLD_VERIFIER_TARGET_EFFORT == "medium"
-    assert cv.COLD_VERIFIER_MAX_REQUESTS == 7
+    assert cv.COLD_VERIFIER_MAX_REQUESTS == 6
     assert "unverified_requirements" in cv._UNIFIED_COLD_SUBMIT_VERDICT_PARAMETERS["properties"]
 
     # 1. R<k> PASS: and R<k> FAIL: parsing & check-name extraction.
@@ -1408,7 +1408,7 @@ async def test_gen27_b1_b2_persistent_eval_kickoff_and_exec_only_batching_nudge(
     eval_desc = eval_tool.build_eval_tool().description
     assert "variables, imports, and helpers persist across calls" in eval_desc
     assert "Use for Python computation" in eval_desc
-    assert ">=2 without max_edge" in eval_desc
+    assert ">=3 without max_edge" in eval_desc
     assert "Prefer over bash" not in eval_desc
 
     # 2. Execution-only 4+ sequential batching nudge (autonomous_checkpoints=True):
@@ -1555,10 +1555,11 @@ async def test_gen27_b3_b4_read_tiling_4plus_1568px_pruning_and_mcp_enum_normali
     assert pruning.STALE_TOOL_READ_IMAGES_KEEP == 4
     assert pruning.SHOW_IMAGE_STREAM_KEEP == 3
     assert eval_tool.EVAL_IMAGE_DEFAULT_EDGE == 896
-    assert eval_tool.EVAL_IMAGE_CONTACT_SHEET_MAX_EDGE == 1568
+    assert eval_tool.EVAL_IMAGE_CONTACT_SHEET_MAX_EDGE == 1280
     assert loop_mod.READ_BATCH_CONTACT_SHEET_MIN_COUNT == 2
     assert loop_mod.READ_BATCH_CONTACT_SHEET_MAX_TILES == 4
-    assert loop_mod.READ_BATCH_CONTACT_SHEET_MAX_EDGE == 1568
+    assert loop_mod.READ_BATCH_CONTACT_SHEET_PAIR_MAX_EDGE == 1024
+    assert loop_mod.READ_BATCH_CONTACT_SHEET_MAX_EDGE == 1280
 
     # 2. Gen 29 P1.2 parallel read(img) tiling: 1 stays untiled; 2-4 tile into one 1568px sheet!
     loop = loop_mod.AgentLoop()
@@ -1615,8 +1616,8 @@ async def test_gen27_b3_b4_read_tiling_4plus_1568px_pruning_and_mcp_enum_normali
     assert sheet_blk.captured_frame.producer_scope == "builtin:read"
     assert sheet_blk.captured_frame.stream_id == "batch_sheet"
     with Image.open(io.BytesIO(base64.b64decode(sheet_blk.data))) as sheet_im:
-        assert max(sheet_im.size) <= 1568
-        assert max(sheet_im.size) > 1024  # crisp ~770px/tile vs old blurry 1024px cap!
+        assert max(sheet_im.size) <= 1280
+        assert max(sheet_im.size) > 1024  # crisp 4-tile 1280px contact sheet!
 
     # 2 parallel reads where 1 has crop -> only 1 eligible (<2) -> stays untiled!
     ctx_crop, res_crop = _make_read_batch(2, ranged_idx=2)

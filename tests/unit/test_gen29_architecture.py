@@ -473,25 +473,26 @@ async def test_gen29_p1_1_preserves_dispatched_reminders_on_all_cached_routes(
 
 @pytest.mark.asyncio
 async def test_gen29_p1_2_p1_3_vision_calibration_2img_tiling_and_4kib_stdout() -> None:
-    # P1.2 constants
+    # P1.2 constants (updated for Gen 30: eval min_count == 3, read stays 2)
     assert pruning.OPENAI_IMAGE_TOKEN_ESTIMATE == 1140
-    assert eval_tool.EVAL_IMAGE_CONTACT_SHEET_MIN_COUNT == 2
+    assert eval_tool.EVAL_IMAGE_CONTACT_SHEET_MIN_COUNT == 3
     assert loop_mod.READ_BATCH_CONTACT_SHEET_MIN_COUNT == 2
-    assert ">=2 without max_edge" in eval_tool.build_eval_tool().description
-    assert ">=2 auto-tile" in eval_tool.build_readonly_eval_tool(Path("/tmp")).description
+    assert ">=3 without max_edge" in eval_tool.build_eval_tool().description
+    assert ">=3 auto-tile" in eval_tool.build_readonly_eval_tool(Path("/tmp")).description
 
-    # P1.3 stdout limits (4 KiB main loop; 6 KiB eval error; 8 KiB read & CV ro-eval)
-    assert builtin.EXEC_OUTPUT_LIMIT_CHARS == 4 * 1024
-    assert builtin.BASH_OUTPUT_LIMIT_CHARS == 4 * 1024
-    assert builtin.EVAL_OUTPUT_LIMIT_CHARS == 4 * 1024
+    # P1.3 stdout limits (Gen 30 P1.1: 8 KiB main loop; 6 KiB eval error; 8 KiB read & CV ro-eval)
+    assert builtin.EXEC_OUTPUT_LIMIT_CHARS == 8 * 1024
+    assert builtin.BASH_OUTPUT_LIMIT_CHARS == 8 * 1024
+    assert builtin.EVAL_OUTPUT_LIMIT_CHARS == 8 * 1024
     assert builtin.EVAL_ERROR_OUTPUT_LIMIT_CHARS == 6 * 1024
     assert builtin.READ_OUTPUT_LIMIT_CHARS == 8 * 1024
     assert cv.UNIFIED_RO_EVAL_OUTPUT_LIMIT_CHARS == 8 * 1024
 
-    # eval show_image: 2 images without max_edge auto-tile into 1 1568px contact sheet;
-    # explicit max_edge AND tool default_max_edge (Cold Verifier) stay un-tiled!
+    # Gen 30 P1.4: 2-image eval stays un-tiled (min_count == 3), 3-image eval
+    # without max_edge auto-tiles into 1 tight <=1280px contact sheet; explicit
+    # max_edge AND tool default_max_edge (Cold Verifier) stay un-tiled!
     img_b64 = base64.b64encode(_make_png(1600, 900, (20, 90, 180))).decode("ascii")
-    blocks_2, lines_2 = eval_tool._process_eval_images(
+    blocks_2, _lines_2 = eval_tool._process_eval_images(
         [
             {"data_b64": img_b64, "caption": "a"},
             {"data_b64": img_b64, "caption": "b"},
@@ -499,8 +500,19 @@ async def test_gen29_p1_2_p1_3_vision_calibration_2img_tiling_and_4kib_stdout() 
         None,
         tool_call_id="ev-2",
     )
-    assert len(blocks_2) == 1
-    assert any("contact sheet: 2 images tiled" in ln for ln in lines_2)
+    assert len(blocks_2) == 2
+
+    blocks_3, lines_3 = eval_tool._process_eval_images(
+        [
+            {"data_b64": img_b64, "caption": "a"},
+            {"data_b64": img_b64, "caption": "b"},
+            {"data_b64": img_b64, "caption": "c"},
+        ],
+        None,
+        tool_call_id="ev-3",
+    )
+    assert len(blocks_3) == 1
+    assert any("contact sheet: 3 images tiled" in ln for ln in lines_3)
 
     blocks_2_cv, _ = eval_tool._process_eval_images(
         [
@@ -1202,8 +1214,8 @@ def test_gen29_p2_2_incomplete_inspection_defect_filter() -> None:
 async def test_gen29_p2_3_parallel_browser_bonus_and_truncation_unverified_bonus(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert cv.COLD_VERIFIER_MAX_REQUESTS == 7
-    assert cv.MAX_BROWSER_INSPECT_BONUS_TURNS == 1
+    assert cv.COLD_VERIFIER_MAX_REQUESTS == 6
+    assert cv.MAX_BROWSER_INSPECT_BONUS_TURNS == 0
     assert cv.parse_contract_script_unverified_lines(
         "R1 PASS: a\nR2 UNVERIFIED: second file pending\nUNVERIFIED: tab check"
     ) == ("second file pending", "tab check")
@@ -1288,7 +1300,9 @@ async def test_gen29_p2_3_parallel_browser_bonus_and_truncation_unverified_bonus
             open_browser_tabs=[{"index": "0", "title": "App", "url": "http://127.0.0.1:8080/"}],
         )
         assert out1.merged_verdict == "PASS"
-        assert turns_1["refused"] == 4  # base 2 + 1 parallel browser bonus = 3 -> Turn 4 refused
+        assert (
+            turns_1["refused"] == 3
+        )  # Gen 30: MAX_BROWSER_INSPECT_BONUS_TURNS == 0 -> Turn 3 refused
         assert out1.h1.requests <= cv.COLD_VERIFIER_MAX_REQUESTS
         cv.cleanup_contract_dir(out1.contract_dir)
     finally:
@@ -1350,13 +1364,14 @@ async def test_gen29_p2_3_parallel_browser_bonus_and_truncation_unverified_bonus
         )
         assert out2.merged_verdict == "PASS"
         assert (
-            turns_2["refused"] == 4
-        )  # base 2 + 1 multi-artifact UNVERIFIED bonus = 3 -> Turn 4 refused
+            turns_2["refused"] == 3
+        )  # Gen 30: multi-target Turn-1 UNVERIFIED bonus removed -> Turn 3 refused
         cv.cleanup_contract_dir(out2.contract_dir)
     finally:
         await sess2.dispose()
 
-    # Case 3: Truncated eval stdout on Wave 1 grants +1 truncation bonus (Turn 4 refused).
+    # Case 3: Genuine 8 KiB truncation on final base inspection turn (Turn 2) grants
+    # +1 truncation recovery bonus (Turn 4 refused, <= 6 requests).
     turns_3 = {"n": 0, "refused": None}
 
     def _handler_trunc(req: ChatRequest) -> list[Any]:
@@ -1384,8 +1399,8 @@ async def test_gen29_p2_3_parallel_browser_bonus_and_truncation_unverified_bonus
                     )
                 ]
             )
-        if t == 1:
-            return _tool_turn([("eval", {"code": "print('x' * 20000)"}, "et-1")])
+        if t == 2:
+            return _tool_turn([("eval", {"code": "print('x' * 20000)"}, "et-2")])
         return _tool_turn([("eval", {"code": f"print('R{t} PASS: ok')"}, f"et-{t}")])
 
     sess3 = Session(

@@ -791,7 +791,7 @@ async def test_verifier_browser_timezone_and_multi_tab_all_mode(
             url=f"http://127.0.0.1:8000/tab/{i}",
             ws_url=f"ws://127.0.0.1:9222/devtools/page/{i}",
         )
-        for i in range(6)
+        for i in range(7)
     )
     monkeypatch.setattr(vb, "_discover_loopback_cdp_tabs", lambda **_kw: (fake_tabs, (9222,), None))
 
@@ -816,8 +816,8 @@ async def test_verifier_browser_timezone_and_multi_tab_all_mode(
     monkeypatch.setattr(vb, "_inspect_tab_via_cdp", _fake_inspect)
     batch = await vb.inspect_local_browser("all")
     assert batch.ok
-    assert len(batch.tabs) == vb.MAX_MULTI_TAB_SNAPSHOTS == 4
-    assert captured_shot_flags == [False, False, False, False]
+    assert len(batch.tabs) == vb.MAX_MULTI_TAB_SNAPSHOTS == 6
+    assert captured_shot_flags == [False, False, False, False, False, False]
     assert batch.snapshot_data is not None
     assert batch.snapshot_data["timezone"] == "America/New_York"
     assert "Browser timezone: America/New_York (UTC-05:00)" in batch.summary
@@ -861,7 +861,7 @@ def test_kickoff_prompt_lean_and_omits_double_audit_when_cv_active(tmp_path: Pat
 def test_eval_show_image_auto_tiling_and_explicit_zoom_preservation() -> None:
     raw_items = [
         {
-            "data_b64": base64.b64encode(_make_png(400, 300, (i * 40, 80, 180))).decode("ascii"),
+            "data_b64": base64.b64encode(_make_png(800, 600, (i * 40, 80, 180))).decode("ascii"),
             "caption": f"slide {i}",
             "max_edge": None,
         }
@@ -987,7 +987,7 @@ def test_pruning_user_captured_frame_reclaimable_only_when_superseded_and_bounds
 
 @pytest.mark.asyncio
 async def test_output_read_diet_and_third_page_ranged_read_hint(tmp_path: Path) -> None:
-    assert builtin.EVAL_OUTPUT_LIMIT_CHARS == 4 * 1024
+    assert builtin.EVAL_OUTPUT_LIMIT_CHARS == 8 * 1024
     assert builtin.READ_RANGE_OUTPUT_LIMIT_CHARS == 16 * 1024
     assert eval_tool.EVAL_IMAGE_DEFAULT_EDGE == 896
     assert DUPLICATE_READ_TEXT_MAX_AGE_ASSISTANT_TURNS == 6
