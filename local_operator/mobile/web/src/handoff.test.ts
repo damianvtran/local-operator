@@ -65,6 +65,32 @@ it.each(["logout", "login sweep", "discard"])("stops replay after %s", async act
 	expect(post).toHaveBeenCalledOnce();
 });
 
+it("allows the first memory-only send but never automatically replays without a scope marker", async () => {
+	const write = vi.spyOn(localStorage, "setItem").mockImplementation(() => { throw new DOMException("full", "QuotaExceededError"); });
+	post.mockRejectedValueOnce(new TypeError("offline")).mockResolvedValueOnce(queued());
+	try {
+		const result = submitContinuation("abc", "prompt", "private").catch(error => error);
+		await vi.advanceTimersByTimeAsync(100);
+		localStorage.clear(); // login page in another tab, no marker to remove
+		await vi.advanceTimersByTimeAsync(180_000);
+		expect(post).toHaveBeenCalledOnce();
+		expect(await result).toBeInstanceOf(TypeError);
+		expect(getPendingContinuation("abc")?.text).toBe("private");
+	} finally { write.mockRestore(); }
+});
+
+it("a disconnected replay cannot disprove earlier admission", async () => {
+	post.mockResolvedValueOnce(new Response("", { status: 504 }))
+		.mockResolvedValueOnce(new Response("", { status: 409 }))
+		.mockResolvedValueOnce(queued());
+	const result = submitContinuation("abc", "prompt", "original").catch(error => error);
+	await vi.advanceTimersByTimeAsync(500);
+	expect(await result).toBeInstanceOf(Error);
+	expect(getPendingContinuation("abc")?.text).toBe("original");
+	await submitContinuation("abc", "prompt", "new");
+	expect(bodies()).toEqual(Array(3).fill(bodies()[0]));
+});
+
 it("never clears a replacement's envelope on a stale ack", async () => {
 	let finish!: (response: Response) => void;
 	post.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
@@ -109,8 +135,13 @@ it("backs off within one budget and never retries a definitive refusal", async (
 	await failed;
 	expect(post.mock.calls.length).toBeLessThanOrEqual(12);
 	expect(getPendingContinuation("abc")?.text).toBe("keep");
-	post.mockReset().mockResolvedValueOnce(new Response("", { status: 422 }));
-	await expect(submitContinuation("abc", "prompt", "keep")).rejects.toMatchObject({ status: 422 });
+	const original = getPendingContinuation("abc");
+	post.mockReset().mockResolvedValueOnce(new Response("", { status: 409 }));
+	await expect(submitContinuation("abc", "prompt", "keep")).rejects.toMatchObject({ status: 409 });
 	expect(post).toHaveBeenCalledOnce();
-	expect(getPendingContinuation("abc")).toBeNull();
+	expect(getPendingContinuation("abc")).toEqual(original);
+	post.mockReset().mockResolvedValueOnce(new Response("", { status: 422 }));
+	await expect(submitContinuation("fresh", "prompt", "keep")).rejects.toMatchObject({ status: 422 });
+	expect(post).toHaveBeenCalledOnce();
+	expect(getPendingContinuation("fresh")).toBeNull();
 });

@@ -1105,7 +1105,7 @@ export function SessionScreen({
 export function TemporaryTombstone({ sessionId }: { sessionId: string }) {
 	const enabled = temporaryChatsEnabled(useCapabilities());
 	const stillHere = useRouteGuard();
-	const startTemporary = useSessionStart(true);
+	const { start: startTemporary, held, openHeld } = useSessionStart(`temporary:${sessionId}`, true);
 	const [draft] = useState(() => getDraft(sessionId));
 	const [starting, setStarting] = useState(false);
 	const [error, setError] = useState("");
@@ -1151,13 +1151,13 @@ export function TemporaryTombstone({ sessionId }: { sessionId: string }) {
 					{enabled ? (
 						<button
 							type="button"
-							onClick={() => void startNew()}
+							onClick={held ? openHeld : () => void startNew()}
 							disabled={starting}
 							aria-busy={starting}
 							className="flex min-h-11 items-center justify-center gap-2 rounded-sm bg-accent-wash px-4 text-body font-medium text-accent"
 						>
 							<ChromeIcon name="temporary" size={16} />
-							{messageRuntime.t("relay.session.temporary_new")}
+							{held ? messageRuntime.t("relay.session_mentions.pill_label_unknown", { name: held }) : messageRuntime.t("relay.session.temporary_new")}
 						</button>
 					) : null}
 					<button type="button" onClick={() => navigate("/")} className="min-h-11 px-4 text-body text-ink-muted">

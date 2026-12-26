@@ -163,11 +163,15 @@ def _switch(client: Any, sid: str) -> tuple[float, int]:
 
 
 def probe(home: Path, count: int) -> Samples:
-    from scripts.bench_cold_send_http import _kill_runtime, _runtime_children, _standby_children
+    import httpx
+
+    from scripts.bench_cold_send_http import (
+        _kill_runtime,
+        _runtime_children,
+        _standby_children,
+    )
     from scripts.bench_desktop_open_attach import Server
     from scripts.bench_desktop_open_attach_fixtures import build
-
-    import httpx
 
     samples: Samples = {op: [] for op in BUDGET if op not in ("answer", "mobile_start")}
     server = Server(home, ROOT)

@@ -129,6 +129,30 @@ describe("session creation routes", () => {
 		expect(startBodies[1]).toBe(startBodies[0]);
 	});
 
+	it("retains a typed hold after ack loss and opens its authoritative SID only on explicit recovery", async () => {
+		history.replaceState(null, "", "#/");
+		render(<App />);
+		const button = await screen.findByRole("button", { name: "New session" });
+		const list = Stream.instances.find(source => source.url.startsWith("/api/sessions/events"))!;
+		await act(async () => list.emit("sessions", { sessions: [], capabilities: {
+			session_start: { version: 1, durable_idempotency: true, accept_starting: true },
+		} }));
+		vi.mocked(fetch).mockImplementationOnce(async (_, init) => {
+			startBodies.push(String(init?.body));
+			throw new TypeError("lost ack");
+		}).mockImplementationOnce(async (_, init) => {
+			startBodies.push(String(init?.body));
+			return Response.json({ code: "create_indeterminate", session_id: sessionId }, { status: 409 });
+		});
+		fireEvent.click(button);
+		await waitFor(() => expect(startBodies).toHaveLength(2));
+		expect(location.hash).toBe("#/");
+		expect(screen.queryByRole("button", { name: "New session" })).toBeNull();
+		fireEvent.click(screen.getByRole("button", { name: `Open session ${sessionId}` }));
+		await waitFor(() => expect(location.hash).toBe(`#/s/${sessionId}`));
+		expect(startBodies).toEqual([startBodies[0], startBodies[0]]);
+	});
+
 	it("resuming a past session opens the durable session stream and paints its welcome", async () => {
 		history.replaceState(null, "", "#/past");
 		render(<App />);

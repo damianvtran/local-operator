@@ -6,7 +6,7 @@ import { clearPendingEchoes } from "./pending-echo";
    replacement cookie or put old drafts back after that sweep. */
 const SCOPE_KEY = "lo-mobile-draft:scope:";
 let generation = 0;
-export function capturePrivateScope(): () => boolean {
+export function capturePrivateScope(): (requireMarker?: boolean) => boolean {
 	const current = generation;
 	try {
 		let scope = localStorage.getItem(SCOPE_KEY);
@@ -14,10 +14,14 @@ export function capturePrivateScope(): () => boolean {
 			scope = `${Date.now()}:${Math.random()}`;
 			localStorage.setItem(SCOPE_KEY, scope);
 		}
-		return () => current === generation && localStorage.getItem(SCOPE_KEY) === scope;
+		return () => {
+			try { return current === generation && localStorage.getItem(SCOPE_KEY) === scope; }
+			catch { return false; }
+		};
 	} catch {
-		// Quota pressure must not defeat the in-memory attachment fallback.
-		return () => current === generation;
+		// An explicit send can finish in memory, but another tab's login
+		// sweep is unverifiable. Never authorize a follow-up write on it.
+		return (requireMarker = false) => !requireMarker && current === generation;
 	}
 }
 

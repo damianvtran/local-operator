@@ -35,7 +35,7 @@ def summary(values: list[float]) -> dict[str, float]:
 
 async def probe(
     root: Path, workspace: Path, token: str, samples: int, lanes: int, history: int
-) -> dict:
+) -> dict[str, int | dict[str, float]]:
     # Delay app imports until HOME, config, credentials and cwd are isolated.
     from local_operator.asks import store
     from tests.e2e.harness import ScriptedStream, text_turn

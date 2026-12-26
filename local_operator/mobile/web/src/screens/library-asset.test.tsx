@@ -174,6 +174,27 @@ describe("library asset detail", () => {
 		expect(setDraft).not.toHaveBeenCalled();
 	});
 
+	it.each(["", "later draft"])("rejoins one asset intent without losing edits on return (%s)", async newer => {
+		let finish!: (result: unknown) => void;
+		startSession.mockImplementationOnce(() => new Promise(done => { finish = done; }));
+		const first = render(<LibraryAssetScreen assetId="la_0123456789abcdef" />);
+		const field = () => screen.getByLabelText("ask about this asset") as HTMLTextAreaElement;
+		await screen.findByText("launch notes");
+		fireEvent.change(field(), { target: { value: "original" } });
+		fireEvent.click(screen.getByRole("button", { name: "ask" }));
+		first.unmount();
+		render(<LibraryAssetScreen assetId="la_0123456789abcdef" />);
+		await screen.findByText("launch notes");
+		if (newer) fireEvent.change(field(), { target: { value: newer } });
+		fireEvent.click(screen.getByRole("button", { name: /ask|…/ }));
+		finish({ ok: true, session_id: "aaaaaaaaaaaa", starting: true });
+		await waitFor(() => expect(linkLibraryChat).toHaveBeenCalled());
+		expect(startSession).toHaveBeenCalledOnce();
+		expect(sendCommand).toHaveBeenCalledOnce();
+		expect(field().value).toBe(newer);
+		expect(location.hash).toBe("#/");
+	});
+
 	it("keeps the words as that session's draft when the send fails", async () => {
 		sendCommand.mockRejectedValue(new Error("session not ready"));
 		render(<LibraryAssetScreen assetId="la_0123456789abcdef" />);

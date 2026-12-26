@@ -12180,9 +12180,7 @@ def build_app(daemon: MobileDaemon):
         from local_operator.mobile.attach_client import fit_request_frame
 
         entry = _entry_for_session(daemon, session_id)
-        if entry is None or (
-            op == "prompt" and session_id in daemon.start_receipts().starting
-        ):
+        if entry is None or (op == "prompt" and session_id in daemon.start_receipts().starting):
             if op == "steer":
                 raise KeyError(session_id)
             # The winner is unknown until engage. At minimum, the mandatory
@@ -18144,7 +18142,11 @@ def _queue_first_prompt(root: Path, cwd: str, command: "ContinuationCommand") ->
     reconcile command_id with both reservations and the transcript, including
     a retry that reached the normal socket after publication.
     """
-    from local_operator.session.runtime.inbox import SOURCE_USER, InboxLine, append_for_successor
+    from local_operator.session.runtime.inbox import (
+        SOURCE_USER,
+        InboxLine,
+        append_for_successor,
+    )
 
     directory = _durable_user_session_dir(command.session_id, root=root)
     if directory is None:
@@ -18181,7 +18183,10 @@ async def _materialize_start(root: Path, sid: str, chosen: dict[str, str]) -> No
     birth row lets the usual recovery path finish the command even if both
     relay and child die before the handshake. Close the writer before spawn.
     """
-    from local_operator.session.model_selection import SELECTED_MODEL_CUSTOM_TYPE, SELECTION_VERSION
+    from local_operator.session.model_selection import (
+        SELECTED_MODEL_CUSTOM_TYPE,
+        SELECTION_VERSION,
+    )
     from local_operator.session.transcript import Transcript
 
     def open_birth():
@@ -18582,7 +18587,10 @@ class _ModelsMemo:
 def _configured_start_effort(provider: str, model_id: str) -> str | None:
     """Offline by construction: a Start must never wait for a provider listing."""
     from local_operator.config import ConfigManager
-    from local_operator.model.effort import configured_effort, resolve_configured_effort_in
+    from local_operator.model.effort import (
+        configured_effort,
+        resolve_configured_effort_in,
+    )
     from local_operator.paths import config_dir
 
     configured = configured_effort(ConfigManager(config_dir()))

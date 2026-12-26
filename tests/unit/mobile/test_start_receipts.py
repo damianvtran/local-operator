@@ -653,15 +653,19 @@ def test_capability_is_advertised_only_on_an_authenticated_listing(tmp_path, mon
 @pytest.mark.parametrize("photo", [False, True])
 async def test_starting_queues_a_real_first_turn_before_ready(tmp_path, monkeypatch, photo):
     """Hold the handshake, then reopen the spool with a real runtime and replay."""
+    # The upload helpers use httpx, not Starlette's httpx2 client.
+    from httpx import ASGITransport, AsyncClient
+
+    from local_operator.agents import AgentRegistry
+    from local_operator.harness.types import Message
     from local_operator.mobile.daemon import PROMPT_WAKE_DEADLINE_S
     from local_operator.session.model_selection import read_model_selection
     from local_operator.session.runtime import inbox, process
     from local_operator.session.runtime.serving import ServingSessionHandle
-    from local_operator.wakes import spooled
-    from local_operator.agents import AgentRegistry
     from local_operator.session.session import Session
     from local_operator.session.transcript import Transcript
     from local_operator.teams import TeamRegistry
+    from local_operator.wakes import spooled
     from tests.e2e.harness import TEST_MODEL, ScriptedStream, text_turn
     from tests.unit.mobile.test_image_uploads import COMMAND, _chunk, _photo, _send
     from tests.unit.session.runtime.test_prompt_admission_race import _idle
@@ -678,6 +682,7 @@ async def test_starting_queues_a_real_first_turn_before_ready(tmp_path, monkeypa
         assert ready_timeout_s == PROMPT_WAKE_DEADLINE_S
         assert _attachment(r.root, sid) == {"team": "squad", "agent": "", "goal": ""}
         selection = read_model_selection(r.root / "sessions" / sid)
+        assert selection is not None
         assert selection.selector == f"{provider}/{model}"
         assert selection.effort == effort == "high"
         starts.append(sid)
@@ -687,10 +692,10 @@ async def test_starting_queues_a_real_first_turn_before_ready(tmp_path, monkeypa
 
     daemon = MobileDaemon(port=0, password="fixture-password")
     monkeypatch.setattr(daemon, "_spawn_session", blocked)
-    transport = httpx.ASGITransport(app=build_app(daemon))
+    transport = ASGITransport(app=build_app(daemon))
     target = "/api/sessions/start"
     payload = body(team="SQUAD", model_id="gpt-4o", effort="high", accept_starting=True)
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
         assert (await client.post(target, json=payload)).status_code in (401, 403)
         await client.post("/login", data={"password": "fixture-password"})
         bad = await client.post(target, json={**payload, "accept_starting": 1})
@@ -726,15 +731,19 @@ async def test_starting_queues_a_real_first_turn_before_ready(tmp_path, monkeypa
             assert (await _send(client, [raw], session="no-such-chat")).status_code == 409
 
         for _ in range(2):  # same command after a lost HTTP response
-            ack = await _send(client, [raw], session=sid) if photo else await client.post(
-                url, json=command
+            ack = (
+                await _send(client, [raw], session=sid)
+                if photo
+                else await client.post(url, json=command)
             )
             assert ack.json() == {"ok": True, "detail": "queued"}, ack.text
         rows = inbox.peek_inbox(directory)
         assert [row.command_id for row in rows] == [COMMAND]
         assert rows[0].sender == {"remote_origin": True, "input_surface": "mobile"}
         assert bool(rows[0].image_refs) == photo
-        assert spooled.read_spooled_turn(r.root, sid)["cwd"] == str(tmp_path.resolve())
+        turn = spooled.read_spooled_turn(r.root, sid)
+        assert turn is not None
+        assert turn["cwd"] == str(tmp_path.resolve())
         assert not legacy.done() and starts == [sid]
         ready.set()
         assert (await legacy).json() == {"ok": True, "pid": 970123, "session_id": sid}
@@ -765,7 +774,11 @@ async def test_starting_queues_a_real_first_turn_before_ready(tmp_path, monkeypa
         await handle.prompt("retry", command_id=COMMAND)
         await asyncio.wait_for(_idle(session, handle), 10)
         assert len(stream.requests) == before
-        users = [message for message in session.history() if getattr(message, "role", "") == "user"]
+        users = [
+            message
+            for message in session.history()
+            if isinstance(message, Message) and message.role == "user"
+        ]
         assert len(users) == 1
         if photo:
             assert any(

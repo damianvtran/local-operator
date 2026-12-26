@@ -74,7 +74,11 @@ from pathlib import Path
 from typing import Any, Literal, Protocol
 
 from local_operator.atomic_files import is_link
-from local_operator.server.utils.executors import ServerExecutors, run_interactive, run_snapshot
+from local_operator.server.utils.executors import (
+    ServerExecutors,
+    run_interactive,
+    run_snapshot,
+)
 from local_operator.session import transcript_index
 
 logger = logging.getLogger(__name__)

@@ -29,13 +29,13 @@ export async function handoff<T>(
 			// Fetch rejects with TypeError; truncated JSON also loses the ack.
 			const retry = retryableDelivery(error) || error instanceof TypeError || error instanceof SyntaxError ||
 				(controller.signal.aborted && error instanceof Error && error.name === "AbortError");
-			if (!canReplay || !retry || !sameScope() || attempt >= 11) throw error;
+			if (!canReplay || !retry || !sameScope(true) || attempt >= 11) throw error;
 			const floor = error instanceof Error && "retryAfterMs" in error && typeof error.retryAfterMs === "number"
 				? error.retryAfterMs : 0;
 			const delay = Math.max(floor, Math.min(8_000, 500 * 2 ** attempt));
 			if (Date.now() + delay >= end) throw error;
 			await new Promise(resolve => setTimeout(resolve, delay));
-			if (Date.now() >= end || !sameScope() || !canReplay()) throw error;
+			if (Date.now() >= end || !sameScope(true) || !canReplay()) throw error;
 		} finally {
 			clearTimeout(timer);
 		}

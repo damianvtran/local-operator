@@ -111,7 +111,7 @@ async def _teardown(response: Any) -> dict[str, Any]:
 
 
 async def test_cold_lookup_and_snapshot_encode_use_snapshot_workers(tmp_path, monkeypatch):
-    """A blocked default executor must not hold either side of a cold stream open."""
+    """The cold lookup flight and snapshot encoding run on snapshot workers."""
     import threading
 
     from local_operator.server.utils.executors import ServerExecutors

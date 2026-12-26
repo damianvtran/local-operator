@@ -49,6 +49,7 @@ import {
 	getPendingContinuation,
 	settleWakingContinuation,
 	submitContinuation,
+	wasRefused,
 } from "../continuation-command";
 import {
 	annotationForSend,
@@ -1474,14 +1475,9 @@ export function Composer({
 	 * clips it to whatever width the alert has, and the body itself stays in the
 	 * envelope behind the button. An image-only instruction has no first line, so
 	 * the count stands in for it — the same words the pending row uses. */
-	const retainedPreview = (() => {
-		if (!retryEnvelope) return "";
-		const firstLine = retryEnvelope.text.split("\n")[0]?.trim() ?? "";
-		if (firstLine) return firstLine;
-		const attached = retryEnvelope.images?.length ?? 0;
-		if (attached === 1) return "1 image attached";
-		return attached > 1 ? `${attached} images attached` : "";
-	})();
+	const retainedPreview = retryEnvelope?.text.split("\n")[0]?.trim() ?? "";
+	const retainedCount = retryEnvelope?.images?.length ?? 0;
+	const retainedMedia = retainedCount === 1 ? "1 image attached" : retainedCount > 1 ? `${retainedCount} images attached` : "";
 
 	/* The resume affordance is driven by the WIRE fact (stop_reason), not an
 	   inference from the streaming flag: a turn that completes also flips
@@ -1674,9 +1670,12 @@ export function Composer({
 		   saw, and showing it here replaced a definite answer with a vaguer one.
 		   See `FailedWake`; the settle effect rebuilds the tracker from it. */
 		const failed = pending ? failedWakeFor(pid, pending.command_id) : undefined;
+		const refused = pending && wasRefused(pid, pending.command_id);
+		if (refused && !textRef.current.trim() && !imagesRef.current.length) setText(pending.text);
 		const occurrence = {
 			message: !pending
 				? ""
+				: refused ? CONTINUATION_ERROR
 				: failed
 					? failed.unconfirmed
 						? UNCONFIRMED_WAKE_ERROR
@@ -3361,7 +3360,8 @@ export function Composer({
 		const submitted: { echo: { commandId: string; text: string } | null } = { echo: null };
 		/* A refused COMMAND and a failed CONTINUATION need different words: the first
 		   carries the runtime's own refusal sentence, the second is the retry copy. */
-		const isSlash = !inline && isSlashDraft(raw, images.length);
+		// A retry targets the retained instruction, not a newer slash draft.
+		const isSlash = !retryPending && !inline && isSlashDraft(raw, images.length);
 		try {
 			/* Slash input routes to the slash op rather than prompt — and only
 			   when there is no attachment, since a "/…" caption with an image
@@ -3466,7 +3466,9 @@ export function Composer({
 						   loss `action_stop` forbids. */
 						if (
 							!inline && envelope.text === trimmed &&
-							JSON.stringify(envelope.images) === JSON.stringify(payloadImages)
+							(JSON.stringify(envelope.images) === JSON.stringify(payloadImages) ||
+								// Rejoined photos live behind Retry, not in the new thumbnail strip.
+								(!payloadImages && wasRefused(pid, envelope.command_id)))
 						) {
 							clearDraft();
 						}
@@ -3476,6 +3478,9 @@ export function Composer({
 					   AND on a `$`: a message without one asks the relay for nothing,
 					   and an older relay never sees a flag it would drop. */
 					!inline && skillCapability && trimmed.includes("$"),
+					// The unmounted screen can't hand a refused caption/photo back
+					// to its draft. Keep it separately for an explicit retry.
+					() => !mounted.current || errorRoute.current !== pid,
 				);
 				if (!sameScope()) return;
 				setRetryEnvelope(null);
@@ -3988,8 +3993,11 @@ export function Composer({
 					) : null}
 					{retryPending ? (
 						<>
-							{retainedPreview ? (
-								<p dir={contentDir(retainedPreview)} className="mt-2 truncate text-body-sm text-ink-muted">{retainedPreview}</p>
+							{retainedPreview || retainedMedia ? (
+								<div className="mt-2 flex gap-2 text-body-sm text-ink-muted">
+									{retainedPreview ? <p dir={contentDir(retainedPreview)} className="truncate">{retainedPreview}</p> : null}
+									{retainedMedia && (!retainedPreview || !images.length) ? <span className="shrink-0">{retainedMedia}</span> : null}
+								</div>
 							) : null}
 							<button
 								type="button"

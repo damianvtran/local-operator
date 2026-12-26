@@ -45,8 +45,9 @@ import type { DeliveryMode, InputMode, PromptImage, SkillExpansionReceipt } from
  * CLEAR the envelope only on — a definitive end of THIS UUID's ambiguity, or an
  * end of the privacy scope it lives in:
  *   - definitive acknowledgement of the UUID (the send resolved).
- *   - definitive rejection: an HTTP status that proves PRE-admission refusal
- *     (400/401/403/409/422/…), never an ambiguous 408/502/504.
+ *   - definitive first-attempt rejection when the caller still owns its draft.
+ *     A rejoining composer instead keeps that draft for manual recovery. A
+ *     later refusal cannot settle a previous attempt with a lost ack.
  *   - TTL expiry (24h) — read-time revalidation drops an aged envelope.
  *   - explicit user discard.
  *   - logout / identity change / a 401 that ends the authenticated session's
@@ -283,7 +284,15 @@ export function settleWakingContinuation(
 	return failed ? "failed" : "pending";
 }
 
+// Only a command id, never private payload. A rejoining composer can tell
+// a known refusal from an uncertain delivery without trusting stale UI state.
+const rejected = new Map<string, string>();
+export function wasRefused(sessionId: string, commandId: string): boolean {
+	return rejected.get(sessionId) === commandId;
+}
+
 export function clearPendingContinuation(sessionId: string): void {
+	rejected.delete(sessionId);
 	const key = commandStorageKey(sessionId);
 	localStorage.removeItem(key);
 	releaseContinuation(key);
@@ -391,6 +400,7 @@ export async function submitContinuation(
 	annotation?: SendAnnotation,
 	onEnvelope?: (envelope: ContinuationEnvelope) => void,
 	expandSkills = false,
+	retainRefusal?: () => boolean,
 ): Promise<ContinuationReceipt> {
 	const key = commandStorageKey(sessionId);
 	const stored = storedEnvelope(key);
@@ -413,7 +423,8 @@ export async function submitContinuation(
 	onEnvelope?.(envelope);
 	const prior = active.get(envelope.command_id);
 	if (prior) return prior;
-	const pending = deliver(sessionId, envelope);
+	rejected.delete(sessionId);
+	const pending = deliver(sessionId, envelope, stored !== null, retainRefusal);
 	active.set(envelope.command_id, pending);
 	try {
 		return await pending;
@@ -422,7 +433,9 @@ export async function submitContinuation(
 	}
 }
 
-async function deliver(sessionId: string, envelope: ContinuationEnvelope): Promise<ContinuationReceipt> {
+async function deliver(
+	sessionId: string, envelope: ContinuationEnvelope, replay: boolean, retainRefusal?: () => boolean,
+): Promise<ContinuationReceipt> {
 	const stillPending = () => getPendingContinuation(sessionId)?.command_id === envelope.command_id;
 	try {
 		/* `accept_waking` is a TRANSPORT flag, not part of the envelope's identity:
@@ -435,7 +448,12 @@ async function deliver(sessionId: string, envelope: ContinuationEnvelope): Promi
 		const reply = await sendCommand(
 			sessionId,
 			envelope.op === "prompt" ? { ...envelope, accept_waking: true } : envelope,
-			stillPending,
+			() => {
+				// A later disconnected/invalid response only refuses THAT attempt.
+				// It cannot disprove a previous admission under this same UUID.
+				replay = true;
+				return stillPending();
+			},
 		);
 		if (reply.waking === true) {
 			/* Not an acknowledgement of THIS UUID yet: keep the envelope until the
@@ -449,17 +467,19 @@ async function deliver(sessionId: string, envelope: ContinuationEnvelope): Promi
 		   every transport failure, plus the acknowledgement-loss statuses
 		   (408/502/504) that can follow a durable admission. Retire it only for a
 		   status that proves the daemon definitively refused an un-run command;
-		   replaying a rejected envelope is never useful and re-sending after an
-		   ambiguous failure under a NEW UUID is exactly the duplicate hazard this
-		   envelope exists to prevent. See the lifecycle contract above. */
+		   an unmounted composer may additionally need the envelope as its
+		   only remaining copy of a refused photo. Recovery is explicit. */
 		if (
 			typeof error === "object" &&
 			error !== null &&
 			"status" in error &&
 			typeof error.status === "number" &&
-			!retryableDelivery(error) && stillPending()
+			!retryableDelivery(error) && !replay && stillPending()
 		) {
-			clearPendingContinuation(sessionId);
+			if (retainRefusal?.()) {
+				rejected.set(sessionId, envelope.command_id);
+				if (rejected.size > MAX_PENDING_ENVELOPES) rejected.delete(rejected.keys().next().value!);
+			} else clearPendingContinuation(sessionId);
 		}
 		throw error;
 	}

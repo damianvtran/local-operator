@@ -1800,6 +1800,11 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "describes this machine's load and this machine's desktop app pid/port)",
     ),
     # ---- the desktop app's own feeds and the TUI's per-user state ----
+    "local_operator/server/interaction_timing.py": (
+        1,
+        "``LOG_NAME`` ('desktop-interactions.log') records this device's desktop request "
+        "timings under ``paths.log_dir()``, never inside a session directory",
+    ),
     "local_operator/server/utils/desktop_sessions.py": (
         1,
         "``RESYNC_MARKER`` ('resync') is a desktop-stream WIRE frame type: the bridge "

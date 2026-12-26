@@ -949,7 +949,8 @@ export function SessionListScreen() {
 	const [starting, setStarting] = useState(false);
 	const [startError, setStartError] = useState("");
 	const stillHere = useRouteGuard();
-	const startSession = useSessionStart();
+	const { start: startSession, held, openHeld } = useSessionStart("list");
+	const openLabel = held ? messageRuntime.t("relay.session_mentions.pill_label_unknown", { name: held }) : "";
 	const startNewSession = async () => {
 		if (starting) return;
 		setStarting(true);
@@ -1615,9 +1616,11 @@ export function SessionListScreen() {
 			{/* The FAB costs no list row; its 88px end clearance keeps the final row
 			    finger-reachable. Collapse is presentation only: accessible name and
 			    starting re-entry guard never change with scrolling. */}
-			<button type="button" onClick={() => void startNewSession()} disabled={starting} aria-busy={starting} aria-label={messageRuntime.t("relay.chrome.list.new_label")}
-				className={cn("absolute end-4 bottom-[calc(16px+env(safe-area-inset-bottom))] flex h-14 items-center justify-center gap-2 rounded-lg bg-accent text-body font-semibold text-on-accent shadow-overlay active:bg-accent-active disabled:bg-sunken disabled:text-ink-disabled", fabCollapsed ? "w-14 rounded-full" : "px-5")}>
-				<span aria-hidden>＋</span>{!fabCollapsed || starting ? <span>{starting ? messageRuntime.t("relay.chrome.list.starting") : messageRuntime.t("relay.chrome.list.new")}</span> : null}
+			<button type="button" onClick={held ? openHeld : () => void startNewSession()} disabled={starting} aria-busy={starting} aria-label={openLabel || messageRuntime.t("relay.chrome.list.new_label")}
+				className={cn("absolute end-4 bottom-[calc(16px+env(safe-area-inset-bottom))] flex h-14 items-center justify-center gap-2 rounded-lg bg-accent text-body font-semibold text-on-accent shadow-overlay active:bg-accent-active disabled:bg-sunken disabled:text-ink-disabled", fabCollapsed && !held ? "w-14 rounded-full" : "px-5")}>
+				{held ? <span>{messageRuntime.t("relay.chrome.row.open")}</span> : <>
+					<span aria-hidden>＋</span>{!fabCollapsed || starting ? <span>{starting ? messageRuntime.t("relay.chrome.list.starting") : messageRuntime.t("relay.chrome.list.new")}</span> : null}
+				</>}
 			</button>
 			<Snackbar text={startError || markNotice?.text || ""} danger={Boolean(startError || markNotice?.danger)} onDismiss={() => { setStartError(""); publishMarkNotice(null); }} />
 			<Drawer open={drawerOpen} onClose={() => setDrawerOpen(false)} items={DRAWER_ITEMS}
