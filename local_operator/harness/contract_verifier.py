@@ -121,9 +121,9 @@ UNIFIED_WARM_RECHECK_WALL_TIMEOUT_S = 60.0
 #: single cold unified verifier instead of appending a warm fork.
 WARM_VERIFIER_CONTEXT_SATURATION_FRAC = 0.85
 
-#: Gen 31 Cost-Calibrated Cold Adversarial Verifier budgets & defaults.
-COLD_VERIFIER_MAX_REQUESTS = 7
-COLD_VERIFIER_MAX_INSPECTION_TURNS = 2
+#: Gen 32 Adaptive Cold Adversarial Verifier budgets & defaults.
+COLD_VERIFIER_MAX_REQUESTS = 9
+COLD_VERIFIER_MAX_INSPECTION_TURNS = 4
 MAX_BROWSER_INSPECT_BONUS_TURNS = 1
 COLD_VERIFIER_WALL_TIMEOUT_S = 180.0
 COLD_DELTA_RECHECK_MAX_REQUESTS = 4
@@ -947,6 +947,8 @@ CONTRACT_REPAIR_MIN_REQUESTS = 12
 CONTRACT_REPAIR_MAX_CAP_REQUESTS = 16
 CONTRACT_REPAIR_HIGH_CONTEXT_MIN_TOKENS = 100_000
 CONTRACT_REPAIR_HIGH_CONTEXT_MAX_CAP_REQUESTS = 10
+CONTRACT_REPAIR_PROGRESS_GRACE_REQUESTS = 4
+CONTRACT_REPAIR_PROGRESS_GRACE_CAP = 16
 CONTRACT_REPAIR_MAX_REQUESTS = CONTRACT_REPAIR_MIN_REQUESTS
 CONTRACT_RECHECK_FOLLOWUP_MAX_REQUESTS = 6
 CONTRACT_RECHECK_TIMEOUT_S = 30.0
@@ -997,6 +999,7 @@ _PROMOTABLE_PREFLIGHT_HARD_CODES: frozenset[str] = frozenset(
         "MEDIA_PROBE_FAILED",
         "CAD_GEOMETRY_INVALID",
         "UNMODIFIED_NAMED_TARGET_WITH_NEW_SIBLING",
+        "MLT_INVALID_TRACK_SCHEMA",
     }
 )
 _PREFLIGHT_CODE_SIGNAL_KEYWORDS: Mapping[str, tuple[str, ...]] = {
@@ -1038,6 +1041,16 @@ _PREFLIGHT_CODE_SIGNAL_KEYWORDS: Mapping[str, tuple[str, ...]] = {
         "sibling",
         "wrong filename",
         "in place",
+    ),
+    "MLT_INVALID_TRACK_SCHEMA": (
+        "mlt",
+        "track",
+        "playlist",
+        "producer",
+        "timecode",
+        "schema",
+        "video",
+        "audio",
     ),
 }
 _EVIDENCE_PATH_RE = re.compile(
@@ -1534,6 +1547,15 @@ _BROWSER_INSPECT_PARAMETERS: dict[str, Any] = {
                 "exact-origin URL to inspect live read-only JSON/HTML state (<=3,000 chars)."
             ),
         },
+        "peek_url": {
+            "type": "string",
+            "maxLength": 512,
+            "description": (
+                "Optional strictly read-only same-origin path (e.g. '/bookings.html') or "
+                "exact-origin URL to inspect in a temporary background tab (extracts title + "
+                "bounded DOM text <=4 KiB, then closes immediately without touching user tabs)."
+            ),
+        },
     },
     "required": ["target"],
     "additionalProperties": False,
@@ -1584,13 +1606,20 @@ def build_browser_inspect_tool(*, secrets: Sequence[str] = ()) -> AgentTool:
             )
         raw_css = args.get("css_selector") if isinstance(args, Mapping) else None
         raw_get = args.get("same_origin_get") if isinstance(args, Mapping) else None
+        raw_peek = args.get("peek_url") if isinstance(args, Mapping) else None
         inspect_kwargs: dict[str, Any] = {"secrets": scrub_tuple}
         if raw_css is not None:
             inspect_kwargs["css_selector"] = raw_css
         if raw_get is not None:
             inspect_kwargs["same_origin_get"] = raw_get
+        if raw_peek is not None:
+            inspect_kwargs["peek_url"] = raw_peek
         cleaned_target = raw_target.strip()
-        target_key = cleaned_target.casefold()
+        target_key = (
+            f"peek:{cleaned_target.casefold()}"
+            if raw_peek is not None
+            else cleaned_target.casefold()
+        )
         async with _target_locks.setdefault(target_key, asyncio.Lock()):
             result = await inspect_local_browser(cleaned_target, **inspect_kwargs)
         content: list[Content] = [TextContent(text=result.summary)]
@@ -2817,7 +2846,10 @@ def build_contract_repair_handoff(
                 "duplicate order or transaction to satisfy a disputed or unverified "
                 "verifier inference — use Rule 2 (fresh read-only inspection proving "
                 "compliance or documenting why the completed transaction must not be "
-                "duplicated)."
+                "duplicated). This lock applies strictly to individual legs, orders, or "
+                "items that are ALREADY paid or finalized — NEVER invoke Rule 5 to "
+                "abandon remaining unpaid, unbooked, or incomplete legs/items of a "
+                "multi-part request; complete all remaining unpaid items normally."
             ),  # i18n: ignore model-facing prompt
         ]
     )
@@ -4692,6 +4724,63 @@ def parse_unified_verdict_json(
     return None, last_err
 
 
+_PASS_UNRESOLVED_CONFESSION_RE = re.compile(
+    r"\b(?:points?|issues?|items?|defects?|bugs?|requirements?|errors?|"
+    r"discrepanc(?:y|ies)|mismatches?)\s+(?:are|remain|remains|stay|left)\s+"
+    r"(?:still\s+)?(?:unresolved|unfixed|open|broken|failing|missing)\b|"
+    r"\b(?:still\s+unresolved|remains?\s+unresolved|left\s+unresolved)\b",
+    re.IGNORECASE,
+)
+_PASS_UNRESOLVED_NEGATION_RE = re.compile(
+    r"\b(?:no|zero|none|0|without|all)\s+(?:remaining\s+|open\s+|known\s+|further\s+)?$",
+    re.IGNORECASE,
+)
+_PASS_DISMISSIVE_RATIONALIZATION_RE = re.compile(
+    r"\b(?:close\s+enough|roughly\s+match(?:es|ed)?|"
+    r"minor\s+(?:offset|discrepancy|mismatch|shift)|"
+    r"acceptable\s+(?:offset|tolerance|deviation)|"
+    r"good\s+enough|essentially\s+match(?:es|ed)?|"
+    r"slightly\s+off|slight\s+(?:offset|discrepancy|mismatch))\b",
+    re.IGNORECASE,
+)
+_PASS_NONZERO_NUM = r"(?:0*[1-9]\d*(?:\.\d+)?|0+\.\d*[1-9]\d*)"
+_PASS_CONCRETE_OFFSET_RE = re.compile(
+    rf"\b{_PASS_NONZERO_NUM}\s*(?:px|pixels?|pt|mm|cm|in|%)\s+"
+    r"(?:above|below|left|right|off|higher|lower|shifted|displaced|short|over|under)\b|"
+    rf"\boff\s+by\s+-?{_PASS_NONZERO_NUM}\b|"
+    rf"\b(?:shifted|displaced|misaligned)\s+by\s+{_PASS_NONZERO_NUM}\b",
+    re.IGNORECASE,
+)
+_PASS_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
+
+
+def _has_rationalized_pass_admission(summary: str) -> str | None:
+    """Detect when a PASS summary confesses an unresolved issue or concrete offset.
+
+    Returns the matched confession snippet when the verifier rationalized away a
+    concrete observed defect as PASS, or ``None`` for clean PASS summaries.
+    """
+    cleaned = (summary or "").strip()
+    if not cleaned:
+        return None
+    for sentence in _PASS_SENTENCE_SPLIT_RE.split(cleaned):
+        sent = sentence.strip()
+        if not sent:
+            continue
+        for match in _PASS_UNRESOLVED_CONFESSION_RE.finditer(sent):
+            prefix = sent[max(0, match.start() - 32) : match.start()]
+            if _PASS_UNRESOLVED_NEGATION_RE.search(prefix) is not None:
+                continue
+            return match.group(0).strip()
+
+    dismissive = _PASS_DISMISSIVE_RATIONALIZATION_RE.search(cleaned)
+    if dismissive is not None:
+        offset = _PASS_CONCRETE_OFFSET_RE.search(cleaned)
+        if offset is not None:
+            return f"{offset.group(0).strip()} / {dismissive.group(0).strip()}"
+    return None
+
+
 def validate_unified_submission(
     payload: _UnifiedVerdictPayload,
     *,
@@ -4782,6 +4871,21 @@ def validate_unified_submission(
                 outcome="pass_visual_unrendered",
                 passing_checks=passing,
             )
+        if allow_retry:
+            rationalized_reason = _has_rationalized_pass_admission(payload.summary)
+            if rationalized_reason is not None:
+                return UnifiedValidationResult(
+                    verdict="PASS",
+                    outcome="needs_rationalization_review",
+                    passing_checks=passing,
+                    needs_retry_prompt=(  # i18n: ignore model-facing prompt
+                        "Your PASS summary confesses an unresolved issue or concrete observed "
+                        f"discrepancy ({rationalized_reason}). Do NOT rationalize away an "
+                        "observed defect as PASS: either prove exact requirement compliance "
+                        "from your observed tool outputs, or emit FAIL "
+                        "(severity='hard_violation') with exact expected/actual values."
+                    ),
+                )
         return UnifiedValidationResult(verdict="PASS", outcome="pass", passing_checks=passing)
 
     # Verdict == "FAIL": enforce empirical proof gate + anti-guess optimality ban.
@@ -5699,7 +5803,8 @@ COLD_VERIFIER_SYSTEM_INSTRUCTIONS = (  # i18n: ignore model-facing prompt
     "defects may exist.\n"
     "\n"
     "MANDATORY PROTOCOL:\n"
-    "1. Exhaustive Decomposition + Fast Consolidated Check (Target 1-2 evals total):\n"
+    "1. Exhaustive Decomposition + Fast Consolidated Check (Target 1-2 evals on simple "
+    "deliverables; up to 4 inspection turns for multi-source/web/visual tasks):\n"
     "   - Read ALL pages of multi-page source specs/documents (never only page 1) "
     "and enumerate every atomic explicit requirement R1..Rn (expanding sets/groups "
     "into member lists, checking exact counts/totals/formulas/rules, spatial layout, "
@@ -5708,7 +5813,10 @@ COLD_VERIFIER_SYSTEM_INSTRUCTIONS = (  # i18n: ignore model-facing prompt
     "against persisted deliverables, raw primary source files on disk (ANTI-CIRCULARITY: "
     "never trust author-saved summary JSONs/CSVs alone), `RO_SCRATCH_DIR / "
     "'preflight_manifest.json'`, and `RO_SCRATCH_DIR / 'browser_snapshot.json'` (plus "
-    "`browser_inspect(target='all')` for live multi-tab checks if attached). When both "
+    "`browser_inspect(target='all')` for live multi-tab checks if attached). Use "
+    "`browser_inspect(target='0', same_origin_get='/api/...')` for read-only "
+    "same-origin JSON/API state and `browser_inspect(target='0', peek_url='/path')` "
+    "to inspect a secondary same-origin page without disturbing open tabs. When both "
     "live browser state and disk/API files matter, batch `browser_inspect(target='all')` "
     "and your consolidated `eval` in the SAME Turn-1 call (never spend Turn 1 on "
     "`browser_inspect` alone when `eval` is also needed). Re-run delivered code/scripts "
@@ -5716,6 +5824,11 @@ COLD_VERIFIER_SYSTEM_INSTRUCTIONS = (  # i18n: ignore model-facing prompt
     "   - Prefer pure-Python inspection (`urllib.request`, `zipfile`, "
     "`xml.etree.ElementTree`, `pypdf`, `sqlite3`, `ro_render_pages`, `pdfinfo`) over "
     "spawning blocked/heavy CLIs (`soffice`, `curl`, `bash`, `docker`, `ss`). "
+    "`ro_render_pages(path, dpi=150)` is preconfigured for Office/PDF/SVG rendering "
+    "(instant preflight cache hit); only if invoking `soffice` directly (e.g. "
+    "spreadsheet recalculation), pass `--headless`, `--outdir str(RO_SCRATCH_DIR)`, "
+    "`-env:UserInstallation=(RO_SCRATCH_DIR / 'lo_profile').as_uri()`, and "
+    "`env={**os.environ, 'HOME': str(RO_SCRATCH_DIR / 'lo_home')}`. "
     "`ffmpeg` and `ffprobe` are available in read-only `eval` for media/keyframe "
     "inspection; timeline renderers such as `melt` are NOT on the read-only subprocess "
     "allowlist (inspect native project XML in pure Python and rendered video keyframes "
@@ -5737,7 +5850,8 @@ COLD_VERIFIER_SYSTEM_INSTRUCTIONS = (  # i18n: ignore model-facing prompt
     "looks clipped, overlapping, misaligned, blank, or suspect (save 1-2 zoomed PNG "
     "crops in `RO_SCRATCH_DIR` as `crop_path` for real visual defects).\n"
     "2. Fast Clean Exit vs Targeted Defect Confirmation:\n"
-    "   - Target 1-2 evals total; call `submit_verdict` ALONE immediately once verified "
+    "   - Target 1-2 evals on simple deliverables (up to 4 inspection turns for "
+    "multi-source/web/visual tasks); call `submit_verdict` ALONE immediately once verified "
     "— never waste turns on redundant re-reads. If an eval emits a `FAIL:` line, an "
     "adaptive +1 turn is available to confirm or zoom-crop the defect before calling "
     "`submit_verdict('FAIL')` ALONE.\n"
@@ -5747,7 +5861,10 @@ COLD_VERIFIER_SYSTEM_INSTRUCTIONS = (  # i18n: ignore model-facing prompt
     "details. Classify EVERY verified missing requirement, wrong value/formula/count, "
     "broken native file load, unrendered/blank page/slide, or missing required "
     "section as `severity='hard_violation'`. Reserve `ambiguous_boundary` strictly "
-    "for unstated stylistic choices where the spec is silent.\n"
+    "for unstated stylistic choices where the spec is silent. Never rationalize away "
+    "an observed unresolved issue, missing item, or concrete spatial/numeric mismatch "
+    "in your summary as PASS — emit FAIL (`severity='hard_violation'`) for every "
+    "verified discrepancy.\n"
     "   - Authoritative-exporter fidelity: never emit `hard_violation` demanding "
     "hand-fabricated or synthetic entries (e.g. untimed placeholder events) in an "
     "exported file when the authoritative source app/database intentionally omits "
@@ -6309,12 +6426,12 @@ async def run_cold_adversarial_verification(
     target_effort: str = COLD_VERIFIER_TARGET_EFFORT,
     fallback_screen_image: ImageContent | None = None,
 ) -> ContractVerificationOutcome:
-    """Gen 28 precision-calibrated cold adversarial verifier."""
+    """Gen 32 adaptive cold adversarial verifier."""
     # Runs host-side pre-rendering + $0 native validation outside Landlock into
     # h1_dir, then spawns ONE compact blind cold child (history=[],
-    # effort="medium", <=3 Turn-1 contact sheets, 2 base eval turns + 0
-    # browser_inspect bonus turns, max 6 reqs with +1 adaptive FAIL-confirm,
-    # 8 KiB stdout cap, ro-eval + browser_inspect + unified submit_verdict).
+    # effort="medium", <=3 Turn-1 contact sheets, 4 base inspection turns,
+    # max 9 reqs with reserved 2 and max_extra 3, 8 KiB stdout cap,
+    # ro-eval + browser_inspect + unified submit_verdict).
     if _is_parent_aborted(parent_session):
         return _aborted_verification_outcome()
     from local_operator.harness.verifier_preview import pre_capture_verifier_artifacts
@@ -6343,7 +6460,9 @@ async def run_cold_adversarial_verification(
     effective_caps_text = runtime_capabilities_text.strip()
     if not effective_caps_text:
         try:
-            caps = await asyncio.to_thread(probe_eval_runtime_capabilities, cwd_raw)
+            caps = await asyncio.to_thread(
+                probe_eval_runtime_capabilities, cwd_raw, bypass_cache=True
+            )
             effective_caps_text = caps.format_verifier_manifest()
         except Exception:  # noqa: BLE001
             effective_caps_text = ""
@@ -6441,6 +6560,26 @@ async def run_cold_adversarial_verification(
     if preflight is not None and preflight.digest_text.strip():
         prompt_parts.append("=== HOST PRE-FLIGHT ARTIFACTS & VALIDATION ($0) ===")
         prompt_parts.append(preflight.digest_text)
+    if pre_mutation_backups:
+        try:
+            from local_operator.harness.artifact_integrity import (
+                build_structural_preservation_diff,
+            )
+
+            struct_diff = await asyncio.to_thread(
+                build_structural_preservation_diff,
+                pre_mutation_backups,
+                candidate_paths,
+                cwd=cwd_path,
+                secrets=secrets,
+            )
+            if struct_diff.strip():
+                prompt_parts.append(
+                    "=== PRE-MUTATION STRUCTURAL DIFF ($0 FACTUAL — CHECK AGAINST REQUEST) ===\n"
+                    + struct_diff
+                )
+        except Exception:  # noqa: BLE001 — fail-open advisory diff
+            logger.debug("Pre-mutation structural diff failed", exc_info=True)
     if needs_visual_audit:
         prompt_parts.append(
             "Visual audit active: inspect the attached Turn-1 contact sheet(s) directly "
@@ -6601,7 +6740,10 @@ async def run_cold_delta_recheck(
         "call, checking attached fresh preflight sheet(s) directly, then call `submit_verdict` "
         "ALONE. For backend/store updates verify the persisted store directly (not an exported "
         "file or GUI click alone), and for image/layout fixes verify interior sharpness or "
-        "coordinate/z-order math directly in eval before calling submit_verdict ALONE."
+        "coordinate/z-order math directly in eval before calling submit_verdict ALONE. "
+        "Whenever repair modified a primary data, media, segmentation, or code artifact, "
+        "verify BOTH the repaired defect AND every companion report, summary table, "
+        "JSON/CSV, or derived file whose metrics depend on the modified artifact."
     )
     prompt = "\n".join(sections)
 

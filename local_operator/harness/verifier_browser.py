@@ -38,7 +38,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, unquote, urlencode, urlparse, urlunparse
+from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlparse, urlunparse
 
 from local_operator.harness.types import ImageContent
 from local_operator.redaction_shapes import scrub_secrets
@@ -70,6 +70,8 @@ MAX_CSS_SELECTOR_MATCHES = 40
 MAX_SAME_ORIGIN_GET_URL_CHARS = 512
 #: Maximum characters retained from a read-only ``same_origin_get`` response body.
 MAX_SAME_ORIGIN_GET_BODY_CHARS = 3_000
+#: Maximum characters retained from a read-only ``peek_url`` background-tab snapshot.
+MAX_PEEK_URL_TEXT_CHARS = 4_096
 #: Denylist of state-mutating action tokens strictly forbidden in ``same_origin_get``
 #: path segments and query parameters.
 _MUTATING_GET_TOKENS: frozenset[str] = frozenset(
@@ -1450,6 +1452,40 @@ def _fetch_json_list_loopback(port: int, timeout_s: float) -> list[dict[str, Any
     return [row for row in parsed if isinstance(row, dict)]
 
 
+def _fetch_browser_ws_url_loopback(port: int, timeout_s: float) -> tuple[str | None, str | None]:
+    """Query ``GET http://127.0.0.1:<port>/json/version`` for the browser-level CDP WS URL."""
+    if not (1 <= port <= 65535):
+        return None, "Invalid loopback CDP port."
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=max(0.1, float(timeout_s)))
+    try:
+        conn.request("GET", "/json/version", headers={"Host": f"127.0.0.1:{port}"})
+        resp = conn.getresponse()
+        if resp.status != 200:
+            return None, f"CDP /json/version returned HTTP {resp.status}."
+        raw = resp.read(256 * 1024)
+    except (OSError, http.client.HTTPException) as exc:
+        return None, f"Failed to query CDP /json/version: {type(exc).__name__}: {exc}"
+    finally:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        parsed = json.loads(raw.decode("utf-8", errors="replace"))
+    except ValueError:
+        return None, "Malformed JSON from CDP /json/version."
+    if not isinstance(parsed, dict):
+        return None, "Unexpected non-object JSON from CDP /json/version."
+    raw_ws = str(parsed.get("webSocketDebuggerUrl") or "").strip()
+    if not raw_ws:
+        return None, "CDP /json/version did not expose a webSocketDebuggerUrl."
+    try:
+        validated = validate_loopback_cdp_ws_url(raw_ws)
+    except ValueError as err:
+        return None, str(err)
+    return validated, None
+
+
 def _discover_loopback_cdp_tabs(
     *,
     ports: Sequence[int] | None = None,
@@ -1582,9 +1618,19 @@ def _select_tab(tabs: Sequence[CdpTabInfo], selector: str) -> CdpTabInfo | None:
     return None
 
 
-async def _cdp_request(ws: Any, msg_id: int, method: str, params: dict[str, Any]) -> dict[str, Any]:
+async def _cdp_request(
+    ws: Any,
+    msg_id: int,
+    method: str,
+    params: dict[str, Any],
+    *,
+    session_id: str | None = None,
+) -> dict[str, Any]:
     """Send one CDP JSON-RPC command and await its matching response frame."""
-    await ws.send(json.dumps({"id": msg_id, "method": method, "params": params}))
+    frame: dict[str, Any] = {"id": msg_id, "method": method, "params": params}
+    if session_id:
+        frame["sessionId"] = session_id
+    await ws.send(json.dumps(frame))
     while True:
         raw = await ws.recv()
         if isinstance(raw, (bytes, bytearray)):
@@ -1594,7 +1640,8 @@ async def _cdp_request(ws: Any, msg_id: int, method: str, params: dict[str, Any]
         except ValueError:
             continue
         if isinstance(payload, dict) and payload.get("id") == msg_id:
-            return payload
+            if session_id is None or payload.get("sessionId") in (None, session_id):
+                return payload
 
 
 def _format_utc_offset(tz_offset_minutes: Any) -> str:
@@ -2081,6 +2128,312 @@ async def _inspect_tab_via_cdp(
     )
 
 
+async def _peek_url_via_cdp(
+    tab: CdpTabInfo,
+    *,
+    peek_url: str,
+    timeout_s: float = DEFAULT_CDP_INSPECT_TIMEOUT_S,
+    secrets: Sequence[str] = (),
+) -> BrowserInspectResult:
+    """Inspect a strictly read-only same-origin URL in a temporary background tab.
+
+    Opens an isolated background target via browser-level CDP ``Target.createTarget``
+    (never focusing or mutating the user's open tabs), validates same-origin both
+    before and after navigation (discarding DOM text if a 3xx redirected off-origin),
+    captures bounded DOM text (<= :data:`MAX_PEEK_URL_TEXT_CHARS`, zero screenshots),
+    scrubs secrets and inline auth tokens, and unconditionally closes the temporary
+    target in ``finally``.
+    """
+    from websockets.asyncio.client import connect as ws_connect
+
+    if not tab.url or not tab.url.strip():
+        msg = "Selected browser tab has no active http(s) URL to anchor same-origin peek_url."
+        return BrowserInspectResult(
+            images=[], summary=msg, tabs=(tab,), error=msg, not_dispatched=True
+        )
+
+    validated_peek, peek_err = validate_same_origin_get_url(peek_url, page_url=tab.url)
+    if peek_err is not None or not validated_peek:
+        msg = (peek_err or "Invalid peek_url.").replace("same_origin_get", "peek_url")
+        return BrowserInspectResult(
+            images=[], summary=msg, tabs=(tab,), error=msg, not_dispatched=True
+        )
+
+    matched_origin = _origin_tuple(tab.url)
+    if matched_origin is None:
+        msg = "Refused peek_url on non-http(s) page origin."
+        return BrowserInspectResult(
+            images=[], summary=msg, tabs=(tab,), error=msg, not_dispatched=True
+        )
+
+    resolved_url = urljoin(tab.url, validated_peek)
+    if _origin_tuple(resolved_url) != matched_origin:
+        msg = "Refused cross-origin URL in peek_url (must match active tab origin)."
+        return BrowserInspectResult(
+            images=[], summary=msg, tabs=(tab,), error=msg, not_dispatched=True
+        )
+
+    effective_timeout = max(1.0, float(timeout_s))
+    overall_deadline = time.monotonic() + effective_timeout
+
+    browser_ws_url, ver_err = await asyncio.to_thread(
+        _fetch_browser_ws_url_loopback,
+        tab.port,
+        min(2.0, effective_timeout),
+    )
+    if ver_err is not None or not browser_ws_url:
+        msg = scrub_secrets(ver_err or "Unable to discover browser-level CDP endpoint.", secrets)
+        return BrowserInspectResult(
+            images=[], summary=msg, tabs=(tab,), error=msg, not_dispatched=True
+        )
+
+    try:
+        browser_ws_url = validate_loopback_cdp_ws_url(browser_ws_url)
+    except ValueError as err:
+        return BrowserInspectResult(
+            images=[], summary=str(err), tabs=(tab,), error=str(err), not_dispatched=True
+        )
+
+    parsed_ws = urlparse(browser_ws_url)
+    pinned_host = parsed_ws.hostname
+    pinned_port = parsed_ws.port or 80
+
+    snapshot: dict[str, Any] = {}
+    msg_id = 0
+
+    def _next_id() -> int:
+        nonlocal msg_id
+        msg_id += 1
+        return msg_id
+
+    try:
+        open_remaining = overall_deadline - time.monotonic()
+        if open_remaining <= 0:
+            raise asyncio.TimeoutError
+        async with ws_connect(
+            browser_ws_url,
+            host=pinned_host,
+            port=pinned_port,
+            open_timeout=min(3.0, open_remaining),
+            close_timeout=0.5,
+            proxy=None,
+            max_size=MAX_CDP_WS_FRAME_BYTES,
+        ) as ws:
+            target_id: str | None = None
+            try:
+                rem = overall_deadline - time.monotonic()
+                if rem <= 0:
+                    raise asyncio.TimeoutError
+                create_resp = await asyncio.wait_for(
+                    _cdp_request(
+                        ws,
+                        _next_id(),
+                        "Target.createTarget",
+                        {"url": "about:blank", "background": True},
+                    ),
+                    timeout=min(2.0, rem),
+                )
+                create_res = create_resp.get("result")
+                if isinstance(create_res, dict) and isinstance(create_res.get("targetId"), str):
+                    target_id = create_res["targetId"]
+                if not target_id:
+                    raise RuntimeError("Target.createTarget did not return targetId")
+
+                rem = overall_deadline - time.monotonic()
+                if rem <= 0:
+                    raise asyncio.TimeoutError
+                attach_resp = await asyncio.wait_for(
+                    _cdp_request(
+                        ws,
+                        _next_id(),
+                        "Target.attachToTarget",
+                        {"targetId": target_id, "flatten": True},
+                    ),
+                    timeout=min(2.0, rem),
+                )
+                attach_res = attach_resp.get("result")
+                session_id = (
+                    attach_res.get("sessionId")
+                    if isinstance(attach_res, dict) and isinstance(attach_res.get("sessionId"), str)
+                    else None
+                )
+                if not session_id:
+                    raise RuntimeError("Target.attachToTarget did not return sessionId")
+
+                rem = overall_deadline - time.monotonic()
+                if rem <= 0:
+                    raise asyncio.TimeoutError
+                await asyncio.wait_for(
+                    _cdp_request(ws, _next_id(), "Page.enable", {}, session_id=session_id),
+                    timeout=min(1.5, rem),
+                )
+
+                rem = overall_deadline - time.monotonic()
+                if rem <= 0:
+                    raise asyncio.TimeoutError
+                await asyncio.wait_for(
+                    _cdp_request(
+                        ws,
+                        _next_id(),
+                        "Page.navigate",
+                        {"url": resolved_url},
+                        session_id=session_id,
+                    ),
+                    timeout=min(3.0, rem),
+                )
+
+                # Bounded readyState poll (<=3.0s) + brief SPA hydration settle (<=0.35s).
+                nav_deadline = min(overall_deadline - 0.5, time.monotonic() + 3.0)
+                while time.monotonic() < nav_deadline:
+                    poll_rem = max(0.05, nav_deadline - time.monotonic())
+                    try:
+                        ready_resp = await asyncio.wait_for(
+                            _cdp_request(
+                                ws,
+                                _next_id(),
+                                "Runtime.evaluate",
+                                {
+                                    "expression": "document.readyState",
+                                    "returnByValue": True,
+                                    "awaitPromise": False,
+                                },
+                                session_id=session_id,
+                            ),
+                            timeout=min(1.0, poll_rem),
+                        )
+                        r_val = (
+                            ready_resp.get("result", {}).get("result", {}).get("value")
+                            if isinstance(ready_resp.get("result"), dict)
+                            else None
+                        )
+                        if r_val == "complete":
+                            break
+                    except (TimeoutError, asyncio.TimeoutError):
+                        break
+                    await asyncio.sleep(min(0.15, max(0.0, nav_deadline - time.monotonic())))
+
+                settle_rem = overall_deadline - time.monotonic() - 0.5
+                if settle_rem > 0.02:
+                    await asyncio.sleep(min(0.35, settle_rem))
+
+                dom_rem = overall_deadline - time.monotonic()
+                if dom_rem <= 0:
+                    raise asyncio.TimeoutError
+                dom_resp = await asyncio.wait_for(
+                    _cdp_request(
+                        ws,
+                        _next_id(),
+                        "Runtime.evaluate",
+                        {
+                            "expression": _READ_ONLY_DOM_SNAPSHOT_JS,
+                            "returnByValue": True,
+                            "awaitPromise": False,
+                        },
+                        session_id=session_id,
+                    ),
+                    timeout=min(DEFAULT_CDP_DOM_TIMEOUT_S, dom_rem),
+                )
+                dom_obj = dom_resp.get("result")
+                if isinstance(dom_obj, dict):
+                    inner = dom_obj.get("result")
+                    if isinstance(inner, dict) and isinstance(inner.get("value"), dict):
+                        snapshot = inner["value"]
+            finally:
+                if target_id:
+                    try:
+                        await asyncio.wait_for(
+                            _cdp_request(
+                                ws,
+                                _next_id(),
+                                "Target.closeTarget",
+                                {"targetId": target_id},
+                            ),
+                            timeout=1.5,
+                        )
+                    except BaseException:  # noqa: BLE001 — cleanup must never mask or leak
+                        pass
+    except (TimeoutError, asyncio.TimeoutError):
+        msg = (
+            "Timed out peeking same-origin URL via temporary background tab "
+            f"({effective_timeout:.1f}s)."
+        )
+        return BrowserInspectResult(images=[], summary=msg, tabs=(tab,), error=msg)
+    except Exception as err:  # noqa: BLE001
+        msg = scrub_secrets(
+            f"Unable to peek same-origin URL via CDP: {type(err).__name__}: {err}",
+            secrets,
+        )
+        return BrowserInspectResult(
+            images=[], summary=msg, tabs=(tab,), error=msg, not_dispatched=True
+        )
+
+    # Post-navigation same-origin guard: discard DOM completely if server 3xx
+    # redirected to a different origin (zero cross-origin exfiltration).
+    final_url = str(snapshot.get("url") or "").strip()
+    final_origin = _origin_tuple(final_url) if final_url else None
+    if final_origin != matched_origin:
+        safe_requested = scrub_url(resolved_url, secrets)
+        safe_final = scrub_url(final_url, secrets) if final_url else "(unknown)"
+        msg = (
+            f"Peek URL ({safe_requested}) redirected off-origin to {safe_final}; "
+            "page content discarded for read-only same-origin safety."
+        )
+        return BrowserInspectResult(
+            images=[],
+            summary=msg,
+            tabs=(tab,),
+            snapshot_data={
+                "peek_url": safe_requested,
+                "final_url": safe_final,
+                "redirected_cross_origin": True,
+            },
+        )
+
+    peek_tab = CdpTabInfo(
+        index=tab.index,
+        port=tab.port,
+        title=str(snapshot.get("title") or "").strip(),
+        url=final_url,
+        ws_url="",
+    )
+    summary = _format_dom_snapshot(
+        snapshot,
+        tab=peek_tab,
+        secrets=secrets,
+        max_chars=MAX_PEEK_URL_TEXT_CHARS,
+    )
+    summary = summary.replace(
+        f"Browser tab [{tab.index}] (read-only CDP snapshot):",
+        f"Browser peek_url from tab [{tab.index}] (temporary background tab closed):",
+        1,
+    )
+    summary = scrub_secrets(summary, secrets)
+    summary = _INLINE_AUTH_TOKEN_RE.sub(_redact_inline_auth_match, summary)
+    summary = _INLINE_BEARER_RE.sub(r"\1[REDACTED]", summary)
+    if len(summary) > MAX_PEEK_URL_TEXT_CHARS:
+        summary = summary[: MAX_PEEK_URL_TEXT_CHARS - 15].rstrip() + "\n...[truncated]"
+
+    tab_payload = _scrub_snapshot_tab_payload(
+        snapshot,
+        tab=peek_tab,
+        secrets=secrets,
+        max_body_chars=MAX_PEEK_URL_TEXT_CHARS,
+    )
+    tab_payload["peek_url"] = scrub_url(resolved_url, secrets)
+    if isinstance(tab_payload.get("body_text"), str):
+        body_redacted = _INLINE_AUTH_TOKEN_RE.sub(
+            _redact_inline_auth_match, tab_payload["body_text"]
+        )
+        tab_payload["body_text"] = _INLINE_BEARER_RE.sub(r"\1[REDACTED]", body_redacted)
+
+    return BrowserInspectResult(
+        images=[],
+        summary=summary,
+        tabs=(tab,),
+        snapshot_data=tab_payload,
+    )
+
+
 async def inspect_local_browser(
     target: str,
     *,
@@ -2092,6 +2445,7 @@ async def inspect_local_browser(
     screenshot_timeout_s: float = DEFAULT_CDP_SCREENSHOT_TIMEOUT_S,
     css_selector: str | None = None,
     same_origin_get: str | None = None,
+    peek_url: str | None = None,
     capture_screenshot: bool | None = None,
 ) -> BrowserInspectResult:
     """Strictly read-only loopback CDP browser inspection.
@@ -2118,8 +2472,15 @@ async def inspect_local_browser(
     clean_get_url, get_err = validate_same_origin_get_url(same_origin_get)
     if get_err is not None:
         return BrowserInspectResult(images=[], summary=get_err, error=get_err, not_dispatched=True)
-    if (clean_selector or clean_get_url) and cleaned.lower() in ("list", "all"):
-        msg = "css_selector and same_origin_get require a specific tab index or title/URL target."
+    clean_peek_url, peek_err = validate_same_origin_get_url(peek_url)
+    if peek_err is not None:
+        msg = peek_err.replace("same_origin_get", "peek_url")
+        return BrowserInspectResult(images=[], summary=msg, error=msg, not_dispatched=True)
+    if (clean_selector or clean_get_url or clean_peek_url) and cleaned.lower() in ("list", "all"):
+        msg = (
+            "css_selector, same_origin_get, and peek_url require a specific tab index "
+            "or title/URL target."
+        )
         return BrowserInspectResult(images=[], summary=msg, error=msg, not_dispatched=True)
 
     tabs, probed_ports, security_error = await asyncio.to_thread(
@@ -2254,6 +2615,14 @@ async def inspect_local_browser(
             error=msg,
             not_dispatched=True,
         )
+    if clean_peek_url:
+        return await _peek_url_via_cdp(
+            matched,
+            peek_url=clean_peek_url,
+            timeout_s=inspect_timeout_s,
+            secrets=secrets,
+        )
+
     if not matched.ws_url:
         msg = (
             f"Browser tab [{matched.index}] has no local loopback webSocketDebuggerUrl "

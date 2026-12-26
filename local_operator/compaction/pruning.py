@@ -209,7 +209,7 @@ INVALID_ARGUMENTS_NOTICE = "[Pruned invalid-arguments error — resolved on retr
 
 #: Exact placeholder written over a screenshot that a newer view of the same
 #: surface has superseded (see :func:`prune_stale_frames`).
-STALE_FRAME_NOTICE = "[screenshot omitted: superseded by a more recent view of the same surface]"
+STALE_FRAME_NOTICE = "[screenshot omitted]"
 
 #: Minimum size for the Fix C oversized-supersede exception (see
 #: :func:`prune_tool_outputs`). The sent-prefix guard exists because blanking
@@ -1948,15 +1948,17 @@ def _stale_flush_diagnosis(
                         idx, 0
                     )
                 # Credit older text-only tool outputs (Pass d) and historical
-                # assistant tool_calls arguments (Pass e) at idx >= earliest_victim
-                # so accounting matches the exact prefix-safe flush rewrite.
+                # assistant tool_calls arguments (Pass e) across the full
+                # unfrozen slice (min_index=0) so accounting matches the full
+                # messages[0:] flush rewrite (Radient Saver's frozen prefix is
+                # already sliced out before this function is called).
                 piggyback_freed_text_tokens = sum(
                     saved_tok
                     for _pidx, _stub, saved_tok in _piggyback_stale_text_candidates(
                         messages,
                         excluded=read_indices,
                         protected_indices=protected_indices,
-                        min_index=earliest_victim,
+                        min_index=0,
                         measure_tokens=True,
                     )
                 )
@@ -1964,7 +1966,7 @@ def _stale_flush_diagnosis(
                     saved_tok
                     for _pidx, _args_map, saved_tok in _piggyback_stale_tool_arg_candidates(
                         messages,
-                        min_index=earliest_victim,
+                        min_index=0,
                         measure_tokens=True,
                     )
                 )
@@ -2656,17 +2658,17 @@ def _compact_tool_call_arguments(call: ToolCall) -> dict[str, Any] | None:
         code = args["code"]
         if len(code) < PIGGYBACK_STALE_EVAL_CODE_MIN_CHARS:
             return None
-        head = code[:PIGGYBACK_STALE_EVAL_CODE_HEAD_CHARS].rstrip()
-        tail = code[-PIGGYBACK_STALE_EVAL_CODE_TAIL_CHARS:].lstrip()
-        omitted = max(0, len(code) - len(head) - len(tail))
-        stub_code = (
-            f"# [eval code elided during flush: {omitted:,} chars omitted]\n"
-            f"{head}\n# [...]\n{tail}"
+        orig_str = (
+            call.raw_arguments
+            if isinstance(call.raw_arguments, str) and call.raw_arguments
+            else json.dumps(args, sort_keys=True)
         )
-        if len(code) - len(stub_code) < PIGGYBACK_STALE_EVAL_CODE_MIN_SAVED_CHARS:
+        compacted_eval: dict[str, Any] = {
+            "_elided": f"[eval code elided during flush: {len(code):,} chars omitted]"
+        }
+        compacted_str = json.dumps(compacted_eval, sort_keys=True)
+        if len(orig_str) - len(compacted_str) < PIGGYBACK_STALE_EVAL_CODE_MIN_SAVED_CHARS:
             return None
-        compacted_eval = {k: v for k, v in args.items() if k != "code"}
-        compacted_eval["code"] = stub_code
         return compacted_eval
 
     return None
@@ -2927,6 +2929,25 @@ def prune_tool_outputs(
     return list(messages), changed
 
 
+def _is_captured_stream_frame_message(message: Message) -> bool:
+    """True when ``message`` is a non-error GUI capture stream frame (not a file ``read``).
+
+    GUI capture tools emit repetitive boilerplate geometry/sha256 text on every
+    screenshot frame; once the frame is superseded, dropping that redundant
+    metadata shrinks each pruned frame from ~78 to ~15 tokens while preserving
+    file-path captions on ``read`` / ``read_file`` and unstamped image reads.
+    """
+    if message.role != "tool" or message.is_error or message.tool_name in ("read", "read_file"):
+        return False
+    saw_image = False
+    for block in message.content:
+        if isinstance(block, ImageContent):
+            saw_image = True
+            if block.captured_frame is None:
+                return False
+    return saw_image
+
+
 def _blank_frames(
     message: Message,
     *,
@@ -2937,16 +2958,16 @@ def _blank_frames(
 
     In place, like :func:`prune_tool_outputs` blanks tool outputs — the session
     owns its messages, and its prune journal persists the blanking by the
-    ``pruned`` marker afterwards. Text survives (a frame's caption names the
-    file it came from, so the model can re-read pixels that are gone), and
-    images fold to ONE notice: a message that carried three views of a surface
-    reads as "a screenshot was here", not as three lines of the same
-    boilerplate. When every image in ``message`` is reclaimable (the universal
-    single-frame and legacy browser cases), the whole content collapses to a
-    single text block because the journal replays ``message.text`` as one block
-    (``append_prune`` → ``_pruned_entry``); keeping the original text blocks and
-    appending a notice would make a resumed context differ in block structure
-    from the live one.
+    ``pruned`` marker afterwards. Text survives for ``read`` / unstamped image
+    frames (a frame's caption names the file it came from, so the model can
+    re-read pixels that are gone), whereas superseded GUI capture stream frames
+    collapse directly to :data:`STALE_FRAME_NOTICE` to avoid retaining redundant
+    per-frame geometry/hash boilerplate. When every image in ``message`` is
+    reclaimable (the universal single-frame and legacy browser cases), the whole
+    content collapses to a single text block because the journal replays
+    ``message.text`` as one block (``append_prune`` → ``_pruned_entry``);
+    keeping the original text blocks and appending a notice would make a resumed
+    context differ in block structure from the live one.
 
     When ``reclaimable`` is given and ``message`` ALSO contains protected image
     blocks (unstamped images or a stream's latest capture), ONLY the reclaimable
@@ -2960,10 +2981,13 @@ def _blank_frames(
         dropped = sum(1 for block in message.content if isinstance(block, ImageContent))
         if dropped == 0:
             return 0
-        text = "".join(
-            block.text for block in message.content if isinstance(block, TextContent)
-        ).strip()
-        folded = f"{text}\n{STALE_FRAME_NOTICE}" if text else STALE_FRAME_NOTICE
+        if _is_captured_stream_frame_message(message):
+            folded = STALE_FRAME_NOTICE
+        else:
+            text = "".join(
+                block.text for block in message.content if isinstance(block, TextContent)
+            ).strip()
+            folded = f"{text}\n{STALE_FRAME_NOTICE}" if text else STALE_FRAME_NOTICE
         message.content = [TextContent(text=folded)]
         message.provider_payload = {**_payload_of(message), "pruned": True}
         invalidate_message_cache(message)
@@ -2980,10 +3004,13 @@ def _blank_frames(
     if dropped == 0:
         return 0
     if protected_images == 0:
-        text = "".join(
-            block.text for block in message.content if isinstance(block, TextContent)
-        ).strip()
-        folded = f"{text}\n{STALE_FRAME_NOTICE}" if text else STALE_FRAME_NOTICE
+        if _is_captured_stream_frame_message(message):
+            folded = STALE_FRAME_NOTICE
+        else:
+            text = "".join(
+                block.text for block in message.content if isinstance(block, TextContent)
+            ).strip()
+            folded = f"{text}\n{STALE_FRAME_NOTICE}" if text else STALE_FRAME_NOTICE
         message.content = [TextContent(text=folded)]
         message.provider_payload = {**_payload_of(message), "pruned": True}
         invalidate_message_cache(message)

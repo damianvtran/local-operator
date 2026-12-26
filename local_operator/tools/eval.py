@@ -634,6 +634,197 @@ def _resolve_eval_python(cwd: str, child_env: Mapping[str, str]) -> _ResolvedPyt
     return self_fallback
 
 
+def _is_path_within(candidate_real: str, root_real: str) -> bool:
+    """Return True when ``candidate_real`` equals or lives under ``root_real``."""
+    try:
+        return os.path.commonpath([root_real, candidate_real]) == root_real
+    except ValueError:
+        return False
+
+
+def _is_no_host_site_packages(env: Mapping[str, str]) -> bool:
+    raw = (
+        env["LOCAL_OPERATOR_EVAL_NO_HOST_SITE_PACKAGES"]
+        if "LOCAL_OPERATOR_EVAL_NO_HOST_SITE_PACKAGES" in env
+        else os.environ.get("LOCAL_OPERATOR_EVAL_NO_HOST_SITE_PACKAGES", "")
+    )
+    return str(raw).strip().lower() in {"1", "true", "yes"}
+
+
+def _discover_ro_extra_site_packages(
+    resolved: _ResolvedPython,
+    cwd: str,
+    env: Mapping[str, str],
+    ro_root: Path | None,
+) -> list[str]:
+    """Discover exact-ABI read-only site-packages directories for an external Python.
+
+    When an external Python runs ``eval_worker.py`` directly (``not resolved.is_self``),
+    the worker skips its own private site-package hook to keep C-extension ABIs
+    isolated. Surfacing exact ``(major, minor)`` user-site, workspace-venv, and
+    system ``site-packages``/``dist-packages`` via ``PYTHONPATH`` (with ``resolved``'s
+    own ``site-packages`` first, strictly outside ``ro_root`` and excluding ``lop``'s
+    private venv) lets both in-process imports and child subprocesses see packages
+    installed via ``pip install --user`` or system package managers without modifying
+    ``eval_worker.py``.
+    """
+    if _is_no_host_site_packages(env):
+        return []
+
+    major, minor = resolved.version
+    py_xy = f"python{major}.{minor}"
+    candidates: list[Path] = []
+
+    def _add_prefix_sites(prefix_str: str) -> None:
+        if not prefix_str:
+            return
+        prefix = Path(prefix_str)
+        if os.name == "nt":
+            candidates.append(prefix / "Lib" / "site-packages")
+        else:
+            candidates.append(prefix / "lib" / py_xy / "site-packages")
+            candidates.append(prefix / "lib64" / py_xy / "site-packages")
+            candidates.append(prefix / "lib" / py_xy / "dist-packages")
+
+    # 1. Resolved interpreter's OWN site-packages first so venv packages are
+    # never shadowed by older ambient user/system packages.
+    probed_self = _probe_python_interpreter(resolved.executable)
+    if probed_self is not None:
+        _add_prefix_sites(probed_self[1])
+    try:
+        exe_parent_prefix = str(Path(os.path.abspath(resolved.executable)).parent.parent)
+        _add_prefix_sites(exe_parent_prefix)
+    except OSError:
+        pass
+
+    # 2. Active VIRTUAL_ENV matching the exact Python (major, minor) ABI.
+    venv_env = str(env.get("VIRTUAL_ENV") or "").strip()
+    if venv_env:
+        _add_prefix_sites(venv_env)
+
+    # 3. Workspace venv (<cwd>/.venv, <cwd>/venv) requiring pyvenv.cfg.
+    if cwd:
+        for venv_name in (".venv", "venv"):
+            venv_dir = Path(cwd) / venv_name
+            if (venv_dir / "pyvenv.cfg").is_file():
+                _add_prefix_sites(str(venv_dir))
+
+    # 4. User site-packages matching exact (major, minor) ABI.
+    try:
+        home_dir = Path.home()
+    except RuntimeError:
+        home_dir = None
+    if os.name == "nt":
+        appdata = str(env.get("APPDATA") or os.environ.get("APPDATA") or "").strip()
+        if appdata:
+            candidates.append(Path(appdata) / "Python" / f"Python{major}{minor}" / "site-packages")
+    elif home_dir is not None:
+        candidates.append(home_dir / ".local" / "lib" / py_xy / "site-packages")
+        if sys.platform == "darwin":
+            candidates.append(
+                home_dir
+                / "Library"
+                / "Python"
+                / f"{major}.{minor}"
+                / "lib"
+                / "python"
+                / "site-packages"
+            )
+
+    # 5. POSIX system packages matching exact (major, minor) ABI.
+    if os.name != "nt":
+        candidates.extend(
+            (
+                Path("/usr/local/lib") / py_xy / "dist-packages",
+                Path("/usr/local/lib") / py_xy / "site-packages",
+                Path("/usr/lib") / py_xy / "dist-packages",
+                Path("/usr/lib") / py_xy / "site-packages",
+            )
+        )
+        if os.path.isfile("/usr/bin/python3"):
+            sys_py3 = _probe_python_interpreter("/usr/bin/python3")
+            if sys_py3 is not None and sys_py3[0] == (major, minor):
+                candidates.append(Path("/usr/lib/python3/dist-packages"))
+
+    ro_real = os.path.realpath(str(ro_root)) if ro_root is not None else None
+    try:
+        self_real_prefix = os.path.realpath(sys.prefix)
+        self_real_base = os.path.realpath(sys.base_prefix)
+    except OSError:
+        self_real_prefix = sys.prefix
+        self_real_base = sys.base_prefix
+    exclude_self_venv = (not resolved.is_self) and (self_real_prefix != self_real_base)
+
+    discovered: list[str] = []
+    seen_real: set[str] = set()
+    for cand in candidates:
+        try:
+            cand_str = str(cand)
+            if not os.path.isdir(cand_str):
+                continue
+            cand_real = os.path.realpath(cand_str)
+        except OSError:
+            continue
+        if cand_real in seen_real:
+            continue
+        if ro_real is not None and _is_path_within(cand_real, ro_real):
+            continue
+        if exclude_self_venv and _is_path_within(cand_real, self_real_prefix):
+            continue
+        seen_real.add(cand_real)
+        discovered.append(cand_str)
+    return discovered
+
+
+def _apply_ro_pythonpath(
+    env: dict[str, str],
+    *,
+    resolved: _ResolvedPython,
+    cwd: str,
+    ro_root: Path | None,
+) -> None:
+    """Expose exact-ABI read-only user/system site-packages in ``env`` for RO eval."""
+    if _is_no_host_site_packages(env):
+        return
+    # Ensure inherited PYTHONNOUSERSITE (e.g. from uv/venv launchers) never
+    # hides user-site packages installed with `pip install --user`.
+    env.pop("PYTHONNOUSERSITE", None)
+    if resolved.is_self:
+        return
+
+    extra_dirs = _discover_ro_extra_site_packages(resolved, cwd, env, ro_root)
+    if not extra_dirs:
+        return
+
+    ro_real = os.path.realpath(str(ro_root)) if ro_root is not None else None
+    existing_raw = str(env.get("PYTHONPATH") or "")
+    merged: list[str] = []
+    seen_real: set[str] = set()
+    for entry in existing_raw.split(os.pathsep):
+        cleaned = entry.strip()
+        if not cleaned:
+            continue
+        try:
+            entry_real = os.path.realpath(cleaned)
+        except OSError:
+            continue
+        if ro_real is not None and _is_path_within(entry_real, ro_real):
+            continue
+        if entry_real not in seen_real:
+            seen_real.add(entry_real)
+            merged.append(cleaned)
+    for extra in extra_dirs:
+        try:
+            extra_real = os.path.realpath(extra)
+        except OSError:
+            continue
+        if extra_real not in seen_real:
+            seen_real.add(extra_real)
+            merged.append(extra)
+    if merged:
+        env["PYTHONPATH"] = os.pathsep.join(merged)
+
+
 _CAPABILITY_PY_MODULES: tuple[str, ...] = (
     "PIL",
     "openpyxl",
@@ -704,8 +895,13 @@ class RuntimeCapabilities:
             f"- Python installed: {py_ok} | NOT installed: {py_miss}\n"
             f"- CLI renderers/tools: {cli_ok} | Helpers: RO_SCRATCH_DIR "
             '(pathlib.Path; join with RO_SCRATCH_DIR / "file", never + str), '
-            "ro_render_pages(path, dpi=150) | Subprocesses: direct argv list ONLY "
-            "(never shell=True). Write temp files ONLY in RO_SCRATCH_DIR or "
+            "ro_render_pages(path, dpi=150) (preconfigured for Office/PDF/SVG "
+            "rendering; instant preflight cache hit) | Subprocesses: direct argv "
+            "list ONLY (never shell=True); if invoking soffice directly, MUST pass "
+            "--headless, --outdir str(RO_SCRATCH_DIR), "
+            "-env:UserInstallation=(RO_SCRATCH_DIR / 'lo_profile').as_uri(), and "
+            "env={**os.environ, 'HOME': str(RO_SCRATCH_DIR / 'lo_home')} (both dirs "
+            "pre-created). Write temp files ONLY in RO_SCRATCH_DIR or "
             "tempfile.gettempdir() (never '/tmp/...')."
         )
 
@@ -719,13 +915,17 @@ class RuntimeCapabilities:
 def probe_eval_runtime_capabilities(
     cwd: str,
     env: Mapping[str, str] | None = None,
+    *,
+    bypass_cache: bool = False,
 ) -> RuntimeCapabilities:
     """Probe the exact Python interpreter and CLI tools available to ``eval``.
 
     Uses :func:`_resolve_eval_python` so the probe reflects the actual target
     interpreter (workspace venv, ambient system Python, or self) rather than
     assuming ``lop``'s own environment. Cached per ``(executable, real_cwd,
-    PATH)`` with a 5-minute TTL so repeated calls cost <0.1 ms.
+    PATH)`` with a 5-minute TTL so repeated calls cost <0.1 ms; pass
+    ``bypass_cache=True`` when mid-episode installs (e.g. ``pip install``)
+    must be observed immediately.
     """
     effective_env: Mapping[str, str] = env if env is not None else os.environ
     resolved = _resolve_eval_python(cwd, effective_env)
@@ -734,14 +934,17 @@ def probe_eval_runtime_capabilities(
     cache_key = (resolved.executable, real_cwd, path_env)
     now = time.monotonic()
 
-    with _RUNTIME_CAP_LOCK:
-        cached = _RUNTIME_CAP_CACHE.get(cache_key)
-        if cached is not None and (now - cached[0]) < _RUNTIME_CAP_CACHE_TTL_S:
-            _RUNTIME_CAP_CACHE.move_to_end(cache_key)
-            return cached[1]
+    if not bypass_cache:
+        with _RUNTIME_CAP_LOCK:
+            cached = _RUNTIME_CAP_CACHE.get(cache_key)
+            if cached is not None and (now - cached[0]) < _RUNTIME_CAP_CACHE_TTL_S:
+                _RUNTIME_CAP_CACHE.move_to_end(cache_key)
+                return cached[1]
 
     installed_set: set[str] = set()
     if resolved.is_self:
+        if bypass_cache:
+            importlib.invalidate_caches()
         for mod in _CAPABILITY_PY_MODULES:
             try:
                 if importlib.util.find_spec(mod) is not None:
@@ -750,13 +953,15 @@ def probe_eval_runtime_capabilities(
                 continue
     else:
         try:
+            probe_env = dict(effective_env)
+            _apply_ro_pythonpath(probe_env, resolved=resolved, cwd=cwd, ro_root=None)
             proc = subprocess.run(
                 [resolved.executable, "-c", _CAPABILITY_PROBE_SNIPPET, *_CAPABILITY_PY_MODULES],
                 capture_output=True,
                 text=True,
                 timeout=2.0,
                 check=False,
-                env=dict(effective_env),
+                env=probe_env,
                 cwd=str(cwd) if cwd else None,
             )
             if proc.returncode == 0 and proc.stdout.strip():
@@ -1451,6 +1656,10 @@ async def _spawn(
             ro_cache = ro_root / "cache"
             ro_config = ro_root / "config"
             ro_data = ro_root / "data"
+            ro_state = ro_root / "state"
+            ro_lo_profile = ro_root / "lo_profile"
+            ro_lo_home = ro_root / "lo_home"
+            ro_numba = ro_cache / "numba"
             ro_rt = ro_root / "rt"
             # Unix domain sockets (e.g. LibreOffice OSL_PIPE_*) have a strict
             # sun_path limit (104B macOS / 108B Linux). When ro_root/rt exceeds 40B
@@ -1469,7 +1678,18 @@ async def _spawn(
                 except OSError:
                     ro_rt = ro_root / "rt"
                     temp_runtime_dir = None
-            for subdir in (ro_tmp, ro_mpl, ro_cache, ro_config, ro_data, ro_rt):
+            for subdir in (
+                ro_tmp,
+                ro_mpl,
+                ro_cache,
+                ro_config,
+                ro_data,
+                ro_state,
+                ro_lo_profile,
+                ro_lo_home,
+                ro_numba,
+                ro_rt,
+            ):
                 subdir.mkdir(parents=True, exist_ok=True)
             with contextlib.suppress(OSError):
                 os.chmod(ro_rt, 0o700)
@@ -1512,7 +1732,11 @@ async def _spawn(
             injections["XDG_CACHE_HOME"] = str(ro_cache)
             injections["XDG_CONFIG_HOME"] = str(ro_config)
             injections["XDG_DATA_HOME"] = str(ro_data)
+            injections["XDG_STATE_HOME"] = str(ro_state)
             injections["XDG_RUNTIME_DIR"] = str(ro_rt)
+            injections["NUMBA_CACHE_DIR"] = str(ro_numba)
+            injections["MPLBACKEND"] = "Agg"
+            injections["SAL_USE_VCLPLUGIN"] = "svp"
             injections["GSETTINGS_BACKEND"] = "memory"
             injections["OOO_DISABLE_RECOVERY"] = "1"
             injections["LIBREOFFICE_NO_SPLASH"] = "1"
@@ -1582,6 +1806,10 @@ async def _spawn(
             ):
                 env.pop(_strip_key, None)
         resolved = await asyncio.to_thread(_resolve_eval_python, cwd, env)
+        if ro_root is not None:
+            await asyncio.to_thread(
+                _apply_ro_pythonpath, env, resolved=resolved, cwd=cwd, ro_root=ro_root
+            )
         if resolved.is_self:
             # Brand the worker on BOTH axes, together or not at all: the label is
             # `argv[0]` (what `ps`/`top` show) exactly when `executable=` names the

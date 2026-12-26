@@ -508,8 +508,8 @@ def test_gen26_pillar1_nested_mcp_schema_lifting_and_first_error_hint() -> None:
 async def test_gen26_pillar2_unshackled_4turn_8k_and_browser_bonus_turns(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert cv.COLD_VERIFIER_MAX_REQUESTS == 7
-    assert cv.COLD_VERIFIER_MAX_INSPECTION_TURNS == 2
+    assert cv.COLD_VERIFIER_MAX_REQUESTS == 9
+    assert cv.COLD_VERIFIER_MAX_INSPECTION_TURNS == 4
     assert cv.MAX_BROWSER_INSPECT_BONUS_TURNS == 1
     assert cv.COLD_VERIFIER_WALL_TIMEOUT_S == 180.0
     assert cv.UNIFIED_RO_EVAL_OUTPUT_LIMIT_CHARS == 8 * 1024
@@ -1759,7 +1759,7 @@ async def test_gen26_wave1_m3_browser_bonus_no_double_grant_and_preserves_verdic
             )
         if turn_a == 1:
             return _tool_turn("browser_inspect", {"target": "0"}, call_id="bi-err-1")
-        if turn_a <= 6:
+        if turn_a <= 8:
             return _tool_turn(
                 "eval",
                 {"code": f"print('R{turn_a} PASS: ok')"},
@@ -1789,9 +1789,9 @@ async def test_gen26_wave1_m3_browser_bonus_no_double_grant_and_preserves_verdic
             needs_visual_audit=False,
         )
         assert out_a.merged_verdict == "PASS"
-        # Gen 29: base=2, max_requests=7, reserved=2 (max_extra=3) -> errored
-        # browser_inspect grants +1 recovery => effective=3, so Turn 4 MUST be refused!
-        assert refused_turn_a == 4
+        # Gen 32: base=4, max_requests=9, reserved=2 (max_extra=3) -> errored
+        # browser_inspect grants +1 recovery => effective=5, so Turn 6 MUST be refused!
+        assert refused_turn_a == 6
         cv.cleanup_contract_dir(out_a.contract_dir)
     finally:
         await sess_a.dispose()
@@ -1840,7 +1840,7 @@ async def test_gen26_wave1_m3_browser_bonus_no_double_grant_and_preserves_verdic
             return _tool_turn(
                 "eval", {"code": "raise ImportError('missing dep')"}, call_id="ev-b-2"
             )
-        if turn_b <= 6:
+        if turn_b <= 8:
             return _tool_turn(
                 "eval", {"code": f"print('R{turn_b} PASS: ok')"}, call_id=f"ev-b-{turn_b}"
             )
@@ -1867,9 +1867,9 @@ async def test_gen26_wave1_m3_browser_bonus_no_double_grant_and_preserves_verdic
             needs_visual_audit=False,
         )
         assert out_b.merged_verdict == "PASS"
-        # Gen 31: base=2 + 1 solo browser bonus + 1 recovery = effective=4 (max_extra=3)
-        # -> Turn 5 MUST be refused and total requests <= 7!
-        assert refused_turn_b == 5
+        # Gen 32: base=4 + 1 solo browser bonus + 1 recovery = effective=6 (max_extra=3)
+        # -> Turn 7 MUST be refused and total requests <= 9!
+        assert refused_turn_b == 7
         assert out_b.h1.requests <= cv.COLD_VERIFIER_MAX_REQUESTS
         cv.cleanup_contract_dir(out_b.contract_dir)
     finally:
