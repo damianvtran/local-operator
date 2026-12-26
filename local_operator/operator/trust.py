@@ -1226,7 +1226,7 @@ $hr=LopDir $root
 $hd=LopDir $dir
 # $old is hashed below through a read FileStream, which needs FILE_READ_DATA (0x1);
 # 0x20080 alone (metadata only) fails ComputeHash. $hv and $stale never read bytes.
-$old=LopOpen $target 0x20081 3 7 ([IntPtr]::Zero) $false $true
+$old=LopOpen $target 0x20080 3 7 ([IntPtr]::Zero) $false $true
 if($old){
 try{
 if($expectedOld -eq 'absent'){throw 'an anchor was installed after it was read; nothing was installed'}
