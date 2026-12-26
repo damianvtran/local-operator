@@ -246,6 +246,7 @@ from local_operator.server.models.desktop_voice import (
 )
 from local_operator.server.models.schemas import CRUDResponse
 from local_operator.server.routes.desktop_sessions import (
+    ADMISSION_ACK_TIMEOUT_STATE_ATTR,
     Prompt,
     RequestID,
     errors,
@@ -1469,6 +1470,7 @@ async def _admit(
     *,
     check_card: bool = False,
     capture: _CaptureAuthority | None = None,
+    owner_ack_timeout_s: float | None = None,
 ) -> dict[str, Any]:
     """Admit ``text`` THROUGH the ``/messages`` handler itself (V5).
 
@@ -1507,6 +1509,14 @@ async def _admit(
     cannot say this, because the HUD and the desktop composer both arrive on
     the ``desktop`` connection. A voice turn in an ordinary chat session keeps
     ``on_screen=False`` and is untouched.
+
+    ``owner_ack_timeout_s`` is the owner-ACK budget for THIS admission, set on
+    ``request.state`` for the ``messages_route`` call below and always removed
+    in the ``finally``: ``_socket_request`` derives every Request from a
+    shallow copy of the websocket scope, whose ``state`` dict is shared, so a
+    value left behind would ride the next request on this socket. ``None``
+    (the HTTP utterance route) leaves the generic ``ACK_TIMEOUT_S`` (15 s) in
+    place; live voice passes its own short budget.
     """
     on_screen = (
         capture.computer
@@ -1554,7 +1564,18 @@ async def _admit(
             # Both bridge acquisition and receipt lookup can yield after STT.
             if capture is not None:
                 capture.require_current(_config_dir(request))
-            admitted = await messages_route(session_id, body, request)
+            # Scope the owner-ACK budget to THIS admission only (see the
+            # docstring): ``desktop_sessions.prompt`` reads it for
+            # ``admit_prompt`` and every other caller sees the default. Cleared
+            # on every exit, including ``asyncio.wait_for``'s cancellation.
+            if owner_ack_timeout_s is not None:
+                setattr(request.state, ADMISSION_ACK_TIMEOUT_STATE_ATTR, owner_ack_timeout_s)
+            try:
+                admitted = await messages_route(session_id, body, request)
+            finally:
+                if owner_ack_timeout_s is not None:
+                    with contextlib.suppress(AttributeError):
+                        delattr(request.state, ADMISSION_ACK_TIMEOUT_STATE_ATTR)
             return dict(admitted.result or {})
 
 
@@ -1650,11 +1671,28 @@ _LIVE_INSUFFICIENT_AUDIO_MIN_BYTES = (
 #: unfiltered fallback transcription of buffered live PCM so a stalled STT
 #: stage yields the visible ``insufficient_audio`` outcome instead of a spinner.
 _LIVE_INSUFFICIENT_AUDIO_TIMEOUT_S = 8.0
-#: Outer safety cap for one live voice turn admission. Must strictly exceed
-#: ``attach_client.ACK_TIMEOUT_S`` (15 s) plus bind/spool headroom so a busy
-#: owner's ``OwnerAckTimeout`` always reaches ``desktop_sessions.prompt``'s
-#: durable inbox spooling (``_queue_or_refuse``) before this cap cancels it.
+#: Outer safety cap for one live voice turn admission. Backstop only: live
+#: voice now asks the owner for its acknowledgement inside
+#: ``_LIVE_OWNER_ACK_TIMEOUT_S`` (2 s), so a busy owner's ``OwnerAckTimeout``
+#: reaches ``desktop_sessions.prompt``'s durable inbox spooling
+#: (``_queue_or_refuse``) long before this cap. It still strictly exceeds
+#: ``attach_client.ACK_TIMEOUT_S`` (15 s) for any path that keeps the generic
+#: envelope, plus bind/spool headroom.
 _LIVE_ADMIT_TIMEOUT_S = _OWNER_ACK_TIMEOUT_S + 5.0
+#: Owner-ACK budget for ONE live voice admission (the envelope: the STT turn
+#: deadline is 8 s, then this 2 s ack budget, then the EXISTING spool fallback
+#: carries the words — the owner is alive but busy, ``OwnerAckTimeout`` ->
+#: ``_queue_or_refuse`` -> ``queued`` receipt, and the owner's live inbox drain
+#: runs them when the turn frees; the command-id dedupe keeps it at-most-once).
+#: The generic 15 s ``attach_client.ACK_TIMEOUT_S`` made a loaded host's ~17 s
+#: acknowledgement stall the HUD for 15.1 s before the spool even answered
+#: (2026-12-25, "Open Slack."). The 20 s ``_LIVE_ADMIT_TIMEOUT_S`` stays as
+#: the outer backstop for everything else on the admission path.
+_LIVE_OWNER_ACK_TIMEOUT_S = 2.0
+#: A live admission slower than this — or one answered ``queued`` — is logged
+#: at WARNING: the desktop backend logs WARNING and above, so an INFO line for
+#: a stalled spoken command would never be seen.
+_LIVE_ADMISSION_SLOW_WARN_S = 1.0
 _LIVE_ADMIT_QUEUE_MAXSIZE = 64
 #: Turn deadline / watchdog (design §4.8: STT 8 s; every stage has a deadline;
 #: a visible outcome must mean the turn is over). One absolute budget from
@@ -2852,9 +2890,19 @@ async def _on_live_event(
                 {"type": "status", "state": event.state, "episode_id": event.episode_id}
             )
         elif event.state == "filtered_bystander":
+            # NOTE: the forward is kept for a stale episode (pinned by
+            # ``test_stale_filtered_bystander_and_insufficient_audio_do_not_
+            # disarm_newer_verifying``): ``resolve_episode_if_current`` below is
+            # a no-op for an older episode, so daemon state and the newer
+            # episode's watchdog stay armed; the frame carries its own
+            # ``episode_id`` so the desktop can ignore it.
             stream.live_state = event.state
             stream.clear_pcm_buffer()
             stream.resolve_episode_if_current(stream.episode_gen_for_status(event.episode_id))
+            logger.info(
+                "voice live: bystander verdict episode_id=%s; pcm scrubbed, no fallback",
+                event.episode_id,
+            )
             await stream.send(
                 {"type": "status", "state": event.state, "episode_id": event.episode_id}
             )
@@ -3107,6 +3155,7 @@ async def _admit_live(
         from local_operator.stt.radient_live import live_request_id
 
         request_id = live_request_id(event.dedupe_key)
+        admission_started = time.monotonic()
         admission = await asyncio.wait_for(
             _admit(
                 request,
@@ -3116,9 +3165,14 @@ async def _admit_live(
                 LIVE_TEXT_ORIGIN,
                 check_card=True,
                 capture=stream.capture,
+                # Short owner-ACK budget: a busy owner's OwnerAckTimeout reaches
+                # the inbox spool (``queued``) in ~2 s instead of 15 s, so the
+                # spoken words are answered promptly and run when the turn frees.
+                owner_ack_timeout_s=_LIVE_OWNER_ACK_TIMEOUT_S,
             ),
             timeout=_LIVE_ADMIT_TIMEOUT_S,
         )
+        admission_elapsed_s = time.monotonic() - admission_started
     except HTTPException as refusal:
         if stream.closed:
             return
@@ -3201,6 +3255,19 @@ async def _admit_live(
         return
     if stream.closed:
         return
+    # Observability: the backend logs WARNING and above, so a slow or queued
+    # live admission is surfaced here — durations and ids only, never the
+    # transcript text. A ``queued`` receipt means the owner did not ack inside
+    # the short live budget and the words sit in its inbox until the turn frees.
+    admission_status = str(admission.get("status", ""))
+    if admission_elapsed_s > _LIVE_ADMISSION_SLOW_WARN_S or admission_status == "queued":
+        logger.warning(
+            "voice live: admission %.2fs episode_id=%s seq=%s status=%s",
+            admission_elapsed_s,
+            event.episode_id,
+            event.segment_seq,
+            admission_status,
+        )
     stream.resolve_episode_if_current(episode_gen)
     isolation = event.speaker_isolation
     if isolation is None:

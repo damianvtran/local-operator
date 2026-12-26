@@ -4095,6 +4095,7 @@ class AttachedSession:
         delivery: str | None = None,
         inline_ui: bool = False,
         on_screen: bool = False,
+        ack_timeout_s: float | None = None,
     ) -> tuple[str, bool]:
         """Return the owner's admission receipt, not a fictitious completed turn.
 
@@ -4127,6 +4128,16 @@ class AttachedSession:
         them a ``queue``/``both`` against an owner without ``busy-delivery-v1``
         is REFUSED here, before a frame is dialled — never forwarded without
         its mode, which would be a silent downgrade to an urgent steer.
+
+        ``ack_timeout_s`` is the caller's own budget for the owner's
+        ACKNOWLEDGEMENT of this frame, forwarded to the attach client's waiter
+        (``deadline_s``). A LOCAL parameter only: it never rides the frame, and
+        ``None`` keeps the generic ``attach_client.ACK_TIMEOUT_S`` (15 s). Live
+        voice admission passes a short budget so a loaded host's late ack
+        reaches the route's inbox spool (``queued``) promptly instead of
+        stalling the spoken command. On expiry the owner may still have taken
+        the frame; the stable ``command_id`` above is what keeps the later
+        spooled delivery at-most-once.
         """
         if files and self.runtime_locality == "another-machine":
             # The owner is a PEER: its attachment store is a different one, so a
@@ -4199,8 +4210,12 @@ class AttachedSession:
         # handle's signature) and the turn behaves exactly as before.
         if on_screen is True:
             fields["on_screen"] = True
+        # The caller's own ack budget, when it has one: bound to the waiter's
+        # ``deadline_s`` keyword (never a frame field). Omitted when None so
+        # every existing caller keeps the generic 15 s envelope byte-for-byte.
+        deadline: dict[str, Any] = {} if ack_timeout_s is None else {"deadline_s": ack_timeout_s}
         if steer:
-            return await client.request_ack_with_duplicate("steer", **fields)
+            return await client.request_ack_with_duplicate("steer", **fields, **deadline)
         # Non-blocking admission: when the owner advertises ``auto-steer-v1``,
         # ask it to route straight to ``steer`` when a turn is already in flight
         # in ONE loopback RTT; otherwise keep the legacy 2-RTT
@@ -4209,13 +4224,13 @@ class AttachedSession:
         if getattr(client, "_auto_steer_supported", False):
             prompt_kwargs["auto_steer"] = True
         try:
-            return await client.request_ack_with_duplicate("prompt", **prompt_kwargs)
+            return await client.request_ack_with_duplicate("prompt", **prompt_kwargs, **deadline)
         except RuntimeError as exc:
             from local_operator.session.errors import TURN_IN_FLIGHT, TurnInFlight
 
             if not isinstance(exc, TurnInFlight) and TURN_IN_FLIGHT not in str(exc):
                 raise
-        return await client.request_ack_with_duplicate("steer", **fields)
+        return await client.request_ack_with_duplicate("steer", **fields, **deadline)
 
     async def bind_runtime(
         self,
