@@ -374,6 +374,35 @@ def test_mobile_static_is_never_dropped(tmp_path: Path) -> None:
     )
 
 
+def test_favicons_in_static_and_dist_are_kept_when_web_inputs_drop(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """public/favicon.ico is a build input (Vite copies it into dist) and drops
+    with public/, but static/favicon.ico (served by the daemon route) and
+    dist/favicon.ico (copied by Vite, served for built shells) must survive."""
+    public_ico = WEB + "public/favicon.ico"
+    static_ico = "local_operator/mobile/static/favicon.ico"
+    dist_ico = WEB + "dist/favicon.ico"
+    members_in = {
+        **KEPT,
+        **WEB_INPUTS,
+        public_ico: b"public-ico-source",
+        static_ico: b"static-ico-served",
+        **DIST,
+        dist_ico: b"dist-ico-copied",
+    }
+    wheel = _build_wheel(tmp_path, members_in)
+
+    SLIM["slim_wheel"](wheel)
+
+    members = _read(wheel)
+    assert public_ico not in members
+    assert members[static_ico] == b"static-ico-served"
+    assert members[dist_ico] == b"dist-ico-copied"
+    _assert_record_valid(members)
+    capsys.readouterr()
+
+
 def test_web_inputs_are_kept_without_a_built_bundle(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

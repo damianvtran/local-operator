@@ -6131,7 +6131,7 @@ class AttachedSession:
         if last_error is not None:
             lowered = str(last_error).lower()
             if (
-                isinstance(last_error, (ConnectionError, TimeoutError))
+                isinstance(last_error, TimeoutError)
                 and not isinstance(last_error, (RuntimeUnresponsiveError, ConnectionRefusedError))
                 and not getattr(last_error, "owner_alive", False)
                 and not getattr(last_error, "actionable", False)
@@ -6145,9 +6145,15 @@ class AttachedSession:
                 # discovery read per attempt is the contract callers price.
                 and last_attempt_owner_present
             ):
-                # Bind/sync TIMEOUT retries exhausted (or yielded budget) while
-                # a record or owner pid still exists: queueable slow-boot/busy
-                # owner. A refused connection (closed port) never converts:
+                # ONLY a local TimeoutError sync timeout qualifies: retries
+                # exhausted (or yielded budget) while a record or owner pid
+                # still exists is a queueable slow-boot/busy owner. ConnectionError
+                # is broader than load — it also covers remote-stream transport
+                # observations (RemoteStreamUnresponsiveError) and explicit
+                # refusal frames (RemoteStreamRefused) that must keep their own
+                # disposition at surfaces like the network pilot (pinned by
+                # test_pilot_remote_busy), not relabelled as runtime load. A
+                # refused connection (closed port) likewise never converts:
                 # nothing is listening there to read a queue or boot further.
                 raise RuntimeUnresponsiveError(str(last_error)) from last_error
             raise last_error
