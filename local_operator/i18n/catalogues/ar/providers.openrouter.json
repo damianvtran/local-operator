@@ -7,6 +7,8 @@
   "providers.openrouter.usage.credits_balance": "رصيد الاعتمادات",
   "providers.openrouter.usage.key_limit": "حد المفتاح",
   "providers.openrouter.usage.key_spend": "إنفاق المفتاح",
+  "providers.openrouter.usage.total_spend": "إجمالي الإنفاق",
+  "providers.openrouter.usage.purchased_total": "{amount} مُشترى",
   "providers.openrouter.usage.available": "{amount} متاح",
   "providers.openrouter.usage.grant_remaining": "{amount} رصيد منحة متبقٍ (قد تنتهي صلاحيته)",
   "providers.openrouter.usage.spend_periods": "{daily} اليوم · {weekly} هذا الأسبوع · {monthly} هذا الشهر",

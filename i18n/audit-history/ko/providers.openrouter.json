@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ko",
   "namespace": "providers.openrouter",
-  "history_sha256": "b4ec7c660a8b6c4434b5eb35c184b7e3bb2f44926c1e4c8c937fe83f9041cc3e",
+  "history_sha256": "8dc0982e12180ab84c3a2f01e98b8bbcc1f088a509531a34d114da7554eb4d01",
   "entries": [
     {
       "locale": "ko",
@@ -22,6 +22,47 @@
       },
       "status": "passed",
       "note": "Idiomatic native audit pass for ar/ko/pt/uk expansion (session d500b4018780): translated by openrouter/anthropic/claude-sonnet-5.5; primary independent native audit by openrouter/openai/gpt-6.1-sol, all BLOCKER/MAJOR findings remediated and verified 0 verifier errors. Key parity 17 keys vs en; target sha256 0689e61b7f7935b7."
+    },
+    {
+      "locale": "ko",
+      "namespace": "providers.openrouter",
+      "source_sha256": "cf02ab5a16bfd9f52a67d7ed8b8672b166b80dd3727f0ba4d2505493722d00f2",
+      "target_sha256": "c31ce1d1004f59c9868d141f4359f5cadc1a5e271d43d88c04711efda1a9dff8",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openrouter/anthropic/claude-sonnet-4.6",
+        "date": "2026-12-26"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openrouter/openai/gpt-6.1-sol",
+        "date": "2026-12-26",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Independent native audit pass (Natural Korean labels matching sibling 키 사용 금액 / 사용 가능 register; placeholder preserved once.) PR #5908 round-1 remediation: translated by openrouter/anthropic/claude-sonnet-4.6 (proposer job 2a0a5f1ace29); independently audited by i18n-auditor openrouter/openai/gpt-6.1-sol (primary audit job 1298d5bd65b7, final confirmation job 6695360228e0). auditor job 1298d5bd65b7; auditor instance job-6695360228e0.",
+      "keys_reviewed": [
+        "providers.openrouter.login.manual_instructions",
+        "providers.openrouter.oauth.exchange_failed",
+        "providers.openrouter.oauth.exchange_invalid_code",
+        "providers.openrouter.oauth.exchange_unreachable",
+        "providers.openrouter.oauth.manual_prompt_required",
+        "providers.openrouter.usage.available",
+        "providers.openrouter.usage.budget_fallback",
+        "providers.openrouter.usage.credits_balance",
+        "providers.openrouter.usage.credits_unavailable",
+        "providers.openrouter.usage.free_tier_note",
+        "providers.openrouter.usage.grant_remaining",
+        "providers.openrouter.usage.guardrail_budget",
+        "providers.openrouter.usage.key_limit",
+        "providers.openrouter.usage.key_spend",
+        "providers.openrouter.usage.member_budget",
+        "providers.openrouter.usage.purchased_total",
+        "providers.openrouter.usage.spend_periods",
+        "providers.openrouter.usage.total_spend",
+        "providers.openrouter.usage.workspace_budget"
+      ]
     }
   ]
 }

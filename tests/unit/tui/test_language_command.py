@@ -261,6 +261,10 @@ async def test_the_space_opens_the_choices_on_the_current_value(config_dir: Path
             "vi",
             "ur",
             "hi",
+            "ar",
+            "ko",
+            "pt",
+            "uk",
         ], list(rows)
         assert picker.highlighted_name() == "auto", "the browse starts where the user is"
         assert rows["auto"].detail == "← current"

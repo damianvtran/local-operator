@@ -7,6 +7,8 @@
   "providers.openrouter.usage.credits_balance": "Баланс кредитів",
   "providers.openrouter.usage.key_limit": "Ліміт ключа",
   "providers.openrouter.usage.key_spend": "Витрати ключа",
+  "providers.openrouter.usage.total_spend": "Загальні витрати",
+  "providers.openrouter.usage.purchased_total": "{amount} придбано",
   "providers.openrouter.usage.available": "{amount} доступно",
   "providers.openrouter.usage.grant_remaining": "{amount} грантових кредитів залишилося (можуть втратити чинність)",
   "providers.openrouter.usage.spend_periods": "{daily} сьогодні · {weekly} цього тижня · {monthly} цього місяця",
