@@ -131,12 +131,9 @@ async def test_radient_api_key_spend_row_and_key_scope_run_rate() -> None:
     assert report.limits[0].effective_status() != "exhausted"
     assert report.limits[0].window == "30d"
     assert report.limits[0].amount.fraction() is None
-    assert (
-        "last 30 days" in report.limits[0].detail
-        and "last 24h" in report.limits[0].detail
-        and "last 7 days" in report.limits[0].detail
-        and "$" in report.limits[0].detail
-    )
+    detail = report.limits[0].detail
+    assert "last 30d" in detail and "last 24h" in detail and "last 7d" in detail and "$" in detail
+    assert detail.index("last 24h") < detail.index("last 7d") < detail.index("last 30d")
     assert report.spend_run_rate is not None
     assert report.spend_run_rate.scope == "key"
     assert report.spend_run_rate.basis == "radient_spend_series"
@@ -216,7 +213,9 @@ async def test_fetch_radient_spend_scope_matched_row_id_and_label() -> None:
     assert report.limits[0].label == "Your spend"
     assert report.limits[0].label != "Key spend"
     assert report.limits[0].window == "30d"
-    assert "last 30 days" in report.limits[0].detail
+    detail = report.limits[0].detail
+    assert "last 30d" in detail
+    assert detail.index("last 24h") < detail.index("last 7d") < detail.index("last 30d")
     assert report.spend_run_rate is not None
     assert report.spend_run_rate.scope == "account"
 
@@ -276,7 +275,7 @@ def test_spend_run_rate_and_rows_never_change_usage_health_or_binding() -> None:
                 label="Your spend",
                 amount=UsageAmount(used=1200.0, unit="usd"),
                 window="lifetime",
-                detail="$5.00 last 24h · $35.00 last 7 days",
+                detail="$5.00 last 24h · $35.00 last 7d",
             ),
         ],
         spend_run_rate=report_from_dict(

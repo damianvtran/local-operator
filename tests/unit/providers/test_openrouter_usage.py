@@ -280,7 +280,7 @@ async def test_unlimited_key_with_account_balance_and_consumption_detail() -> No
     assert spend.amount.limit is None
     assert spend.amount.remaining is None
     assert spend.amount.fraction() is None
-    assert spend.detail == "$1.25 spent today · $4.50 spent this week · $9.75 spent this month"
+    assert spend.detail == "$1.25 today · $4.50 this week · $9.75 this month"
 
     total_spend = rows["openrouter:total-spend"]
     assert total_spend.label == "Total spend"
@@ -675,9 +675,7 @@ async def test_credits_failure_reports_key_spend_and_honest_note_never_zero(
     assert "openrouter:balance" not in rows
     assert "openrouter:total-spend" not in rows
     assert rows["openrouter:spend"].amount.used == pytest.approx(15.5)
-    assert rows["openrouter:spend"].detail == (
-        "$2.00 spent today · $5.00 spent this week · $10.00 spent this month"
-    )
+    assert rows["openrouter:spend"].detail == ("$2.00 today · $5.00 this week · $10.00 this month")
     expected_note = render_resolved(k.usage_credits_unavailable())
     assert report.notes == expected_note
     assert passive_usage_note(report) == expected_note

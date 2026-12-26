@@ -18,6 +18,7 @@ vi.mock("../api", async () => {
 });
 
 const limit = (over: Partial<PhoneUsageLimit> = {}): PhoneUsageLimit => ({
+	id: "test:limit",
 	amount: { used: null, limit: null, remaining: null, used_fraction: 0.2, unit: "percent" },
 	paid_fallback: false, available: null, unlimited: false, supersedes_tiers: false,
 	family_cap: false, shared: true, window: "5h", family: "unknown",
@@ -26,6 +27,14 @@ const limit = (over: Partial<PhoneUsageLimit> = {}): PhoneUsageLimit => ({
 const report = (over: Partial<PhoneUsageReport> = {}): PhoneUsageReport => ({
 	provider: "openrouter", unavailable: false, fetched_at: 1, limits: [limit()], ...over,
 });
+
+/** `LimitRow`'s root column: label span -> inner flex row -> LimitRow root. */
+function limitRowRoot(labelEl: HTMLElement): HTMLElement {
+	const row = labelEl.parentElement;
+	const root = row?.parentElement;
+	expect(root, "LimitRow root column").toBeTruthy();
+	return root as HTMLElement;
+}
 
 beforeEach(() => {
 	messageRuntime.registerBundle("relay.shell", "en", BUNDLED_OWNED["relay.shell"].en);
@@ -67,29 +76,83 @@ it("model hides runRate when usage numbers are hidden and never alters binding/t
 	expect(withRr[0]?.accounts[0]?.rows).toEqual(base[0]?.accounts[0]?.rows);
 });
 
-it("renders localized Daily and Monthly run rate rows, USD amounts, and scope caption", async () => {
+it("renders one-line SpendRunRateRow inside anchor LimitRow after detail with sr-only hint", async () => {
+	const detailText = "$4.50 last 24h · $30.10 last 7d · $45.00 last 30d";
 	vi.mocked(getUsage).mockResolvedValue({
 		source: "cached",
 		reports: [
 			report({
 				provider: "radient",
 				provider_name: "Radient",
-				limits: [limit({
-					window: "lifetime",
-					amount: { used: 40, limit: null, remaining: null, used_fraction: null, unit: "usd" },
-					label: "Your spend",
-				})],
+				limits: [
+					limit({
+						id: "radient:user-spend",
+						window: "lifetime",
+						amount: { used: 30, limit: null, remaining: null, used_fraction: null, unit: "usd" },
+						label: "Your spend",
+						detail: detailText,
+					}),
+					limit({
+						id: "radient:balance",
+						window: "lifetime",
+						amount: { used: null, limit: null, remaining: 100, used_fraction: null, unit: "usd" },
+						label: "Credit balance (USD)",
+					}),
+				],
 				spend_run_rate: { daily_usd: 12.5, monthly_usd: 375, scope: "account" },
 			}),
 		],
 	});
-	render(<UsageSheet open onClose={() => undefined} />);
-	expect(await screen.findByText("Daily run rate")).toBeTruthy();
-	expect(screen.getByText("Monthly run rate")).toBeTruthy();
-	expect(screen.getByText("12.50 USD/day")).toBeTruthy();
-	expect(screen.getByText("375.00 USD/mo")).toBeTruthy();
-	expect(screen.getByText("Estimated from recent account spend.")).toBeTruthy();
-	expect(screen.getByText("Your spend")).toBeTruthy();
+	const { container } = render(<UsageSheet open onClose={() => undefined} />);
+	const dayEl = await screen.findByText("12.50 USD/day");
+	const moEl = screen.getByText("375.00 USD/mo");
+
+	// Both values share ONE horizontal lane (not two stacked rows).
+	const lane = dayEl.closest("[data-run-rate]") as HTMLElement;
+	expect(lane).toBeTruthy();
+	expect(moEl.closest("[data-run-rate]")).toBe(lane);
+	expect(container.querySelectorAll("[data-run-rate]").length).toBe(1);
+	expect(lane.getAttribute("role")).toBe("group");
+	expect(lane.getAttribute("aria-label")).toBe("Daily run rate");
+	for (const cls of ["flex", "min-w-0", "items-baseline", "justify-between", "gap-2"]) {
+		expect(lane.className).toContain(cls);
+	}
+
+	// Label and figure styling follow the meta/mono token contract.
+	const labelEl = screen.getByText("Daily run rate");
+	expect(labelEl.parentElement).toBe(lane);
+	for (const cls of ["min-w-0", "truncate", "text-meta", "text-ink-muted"]) {
+		expect(labelEl.className).toContain(cls);
+	}
+	const figuresEl = dayEl.parentElement as HTMLElement;
+	expect(figuresEl).toBe(moEl.parentElement);
+	for (const cls of ["shrink-0", "whitespace-nowrap", "font-mono", "text-mono-sm", "tabular-nums"]) {
+		expect(figuresEl.className).toContain(cls);
+	}
+	expect(dayEl.className).toContain("text-ink-muted");
+	expect(moEl.className).toContain("text-ink-dim");
+
+	// No visible scope <p> and no separate Monthly run rate row / footer section.
+	expect(screen.queryByText("Monthly run rate")).toBeNull();
+	const scopeNodes = screen.getAllByText("Estimated from recent account spend.");
+	expect(scopeNodes.length).toBe(1);
+	expect(scopeNodes[0].tagName).toBe("SPAN");
+	expect(scopeNodes[0].classList.contains("sr-only")).toBe(true);
+	expect(lane.querySelector(".sr-only")).toBe(scopeNodes[0]);
+	// Attached directly inside a LimitRow <div>, never wrapped in a footer <section> or <p>.
+	expect(lane.parentElement?.tagName).toBe("DIV");
+	expect(lane.closest("p")).toBeNull();
+
+	// Rendered as the LAST child of the anchor LimitRow, right after detail <p>,
+	// and BEFORE the next meter row (Credit balance) in DOM order.
+	const detailEl = screen.getByText(detailText);
+	expect(detailEl.tagName).toBe("P");
+	const root = limitRowRoot(screen.getByText("Your spend"));
+	expect(detailEl.parentElement).toBe(root);
+	expect(lane.parentElement).toBe(root);
+	expect(lane.parentElement?.lastElementChild).toBe(lane);
+	expect(detailEl.compareDocumentPosition(lane) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+	expect(lane.compareDocumentPosition(screen.getByText("Credit balance (USD)")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 });
 
 it("formats phone run rates with explicit /day and /mo velocity suffixes and exact cents", async () => {
@@ -106,19 +169,74 @@ it("formats phone run rates with explicit /day and /mo velocity suffixes and exa
 			source: "cached",
 			reports: [report({
 				provider: "radient",
-				limits: [limit({ window: "lifetime", label: "Key spend" })],
+				limits: [limit({ id: "radient:key-spend", window: "lifetime", label: "Key spend" })],
 				spend_run_rate: { daily_usd: daily, monthly_usd: monthly, scope: "key" },
 			})],
 		});
 		const { unmount } = render(<UsageSheet open onClose={() => undefined} />);
-		expect(await screen.findByText(expectedDay)).toBeTruthy();
-		expect(screen.getByText(expectedMo)).toBeTruthy();
+		const dayEl = await screen.findByText(expectedDay);
+		const moEl = screen.getByText(expectedMo);
+		expect(dayEl.closest("[data-run-rate]")).toBe(moEl.closest("[data-run-rate]"));
+		const lane = dayEl.closest("[data-run-rate]") as HTMLElement;
+		const hint = lane.querySelector(".sr-only");
+		expect(hint?.textContent).toBe("Estimated from recent spend on this API key.");
 		unmount();
 	}
 });
 
+it("chooses anchor by limit.id never label, and draws one fallback lane after rows when unmatched", async () => {
+	vi.mocked(getUsage).mockResolvedValue({
+		source: "cached",
+		reports: [
+			report({
+				provider: "radient",
+				limits: [
+					limit({ id: "custom:decoy", window: "lifetime", label: "Key spend", detail: null }),
+					limit({
+						id: "radient:key-spend",
+						window: "lifetime",
+						label: "Clé API dépenses",
+						detail: "$1.00 last 24h · $7.00 last 7d · $30.00 last 30d",
+					}),
+				],
+				spend_run_rate: { daily_usd: 3, monthly_usd: 90, scope: "key" },
+			}),
+		],
+	});
+	const first = render(<UsageSheet open onClose={() => undefined} />);
+	const dayEl = await screen.findByText("3.00 USD/day");
+	const lane = dayEl.closest("[data-run-rate]") as HTMLElement;
+	const decoyRoot = limitRowRoot(screen.getByText("Key spend"));
+	const realRoot = limitRowRoot(screen.getByText("Clé API dépenses"));
+	expect(lane.parentElement).toBe(realRoot);
+	expect(lane.parentElement).not.toBe(decoyRoot);
+	first.unmount();
+	cleanup();
+
+	// No matching id and no detail fallback -> one fallback lane after the rows.
+	vi.mocked(getUsage).mockResolvedValue({
+		source: "cached",
+		reports: [
+			report({
+				provider: "radient",
+				limits: [limit({ id: "vendor:custom-only", window: "lifetime", label: "Key spend" })],
+				spend_run_rate: { daily_usd: 3, monthly_usd: 90, scope: "key" },
+			}),
+		],
+	});
+	const second = render(<UsageSheet open onClose={() => undefined} />);
+	const fbDay = await screen.findByText("3.00 USD/day");
+	const fbLane = fbDay.closest("[data-run-rate]") as HTMLElement;
+	const fbRoot = limitRowRoot(screen.getByText("Key spend"));
+	expect(second.container.querySelectorAll("[data-run-rate]").length).toBe(1);
+	expect(screen.getAllByText("Daily run rate").length).toBe(1);
+	expect(fbLane.parentElement).not.toBe(fbRoot);
+	expect(fbLane.parentElement).toBe(fbRoot.parentElement); // sibling inside card flow, after rows
+	expect(fbRoot.compareDocumentPosition(fbLane) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+});
+
 it("renders Radient spend period detail as a quiet full-width secondary line and wraps long text", async () => {
-	const detailText = "$45.00 last 30 days · $4.50 last 24h · $30.10 last 7 days";
+	const detailText = "$4.50 last 24h · $30.10 last 7d · $45.00 last 30d";
 	vi.mocked(getUsage).mockResolvedValue({
 		source: "cached",
 		reports: [
@@ -127,18 +245,21 @@ it("renders Radient spend period detail as a quiet full-width secondary line and
 				provider_name: "Radient",
 				limits: [
 					limit({
+						id: "radient:key-spend",
 						window: "unknown",
 						label: "Key spend",
 						detail: detailText,
 						amount: { used: 3596, limit: null, remaining: null, used_fraction: null, unit: "usd" },
 					}),
 					limit({
+						id: "radient:long",
 						window: "unknown",
 						label: "Long detail",
 						detail: "Long preformatted composition detail ".repeat(20).trim(),
 						amount: { used: 1, limit: null, remaining: null, used_fraction: null, unit: "usd" },
 					}),
 					limit({
+						id: "radient:none",
 						window: "unknown",
 						label: "No detail row",
 						detail: null,
@@ -172,26 +293,28 @@ it("renders Radient spend period detail as a quiet full-width secondary line and
 	expect(screen.queryByText("undefined")).toBeNull();
 });
 
-it("renders key scope caption and omits footer when run rate is missing or malformed", async () => {
+it("renders key scope sr-only hint inside key spend row and omits lane when run rate is missing or malformed", async () => {
 	vi.mocked(getUsage).mockResolvedValue({
 		source: "cached",
 		reports: [
 			report({
 				provider: "radient",
-				limits: [limit({ window: "lifetime", label: "Key spend", amount: { used: 10, limit: null, remaining: null, used_fraction: null, unit: "usd" } })],
+				limits: [limit({ id: "radient:key-spend", window: "lifetime", label: "Key spend", amount: { used: 10, limit: null, remaining: null, used_fraction: null, unit: "usd" } })],
 				spend_run_rate: { daily_usd: 3, monthly_usd: 90, scope: "key" },
 			}),
 		],
 	});
 	render(<UsageSheet open onClose={() => undefined} />);
-	expect(await screen.findByText("Estimated from recent spend on this API key.")).toBeTruthy();
+	const hint = await screen.findByText("Estimated from recent spend on this API key.");
+	expect(hint.classList.contains("sr-only")).toBe(true);
+	expect(hint.tagName).toBe("SPAN");
+	expect(hint.closest("[data-run-rate]")).toBeTruthy();
 	cleanup();
 
 	vi.mocked(getUsage).mockResolvedValue({ source: "cached", reports: [report({ spend_run_rate: null })] });
-	render(<UsageSheet open onClose={() => undefined} />);
-	expect(await screen.findByText("OpenAI", { exact: false }).catch(() => null)).toBeNull();
+	const { container } = render(<UsageSheet open onClose={() => undefined} />);
 	expect(screen.queryByText("Daily run rate")).toBeNull();
-	expect(screen.queryByText("Monthly run rate")).toBeNull();
+	expect(container.querySelector("[data-run-rate]")).toBeNull();
 });
 
 it("omits run rate when report state is unavailable", async () => {
@@ -199,7 +322,8 @@ it("omits run rate when report state is unavailable", async () => {
 		source: "cached",
 		reports: [report({ state: "unavailable", unavailable: true, spend_run_rate: { daily_usd: 9, monthly_usd: 270, scope: "key" } })],
 	});
-	render(<UsageSheet open onClose={() => undefined} />);
+	const { container } = render(<UsageSheet open onClose={() => undefined} />);
 	await screen.findByText("Last known usage; current usage unavailable.");
 	expect(screen.queryByText("Daily run rate")).toBeNull();
+	expect(container.querySelector("[data-run-rate]")).toBeNull();
 });

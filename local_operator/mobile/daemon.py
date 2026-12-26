@@ -17616,12 +17616,13 @@ def _phone_usage_projection(
             # Secondary composition/period detail is rendered generically under
             # rows that carry it (e.g. Radient spend windows) and null otherwise.
             detail = (
-                limit.detail
-                if isinstance(limit.detail, str) and limit.detail.strip()
-                else None
+                limit.detail if isinstance(limit.detail, str) and limit.detail.strip() else None
             )
             limits.append(
                 {
+                    # Stable non-localized id so clients anchor run rates by id
+                    # rather than by translated row label.
+                    "id": limit.id,
                     **({"label": label} if label is not None else {}),
                     "detail": detail,
                     "amount": {

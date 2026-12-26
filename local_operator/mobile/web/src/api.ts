@@ -171,6 +171,9 @@ export function getSessions(): Promise<{
 
 export type PhoneUsageTone = "ok" | "warning" | "exhausted" | "unknown";
 export type PhoneUsageLimit = {
+	/* Stable non-localized backend id (e.g. `openrouter:spend`, `radient:user-spend`)
+	   so the sheet anchors run rates by id, never by translated label text. */
+	id: string;
 	amount: { used: number | null; limit: number | null; remaining: number | null;
 		used_fraction: number | null; unit: string };
 	paid_fallback: boolean;

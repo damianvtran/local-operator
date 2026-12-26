@@ -152,6 +152,22 @@ export function spendRunRate(report: PhoneUsageReport): SpendRunRateSummary | nu
 	return { dailyUsd: raw.daily_usd, monthlyUsd: raw.monthly_usd, scope: raw.scope };
 }
 
+/** Limit id whose row group carries the run rate (mirrors the desktop/TUI anchor
+ *  rule, keyed on stable non-localized `limit.id`, never translated label text).
+ *  `null` means no row matched, so the caller draws one fallback lane after rows. */
+export function runRateAnchorId(rows: UsageRow[], rate: SpendRunRateSummary | null): string | null {
+	if (rate === null) return null;
+	const ids = new Set(rows.map((row) => row.limit.id));
+	if (rate.scope === "key") {
+		if (ids.has("openrouter:spend")) return "openrouter:spend";
+		if (ids.has("radient:key-spend")) return "radient:key-spend";
+		return null;
+	}
+	if (ids.has("radient:user-spend")) return "radient:user-spend";
+	const firstDetail = rows.find((row) => typeof row.limit.detail === "string" && row.limit.detail.trim() !== "");
+	return firstDetail ? firstDetail.limit.id : null;
+}
+
 function ultraResetAt(limit: PhoneUsageLimit): number | null {
 	return limit.window === "1mo" && limit.shared && limit.exhausted && finite(limit.resets_at_ms)
 		? limit.resets_at_ms : null;

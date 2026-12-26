@@ -732,8 +732,8 @@ async def test_radient_row_window_and_period_detail_on_wire_and_health() -> None
     assert row.amount.used == pytest.approx(last_30d)
     assert row.amount.fraction() is None
     assert row.detail == (
-        f"{_or_usd(last_30d)} last 30 days · "
-        f"{_or_usd(last_24h)} last 24h · {_or_usd(last_7d)} last 7 days"
+        f"{_or_usd(last_24h)} last 24h · "
+        f"{_or_usd(last_7d)} last 7d · {_or_usd(last_30d)} last 30d"
     )
     assert run_rate is not None and abs(run_rate.daily_usd - 120.0) / 120.0 <= 0.005
 
@@ -743,7 +743,7 @@ async def test_radient_row_window_and_period_detail_on_wire_and_health() -> None
 
     wire = report_to_dict(UsageReport(provider="radient", limits=[row], spend_run_rate=run_rate))
     assert wire["limits"][0]["window"] == "30d"
-    assert "last 30 days" in wire["limits"][0]["detail"]
+    assert "last 30d" in wire["limits"][0]["detail"]
     base = UsageReport(provider="radient", limits=[])
     with_row = UsageReport(provider="radient", limits=[row])
     assert usage_health(base, "m").state == usage_health(with_row, "m").state

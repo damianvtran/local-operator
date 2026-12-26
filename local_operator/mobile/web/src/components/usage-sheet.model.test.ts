@@ -2,13 +2,14 @@ import { describe, expect, it } from "vitest";
 import type { PhoneUsageLimit, PhoneUsageReport } from "../api";
 import {
 	accountKey, bindingRow, buildUsageModel, countdown, limitTone, orderRows, refreshPhase,
-	remainingFraction, resetAttemptBusy, resetAttemptDone, resetAttemptSettled,
+	remainingFraction, runRateAnchorId, resetAttemptBusy, resetAttemptDone, resetAttemptSettled,
 	resetAttemptStart, resetFlowCancel, resetFlowConfirm, resetFlowRefused, resetFlowSettle,
 	resetFlowStart, resetOutcomeKey, resetRefreshPhase, resetTarget, resetsAvailable,
 	RESET_ATTEMPTS_EMPTY,
 } from "./usage-sheet.model";
 
 const limit = (over: Partial<PhoneUsageLimit> = {}): PhoneUsageLimit => ({
+	id: "test:limit",
 	amount: { used: null, limit: null, remaining: null, used_fraction: 0.2, unit: "percent" },
 	paid_fallback: false, available: null, unlimited: false, supersedes_tiers: false,
 	family_cap: false, shared: true, window: "5h", family: "unknown",
@@ -241,5 +242,50 @@ describe("reset credits", () => {
 				.map((outcome) => resetOutcomeKey(outcome)),
 		);
 		expect(keys.size).toBe(6);
+	});
+});
+
+describe("runRateAnchorId", () => {
+	const keyRate = { dailyUsd: 12, monthlyUsd: 360, scope: "key" as const };
+	const accountRate = { dailyUsd: 20, monthlyUsd: 600, scope: "account" as const };
+	const rows = (limits: PhoneUsageLimit[]) => orderRows(limits);
+
+	it("returns null without a run rate or matching key anchor", () => {
+		expect(runRateAnchorId(rows([limit({ id: "openrouter:spend", label: "Key spend" })]), null)).toBeNull();
+		expect(runRateAnchorId(rows([limit({ id: "vendor:other", label: "Key spend" })]), keyRate)).toBeNull();
+	});
+
+	it("anchors key scope to openrouter:spend then radient:key-spend by id only", () => {
+		const both = rows([
+			limit({ id: "radient:key-spend", label: "Translated label B" }),
+			limit({ id: "openrouter:spend", label: "Any label A" }),
+		]);
+		expect(runRateAnchorId(both, keyRate)).toBe("openrouter:spend");
+		const radientOnly = rows([
+			limit({ id: "vendor:decoy", label: "Key spend" }),
+			limit({ id: "radient:key-spend", label: "Clé" }),
+		]);
+		expect(runRateAnchorId(radientOnly, keyRate)).toBe("radient:key-spend");
+	});
+
+	it("anchors account scope to radient:user-spend, else first non-blank detail id, else null", () => {
+		const oauth = rows([
+			limit({ id: "radient:balance", label: "Credit balance (USD)", detail: "$100 paid" }),
+			limit({ id: "radient:user-spend", label: "Your spend", detail: "$5 last 24h" }),
+		]);
+		expect(runRateAnchorId(oauth, accountRate)).toBe("radient:user-spend");
+
+		const deepseek = rows([
+			limit({ id: "deepseek:no-detail", detail: "   " }),
+			limit({ id: "deepseek:balance:usd", label: "Balance (USD)", detail: "$100.00 paid" }),
+			limit({ id: "deepseek:second", detail: "$5.00 left" }),
+		]);
+		expect(runRateAnchorId(deepseek, accountRate)).toBe("deepseek:balance:usd");
+
+		const noDetail = rows([
+			limit({ id: "openrouter:spend", label: "Key spend", detail: "" }),
+			limit({ id: "radient:key-spend", label: "Key spend", detail: null }),
+		]);
+		expect(runRateAnchorId(noDetail, accountRate)).toBeNull();
 	});
 });

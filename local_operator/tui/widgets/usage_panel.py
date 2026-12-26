@@ -1260,6 +1260,36 @@ def _current_ultra_report(report: UsageReport, now_ms: float) -> UsageReport:
     return replace(report, limits=[], fetched_at=0, notes=_tu(_ultra.usage_allowance_unknown()))
 
 
+def _spend_run_rate_anchor_id(report) -> str | None:  # noqa: ANN001
+    """Id of the spend row this report's run rate attaches to, or None.
+
+    Mirrors the desktop's anchor rule so every surface binds a key run rate to
+    its key-spend row and an account run rate to its user-spend row (or the
+    first annotated row, e.g. DeepSeek's balance drawdown) instead of floating
+    as a detached card footer. ``None`` selects the post-rows fallback lane.
+    """
+    from local_operator.providers.spend_run_rate import valid_spend_run_rate
+
+    rr = valid_spend_run_rate(getattr(report, "spend_run_rate", None))
+    if rr is None:
+        return None
+    limits = list(getattr(report, "limits", None) or [])
+    if rr.scope == "key":
+        for candidate in ("openrouter:spend", "radient:key-spend"):
+            if any(getattr(limit, "id", None) == candidate for limit in limits):
+                return candidate
+        return None
+    if rr.scope != "account":
+        return None
+    for limit in limits:
+        if getattr(limit, "id", None) == "radient:user-spend":
+            return "radient:user-spend"
+    first_detail = next((limit for limit in limits if getattr(limit, "detail", "")), None)
+    if first_detail is None:
+        return None
+    return getattr(first_detail, "id", None) or None
+
+
 def _append_spend_run_rate(
     report,  # noqa: ANN001
     lines: list[Text],
@@ -1268,69 +1298,62 @@ def _append_spend_run_rate(
     width: int,
     columns: _Columns,
 ) -> None:
-    """Append daily/monthly run-rate rows and a droppable scope hint to a block.
+    """Append the compact attached run-rate lane to a block's content cuts.
 
     Run rates live on ``report.spend_run_rate``, NEVER in ``report.limits``, so
     they cannot enter ``collect_stats``, ``binding_limit``, meter bars or quota
-    verdicts. Each rate row closes its own cut so ``_select_rows`` treats it as a
-    scrollable content row (always reachable, never dropped as decoration like
-    a detail row), while the scope hint rides in ``details`` so a short viewport
-    sheds the prose before any dollar figure.
+    verdicts. Run-rate rows close cuts (content: always reachable by scrolling,
+    never dropped as decoration) and are NEVER added to ``details``. Scope is
+    carried by attachment under the anchor spend row, so no scope-hint row is
+    drawn (and ``details`` is intentionally left untouched).
     """
     from local_operator.providers.spend_run_rate import valid_spend_run_rate
 
     rr = valid_spend_run_rate(getattr(report, "spend_run_rate", None))
     if rr is None:
         return
-    dim = Style(color=theme_mod.semantic_color("dim"))
-    label_style = Style(color=theme_mod.semantic_color("muted"))
+    muted = Style(color=theme_mod.semantic_color("muted"))
     value_style = Style(color=theme_mod.semantic_color("fg"))
-    # Align the value's right edge with the panel's meter number column so the
-    # block still reads as one table, without drawing a fraction bar.
+    daily_v = _t(_x.run_rate_per_day_amount(amount=f"{rr.daily_usd:.2f} USD"))
+    monthly_v = _t(_x.run_rate_per_month_amount(amount=f"{rr.monthly_usd:.2f} USD"))
+    pair_v = f"{daily_v} · {monthly_v}"
+    lbl = _t(_x.daily_run_rate())
+    # Align the pair's right edge with the meter number column when it fits,
+    # otherwise push just far enough right to keep both label and figures whole.
     num_end = 2 + columns.label + ((2 + columns.bar) if columns.bar else 0) + 2 + columns.numbers
-    right_edge_target = min(max(1, width), num_end)
 
-    for label, value in (
-        (_t(_x.daily_run_rate()), _t(_x.run_rate_per_day_amount(amount=f"{rr.daily_usd:.2f} USD"))),
-        (
-            _t(_x.monthly_run_rate()),
-            _t(_x.run_rate_per_month_amount(amount=f"{rr.monthly_usd:.2f} USD")),
-        ),
-    ):
-        # Run-rate labels are longer than short meter labels ("Key spend" is 9
-        # cells, "Monthly run rate" is 16). A 1-cell left margin lets the full
-        # label plus value fit on a 40-column card (31-cell body width), with
-        # ellipsis only on terminals narrower than that.
-        avail_label = max(1, width - cell_len(value) - 3)
-        lbl = truncate_cells(label, avail_label)
-        right_edge = min(
-            max(1, width), max(right_edge_target, 1 + cell_len(lbl) + 2 + cell_len(value))
-        )
-        gap = max(2, right_edge - 1 - cell_len(lbl) - cell_len(value))
+    if 1 + cell_len(lbl) + 2 + cell_len(pair_v) <= width:
+        min_re = 1 + cell_len(lbl) + 2 + cell_len(pair_v)
+        right_edge = min(width, max(num_end, min_re))
+        gap = max(2, right_edge - 1 - cell_len(lbl) - cell_len(pair_v))
         row = Text()
-        row.append(" ", style=dim)
-        row.append(lbl, style=label_style)
+        row.append(" " + lbl + " " * gap, style=muted)
+        row.append(daily_v, style=value_style)
+        row.append(" · ", style=muted)
+        row.append(monthly_v, style=muted)
+        lines.append(row)
+        cuts.add(len(lines))
+        return
+
+    # Narrow/locale fallback: two rows where the label ellipsizes FIRST and the
+    # dollar figures (with /day and /mo suffixes) are never cut.
+    for r_lbl, r_val, v_style in (
+        (lbl, daily_v, value_style),
+        (_t(_x.monthly_run_rate()), monthly_v, muted),
+    ):
+        avail_label = max(1, width - cell_len(r_val) - 3)
+        lbl_f = truncate_cells(r_lbl, avail_label)
+        right_edge = min(width, max(num_end, 1 + cell_len(lbl_f) + 2 + cell_len(r_val)))
+        gap = max(1, right_edge - 1 - cell_len(lbl_f) - cell_len(r_val))
+        while 1 + cell_len(lbl_f) + gap + cell_len(r_val) > width and gap > 1:
+            gap -= 1
+        row = Text()
+        row.append(" " + lbl_f, style=muted)
         row.append(" " * gap)
-        row.append(value, style=value_style)
+        row.append(r_val, style=v_style)
         row.truncate(max(1, width), overflow="ellipsis")
         lines.append(row)
         cuts.add(len(lines))
-
-    if rr.basis == "balance_drawdown":
-        hint = _t(_x.run_rate_scope_account())
-    elif rr.scope == "key":
-        hint = _t(_x.run_rate_scope_key())
-    else:
-        hint = _t(_x.run_rate_scope_own())
-    hint_row = Text(f"{TIER_INDENT}{hint}", style=dim)
-    hint_row.truncate(max(1, width), overflow="ellipsis")
-    lines.append(hint_row)
-    details.add(len(lines) - 1)
-    # Re-close the last run-rate row's group over its hint: `skeleton()` maps
-    # this cut to one past the monthly row (bisect_left collapses the pre-hint
-    # and post-hint cuts to the same index), and `_window_rows` finds the hint
-    # at `kept[index] + 1` directly beneath its row.
-    cuts.add(len(lines))
 
 
 def build_usage_body(  # noqa: ANN001
@@ -1538,6 +1561,7 @@ def build_usage_body(  # noqa: ANN001
             if muse_note:
                 cuts.add(len(lines))
                 notes.add(len(lines) - 1)
+        anchor_limit_id = _spend_run_rate_anchor_id(report)
         if not report.limits:
             # Unknown quota is not evidence that the account has no limits.
             # The retained Muse qualifier already states the unknown outcome.
@@ -1564,15 +1588,16 @@ def build_usage_body(  # noqa: ANN001
                 lines.append(row)
                 details.add(len(lines) - 1)
             if detail and not paid_note:
-                # Indented under its meter and truncated to the row it
-                # ANNOTATES — the meter's own ink, not the card's width. A
-                # balance row's right edge is wherever its number ends, which at
-                # 60 columns is 35 cells (the bar has collapsed to a single dot)
-                # while a split is a fixed 37-cell string; measuring the split
-                # against the card let it out-paint the row it annotates and take
-                # the block's right edge with it.
-                row = Text(f"{TIER_INDENT}{detail}", style=dim)
-                row.truncate(max(1, cell_len(meter.plain.rstrip())), overflow="ellipsis")
+                # Indented under its meter and capped to the full body width:
+                # measuring against `meter.plain.rstrip()` collapsed a spend
+                # row's countdown-free meter to ~38-58 cells and sliced dollar
+                # figures mid-number. `muted` keeps AA contrast; the row stays
+                # in `details` so short viewports still shed it before meters.
+                row = Text(
+                    f"{TIER_INDENT}{detail}",
+                    style=Style(color=theme_mod.semantic_color("muted")),
+                )
+                row.truncate(max(1, width), overflow="ellipsis")
                 lines.append(row)
                 details.add(len(lines) - 1)
             # The cut closes the meter's GROUP — it is where a block-aligned
@@ -1580,7 +1605,13 @@ def build_usage_body(  # noqa: ANN001
             # chosen over the meters, so a budget that cannot hold the split
             # keeps the meter and drops the annotation.
             cuts.add(len(lines))
-        _append_spend_run_rate(report, lines, cuts, details, width, columns)
+            if limit.id == anchor_limit_id:
+                # Attached directly inside the anchor spend row's group (no
+                # leading blank line), before the next meter row.
+                _append_spend_run_rate(report, lines, cuts, details, width, columns)
+        if anchor_limit_id is None:
+            # Fallback only when no spend row matched the anchor rule.
+            _append_spend_run_rate(report, lines, cuts, details, width, columns)
         blocks.append((block_start, len(lines)))
     return UsageBody(lines, frozenset(cuts), tuple(blocks), frozenset(notes), frozenset(details))
 

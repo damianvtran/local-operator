@@ -17,10 +17,10 @@ def usage_key_spend() -> Msg:
     return Msg("providers.radient.usage.key_spend", {})
 
 
-def usage_spend_periods(*, monthly: str, daily: str, weekly: str) -> Msg:
+def usage_spend_periods(*, daily: str, weekly: str, monthly: str) -> Msg:
     return Msg(
         "providers.radient.usage.spend_periods",
-        {"monthly": monthly, "daily": daily, "weekly": weekly},
+        {"daily": daily, "weekly": weekly, "monthly": monthly},
     )
 
 

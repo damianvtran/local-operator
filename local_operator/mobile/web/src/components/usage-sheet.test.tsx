@@ -30,6 +30,7 @@ afterEach(() => {
 });
 
 const limit = (over: Partial<PhoneUsageLimit> = {}): PhoneUsageLimit => ({
+	id: "test:limit",
 	amount: { used: null, limit: null, remaining: null, used_fraction: 0.2, unit: "percent" },
 	paid_fallback: false, available: null, unlimited: false, supersedes_tiers: false,
 	family_cap: false, shared: true, window: "5h", family: "unknown",
@@ -46,6 +47,28 @@ it("an empty cache is not a measured zero credit balance", async () => {
 	render(<UsageSheet open onClose={() => undefined} />);
 	expect(await screen.findByText("No providers are reporting usage.")).toBeTruthy();
 	expect(screen.queryByText(/0 credits/)).toBeNull();
+});
+
+it("renders an attached run-rate lane without altering row figures or card binding", async () => {
+	vi.mocked(getUsage).mockResolvedValue(envelope([report({
+		provider: "openrouter",
+		provider_name: "OpenRouter",
+		limits: [
+			limit({ id: "openrouter:spend", window: "lifetime", label: "Key spend", detail: "$10.00 today · $40.00 this week · $120.00 this month", amount: { used: 9187.69, limit: null, remaining: null, used_fraction: null, unit: "usd" } }),
+			limit({ id: "openrouter:total-spend", window: "lifetime", label: "Total spend", amount: { used: 42399.18, limit: null, remaining: null, used_fraction: null, unit: "usd" } }),
+		],
+		spend_run_rate: { daily_usd: 14.25, monthly_usd: 427.5, scope: "key" },
+	})]));
+	render(<UsageSheet open onClose={() => undefined} />);
+	const day = await screen.findByText("14.25 USD/day");
+	const lane = day.closest("[data-run-rate]") as HTMLElement;
+	expect(lane).toBeTruthy();
+	expect(day.parentElement?.textContent).toContain("427.50 USD/mo");
+	const detail = screen.getByText("$10.00 today · $40.00 this week · $120.00 this month");
+	expect(detail.parentElement).toBe(lane.parentElement);
+	expect(lane.parentElement?.lastElementChild).toBe(lane);
+	expect(screen.getByText("Daily run rate")).toBeTruthy();
+	expect(screen.queryByText("Monthly run rate")).toBeNull();
 });
 
 it("paints the cached GET, then refreshes unforced on open", async () => {

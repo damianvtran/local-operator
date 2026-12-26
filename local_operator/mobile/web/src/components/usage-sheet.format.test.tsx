@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { getUsage, type PhoneUsageLimit } from "../api";
+import { getUsage, type PhoneUsageLimit, type PhoneUsageReport } from "../api";
 import { BUNDLED_OWNED } from "../i18n/bundled.gen";
 import { createMessageRuntime } from "../i18n/runtime";
 import { UsageSheet } from "./usage-sheet";
@@ -35,14 +35,15 @@ function select(locale: "en" | "fr" | "es" | "ru" | "vi" | "hi", translated: boo
 	context.uiLocale = messageRuntime.uiLocaleFor(locale);
 }
 const base: PhoneUsageLimit = {
+	id: "test:limit",
 	amount: { used: null, limit: null, remaining: null, used_fraction: null, unit: "percent" },
 	paid_fallback: false, available: null, unlimited: false, supersedes_tiers: false,
 	family_cap: false, shared: false, window: "5h", family: "unknown",
 	resets_at_ms: null, payable: false, exhausted: false,
 };
-function load(limits: PhoneUsageLimit[], cached_at?: number) {
+function load(limits: PhoneUsageLimit[], cached_at?: number, reportOver: Partial<PhoneUsageReport> = {}) {
 	vi.mocked(getUsage).mockResolvedValue({ source: "cached", cached_at,
-		reports: [{ provider: "synthetic", unavailable: false, fetched_at: 1, limits }] });
+		reports: [{ provider: "synthetic", unavailable: false, fetched_at: 1, limits, ...reportOver }] });
 	render(<UsageSheet open onClose={() => undefined} />);
 }
 afterEach(() => { cleanup(); vi.resetAllMocks(); context.uiLocale = "en"; });
@@ -218,4 +219,29 @@ it("falls back to Lifetime window label when daemon omits label (older daemon)",
 	]);
 	expect((await screen.findAllByText("Lifetime")).length).toBe(3);
 	expect(screen.queryByText("Credits balance")).toBeNull();
+});
+
+it("keeps run-rate labels truncating and figures nowrap on one attached row", async () => {
+	select("en", false);
+	load([
+		{ ...base, id: "openrouter:spend", window: "lifetime", label: "Key spend", detail: "$382.94 today · $1097.60 this week · $2176.01 this month", amount: { ...base.amount, used: 9187.69, unit: "usd" } },
+		{ ...base, id: "openrouter:total-spend", window: "lifetime", label: "Total spend", amount: { ...base.amount, used: 42399.18, unit: "usd" } },
+	], undefined, { provider: "openrouter", spend_run_rate: { daily_usd: 412.184, monthly_usd: 12365.409, scope: "key" } });
+	const day = await screen.findByText("412.18 USD/day");
+	const mo = screen.getByText("12365.41 USD/mo");
+	const lane = day.closest("[data-run-rate]") as HTMLElement;
+	expect(lane).toBeTruthy();
+	expect(mo.closest("[data-run-rate]")).toBe(lane);
+	const label = screen.getByText("Daily run rate");
+	expect(label.className).toContain("truncate");
+	expect(label.className).toContain("min-w-0");
+	const figures = day.parentElement as HTMLElement;
+	expect(figures.className).toContain("whitespace-nowrap");
+	expect(figures.className).toContain("shrink-0");
+	expect(figures.className).toContain("tabular-nums");
+	// Attached inside Key spend's LimitRow after its full detail line, before Total spend.
+	const detail = screen.getByText("$382.94 today · $1097.60 this week · $2176.01 this month");
+	expect(detail.parentElement).toBe(lane.parentElement);
+	expect(lane.parentElement?.lastElementChild).toBe(lane);
+	expect(screen.getByText("Total spend").compareDocumentPosition(lane) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
 });
