@@ -1504,7 +1504,7 @@ async def test_pillar2_scoped_recheck_nameerror_crop_retry_and_h2_post_repair_re
         system_blocks_provider=lambda: ["stable", "env"],
     )
     monkeypatch.setattr(sess, "_can_run_warm_prefix_verifier", lambda: False)
-    sess.set_completion_verification("auto", strategy="deterministic")
+    sess.set_completion_verification("auto", strategy="cold_critic")
     try:
         await sess.prompt("Create chart.png from data.txt.")
     finally:
@@ -1557,7 +1557,7 @@ async def test_pillar2_scoped_recheck_nameerror_crop_retry_and_h2_post_repair_re
         cwd=str(ws_gui),
         system_blocks_provider=lambda: ["stable", "env"],
     )
-    sess_nv.set_completion_verification("auto", strategy="deterministic")
+    sess_nv.set_completion_verification("auto", strategy="cold_critic")
     try:
         await sess_nv.prompt("Write out.json.")
     finally:

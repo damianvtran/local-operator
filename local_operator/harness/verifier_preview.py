@@ -2620,107 +2620,21 @@ def _split_chart_sheet_endpoints(
     raw_sheet: str,
     valid_sheets: frozenset[str],
 ) -> tuple[list[str], bool]:
-    """Parse single or 3D sheet specifier into unquoted sheet names and external flag.
+    """Delegate to the consolidated chart sheet-endpoint parser in ``artifact_integrity``."""
+    from local_operator.harness.artifact_integrity import (
+        _split_chart_sheet_endpoints as _impl,
+    )
 
-    Preserves leading/trailing spaces inside single-quoted sheet names (e.g.
-    ``'Q1 '``) and handles Excel 3D sheet ranges (``Sheet1:Sheet3``,
-    ``'S1':'S3'``, ``'Sheet 1:Sheet 3'``).
-    """
-    trimmed = raw_sheet.strip()
-    if not trimmed:
-        return [""], False
-
-    raw_tokens: list[str] = []
-    cur: list[str] = []
-    in_sq = False
-    i = 0
-    while i < len(trimmed):
-        ch = trimmed[i]
-        if ch == "'":
-            if in_sq and i + 1 < len(trimmed) and trimmed[i + 1] == "'":
-                cur.append("''")
-                i += 2
-                continue
-            in_sq = not in_sq
-            cur.append(ch)
-        elif ch == ":" and not in_sq:
-            raw_tokens.append("".join(cur).strip())
-            cur = []
-        else:
-            cur.append(ch)
-        i += 1
-    raw_tokens.append("".join(cur).strip())
-
-    def _unquote(tok: str) -> tuple[str, bool]:
-        if tok.startswith("'") and tok.endswith("'") and len(tok) >= 2:
-            return tok[1:-1].replace("''", "'"), True
-        return tok, False
-
-    unquoted = [_unquote(t) for t in raw_tokens]
-    if unquoted and unquoted[0][0].startswith("[") and "]" in unquoted[0][0]:
-        return [], True
-
-    if (
-        len(unquoted) == 1
-        and unquoted[0][1]
-        and ":" in unquoted[0][0]
-        and unquoted[0][0].casefold() not in valid_sheets
-    ):
-        left, right = unquoted[0][0].split(":", 1)
-        return [left, right], False
-
-    return [name for name, _was_quoted in unquoted], False
+    return _impl(raw_sheet, valid_sheets)
 
 
 def _validate_chart_formula_ref(formula: str, valid_sheets: frozenset[str]) -> str | None:
-    """Validate one OOXML chart ``<c:f>`` reference against workbook sheets."""
-    cleaned = (formula or "").strip()
-    if cleaned.startswith("="):
-        cleaned = cleaned[1:].strip()
-    if not cleaned:
-        return "empty <c:f>"
-    if "#ref!" in cleaned.lower():
-        return f"contains #REF!: {cleaned[:80]}"
+    """Delegate to the consolidated chart ``<c:f>`` validator in ``artifact_integrity``."""
+    from local_operator.harness.artifact_integrity import (
+        _validate_chart_formula_ref as _impl,
+    )
 
-    # Split union expressions such as ``(Sheet1!$A$1:$A$3,Sheet1!$B$1:$B$3)``
-    # while respecting single-quoted sheet names that may contain commas.
-    inner = cleaned[1:-1].strip() if cleaned.startswith("(") and cleaned.endswith(")") else cleaned
-    parts: list[str] = []
-    cur: list[str] = []
-    in_sq = False
-    i = 0
-    while i < len(inner):
-        ch = inner[i]
-        if ch == "'":
-            if in_sq and i + 1 < len(inner) and inner[i + 1] == "'":
-                cur.append("''")
-                i += 2
-                continue
-            in_sq = not in_sq
-            cur.append(ch)
-        elif ch == "," and not in_sq:
-            parts.append("".join(cur).strip())
-            cur = []
-        else:
-            cur.append(ch)
-        i += 1
-    if cur:
-        parts.append("".join(cur).strip())
-
-    for part in parts:
-        if not part:
-            return f"empty range in {cleaned[:80]}"
-        if "#ref!" in part.lower():
-            return f"contains #REF!: {part[:80]}"
-        if "!" in part:
-            raw_sheet, _cell_range = part.rsplit("!", 1)
-            endpoints, is_external = _split_chart_sheet_endpoints(raw_sheet, valid_sheets)
-            if is_external:
-                continue
-            for sheet_name in endpoints:
-                if not sheet_name or sheet_name.casefold() not in valid_sheets:
-                    return f"missing sheet {sheet_name!r} in {part[:80]}"
-    return None
+    return _impl(formula, valid_sheets)
 
 
 def _inspect_xlsx_charts_xml(
@@ -3045,7 +2959,9 @@ def _preflight_validate_xlsx(
                     else:
                         meta_notes.append("recalc=ok")
 
-    # Subcheck 2: Pure-Python OOXML chart series & data-label check.
+    # Subcheck 2: Pure-Python OOXML chart series, XML & data-label check.
+    from local_operator.harness.artifact_integrity import inspect_xlsx_chart_integrity
+
     broken_refs, hidden_labels, has_visible_labels, chart_count = _inspect_xlsx_charts_xml(src)
     backup_broken_set: set[tuple[str, str]] = set()
     backup_hidden_charts: set[str] = set()
@@ -3071,6 +2987,23 @@ def _preflight_validate_xlsx(
         )
         hard_failures.append(f"XLSX_CHART_BROKEN_SERIES_REF ({display_path}): {msg[:200]}")
         meta_notes.append(f"broken_chart_refs={len(new_broken_refs)}")
+
+    for chart_finding in inspect_xlsx_chart_integrity(src, backup_path=backup_path):
+        if chart_finding.code != "XLSX_CHART_BROKEN_XML":
+            continue
+        findings.append(
+            {
+                "code": chart_finding.code,
+                "severity": chart_finding.severity,
+                "location": display_path,
+                "message": chart_finding.message,
+                "blocking": chart_finding.blocking,
+            }
+        )
+        hard_failures.append(
+            f"{chart_finding.code} ({display_path}): {chart_finding.message[:200]}"
+        )
+        meta_notes.append(f"broken_chart_xml={chart_finding.affected_count}")
 
     effective_hidden_labels = [
         item for item in hidden_labels if item[0] not in backup_hidden_charts

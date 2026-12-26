@@ -1585,7 +1585,7 @@ async def test_gen32_p4_repair_rule5_scope_progress_grace_and_pre_cv_abandoned_t
         # 4. $0 pre-CV Pattern-5 check fires BEFORE Step 2.35 on abandoned checkout confessions.
         sess._scoped_request_budgets = []
         sess._completion_verification_mode = "auto"
-        sess._completion_verification_strategy = "deterministic"
+        sess._completion_verification_strategy = "cold_critic"
         sess._ask_user = None
         sess._context.messages = [
             Message.user("Book and pay for both train tickets."),

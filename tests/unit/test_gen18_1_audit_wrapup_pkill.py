@@ -587,7 +587,7 @@ class TestPillar3OrderingAndNeutralStep235Audit:
             cwd=str(ws),
             system_blocks_provider=lambda: ["stable", "env"],
         )
-        sess.set_completion_verification("auto", strategy="deterministic")
+        sess.set_completion_verification("auto", strategy="cold_critic")
         try:
             await sess.prompt("Update out.xml.")
         finally:
@@ -652,7 +652,7 @@ class TestPillar3OrderingAndNeutralStep235Audit:
             cwd=str(ws),
             system_blocks_provider=lambda: ["stable", "env"],
         )
-        s5.set_completion_verification("auto", strategy="deterministic")
+        s5.set_completion_verification("auto", strategy="cold_critic")
         try:
             await s5.prompt("Inspect workflow.")
         finally:
@@ -727,7 +727,7 @@ class TestPillar3OrderingAndNeutralStep235Audit:
             cwd=str(ws),
             system_blocks_provider=lambda: ["stable", "env"],
         )
-        s6.set_completion_verification("auto", strategy="deterministic")
+        s6.set_completion_verification("auto", strategy="cold_critic")
         s6.set_completion_verification_context(
             remaining_wall_s_provider=lambda: 120.0,
             remaining_usd_provider=lambda: 0.25,
@@ -768,7 +768,7 @@ class TestPillar3OrderingAndNeutralStep235Audit:
                 cwd=str(ws),
                 system_blocks_provider=lambda: ["stable", "env"],
             )
-            sh.set_completion_verification("auto", strategy="deterministic")
+            sh.set_completion_verification("auto", strategy="cold_critic")
             sh.set_completion_verification_context(
                 remaining_wall_s_provider=lambda w=wall_v: w,
                 remaining_usd_provider=lambda u=usd_v: u,

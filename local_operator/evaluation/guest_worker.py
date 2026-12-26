@@ -374,9 +374,9 @@ class GuestWorkerConfig(BaseModel):
     verifier_rounds: int = Field(default=0, ge=0, le=2)
     warm_audit_rounds: int = Field(default=0, ge=0, le=2)
     completion_verification: Literal["off", "auto", "on"] = "auto"
-    completion_verification_strategy: Literal["verified", "deterministic", "finisher", "critic"] = (
-        "deterministic"
-    )
+    completion_verification_strategy: Literal[
+        "verified", "deterministic", "cold_critic", "finisher", "critic"
+    ] = "deterministic"
     finisher_max_requests: int = Field(default=12, ge=1)
     finisher_wall_s: float = Field(default=180.0, gt=0.0)
     warm_audit_only_on_caveats: bool = False
@@ -2901,7 +2901,8 @@ async def run_guest_worker(
             raw_strategy = core_cv_telemetry.get("strategy")
             core_strategy = (
                 str(raw_strategy)
-                if raw_strategy in ("verified", "deterministic", "finisher", "critic")
+                if raw_strategy
+                in ("verified", "deterministic", "cold_critic", "finisher", "critic")
                 else config.completion_verification_strategy
             )
             core_finisher_outcome = core_cv_telemetry.get("finisher_outcome")
@@ -3413,6 +3414,29 @@ async def run_guest_worker(
                 and not isinstance(raw_git_secret_defects, bool)
                 else 0
             )
+            core_warm_evidence_verify_ran = bool(
+                core_cv_telemetry.get("warm_evidence_verify_ran", False)
+            )
+            core_warm_evidence_verify_fast_exit = bool(
+                core_cv_telemetry.get("warm_evidence_verify_fast_exit", False)
+            )
+            raw_wev_imgs = core_cv_telemetry.get("warm_evidence_verify_images_attached", 0)
+            core_warm_evidence_verify_images_attached = (
+                int(raw_wev_imgs)
+                if isinstance(raw_wev_imgs, int) and not isinstance(raw_wev_imgs, bool)
+                else 0
+            )
+            raw_wev_diff_chars = core_cv_telemetry.get(
+                "warm_evidence_verify_structural_diff_chars", 0
+            )
+            core_warm_evidence_verify_structural_diff_chars = (
+                int(raw_wev_diff_chars)
+                if isinstance(raw_wev_diff_chars, int) and not isinstance(raw_wev_diff_chars, bool)
+                else 0
+            )
+            core_early_surrender_triggered = bool(
+                core_cv_telemetry.get("early_surrender_triggered", False)
+            )
 
             elapsed_s = round(time.monotonic() - started_monotonic, 3)
             outcome: dict[str, Any] = {
@@ -3538,6 +3562,13 @@ async def run_guest_worker(
                 "warm_verify_budget_hit": core_warm_verify_budget_hit,
                 "structural_diff_defects": core_structural_diff_defects,
                 "git_secret_leak_defects": core_git_secret_leak_defects,
+                "warm_evidence_verify_ran": core_warm_evidence_verify_ran,
+                "warm_evidence_verify_fast_exit": core_warm_evidence_verify_fast_exit,
+                "warm_evidence_verify_images_attached": (core_warm_evidence_verify_images_attached),
+                "warm_evidence_verify_structural_diff_chars": (
+                    core_warm_evidence_verify_structural_diff_chars
+                ),
+                "early_surrender_triggered": core_early_surrender_triggered,
                 "warm_audit_triggered": warm_audit_triggered,
                 "warm_audit_rounds_completed": warm_audit_rounds_completed,
                 "warm_audit_caveats_detected": warm_audit_caveats_detected,
@@ -3631,11 +3662,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--completion-verification-strategy",
-        choices=("verified", "deterministic", "finisher", "critic"),
+        choices=("verified", "deterministic", "cold_critic", "finisher", "critic"),
         default=None,
         help=(
             "Override config.completion_verification_strategy "
-            "('verified', 'deterministic', 'finisher', or 'critic'; "
+            "('verified', 'deterministic', 'cold_critic', 'finisher', or 'critic'; "
             "default 'deterministic' in GuestWorkerConfig)."
         ),
     )

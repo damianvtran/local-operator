@@ -2035,10 +2035,12 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
     ),
     "local_operator/wakes/patience.py": (1, "``patience-`` prefixes a wake id"),
     "local_operator/harness/artifact_ledger.py": (
-        1,
-        "``.pre_mutation_backups`` is an ephemeral per-turn subdirectory inside "
-        "``scratchpad/`` (cleaned on turn end, ``ledger.clear()``, and session close), "
-        "never a top-level entry of a session directory",
+        2,
+        "``.pre_mutation_backups`` and ``.pre_mutation_markup_backups`` are ephemeral "
+        "per-turn subdirectories inside ``scratchpad/`` (kept separate so lightweight "
+        "markup backups never evict Office backups from the 4-file cap, and both cleaned "
+        "on turn end, ``ledger.clear()``, and session close), never top-level entries of "
+        "a session directory",
     ),
     "local_operator/secrets/audit.py": (
         1,

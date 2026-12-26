@@ -3940,7 +3940,10 @@ def find_staged_scratchpad_pairs(
         return []
 
     # Bounded walk of scratchpad_dir (depth <= 4, max 256 entries).
-    from local_operator.harness.artifact_ledger import PRE_MUTATION_BACKUP_DIRNAME
+    from local_operator.harness.artifact_ledger import (
+        PRE_MUTATION_BACKUP_DIRNAME,
+        PRE_MUTATION_MARKUP_BACKUP_DIRNAME,
+    )
 
     scratch_files: list[tuple[Path, os.stat_result]] = []
     stack: list[tuple[Path, int]] = [(pad, 0)]
@@ -3957,7 +3960,10 @@ def find_staged_scratchpad_pairs(
                         if entry.is_symlink():
                             continue
                         if entry.is_dir(follow_symlinks=False):
-                            if depth < 4 and entry.name != PRE_MUTATION_BACKUP_DIRNAME:
+                            if depth < 4 and entry.name not in (
+                                PRE_MUTATION_BACKUP_DIRNAME,
+                                PRE_MUTATION_MARKUP_BACKUP_DIRNAME,
+                            ):
                                 stack.append((Path(entry.path), depth + 1))
                             continue
                         if not entry.is_file(follow_symlinks=False):
@@ -4369,6 +4375,660 @@ def _subtract_baseline_findings(
     ]
 
 
+#: Regular expression for Windows absolute paths (``C:\...`` or ``C:/...``).
+_WINDOWS_DRIVE_HREF_RE = re.compile(r"^[a-zA-Z]:[\\/]")
+#: ODF media element local names whose ``xlink:href`` may point to local unembedded files.
+_ODF_MEDIA_ELEMENT_NAMES: frozenset[str] = frozenset(
+    {"image", "object", "object-ole", "plugin", "sound", "video"}
+)
+
+
+def _is_local_unembedded_href(raw: str) -> bool:
+    """Return True when ``raw`` points to a local filesystem path instead of an embedded asset."""
+    cleaned = (raw or "").split("#", 1)[0].strip()
+    if not cleaned:
+        return False
+    low = cleaned.lower()
+    if low.startswith(("http://", "https://", "mailto:", "data:", "#")):
+        return False
+    if low.startswith("file:"):
+        return True
+    if cleaned.startswith("/") or cleaned.startswith("\\\\"):
+        return True
+    return _WINDOWS_DRIVE_HREF_RE.match(cleaned) is not None
+
+
+def _collect_unembedded_archive_media(
+    target: Path,
+    *,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+) -> list[str]:
+    """Return local/external unembedded media link descriptions in ``.odp`` or ``.pptx``."""
+    suffix = target.suffix.lower()
+    if suffix not in (".odp", ".pptx"):
+        return []
+    try:
+        st = target.stat()
+    except OSError:
+        return []
+    if st.st_size <= 0 or st.st_size > max_file_bytes:
+        return []
+
+    unembedded: list[str] = []
+    try:
+        with zipfile.ZipFile(target, "r") as zf:
+            member_map = _validate_zip_archive(zf)
+            budget = XmlReadBudget()
+            if suffix == ".pptx":
+                rels_members = sorted(
+                    n
+                    for n in member_map
+                    if n.lower().startswith("ppt/") and n.lower().endswith(".rels")
+                )
+                for rels_name in rels_members:
+                    source_member = _source_member_from_rels_path(rels_name)
+                    raw = safe_read_zip_member(zf, member_map[rels_name], budget=budget)
+                    root = safe_parse_xml_bytes(raw, context=rels_name)
+                    for child in root:
+                        if _local_name(child.tag) != "Relationship":
+                            continue
+                        rel_type = (child.attrib.get("Type") or "").strip().lower()
+                        if not rel_type.endswith(("/image", "/media", "/audio", "/video")):
+                            continue
+                        raw_target = (child.attrib.get("Target") or "").strip()
+                        if not raw_target:
+                            continue
+                        low_target = raw_target.lower()
+                        if low_target.startswith(("http://", "https://", "mailto:", "data:", "#")):
+                            continue
+                        is_external = (
+                            child.attrib.get("TargetMode") or ""
+                        ).strip().lower() == "external"
+                        unquoted = urllib.parse.unquote(raw_target).split("#", 1)[0].strip()
+                        resolved = resolve_ooxml_target(source_member, unquoted)
+                        if not is_external and _lookup_member(member_map, resolved) is not None:
+                            # Valid ECMA-376 internal OPC target (including root-relative
+                            # "/ppt/media/image1.png") confirmed embedded inside the archive.
+                            continue
+                        escapes_ppt = unquoted.startswith(
+                            "../"
+                        ) and not resolved.lower().startswith("ppt/")
+                        if is_external or _is_local_unembedded_href(unquoted) or escapes_ppt:
+                            unembedded.append(f"{rels_name}: {raw_target}")
+            else:
+                for xml_name in ("content.xml", "styles.xml"):
+                    xml_info = _lookup_member(member_map, xml_name)
+                    if xml_info is None:
+                        continue
+                    raw = safe_read_zip_member(zf, xml_info, budget=budget)
+                    root = safe_parse_xml_bytes(raw, context=xml_name)
+                    for elem in root.iter():
+                        if _local_name(elem.tag) not in _ODF_MEDIA_ELEMENT_NAMES:
+                            continue
+                        for attr_k, attr_v in elem.attrib.items():
+                            if _local_name(attr_k) != "href":
+                                continue
+                            href = (attr_v or "").split("#", 1)[0].strip()
+                            if not href:
+                                continue
+                            low_href = href.lower()
+                            if low_href.startswith(
+                                ("http://", "https://", "mailto:", "data:", "#")
+                            ):
+                                continue
+                            unquoted = urllib.parse.unquote(href)
+                            norm_href = posixpath.normpath(unquoted)
+                            escapes_archive = norm_href == ".." or norm_href.startswith("../")
+                            if _is_local_unembedded_href(unquoted) or escapes_archive:
+                                unembedded.append(f"{xml_name}: {href}")
+    except (OoxmlSafetyError, zipfile.BadZipFile, ET.ParseError, KeyError, OSError):
+        return []
+    return unembedded
+
+
+def check_unembedded_archive_media(
+    path: Path,
+    *,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    backup_path: Path | None = None,
+) -> list[IntegrityFinding]:
+    """Detect local/external unembedded media links in ``.odp`` and ``.pptx`` decks.
+
+    Uses item-level baseline subtraction against ``backup_path`` so pre-existing
+    template links never trigger false positives while newly linked local files
+    block deterministically at ``$0``.
+    """
+    target = Path(path)
+    suffix = target.suffix.lower()
+    if suffix not in (".odp", ".pptx"):
+        return []
+    unembedded = _collect_unembedded_archive_media(target, max_file_bytes=max_file_bytes)
+    if not unembedded:
+        return []
+
+    if backup_path is not None:
+        bp = Path(backup_path)
+        try:
+            if bp.is_file():
+                backup_set = set(
+                    _collect_unembedded_archive_media(bp, max_file_bytes=max_file_bytes)
+                )
+                if backup_set:
+                    unembedded = [item for item in unembedded if item not in backup_set]
+        except OSError:
+            pass
+
+    if not unembedded:
+        return []
+    code = "ODP_UNEMBEDDED_MEDIA" if suffix == ".odp" else "PPTX_UNEMBEDDED_MEDIA"
+    dest_dir = "Pictures/" if suffix == ".odp" else "ppt/media/"
+    shown = "; ".join(unembedded[:MAX_FINDING_SAMPLES])
+    extra = (
+        f" (+{len(unembedded) - MAX_FINDING_SAMPLES} more)"
+        if len(unembedded) > MAX_FINDING_SAMPLES
+        else ""
+    )
+    return [
+        IntegrityFinding(
+            code=code,
+            severity="error",
+            path=str(target),
+            location=unembedded[0],
+            message=f"Presentation links unembedded local/external media: {shown}{extra}.",
+            remediation_hint=(
+                f"Embed the referenced media asset(s) inside the archive ({dest_dir}) "
+                "instead of linking external local file paths, then re-save."
+            ),
+            blocking=True,
+            affected_count=len(unembedded),
+        )
+    ]
+
+
+def _split_chart_sheet_endpoints(
+    raw_sheet: str, valid_sheets: frozenset[str]
+) -> tuple[list[str], bool]:
+    """Parse chart ``<c:f>`` sheet token (supporting quoted names and 3D ``S1:S2`` spans)."""
+    trimmed = raw_sheet.strip()
+    if not trimmed:
+        return [""], False
+    raw_tokens: list[str] = []
+    cur: list[str] = []
+    in_sq = False
+    i = 0
+    while i < len(trimmed):
+        ch = trimmed[i]
+        if ch == "'":
+            if in_sq and i + 1 < len(trimmed) and trimmed[i + 1] == "'":
+                cur.append("''")
+                i += 2
+                continue
+            in_sq = not in_sq
+            cur.append(ch)
+        elif ch == ":" and not in_sq:
+            raw_tokens.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    raw_tokens.append("".join(cur).strip())
+
+    def _unquote(tok: str) -> tuple[str, bool]:
+        if tok.startswith("'") and tok.endswith("'") and len(tok) >= 2:
+            return tok[1:-1].replace("''", "'"), True
+        return tok, False
+
+    unquoted = [_unquote(t) for t in raw_tokens]
+    if unquoted and unquoted[0][0].startswith("[") and "]" in unquoted[0][0]:
+        return [], True
+
+    if (
+        len(unquoted) == 1
+        and unquoted[0][1]
+        and ":" in unquoted[0][0]
+        and unquoted[0][0].casefold() not in valid_sheets
+    ):
+        left, right = unquoted[0][0].split(":", 1)
+        return [left, right], False
+
+    return [name for name, _was_quoted in unquoted], False
+
+
+def _validate_chart_formula_ref(formula: str, valid_sheets: frozenset[str]) -> str | None:
+    """Validate one OOXML chart ``<c:f>`` reference against workbook sheets."""
+    cleaned = (formula or "").strip()
+    if cleaned.startswith("="):
+        cleaned = cleaned[1:].strip()
+    if not cleaned:
+        return "empty <c:f>"
+    if "#ref!" in cleaned.lower():
+        return f"contains #REF!: {cleaned[:80]}"
+
+    inner = cleaned[1:-1].strip() if cleaned.startswith("(") and cleaned.endswith(")") else cleaned
+    parts: list[str] = []
+    cur: list[str] = []
+    in_sq = False
+    i = 0
+    while i < len(inner):
+        ch = inner[i]
+        if ch == "'":
+            if in_sq and i + 1 < len(inner) and inner[i + 1] == "'":
+                cur.append("''")
+                i += 2
+                continue
+            in_sq = not in_sq
+            cur.append(ch)
+        elif ch == "," and not in_sq:
+            parts.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    if cur:
+        parts.append("".join(cur).strip())
+
+    for part in parts:
+        if not part:
+            return f"empty range in {cleaned[:80]}"
+        if "#ref!" in part.lower():
+            return f"contains #REF!: {part[:80]}"
+        if "!" in part:
+            raw_sheet, _cell_range = part.rsplit("!", 1)
+            endpoints, is_external = _split_chart_sheet_endpoints(raw_sheet, valid_sheets)
+            if is_external:
+                continue
+            for sheet_name in endpoints:
+                if not sheet_name or sheet_name.casefold() not in valid_sheets:
+                    return f"missing sheet {sheet_name!r} in {part[:80]}"
+    return None
+
+
+def _estimate_formula_range_points(formula: str) -> int:
+    """Best-effort point count from a single 1-D cell range like ``Sheet1!$B$2:$B$5``."""
+    cleaned = (formula or "").strip().lstrip("=").strip()
+    if not cleaned or "," in cleaned or "!" not in cleaned:
+        return 0
+    _sheet_part, range_part = cleaned.rsplit("!", 1)
+    range_clean = range_part.replace("$", "").strip()
+    if ":" not in range_clean:
+        return 1 if _parse_cell_ref(range_clean) is not None else 0
+    start_s, end_s = range_clean.split(":", 1)
+    p1 = _parse_cell_ref(start_s.strip())
+    p2 = _parse_cell_ref(end_s.strip())
+    if p1 is None or p2 is None:
+        return 0
+    c1, r1 = p1
+    c2, r2 = p2
+    if c1 == c2:
+        return abs(r2 - r1) + 1
+    if r1 == r2:
+        return abs(c2 - c1) + 1
+    return 0
+
+
+def _extract_chart_val_point_count(val_elem: ET.Element, f_text: str) -> int:
+    """Return number of data points in a ``<c:val>``/``<c:yVal>`` element (0 if unknown).
+
+    Prefer the authoritative ``<c:f>`` range over optional ``<c:numCache>``
+    because openpyxl and programmatic XML edits commonly leave stale cached
+    ``<c:ptCount>`` values until Excel recalculates.
+    """
+    formula_pts = _estimate_formula_range_points(f_text)
+    if formula_pts > 0:
+        return formula_pts
+    for elem in val_elem.iter():
+        if _local_name(elem.tag) == "ptCount":
+            raw_val = (elem.attrib.get("val") or "").strip()
+            if raw_val.isdigit():
+                parsed = int(raw_val)
+                if parsed > 0:
+                    return parsed
+    return sum(1 for elem in val_elem.iter() if _local_name(elem.tag) == "pt")
+
+
+@dataclass(frozen=True)
+class _XlsxChartMetrics:
+    chart_name: str
+    series_count: int
+    tx_count: int
+    dpt_total: int
+    dpt_per_series: tuple[tuple[int, int, int], ...]
+    dpt_out_of_range: tuple[str, ...]
+    broken_refs: tuple[str, ...]
+
+
+def _collect_xlsx_chart_members(
+    zf: zipfile.ZipFile,
+    member_map: dict[str, zipfile.ZipInfo],
+    budget: XmlReadBudget,
+) -> list[str]:
+    """Collect active drawing->chart XML members plus fallback ``xl/charts/chart*.xml``."""
+    found: list[str] = []
+    seen: set[str] = set()
+    ws_members = sorted(
+        (
+            name
+            for name in member_map
+            if re.match(r"^xl/worksheets/sheet\d+\.xml$", name, re.IGNORECASE)
+        ),
+        key=_natural_sort_key,
+    )
+    drawing_targets: list[str] = []
+    for ws_name in ws_members:
+        for rel in _parse_rels(zf, member_map, ws_name, budget):
+            if rel.external:
+                continue
+            if (
+                rel.rel_type.lower().endswith("/drawing")
+                or "/drawings/" in rel.resolved_target.lower()
+            ):
+                if rel.resolved_target not in drawing_targets:
+                    drawing_targets.append(rel.resolved_target)
+    for drw_name in drawing_targets:
+        for rel in _parse_rels(zf, member_map, drw_name, budget):
+            if rel.external:
+                continue
+            target = rel.resolved_target
+            if (
+                rel.rel_type.lower().endswith("/chart") or _XLSX_CHART_RE.match(target)
+            ) and _lookup_member(member_map, target) is not None:
+                norm_key = target.lower()
+                if norm_key not in seen:
+                    seen.add(norm_key)
+                    found.append(target)
+    for name in sorted(
+        (n for n in member_map if _XLSX_CHART_RE.match(n)),
+        key=_natural_sort_key,
+    ):
+        norm_key = name.lower()
+        if norm_key not in seen:
+            seen.add(norm_key)
+            found.append(name)
+    return found
+
+
+def _extract_xlsx_chart_metrics_from_zip(
+    zf: zipfile.ZipFile,
+    member_map: dict[str, zipfile.ZipInfo],
+    wb_root: ET.Element,
+    budget: XmlReadBudget,
+) -> dict[str, _XlsxChartMetrics]:
+    """Extract per-chart series, ``<c:tx>``, ``<c:dPt>``, and ``<c:f>`` integrity metrics."""
+    valid_sheets = frozenset(
+        str(elem.attrib.get("name", "")).casefold()
+        for elem in wb_root.iter()
+        if _local_name(elem.tag) == "sheet" and elem.attrib.get("name")
+    )
+    chart_members = _collect_xlsx_chart_members(zf, member_map, budget)
+    metrics: dict[str, _XlsxChartMetrics] = {}
+    for chart_name in chart_members:
+        c_info = _lookup_member(member_map, chart_name)
+        if c_info is None:
+            continue
+        try:
+            c_root = safe_parse_xml_bytes(
+                safe_read_zip_member(zf, c_info, budget=budget),
+                context=chart_name,
+            )
+        except (OSError, zipfile.BadZipFile, OoxmlSafetyError, ValueError, ET.ParseError):
+            continue
+        ser_idx = 0
+        tx_count = 0
+        dpt_total = 0
+        dpt_per_series: list[tuple[int, int, int]] = []
+        dpt_out_of_range: list[str] = []
+        broken_refs: list[str] = []
+        for elem in c_root.iter():
+            if _local_name(elem.tag) != "ser":
+                continue
+            ser_idx += 1
+            tx_elem = next((c for c in elem if _local_name(c.tag) == "tx"), None)
+            if tx_elem is not None and any(
+                _local_name(ch.tag) in ("v", "f", "strRef", "rich", "t") for ch in tx_elem.iter()
+            ):
+                tx_count += 1
+            val_elem = next((c for c in elem if _local_name(c.tag) in ("val", "yVal")), None)
+            val_f_text = ""
+            val_pt_count = 0
+            if val_elem is None:
+                broken_refs.append(f"ser#{ser_idx}: missing val/yVal")
+            else:
+                ref_elem = next(
+                    (
+                        c
+                        for c in val_elem
+                        if _local_name(c.tag) in ("numRef", "strRef", "multiLvlStrRef")
+                    ),
+                    None,
+                )
+                lit_elem = next(
+                    (c for c in val_elem if _local_name(c.tag) in ("numLit", "strLit")),
+                    None,
+                )
+                if ref_elem is not None:
+                    f_elem = next((c for c in ref_elem if _local_name(c.tag) == "f"), None)
+                    val_f_text = (f_elem.text or "") if f_elem is not None else ""
+                    reason = _validate_chart_formula_ref(val_f_text, valid_sheets)
+                    if reason is not None:
+                        broken_refs.append(f"ser#{ser_idx} val: {reason}")
+                elif lit_elem is not None:
+                    has_pt = any(_local_name(c.tag) == "pt" for c in lit_elem)
+                    if not has_pt:
+                        broken_refs.append(f"ser#{ser_idx} val: empty literal")
+                else:
+                    broken_refs.append(f"ser#{ser_idx}: no value ref or literal")
+                val_pt_count = _extract_chart_val_point_count(val_elem, val_f_text)
+
+            cat_elem = next((c for c in elem if _local_name(c.tag) in ("cat", "xVal")), None)
+            if cat_elem is not None:
+                cat_ref = next(
+                    (
+                        c
+                        for c in cat_elem
+                        if _local_name(c.tag) in ("numRef", "strRef", "multiLvlStrRef")
+                    ),
+                    None,
+                )
+                if cat_ref is not None:
+                    f_elem = next((c for c in cat_ref if _local_name(c.tag) == "f"), None)
+                    f_text = (f_elem.text or "") if f_elem is not None else ""
+                    reason = _validate_chart_formula_ref(f_text, valid_sheets)
+                    if reason is not None:
+                        broken_refs.append(f"ser#{ser_idx} cat: {reason}")
+
+            ser_dpt_count = 0
+            for ch in elem:
+                if _local_name(ch.tag) != "dPt":
+                    continue
+                ser_dpt_count += 1
+                idx_elem = next((d for d in ch if _local_name(d.tag) == "idx"), None)
+                if idx_elem is not None:
+                    raw_idx = (idx_elem.attrib.get("val") or "").strip()
+                    try:
+                        idx_val = int(raw_idx)
+                    except ValueError:
+                        dpt_out_of_range.append(f"ser#{ser_idx}: invalid <c:dPt> idx {raw_idx!r}")
+                    else:
+                        if idx_val < 0 or (val_pt_count > 0 and idx_val >= val_pt_count):
+                            dpt_out_of_range.append(
+                                f"ser#{ser_idx}: <c:dPt> idx {idx_val} >= ptCount {val_pt_count}"
+                                if idx_val >= 0
+                                else f"ser#{ser_idx}: <c:dPt> idx {idx_val} < 0"
+                            )
+            dpt_total += ser_dpt_count
+            dpt_per_series.append((ser_idx, ser_dpt_count, val_pt_count))
+
+        metrics[chart_name] = _XlsxChartMetrics(
+            chart_name=chart_name,
+            series_count=ser_idx,
+            tx_count=tx_count,
+            dpt_total=dpt_total,
+            dpt_per_series=tuple(dpt_per_series),
+            dpt_out_of_range=tuple(dpt_out_of_range),
+            broken_refs=tuple(broken_refs),
+        )
+    return metrics
+
+
+def _load_xlsx_chart_metrics(
+    target: Path,
+    *,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+) -> dict[str, _XlsxChartMetrics]:
+    """Load bomb-safe OOXML chart metrics for one ``.xlsx``/``.xlsm`` file."""
+    if target.suffix.lower() not in (".xlsx", ".xlsm"):
+        return {}
+    try:
+        st = target.stat()
+    except OSError:
+        return {}
+    if st.st_size <= 0 or st.st_size > max_file_bytes:
+        return {}
+    try:
+        with zipfile.ZipFile(target, "r") as zf:
+            member_map = _validate_zip_archive(zf)
+            budget = XmlReadBudget()
+            wb_info = _lookup_member(member_map, "xl/workbook.xml")
+            if wb_info is None:
+                return {}
+            wb_root = safe_parse_xml_bytes(
+                safe_read_zip_member(zf, wb_info, budget=budget),
+                context="xl/workbook.xml",
+            )
+            return _extract_xlsx_chart_metrics_from_zip(zf, member_map, wb_root, budget)
+    except (OoxmlSafetyError, zipfile.BadZipFile, ET.ParseError, KeyError, OSError):
+        return {}
+
+
+def inspect_xlsx_chart_integrity(
+    path: Path,
+    *,
+    backup_path: Path | None = None,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+) -> list[IntegrityFinding]:
+    """Deterministic ``$0`` chart XML validation for ``.xlsx``/``.xlsm`` workbooks.
+
+    Detects:
+    1. Broken ``<c:f>`` series/category references (``#REF!``, missing sheet) or
+       missing ``<c:val>``/``<c:yVal>`` -> blocking ``XLSX_CHART_BROKEN_SERIES_REF``.
+    2. Out-of-range ``<c:dPt><c:idx val="k"/>`` (``k < 0`` or ``k >= ptCount``)
+       -> blocking ``XLSX_CHART_BROKEN_XML``.
+    3. Differential regressions (strictly when ``backup_path`` exists and the
+       same chart existed cleanly in backup): dropped series titles ``<c:tx>``
+       (``>=1 -> 0``) or mismatched per-point ``<c:dPt>`` styling counts
+       -> blocking ``XLSX_CHART_BROKEN_XML``.
+
+    Item-level baseline subtraction against ``backup_path`` guarantees zero
+    false positives on pre-existing template quirks.
+    """
+    target = Path(path)
+    post_metrics = _load_xlsx_chart_metrics(target, max_file_bytes=max_file_bytes)
+    if not post_metrics:
+        return []
+
+    pre_metrics: dict[str, _XlsxChartMetrics] = {}
+    if backup_path is not None:
+        bp = Path(backup_path)
+        try:
+            if bp.is_file():
+                pre_metrics = _load_xlsx_chart_metrics(bp, max_file_bytes=max_file_bytes)
+        except OSError:
+            pre_metrics = {}
+
+    broken_ref_items: list[str] = []
+    broken_xml_items: list[str] = []
+
+    for chart_name, post_m in sorted(post_metrics.items(), key=lambda kv: _natural_sort_key(kv[0])):
+        short_name = posixpath.basename(chart_name)
+        pre_m = pre_metrics.get(chart_name)
+        pre_broken_refs = set(pre_m.broken_refs) if pre_m is not None else set()
+        pre_dpt_oor = set(pre_m.dpt_out_of_range) if pre_m is not None else set()
+
+        for detail in post_m.broken_refs:
+            if detail not in pre_broken_refs:
+                broken_ref_items.append(f"{short_name}: {detail}")
+
+        for detail in post_m.dpt_out_of_range:
+            if detail not in pre_dpt_oor:
+                broken_xml_items.append(f"{short_name}: {detail}")
+
+        if pre_m is not None:
+            if pre_m.tx_count >= 1 and post_m.tx_count == 0 and post_m.series_count > 0:
+                broken_xml_items.append(
+                    f"{short_name}: series title <c:tx> dropped ({pre_m.tx_count}->0)"
+                )
+            # Differential <c:dPt> check when baseline had per-point styling
+            # matching its baseline point count (>= 2 points).
+            pre_matched_dpt = any(
+                dpt >= 2 and pts > 0 and dpt == pts for _s, dpt, pts in pre_m.dpt_per_series
+            )
+            if pre_matched_dpt:
+                pre_by_ser = {s: (dpt, pts) for s, dpt, pts in pre_m.dpt_per_series}
+                post_by_ser = {s: (dpt, pts) for s, dpt, pts in post_m.dpt_per_series}
+                for ser_idx, (pre_dpt, pre_pts) in pre_by_ser.items():
+                    if not (pre_dpt >= 2 and pre_pts > 0 and pre_dpt == pre_pts):
+                        continue
+                    post_pair = post_by_ser.get(ser_idx)
+                    if post_pair is None:
+                        continue
+                    post_dpt, post_pts = post_pair
+                    if post_dpt == 0 or (post_pts > 0 and post_dpt != post_pts):
+                        broken_xml_items.append(
+                            f"{short_name} ser#{ser_idx}: <c:dPt> point styling count mismatch "
+                            f"(pre {pre_dpt}/{pre_pts}, post {post_dpt}/{post_pts})"
+                        )
+
+    findings: list[IntegrityFinding] = []
+    if broken_ref_items:
+        shown = "; ".join(broken_ref_items[:MAX_FINDING_SAMPLES])
+        extra = (
+            f" (+{len(broken_ref_items) - MAX_FINDING_SAMPLES} more)"
+            if len(broken_ref_items) > MAX_FINDING_SAMPLES
+            else ""
+        )
+        findings.append(
+            IntegrityFinding(
+                code="XLSX_CHART_BROKEN_SERIES_REF",
+                severity="error",
+                path=str(target),
+                location=broken_ref_items[0],
+                message=(
+                    f"Workbook chart contains broken series/category reference(s): {shown}{extra}."
+                ),
+                remediation_hint=(
+                    "Fix every chart <c:f> formula reference to point to valid workbook "
+                    "sheet ranges (removing #REF! or missing-sheet references) and ensure "
+                    "each series has a valid <c:val>/<c:yVal>."
+                ),
+                blocking=True,
+                affected_count=len(broken_ref_items),
+            )
+        )
+    if broken_xml_items:
+        shown = "; ".join(broken_xml_items[:MAX_FINDING_SAMPLES])
+        extra = (
+            f" (+{len(broken_xml_items) - MAX_FINDING_SAMPLES} more)"
+            if len(broken_xml_items) > MAX_FINDING_SAMPLES
+            else ""
+        )
+        findings.append(
+            IntegrityFinding(
+                code="XLSX_CHART_BROKEN_XML",
+                severity="error",
+                path=str(target),
+                location=broken_xml_items[0],
+                message=f"Workbook chart XML regression/corruption detected: {shown}{extra}.",
+                remediation_hint=(
+                    "Restore valid chart series titles (<c:tx>) and align <c:dPt> "
+                    "indices/counts with the actual series data point count."
+                ),
+                blocking=True,
+                affected_count=len(broken_xml_items),
+            )
+        )
+    return findings
+
+
 def check_artifact_integrity(
     path: Path,
     *,
@@ -4418,6 +5078,11 @@ def check_artifact_integrity(
                     target, max_file_bytes=max_file_bytes, backup_path=valid_backup
                 )
             )
+            base_findings.extend(
+                inspect_xlsx_chart_integrity(
+                    target, max_file_bytes=max_file_bytes, backup_path=valid_backup
+                )
+            )
         return base_findings
     if suffix == ".pptx":
         base_findings = inspect_pptx(
@@ -4432,6 +5097,11 @@ def check_artifact_integrity(
         if not has_corrupt:
             base_findings.extend(
                 check_archive_media_refs(
+                    target, max_file_bytes=max_file_bytes, backup_path=valid_backup
+                )
+            )
+            base_findings.extend(
+                check_unembedded_archive_media(
                     target, max_file_bytes=max_file_bytes, backup_path=valid_backup
                 )
             )
@@ -4450,9 +5120,16 @@ def check_artifact_integrity(
             )
         return base_findings
     if suffix in _ODF_MEDIA_ARCHIVE_EXTS:
-        return check_archive_media_refs(
+        odf_findings = check_archive_media_refs(
             target, max_file_bytes=max_file_bytes, backup_path=valid_backup
         )
+        if suffix == ".odp":
+            odf_findings.extend(
+                check_unembedded_archive_media(
+                    target, max_file_bytes=max_file_bytes, backup_path=valid_backup
+                )
+            )
+        return odf_findings
     if suffix == ".mlt":
         return _check_mlt_integrity(
             target,
@@ -7743,30 +8420,58 @@ def check_git_tracked_credentials(
 
 
 # ---------------------------------------------------------------------------
-# Gen 32 Pillar 2.2: $0 Deterministic Pre-Mutation Structural Preservation Diff
+# Gen 32/33 Pillar 2: $0 Deterministic Pre-Mutation Structural Preservation Diff
 # ---------------------------------------------------------------------------
 
-#: Hard ceiling on formatted structural diff digest injected into Cold Verifier Turn 1.
-MAX_STRUCTURAL_DIFF_CHARS = 2_048
+#: Hard ceiling on formatted structural diff digest injected into verification prompts.
+MAX_STRUCTURAL_DIFF_CHARS = 2_500
 _STRUCTURAL_DIFF_MAX_FILES = 6
 _STRUCTURAL_DIFF_MAX_XLSX_SHEETS = 12
-_STRUCTURAL_DIFF_MAX_XLSX_ROWS = 40
+_STRUCTURAL_DIFF_MAX_XLSX_ROWS = 60
+_STRUCTURAL_DIFF_MAX_XLSX_ANCHOR_COLS = 20
 _STRUCTURAL_DIFF_MAX_LABEL_SAMPLES = 8
 _STRUCTURAL_DIFF_MAX_MARKUP_BYTES = 2 * 1024 * 1024
+_STRUCTURAL_DIFF_SUPPORTED_EXTS: frozenset[str] = frozenset(
+    {".xlsx", ".xlsm", ".tex", ".md", ".pptx", ".odp"}
+)
 
 _TEX_SECTION_HEADING_RE = re.compile(r"\\((?:sub){0,2}section)\*?\s*(?:\[[^\]]*\])?\s*\{([^{}]*)\}")
 _TEX_LAYOUT_WRAPPER_RE = re.compile(r"\\begin\s*\{(samepage|minipage|KeepTogether)\}|\\needspace\b")
+_TEX_ITEM_LABEL_RE = re.compile(
+    r"\\item(?:\s*\[[^\]]*\])?\s+"
+    r"(?:\\(?:textbf|emph|textit|texttt)\s*\{\s*)?"
+    r"([A-Za-z0-9][^\n\\{}:]{1,47}?)"
+    r"(?:\s*\})?\s*:"
+)
 _MD_FENCE_BLOCK_RE = re.compile(
     r"(?m)^[ \t]*(`{3,}|~{3,})[^\n]*\n.*?^[ \t]*\1[ \t]*$",
     re.DOTALL,
 )
 _MD_ATX_HEADING_RE = re.compile(r"(?m)^(#{1,4})[ \t]+(.+?)[ \t]*#*[ \t]*$")
+_MD_BULLET_LABEL_RE = re.compile(
+    r"(?m)^[ \t]*[-*+][ \t]+(?:\*{1,2}|_{1,2}|`)?"
+    r"([A-Za-z0-9][^\n:]{1,47}?)"
+    r"(?:\*{1,2}|_{1,2}|`)?[ \t]*:"
+)
+_ODP_DRAWABLE_TAGS: frozenset[str] = frozenset(
+    {"frame", "custom-shape", "rect", "ellipse", "line", "polygon", "polyline", "path", "g"}
+)
+
+
+@dataclass(frozen=True)
+class _XlsxSheetStructuralData:
+    row_count: int
+    headers: dict[str, str]
+    col_a: dict[int, str]
+    max_col: int
+    used_cols: frozenset[int]
+    anchor_positions: dict[str, tuple[int, int]]
 
 
 def _extract_xlsx_structural_snapshot(
     path: Path,
-) -> tuple[list[str], dict[str, tuple[int, dict[str, str], dict[int, str]]]] | None:
-    """Extract sheet names, row counts, Row-1/2 string headers, and Col-A labels."""
+) -> tuple[list[str], dict[str, _XlsxSheetStructuralData], dict[str, _XlsxChartMetrics]] | None:
+    """Extract sheet structure, bounds, anchor positions, and chart XML metrics."""
     budget = XmlReadBudget()
     with zipfile.ZipFile(path, "r") as zf:
         member_map = _validate_zip_archive(zf)
@@ -7821,7 +8526,7 @@ def _extract_xlsx_structural_snapshot(
             if not sheet_order:
                 sheet_order = [name for name, _m in sheet_entries]
 
-        per_sheet: dict[str, tuple[int, dict[str, str], dict[int, str]]] = {}
+        per_sheet: dict[str, _XlsxSheetStructuralData] = {}
         for s_name, member in sheet_entries[:_STRUCTURAL_DIFF_MAX_XLSX_SHEETS]:
             ws_info = _lookup_member(member_map, member)
             if ws_info is None:
@@ -7833,6 +8538,9 @@ def _extract_xlsx_structural_snapshot(
             row_count = 0
             headers: dict[str, str] = {}
             col_a: dict[int, str] = {}
+            used_cols: set[int] = set()
+            anchor_first: dict[str, tuple[int, int]] = {}
+            anchor_dups: set[str] = set()
             for row_elem in ws_root.iter():
                 if _local_name(row_elem.tag) != "row":
                     continue
@@ -7850,6 +8558,7 @@ def _extract_xlsx_structural_snapshot(
 
                     val_str: str | None = None
                     is_string_label = False
+                    cell_non_empty = False
                     if cell_type == "s":
                         v_elem = next(
                             (ch for ch in c_elem if _local_name(ch.tag) == "v"),
@@ -7882,21 +8591,71 @@ def _extract_xlsx_structural_snapshot(
                             None,
                         )
                         if v_elem is not None and (v_elem.text or "").strip():
-                            row_has_cell = True
+                            cell_non_empty = True
 
                     if is_string_label and val_str is not None:
                         cleaned_lbl = " ".join(val_str.split())
                         if cleaned_lbl:
-                            row_has_cell = True
+                            cell_non_empty = True
+                            trimmed_lbl = cleaned_lbl[:80]
                             if 1 <= row_idx <= 2:
                                 ref_key = cell_ref or f"R{row_idx}C{col_idx}"
-                                headers[ref_key] = cleaned_lbl[:80]
+                                headers[ref_key] = trimmed_lbl
                             if col_idx == 1 and 1 <= row_idx <= _STRUCTURAL_DIFF_MAX_XLSX_ROWS:
-                                col_a[row_idx] = cleaned_lbl[:80]
+                                col_a[row_idx] = trimmed_lbl
+                            if (
+                                1 <= row_idx <= _STRUCTURAL_DIFF_MAX_XLSX_ROWS
+                                and 1 <= col_idx <= _STRUCTURAL_DIFF_MAX_XLSX_ANCHOR_COLS
+                            ):
+                                if trimmed_lbl in anchor_first:
+                                    anchor_dups.add(trimmed_lbl)
+                                else:
+                                    anchor_first[trimmed_lbl] = (col_idx, row_idx)
+                    if cell_non_empty:
+                        row_has_cell = True
+                        if col_idx > 0:
+                            used_cols.add(col_idx)
                 if row_has_cell:
                     row_count += 1
-            per_sheet[s_name] = (row_count, headers, col_a)
-        return sheet_order, per_sheet
+            unique_anchors = {
+                lbl: pos for lbl, pos in anchor_first.items() if lbl not in anchor_dups
+            }
+            per_sheet[s_name] = _XlsxSheetStructuralData(
+                row_count=row_count,
+                headers=headers,
+                col_a=col_a,
+                max_col=max(used_cols) if used_cols else 0,
+                used_cols=frozenset(used_cols),
+                anchor_positions=unique_anchors,
+            )
+
+        chart_metrics = _extract_xlsx_chart_metrics_from_zip(zf, member_map, wb_root, budget)
+        return sheet_order, per_sheet, chart_metrics
+
+
+def _format_col_span(cols: Sequence[int]) -> str:
+    """Format sorted 1-indexed column indices concisely (e.g. ``K..O`` or ``K, M``)."""
+    ordered = sorted(set(c for c in cols if c > 0))
+    if not ordered:
+        return ""
+    if len(ordered) == 1:
+        return _col_index_to_letters(ordered[0])
+    if ordered[-1] - ordered[0] + 1 == len(ordered):
+        return f"{_col_index_to_letters(ordered[0])}..{_col_index_to_letters(ordered[-1])}"
+    shown = [_col_index_to_letters(c) for c in ordered[:6]]
+    extra = f"+{len(ordered) - 6}" if len(ordered) > 6 else ""
+    return ",".join(shown) + extra
+
+
+def _format_cell_bbox(coords: Sequence[tuple[int, int]]) -> str:
+    """Format bounding box ``A23:B34`` for a non-empty list of ``(col, row)`` pairs."""
+    min_c = min(c for c, _r in coords)
+    max_c = max(c for c, _r in coords)
+    min_r = min(r for _c, r in coords)
+    max_r = max(r for _c, r in coords)
+    start_ref = f"{_col_index_to_letters(min_c)}{min_r}"
+    end_ref = f"{_col_index_to_letters(max_c)}{max_r}"
+    return start_ref if start_ref == end_ref else f"{start_ref}:{end_ref}"
 
 
 def _diff_xlsx_structure(pre_path: Path, post_path: Path) -> list[str]:
@@ -7904,8 +8663,8 @@ def _diff_xlsx_structure(pre_path: Path, post_path: Path) -> list[str]:
     post_snap = _extract_xlsx_structural_snapshot(post_path)
     if pre_snap is None or post_snap is None:
         return []
-    pre_order, pre_sheets = pre_snap
-    post_order, post_sheets = post_snap
+    pre_order, pre_sheets, pre_charts = pre_snap
+    post_order, post_sheets, post_charts = post_snap
     pre_set = set(pre_order)
     post_set = set(post_order)
 
@@ -7920,18 +8679,43 @@ def _diff_xlsx_structure(pre_path: Path, post_path: Path) -> list[str]:
     for s_name in pre_order:
         if s_name not in post_sheets or s_name not in pre_sheets:
             continue
-        pre_rows, pre_hdr, pre_a = pre_sheets[s_name]
-        post_rows, post_hdr, post_a = post_sheets[s_name]
+        pre_d = pre_sheets[s_name]
+        post_d = post_sheets[s_name]
         sheet_notes: list[str] = []
-        if pre_rows != post_rows:
-            sheet_notes.append(f"rows {pre_rows}->{post_rows}")
+        if pre_d.row_count != post_d.row_count:
+            sheet_notes.append(f"rows {pre_d.row_count}->{post_d.row_count}")
 
-        post_hdr_vals = set(post_hdr.values())
+        if pre_d.max_col > 0 and post_d.max_col > pre_d.max_col:
+            extra_cols = sorted(c for c in post_d.used_cols if c > pre_d.max_col)
+            if extra_cols:
+                sheet_notes.append(
+                    f"added cols outside baseline bounds: {_format_col_span(extra_cols)} "
+                    f"(max_col {_col_index_to_letters(pre_d.max_col)}->"
+                    f"{_col_index_to_letters(post_d.max_col)})"
+                )
+
+        # Detect coherently relocated data blocks (>=3 unique anchors moved
+        # columns or shifted rows by >=5).
+        moved_pairs: list[tuple[tuple[int, int], tuple[int, int]]] = []
+        for lbl, pre_pos in pre_d.anchor_positions.items():
+            post_pos = post_d.anchor_positions.get(lbl)
+            if post_pos is None:
+                continue
+            if post_pos[0] != pre_pos[0] or abs(post_pos[1] - pre_pos[1]) >= 5:
+                moved_pairs.append((pre_pos, post_pos))
+        if len(moved_pairs) >= 3:
+            pre_box = _format_cell_bbox([p for p, _q in moved_pairs])
+            post_box = _format_cell_bbox([q for _p, q in moved_pairs])
+            sheet_notes.append(
+                f"relocated block: {len(moved_pairs)} labels moved ({pre_box} -> {post_box})"
+            )
+
+        post_hdr_vals = set(post_d.headers.values())
         hdr_changes: list[str] = []
-        for ref, old_lbl in pre_hdr.items():
+        for ref, old_lbl in pre_d.headers.items():
             if old_lbl in post_hdr_vals:
                 continue
-            new_lbl = post_hdr.get(ref)
+            new_lbl = post_d.headers.get(ref)
             if new_lbl and new_lbl != old_lbl:
                 hdr_changes.append(f"{ref} {old_lbl!r}->{new_lbl!r}")
             else:
@@ -7948,13 +8732,13 @@ def _diff_xlsx_structure(pre_path: Path, post_path: Path) -> list[str]:
                 + extra
             )
 
-        post_a_vals = set(post_a.values())
+        post_a_vals = set(post_d.col_a.values())
         col_a_changes: list[str] = []
-        for r_idx in sorted(pre_a):
-            old_lbl = pre_a[r_idx]
+        for r_idx in sorted(pre_d.col_a):
+            old_lbl = pre_d.col_a[r_idx]
             if old_lbl in post_a_vals:
                 continue
-            new_lbl = post_a.get(r_idx)
+            new_lbl = post_d.col_a.get(r_idx)
             if new_lbl and new_lbl != old_lbl:
                 col_a_changes.append(f"A{r_idx} {old_lbl!r}->{new_lbl!r}")
             else:
@@ -7973,6 +8757,34 @@ def _diff_xlsx_structure(pre_path: Path, post_path: Path) -> list[str]:
 
         if sheet_notes:
             deltas.append(f"sheet {s_name!r}: " + "; ".join(sheet_notes))
+
+    # Chart structural deltas (count, <c:tx> series titles, <c:dPt>, broken <c:f>).
+    if len(pre_charts) != len(post_charts):
+        deltas.append(f"charts {len(pre_charts)}->{len(post_charts)}")
+    for chart_name, post_c in sorted(post_charts.items(), key=lambda kv: _natural_sort_key(kv[0])):
+        short_c = posixpath.basename(chart_name)
+        pre_c = pre_charts.get(chart_name)
+        chart_notes: list[str] = []
+        if pre_c is not None:
+            if pre_c.tx_count > post_c.tx_count:
+                chart_notes.append(f"series titles <c:tx> {pre_c.tx_count}->{post_c.tx_count}")
+            if pre_c.dpt_total > post_c.dpt_total:
+                chart_notes.append(f"<c:dPt> {pre_c.dpt_total}->{post_c.dpt_total}")
+            pre_oor = set(pre_c.dpt_out_of_range)
+            new_oor = [d for d in post_c.dpt_out_of_range if d not in pre_oor]
+            if new_oor:
+                chart_notes.append(new_oor[0])
+            pre_br = set(pre_c.broken_refs)
+            new_br = [d for d in post_c.broken_refs if d not in pre_br]
+            if new_br:
+                chart_notes.append(f"broken ref {new_br[0]}")
+        else:
+            if post_c.dpt_out_of_range:
+                chart_notes.append(post_c.dpt_out_of_range[0])
+            if post_c.broken_refs:
+                chart_notes.append(f"broken ref {post_c.broken_refs[0]}")
+        if chart_notes:
+            deltas.append(f"{short_c}: " + "; ".join(chart_notes))
     return deltas
 
 
@@ -8000,6 +8812,28 @@ def _extract_markup_sections(text: str, suffix: str) -> tuple[list[tuple[str, st
         body_hash = hashlib.sha256(norm_body.encode("utf-8", errors="replace")).hexdigest()[:16]
         sections.append((title, body_hash))
     return sections, wrapper_count
+
+
+def _extract_markup_item_labels(text: str, suffix: str) -> list[str]:
+    """Extract ordered ``Label:`` prefixes from ``.tex`` ``\\item`` or ``.md`` bullets."""
+    if suffix == ".tex":
+        cleaned = _strip_tex_comments_and_verbatim(text)
+        pattern = _TEX_ITEM_LABEL_RE
+    else:
+        cleaned = _MD_FENCE_BLOCK_RE.sub("", text)
+        pattern = _MD_BULLET_LABEL_RE
+    labels: list[str] = []
+    seen: set[str] = set()
+    for m in pattern.finditer(cleaned):
+        raw = " ".join((m.group(1) or "").split()).strip(" *`_")
+        if len(raw) < 2 or len(raw) > 48:
+            continue
+        if raw.lower().startswith(("http", "https", "ftp")):
+            continue
+        if raw not in seen:
+            seen.add(raw)
+            labels.append(raw)
+    return labels
 
 
 def _diff_markup_structure(
@@ -8057,6 +8891,46 @@ def _diff_markup_structure(
             f"modified sections ({len(modified)}/{len(retained)}): "
             f"[{', '.join(repr(t) for t in modified[:6])}{extra}]"
         )
+
+    pre_labels = _extract_markup_item_labels(pre_text, suffix)
+    post_labels = _extract_markup_item_labels(post_text, suffix)
+    if pre_labels:
+        post_label_set = set(post_labels)
+        pre_label_set = set(pre_labels)
+        removed_labels = [lbl for lbl in pre_labels if lbl not in post_label_set]
+        added_pool = [lbl for lbl in post_labels if lbl not in pre_label_set]
+        renamed_pairs: list[str] = []
+        truly_removed: list[str] = []
+        for old_lbl in removed_labels:
+            matches = difflib.get_close_matches(old_lbl, added_pool, n=1, cutoff=0.55)
+            if matches:
+                new_lbl = matches[0]
+                del added_pool[added_pool.index(new_lbl)]
+                renamed_pairs.append(f"{old_lbl!r}->{new_lbl!r}")
+            else:
+                truly_removed.append(old_lbl)
+        if renamed_pairs:
+            extra = (
+                f" (+{len(renamed_pairs) - _STRUCTURAL_DIFF_MAX_LABEL_SAMPLES} more)"
+                if len(renamed_pairs) > _STRUCTURAL_DIFF_MAX_LABEL_SAMPLES
+                else ""
+            )
+            deltas.append(
+                "renamed item labels: "
+                + ", ".join(renamed_pairs[:_STRUCTURAL_DIFF_MAX_LABEL_SAMPLES])
+                + extra
+            )
+        if truly_removed:
+            extra = (
+                f" (+{len(truly_removed) - _STRUCTURAL_DIFF_MAX_LABEL_SAMPLES} more)"
+                if len(truly_removed) > _STRUCTURAL_DIFF_MAX_LABEL_SAMPLES
+                else ""
+            )
+            deltas.append(
+                "removed item labels: "
+                + repr(truly_removed[:_STRUCTURAL_DIFF_MAX_LABEL_SAMPLES])
+                + extra
+            )
     return deltas
 
 
@@ -8070,17 +8944,194 @@ def _diff_pptx_structure(pre_path: Path, post_path: Path) -> list[str]:
         deltas.append(f"slides {pre_fp.slide_count}->{post_fp.slide_count}")
     slide_losses: list[str] = []
     for idx in range(min(len(pre_fp.slide_metrics), len(post_fp.slide_metrics))):
-        pre_s, pre_c, pre_img, _pre_t = pre_fp.slide_metrics[idx]
-        post_s, post_c, post_img, _post_t = post_fp.slide_metrics[idx]
-        if post_s < pre_s or post_img < pre_img or post_c < pre_c:
-            slide_losses.append(
-                f"Slide {idx + 1}: shapes {pre_s}->{post_s}, "
-                f"images {pre_img}->{post_img}, charts {pre_c}->{post_c}"
-            )
+        pre_s, pre_c, pre_img, pre_t = pre_fp.slide_metrics[idx]
+        post_s, post_c, post_img, post_t = post_fp.slide_metrics[idx]
+        if post_s < pre_s or post_img < pre_img or post_c < pre_c or post_t < pre_t:
+            parts = [
+                f"shapes {pre_s}->{post_s}",
+                f"images {pre_img}->{post_img}",
+                f"charts {pre_c}->{post_c}",
+            ]
+            if post_t < pre_t:
+                parts.append(f"tables {pre_t}->{post_t}")
+            slide_losses.append(f"Slide {idx + 1}: " + ", ".join(parts))
     if slide_losses:
         extra = f" (+{len(slide_losses) - 8} more)" if len(slide_losses) > 8 else ""
         deltas.append("; ".join(slide_losses[:8]) + extra)
+    pre_unemb = set(_collect_unembedded_archive_media(pre_path))
+    post_unemb = [u for u in _collect_unembedded_archive_media(post_path) if u not in pre_unemb]
+    if post_unemb:
+        deltas.append(f"added unembedded media links: {len(post_unemb)}")
     return deltas
+
+
+def _extract_odp_slide_metrics(
+    path: Path,
+) -> tuple[int, list[tuple[int, int, int, int]]] | None:
+    """Pure-stdlib ODP ``content.xml`` slide count & per-slide element counts."""
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            member_map = _validate_zip_archive(zf)
+            budget = XmlReadBudget()
+            content_info = _lookup_member(member_map, "content.xml")
+            if content_info is None:
+                return None
+            root = safe_parse_xml_bytes(
+                safe_read_zip_member(zf, content_info, budget=budget),
+                context="content.xml",
+            )
+    except (OoxmlSafetyError, zipfile.BadZipFile, ET.ParseError, KeyError, OSError):
+        return None
+
+    metrics: list[tuple[int, int, int, int]] = []
+    for page in root.iter():
+        if _local_name(page.tag) != "page":
+            continue
+        shapes = 0
+        charts = 0
+        images = 0
+        tables = 0
+        for elem in page.iter():
+            if elem is page:
+                continue
+            local = _local_name(elem.tag)
+            if local in _ODP_DRAWABLE_TAGS:
+                shapes += 1
+            elif local in ("object", "object-ole"):
+                charts += 1
+            elif local == "image":
+                images += 1
+            elif local == "table":
+                tables += 1
+        metrics.append((shapes, charts, images, tables))
+    return len(metrics), metrics
+
+
+def _diff_odp_structure(pre_path: Path, post_path: Path) -> list[str]:
+    pre_res = _extract_odp_slide_metrics(pre_path)
+    post_res = _extract_odp_slide_metrics(post_path)
+    if pre_res is None or post_res is None:
+        return []
+    pre_count, pre_slides = pre_res
+    post_count, post_slides = post_res
+    deltas: list[str] = []
+    if pre_count != post_count:
+        deltas.append(f"slides {pre_count}->{post_count}")
+    slide_losses: list[str] = []
+    for idx in range(min(len(pre_slides), len(post_slides))):
+        pre_s, pre_c, pre_img, pre_t = pre_slides[idx]
+        post_s, post_c, post_img, post_t = post_slides[idx]
+        if post_s < pre_s or post_img < pre_img or post_c < pre_c or post_t < pre_t:
+            parts = [
+                f"shapes {pre_s}->{post_s}",
+                f"images {pre_img}->{post_img}",
+                f"charts {pre_c}->{post_c}",
+            ]
+            if post_t < pre_t:
+                parts.append(f"tables {pre_t}->{post_t}")
+            slide_losses.append(f"Slide {idx + 1}: " + ", ".join(parts))
+    if slide_losses:
+        extra = f" (+{len(slide_losses) - 8} more)" if len(slide_losses) > 8 else ""
+        deltas.append("; ".join(slide_losses[:8]) + extra)
+    pre_unemb = set(_collect_unembedded_archive_media(pre_path))
+    post_unemb = [u for u in _collect_unembedded_archive_media(post_path) if u not in pre_unemb]
+    if post_unemb:
+        deltas.append(f"added unembedded media links: {len(post_unemb)}")
+    return deltas
+
+
+_SIBLING_REVISION_SUFFIX_RE = re.compile(
+    r"(?:[_\-\s.]+(?:v\d+|rev\d*|r\d+|copy|new|old|orig|original|backup|bak|"
+    r"draft|final|updated|edited|revised|fixed|clean|mod|modified|out|output))+$",
+    re.IGNORECASE,
+)
+
+
+def _sibling_stems_related(orig_stem: str, backup_stem: str) -> bool:
+    """Return True when two file stems share a meaningful lineage (min length 3).
+
+    Accepts prefix relationships (``deck`` <-> ``deck_updated``,
+    ``report`` <-> ``report_v2``) and identical/prefix base stems after stripping
+    common revision suffixes (``report_v1`` <-> ``report_v2``), while rejecting
+    short 1–2 char prefixes and unrelated filenames like ``README`` vs ``REPORT``.
+    """
+    o = orig_stem.lower().strip("_- ")
+    b = backup_stem.lower().strip("_- ")
+    if min(len(o), len(b)) < 3:
+        return False
+    if o.startswith(b) or b.startswith(o):
+        return True
+    o_base = _SIBLING_REVISION_SUFFIX_RE.sub("", o).strip("_- ")
+    b_base = _SIBLING_REVISION_SUFFIX_RE.sub("", b).strip("_- ")
+    if min(len(o_base), len(b_base)) >= 3 and (
+        o_base == b_base or o_base.startswith(b_base) or b_base.startswith(o_base)
+    ):
+        return True
+    return False
+
+
+def _resolve_sibling_backup(
+    orig_path: Path,
+    pre_mutation_backups: Mapping[str, str | Path],
+    modified_reals: set[str],
+    base_cwd: Path | None,
+) -> tuple[Path, str] | None:
+    """Resolve an unambiguous same-directory sibling baseline backup, or fail closed."""
+    suffix = orig_path.suffix.lower()
+    if suffix not in _STRUCTURAL_DIFF_SUPPORTED_EXTS:
+        return None
+    try:
+        orig_parent = os.path.realpath(str(orig_path.parent))
+    except OSError:
+        return None
+
+    candidates: list[tuple[Path, str, str, bool]] = []
+    for raw_orig, raw_backup in pre_mutation_backups.items():
+        if not raw_orig or not raw_backup:
+            continue
+        b_orig = Path(raw_orig).expanduser()
+        if not b_orig.is_absolute() and base_cwd is not None:
+            b_orig = base_cwd / b_orig
+        if b_orig.suffix.lower() != suffix:
+            continue
+        try:
+            b_orig_real = os.path.realpath(str(b_orig))
+            b_parent = os.path.realpath(str(b_orig.parent))
+        except OSError:
+            continue
+        if b_parent != orig_parent:
+            continue
+        if b_orig_real in modified_reals:
+            continue
+        b_path = Path(raw_backup).expanduser()
+        if not b_path.is_absolute() and base_cwd is not None:
+            b_path = base_cwd / b_path
+        try:
+            b_orig_exists = b_orig.exists()
+        except OSError:
+            b_orig_exists = True
+        candidates.append((b_path, b_orig.name, b_orig.stem.lower().strip("_- "), b_orig_exists))
+
+    if not candidates:
+        return None
+    # Only allow an unconditional single-candidate fallback for non-markup Office
+    # files whose original baseline was moved/deleted (renamed in place). For
+    # .md/.tex or whenever the baseline still exists untouched on disk, require
+    # meaningful stem relatedness so brand-new REPORT.md never diffs README.md.
+    is_markup = suffix in (".md", ".tex")
+    if not is_markup and len(candidates) == 1 and not candidates[0][3]:
+        b_path, b_name, _stem, _exists = candidates[0]
+        return b_path, b_name
+
+    orig_stem = orig_path.stem.lower().strip("_- ")
+    related_matches = [
+        (b_path, b_name)
+        for b_path, b_name, b_stem, _exists in candidates
+        if _sibling_stems_related(orig_stem, b_stem)
+    ]
+    if len(related_matches) == 1:
+        return related_matches[0]
+    return None
 
 
 def build_structural_preservation_diff(
@@ -8092,13 +9143,15 @@ def build_structural_preservation_diff(
     max_chars: int = MAX_STRUCTURAL_DIFF_CHARS,
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
 ) -> str:
-    """Build a bounded ($0, <=2 KiB) factual structural diff against pre-mutation backups.
+    """Build a bounded ($0, <=2.5 KiB) factual structural diff against pre-mutation backups.
 
     Compares backed-up originals vs mutated deliverables for ``.xlsx``/``.xlsm``
-    (sheets, row counts, Row-1/2 headers, Col-A row labels), ``.tex``/``.md``
-    (headings, LaTeX layout wrappers, retained-section body drift), and ``.pptx``
-    (slide count and per-slide shape/image/chart losses). Strictly factual and
-    fail-open: returns ``""`` when nothing changed structurally or backups are absent.
+    (sheets, row counts, added columns, relocated blocks, Row-1/2 headers, Col-A
+    labels, chart ``<c:tx>``/``<c:dPt>``/``<c:f>`` deltas), ``.tex``/``.md``
+    (headings, LaTeX layout wrappers, retained-section drift, renamed/removed
+    ``\\item``/bullet labels), and ``.pptx``/``.odp`` (slide count, per-slide
+    shape/image/chart/table losses, added unembedded media, plus unambiguous
+    sibling-created baseline resolution). Strictly factual and fail-open.
     """
     if not pre_mutation_backups or max_chars <= 0:
         return ""
@@ -8115,10 +9168,20 @@ def build_structural_preservation_diff(
             return str(p)
 
     filter_reals: set[str] | None = None
+    resolved_modified: list[tuple[Path, str]] = []
     if modified_paths:
-        filter_reals = {_resolve_real(p) for p in modified_paths if str(p).strip()}
+        filter_reals = set()
+        for raw_m in modified_paths:
+            if not str(raw_m).strip():
+                continue
+            p_m = Path(raw_m).expanduser()
+            if not p_m.is_absolute() and base_cwd is not None:
+                p_m = base_cwd / p_m
+            r_m = _resolve_real(p_m)
+            filter_reals.add(r_m)
+            resolved_modified.append((p_m, r_m))
 
-    pairs: list[tuple[Path, Path]] = []
+    pairs: list[tuple[Path, Path, str | None]] = []
     seen_reals: set[str] = set()
     for raw_orig, raw_backup in pre_mutation_backups.items():
         if not raw_orig or not raw_backup:
@@ -8135,15 +9198,33 @@ def build_structural_preservation_diff(
         if filter_reals is not None and orig_real not in filter_reals:
             continue
         suffix = orig_path.suffix.lower()
-        if suffix not in (".xlsx", ".xlsm", ".tex", ".md", ".pptx"):
+        if suffix not in _STRUCTURAL_DIFF_SUPPORTED_EXTS:
             continue
         seen_reals.add(orig_real)
-        pairs.append((orig_path, backup_path))
+        pairs.append((orig_path, backup_path, None))
         if len(pairs) >= _STRUCTURAL_DIFF_MAX_FILES:
             break
 
+    # Sibling-created-then-replaced baseline resolution for modified files with
+    # no exact key in ``pre_mutation_backups``.
+    if resolved_modified and len(pairs) < _STRUCTURAL_DIFF_MAX_FILES:
+        mod_real_set = filter_reals or set()
+        for orig_path, orig_real in resolved_modified:
+            if len(pairs) >= _STRUCTURAL_DIFF_MAX_FILES:
+                break
+            if orig_real in seen_reals:
+                continue
+            if orig_path.suffix.lower() not in _STRUCTURAL_DIFF_SUPPORTED_EXTS:
+                continue
+            sib = _resolve_sibling_backup(orig_path, pre_mutation_backups, mod_real_set, base_cwd)
+            if sib is None:
+                continue
+            sib_backup_path, sib_orig_name = sib
+            seen_reals.add(orig_real)
+            pairs.append((orig_path, sib_backup_path, sib_orig_name))
+
     lines: list[str] = []
-    for orig_path, backup_path in pairs:
+    for orig_path, backup_path, sib_orig_name in pairs:
         try:
             if (
                 is_link(orig_path)
@@ -8170,6 +9251,8 @@ def build_structural_preservation_diff(
                 )
             elif suffix == ".pptx":
                 deltas = _diff_pptx_structure(backup_path, orig_path)
+            elif suffix == ".odp":
+                deltas = _diff_odp_structure(backup_path, orig_path)
             else:
                 deltas = []
         except Exception:  # noqa: BLE001 — structural diff is strictly fail-open
@@ -8182,7 +9265,8 @@ def build_structural_preservation_diff(
                 display_name = str(orig_path.resolve().relative_to(base_cwd))
             except ValueError:
                 display_name = orig_path.name
-        lines.append(f"- {display_name}: " + "; ".join(deltas))
+        provenance = f" (vs sibling baseline {sib_orig_name})" if sib_orig_name else ""
+        lines.append(f"- {display_name}{provenance}: " + "; ".join(deltas))
 
     if not lines:
         return ""
