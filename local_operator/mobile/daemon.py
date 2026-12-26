@@ -13067,6 +13067,11 @@ def build_app(daemon: MobileDaemon):
         same reason: an ask outlives the runtime that queued it, so this answer
         must not need one — it is one directory scan of the derived index, with
         no session opened and no owner dialled.
+
+        ``asks_truncated`` is always a boolean: ``true`` when the index scan was
+        partial (directory unlistable or an entry unreadable), so clients that
+        reconcile ``ask:`` banners against this list never read a failed or
+        partial scan as proof that the missing asks closed.
         """
         denied = gate(request)
         if denied is not None:
@@ -13081,23 +13086,34 @@ def build_app(daemon: MobileDaemon):
         # index walk as a plain int.
         window = lapsed_visible_ms(config_dir(), poll_now=True)
 
-        def _load_asks() -> list[dict[str, Any]]:
-            loaded = index_asks(config_dir(), lapsed_visible_ms=window)
+        def _load_asks() -> tuple[list[dict[str, Any]], bool]:
+            # ``unreadable`` opts into scan-error visibility: without it
+            # ``index_asks`` swallows directory/entry failures and answers with
+            # a partial list, which a reconciler would read as "every ask missing
+            # here closed". Keep the rows that DID read (for the Asks UI) and
+            # flag ``asks_truncated`` so reconcilers fail closed. A missing
+            # ``asks/`` directory is still an ordinary complete empty scan.
+            unreadable: set[str] = set()
+            try:
+                loaded = index_asks(config_dir(), lapsed_visible_ms=window, unreadable=unreadable)
+            except OSError as exc:
+                logger.warning("mobile /api/asks could not list the ask index: %s", exc)
+                return [], True
             durable_cache: dict[str, bool] = {}
             for row in loaded:
                 sid = str(row.get("session_id") or "")
                 if sid not in durable_cache:
                     durable_cache[sid] = _durable_user_session_dir(sid) is not None
                 row["durable"] = durable_cache[sid]
-            return loaded
+            return loaded, bool(unreadable)
 
-        rows = await asyncio.to_thread(_load_asks)
+        rows, asks_truncated = await asyncio.to_thread(_load_asks)
         # PER-ROW LIVENESS (design round 1, D1/D4 = UX U1/U3/U4). Read on the
         # loop from this process's dial table after the off-loop index/durability pass.
         for row in rows:
             session_id = str(row.get("session_id") or "")
             row["runtime_live"] = _session_is_live(daemon, session_id)
-        return _etag_json_response(request, {"asks": rows})
+        return _etag_json_response(request, {"asks": rows, "asks_truncated": asks_truncated})
 
     async def api_notifications(request: Request) -> Response:
         """``GET /api/notifications``: the inbox reel, the desktop route's answer.
