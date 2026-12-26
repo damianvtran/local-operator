@@ -304,7 +304,15 @@ async def test_reflex_forks_large_model_for_unplaceable_candidate_and_uses_it(
 async def test_prompt_resolves_tiers_off_the_event_loop(
     isolated_env: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A blocking cold tier resolve must not stall the event loop."""
+    """A blocking cold tier resolve must not stall the event loop.
+
+    The proof is deterministic rather than a wall-clock ceiling: a ticker
+    coroutine must record at least one tick *during* the 0.4 s the resolver
+    blocks its worker thread. If the resolve ran on the loop the loop could not
+    schedule the ticker inside that window at all, while cold-start imports
+    elsewhere in ``prompt`` (which can take seconds on a loaded host) fall
+    outside the window and cannot fail the test.
+    """
     sdir = isolated_env / "sessions" / "off_loop_tiers"
     sdir.mkdir(parents=True)
 
@@ -330,11 +338,12 @@ async def test_prompt_resolves_tiers_off_the_event_loop(
     real_cache = cs._desktop_context_cache
     _install_cache(cs, _ScriptedDesktopCache(_snap()))
 
-    resolved_at: list[float] = []
+    resolve_window: list[float] = []
 
     def _blocking_resolve() -> ResolvedModelTiers:
+        resolve_window.append(time.monotonic())
         time.sleep(0.4)  # a cold sqlite/secret probe on the calling thread
-        resolved_at.append(time.monotonic())
+        resolve_window.append(time.monotonic())
         return _TIERS
 
     async def _candidates(tiers: ResolvedModelTiers) -> tuple[TierTarget, ...]:
@@ -345,26 +354,28 @@ async def test_prompt_resolves_tiers_off_the_event_loop(
     monkeypatch.setattr(cs, "resolve_model_tiers", _blocking_resolve)
     monkeypatch.setattr(cs._tier_resolver, "resolve_reflex_candidates", _candidates)
 
-    max_gap = 0.0
+    ticks: list[float] = []
     stop = asyncio.Event()
 
     async def _ticker() -> None:
-        nonlocal max_gap
-        last = time.monotonic()
         while not stop.is_set():
+            ticks.append(time.monotonic())
             await asyncio.sleep(0.01)
-            now = time.monotonic()
-            max_gap = max(max_gap, now - last)
-            last = now
 
     ticker = asyncio.create_task(_ticker())
     try:
-        await asyncio.wait_for(cs.prompt("What app is currently open?"), timeout=5.0)
+        # Generous bound: a cold prompt imports modules on first call, which can
+        # take seconds under shared-host load; the tick assertion below is what
+        # proves the resolve itself stayed off the loop.
+        await asyncio.wait_for(cs.prompt("What app is currently open?"), timeout=120.0)
     finally:
         stop.set()
         await ticker
         if real_cache is not None:
             await real_cache.aclose()
 
-    assert resolved_at, "tier resolution never ran"
-    assert max_gap < 0.25, f"event loop stalled {max_gap:.2f}s during tier resolution"
+    assert len(resolve_window) == 2, "tier resolution never ran"
+    started, finished = resolve_window
+    assert any(
+        started < tick < finished for tick in ticks
+    ), "event loop did not tick while tier resolution blocked its worker thread"

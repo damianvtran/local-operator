@@ -196,6 +196,23 @@ def test_free_router_and_variant_rows_never_lead_the_fast_tier() -> None:
     assert ids.index("~deepseek/deepseek-flash-latest") > ids.index("deepseek/deepseek-v4.1-flash")
 
 
+def test_version_suffixed_model_ids_are_not_demoted_as_route_variants() -> None:
+    """Bedrock's ``-v1:0`` is a version suffix, not a ``:batch``-style route tag."""
+    roster_id = "global.anthropic.claude-haiku-4-5-20251001-v1:0"
+    models = [
+        _meta("bedrock", roster_id, input_price=1.0, output_price=5.0),
+        _meta("bedrock", "acme-basic-chat", input_price=9.0, output_price=9.0),
+        _meta("bedrock", "acme-flash-v1:0", input_price=0.5, output_price=1.5),
+        _meta("bedrock", "acme-flash:batch", input_price=0.01, output_price=0.02),
+    ]
+    ids = [c.model_id for c in rank_fast_tier_candidates("bedrock", models).candidates]
+    # The roster entry keeps its roster rank instead of sinking to the variant
+    # bucket, and a canonical ``-v1:0`` model still outranks a ``:batch`` one.
+    assert ids[0] == roster_id
+    assert ids.index("acme-basic-chat") < ids.index("acme-flash:batch")
+    assert ids.index("acme-flash-v1:0") < ids.index("acme-flash:batch")
+
+
 @pytest.mark.asyncio()
 async def test_openrouter_real_config_first_reflex_candidate_is_a_real_mini(
     monkeypatch: pytest.MonkeyPatch, isolated_env: Path

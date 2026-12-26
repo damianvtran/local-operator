@@ -271,18 +271,27 @@ def test_computer_params_mode_enumerates_accepted_values() -> None:
     """The tool schema lists the accepted observe modes; invalid modes fail validation."""
     from pydantic import ValidationError
 
+    from local_operator.computer_use.protocol import ObserveMode
+
     schema = ComputerParams.model_json_schema()
     mode_schema = schema["properties"]["mode"]
     enum_values: set[str] = set()
     for branch in mode_schema.get("anyOf", [mode_schema]):
         enum_values.update(branch.get("enum", ()))
-    observe_modes = {"ax", "ax_diff", "window_screenshot", "screenshot", "stream_frames", "ocr"}
-    assert observe_modes <= enum_values
-    for mode in sorted(observe_modes):
+    observe_modes: tuple[ObserveMode, ...] = (
+        "ax",
+        "ax_diff",
+        "window_screenshot",
+        "screenshot",
+        "stream_frames",
+        "ocr",
+    )
+    assert set(observe_modes) <= enum_values
+    for mode in observe_modes:
         assert ComputerParams(op="observe", app_id=APP, mode=mode).mode == mode
     # The model's observed "both" now fails schema validation up front.
     with pytest.raises(ValidationError):
-        ComputerParams(op="observe", app_id=APP, mode="both")
+        ComputerParams.model_validate({"op": "observe", "app_id": APP, "mode": "both"})
     # Legacy lease_acquire mode alias still validates.
     assert ComputerParams(op="lease_acquire", mode="input").mode == "input"
 

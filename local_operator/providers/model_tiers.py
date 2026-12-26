@@ -21,9 +21,12 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from local_operator.harness.types import ModelSpec
+
+if TYPE_CHECKING:
+    from local_operator.providers.model_fast_tier import FastTierRanking
 
 logger = logging.getLogger(__name__)
 
@@ -563,11 +566,7 @@ class ProviderModelTierResolver:
         stamp = self._state_stamp()
         with self._cache_lock:
             cached = self._cache.get(cache_key)
-            if (
-                cached is not None
-                and (now - cached[0]) < self._cache_ttl_s
-                and cached[2] == stamp
-            ):
+            if cached is not None and (now - cached[0]) < self._cache_ttl_s and cached[2] == stamp:
                 return cached[1]
 
         resolved = self._resolve_uncached(session_model, session_id=effective_sid)
@@ -580,8 +579,9 @@ class ProviderModelTierResolver:
 
         Revalidated on every cache hit, so the long TTL never serves tiers
         resolved before a login/logout, provider config edit, usage-cache
-        refresh, listing refresh or provider env-key change. One ``stat`` per
-        local state file plus the watched env names: well under a millisecond.
+        refresh, stored-credential change or provider env-key change. One
+        ``stat`` per watched local state file, the secret store's credential
+        digest and the watched env names: measured ~2.5 ms with a store.
         """
         parts: list[Any] = []
         if self._config_dir is not None:
@@ -597,8 +597,9 @@ class ProviderModelTierResolver:
                 parts.append(self._stat_stamp(path))
             try:
                 from local_operator.secrets.keys import store_path
+                from local_operator.secrets.store import credential_content_stamp
 
-                parts.append(self._sqlite_write_stamp(store_path(self._config_dir)))
+                parts.append(credential_content_stamp(store_path(self._config_dir)))
             except Exception:  # noqa: BLE001 — a missing store is just no key
                 parts.append(None)
         parts.append(tuple((name, os.environ.get(name)) for name in _watched_env_names()))
@@ -612,24 +613,6 @@ class ProviderModelTierResolver:
         except OSError:
             return None
         return (st.st_mtime_ns, st.st_size)
-
-    @staticmethod
-    def _sqlite_write_stamp(path: Path) -> tuple[int, bytes] | None:
-        """Write-transaction fingerprint of a sqlite file (change counter + size).
-
-        The secret store bumps the file mtime on a successful read too, so mtime
-        cannot tell a read from a write; the header change counter (offset 24)
-        only moves when a transaction commits, and the size only when the file
-        grows or shrinks.
-        """
-        try:
-            with path.open("rb") as handle:
-                handle.seek(24)
-                counter = handle.read(4)
-            size = path.stat().st_size
-        except OSError:
-            return None
-        return (size, counter)
 
     def _get_auth_store(self, memo: _ProbeMemo | None = None) -> Any:
         if self._auth_store is not None:
@@ -838,9 +821,7 @@ class ProviderModelTierResolver:
             memo.reports[provider] = reports
         return reports
 
-    def _read_usage_reports(
-        self, provider: str, memo: _ProbeMemo | None = None
-    ) -> tuple[Any, ...]:
+    def _read_usage_reports(self, provider: str, memo: _ProbeMemo | None = None) -> tuple[Any, ...]:
         if self._config_dir is None:
             return ()
         db_path = self._config_dir / "usage_cache.db"
@@ -1094,8 +1075,7 @@ class ProviderModelTierResolver:
         if not canonical or canonical in LOCAL_SINGLE_TIER_PROVIDERS:
             return []
         if not (
-            self._provider_credentials(canonical, memo)
-            or self._has_env_or_secret(canonical, memo)
+            self._provider_credentials(canonical, memo) or self._has_env_or_secret(canonical, memo)
         ):
             return []
         try:
@@ -1267,11 +1247,12 @@ class ProviderModelTierResolver:
         # listing cache: run them off the event loop, one pass per provider.
         plans = await asyncio.to_thread(self._fast_tier_plans, primary)
         out: list[TierTarget] = []
-        for provider, models, memo in plans:
+        for provider, models, ranking, memo in plans:
             try:
                 candidates = await fast_tier_candidates(
                     provider,
                     models,
+                    ranking=ranking,
                     classify=self._fast_tier_classifier,
                     cache=self._fast_classification_cache_store(),
                 )
@@ -1303,11 +1284,12 @@ class ProviderModelTierResolver:
 
     def _fast_tier_plans(
         self, primary: str
-    ) -> list[tuple[str, tuple[Any, ...], _ProbeMemo]]:
+    ) -> list[tuple[str, tuple[Any, ...], FastTierRanking, _ProbeMemo]]:
         """Credentialed providers whose listing has unplaced models for the fork.
 
         Blocking local probes only — called through ``asyncio.to_thread`` from
-        the async reflex path so they never stall the event loop.
+        the async reflex path so they never stall the event loop. The ranking
+        is computed here once and handed to ``fast_tier_candidates``.
         """
         from local_operator.providers.model_fast_tier import (
             provider_model_metadata,
@@ -1315,7 +1297,7 @@ class ProviderModelTierResolver:
         )
 
         memo = _ProbeMemo()
-        plans: list[tuple[str, tuple[Any, ...], _ProbeMemo]] = []
+        plans: list[tuple[str, tuple[Any, ...], FastTierRanking, _ProbeMemo]] = []
         for provider in self._ordered_fast_providers(primary):
             if not (
                 self._provider_credentials(provider, memo)
@@ -1323,9 +1305,10 @@ class ProviderModelTierResolver:
             ):
                 continue
             models = provider_model_metadata(provider, config_dir=self._config_dir)
-            if not rank_fast_tier_candidates(provider, models).unclassified:
+            ranking = rank_fast_tier_candidates(provider, models)
+            if not ranking.unclassified:
                 continue
-            plans.append((provider, models, memo))
+            plans.append((provider, models, ranking, memo))
         return plans
 
     def _resolve_uncached(

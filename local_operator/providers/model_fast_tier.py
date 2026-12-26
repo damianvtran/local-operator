@@ -468,9 +468,16 @@ def _is_route_variant(model_id: str) -> bool:
     """A tagged variant of another model row (``:batch``, ``:tee``, ``~alias``).
 
     Variants carry a pricing or routing modifier of the canonical model (batch
-    queues, TEE execution, an alias), never a faster real-time route.
+    queues, TEE execution, an alias), never a faster real-time route. A
+    trailing numeric part after the colon is a version suffix, not a tag:
+    Bedrock's ``…-v1:0`` ids are the model itself (roster entries).
     """
-    return ":" in model_id or model_id.startswith("~")
+    if model_id.startswith("~"):
+        return True
+    if ":" not in model_id:
+        return False
+    head, _, suffix = model_id.rpartition(":")
+    return not (head and suffix.isdigit())
 
 
 def _roster_ids(provider: str) -> frozenset[str]:
@@ -881,6 +888,7 @@ async def fast_tier_candidates(
     provider: str,
     models: Sequence[ModelMetadata],
     *,
+    ranking: FastTierRanking | None = None,
     classify: FastTierClassifier | None = None,
     cache: FastTierClassificationCache | None = None,
 ) -> tuple[FastTierCandidate, ...]:
@@ -889,8 +897,11 @@ async def fast_tier_candidates(
     Metadata-ranked candidates come first; models the heuristics could not place
     are labelled once per catalogue version by ``classify`` and any labelled
     ``fast`` are appended (in cheap-first order) as ``source="classification"``.
+    A caller that already ranked ``models`` passes its ``ranking`` so the
+    listing is not ranked twice.
     """
-    ranking = rank_fast_tier_candidates(provider, models)
+    if ranking is None:
+        ranking = rank_fast_tier_candidates(provider, models)
     candidates = list(ranking.candidates)
 
     if ranking.unclassified and classify is not None:

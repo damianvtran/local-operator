@@ -147,6 +147,11 @@ def test_cold_resolve_memoises_probes_and_warm_resolve_is_instant(
     assert elapsed < 0.1
 
 
+def _fast_targets(tiers: Any) -> list[Any]:
+    """Every fast-tier target (primary + fallbacks), without an empty primary slot."""
+    return [target for target in (tiers.fast, *tiers.fast_fallbacks) if target is not None]
+
+
 def test_cached_tiers_revalidate_when_credentials_or_provider_config_change(
     monkeypatch: pytest.MonkeyPatch, isolated_env: Path
 ) -> None:
@@ -156,14 +161,14 @@ def test_cached_tiers_revalidate_when_credentials_or_provider_config_change(
     resolver = ProviderModelTierResolver(config_dir=isolated_env)
 
     first = resolver.resolve(_MODEL)
-    assert all(t.provider != "radient" for t in (first.fast, *first.fast_fallbacks))
+    assert all(t.provider != "radient" for t in _fast_targets(first))
     assert resolver.resolve(_MODEL) is first
 
     # Logging in to Radiant (provider env key appears) invalidates cached tiers.
     monkeypatch.setenv("RADIENT_API_KEY", "test-radient-key")
     second = resolver.resolve(_MODEL)
     assert second is not first
-    assert any(t.provider == "radient" for t in (second.fast, *second.fast_fallbacks))
+    assert any(t.provider == "radient" for t in _fast_targets(second))
     assert resolver.resolve(_MODEL) is second
 
     # A provider-config edit changes the state stamp as well.
@@ -171,3 +176,32 @@ def test_cached_tiers_revalidate_when_credentials_or_provider_config_change(
     third = resolver.resolve(_MODEL)
     assert third is not second
     assert resolver.resolve(_MODEL) is third
+
+
+def test_secret_store_provider_key_write_invalidates_cached_tiers(
+    monkeypatch: pytest.MonkeyPatch, isolated_env: Path
+) -> None:
+    """A credential stored in the WAL-mode secret store re-resolves cached tiers."""
+    from local_operator.providers.registry import store_provider_key
+
+    table = {"openrouter": _listing("openrouter"), "radient": _listing("radient")}
+    _patch_listing(monkeypatch, table)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-openrouter-key")
+    resolver = ProviderModelTierResolver(config_dir=isolated_env)
+
+    first = resolver.resolve(_MODEL)
+    assert all(t.provider != "radient" for t in _fast_targets(first))
+    before_store = resolver._state_stamp()
+    assert resolver.resolve(_MODEL) is first
+
+    # Storing a provider key commits to the secrets store (journal_mode=WAL,
+    # where the database header change counter never moves on commit).
+    store_provider_key("RADIENT_API_KEY", "test-radient-store-key", base=isolated_env)
+    assert resolver._state_stamp() != before_store
+
+    second = resolver.resolve(_MODEL)
+    assert second is not first
+    assert any(t.provider == "radient" for t in _fast_targets(second))
+    # The resolve above read the stored key, committing the store's own
+    # last_used_at/audit read-touch: that must not invalidate the fresh cache.
+    assert resolver.resolve(_MODEL) is second
