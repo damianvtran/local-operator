@@ -530,9 +530,7 @@ def test_measured_0_133_0_runway_passes_21_day_floor_offline(
 ) -> None:
     """Real 2026-12-26 PyPI usage/cadence gives ~46 days runway on 0.133.0 wheels."""
     pure = _sized(tmp_path / "a-1.0-py3-none-any.whl", 26_075_947)
-    mac = _sized(
-        tmp_path / "a-1.0-py3-none-macosx_11_0_universal2.whl", 26_436_981
-    )
+    mac = _sized(tmp_path / "a-1.0-py3-none-macosx_11_0_universal2.whl", 26_436_981)
     stamp = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=1)).strftime(
         "%Y-%m-%dT%H:%M:%S.%fZ"
     )
@@ -547,9 +545,7 @@ def test_measured_0_133_0_runway_passes_21_day_floor_offline(
         ]
         for n in range(255)
     }
-    monkeypatch.setitem(
-        SIZE["main"].__globals__, "fetch_pypi_json", lambda: {"releases": releases}
-    )
+    monkeypatch.setitem(SIZE["main"].__globals__, "fetch_pypi_json", lambda: {"releases": releases})
     assert SIZE["main"](["--runway", str(tmp_path)]) == 0
     out = capsys.readouterr().out
     assert "52,512,928 B per release (pure + macOS wheels, measured)" in out

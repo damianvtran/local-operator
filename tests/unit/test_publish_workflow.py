@@ -904,7 +904,7 @@ def test_size_budgets_and_workflow_pr_lines_share_one_overhead_derivation() -> N
         job_runs = "\n".join(str(s.get("run", "")) for s in doc["jobs"][job]["steps"])
         assert re.findall(r"check_dist_size\.py --budget-mib ([0-9.]+)", job_runs) == ["25.2"]
         for value in found:
-            # Exact MiB identity within 1e-5 MiB (int() drops <1 B in BUDGET); exact bytes pinned below.
+            # MiB identity within 1e-5 (int() drops <1 B); exact bytes pinned below.
             assert abs(float(value) + 0.35 + 0.05 - budget / mib) < 1e-5
             assert int(round(float(value) * mib + overhead + 0.05 * mib)) == budget
             assert abs(int(float(value) * mib) + overhead + int(0.05 * mib) - budget) <= 1

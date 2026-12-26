@@ -62,8 +62,9 @@ immutable); growth over ``0.132.55`` pure (24,765,608 B) is measured feature wei
 (4 new shipped locale catalogues + ``RECORD`` entries + relay bundles), which
 ``slim_wheel.py`` already slims to the lossless floor. Live PyPI measurement on
 2026-12-26: 20,584,962,351 B remaining of ``PROJECT_CAP`` (11,627,292,369 B used of
-32,212,254,720 B / 30 GiB) at 8.47 releases/day (254 in 30 d). At the measured ``0.133.0`` wheel pair
-(26,075,947 + 26,436,981 = 52,512,928 B per release) runway is 46.3 days; at the new
+32,212,254,720 B / 30 GiB) at 8.47 releases/day (254 in 30 d). At the measured
+``0.133.0`` wheel pair (26,075,947 + 26,436,981 = 52,512,928 B per release) runway
+is 46.3 days; at the new
 worst-case budget ceiling (25.6 MiB macOS + 25.2 MiB PR pure = 53,267,660 B per
 release) worst-case runway is 45.64 days (45.6 days — ~2.17x the unchanged 21-day
 ``RUNWAY_FAIL_DAYS`` hard fail, with ~24.6 days of headroom). ``RUNWAY_WARN_DAYS``
