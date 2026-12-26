@@ -1,0 +1,8 @@
+{
+  "cli.network_join.attestation_missing_field": "у файлі атестації {path} немає непорожнього поля «{field}»",
+  "cli.network_join.attestation_not_json": "файл атестації {path} не є JSON",
+  "cli.network_join.attestation_not_object": "файл атестації {path} не є об’єктом JSON",
+  "cli.network_join.attestation_requires_automated": "--attestation приймає учасника пулу, якому не потрібно чекати на код; додайте --automated",
+  "cli.network_join.attestation_unreadable": "не вдалося прочитати файл атестації {path} ({error})",
+  "cli.network_join.flag_attestation": "Атестація доступу для пулу: файл, який записала площина розгортання (JSON із payload_b64, signature і key_id). Потребує --automated"
+}

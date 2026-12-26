@@ -1,0 +1,21 @@
+{
+  "relay.session.tags.action": "Теги…",
+  "relay.session.tags.sheet_title": "теги",
+  "relay.session.tags.loading": "завантаження…",
+  "relay.session.tags.empty": "категорій тегів поки немає",
+  "relay.session.tags.empty_hint": "створіть їх у настільному застосунку або в терміналі",
+  "relay.session.tags.load_error": "Не вдалося завантажити каталог тегів.",
+  "relay.session.tags.retry": "спробувати ще раз",
+  "relay.session.tags.limit_hint": "Максимум тегів у розмові: {count} — видаліть один, щоб додати інший.",
+  "relay.session.tags.primary": "основний",
+  "relay.session.tags.make_primary": "зробити {name} основним тегом",
+  "relay.session.tags.more": "{count, plural, one {ще # тег} few {ще # теги} many {ще # тегів} other {ще # тега}}",
+  "relay.session.tags.missing": "немає в каталозі",
+  "relay.session.tags.saving": "збереження…",
+  "relay.session.tags.save_error": "Не вдалося зберегти теги",
+  "relay.session.tags.remove_all": "видалити всі теги",
+  "relay.session.tags.remove_all_confirm": "видалити всі теги?",
+  "relay.session.tags.cancel": "скасувати",
+  "relay.session.tags.done": "готово",
+  "relay.session.tags.pin_and_tags_hint": "натисніть і втримуйте рядок, щоб закріпити його або додати теги"
+}

@@ -1,0 +1,8 @@
+{
+  "wire.settings.hub_org.auto_enrol.help": "Traz novos agentes/equipes/habilidades da organização; mantém assinados.",
+  "wire.settings.hub_org.auto_enrol.label": "Adicionar novos itens da organização",
+  "wire.settings.hub_org.auto_enrol.off.description": "só quando eu executar lop hub org pull",
+  "wire.settings.hub_org.auto_enrol.on.description": "adicionar novos itens automaticamente",
+  "wire.settings.hub_org.description": "Sua organização compartilha agentes, equipes e habilidades pelo Agent Hub privado dela. Escolha se os novos são adicionados a esta máquina automaticamente.",
+  "wire.settings.hub_org.title": "Agent Hub da organização"
+}

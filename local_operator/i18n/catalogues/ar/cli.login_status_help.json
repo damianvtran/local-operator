@@ -1,0 +1,4 @@
+{
+  "cli.login_status_help.login_status": "عرض بيانات اعتماد المزوّدين المخزّنة وحالتها",
+  "cli.login_status_help.status_alias": "اسم بديل للأمر login-status: عرض بيانات اعتماد المزوّدين المخزّنة"
+}

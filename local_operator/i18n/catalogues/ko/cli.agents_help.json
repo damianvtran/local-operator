@@ -1,0 +1,23 @@
+{
+  "cli.agents_help.agents": "에이전트 관리",
+  "cli.agents_help.list": "모든 에이전트 나열",
+  "cli.agents_help.list_page": "표시할 페이지 번호(기본값: 1)",
+  "cli.agents_help.list_perpage": "페이지당 에이전트 수(기본값: 10)",
+  "cli.agents_help.create": "새 에이전트 만들기",
+  "cli.agents_help.create_name": "만들 에이전트 이름",
+  "cli.agents_help.delete": "에이전트 삭제(로컬: 이름, Radient: ID로 지정)",
+  "cli.agents_help.delete_name": "로컬에서 삭제할 에이전트 이름",
+  "cli.agents_help.delete_id": "Radient에서 삭제할 에이전트 ID",
+  "cli.agents_help.delete_org": "공개 허브 대신 이 조직의 작업 공간에서 에이전트 삭제(Agent Hub 조직 공유, `lop login radient` 필요)",
+  "cli.agents_help.push": "Radient에 에이전트 push(업로드). `--org` 및 `--hub-id` 옵션은 미리보기/확인 흐름으로 push(종료 코드: 0 게시됨, 1 오류, 2 변경 대기 중인 미리보기만, 3 거부됨, 130 취소됨)",
+  "cli.agents_help.push_name": "Radient에 push할 에이전트 이름",
+  "cli.agents_help.push_id": "Radient에 push할 에이전트 ID(명시적 덮어쓰기)",
+  "cli.agents_help.push_org": "공개 허브 대신 이 조직의 작업 공간에 게시(Agent Hub 조직 공유, `lop login radient` 필요)",
+  "cli.agents_help.push_hub_id": "로컬 에이전트로 이 허브 목록을 다시 게시(덮어쓰기, 먼저 개인 참조 확인). --name 필요(--id 옵션은 로컬 ID)",
+  "cli.agents_help.pull": "Radient에서 에이전트 pull(다운로드)",
+  "cli.agents_help.pull_id": "Radient에서 pull할 에이전트 ID",
+  "cli.agents_help.pull_org": "공개 허브 대신 이 조직의 작업 공간에서 pull(Agent Hub 조직 공유, `lop login radient` 필요)",
+  "cli.agents_help.sync": "설치된 스타터와 허브에서 pull한 에이전트를 최신 텍스트로 업데이트",
+  "cli.agents_help.sync_name": "이 이름의 설치된 프로필만 동기화",
+  "cli.agents_help.sync_all": "설치된 모든 스타터와 허브에서 pull한 에이전트 동기화(--name 옵션이 없으면 기본값)"
+}

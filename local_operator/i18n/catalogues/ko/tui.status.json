@@ -1,0 +1,10 @@
+{
+  "tui.status.agents": "{count, plural, other {에이전트 #명}}",
+  "tui.status.band.starting": "시작 중…",
+  "tui.status.band.working": "작업 중",
+  "tui.status.jobs": "{count, plural, other {작업 #개}}",
+  "tui.status.model.connecting": "연결 중…",
+  "tui.status.model.setup": "설정",
+  "tui.status.tunnel.parked": "원격 접근 꺼짐",
+  "tui.status.temporary": "임시"
+}

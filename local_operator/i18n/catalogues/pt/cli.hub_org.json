@@ -1,0 +1,16 @@
+{
+  "cli.hub_org.ineligible": "Catálogos da organização são um recurso do Radient Team; esta conta não está em uma organização com plano de equipe.",
+  "cli.hub_org.choose_org": "Você pertence a várias organizações com plano de equipe; passe --org com uma destas:",
+  "cli.hub_org.resolved": "resolvido: “{ref}” → {hub_id}",
+  "cli.hub_org.ambiguous": "“{ref}” corresponde a vários itens; passe o ID do hub ou um nome mais longo:",
+  "cli.hub_org.not_found": "Nenhum item na organização “{org}” corresponde a “{ref}”.",
+  "cli.hub_org.unlinked_copies": "cópias locais não vinculadas: {names} — execute `lop hub org pull` para adotar",
+  "cli.hub_org.plan": "{count, plural, one {# item} other {# itens}} para fazer pull, {conflicts, plural, one {# cópia local não vinculada} other {# cópias locais não vinculadas}}; execute de novo com --yes para aplicar.",
+  "cli.hub_org.adopted_heading": "Cópias locais adotadas:",
+  "cli.hub_org.last_enrol": "Última sincronização automática: {at}, {pulled, plural, one {# item obtido} other {# itens obtidos}}",
+  "cli.hub_org.list_failed": "Não foi possível listar os itens de tipo {kind} da organização: {cause}",
+  "cli.hub_org.ineligible_signed_out": "Catálogos da organização são um recurso do Radient Team; você ainda não entrou na Radient (lop login radient).",
+  "cli.hub_org.unknown_org": "Nenhuma organização sua com plano de equipe corresponde a “{ref}”; passe --org com uma destas:",
+  "cli.hub_org.plan_empty": "Tudo já está vinculado; nada para fazer pull.",
+  "cli.hub_org.team_block_heading": "{org} (organização)"
+}

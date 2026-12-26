@@ -22,6 +22,7 @@ from . import catalogues, format, messages, resolve, runtime
 from .messages import Msg, envelope, msg
 from .resolve import (
     DEFAULT_LANGUAGE,
+    RTL_LOCALES,
     SUPPORTED_LOCALES,
     locale_direction,
     resolve_language,
@@ -41,6 +42,7 @@ __all__ = [
     "MessageError",
     "MessageFormatError",
     "MessageSyntaxError",
+    "RTL_LOCALES",
     "SUPPORTED_LOCALES",
     "catalogues",
     "envelope",

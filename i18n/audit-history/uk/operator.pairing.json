@@ -1,0 +1,68 @@
+{
+  "schema": 1,
+  "locale": "uk",
+  "namespace": "operator.pairing",
+  "history_sha256": "c0a42a68d8ac86c0cc0be4877c4c062ac33bd588d385571858932e23f68e98a5",
+  "entries": [
+    {
+      "locale": "uk",
+      "namespace": "operator.pairing",
+      "source_sha256": "bd9cfbb87ad8fc9e2cfd2dc530df6dafb3f1c0deffb337ff9694a65349435db0",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openrouter/anthropic/claude-sonnet-5.5",
+        "date": "2026-12-25"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openrouter/openai/gpt-6.1-sol",
+        "date": "2026-12-25",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Idiomatic native audit pass for ar/ko/pt/uk expansion (session d500b4018780): translated by openrouter/anthropic/claude-sonnet-5.5; primary independent native audit by openrouter/openai/gpt-6.1-sol, all BLOCKER/MAJOR findings remediated and verified 0 verifier errors. Key parity 14 keys vs en; target sha256 a94fec657661cf56."
+    },
+    {
+      "locale": "uk",
+      "namespace": "operator.pairing",
+      "source_sha256": "ef533e3329aa8fb983dc71962ee93af439c918ef50a40bfd82e0f00441c153a2",
+      "target_sha256": "245ef86adacf7e12053ab757b770414c7f28e16fd74a3183f4a03cf1a474df5e",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openrouter/anthropic/claude-sonnet-4.6",
+        "date": "2026-12-26"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openrouter/openai/gpt-5.2",
+        "date": "2026-12-26",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Independent native audit for uk operator.pairing 0.132.54 presence-window delta (PR #5908): translated by claude-sonnet-4.6; native-audited and approved (fixes applied) by openrouter/openai/gpt-5.2; 19 keys match en.",
+      "keys_reviewed": [
+        "operator.pairing.gesture.mac",
+        "operator.pairing.gesture.other",
+        "operator.pairing.gesture.windows",
+        "operator.pairing.prompt.confirm",
+        "operator.pairing.prompt.polkit_policy_description",
+        "operator.pairing.prompt.polkit_policy_message",
+        "operator.pairing.prompt.remove",
+        "operator.pairing.prompt.setup",
+        "operator.pairing.prompt.uac_prelude_body",
+        "operator.pairing.prompt.uac_prelude_title",
+        "operator.pairing.prompt.window_touch_id_reason",
+        "operator.pairing.refusal.bad_device_id",
+        "operator.pairing.refusal.confirm_needs_code",
+        "operator.pairing.refusal.in_progress",
+        "operator.pairing.refusal.request_changed",
+        "operator.pairing.refusal.unknown_request",
+        "operator.pairing.refusal.withdraw_forbidden",
+        "operator.pairing.refusal.withdraw_invalid",
+        "operator.pairing.revoke.unfinished"
+      ]
+    }
+  ]
+}

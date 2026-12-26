@@ -1,0 +1,23 @@
+{
+  "cli.exec_help.agent_id": "이 실행에 사용할 에이전트 ID(이름으로 지정하는 --agent 대신 사용)",
+  "cli.exec_help.background": "작업을 분리: 로그 파일이 있는 백그라운드 워커를 띄우고 바로 종료",
+  "cli.exec_help.clear_goal": "재개한 상시 목표 지우기",
+  "cli.exec_help.command": "리터럴 프롬프트. stdin에 파이프를 연결했다면 ''-'' 또는 생략 시 stdin 입력을 읽어요. 루프에서는 선택 사항이에요",
+  "cli.exec_help.control": "승인과 질문을 연결된 감독자에게 전달(대기할 수 있음). 이 플래그가 없으면 TTY가 아닌 환경의 승인은 거부돼요. 탐색과 실시간 연결은 어느 쪽이든 가능해요. --yolo 옵션은 여전히 명시적인 승인 재정의예요.",
+  "cli.exec_help.effort": "추론 강도 설정(선택한 모델에 맞게 검증)",
+  "cli.exec_help.goal": "리터럴 상시 목표 설정. TUI의 /goal 명령과 달리 텍스트를 메시지로 함께 보내지는 않아요. 프롬프트나 --loop 옵션과 함께 사용하세요",
+  "cli.exec_help.json": "최종 텍스트 대신 에이전트 이벤트마다 JSON 한 줄 출력",
+  "cli.exec_help.loop": "선택적 프롬프트 뒤에 이어서 N회 반복 실행(상시 목표 필요)",
+  "cli.exec_help.loop_goal": "목표를 달성할 때까지 계속 진행하고 판정(고정된 반복 횟수 없음)",
+  "cli.exec_help.name": "저장되는 대화 이름 설정",
+  "cli.exec_help.output_format": "어시스턴트의 최종 응답 형식을 강제해요. --output-retries 안에 유효한 페이로드가 나오지 않으면 실행이 실패해요(종료 코드 1). 기본값: 강제 없음 — 동작은 그대로예요.",
+  "cli.exec_help.output_retries": "최종 응답이 실패한 뒤 최대 재시도 횟수(0-5, 기본값 2). --output-format 옵션이 필요해요.",
+  "cli.exec_help.output_schema": "디코딩된 JSON/YAML/TOML 페이로드가 충족해야 하는 JSON Schema 파일. --output-format markdown 사용 시: JSON 객체 '{'''required_sections'': [...]'}'. --output-format 옵션이 필요해요.",
+  "cli.exec_help.profile": "재사용 가능한 역할/전문가 연결(/agent 명령에 대응, 레거시 --agent 옵션 아님)",
+  "cli.exec_help.status": "지속되는 백그라운드 작업 상태를 JSON 형식으로 읽기. 세션은 시작하지 않아요",
+  "cli.exec_help.supervisor_fd": "이 실행의 운영자 권한을 상속된 이 디스크립터에 써요. 반대쪽 끝을 쥔 감독자가 이 실행이 보류한 카드를 승인(APPROVE)할 수 있어요(단계 E). --control 옵션이 필요하고 --background 옵션과 함께 쓰면 거부돼요. 디스크립터 번호만 받으며 — 값은 argv, 환경 변수, 파일 어디에도 닿지 않아요.",
+  "cli.exec_help.team": "매니저, 구성원, 브리프가 포함된 저장된 팀 연결",
+  "cli.exec_help.tools": "이 실행이 사용할 수 있는 도구를 쉼표로 구분해 나열하며, 여기 있는 도구만 사용할 수 있어요. 제외된 도구는 승인되지 않은 것이 아니라 아예 접근할 수 없어요. 이 선언은 물어볼 사람이 없는 경우(--control 옵션 없는 non-tty 실행)에만 해당 도구 자체의 승인으로 인정돼요. 터미널과 --control 옵션 사용 시에는 모든 쓰기/실행 호출을 승인 게이트가 그대로 결정해요. 이 빌드에 없는 이름은 접근할 수 없으며 보고돼요",
+  "cli.exec_help.workstream": "이 실행을 운영자가 요청한 장기 병렬 워크스트림(WORKSTREAM)으로 게시해요. 사이드바, /resume, 휴대폰 목록에 나타나고, 이 실행을 연 세션 정보를 담으며, 따라가고 조정할 수 있어요. 이 옵션이 없으면 에이전트가 연 실행은 일시적으로 남아 어디에도 표시되지 않고 조용해요. 행의 표시 여부만 바꾸며 승인 처리 방식은 바꾸지 않아요(승인은 --control 옵션과 함께 사용). 에이전트 셸 밖에서는 아무 표시도 하지 않아요",
+  "cli.exec_help.temporary": "임시 채팅 시작: 기록에 남기지 않으며, 유휴 상태로 두면(기본 30분) 삭제돼요."
+}

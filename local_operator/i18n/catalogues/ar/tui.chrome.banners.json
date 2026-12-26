@@ -1,0 +1,18 @@
+{
+  "tui.chrome.banners.body_approval": "بانتظار الموافقة",
+  "tui.chrome.banners.body_ask": "بانتظار ردّك",
+  "tui.chrome.banners.body_background": "حدث ذلك في جلسة أخرى",
+  "tui.chrome.banners.body_background_digest": "افتح الشريط الجانبي للجلسات (Ctrl+B) لعرضها",
+  "tui.chrome.banners.body_complete": "اكتملت المهمة",
+  "tui.chrome.banners.body_error": "توقفت بسبب خطأ",
+  "tui.chrome.banners.body_interrupted": "توقفت قبل الاكتمال",
+  "tui.chrome.banners.body_update": "أبلغ وكيل عن تحديث",
+  "tui.chrome.banners.context_attention": "يحتاج إلى انتباه",
+  "tui.chrome.banners.context_complete": "مكتمل",
+  "tui.chrome.banners.context_input_required": "مطلوب إدخال",
+  "tui.chrome.banners.context_interrupted": "تمت المقاطعة",
+  "tui.chrome.banners.context_mixed": "نتائج متنوعة",
+  "tui.chrome.banners.context_retired": "تم الإنهاء",
+  "tui.chrome.banners.digest_title": "{total, plural, zero {جلسات منتهية: {count}} one {جلسات منتهية: {count}} two {جلسات منتهية: {count}} few {جلسات منتهية: {count}} many {جلسات منتهية: {count}} other {جلسات منتهية: {count}}}",
+  "tui.chrome.banners.fallback_title": "انتهت جلسة"
+}

@@ -1,0 +1,5 @@
+{
+  "tunnel.upgrade.client.label": "Atualização do cliente de túnel necessária",
+  "tunnel.upgrade.client.guidance": "A Radient exige um cliente de túnel compatível com retransmissor. Execute {update_command}, remova a substituição {override} de config.yml, se estiver definida, e reconecte com {reconnect_command}. Entrar de novo ou alterar a cobrança não resolverá isso.",
+  "tunnel.upgrade.client.plain": "Atualize o Local Operator para uma versão que ofereça suporte a túneis somente com retransmissor. Em config.yml, remova a substituição tunnel.transport: cloudflare, se estiver definida, e reconecte este computador. Entrar de novo ou alterar a cobrança não resolverá isso."
+}

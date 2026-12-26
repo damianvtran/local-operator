@@ -48,13 +48,28 @@ def test_shipped_wire_namespaces_exist() -> None:
     # and every carried namespace has a fresh passed ledger row. Pin the whole
     # set so a partial restoration cannot admit a locale without its complete
     # audit chain, and so a disposition cannot silently drop a shipped wave.
-    assert catalogues.locales() == ("en", "es", "fr", "hi", "ru", "ur", "vi", "zh-CN")
+    # The ar/ko/pt/uk wave has likewise passed audit and shipped (12 active
+    # catalogue directories in sorted order).
+    assert catalogues.locales() == (
+        "ar",
+        "en",
+        "es",
+        "fr",
+        "hi",
+        "ko",
+        "pt",
+        "ru",
+        "uk",
+        "ur",
+        "vi",
+        "zh-CN",
+    )
     assert {name for name in catalogues.namespaces("en") if name.startswith("wire.")} == {
         # A settled ask's state phrase ("Answered, delivering"), painted by the
         # terminal, the phone projection and the desktop bridge: the ID and the
         # ask's own few words are composed around it in code, so the phrase
-        # cannot be translated client-side. Carried by the seven translated
-        # locales; each needs its own passed ledger row before it may ship.
+        # cannot be translated client-side. Carried by every translated
+        # locale; each needs its own passed ledger row before it may ship.
         "wire.ask_receipts",
         # Agent badges are now fully audited in every supported locale; pin
         # this single admitted namespace without admitting future wire slices.

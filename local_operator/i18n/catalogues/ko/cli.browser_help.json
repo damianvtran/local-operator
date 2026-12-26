@@ -1,0 +1,22 @@
+{
+  "cli.browser_help.browser": "Chromium 확장 프로그램에 browser 도구 연결",
+  "cli.browser_help.install": "브리지 데몬 설치",
+  "cli.browser_help.status": "데몬, 확장 프로그램, 페어링 상태 표시",
+  "cli.browser_help.status_repair": "알려진 상태를 실제 상태와 맞춰요. 더 이상 없는 탭을 제거하고 새 하트비트를 다시 게시해요. 세션이 실행 중이어도 안전해요.",
+  "cli.browser_help.json": "기계가 읽을 수 있는 출력",
+  "cli.browser_help.cleanup": "다시 검증한 뒤 종료가 확인된 브라우저 소유자 하나 닫기",
+  "cli.browser_help.cleanup_yes": "이 정확한 정리 작업 승인",
+  "cli.browser_help.daemon_action": "데몬 {action, select, start{시작} stop{중지} restart{재시작} other{{action}}}",
+  "cli.browser_help.pair": "확장 프로그램 페어링 코드 표시",
+  "cli.browser_help.pair_reset": "페어링된 브라우저를 먼저 해제",
+  "cli.browser_help.pair_list": "승인된 브라우저 확장 프로그램과 현재 제어 중인 확장 프로그램 나열",
+  "cli.browser_help.pair_revoke": "승인된 확장 프로그램 하나만 해제(ID, 겹치지 않는 ID 접두사 또는 라벨 일부로 지정). 나머지는 모두 페어링 유지",
+  "cli.browser_help.drive": "브라우저를 제어할 승인된 확장 프로그램 선택",
+  "cli.browser_help.drive_target": "확장 프로그램 ID(또는 겹치지 않는 접두사) 또는 라벨 일부",
+  "cli.browser_help.logs": "데몬 로그 실시간 보기",
+  "cli.browser_help.uninstall": "브리지 데몬 제거",
+  "cli.browser_help.uninstall_purge": "페어링 상태도 함께 삭제",
+  "cli.browser_help.serve": "브리지 데몬 실행(포그라운드)",
+  "cli.browser_help.tabs": "지속 소유권 기록과 열려 있는 탭 나열(읽기 전용)",
+  "cli.browser_help.reconcile": "“tabs”의 별칭: 아무것도 닫지 않고 소유권 점검"
+}

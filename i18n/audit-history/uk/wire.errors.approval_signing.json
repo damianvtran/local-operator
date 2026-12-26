@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "locale": "uk",
+  "namespace": "wire.errors.approval_signing",
+  "history_sha256": "db5d60263129678f91788c98dacd3b19918c269847fb0f419f210ee1d86a783d",
+  "entries": [
+    {
+      "locale": "uk",
+      "namespace": "wire.errors.approval_signing",
+      "source_sha256": "db95a4e30bf3aad358e7af9232e4695e79e2155925dea595681a3489729fcf92",
+      "target_sha256": "e5a47eb17f589899cf9a4158f29760ab7d867bb13e45d95044fca244e2de67d0",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openrouter/anthropic/claude-sonnet-4.6",
+        "date": "2026-12-26"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openrouter/anthropic/claude-sonnet-4.6",
+        "date": "2026-12-26",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Native translation proposer job 49d90ba2e794 (claude-sonnet-4.6) -> independent native auditor cross-review job 057ad622da67 (openai/gpt-6.1-sol) with native replacements applied -> final independent native confirmation PASSED on exact strings by fresh auditor job b6f865280c07 (claude-sonnet-4.6) in session d500b4018780. Усі 6 рядків відповідають українській орфографії 2019 року, апостроф U+2019 використано коректно, технічні токени збережено без перекладу, значення передано точно. auditor job b6f865280c07.",
+      "keys_reviewed": [
+        "wire.errors.approval_signing.challenge_unavailable_card",
+        "wire.errors.approval_signing.challenge_unavailable_command",
+        "wire.errors.approval_signing.gesture_not_completed_card",
+        "wire.errors.approval_signing.gesture_not_completed_command",
+        "wire.errors.approval_signing.signer_unavailable_card",
+        "wire.errors.approval_signing.signer_unavailable_command"
+      ]
+    }
+  ]
+}

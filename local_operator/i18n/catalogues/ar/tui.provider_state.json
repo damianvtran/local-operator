@@ -1,0 +1,11 @@
+{
+  "tui.provider_state.logged_in": "تم تسجيل الدخول",
+  "tui.provider_state.env_key": "مفتاح البيئة",
+  "tui.provider_state.needs_login": "يتطلب تسجيل الدخول",
+  "tui.provider_state.local_ready": "خادم مُهيَّأ",
+  "tui.provider_state.local_unconfigured": "تهيئة الخادم",
+  "tui.provider_state.mfa_enrollment_required": "{org_name} تتطلب التحقق بخطوتين. شغّل /login radient لإعداده وتسجيل الدخول.",
+  "tui.provider_state.mfa_enrollment_required_generic": "تتطلب مؤسستك التحقق بخطوتين. شغّل /login radient لإعداده وتسجيل الدخول.",
+  "tui.provider_state.mfa_reauth_required": "{org_name} تتطلب تسجيل دخول موثَّقًا. شغّل /login radient لتسجيل الدخول برمز.",
+  "tui.provider_state.mfa_reauth_required_generic": "تتطلب مؤسستك تسجيل دخول موثَّقًا. شغّل /login radient لتسجيل الدخول برمز."
+}

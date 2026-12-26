@@ -1,0 +1,5 @@
+{
+  "session.remote_peek.display_too_large": "Tente `head=20` para os passos iniciais ou `digest` para um resumo compacto.\nO histórico mais recente excedeu o limite de uma página de exibição ou do socket do runtime.\nLimites da página de exibição: {bytes} bytes ou {messages} mensagens.\nPara o histórico exato, abra a conversa no dispositivo proprietário.",
+  "session.remote_peek.journal_fallback": "A página de exibição ao vivo era grande demais para enviar, então estes passos vêm do journal do proprietário. Passos longos são cortados; abra a conversa no dispositivo proprietário para ver a linha completa.",
+  "session.remote_peek.window_trimmed": "Passos exibidos: {shown} de {requested} solicitados. O restante não coube no limite de resposta do peek ({limit} bytes)."
+}

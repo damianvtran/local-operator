@@ -1,0 +1,20 @@
+{
+  "tui.subagent_composer.actor_you": "나",
+  "tui.subagent_composer.note.live": "이 하위 에이전트에 메시지 · esc로 대기 중인 지시 회수",
+  "tui.subagent_composer.note.paused": "일시 중지됨 — 보내면 하위 에이전트를 재개해요",
+  "tui.subagent_composer.note.pending": "시작될 때까지 대기 중",
+  "tui.subagent_composer.note.settled": "보내면 이 하위 에이전트를 재개해요",
+  "tui.subagent_composer.note.unsupported": "이 런타임은 하위 에이전트 메시지 미지원",
+  "tui.subagent_composer.placeholder": "{label}에게 메시지…",
+  "tui.subagent_composer.receipt.injected": "{label}에 지시를 보냈어요 — 다음 단계에서 전달돼요",
+  "tui.subagent_composer.receipt.paused": "{label} 일시 중지됨 — 메시지를 보내면 재개해요",
+  "tui.subagent_composer.receipt.queued": "{label} 시작 전까지 대기열에 보관",
+  "tui.subagent_composer.receipt.resumed": "{label}에 보낸 메시지로 재개했어요",
+  "tui.subagent_composer.refused.child_not_live": "{label} 실행 중 아님 — enter 키를 한 번 더 누르면 재개해요",
+  "tui.subagent_composer.refused.generic": "{label}에서 메시지를 거부했어요: {detail}",
+  "tui.subagent_composer.refused.model": "{label}에서 모델 변경을 거부했어요: {detail}",
+  "tui.subagent_composer.model.effort_set": "{label} 추론 강도: {effort}",
+  "tui.subagent_composer.model.effort_listing": "{label} 추론 강도: {current} — 단계: {levels}",
+  "tui.subagent_composer.model.effort_unavailable": "{label}에는 추론 강도 단계가 없어요",
+  "tui.subagent_composer.model.switched": "{label} 모델: {model}"
+}

@@ -1,0 +1,12 @@
+{
+  "wire.runtime_memory.approval_stop_local_force": "forçar parada de {address}: envia sinal mesmo enquanto trabalha (SIGTERM, uma drenagem limitada, depois SIGKILL), então o trabalho em andamento é cortado",
+  "wire.runtime_memory.enabled.choice.false.description": "sem limite",
+  "wire.runtime_memory.enabled.choice.true.description": "encerrar sessões descontroladas",
+  "wire.runtime_memory.enabled.help": "Encerra o runtime de uma sessão cuja própria memória permanece acima do limite abaixo por várias verificações consecutivas (cerca de três minutos). Seus despertares e monitores ficam inativos, não excluídos, e a sessão é informada do motivo quando for aberta de novo. A janela do TUI em que você está trabalhando nunca é encerrada.",
+  "wire.runtime_memory.enabled.label": "Encerrar sessões descontroladas",
+  "wire.runtime_memory.limit_mb.help": "Quanta memória, em MiB, o runtime de uma sessão pode ocupar antes de a proteção encerrá-lo. O padrão fica bem acima da maior sessão medida em uso normal; um valor abaixo de 1024, ou 0, é ignorado e o padrão se aplica.",
+  "wire.runtime_memory.limit_mb.label": "Limite da sessão (MiB)",
+  "wire.runtime_memory.section.description": "Um limite para a memória do runtime de cada sessão, para que uma sessão descontrolada seja encerrada em vez de levar o dispositivo inteiro ao swap.",
+  "wire.runtime_memory.section.title": "Limite de memória da sessão",
+  "wire.runtime_memory.stop_force_hint": "Se o operador pediu para encerrar esta sessão, ou se o consumo de memória dela está fora de controle, chame stop de novo com force=true: isso envia um SIGTERM com verificação de identidade, aguarda a drenagem limitada e então envia SIGKILL a esse processo exato, e o trabalho em andamento é cortado. Caso contrário, esta recusa é a resposta."
+}

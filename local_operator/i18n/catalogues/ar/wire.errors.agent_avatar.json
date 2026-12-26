@@ -1,0 +1,9 @@
+{
+  "wire.errors.agent_avatar.empty_body": "لم تُرسل أي صورة. أرسل بايتات الصورة في جسم الطلب.",
+  "wire.errors.agent_avatar.imaging_unavailable": "تتطلب الصور دعم الصور، وهو غير مثبَّت. أعد تثبيت Local Operator مع مجموعة extra المسماة images.",
+  "wire.errors.agent_avatar.not_found": "ليست لهذا الوكيل صورة.",
+  "wire.errors.agent_avatar.too_large": "هذه الصورة كبيرة جدًا. اختر صورة أقل من {limit_mib} MB.",
+  "wire.errors.agent_avatar.too_many_pixels": "تحتوي هذه الصورة على عدد كبير جدًا من وحدات البكسل. اختر صورة أقل من {limit_mp} ميغابكسل.",
+  "wire.errors.agent_avatar.undecodable": "تعذّرت قراءة هذه الصورة. قد يكون الملف تالفًا.",
+  "wire.errors.agent_avatar.unsupported_type": "لا يمكن استخدام هذه الصورة. اختر صورة بصيغة PNG أو JPEG أو WebP أو GIF أو HEIC."
+}

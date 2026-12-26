@@ -1,0 +1,10 @@
+{
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.choice.false.description": "البقاء على البديل حتى حدّ الرسالة",
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.choice.true.description": "فحص النموذج الأساسي دوريًا",
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.help": "التحقق دوريًا من تعافي النموذج الأساسي بعد تحويل مؤقت إلى بديل.",
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.label": "فحص التعافي",
+  "wire.settings.recovery_probe.retry_recoveryprobeinitialdelayms.help": "الانتظار قبل أول فحص تعافٍ بعد التحويل إلى البديل (60000–86400000؛ الافتراضي 900000).",
+  "wire.settings.recovery_probe.retry_recoveryprobeinitialdelayms.label": "تأخير فحص التعافي (ms)",
+  "wire.settings.recovery_probe.retry_recoveryprobeintervalms.help": "الانتظار بين فحوص التعافي ما دام النموذج الأساسي متوقفًا (60000–86400000؛ الافتراضي 1800000).",
+  "wire.settings.recovery_probe.retry_recoveryprobeintervalms.label": "فاصل فحص التعافي (ms)"
+}

@@ -1,0 +1,21 @@
+{
+  "cli.services_status.supervised_by": "під наглядом: {unit}",
+  "cli.services_status.unsupervised_scope": "без нагляду: {scope}; systemd не може його перезапустити",
+  "cli.services_status.unsupervised_unknown": "без нагляду: не вдалося визначити юніт systemd; systemd не може його перезапустити",
+  "cli.services_status.supervision_unknown": "нагляд невідомий: не вдалося визначити юніт systemd",
+  "cli.services_status.install_service": "встановіть його командою `{command}`",
+  "cli.services_status.install_service_help": "Лише Linux: встановити й увімкнути користувацький юніт systemd для serve",
+  "cli.services_status.restart_supervision_limit": "`lop services restart` може його перезавантажити, але не може забезпечити нагляд за ним",
+  "cli.services_status.serve_install_linux_only": "установлення служби serve потребує systemd --user на Linux; serve на macOS не змінено",
+  "cli.services_status.serve_unit_written": "записано {unit}",
+  "cli.services_status.serve_install_isolated_home": "файл юніта записано, але цей HOME не є домашнім каталогом менеджера systemd користувача; нічого не ввімкнено",
+  "cli.services_status.serve_unit_enabled": "увімкнено користувацьку службу systemd: {unit}",
+  "cli.services_status.serve_linger_required": "linger вимкнено: виконайте `loginctl enable-linger` для роботи після виходу",
+  "cli.services_status.serve_install_not_serving": "юніт serve увімкнено, але він не обслуговує власний процес: {error}",
+  "cli.services_status.serve_install_wrong_cgroup": "юніт serve відповів, але cgroup його PID не підтвердила local-operator-serve.service",
+  "cli.services_status.restart_inplace_no_build": "попередження: це встановлення {kind} без вказівника на покоління й без читабельної збірки, тому жоден демон serve не можна перенести на нову збірку, і жодному з них сигнал НЕ надсилався. `lop services restart` усе одно перезапускає демони під наглядом. Виконайте `lop install migrate`, а потім `lop services restart`, або перезапустіть застосунок і його демони.",
+  "cli.services_status.install_inplace_no_build": "install: встановлення {kind} без вказівника на покоління й без читабельної збірки, тому демони serve неможливо з нею порівняти",
+  "cli.services_status.serve_inplace_no_build": "немає вказівника на покоління й читабельної збірки, тому жоден демон serve не можна перенести автоматично; виконайте `lop install migrate`, а потім `lop services restart`, або перезапустіть застосунок і його демони",
+  "cli.services_status.serve_inplace_drift": "попередження: {name} працює на {serving}, а встановлено {installed}; сигнал йому НЕ надсилався",
+  "cli.services_status.serve_inplace_advice": "У цьому встановленні немає вказівника на покоління, тому `lop services restart` не може перенести демон serve на нову збірку. Перезапустіть застосунок або `lop serve`, або виконайте `lop install migrate`, а потім `lop services restart`."
+}

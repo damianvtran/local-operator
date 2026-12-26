@@ -1,0 +1,7 @@
+{
+  "wire.tunnel_setup.in_progress": "A configuração do acesso pelo celular já está em andamento. Verifique o status dela antes de tentar novamente.",
+  "wire.tunnel_setup.deadline": "O prazo de resposta da configuração se esgotou depois que o trabalho em andamento foi encerrado. Verifique o status e as etapas concluídas antes de tentar novamente.",
+  "wire.tunnel_setup.unavailable": "A configuração do acesso pelo celular não pôde terminar nesta resposta. Verifique o estado atual antes de tentar novamente; não presuma que houve reversão.",
+  "wire.tunnel_setup.checking": "Verificando a conta selecionada e a preparação necessária antes de qualquer alteração.",
+  "wire.tunnel_setup.corrupt_intent": "A solicitação salva de configuração do celular é inválida. Deixe create.json inalterado e peça ao seu agente que recupere a solicitação original antes de tentar novamente. Nenhuma alteração de configuração foi feita."
+}

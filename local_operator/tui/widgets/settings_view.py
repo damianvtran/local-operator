@@ -64,6 +64,7 @@ from local_operator.i18n.keys import tui_settings_view_chrome as _svc
 from local_operator.i18n.keys import tui_small as _x
 from local_operator.i18n.keys import tui_sound as _sound_keys
 from local_operator.i18n.messages import Msg, _namespace_for
+from local_operator.i18n.resolve import RTL_LOCALES
 from local_operator.i18n.text import active_locale, register_refresh, tr, tr_record
 from local_operator.settings_io import Kind, Scope, Section, Setting
 from local_operator.team_bridge import availability as bridge_availability
@@ -503,9 +504,10 @@ def _paint_facts(
             # grammar of technical_literal_spans. Project complete occurrences
             # as standalone technical text so Unicode/custom punctuation cannot
             # crash paint. A clipped occurrence stays inside the prose isolate.
-            if fact.code == "effort" and record.source_locale == "ur" and fact.value:
-                painted = technical_display(fact.value).plain.join(
-                    _paint(part, source_locale="ur") for part in fitted.split(fact.value)
+            if fact.code == "effort" and record.source_locale in RTL_LOCALES and fact.value:
+                painted = technical_display(fact.value, locale=record.source_locale).plain.join(
+                    _paint(part, source_locale=record.source_locale)
+                    for part in fitted.split(fact.value)
                 )
             else:
                 painted = _paint(fitted, source_locale=record.source_locale)
@@ -1828,7 +1830,7 @@ class SettingsView(Vertical):
                     for choice in _choices_for(setting):
                         rows.append(_Row(kind="choice", setting=setting, choice=choice))
                         if _description_needs_its_own_rows(setting, choice):
-                            # The language row's Urdu capability note and the
+                            # The language row's RTL capability note and the
                             # auto mode's exemption are longer than their slot,
                             # and single-line fitting turned the first into
                             # "Terminal: best ef…" — dropping the caveat.
@@ -4509,7 +4511,7 @@ class SettingsView(Vertical):
             # ``muted``, not ``faint``: the design round 1 gate measured
             # ``faint`` at 1.97:1 on the dark ground and 2.08:1 on the
             # light one, and this sentence is the only user-facing
-            # statement of the Urdu limitation. ``muted`` measures
+            # statement of the RTL limitation. ``muted`` measures
             # 8.62:1 dark and 7.18:1 light.
             line = Text(no_wrap=True, overflow="ellipsis")
             line.append(" " * _NOTE_INDENT, style=styles.dim)

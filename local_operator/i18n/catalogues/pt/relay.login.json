@@ -1,0 +1,6 @@
+{
+  "relay.login.page.title": "local operator — entrar",
+  "relay.login.password.label": "senha",
+  "relay.login.submit.label": "entrar",
+  "relay.login.error.password": "Senha incorreta."
+}

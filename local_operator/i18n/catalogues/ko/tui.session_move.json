@@ -1,0 +1,9 @@
+{
+  "tui.session_move.ambiguous": "작업 디렉터리를 옮기려면 /move <path>, 세션을 옮기려면 /move <session> --to <peer> 명령을 사용하세요.",
+  "tui.session_move.to_needs_device": "--to 옵션에는 기기가 필요해요: /move --to <peer|local>",
+  "tui.session_move.cannot_wait": "이 화면에서는 기다릴 수 없어요 — 셸에서 실행하세요: `lop sessions move <id> --to <to> --wait <seconds>`",
+  "tui.session_move.unsupported_flag": "/move --to 명령은 --keep, --queue, --drop-session-roles, --without-working-set 옵션만 받아요(받을 수 없는 인자: {flag})",
+  "tui.session_move.cli_unavailable": "CLI 프로그램을 시작할 수 없어요({reason})",
+  "tui.session_move.deadline_exceeded": "이동이 제한 시간 안에 끝나지 않았어요. `lop sessions move {session} --to {to}` 명령을 다시 실행하면 진행 상황을 알려줘요",
+  "tui.session_move.cli_no_answer": "CLI 프로그램이 응답 없이 종료됐어요(종료 코드 {code})"
+}

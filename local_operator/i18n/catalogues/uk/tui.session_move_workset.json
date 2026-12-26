@@ -1,0 +1,13 @@
+{
+  "tui.session_move_workset.title_sends": "Надіслати робочі файли на {device}?",
+  "tui.session_move_workset.title_stays": "Перемістити без робочих файлів?",
+  "tui.session_move_workset.checkbox_sends": "Я підтверджую, що {device} має отримати ці файли",
+  "tui.session_move_workset.checkbox_stays": "Я розумію, що ці робочі файли залишаться на {source}",
+  "tui.session_move_workset.confirm": "Перемістити",
+  "tui.session_move_workset.cancel": "Скасувати",
+  "tui.session_move_workset.loading": "Перевірка робочих файлів цієї розмови…",
+  "tui.session_move_workset.cancelled": "Переміщення скасовано — нічого не переміщено.",
+  "tui.session_move_workset.confirm_without": "Перемістити без робочих файлів",
+  "tui.session_move_workset.checkbox_without": "Я розумію, що будь-які робочі файли залишаться на {source}",
+  "tui.session_move_workset.title_blocked": "Поки що не можна перемістити"
+}

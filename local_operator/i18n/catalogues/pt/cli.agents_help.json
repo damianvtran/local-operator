@@ -1,0 +1,23 @@
+{
+  "cli.agents_help.agents": "Gerenciar agentes",
+  "cli.agents_help.list": "Listar todos os agentes",
+  "cli.agents_help.list_page": "Número da página a exibir (padrão: 1)",
+  "cli.agents_help.list_perpage": "Número de agentes por página (padrão: 10)",
+  "cli.agents_help.create": "Criar um novo agente",
+  "cli.agents_help.create_name": "Nome do agente a criar",
+  "cli.agents_help.delete": "Excluir um agente (local pelo nome ou do Radient pelo ID)",
+  "cli.agents_help.delete_name": "Nome do agente a excluir localmente",
+  "cli.agents_help.delete_id": "ID do agente a excluir do Radient",
+  "cli.agents_help.delete_org": "Excluir um agente do espaço de trabalho desta organização em vez do hub público (compartilhamento de organização do Agent Hub; requer `lop login radient`)",
+  "cli.agents_help.push": "Fazer push (enviar) de um agente para o Radient; `--org` e `--hub-id` passam pelo fluxo de pré-visualização e confirmação (códigos de saída: 0 publicado, 1 erro, 2 apenas pré-visualização com alterações pendentes, 3 recusado, 130 cancelado)",
+  "cli.agents_help.push_name": "Nome do agente a enviar para o Radient",
+  "cli.agents_help.push_id": "ID do agente a enviar para o Radient (sobrescrita explícita)",
+  "cli.agents_help.push_org": "Publicar no espaço de trabalho desta organização em vez do hub público (compartilhamento de organização do Agent Hub; requer `lop login radient`)",
+  "cli.agents_help.push_hub_id": "Republicar (sobrescrever) esta listagem do hub a partir do agente local (verifica antes se há referências pessoais); requer --name (--id é um ID local)",
+  "cli.agents_help.pull": "Fazer pull (baixar) de um agente do Radient",
+  "cli.agents_help.pull_id": "ID do agente a baixar do Radient",
+  "cli.agents_help.pull_org": "Baixar do espaço de trabalho desta organização em vez do hub público (compartilhamento de organização do Agent Hub; requer `lop login radient`)",
+  "cli.agents_help.sync": "Atualizar os agentes iniciais instalados e os agentes baixados do hub para o texto mais recente",
+  "cli.agents_help.sync_name": "Sincronizar apenas o perfil instalado com este nome",
+  "cli.agents_help.sync_all": "Sincronizar todos os agentes iniciais instalados e baixados do hub (padrão quando --name está ausente)"
+}

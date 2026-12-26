@@ -1,0 +1,13 @@
+{
+  "wire.voice_availability.radient_signed_in": "Radient에 로그인했어요.",
+  "wire.voice_availability.radient_signed_out": "Radient에 로그인하지 않았어요.",
+  "wire.voice_availability.elevenlabs_stored": "ElevenLabs API 키가 저장되어 있어요.",
+  "wire.voice_availability.elevenlabs_missing": "저장된 ElevenLabs API 키가 없어요.",
+  "wire.voice_availability.openai_stored": "OpenAI API 키가 저장되어 있어요.",
+  "wire.voice_availability.openai_missing": "저장된 OpenAI API 키가 없어요.",
+  "wire.voice_availability.no_tts_provider": "사용 가능한 음성 합성(TTS) 공급자가 없어요: Radient에 로그인하거나 ElevenLabs 또는 OpenAI API 키를 저장하세요.",
+  "wire.voice_availability.fal_stored": "FAL 키가 저장되어 있어요.",
+  "wire.voice_availability.fal_missing": "저장된 FAL 키가 없어요.",
+  "wire.voice_availability.route_available": "사용 가능해요.",
+  "wire.voice_availability.route_unavailable": "사용할 수 없어요."
+}

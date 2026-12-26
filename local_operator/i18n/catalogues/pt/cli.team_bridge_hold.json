@@ -1,0 +1,12 @@
+{
+  "cli.team_bridge_hold.held.title": "Mensagens de agentes: uma mensagem aguarda sua revisão",
+  "cli.team_bridge_hold.held.body": "Uma mensagem para seu agente foi retida porque pode estar pedindo que ele assuma um trabalho novo. Abra Mensagens de agentes para entregá-la ou descartá-la.",
+  "cli.team_bridge_hold.review.body": "Uma mensagem para seu agente foi retida para revisão. Abra Mensagens de agentes para entregá-la ou descartá-la.",
+  "cli.team_bridge_hold.more.title": "Mensagens de agentes: mais mensagens aguardam sua revisão",
+  "cli.team_bridge_hold.more.body": "{count, plural, one {Mais # mensagem retida aguarda} other {Mais # mensagens retidas aguardam}} sua revisão. Abra Mensagens de agentes para vê-las.",
+  "cli.team_bridge_hold.delivered.title": "Mensagens de agentes: você entregou uma mensagem retida",
+  "cli.team_bridge_hold.delivered.body": "Você permitiu que seu agente leia a mensagem retida.",
+  "cli.team_bridge_hold.discarded.title": "Mensagens de agentes: você descartou uma mensagem retida",
+  "cli.team_bridge_hold.discarded.body": "Você descartou a mensagem retida. O remetente foi avisado de que ela não foi entregue.",
+  "cli.team_bridge_hold.superseded.body": "Esta mensagem foi editada. Revise a nova versão no lugar dela."
+}

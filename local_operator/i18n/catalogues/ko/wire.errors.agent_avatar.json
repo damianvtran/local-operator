@@ -1,0 +1,9 @@
+{
+  "wire.errors.agent_avatar.empty_body": "사진이 전송되지 않았어요. 이미지 바이트를 요청 본문으로 보내세요.",
+  "wire.errors.agent_avatar.imaging_unavailable": "사진을 쓰려면 이미지 지원이 필요한데 설치되어 있지 않아요. images extra 항목을 포함해 Local Operator 앱을 다시 설치하세요.",
+  "wire.errors.agent_avatar.not_found": "이 에이전트에는 사진이 없어요.",
+  "wire.errors.agent_avatar.too_large": "사진이 너무 커요. {limit_mib} MB 미만의 이미지를 선택하세요.",
+  "wire.errors.agent_avatar.too_many_pixels": "사진의 픽셀 수가 너무 많아요. {limit_mp}메가픽셀 미만의 이미지를 선택하세요.",
+  "wire.errors.agent_avatar.undecodable": "사진을 읽을 수 없어요. 파일이 손상됐을 수 있어요.",
+  "wire.errors.agent_avatar.unsupported_type": "이 사진은 사용할 수 없어요. PNG, JPEG, WebP, GIF 또는 HEIC 이미지를 선택하세요."
+}

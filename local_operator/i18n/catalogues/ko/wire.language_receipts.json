@@ -1,0 +1,10 @@
+{
+  "wire.language_receipts.show_terminal": "언어: {tag}({name}) — /language <value> · space 키로 찾아보기",
+  "wire.language_receipts.show_options": "언어: {tag}({name}) — {options}",
+  "wire.language_receipts.unknown_terminal": "알 수 없는 언어 {echo} — space 키를 눌러 값 보기",
+  "wire.language_receipts.unknown_options": "알 수 없는 언어 {echo} — 사용 가능: {options}",
+  "wire.language_receipts.already": "언어: 이미 {key} 설정됨 — 현재 {tag}({name})",
+  "wire.language_receipts.unregistered": "언어: 이 빌드에는 설정이 등록되어 있지 않아요",
+  "wire.language_receipts.save_failed": "언어: {key} 저장 실패 — {error}",
+  "wire.language_receipts.saved": "언어: {key} 저장됨 — 현재 {tag}({name})"
+}

@@ -1,0 +1,10 @@
+{
+  "wire.tool_rows.bridge.members.add.failed": "Не вдалося додати учасника кімнати",
+  "wire.tool_rows.bridge.members.add.running": "Додавання учасника кімнати",
+  "wire.tool_rows.bridge.members.add.settled": "Учасника кімнати додано",
+  "wire.tool_rows.bridge.members.add.unchanged": "Уже в кімнаті",
+  "wire.tool_rows.bridge.members.remove.failed": "Не вдалося видалити учасника кімнати",
+  "wire.tool_rows.bridge.members.remove.running": "Видалення учасника кімнати",
+  "wire.tool_rows.bridge.members.remove.settled": "Учасника кімнати видалено",
+  "wire.tool_rows.bridge.members.remove.unchanged": "Уже поза кімнатою"
+}

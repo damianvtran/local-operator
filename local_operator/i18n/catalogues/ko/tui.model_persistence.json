@@ -1,0 +1,6 @@
+{
+  "tui.model_persistence.persist": "/model default 명령으로 현재 모델을 새 세션 기본값으로 저장해요",
+  "tui.model_persistence.settings": "/settings 명령으로도 시작 기본값을 편집해요",
+  "tui.model_persistence.saved": "시작 기본값으로 전환: /model saved",
+  "tui.model_persistence.with_model": "모델: {label} — {routes}"
+}

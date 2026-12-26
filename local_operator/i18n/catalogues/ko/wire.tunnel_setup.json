@@ -1,0 +1,7 @@
+{
+  "wire.tunnel_setup.in_progress": "휴대폰 접근 설정이 이미 진행 중이에요. 다시 시도하기 전에 상태를 확인하세요.",
+  "wire.tunnel_setup.deadline": "작업이 정리된 뒤 설정 응답 제한 시간이 지났어요. 다시 시도하기 전에 상태와 완료된 단계를 확인하세요.",
+  "wire.tunnel_setup.unavailable": "휴대폰 접근 설정이 이번 응답에서 끝나지 못했어요. 다시 시도하기 전에 현재 상태를 확인하세요. 롤백됐다고 가정하지 마세요.",
+  "wire.tunnel_setup.checking": "변경하기 전에 선택한 계정과 필요한 준비 사항을 확인하는 중이에요.",
+  "wire.tunnel_setup.corrupt_intent": "저장된 휴대폰 설정 요청이 올바르지 않아요. create.json 파일은 그대로 두고, 다시 시도하기 전에 에이전트에게 원래 요청을 복구해 달라고 요청하세요. 설정은 변경되지 않았어요."
+}

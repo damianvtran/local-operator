@@ -1,0 +1,4 @@
+{
+  "tui.setup_cues.setup_placeholder": "시작하려면 {command} 입력",
+  "tui.setup_cues.no_provider_cue": "먼저 AI 계정을 연결하세요: {command} 입력"
+}

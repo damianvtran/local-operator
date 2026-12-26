@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import Sequence
 
 from .messages import RenderedMessage
+from .resolve import RTL_LOCALES
 
 _RLI, _LRI, _PDI = "\u2067", "\u2066", "\u2069"
 _BIDI_CONTROLS = frozenset(
@@ -70,11 +71,11 @@ class TechnicalSpan:
 
 
 def isolated_status_text(record: RenderedMessage, technical: Sequence[TechnicalSpan] = ()) -> str:
-    """Project plain Urdu-source status prose, balancing isolates on every line.
+    """Project plain RTL-source status prose, balancing isolates on every line.
 
     Never feed this projection to Markdown/ANSI parsing, logs, receipts or copy
     semantics. This is only text for a plain Rich paint adapter. English fallback
-    and unknown/passthrough output remain byte-identical, even if preference is ur.
+    and unknown/passthrough output remain byte-identical, even if preference is RTL.
     Existing controls/escape sequences are rejected on this opt-in boundary so
     external input cannot close an isolate or smuggle terminal control state.
     """
@@ -125,12 +126,12 @@ def isolated_status_text(record: RenderedMessage, technical: Sequence[TechnicalS
         # Urdu/Arabic sentence punctuation belongs to the PROSE that follows
         # the token, exactly as ASCII . , ; : ! ? does. Without these the
         # native `… /update۔` copy failed the whole-suffix rule (B-1).
-        while suffix < len(text) and text[suffix] in ".,;:!?۔؟،":
+        while suffix < len(text) and text[suffix] in ".,;:!?۔؟،؛":
             suffix += 1
         if suffix < len(text) and not text[suffix].isspace():
             raise ValueError("technical status span must include its whole suffix")
         previous = span.end
-    if record.source_locale != "ur":
+    if record.source_locale not in RTL_LOCALES:
         return text
     chunks: list[str] = []
     cursor = 0

@@ -1,0 +1,16 @@
+{
+  "cli.hub_org.ineligible": "조직 카탈로그는 Radient Team 기능이에요. 이 계정은 팀 플랜 조직에 속해 있지 않아요.",
+  "cli.hub_org.choose_org": "여러 팀 플랜 조직에 속해 있어요. --org 옵션에 다음 중 하나를 지정하세요:",
+  "cli.hub_org.resolved": "확인: “{ref}” → {hub_id}",
+  "cli.hub_org.ambiguous": "“{ref}”에 해당하는 항목이 여러 개예요. 허브 ID나 더 긴 이름을 지정하세요:",
+  "cli.hub_org.not_found": "“{org}” 조직에는 “{ref}”에 해당하는 항목이 없어요.",
+  "cli.hub_org.unlinked_copies": "연결되지 않은 로컬 사본: {names} — `lop hub org pull` 명령을 실행해 채택하세요",
+  "cli.hub_org.plan": "pull 대상: {count, plural, other {항목 #개}}, {conflicts, plural, other {연결되지 않은 로컬 사본 #개}}. --yes 옵션을 붙여 다시 실행하면 적용돼요.",
+  "cli.hub_org.adopted_heading": "채택한 로컬 사본:",
+  "cli.hub_org.last_enrol": "마지막 자동 동기화: {at}, {pulled, plural, other {항목 #개 pull됨}}",
+  "cli.hub_org.list_failed": "조직의 {kind} 항목 목록을 불러오지 못했어요: {cause}",
+  "cli.hub_org.ineligible_signed_out": "조직 카탈로그는 Radient Team 기능이에요. Radient에 로그인하지 않았어요(lop login radient).",
+  "cli.hub_org.unknown_org": "“{ref}”에 해당하는 팀 플랜 조직이 없어요. --org 옵션에 다음 중 하나를 지정하세요:",
+  "cli.hub_org.plan_empty": "모두 이미 연결돼 있어요. pull할 항목이 없어요.",
+  "cli.hub_org.team_block_heading": "{org}(조직)"
+}

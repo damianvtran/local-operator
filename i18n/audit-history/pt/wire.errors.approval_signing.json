@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "locale": "pt",
+  "namespace": "wire.errors.approval_signing",
+  "history_sha256": "6ff53deb4462d6419d71f293b7163f6e19a59e8d8a55539fe50af270ce74a43a",
+  "entries": [
+    {
+      "locale": "pt",
+      "namespace": "wire.errors.approval_signing",
+      "source_sha256": "db95a4e30bf3aad358e7af9232e4695e79e2155925dea595681a3489729fcf92",
+      "target_sha256": "ba7f029b6056fc088646ee27593c6f88f1c034198798e04cc0ea302c4ef35cf0",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openrouter/anthropic/claude-sonnet-4.6",
+        "date": "2026-12-26"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openrouter/anthropic/claude-sonnet-4.6",
+        "date": "2026-12-26",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Native translation proposer job 49d90ba2e794 (claude-sonnet-4.6) -> independent native auditor cross-review job 057ad622da67 (openai/gpt-6.1-sol) with native replacements applied -> final independent native confirmation PASSED on exact strings by fresh auditor job b6f865280c07 (claude-sonnet-4.6) in session d500b4018780. Todas as 6 strings estão em português brasileiro correto, com vocabulário adequado (celular, flexibilize, restrições) e tokens técnicos intactos. auditor job b6f865280c07.",
+      "keys_reviewed": [
+        "wire.errors.approval_signing.challenge_unavailable_card",
+        "wire.errors.approval_signing.challenge_unavailable_command",
+        "wire.errors.approval_signing.gesture_not_completed_card",
+        "wire.errors.approval_signing.gesture_not_completed_command",
+        "wire.errors.approval_signing.signer_unavailable_card",
+        "wire.errors.approval_signing.signer_unavailable_command"
+      ]
+    }
+  ]
+}

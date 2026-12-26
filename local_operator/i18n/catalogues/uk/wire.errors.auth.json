@@ -1,0 +1,15 @@
+{
+  "wire.errors.auth.account_not_found": "Обліковий запис провайдера не знайдено",
+  "wire.errors.auth.auth_refusal": "{error}",
+  "wire.errors.auth.credentials_missing": "Для цього провайдера не знайдено збережених облікових даних.",
+  "wire.errors.auth.input_invalid": "Введіть непорожнє значення довжиною до 32768 символів.",
+  "wire.errors.auth.key_not_accepted": "Цей провайдер не приймає ключ API. Натомість підключіться через вхід у браузері або виберіть іншого провайдера.",
+  "wire.errors.auth.key_rejected": "Провайдер відхилив цей ключ API. Перевірте, чи немає помилок і зайвих пробілів, чи ключ не відкликано, а також оплату й дозволи облікового запису на панелі провайдера, а потім спробуйте ще раз.",
+  "wire.errors.auth.local_probe_unreachable": "На цій адресі немає відповіді сервера. Запустіть Ollama, LM Studio, vLLM або свій локальний сервер, перевірте базову URL-адресу й порт, а потім перевірте ще раз.",
+  "wire.errors.auth.local_server_only": "Перевірити можна лише сервер локального провайдера.",
+  "wire.errors.auth.provider_refusal": "{error}",
+  "wire.errors.auth.server_address_missing": "У цього провайдера немає адреси сервера для перевірки.",
+  "wire.errors.auth.sign_in_missing": "Цей вхід більше недоступний. Почніть знову.",
+  "wire.errors.auth.sign_in_not_waiting": "Цей вхід не очікує введення.",
+  "wire.errors.auth.store_unreadable": "Не вдалося прочитати сховище облікових даних — воно потрібне для переліку провайдерів. Перевірте дозволи на папку конфігурації Local Operator або виконайте `lop login status`, а потім спробуйте ще раз."
+}

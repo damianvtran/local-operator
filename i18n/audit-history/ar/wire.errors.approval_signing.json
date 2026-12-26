@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "locale": "ar",
+  "namespace": "wire.errors.approval_signing",
+  "history_sha256": "d5379d2183ff5fdaa7321ce9fed9a1a82a6e3c4f11bd3cf51b34670470503fae",
+  "entries": [
+    {
+      "locale": "ar",
+      "namespace": "wire.errors.approval_signing",
+      "source_sha256": "db95a4e30bf3aad358e7af9232e4695e79e2155925dea595681a3489729fcf92",
+      "target_sha256": "5dcdfe99faefa88c2117f4fd2c1d890657ef688686d91174ae4f2b51347126cd",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openrouter/anthropic/claude-sonnet-4.6",
+        "date": "2026-12-26"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openrouter/anthropic/claude-sonnet-4.6",
+        "date": "2026-12-26",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Native translation proposer job 49d90ba2e794 (claude-sonnet-4.6) -> independent native auditor cross-review job 057ad622da67 (openai/gpt-6.1-sol) with native replacements applied -> final independent native confirmation PASSED on exact strings by fresh auditor job b6f865280c07 (claude-sonnet-4.6) in session d500b4018780. جميع النصوص الستة صحيحة لغويًا بالعربية الفصحى المعيارية، مع الحفاظ على المعنى الكامل وعدم ترجمة الرموز التقنية، وصياغة طبيعية مناسبة لواجهات المستخدم. auditor job b6f865280c07.",
+      "keys_reviewed": [
+        "wire.errors.approval_signing.challenge_unavailable_card",
+        "wire.errors.approval_signing.challenge_unavailable_command",
+        "wire.errors.approval_signing.gesture_not_completed_card",
+        "wire.errors.approval_signing.gesture_not_completed_command",
+        "wire.errors.approval_signing.signer_unavailable_card",
+        "wire.errors.approval_signing.signer_unavailable_command"
+      ]
+    }
+  ]
+}

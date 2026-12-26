@@ -1,0 +1,11 @@
+{
+  "wire.teams.effective.team_missing": "Nenhuma equipe chamada {role} foi encontrada.",
+  "wire.teams.effective.registry_unreadable": "Não foi possível ler o registro de agentes. Verifique as definições de agentes e tente novamente.",
+  "wire.teams.effective.config_unreadable": "Não foi possível ler a configuração de modelos. Verifique sua configuração e tente novamente.",
+  "wire.teams.effective.tier_invalid_value": "O valor em subagents.models.{tier} é inválido. Defina-o como um seletor provider/model ou um mapeamento de modelo.",
+  "wire.teams.effective.tier_invalid_mapping": "O mapeamento em subagents.models.{tier} é inválido. Defina model como um seletor provider/model e, opcionalmente, effort como um esforço de raciocínio compatível.",
+  "wire.teams.effective.tier_unconfigured": "Nenhum modelo está configurado em subagents.models.{tier}.",
+  "wire.teams.effective.tier_invalid_selector": "O seletor de modelo em subagents.models.{tier} é inválido. Use o formato provider/model.",
+  "wire.teams.effective.model_unresolvable": "Não foi possível resolver o modelo {selector}. Verifique o seletor de modelo e a configuração do provedor.",
+  "wire.teams.effective.unavailable": "Este membro da equipe está indisponível. Verifique a configuração de modelo e a definição de agente dele."
+}

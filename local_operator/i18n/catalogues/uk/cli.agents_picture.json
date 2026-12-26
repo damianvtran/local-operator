@@ -1,0 +1,13 @@
+{
+  "cli.agents_picture.error.no_agent": "Немає агента з іменем або ID {agent}.",
+  "cli.agents_picture.error.read_file": "Не вдалося прочитати {path}: {error}",
+  "cli.agents_picture.help.agent": "Ім’я або ID агента",
+  "cli.agents_picture.help.file": "Шлях до зображення PNG, JPEG, WebP, GIF або HEIC",
+  "cli.agents_picture.help.group": "Задати, видалити або показати зображення профілю агента",
+  "cli.agents_picture.help.remove": "Видалити зображення агента",
+  "cli.agents_picture.help.set": "Задати зображення агента з файлу зображення",
+  "cli.agents_picture.help.show": "Вивести метадані зображення агента у форматі JSON",
+  "cli.agents_picture.remove.done": "Зображення агента {agent} видалено.",
+  "cli.agents_picture.remove.none": "У агента {agent} немає зображення, яке можна видалити.",
+  "cli.agents_picture.set.done": "Зображення для агента {agent} задано ({mime}, {bytes} байт)."
+}

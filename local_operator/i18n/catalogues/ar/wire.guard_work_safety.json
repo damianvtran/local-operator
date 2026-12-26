@@ -1,0 +1,13 @@
+{
+  "wire.guard_work_safety.choice.no": "لا (الموافقة مطلوبة؛ مستبعد)",
+  "wire.guard_work_safety.choice.unknown": "غير معروف (لا تُحتسب التوقفات)",
+  "wire.guard_work_safety.choice.yes": "نعم (مصرّح به دون سؤال)",
+  "wire.guard_work_safety.continue_in_scope.help": "ما إذا كان يجوز متابعة العمل المصرّح به متعدد الخطوات دون سؤال بين الخطوات. محلي فقط؛ ولا يُسقط أي بوابة حقيقية أبدًا.",
+  "wire.guard_work_safety.continue_in_scope.label": "متابعة العمل ضمن النطاق",
+  "wire.guard_work_safety.deploy_autonomous.help": "ما إذا كان يجوز المضي في عمليات النشر والإصدارات المصرّح بها دون سؤال. محلي فقط؛ ولا يُسقط أي بوابة حقيقية أبدًا.",
+  "wire.guard_work_safety.deploy_autonomous.label": "النشر الذاتي",
+  "wire.guard_work_safety.merge_autonomous.help": "ما إذا كان يجوز المضي في عمليات merge الروتينية لطلبات PR/MR دون سؤال بعد اجتياز المراجعة واختبارات CI. محلي فقط؛ ولا يُسقط أي بوابة حقيقية أبدًا.",
+  "wire.guard_work_safety.merge_autonomous.label": "merge ذاتي لطلبات PR/MR",
+  "wire.guard_work_safety.section.description": "إعدادات افتراضية دائمة محلية فقط تستخدمها Radient Guard لاكتشاف توقفات الموافقة غير الضرورية. لا تُرفع أبدًا ولا تتجاوزها ملفات المستودع.",
+  "wire.guard_work_safety.section.title": "سياسة سلامة عمل Guard"
+}

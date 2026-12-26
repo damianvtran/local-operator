@@ -12,6 +12,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 from local_operator.i18n.keys import tui_provider_state as _state
+from local_operator.i18n.resolve import RTL_LOCALES
 from local_operator.i18n.text import tr
 
 if TYPE_CHECKING:
@@ -51,7 +52,7 @@ MFA_NOTICE_CODE_TO_REASON = MappingProxyType(
     }
 )
 
-_TRAILING_PUNCT = frozenset(".,;:!?۔؟،")
+_TRAILING_PUNCT = frozenset(".,;:!?۔؟،؛")
 
 
 def provider_state_label(state_code: str) -> str:
@@ -135,7 +136,7 @@ def mfa_reauth_banner(
 
     ALWAYS instructs ``/login radient`` (never ``lop login radient``), because
     TUI readers are already inside the interactive slash-command surface.
-    Applies Urdu bidi isolation for ``/login radient`` when ``display=True``,
+    Applies RTL bidi isolation for ``/login radient`` when ``display=True``,
     falling back safely to per-line RLI wrapping if hostile text fails strict
     island validation.
     """
@@ -146,7 +147,7 @@ def mfa_reauth_banner(
     if built is None:
         return None
     record, spans = built
-    if not display or record.source_locale != "ur":
+    if not display or record.source_locale not in RTL_LOCALES:
         return record.text
     try:
         return isolated_status_text(record, spans)

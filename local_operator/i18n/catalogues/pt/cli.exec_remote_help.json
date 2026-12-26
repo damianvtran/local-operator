@@ -1,0 +1,15 @@
+{
+  "cli.exec_remote_help.budget_usd": "Limite de gasto desta execução em dólares americanos (padrão: o padrão de admissão do servidor)",
+  "cli.exec_remote_help.cancel": "Cancelar uma execução remota e sair",
+  "cli.exec_remote_help.delete": "Excluir uma execução remota concluída e sair",
+  "cli.exec_remote_help.detach": "Imprimir o ID da execução e a chave de idempotência e sair, em vez de acompanhar a execução",
+  "cli.exec_remote_help.idempotency_key": "Chave de idempotência a reutilizar em vez de gerar uma nova, para que uma nova tentativa de uma execução enviada não rode duas vezes",
+  "cli.exec_remote_help.max_hours": "Horas que a execução remota pode rodar antes de o servidor interrompê-la (padrão: 2; o servidor limita o máximo)",
+  "cli.exec_remote_help.network": "Rede pela qual enviar a execução, por nome ou ID. Obrigatória quando este dispositivo está em mais de uma rede",
+  "cli.exec_remote_help.remote": "Executar esta tarefa na computação remota da Radient (nível 1: execuções de curta duração) em vez de nesta máquina",
+  "cli.exec_remote_help.repo": "URL Git de que a execução remota faz checkout. Obrigatório com --remote: arquivos locais nunca são enviados",
+  "cli.exec_remote_help.sha": "Commit para fazer checkout em --repo. Obrigatório com --remote",
+  "cli.exec_remote_help.size": "Tamanho de computação da execução remota: s, m ou l (padrão: m)",
+  "cli.exec_remote_help.status": "Imprimir uma execução remota como JSON e sair",
+  "cli.exec_remote_help.yes": "Confirmar a exclusão sobre a qual --remote-delete perguntaria. Obrigatório quando não há terminal"
+}

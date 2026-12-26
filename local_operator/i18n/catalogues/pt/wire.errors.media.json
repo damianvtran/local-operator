@@ -1,0 +1,22 @@
+{
+  "wire.errors.media.media_refusal": "{error}",
+  "wire.errors.media.provider_model_pair": "provedor e modelo devem ser informados juntos, ou nenhum dos dois.",
+  "wire.errors.media.radient_key_missing": "A chave de API do Radient não está configurada no servidor.",
+  "wire.errors.media.save_audio_failed": "Falha ao salvar o arquivo de áudio enviado: {error}",
+  "wire.errors.media.speech_generate_failed": "Falha ao gerar a fala: {error}",
+  "wire.errors.media.speech_no_credential": "Entre no Radient em Configurações para ativar a fala em voz alta.",
+  "wire.errors.media.speech_radient_credit_low": "O saldo de créditos do Radient está baixo demais para a fala. Adicione créditos no Radient Console para continuar.",
+  "wire.errors.media.speech_radient_sign_in_failed": "Seu login no Radient parou de funcionar. Entre novamente em Configurações.",
+  "wire.errors.media.speech_temporarily_unavailable": "A fala está temporariamente indisponível. Tente novamente em instantes.",
+  "wire.errors.media.speech_unavailable": "A fala está indisponível no momento. Tente novamente em instantes.",
+  "wire.errors.media.speech_unknown_agent": "O agente desta conversa não está mais disponível.",
+  "wire.errors.media.speech_upstream_no_response": "A geração de fala falhou no upstream: sem resposta do upstream: {error}",
+  "wire.errors.media.speech_upstream_reported_error": "A geração de fala falhou no upstream: o Radient informou um erro (HTTP {status}): {error}",
+  "wire.errors.media.speech_upstream_responded": "A geração de fala falhou no upstream: o upstream respondeu {status}: {error}",
+  "wire.errors.media.speech_vendor_credit_low": "O saldo de créditos em {vendor} está baixo demais para a fala. Adicione créditos com {vendor} para continuar.",
+  "wire.errors.media.speech_vendor_key_refused": "{vendor} recusou sua chave de API. Substitua-a.",
+  "wire.errors.media.temp_audio_missing": "Arquivo de áudio temporário não encontrado após salvar.",
+  "wire.errors.media.transcription_unexpected": "Ocorreu um erro inesperado durante a transcrição: {error}",
+  "wire.errors.media.unknown_model": "Modelo desconhecido {provider}/{model}: {error}",
+  "wire.errors.media.unknown_provider": "Provedor desconhecido {provider}."
+}

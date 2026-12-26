@@ -1,0 +1,9 @@
+{
+  "cli.guard_help.days": "Dias do histórico local de perguntas a analisar (1-90, padrão 14)",
+  "cli.guard_help.diagnose_asks": "Correlacionar o histórico local de perguntas com arquivos de repositório, equipe, agente e habilidade para encontrar instruções que causam pausas de aprovação desnecessárias",
+  "cli.guard_help.guard": "Diagnósticos locais do Radient Guard (offline)",
+  "cli.guard_help.json": "Imprimir o relatório de diagnóstico completo em JSON",
+  "cli.guard_help.max_findings": "Máximo de achados classificados a exibir (1-200, padrão 15)",
+  "cli.guard_help.repo": "Limitar a varredura do repositório e a correlação de perguntas a um diretório local",
+  "cli.guard_help.team": "Limitar a correlação de perguntas e a varredura de equipes a um nome de equipe"
+}

@@ -1,0 +1,19 @@
+{
+  "cli.mobile_help.mobile": "Acesso pelo celular: controlar as sessões do lop desta máquina",
+  "cli.mobile_help.install": "Instalar o daemon, a senha e o LaunchAgent",
+  "cli.mobile_help.status": "Integridade do daemon, gate e sessões ativas",
+  "cli.mobile_help.daemon_action": "{action, select, start{Iniciar} stop{Parar} restart{Reiniciar} other{{action}}} o daemon",
+  "cli.mobile_help.logs": "Acompanhar os logs do daemon e dos runtimes",
+  "cli.mobile_help.logs_lines": "Linhas por arquivo (até dois são lidos)",
+  "cli.mobile_help.logs_follow": "Acompanhar pelo nome, para que um log criado ou rotacionado enquanto você observa seja visto (um follow preso ao descritor perde os dois)",
+  "cli.mobile_help.password": "Mostrar ou trocar a senha do portal",
+  "cli.mobile_help.devices": "Listar os dispositivos push deste computador ou revogar/reativar um",
+  "cli.mobile_help.devices_command": "list (padrão), revoke <device_id> ou unrevoke <device_id>",
+  "cli.mobile_help.devices_device_id": "o device_id que `lop mobile devices` lista; obrigatório para revoke/unrevoke",
+  "cli.mobile_help.devices_port": "a porta do daemon mobile (padrão: o padrão do próprio daemon)",
+  "cli.mobile_help.uninstall": "Remover o LaunchAgent",
+  "cli.mobile_help.uninstall_purge": "Também excluir a senha",
+  "cli.mobile_help.serve": "Executar o daemon (em primeiro plano)",
+  "cli.mobile_help.doctor": "Diagnósticos somente leitura do acesso pelo celular (seguros para compartilhar)",
+  "cli.mobile_help.doctor_json": "Imprimir os diagnósticos como JSON"
+}

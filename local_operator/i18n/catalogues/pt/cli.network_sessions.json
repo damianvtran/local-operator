@@ -1,0 +1,5 @@
+{
+  "cli.network_sessions.next_page": "{kind, select, search {{peer}: {shown, number} de {total, number} correspondentes exibidos — próxima página: {command}} other {{peer}: {shown, number} de {total, number} exibidos — próxima página: {command}}}",
+  "cli.network_sessions.paging_unsupported": "{kind, select, search {{peer}: a build desse dispositivo é anterior à busca remota, então a busca não foi executada nele — nenhuma linha vinda dele} other {{peer}: a build desse dispositivo é anterior à paginação remota, então esta não é a listagem completa dele}}",
+  "cli.network_sessions.relay_unpaged": "o retransmissor em execução neste dispositivo é anterior à paginação e à busca remotas, então nenhum dispositivo foi paginado ou pesquisado — reinicie o retransmissor para paginar ou pesquisar"
+}

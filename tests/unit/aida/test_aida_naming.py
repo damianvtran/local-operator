@@ -202,3 +202,142 @@ def test_is_her_session_reads_the_duty_flag_defensively() -> None:
     assert naming.is_her_session(SimpleNamespace(_aida_duty=False)) is False
     assert naming.is_her_session(SimpleNamespace()) is False
     assert naming.is_her_session(object()) is False
+
+
+# ---------------------------------------------------------------------------
+# Display-only native-script default name (operator decision 2026-12-25)
+# ---------------------------------------------------------------------------
+
+
+def test_localized_default_names_exact_spellings() -> None:
+    assert naming.LOCALIZED_DEFAULT_NAMES == {
+        "ar": "آيدا",
+        "ko": "아이다",
+        "uk": "Аїда",
+    }
+    assert [ord(c) for c in naming.LOCALIZED_DEFAULT_NAMES["ar"]] == [
+        0x0622,
+        0x064A,
+        0x062F,
+        0x0627,
+    ]
+    assert [ord(c) for c in naming.LOCALIZED_DEFAULT_NAMES["ko"]] == [0xC544, 0xC774, 0xB2E4]
+    assert [ord(c) for c in naming.LOCALIZED_DEFAULT_NAMES["uk"]] == [
+        0x0410,
+        0x0457,
+        0x0434,
+        0x0430,
+    ]
+
+
+@pytest.mark.parametrize(
+    ("locale", "expected"),
+    [
+        ("ar", "آيدا"),
+        ("ar-SA", "آيدا"),
+        ("ar_EG.UTF-8", "آيدا"),
+        ("ko", "아이다"),
+        ("ko-KR", "아이다"),
+        ("uk", "Аїда"),
+        ("uk-UA", "Аїда"),
+        ("pt", "Aida"),
+        ("pt-BR", "Aida"),
+        ("en", "Aida"),
+        ("en-US", "Aida"),
+        ("fr", "Aida"),
+        ("zh-CN", "Aida"),
+        ("xx-YY", "Aida"),
+        ("", "Aida"),
+    ],
+)
+def test_localized_display_name_locales(locale: str, expected: str) -> None:
+    assert naming.localized_display_name("Aida", locale=locale) == expected
+    assert naming.localized_display_name(None, locale=locale) == expected
+    assert naming.localized_display_name("", locale=locale) == expected
+    assert naming.localized_display_name("   ", locale=locale) == expected
+    assert naming.localized_display_name("  Aida\n", locale=locale) == expected
+
+
+@pytest.mark.parametrize("locale", ["ar", "ar-SA", "ko", "uk", "pt", "en", "fr"])
+@pytest.mark.parametrize("custom", ["Sarah", "민수", "Aida Chen", "Aida Smith", "  Sarah  "])
+def test_localized_display_name_custom_names_pass_through(locale: str, custom: str) -> None:
+    assert naming.localized_display_name(custom, locale=locale) == custom
+
+
+def test_localized_display_name_default_resolution_and_no_identity_mutation(
+    isolated_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.i18n import resolve as i18n_resolve
+    from local_operator.i18n.text import active_locale, set_active_locale
+
+    write_config(isolated_root, {"aida": {"name": "Aida"}, "language": "ar"})
+    monkeypatch.setattr(i18n_resolve, "resolve_language", lambda *a, **k: "ar")
+    set_active_locale("en")
+    try:
+        # active locale en, resolve_language() -> ar (process that never activated)
+        assert naming.localized_display_name() == "آيدا"
+        # explicit active locale wins when moved (TUI live language switch)
+        set_active_locale("ko")
+        assert naming.localized_display_name("Aida") == "아이다"
+    finally:
+        set_active_locale("en")
+
+    # Stored config and canonical reader never changed by display localization.
+    assert naming.display_name(isolated_root) == "Aida"
+    assert ConfigManager(config_dir=isolated_root).get_nested_value(("aida", "name")) == "Aida"
+    assert active_locale() == "en"
+
+
+def test_localized_display_name_never_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    from local_operator.i18n import resolve as i18n_resolve
+
+    def boom(*a: object, **k: object) -> None:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(i18n_resolve, "normalise_locale", boom)
+    assert naming.localized_display_name("Aida", locale="ar") == "Aida"
+    assert naming.localized_display_name(None) == "Aida"
+    monkeypatch.undo()
+    assert naming.localized_display_name(123, locale="ar") == "آيدا"  # type: ignore[arg-type]
+
+
+def test_wire_desktop_aida_errors_localize_name_in_rendered_text_only() -> None:
+    from local_operator.i18n.keys import wire_errors_desktop as wd
+    from local_operator.i18n.messages import render_resolved
+    from local_operator.i18n.text import set_active_locale, tr
+
+    wd_tr = tr("wire.errors.desktop")
+    try:
+        for loc, expected in [("ar", "آيدا"), ("ko", "아이다"), ("uk", "Аїда"), ("pt", "Aida")]:
+            set_active_locale(loc)
+            for msg in (
+                wd.aida_disabled(name="Aida", op="'open'"),
+                wd.aida_bootstrap_failed(name="Aida"),
+                wd.aida_no_provider(name="Aida"),
+            ):
+                env = msg.envelope(code="aida_disabled")
+                assert expected in env["text"], (loc, env)
+                assert env["params"]["name"] == "Aida"  # wire params stay canonical
+                assert env["code"] == "aida_disabled"
+                assert expected in wd_tr(msg)
+                # Custom name passes through on every path.
+                custom = wd.aida_disabled(name="민수", op="'open'")
+                assert "민수" in custom.envelope()["text"]
+                assert "민수" in wd_tr(custom)
+
+        # project_confirm_mismatch also has {name}, but it is a PROJECT name.
+        proj = wd.project_confirm_mismatch(name="Aida")
+        set_active_locale("ar")
+        assert "Aida" in proj.envelope()["text"]
+        assert "آيدا" not in proj.envelope()["text"]
+    finally:
+        set_active_locale("en")
+
+    # render_resolved uses resolve_language() (config/env chain).
+    for loc, expected in [("ar", "آيدا"), ("ko", "아이다"), ("uk", "Аїда"), ("pt", "Aida")]:
+        import os
+        from unittest.mock import patch
+
+        with patch.dict(os.environ, {"LOP_LANG": loc}):
+            assert expected in render_resolved(wd.aida_no_provider(name="Aida"))
+            assert "Sarah" in render_resolved(wd.aida_no_provider(name="Sarah"))

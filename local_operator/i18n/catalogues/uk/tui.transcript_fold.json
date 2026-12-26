@@ -1,0 +1,19 @@
+{
+  "tui.transcript_fold.failed": "✗ невдало: {label}",
+  "tui.transcript_fold.foot_actions": "{count, plural, one {{label} дія} few {{label} дії} many {{label} дій} other {{label} дії}} · {time}",
+  "tui.transcript_fold.foot_actions_no_time": "{count, plural, one {{label} дія} few {{label} дії} many {{label} дій} other {{label} дії}}",
+  "tui.transcript_fold.foot_failed": "хід не вдався · {reason}",
+  "tui.transcript_fold.foot_failed_no_reason": "хід не вдався",
+  "tui.transcript_fold.kind_messages": "повідомлення",
+  "tui.transcript_fold.kind_shell": "shell",
+  "tui.transcript_fold.kind_subagents": "субагенти",
+  "tui.transcript_fold.legend_all": "+ відкриває всі рівні ходу; - скидає їх",
+  "tui.transcript_fold.legend_enter": "відкрити або закрити панель",
+  "tui.transcript_fold.legend_failed": "f/F перехід до наступного/попереднього збою",
+  "tui.transcript_fold.legend_heading": "згортання транскрипту",
+  "tui.transcript_fold.legend_left_right": "← закриває чи виходить; → відкриває чи входить",
+  "tui.transcript_fold.no_failed": "У цьому ході немає невдалих викликів",
+  "tui.transcript_fold.times": "×{label}",
+  "tui.transcript_fold.turn": "хід",
+  "tui.transcript_fold.work": "робота"
+}

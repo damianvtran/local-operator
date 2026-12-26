@@ -1,0 +1,9 @@
+{
+  "wire.ask_receipts.name.secret_question": "запитання про секрет",
+  "wire.ask_receipts.response.answered": "Відповідь надано, доставляється",
+  "wire.ask_receipts.response.declined": "Відхилено, агента повідомлено",
+  "wire.ask_receipts.response.dismissed": "{surface, select, remote{Закрито вами (телефон)} tui{Закрито вами (термінал)} chat{Закрито вами (чат)} desktop{Закрито вами (настільний застосунок)} other{Закрито вами}}, {reason, select, answered_in_chat{улагоджено в чаті} other{більше не потрібно}}",
+  "wire.ask_receipts.response.late": "Відповідь запізнилася, агента повідомлено",
+  "wire.ask_receipts.timeout.timed_out": "Час вичерпано через {waited}, агент продовжує без вашої відповіді",
+  "wire.ask_receipts.withdrawn.by_agent": "Відкликано агентом"
+}

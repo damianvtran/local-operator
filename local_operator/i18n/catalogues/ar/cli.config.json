@@ -1,0 +1,17 @@
+{
+  "cli.config.created": "تم إنشاء ملف إعدادات جديد في {path}",
+  "cli.config.opened": "تم فتح ملف الإعدادات في {path}",
+  "cli.config.cleared": "تم مسح {key}: عاد إلى قيمته الافتراضية",
+  "cli.config.updated": "تم تحديث {key} إلى {value}",
+  "cli.config.running_sessions_unchanged": "الجلسات الجارية لم تتغير — لا يمكن لكتابة الإعدادات تخفيف قيود أي منها؛ اكتب /approvals auto في كل جلسة يُراد تشغيلها دون موافقة على الأدوات. تُفتح الجلسات الجديدة بالوضع auto.",
+  "cli.config.list_title": "خيارات الإعدادات",
+  "cli.config.list_description": "الوصف: {description}",
+  "cli.config.list_unrecognised": "ليس مفتاحًا معروفًا؛ لا شيء يقرؤه",
+  "cli.config.list_desc_hosting": "منصة مزوّد الذكاء الاصطناعي (مثل radient, openai, deepseek, anthropic, openrouter)",
+  "cli.config.list_desc_model_name": "النموذج المحدد المستخدم في التفاعلات",
+  "cli.config.list_desc_conversation_length": "[مهجور — حلّ محله ضغط السياق] الحد الأقصى لعدد الرسائل المحتفظ بها في سجل المحادثة",
+  "cli.config.list_desc_detail_length": "[مهجور — حلّ محله ضغط السياق] عدد الرسائل الأخيرة التي تُترك دون تلخيص في سجل المحادثة",
+  "cli.config.list_desc_max_learnings_history": "[مهجور — حلّ محله ضغط السياق] الحد الأقصى لعدد مدخلات التعلّم المحتفظ بها",
+  "cli.config.list_desc_classification_notice": "[مهجور] «التلميحات الذكية» صامتة في المحادثة؛ والاستدعاء وتكلفته في سجل الجلسة",
+  "cli.config.list_desc_auto_save_conversation": "ما إذا كانت المحادثات تُحفظ تلقائيًا"
+}

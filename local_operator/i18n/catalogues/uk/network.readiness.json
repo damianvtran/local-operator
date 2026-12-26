@@ -1,0 +1,14 @@
+{
+  "network.readiness.mcp.ref_other_network_remedy": "{peer} синхронізує {refs} через іншу мережу, ніж та, де пристрій {owner} відхилив синхронізацію, тож ні `lop network mcp credentials --repair` на {peer}, ні повторне надання спільного доступу на {owner} не можуть повторити спробу в цій версії; потрібна синхронізація для конкретної мережі",
+  "network.readiness.mcp.ref_refused": "{peer} не може використовувати спільні {refs} для {server}: пристрій {owner} відхилив останню спробу синхронізації (відмову зафіксовано {when})",
+  "network.readiness.mcp.ref_refused_other_network": "Остання синхронізація {peer} (спільні {refs} для {server} від {owner}) була відхилена ({when}), і ці дані можуть бути застарілими; відмову записано в іншій мережі, ніж та, через яку {peer} синхронізується",
+  "network.readiness.mcp.ref_refused_other_network_undated": "Остання синхронізація {peer} (спільні {refs} для {server} від {owner}) була відхилена у час, який не було записано, і ці дані можуть бути застарілими; відмову записано в іншій мережі, ніж та, через яку {peer} синхронізується",
+  "network.readiness.mcp.ref_refused_remedy": "на {owner} перевірте, що {refs} досі задано й надано {peer}, а потім виконайте там `lop network mcp credentials --repair`",
+  "network.readiness.mcp.ref_refused_stale": "Остання синхронізація {peer} (спільні {refs} для {server} від {owner}) була відхилена ({when}), і ці дані можуть бути застарілими; повторіть синхронізацію, перш ніж щось змінювати на {owner}",
+  "network.readiness.mcp.ref_refused_undated": "Остання синхронізація {peer} (спільні {refs} для {server} від {owner}) була відхилена у час, який не було записано, і ці дані можуть бути застарілими; повторіть синхронізацію, перш ніж щось змінювати на {owner}",
+  "network.readiness.mcp.ref_retry_remedy": "на {peer} виконайте `lop network mcp credentials --repair`, щоб повторити спробу",
+  "network.readiness.mcp.references_accepted": "Посилання на облікові дані для {server} є на {peer}; його копію {refs} від {owner} востаннє прийнято ({when}); використання сервером MCP не перевірено",
+  "network.readiness.mcp.references_accepted_stale": "Посилання на облікові дані для {server} є на {peer}; його копію {refs} від {owner} востаннє прийнято ({when}), і ці дані можуть бути застарілими; використання сервером MCP не перевірено",
+  "network.readiness.mcp.references_accepted_undated": "Посилання на облікові дані для {server} є на {peer}; його копію {refs} від {owner} востаннє прийнято у час, який не було записано, і ці дані можуть бути застарілими; використання сервером MCP не перевірено",
+  "network.readiness.mcp.references_present": "Посилання на облікові дані для {server} є на {peer}; придатність до використання не перевірено"
+}

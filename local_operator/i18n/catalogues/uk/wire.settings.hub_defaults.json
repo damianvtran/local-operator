@@ -1,0 +1,11 @@
+{
+  "wire.settings.hub_defaults.agents.help": "Вимкнено — пауза оновлень агентів/навичок; ввімкнено — підписка нових",
+  "wire.settings.hub_defaults.agents.label": "Автооновлення зв’язків агентів/навичок",
+  "wire.settings.hub_defaults.agents.off.description": "призупинити оновлення всіх зв’язків агентів і навичок",
+  "wire.settings.hub_defaults.agents.on.description": "підписувати нові зв’язки агентів і навичок",
+  "wire.settings.hub_defaults.model_default.note": "Операції merge в Hub використовують вашу поточну типову модель. Старе перевизначення моделі Hub ігнорується.",
+  "wire.settings.hub_defaults.teams.help": "Типово для нових зв’язків команд; наявні зберігають власні політики.",
+  "wire.settings.hub_defaults.teams.label": "Підписувати нові зв’язки команд",
+  "wire.settings.hub_defaults.teams.off.description": "призупинити вхідні оновлення нових зв’язків команд",
+  "wire.settings.hub_defaults.teams.on.description": "підписувати нові зв’язки команд"
+}

@@ -1,0 +1,6 @@
+{
+  "providers.vertex_prompts.field.project_id": "معرّف مشروع Google Cloud",
+  "providers.vertex_prompts.field.service_account": "JSON حساب الخدمة أو مسار ملف JSON",
+  "providers.vertex_prompts.hint.required": "Enter للإرسال؛ Enter فارغ أو Esc لإلغاء تسجيل الدخول.",
+  "providers.vertex_prompts.prompt.field": "أدخل {field} (اتركه فارغًا للإلغاء): "
+}

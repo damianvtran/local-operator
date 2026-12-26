@@ -1,0 +1,3 @@
+{
+  "wire.wakes_supervisor.shared_unit_mismatch": "este armazenamento não é o que a unidade compartilhada atende; o launchd não consegue supervisioná-lo"
+}

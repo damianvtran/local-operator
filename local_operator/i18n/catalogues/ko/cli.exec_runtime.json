@@ -1,0 +1,16 @@
+{
+  "cli.exec_runtime.thinking": "· 생각 중…",
+  "cli.exec_runtime.tool_interrupted": "⊘ {name} 중단됨",
+  "cli.exec_runtime.tool_failed": "✗ {name} 실패",
+  "cli.exec_runtime.output_check_failed": "! 출력 검사 실패({format}, 시도 {attempt}/{max_attempts}): {reason}",
+  "cli.exec_runtime.retry": "[dim]재시도 {attempt}: {error}[/dim]",
+  "cli.exec_runtime.model_fallback": "[dim]{selector} 모델로 대체했어요[/dim]",
+  "cli.exec_runtime.model_switched": "[dim]{selector} 모델로 전환했어요[/dim]",
+  "cli.exec_runtime.model_returned": "[dim]{selector} 모델로 돌아왔어요[/dim]",
+  "cli.exec_runtime.compacting": "[dim]컨텍스트 압축 중…[/dim]",
+  "cli.exec_runtime.error": "오류: {sentence}",
+  "cli.exec_runtime.aborted": "[red]중단됨[/red]",
+  "cli.exec_runtime.temporary_agent_shell_refused": "임시 채팅은 직접 시작하는 것이며, 에이전트의 셸에서는 시작할 수 없어요",
+  "cli.exec_runtime.temporary_conflicts_resume": "--temporary 옵션은 새 채팅을 시작하므로 --resume 옵션과 함께 쓸 수 없어요",
+  "cli.exec_runtime.temporary_conflicts_workstream": "--temporary 옵션과 --workstream 옵션은 함께 쓸 수 없어요: 워크스트림은 보관돼요"
+}

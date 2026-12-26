@@ -1,0 +1,13 @@
+{
+  "wire.errors.files.audio_type": "O arquivo não é de um tipo de áudio permitido: {mime_type}",
+  "wire.errors.files.heic_conversion": "Falha ao converter o arquivo HEIC/HEIF: {error}",
+  "wire.errors.files.html_type": "O arquivo não é de um tipo HTML permitido: {mime_type}",
+  "wire.errors.files.html_utf8": "O arquivo HTML não é texto UTF-8 válido.",
+  "wire.errors.files.image_type": "O arquivo não é de um tipo de imagem permitido: {mime_type}",
+  "wire.errors.files.internal_error": "Erro interno do servidor: {error}",
+  "wire.errors.files.sign_auth": "É necessário um token de acesso local ou um bearer do desktop.",
+  "wire.errors.files.sign_path": "path não pode estar vazio.",
+  "wire.errors.files.sign_route": "route deve ser um destes: {routes}",
+  "wire.errors.files.sign_ttl": "ttl_s deve estar entre 1 e {maximum}.",
+  "wire.errors.files.video_type": "O arquivo não é de um tipo de vídeo permitido: {mime_type}"
+}

@@ -1,0 +1,5 @@
+{
+  "cli.network_member.caps_unconfirmed": "이 기기의 중계가 권한 변경을 확인하지 않았어요. 이미 적용됐을 수도 있고, 이 명령은 다시 시도하지 않았어요.",
+  "cli.network_member.view_revoke_incomplete": "View 권한을 회수했지만, 영향을 받은 연결이 모두 쓰기를 멈췄는지 중계가 확인하지 못했어요. 같은 회수 명령을 다시 실행해 완료 여부를 확인하세요.",
+  "cli.network_member.view_revoke_unverified": "실행 중인 중계가 영향을 받은 연결이 중지됐는지 확인하지 못했어요. 권한 변경은 이미 저장됐을 수도 있어요. 다시 시도하기 전에 중계를 현재 버전으로 재시작하세요."
+}

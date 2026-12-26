@@ -1,0 +1,19 @@
+{
+  "wire.memory.title": "Memória",
+  "wire.memory.command": "Inspecionar, buscar, corrigir ou esquecer a memória com escopo",
+  "wire.memory.description": "Recuperação local limitada e captura de informações após a compactação, na medida do possível; os fatos recuperados não são confiáveis.",
+  "wire.memory.enabled.label": "Memória com escopo",
+  "wire.memory.enabled.help": "Ativar o banco de memória SQLite limitado. Desativar isto não apaga os fatos retidos.",
+  "wire.memory.capture.label": "Captura de compactação",
+  "wire.memory.capture.help": "Capturar decisões, objetivos e progresso após compactações confirmadas; a de contexto cheio também reutiliza o resumo existente. Armazenamentos explícitos continuam sendo o caminho garantido para objetivos e decisões.",
+  "wire.memory.capture.locators.label": "Capturar contexto de localizadores",
+  "wire.memory.capture.locators.help": "Também manter caminhos, URLs e IDs, mas apenas como contexto anexado a uma decisão, um objetivo ou uma nota de progresso capturados na mesma seção; nunca como fatos por si só. Desativado por padrão. Desativar isto não altera os fatos existentes.",
+  "wire.memory.suggest.label": "Sugestões de recordação",
+  "wire.memory.suggest.help": "Sugerir até três títulos não confiáveis a partir da mensagem atual do usuário, dentro de um limite separado de 180 tokens. Sem solicitação de rede nem de embedding.",
+  "wire.memory.sync.label": "Sincronização de memória entre pares confiáveis",
+  "wire.memory.sync.help": "Compartilhar incrementalmente os escopos selecionados com pares já pareados, com administração no receptor, que oferecem suporte a memory-sync-v1. Isso inclui memórias de sessão, sem copiar transcrições.",
+  "wire.memory.scopes.label": "Escopos de memória a sincronizar",
+  "wire.memory.scopes.help": "Somente estes namespaces são compartilhados. Os proprietários de sessão, equipe e agente continuam sendo IDs exatos de registro/sessão; todos os quatro escopos são compatíveis.",
+  "wire.memory.exclude.label": "Pares de memória excluídos",
+  "wire.memory.exclude.help": "IDs de dispositivos excluídos da replicação de memória. Isso não altera o pareamento, a confiança nem as concessões de inscrição."
+}

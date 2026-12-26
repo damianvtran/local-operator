@@ -1,0 +1,8 @@
+{
+  "cli.failures.error_line": "{prog}: erro: {message}",
+  "cli.failures.required": "os seguintes argumentos são obrigatórios: {names}",
+  "cli.failures.invalid_choice": "argumento {argument}: escolha inválida: {value} (escolha entre {choices})",
+  "cli.failures.invalid_command": "Comando {group} inválido: {command}",
+  "cli.failures.github_borrow_timeout": "A credencial do GitHub de {owner} não chegou em {seconds} s; tente o comando novamente",
+  "cli.failures.github_owner_offline": "O login do GitHub é emprestado por {owner}, que não está respondendo no momento; esta sessão não tem acesso salvo para usar enquanto isso"
+}

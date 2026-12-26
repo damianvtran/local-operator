@@ -1,0 +1,8 @@
+{
+  "cli.failures.error_line": "{prog}: помилка: {message}",
+  "cli.failures.required": "потрібні такі аргументи: {names}",
+  "cli.failures.invalid_choice": "аргумент {argument}: недопустимий вибір: {value} (виберіть з {choices})",
+  "cli.failures.invalid_command": "Недопустима команда {group}: {command}",
+  "cli.failures.github_borrow_timeout": "Облікові дані GitHub від {owner} не надійшли протягом {seconds} с; повторіть команду",
+  "cli.failures.github_owner_offline": "Вхід у GitHub надає пристрій {owner}, який зараз не відповідає; тим часом у цієї сесії немає збереженого доступу"
+}

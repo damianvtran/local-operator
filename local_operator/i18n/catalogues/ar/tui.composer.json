@@ -1,0 +1,11 @@
+{
+  "tui.composer.placeholder_default": "رسالة إلى Local Operator…",
+  "tui.composer.temporary_placeholder": "رسالة (محادثة مؤقتة — لن يُحتفظ بها)…",
+  "tui.composer.inline_reply.open": "F3 · الردود ({count, number})",
+  "tui.composer.inline_reply.choose": "↑↓ تنقّل · Space تحديد · Tab التالي · Esc رجوع",
+  "tui.composer.inline_reply.edit": "Tab التالي · Esc رجوع",
+  "tui.composer.inline_reply.send": "Enter إرسال · Esc رجوع",
+  "tui.composer.inline_reply.review": "مراجعة الرد",
+  "tui.composer.inline_reply.multi": "تحديد أي عدد",
+  "tui.composer.inline_reply.single": "تحديد خيار واحد"
+}

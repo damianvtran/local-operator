@@ -1,0 +1,13 @@
+{
+  "cli.agents_picture.error.no_agent": "Nenhum agente com o nome ou ID {agent}.",
+  "cli.agents_picture.error.read_file": "Não foi possível ler {path}: {error}",
+  "cli.agents_picture.help.agent": "O nome ou ID do agente",
+  "cli.agents_picture.help.file": "Caminho de uma imagem PNG, JPEG, WebP, GIF ou HEIC",
+  "cli.agents_picture.help.group": "Definir, remover ou mostrar a foto de perfil de um agente",
+  "cli.agents_picture.help.remove": "Remover a foto de um agente",
+  "cli.agents_picture.help.set": "Definir a foto de um agente a partir de um arquivo de imagem",
+  "cli.agents_picture.help.show": "Imprimir os metadados da foto de um agente como JSON",
+  "cli.agents_picture.remove.done": "Foto removida de {agent}.",
+  "cli.agents_picture.remove.none": "{agent} não tem foto para remover.",
+  "cli.agents_picture.set.done": "Foto definida para {agent} ({mime}, {bytes} bytes)."
+}

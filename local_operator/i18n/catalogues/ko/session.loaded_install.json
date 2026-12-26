@@ -1,0 +1,4 @@
+{
+  "session.loaded_install.moving": "이 세션을 Local Operator 현재 버전으로 옮기는 중이에요. 진행 중인 작업은 거기서 이어져요. 방금 명령을 실행했다면 잠시 후 다시 시도하세요.",
+  "session.loaded_install.missing": "이 세션이 실행되던 파일이 삭제됐고, 옮겨 갈 설치된 Local Operator 버전도 찾을 수 없어요. Local Operator 재설치 후 다시 시도하세요."
+}

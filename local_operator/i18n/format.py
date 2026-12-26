@@ -285,8 +285,8 @@ def format_datetime(when: "datetime", locale: str) -> str:
 # Plural categories
 # ---------------------------------------------------------------------------
 #
-# The rule functions below implement CLDR's plural rules for exactly the eight
-# wave locales. They are NOT free-standing: the emitter records a golden sample
+# The rule functions below implement CLDR's plural rules for exactly the
+# supported wave locales. They are NOT free-standing: the emitter records a golden sample
 # per (locale, value) from `Intl.PluralRules` (a dense 0..200 sweep plus
 # magnitude specials and decimals) and
 # `tests/unit/i18n/test_format.py::test_plural_categories_match_every_generated_sample`
@@ -351,6 +351,38 @@ def _plural_hi(value) -> str:
     return "other"
 
 
+def _plural_ar(value) -> str:
+    # CLDR `ar` uses `n` (not `i`) with the `in` relation: `=` ranges list
+    # INTEGERS only, so `3.5` is `other` while `3` and `Decimal('3.0')` are `few`.
+    # Remainder on `n` (not `i`) is load-bearing for that fractional exclusion.
+    n, _, _ = _operands(value)
+    if n == 0:
+        return "zero"
+    if n == 1:
+        return "one"
+    if n == 2:
+        return "two"
+    rem = n % 100
+    if rem == int(rem):
+        if 3 <= int(rem) <= 10:
+            return "few"
+        if 11 <= int(rem) <= 99:
+            return "many"
+    return "other"
+
+
+def _plural_pt(value) -> str:
+    # Node 24 `Intl.PluralRules('pt')` (CLDR `fr pt`): `i = 0..1` selects `one`
+    # for decimals in 0..2 such as 0.5 and 1.5, and `many` fires at integer
+    # multiples of 1,000,000 with v == 0 (`e` never occurs in v1).
+    _, i, v = _operands(value)
+    if i in (0, 1):
+        return "one"
+    if v == 0 and i != 0 and i % 1_000_000 == 0:
+        return "many"
+    return "other"
+
+
 def _plural_one_other(value) -> str:
     """`ur` and any locale whose only distinction is a bare singular."""
     _, i, v = _operands(value)
@@ -358,7 +390,7 @@ def _plural_one_other(value) -> str:
 
 
 def _plural_other_only(value) -> str:
-    """`vi`, `zh-CN` — no plural distinction at all."""
+    """`vi`, `zh-CN`, `ko` — no plural distinction at all."""
     return "other"
 
 
@@ -371,6 +403,13 @@ _PLURAL_RULES = {
     "ur": _plural_one_other,
     "vi": _plural_other_only,
     "zh-CN": _plural_other_only,
+    "ar": _plural_ar,
+    "ko": _plural_other_only,
+    "pt": _plural_pt,
+    # CLDR shares one rule set between `ru` and `uk` (`ru uk` in plurals.xml:
+    # integer-only one/few/many on i % 10 / i % 100, every visible fraction is
+    # `other`); measured identical to Node 24 `Intl.PluralRules('uk')`.
+    "uk": _plural_ru,
 }
 
 

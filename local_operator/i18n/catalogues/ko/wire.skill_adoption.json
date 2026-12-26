@@ -1,0 +1,19 @@
+{
+  "wire.skill_adoption.preview_required": "이 로컬 스킬을 연결하려면 먼저 merge 미리 보기가 필요해요. `lop skills pull` 명령을 같은 스킬 ID, 범위, 옵션으로 실행하되 `--dry-run` 플래그를 추가하세요. 두 diff 비교 결과를 검토한 뒤, 같은 옵션에 `--adopt-receipt <receipt> --yes` 플래그를 붙여 다시 실행해 확정하세요.",
+  "wire.skill_adoption.preview_changed": "이 미리 보기 이후 로컬 스킬, Hub 리비전 또는 링크 정책이 변경됐어요. 새 미리 보기를 만들고 검토한 뒤 적용하세요.",
+  "wire.skill_adoption.needs_choice": "통합본을 안전하게 만들 수 없었어요. 명시적인 선택을 미리 보세요: 로컬 유지 후 연결, 또는 백업과 함께 Hub 버전 사용.",
+  "wire.skill_adoption.preview_title": "연결하기 전에 로컬 및 Hub 지침 검토",
+  "wire.skill_adoption.confirm": "검토한 스킬 채택을 적용할까요? [y/N] ",
+  "wire.skill_adoption.cancelled": "취소했어요. 로컬 스킬은 변경되지 않았어요.",
+  "wire.skill_adoption.dry_run_help": "로컬 스킬을 변경하지 않고 설치 또는 채택을 미리 보기",
+  "wire.skill_adoption.receipt_help": "이전에 검토한 채택 미리 보기 적용",
+  "wire.skill_adoption.strategy_help": "채택 미리 보기에 사용할 방식으로 merge, keep-local, take-hub 중 선택",
+  "wire.skill_adoption.no_llm_help": "merge 모델에 스킬 텍스트를 보내지 않음",
+  "wire.skill_adoption.backup_label": "원본 폴더 스냅샷: {path}(SHA-256 {hash})",
+  "wire.skill_adoption.receipt_label": "채택 미리 보기 확인 기록: {receipt}",
+  "wire.skill_adoption.no_apply": "미리 보기만 했어요. 설치하거나 연결한 것은 없어요.",
+  "wire.skill_adoption.inherited_assets": "로컬 자산은 merge 모델로 전송되지 않고 그대로 보존돼요.",
+  "wire.skill_adoption.yes_help": "검토한 설치 또는 채택 미리 보기 확정",
+  "wire.skill_adoption.alias_occupied": "같은 이름의 로컬 스킬이 이미 있어요. 채택을 위한 merge 작업을 검토하려면 --dry-run 플래그와 함께 Hub 스킬을 pull하거나, 다른 이름을 선택하세요.",
+  "wire.skill_adoption.projection_unsupported": "기존 로컬 스킬의 검토된 채택은 아직 이 플랫폼에서 지원되지 않아요. 로컬 스킬과 링크는 변경되지 않았어요. 채택은 지원되는 플랫폼에서 하세요. 일반 Hub 스킬 설치는 계속 사용할 수 있어요."
+}

@@ -1,0 +1,15 @@
+{
+  "wire.hub_pull.ask.local_edits": "* لديه تعديلاتك الخاصة: يتم الاحتفاظ بها أو دمجها، ولا يتم استبدالها أبدًا.",
+  "wire.hub_pull.ask.more": "{names}، إضافة إلى {count} أخرى",
+  "wire.hub_pull.ask.new": "{count, plural, zero {# عناصر جديدة لإضافتها وإبقائها محدّثة} one {عنصر جديد لإضافته وإبقائه محدّثًا} two {عنصران جديدان لإضافتهما وإبقائهما محدّثين} few {# عناصر جديدة لإضافتها وإبقائها محدّثة} many {# عنصرًا جديدًا لإضافته وإبقائه محدّثًا} other {# عنصر جديد لإضافته وإبقائه محدّثًا}}: {names}",
+  "wire.hub_pull.ask.option.not_now": "ليس الآن",
+  "wire.hub_pull.ask.option.not_now.description": "عدم تغيير أي شيء حاليًا.",
+  "wire.hub_pull.ask.option.update": "تحديث الآن",
+  "wire.hub_pull.ask.option.update.description": "إضافة العناصر الجديدة وتحديث العناصر الموجودة لديك. تُحفظ تعديلاتك الخاصة.",
+  "wire.hub_pull.ask.resubscribe": "{count, plural, zero {# عناصر لإبقائها محدّثة مجددًا} one {عنصر لإبقائه محدّثًا مجددًا} two {عنصران لإبقائهما محدّثين مجددًا} few {# عناصر لإبقائها محدّثة مجددًا} many {# عنصرًا لإبقائه محدّثًا مجددًا} other {# عنصر لإبقائه محدّثًا مجددًا}}: {names}",
+  "wire.hub_pull.ask.title": "تحديث عناصر {org} من مركز مؤسستك؟",
+  "wire.hub_pull.ask.updates": "{count, plural, zero {# تحديثات} one {تحديث} two {تحديثان} few {# تحديثات} many {# تحديثًا} other {# تحديث}}: {names}",
+  "wire.hub_pull.team_subscription.ask.title": "{org}: إضافة الفرق الجديدة تلقائيًا؟",
+  "wire.hub_pull.team_subscription.ask.enable": "تفعيل الاستيراد التلقائي",
+  "wire.hub_pull.team_subscription.ask.enable.description": "إضافة الفرق الجديدة التي تشاركها هذه المؤسسة إلى هذا الجهاز فور توفرها."
+}

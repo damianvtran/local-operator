@@ -1,0 +1,11 @@
+{
+  "tui.composer.placeholder_default": "Local Operator에 메시지 보내기…",
+  "tui.composer.temporary_placeholder": "메시지 보내기(임시 채팅 — 유지 안 됨)…",
+  "tui.composer.inline_reply.open": "F3 · 답장({count, number})",
+  "tui.composer.inline_reply.choose": "↑↓ 이동 · Space 선택 · Tab 다음 · Esc 뒤로",
+  "tui.composer.inline_reply.edit": "Tab 다음 · Esc 뒤로",
+  "tui.composer.inline_reply.send": "Enter 전송 · Esc 뒤로",
+  "tui.composer.inline_reply.review": "답장 검토",
+  "tui.composer.inline_reply.multi": "개수 제한 없이 선택(선택 생략 가능)",
+  "tui.composer.inline_reply.single": "하나 선택"
+}

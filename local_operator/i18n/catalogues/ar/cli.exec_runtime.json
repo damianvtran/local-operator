@@ -1,0 +1,16 @@
+{
+  "cli.exec_runtime.thinking": "· جارٍ التفكير…",
+  "cli.exec_runtime.tool_interrupted": "⊘ تمت مقاطعة {name}",
+  "cli.exec_runtime.tool_failed": "✗ فشل {name}",
+  "cli.exec_runtime.output_check_failed": "! فشل فحص المخرجات ({format}، المحاولة {attempt}/{max_attempts}): {reason}",
+  "cli.exec_runtime.retry": "[dim]إعادة المحاولة {attempt}: {error}[/dim]",
+  "cli.exec_runtime.model_fallback": "[dim]تم التحوّل احتياطيًا إلى {selector}[/dim]",
+  "cli.exec_runtime.model_switched": "[dim]تم التبديل إلى {selector}[/dim]",
+  "cli.exec_runtime.model_returned": "[dim]عودة إلى {selector}[/dim]",
+  "cli.exec_runtime.compacting": "[dim]جارٍ ضغط السياق…[/dim]",
+  "cli.exec_runtime.error": "خطأ: {sentence}",
+  "cli.exec_runtime.aborted": "[red]تم الإحباط[/red]",
+  "cli.exec_runtime.temporary_agent_shell_refused": "المحادثة المؤقتة يبدؤها المستخدم بنفسه؛ ولا يمكن بدؤها من أمر shell ينفّذه وكيل",
+  "cli.exec_runtime.temporary_conflicts_resume": "--temporary يبدأ محادثة جديدة، لذا لا يمكن دمجه مع --resume",
+  "cli.exec_runtime.temporary_conflicts_workstream": "لا يمكن دمج --temporary مع --workstream، لأن مسار العمل يُحتفظ به"
+}

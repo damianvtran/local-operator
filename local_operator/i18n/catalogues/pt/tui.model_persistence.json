@@ -1,0 +1,6 @@
+{
+  "tui.model_persistence.persist": "/model default salva isto para novas sessões",
+  "tui.model_persistence.settings": "/settings também edita o padrão de inicialização",
+  "tui.model_persistence.saved": "mude para o padrão de inicialização com /model saved",
+  "tui.model_persistence.with_model": "modelo: {label} — {routes}"
+}

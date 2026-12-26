@@ -1,0 +1,4 @@
+{
+  "cli.login_status_help.login_status": "저장된 공급자 자격 증명과 상태 나열",
+  "cli.login_status_help.status_alias": "login-status의 별칭: 저장된 공급자 자격 증명 나열"
+}

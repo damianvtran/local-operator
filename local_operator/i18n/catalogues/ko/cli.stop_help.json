@@ -1,0 +1,11 @@
+{
+  "cli.stop_help.stop": "실행 중인 lop 세션을 중지해요(먼저 정상 종료, 이후 시그널)",
+  "cli.stop_help.target": "대화 이름 / 세션 ID / pid / cwd 일부(대소문자 무시)",
+  "cli.stop_help.pid": "정확한 pid 값으로 대상 지정",
+  "cli.stop_help.session": "정확한 세션 ID 값으로 대상 지정",
+  "cli.stop_help.all": "이 기기의 모든 세션을 중지해요(TTY에서는 확인을 물어요, 건너뛰려면 --yes)",
+  "cli.stop_help.yes": "--all 확인을 건너뛰어요(stdin 입력이 TTY 터미널이 아니면 필수)",
+  "cli.stop_help.json": "대상별 기계 판독 가능 결과",
+  "cli.stop_help.timeout": "세션별 정상 종료 대기 시간, 이후 강제 단계로 넘어가요(기본값 10)",
+  "cli.stop_help.force": "거부나 건너뜀을 넘어 강제로 진행해요: 소켓이 신원을 확인하지 못하는 대상, 진행 중인 턴이 있다고 보고하는 대상, 시그널 후 이미 종료 중인 대상에 시그널을 보내요. 모두 진행 중인 턴을 끊을 수 있어요. 협조하는 턴 진행 중 런타임에는 필요 없어요. 일반 중지가 소켓을 통해 바로 종료해요"
+}

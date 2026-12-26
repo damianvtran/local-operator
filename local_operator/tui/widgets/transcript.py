@@ -4621,6 +4621,7 @@ class TransferNoticeBlock(PeerMessageBlock):
         the handle after projection, inside its island, as in :meth:`_summary`,
         and one cell is held back for it so the row never overflows.
         """
+        from local_operator.i18n.resolve import RTL_LOCALES
         from local_operator.team_bridge import transfer_notice
         from local_operator.tui.i18n_status import (
             technical_parameter_spans,
@@ -4634,7 +4635,7 @@ class TransferNoticeBlock(PeerMessageBlock):
 
         def rows_of(message: Any, cells: int, technical: tuple[str, ...]) -> list[str]:
             record = _bt_record(message)
-            if record.source_locale != "ur":
+            if record.source_locale not in RTL_LOCALES:
                 return wrap_cells(record.text, cells)
             spans = technical_parameter_spans(record, message.params, technical)
             return wrapped_display_rows(record, cells, spans)

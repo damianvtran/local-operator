@@ -1,0 +1,19 @@
+{
+  "wire.memory.title": "메모리",
+  "wire.memory.command": "범위별 메모리 확인, 검색, 수정, 잊기",
+  "wire.memory.description": "로컬 메모리 검색에는 한도가 있고 컨텍스트 압축 시 정보 수집은 보장되지 않아요. 가져온 사실은 신뢰할 수 없는 정보예요.",
+  "wire.memory.enabled.label": "범위별 메모리",
+  "wire.memory.enabled.help": "제한된 SQLite 메모리 뱅크를 켜요. 끄더라도 보관된 사실은 지워지지 않아요.",
+  "wire.memory.capture.label": "컨텍스트 압축 캡처",
+  "wire.memory.capture.help": "확정된 컨텍스트 압축 이후 결정, 목표, 진행 상황을 캡처해요. context-full 방식은 기존 요약도 재사용해요. 목표와 결정은 명시적 저장이 확실한 방법이에요.",
+  "wire.memory.capture.locators.label": "로케이터 컨텍스트 캡처",
+  "wire.memory.capture.locators.help": "경로, URL, ID도 함께 보관하지만, 같은 섹션에서 캡처한 결정, 목표 또는 진행 메모에 붙는 컨텍스트로만 보관하고 독립된 사실로는 보관하지 않아요. 기본값은 꺼짐이에요. 끄더라도 기존 사실은 그대로 유지돼요.",
+  "wire.memory.suggest.label": "회상 제안",
+  "wire.memory.suggest.help": "현재 사용자 메시지를 바탕으로 신뢰할 수 없는 제목을 최대 세 개 제안해요. 별도의 180토큰 한도 안에서 동작하며 네트워크나 임베딩 요청은 없어요.",
+  "wire.memory.sync.label": "신뢰하는 피어 메모리 동기화",
+  "wire.memory.sync.help": "memory-sync-v1 프로토콜을 지원하고 이미 페어링된 수신자 관리자 피어와 선택한 범위를 점진적으로 공유해요. 세션 메모리도 포함하지만 대화 기록은 복사하지 않아요.",
+  "wire.memory.scopes.label": "동기화할 메모리 범위",
+  "wire.memory.scopes.help": "이 네임스페이스만 공유돼요. 세션, 팀, 에이전트 소유자는 정확한 레지스트리/세션 ID를 그대로 사용하며, 네 가지 범위를 모두 지원해요.",
+  "wire.memory.exclude.label": "제외할 메모리 피어",
+  "wire.memory.exclude.help": "메모리 복제에서 제외할 기기 ID예요. 페어링, 신뢰, 등록 권한은 바뀌지 않아요."
+}

@@ -1,0 +1,6 @@
+{
+  "network.skill_transfer.receipt.local_routing": "스킬 스냅샷이 고정되지 않았어요. 대상 기기가 스킬을 로컬에서 선택해요.",
+  "network.skill_transfer.receipt.pinned": "대상 기기가 원본의 스킬 선택을 고정했어요. 일치하는 로컬 스킬만 로드돼요.",
+  "network.skill_transfer.receipt.unconfirmed": "대상 기기가 스킬 스냅샷을 확인하지 않았어요. 원본의 선택을 사용 중이라고 가정하지 마세요.",
+  "network.skill_transfer.receipt.write_failed": "대상 기기가 스킬 스냅샷을 저장하지 못했어요. 준비된 사본은 유지됐고 게시되지 않았어요."
+}

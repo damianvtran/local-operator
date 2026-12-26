@@ -1,0 +1,18 @@
+{
+  "tui.chrome.remote_park.approval_title": "Aguardando aprovação em {device}",
+  "tui.chrome.remote_park.ask_title": "Aguardando sua resposta em {device}",
+  "tui.chrome.remote_park.approval_lead": "Abra a sessão aqui para negar.",
+  "tui.chrome.remote_park.approval_attached_lead": "O cartão de aprovação ainda não chegou a esta visualização — negue aqui assim que chegar.",
+  "tui.chrome.remote_park.approval_remainder": "A permissão é dada em {device} (Touch ID) ou em um celular pareado com ele. Se nada lá puder verificar uma assinatura: peça ao Local Operator para configurar a autoridade de operador lá (uma aprovação e um pedido de senha de administrador) — se esse dispositivo estiver com uma build mais antiga, atualizá-lo é o que resolve isso.",
+  "tui.chrome.remote_park.approval_remedy": "A permissão é dada em {device} (Touch ID) ou em um celular pareado com ele. Se {device} ainda não consegue verificar uma assinatura, a âncora de operador desta máquina não está instalada lá: execute `lop operator anchor export --file anchor.json` nesta máquina, copie esse arquivo para {device} e execute `lop operator install --from anchor.json` em {device} uma vez (um pedido de senha de administrador). Isso permite que {device} verifique uma assinatura feita nesta máquina; não concede nada além disso.",
+  "tui.chrome.remote_park.ask_body": "Abra a sessão aqui para responder.",
+  "tui.chrome.remote_park.approval_banner": "Aguardando aprovação em {device} — permita lá ou no celular pareado; negue depois de abrir.",
+  "tui.chrome.remote_park.ask_banner": "Aguardando sua resposta em {device} — abra para responder.",
+  "tui.chrome.remote_park.approval_hint_phone": "roda em {device} — permita lá (Touch ID) ou no celular pareado; negar funciona aqui",
+  "tui.chrome.remote_park.approval_hint_touch_id": "roda em {device} — permita lá (Touch ID); negar funciona aqui",
+  "tui.chrome.remote_park.approval_hint_there": "roda em {device} — permita lá; negar funciona aqui",
+  "tui.chrome.remote_park.approval_hint_floor": "roda em {device}",
+  "tui.chrome.remote_park.ask_hint_answer": "roda em {device} — responda daqui",
+  "tui.chrome.remote_park.ask_hint_floor": "roda em {device}",
+  "tui.chrome.remote_park.ask_agent_started": "roda em {device} · iniciada por um agente em {agent_device}"
+}

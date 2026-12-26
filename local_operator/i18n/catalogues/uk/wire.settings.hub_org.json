@@ -1,0 +1,8 @@
+{
+  "wire.settings.hub_org.auto_enrol.help": "Отримувати нових агентів, команди й навички організації з підпискою.",
+  "wire.settings.hub_org.auto_enrol.label": "Додавати нові елементи організації",
+  "wire.settings.hub_org.auto_enrol.off.description": "лише коли я виконую lop hub org pull",
+  "wire.settings.hub_org.auto_enrol.on.description": "додавати нові елементи автоматично",
+  "wire.settings.hub_org.description": "Ваша організація ділиться агентами, командами й навичками через свій приватний Agent Hub. Виберіть, чи додавати нові на цю машину автоматично.",
+  "wire.settings.hub_org.title": "Agent Hub організації"
+}

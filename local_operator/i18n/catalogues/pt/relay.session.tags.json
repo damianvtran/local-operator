@@ -1,0 +1,21 @@
+{
+  "relay.session.tags.action": "Tags…",
+  "relay.session.tags.sheet_title": "tags",
+  "relay.session.tags.loading": "carregando…",
+  "relay.session.tags.empty": "ainda não há categorias de tags",
+  "relay.session.tags.empty_hint": "crie uma no app para desktop ou no terminal",
+  "relay.session.tags.load_error": "Não foi possível carregar o catálogo de tags.",
+  "relay.session.tags.retry": "tentar novamente",
+  "relay.session.tags.limit_hint": "O máximo é de {count} tags por conversa — remova uma para adicionar outra.",
+  "relay.session.tags.primary": "principal",
+  "relay.session.tags.make_primary": "tornar {name} a tag principal",
+  "relay.session.tags.more": "{count, plural, one {mais # tag} other {mais # tags}}",
+  "relay.session.tags.missing": "fora do catálogo",
+  "relay.session.tags.saving": "salvando…",
+  "relay.session.tags.save_error": "Não foi possível salvar as tags",
+  "relay.session.tags.remove_all": "remover todas as tags",
+  "relay.session.tags.remove_all_confirm": "remover todas as tags?",
+  "relay.session.tags.cancel": "cancelar",
+  "relay.session.tags.done": "concluir",
+  "relay.session.tags.pin_and_tags_hint": "toque e segure uma linha para fixá-la ou adicionar tags"
+}

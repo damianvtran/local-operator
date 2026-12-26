@@ -1,0 +1,7 @@
+{
+  "relay.highlights.withheld.line": "{count, plural, zero {# ملفات غير معروضة} one {ملف غير معروض} two {ملفان غير معروضين} few {# ملفات غير معروضة} many {# ملفًا غير معروض} other {# ملف غير معروض}}: {reasons}",
+  "relay.highlights.withheld.reason.outside": "خارج المواقع المسموح بها",
+  "relay.highlights.withheld.reason.sensitive": "ملف حساس",
+  "relay.highlights.withheld.reason.missing": "الملف لم يعد موجودًا",
+  "relay.highlights.withheld.reason.too_large": "كبير جدًا للمعاينة"
+}

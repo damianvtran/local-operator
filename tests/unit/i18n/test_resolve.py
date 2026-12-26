@@ -33,7 +33,16 @@ from local_operator.i18n import resolve
         ("zh-Hant", None),
         ("zh-Hant-TW", None),
         ("de", None),
-        ("pt-BR", None),
+        ("ar_SA.UTF-8", "ar"),
+        ("ar-EG", "ar"),
+        ("ko_KR.UTF-8", "ko"),
+        ("ko-KR", "ko"),
+        ("pt-BR", "pt"),
+        ("pt_BR.UTF-8", "pt"),
+        ("pt-PT", "pt"),
+        ("uk", "uk"),
+        ("uk_UA.UTF-8", "uk"),
+        ("uk-UA", "uk"),
         ("C", None),
         ("POSIX", None),
         ("", None),
@@ -248,10 +257,105 @@ def test_kill_switch_forces_en_over_config_and_env() -> None:
 
 
 def test_shipped_locales_reads_generated_set() -> None:
-    # Eight waves: en is always shipped, and Chinese joins after its explicit
-    # security disposition. Historical exec ledger-only records still do not
-    # unship earlier waves, which no longer carry exec files.
-    assert resolve.shipped_locales() == ("en", "fr", "es", "zh-CN", "ru", "vi", "ur", "hi")
+    # Shipped membership comes from the audit ledger, NOT SUPPORTED_LOCALES:
+    # ar/ko/pt/uk have now passed audit and joined shipped.json, so all 12
+    # supported locales are shipped (kept in ledger order here).
+    assert resolve.shipped_locales() == (
+        "en",
+        "fr",
+        "es",
+        "zh-CN",
+        "ru",
+        "vi",
+        "ur",
+        "hi",
+        "ar",
+        "ko",
+        "pt",
+        "uk",
+    )
+    assert resolve.SUPPORTED_LOCALES == (
+        "en",
+        "fr",
+        "es",
+        "zh-CN",
+        "ru",
+        "vi",
+        "ur",
+        "hi",
+        "ar",
+        "ko",
+        "pt",
+        "uk",
+    )
+
+
+@pytest.mark.parametrize(
+    ("tag", "direction"),
+    [
+        ("ur", "rtl"),
+        ("ur_PK.UTF-8", "rtl"),
+        ("ar", "rtl"),
+        ("ar_SA.UTF-8", "rtl"),
+        ("ar-EG", "rtl"),
+        ("ar_EG.UTF-8", "rtl"),
+        ("ko_KR.UTF-8", "ltr"),
+        ("ko-KR", "ltr"),
+        ("pt_BR.UTF-8", "ltr"),
+        ("pt-PT", "ltr"),
+        ("uk_UA.UTF-8", "ltr"),
+        ("uk-UA", "ltr"),
+        ("zh-CN", "ltr"),
+        ("unknown", "ltr"),
+        (None, "ltr"),
+    ],
+)
+def test_rtl_locales_direction_and_membership(tag: str | None, direction: str) -> None:
+    assert resolve.RTL_LOCALES == frozenset({"ur", "ar"})
+    assert resolve.locale_direction(tag) == direction
+
+
+def test_new_wave_locales_gate_live_selection_until_shipped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Supported tags normalise and carry direction/name metadata immediately;
+    # the ar/ko/pt/uk wave has passed audit and is shipped, so live surfaces
+    # resolve and offer them. (Name kept so recorded test IDs stay resolvable.)
+    assert resolve.RTL_LOCALES <= frozenset(resolve.SUPPORTED_LOCALES)
+    for tag, canonical, english, native in (
+        ("ar_SA.UTF-8", "ar", "Arabic", "العربية"),
+        ("ko_KR.UTF-8", "ko", "Korean", "한국어"),
+        ("pt_BR.UTF-8", "pt", "Portuguese", "Português"),
+        ("uk_UA.UTF-8", "uk", "Ukrainian", "Українська"),
+    ):
+        assert resolve.normalise_locale(tag) == canonical
+        assert resolve.language_name(canonical) == english
+        assert resolve.language_native_name(canonical) == native
+        assert f"{english} ({canonical})" in resolve.preferred_language_line(
+            canonical, environ={}, system="Linux"
+        )
+        assert canonical in resolve.shipped_locales()
+        assert canonical in {value for value, _ in resolve.language_options()}
+        assert resolve.resolve_language(canonical, environ={}, system="Linux") == canonical
+        assert resolve.resolve_language("auto", environ={"LANG": tag}, system="Linux") == canonical
+        assert (
+            resolve.resolve_language("auto", environ={"LOP_LANG": tag}, system="Linux") == canonical
+        )
+
+    assert resolve.resolve_language("ar", environ={}) == "ar"
+    assert resolve.resolve_language("auto", environ={"LANG": "ar_EG.UTF-8"}, system="Linux") == "ar"
+    assert resolve.resolve_language("auto", environ={"LOP_LANG": "ko_KR.UTF-8"}) == "ko"
+    assert resolve.resolve_language("pt_BR.UTF-8", environ={}) == "pt"
+    assert resolve.resolve_language("uk-UA", environ={}) == "uk"
+    assert resolve.locale_direction(resolve.resolve_language("uk", environ={})) == "ltr"
+    assert resolve.locale_direction(resolve.resolve_language("ar", environ={})) == "rtl"
+
+    # Negative ship gate: without a ledger pass these tags stay on English in
+    # live resolution and drop out of picker options despite normalising.
+    monkeypatch.setattr(resolve, "shipped_locales", lambda: ("en",))
+    assert resolve.resolve_language("ar", environ={}, system="Linux") == "en"
+    assert resolve.resolve_language("auto", environ={"LOP_LANG": "ko_KR.UTF-8"}) == "en"
+    assert "ar" not in {value for value, _ in resolve.language_options()}
 
 
 def test_chinese_config_and_env_resolve_to_chinese() -> None:

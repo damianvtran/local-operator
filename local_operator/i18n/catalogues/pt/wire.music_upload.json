@@ -1,0 +1,4 @@
+{
+  "wire.music_upload.consent": "Enviar “{source}” ({duration} segundos) por meio da Radient para o ElevenLabs? O ElevenLabs armazena o áudio e o verifica quanto a direitos autorais. O envio custa {amount}. Se o ElevenLabs o rejeitar por direitos autorais, você ainda paga metade ({half}). Gerar música tem custo adicional.\n\nAo aprovar, você confirma que tem os direitos para enviar esta gravação.\nSHA-256: {digest}\nVersão de preço: {version}",
+  "wire.music_upload.not_sent": "Este envio precisa da sua aprovação. Nenhum áudio foi enviado nem cobrado."
+}

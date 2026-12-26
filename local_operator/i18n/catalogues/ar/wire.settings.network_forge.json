@@ -1,0 +1,6 @@
+{
+  "wire.settings.network_forge.github_enabled.help": "السماح لحسابات بوت GitHub في هذا الجهاز بالعمل لصالح أجهزة أخرى. عدّله في config.yml الخاص بهذا الجهاز.",
+  "wire.settings.network_forge.github_enabled.label": "حسابات بوت GitHub",
+  "wire.settings.network_forge.workers.help": "حسابات البوت التي يستطيع هذا الجهاز استخدامها لعمليات git وطلبات merge نيابةً عن أجهزة أخرى. عدّلها في config.yml الخاص بهذا الجهاز.",
+  "wire.settings.network_forge.workers.label": "حسابات بوت Git"
+}

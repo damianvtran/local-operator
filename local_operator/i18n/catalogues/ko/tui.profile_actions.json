@@ -1,0 +1,13 @@
+{
+  "tui.profile_actions.available": "[ 되돌리기({shortcut}) ]",
+  "tui.profile_actions.check_status": "[ 상태 확인({shortcut}) ]",
+  "tui.profile_actions.checking": "[ 되돌리기 확인 중... ]",
+  "tui.profile_actions.failed": "[ 되돌리기 · 완료되지 않음 ]",
+  "tui.profile_actions.failed_reason": "되돌리기를 완료하지 못했어요. 다른 변경을 요청하기 전에 현재 프로필을 확인하세요.",
+  "tui.profile_actions.reverted": "[ 되돌림 ]",
+  "tui.profile_actions.reverting": "[ 되돌리는 중... ]",
+  "tui.profile_actions.stale": "[ 되돌리기 · 프로필 변경됨 ]",
+  "tui.profile_actions.stale_reason": "이 저장 이후 프로필이 변경됐어요. 현재 버전을 확인하세요. 이 작업은 이후 수정 내용을 되돌리지 않아요.",
+  "tui.profile_actions.unavailable": "[ 되돌리기 사용 불가 ]",
+  "tui.profile_actions.unavailable_reason": "이 세션에서는 이 작업을 확인할 수 없어요. 다른 변경을 요청하기 전에 현재 프로필을 확인하세요."
+}

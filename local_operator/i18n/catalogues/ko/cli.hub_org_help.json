@@ -1,0 +1,14 @@
+{
+  "cli.hub_org_help.org": "조직의 공유 에이전트, 팀, 스킬(Radient Team)",
+  "cli.hub_org_help.list": "조직 카탈로그와 각 항목의 로컬 상태 표시",
+  "cli.hub_org_help.pull": "조직 카탈로그를 pull하고 업데이트를 계속 구독",
+  "cli.hub_org_help.org_flag": "조직 이름, 고유한 이름 접두사 또는 테넌트 ID(기본값: 사용 가능한 유일한 조직)",
+  "cli.hub_org_help.kind": "이 종류만(여러 번 지정 가능)",
+  "cli.hub_org_help.name": "이 항목만: 허브 ID, 이름 또는 고유한 이름 접두사(여러 번 지정 가능)",
+  "cli.hub_org_help.json": "기계가 읽을 수 있는 JSON 출력",
+  "cli.hub_org_help.on_conflict": "같은 이름의 연결되지 않은 로컬 사본이 있을 때 — adopt-link: 내 내용을 유지하고 연결, adopt: 허브 사본 사용, reconcile: 합치기, skip: 그대로 둠",
+  "cli.hub_org_help.no_subscribe": "업데이트를 구독하지 않고 pull",
+  "cli.hub_org_help.auto_push": "로컬 수정 사항도 자동으로 게시(조직 소유자와 관리자만 가능)",
+  "cli.hub_org_help.no_llm": "서로 다른 사본을 합치기 위해 모델을 호출하지 않음",
+  "cli.hub_org_help.yes": "계획을 출력만 하지 않고 적용"
+}

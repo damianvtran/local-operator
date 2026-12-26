@@ -1,0 +1,18 @@
+{
+  "providers.meta_model_api.login.description": "الصق مفتاح Meta Model API بنظام الدفع حسب الاستخدام",
+  "providers.meta_model_api.login.picker_description": "الصق مفتاح Meta Model API",
+  "providers.meta_model_api.key.subscription_key": "هذا مفتاح اشتراك Muse Code. يحتاج Meta Model API إلى مفتاح بنظام الدفع حسب الاستخدام من لوحة Meta Model API؛ استخدم /login meta-muse لاشتراك Muse Code.",
+  "providers.meta_model_api.key.missing": "لم يتم تعيين مفتاح Meta Model API. شغّل /login meta أو عيّن META_API_KEY.",
+  "providers.meta_model_api.inference.auth_failed": "لم يقبل Meta Model API مفتاح API هذا (HTTP {status}). تحقق من المفتاح، أو شغّل /login meta مجددًا.",
+  "providers.meta_model_api.inference.rate_limited": "تم بلوغ حد معدّل الطلبات في Meta Model API لهذا الفريق (HTTP 429). انتظر ثم أعد المحاولة، أو بدّل إلى نموذج احتياطي مهيّأ.",
+  "providers.meta_model_api.inference.request_rejected": "رفض Meta Model API هذا الطلب. لا تعِد المحاولة بالطلب نفسه: غيّر الطلب، أو اختر نموذجًا آخر باستخدام /model.",
+  "providers.meta_model_api.inference.request_rejected_details": "رفض Meta Model API هذا الطلب. لا تعِد المحاولة بالطلب نفسه: غيّر الطلب، أو اختر نموذجًا آخر باستخدام /model. التفاصيل: {details}.",
+  "providers.meta_model_api.inference.context_too_long": "هذه المحادثة أطول من نافذة سياق النموذج. اختصر سياق المحادثة أو ابدأ محادثة جديدة.",
+  "providers.meta_model_api.inference.request_failed": "تعذّر على Meta Model API إكمال الطلب (HTTP {status}).",
+  "providers.meta_model_api.inference.request_failed_unknown": "تعذّر على Meta Model API إكمال الطلب.",
+  "providers.meta_model_api.inference.connection_failed": "تعذّر الاتصال بخدمة Meta Model API.",
+  "providers.meta_model_api.inference.stream_failed": "أنهى Meta Model API الرد قبل اكتماله.",
+  "providers.meta_model_api.inference.tool_choice_required": "يدعم Meta Model API الاختيار التلقائي للأدوات فقط.",
+  "providers.meta_model_api.inference.custom_tools": "لا يدعم Meta Model API الأدوات المخصصة.",
+  "providers.meta_model_api.inference.contributor_refused": "نماذج وضع المساهم غير متاحة على Meta Model API في lop: فهي تتيح لشركة Meta استخدام موجّهاتك وردودك لتدريب نماذجها. اختر نموذجًا بالوضع القياسي باستخدام /model."
+}

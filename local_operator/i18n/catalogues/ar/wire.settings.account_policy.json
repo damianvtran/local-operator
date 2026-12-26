@@ -1,0 +1,16 @@
+{
+  "wire.settings.account_policy.label": "سياسة اختيار الحساب",
+  "wire.settings.account_policy.help": "يختار الحسابات الشقيقة المؤهلة ضمن المزوّد ومستوى بيانات الاعتماد نفسيهما. تكون الأولوية لأي حجز متوافق لم تنتهِ صلاحيته وناتج عن طلب ناجح، أيًا كانت السياسة؛ ولا يضمن ذلك الاستفادة من ذاكرة التخزين المؤقت. تفضّل سياسة «أقرب إعادة ضبط» أقرب تجديد أسبوعي، ثم تجديد حصة الساعات الخمس عند تقارب المواعيد بفارق لا يتجاوز دقيقة واحدة. وتتجاوز السياسة الصريحة إعداد اختيار الحساب القديم المراعي للاستخدام.",
+  "wire.settings.account_policy.reset_soonest.label": "أقرب إعادة ضبط",
+  "wire.settings.account_policy.reset_soonest.description": "تفضيل أقرب إعادة ضبط ضمن الخطة المضمَّنة؛ وتوزيع الحالات المتساوية والتقارير المجهولة توزيعًا حتميًا. الافتراضي للإعدادات الجديدة.",
+  "wire.settings.account_policy.headroom.label": "أكبر هامش متاح",
+  "wire.settings.account_policy.headroom.description": "تفضيل الحصة المتبقية المخزّنة مؤقتًا، مع توزيع الحسابات ضمن عشر نقاط مئوية من الأفضل.",
+  "wire.settings.account_policy.fair.label": "توزيع عادل",
+  "wire.settings.account_policy.fair.description": "استخدام توزيع ثابت قائم على الجلسة بدلًا من ترتيب إعادات الضبط المخزّنة أو الحصة المتبقية.",
+  "wire.settings.account_policy.legacy.label": "اختيار قديم يراعي الاستخدام",
+  "wire.settings.account_policy.legacy.help": "إعداد توافق، يُستخدم فقط عند غياب سياسة اختيار الحساب: القيمة true تختار «أكبر هامش متاح»؛ أما القيمة false فتختار «توزيع عادل». تتقدم سياسة اختيار الحساب الصريحة. أعد ضبط صف سياسة اختيار الحساب لاستعادة «أقرب إعادة ضبط» ومسح التجاوزات القديمة.",
+  "wire.settings.account_policy.error.unavailable": "توجيه الحساب غير متاح.",
+  "wire.settings.account_policy.error.invalid_shape": "المتوقع حقل value فقط.",
+  "wire.settings.account_policy.error.invalid_json": "المتوقع كائن JSON.",
+  "wire.settings.account_policy.error.write_failed": "تعذّر حفظ الإعداد. تحقق من أذونات الإعدادات على هذا الكمبيوتر ثم حاول مرة أخرى."
+}

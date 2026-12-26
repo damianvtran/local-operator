@@ -1,0 +1,18 @@
+{
+  "tui.chrome.remote_park.approval_title": "Очікує схвалення на {device}",
+  "tui.chrome.remote_park.ask_title": "Очікує вашої відповіді на {device}",
+  "tui.chrome.remote_park.approval_lead": "Відкрийте сесію тут, щоб відхилити.",
+  "tui.chrome.remote_park.approval_attached_lead": "Її картка схвалення ще не дійшла сюди — відхиліть тут, щойно вона з’явиться.",
+  "tui.chrome.remote_park.approval_remainder": "Дозвіл надається на {device} (Touch ID) або на телефоні, спареному з ним. Якщо там нічим перевірити підпис: попросіть Local Operator налаштувати там повноваження оператора (одне схвалення й один запит пароля адміністратора) — якщо на тому пристрої працює старіша збірка, це виправить її оновлення.",
+  "tui.chrome.remote_park.approval_remedy": "Дозвіл надається на {device} (Touch ID) або на телефоні, спареному з ним. Якщо {device} ще не може перевірити підпис, якір оператора цього комп’ютера там не встановлено: виконайте `lop operator anchor export --file anchor.json` на цьому комп’ютері, скопіюйте цей файл на {device}, а потім один раз виконайте `lop operator install --from anchor.json` на {device} (один запит пароля адміністратора). Це дозволить {device} перевіряти підпис, зроблений на цьому комп’ютері; більше нічого це не надає.",
+  "tui.chrome.remote_park.ask_body": "Відкрийте сесію тут, щоб відповісти.",
+  "tui.chrome.remote_park.approval_banner": "Очікує схвалення на {device} — дозвольте там або на спареному телефоні; відхиліть після відкриття.",
+  "tui.chrome.remote_park.ask_banner": "Очікує вашої відповіді на {device} — відкрийте, щоб відповісти.",
+  "tui.chrome.remote_park.approval_hint_phone": "працює на {device} — дозвольте там (Touch ID) або на спареному телефоні; відхилити можна тут",
+  "tui.chrome.remote_park.approval_hint_touch_id": "працює на {device} — дозвольте там (Touch ID); відхилити можна тут",
+  "tui.chrome.remote_park.approval_hint_there": "працює на {device} — дозвольте там; відхилити можна тут",
+  "tui.chrome.remote_park.approval_hint_floor": "працює на {device}",
+  "tui.chrome.remote_park.ask_hint_answer": "працює на {device} — відповісти можна тут",
+  "tui.chrome.remote_park.ask_hint_floor": "працює на {device}",
+  "tui.chrome.remote_park.ask_agent_started": "працює на {device} · запущено агентом на {agent_device}"
+}

@@ -1,0 +1,21 @@
+{
+  "tui.viewer.title": "visualizador de arquivos",
+  "tui.viewer.description": "Ver um arquivo de texto local",
+  "tui.viewer.usage": "Uso: /view <path>",
+  "tui.viewer.loading": "lendo…",
+  "tui.viewer.legend": "↑↓←→ · PgUp/PgDn · Home/End\nw quebra de linha · r recarregar · y copiar caminho · o abrir fora · esc fechar",
+  "tui.viewer.truncated": "Prévia truncada — limite: 1 MiB / 20.000 linhas",
+  "tui.viewer.unreadable": "Não é possível ler este arquivo — ausente, ilegível ou fora das raízes permitidas",
+  "tui.viewer.unsupported": "Este tipo de arquivo não tem prévia embutida — abra-o externamente",
+  "tui.viewer.binary": "Não é possível visualizar um arquivo binário",
+  "tui.viewer.changed": "Este arquivo mudou desde que foi listado — liste-o de novo antes de abrir",
+  "tui.viewer.copied": "Caminho copiado",
+  "tui.viewer.copy_failed": "Área de transferência indisponível — caminho: {path}",
+  "tui.viewer.open_failed": "Não foi possível abrir este arquivo externamente",
+  "tui.viewer.kind_code": "código",
+  "tui.viewer.kind_markdown": "markdown",
+  "tui.viewer.kind_text": "texto",
+  "tui.viewer.header": "{path} · {kind} · {size} B",
+  "tui.viewer.wrap_on": "Quebra de linha ativada",
+  "tui.viewer.wrap_off": "Quebra de linha desativada"
+}

@@ -1,0 +1,8 @@
+{
+  "relay.session_mentions.copy_id_label": "세션 ID {id} 복사",
+  "relay.session_mentions.open_hint": "선택해 세션 열기",
+  "relay.session_mentions.pill_label": "세션 {name} 열기({status})",
+  "relay.session_mentions.pill_label_current": "{name}(현재 세션)",
+  "relay.session_mentions.pill_label_unknown": "세션 {name} 열기",
+  "relay.session_mentions.remote_device": "{device}에서 실행 중"
+}

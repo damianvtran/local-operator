@@ -1,0 +1,20 @@
+{
+  "tui.tool_card.status.cut_off": "중간에 끊김",
+  "tui.tool_card.status.error": "오류",
+  "tui.tool_card.status.interrupted": "중단됨",
+  "tui.tool_card.status.not_run": "실행 안 됨",
+  "tui.tool_card.status.partial": "부분 결과",
+  "tui.tool_card.status.queued": "대기열",
+  "tui.tool_card.status.running": "실행 중",
+  "tui.tool_card.status.send.delivery_unconfirmed": "전달 미확인",
+  "tui.tool_card.status.send.no_new_wake": "새 깨우기 없음",
+  "tui.tool_card.status.send.not_delivered": "전달 안 됨",
+  "tui.tool_card.status.send.receipt_reused": "이전 확인 재사용",
+  "tui.tool_card.status.send.wake_unconfirmed": "깨우기 미확인",
+  "tui.tool_card.status.session_reset": "세션 초기화됨",
+  "tui.tool_card.status.switch.partial": "전환됨(오류)",
+  "tui.tool_card.status.switch.pending": "대기 중",
+  "tui.tool_card.status.switch.switched": "전환됨",
+  "tui.tool_card.status.switch.unchanged": "변경 없음",
+  "tui.tool_card.status.waiting": "대기 중"
+}

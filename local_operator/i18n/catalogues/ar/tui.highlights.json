@@ -1,0 +1,7 @@
+{
+  "tui.highlights.withheld.line": "{count, plural, zero {# ملفات غير معروضة} one {ملف غير معروض} two {ملفان غير معروضين} few {# ملفات غير معروضة} many {# ملفًا غير معروض} other {# ملف غير معروض}}: {reasons}",
+  "tui.highlights.withheld.reason.outside": "خارج المواقع المسموح بها",
+  "tui.highlights.withheld.reason.sensitive": "ملف حساس",
+  "tui.highlights.withheld.reason.missing": "الملف لم يعد موجودًا",
+  "tui.highlights.withheld.reason.too_large": "كبير جدًا للمعاينة"
+}

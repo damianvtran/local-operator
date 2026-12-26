@@ -8,6 +8,7 @@ from local_operator.guard.optional_consent import AI, Choice, display_name
 from local_operator.i18n.display import TechnicalSpan, isolated_status_text
 from local_operator.i18n.keys import tui_guard as k
 from local_operator.i18n.messages import Msg
+from local_operator.i18n.resolve import RTL_LOCALES
 from local_operator.i18n.text import active_locale, tr_record
 
 _resolve = tr_record("tui.guard")
@@ -18,7 +19,7 @@ def _paint(msg: Msg) -> str:
     if rendered.source_locale != active_locale() or not rendered.text.strip():
         raise ValueError("unavailable Guard disclosure")
     spans = []
-    if rendered.source_locale == "ur":
+    if rendered.source_locale in RTL_LOCALES:
         for token in (
             "DeepSeek V4.1 Flash 1214 (FP8)",
             "OpenRouter",
@@ -35,7 +36,7 @@ def _paint(msg: Msg) -> str:
 def names(org: str, device: str) -> dict[str, str]:
     def label(value: str) -> str:
         clean = display_name(value)
-        return f"\u2068{clean}\u2069" if active_locale() == "ur" else clean
+        return f"\u2068{clean}\u2069" if active_locale() in RTL_LOCALES else clean
 
     return {"org": label(org), "device": label(device)}
 

@@ -14,6 +14,7 @@ from rich.text import Text
 
 from local_operator.i18n.display import TechnicalSpan, isolated_status_text
 from local_operator.i18n.messages import Msg, RenderedMessage, render_record
+from local_operator.i18n.resolve import RTL_LOCALES
 from local_operator.i18n.text import active_locale, tr_record
 
 _RLI, _LRI, _PDI = "\u2067", "\u2066", "\u2069"
@@ -38,7 +39,7 @@ def _occurrence_spans(text: str, value: str) -> list[TechnicalSpan]:
 #: A literal inside a longer word (``/update`` in ``/update-all``) is prose, not
 #: that token, and isolating it would split a word the prose owns (n-1).
 _TOKEN_PREFIX = frozenset(" \t\n\"'`([{<")
-_TOKEN_SUFFIX = frozenset(" \t\n\"')]}>.,;:!?۔؟،")
+_TOKEN_SUFFIX = frozenset(" \t\n\"')]}>.,;:!?۔؟،؛")
 
 
 def _at_token_boundary(text: str, span: TechnicalSpan) -> bool:
@@ -171,7 +172,7 @@ def _record_display(
     technical_literals: Sequence[str],
     technical_commands: Sequence[str] = (),
 ) -> Text:
-    if record.source_locale != "ur":
+    if record.source_locale not in RTL_LOCALES:
         return Text(record.text)
     literals = tuple(technical_literals) + extract_command_spans(
         record.text, technical_commands, message.params
@@ -217,7 +218,7 @@ def message_display(
     technical_literals: Sequence[str] = (),
     technical_commands: Sequence[str] = (),
 ) -> Text:
-    """Paint one catalogued message with source-aware Urdu and LTR islands."""
+    """Paint one catalogued message with source-aware RTL and LTR islands."""
     record = render_record(message.code, message.params, locale=locale or active_locale())
     return _record_display(
         record, message, technical, technical_params, technical_literals, technical_commands
@@ -232,7 +233,7 @@ def technical_display(text: str, *, locale: str | None = None) -> Text:
     Existing controls are rejected so nested paint cannot double-isolate them.
     """
     source = locale or active_locale()
-    if source != "ur" or not text:
+    if source not in RTL_LOCALES or not text:
         return Text(text)
     if any(
         char
@@ -260,7 +261,7 @@ def localized_display(
     source of the already-resolved registry copy.
     """
     source = source_locale if source_locale is not None else (locale or active_locale())
-    if source != "ur":
+    if source not in RTL_LOCALES:
         return Text(text)
     record = RenderedMessage(text, source)
     spans = tuple(technical) + technical_literal_spans(record, technical_literals)

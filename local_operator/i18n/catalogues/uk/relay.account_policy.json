@@ -1,0 +1,15 @@
+{
+  "relay.account_policy.title": "Налаштування комп’ютера",
+  "relay.account_policy.back": "Назад",
+  "relay.account_policy.loading": "Завантаження маршрутизації облікового запису…",
+  "relay.account_policy.save": "Зберегти політику",
+  "relay.account_policy.saving": "Збереження…",
+  "relay.account_policy.saved": "Збережено на цьому комп’ютері.",
+  "relay.account_policy.retry": "Спробувати ще раз",
+  "relay.account_policy.unavailable": "Налаштування маршрутизації облікового запису недоступні на цьому ретрансляторі. Оновіть Local Operator на цьому комп’ютері.",
+  "relay.account_policy.error": "Не вдалося підтвердити зміну. Перевірте підключення й перезавантажте, щоб побачити поточну політику.",
+  "relay.account_policy.scope": "Зміни стосуються лише цього комп’ютера.",
+  "relay.account_policy.entry": "налаштування",
+  "relay.account_policy.rejected": "Зміну не збережено. Перевірте значення або налаштування цього комп’ютера й спробуйте ще раз.",
+  "relay.account_policy.load_error": "Не вдалося завантажити маршрутизацію облікового запису. Перевірте підключення й спробуйте ще раз."
+}

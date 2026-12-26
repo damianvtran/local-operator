@@ -1,0 +1,17 @@
+{
+  "providers.google_ai_ultra.login.description": "Entrar com o Google",
+  "providers.google_ai_ultra.oauth.client_not_configured": "Esta build do Local Operator não está configurada para o login do Google AI Ultra.",
+  "providers.google_ai_ultra.oauth.client_changed": "Este login do Google AI Ultra pertence a outro cliente OAuth. Entre de novo.",
+  "providers.google_ai_ultra.oauth.exchange_failed": "O Google não conseguiu concluir o login do Google AI Ultra. Tente de novo.",
+  "providers.google_ai_ultra.inference.plan_unavailable": "O Google AI Ultra não está disponível para esta Conta do Google. Verifique a conta e a assinatura dela.",
+  "providers.google_ai_ultra.inference.allowance_exhausted": "Esta Conta do Google atingiu a cota do Google AI Ultra para apps de terceiros. Você pode continuar no Antigravity: {url}",
+  "providers.google_ai_ultra.inference.request_failed": "O Google AI Ultra não conseguiu concluir a solicitação (HTTP {status}).",
+  "providers.google_ai_ultra.inference.stream_incomplete": "O Google AI Ultra encerrou a resposta antes de ela estar completa.",
+  "providers.google_ai_ultra.accounts.select_help": "Selecionar uma conta do Google AI Ultra armazenada por ID. Encontre os IDs com lop login-status.",
+  "providers.google_ai_ultra.accounts.remove_help": "Remover apenas a conta do Google AI Ultra armazenada com este ID.",
+  "providers.google_ai_ultra.accounts.actions": "Use /accounts select ID para alternar entre contas do Google AI Ultra ou /accounts remove ID para sair de uma.",
+  "providers.google_ai_ultra.accounts.selected": "selecionada",
+  "providers.google_ai_ultra.usage.exhaustion_observed": "O Google informou que esta conta atingiu a cota mensal. A cota atual e o horário de redefinição são desconhecidos.",
+  "providers.google_ai_ultra.usage.allowance_unknown": "O Google não informa a cota restante antes de ela ser atingida.",
+  "providers.google_ai_ultra.usage.monthly_allowance": "Cota mensal"
+}

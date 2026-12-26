@@ -1,0 +1,3 @@
+{
+  "tui.status_command.failed": "상태 명령이 실패했어요({error}). display.composer.command 설정을 확인하세요."
+}

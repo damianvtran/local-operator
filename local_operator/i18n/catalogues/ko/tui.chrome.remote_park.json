@@ -1,0 +1,18 @@
+{
+  "tui.chrome.remote_park.approval_title": "{device}에서 승인 대기 중",
+  "tui.chrome.remote_park.ask_title": "{device}에서 답변 대기 중",
+  "tui.chrome.remote_park.approval_lead": "거부하려면 여기서 세션을 여세요.",
+  "tui.chrome.remote_park.approval_attached_lead": "승인 카드가 아직 이 화면에 도착하지 않았어요 — 도착하면 여기서 거부하세요.",
+  "tui.chrome.remote_park.approval_remainder": "허용은 {device}에서 Touch ID 인증으로 하거나 그 기기와 페어링된 휴대폰에서 할 수 있어요. 거기서 서명을 확인할 수 없다면 Local Operator에 그 기기의 operator 권한 설정을 요청하세요(승인 한 번, 관리자 비밀번호 입력 한 번). 그 기기에서 이전 빌드가 실행 중이라면 업데이트해야 해결돼요.",
+  "tui.chrome.remote_park.approval_remedy": "허용은 {device}에서 Touch ID 인증으로 하거나 그 기기와 페어링된 휴대폰에서 할 수 있어요. {device} 기기가 아직 서명을 확인할 수 없다면, 이 기기의 operator 앵커가 그곳에 설치되지 않은 거예요. 이 기기에서 `lop operator anchor export --file anchor.json` 명령을 실행하고, 그 파일을 {device} 기기로 복사한 뒤, {device} 기기에서 `lop operator install --from anchor.json` 명령을 한 번 실행하세요(관리자 비밀번호 입력 한 번). 이렇게 하면 {device} 기기가 이 기기에서 만든 서명을 확인할 수 있게 되며, 그 외 권한은 부여되지 않아요.",
+  "tui.chrome.remote_park.ask_body": "답변하려면 여기서 세션을 여세요.",
+  "tui.chrome.remote_park.approval_banner": "{device}에서 승인 대기 중 — 그곳이나 페어링된 휴대폰에서 허용하고, 거부는 세션을 연 뒤에 하세요.",
+  "tui.chrome.remote_park.ask_banner": "{device}에서 답변 대기 중 — 열어서 답변하세요.",
+  "tui.chrome.remote_park.approval_hint_phone": "{device}에서 실행 중 — 허용은 그곳(Touch ID) 또는 페어링된 휴대폰에서, 거부는 여기서 가능",
+  "tui.chrome.remote_park.approval_hint_touch_id": "{device}에서 실행 중 — 허용은 그곳(Touch ID)에서, 거부는 여기서 가능",
+  "tui.chrome.remote_park.approval_hint_there": "{device}에서 실행 중 — 허용은 그곳에서, 거부는 여기서 가능",
+  "tui.chrome.remote_park.approval_hint_floor": "{device}에서 실행 중",
+  "tui.chrome.remote_park.ask_hint_answer": "{device}에서 실행 중 — 여기서 답변할 수 있어요",
+  "tui.chrome.remote_park.ask_hint_floor": "{device}에서 실행 중",
+  "tui.chrome.remote_park.ask_agent_started": "{device}에서 실행 중 · {agent_device}의 에이전트가 시작했어요"
+}

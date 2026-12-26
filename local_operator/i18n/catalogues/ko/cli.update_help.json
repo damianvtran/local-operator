@@ -1,0 +1,8 @@
+{
+  "cli.update_help.update": "PyPI에서 이 설치본을 업그레이드해요. 로컬 git 체크아웃에서 전역 런타임을 다시 빌드하는 lop-update 스크립트와는 달라요.",
+  "cli.update_help.check": "설치된 버전과 PyPI 버전을 출력해요. 설치는 하지 않아요",
+  "cli.update_help.from_snapshot": "디렉터리 또는 현재 저장소의 git ref 항목에 해당하는 로컬 소스 트리를 별도의 설치 세대로 설치해요. macOS에서는 ref 값이 게시된 릴리스와 정확히 일치하면 PyPI에 게시된 wheel 패키지를 설치하며(macOS 키 에이전트가 포함된 유일한 빌드), 그 밖의 모든 ref 항목은 소스에서 빌드해요.",
+  "cli.update_help.allow_downgrade": "--from-snapshot 옵션으로 현재 설치본보다 오래된 빌드를 설치하도록 허용해요(의도적인 롤백이며 설치 마커에 기록돼요). --from-snapshot 옵션 없이는 새 버전만 설치하는 PyPI 경로에서 거부돼요. 새로 고침 플래그가 우선해요.",
+  "cli.update_help.no_services": "`lop serve` 데몬을 새 빌드로 옮기지 않아요. 관리 대상 데몬은 그래도 복구돼요. serve 시작을 다른 곳에서 맡을 때만 사용하세요(예: 실행을 직접 관리하는 스크립트).",
+  "cli.update_help.no_roll": "`network.rollout_on_update` 설정과 관계없이 이번 업데이트의 메시 롤아웃을 대기열에 넣지 않아요. `lop network update` 명령으로는 여전히 직접 롤아웃할 수 있어요."
+}

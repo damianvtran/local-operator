@@ -1,0 +1,22 @@
+{
+  "tui.transcript.ask.key_name": "{keys} (nome da chave)",
+  "tui.transcript.ask.not_answered": "sem resposta",
+  "tui.transcript.ask.not_provided": "não informada",
+  "tui.transcript.attach.receipt": "↑ {count, plural, one {# imagem anexada} other {# imagens anexadas}}",
+  "tui.transcript.catchup.headline": "recuperação — {label}",
+  "tui.transcript.catchup.missed": "{count, plural, one {# despertar perdido} other {# despertares perdidos}}",
+  "tui.transcript.queued.newest": "· na fila para o próximo runtime — esc retira",
+  "tui.transcript.queued.older": "· na fila para o próximo runtime",
+  "tui.transcript.sender.pid": "pid {pid}",
+  "tui.transcript.sender.unknown": "outra sessão",
+  "tui.transcript.group.messages": "mensagens · {count}",
+  "tui.transcript.group.actions": "{count, plural, one {{label} ação} other {{label} ações}}",
+  "tui.transcript.group.reply_requested": "{count, plural, one {{label} resposta solicitada} other {{label} respostas solicitadas}}",
+  "tui.transcript.group.steered": "{count, plural, one {{label} orientação} many {{label} orientações} other {{label} orientações}}",
+  "tui.transcript.hub.reply_requested": "Resposta solicitada",
+  "tui.transcript.hub.steered": "Guiado",
+  "tui.transcript.hub.from": "De {identity}",
+  "tui.transcript.jump_to_latest": "Ir ao mais recente",
+  "tui.transcript.jump_to_latest.short": "Recente",
+  "tui.transcript.checklist_failed": "Não foi possível atualizar esta checklist. Tente novamente."
+}

@@ -1,0 +1,13 @@
+{
+  "tui.session_move_workset.title_sends": "작업 파일을 {device} 기기로 보낼까요?",
+  "tui.session_move_workset.title_stays": "작업 파일 없이 이동할까요?",
+  "tui.session_move_workset.checkbox_sends": "{device} 기기가 이 파일을 받아야 한다고 확신해요",
+  "tui.session_move_workset.checkbox_stays": "이 작업 파일은 {source} 기기에 남는다는 것을 이해했어요",
+  "tui.session_move_workset.confirm": "이동",
+  "tui.session_move_workset.cancel": "취소",
+  "tui.session_move_workset.loading": "이 대화의 작업 파일을 확인하는 중…",
+  "tui.session_move_workset.cancelled": "이동을 취소했어요 — 아무것도 이동되지 않았어요.",
+  "tui.session_move_workset.confirm_without": "작업 파일 없이 이동",
+  "tui.session_move_workset.checkbox_without": "작업 파일이 있다면 {source} 기기에 그대로 남는다는 것을 이해했어요",
+  "tui.session_move_workset.title_blocked": "아직 이동할 수 없어요"
+}

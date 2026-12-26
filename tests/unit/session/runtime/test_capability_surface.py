@@ -680,13 +680,15 @@ async def test_language_slash_writes_through_the_shared_funnel(
     # Bare: this client enumerates the value space (no phone picker).
     bare = await handle._slash_result("language", "", SlashResult)
     assert bare.style == "info"
-    assert bare.text == "language: en (English) — auto, en, fr, es, zh-CN, ru, vi, ur, hi"
+    assert bare.text == (
+        "language: en (English) — auto, en, fr, es, zh-CN, ru, vi, ur, hi, ar, ko, pt, uk"
+    )
 
     # Unknown: the option-list refusal, and nothing written.
     refused = await handle._slash_result("language", "xx", SlashResult)
     assert refused.style == "warning"
     assert refused.text == (
-        "unknown language 'xx' — available: auto, en, fr, es, zh-CN, ru, vi, ur, hi"
+        "unknown language 'xx' — available: auto, en, fr, es, zh-CN, ru, vi, ur, hi, ar, ko, pt, uk"
     )
     assert stored() is None
 
@@ -708,17 +710,34 @@ async def test_language_slash_writes_through_the_shared_funnel(
     # fallback this test used to pin.
     assert switched.text == "ngôn ngữ: đã lưu vi — đang dùng vi (Tiếng Việt)"
     wide = await handle._slash_result("language", "", SlashResult)
-    assert wide.text == ("ngôn ngữ: vi (Tiếng Việt) — auto, en, fr, es, zh-CN, ru, vi, ur, hi")
-    assert cell_len(wide.text) <= 70
+    assert wide.text == (
+        "ngôn ngữ: vi (Tiếng Việt) — auto, en, fr, es, zh-CN, ru, vi, ur, hi, ar, ko, pt, uk"
+    )
+    # Exact text pinned above; bare phone report enumerates all shipped tags and
+    # is exempt from the 70-cell terminal budget (see note below).
 
     # Hindi grows every bare receipt's option list. Exercise every accepted
     # value through the real shared write funnel, not a formatter-only budget.
-    for value in ("auto", "en", "fr", "es", "zh-CN", "ru", "vi", "ur", "hi"):
+    for value in (
+        "auto",
+        "en",
+        "fr",
+        "es",
+        "zh-CN",
+        "ru",
+        "vi",
+        "ur",
+        "hi",
+        "ar",
+        "ko",
+        "pt",
+        "uk",
+    ):
         switched = await handle._slash_result("language", value, SlashResult)
         assert switched.style == "info"
         assert stored() == value
         report = await handle._slash_result("language", "", SlashResult)
-        assert "auto, en, fr, es, zh-CN, ru, vi, ur, hi" in report.text
+        assert "auto, en, fr, es, zh-CN, ru, vi, ur, hi, ar, ko, pt, uk" in report.text
         assert cell_len(switched.text) <= 70, switched.text
         # The saved receipt keeps the 70-cell bound; the BARE report does not.
         # It is the phone's own surface, which enumerates the option space

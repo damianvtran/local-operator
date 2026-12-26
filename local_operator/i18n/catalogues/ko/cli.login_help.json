@@ -1,0 +1,4 @@
+{
+  "cli.login_help.login": "공급자에 로그인(OAuth 또는 API 키)",
+  "cli.login_help.provider": "로그인할 공급자(예: openai, anthropic, kimi, xai). 생략하면 로그인할 수 있는 공급자를 보여 줘요."
+}

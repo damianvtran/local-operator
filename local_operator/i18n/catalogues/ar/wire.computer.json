@@ -1,0 +1,7 @@
+{
+  "wire.computer.opening": "جارٍ فتح التطبيق…",
+  "wire.computer.opened": "التطبيق في المقدمة.",
+  "wire.computer.blocked": "لا يستطيع Computer فتح هذا التطبيق.",
+  "wire.computer.unverified": "تعذّر عليّ تأكيد أن التطبيق صار في المقدمة.",
+  "wire.computer.interrupted": "تم الإيقاف."
+}

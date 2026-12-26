@@ -1,0 +1,13 @@
+{
+  "wire.voice_availability.radient_signed_in": "Conectado à Radient.",
+  "wire.voice_availability.radient_signed_out": "Não conectado à Radient.",
+  "wire.voice_availability.elevenlabs_stored": "Há uma chave de API da ElevenLabs armazenada.",
+  "wire.voice_availability.elevenlabs_missing": "Nenhuma chave de API da ElevenLabs está armazenada.",
+  "wire.voice_availability.openai_stored": "Há uma chave de API da OpenAI armazenada.",
+  "wire.voice_availability.openai_missing": "Nenhuma chave de API da OpenAI está armazenada.",
+  "wire.voice_availability.no_tts_provider": "Nenhum provedor de conversão de texto em fala está disponível: entre na Radient ou armazene uma chave de API da ElevenLabs ou da OpenAI.",
+  "wire.voice_availability.fal_stored": "Há uma chave da FAL armazenada.",
+  "wire.voice_availability.fal_missing": "Nenhuma chave da FAL está armazenada.",
+  "wire.voice_availability.route_available": "Disponível.",
+  "wire.voice_availability.route_unavailable": "Indisponível."
+}

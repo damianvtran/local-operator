@@ -1,0 +1,10 @@
+{
+  "wire.language_receipts.show_terminal": "мова: {tag} ({name}) — /language <value>; space — перегляд",
+  "wire.language_receipts.show_options": "мова: {tag} ({name}) — {options}",
+  "wire.language_receipts.unknown_terminal": "невідома мова {echo} — space покаже список",
+  "wire.language_receipts.unknown_options": "невідома мова {echo} — доступні: {options}",
+  "wire.language_receipts.already": "мова: уже {key} — це {tag} ({name})",
+  "wire.language_receipts.unregistered": "мова: налаштування не зареєстровано в цій збірці",
+  "wire.language_receipts.save_failed": "мова: не вдалося зберегти {key} — {error}",
+  "wire.language_receipts.saved": "мова: {key} збережено — активна {tag} ({name})"
+}

@@ -1,0 +1,8 @@
+{
+  "wire.settings.transcript_display.choice.by_response.description": "кожна завершена відповідь",
+  "wire.settings.transcript_display.choice.by_response.label": "За відповіддю",
+  "wire.settings.transcript_display.choice.by_turn.description": "одна відповідь на хід",
+  "wire.settings.transcript_display.choice.by_turn.label": "За ходом",
+  "wire.settings.transcript_display.help": "«За ходом» згортає кожен хід до його відповіді. «За відповіддю» залишає на екрані кожну завершену відповідь, а остаточну відповідь ходу все одно позначено.",
+  "wire.settings.transcript_display.label": "Відображення транскрипту"
+}

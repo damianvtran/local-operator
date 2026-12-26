@@ -1,0 +1,15 @@
+{
+  "relay.account_policy.title": "إعدادات الكمبيوتر",
+  "relay.account_policy.back": "رجوع",
+  "relay.account_policy.loading": "جارٍ تحميل توجيه الحساب…",
+  "relay.account_policy.save": "حفظ السياسة",
+  "relay.account_policy.saving": "جارٍ الحفظ…",
+  "relay.account_policy.saved": "تم الحفظ على هذا الكمبيوتر.",
+  "relay.account_policy.retry": "إعادة المحاولة",
+  "relay.account_policy.unavailable": "إعدادات توجيه الحساب غير متاحة على هذا المرحّل. حدّث Local Operator على هذا الكمبيوتر.",
+  "relay.account_policy.error": "تعذّر تأكيد التغيير. تحقق من الاتصال وأعد التحميل لقراءة السياسة الحالية.",
+  "relay.account_policy.scope": "تسري التغييرات على هذا الكمبيوتر فقط.",
+  "relay.account_policy.entry": "الإعدادات",
+  "relay.account_policy.rejected": "لم يتم حفظ التغيير. تحقق من القيمة أو من إعدادات هذا الكمبيوتر ثم حاول مرة أخرى.",
+  "relay.account_policy.load_error": "تعذّر تحميل توجيه الحساب. تحقق من الاتصال ثم حاول مرة أخرى."
+}

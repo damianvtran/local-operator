@@ -1,0 +1,21 @@
+{
+  "cli.services_status.supervised_by": "تحت الإشراف: {unit}",
+  "cli.services_status.unsupervised_scope": "بلا إشراف: {scope}؛ لا يستطيع systemd إعادة تشغيله",
+  "cli.services_status.unsupervised_unknown": "بلا إشراف: تعذّر تحديد أي وحدة systemd؛ لا يستطيع systemd إعادة تشغيله",
+  "cli.services_status.supervision_unknown": "الإشراف غير معروف: تعذّر تحديد أي وحدة systemd",
+  "cli.services_status.install_service": "ثبّته باستخدام `{command}`",
+  "cli.services_status.install_service_help": "لنظام Linux فقط: تثبيت وحدة systemd للمستخدم الخاصة بخدمة serve وتفعيلها",
+  "cli.services_status.restart_supervision_limit": "يمكن لأمر `lop services restart` إعادة تحميلها، لكنه لا يستطيع الإشراف عليها",
+  "cli.services_status.serve_install_linux_only": "يتطلب تثبيت خدمة serve وجود systemd --user على Linux؛ ويبقى serve على macOS دون تغيير",
+  "cli.services_status.serve_unit_written": "تمت كتابة {unit}",
+  "cli.services_status.serve_install_isolated_home": "تمت كتابة ملف الوحدة، لكن هذا HOME ليس المجلد الرئيسي لمدير systemd الخاص بالمستخدم؛ لم يتم تفعيل شيء",
+  "cli.services_status.serve_unit_enabled": "تم تفعيل خدمة systemd للمستخدم {unit}",
+  "cli.services_status.serve_linger_required": "خاصية linger متوقفة: شغّل `loginctl enable-linger` لإبقاء هذه الوحدة بعد الخروج",
+  "cli.services_status.serve_install_not_serving": "تم تفعيل وحدة serve، لكن الخدمة لم تُقدَّم من عمليتها الخاصة: {error}",
+  "cli.services_status.serve_install_wrong_cgroup": "أجابت وحدة serve، لكن cgroup الخاص بمعرّف عمليتها لم يؤكد local-operator-serve.service",
+  "cli.services_status.restart_inplace_no_build": "تحذير: هذا تثبيت {kind} بلا مؤشر جيل ولا إصدار قابل للقراءة، لذا لا يمكن نقل أي daemon من نوع serve إلى إصدار جديد ولم يتم إرسال أي إشارة إلى أي منها إطلاقًا. ما زال الأمر `lop services restart` يعيد تشغيل عمليات daemon الخاضعة للإشراف. شغّل `lop install migrate` ثم `lop services restart`، أو أعد تشغيل التطبيق وعمليات daemon التابعة له.",
+  "cli.services_status.install_inplace_no_build": "التثبيت: تثبيت {kind} بلا مؤشر جيل ولا إصدار قابل للقراءة، لذا لا يمكن مقارنة عمليات daemon من نوع serve به",
+  "cli.services_status.serve_inplace_no_build": "بلا مؤشر جيل ولا إصدار قابل للقراءة، لذا لا يمكن نقل أي daemon من نوع serve تلقائيًا؛ شغّل `lop install migrate` ثم `lop services restart`، أو أعد تشغيل التطبيق وعمليات daemon التابعة له",
+  "cli.services_status.serve_inplace_drift": "تحذير: {name} يعمل على {serving}، لكن التثبيت هو {installed}؛ لم يتم إرسال أي إشارة إليه إطلاقًا",
+  "cli.services_status.serve_inplace_advice": "لا يحتوي هذا التثبيت على مؤشر جيل، لذا لا يستطيع `lop services restart` نقل daemon من نوع serve إلى الإصدار الجديد. أعد تشغيل التطبيق أو `lop serve`، أو شغّل `lop install migrate` ثم `lop services restart`."
+}

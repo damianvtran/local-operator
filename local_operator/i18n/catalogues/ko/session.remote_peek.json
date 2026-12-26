@@ -1,0 +1,5 @@
+{
+  "session.remote_peek.display_too_large": "처음 단계는 `head=20` 옵션으로, 압축본은 `digest` 옵션으로 확인해 보세요.\n최신 기록이 표시 페이지 또는 런타임 소켓 한도를 넘었어요.\n표시 페이지 한도: {bytes}바이트 또는 메시지 {messages}개.\n정확한 기록은 소유 기기에서 대화를 여세요.",
+  "session.remote_peek.journal_fallback": "실시간 표시 페이지가 너무 커서 전송하지 못해, 소유 기기의 저널에서 읽은 단계예요. 긴 단계는 잘려 있어요. 전체 행은 소유 기기에서 대화를 열어 확인하세요.",
+  "session.remote_peek.window_trimmed": "표시한 단계: {shown}개 / 요청한 {requested}개. 나머지는 미리보기 응답 한도({limit}바이트)를 넘었어요."
+}

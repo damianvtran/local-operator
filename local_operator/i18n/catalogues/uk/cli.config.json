@@ -1,0 +1,17 @@
+{
+  "cli.config.created": "Створено новий файл конфігурації в {path}",
+  "cli.config.opened": "Відкрито файл конфігурації в {path}",
+  "cli.config.cleared": "Очищено {key}: знову діє типове значення",
+  "cli.config.updated": "Параметр {key} оновлено до {value}",
+  "cli.config.running_sessions_unchanged": "Запущені сесії не змінено — запис у конфігурацію не може послабити вимоги до схвалення в них; введіть /approvals auto у кожній сесії, де потрібно вимкнути запити на схвалення. Нові сесії відкриваються в режимі auto.",
+  "cli.config.list_title": "Параметри конфігурації",
+  "cli.config.list_description": "Опис: {description}",
+  "cli.config.list_unrecognised": "невідомий ключ; ніщо його не читає",
+  "cli.config.list_desc_hosting": "Платформа провайдера ШІ (наприклад, radient, openai, deepseek, anthropic, openrouter)",
+  "cli.config.list_desc_model_name": "Конкретна модель для взаємодії",
+  "cli.config.list_desc_conversation_length": "[ЗАСТАРІЛО — замінено стисненням контексту] Максимальна кількість повідомлень в історії розмови",
+  "cli.config.list_desc_detail_length": "[ЗАСТАРІЛО — замінено стисненням контексту] Кількість останніх повідомлень в історії розмови, які не стискаються",
+  "cli.config.list_desc_max_learnings_history": "[ЗАСТАРІЛО — замінено стисненням контексту] Максимальна кількість записів навчання, які зберігаються",
+  "cli.config.list_desc_classification_notice": "[ЗАСТАРІЛО] «Розумні підказки» мовчать у чаті; виклик і його вартість записано в журналі сесії",
+  "cli.config.list_desc_auto_save_conversation": "Чи автоматично зберігати розмови"
+}

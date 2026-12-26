@@ -1,0 +1,15 @@
+{
+  "wire.errors.auth.account_not_found": "Conta do provedor não encontrada",
+  "wire.errors.auth.auth_refusal": "{error}",
+  "wire.errors.auth.credentials_missing": "Nenhuma credencial armazenada foi encontrada para este provedor.",
+  "wire.errors.auth.input_invalid": "Informe um valor não vazio com no máximo 32768 caracteres.",
+  "wire.errors.auth.key_not_accepted": "Este provedor não aceita chave de API. Conecte-se com o login pelo navegador ou escolha outro provedor.",
+  "wire.errors.auth.key_rejected": "O provedor rejeitou esta chave de API. Verifique erros de digitação, espaços extras, revogação, ou a cobrança e as permissões da conta no painel do provedor, e tente novamente.",
+  "wire.errors.auth.local_probe_unreachable": "Nenhum servidor respondeu neste endereço. Inicie o Ollama, o LM Studio, o vLLM ou o seu servidor local, confira a URL base e a porta e teste novamente.",
+  "wire.errors.auth.local_server_only": "Somente o servidor de um provedor local pode ser testado.",
+  "wire.errors.auth.provider_refusal": "{error}",
+  "wire.errors.auth.server_address_missing": "Este provedor não tem endereço de servidor para testar.",
+  "wire.errors.auth.sign_in_missing": "Este login não está mais disponível. Comece de novo.",
+  "wire.errors.auth.sign_in_not_waiting": "Este login não está aguardando uma entrada.",
+  "wire.errors.auth.store_unreadable": "Não foi possível ler o armazenamento de credenciais — o levantamento de provedores precisa dele. Verifique as permissões da pasta de configuração do Local Operator ou execute `lop login status` e tente novamente."
+}

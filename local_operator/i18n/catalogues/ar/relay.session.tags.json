@@ -1,0 +1,21 @@
+{
+  "relay.session.tags.action": "الوسوم…",
+  "relay.session.tags.sheet_title": "الوسوم",
+  "relay.session.tags.loading": "جارٍ التحميل…",
+  "relay.session.tags.empty": "لا توجد فئات وسوم بعد",
+  "relay.session.tags.empty_hint": "أنشئ فئة في تطبيق سطح المكتب أو في الطرفية",
+  "relay.session.tags.load_error": "تعذّر تحميل فهرس الوسوم.",
+  "relay.session.tags.retry": "إعادة المحاولة",
+  "relay.session.tags.limit_hint": "أقصى عدد من الوسوم يمكن أن تحمله المحادثة هو {count} — أزل وسمًا لإضافة آخر.",
+  "relay.session.tags.primary": "أساسي",
+  "relay.session.tags.make_primary": "جعل {name} الوسم الأساسي",
+  "relay.session.tags.more": "{count, plural, zero {# وسوم إضافية} one {وسم إضافي} two {وسمان إضافيان} few {# وسوم إضافية} many {# وسمًا إضافيًا} other {# وسم إضافي}}",
+  "relay.session.tags.missing": "غير موجود في الفهرس",
+  "relay.session.tags.saving": "جارٍ الحفظ…",
+  "relay.session.tags.save_error": "تعذّر حفظ الوسوم",
+  "relay.session.tags.remove_all": "إزالة كل الوسوم",
+  "relay.session.tags.remove_all_confirm": "إزالة كل الوسوم؟",
+  "relay.session.tags.cancel": "إلغاء",
+  "relay.session.tags.done": "تم",
+  "relay.session.tags.pin_and_tags_hint": "المس صفًا مع الاستمرار لتثبيته أو وسمه"
+}

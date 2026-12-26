@@ -57,6 +57,34 @@
       "english": "Hindi",
       "dir": "ltr",
       "status": "supported"
+    },
+    {
+      "code": "ar",
+      "native": "العربية",
+      "english": "Arabic",
+      "dir": "rtl",
+      "status": "supported"
+    },
+    {
+      "code": "ko",
+      "native": "한국어",
+      "english": "Korean",
+      "dir": "ltr",
+      "status": "supported"
+    },
+    {
+      "code": "pt",
+      "native": "Português",
+      "english": "Portuguese",
+      "dir": "ltr",
+      "status": "supported"
+    },
+    {
+      "code": "uk",
+      "native": "Українська",
+      "english": "Ukrainian",
+      "dir": "ltr",
+      "status": "supported"
     }
   ]
 }

@@ -1,0 +1,9 @@
+{
+  "cli.update_daemons.incomplete_heading": "تم تثبيت التحديث، لكن هذه الخدمات لا تزال على البناء القديم:",
+  "cli.update_daemons.incomplete_row": "  {name}: {remedy}",
+  "cli.update_daemons.remedy_fallback": "شغّل `lop services status` لمعرفة السبب وكيفية نقلها",
+  "cli.update_daemons.migrate_needs_uv": "رفض الترحيل: يُبنى تخطيط الأجيال باستخدام `uv`، ولم يُعثر على `uv` في PATH. ثبّت `uv`، ثم شغّل `lop install migrate` مرة أخرى؛ لم يُنسخ شيء",
+  "cli.update_daemons.migrate_next_update": "{installer} لم يعد يغيّر `lop` الموجود في PATH؛ حدّثه عبر `lop update` (يتطلب `uv`)",
+  "cli.update_daemons.migrate_next_services": "التالي: شغّل `lop services restart` لنقل daemon من نوع serve وعمليات daemon تحت الإشراف إليه، ثم `lop refresh --all` لنقل الجلسات الخاملة",
+  "cli.update_daemons.inplace_daemons_advice": "استُبدل التثبيت في مكانه، لذا لا تزال عمليات daemon العاملة على البناء السابق، ولا يستطيع `lop update` نقلها من هنا. شغّل `lop install migrate` ثم `lop services restart`، أو أعد تشغيل التطبيق وعمليات daemon الخاصة به"
+}

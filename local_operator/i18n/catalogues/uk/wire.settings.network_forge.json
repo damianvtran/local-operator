@@ -1,0 +1,6 @@
+{
+  "wire.settings.network_forge.github_enabled.help": "Дозволити обліковим записам ботів GitHub на цьому пристрої працювати для інших пристроїв. Редагуйте в config.yml цього пристрою.",
+  "wire.settings.network_forge.github_enabled.label": "Облікові записи ботів GitHub",
+  "wire.settings.network_forge.workers.help": "Облікові записи ботів, які цей пристрій може використовувати для git і merge request від імені інших пристроїв. Редагуйте їх у config.yml цього пристрою.",
+  "wire.settings.network_forge.workers.label": "Облікові записи ботів Git"
+}

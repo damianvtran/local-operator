@@ -1,0 +1,13 @@
+{
+  "relay.chart.also": "Também: {items}",
+  "relay.chart.axis_value": "{label}: {value}",
+  "relay.chart.data_toggle": "Dados do gráfico",
+  "relay.chart.more": "+{count} mais",
+  "relay.chart.no_data": "Sem dados",
+  "relay.chart.other": "Outros ({count})",
+  "relay.chart.position": "{index} de {count}",
+  "relay.chart.right_axis": "{label} · eixo direito",
+  "relay.chart.role": "gráfico",
+  "relay.chart.share": "{share} do total",
+  "relay.chart.total": "Total"
+}

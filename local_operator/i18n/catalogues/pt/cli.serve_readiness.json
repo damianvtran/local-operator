@@ -1,0 +1,17 @@
+{
+  "cli.serve_readiness.unproven": "registrado, mas a identidade do processo não pode ser comprovada (nenhum carimbo de horário de início pôde ser comparado)",
+  "cli.serve_readiness.not_reporting": "registrado, mas não responde (o heartbeat parou)",
+  "cli.serve_readiness.not_this_daemon": "registrado, mas foi detectada reutilização de PID",
+  "cli.serve_readiness.unknown_state": "registrado em um estado desconhecido",
+  "cli.serve_readiness.install_unknown": "executa uma build que a instalação não consegue comparar",
+  "cli.serve_readiness.cgroup_unknown": "executa em um cgroup que esta verificação não consegue localizar",
+  "cli.serve_readiness.recorded_gap": "o registro indica a build {recorded}; a build instalada é {install}",
+  "cli.serve_readiness.unknown": "{count, plural, one {o daemon `lop serve` em {device} — {reasons}, então não se sabe se está atualizado e supervisionado} other {os daemons `lop serve` em {device} — {reasons}, então não se sabe se estão atualizados e supervisionados}}",
+  "cli.serve_readiness.stale": "{count, plural, one {o daemon `lop serve` em {device} ({pids}) executa {builds}, mas a instalação é {install}: as sessões remotas que ele hospeda rodam essa outra build} other {os daemons `lop serve` em {device} ({pids}) executam {builds}, mas a instalação é {install}: as sessões remotas que eles hospedam rodam essas outras builds}}",
+  "cli.serve_readiness.other_unit": "{count, plural, one {o daemon `lop serve` em {device} é mantido por outro serviço ({holders}), não por uma unidade lop serve} other {os daemons `lop serve` em {device} são mantidos por outros serviços ({holders}), não por uma unidade lop serve}}",
+  "cli.serve_readiness.identity_restart": "em {device}, execute `lop services restart` para mover o daemon registrado para a build instalada; a reinicialização verifica cada daemon antes de agir",
+  "cli.serve_readiness.pid_reason": "{count, plural, one {PID {pids} — {reason}} other {PIDs {pids} — {reason}}}",
+  "cli.serve_readiness.and_more": "{count, plural, one {e mais #} other {e mais #}}",
+  "cli.serve_readiness.identity_no_action": "{count, plural, one {o registro não comprovado corresponde à build instalada; nenhuma ação é necessária para esta verificação não obrigatória} other {os registros não comprovados correspondem à build instalada; nenhuma ação é necessária para esta verificação não obrigatória}}",
+  "cli.serve_readiness.identity_restart_manual": "em {device}, reinicie `lop serve` manualmente para mover o daemon registrado para a build instalada; ele não consegue se recarregar sozinho"
+}

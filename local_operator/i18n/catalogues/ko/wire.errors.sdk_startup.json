@@ -1,0 +1,6 @@
+{
+  "wire.errors.sdk_startup.attach_hosting_unconfigured": "{resume} 세션을 제공하는 실행 중인 런타임이 없고, 이 루트에서도 시작할 수 없어요: {error} 이 루트의 config.yml 파일에서 호스팅을 설정한 다음 spawn_session()/deliver() 함수로 해당 ID의 런타임을 시작하고, 런타임이 생기면 attach하세요.",
+  "wire.errors.sdk_startup.attach_runtime_missing": "{resume} 세션을 제공하는 실행 중인 런타임이 없어요. 이 프로세스에서 실행하려면 mode=''own'' 옵션으로 열거나, 먼저 spawn_session()/deliver() 함수로 런타임을 시작한 다음 런타임이 생기면 attach하세요.",
+  "wire.errors.sdk_startup.profile_attach_failed": "프로필 {profile} 연결에 실패했어요",
+  "wire.errors.sdk_startup.tool_inventory_mismatch": "spec.tools {spec_tools} 항목과 ApprovalPolicy.declared({policy_tools}) 항목이 서로 다른 도구 목록을 가리켜요. 실행 범위는 한 곳에서만 지정하세요"
+}

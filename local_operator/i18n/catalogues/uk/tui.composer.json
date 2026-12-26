@@ -1,0 +1,11 @@
+{
+  "tui.composer.placeholder_default": "Повідомлення для Local Operator…",
+  "tui.composer.temporary_placeholder": "Повідомлення (тимчасовий чат — не зберігається)…",
+  "tui.composer.inline_reply.open": "F3 · Відповіді ({count, number})",
+  "tui.composer.inline_reply.choose": "↑↓ Рух · Space Вибрати · Tab Далі · Esc Назад",
+  "tui.composer.inline_reply.edit": "Tab Далі · Esc Назад",
+  "tui.composer.inline_reply.send": "Enter Надіслати · Esc Назад",
+  "tui.composer.inline_reply.review": "Переглянути відповідь",
+  "tui.composer.inline_reply.multi": "Виберіть будь-які",
+  "tui.composer.inline_reply.single": "Виберіть один"
+}

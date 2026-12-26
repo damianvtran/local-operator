@@ -812,7 +812,7 @@ def _split_action_sentence(note: str, *, provider: str | None = None) -> tuple[s
 def _isolate_status_note(
     note: str, *, locale: str | None = None, provider: str | None = None
 ) -> str:
-    """Apply Urdu bidi display isolation AFTER fitting so slicing never splits isolates.
+    """Apply RTL bidi display isolation AFTER fitting so slicing never splits isolates.
 
     Plain English fallbacks and bare ASCII commands (such as ``/login radient``)
     contain no RTL prose and stay byte-identical. Uses trailing-token matching
@@ -820,10 +820,11 @@ def _isolate_status_note(
     """
     if not note:
         return note
+    from local_operator.i18n.resolve import RTL_LOCALES
     from local_operator.i18n.text import active_locale
 
     target_locale = locale if locale is not None else active_locale()
-    if target_locale != "ur":
+    if target_locale not in RTL_LOCALES:
         return note
     if not any("\u0600" <= ch <= "\u06ff" or "\u0750" <= ch <= "\u077f" for ch in note):
         return note
@@ -834,7 +835,7 @@ def _isolate_status_note(
 
     bare_cmd = _extract_bare_login_cmd(note, provider=provider)
     spans = trailing_command_spans(note, bare_cmd) if bare_cmd else ()
-    record = RenderedMessage(text=note, source_locale="ur")
+    record = RenderedMessage(text=note, source_locale=target_locale)
     try:
         return isolated_status_text(record, spans)
     except ValueError:

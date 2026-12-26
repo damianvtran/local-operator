@@ -1,0 +1,6 @@
+{
+  "tui.model_persistence.persist": "/model default зберігає це для нових сесій",
+  "tui.model_persistence.settings": "/settings також змінює типову модель запуску",
+  "tui.model_persistence.saved": "перейти на типову модель запуску: /model saved",
+  "tui.model_persistence.with_model": "модель: {label} — {routes}"
+}

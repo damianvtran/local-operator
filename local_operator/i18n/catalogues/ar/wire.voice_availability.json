@@ -1,0 +1,13 @@
+{
+  "wire.voice_availability.radient_signed_in": "تم تسجيل الدخول إلى Radient.",
+  "wire.voice_availability.radient_signed_out": "لم يتم تسجيل الدخول إلى Radient.",
+  "wire.voice_availability.elevenlabs_stored": "يوجد مفتاح API مخزَّن لخدمة ElevenLabs.",
+  "wire.voice_availability.elevenlabs_missing": "لا يوجد مفتاح API مخزَّن لخدمة ElevenLabs.",
+  "wire.voice_availability.openai_stored": "يوجد مفتاح API مخزَّن لخدمة OpenAI.",
+  "wire.voice_availability.openai_missing": "لا يوجد مفتاح API مخزَّن لخدمة OpenAI.",
+  "wire.voice_availability.no_tts_provider": "لا يتوفر مزوّد لتحويل النص إلى كلام: سجّل الدخول إلى Radient، أو خزّن مفتاح API لخدمة ElevenLabs أو OpenAI.",
+  "wire.voice_availability.fal_stored": "يوجد مفتاح مخزَّن لخدمة FAL.",
+  "wire.voice_availability.fal_missing": "لا يوجد مفتاح مخزَّن لخدمة FAL.",
+  "wire.voice_availability.route_available": "متاح.",
+  "wire.voice_availability.route_unavailable": "غير متاح."
+}

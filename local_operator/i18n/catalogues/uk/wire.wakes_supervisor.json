@@ -1,0 +1,3 @@
+{
+  "wire.wakes_supervisor.shared_unit_mismatch": "це сховище не те, яке обслуговує спільний юніт; launchd не може брати його під нагляд"
+}

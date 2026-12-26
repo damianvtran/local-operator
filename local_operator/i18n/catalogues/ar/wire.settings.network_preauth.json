@@ -1,0 +1,6 @@
+{
+  "wire.settings.network_preauth.first_byte_timeout_s.help": "عدد الثواني التي يجوز أن يبقى فيها اتصال جديد صامتًا قبل إغلاقه. تُحتسب ضمن حد زمن المصافحة ولا تُضاف إليه. القيمة 0 تعطّلها.",
+  "wire.settings.network_preauth.first_byte_timeout_s.label": "مهلة البايت الأول",
+  "wire.settings.network_preauth.max_handshakes_per_source.help": "عدد الاتصالات غير الموثَّقة التي يجوز لعنوان واحد الاحتفاظ بها في وقت واحد. يُبقى أقل من الحد الأقصى للمصافحات المتزامنة كي لا يستطيع عنوان واحد ملأه؛ وما يتجاوزه يُسقط عند القبول دون إطار رد.",
+  "wire.settings.network_preauth.max_handshakes_per_source.label": "المصافحات لكل مصدر"
+}

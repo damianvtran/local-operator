@@ -1,0 +1,21 @@
+{
+  "cli.services_status.supervised_by": "supervisionado por: {unit}",
+  "cli.services_status.unsupervised_scope": "não supervisionado: {scope}; o systemd não pode reiniciá-lo",
+  "cli.services_status.unsupervised_unknown": "não supervisionado: nenhuma unidade systemd pôde ser resolvida; o systemd não pode reiniciá-lo",
+  "cli.services_status.supervision_unknown": "supervisão desconhecida: nenhuma unidade systemd pôde ser resolvida",
+  "cli.services_status.install_service": "instale-o com `{command}`",
+  "cli.services_status.install_service_help": "Somente Linux: instalar e ativar a unidade de usuário serve do systemd",
+  "cli.services_status.restart_supervision_limit": "`lop services restart` pode recarregá-lo, mas não pode supervisioná-lo",
+  "cli.services_status.serve_install_linux_only": "a instalação do serviço serve requer systemd --user no Linux; o serve do macOS não muda",
+  "cli.services_status.serve_unit_written": "gravado {unit}",
+  "cli.services_status.serve_install_isolated_home": "o arquivo da unidade foi gravado, mas este HOME não é o home do gerenciador systemd do usuário; nada foi ativado",
+  "cli.services_status.serve_unit_enabled": "serviço de usuário systemd ativado: {unit}",
+  "cli.services_status.serve_linger_required": "linger inativo: use `loginctl enable-linger` para manter a unidade após logout",
+  "cli.services_status.serve_install_not_serving": "a unidade serve foi ativada, mas não atendeu com o próprio processo: {error}",
+  "cli.services_status.serve_install_wrong_cgroup": "a unidade serve respondeu, mas o cgroup do PID dela não confirmou local-operator-serve.service",
+  "cli.services_status.restart_inplace_no_build": "aviso: esta é uma instalação {kind} sem ponteiro de geração e sem build legível, então nenhum daemon serve pode ser movido para um novo build e NENHUM recebeu sinal. `lop services restart` ainda reinicia os daemons supervisionados. Execute `lop install migrate` e depois `lop services restart`, ou reinicie o aplicativo e seus daemons.",
+  "cli.services_status.install_inplace_no_build": "instalação: instalação {kind} sem ponteiro de geração e sem build legível, então os daemons serve não podem ser comparados com ela",
+  "cli.services_status.serve_inplace_no_build": "sem ponteiro de geração e sem build legível, então nenhum daemon serve pode ser movido automaticamente; execute `lop install migrate` e depois `lop services restart`, ou reinicie o aplicativo e seus daemons",
+  "cli.services_status.serve_inplace_drift": "aviso: {name} está em {serving}, mas a instalação é {installed}; NADA foi sinalizado a ele",
+  "cli.services_status.serve_inplace_advice": "Esta instalação não tem ponteiro de geração, então `lop services restart` não consegue mover um daemon serve para o novo build. Reinicie o aplicativo ou `lop serve`, ou execute `lop install migrate` e depois `lop services restart`."
+}

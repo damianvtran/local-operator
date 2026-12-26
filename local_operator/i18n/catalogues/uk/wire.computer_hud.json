@@ -1,0 +1,4 @@
+{
+  "wire.computer_hud.turn_failed.step": "Не вдалося завершити",
+  "wire.computer_hud.turn_failed.text": "Щось пішло не так, і відповіді не буде. Спробуйте ще раз або перегляньте подробиці в сесії."
+}

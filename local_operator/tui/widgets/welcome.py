@@ -1338,12 +1338,14 @@ def _status_rows(info: WelcomeInfo, width: int) -> list[tuple[int, Text]]:
             token_match = re.match(r"[A-Za-z0-9._-]+", after_login)
             if token_match is not None:
                 login_cmd = f"/login {token_match.group(0)}"
-        has_urdu = any(
-            "\u0600" <= ch <= "\u06ff" or "\u0750" <= ch <= "\u077f" for ch in plain_body
-        )
-        if login_cmd is not None or (has_urdu and active_locale() == "ur"):
-            # Wrap actionable `/login <id>` and Urdu notices with `/login <id>`
-            # as an unbreakable atom and apply Urdu bidi isolation PER LINE
+        has_rtl = any("\u0600" <= ch <= "\u06ff" or "\u0750" <= ch <= "\u077f" for ch in plain_body)
+        from local_operator.i18n.resolve import RTL_LOCALES
+
+        source_locale = active_locale()
+        is_rtl = has_rtl and source_locale in RTL_LOCALES
+        if login_cmd is not None or is_rtl:
+            # Wrap actionable `/login <id>` and RTL notices with `/login <id>`
+            # as an unbreakable atom and apply RTL bidi isolation PER LINE
             # after wrapping so narrow terminals neither clip the command nor
             # split RLI/LRI/PDI pairs across rows (D-2).
             from local_operator.i18n.display import isolated_status_text
@@ -1357,10 +1359,10 @@ def _status_rows(info: WelcomeInfo, width: int) -> list[tuple[int, Text]]:
             wrapped_notice = _wrap_notice_atoms(plain_body, wrap_budget, atoms) or [plain_body]
             for index, line in enumerate(wrapped_notice):
                 painted = line
-                if has_urdu and active_locale() == "ur" and cell_len(line) <= wrap_budget:
+                if is_rtl and cell_len(line) <= wrap_budget:
                     if any("\u0600" <= ch <= "\u06ff" or "\u0750" <= ch <= "\u077f" for ch in line):
                         spans = trailing_command_spans(line, login_cmd) if login_cmd else ()
-                        rec = RenderedMessage(text=line, source_locale="ur")
+                        rec = RenderedMessage(text=line, source_locale=source_locale)
                         try:
                             painted = isolated_status_text(rec, spans)
                         except ValueError:

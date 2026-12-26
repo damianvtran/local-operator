@@ -1,0 +1,4 @@
+{
+  "wire.computer_hud.turn_failed.step": "완료하지 못했어요",
+  "wire.computer_hud.turn_failed.text": "답변하기 전에 문제가 생겼어요. 다시 시도하거나 세션에서 자세한 내용을 확인하세요."
+}

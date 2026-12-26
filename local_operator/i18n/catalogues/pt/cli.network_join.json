@@ -1,0 +1,8 @@
+{
+  "cli.network_join.attestation_missing_field": "no arquivo de atestação {path}, o campo “{field}” está ausente ou vazio",
+  "cli.network_join.attestation_not_json": "o arquivo de atestação {path} não é JSON",
+  "cli.network_join.attestation_not_object": "o arquivo de atestação {path} não é um objeto JSON",
+  "cli.network_join.attestation_requires_automated": "--attestation admite um membro do pool, que não tem código para aguardar; adicione --automated",
+  "cli.network_join.attestation_unreadable": "não foi possível ler o arquivo de atestação {path} ({error})",
+  "cli.network_join.flag_attestation": "Atestação de uma concessão de pool: o arquivo gravado pelo plano de provisionamento (JSON com payload_b64, signature e key_id). Requer --automated"
+}

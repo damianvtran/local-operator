@@ -1,0 +1,8 @@
+{
+  "wire.music.label": "Música",
+  "wire.music.started": "Geração de música iniciada — tarefa {job}.",
+  "wire.music.progress": "Música: {completed}/{total} faixas concluídas.",
+  "wire.music.ready": "Música pronta — tarefa {job}.",
+  "wire.music.failed": "Falha na geração de música: {error}",
+  "wire.music.cancel_requested": "Cancelamento solicitado para {job}. A geração em andamento ainda pode ser concluída e cobrada; os resultados continuam disponíveis."
+}

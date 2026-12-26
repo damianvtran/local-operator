@@ -1,0 +1,19 @@
+{
+  "wire.skill_adoption.preview_required": "Esta habilidade local precisa de uma prévia de merge antes de poder ser vinculada. Execute `lop skills pull` com o mesmo ID de habilidade, escopo e opções, mais `--dry-run`. Revise os dois diffs e depois repita essas opções com `--adopt-receipt <receipt> --yes` para confirmar.",
+  "wire.skill_adoption.preview_changed": "A habilidade local, a revisão do Hub ou a política de vínculo mudou depois desta prévia. Crie uma nova prévia e revise-a antes de aplicar.",
+  "wire.skill_adoption.needs_choice": "Não foi possível produzir uma versão consolidada com segurança. Faça a prévia de uma escolha explícita: manter a local e vincular, ou usar a versão do Hub com backup.",
+  "wire.skill_adoption.preview_title": "Revise as orientações locais e do Hub antes de vincular",
+  "wire.skill_adoption.confirm": "Aplicar esta adoção de habilidade revisada? [y/N] ",
+  "wire.skill_adoption.cancelled": "Cancelado. A habilidade local não foi alterada.",
+  "wire.skill_adoption.dry_run_help": "Visualizar a instalação ou adoção sem alterar a habilidade local",
+  "wire.skill_adoption.receipt_help": "Aplicar esta prévia de adoção revisada anteriormente",
+  "wire.skill_adoption.strategy_help": "Escolher merge, keep-local ou take-hub para a prévia de adoção",
+  "wire.skill_adoption.no_llm_help": "Não enviar o texto da habilidade a um modelo de merge",
+  "wire.skill_adoption.backup_label": "Snapshot da pasta original: {path} (SHA-256 {hash})",
+  "wire.skill_adoption.receipt_label": "Recibo da prévia de adoção: {receipt}",
+  "wire.skill_adoption.no_apply": "Somente prévia. Nada foi instalado nem vinculado.",
+  "wire.skill_adoption.inherited_assets": "Os recursos locais são preservados sem serem enviados ao modelo de merge.",
+  "wire.skill_adoption.yes_help": "Confirmar a prévia de instalação ou adoção revisada",
+  "wire.skill_adoption.alias_occupied": "Uma habilidade local já usa este nome. Faça pull da habilidade do Hub com --dry-run para revisar um merge de adoção ou escolha outro nome.",
+  "wire.skill_adoption.projection_unsupported": "A adoção revisada de uma habilidade local existente ainda não é compatível com esta plataforma. A habilidade local e o vínculo dela não foram alterados. Use uma plataforma compatível para a adoção; as instalações comuns de habilidades do Hub continuam disponíveis."
+}

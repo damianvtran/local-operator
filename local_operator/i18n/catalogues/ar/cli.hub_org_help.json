@@ -1,0 +1,14 @@
+{
+  "cli.hub_org_help.org": "الوكلاء والفرق والمهارات المشتركة في مؤسستك (Radient Team)",
+  "cli.hub_org_help.list": "عرض فهرس المؤسسة وحالة كل عنصر محليًا",
+  "cli.hub_org_help.pull": "تنفيذ pull لفهرس المؤسسة والاشتراك في تحديثاته",
+  "cli.hub_org_help.org_flag": "اسم المؤسسة أو بادئة فريدة من اسمها أو معرّف tenant (الافتراضي: مؤسستك الوحيدة المؤهلة)",
+  "cli.hub_org_help.kind": "هذا النوع فقط (قابل للتكرار)",
+  "cli.hub_org_help.name": "هذا العنصر فقط: معرّف المركز أو الاسم أو بادئة فريدة من الاسم (قابل للتكرار)",
+  "cli.hub_org_help.json": "إخراج JSON قابل للقراءة آليًا",
+  "cli.hub_org_help.on_conflict": "لنسخة محلية غير مرتبطة بالاسم نفسه: adopt-link: يُبقي محتواك ويربط النسخة؛ adopt: يعتمد نسخة المركز؛ reconcile: يُجري merge؛ skip: يتركها",
+  "cli.hub_org_help.no_subscribe": "تنفيذ pull دون الاشتراك في التحديثات",
+  "cli.hub_org_help.auto_push": "تنفيذ push لتعديلاتك المحلية تلقائيًا أيضًا (لمالكي المؤسسة ومشرفيها فقط)",
+  "cli.hub_org_help.no_llm": "عدم استدعاء نموذج لإجراء merge بين النسخ المختلفة",
+  "cli.hub_org_help.yes": "تطبيق الخطة بدلًا من طباعتها فقط"
+}

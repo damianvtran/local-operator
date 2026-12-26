@@ -1,0 +1,11 @@
+{
+  "wire.settings.hub_defaults.agents.help": "إيقاف: وقف تحديث كل روابط الوكلاء/المهارات؛ تفعيل: اشتراك الجديدة.",
+  "wire.settings.hub_defaults.agents.label": "تحديث تلقائي لروابط الوكلاء/المهارات",
+  "wire.settings.hub_defaults.agents.off.description": "تعليق التحديثات لكل روابط الوكلاء والمهارات",
+  "wire.settings.hub_defaults.agents.on.description": "الاشتراك في روابط الوكلاء والمهارات الجديدة",
+  "wire.settings.hub_defaults.model_default.note": "تستخدم عمليات merge في Hub نموذجك الافتراضي الحالي. يُتجاهل تجاوز نموذج Hub القديم.",
+  "wire.settings.hub_defaults.teams.help": "افتراضي لروابط الفرق الجديدة؛ وتحتفظ الحالية بسياساتها.",
+  "wire.settings.hub_defaults.teams.label": "الاشتراك في روابط الفرق الجديدة",
+  "wire.settings.hub_defaults.teams.off.description": "تعليق التحديثات الواردة لروابط الفرق الجديدة",
+  "wire.settings.hub_defaults.teams.on.description": "الاشتراك في روابط الفرق الجديدة"
+}

@@ -1,0 +1,4 @@
+{
+  "cli.login_status_help.login_status": "Показати збережені облікові дані провайдерів і їхній стан",
+  "cli.login_status_help.status_alias": "Псевдонім для login-status: показати збережені облікові дані провайдерів"
+}

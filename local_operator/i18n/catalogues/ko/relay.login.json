@@ -1,0 +1,6 @@
+{
+  "relay.login.page.title": "local operator — 로그인",
+  "relay.login.password.label": "비밀번호",
+  "relay.login.submit.label": "로그인",
+  "relay.login.error.password": "비밀번호가 올바르지 않아요."
+}

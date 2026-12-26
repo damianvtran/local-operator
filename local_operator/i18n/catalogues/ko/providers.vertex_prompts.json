@@ -1,0 +1,6 @@
+{
+  "providers.vertex_prompts.field.project_id": "Google Cloud 프로젝트 ID",
+  "providers.vertex_prompts.field.service_account": "서비스 계정 JSON 또는 JSON 파일 경로",
+  "providers.vertex_prompts.hint.required": "Enter 키로 제출해요. 빈 상태에서 Enter 키 또는 Esc 키를 누르면 로그인이 취소돼요.",
+  "providers.vertex_prompts.prompt.field": "{field} 입력(비워 두면 취소): "
+}

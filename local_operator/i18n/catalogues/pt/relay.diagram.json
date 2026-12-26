@@ -1,0 +1,10 @@
+{
+  "relay.diagram.close": "Fechar diagrama",
+  "relay.diagram.copied": "Copiado",
+  "relay.diagram.copy": "Copiar código",
+  "relay.diagram.copy_failed": "Não foi possível copiar",
+  "relay.diagram.error.title": "Não foi possível desenhar este diagrama",
+  "relay.diagram.full_size": "Tamanho total",
+  "relay.diagram.save": "Salvar SVG",
+  "relay.diagram.view": "Diagrama"
+}

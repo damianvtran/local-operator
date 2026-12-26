@@ -1,0 +1,12 @@
+{
+  "wire.phone_access.title": "Acesso pelo celular",
+  "wire.phone_access.description": "Como este computador mantém funcionando o túnel da Radient para o aplicativo do celular. As alterações valem a partir do próximo login.",
+  "wire.phone_access.auto_setup.label": "Reconectar o acesso pelo celular após entrar",
+  "wire.phone_access.auto_setup.help": "Quando você entra na Radient em um computador que já tem acesso pelo celular, o túnel dele é reconectado ou reparado em segundo plano. Isso nunca ativa a cobrança nem gasta crédito; qualquer preço ou crédito ausente é mostrado a você.",
+  "wire.phone_access.away_after.label": "Enviar ao celular quando eu ficar longe do computador por",
+  "wire.phone_access.away_after.help": "Quanto tempo este computador pode ficar sem entrada de teclado ou mouse antes que uma tarefa concluída que seria mostrada aqui seja enviada ao seu celular. Bloquear a tela conta como ausência imediatamente. Requer o aplicativo desktop.",
+  "wire.phone_access.away_after.choice.1m.label": "1 minuto",
+  "wire.phone_access.away_after.choice.2m.label": "2 minutos",
+  "wire.phone_access.away_after.choice.5m.label": "5 minutos",
+  "wire.phone_access.away_after.choice.10m.label": "10 minutos"
+}

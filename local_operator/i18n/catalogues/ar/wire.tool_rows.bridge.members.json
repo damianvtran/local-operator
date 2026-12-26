@@ -1,0 +1,10 @@
+{
+  "wire.tool_rows.bridge.members.add.failed": "تعذّرت إضافة عضو إلى الغرفة",
+  "wire.tool_rows.bridge.members.add.running": "جارٍ إضافة عضو إلى الغرفة",
+  "wire.tool_rows.bridge.members.add.settled": "تمت إضافة عضو إلى الغرفة",
+  "wire.tool_rows.bridge.members.add.unchanged": "موجود في الغرفة بالفعل",
+  "wire.tool_rows.bridge.members.remove.failed": "تعذّرت إزالة عضو من الغرفة",
+  "wire.tool_rows.bridge.members.remove.running": "جارٍ إزالة عضو من الغرفة",
+  "wire.tool_rows.bridge.members.remove.settled": "تمت إزالة عضو من الغرفة",
+  "wire.tool_rows.bridge.members.remove.unchanged": "ليس في الغرفة أصلًا"
+}

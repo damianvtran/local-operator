@@ -1,0 +1,13 @@
+{
+  "relay.ask.context.messages": "{count, plural, other {질문 이후 내가 보낸 메시지 #개(마지막 {time})}}",
+  "relay.ask.dismiss.answered_in_chat": "대화에서 답변함",
+  "relay.ask.dismiss.answered_in_chat_note": "이미 대화에서 답장을 보냈어요",
+  "relay.ask.dismiss.cancel": "취소",
+  "relay.ask.dismiss.moot": "더 이상 필요 없음",
+  "relay.ask.dismiss.moot_note": "에이전트가 답변을 기다리지 않아요",
+  "relay.ask.dismiss.open": "닫기…",
+  "relay.ask.dismiss.receipt": "닫았어요 — 답장은 보내지 않았어요",
+  "relay.ask.dismiss.receipt_answered_in_chat": "닫았어요 — 대화에서 답변함",
+  "relay.ask.dismiss.receipt_moot": "닫았어요 — 더 이상 필요 없음",
+  "relay.ask.dismiss.title": "{count, plural, other {질문 닫기}}"
+}

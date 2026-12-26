@@ -1,0 +1,7 @@
+{
+  "cli.qwencloud_help.qwencloud_ticket": "Armazenar o cookie de sessão do console QwenCloud que /usage lê",
+  "cli.qwencloud_help.set": "Armazenar o cookie; o valor é lido de STDIN, nunca de argv",
+  "cli.qwencloud_help.status": "Se há um cookie armazenado e há quanto tempo; nunca o valor",
+  "cli.qwencloud_help.rm": "Remover o cookie armazenado",
+  "cli.qwencloud_help.migrate": "Mover um ticket em texto simples para o armazenamento de segredos criptografado"
+}

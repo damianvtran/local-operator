@@ -1,0 +1,11 @@
+{
+  "cli.services_help.services": "Levar os serviços fora do runtime desta máquina (daemons serve e daemons supervisionados) para a build atual, sem interromper nenhuma conversa em andamento",
+  "cli.services_help.services_description": "Tudo o que local_operator executa nesta máquina e que não é uma conversa. Um “serviço” é um daemon `lop serve` ou um LaunchAgent supervisionado — o retransmissor mobile, a ponte do navegador, o túnel e o agente de despertares. Os runtimes — os processos que mantêm suas conversas — nunca são interrompidos: “restart” recarrega um daemon serve no lugar, mantendo o pid e o socket dele.",
+  "cli.services_help.status": "Informar cada serviço fora do runtime, a build que ele serve e a build em que a instalação está",
+  "cli.services_help.status_description": "Somente leitura. Informa a build em que a instalação está e, para cada daemon `lop serve`, a build que ele está SERVINDO — os dois lados de cada comparação, porque o desvio comum nesta máquina é uma recompilação da mesma versão, em que só a versão não mostra que um daemon está atrasado.",
+  "cli.services_help.restart": "Levar todo serviço para a build atual (nunca interrompe um runtime)",
+  "cli.services_help.wait": "Quanto esperar para um daemon solicitado voltar na nova build (padrão: {wait_seconds}s; deve ser positivo). Um daemon que não conseguir é reportado, mantido servindo a build que carregou e tentado de novo no próximo `lop services restart`.",
+  "cli.services_help.reclaim": "Encerrar um daemon `lop serve` registrado, mas que não está servindo o próprio endereço (nunca um que esteja servindo)",
+  "cli.services_help.reclaim_description": "Pede a UM daemon serve, indicado pelo pid, que saia, escalando de SIGTERM para SIGKILL em um limite, depois de comprovar que o processo é o daemon serve deste produto e que ele não é o que serve o endereço citado em seu registro. `lop services status` lista os daemons a que isto se destina. Nunca é automático: o daemon pode estar supervisionando runtimes de sessão, e nenhum leitor de um registro consegue comprovar que um sucessor está pronto para assumir o lugar dele.",
+  "cli.services_help.pid": "O pid do daemon, exatamente como `lop services status` o imprime"
+}

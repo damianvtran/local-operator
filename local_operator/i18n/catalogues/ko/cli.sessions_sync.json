@@ -1,0 +1,5 @@
+{
+  "cli.sessions_sync.audit_degraded": "소유 기기가 이번 새로 고침의 감사 기록이 완전한지 확인하지 못했어요. 감사 기록 작성기를 확인하려면 소유 기기에서 `{command}` 명령을 실행하세요.",
+  "cli.sessions_sync.audit_legacy": "소유 기기가 이번 새로 고침의 감사 범위를 보고하지 않았어요.",
+  "cli.sessions_sync.audit_unconfirmed": "이번 새로 고침의 감사 범위를 확인할 수 없어요."
+}

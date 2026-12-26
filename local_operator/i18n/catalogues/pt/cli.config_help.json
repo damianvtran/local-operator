@@ -1,0 +1,11 @@
+{
+  "cli.config_help.config": "Gerenciar as configurações",
+  "cli.config_help.open": "Abrir o arquivo de configuração no editor padrão",
+  "cli.config_help.edit": "Editar um valor específico no arquivo de configuração",
+  "cli.config_help.edit_key": "Chave de configuração a atualizar (ex.: hosting, model_name, conversation_length, detail_length, max_learnings_history, auto_save_conversation)",
+  "cli.config_help.edit_value": "Novo valor para a chave de configuração (o tipo é convertido automaticamente com base na chave)",
+  "cli.config_help.list": "Listar as opções de configuração disponíveis e suas descrições",
+  "cli.config_help.create": "Criar um novo arquivo de configuração",
+  "cli.config_help.instructions": "Mostrar quais arquivos de instruções personalizadas uma sessão monta, em ordem (apenas caminhos e tamanhos, nunca o conteúdo)",
+  "cli.config_help.instructions_description": "Mostra quais arquivos de instruções personalizadas uma sessão monta, em ordem, com o tamanho que cada um contribuiu e se foi recolhido como duplicado, truncado ou se sobrepõe a uma fonte anterior. Apenas caminhos e tamanhos, nunca o conteúdo."
+}

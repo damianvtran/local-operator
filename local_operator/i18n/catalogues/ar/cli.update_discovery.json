@@ -1,0 +1,5 @@
+{
+  "cli.update_discovery.check.summary": "اكتشاف التحديثات: {source}؛ الإصدار {version}؛ الجاهزية {readiness}؛ عمر ذاكرة التخزين المؤقت {age}.",
+  "cli.update_discovery.check.cached_unverified": "تعذّر التحقق من أحدث إصدار على PyPI. الإصدار المخزَّن مؤقتًا {version} غير موثوق؛ لم يُثبَّت شيء.",
+  "cli.update_discovery.check.ahead": "إصدار local-operator المثبَّت {installed} أحدث من إصدار PyPI المرصود {latest}؛ لم تُجرَ أي محاولة للرجوع إلى إصدار أقدم."
+}

@@ -1,0 +1,11 @@
+{
+  "cli.services_help.services": "이 기기의 비런타임 서비스(serve 데몬과 관리 대상 데몬)를 현재 빌드로 옮겨요. 실행 중인 대화는 중지하지 않아요",
+  "cli.services_help.services_description": "이 기기에서 local_operator 프로그램이 실행하는 구성 요소 중 대화가 아닌 모든 것이에요. ‘서비스’는 `lop serve` 데몬 또는 관리 대상 LaunchAgent 서비스로, 모바일 중계, 브라우저 브리지, 터널, 깨우기 에이전트가 해당돼요. 런타임(대화를 담고 있는 프로세스)은 절대 중지하지 않아요. ‘restart’ 명령은 serve 데몬을 제자리에서 다시 불러오며 pid 값과 소켓을 유지해요.",
+  "cli.services_help.status": "비런타임 서비스별로 제공 중인 빌드와 설치된 빌드를 보고해요",
+  "cli.services_help.status_description": "읽기 전용이에요. 설치된 빌드와, 각 `lop serve` 데몬이 제공 중인 빌드를 모두 보여줘요. 이 기기에서 흔한 어긋남은 같은 버전으로 다시 빌드한 경우라서, 버전만으로는 데몬이 뒤처졌는지 알 수 없기 때문이에요.",
+  "cli.services_help.restart": "모든 서비스를 현재 빌드로 옮겨요(런타임은 절대 중지하지 않아요)",
+  "cli.services_help.wait": "요청한 데몬이 새 빌드로 돌아올 때까지 기다리는 시간(기본값: {wait_seconds}초, 양수여야 해요). 돌아오지 못한 데몬은 보고되고, 불러온 빌드로 계속 제공되며, 다음 `lop services restart`에서 다시 시도해요.",
+  "cli.services_help.reclaim": "기록은 있지만 자기 주소로 서비스하지 않는 `lop serve` 데몬을 종료해요(서비스 중인 데몬은 종료하지 않아요)",
+  "cli.services_help.reclaim_description": "pid 값으로 지정한 serve 데몬 하나에 종료를 요청하고, 한도에 도달하면 SIGTERM에서 SIGKILL 신호로 단계를 올려요. 먼저 해당 프로세스가 이 제품의 serve 데몬이며 기록에 적힌 주소를 서비스하는 데몬이 아님을 확인해요. 대상 데몬은 `lop services status`에서 볼 수 있어요. 자동으로는 실행되지 않아요. 데몬이 세션 런타임을 관리하고 있을 수 있고, 기록만으로는 후속 데몬이 준비됐는지 증명할 수 없기 때문이에요.",
+  "cli.services_help.pid": "데몬의 pid(`lop services status` 명령이 출력한 값 그대로)"
+}

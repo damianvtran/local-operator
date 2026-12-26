@@ -1,0 +1,68 @@
+{
+  "schema": 1,
+  "locale": "ar",
+  "namespace": "providers.openrouter",
+  "history_sha256": "017d83c6065146cc7d2506930763eeeb631911c7990b5af586f582ddd7d038ae",
+  "entries": [
+    {
+      "locale": "ar",
+      "namespace": "providers.openrouter",
+      "source_sha256": "946dc2737f26b609f30644ddf59cab70ecd7a26c5b6d25597dd7b029da777bbe",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openrouter/anthropic/claude-sonnet-5.5",
+        "date": "2026-12-25"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openrouter/openai/gpt-6.1-sol",
+        "date": "2026-12-25",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Idiomatic native audit pass for ar/ko/pt/uk expansion (session d500b4018780): translated by openrouter/anthropic/claude-sonnet-5.5; primary audit by openrouter/openai/gpt-6.1-sol, all BLOCKER/MAJOR findings remediated and verified 0 errors. Key parity 17 keys vs en; target sha256 16f701000e82c7ff…"
+    },
+    {
+      "locale": "ar",
+      "namespace": "providers.openrouter",
+      "source_sha256": "cf02ab5a16bfd9f52a67d7ed8b8672b166b80dd3727f0ba4d2505493722d00f2",
+      "target_sha256": "91ce597abd82ead5f74be353d0db6094a18e500373e7d50f2f0d64badccd7c94",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openrouter/anthropic/claude-sonnet-4.6",
+        "date": "2026-12-26"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openrouter/openai/gpt-6.1-sol",
+        "date": "2026-12-26",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Independent native audit pass (Native MSA labels verified idiomatic and consistent with sibling key spend/available labels; Latin/currency placeholder placement preserved.) PR #5908 round-1 remediation: translated by openrouter/anthropic/claude-sonnet-4.6 (proposer job 2a0a5f1ace29); independently audited by i18n-auditor openrouter/openai/gpt-6.1-sol (primary audit job 1298d5bd65b7, final confirmation job 6695360228e0). auditor job 1298d5bd65b7; auditor instance job-6695360228e0.",
+      "keys_reviewed": [
+        "providers.openrouter.login.manual_instructions",
+        "providers.openrouter.oauth.exchange_failed",
+        "providers.openrouter.oauth.exchange_invalid_code",
+        "providers.openrouter.oauth.exchange_unreachable",
+        "providers.openrouter.oauth.manual_prompt_required",
+        "providers.openrouter.usage.available",
+        "providers.openrouter.usage.budget_fallback",
+        "providers.openrouter.usage.credits_balance",
+        "providers.openrouter.usage.credits_unavailable",
+        "providers.openrouter.usage.free_tier_note",
+        "providers.openrouter.usage.grant_remaining",
+        "providers.openrouter.usage.guardrail_budget",
+        "providers.openrouter.usage.key_limit",
+        "providers.openrouter.usage.key_spend",
+        "providers.openrouter.usage.member_budget",
+        "providers.openrouter.usage.purchased_total",
+        "providers.openrouter.usage.spend_periods",
+        "providers.openrouter.usage.total_spend",
+        "providers.openrouter.usage.workspace_budget"
+      ]
+    }
+  ]
+}

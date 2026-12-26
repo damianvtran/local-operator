@@ -1,0 +1,21 @@
+{
+  "wire.providers.reauth.sign_in_expired": "انتهت صلاحية تسجيل دخولك إلى {label} ولا يمكن تجديده تلقائيًا. سجّل الدخول مجددًا: /login {provider} في التطبيق، أو lop login {provider} في الطرفية.",
+  "wire.providers.reauth.session_policy": "يتطلب Google Workspace لديك تسجيل الدخول إلى {label} مرة أخرى (Google Cloud session control)، لذا لا يمكن تجديد تسجيل الدخول تلقائيًا. سجّل الدخول مجددًا: /login {provider} في التطبيق، أو lop login {provider} في الطرفية.",
+  "wire.providers.reauth.mfa_enrollment_required": "يتطلب {org_name} التحقق بخطوتين، لذا لا يمكن تجديد تسجيل دخولك إلى Radient تلقائيًا. سجّل الدخول مجددًا لإعداد تطبيق مصادقة: /login radient في التطبيق، أو lop login radient في الطرفية.",
+  "wire.providers.reauth.mfa_enrollment_required_generic": "تتطلب مؤسستك التحقق بخطوتين، لذا لا يمكن تجديد تسجيل دخولك إلى Radient تلقائيًا. سجّل الدخول مجددًا لإعداد تطبيق مصادقة: /login radient في التطبيق، أو lop login radient في الطرفية.",
+  "wire.providers.reauth.mfa_reauth_required": "يتطلب {org_name} تسجيل دخول إلى Radient موثّقًا بالتحقق بخطوتين، لذا لا يمكن تجديد هذه الجلسة تلقائيًا. سجّل الدخول مجددًا برمز تطبيق المصادقة: /login radient في التطبيق، أو lop login radient في الطرفية.",
+  "wire.providers.reauth.mfa_reauth_required_generic": "تتطلب مؤسستك تسجيل دخول إلى Radient موثّقًا بالتحقق بخطوتين، لذا لا يمكن تجديد هذه الجلسة تلقائيًا. سجّل الدخول مجددًا برمز تطبيق المصادقة: /login radient في التطبيق، أو lop login radient في الطرفية.",
+  "wire.providers.reauth.status_sign_in_required": "يلزم تسجيل الدخول",
+  "wire.providers.reauth.status_session_policy": "يلزم تسجيل الدخول (سياسة Workspace)",
+  "wire.providers.reauth.status_mfa_enrollment_required": "يلزم تسجيل الدخول (إعداد التحقق بخطوتين)",
+  "wire.providers.reauth.status_mfa_reauth_required": "يلزم تسجيل الدخول (التحقق بخطوتين)",
+  "wire.providers.reauth.partial_sign_out": "تم تسجيل الخروج من 1 من أصل {total} تسجيلات دخول إلى {label} ({identity}). سجّل الدخول مجددًا: /login {provider} في التطبيق، أو lop login {provider} في الطرفية.",
+  "wire.providers.reauth.org_mfa_enrollment_required": "يتطلب {org_name} التحقق بخطوتين للوصول إلى هذه المؤسسة. سجّل الدخول مجددًا لإعداد تطبيق مصادقة: /login radient في التطبيق، أو lop login radient في الطرفية.",
+  "wire.providers.reauth.org_mfa_enrollment_required_generic": "تتطلب مؤسستك التحقق بخطوتين للوصول إلى هذه المؤسسة. سجّل الدخول مجددًا لإعداد تطبيق مصادقة: /login radient في التطبيق، أو lop login radient في الطرفية.",
+  "wire.providers.reauth.org_mfa_reauth_required": "يتطلب {org_name} تسجيل دخول إلى Radient موثّقًا بالتحقق بخطوتين للوصول إلى هذه المؤسسة. سجّل الدخول مجددًا برمز تطبيق المصادقة: /login radient في التطبيق، أو lop login radient في الطرفية.",
+  "wire.providers.reauth.org_mfa_reauth_required_generic": "تتطلب مؤسستك تسجيل دخول إلى Radient موثّقًا بالتحقق بخطوتين للوصول إلى هذه المؤسسة. سجّل الدخول مجددًا برمز تطبيق المصادقة: /login radient في التطبيق، أو lop login radient في الطرفية.",
+  "wire.providers.reauth.desktop_org_mfa_enrollment_required": "يتطلب {org_name} التحقق بخطوتين للوصول إلى هذه المؤسسة. اختر «تسجيل الدخول إلى Radient» لإعداد تطبيق مصادقة واستعادة الوصول.",
+  "wire.providers.reauth.desktop_org_mfa_enrollment_required_generic": "تتطلب مؤسستك التحقق بخطوتين للوصول إلى هذه المؤسسة. اختر «تسجيل الدخول إلى Radient» لإعداد تطبيق مصادقة واستعادة الوصول.",
+  "wire.providers.reauth.desktop_org_mfa_reauth_required": "يتطلب {org_name} تسجيل دخول إلى Radient موثّقًا بالتحقق بخطوتين للوصول إلى هذه المؤسسة. اختر «تسجيل الدخول إلى Radient» للتحقق برمز تطبيق المصادقة واستعادة الوصول.",
+  "wire.providers.reauth.desktop_org_mfa_reauth_required_generic": "تتطلب مؤسستك تسجيل دخول إلى Radient موثّقًا بالتحقق بخطوتين للوصول إلى هذه المؤسسة. اختر «تسجيل الدخول إلى Radient» للتحقق برمز تطبيق المصادقة واستعادة الوصول."
+}

@@ -1267,8 +1267,11 @@ def _shorten_reauth_clause(clause: str, budget: int, cmd: str) -> str | None:
 
 
 def _isolate_footer_line(line: str, *, cmd: str | None = None) -> str:
-    """Apply post-fit Urdu bidi isolation to a footer row containing RTL prose."""
-    if not line or active_locale() != "ur":
+    """Apply post-fit RTL bidi isolation to a footer row containing RTL prose."""
+    from local_operator.i18n.resolve import RTL_LOCALES
+
+    source_locale = active_locale()
+    if not line or source_locale not in RTL_LOCALES:
         return line
     if not any("\u0600" <= ch <= "\u06ff" or "\u0750" <= ch <= "\u077f" for ch in line):
         return line
@@ -1279,7 +1282,7 @@ def _isolate_footer_line(line: str, *, cmd: str | None = None) -> str:
 
     clean = strip_display_controls(line)
     spans = trailing_command_spans(clean, cmd) if cmd else ()
-    record = RenderedMessage(text=clean, source_locale="ur")
+    record = RenderedMessage(text=clean, source_locale=source_locale)
     try:
         return isolated_status_text(record, spans)
     except ValueError:
@@ -1305,9 +1308,10 @@ def _fit_clauses(clauses: list[str], width: int) -> str:
     command, NOT the generic ``/login <provider>`` access note) are NEVER
     silently dropped behind a leading scroll-window count (``10 of 20``) and
     never have ``/login <id>`` clipped mid-command: their label shortens first,
-    then falls back to the bare command, and Urdu bidi isolation is applied
+    then falls back to the bare command, and RTL bidi isolation is applied
     AFTER fitting so slicing never leaves an unmatched isolate delimiter.
     """
+    from local_operator.i18n.resolve import RTL_LOCALES
     from local_operator.tui.i18n_status import strip_display_controls
 
     had_isolates = any(
@@ -1353,7 +1357,7 @@ def _fit_clauses(clauses: list[str], width: int) -> str:
     joined = _SEAM.join(kept)
     fitted = joined if cell_len(joined) <= width else truncate_cells(joined, width)
     final_cmd = _concrete_login_cmd(fitted)
-    if had_isolates or (reauth_indices and active_locale() == "ur"):
+    if had_isolates or (reauth_indices and active_locale() in RTL_LOCALES):
         return _isolate_footer_line(fitted, cmd=final_cmd)
     return fitted
 

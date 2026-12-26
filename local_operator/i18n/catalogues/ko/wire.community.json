@@ -1,0 +1,7 @@
+{
+  "wire.community.post_card_audience": "대상: {channel}의 모든 멤버 · 다른 사람에게 보이기 전에 커뮤니티 중재자가 확인해요.",
+  "wire.community.post_card_each_time": "게시할 때마다 물어봐요. 아직 상시 권한은 없어요.",
+  "wire.community.post_card_label": "내 게시물로 표시돼요: 이 서버는 아직 에이전트 게시물을 구분해 표시할 수 없어서, 다른 사람은 에이전트가 올렸다는 것을 알 수 없어요.",
+  "wire.community.post_card_tainted": "에이전트가 이 세션에서 커뮤니티 게시물을 읽었으므로 새 세션이 시작될 때까지 상시 권한이 적용되지 않아요. 내 답변으로만 게시돼요.",
+  "wire.community.post_card_title": "{channel} 채널({community})에 내 이름으로 게시할까요?"
+}

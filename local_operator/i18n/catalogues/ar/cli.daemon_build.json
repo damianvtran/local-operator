@@ -1,0 +1,7 @@
+{
+  "cli.daemon_build.install_restarted": "أُعيد تشغيل الخدمة العاملة على البناء الجديد (كانت لا تزال تعمل على {generation})",
+  "cli.daemon_build.install_restarted_unconfirmed": "أُعيد تشغيل الخدمة العاملة لأنه تعذّر التأكد من أن بنائها هو الأحدث",
+  "cli.daemon_build.install_restart_failed": "تعذّرت إعادة تشغيل الخدمة العاملة على البناء الجديد؛ شغّل `{command}` لنقلها إليه",
+  "cli.daemon_build.install_unconfirmed": "تعذّر التأكد من أن الخدمة العاملة على البناء الجديد؛ شغّل `{command}` إذا كانت لا تزال تتصرف كالبناء القديم",
+  "cli.daemon_build.status_stale": "تعمل على بناء أقدم ({generation})؛ شغّل `{command}` لإعادة تشغيلها على البناء الجديد"
+}

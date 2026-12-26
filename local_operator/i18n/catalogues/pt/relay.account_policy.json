@@ -1,0 +1,15 @@
+{
+  "relay.account_policy.title": "Configurações do computador",
+  "relay.account_policy.back": "Voltar",
+  "relay.account_policy.loading": "Carregando o roteamento de contas…",
+  "relay.account_policy.save": "Salvar política",
+  "relay.account_policy.saving": "Salvando…",
+  "relay.account_policy.saved": "Salvo neste computador.",
+  "relay.account_policy.retry": "Tentar novamente",
+  "relay.account_policy.unavailable": "As configurações de roteamento de contas não estão disponíveis neste retransmissor. Atualize o Local Operator neste computador.",
+  "relay.account_policy.error": "Não foi possível confirmar a alteração. Verifique a conexão e recarregue para ler a política atual.",
+  "relay.account_policy.scope": "As alterações valem apenas para este computador.",
+  "relay.account_policy.entry": "configurações",
+  "relay.account_policy.rejected": "A alteração não foi salva. Verifique o valor ou as configurações deste computador e tente de novo.",
+  "relay.account_policy.load_error": "Não foi possível carregar o roteamento de contas. Verifique a conexão e tente de novo."
+}

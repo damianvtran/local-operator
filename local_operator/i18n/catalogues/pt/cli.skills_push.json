@@ -1,0 +1,9 @@
+{
+  "cli.skills_push.stale_base": "O hub passou para {head} depois da linha de base de push {base} deste vínculo, então nada foi publicado: mesclar com uma linha de base mais antiga poderia republicar texto que o hub já substituiu.",
+  "cli.skills_push.stale_base_next": "Próximo passo seguro: a linha de base de push agora aponta para o head {head} do hub. Revise as alterações do hub com `lop skills sync --name {name} --check` e execute `lop skills push {name}` de novo; suas edições locais são reaplicadas sobre o documento atual do hub.",
+  "cli.skills_push.stale_base_bundle_next": "Próximo passo seguro: traga a árvore do hub para sua cópia com `lop skills sync --name {name}`, reaplique sua alteração e execute `lop skills push {name}` de novo.",
+  "cli.skills_push.merge_refused_next": "Próximo passo seguro: a linha de base de push agora aponta para o head do hub{head}. Execute `lop skills sync --name {name}` para trazer as alterações do hub para sua cópia (resolva qualquer conflito informado), reaplique sua edição se ela se perdeu e execute `lop skills push {name}`. Não copie uma versão mais antiga por cima do texto do hub.",
+  "cli.skills_push.verified": "Verificado: o head {revision} do hub contém exatamente o documento enviado por este push.",
+  "cli.skills_push.verify_mismatch": "Aviso: o head {revision} do hub NÃO corresponde ao documento enviado por este push; o hub pode agora conter conteúdo diferente. Inspecione-o com `lop skills sync --name {name} --check` antes de fazer push de novo.",
+  "cli.skills_push.verify_unavailable": "Não verificado: não foi possível reler o hub após o push ({reason}). Verifique com `lop skills sync --name {name} --check`."
+}

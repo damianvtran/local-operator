@@ -1,0 +1,6 @@
+{
+  "tui.busy_delivery.queue_notice": "у черзі — чекає, інструменти працюють",
+  "tui.busy_delivery.both_notice": "у черзі — чекає, потім скерує, якщо довго",
+  "tui.busy_delivery.steer_notice": "скерування — може зупинити інструмент",
+  "tui.busy_delivery.steer_joined_notice": "скерування — піде разом із вашим скеруванням"
+}

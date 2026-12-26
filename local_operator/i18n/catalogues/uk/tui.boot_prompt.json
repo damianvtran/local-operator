@@ -1,0 +1,4 @@
+{
+  "tui.boot_prompt.returned_to_composer": "Ваш початковий промпт не надіслано — він у полі введення.",
+  "tui.boot_prompt.not_sent_kept_draft": "Ваш початковий промпт не надіслано: {prompt}"
+}

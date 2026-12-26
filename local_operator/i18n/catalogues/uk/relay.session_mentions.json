@@ -1,0 +1,8 @@
+{
+  "relay.session_mentions.copy_id_label": "Копіювати ID сесії {id}",
+  "relay.session_mentions.open_hint": "Виберіть, щоб відкрити сесію",
+  "relay.session_mentions.pill_label": "Відкрити сесію {name} ({status})",
+  "relay.session_mentions.pill_label_current": "{name} (поточна сесія)",
+  "relay.session_mentions.pill_label_unknown": "Відкрити сесію {name}",
+  "relay.session_mentions.remote_device": "На пристрої {device}"
+}

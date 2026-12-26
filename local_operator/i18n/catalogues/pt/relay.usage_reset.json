@@ -1,0 +1,14 @@
+{
+  "relay.usage_reset.badge": "Redefinir · {count}",
+  "relay.usage_reset.confirm_title": "{provider} · Conta {index} de {count}",
+  "relay.usage_reset.confirm_prompt": "{count, plural, one {Usa o último crédito de redefinição; limpa as janelas de limite de taxa desta conta.} other {Usa 1 de # créditos de redefinição; limpa as janelas de limite de taxa desta conta.}}",
+  "relay.usage_reset.cancel": "Cancelar",
+  "relay.usage_reset.confirm": "Redefinir",
+  "relay.usage_reset.busy": "Redefinindo…",
+  "relay.usage_reset.outcome_reset": "{count, plural, =0 {Redefinição aplicada.} one {Redefinição aplicada — # janela limpa.} other {Redefinição aplicada — # janelas limpas.}}",
+  "relay.usage_reset.outcome_already_redeemed": "Esta redefinição já havia sido aplicada.",
+  "relay.usage_reset.outcome_no_credit": "Não há mais créditos de redefinição.",
+  "relay.usage_reset.outcome_nothing_to_reset": "Nada estava acima do limite, então nenhuma janela precisou ser limpa.",
+  "relay.usage_reset.outcome_failed": "Redefinição não confirmada. Tente de novo para checar — não usará um segundo crédito.",
+  "relay.usage_reset.refused": "Nada foi gasto — a redefinição foi recusada. Atualize a lista."
+}

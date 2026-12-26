@@ -1,0 +1,8 @@
+{
+  "cli.monitor_help.monitor": "Inspecionar monitores permanentes e cancelar um em uma sessão fechada",
+  "cli.monitor_help.status": "todos os monitores desta máquina, o mais próximo primeiro",
+  "cli.monitor_help.json": "saída legível por máquina",
+  "cli.monitor_help.cancel": "cancelar um monitor em uma sessão sem runtime aberto (uma sessão ativa altera os próprios monitores por dentro)",
+  "cli.monitor_help.session": "id da sessão a que o monitor pertence",
+  "cli.monitor_help.monitor_id": "id do monitor (m1, m2, …)"
+}

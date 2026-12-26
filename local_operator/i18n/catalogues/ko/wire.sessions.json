@@ -1,0 +1,17 @@
+{
+  "wire.sessions.approval_park_local": "유휴 상태면 {address} 세션을 park: 런타임을 종료해 메모리를 확보하고 깨우기와 모니터는 계속 활성 상태로 유지해요. 작업 중이면 거부돼요",
+  "wire.sessions.approval_park_self": "이 턴이 끝난 뒤 이 세션을 park: 런타임을 종료해 메모리를 확보하고 깨우기와 모니터는 계속 활성 상태로 유지해요",
+  "wire.sessions.approval_stop_local": "유휴 상태면 {address} 세션을 중지: 세션 임대를 해제하며 신호는 보내지 않아요. 작업 중이면 거부돼요",
+  "wire.sessions.approval_stop_peer": "{address} 세션을 {peer} 기기에서 중지: 이 빌드에서는 항상 거부되며 아무것도 전송되지 않아요",
+  "wire.sessions.park_done": "“{name}” 세션을 park했어요 — {wakes, plural, other {깨우기 #개}}와 {monitors, plural, other {모니터 #개}}는 활성 상태로 유지돼요. 하나가 실행되면 관리 프로세스가 세션을 다시 열어요",
+  "wire.sessions.park_self_refused_busy": "하위 에이전트, 백그라운드 작업 또는 열려 있는 질문이 남아 있는 동안에는 이 세션이 스스로 park할 수 없어서 아무것도 예약되지 않았어요. 해당 작업이 끝난 뒤에 park하세요.",
+  "wire.sessions.park_self_scheduled": "이 세션은 이 턴이 끝나는 즉시 park돼요: 런타임이 종료되어 메모리를 확보하고, {wakes, plural, other {깨우기 #개}}와 {monitors, plural, other {모니터 #개}}는 활성 상태로 유지돼요. 하나가 실행되거나 메시지가 도착하면 다시 열려요.",
+  "wire.sessions.stop_dormant_hint": "중지하면 세션을 다시 열 때까지 깨우기와 모니터가 휴면 상태가 돼요. 메모리를 확보하면서 활성 상태를 유지하려면 대신 op='park' 값을 사용하세요.",
+  "wire.sessions.stop_pending": "“{name}” 세션이 중지를 수락했지만 {seconds}초가 지나도 종료되지 않았어요. 신호는 보내지 않았어요 — 다시 시도하기 전에 세션 목록을 확인하세요.",
+  "wire.sessions.stop_refused_busy": "“{name}” 세션이 지금 작업 중이어서(턴, 승인, 하위 에이전트 또는 작업) 아무것도 중지하지 않았고 신호도 보내지 않았어요. 유휴 상태가 되면 다시 시도하세요.",
+  "wire.sessions.stop_refused_old_owner": "“{name}” 세션은 유휴 상태에서만 중지하는 방식을 보장할 수 없는 이전 빌드에서 실행 중이므로 아무것도 중지하지 않았고 신호도 보내지 않았어요. 다시 시도해도 달라지지 않아요 — 운영자에게 중지를 요청하세요.",
+  "wire.sessions.stop_refused_unanswered": "“{name}” 세션이 응답하지 않아 유휴 상태에서만 중지하는 방식을 확인할 수 없었고 신호도 보내지 않았어요. 먼저 세션 목록을 확인하세요 — 이미 사라졌을 수 있어요.",
+  "wire.sessions.stop_refused_wake": "“{name}” 세션은 유휴 상태지만 대기 구간 안에 예약된 깨우기가 있어 아무것도 중지하지 않았고 신호도 보내지 않았어요. 해당 깨우기가 실행된 뒤 다시 시도하세요.",
+  "wire.sessions.stop_remote_refused": "이 빌드에서는 다른 기기의 세션을 여기서 중지할 수 없어요. 유휴 상태에서만 종료하고 신호를 보내지 않는 방식을 보장할 수 없어 아무것도 전송하지 않았어요. 운영자가 해당 기기에서 중지할 수 있어요.",
+  "wire.sessions.stop_self_refused": "대상이 이 세션이며, 세션은 스스로 중지할 수 없어요. 다른 세션에서 중지하세요."
+}

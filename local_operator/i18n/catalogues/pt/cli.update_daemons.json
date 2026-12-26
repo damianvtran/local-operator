@@ -1,0 +1,9 @@
+{
+  "cli.update_daemons.incomplete_heading": "a atualização foi instalada, mas estes serviços ainda estão na build antiga:",
+  "cli.update_daemons.incomplete_row": "  {name}: {remedy}",
+  "cli.update_daemons.remedy_fallback": "execute `lop services status` para ver o motivo e como migrá-lo",
+  "cli.update_daemons.migrate_needs_uv": "migração recusada: o layout de gerações é construído com `uv`, e `uv` não foi encontrado no PATH. Instale `uv` e execute `lop install migrate` de novo; nada foi copiado",
+  "cli.update_daemons.migrate_next_update": "{installer} não altera mais o `lop` no PATH; atualize-o com `lop update` (requer `uv`)",
+  "cli.update_daemons.migrate_next_services": "próximo passo: execute `lop services restart` para levar o daemon serve e os daemons supervisionados para a nova build, depois `lop refresh --all` para mover as sessões ociosas",
+  "cli.update_daemons.inplace_daemons_advice": "a instalação foi substituída no lugar, então os daemons em execução ainda estão na build anterior e `lop update` não consegue movê-los daqui. Execute `lop install migrate` e depois `lop services restart`, ou reinicie o aplicativo e seus daemons"
+}

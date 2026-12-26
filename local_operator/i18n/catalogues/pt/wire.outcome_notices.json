@@ -1,0 +1,4 @@
+{
+  "wire.outcome_notices.closed": "Concluída — runtime encerrado",
+  "wire.outcome_notices.retired": "Encerrada para atualização — um turno em andamento foi cortado; a saída anterior foi mantida"
+}

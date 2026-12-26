@@ -1,0 +1,13 @@
+{
+  "wire.errors.files.audio_type": "Недозволений тип аудіофайлу: {mime_type}",
+  "wire.errors.files.heic_conversion": "Не вдалося перетворити файл HEIC/HEIF: {error}",
+  "wire.errors.files.html_type": "Недозволений тип HTML-файлу: {mime_type}",
+  "wire.errors.files.html_utf8": "Файл HTML не є коректним текстом UTF-8.",
+  "wire.errors.files.image_type": "Недозволений тип файлу зображення: {mime_type}",
+  "wire.errors.files.internal_error": "Внутрішня помилка сервера: {error}",
+  "wire.errors.files.sign_auth": "Потрібен локальний токен доступу або bearer настільного застосунку.",
+  "wire.errors.files.sign_path": "path не має бути порожнім.",
+  "wire.errors.files.sign_route": "route має бути одним із: {routes}",
+  "wire.errors.files.sign_ttl": "ttl_s має бути від 1 до {maximum}.",
+  "wire.errors.files.video_type": "Недозволений тип відеофайлу: {mime_type}"
+}

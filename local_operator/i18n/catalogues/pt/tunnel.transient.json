@@ -1,0 +1,5 @@
+{
+  "tunnel.transient.authorization_unavailable.label": "A Radient pediu para desacelerar",
+  "tunnel.transient.authorization_unavailable.relay": "A Radient pediu a este computador que desacelere as verificações de autorização do retransmissor, em geral porque muitas solicitações chegaram desta rede ao mesmo tempo. Não há nada de errado com o login nem com este computador; ele se reautoriza sozinho assim que a Radient voltar a responder.",
+  "tunnel.transient.authorization_unavailable.terminal": "A Radient respondeu à verificação de autorização do conector com HTTP 429 ou 408 (desacelerar), então o login, a cobrança e este computador não são a causa. O conector continua atendendo celulares por até 10 minutos após a última verificação bem-sucedida, espera o tempo que a Radient pedir antes de verificar de novo e se reautoriza sozinho; nenhum comando local é necessário."
+}

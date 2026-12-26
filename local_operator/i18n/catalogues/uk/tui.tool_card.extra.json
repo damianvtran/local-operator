@@ -1,0 +1,18 @@
+{
+  "tui.tool_card.extra.compose.composed": "{size} складено",
+  "tui.tool_card.extra.compose.composing": "складання… {facts}",
+  "tui.tool_card.extra.compose.never_sent": "не надіслано · {facts}",
+  "tui.tool_card.extra.compose.nothing_composed": "нічого не складено",
+  "tui.tool_card.extra.fetch.attempts": "{count, plural, one {{shown} спроба} few {{shown} спроби} many {{shown} спроб} other {{shown} спроби}}",
+  "tui.tool_card.extra.fetch.attempts_profiles": "{count, plural, one {{shown} спроба ({profiles})} few {{shown} спроби ({profiles})} many {{shown} спроб ({profiles})} other {{shown} спроби ({profiles})}}",
+  "tui.tool_card.extra.fetch.lines": "{count, plural, one {{shown} рядок} few {{shown} рядки} many {{shown} рядків} other {{shown} рядка}}",
+  "tui.tool_card.extra.search.provider": "Провайдер: {provider}",
+  "tui.tool_card.extra.search.provider_auth": "Провайдер: {provider} ({auth_mode})",
+  "tui.tool_card.extra.search.sources": "Джерела:",
+  "tui.tool_card.extra.search.untitled": "Результат без назви",
+  "tui.tool_card.extra.send.failed_reason": "{word}: {cause}",
+  "tui.tool_card.extra.send.mode.now": "зараз",
+  "tui.tool_card.extra.send.mode.quiet": "тихо",
+  "tui.tool_card.extra.send.mode.wake": "будити",
+  "tui.tool_card.extra.send.model": "модель"
+}

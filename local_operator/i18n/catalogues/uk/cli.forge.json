@@ -1,0 +1,18 @@
+{
+  "cli.forge.refusal.access_off": "Цей пристрій не має доступу до бота для цього. {detail}",
+  "cli.forge.refusal.wrong_org": "Бот не працює в цьому репозиторії. {detail}",
+  "cli.forge.refusal.mac_only": "Це можна зробити лише на пристрої, якому належить бот. {detail}",
+  "cli.forge.refusal.mac_offline": "Від пристрою, якому належить бот, не надійшло відповіді. Commit у безпеці на цьому пристрої. {detail}",
+  "cli.forge.refusal.protected_branch": "Боту не можна виконувати push у цей branch, тож нічого не надіслано. {detail}",
+  "cli.forge.refusal.branches_only": "Push можна виконати лише для branch, тож нічого не надіслано. {detail}",
+  "cli.forge.refusal.no_delete": "Бот не видаляє branch. {detail}",
+  "cli.forge.refusal.no_force": "Цей push видалив би commit, які вже є в branch, тож нічого не надіслано. {detail}",
+  "cli.forge.refusal.author_not_bot": "Автором і committer кожного нового commit має бути бот, тож нічого не надіслано. {detail}",
+  "cli.forge.refusal.branch_not_ours": "Цей branch належить комусь іншому, тож нічого не надіслано. {detail}",
+  "cli.forge.refusal.auto_merge_on": "Відкритий запит налаштовано на автоматичний merge, тож нічого не змінено. {detail}",
+  "cli.forge.refusal.workflow_file": "Один із commit змінює файл workflow, тож нічого не надіслано. {detail}",
+  "cli.forge.refusal.quick_action": "Текст містить рядок, який платформа GitHub або GitLab виконала б як команду, тож нічого не надіслано. {detail}",
+  "cli.forge.refusal.not_ours": "Бот не відкривав цей запит, тож нічого не змінено. {detail}",
+  "cli.forge.refusal.too_large": "Перевищено ліміт, тож операцію зупинено. {detail}",
+  "cli.forge.refusal.forge_error": "Операцію не завершено. {detail}"
+}

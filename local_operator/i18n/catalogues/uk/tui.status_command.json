@@ -1,0 +1,3 @@
+{
+  "tui.status_command.failed": "Команда рядка стану завершилася помилкою ({error}). Перевірте display.composer.command."
+}

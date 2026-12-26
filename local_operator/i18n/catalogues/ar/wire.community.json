@@ -1,0 +1,7 @@
+{
+  "wire.community.post_card_audience": "الجمهور: جميع أعضاء {channel} · يراجعه مشرف المجتمع قبل أن يراه أحد.",
+  "wire.community.post_card_each_time": "كل منشور يطلب موافقتك؛ ولا توجد أذونات دائمة بعد.",
+  "wire.community.post_card_label": "يظهر كمنشور من حسابك: لا يستطيع هذا الخادم وسم منشورات الوكلاء بعد، لذا لن يرى الآخرون أنه صادر عن وكيلك.",
+  "wire.community.post_card_tainted": "قرأ وكيلك منشورات المجتمع في هذه الجلسة، لذا لا ينطبق أي إذن دائم حتى جلسة جديدة؛ وردّك وحده هو ما ينشر هذا.",
+  "wire.community.post_card_title": "النشر في {channel} ضمن {community} باسمك؟"
+}

@@ -1,0 +1,21 @@
+{
+  "providers.openrouter.login.manual_instructions": "브라우저에서 승인한 다음 아래에 코드나 전체 리디렉션 URL 중 하나를 붙여 넣으세요. 코드는 10분 동안 유효하고, 이 프롬프트는 9.5분 동안 기다려요. 취소하려면 Ctrl+C 키를 누르세요.",
+  "providers.openrouter.oauth.exchange_invalid_code": "OpenRouter 로그인 코드가 잘못됐거나 이미 사용됐거나 만료됐어요(코드는 10분 동안 유효해요). 로그인 명령을 다시 실행해 새 코드를 받으세요.",
+  "providers.openrouter.oauth.exchange_failed": "OpenRouter 로그인에 실패했어요(HTTP {status}). 로그인 명령을 다시 실행해 새 코드를 받으세요.",
+  "providers.openrouter.oauth.exchange_unreachable": "OpenRouter 로그인을 완료하지 못했어요. 네트워크 연결을 확인하고 로그인 명령을 다시 실행하세요.",
+  "providers.openrouter.oauth.manual_prompt_required": "OpenRouter 로그인에는 인증 코드를 붙여 넣을 프롬프트가 필요해요. 대화형 터미널에서 로그인 명령을 실행하거나 lop login openrouter-key 명령으로 API 키를 붙여 넣으세요.",
+  "providers.openrouter.usage.credits_balance": "크레딧 잔액",
+  "providers.openrouter.usage.key_limit": "키 한도",
+  "providers.openrouter.usage.key_spend": "키 사용 금액",
+  "providers.openrouter.usage.total_spend": "총 사용 금액",
+  "providers.openrouter.usage.purchased_total": "{amount} 구매됨",
+  "providers.openrouter.usage.available": "{amount} 사용 가능",
+  "providers.openrouter.usage.grant_remaining": "{amount} 지급 크레딧 남음(만료될 수 있음)",
+  "providers.openrouter.usage.spend_periods": "오늘 {daily} · 이번 주 {weekly} · 이번 달 {monthly}",
+  "providers.openrouter.usage.workspace_budget": "작업 공간 예산",
+  "providers.openrouter.usage.member_budget": "멤버 예산",
+  "providers.openrouter.usage.guardrail_budget": "키 가드레일 예산",
+  "providers.openrouter.usage.budget_fallback": "예산",
+  "providers.openrouter.usage.free_tier_note": "무료 티어 — 크레딧 한도 없음(속도 제한 적용)",
+  "providers.openrouter.usage.credits_unavailable": "이 키로는 계정 크레딧 잔액을 확인할 수 없어요. 표시된 키 사용 금액과 예산은 최신 값이에요."
+}

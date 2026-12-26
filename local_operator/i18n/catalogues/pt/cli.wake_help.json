@@ -1,0 +1,19 @@
+{
+  "cli.wake_help.wake": "Inspecionar os despertares agendados e o supervisor que os dispara",
+  "cli.wake_help.status": "se há um supervisor instalado e o que ele dispararia em seguida",
+  "cli.wake_help.json": "saída legível por máquina",
+  "cli.wake_help.status_install": "instalar o supervisor agora em vez de esperar o próximo agendamento",
+  "cli.wake_help.status_uninstall": "remover o supervisor; os despertares agendados só disparam quando há uma sessão aberta",
+  "cli.wake_help.install": "instalar ou reparar o supervisor agora (reinicia um que esteja obsoleto ou parado)",
+  "cli.wake_help.list": "todos os despertares agendados nesta máquina, do mais próximo ao mais distante",
+  "cli.wake_help.create": "agendar um despertar para uma sessão (instala o supervisor sob demanda)",
+  "cli.wake_help.create_session": "ID da sessão a despertar",
+  "cli.wake_help.create_when": "quando disparar: uma duração (“in 2m”, “45s”) ou um horário (“at 09:30”)",
+  "cli.wake_help.create_message": "o prompt automático entregue quando disparar (no máximo {max} caracteres)",
+  "cli.wake_help.create_every": "repetir a cada DURATION depois do primeiro disparo (“5m”, “1h”, “8h30m”)",
+  "cli.wake_help.create_until": "parar de repetir depois deste horário (“in 7d”, “at 09:30”)",
+  "cli.wake_help.create_limit": "parar de repetir após N disparos",
+  "cli.wake_help.create_notify": "notificar ao concluir o turno do despertar (padrão silencioso: os ramos com script seguem o contrato; turnos com erro sempre notificam)",
+  "cli.wake_help.serve": "executar o supervisor em primeiro plano (o que o LaunchAgent executa)",
+  "cli.wake_help.serve_once": "disparar o que estiver pendente agora e sair"
+}

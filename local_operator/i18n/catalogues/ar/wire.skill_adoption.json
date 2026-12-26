@@ -1,0 +1,19 @@
+{
+  "wire.skill_adoption.preview_required": "تحتاج هذه المهارة المحلية إلى معاينة merge قبل ربطها. شغّل `lop skills pull` بمعرّف المهارة والنطاق والخيارات نفسها مع `--dry-run`. راجع كلا الفرقين، ثم كرّر الخيارات نفسها مع `--adopt-receipt <receipt> --yes` للتأكيد.",
+  "wire.skill_adoption.preview_changed": "تغيّرت المهارة المحلية أو مراجعة Hub أو سياسة الربط بعد هذه المعاينة. أنشئ معاينة جديدة وراجعها قبل التطبيق.",
+  "wire.skill_adoption.needs_choice": "تعذّر إنتاج نسخة موحّدة بأمان. عاين خيارًا صريحًا: الإبقاء على النسخة المحلية وربطها، أو أخذ نسخة Hub مع نسخة احتياطية.",
+  "wire.skill_adoption.preview_title": "راجع الإرشادات المحلية وإرشادات Hub قبل الربط",
+  "wire.skill_adoption.confirm": "تطبيق تبنّي المهارة هذا بعد مراجعته؟ [y/N] ",
+  "wire.skill_adoption.cancelled": "تم الإلغاء. لم تتغير المهارة المحلية.",
+  "wire.skill_adoption.dry_run_help": "معاينة التثبيت أو التبنّي دون تغيير المهارة المحلية",
+  "wire.skill_adoption.receipt_help": "تطبيق معاينة التبنّي التي سبقت مراجعتها",
+  "wire.skill_adoption.strategy_help": "اختيار merge أو keep-local أو take-hub لمعاينة التبنّي",
+  "wire.skill_adoption.no_llm_help": "عدم إرسال نص المهارة إلى نموذج merge",
+  "wire.skill_adoption.backup_label": "لقطة المجلد الأصلي: {path} (SHA-256 {hash})",
+  "wire.skill_adoption.receipt_label": "إيصال معاينة التبنّي: {receipt}",
+  "wire.skill_adoption.no_apply": "معاينة فقط. لم يتم تثبيت أو ربط أي شيء.",
+  "wire.skill_adoption.inherited_assets": "تُحفظ الأصول المحلية دون إرسالها إلى نموذج merge.",
+  "wire.skill_adoption.yes_help": "تأكيد معاينة التثبيت أو التبنّي التي تمت مراجعتها",
+  "wire.skill_adoption.alias_occupied": "توجد مهارة محلية تستخدم هذا الاسم بالفعل. نفّذ pull لمهارة Hub مع --dry-run لمراجعة merge التبنّي، أو اختر اسمًا آخر.",
+  "wire.skill_adoption.projection_unsupported": "التبنّي المراجَع لمهارة محلية موجودة غير مدعوم على هذه المنصة بعد. لم تتغير المهارة المحلية ولا ربطها. استخدم منصة مدعومة للتبنّي؛ وتظل عمليات تثبيت مهارات Hub العادية متاحة."
+}

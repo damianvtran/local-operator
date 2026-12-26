@@ -1,0 +1,13 @@
+{
+  "wire.sessions_remote_stop.approval_stop_peer_force": "{address} 세션을 {peer}에서 강제로 중지: 항상 거부돼요 — 강제 중지는 다른 기기로 전송되지 않으므로 아무것도 전송되지 않아요",
+  "wire.sessions_remote_stop.approval_stop_peer_idle": "{address} 세션이 {peer}에서 유휴 상태이면 중지: 해당 기기가 유휴 상태임을 확인한 경우에만 종료하며 시그널은 절대 보내지 않아요. 작업 중이면 거부돼요",
+  "wire.sessions_remote_stop.dormant_hint": "{peer}의 깨우기와 모니터는 세션을 그곳에서 다시 열 때까지 휴면 상태예요. 다시 활성화하려면 `sessions op=resume session={address} peer={peer}` 명령으로 다시 여세요.",
+  "wire.sessions_remote_stop.force_refused": "다른 기기의 세션은 여기서 유휴 상태일 때만 중지할 수 있어요. 강제 중지는 다른 기기로 전송되지 않으므로 아무것도 전송되지 않았어요. 해당 기기에서 직접 강제 중지할 수 있어요.",
+  "wire.sessions_remote_stop.not_running": "“{name}” 세션은 {peer}에서 실행 중이 아니어서 중지할 것이 없어요.",
+  "wire.sessions_remote_stop.not_served": "{peer} 기기가 전달받은 유휴 상태 전용 중지를 실행하지 않아서 아무것도 중지되지 않았어요. 해당 기기를 업데이트하거나 그곳에서 직접 세션을 중지하세요.",
+  "wire.sessions_remote_stop.pending": "“{name}” 세션이 {peer}에서 중지를 수락했지만 {seconds}초가 지나도 종료되지 않았어요. 시그널은 보내지 않았어요 — 다시 시도하기 전에 `sessions op=list peer={peer}` 명령으로 확인하세요.",
+  "wire.sessions_remote_stop.refused_unanswered": "“{name}” 세션이 {peer}에서 응답하지 않아서 유휴 상태 전용 중지를 확인할 수 없었고 시그널도 보내지 않았어요. 먼저 `sessions op=list peer={peer}` 명령으로 확인하세요 — 이미 종료됐을 수 있어요.",
+  "wire.sessions_remote_stop.relay_restart": "이 기기의 중계가 이 lop보다 오래된 버전이라 유휴 상태 전용 중지를 보낼 수 없어서 아무것도 전송되거나 중지되지 않았어요. `lop network restart` 명령으로 재시작한 다음 다시 시도하세요.",
+  "wire.sessions_remote_stop.unconfirmed": "확인 불가: {peer}에서 세션이 중지됐는지 알 수 없고, 자동으로 다시 시도하지 않았어요. 다시 시도하기 전에 `sessions op=list peer={peer}` 명령으로 확인하세요.",
+  "wire.sessions_remote_stop.unsupported": "{peer} 기기는 유휴 상태 전용 중지를 지원하지 않는 빌드를 실행 중이라 아무것도 전송되거나 중지되지 않았어요. 해당 기기를 업데이트하거나 그곳에서 직접 세션을 중지하세요."
+}

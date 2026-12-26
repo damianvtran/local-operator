@@ -1,0 +1,16 @@
+{
+  "cli.hub_org.ineligible": "Каталоги організації — функція Radient Team; цей обліковий запис не входить до організації з тарифом для команд.",
+  "cli.hub_org.choose_org": "Вас додано до кількох організацій з тарифом для команд; передайте --org з одним із них:",
+  "cli.hub_org.resolved": "визначено «{ref}» → {hub_id}",
+  "cli.hub_org.ambiguous": "«{ref}» збігається з кількома елементами; вкажіть hub id або довшу назву:",
+  "cli.hub_org.not_found": "В організації «{org}» немає елемента, що відповідає «{ref}».",
+  "cli.hub_org.unlinked_copies": "непов’язані локальні копії: {names} — виконайте `lop hub org pull`, щоб прийняти",
+  "cli.hub_org.plan": "{count, plural, one {# елемент} few {# елементи} many {# елементів} other {# елемента}} для pull, {conflicts, plural, one {# непов’язана локальна копія} few {# непов’язані локальні копії} many {# непов’язаних локальних копій} other {# непов’язаної локальної копії}}; повторіть із --yes, щоб застосувати.",
+  "cli.hub_org.adopted_heading": "Прийняті локальні копії:",
+  "cli.hub_org.last_enrol": "Остання автоматична синхронізація: {at}, pull: {pulled, plural, one {# елемент} few {# елементи} many {# елементів} other {# елемента}}",
+  "cli.hub_org.list_failed": "Не вдалося отримати список елементів {kind} організації: {cause}",
+  "cli.hub_org.ineligible_signed_out": "Каталоги організації — функція Radient Team; ви не ввійшли в Radient (lop login radient).",
+  "cli.hub_org.unknown_org": "Жодна з ваших організацій з тарифом для команд не відповідає «{ref}»; передайте --org з одним із варіантів:",
+  "cli.hub_org.plan_empty": "Усе вже пов’язано; pull не потрібен.",
+  "cli.hub_org.team_block_heading": "{org} (організація)"
+}

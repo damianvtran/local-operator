@@ -226,7 +226,7 @@ def test_the_active_tree_holds_bytes_only_for_shipped_locales() -> None:
     # directory that is present but not shipped is the "unlisted, not absent"
     # state the hold was created to prevent.
     shipped = resolve.shipped_locales()
-    assert shipped == ("en", "fr", "es", "zh-CN", "ru", "vi", "ur", "hi")
+    assert shipped == ("en", "fr", "es", "zh-CN", "ru", "vi", "ur", "hi", "ar", "ko", "pt", "uk")
     assert set(catalogues.locales()) == set(shipped)
     generated = json.loads((REPO / "local_operator/i18n/data/shipped.json").read_text())
     assert tuple(generated["locales"]) == shipped

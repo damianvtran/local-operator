@@ -1,0 +1,5 @@
+{
+  "cli.network_sessions.next_page": "{kind, select, search {{peer}: показано {shown, number} із {total, number} відповідних — наступна сторінка: {command}} other {{peer}: показано {shown, number} із {total, number} — наступна сторінка: {command}}}",
+  "cli.network_sessions.paging_unsupported": "{kind, select, search {{peer}: його збірка не підтримує віддалений пошук, тому пошук там не виконувався — рядків від нього немає} other {{peer}: його збірка не підтримує віддалене розбиття на сторінки, тому це не весь його список}}",
+  "cli.network_sessions.relay_unpaged": "запущений ретранслятор цього пристрою не підтримує віддалені сторінки й пошук, тому сторінки та пошук не застосовувалися до жодного пристрою — перезапустіть ретранслятор, щоб користуватися ними"
+}

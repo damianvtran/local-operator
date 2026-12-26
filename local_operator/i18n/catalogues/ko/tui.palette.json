@@ -1,0 +1,9 @@
+{
+  "tui.palette.kind_agent": "에이전트",
+  "tui.palette.kind_command": "명령",
+  "tui.palette.kind_session": "세션",
+  "tui.palette.kind_setting": "설정",
+  "tui.palette.kind_team": "팀",
+  "tui.palette.no_matches": "일치하는 결과가 없어요",
+  "tui.palette.placeholder": "명령, 설정, 세션, 에이전트 검색…"
+}

@@ -1,0 +1,13 @@
+{
+  "relay.ask.context.messages": "{count, plural, zero {# رسائل منك منذ طرح هذا السؤال (آخرها {time})} one {رسالة منك منذ طرح هذا السؤال (آخرها {time})} two {رسالتان منك منذ طرح هذا السؤال (آخرها {time})} few {# رسائل منك منذ طرح هذا السؤال (آخرها {time})} many {# رسالة منك منذ طرح هذا السؤال (آخرها {time})} other {# رسالة منك منذ طرح هذا السؤال (آخرها {time})}}",
+  "relay.ask.dismiss.answered_in_chat": "تم الرد في المحادثة",
+  "relay.ask.dismiss.answered_in_chat_note": "ردّك موجود بالفعل في المحادثة",
+  "relay.ask.dismiss.cancel": "إلغاء",
+  "relay.ask.dismiss.moot": "لم يعد مطلوبًا",
+  "relay.ask.dismiss.moot_note": "يتوقف الوكيل عن انتظار الرد",
+  "relay.ask.dismiss.open": "تجاهل…",
+  "relay.ask.dismiss.receipt": "تم التجاهل — لم يُرسل أي رد",
+  "relay.ask.dismiss.receipt_answered_in_chat": "تم التجاهل — تم الرد في المحادثة",
+  "relay.ask.dismiss.receipt_moot": "تم التجاهل — لم يعد مطلوبًا",
+  "relay.ask.dismiss.title": "{count, plural, zero {تجاهل هذه الأسئلة} one {تجاهل هذا السؤال} two {تجاهل هذين السؤالين} few {تجاهل هذه الأسئلة} many {تجاهل هذه الأسئلة} other {تجاهل هذه الأسئلة}}"
+}

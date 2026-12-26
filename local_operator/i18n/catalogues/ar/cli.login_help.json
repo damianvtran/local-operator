@@ -1,0 +1,4 @@
+{
+  "cli.login_help.login": "تسجيل الدخول إلى مزوّد (OAuth أو مفتاح API)",
+  "cli.login_help.provider": "المزوّد المراد تسجيل الدخول إليه (مثل openai، anthropic، kimi، xai). احذف هذه الوسيطة لعرض المزوّدين الذين يدعمون تسجيل الدخول."
+}

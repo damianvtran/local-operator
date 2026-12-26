@@ -1,0 +1,16 @@
+{
+  "wire.settings.account_policy.label": "política de seleção de conta",
+  "wire.settings.account_policy.help": "Escolhe contas irmãs elegíveis dentro do mesmo provedor e nível de credencial. Um lease compatível e não expirado de uma solicitação bem-sucedida tem prioridade em todas as políticas; ele não garante um acerto de cache. Redefinição mais próxima prefere o reabastecimento semanal mais próximo e, em seguida, o de cinco horas dentro de empates de um minuto. Uma política explícita substitui a configuração legada de escolha de conta com base no uso.",
+  "wire.settings.account_policy.reset_soonest.label": "Redefinição mais próxima",
+  "wire.settings.account_policy.reset_soonest.description": "Prefere a redefinição mais próxima do plano incluído; distribui empates e relatórios desconhecidos de forma determinística. Padrão para novas configurações.",
+  "wire.settings.account_policy.headroom.label": "Maior folga",
+  "wire.settings.account_policy.headroom.description": "Prefere a cota restante em cache, distribuindo entre contas a até dez pontos percentuais da melhor.",
+  "wire.settings.account_policy.fair.label": "Distribuição equilibrada",
+  "wire.settings.account_policy.fair.description": "Usa uma distribuição estável baseada na sessão, em vez de classificar redefinições em cache ou cota restante.",
+  "wire.settings.account_policy.legacy.label": "escolha legada por uso",
+  "wire.settings.account_policy.legacy.help": "Configuração de compatibilidade, usada apenas quando a política de seleção de conta está ausente: true seleciona Maior folga; false seleciona Distribuição equilibrada. Uma política de seleção de conta explícita tem precedência. Redefina a linha da política de seleção de conta para restaurar Redefinição mais próxima e limpar as substituições legadas.",
+  "wire.settings.account_policy.error.unavailable": "O roteamento de contas não está disponível.",
+  "wire.settings.account_policy.error.invalid_shape": "Esperado apenas um campo value.",
+  "wire.settings.account_policy.error.invalid_json": "Esperado um objeto JSON.",
+  "wire.settings.account_policy.error.write_failed": "Não foi possível salvar a configuração. Verifique as permissões de configuração neste computador e tente novamente."
+}

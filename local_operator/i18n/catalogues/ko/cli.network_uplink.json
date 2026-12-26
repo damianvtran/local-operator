@@ -1,0 +1,10 @@
+{
+  "cli.network_uplink.no_connection": "이 기기에는 인터넷으로 가는 경로가 없어요.",
+  "cli.network_uplink.dual": "이 기기에 IPv4 경로와 IPv6 경로가 모두 있어요",
+  "cli.network_uplink.ipv4_only": "이 기기에 IPv4 경로는 있고 IPv6 경로는 없어요",
+  "cli.network_uplink.ipv6_only": "이 기기에 IPv6 경로는 있고 IPv4 경로는 없어요",
+  "cli.network_uplink.no_ipv4_for_peer": "이 기기의 네트워크에는 IPv4 경로가 없어요; {peer} 기기에는 IPv4 주소만 있어요",
+  "cli.network_uplink.no_ipv6_for_peer": "이 기기의 네트워크에는 IPv6 경로가 없어요; {peer} 기기에는 IPv6 주소만 있어요",
+  "cli.network_uplink.not_answering": "이 네트워크에서는 {peer} 기기가 응답하지 않아요",
+  "cli.network_uplink.check_network": "이 기기의 네트워크를 확인하세요"
+}

@@ -1,0 +1,9 @@
+{
+  "tui.update.checking": "업데이트 확인 중…",
+  "tui.update.updating": "v{version} 버전으로 업데이트 중… 실행 중인 세션은 계속 작동해요",
+  "tui.update.updating_in_place": "v{version} 버전으로 제자리 업데이트 중이에요. 실행 중인 세션이 중단될 수 있어요",
+  "tui.update.restarting": "v{version} 버전으로 업데이트했어요. 이 터미널을 재시작해요. 세션은 계속 실행돼요.",
+  "tui.update.restarting_in_place": "v{version} 버전으로 업데이트했어요. 이 터미널을 재시작해요.",
+  "tui.update.relaunch_when_idle": "v{version} 버전으로 업데이트했어요. 로컬 작업이 끝나면 다시 실행하세요. 세션은 계속 실행돼요.",
+  "tui.update.relaunch_when_idle_in_place": "v{version} 버전으로 업데이트했어요. 로컬 작업이 끝나면 다시 실행하세요."
+}

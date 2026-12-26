@@ -1,0 +1,21 @@
+{
+  "providers.openrouter.login.manual_instructions": "Aprove no navegador e cole abaixo o código ou a URL de redirecionamento completa. Os códigos duram 10 minutos; este prompt aguarda 9 minutos e meio. Pressione Ctrl+C para cancelar.",
+  "providers.openrouter.oauth.exchange_invalid_code": "O código de login do OpenRouter é inválido, já foi usado ou expirou (os códigos duram 10 minutos). Execute o login novamente para obter um novo código.",
+  "providers.openrouter.oauth.exchange_failed": "Falha no login do OpenRouter (HTTP {status}). Execute o login novamente para obter um novo código.",
+  "providers.openrouter.oauth.exchange_unreachable": "Não foi possível concluir o login com o OpenRouter. Verifique sua conexão de rede e execute o login novamente.",
+  "providers.openrouter.oauth.manual_prompt_required": "O login do OpenRouter precisa de um prompt para colar o código de autorização. Execute o login em um terminal interativo ou use lop login openrouter-key para colar uma chave de API.",
+  "providers.openrouter.usage.credits_balance": "Saldo de créditos",
+  "providers.openrouter.usage.key_limit": "Limite da chave",
+  "providers.openrouter.usage.key_spend": "Gastos da chave",
+  "providers.openrouter.usage.total_spend": "Gasto total",
+  "providers.openrouter.usage.purchased_total": "{amount} adquirido",
+  "providers.openrouter.usage.available": "{amount} disponível",
+  "providers.openrouter.usage.grant_remaining": "{amount} de crédito promocional restante (pode expirar)",
+  "providers.openrouter.usage.spend_periods": "{daily} hoje · {weekly} nesta semana · {monthly} neste mês",
+  "providers.openrouter.usage.workspace_budget": "Orçamento do espaço de trabalho",
+  "providers.openrouter.usage.member_budget": "Orçamento do membro",
+  "providers.openrouter.usage.guardrail_budget": "Orçamento de guardrail da chave",
+  "providers.openrouter.usage.budget_fallback": "Orçamento",
+  "providers.openrouter.usage.free_tier_note": "nível gratuito — sem limite de crédito (taxa de requisições limitada)",
+  "providers.openrouter.usage.credits_unavailable": "Saldo de créditos da conta indisponível para esta chave; os gastos e o orçamento da chave exibidos estão atualizados."
+}

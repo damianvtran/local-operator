@@ -1,0 +1,7 @@
+{
+  "cli.model_help.model": "تبديل نموذج جلسة lop أخرى قيد التشغيل (مثل /model هناك)",
+  "cli.model_help.target": "اسم المحادثة / معرّف الجلسة / جزء من cwd (دون تمييز بين الأحرف الكبيرة والصغيرة). احذفه عند الاستهداف عبر --pid/--session.",
+  "cli.model_help.selector": "النموذج المراد التبديل إليه، مثل deepseek/deepseek-flash",
+  "cli.model_help.pid": "الاستهداف عبر pid مطابق تمامًا",
+  "cli.model_help.session": "الاستهداف عبر معرّف جلسة مطابق تمامًا"
+}

@@ -1,0 +1,13 @@
+{
+  "relay.chart.also": "그 외: {items}",
+  "relay.chart.axis_value": "{label}: {value}",
+  "relay.chart.data_toggle": "차트 데이터",
+  "relay.chart.more": "+{count}개 더",
+  "relay.chart.no_data": "데이터 없음",
+  "relay.chart.other": "기타({count})",
+  "relay.chart.position": "{index}번째, 전체 {count}개",
+  "relay.chart.right_axis": "{label} · 오른쪽 축",
+  "relay.chart.role": "차트",
+  "relay.chart.share": "전체의 {share}",
+  "relay.chart.total": "합계"
+}

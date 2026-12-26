@@ -1,0 +1,14 @@
+{
+  "cli.hub_org_help.org": "Agentes, equipes e habilidades compartilhados da sua organização (Radient Team)",
+  "cli.hub_org_help.list": "Listar o catálogo da organização e como cada item está localmente",
+  "cli.hub_org_help.pull": "Fazer pull do catálogo da organização e manter a assinatura das atualizações",
+  "cli.hub_org_help.org_flag": "Nome da organização, prefixo único do nome ou ID do tenant (padrão: sua única organização elegível)",
+  "cli.hub_org_help.kind": "Somente este tipo (repetível)",
+  "cli.hub_org_help.name": "Somente este item: um ID do hub, nome ou prefixo único do nome (repetível)",
+  "cli.hub_org_help.json": "Emitir JSON legível por máquina",
+  "cli.hub_org_help.on_conflict": "Para uma cópia local não vinculada com o mesmo nome: adopt-link mantém seu conteúdo e a vincula, adopt usa a cópia do hub, reconcile faz merge, skip a deixa como está",
+  "cli.hub_org_help.no_subscribe": "Fazer pull sem assinar as atualizações",
+  "cli.hub_org_help.auto_push": "Também publicar suas edições locais automaticamente (somente proprietários e administradores da organização)",
+  "cli.hub_org_help.no_llm": "Nunca chamar um modelo para fazer merge de cópias diferentes",
+  "cli.hub_org_help.yes": "Aplicar o plano em vez de apenas imprimi-lo"
+}

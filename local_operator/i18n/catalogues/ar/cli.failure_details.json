@@ -1,0 +1,19 @@
+{
+  "cli.failure_details.unrecognized": "وسائط غير معروفة: {arguments}",
+  "cli.failure_details.argument": "الوسيطة {argument}: {message}",
+  "cli.failure_details.expected_one": "المتوقع وسيطة واحدة",
+  "cli.failure_details.expected_optional": "المتوقع وسيطة واحدة على الأكثر",
+  "cli.failure_details.expected_some": "المتوقع وسيطة واحدة على الأقل",
+  "cli.failure_details.expected_count": "{count, plural, zero {المتوقع # وسائط} one {المتوقع وسيطة واحدة} two {المتوقع وسيطتان} few {المتوقع # وسائط} many {المتوقع # وسيطة} other {المتوقع # وسيطة}}",
+  "cli.failure_details.invalid_number": "قيمة {type} غير صالحة: {value}",
+  "cli.failure_details.ambiguous": "خيار غامض: {option} قد يطابق {matches}",
+  "cli.failure_details.required_group": "يلزم استخدام إحدى الوسائط {names}",
+  "cli.failure_details.conflict": "غير مسموح مع الوسيطة {argument}",
+  "cli.failure_details.ignored_value": "تم تجاهل الوسيطة الصريحة {value}",
+  "cli.failure_details.not_seconds": "{value} ليس عددًا من الثواني",
+  "cli.failure_details.finite_seconds": "يجب أن يكون عددًا محدودًا من الثواني",
+  "cli.failure_details.positive_seconds": "يجب أن يكون أكبر من صفر",
+  "cli.failure_details.positional_pair": "{first} و {last}",
+  "cli.failure_details.exec_two": "يقبل exec موجّهًا موضعيًا واحدًا فقط. عدد الوسائط الموضعية الواردة: {count}، وهي: {received}.\nالوسيطة الموضعية الأولى هي الموجّه وليست عنوانًا. لتسمية التشغيل، مرّر العنوان عبر --name:\n  {command}\n(--workstream خيار ينشر التشغيل ولا يأخذ قيمة.)",
+  "cli.failure_details.exec_many": "يقبل exec موجّهًا موضعيًا واحدًا فقط. عدد الوسائط الموضعية الواردة: {count}، وهي: {received}.\nالوسيطة الموضعية الأولى هي الموجّه وليست عنوانًا: مرّر العنوان عبر --name، وضع الموجّه بين علامتي اقتباس كوسيطة موضعية وحيدة — الوسائط الموضعية الزائدة لا تُستهلك.\n(--workstream خيار ينشر التشغيل ولا يأخذ قيمة.)"
+}

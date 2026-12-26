@@ -1,0 +1,4 @@
+{
+  "tui.setup_cues.setup_placeholder": "اكتب {command} للبدء",
+  "tui.setup_cues.no_provider_cue": "اربط حساب ذكاء اصطناعي أولًا: اكتب {command}"
+}

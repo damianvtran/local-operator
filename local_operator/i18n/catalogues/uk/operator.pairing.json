@@ -1,0 +1,21 @@
+{
+  "operator.pairing.gesture.mac": "Mac запросить Touch ID або пароль входу — це підтвердження від вашого Mac, а не пароль Radient.",
+  "operator.pairing.gesture.windows": "Windows попросить вас це дозволити — це підтвердження від Windows, а не пароль Radient.",
+  "operator.pairing.gesture.other": "Ваш комп’ютер запросить свій пароль — це підтвердження від комп’ютера, а не пароль Radient.",
+  "operator.pairing.prompt.confirm": "Local Operator потребує вашого схвалення, щоб підтвердити телефон на цьому комп’ютері.",
+  "operator.pairing.prompt.remove": "Local Operator потребує вашого схвалення, щоб видалити телефон із цього комп’ютера.",
+  "operator.pairing.prompt.setup": "Local Operator потребує вашого схвалення, щоб увімкнути схвалення з телефонів на цьому комп’ютері.",
+  "operator.pairing.refusal.confirm_needs_code": "Цей телефон надіслав запит не через ваш обліковий запис Radient, тому цей комп’ютер не може підтвердити його порівнянням кодів. Нічого не схвалено; натомість введіть шість цифр, які показує телефон.",
+  "operator.pairing.refusal.request_changed": "Ця картка спарювання змінилася після показу. Нічого не схвалено; перегляньте її ще раз.",
+  "operator.pairing.refusal.unknown_request": "Немає запиту на спарювання з таким ID.",
+  "operator.pairing.refusal.withdraw_invalid": "Для відкликання потрібен саме підпис телефона.",
+  "operator.pairing.refusal.withdraw_forbidden": "Цей підпис не належить телефону, який запросив спарювання. Нічого не відкликано.",
+  "operator.pairing.refusal.in_progress": "Ваш комп’ютер уже підтверджує це спарювання, тому скасувати його з телефона зараз не можна. Натомість відхиліть його на комп’ютері.",
+  "operator.pairing.refusal.bad_device_id": "Це не ID пристрою, який видає цей комп’ютер.",
+  "operator.pairing.revoke.unfinished": "Цей телефон більше не може тут схвалювати дії чи отримувати сповіщення, але видалення зі списку операторів не завершено. Виконайте ту саму команду ще раз, щоб завершити видалення.",
+  "operator.pairing.prompt.window_touch_id_reason": "Схвалити дії в Local Operator на цьому Mac",
+  "operator.pairing.prompt.uac_prelude_title": "Local Operator — Схвалення адміністратора",
+  "operator.pairing.prompt.uac_prelude_body": "Local Operator збирається використати згоду адміністратора Windows, щоб оновити налаштування безпеки оператора. У запиті Windows, що відкриється далі, перевірте: Program: Windows PowerShell (Програма: Windows PowerShell) та Verified publisher: Microsoft Windows (Перевірений видавець: Microsoft Windows) — це вбудований запит Windows, який використовує Local Operator.",
+  "operator.pairing.prompt.polkit_policy_description": "Керування налаштуваннями безпеки оператора в Local Operator на цьому комп’ютері",
+  "operator.pairing.prompt.polkit_policy_message": "Local Operator потребує дозволу адміністратора, щоб встановити або оновити якір оператора, що належить root. Це підтверджує, що за комп’ютером є людина."
+}

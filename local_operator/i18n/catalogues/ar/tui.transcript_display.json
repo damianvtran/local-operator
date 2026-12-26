@@ -1,0 +1,7 @@
+{
+  "tui.transcript_display.save_failed": "تعذّر حفظ عرض نص المحادثة: {reason}",
+  "tui.transcript_display.set": "نص المحادثة: {mode}",
+  "tui.transcript_display.slash": "طيّ نص المحادثة حسب الدور أو حسب الرد",
+  "tui.transcript_display.unknown": "وضع غير معروف {echo} · اختر by-turn أو by-response",
+  "tui.transcript_display.usage": "نص المحادثة: {mode} · اختر by-turn أو by-response"
+}

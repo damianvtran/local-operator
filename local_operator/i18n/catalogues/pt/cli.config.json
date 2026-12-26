@@ -1,0 +1,17 @@
+{
+  "cli.config.created": "Novo arquivo de configuração criado em {path}",
+  "cli.config.opened": "Arquivo de configuração aberto em {path}",
+  "cli.config.cleared": "Configuração {key} limpa: ela volta a usar o valor padrão",
+  "cli.config.updated": "Configuração {key} atualizada para {value}",
+  "cli.config.running_sessions_unchanged": "As sessões em execução não mudam — uma alteração na configuração não consegue afrouxar nenhuma delas; digite /approvals auto em cada sessão que você quiser liberar das aprovações. Novas sessões abrem em auto.",
+  "cli.config.list_title": "Opções de configuração",
+  "cli.config.list_description": "Descrição: {description}",
+  "cli.config.list_unrecognised": "chave não reconhecida; nada a lê",
+  "cli.config.list_desc_hosting": "Plataforma do provedor de IA (ex.: radient, openai, deepseek, anthropic, openrouter)",
+  "cli.config.list_desc_model_name": "O modelo específico a usar nas interações",
+  "cli.config.list_desc_conversation_length": "[OBSOLETO — substituído por compactação] Número máximo de mensagens a manter no histórico da conversa",
+  "cli.config.list_desc_detail_length": "[OBSOLETO — substituído por compactação] Número de mensagens recentes a deixar sem resumir no histórico da conversa",
+  "cli.config.list_desc_max_learnings_history": "[OBSOLETO — substituído por compactação] Número máximo de entradas de aprendizado a reter",
+  "cli.config.list_desc_classification_notice": "[OBSOLETO] As dicas inteligentes ficam em silêncio no chat; a chamada e o custo ficam no log da sessão",
+  "cli.config.list_desc_auto_save_conversation": "Define se as conversas são salvas automaticamente"
+}

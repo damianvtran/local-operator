@@ -1,0 +1,19 @@
+{
+  "wire.exec.approval_advisory": "تحذير: لا يستطيع هذا التشغيل طلب الموافقة (لا توجد طرفية متصلة)، لذا سيُرفض أي استدعاء أداة يحتاج إلى موافقة.\n  الحلول: --control يعلّق البطاقات لمشرف؛ --yolo يوافق تلقائيًا على كل المستويات؛ --tools NAME[,NAME] يوافق مسبقًا على الأدوات المذكورة ويقصر نطاق هذا التشغيل عليها؛ tool_approval_mode: auto في الإعدادات يجيب عن كل استدعاء بالطريقة نفسها في كل تشغيل.",
+  "wire.exec.clear_goal_needs_start": "--clear-goal يعدّل تشغيلًا قائمًا ولا يبدأ تشغيلًا جديدًا. استخدمه مع --resume SESSION_ID بالإضافة إلى موجّه أو --loop.",
+  "wire.exec.error_line": "خطأ: {error}",
+  "wire.exec.error_preflight": "خطأ: فشل الفحص المسبق: {error}",
+  "wire.exec.exec_epilog": "أمثلة:\n  lop exec 'Review the change' --team release --background\n  printf 'Inspect this report' | lop exec --profile reviewer\n  lop exec --goal 'Finish the checklist' --loop 3 --name 'Night audit'\n  lop exec --resume SESSION_ID --loop-goal 'Verify every acceptance criterion'\n  lop exec --status JOB_ID\n\nيستعيد الاستئناف نص المحادثة والفريق وملف التعريف والهدف والاسم أولًا؛ وتتجاوز\nخيارات البدء الصريحة خاناتها الخاصة. يمكن أن يجتمع الفريق وملف التعريف. تعمل\nالحلقة بعد الموجّه الأولي الاختياري؛ أما --loop N فيحسب عمليات المتابعة فقط.\nيظهر تقدّم الحلقة المحفوظ عند الاستئناف، لكن التكرارات لا تُعاد تلقائيًا أبدًا.\nالهدف وحده لا يشغّل نموذجًا. الموجّهات نصوص حرفية وليست أوامر شرطة مائلة.\n--goal يحدد الهدف فقط؛ وبخلاف /goal في TUI لا يرسل ذلك النص أيضًا كرسالة،\nلأن الموجّه هو قناة الرسائل في exec.\n--agent/--agent-id تختاران بيانات الوكيل القديمة وهما متنافيتان.\nتُرفض الموافقات افتراضيًا عند عدم وجود طرفية. قد ينتظر --control مشرفًا؛ أما --yolo\nفتجاوز صريح لا يُفترض أبدًا بسبب --background أو --team.\n--tools يحدد ما يمكن للتشغيل الوصول إليه: الأدوات المستبعدة لا يمكن الوصول إليها.\nتستخدم أحداث ونصوص المقدمة stdout؛ وتستخدم الإيصالات stderr. تسجّل التشغيلات المنفصلة\nكلا التدفقين وتطبع معرّفات مهام وجلسات مختلفة. استخدم lop --resume SESSION_ID\nلعرض تشغيل حيّ أو استئناف تشغيل منتهٍ؛ ويرفض exec الاستئناف ما دامت العملية المالكة للجلسة نشطة.",
+  "wire.exec.exec_help": "تنفيذ مهمة أو حلقة أهداف في جلسة محفوظة دون تشغيل TUI",
+  "wire.exec.goal_only_sets_objective": "--goal يحدد الهدف لكنه لا يبدأ العمل (بخلاف /goal في TUI). أضف موجّهًا، أو مرّره عبر stdin (أو «-»)، أو شغّل حلقة باستخدام --loop N.",
+  "wire.exec.log_pointer": "السجل: {log_path}",
+  "wire.exec.no_exec_job": "لا توجد مهمة exec بالمعرّف {job_id}؛ تُطبع معرّفات المهام عند استخدام --background وتُسجَّل في {jobs_path}",
+  "wire.exec.no_prompt": "لا يوجد موجّه. مرّره كوسيطة، أو عبر stdin (أو «-»)، أو شغّل حلقة باستخدام --loop/--loop-goal",
+  "wire.exec.receipt_failure_suffix": " (إيصال التنفيذ) — {failure}",
+  "wire.exec.receipt_suffix": " (إيصال التنفيذ)",
+  "wire.exec.session_pointer": "الجلسة: {session_id} (المحادثة) — للإرفاق أو الاستئناف: lop --resume {session_id}",
+  "wire.exec.status_pointer": "الحالة: lop exec --status {job_id}",
+  "wire.exec.tools_unreachable": "تحذير: لا يسمّي --tools أي أداة يمكن لهذا التشغيل الوصول إليها: {names}. عدد الأدوات التي وصلت إليها الجلسة: {count}.",
+  "wire.exec.turn_did_not_complete": "لم يكتمل الدور",
+  "wire.exec.waiting_on_you": "بانتظار ردّك؟ يعرض lop sessions ما يحتاج إليه كل تشغيل"
+}

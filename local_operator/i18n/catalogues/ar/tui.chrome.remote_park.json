@@ -1,0 +1,18 @@
+{
+  "tui.chrome.remote_park.approval_title": "بانتظار الموافقة على {device}",
+  "tui.chrome.remote_park.ask_title": "بانتظار ردّك على {device}",
+  "tui.chrome.remote_park.approval_lead": "افتح الجلسة هنا لرفضها.",
+  "tui.chrome.remote_park.approval_attached_lead": "لم تصل بطاقة بوابتها إلى هذا العرض بعد — ارفضها هنا بمجرد وصولها.",
+  "tui.chrome.remote_park.approval_remainder": "تتم الموافقة عليها على {device} (Touch ID) أو على هاتف مقترن به. إذا لم يكن هناك ما يتحقق من التوقيع: اطلب من Local Operator إعداد صلاحية المشغّل هناك (موافقة واحدة وطلب كلمة مرور المسؤول مرة واحدة) — وإن كان ذلك الجهاز يشغّل بناءً أقدم فإن تحديثه هو الحل.",
+  "tui.chrome.remote_park.approval_remedy": "تتم الموافقة عليها على {device} (Touch ID) أو على هاتف مقترن به. إذا كان {device} لا يستطيع التحقق من التوقيع بعد، فهذا يعني أن مرتكز المشغّل (anchor) لهذا الجهاز غير مثبّت هناك: شغّل `lop operator anchor export --file anchor.json` على هذا الجهاز، وانسخ ذلك الملف إلى {device}، ثم شغّل `lop operator install --from anchor.json` على {device} مرة واحدة (طلب كلمة مرور المسؤول مرة واحدة). بذلك يتمكن {device} من التحقق من توقيع صُنع على هذا الجهاز؛ ولا يمنح أي شيء آخر.",
+  "tui.chrome.remote_park.ask_body": "افتح الجلسة هنا للرد عليها.",
+  "tui.chrome.remote_park.approval_banner": "بانتظار الموافقة على {device} — وافق هناك أو على هاتفه المقترن؛ ويمكن الرفض بعد الفتح.",
+  "tui.chrome.remote_park.ask_banner": "بانتظار ردّك على {device} — افتحها للرد.",
+  "tui.chrome.remote_park.approval_hint_phone": "يعمل على {device} — وافق هناك (Touch ID) أو عبر هاتفه المقترن؛ الرفض متاح هنا",
+  "tui.chrome.remote_park.approval_hint_touch_id": "يعمل على {device} — وافق هناك (Touch ID)؛ الرفض متاح هنا",
+  "tui.chrome.remote_park.approval_hint_there": "يعمل على {device} — وافق هناك؛ الرفض متاح هنا",
+  "tui.chrome.remote_park.approval_hint_floor": "يعمل على {device}",
+  "tui.chrome.remote_park.ask_hint_answer": "يعمل على {device} — أجب من هنا",
+  "tui.chrome.remote_park.ask_hint_floor": "يعمل على {device}",
+  "tui.chrome.remote_park.ask_agent_started": "يعمل على {device} · بدأه وكيل على {agent_device}"
+}

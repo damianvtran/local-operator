@@ -1,0 +1,6 @@
+{
+  "wire.errors.notifications.store_busy": "알림 저장소가 지금 사용 중이라 아무것도 바뀌지 않았어요. 잠시 후 다시 시도하세요.",
+  "wire.errors.notifications.store_full": "이 컴퓨터의 디스크 공간이 부족해서 아무것도 바뀌지 않았어요. {where} 경로가 있는 볼륨의 공간을 확보한 다음 다시 시도하세요.",
+  "wire.errors.notifications.store_unavailable": "알림 저장소를 읽거나 쓸 수 없어요. 다시 시도해도 해결되지 않아요. {where} 경로와 해당 디스크를 확인하세요.",
+  "wire.errors.notifications.unknown_item": "해당 알림은 더 이상 알림 페이지에 없어요."
+}

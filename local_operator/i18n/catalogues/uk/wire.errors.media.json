@@ -1,0 +1,22 @@
+{
+  "wire.errors.media.media_refusal": "{error}",
+  "wire.errors.media.provider_model_pair": "провайдера й модель слід указувати разом або не вказувати взагалі.",
+  "wire.errors.media.radient_key_missing": "Ключ API Radient не налаштовано на сервері.",
+  "wire.errors.media.save_audio_failed": "Не вдалося зберегти завантажений аудіофайл: {error}",
+  "wire.errors.media.speech_generate_failed": "Не вдалося згенерувати мовлення: {error}",
+  "wire.errors.media.speech_no_credential": "Увійдіть у Radient у налаштуваннях, щоб увімкнути озвучування вголос.",
+  "wire.errors.media.speech_radient_credit_low": "Баланс кредитів Radient замалий для мовлення. Поповніть його в Radient Console, щоб продовжити.",
+  "wire.errors.media.speech_radient_sign_in_failed": "Ваш вхід у Radient перестав працювати. Увійдіть знову в налаштуваннях.",
+  "wire.errors.media.speech_temporarily_unavailable": "Мовлення тимчасово недоступне. Спробуйте за мить.",
+  "wire.errors.media.speech_unavailable": "Мовлення зараз недоступне. Спробуйте за мить.",
+  "wire.errors.media.speech_unknown_agent": "Агент цієї розмови більше недоступний.",
+  "wire.errors.media.speech_upstream_no_response": "Не вдалося згенерувати мовлення на стороні джерела: від джерела немає відповіді: {error}",
+  "wire.errors.media.speech_upstream_reported_error": "Не вдалося згенерувати мовлення на стороні джерела: Radient повідомив про помилку (HTTP {status}): {error}",
+  "wire.errors.media.speech_upstream_responded": "Не вдалося згенерувати мовлення на стороні джерела: джерело відповіло {status}: {error}",
+  "wire.errors.media.speech_vendor_credit_low": "Баланс кредитів {vendor} замалий для мовлення. Поповніть кредити через {vendor}, щоб продовжити.",
+  "wire.errors.media.speech_vendor_key_refused": "{vendor}: ваш ключ API відхилено. Замініть його.",
+  "wire.errors.media.temp_audio_missing": "Тимчасовий аудіофайл не знайдено після збереження.",
+  "wire.errors.media.transcription_unexpected": "Під час транскрибування сталася неочікувана помилка: {error}",
+  "wire.errors.media.unknown_model": "Невідома модель {provider}/{model}: {error}",
+  "wire.errors.media.unknown_provider": "Невідомий провайдер {provider}."
+}

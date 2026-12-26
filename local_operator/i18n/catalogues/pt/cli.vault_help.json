@@ -1,0 +1,9 @@
+{
+  "cli.vault_help.vault": "Permitir que o agente desta máquina leia credenciais compartilhadas por colegas no Radient Vault (Radient Team)",
+  "cli.vault_help.connect": "Criar a chave deste agente, mostrar a impressão digital dela e abrir a página de aprovação",
+  "cli.vault_help.no_open": "Imprimir o link de aprovação em vez de abrir um navegador",
+  "cli.vault_help.timeout": "Quanto esperar pela sua aprovação, em segundos (padrão 600)",
+  "cli.vault_help.status": "Mostrar se o acesso do agente está disponível, a impressão digital da chave deste agente e a aprovação dela",
+  "cli.vault_help.json": "Imprimir o status como JSON",
+  "cli.vault_help.disconnect": "Excluir as chaves de agente desta máquina (revogue o acesso delas separadamente no console)"
+}

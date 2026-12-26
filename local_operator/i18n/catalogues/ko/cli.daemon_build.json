@@ -1,0 +1,7 @@
+{
+  "cli.daemon_build.install_restarted": "실행 중이던 서비스를 새 빌드로 재시작했어요(아직 {generation} 빌드로 실행 중이었어요)",
+  "cli.daemon_build.install_restarted_unconfirmed": "빌드가 최신인지 확인할 수 없어서 실행 중인 서비스를 재시작했어요",
+  "cli.daemon_build.install_restart_failed": "실행 중인 서비스를 새 빌드로 재시작하지 못했어요. 새 빌드로 옮기려면 `{command}` 명령을 실행하세요",
+  "cli.daemon_build.install_unconfirmed": "실행 중인 서비스가 새 빌드인지 확인할 수 없어요. 여전히 이전처럼 동작하면 `{command}` 명령을 실행하세요",
+  "cli.daemon_build.status_stale": "{generation} 이전 빌드로 실행 중이에요. `{command}` 명령을 실행해 새 빌드로 재시작하세요"
+}

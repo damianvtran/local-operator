@@ -1,0 +1,15 @@
+{
+  "wire.hub_pull.ask.local_edits": "* tem edições suas: elas são mantidas ou incorporadas por merge, nunca sobrescritas.",
+  "wire.hub_pull.ask.more": "{names} e mais {count}",
+  "wire.hub_pull.ask.new": "{count, plural, one {# novo item para adicionar e manter atualizado} other {# novos itens para adicionar e manter atualizados}}: {names}",
+  "wire.hub_pull.ask.option.not_now": "Agora não",
+  "wire.hub_pull.ask.option.not_now.description": "Não alterar nada por enquanto.",
+  "wire.hub_pull.ask.option.update": "Atualizar agora",
+  "wire.hub_pull.ask.option.update.description": "Adicione os novos itens e atualize os que você já tem. Suas edições são mantidas.",
+  "wire.hub_pull.ask.resubscribe": "{count, plural, one {# item para voltar a manter atualizado} other {# itens para voltar a manter atualizados}}: {names}",
+  "wire.hub_pull.ask.title": "Atualizar os itens de {org} a partir do hub da sua organização?",
+  "wire.hub_pull.ask.updates": "{count, plural, one {# atualização} other {# atualizações}}: {names}",
+  "wire.hub_pull.team_subscription.ask.title": "{org}: adicionar novas equipes automaticamente?",
+  "wire.hub_pull.team_subscription.ask.enable": "Ativar a importação automática",
+  "wire.hub_pull.team_subscription.ask.enable.description": "Adicionar a este dispositivo as novas equipes compartilhadas por esta organização assim que ficarem disponíveis."
+}

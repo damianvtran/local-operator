@@ -1,0 +1,6 @@
+{
+  "wire.settings.network_forge.github_enabled.help": "Permite que as contas de bot do GitHub deste dispositivo trabalhem para outros dispositivos. Edite em config.yml deste dispositivo.",
+  "wire.settings.network_forge.github_enabled.label": "Contas de bot do GitHub",
+  "wire.settings.network_forge.workers.help": "Contas de bot que este dispositivo pode usar para git e merge requests em nome de outros dispositivos. Edite-as em config.yml deste dispositivo.",
+  "wire.settings.network_forge.workers.label": "Contas de bot do Git"
+}

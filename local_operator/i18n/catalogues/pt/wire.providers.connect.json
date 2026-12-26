@@ -1,0 +1,8 @@
+{
+  "wire.providers.connect.key_invalid_characters": "Esta chave contém caracteres que uma chave de API não pode ter. Copie-a novamente e tente de novo.",
+  "wire.providers.connect.key_rejected": "{label} rejeitou esta chave de API. Verifique-a e tente novamente.",
+  "wire.providers.connect.key_rejected_cta": "{label} rejeitou esta chave de API. Verifique-a no painel de {label} (erros de digitação, espaços extras, revogação, ou cobrança e permissões) e tente de novo com {command}.",
+  "wire.providers.connect.key_unreachable": "Não foi possível acessar {label} para verificar esta chave. Ela foi salva sem verificação.",
+  "wire.providers.connect.key_unverified": "{label} não pôde verificar esta chave agora (HTTP {status}). Ela foi salva sem verificação.",
+  "wire.providers.connect.suggested_automatic": "Automático"
+}

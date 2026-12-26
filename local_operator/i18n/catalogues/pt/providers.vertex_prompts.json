@@ -1,0 +1,6 @@
+{
+  "providers.vertex_prompts.field.project_id": "ID do projeto do Google Cloud",
+  "providers.vertex_prompts.field.service_account": "JSON da conta de serviço ou caminho do arquivo JSON",
+  "providers.vertex_prompts.hint.required": "Enter envia; Enter vazio ou Esc cancela o login.",
+  "providers.vertex_prompts.prompt.field": "Informe {field} (vazio para cancelar): "
+}

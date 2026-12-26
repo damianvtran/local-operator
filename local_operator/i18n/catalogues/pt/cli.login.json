@@ -1,0 +1,14 @@
+{
+  "cli.login.unknown_provider": "Provedor desconhecido: {provider}. Execute `lop login` para ver todos os provedores compatíveis ou `lop login radient` para começar.",
+  "cli.login.no_interactive": "O provedor “{provider}” não tem login interativo. Defina a chave de API no seu ambiente ou execute `lop login` para escolher outro provedor.",
+  "cli.login.failed_cta": "Falha no login: {error}\nVerifique suas credenciais ou sua conexão de rede e tente de novo com: lop login {provider}",
+  "cli.login.local_setup_failed_cta": "Falha na configuração local de {label}: {error}\nTente de novo com: lop login {provider}",
+  "cli.login.unavailable_build": "Erro: o suporte a login de provedores não está disponível nesta build. Reinstale com `lop-update` ou `pip install -e '.[all]'` e tente de novo.",
+  "cli.login.non_chat_unchanged": "Nada mudou — conecte um provedor de chat com `lop login <provider>` ou `lop config edit hosting <provider>`.",
+  "cli.login.not_chat_hint": "Execute `lop login radient` para conectar um provedor de chat ou `lop config edit hosting <provider>`.",
+  "cli.login.denied": "O login foi cancelado no seu navegador. Comece de novo quando quiser.",
+  "cli.login.org_mfa_enrollment_required": "{org_name} exige verificação em duas etapas para o acesso. Execute lop login radient para configurar um aplicativo autenticador e fazer login de novo.",
+  "cli.login.org_mfa_enrollment_required_generic": "Sua organização exige verificação em duas etapas para o acesso. Execute lop login radient para configurar um aplicativo autenticador e fazer login de novo.",
+  "cli.login.org_mfa_reauth_required": "{org_name} exige um login na Radient confirmado por verificação em duas etapas. Execute lop login radient para fazer login de novo com seu código do autenticador.",
+  "cli.login.org_mfa_reauth_required_generic": "Sua organização exige um login na Radient confirmado por verificação em duas etapas. Execute lop login radient para fazer login de novo com seu código do autenticador."
+}

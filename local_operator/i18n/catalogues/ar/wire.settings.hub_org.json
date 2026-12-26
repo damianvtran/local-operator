@@ -1,0 +1,8 @@
+{
+  "wire.settings.hub_org.auto_enrol.help": "جلب وكلاء المؤسسة وفرقها ومهاراتها الجديدة وإبقاء الاشتراك فيها.",
+  "wire.settings.hub_org.auto_enrol.label": "إضافة عناصر المؤسسة الجديدة",
+  "wire.settings.hub_org.auto_enrol.off.description": "فقط عند تشغيلي lop hub org pull",
+  "wire.settings.hub_org.auto_enrol.on.description": "إضافة العناصر الجديدة تلقائيًا",
+  "wire.settings.hub_org.description": "تشارك مؤسستك الوكلاء والفرق والمهارات عبر Agent Hub الخاص بها. اختر ما إذا كانت الجديدة منها تُضاف إلى هذا الجهاز تلقائيًا.",
+  "wire.settings.hub_org.title": "Agent Hub الخاص بالمؤسسة"
+}

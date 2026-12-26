@@ -1,0 +1,17 @@
+{
+  "session.attachment.team_unrestored": "A equipe {team} não está anexada: {reason} Somente o operador pode anexá-la de novo, executando /team {team} no campo de mensagem desta sessão (neste dispositivo ou de outro dispositivo que a controle); não tente anexá-la por conta própria.",
+  "session.attachment.reason_authority": "sua autoridade registrada não pôde ser verificada neste dispositivo (a sessão é anterior à verificação de autoridade da equipe ou chegou sem um registro de equipe).",
+  "session.attachment.reason_unavailable": "sua definição ou autoridade registrada não está disponível neste dispositivo.",
+  "session.attachment.agent_unrestored": "O perfil {agent} não está anexado: a definição dele não está disponível neste dispositivo. Somente o operador pode anexá-lo de novo, executando /agent {agent} no campo de mensagem desta sessão.",
+  "session.attachment.refusal": "A equipe ou o perfil desta sessão não pôde ser restaurado, então a mensagem não foi enviada. Anexe de novo executando /team <name> ou /agent <name> nesta sessão, ou desanexe com /team clear ou /agent clear.",
+  "session.attachment.team_definition_changed": "A equipe {team} mudou e não está ativa aqui — revise-a e depois execute /team {team} para anexá-la de novo.",
+  "session.attachment.team_definition_changed_here": "A equipe {team} mudou (atualizada aqui em {updated_at}) e não está ativa. Somente o operador pode anexá-la de novo. Revise a definição e depois execute /team {team}.",
+  "session.attachment.team_definition_missing": "A equipe {team} ainda não está disponível aqui — espere as definições sincronizarem e tente de novo.",
+  "session.attachment.team_authority_missing": "A equipe {team} não está ativa aqui porque sua autoridade registrada não pôde ser verificada. Somente o operador pode anexá-la de novo com /team {team}.",
+  "session.attachment.team_restore_unverified": "A equipe desta sessão não está ativa aqui porque o vínculo dela não pôde ser verificado. Somente o operador pode anexá-la de novo com /team.",
+  "session.attachment.team_follow_pending": "A equipe {team} ainda não está ativa aqui — aguardando uma atualização verificada.",
+  "session.attachment.team_follow_updated": "Equipe {team} atualizada automaticamente.",
+  "session.attachment.team_follow_reattached": "Equipe {team} atualizada e reanexada automaticamente.",
+  "session.attachment.team_follow_refused": "Não foi possível verificar a equipe {team} aqui — novos trabalhos estão bloqueados.",
+  "session.attachment.team_follow_execution_blocked": "A equipe {team} segue as edições do proprietário dela, mas novos trabalhos com ela estão bloqueados neste dispositivo por enquanto."
+}

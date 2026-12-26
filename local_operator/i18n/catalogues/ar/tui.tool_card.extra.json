@@ -1,0 +1,18 @@
+{
+  "tui.tool_card.extra.compose.composed": "النص المصاغ: {size}",
+  "tui.tool_card.extra.compose.composing": "جارٍ الصياغة… {facts}",
+  "tui.tool_card.extra.compose.never_sent": "لم يُرسل · {facts}",
+  "tui.tool_card.extra.compose.nothing_composed": "لم تتم صياغة شيء",
+  "tui.tool_card.extra.fetch.attempts": "{count, plural, zero {المحاولات: {shown}} one {المحاولات: {shown}} two {المحاولات: {shown}} few {المحاولات: {shown}} many {المحاولات: {shown}} other {المحاولات: {shown}}}",
+  "tui.tool_card.extra.fetch.attempts_profiles": "{count, plural, zero {المحاولات: {shown} ({profiles})} one {المحاولات: {shown} ({profiles})} two {المحاولات: {shown} ({profiles})} few {المحاولات: {shown} ({profiles})} many {المحاولات: {shown} ({profiles})} other {المحاولات: {shown} ({profiles})}}",
+  "tui.tool_card.extra.fetch.lines": "{count, plural, zero {الأسطر: {shown}} one {الأسطر: {shown}} two {الأسطر: {shown}} few {الأسطر: {shown}} many {الأسطر: {shown}} other {الأسطر: {shown}}}",
+  "tui.tool_card.extra.search.provider": "المزوّد: {provider}",
+  "tui.tool_card.extra.search.provider_auth": "المزوّد: {provider} ({auth_mode})",
+  "tui.tool_card.extra.search.sources": "المصادر:",
+  "tui.tool_card.extra.search.untitled": "نتيجة بلا عنوان",
+  "tui.tool_card.extra.send.failed_reason": "{word}: {cause}",
+  "tui.tool_card.extra.send.mode.now": "الآن",
+  "tui.tool_card.extra.send.mode.quiet": "صامت",
+  "tui.tool_card.extra.send.mode.wake": "استيقاظ",
+  "tui.tool_card.extra.send.model": "النموذج"
+}

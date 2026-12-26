@@ -28,6 +28,7 @@ Two ground rules for reading a row:
 | `--flags`, config keys, file paths, identifiers, URLs | keep as-is |
 | namespaces/keys (`wire.errors.…`, `tui.…`), event types, `--json` keys | keep as-is — machine tokens |
 | technology names (Python, Node, JSON, YAML, Git, GitHub, macOS, Windows, Linux) | keep their official spelling |
+| Aida (persona default name) | Product persona name — transliterate the DEFAULT name in non-Latin scripts (`ar` `آيدا`, `ko` `아이다`, `uk` `Аїда` with `ї`); `pt` keeps `Aida` (Infopédia). Custom user-renamed `name` passes through unchanged; `/aida`, `aida.name` and `aida.enabled` stay Latin. |
 
 **Radient Console is a deliberately named brand**, per the operator's product-name
 decision: “Yes, product name (Radient Console)”. Preserve the full name exactly:
@@ -51,38 +52,38 @@ descriptions, prompt markers — never translates at all (RFC §2.7).
 
 ## 2. Core terminology
 
-| Term | Policy | Preferred rendering (fr · es · zh-CN · ru · vi · ur · hi) |
+| Term | Policy | Preferred rendering (fr · es · zh-CN · ru · vi · ur · hi · ar · ko · pt · uk) |
 |---|---|---|
-| session | translate | session · sesión · 会话 · сессия · phiên · سیشن · सत्र |
-| wake | translate — tool name `wake` stays | réveil · despertar · 唤醒 · пробуждение · thức dậy · بیداری¹ · जागृति¹ |
-| temporary chat | translate — one term on every surface; the relay says *temporary session* with its own `session` row (`/temporary` stays) | conversation temporaire · chat temporal · 临时对话 · временный чат · cuộc trò chuyện tạm thời · عارضی چیٹ · अस्थायी चैट |
-| keep (a temporary chat) | translate — the act that turns a temporary chat back into a retained one, never "save" | conserver · conservar · 保留 · сохранить · giữ (lại) · رکھیں · रखें |
-| agent | translate — `task(agent=…)` role names stay | agent · agente · 智能体 · агент · tác nhân · ایجنٹ · एजेंट |
-| subagent | translate | sous-agent · subagente · 子智能体 · субагент · tác nhân con · ذیلی ایجنٹ · उप-एजेंट |
-| tool | translate — tool names stay | outil · herramienta · 工具 · инструмент · công cụ · ٹول · टूल |
-| tool trace | translate | trace · traza · 轨迹 · трассировка · dấu vết · ٹریس · ट्रेस |
-| transcript | translate | transcription · transcripción · 记录 · транскрипт · bản ghi · ٹرانسکرپٹ · ट्रांसक्रिप्ट |
-| workspace | translate | espace de travail · espacio de trabajo · 工作区 · рабочее пространство · không gian làm việc² · ورک اسپیس · कार्यक्षेत्र |
-| approvals | translate — `/approvals` stays | approbations · aprobaciones · 审批 · одобрения³ · phê duyệt · منظوریاں · स्वीकृतियाँ |
-| project | translate | projet · proyecto · 项目 · проект · dự án · پروجیکٹ · प्रोजेक्ट |
-| model | translate — model ids stay | modèle · modelo · 模型 · модель · mô hình · ماڈل · मॉडल |
-| prompt | translate | prompt · prompt · 提示词 · промпт · prompt · پرامپٹ · प्रॉम्प्ट |
-| compaction | translate | compactage · compactación · 压缩 · сжатие · nén · کمپریشن · संपीडन |
-| schedule | translate — tool/command names stay | planification · programación · 定时 · расписание · lịch · شیڈول · शेड्यूल |
-| monitor | translate — tool name stays | surveillance · monitorización · 监控 · мониторинг · giám sát · نگرانی · निगरानी / मॉनिटर⁷ |
-| relay | translate — identifiers stay | relais · relé · 中继 · ретранслятор · chuyển tiếp · ریلے · रिले |
-| usage | translate | utilisation · uso · 用量 · использование · lượng sử dụng · استعمال · उपयोग |
-| cost | translate | coût · coste⁴ · 费用 · стоимость · chi phí · لاگت · लागत |
-| telemetry | translate — vi keeps "telemetry"⁵ | télémétrie · telemetría · 遥测 · телеметрия · telemetry · ٹیلیمیٹری · टेलीमेट्री |
-| team | translate | équipe · equipo · 团队 · команда · nhóm · ٹیم · टीम |
-| skill | translate | compétence · habilidad · 技能 · навык · kỹ năng · مہارت · कौशल |
-| device | translate | appareil · dispositivo · 设备 · устройство · thiết bị · ڈیوائس · डिवाइस |
-| credentials | translate | identifiants · credenciales · —⁶ · учётные данные · thông tin xác thực · —⁶ · क्रेडेंशियल |
-| job | translate | tâche · trabajo · —⁶ · задание · tác vụ · —⁶ · जॉब |
-| unit (systemd) | translate — `systemd`/`loginctl` and unit names stay Latin | unité · unidad · 单元 · юнит · unit · یونٹ · यूनिट |
-| service | translate — `lop serve` and `--install-service` stay Latin | service · servicio · 服务 · служба · dịch vụ · سروس · सेवा |
-| supervised | translate | supervisé · supervisado · 受监督 · под управлением · được giám sát · زیرِ نگرانی · निगरानी में |
-| linger | keep English — it is `loginctl`'s own setting name, and the remedy beside it is the literal command | linger (all seven) |
+| session | translate | session · sesión · 会话 · сессия · phiên · سیشن · सत्र · جلسة · 세션 · sessão · сесія |
+| wake | translate — tool name `wake` stays | réveil · despertar · 唤醒 · пробуждение · thức dậy · بیداری¹ · जागृति¹ · استيقاظ · 깨우기 · despertar · пробудження |
+| temporary chat | translate — one term on every surface; the relay says *temporary session* with its own `session` row (`/temporary` stays) | conversation temporaire · chat temporal · 临时对话 · временный чат · cuộc trò chuyện tạm thời · عارضی چیٹ · अस्थायी चैट · محادثة مؤقتة · 임시 채팅 · chat temporário · тимчасовий чат |
+| keep (a temporary chat) | translate — the act that turns a temporary chat back into a retained one, never "save" | conserver · conservar · 保留 · сохранить · giữ (lại) · رکھیں · रखें · احتفاظ · 유지 · manter · залишити |
+| agent | translate — `task(agent=…)` role names stay | agent · agente · 智能体 · агент · tác nhân · ایجنٹ · एजेंट · وكيل · 에이전트 · agente · агент |
+| subagent | translate | sous-agent · subagente · 子智能体 · субагент · tác nhân con · ذیلی ایجنٹ · उप-एजेंट · وكيل فرعي · 하위 에이전트 · subagente · субагент |
+| tool | translate — tool names stay | outil · herramienta · 工具 · инструмент · công cụ · ٹول · टूल · أداة · 도구 · ferramenta · інструмент |
+| tool trace | translate | trace · traza · 轨迹 · трассировка · dấu vết · ٹریس · ट्रेस · تتبّع الأدوات · 도구 기록 · trace · трасування інструментів |
+| transcript | translate | transcription · transcripción · 记录 · транскрипт · bản ghi · ٹرانسکرپٹ · ट्रांसक्रिप्ट · نص المحادثة · 대화 기록 · transcrição · транскрипт |
+| workspace | translate | espace de travail · espacio de trabajo · 工作区 · рабочее пространство · không gian làm việc² · ورک اسپیس · कार्यक्षेत्र · مساحة العمل · 작업 공간 · espaço de trabalho · робоча область |
+| approvals | translate — `/approvals` stays | approbations · aprobaciones · 审批 · одобрения³ · phê duyệt · منظوریاں · स्वीकृतियाँ · موافقات · 승인 · aprovações · схвалення |
+| project | translate | projet · proyecto · 项目 · проект · dự án · پروجیکٹ · प्रोजेक्ट · مشروع · 프로젝트 · projeto · проєкт |
+| model | translate — model ids stay | modèle · modelo · 模型 · модель · mô hình · ماڈل · मॉडल · نموذج · 모델 · modelo · модель |
+| prompt | translate | prompt · prompt · 提示词 · промпт · prompt · پرامپٹ · प्रॉम्प्ट · موجّه · 프롬프트 · prompt · промпт |
+| compaction | translate | compactage · compactación · 压缩 · сжатие · nén · کمپریشن · संपीडन · ضغط · 컨텍스트 압축 · compactação · стиснення контексту |
+| schedule | translate — tool/command names stay | planification · programación · 定时 · расписание · lịch · شیڈول · शेड्यूल · جدولة · 예약 · agendamento · розклад |
+| monitor | translate — tool name stays | surveillance · monitorización · 监控 · мониторинг · giám sát · نگرانی · निगरानी / मॉनिटर⁷ · مراقبة · 모니터링 · monitoramento · моніторинг |
+| relay | translate — identifiers stay | relais · relé · 中继 · ретранслятор · chuyển tiếp · ریلے · रिले · مرحّل · 중계 · retransmissor · ретранслятор |
+| usage | translate | utilisation · uso · 用量 · использование · lượng sử dụng · استعمال · उपयोग · استخدام · 사용량 · uso · використання |
+| cost | translate | coût · coste⁴ · 费用 · стоимость · chi phí · لاگت · लागत · تكلفة · 비용 · custo · вартість |
+| telemetry | translate — vi keeps "telemetry"⁵ | télémétrie · telemetría · 遥测 · телеметрия · telemetry · ٹیلیمیٹری · टेलीमेट्री · قياس عن بُعد · 원격 측정 · telemetria · телеметрія |
+| team | translate | équipe · equipo · 团队 · команда · nhóm · ٹیم · टीम · فريق · 팀 · equipe · команда |
+| skill | translate | compétence · habilidad · 技能 · навык · kỹ năng · مہارت · कौशल · مهارة · 스킬 · habilidade · навичка |
+| device | translate | appareil · dispositivo · 设备 · устройство · thiết bị · ڈیوائس · डिवाइस · جهاز · 기기 · dispositivo · пристрій |
+| credentials | translate | identifiants · credenciales · —⁶ · учётные данные · thông tin xác thực · —⁶ · क्रेडेंशियल · بيانات الاعتماد · 자격 증명 · credenciais · облікові дані |
+| job | translate | tâche · trabajo · —⁶ · задание · tác vụ · —⁶ · जॉब · مهمة · 작업 · tarefa · завдання |
+| unit (systemd) | translate — `systemd`/`loginctl` and unit names stay Latin | unité · unidad · 单元 · юнит · unit · یونٹ · यूनिट · وحدة · 유닛 · unidade · юніт |
+| service | translate — `lop serve` and `--install-service` stay Latin | service · servicio · 服务 · служба · dịch vụ · سروس · सेवा · خدمة · 서비스 · serviço · служба |
+| supervised | translate | supervisé · supervisado · 受监督 · под управлением · được giám sát · زیرِ نگرانی · निगरानी में · تحت الإشراف · 관리 대상 · supervisionado · під наглядом |
+| linger | keep English — it is `loginctl`'s own setting name, and the remedy beside it is the literal command | linger (all seven) · linger · linger · linger · linger |
 
 1. `wake` in `ur`/`hi`: verb forms read best inside a sentence ("10 بجے
    جاگے گا", "10 बजे जागेगा"); for the noun label use the table's form. The
@@ -131,11 +132,11 @@ here as a change.
 | Topic | Decision |
 |---|---|
 | digits | Latin digits everywhere in v1 — `hi`/`ur` included (§2.8); native digits deferred, revisitable per style guide |
-| grouping/decimal | never hand-written — the formatter renders: en `1,234.5` · fr `1 234,5` (U+202F) · es/vi `1.234,5` · ru `1 234,5` (NBSP) · hi `12,34,567.5` (Indian grouping) · zh-CN/ur `1,234.5` |
-| plurals | every plural message needs `other`; selectors must be categories of the locale: en one/other · fr one/many/other (`0` is one: "0 session") · es one/many/other (`0` is other) · zh-CN other only · ru one/few/many/other (`0` is many) · vi other only · ur one/other · hi one/other (`0` is one) |
+| grouping/decimal | never hand-written — the formatter renders: en `1,234.5` · fr `1 234,5` (U+202F) · es/vi `1.234,5` · ru `1 234,5` (NBSP) · hi `12,34,567.5` (Indian grouping) · zh-CN/ur `1,234.5` · ar `1,234.5` · ko `1,234.5` · pt `1.234.567,5` · uk `1 234 567,5` |
+| plurals | every plural message needs `other`; selectors must be categories of the locale: en one/other · fr one/many/other (`0` is one: "0 session") · es one/many/other (`0` is other) · zh-CN other only · ru one/few/many/other (`0` is many) · vi other only · ur one/other · hi one/other (`0` is one) · ar zero/one/two/few/many/other (all six authored by programme policy; `=N` exact selectors allowed) · ko other only · pt one/many/other (`0` is one in pt-BR; `many` optional except the 3 mobile row-count chips) · uk one/few/many/other (`0` is many; `other` for fractions) |
 | dates/times | formatter layer only, never hand-written patterns; examples: zh-CN `2026年10月10日` · fr `10 oct. 2026` · hi/ur am/pm suffix per formatter |
-| formality | per locale: tu/vous, 您/你, вы/ты, bạn, आप, آپ — each guide records the decision and why |
-| RTL | `ur` best-effort in the TUI (per-string FSI/PDI isolation applied by the render layer, zero width; storage order preserved); full mirroring on web/Electron/RN — see the `ur` guide |
+| formality | per locale: fr tu/vous (guide) · es tú/usted (guide) · zh-CN 您/你 · ru вы/ты · vi bạn · ur آپ · hi आप · ar gender-neutral «ـك» suffix / «يمكنك» + مصدر (no pronoun «أنت» needed) · ko 해요체 (`-아요/-어요/-해요`, never `당신`/`여러분`) · pt você (third-person agreement, infinitive buttons, never `tu`) · uk lowercase «ви» (pronoun usually omitted, never «ти» or «Ви», infinitive buttons) — each style guide records the exact decision and why |
+| RTL | `ur` and `ar` best-effort in the TUI (per-string FSI/PDI isolation applied by the render layer, zero width; storage order preserved); full mirroring on web/Electron/RN — see the `ur` and `ar` guides |
 | punctuation | locale conventions inside prose; never translate inside backticks; code spans/literals byte-identical |
 | placeholders | `{name}` / ICU structures preserved byte-exactly; never rename or reorder; `%s`-style tokens as-is |
 

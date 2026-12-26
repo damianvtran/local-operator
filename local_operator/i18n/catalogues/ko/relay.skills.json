@@ -1,0 +1,6 @@
+{
+  "relay.skills.tray.label": "스킬",
+  "relay.skills.tray.hidden": "숨김",
+  "relay.skills.skipped": "{names} 없이 전송했어요 — {count, plural, other {해당 스킬에는 첨부할 내용이 없어요}}.",
+  "relay.skills.too_large": "선택한 스킬을 함께 보내기에는 용량이 너무 커요. 스킬을 하나 제거하고 다시 보내세요."
+}

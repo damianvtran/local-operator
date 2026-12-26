@@ -1,0 +1,10 @@
+{
+  "relay.health.live": "실행 중",
+  "relay.health.live_detail": "내 컴퓨터에서 실행 중이며 메시지가 바로 전달돼요",
+  "relay.health.reconnecting": "다시 연결 중",
+  "relay.health.reconnecting_detail": "이 휴대폰과 컴퓨터의 연결이 끊어져서 계속 다시 연결을 시도하고 있어요. 세션은 컴퓨터에서 계속 실행 중일 수 있어요. 연결이 돌아올 때까지 메시지 전송이 실패할 수 있어요.",
+  "relay.health.dropped_detail": "컴퓨터가 지금 이 세션에 연결하지 못하고 계속 시도하고 있어요. 연결될 때까지 메시지를 보내면 바로 실패하고, 입력한 텍스트는 메시지 입력란에 그대로 남아요.",
+  "relay.health.quiet_detail": "컴퓨터의 이 세션이 응답하지 않아요. 바쁘거나 멈췄을 수 있어요. 전송 실패가 표시되어도 세션이 따라잡으면 메시지가 도착할 수 있어요. 다시 보내도 두 번 전송되지 않아요.",
+  "relay.health.ended_detail": "기록은 유지돼요. 메시지를 보내거나 재개를 눌러 홈 폴더에서 다시 열 수 있어요.",
+  "relay.health.ended_send_failed": "이 세션은 종료되어 지금은 다시 열 수 없었어요. 다시 시도하거나, 상단의 “종료됨”을 눌러 재개를 선택하세요."
+}

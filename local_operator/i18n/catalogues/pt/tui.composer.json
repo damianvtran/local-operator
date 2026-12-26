@@ -1,0 +1,11 @@
+{
+  "tui.composer.placeholder_default": "Mensagem para Local Operator…",
+  "tui.composer.temporary_placeholder": "Mensagem (chat temporário — não mantido)…",
+  "tui.composer.inline_reply.open": "F3 · Respostas ({count, number})",
+  "tui.composer.inline_reply.choose": "↑↓ Mover · Espaço Selecionar · Tab Avançar · Esc Voltar",
+  "tui.composer.inline_reply.edit": "Tab Avançar · Esc Voltar",
+  "tui.composer.inline_reply.send": "Enter Enviar · Esc Voltar",
+  "tui.composer.inline_reply.review": "Revisar resposta",
+  "tui.composer.inline_reply.multi": "Selecione as que quiser",
+  "tui.composer.inline_reply.single": "Selecione uma"
+}

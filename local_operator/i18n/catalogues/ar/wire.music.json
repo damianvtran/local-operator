@@ -1,0 +1,8 @@
+{
+  "wire.music.label": "الموسيقى",
+  "wire.music.started": "بدأ توليد الموسيقى — المهمة {job}.",
+  "wire.music.progress": "الموسيقى: المسارات التي انتهت معالجتها {completed}/{total}.",
+  "wire.music.ready": "الموسيقى جاهزة — المهمة {job}.",
+  "wire.music.failed": "فشل توليد الموسيقى: {error}",
+  "wire.music.cancel_requested": "طُلب إلغاء {job}. قد يكتمل التوليد الجاري وتُفرض تكلفته؛ وتبقى النتائج متاحة للاسترجاع."
+}

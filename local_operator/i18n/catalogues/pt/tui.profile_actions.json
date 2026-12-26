@@ -1,0 +1,13 @@
+{
+  "tui.profile_actions.available": "[ Reverter ({shortcut}) ]",
+  "tui.profile_actions.check_status": "[ Verificar status ({shortcut}) ]",
+  "tui.profile_actions.checking": "[ Verificando reversão… ]",
+  "tui.profile_actions.failed": "[ Reverter · não concluído ]",
+  "tui.profile_actions.failed_reason": "Não foi possível concluir a reversão. Inspecione o perfil atual antes de solicitar outra alteração.",
+  "tui.profile_actions.reverted": "[ Revertido ]",
+  "tui.profile_actions.reverting": "[ Revertendo… ]",
+  "tui.profile_actions.stale": "[ Reverter · perfil alterado ]",
+  "tui.profile_actions.stale_reason": "O perfil mudou depois deste salvamento. Inspecione a versão atual; esta ação não desfará edições posteriores.",
+  "tui.profile_actions.unavailable": "[ Reversão indisponível ]",
+  "tui.profile_actions.unavailable_reason": "Esta sessão não consegue verificar esta ação. Inspecione o perfil atual antes de solicitar outra alteração."
+}

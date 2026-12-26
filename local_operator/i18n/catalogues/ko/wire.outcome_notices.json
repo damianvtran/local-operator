@@ -1,0 +1,4 @@
+{
+  "wire.outcome_notices.closed": "완료 — 런타임 종료됨",
+  "wire.outcome_notices.retired": "업데이트 때문에 종료됨 — 진행 중이던 턴이 중단됐지만, 이전 출력은 그대로 유지돼요"
+}

@@ -1,0 +1,21 @@
+{
+  "providers.openrouter.login.manual_instructions": "وافق على الطلب في متصفحك، ثم الصق الرمز أو عنوان إعادة التوجيه الكامل أدناه. تظل الرموز صالحة 10 دقائق، وينتهي انتظار هذا الموجّه بعد 9.5 دقيقة. اضغط Ctrl+C لإلغاء العملية.",
+  "providers.openrouter.oauth.exchange_invalid_code": "رمز تسجيل الدخول إلى OpenRouter غير صالح أو سبق استخدامه أو انتهت صلاحيته (تظل الرموز صالحة 10 دقائق). يُرجى إعادة تشغيل تسجيل الدخول للحصول على رمز جديد.",
+  "providers.openrouter.oauth.exchange_failed": "فشل تسجيل الدخول إلى OpenRouter (HTTP {status}). يُرجى إعادة تشغيل تسجيل الدخول للحصول على رمز جديد.",
+  "providers.openrouter.oauth.exchange_unreachable": "تعذر إكمال تسجيل الدخول عبر OpenRouter. يُرجى التحقق من اتصال الشبكة ثم إعادة تشغيل تسجيل الدخول.",
+  "providers.openrouter.oauth.manual_prompt_required": "يحتاج تسجيل الدخول إلى OpenRouter إلى موجّه للصق رمز التفويض. شغّل تسجيل الدخول في طرفية تفاعلية، أو استخدم الأمر lop login openrouter-key للصق مفتاح API.",
+  "providers.openrouter.usage.credits_balance": "رصيد الاعتمادات",
+  "providers.openrouter.usage.key_limit": "حد المفتاح",
+  "providers.openrouter.usage.key_spend": "إنفاق المفتاح",
+  "providers.openrouter.usage.total_spend": "إجمالي الإنفاق",
+  "providers.openrouter.usage.purchased_total": "{amount} مُشترى",
+  "providers.openrouter.usage.available": "{amount} متاح",
+  "providers.openrouter.usage.grant_remaining": "{amount} رصيد منحة متبقٍ (قد تنتهي صلاحيته)",
+  "providers.openrouter.usage.spend_periods": "{daily} اليوم · {weekly} هذا الأسبوع · {monthly} هذا الشهر",
+  "providers.openrouter.usage.workspace_budget": "ميزانية مساحة العمل",
+  "providers.openrouter.usage.member_budget": "ميزانية العضو",
+  "providers.openrouter.usage.guardrail_budget": "ميزانية حواجز حماية المفتاح",
+  "providers.openrouter.usage.budget_fallback": "ميزانية",
+  "providers.openrouter.usage.free_tier_note": "الفئة المجانية — بلا حد للاعتمادات (مع تقييد معدل الطلبات)",
+  "providers.openrouter.usage.credits_unavailable": "رصيد الحساب غير متاح لهذا المفتاح، وبيانات إنفاق المفتاح والميزانية المعروضة محدّثة."
+}

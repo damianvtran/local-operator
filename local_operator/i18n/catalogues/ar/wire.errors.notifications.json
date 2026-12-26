@@ -1,0 +1,6 @@
+{
+  "wire.errors.notifications.store_busy": "مخزن الإشعارات مشغول حاليًا، لذا لم يتغير شيء. أعد المحاولة بعد لحظة.",
+  "wire.errors.notifications.store_full": "نفدت مساحة القرص على هذا الحاسوب، لذا لم يتغير شيء. حرّر بعض المساحة على وحدة التخزين التي تحتوي على {where}، ثم أعد المحاولة.",
+  "wire.errors.notifications.store_unavailable": "تعذّرت قراءة مخزن الإشعارات أو الكتابة فيه. لن تفيد إعادة المحاولة؛ تحقق من {where} ومن القرص الموجود عليه.",
+  "wire.errors.notifications.unknown_item": "لم يعد هذا الإشعار موجودًا في الإشعارات."
+}

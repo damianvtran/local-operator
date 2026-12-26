@@ -1,0 +1,14 @@
+{
+  "relay.usage_reset.badge": "초기화 · {count}",
+  "relay.usage_reset.confirm_title": "{provider} · 계정 {index}/{count}",
+  "relay.usage_reset.confirm_prompt": "{count, plural, other {초기화 크레딧 #개 중 1개를 사용하고, 이 계정의 속도 제한 구간을 초기화해요.}}",
+  "relay.usage_reset.cancel": "취소",
+  "relay.usage_reset.confirm": "초기화",
+  "relay.usage_reset.busy": "초기화 중…",
+  "relay.usage_reset.outcome_reset": "{count, plural, =0 {초기화를 적용했어요.} other {초기화를 적용했어요 — 속도 제한 구간 #개를 해제했어요.}}",
+  "relay.usage_reset.outcome_already_redeemed": "이 초기화는 이미 적용돼 있었어요.",
+  "relay.usage_reset.outcome_no_credit": "남은 초기화 크레딧이 없어요.",
+  "relay.usage_reset.outcome_nothing_to_reset": "한도를 넘은 항목이 없어서 해제할 구간이 없었어요.",
+  "relay.usage_reset.outcome_failed": "초기화 결과를 확인하지 못했어요. 다시 시도해 확인하세요 — 크레딧은 추가로 쓰이지 않아요.",
+  "relay.usage_reset.refused": "쓰인 크레딧 없음 — 초기화가 거부됐어요. 목록을 새로 고치세요."
+}

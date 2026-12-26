@@ -1,0 +1,8 @@
+{
+  "wire.providers.connect.key_invalid_characters": "이 키에는 API 키에 쓸 수 없는 문자가 들어 있어요. 다시 복사해서 시도하세요.",
+  "wire.providers.connect.key_rejected": "{label}에서 이 API 키를 거부했어요. 확인한 다음 다시 시도하세요.",
+  "wire.providers.connect.key_rejected_cta": "{label}에서 이 API 키를 거부했어요. {label} 대시보드에서 키를 확인(오타, 불필요한 공백, 폐기, 결제 및 권한)한 다음 {command} 명령으로 다시 시도하세요.",
+  "wire.providers.connect.key_unreachable": "이 키를 확인하려고 {label}에 연결하지 못했어요. 키는 확인 없이 저장됐어요.",
+  "wire.providers.connect.key_unverified": "{label}에서 지금은 이 키를 확인할 수 없어요(HTTP {status}). 키는 확인 없이 저장됐어요.",
+  "wire.providers.connect.suggested_automatic": "자동"
+}

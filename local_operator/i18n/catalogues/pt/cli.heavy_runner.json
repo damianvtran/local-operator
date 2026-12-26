@@ -1,0 +1,5 @@
+{
+  "cli.heavy_runner.leftovers_stopped": "remanescentes interrompidos: os processos que o comando deixou em execução ainda existiam {grace}s após o término dele, então receberam SIGTERM (depois SIGKILL) e a vaga foi liberada quando todos saíram",
+  "cli.heavy_runner.holder_subagent": "{who} (subagente da sessão {owner})",
+  "cli.heavy_runner.holder_subagent_labelled": "{who} (subagente “{label}” da sessão {owner})"
+}

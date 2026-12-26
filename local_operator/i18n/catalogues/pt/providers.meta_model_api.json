@@ -1,0 +1,18 @@
+{
+  "providers.meta_model_api.login.description": "Cole uma chave do Meta Model API com pagamento por uso",
+  "providers.meta_model_api.login.picker_description": "Cole uma chave do Meta Model API",
+  "providers.meta_model_api.key.subscription_key": "Esta é uma chave de assinatura do Muse Code. O Meta Model API precisa de uma chave com pagamento por uso do painel do Meta Model API; use /login meta-muse para uma assinatura do Muse Code.",
+  "providers.meta_model_api.key.missing": "Nenhuma chave do Meta Model API está definida. Execute /login meta ou defina META_API_KEY.",
+  "providers.meta_model_api.inference.auth_failed": "O Meta Model API não aceitou esta chave de API (HTTP {status}). Verifique a chave ou execute /login meta novamente.",
+  "providers.meta_model_api.inference.rate_limited": "Limite de taxa do Meta Model API atingido para esta equipe (HTTP 429). Aguarde e tente de novo ou mude para um modelo de fallback configurado.",
+  "providers.meta_model_api.inference.request_rejected": "O Meta Model API rejeitou esta solicitação. Não tente de novo sem alterá-la: altere a solicitação ou escolha outro modelo com /model.",
+  "providers.meta_model_api.inference.request_rejected_details": "O Meta Model API rejeitou esta solicitação. Não tente de novo sem alterá-la: altere a solicitação ou escolha outro modelo com /model. Detalhes: {details}.",
+  "providers.meta_model_api.inference.context_too_long": "Esta conversa é longa demais para a janela de contexto do modelo. Reduza o contexto da conversa ou inicie uma nova conversa.",
+  "providers.meta_model_api.inference.request_failed": "O Meta Model API não conseguiu concluir a solicitação (HTTP {status}).",
+  "providers.meta_model_api.inference.request_failed_unknown": "O Meta Model API não conseguiu concluir a solicitação.",
+  "providers.meta_model_api.inference.connection_failed": "Não foi possível conectar ao Meta Model API.",
+  "providers.meta_model_api.inference.stream_failed": "O Meta Model API encerrou a resposta antes de ela estar completa.",
+  "providers.meta_model_api.inference.tool_choice_required": "O Meta Model API oferece suporte apenas à seleção automática de ferramentas.",
+  "providers.meta_model_api.inference.custom_tools": "O Meta Model API não oferece suporte a ferramentas personalizadas.",
+  "providers.meta_model_api.inference.contributor_refused": "Modelos do modo Contributor não são oferecidos no Meta Model API no lop: eles permitem que a Meta use seus prompts e respostas para treinar os modelos dela. Escolha um modelo do modo Standard com /model."
+}

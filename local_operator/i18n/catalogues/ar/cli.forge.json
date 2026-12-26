@@ -1,0 +1,18 @@
+{
+  "cli.forge.refusal.access_off": "لا يملك هذا الجهاز صلاحية الوصول إلى روبوت لهذا الغرض. {detail}",
+  "cli.forge.refusal.wrong_org": "الروبوت لا يعمل في هذا المستودع. {detail}",
+  "cli.forge.refusal.mac_only": "يمكن تنفيذ ذلك فقط على الجهاز الذي يملك الروبوت. {detail}",
+  "cli.forge.refusal.mac_offline": "لم تصل أي إجابة من الجهاز الذي يملك الروبوت. عمليات commit محفوظة بأمان على هذا الجهاز. {detail}",
+  "cli.forge.refusal.protected_branch": "لا يُسمح للروبوت بتنفيذ عملية push إلى هذا الفرع، لذلك لم يتم إرسال أي شيء. {detail}",
+  "cli.forge.refusal.branches_only": "يمكن تنفيذ عملية push إلى الفروع فقط، لذلك لم يتم إرسال أي شيء. {detail}",
+  "cli.forge.refusal.no_delete": "الروبوت لا يحذف الفروع. {detail}",
+  "cli.forge.refusal.no_force": "ستؤدي عملية push هذه إلى إسقاط عمليات commit الموجودة بالفعل على الفرع، لذلك لم يتم إرسال أي شيء. {detail}",
+  "cli.forge.refusal.author_not_bot": "يجب أن يكون الروبوت هو المؤلف ومنفّذ كل commit جديد، لذلك لم يتم إرسال أي شيء. {detail}",
+  "cli.forge.refusal.branch_not_ours": "هذا الفرع يخص جهة أخرى، لذلك لم يتم إرسال أي شيء. {detail}",
+  "cli.forge.refusal.auto_merge_on": "الطلب المفتوح مضبوط على إجراء عملية merge تلقائيًا، لذلك لم يتم تغيير أي شيء. {detail}",
+  "cli.forge.refusal.workflow_file": "تتضمن عملية commit تغييرًا في ملف سير عمل، لذلك لم يتم إرسال أي شيء. {detail}",
+  "cli.forge.refusal.quick_action": "يحتوي النص على سطر ستنفّذه المنصة كأمر، لذلك لم يتم إرسال أي شيء. {detail}",
+  "cli.forge.refusal.not_ours": "الروبوت لم يفتح هذا الطلب، لذلك لم يتم تغيير أي شيء. {detail}",
+  "cli.forge.refusal.too_large": "تجاوز هذا حدًّا مسموحًا به، لذلك تم إيقافه. {detail}",
+  "cli.forge.refusal.forge_error": "لم تكتمل العملية. {detail}"
+}

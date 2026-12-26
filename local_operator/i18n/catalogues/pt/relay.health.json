@@ -1,0 +1,10 @@
+{
+  "relay.health.live": "Ativa",
+  "relay.health.live_detail": "Em execução no seu computador — as mensagens chegam a ela de imediato",
+  "relay.health.reconnecting": "Reconectando",
+  "relay.health.reconnecting_detail": "Este celular perdeu a conexão com seu computador e continua tentando. A sessão ainda pode estar em execução lá; o envio pode falhar até a conexão voltar.",
+  "relay.health.dropped_detail": "Seu computador não consegue acessar esta sessão no momento e continua tentando. Até conseguir, um envio falha de imediato e seu texto permanece na caixa de mensagem.",
+  "relay.health.quiet_detail": "Esta sessão no seu computador parou de responder — pode estar ocupada ou travada. Um envio pode indicar falha e ainda assim chegar quando ela se recuperar. Tentar novamente não enviará a mensagem duas vezes.",
+  "relay.health.ended_detail": "O histórico é mantido. Envie uma mensagem ou toque em Retomar para reabri-la na sua pasta inicial.",
+  "relay.health.ended_send_failed": "Esta sessão foi encerrada e não pôde ser reaberta agora. Tente novamente ou toque em “Encerrada” no topo e escolha Retomar."
+}

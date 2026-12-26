@@ -1,0 +1,7 @@
+{
+  "cli.qwencloud_help.qwencloud_ticket": "Зберегти cookie сесії консолі QwenCloud, який читає /usage",
+  "cli.qwencloud_help.set": "Зберегти cookie; значення читається зі STDIN, ніколи з argv",
+  "cli.qwencloud_help.status": "Чи збережено cookie і наскільки він старий; ніколи не саме значення",
+  "cli.qwencloud_help.rm": "Видалити збережений cookie",
+  "cli.qwencloud_help.migrate": "Перенести тікет у відкритому вигляді до зашифрованого сховища секретів"
+}

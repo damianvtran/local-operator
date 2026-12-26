@@ -1,0 +1,22 @@
+{
+  "cli.browser_help.browser": "ربط أداة المتصفح بامتداد Chromium",
+  "cli.browser_help.install": "تثبيت خدمة daemon للجسر",
+  "cli.browser_help.status": "عرض حالة خدمة daemon والامتداد والاقتران",
+  "cli.browser_help.status_repair": "مطابقة الحالة المعلنة مع الواقع: إسقاط علامات التبويب التي لم تعد موجودة ونشر نبضة حالة جديدة. آمن أثناء وجود جلسات نشطة.",
+  "cli.browser_help.json": "مخرجات قابلة للقراءة آليًا",
+  "cli.browser_help.cleanup": "إغلاق مالك متصفح واحد ثبت انتهاؤه بعد إعادة التحقق",
+  "cli.browser_help.cleanup_yes": "الموافقة على عملية التنظيف هذه تحديدًا",
+  "cli.browser_help.daemon_action": "{action, select, start{بدء} stop{إيقاف} restart{إعادة تشغيل} other{{action}}} خدمة daemon",
+  "cli.browser_help.pair": "عرض رمز اقتران الامتداد",
+  "cli.browser_help.pair_reset": "إلغاء اقتران المتصفح المقترن أولًا",
+  "cli.browser_help.pair_list": "عرض امتدادات المتصفح المصرّح بها، وأيها يتحكم حاليًا",
+  "cli.browser_help.pair_revoke": "إلغاء تفويض امتداد واحد مصرّح به (بمعرّفه أو ببادئة معرّف غير ملتبسة أو بجزء من تسميته) مع إبقاء كل امتداد آخر مقترنًا",
+  "cli.browser_help.drive": "اختيار الامتداد المصرّح به الذي يتحكم في المتصفح",
+  "cli.browser_help.drive_target": "معرّف الامتداد (أو بادئة غير ملتبسة)، أو جزء من تسميته",
+  "cli.browser_help.logs": "متابعة سجل خدمة daemon",
+  "cli.browser_help.uninstall": "إزالة خدمة daemon للجسر",
+  "cli.browser_help.uninstall_purge": "حذف حالة الاقتران أيضًا",
+  "cli.browser_help.serve": "تشغيل خدمة daemon للجسر (في المقدمة)",
+  "cli.browser_help.tabs": "عرض سجلات الملكية الدائمة وعلامات التبويب الحية (للقراءة فقط)",
+  "cli.browser_help.reconcile": "اسم بديل للأمر tabs: فحص الملكية دون إغلاق أي شيء"
+}

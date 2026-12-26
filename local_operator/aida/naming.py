@@ -66,6 +66,16 @@ DEFAULT_NAME = "Aida"
 #: accepted could be refused by the config layer mid-sync.
 MAX_NAME_CHARS = 80
 
+#: Native-script spellings of the packaged default name for locales whose
+#: default persona name is transliterated (operator decision 2026-12-25).
+#: Keyed by canonical base locale; ``pt`` and the Latin-script locales stay
+#: Latin ``"Aida"`` (``pt`` native audit confirmed Latin per Infopédia).
+LOCALIZED_DEFAULT_NAMES: Mapping[str, str] = {
+    "ar": "آيدا",
+    "ko": "아이다",
+    "uk": "Аїда",
+}
+
 
 def normalize_name(value: str) -> str:
     """Collapse whitespace and trim — the canonical form every reader shows.
@@ -104,6 +114,63 @@ def display_name(config_dir: Path | str | None = None) -> str:
         return validate_name(raw)
     except (ValueError, TypeError):
         logger.warning("aida: aida.name=%r is not a usable name; using %r", raw, DEFAULT_NAME)
+        return DEFAULT_NAME
+
+
+def localized_display_name(
+    name: str | None = None,
+    *,
+    config_dir: Path | str | None = None,
+    locale: str | None = None,
+) -> str:
+    """Display-only native-script default name for ``ar``/``ko``/``uk``.
+
+    WHY THIS EXISTS (operator decision 2026-12-25). In non-Latin interface
+    copy for Arabic, Korean and Ukrainian, the default persona name is shown
+    in native script (:data:`LOCALIZED_DEFAULT_NAMES`); ``pt`` and every other
+    locale keep Latin ``"Aida"``. This projection is DISPLAY ONLY and never
+    touches identity or storage: ``config.yml``'s ``aida.name``,
+    :func:`display_name`, :func:`live_display_name`, :func:`normalize_name`,
+    session titles, session lookup/matching and routing all keep reading the
+    canonical name. (``config_dir`` is accepted for call-site symmetry with
+    :func:`display_name` and is deliberately never read here.)
+
+    Rules:
+    - When ``name`` is absent/``None``/blank, or equals ``"Aida"`` after
+      :func:`normalize_name` (whitespace collapsed and trimmed), the result is
+      the locale's native default from :data:`LOCALIZED_DEFAULT_NAMES`, or
+      ``"Aida"`` for any locale outside ``ar``/``ko``/``uk``.
+    - Any user-customized name (``"Sarah"``, ``"민수"``, ``"Aida Chen"``) is
+      returned verbatim, unchanged, in every locale.
+
+    ``locale`` when passed (e.g. ``"ar-SA"`` or ``"uk-UA"``) is canonicalised
+    through ``i18n.resolve.normalise_locale``. When ``locale`` is ``None``,
+    the process's active locale (``i18n.text.active_locale``, which ``tr`` and
+    ``envelope`` render with) is used when non-English, falling back to
+    ``i18n.resolve.resolve_language()`` for processes that never activated an
+    active locale (config/watcher/env/OS chain, as ``render_resolved`` uses).
+    Never raises.
+    """
+    del config_dir  # display-only projection of an already-resolved name
+    try:
+        raw_name = name if isinstance(name, str) else ""
+        normalized = normalize_name(raw_name) if raw_name.strip() else ""
+        if normalized and normalized != DEFAULT_NAME:
+            return raw_name
+
+        from local_operator.i18n.resolve import normalise_locale, resolve_language
+
+        if locale is None:
+            from local_operator.i18n.text import active_locale
+
+            tag = normalise_locale(active_locale())
+            if not tag or tag == "en":
+                tag = normalise_locale(resolve_language())
+        else:
+            tag = normalise_locale(locale)
+        base = tag.split("-", 1)[0].lower() if tag else "en"
+        return LOCALIZED_DEFAULT_NAMES.get(base, DEFAULT_NAME)
+    except Exception:  # noqa: BLE001 — a display name must never break a render path
         return DEFAULT_NAME
 
 

@@ -1,0 +1,5 @@
+{
+  "wire.tool_rows.bridge.roster.verb.failed": "تعذّرت قراءة قائمة أعضاء الغرفة",
+  "wire.tool_rows.bridge.roster.verb.running": "جارٍ قراءة قائمة أعضاء الغرفة",
+  "wire.tool_rows.bridge.roster.verb.settled": "تمت قراءة قائمة أعضاء الغرفة"
+}

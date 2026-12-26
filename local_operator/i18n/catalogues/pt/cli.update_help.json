@@ -1,0 +1,8 @@
+{
+  "cli.update_help.update": "Atualizar esta instalação pelo PyPI. Não é o script lop-update, que recompila o runtime global a partir de um checkout git local.",
+  "cli.update_help.check": "Imprimir a versão instalada vs PyPI; não instalar",
+  "cli.update_help.from_snapshot": "Instalar uma árvore de código local (um diretório ou uma ref git do repositório atual) em sua própria geração de instalação. No macOS, uma ref que seja exatamente uma versão publicada instala o wheel publicado do PyPI — a única build que traz o agente de chaves do macOS — e qualquer outra ref é compilada a partir do código-fonte.",
+  "cli.update_help.allow_downgrade": "Permitir que --from-snapshot instale uma build MAIS ANTIGA que a instalação atual (um rollback deliberado; registrado no marcador da instalação). Sem --from-snapshot, é recusado no caminho do PyPI, que só instala versões mais novas; as flags de refresh têm precedência.",
+  "cli.update_help.no_services": "Não levar os daemons `lop serve` para a nova build; os daemons supervisionados continuam sendo reparados. Use apenas quando outra coisa iniciar os serves, por exemplo um script que controle o início deles.",
+  "cli.update_help.no_roll": "Não enfileirar um rollout na rede para esta atualização, seja qual for o valor de `network.rollout_on_update`; `lop network update` ainda faz o rollout manualmente."
+}

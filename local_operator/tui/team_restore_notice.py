@@ -9,6 +9,7 @@ from typing import Any, Mapping
 from local_operator.i18n.display import TechnicalSpan
 from local_operator.i18n.keys import session_attachment as copy
 from local_operator.i18n.messages import RenderedMessage, render_record
+from local_operator.i18n.resolve import RTL_LOCALES, SUPPORTED_LOCALES
 from local_operator.notification_claims import TEAM_NOT_ATTACHED_STORAGE_PREFIX
 from local_operator.notifications.store import (
     EXCERPT_MAX,
@@ -87,45 +88,51 @@ class RestoreNoticeDisplay:
         return painted
 
 
-def _match_urdu(text: str, *, abbreviated: bool = False) -> RestoreNoticeDisplay | None:
+def _match_rtl(text: str, *, abbreviated: bool = False) -> RestoreNoticeDisplay | None:
     # These two paint sites receive already rendered strings, which may predate
-    # the active preference. Recover source only by round-tripping the exact
-    # authored notice (or its standard inbox excerpt), not by guessing from
-    # script, the current locale, or the presence of a slash command.
+    # the active preference (an Urdu inbox row read after switching to Arabic or
+    # English still carries Urdu copy). Recover source only by round-tripping
+    # the exact authored notice (or its standard inbox excerpt) in an RTL
+    # locale, not by guessing from script, the current locale, or the presence
+    # of a slash command. Only RTL locales are candidates, so LTR locales never
+    # trigger this work and English fallbacks (`source_locale != candidate`)
+    # never match.
     # Lazy: ``tui.app`` imports this module at startup through the inbox
     # renderer, and the org chart (``local_operator.teams``) must stay optional
-    # there (tests/unit/test_import_graph.py). Only a candidate Urdu notice
+    # there (tests/unit/test_import_graph.py). Only a candidate RTL notice
     # needs the team-name check.
     from local_operator.teams import validate_team_name
 
-    for template in _TEMPLATES:
-        shape = render_record(template.code, template.params, locale="ur")
-        prefix, marker, _ = shape.text.partition(_TEAM_PLACEHOLDER)
-        if shape.source_locale != "ur" or not marker or not text.startswith(prefix):
-            continue
-        team = text[len(prefix) :].partition(" ")[0]
-        try:
-            if team.casefold() in {"clear", "none"} or validate_team_name(team) != team:
+    rtl_locales = tuple(loc for loc in SUPPORTED_LOCALES if loc in RTL_LOCALES)
+    for candidate in rtl_locales:
+        for template in _TEMPLATES:
+            shape = render_record(template.code, template.params, locale=candidate)
+            prefix, marker, _ = shape.text.partition(_TEAM_PLACEHOLDER)
+            if shape.source_locale != candidate or not marker or not text.startswith(prefix):
                 continue
-        except ValueError:
-            continue
-        params = {"team": team}
-        atoms = [f"/team {team}"]
-        if "updated_at" in template.params:
-            stamp = _STAMP.search(text, len(prefix) + len(team))
-            if stamp is None:
+            team = text[len(prefix) :].partition(" ")[0]
+            try:
+                if team.casefold() in {"clear", "none"} or validate_team_name(team) != team:
+                    continue
+            except ValueError:
                 continue
-            params["updated_at"] = stamp[0]
-            atoms.append(stamp[0])
-        record = render_record(template.code, params, locale="ur")
-        expected = excerpt(record.text, EXCERPT_MAX) if abbreviated else record.text
-        if record.source_locale == "ur" and text == expected:
-            spans = technical_literal_spans(record, atoms)
-            if len(spans) == len(atoms):
-                # Names like 42-ops reorder in Urdu prose. Only isolate the
-                # first slot here: the other team name stays inside /team.
-                team_span = TechnicalSpan(len(prefix), len(prefix) + len(team), team)
-                return RestoreNoticeDisplay(record, (team_span, *spans))
+            params = {"team": team}
+            atoms = [f"/team {team}"]
+            if "updated_at" in template.params:
+                stamp = _STAMP.search(text, len(prefix) + len(team))
+                if stamp is None:
+                    continue
+                params["updated_at"] = stamp[0]
+                atoms.append(stamp[0])
+            record = render_record(template.code, params, locale=candidate)
+            expected = excerpt(record.text, EXCERPT_MAX) if abbreviated else record.text
+            if record.source_locale == candidate and text == expected:
+                spans = technical_literal_spans(record, atoms)
+                if len(spans) == len(atoms):
+                    # Names like 42-ops reorder in RTL prose. Only isolate the
+                    # first slot here: the other team name stays inside /team.
+                    team_span = TechnicalSpan(len(prefix), len(prefix) + len(team), team)
+                    return RestoreNoticeDisplay(record, (team_span, *spans))
     return None
 
 
@@ -137,7 +144,7 @@ def resume_display_rows(text: str, cells: int) -> list[str] | None:
     first line; the detail keeps the notice's ordinary per-line wrap.
     """
     head, newline, tail = text.partition("\n")
-    display = _match_urdu(head)
+    display = _match_rtl(head)
     if display is None:
         return None
     rows = display.rows(cells)
@@ -162,7 +169,7 @@ def inbox_notice_display(item: Mapping[str, Any]) -> RestoreNoticeDisplay | None
     title = str(item.get("title") or "")
     body = str(item.get("body_md") or "")
     preview = str(item.get("excerpt") or "") if "body_md" not in item else ""
-    display = _match_urdu(body or preview or title, abbreviated=bool(preview))
+    display = _match_rtl(body or preview or title, abbreviated=bool(preview))
     if display is not None and title == excerpt(display.record.text, TITLE_MAX):
         return display
     return None

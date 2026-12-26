@@ -1,0 +1,18 @@
+{
+  "providers.meta_model_api.login.description": "Вставте ключ Meta Model API з оплатою за використання",
+  "providers.meta_model_api.login.picker_description": "Вставте ключ Meta Model API",
+  "providers.meta_model_api.key.subscription_key": "Це ключ підписки Muse Code. Для Meta Model API потрібен ключ з оплатою за використання з панелі Meta Model API; для підписки Muse Code використайте /login meta-muse.",
+  "providers.meta_model_api.key.missing": "Ключ Meta Model API не задано. Виконайте /login meta або задайте META_API_KEY.",
+  "providers.meta_model_api.inference.auth_failed": "Meta Model API не прийняв цей ключ API (HTTP {status}). Перевірте ключ або знову виконайте /login meta.",
+  "providers.meta_model_api.inference.rate_limited": "Досягнуто ліміту запитів Meta Model API для цієї команди (HTTP 429). Зачекайте й спробуйте ще раз або перемкніться на налаштовану запасну модель.",
+  "providers.meta_model_api.inference.request_rejected": "Meta Model API відхилив цей запит. Не повторюйте його без змін: змініть запит або виберіть іншу модель через /model.",
+  "providers.meta_model_api.inference.request_rejected_details": "Meta Model API відхилив цей запит. Не повторюйте його без змін: змініть запит або виберіть іншу модель через /model. Подробиці: {details}.",
+  "providers.meta_model_api.inference.context_too_long": "Ця розмова задовга для контекстного вікна моделі. Скоротіть контекст розмови або почніть нову розмову.",
+  "providers.meta_model_api.inference.request_failed": "Meta Model API не зміг виконати запит (HTTP {status}).",
+  "providers.meta_model_api.inference.request_failed_unknown": "Meta Model API не зміг виконати запит.",
+  "providers.meta_model_api.inference.connection_failed": "Не вдалося підключитися до Meta Model API.",
+  "providers.meta_model_api.inference.stream_failed": "Meta Model API завершив відповідь, не закінчивши її.",
+  "providers.meta_model_api.inference.tool_choice_required": "Meta Model API підтримує лише автоматичний вибір інструментів.",
+  "providers.meta_model_api.inference.custom_tools": "Meta Model API не підтримує користувацькі інструменти.",
+  "providers.meta_model_api.inference.contributor_refused": "Моделі в режимі Contributor не пропонуються в Meta Model API у lop: вони дозволяють Meta використовувати ваші промпти й відповіді для навчання своїх моделей. Виберіть модель у режимі Standard через /model."
+}

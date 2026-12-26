@@ -1,0 +1,3 @@
+{
+  "wire.session.status.scheduled": "Agendada ({count, plural, one {# despertar} other {# despertares}})"
+}

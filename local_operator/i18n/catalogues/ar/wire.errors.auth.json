@@ -1,0 +1,15 @@
+{
+  "wire.errors.auth.account_not_found": "لم يُعثر على حساب المزوّد",
+  "wire.errors.auth.auth_refusal": "{error}",
+  "wire.errors.auth.credentials_missing": "لم يُعثر على بيانات اعتماد مخزّنة لهذا المزوّد.",
+  "wire.errors.auth.input_invalid": "أدخل قيمة غير فارغة لا تتجاوز 32768 حرفًا.",
+  "wire.errors.auth.key_not_accepted": "لا يقبل هذا المزوّد مفتاح API. اتصل عبر تسجيل الدخول بالمتصفح أو اختر مزوّدًا آخر بدلًا من ذلك.",
+  "wire.errors.auth.key_rejected": "رفض المزوّد مفتاح API هذا. تحقق من الأخطاء المطبعية أو المسافات الزائدة أو الإلغاء أو الفوترة والأذونات في لوحة تحكم المزوّد، ثم حاول مرة أخرى.",
+  "wire.errors.auth.local_probe_unreachable": "لم يستجب أي خادم على هذا العنوان. شغّل Ollama أو LM Studio أو vLLM أو خادمك المحلي، وتحقق من عنوان base URL والمنفذ، ثم اختبر مجددًا.",
+  "wire.errors.auth.local_server_only": "يمكن اختبار خادم المزوّد المحلي فقط.",
+  "wire.errors.auth.provider_refusal": "{error}",
+  "wire.errors.auth.server_address_missing": "لا يوجد عنوان خادم لاختباره لدى هذا المزوّد.",
+  "wire.errors.auth.sign_in_missing": "لم يعد تسجيل الدخول هذا متاحًا. ابدأ من جديد.",
+  "wire.errors.auth.sign_in_not_waiting": "تسجيل الدخول هذا لا ينتظر إدخالًا.",
+  "wire.errors.auth.store_unreadable": "تعذّرت قراءة مخزن بيانات الاعتماد — فإحصاء المزوّدين يحتاج إليه. تحقق من الأذونات على مجلد إعدادات Local Operator أو شغّل `lop login status` ثم حاول مرة أخرى."
+}

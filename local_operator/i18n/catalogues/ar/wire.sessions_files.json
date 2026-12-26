@@ -1,0 +1,4 @@
+{
+  "wire.sessions_files.approval_pull": "pull من {peer} · {file} · الجلسة {session} · الحفظ هنا كمرفق؛ تخطّي نسخة scratchpad عند التعارض",
+  "wire.sessions_files.approval_push": "push إلى {peer} · {file} · الجلسة {session} · الإرسال إلى scratchpad الخاص بها؛ إعادة تسمية النسخة إذا كان الاسم مستخدمًا"
+}

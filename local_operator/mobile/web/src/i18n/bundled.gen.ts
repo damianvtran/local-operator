@@ -822,10 +822,14 @@ export const BUNDLED_OWNED: Readonly<Record<string, Readonly<Record<string,
  * rather than mixing two languages under one page tag. */
 export const BUNDLED_CHUNKS: Readonly<Record<string, () => Promise<
  { readonly BUNDLED_LOCALE: typeof BUNDLED_OWNED }>>> = {
+  "ar": () => import("./bundled.ar.gen"),
   "es": () => import("./bundled.es.gen"),
   "fr": () => import("./bundled.fr.gen"),
   "hi": () => import("./bundled.hi.gen"),
+  "ko": () => import("./bundled.ko.gen"),
+  "pt": () => import("./bundled.pt.gen"),
   "ru": () => import("./bundled.ru.gen"),
+  "uk": () => import("./bundled.uk.gen"),
   "ur": () => import("./bundled.ur.gen"),
   "vi": () => import("./bundled.vi.gen"),
   "zh-CN": () => import("./bundled.zh-CN.gen"),

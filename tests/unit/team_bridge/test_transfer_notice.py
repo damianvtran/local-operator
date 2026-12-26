@@ -470,9 +470,9 @@ def test_tui_notice_row_paints_in_every_locale_with_the_name_an_ltr_island(
     block = TransferNoticeBlock({"transfer_notice": _fields()})
     identity, snippet = block._summary()
     shown = f"{SAVED[:14]}…"
-    if locale == "ur":
-        # RLI proves the translated ur copy resolved (projection is ur-only),
-        # not an English fallback; the whole shortened handle is ONE island.
+    if locale in resolve.RTL_LOCALES:
+        # RLI proves the translated RTL copy resolved (projection is keyed on
+        # RTL_LOCALES), not an English fallback; the handle is ONE LTR island.
         assert identity.startswith(_RLI) and _RLI in snippet, (identity, snippet)
         assert f"{_LRI}{shown}{_PDI}" in snippet, snippet
     else:
@@ -484,18 +484,18 @@ def test_tui_notice_row_paints_in_every_locale_with_the_name_an_ltr_island(
         assert _isolate_depths_balance(row), (width, row)
     assert "3f" * 32 not in block._build_row(160).plain
     # The open human view paints too: every row balanced, the handle one
-    # island in Urdu (the cut mark inside it), nothing of the agent payload.
+    # island in RTL copy (the cut mark inside it), nothing of the agent payload.
     block._expanded = True
     for width in (40, 80, 120):
         opened = block._build_content(width).plain
         for line in opened.splitlines():
             assert _isolate_depths_balance(line), (locale, width, line)
         assert SAVED not in opened and "lop secret" not in opened
-        # Keyed on the copy's ACTUAL source: until a locale's translation of the
-        # open-row keys is audited it falls back to English, which projects
-        # nothing; translated Urdu must isolate both technical tokens.
+        # Keyed on the copy's ACTUAL source: until an RTL locale's translation of
+        # the open-row keys resolves it falls back to English, which projects
+        # nothing; RTL-source copy must isolate both technical tokens.
         record = _bt_record(tui_bridge_card.transfer_detail_saved(name=SAVED[:14]))
-        if record.source_locale == "ur":
+        if record.source_locale in resolve.RTL_LOCALES:
             assert f"{_LRI}{shown}{_PDI}" in opened and f"{_LRI}acc_sender{_PDI}" in opened
         else:
             assert not any(c in opened.split("\n", 1)[1] for c in (_LRI, _PDI)), opened

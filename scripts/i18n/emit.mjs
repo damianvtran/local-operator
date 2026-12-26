@@ -31,14 +31,14 @@
 //   node scripts/i18n/emit.mjs --out <dir>     # write plural_rules.json + formats.json
 // (generate.py passes a temp dir and diffs; CI never lets this write in place.)
 //
-// The locales are the wave list from the RFC (§6): en now, then fr/es, ru/vi,
-// hi/zh-CN, ur last. All eight are emitted from day one so the tables cannot
-// be the thing that blocks a wave.
+// The locales mirror `SUPPORTED_LOCALES` (src order): en now, then fr/es, ru/vi,
+// hi/zh-CN, ur, and the ar/ko/pt/uk wave. All of them are emitted from day one so
+// the tables cannot be the thing that blocks a wave.
 
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-const LOCALES = ["en", "fr", "es", "zh-CN", "ru", "vi", "ur", "hi"];
+const LOCALES = ["en", "fr", "es", "zh-CN", "ru", "vi", "ur", "hi", "ar", "ko", "pt", "uk"];
 
 // ---------------------------------------------------------------------------
 // Argument handling
@@ -370,9 +370,11 @@ const RELATIVE_UNITS = ["second", "minute", "hour", "day", "week", "month", "yea
 // locale produces is sampled: `1, 3, 5, 21, 1000000` covers one/few/many at
 // small magnitudes and fr's `many` (which only fires at that magnitude), and
 // `1.5` catches each locale's DECIMAL category — for ru every decimal is
-// `other`, which none of the integer samples produce. The first sample per
-// category wins, so decimals never replace an integer template.
-const CATEGORY_SAMPLES = [1, 3, 5, 21, 1000000, 1.5];
+// `other`, which none of the integer samples produce. Trailing `0` and `2`
+// sample `zero` (ar) and `two` (ar); because the first sample per category wins
+// and every existing locale already produced `0`/`2`'s category earlier, these
+// two append only new categories without changing any existing locale's tables.
+const CATEGORY_SAMPLES = [1, 3, 5, 21, 1000000, 1.5, 0, 2];
 
 function relativePart(fmt, n, unit) {
   return fmt

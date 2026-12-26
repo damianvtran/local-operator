@@ -1,0 +1,3 @@
+{
+  "wire.session.status.scheduled": "예약됨({count, plural, other {깨우기 #개}})"
+}

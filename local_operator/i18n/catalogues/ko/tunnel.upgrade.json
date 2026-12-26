@@ -1,0 +1,5 @@
+{
+  "tunnel.upgrade.client.label": "터널 클라이언트 업데이트 필요",
+  "tunnel.upgrade.client.guidance": "Radient 서비스는 중계를 지원하는 터널 클라이언트가 필요해요. {update_command} 명령을 실행하고, 설정돼 있다면 config.yml에서 {override} 설정을 제거한 다음 {reconnect_command} 명령으로 다시 연결하세요. 다시 로그인하거나 결제를 변경해도 해결되지 않아요.",
+  "tunnel.upgrade.client.plain": "Local Operator 앱을 중계 전용 터널을 지원하는 릴리스로 업데이트하세요. 설정돼 있다면 config.yml에서 tunnel.transport: cloudflare 설정을 제거한 다음 이 컴퓨터를 다시 연결하세요. 다시 로그인하거나 결제를 변경해도 해결되지 않아요."
+}

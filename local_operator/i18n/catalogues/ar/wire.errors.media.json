@@ -1,0 +1,22 @@
+{
+  "wire.errors.media.media_refusal": "{error}",
+  "wire.errors.media.provider_model_pair": "يجب تقديم المزوّد والنموذج معًا، أو عدم تقديم أي منهما.",
+  "wire.errors.media.radient_key_missing": "لم يتم إعداد مفتاح Radient API على الخادم.",
+  "wire.errors.media.save_audio_failed": "تعذّر حفظ ملف الصوت المرفوع: {error}",
+  "wire.errors.media.speech_generate_failed": "تعذّر توليد الكلام: {error}",
+  "wire.errors.media.speech_no_credential": "سجّل الدخول إلى Radient من الإعدادات لتفعيل النطق الصوتي.",
+  "wire.errors.media.speech_radient_credit_low": "رصيد Radient لديك منخفض جدًا لتوليد الكلام. أضف رصيدًا في Radient Console للمتابعة.",
+  "wire.errors.media.speech_radient_sign_in_failed": "توقف تسجيل دخولك إلى Radient عن العمل. سجّل الدخول مجددًا من الإعدادات.",
+  "wire.errors.media.speech_temporarily_unavailable": "النطق الصوتي غير متاح مؤقتًا. أعد المحاولة بعد قليل.",
+  "wire.errors.media.speech_unavailable": "النطق الصوتي غير متاح حاليًا. أعد المحاولة بعد قليل.",
+  "wire.errors.media.speech_unknown_agent": "وكيل هذه المحادثة لم يعد متاحًا.",
+  "wire.errors.media.speech_upstream_no_response": "فشل توليد الكلام لدى الخدمة المصدرية: لم ترد أي استجابة منها: {error}",
+  "wire.errors.media.speech_upstream_reported_error": "فشل توليد الكلام لدى الخدمة المصدرية: أبلغت Radient عن خطأ (HTTP {status}): {error}",
+  "wire.errors.media.speech_upstream_responded": "فشل توليد الكلام لدى الخدمة المصدرية: ردّت الخدمة بالحالة {status}: {error}",
+  "wire.errors.media.speech_vendor_credit_low": "رصيد {vendor} لديك منخفض جدًا لتوليد الكلام. أضف رصيدًا لدى {vendor} للمتابعة.",
+  "wire.errors.media.speech_vendor_key_refused": "رفض {vendor} مفتاح API لديك. استبدله.",
+  "wire.errors.media.temp_audio_missing": "لم يُعثر على ملف الصوت المؤقت بعد الحفظ.",
+  "wire.errors.media.transcription_unexpected": "حدث خطأ غير متوقع أثناء التفريغ النصي: {error}",
+  "wire.errors.media.unknown_model": "نموذج غير معروف {provider}/{model}: {error}",
+  "wire.errors.media.unknown_provider": "مزوّد غير معروف {provider}."
+}

@@ -1,0 +1,10 @@
+{
+  "relay.diagram.close": "다이어그램 닫기",
+  "relay.diagram.copied": "복사됨",
+  "relay.diagram.copy": "소스 복사",
+  "relay.diagram.copy_failed": "복사하지 못했어요",
+  "relay.diagram.error.title": "이 다이어그램을 그리지 못했어요",
+  "relay.diagram.full_size": "전체 크기",
+  "relay.diagram.save": "SVG 저장",
+  "relay.diagram.view": "다이어그램"
+}

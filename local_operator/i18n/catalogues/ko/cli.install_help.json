@@ -1,0 +1,13 @@
+{
+  "cli.install_help.install": "로컬 설치 세대 관리(안정 `lop` 런타임용 구조)",
+  "cli.install_help.prune": "실행 중인 것이 없는 설치 세대 삭제",
+  "cli.install_help.keep": "참조되지 않는 세대를 몇 개 유지할지(기본값: %(default)s, 0 이상). 실행 중이거나 저장된 세션이 쓰는 세대와 `current` 포인터가 가리키는 세대는 제거되지 않아요",
+  "cli.install_help.migrate": "이 설치를 세대 구조로 복사하고 `current` 포인터를 그 세대로 지정",
+  "cli.install_help.status": "설치 구조 표시: 포인터, 세대, 새 `lop` 실행 시 불러올 항목",
+  "cli.install_help.check": "의존성 일관성을 확인하고 현재 설치에 대해 프로세스 내 서버 `/health` 검사 실행",
+  "cli.install_help.repair": "현재 설치가 손상됐을 때 의존성을 깨끗이 다시 빌드하거나 재설치(다시 빌드가 실패하면 정상 세대로 롤백)",
+  "cli.install_help.rollback": "세대를 하나도 삭제하지 않고 `current` 포인터를 검증된 정상 이전 설치 세대로 되돌림",
+  "cli.install_help.force": "현재 설치가 이미 상태 검사를 통과해도 복구용 재설치 실행",
+  "cli.install_help.generation": "롤백할 세대 디렉터리 이름(선택, 기본값: 검증된 정상 이전 세대 중 가장 최신)",
+  "cli.install_help.no_services": "복구 또는 롤백 후 실행 중인 `lop serve` 데몬이나 관리 대상 서비스를 새로 고치지 않음"
+}

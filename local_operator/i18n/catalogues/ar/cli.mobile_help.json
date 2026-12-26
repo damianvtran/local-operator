@@ -1,0 +1,19 @@
+{
+  "cli.mobile_help.mobile": "الوصول من الهاتف: التحكم في جلسات lop على هذا الكمبيوتر",
+  "cli.mobile_help.install": "تثبيت عملية daemon، وكلمة المرور، وعنصر LaunchAgent",
+  "cli.mobile_help.status": "سلامة عملية daemon والبوابة والجلسات الحية",
+  "cli.mobile_help.daemon_action": "{action, select, start{تشغيل} stop{إيقاف} restart{إعادة تشغيل} other{{action}}} عملية daemon",
+  "cli.mobile_help.logs": "متابعة سجلات عملية daemon وسجلات بيئات التشغيل",
+  "cli.mobile_help.logs_lines": "عدد الأسطر لكل ملف (يُقرأ ملفان كحد أقصى)",
+  "cli.mobile_help.logs_follow": "المتابعة بالاسم، ليظهر أي سجل يُنشأ أو يُدوَّر أثناء المراقبة (المتابعة المرتبطة بالواصف تفوّت الحالتين)",
+  "cli.mobile_help.password": "عرض كلمة مرور البوابة أو تدويرها",
+  "cli.mobile_help.devices": "سرد أجهزة push لهذا الكمبيوتر، أو إبطال جهاز أو التراجع عن إبطاله",
+  "cli.mobile_help.devices_command": "list (الافتراضي)، أو revoke <device_id>، أو unrevoke <device_id>",
+  "cli.mobile_help.devices_device_id": "device_id الذي يسرده الأمر `lop mobile devices`؛ مطلوب مع revoke/unrevoke",
+  "cli.mobile_help.devices_port": "منفذ عملية daemon الخاصة بالجوال (الافتراضي: منفذها الافتراضي)",
+  "cli.mobile_help.uninstall": "إزالة عنصر LaunchAgent",
+  "cli.mobile_help.uninstall_purge": "حذف كلمة المرور أيضًا",
+  "cli.mobile_help.serve": "تشغيل عملية daemon (في المقدمة)",
+  "cli.mobile_help.doctor": "تشخيصات للقراءة فقط للوصول من الهاتف (آمنة للمشاركة)",
+  "cli.mobile_help.doctor_json": "طباعة التشخيصات بصيغة JSON"
+}

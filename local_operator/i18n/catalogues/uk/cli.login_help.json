@@ -1,0 +1,4 @@
+{
+  "cli.login_help.login": "Увійти до провайдера (OAuth або ключ API)",
+  "cli.login_help.provider": "Провайдер для входу (наприклад, openai, anthropic, kimi, xai). Пропустіть, щоб побачити провайдерів, що підтримують вхід."
+}

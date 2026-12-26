@@ -1,0 +1,17 @@
+{
+  "providers.google_ai_ultra.login.description": "Увійти через Google",
+  "providers.google_ai_ultra.oauth.client_not_configured": "Ця збірка Local Operator не налаштована для входу в Google AI Ultra.",
+  "providers.google_ai_ultra.oauth.client_changed": "Цей вхід у Google AI Ultra належить іншому клієнту OAuth. Увійдіть знову.",
+  "providers.google_ai_ultra.oauth.exchange_failed": "Google не зміг завершити вхід у Google AI Ultra. Спробуйте ще раз.",
+  "providers.google_ai_ultra.inference.plan_unavailable": "Google AI Ultra недоступний для цього облікового запису Google. Перевірте обліковий запис і його підписку.",
+  "providers.google_ai_ultra.inference.allowance_exhausted": "Цей обліковий запис Google вичерпав ліміт Google AI Ultra для сторонніх застосунків. Можна продовжити в Antigravity: {url}",
+  "providers.google_ai_ultra.inference.request_failed": "Google AI Ultra не зміг виконати запит (HTTP {status}).",
+  "providers.google_ai_ultra.inference.stream_incomplete": "Google AI Ultra завершив відповідь, не закінчивши її.",
+  "providers.google_ai_ultra.accounts.select_help": "Вибрати збережений обліковий запис Google AI Ultra за ID. ID можна знайти за допомогою lop login-status.",
+  "providers.google_ai_ultra.accounts.remove_help": "Видалити лише збережений обліковий запис Google AI Ultra із цим ID.",
+  "providers.google_ai_ultra.accounts.actions": "Використайте /accounts select ID, щоб перемкнути облікові записи Google AI Ultra, або /accounts remove ID, щоб вийти з одного з них.",
+  "providers.google_ai_ultra.accounts.selected": "вибрано",
+  "providers.google_ai_ultra.usage.exhaustion_observed": "Google повідомив, що цей обліковий запис досяг місячного ліміту. Поточний ліміт і час скидання невідомі.",
+  "providers.google_ai_ultra.usage.allowance_unknown": "Google не показує залишок ліміту, доки його не досягнуто.",
+  "providers.google_ai_ultra.usage.monthly_allowance": "Місячний ліміт"
+}

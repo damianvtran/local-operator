@@ -1,0 +1,12 @@
+{
+  "wire.runtime_memory.approval_stop_local_force": "{address} 강제 중지: 작업 중에도 시그널을 보내요(SIGTERM, 제한된 드레인, 이후 SIGKILL). 진행 중인 작업이 끊겨요",
+  "wire.runtime_memory.enabled.choice.false.description": "상한 없음",
+  "wire.runtime_memory.enabled.choice.true.description": "폭주 세션 종료",
+  "wire.runtime_memory.enabled.help": "자체 메모리가 아래 상한을 여러 번 연속(약 3분) 초과한 세션 런타임을 종료해요. 해당 세션의 깨우기와 모니터는 삭제되지 않고 휴면 상태가 되며, 세션을 다시 열 때 이유를 알려줘요. 지금 작업 중인 TUI 창은 종료되지 않아요.",
+  "wire.runtime_memory.enabled.label": "폭주 세션 종료",
+  "wire.runtime_memory.limit_mb.help": "세션 런타임 하나가 보유할 수 있는 메모리 양(MiB)이며, 이를 넘으면 가드가 종료해요. 기본값은 일반 사용에서 측정된 가장 큰 세션보다 훨씬 높아요. 1024 미만의 값이나 0은 무시되고 기본값이 적용돼요.",
+  "wire.runtime_memory.limit_mb.label": "세션 상한(MiB)",
+  "wire.runtime_memory.section.description": "각 세션 런타임의 자체 메모리 상한이에요. 폭주하는 세션 하나가 기기 전체를 스왑으로 몰아넣는 대신 종료돼요.",
+  "wire.runtime_memory.section.title": "세션 메모리 제한",
+  "wire.runtime_memory.stop_force_hint": "사용자가 이 세션의 종료를 요청했거나 메모리 폭주라면 force=true 인자로 stop 도구를 다시 호출하세요. 대상 프로세스의 신원을 확인해 SIGTERM 신호를 보내고, 제한된 드레인이 끝날 때까지 기다린 뒤, 해당 프로세스에 SIGKILL 신호를 보내며 진행 중인 작업이 끊겨요. 그렇지 않다면 이 거부가 최종 답이에요."
+}

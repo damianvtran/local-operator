@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "locale": "uk",
+  "namespace": "wire.operator_setup",
+  "history_sha256": "650cdf5127a0b5bde13f720e5b643ee521094fabf48c71b3ba7493cbe095ce8c",
+  "entries": [
+    {
+      "locale": "uk",
+      "namespace": "wire.operator_setup",
+      "source_sha256": "aec8d818766e934cb14139c53557de208e62caf7019439f711da8c39a30a748d",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openrouter/anthropic/claude-sonnet-5.5",
+        "date": "2026-12-25"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openrouter/openai/gpt-6.1-sol",
+        "date": "2026-12-25",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Idiomatic native audit pass for ar/ko/pt/uk expansion (session d500b4018780): translated by openrouter/anthropic/claude-sonnet-5.5; primary independent native audit by openrouter/openai/gpt-6.1-sol, all BLOCKER/MAJOR findings remediated and verified 0 verifier errors. Key parity 24 keys vs en; target sha256 12ed6052aacdc8ba."
+    }
+  ]
+}

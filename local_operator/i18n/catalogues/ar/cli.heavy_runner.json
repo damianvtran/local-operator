@@ -1,0 +1,5 @@
+{
+  "cli.heavy_runner.leftovers_stopped": "أُوقفت البقايا: كانت العمليات التي تركها الأمر قيد التشغيل لا تزال موجودة بعد {grace} ثانية من انتهائه، فأُرسل إليها SIGTERM (ثم SIGKILL) وتم تحرير الخانة بعد زوالها",
+  "cli.heavy_runner.holder_subagent": "{who} (وكيل فرعي للجلسة {owner})",
+  "cli.heavy_runner.holder_subagent_labelled": "{who} (وكيل فرعي «{label}» للجلسة {owner})"
+}

@@ -1,0 +1,5 @@
+{
+  "cli.network_member.caps_unconfirmed": "O retransmissor deste dispositivo não confirmou a alteração da concessão. Ela pode já ter sido aplicada; este comando não tentou novamente.",
+  "cli.network_member.view_revoke_incomplete": "A concessão View foi retirada, mas o retransmissor não pôde confirmar que todas as conexões afetadas pararam de gravar. Repita a mesma revogação para verificar a conclusão.",
+  "cli.network_member.view_revoke_unverified": "O retransmissor em execução não conseguiu verificar se as conexões afetadas pararam. Ele pode já ter salvo a alteração da concessão. Reinicie o retransmissor na versão atual antes de tentar novamente."
+}

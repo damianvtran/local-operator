@@ -1,0 +1,7 @@
+{
+  "cli.model_help.model": "Змінити модель іншої запущеної сесії lop (як /model там)",
+  "cli.model_help.target": "назва розмови / ID сесії / підрядок cwd (без урахування регістру). Пропустіть, якщо адресуєте через --pid/--session.",
+  "cli.model_help.selector": "модель, на яку потрібно перемкнутися, наприклад deepseek/deepseek-flash",
+  "cli.model_help.pid": "вибрати за точним pid",
+  "cli.model_help.session": "вибрати за точним ID сесії"
+}

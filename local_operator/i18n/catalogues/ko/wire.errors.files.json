@@ -1,0 +1,13 @@
+{
+  "wire.errors.files.audio_type": "허용되지 않는 오디오 파일 형식이에요: {mime_type}",
+  "wire.errors.files.heic_conversion": "HEIC/HEIF 파일을 변환하지 못했어요: {error}",
+  "wire.errors.files.html_type": "허용되지 않는 HTML 파일 형식이에요: {mime_type}",
+  "wire.errors.files.html_utf8": "HTML 파일이 올바른 UTF-8 텍스트가 아니에요.",
+  "wire.errors.files.image_type": "허용되지 않는 이미지 파일 형식이에요: {mime_type}",
+  "wire.errors.files.internal_error": "내부 서버 오류: {error}",
+  "wire.errors.files.sign_auth": "로컬 접근 토큰 또는 데스크톱 bearer 토큰이 필요해요.",
+  "wire.errors.files.sign_path": "path 값은 비어 있으면 안 돼요.",
+  "wire.errors.files.sign_route": "route 값은 다음 중 하나여야 해요: {routes}",
+  "wire.errors.files.sign_ttl": "ttl_s 값은 1에서 {maximum} 사이여야 해요.",
+  "wire.errors.files.video_type": "허용되지 않는 비디오 파일 형식이에요: {mime_type}"
+}

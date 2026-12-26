@@ -1,0 +1,8 @@
+{
+  "relay.session_mentions.copy_id_label": "نسخ معرّف الجلسة {id}",
+  "relay.session_mentions.open_hint": "حدّد لفتح الجلسة",
+  "relay.session_mentions.pill_label": "فتح الجلسة {name} ({status})",
+  "relay.session_mentions.pill_label_current": "{name} (الجلسة الحالية)",
+  "relay.session_mentions.pill_label_unknown": "فتح الجلسة {name}",
+  "relay.session_mentions.remote_device": "على {device}"
+}

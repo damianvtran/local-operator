@@ -1,0 +1,13 @@
+{
+  "relay.ask.context.messages": "{count, plural, one {# mensagem sua desde esta pergunta (última: {time})} other {# mensagens suas desde esta pergunta (última: {time})}}",
+  "relay.ask.dismiss.answered_in_chat": "Respondida na conversa",
+  "relay.ask.dismiss.answered_in_chat_note": "Você já respondeu na conversa",
+  "relay.ask.dismiss.cancel": "Cancelar",
+  "relay.ask.dismiss.moot": "Não é mais necessária",
+  "relay.ask.dismiss.moot_note": "O agente para de esperar uma resposta",
+  "relay.ask.dismiss.open": "Dispensar…",
+  "relay.ask.dismiss.receipt": "Dispensada — nenhuma resposta enviada",
+  "relay.ask.dismiss.receipt_answered_in_chat": "Dispensada — respondida no chat",
+  "relay.ask.dismiss.receipt_moot": "Dispensada — não é mais necessária",
+  "relay.ask.dismiss.title": "{count, plural, one {Dispensar a pergunta} other {Dispensar as perguntas}}"
+}

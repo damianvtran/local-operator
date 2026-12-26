@@ -1,0 +1,18 @@
+{
+  "cli.forge.refusal.access_off": "Este dispositivo não tem acesso a um bot para isso. {detail}",
+  "cli.forge.refusal.wrong_org": "O bot não atua neste repositório. {detail}",
+  "cli.forge.refusal.mac_only": "Isso só pode ser feito no dispositivo que possui o bot. {detail}",
+  "cli.forge.refusal.mac_offline": "Nenhuma resposta voltou do dispositivo que possui o bot. Seus commits estão seguros neste dispositivo. {detail}",
+  "cli.forge.refusal.protected_branch": "O bot não pode fazer push nesta branch, então nada foi enviado. {detail}",
+  "cli.forge.refusal.branches_only": "Só é possível fazer push de branches, então nada foi enviado. {detail}",
+  "cli.forge.refusal.no_delete": "O bot não exclui branches. {detail}",
+  "cli.forge.refusal.no_force": "Este push descartaria commits que já estão na branch, então nada foi enviado. {detail}",
+  "cli.forge.refusal.author_not_bot": "Todo commit novo deve ter o bot como autor e committer, então nada foi enviado. {detail}",
+  "cli.forge.refusal.branch_not_ours": "Esta branch pertence a outra pessoa, então nada foi enviado. {detail}",
+  "cli.forge.refusal.auto_merge_on": "A solicitação aberta está configurada para fazer merge sozinha, então nada foi alterado. {detail}",
+  "cli.forge.refusal.workflow_file": "Um commit altera um arquivo de workflow, então nada foi enviado. {detail}",
+  "cli.forge.refusal.quick_action": "O texto contém uma linha que o forge executaria como comando, então nada foi enviado. {detail}",
+  "cli.forge.refusal.not_ours": "O bot não abriu esta solicitação, então nada foi alterado. {detail}",
+  "cli.forge.refusal.too_large": "Isso ultrapassa um limite, então foi interrompido. {detail}",
+  "cli.forge.refusal.forge_error": "A operação não foi concluída. {detail}"
+}

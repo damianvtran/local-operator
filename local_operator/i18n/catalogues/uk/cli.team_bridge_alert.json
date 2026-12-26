@@ -1,0 +1,6 @@
+{
+  "cli.team_bridge_alert.long_hold.title": "Повідомлення агентів: є утримані повідомлення, що чекають",
+  "cli.team_bridge_alert.long_hold.body": "{count, plural, one {# повідомлення утримується} few {# повідомлення утримуються} many {# повідомлень утримуються} other {# повідомлення утримується}} понад {minutes, plural, one {# хвилину} few {# хвилини} many {# хвилин} other {# хвилини}}, не потрапивши до вашого агента. Виконайте `lop team-bridge receiver status`, щоб дізнатися більше.",
+  "cli.team_bridge_alert.cleared.title": "Повідомлення агентів: давно утриманих повідомлень більше немає",
+  "cli.team_bridge_alert.cleared.body": "Жодне повідомлення не утримується понад {minutes, plural, one {# хвилину} few {# хвилини} many {# хвилин} other {# хвилини}}."
+}

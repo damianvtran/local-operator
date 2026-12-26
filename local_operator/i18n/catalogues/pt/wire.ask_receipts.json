@@ -1,0 +1,9 @@
+{
+  "wire.ask_receipts.name.secret_question": "pergunta secreta",
+  "wire.ask_receipts.response.answered": "Respondida, entregando",
+  "wire.ask_receipts.response.declined": "Recusada, o agente foi avisado",
+  "wire.ask_receipts.response.dismissed": "{surface, select, remote{Dispensada por você (celular)} tui{Dispensada por você (terminal)} chat{Dispensada por você (chat)} desktop{Dispensada por você (aplicativo desktop)} other{Dispensada por você}}, {reason, select, answered_in_chat{resolvida no chat} other{não é mais necessária}}",
+  "wire.ask_receipts.response.late": "Respondida com atraso, o agente foi avisado",
+  "wire.ask_receipts.timeout.timed_out": "Tempo esgotado após {waited}, o agente segue sem sua resposta",
+  "wire.ask_receipts.withdrawn.by_agent": "Retirada pelo agente"
+}

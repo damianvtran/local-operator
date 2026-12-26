@@ -1,0 +1,21 @@
+{
+  "cli.mcp_help.mcp": "Керування серверами MCP",
+  "cli.mcp_help.list": "Показати налаштовані сервери MCP (усі джерела об’єднано)",
+  "cli.mcp_help.add": "Додати сервер MCP (команда stdio або URL http/sse)",
+  "cli.mcp_help.add_name": "Назва сервера",
+  "cli.mcp_help.add_command": "Команда stdio для запуску сервера",
+  "cli.mcp_help.add_arg": "Аргумент команди stdio (можна повторювати)",
+  "cli.mcp_help.add_env": "Змінна середовища KEY=VALUE для сервера stdio (можна повторювати)",
+  "cli.mcp_help.add_url": "URL сервера HTTP/SSE (альтернатива --command)",
+  "cli.mcp_help.add_scope": "Область конфігурації для запису (типово: global ~/.local-operator/mcp.json)",
+  "cli.mcp_help.add_oauth": "Увімкнути OAuth для віддаленого сервера HTTP",
+  "cli.mcp_help.remove_server": "Видалити сервер MCP з області конфігурації",
+  "cli.mcp_help.remove_name": "Назва сервера для видалення",
+  "cli.mcp_help.remove_scope": "Область конфігурації, з якої видалити (типово: global)",
+  "cli.mcp_help.login": "Автентифікувати один сервер MCP з увімкненим OAuth",
+  "cli.mcp_help.login_name": "Назва сервера для автентифікації",
+  "cli.mcp_help.logout": "Видалити збережені облікові дані OAuth одного сервера MCP",
+  "cli.mcp_help.logout_name": "Назва сервера для виходу",
+  "cli.mcp_help.reauth": "Вийти з одного сервера MCP з OAuth і виконати нову авторизацію",
+  "cli.mcp_help.reauth_name": "Назва сервера для повторної автентифікації"
+}

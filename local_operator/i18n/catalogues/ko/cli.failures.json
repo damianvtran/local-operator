@@ -1,0 +1,8 @@
+{
+  "cli.failures.error_line": "{prog}: 오류: {message}",
+  "cli.failures.required": "다음 인자가 필요해요: {names}",
+  "cli.failures.invalid_choice": "인자 {argument}: 잘못된 선택: {value} ({choices} 중에서 선택하세요)",
+  "cli.failures.invalid_command": "잘못된 {group} 명령: {command}",
+  "cli.failures.github_borrow_timeout": "{owner}에서 보내는 GitHub 자격 증명이 {seconds}초 안에 도착하지 않았어요. 명령을 다시 실행하세요",
+  "cli.failures.github_owner_offline": "GitHub 로그인을 빌려준 {owner} 기기가 지금 응답하지 않아요. 그동안 이 세션에서 쓸 수 있는 저장된 접근 권한이 없어요"
+}

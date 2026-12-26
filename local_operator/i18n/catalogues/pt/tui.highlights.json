@@ -1,0 +1,7 @@
+{
+  "tui.highlights.withheld.line": "{count, plural, one {# arquivo não exibido} other {# arquivos não exibidos}}: {reasons}",
+  "tui.highlights.withheld.reason.outside": "fora dos locais permitidos",
+  "tui.highlights.withheld.reason.sensitive": "arquivo sensível",
+  "tui.highlights.withheld.reason.missing": "o arquivo não existe mais",
+  "tui.highlights.withheld.reason.too_large": "grande demais para pré-visualizar"
+}

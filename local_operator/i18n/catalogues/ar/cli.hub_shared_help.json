@@ -1,0 +1,14 @@
+{
+  "cli.hub_shared_help.publish_yes": "تخطّي رسائل التأكيد؛ ولا يقبل القيم غير المحسومة (استخدم --accept-unresolved لها)",
+  "cli.hub_shared_help.publish_preview_only": "تشغيل المعاينة وطباعة الفروق دون نشر (الخروج بالرمز 2 عندما يؤدي النشر إلى تعميم شيء ما)",
+  "cli.hub_shared_help.publish_json": "مخرجات معاينة قابلة للقراءة آليًا؛ تحمل القيم المرجعية ورمز commit المخصص للاستخدام مرة واحدة، لذا تُعدّ حساسة",
+  "cli.hub_shared_help.publish_accept_unresolved": "الإقرار بكل قيمة تعذّر على المعاينة تصنيفها، ونشرها كما هي",
+  "cli.hub_shared_help.publish_allow_internal_ops": "الموافقة على إذن العمليات الداخلية عند النشر إلى مؤسسة (يتطلب --org؛ ويعرض نص الموافقة بشكل تفاعلي)",
+  "cli.hub_shared_help.sync_check": "الإبلاغ عما هو متاح فقط؛ دون تغيير أي شيء",
+  "cli.hub_shared_help.sync_prefer": "حسم التعارض: الإبقاء على جانبك أو أخذ جانب المركز في الأقسام التي عدّلها الطرفان",
+  "cli.hub_shared_help.sync_accept_unknown_baseline": "التطبيق عند عدم معرفة خط الأساس: تُؤخذ إضافات المركز ولا يُفقد شيء مما لديك",
+  "cli.hub_shared_help.sync_replace": "التخلّص من نسختك واستبدالها بنسخة المركز (يعرض ما تم التخلص منه؛ ويتطلب --yes)",
+  "cli.hub_shared_help.sync_yes": "تأكيد --replace",
+  "cli.hub_shared_help.sync_dry_run": "عرض ما سيتغير دون كتابة أي صفوف وكلاء",
+  "cli.hub_shared_help.sync_json": "إخراج التقرير بصيغة JSON"
+}

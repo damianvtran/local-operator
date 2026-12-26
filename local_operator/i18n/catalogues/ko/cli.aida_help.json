@@ -1,0 +1,6 @@
+{
+  "cli.aida_help.aida": "아이다의 프로필 메모: 기억해야 할 내용을 기록해요",
+  "cli.aida_help.note": "system_prompt.md의 ‘About the operator’ 아래에 메모를 추가해요",
+  "cli.aida_help.note_text": "기록할 메모예요. 생략하면 STDIN에서 읽어요",
+  "cli.aida_help.note_description": "<config root>/system_prompt.md의 ‘About the operator’ 표시 구간 안에 메모를 기록해서, 이후 모든 세션과 하위 에이전트가 볼 수 있게 해요. 파일은 설정 루트를 기준으로 찾으며 인자로 받지 않아요. 메모에는 구간 표시자가 들어 있으면 안 돼요. TEXT 인자를 생략하면 STDIN에서 메모를 읽어요(여러 줄 메모도 따옴표가 필요 없어요)."
+}

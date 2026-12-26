@@ -1,0 +1,17 @@
+{
+  "cli.serve_readiness.unproven": "записано, але ідентичність процесу не вдалося підтвердити (немає позначки часу запуску для порівняння)",
+  "cli.serve_readiness.not_reporting": "записано, але не відповідає (сигнали активності припинилися)",
+  "cli.serve_readiness.not_this_daemon": "записано, але виявлено повторне використання PID",
+  "cli.serve_readiness.unknown_state": "записано в невідомому стані",
+  "cli.serve_readiness.install_unknown": "виконує збірку, яку неможливо порівняти зі встановленою",
+  "cli.serve_readiness.cgroup_unknown": "працює в cgroup, місце якої ця перевірка не може визначити",
+  "cli.serve_readiness.recorded_gap": "у записі вказано збірку {recorded}; встановлено {install}",
+  "cli.serve_readiness.unknown": "{count, plural, one {демон `lop serve` на {device} — {reasons}, тому невідомо, чи він актуальний і чи перебуває під наглядом} few {демони `lop serve` на {device} — {reasons}, тому невідомо, чи вони актуальні й чи перебувають під наглядом} many {демони `lop serve` на {device} — {reasons}, тому невідомо, чи вони актуальні й чи перебувають під наглядом} other {демони `lop serve` на {device} — {reasons}, тому невідомо, чи вони актуальні й чи перебувають під наглядом}}",
+  "cli.serve_readiness.stale": "{count, plural, one {демон `lop serve` на {device} ({pids}) виконує {builds}, але встановлено {install}: віддалені сесії, які він обслуговує, працюють на іншій збірці} few {демони `lop serve` на {device} ({pids}) виконують {builds}, але встановлено {install}: віддалені сесії, які вони обслуговують, працюють на інших збірках} many {демони `lop serve` на {device} ({pids}) виконують {builds}, але встановлено {install}: віддалені сесії, які вони обслуговують, працюють на інших збірках} other {демони `lop serve` на {device} ({pids}) виконують {builds}, але встановлено {install}: віддалені сесії, які вони обслуговують, працюють на інших збірках}}",
+  "cli.serve_readiness.other_unit": "{count, plural, one {демон `lop serve` на {device} утримується іншою службою ({holders}), а не юнітом lop serve} few {демони `lop serve` на {device} утримуються іншими службами ({holders}), а не юнітом lop serve} many {демони `lop serve` на {device} утримуються іншими службами ({holders}), а не юнітом lop serve} other {демони `lop serve` на {device} утримуються іншими службами ({holders}), а не юнітом lop serve}}",
+  "cli.serve_readiness.identity_restart": "на {device} виконайте `lop services restart`, щоб перенести записаний демон на встановлену збірку; перезапуск перевіряє кожен демон перед дією",
+  "cli.serve_readiness.pid_reason": "{count, plural, one {PID {pids} — {reason}} few {PID {pids} — {reason}} many {PID {pids} — {reason}} other {PID {pids} — {reason}}}",
+  "cli.serve_readiness.and_more": "{count, plural, one {і ще #} few {і ще #} many {і ще #} other {і ще #}}",
+  "cli.serve_readiness.identity_no_action": "{count, plural, one {непідтверджений запис відповідає встановленій збірці; для цієї необов’язкової перевірки дії не потрібні} few {непідтверджені записи відповідають встановленій збірці; для цієї необов’язкової перевірки дії не потрібні} many {непідтверджені записи відповідають встановленій збірці; для цієї необов’язкової перевірки дії не потрібні} other {непідтверджені записи відповідають встановленій збірці; для цієї необов’язкової перевірки дії не потрібні}}",
+  "cli.serve_readiness.identity_restart_manual": "на {device} перезапустіть `lop serve` вручну, щоб перенести записаний демон на встановлену збірку; він не може перезавантажитися на місці"
+}

@@ -1619,12 +1619,12 @@ outage or malformed JSON only warns.
 **The per-wheel line is a jump tripwire** derived from the cap: on 2026-11-16
 (19,249,689,996 B remaining, 6.43 releases/day) a 23.78 MiB wheel gives exactly
 60 days of linear runway. Re-derived on 2026-12-24 (22,457,916,926 B remaining,
-7.20 releases/day): the 60-day per-wheel size is 24.79 MiB, so a wheel over
-**24.0 MiB** fails (~61.9 days of runway at a pure + macOS release) and over
-**21.5 MiB** warns. `--wheels-only` runs on both artifacts `pypi-publish`
+7.20 releases/day) the 60-day per-wheel size was 24.79 MiB; on 2026-12-25 `BUDGET`
+was raised to **25.0 MiB** (see measurement below), so a wheel over **25.0 MiB**
+fails and over **21.5 MiB** warns. `--wheels-only` runs on both artifacts `pypi-publish`
 downloads (in `release-build` and `keyagent-macos`); the publisher itself runs
 no repo code and only shell-checks for exactly two wheels. PR CI (`ci.yml`,
-`release-gate.yml`) passes `--budget-mib 23.89`. Since 2026-11-16 both build
+`release-gate.yml`) passes `--budget-mib 24.89`. Since 2026-11-16 both build
 the phone bundle before `python -m build`, as `publish.yml` does, so the PR
 wheel is the release shape and the old ~0.37 MiB proxy gap (bundle plus
 helper) is now just the macOS key-agent helper (~0.07 MiB); the plain line
@@ -1635,8 +1635,21 @@ exists.
 0.132.17 bump-head build was 24,526,958 B, +968 B of legitimate code growth
 (#5808) over only 202 B of PR-line headroom. That tripped the then 23.39 MiB
 PR line by 766 B while the 23.5 MiB release budget still had ~0.5 MiB
-headroom, so the line was re-derived from the cap to 24.0 MiB (PR line
+headroom, so the line was re-derived from the cap to 24.0 MiB (then PR line
 23.89 MiB). `WARN_AT` is unchanged.
+
+**2026-12-25 measurement.** `BUDGET` was re-derived from 24.0 to 25.0 MiB (PR
+CI and `release-gate.yml` line `--budget-mib 24.89`, i.e. 25.0 - 0.07 key-agent
+overhead - 0.04 margin) for 4 new shipped locales (`ar`, `ko`, `pt`, `uk`;
++1,015,843 B / +0.969 MiB compressed catalogue JSONs plus ~0.07 MiB lazy relay
+web bundles) on top of a ~23.7 MiB `main` wheel: the slim pure wheel measured
+25,951,981 B (24.75 MiB) after `slim_wheel.py`. `WARN_AT` (21.5 MiB) and
+`RUNWAY_FAIL_DAYS` (21 days) are unchanged. Live PyPI runway on 2026-12-25 was
+21,030,651,735 B remaining at 8.17 releases/day: 49.5 days at the 24.75 MiB pure
+wheel (~51.7 days for `main` without these locales), above the 21-day hard
+release fail (~2.3x, >28 days of headroom). At this cadence the 60-day mark is
+already crossed on `main` and serves as the retention warning signal; retention
+remains the operator's decision.
 
 **Growth, measured.** The pure wheel grew 12.62 MiB (0.65.0, 10-01) to
 19.07 MiB (0.90.18, 10-27) unslimmed: ~0.25 MiB/day, ~0.18 MiB/day slim.

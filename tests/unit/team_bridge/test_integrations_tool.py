@@ -827,6 +827,11 @@ def test_the_card_explains_chat_history_in_plain_words_as_read_only(rig: Rig) ->
         assert record is not None
         question = record["questions"][0]["question"]
         assert f"chat:history ({expected})" in question, (locale, question)
+        # With 12 shipped locales, leaving every ask open would exceed the
+        # session's 8-open-ask cap before the loop finishes; settle each card
+        # with its persisted decline label so no token is minted.
+        rig.answer(out["ask_id"], str(rig.consent(out["ask_id"])["decline"]))
+        assert rig.queue.open_records() == []
 
 
 # ---------------------------------------------------------------------------

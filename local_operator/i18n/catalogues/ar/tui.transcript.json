@@ -1,0 +1,22 @@
+{
+  "tui.transcript.ask.key_name": "{keys} (اسم المفتاح)",
+  "tui.transcript.ask.not_answered": "لم تتم الإجابة",
+  "tui.transcript.ask.not_provided": "لم يُقدَّم",
+  "tui.transcript.attach.receipt": "↑ تم إرفاق {count, plural, zero {# صور} one {صورة} two {صورتين} few {# صور} many {# صورة} other {# صورة}}",
+  "tui.transcript.catchup.headline": "استدراك — {label}",
+  "tui.transcript.catchup.missed": "{count, plural, zero {# استيقاظات فائتة} one {استيقاظ فائت} two {استيقاظان فائتان} few {# استيقاظات فائتة} many {# استيقاظًا فائتًا} other {# استيقاظ فائت}}",
+  "tui.transcript.queued.newest": "· في قائمة الانتظار للتشغيل التالي — esc لسحبه",
+  "tui.transcript.queued.older": "· في قائمة الانتظار للتشغيل التالي",
+  "tui.transcript.sender.pid": "pid {pid}",
+  "tui.transcript.sender.unknown": "جلسة أخرى",
+  "tui.transcript.group.messages": "الرسائل · {count}",
+  "tui.transcript.group.actions": "{count, plural, zero {الإجراءات: {label}} one {الإجراءات: {label}} two {الإجراءات: {label}} few {الإجراءات: {label}} many {الإجراءات: {label}} other {الإجراءات: {label}}}",
+  "tui.transcript.group.reply_requested": "{count, plural, zero {طلبات الرد: {label}} one {طلبات الرد: {label}} two {طلبات الرد: {label}} few {طلبات الرد: {label}} many {طلبات الرد: {label}} other {طلبات الرد: {label}}}",
+  "tui.transcript.group.steered": "{count, plural, zero {التوجيهات: {label}} one {التوجيهات: {label}} two {التوجيهات: {label}} few {التوجيهات: {label}} many {التوجيهات: {label}} other {التوجيهات: {label}}}",
+  "tui.transcript.hub.reply_requested": "مطلوب رد",
+  "tui.transcript.hub.steered": "تم التوجيه",
+  "tui.transcript.hub.from": "من {identity}",
+  "tui.transcript.jump_to_latest": "الانتقال إلى الأحدث",
+  "tui.transcript.jump_to_latest.short": "الأحدث",
+  "tui.transcript.checklist_failed": "تعذّر تحديث قائمة المهام هذه. أعد المحاولة."
+}

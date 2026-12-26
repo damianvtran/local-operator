@@ -1,0 +1,13 @@
+{
+  "tui.profile_actions.available": "[ Відкотити ({shortcut}) ]",
+  "tui.profile_actions.check_status": "[ Перевірити стан ({shortcut}) ]",
+  "tui.profile_actions.checking": "[ Перевірка відкоту… ]",
+  "tui.profile_actions.failed": "[ Відкіт · не завершено ]",
+  "tui.profile_actions.failed_reason": "Не вдалося завершити відкіт. Перегляньте поточний профіль, перш ніж просити про іншу зміну.",
+  "tui.profile_actions.reverted": "[ Відкочено ]",
+  "tui.profile_actions.reverting": "[ Відкіт… ]",
+  "tui.profile_actions.stale": "[ Відкіт · профіль змінено ]",
+  "tui.profile_actions.stale_reason": "Профіль змінився після цього збереження. Перегляньте його поточну версію; ця дія не скасує пізніших змін.",
+  "tui.profile_actions.unavailable": "[ Відкіт недоступний ]",
+  "tui.profile_actions.unavailable_reason": "Ця сесія не може перевірити цю дію. Перегляньте поточний профіль, перш ніж просити про іншу зміну."
+}

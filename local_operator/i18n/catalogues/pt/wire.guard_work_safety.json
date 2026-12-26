@@ -1,0 +1,13 @@
+{
+  "wire.guard_work_safety.choice.no": "não (aprovação necessária; excluir)",
+  "wire.guard_work_safety.choice.unknown": "desconhecido (não contar pausas)",
+  "wire.guard_work_safety.choice.yes": "sim (autorizado sem perguntar)",
+  "wire.guard_work_safety.continue_in_scope.help": "Se o trabalho autorizado de várias etapas pode continuar sem perguntar entre as etapas. Somente local; nunca dispensa uma barreira real.",
+  "wire.guard_work_safety.continue_in_scope.label": "Continuar trabalho no escopo",
+  "wire.guard_work_safety.deploy_autonomous.help": "Se deploys e releases autorizados podem prosseguir sem perguntar. Somente local; nunca dispensa uma barreira real.",
+  "wire.guard_work_safety.deploy_autonomous.label": "Deploys autônomos",
+  "wire.guard_work_safety.merge_autonomous.help": "Se merges rotineiros de PR/MR podem prosseguir sem perguntar depois que a revisão e o CI passarem. Somente local; nunca dispensa uma barreira real.",
+  "wire.guard_work_safety.merge_autonomous.label": "Merge autônomo de PR/MR",
+  "wire.guard_work_safety.section.description": "Padrões permanentes somente locais que o Radient Guard usa para detectar pausas de aprovação desnecessárias. Nunca enviados nem dispensados por arquivos do repositório.",
+  "wire.guard_work_safety.section.title": "Política do Guard para trabalho seguro"
+}

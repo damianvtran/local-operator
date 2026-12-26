@@ -1,0 +1,4 @@
+{
+  "wire.sessions_files.approval_pull": "{peer}에서 가져오기 · {file} · 세션 {session} · 여기에 첨부 파일로 저장, 충돌하면 스크래치패드 사본은 건너뜀",
+  "wire.sessions_files.approval_push": "{peer}에 보내기 · {file} · 세션 {session} · 해당 스크래치패드로 전송, 이름이 겹치면 사본 이름 변경"
+}

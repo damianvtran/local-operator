@@ -1,0 +1,4 @@
+{
+  "tui.setup_cues.setup_placeholder": "Digite {command} para começar",
+  "tui.setup_cues.no_provider_cue": "Conecte primeiro uma conta de IA: digite {command}"
+}

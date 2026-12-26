@@ -2,7 +2,7 @@
 
 The clipboard renderer shares messages, never painted text. Keeping provenance
 on a str-compatible value lets the existing row fitters measure ordinary cells,
-then reuse the shared bidi adapter without attributing English fallback to Urdu.
+then reuse the shared bidi adapter without attributing English fallback to RTL copy.
 No snapshot fields, protocol tokens or stored/exported bytes gain bidi controls.
 """
 
@@ -17,6 +17,7 @@ from rich.text import Text
 from local_operator.i18n.duration_message import format_duration
 from local_operator.i18n.keys import tui_info as keys
 from local_operator.i18n.messages import Msg
+from local_operator.i18n.resolve import RTL_LOCALES
 from local_operator.i18n.text import tr_record
 from local_operator.tui.i18n_status import localized_display
 
@@ -213,7 +214,7 @@ def info_wrap_end(value: str, start: int, end: int, width: int) -> int:
 
     offset = 0
     for part in _parts(value):
-        if part.source == "ur":
+        if part.source in RTL_LOCALES:
             for left, right in _literal_ranges(part):
                 left, right = left + offset, right + offset
                 if start < left < end < right and cell_len(value[left:right]) <= width:
@@ -227,7 +228,7 @@ def paint_info_row(row: Text) -> Text:
 
     Rich has already fitted/truncated this row. Insert isolates afterward, so
     neither their zero width nor codepoint padding can affect rung selection.
-    English fallback explicitly stays LTR even in an Urdu session.
+    English fallback explicitly stays LTR even in an RTL session.
     """
     if not isinstance(row, InfoRow):
         return row
@@ -239,7 +240,7 @@ def paint_info_row(row: Text) -> Text:
             continue
         output.append_text(row[cursor:offset])
         segment = row[offset:end]
-        if part.source == "ur":
+        if part.source in RTL_LOCALES:
             # The adapter validates actual whole tokens; a token shed/cropped by
             # fit is no longer a declared full literal on this painted segment.
             projected = localized_display(

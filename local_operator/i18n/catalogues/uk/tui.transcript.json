@@ -1,0 +1,22 @@
+{
+  "tui.transcript.ask.key_name": "{keys} (назва ключа)",
+  "tui.transcript.ask.not_answered": "без відповіді",
+  "tui.transcript.ask.not_provided": "не надано",
+  "tui.transcript.attach.receipt": "↑ додано {count, plural, one {# зображення} few {# зображення} many {# зображень} other {# зображення}}",
+  "tui.transcript.catchup.headline": "наздоганяння — {label}",
+  "tui.transcript.catchup.missed": "{count, plural, one {# пропущене пробудження} few {# пропущені пробудження} many {# пропущених пробуджень} other {# пропущеного пробудження}}",
+  "tui.transcript.queued.newest": "· у черзі до наступного середовища виконання — esc забирає назад",
+  "tui.transcript.queued.older": "· у черзі до наступного середовища виконання",
+  "tui.transcript.sender.pid": "pid {pid}",
+  "tui.transcript.sender.unknown": "інша сесія",
+  "tui.transcript.group.messages": "повідомлень · {count}",
+  "tui.transcript.group.actions": "{count, plural, one {{label} дія} few {{label} дії} many {{label} дій} other {{label} дії}}",
+  "tui.transcript.group.reply_requested": "{count, plural, one {{label} запит відповіді} few {{label} запити відповіді} many {{label} запитів відповіді} other {{label} запиту відповіді}}",
+  "tui.transcript.group.steered": "{count, plural, one {{label} спрямовано} few {{label} спрямовано} many {{label} спрямовано} other {{label} спрямовано}}",
+  "tui.transcript.hub.reply_requested": "Запит відповіді",
+  "tui.transcript.hub.steered": "Спрямовано",
+  "tui.transcript.hub.from": "Від {identity}",
+  "tui.transcript.jump_to_latest": "Перейти до нових",
+  "tui.transcript.jump_to_latest.short": "Нові",
+  "tui.transcript.checklist_failed": "Не вдалося оновити цей контрольний список. Спробуйте ще раз."
+}

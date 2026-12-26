@@ -1,0 +1,13 @@
+{
+  "cli.agents_picture.error.no_agent": "لا يوجد وكيل بالاسم أو المعرّف {agent}.",
+  "cli.agents_picture.error.read_file": "تعذّرت قراءة {path}: {error}",
+  "cli.agents_picture.help.agent": "اسم الوكيل أو معرّفه",
+  "cli.agents_picture.help.file": "مسار صورة بتنسيق PNG أو JPEG أو WebP أو GIF أو HEIC",
+  "cli.agents_picture.help.group": "تعيين الصورة الشخصية للوكيل أو إزالتها أو عرضها",
+  "cli.agents_picture.help.remove": "إزالة صورة الوكيل",
+  "cli.agents_picture.help.set": "تعيين صورة الوكيل من ملف صورة",
+  "cli.agents_picture.help.show": "طباعة البيانات الوصفية لصورة الوكيل بصيغة JSON",
+  "cli.agents_picture.remove.done": "تمت إزالة الصورة من الوكيل {agent}.",
+  "cli.agents_picture.remove.none": "لا توجد صورة لإزالتها من الوكيل {agent}.",
+  "cli.agents_picture.set.done": "تم تعيين الصورة للوكيل {agent} ({mime}، {bytes} بايت)."
+}

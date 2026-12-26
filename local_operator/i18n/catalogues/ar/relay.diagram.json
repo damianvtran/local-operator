@@ -1,0 +1,10 @@
+{
+  "relay.diagram.close": "إغلاق المخطط",
+  "relay.diagram.copied": "تم النسخ",
+  "relay.diagram.copy": "نسخ المصدر",
+  "relay.diagram.copy_failed": "تعذّر النسخ",
+  "relay.diagram.error.title": "تعذّر رسم هذا المخطط",
+  "relay.diagram.full_size": "الحجم الكامل",
+  "relay.diagram.save": "حفظ SVG",
+  "relay.diagram.view": "المخطط"
+}

@@ -1,0 +1,8 @@
+{
+  "cli.monitor_help.monitor": "상시 모니터를 조회하고, 닫힌 세션의 모니터를 취소해요",
+  "cli.monitor_help.status": "이 기기의 모든 모니터, 다음 확인이 빠른 순서",
+  "cli.monitor_help.json": "기계 판독 가능한 출력",
+  "cli.monitor_help.cancel": "런타임이 열려 있지 않은 세션의 모니터를 취소해요(실행 중인 세션은 안에서 자기 모니터를 변경해요)",
+  "cli.monitor_help.session": "모니터가 속한 세션 ID",
+  "cli.monitor_help.monitor_id": "모니터 ID(m1, m2, …)"
+}

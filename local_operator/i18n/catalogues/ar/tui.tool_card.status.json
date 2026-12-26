@@ -1,0 +1,20 @@
+{
+  "tui.tool_card.status.cut_off": "انقطع",
+  "tui.tool_card.status.error": "خطأ",
+  "tui.tool_card.status.interrupted": "تمت المقاطعة",
+  "tui.tool_card.status.not_run": "لم يُشغَّل",
+  "tui.tool_card.status.partial": "نتائج جزئية",
+  "tui.tool_card.status.queued": "في الصفّ",
+  "tui.tool_card.status.running": "يعمل",
+  "tui.tool_card.status.send.delivery_unconfirmed": "التسليم غير مؤكد",
+  "tui.tool_card.status.send.no_new_wake": "لا استيقاظ آخر",
+  "tui.tool_card.status.send.not_delivered": "لم يُسلَّم",
+  "tui.tool_card.status.send.receipt_reused": "بالإيصال السابق",
+  "tui.tool_card.status.send.wake_unconfirmed": "الاستيقاظ غير مؤكد",
+  "tui.tool_card.status.session_reset": "أُعيد ضبط الجلسة",
+  "tui.tool_card.status.switch.partial": "تم التبديل (خطأ)",
+  "tui.tool_card.status.switch.pending": "معلّق",
+  "tui.tool_card.status.switch.switched": "تم التبديل",
+  "tui.tool_card.status.switch.unchanged": "لا تغيير",
+  "tui.tool_card.status.waiting": "بانتظار"
+}

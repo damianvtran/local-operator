@@ -1,0 +1,11 @@
+{
+  "wire.settings.hub_defaults.agents.help": "끄면 에이전트/스킬 링크 업데이트가 중지돼요. 켜면 새 링크를 구독해요.",
+  "wire.settings.hub_defaults.agents.label": "에이전트/스킬 링크 자동 업데이트",
+  "wire.settings.hub_defaults.agents.off.description": "모든 에이전트와 스킬 링크의 업데이트 일시 중지",
+  "wire.settings.hub_defaults.agents.on.description": "새 에이전트와 스킬 링크를 구독",
+  "wire.settings.hub_defaults.model_default.note": "허브 merge 작업은 현재 기본 모델을 사용해요. 이전 허브 모델 오버라이드는 무시돼요.",
+  "wire.settings.hub_defaults.teams.help": "새 팀 링크의 기본값이에요. 기존 링크는 자체 정책을 유지해요.",
+  "wire.settings.hub_defaults.teams.label": "새 팀 링크 구독",
+  "wire.settings.hub_defaults.teams.off.description": "새 팀 링크의 수신 업데이트 일시 중지",
+  "wire.settings.hub_defaults.teams.on.description": "새 팀 링크 구독"
+}

@@ -1,0 +1,21 @@
+{
+  "wire.providers.reauth.sign_in_expired": "Термін дії входу {label} минув, і його не можна оновити автоматично. Увійдіть знову: /login {provider} у застосунку або lop login {provider} у терміналі.",
+  "wire.providers.reauth.session_policy": "Ваш Google Workspace вимагає повторного входу в {label} (Google Cloud session control), тому вхід не можна оновити автоматично. Увійдіть знову: /login {provider} у застосунку або lop login {provider} у терміналі.",
+  "wire.providers.reauth.mfa_enrollment_required": "{org_name} вимагає двоетапної перевірки, тому ваш вхід у Radient не можна оновити автоматично. Увійдіть знову, щоб налаштувати застосунок-автентифікатор: /login radient у застосунку або lop login radient у терміналі.",
+  "wire.providers.reauth.mfa_enrollment_required_generic": "Ваша організація вимагає двоетапної перевірки, тому ваш вхід у Radient не можна оновити автоматично. Увійдіть знову, щоб налаштувати застосунок-автентифікатор: /login radient у застосунку або lop login radient у терміналі.",
+  "wire.providers.reauth.mfa_reauth_required": "{org_name} вимагає входу в Radient, підтвердженого двоетапною перевіркою, тому цю сесію не можна оновити автоматично. Увійдіть знову з кодом автентифікатора: /login radient у застосунку або lop login radient у терміналі.",
+  "wire.providers.reauth.mfa_reauth_required_generic": "Ваша організація вимагає входу в Radient, підтвердженого двоетапною перевіркою, тому цю сесію не можна оновити автоматично. Увійдіть знову з кодом автентифікатора: /login radient у застосунку або lop login radient у терміналі.",
+  "wire.providers.reauth.status_sign_in_required": "потрібен вхід",
+  "wire.providers.reauth.status_session_policy": "потрібен вхід (політика Workspace)",
+  "wire.providers.reauth.status_mfa_enrollment_required": "потрібен вхід (налаштування двоетапної перевірки)",
+  "wire.providers.reauth.status_mfa_reauth_required": "потрібен вхід (двоетапне підтвердження)",
+  "wire.providers.reauth.partial_sign_out": "Вихід виконано для 1 із {total} входів {label} ({identity}). Увійдіть знову: /login {provider} у застосунку або lop login {provider} у терміналі.",
+  "wire.providers.reauth.org_mfa_enrollment_required": "{org_name} вимагає двоетапної перевірки для доступу до цієї організації. Увійдіть знову, щоб налаштувати застосунок-автентифікатор: /login radient у застосунку або lop login radient у терміналі.",
+  "wire.providers.reauth.org_mfa_enrollment_required_generic": "Ваша організація вимагає двоетапної перевірки для доступу до цієї організації. Увійдіть знову, щоб налаштувати застосунок-автентифікатор: /login radient у застосунку або lop login radient у терміналі.",
+  "wire.providers.reauth.org_mfa_reauth_required": "{org_name} вимагає входу в Radient, підтвердженого двоетапною перевіркою, для доступу до цієї організації. Увійдіть знову з кодом автентифікатора: /login radient у застосунку або lop login radient у терміналі.",
+  "wire.providers.reauth.org_mfa_reauth_required_generic": "Ваша організація вимагає входу в Radient, підтвердженого двоетапною перевіркою, для доступу до цієї організації. Увійдіть знову з кодом автентифікатора: /login radient у застосунку або lop login radient у терміналі.",
+  "wire.providers.reauth.desktop_org_mfa_enrollment_required": "{org_name} вимагає двоетапної перевірки для доступу до цієї організації. Виберіть «Увійти в Radient», щоб налаштувати застосунок-автентифікатор і відновити доступ.",
+  "wire.providers.reauth.desktop_org_mfa_enrollment_required_generic": "Ваша організація вимагає двоетапної перевірки для доступу до цієї організації. Виберіть «Увійти в Radient», щоб налаштувати застосунок-автентифікатор і відновити доступ.",
+  "wire.providers.reauth.desktop_org_mfa_reauth_required": "{org_name} вимагає входу в Radient, підтвердженого двоетапною перевіркою, для доступу до цієї організації. Виберіть «Увійти в Radient», щоб підтвердити кодом автентифікатора й відновити доступ.",
+  "wire.providers.reauth.desktop_org_mfa_reauth_required_generic": "Ваша організація вимагає входу в Radient, підтвердженого двоетапною перевіркою, для доступу до цієї організації. Виберіть «Увійти в Radient», щоб підтвердити кодом автентифікатора й відновити доступ."
+}

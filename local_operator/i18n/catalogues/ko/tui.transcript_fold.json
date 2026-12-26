@@ -1,0 +1,19 @@
+{
+  "tui.transcript_fold.failed": "✗ {label} 실패",
+  "tui.transcript_fold.foot_actions": "{count, plural, other {작업 {label}개}} · {time}",
+  "tui.transcript_fold.foot_actions_no_time": "{count, plural, other {작업 {label}개}}",
+  "tui.transcript_fold.foot_failed": "턴 실패 · {reason}",
+  "tui.transcript_fold.foot_failed_no_reason": "턴 실패",
+  "tui.transcript_fold.kind_messages": "메시지",
+  "tui.transcript_fold.kind_shell": "셸",
+  "tui.transcript_fold.kind_subagents": "하위 에이전트",
+  "tui.transcript_fold.legend_all": "+ 이 턴의 모든 단계 열기; - 초기화",
+  "tui.transcript_fold.legend_enter": "접힘 막대 열기 또는 닫기",
+  "tui.transcript_fold.legend_failed": "f/F 다음/이전 실패한 호출로 이동",
+  "tui.transcript_fold.legend_heading": "대화 기록 접힘",
+  "tui.transcript_fold.legend_left_right": "← 닫기 또는 상위로 이동; → 열기 또는 하위로 이동",
+  "tui.transcript_fold.no_failed": "이 턴에는 실패한 호출이 없어요",
+  "tui.transcript_fold.times": "×{label}",
+  "tui.transcript_fold.turn": "턴",
+  "tui.transcript_fold.work": "작업"
+}

@@ -1,0 +1,10 @@
+{
+  "tui.status.agents": "{count, plural, one {# агент} few {# агенти} many {# агентів} other {# агента}}",
+  "tui.status.band.starting": "запуск…",
+  "tui.status.band.working": "працює",
+  "tui.status.jobs": "{count, plural, one {# завдання} few {# завдання} many {# завдань} other {# завдання}}",
+  "tui.status.model.connecting": "підключення…",
+  "tui.status.model.setup": "налаштування",
+  "tui.status.tunnel.parked": "віддалений доступ вимкнено",
+  "tui.status.temporary": "тимчасовий"
+}

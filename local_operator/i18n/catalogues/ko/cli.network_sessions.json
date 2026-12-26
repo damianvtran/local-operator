@@ -1,0 +1,5 @@
+{
+  "cli.network_sessions.next_page": "{kind, select, search {{peer}: {shown, number}개 표시(일치 항목 {total, number}개 중) — 다음 페이지: {command}} other {{peer}: {shown, number}개 표시(전체 {total, number}개 중) — 다음 페이지: {command}}}",
+  "cli.network_sessions.paging_unsupported": "{kind, select, search {{peer}: 이 기기의 빌드는 원격 검색을 지원하기 전 버전이라 검색이 실행되지 않았어요 — 이 기기의 결과 행 없음} other {{peer}: 이 기기의 빌드는 원격 페이징을 지원하기 전 버전이라 전체 목록이 아니에요}}",
+  "cli.network_sessions.relay_unpaged": "이 기기에서 실행 중인 중계가 원격 페이징과 검색을 지원하기 전 버전이라 어떤 기기에도 페이징이나 검색이 적용되지 않았어요 — 페이징이나 검색을 하려면 중계를 재시작하세요"
+}
