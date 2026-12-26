@@ -1349,7 +1349,11 @@ async def _deliver(record: Any, session_id: str, work: Errand) -> tuple[str, boo
         # could disagree — and neither can route around it by not calling
         # ``prompt``/``steer``, which is exactly what this path used to do
         # (agent review round 1, R1-1).
-        annotation: dict[str, str] = {}
+        # ``dict[str, Any]`` (not ``dict[str, str]``): the spread below also
+        # binds keyword-only waiter parameters of ``request_ack_with_duplicate``
+        # (``deadline_s``), which are not frame fields — the same reason
+        # ``AttachClient._annotation_fields`` returns ``dict[str, Any]``.
+        annotation: dict[str, Any] = {}
         for name in ("input_mode", "input_path"):
             value = getattr(work, name, "")
             if value:

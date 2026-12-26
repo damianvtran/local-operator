@@ -784,6 +784,41 @@ async def test_an_unanswered_request_is_a_timeout_not_a_lost_connection(
 
 
 @pytest.mark.asyncio
+async def test_ack_with_duplicate_honours_its_own_deadline(config: Path) -> None:
+    """``request_ack_with_duplicate(deadline_s=…)`` bounds the waiter, not the wire.
+
+    Live voice admission's short ack budget rides this keyword; without it the
+    waiter would hold the generic 15 s ``ACK_TIMEOUT_S`` (the 2026-12-25 stall).
+    The parked owner never answers, so only the passed deadline can end the wait.
+    """
+    handle = ParkedEffortHandle("sess-a")
+    r = RuntimeServer(handle, kind="tui")
+    r.start()
+    try:
+        record = await _wait_record()
+        client = AttachClient(lambda p: None, lambda reason: None)
+        await client.connect(record, "sess-a")
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        with pytest.raises(OwnerAckTimeout) as caught:
+            await client.request_ack_with_duplicate("set_effort", deadline_s=0.05, effort="hi")
+        elapsed = loop.time() - started
+        assert "within 0.05s" in str(caught.value)
+        assert "set_effort" in str(caught.value)
+        assert elapsed < 5.0, elapsed
+        assert not client._pending
+        handle.release.set()
+        deadline = loop.time() + 5
+        while not handle.answered.is_set() and loop.time() < deadline:
+            await asyncio.sleep(0.01)
+        assert handle.answered.is_set()
+        await client.detach()
+    finally:
+        handle.release.set()
+        r.close()
+
+
+@pytest.mark.asyncio
 async def test_only_the_aside_waits_longer_than_the_ack_budget(config: Path) -> None:
     """The long deadline is scoped to one op; the other 18 keep the 15 s budget.
 

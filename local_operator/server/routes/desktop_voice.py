@@ -1574,7 +1574,8 @@ async def _admit(
                 admitted = await messages_route(session_id, body, request)
             finally:
                 if owner_ack_timeout_s is not None:
-                    with contextlib.suppress(AttributeError):
+                    # Starlette's State.__delattr__ raises KeyError when absent.
+                    with contextlib.suppress(AttributeError, KeyError):
                         delattr(request.state, ADMISSION_ACK_TIMEOUT_STATE_ATTR)
             return dict(admitted.result or {})
 
