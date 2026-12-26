@@ -67117,6 +67117,7 @@ class OperatorApp(App[None]):
         updates prose texts in place and touches zero grid widgets, so a grid
         mounts ONCE while its surrounding prose streams.
         """
+        prev_block = self._streaming_block
         desired: list[InlineGridSegment] = []
         for kind, value in segments:
             if kind == "grid" and isinstance(value, dict):
@@ -67144,6 +67145,11 @@ class OperatorApp(App[None]):
             self._streaming_segment_blocks = list(tracked)
             prose_blocks = [w for w in tracked if isinstance(w, AssistantBlock)]
             self._streaming_block = prose_blocks[-1] if prose_blocks else None
+            # Mirror _ensure_streaming_block's mount-only refresh: re-derive the working
+            # band when the streaming block reference changes (None->block, block->None),
+            # never on every 30 Hz text delta of the same block.
+            if self._streaming_block is not prev_block:
+                self._refresh_working_activity()
             return [w for w in tracked if isinstance(w, ImageGridBlock)]
 
         for stale in tracked[keep:]:
@@ -67186,6 +67192,11 @@ class OperatorApp(App[None]):
         self._streaming_segment_blocks = result
         prose_blocks = [w for w in result if isinstance(w, AssistantBlock)]
         self._streaming_block = prose_blocks[-1] if prose_blocks else None
+        # Mirror _ensure_streaming_block's mount-only refresh: re-derive the working
+        # band when the streaming block reference changes (None->block, block->None),
+        # never on every 30 Hz text delta of the same block.
+        if self._streaming_block is not prev_block:
+            self._refresh_working_activity()
         return [w for w in result if isinstance(w, ImageGridBlock)]
 
     def _ensure_reasoning_block(self) -> ReasoningBlock:
