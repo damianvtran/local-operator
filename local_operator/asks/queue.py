@@ -2005,9 +2005,7 @@ class AskQueue:
         # ``_whole_ask_cells`` writes that non-blank sentinel into value-shaped
         # secret cells, which would mask an all-empty map.
         if not any(
-            str(text).strip()
-            for values in (answers or {}).values()
-            for text in (values or ())
+            str(text).strip() for values in (answers or {}).values() for text in (values or ())
         ):
             return {"ok": False, "error": render.WITHDRAW_NO_ANSWER_WORDS}
         # CHAT TEXT IS NEVER A CREDENTIAL: no ``apply_secret_answers`` or

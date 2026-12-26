@@ -618,9 +618,7 @@ def test_secret_chat_receipt_states_not_provided_and_non_secret_counts():
     assert "Non-secret answers are recorded and arrive in the response turn" in one
     assert "closed unanswered" not in one
 
-    two = render.withdraw_receipt(
-        "a-7f3", "answered_in_chat", unanswered=2, secret_unprovided=2
-    )
+    two = render.withdraw_receipt("a-7f3", "answered_in_chat", unanswered=2, secret_unprovided=2)
     assert "2 secret questions closed as <not provided>" in two
     assert "2 questions closed unanswered; re-ask any you still need." in two
 

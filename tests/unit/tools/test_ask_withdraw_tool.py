@@ -272,18 +272,16 @@ async def test_execute_ask_withdraw_settles_secret_asks_end_to_end(
         assert builtin.build_ask_withdraw_tool(context) is not None
 
         async def call(args: dict[str, Any]) -> ToolResult:
-            return await builtin.execute_ask_withdraw(
-                "call-e2e", args, None, None, context
-            )
+            return await builtin.execute_ask_withdraw("call-e2e", args, None, None, context)
 
         def secret_q(qid: str, text: str) -> dict[str, Any]:
             return {"id": qid, "question": text, "options": [], "secret": True}
 
         # 1. Screenshot repro through the real tool + session.
         words = "I can't provide the PAT, use my existing gh access or the browser"
-        a1 = queue.enqueue(
-            [secret_q("helix-schema-gate-pat", "Helix PAT")], 3600
-        )["details"]["ask_id"]
+        a1 = queue.enqueue([secret_q("helix-schema-gate-pat", "Helix PAT")], 3600)["details"][
+            "ask_id"
+        ]
         r1 = await call(
             {
                 "ask_id": a1,
@@ -330,7 +328,9 @@ async def test_execute_ask_withdraw_settles_secret_asks_end_to_end(
         a4 = queue.enqueue(
             [{"id": "scope", "question": "Which scope?", "options": []}],
             3600,
-        )["details"]["ask_id"]
+        )[
+            "details"
+        ]["ask_id"]
         r4 = await call(
             {"ask_id": a4, "reason": "answered_in_chat", "answers": {"scope": ["read-only"]}}
         )
@@ -340,7 +340,9 @@ async def test_execute_ask_withdraw_settles_secret_asks_end_to_end(
         a5 = queue.enqueue(
             [{"id": "scope2", "question": "Another scope?", "options": []}],
             3600,
-        )["details"]["ask_id"]
+        )[
+            "details"
+        ]["ask_id"]
         r5 = await call({"ask_id": a5, "reason": "moot"})
         assert r5.is_error is False
         assert r5.text == render.WITHDRAWN_RECEIPT.format(ask_id=a5)

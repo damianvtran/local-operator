@@ -752,9 +752,7 @@ def test_non_secret_withdraw_receipts_stay_byte_identical(tmp_path: Path):
     assert moot["ok"] and moot["text"] == render.WITHDRAWN_RECEIPT.format(ask_id=first)
 
     second = queue.enqueue(_questions(2), None)["details"]["ask_id"]
-    chat = queue.withdraw(
-        second, reason="answered_in_chat", answers={"q0": ["yes"], "q1": []}
-    )
+    chat = queue.withdraw(second, reason="answered_in_chat", answers={"q0": ["yes"], "q1": []})
     expected = render.ANSWERED_IN_CHAT_RECEIPT.format(ask_id=second) + (
         render.ANSWERED_IN_CHAT_CLOSED_UNANSWERED.format(count=1, noun="question")
     )
