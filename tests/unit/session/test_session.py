@@ -6289,6 +6289,61 @@ async def test_pre_aborted_turn_is_dropped_and_its_message_kept(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_cancel_during_late_finally_step_still_runs_computer_use_cleanup(
+    tmp_path, monkeypatch
+):
+    """A cancel landing after the keep-alive join must not skip turn cleanup.
+
+    ``_run_turn``'s ``finally`` defers a cancellation raised while stopping the
+    in-turn keep-alive or evaluating Guard friction; a cancel arriving later --
+    while ``_persist_progress`` is mid-write, say -- must not skip
+    ``_cleanup_computer_use_turn`` either (session b78fd6119b59 left the desktop
+    cursor overlay "Thinking..." for the 15 s heartbeat TTL otherwise).
+    """
+    stream = ScriptedStream([[StreamTextDelta(delta="hi"), StreamEndEvent(stop_reason="stop")]])
+    session = make_session(tmp_path, stream)
+    persist_started = asyncio.Event()
+    persist_gate = asyncio.Event()
+    real_persist = session._persist_progress
+
+    async def slow_persist(messages):
+        persist_started.set()
+        await persist_gate.wait()
+        await real_persist(messages)
+
+    cleanup_calls: list[dict[str, Any]] = []
+
+    async def record_cleanup(*, turn_id=None, cancel_workers=False):
+        cleanup_calls.append({"turn_id": turn_id, "cancel_workers": cancel_workers})
+
+    monkeypatch.setattr(session, "_persist_progress", slow_persist)
+    monkeypatch.setattr(session, "_cleanup_computer_use_turn", record_cleanup)
+
+    async def run_turn() -> None:
+        async with session._turn_lock:
+            await session._run_turn([Message.user("hello")])
+
+    turn = asyncio.create_task(run_turn())
+    try:
+        await asyncio.wait_for(persist_started.wait(), timeout=20.0)
+        turn.cancel()
+        for _ in range(5):
+            await asyncio.sleep(0)
+        # The cancelled turn is still parked in its teardown, not unwound early.
+        assert not turn.done()
+        persist_gate.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(turn, timeout=20.0)
+
+        assert len(cleanup_calls) == 1
+        assert session._signal is None
+        assert session._is_streaming is False
+    finally:
+        persist_gate.set()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
 async def test_in_gap_abort_still_stops_a_continuation(tmp_path):
     """The case the sticky flag EXISTS for, guarded against the fix above.
 
