@@ -1224,7 +1224,9 @@ $hr=$null;$hd=$null
 try{
 $hr=LopDir $root
 $hd=LopDir $dir
-$old=LopOpen $target 0x20080 3 7 ([IntPtr]::Zero) $false $true
+# $old is hashed below through a read FileStream, which needs FILE_READ_DATA (0x1);
+# 0x20080 alone (metadata only) fails ComputeHash. $hv and $stale never read bytes.
+$old=LopOpen $target 0x20081 3 7 ([IntPtr]::Zero) $false $true
 if($old){
 try{
 if($expectedOld -eq 'absent'){throw 'an anchor was installed after it was read; nothing was installed'}
@@ -1267,6 +1269,11 @@ def _windows_install_script(
     - opens each directory, any pre-existing anchor and the temp file without
       following a reparse point, and REFUSES a junction/symlink or a directory
       owned by anyone but SYSTEM/Administrators (the handle is what is checked);
+    - opens a pre-existing anchor with ``FILE_READ_DATA`` as well (``0x20081``)
+      because the ``expected_old_hex`` pin hashes it through a read ``FileStream``
+      on that handle — a metadata-only open (``0x20080``) fails ``ComputeHash``
+      with access denied, while descriptor-only handles stay minimal (``$hv``
+      ``0x20080`` for ``GetSecurityInfo``, ``$stale`` ``0x10080`` for delete);
     - REPLACES the whole DACL through that handle (protected; SYSTEM and
       Administrators full, Users read) rather than editing it, so no foreign
       explicit ACE survives — and re-reads it through the handle to prove it;

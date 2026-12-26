@@ -2059,6 +2059,7 @@ class ComputerUseWorkerController:
                         "ground": "Locating…",
                         "act": "Acting…",
                         "batch": "Acting…",
+                        "command": "Acting…",
                     }.get(op_name)
                     if step_label:
                         self._emit_worker_hud_cue(record, step_label, state="acting")

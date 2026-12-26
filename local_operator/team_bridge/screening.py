@@ -4059,6 +4059,26 @@ def _is_input_refusal(failure: BaseException) -> bool:
     )
 
 
+def _can_route_canary_disambiguate(failure: BaseException) -> bool:
+    """Whether a non-input-refusal failure warrants a content-free route probe.
+
+    Provider wire/HTTP failures (``ProviderError`` — including the wire
+    guard's scrubbed ``ProviderError`` replacements — and transport timeouts)
+    and chain-tagged route failures (``tb_cascade_exhausted``) can be either
+    route weather or one crafted message's doing, so the canary decides (S-9).
+    A raw non-provider local defect raised OUTSIDE the guard (an unwrapped
+    ``RuntimeError`` / ``StoreRefused``) is local machinery state, not provider
+    signal: S-6 keeps main's conservative breaker advance directly without
+    spending a model probe on it.
+    """
+
+    from local_operator.providers.failover import ProviderError
+
+    return getattr(failure, "tb_cascade_exhausted", False) or isinstance(
+        failure, (ProviderError, asyncio.TimeoutError, TimeoutError)
+    )
+
+
 def _is_sender_budget_refusal(failure: BaseException) -> bool:
     """Whether the wire guard refused because the verified SENDER's physical
     share is spent (A8 S-1). A typed boolean the guard stamps and the scrub
@@ -4466,23 +4486,86 @@ async def _screen_spend(
                 failure_class=failure_class,
             )
             return ScreenResult("hold", hold_code="budget_exhausted", retry_at=retry_at)
-        # An input refusal is THIS submission, not a sick route: it still holds
-        # and still charges, but it must not open the account breaker and park
-        # every other inbound message for the retry window (#3199 residual).
-        retry_at = (
-            None
-            if _is_input_refusal(failure)
-            else _record_failure(store, owner, failure_class=failure_class)
-        )
-        if retry_at is not None and getattr(failure, "tb_cascade_exhausted", False):
-            # S-9: every hop failed on the ROUTE — ask the same chain the
-            # content-free canary before this counts as an outage anywhere.
-            await _route_canary(store, owner, runner, prepared.snapshot.default_model)
-        # A 402 is its own owner-visible reason (an empty balance only a
-        # top-up clears), still a route failure for the breaker.
         from local_operator.team_bridge.model_boundary import provider_hold_code
 
         route_code = provider_hold_code(failure)
+        if _is_input_refusal(failure):
+            # An input refusal is THIS submission, not a sick route (#3199):
+            # it still holds and still charges, never advances the breaker,
+            # and needs no canary (the provider already proved it input-bound).
+            _commit_hold(
+                store,
+                owner,
+                message_id,
+                attempt_id,
+                fingerprint,
+                epoch,
+                route_code,
+                failure_class=failure_class,
+            )
+            return ScreenResult(
+                "hold",
+                hold_code=route_code,
+                retry_at=None,
+                route_failure=bool(getattr(failure, "tb_cascade_exhausted", False)),
+            )
+        # S-9 beyond ``tb_cascade_exhausted``: S-1 stops the chain walk on a
+        # sender-triggerable status (a 403 content verdict, a non-phrase 400/413)
+        # and re-raises with ``tb_cascade_exhausted`` UNSET and ``attempts == 1``
+        # (``tb_chain_exhausted`` unset too). Treating every such failure as
+        # route weather let 3 crafted messages open the ACCOUNT breaker and
+        # park innocent messages behind ``breaker_open``; after each cooldown
+        # the same held items re-dispatched, provoked the same 403 and re-tripped
+        # it (observed live: failures 6->7, zero receipts for 30+ min). Ask the
+        # content-free canary BEFORE touching the breaker so only route
+        # evidence — never an unprobed hop-0 refusal — advances it. Raw
+        # non-provider local exceptions skip the probe straight to fallback.
+        verdict = (
+            await _route_canary(store, owner, runner, snapshot.default_model)
+            if _can_route_canary_disambiguate(failure)
+            else _CANARY_INCONCLUSIVE
+        )
+        if verdict == _CANARY_HEALTHY:
+            # Route proved healthy on the canary (which already ran
+            # ``record_screening_success``) or on a fresh ``success_at`` inside
+            # ``_ROUTE_CANARY_FRESH_S``: the breaker stays closed. S-1 intact:
+            # nothing is delivered and no weaker hop screens this body.
+            if getattr(failure, "tb_cascade_exhausted", False):
+                # Whole-chain route failures that the canary disproved keep
+                # their S-6/S-13 ``screening_model_unavailable`` ageing exit,
+                # with ``retry_at=None`` so no stale ``open_until`` from a
+                # breaker the canary just cleared pins their retry time.
+                _commit_hold(
+                    store,
+                    owner,
+                    message_id,
+                    attempt_id,
+                    fingerprint,
+                    epoch,
+                    route_code,
+                    failure_class=failure_class,
+                )
+                return ScreenResult(
+                    "hold",
+                    hold_code=route_code,
+                    retry_at=None,
+                    route_failure=True,
+                )
+            return _commit_canary_healthy_refusal(
+                store,
+                owner,
+                prepared,
+                attempt_id,
+                fingerprint,
+                failure_class=failure_class,
+            )
+        # ``outage`` OR ``inconclusive`` — S-6 fail-safe. Real route outages
+        # still open ``breaker_open`` after ``BREAKER_THRESHOLD``; so do truly
+        # unknown outcomes (a local guard defect, an unevidenced probe reply,
+        # ``StoreRefused`` clearing the breaker, or a canary that stopped on a
+        # non-cascade refusal), preserving main's conservative fallback.
+        retry_at = _record_failure(store, owner, failure_class=failure_class)
+        # A 402 stays its own owner-visible hold code via provider_hold_code.
         _commit_hold(
             store,
             owner,
@@ -4862,32 +4945,65 @@ _ROUTE_CANARY_PROMPT = (
 _ROUTE_CANARY_FRESH_S = 60.0
 
 
+#: Closed outcomes of :func:`_route_canary` (S-9). Callers branch on these
+#: rather than re-reading ``screening_route_evidence`` after the await, which
+#: could race another pass's success or canary failure.
+_CANARY_HEALTHY = "healthy"
+_CANARY_OUTAGE = "outage"
+_CANARY_INCONCLUSIVE = "inconclusive"
+
+
 async def _route_canary(
     store: Store, owner: OwnerSnapshot, runner: Any, default_model: str | None
-) -> None:
-    """After a whole-chain ROUTE failure, probe the same chain with the canary.
+) -> str:
+    """Probe the same chain with the content-free canary and report route health.
 
     PR #4212 round 3, S-9: a sender could exhaust the chain with a crafted body,
     open the breaker, and so starve the account of the successes S-6 looks for
-    — every held message then read as an outage. The canary decides instead. It
-    answers → :meth:`Store.record_screening_success` (clears the breaker and
-    stamps a success: the failure was the message's own). Every hop fails on
-    the route too → :meth:`Store.record_canary_failure` (a real outage). Anything
-    else (a guard refusal, a local defect) records nothing. Best effort; only
-    cancellation propagates.
+    — every held message then read as an outage. The canary decides instead,
+    for ANY non-input-refusal provider failure (not only ``tb_cascade_exhausted``:
+    S-1 stops the walk on a 403 without setting it). Returns:
+
+    * ``"healthy"``: the canary answered → :meth:`Store.record_screening_success`
+      ran (clears the breaker and stamps ``success_at``: the failure was the
+      message's own), or freshness skipped a new probe and the newest fresh
+      evidence is ``success_at``. Callers must NOT advance the breaker. A
+      freshness skip never refreshes ``success_at``, so the 60 s window cannot
+      be stretched forever by a continuous failure stream without re-probing.
+    * ``"outage"``: every hop failed on the route (``tb_cascade_exhausted``) →
+      :meth:`Store.record_canary_failure` stamped ``canary_failed_at``, or
+      freshness skipped and the newest fresh evidence is ``canary_failed_at``.
+      Callers still advance the breaker (S-6 fail-safe).
+    * ``"inconclusive"``: anything else (a guard refusal, a local defect, a
+      non-cascade canary failure, an unevidenced ``("", None)`` reply, a
+      ``StoreRefused`` on ``record_screening_success``). Callers fall back to
+      conservative breaker accounting rather than trusting an unproven route.
+
+    Best effort: no non-cancellation exception escapes; only
+    ``asyncio.CancelledError`` propagates.
     """
 
     import time as _time
 
     if runner is None or not default_model:
-        return
-    evidence = store.screening_route_evidence(owner)
+        return _CANARY_INCONCLUSIVE
+    try:
+        evidence = store.screening_route_evidence(owner)
+    except StoreRefused:
+        evidence = {}
     now = _time.time()
-    if any(
-        stamp is not None and 0 <= now - stamp < _ROUTE_CANARY_FRESH_S
-        for stamp in (evidence.get("success_at"), evidence.get("canary_failed_at"))
-    ):
-        return
+    success_at = evidence.get("success_at")
+    canary_failed_at = evidence.get("canary_failed_at")
+    fresh_success = success_at is not None and 0 <= now - success_at < _ROUTE_CANARY_FRESH_S
+    fresh_outage = (
+        canary_failed_at is not None and 0 <= now - canary_failed_at < _ROUTE_CANARY_FRESH_S
+    )
+    if fresh_success or fresh_outage:
+        # When both stamps are inside the window, the NEWER one is the latest
+        # route fact: a canary failure after a success must not read as health.
+        if success_at is not None and (canary_failed_at is None or success_at >= canary_failed_at):
+            return _CANARY_HEALTHY if fresh_success else _CANARY_OUTAGE
+        return _CANARY_OUTAGE if fresh_outage else _CANARY_HEALTHY
     try:
         reply, model = await _maybe_await(
             _invoke_runner(runner, _ROUTE_CANARY_PROMPT, default_model)
@@ -4896,16 +5012,98 @@ async def _route_canary(
         raise
     except Exception as failure:  # noqa: BLE001 — classified by its typed tag only
         if getattr(failure, "tb_cascade_exhausted", False):
-            store.record_canary_failure(owner)
+            try:
+                store.record_canary_failure(owner)
+            except StoreRefused:
+                pass
             logger.info("bridge: route canary failed on every hop: outage")
-        return
+            return _CANARY_OUTAGE
+        return _CANARY_INCONCLUSIVE
     if model is None and not reply:
-        return  # unevidenced: says nothing about the route
+        return _CANARY_INCONCLUSIVE  # unevidenced: says nothing about the route
     try:
         store.record_screening_success(owner)
     except StoreRefused:
-        return
+        return _CANARY_INCONCLUSIVE
     logger.info("bridge: route canary answered: the failure was message-specific")
+    return _CANARY_HEALTHY
+
+
+def _commit_canary_healthy_refusal(
+    store: Store,
+    owner: OwnerSnapshot,
+    prepared: "_Prepared",
+    attempt_id: str,
+    fingerprint: str,
+    *,
+    failure_class: str | None,
+) -> ScreenResult:
+    """Hold ONE refusing message whose route the canary proved healthy (S-1/S-13).
+
+    Hold code ``screening_failed`` (in ``HOLD_CODES``) is PR #4212 round 3 S-13's
+    terminal owner-review code for "the route works and THIS message's failure
+    is its own" — exactly what a canary-confirmed non-advancing refusal is.
+
+    WHY NOT ``provider_error`` WITH ``retry_at=None``: verified in ``Store`` and
+    ``connector.loop``, ``finish_screening(retry_at=None)`` writes
+    ``screening_holds.retry_at = NULL``, and ``due_screening_holds`` filters
+    ``(retry_at IS NULL OR retry_at <= ?)`` — NULL means DUE ON EVERY PASS, not
+    "no timer". ``_is_input_refusal`` only avoids a hot loop there because the
+    connector's ``_hold_due(None, now + gap)`` rewrites its composite row onto
+    the 60 s -> 3600 s doubling backoff and re-raises the refusal each pass
+    (re-drawing a 403 on identical bytes forever, and letting up to 8 oldest
+    ``provider_error`` rows fill every ``limit=8`` due-read slot). And
+    ``provider_error`` with ``route_failure=False`` is barred from S-13 ageing by
+    ``_ROUTE_EVIDENCE_CODES``, so it would never gain an exit at all.
+
+    ``screening_failed`` closes that loop with EXISTING machinery:
+    * its review decision row (``screener_model=""`` — nothing screened it, S-1
+      honest provenance) is replayed by ``_replay_work_scope_decision`` at
+      step 5b BEFORE budget reservation or dispatch, with NO model call;
+    * ``connector.loop._pre_hub_hold_disposition`` parks an undecided
+      ``REVIEW_HOLD_CODES`` hold (``parked=1``), which ``due_screening_holds``
+      excludes until the owner decides, policy moves or ``review_held`` turns off;
+    * it is in ``DISCARD_ONLY_HOLD_CODES``: ``deliver_refused`` refuses Deliver
+      at the list, the decide route AND ``_consume_owner_release``, so B4b can
+      never turn an unscreened 403 into an unscreened Deliver. Only Discard.
+
+    ``retry_at=None`` on the ``ScreenResult`` carries no extra wake timer; the
+    closed ``failure_class`` (e.g. ``auth_unusable`` from
+    ``SCREENING_FAILURE_CLASSES``) rides the hold row for receiver status. With
+    ``review_held`` off no decision row is written and retries fall back to the
+    connector's ordinary bounded doubling backoff, still never opening the
+    breaker while the route stays healthy.
+    """
+
+    code = "screening_failed"
+    _commit_hold(
+        store,
+        owner,
+        prepared.envelope.message_id,
+        attempt_id,
+        fingerprint,
+        prepared.epoch,
+        code,
+        failure_class=failure_class,
+    )
+    try:
+        _record_review_decision(
+            store,
+            owner,
+            prepared,
+            code,
+            actual_model="",
+            served_provider="",
+            served_hop=None,
+            screener_preferred=False,
+            screener_verdict="",
+            unscreened=True,
+        )
+    except Exception:  # noqa: BLE001 — best-effort review row; durable hold already committed
+        # Never catch BaseException: CancelledError is never raised by this sync
+        # call, and any bookkeeping fault must not mask the committed hold.
+        pass
+    return ScreenResult("hold", hold_code=code, retry_at=None, route_failure=False)
 
 
 def _aged_review_hold(
@@ -7929,7 +8127,12 @@ async def _screen_batch_pass(
     snapshot = jobs[0][1].snapshot
     epoch = jobs[0][1].epoch
 
-    def _commit_each(code: str, *, failure_class: str | None = None) -> None:
+    def _commit_each(
+        code: str,
+        *,
+        failure_class: str | None = None,
+        route_failure: bool | None = None,
+    ) -> None:
         for index, prepared, attempt_id, digest in jobs:
             _commit_hold(
                 store,
@@ -7941,7 +8144,7 @@ async def _screen_batch_pass(
                 code,
                 failure_class=failure_class,
             )
-            results[index] = ScreenResult("hold", hold_code=code)
+            results[index] = ScreenResult("hold", hold_code=code, route_failure=route_failure)
 
     def _finish() -> list[ScreenResult]:
         return [result or ScreenResult("hold", hold_code="retry_later") for result in results]
@@ -8025,10 +8228,40 @@ async def _screen_batch_pass(
             # the canary hear only from single-message dispatches.
             _commit_each(HOLD_BATCH_UNRESOLVED, failure_class=failure_class)
             return _finish()
-        if not _is_input_refusal(failure):
-            _record_failure(store, owner, failure_class=failure_class)
+        if _is_input_refusal(failure):
+            _commit_each(provider_hold_code(failure), failure_class=failure_class)
+            return _finish()
+        # ``len(jobs) == 1`` only reaches here: a one-message batch IS that
+        # message's own dispatch (R1-m1), so its failure is its own evidence.
+        # Multi-message calls already returned ``batch_unresolved`` above (S-10)
+        # and re-screen each item ALONE in the same pass (``take_result`` returns
+        # None for ``batch_unresolved``, and ``no_batch`` is sticky on the hold),
+        # so a batch-mate's 403 never pins ``screening_failed``/``retry_at=None``
+        # on innocent siblings and never advances the breaker from the batch.
+        verdict = (
+            await _route_canary(store, owner, runner, snapshot.default_model)
+            if _can_route_canary_disambiguate(failure)
+            else _CANARY_INCONCLUSIVE
+        )
+        if verdict == _CANARY_HEALTHY:
             if getattr(failure, "tb_cascade_exhausted", False):
-                await _route_canary(store, owner, runner, snapshot.default_model)
+                _commit_each(
+                    provider_hold_code(failure),
+                    failure_class=failure_class,
+                    route_failure=True,
+                )
+                return _finish()
+            for index, prepared, attempt_id, digest in jobs:
+                results[index] = _commit_canary_healthy_refusal(
+                    store,
+                    owner,
+                    prepared,
+                    attempt_id,
+                    digest,
+                    failure_class=failure_class,
+                )
+            return _finish()
+        _record_failure(store, owner, failure_class=failure_class)
         _commit_each(provider_hold_code(failure), failure_class=failure_class)
         return _finish()
 

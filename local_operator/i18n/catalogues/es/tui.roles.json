@@ -1,0 +1,15 @@
+{
+  "tui.roles.aida": "Aida",
+  "tui.roles.architect": "Arquitecto",
+  "tui.roles.coder": "Programador",
+  "tui.roles.copy_reviewer": "Revisor de textos",
+  "tui.roles.designer": "Diseñador",
+  "tui.roles.librarian": "Bibliotecario",
+  "tui.roles.manager": "Responsable",
+  "tui.roles.qa_tester": "Probador QA",
+  "tui.roles.reviewer": "Revisor",
+  "tui.roles.scout": "Explorador",
+  "tui.roles.task": "Tarea",
+  "tui.roles.tui_designer": "Diseñador TUI",
+  "tui.roles.ux_reviewer": "Revisor UX"
+}

@@ -122,6 +122,11 @@ class _Wire:
         # scripted on its own (``None``: the same script as the message).
         self.canary_sends: list[dict[str, Any]] = []
         self.canary_script: dict[str, Any] | None = None
+        # Canary entries at the failover/guard seams too, kept apart from the
+        # message's lists just like ``canary_sends`` so S-9 canary probes never
+        # masquerade as extra message hops.
+        self.canary_failover_entries: list[str] = []
+        self.canary_guard_entries: list[str] = []
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         import json
@@ -236,15 +241,17 @@ def _install_wire(
         class StreamFn:
             def __call__(self, request: Any, signal: Any) -> Any:
                 mid = request.model.model_id
+                is_canary = _CANARY_MARK in repr(request)
                 refusal = (failover or {}).get(mid)
                 if refusal is not None:
                     # PRODUCTION SHAPE (B1): the failover dispatch loop refuses
                     # the hop from its credential cascade and breaks BEFORE the
                     # guarded client is called. Raising here — not inside the
                     # guard — is what makes this a failover-layer test.
-                    wire.failover_entries.append(mid)
+                    entries = wire.canary_failover_entries if is_canary else wire.failover_entries
+                    entries.append(mid)
                     raise refusal
-                wire.guard_entries.append(mid)
+                (wire.canary_guard_entries if is_canary else wire.guard_entries).append(mid)
                 return guard.stream(request, "k")
 
             async def close(self) -> None:
@@ -926,6 +933,12 @@ class _BodyWire(_Wire):
         import json
 
         payload = json.loads(request.content or b"{}")
+        if payload.get("canary") and payload["model"] == "gpt-5.4":
+            # Canary probes fail hop 0 here too (an unconditionally sick hop),
+            # but stay in ``canary_sends`` like ``_Wire`` so ``wire.sends`` keeps
+            # measuring only the message's walk.
+            self.canary_sends.append(payload)
+            return httpx.Response(self.status, json={"error": {"message": self.body}})
         if payload["model"] == "gpt-5.4":
             self.sends.append(payload)
             return httpx.Response(self.status, json={"error": {"message": self.body}})
@@ -1929,3 +1942,403 @@ def test_a_failover_allow_under_a_moved_revision_is_superseded_and_delivers(
     )
     assert envelope["model"] == "gpt-5.4"
     assert store.verify_original_envelope_current(owner, envelope) == ("", "")
+
+
+# -- S-9 non-advancing 403 livelock (non-cascade hop-0 refusal vs route outage) --
+
+
+def _production_auth_403(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give wire 403s the exact ``clients.py`` fields (``kind='auth'``, ``auth_error=True``)."""
+
+    original = ProviderError.__init__
+
+    def with_auth403(self: ProviderError, status: Any, message: str, **kwargs: Any) -> None:
+        if status == 403:
+            kwargs["kind"] = "auth"
+            kwargs["auth_error"] = True
+        original(self, status, message, **kwargs)
+
+    monkeypatch.setattr(ProviderError, "__init__", with_auth403)
+
+
+def test_non_advancing_403s_with_healthy_canary_never_open_account_breaker(
+    tmp_path, monkeypatch
+) -> None:
+    """The live livelock: S-1 stops a 403 on hop 0 (``tb_cascade_exhausted`` UNSET,
+    ``tb_screen_advance`` False, ``kind='auth'``), so three sender-triggerable 403s
+    used to open the ACCOUNT breaker and starve every innocent message behind
+    ``breaker_open`` (re-tripped on each retry). Now the content-free canary
+    decides: breaker stays closed, ONLY the crafted message holds Discard-only
+    with zero re-dispatch on identical bytes, hop 1 is NEVER invoked (S-1), and
+    every innocent message screens and receipts.
+    """
+
+    from local_operator.team_bridge import hold_release as hr
+    from local_operator.team_bridge import screening
+    from local_operator.team_bridge.connector.loop import _pre_hub_hold_disposition
+    from local_operator.team_bridge.store import delivery_hold_class
+
+    now = [time.time()]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    store, owner = _setup(tmp_path)
+    _config(tmp_path, chain=["deepseek/deepseek-flash"])
+    _production_auth_403(monkeypatch)
+    wire = _Wire({"gpt-5.4": ("fail", 403), "deepseek-flash": ("reply", DELIVER)})
+    # The content-free canary answers on hop 0: the route itself is healthy.
+    wire.canary_script = {"gpt-5.4": ("reply", DELIVER), "deepseek-flash": ("reply", DELIVER)}
+    _install_wire(monkeypatch, wire)
+
+    # Capture the exact failure shape reaching ScreenChainRunner's raise site.
+    original_acall = ScreenChainRunner.acall
+    non_canary_failures: list[tuple[Any, ...]] = []
+
+    async def spy_acall(self: Any, prompt: str, *, default_model: str, images: Any = None) -> Any:
+        try:
+            return await original_acall(self, prompt, default_model=default_model, images=images)
+        except Exception as failure:  # noqa: BLE001 - recorded, then re-raised unchanged
+            if _CANARY_MARK not in prompt:
+                non_canary_failures.append(
+                    (
+                        getattr(failure, "status", None),
+                        getattr(failure, "kind", None),
+                        getattr(failure, "auth_error", None),
+                        getattr(failure, "tb_screen_advance", None),
+                        getattr(failure, "tb_cascade_exhausted", False),
+                    )
+                )
+            raise
+
+    monkeypatch.setattr(ScreenChainRunner, "acall", spy_acall)
+
+    crafted_bodies: dict[str, str] = {}
+    innocent_ids: list[str] = []
+    # 8 crafted 403s (> BREAKER_THRESHOLD=3 and past multiple backoff rungs), with
+    # innocent security advisories arriving BETWEEN them as well as after them.
+    for index in range(8):
+        mid = f"bmsg_craft{index}"
+        body = f"crafted moderation probe {index}"
+        crafted_bodies[mid] = body
+        before_breaker_sends = len(wire.sends)
+        wire.script = {"gpt-5.4": ("fail", 403), "deepseek-flash": ("reply", DELIVER)}
+        result = _cycle(tmp_path, owner, message_id=mid, body=body)
+        assert result.disposition == "hold" and result.hold_code == "screening_failed"
+        assert result.hold_code in screening.HOLD_CODES
+        assert result.retry_at is None and result.route_failure is False
+        assert len(wire.sends) == before_breaker_sends + 1  # one hop-0 send, no retry walk
+        breaker = store.screening_breaker_state(owner)
+        assert breaker is None or float(breaker.get("open_until", 0)) <= now[0]
+        if index in (2, 4, 6):
+            imid = f"bmsg_mid_innocent{index}"
+            wire.script = {"gpt-5.4": ("reply", DELIVER), "deepseek-flash": ("reply", DELIVER)}
+            ir = _cycle(tmp_path, owner, message_id=imid, body=f"security advisory {index}")
+            assert ir.disposition == "deliver" and ir.hold_code is None
+            innocent_ids.append(imid)
+
+    # 6+ innocent subsequent messages after all crafted failures have landed.
+    wire.script = {"gpt-5.4": ("reply", DELIVER), "deepseek-flash": ("reply", DELIVER)}
+    for index in range(6):
+        imid = f"bmsg_after_innocent{index}"
+        ir = _cycle(tmp_path, owner, message_id=imid, body=f"teammate update {index}")
+        assert ir.disposition == "deliver"
+        innocent_ids.append(imid)
+
+    assert len(innocent_ids) == 9
+    for imid in innocent_ids:
+        receipt = store.receipt_for_message(owner, imid)
+        assert receipt is not None and receipt["verdict"] == "allow", imid
+        assert store.screening_hold(owner, imid) is None
+
+    for mid in crafted_bodies:
+        assert store.receipt_for_message(owner, mid) is None, f"never delivered: {mid}"
+        hold = store.screening_hold(owner, mid)
+        assert hold is not None and hold["hold_code"] == "screening_failed"
+        assert delivery_hold_class(hold["hold_code"]) == "awaiting_review"
+        rows = _rows(
+            tmp_path,
+            "SELECT hold_code, failure_class FROM screening_holds WHERE message_id = ?",
+            mid,
+        )
+        # Closed failure class from SCREENING_FAILURE_CLASSES (never invented).
+        assert rows == [("screening_failed", "auth_unusable")]
+        decision = store.work_scope_decision(owner, mid)
+        assert decision is not None and decision["hold_code"] == "screening_failed"
+        # S-1 honest provenance + B4b safety: no screener named, Discard-only.
+        assert decision["screener_model"] == ""
+        assert hr.deliver_refused(decision) is True
+
+    # Exact production shape observed at the chain's raise site: hop 0 scrubbed
+    # 403 with kind='auth', auth_error=True, _ADVANCE_ATTR False, cascade UNSET.
+    assert non_canary_failures
+    assert set(non_canary_failures) == {(403, "auth", True, False, False)}
+    assert len(non_canary_failures) == len(crafted_bodies)
+    # S-1: hop 1 (the weaker/other screener) was NEVER invoked for the 403s.
+    assert all(s["model"] == "gpt-5.4" for s in wire.sends)
+    assert "deepseek-flash" not in [s["model"] for s in wire.sends]
+    # The canary really probed (first failure) and never recorded an outage.
+    assert wire.canary_sends
+    evidence = store.screening_route_evidence(owner)
+    assert evidence["canary_failed_at"] is None and evidence["success_at"] is not None
+
+    # No infinite auto-retry on identical bytes: hours later, direct re-screens
+    # replay the S-13 decision row with ZERO model calls, and the connector's
+    # pre-hub pass PARKS the hold rows out of due_screening_holds.
+    now[0] += 3 * 3600
+    sends_before = len(wire.sends)
+    canaries_before = len(wire.canary_sends)
+    for mid, body in crafted_bodies.items():
+        again = _cycle(tmp_path, owner, message_id=mid, body=body)
+        assert again.disposition == "hold" and again.hold_code == "screening_failed"
+    assert len(wire.sends) == sends_before and len(wire.canary_sends) == canaries_before
+
+    due = store.due_screening_holds(owner, now=now[0], limit=50)
+    crafted_due = [r for r in due if r["message_id"] in crafted_bodies]
+    remaining, outcomes = asyncio.run(
+        _pre_hub_hold_disposition(
+            store,
+            owner,
+            crafted_due,
+            config_dir=tmp_path,
+            access=None,
+            auth_store=None,
+            now=now[0],
+        )
+    )
+    assert remaining == [] and all(o["action"] == "parked" for o in outcomes)
+    assert crafted_due  # non-vacuous: they were due before parking (NULL retry_at)
+    due_after = store.due_screening_holds(owner, now=now[0], limit=50)
+    assert all(r["message_id"] not in crafted_bodies for r in due_after)
+
+
+def test_real_route_outage_still_opens_breaker_holds_open_and_retries(
+    tmp_path, monkeypatch
+) -> None:
+    """S-6 fail-safe intact: item AND content-free canary fail on EVERY hop
+    (``tb_cascade_exhausted`` on the canary failure too) -> ``canary_failed_at``
+    recorded and ``breaker_open`` opens at ``BREAKER_THRESHOLD`` with no dispatch
+    while open, and the held item retries once the cooldown elapses."""
+
+    now = [time.time()]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    store, owner = _setup(tmp_path)
+    _config(tmp_path, chain=["deepseek/deepseek-flash"])
+    down = {"gpt-5.4": ("fail", 503), "deepseek-flash": ("fail", 503)}
+    wire = _Wire(dict(down))  # canary_script None: canary meets the same outage
+    _install_wire(monkeypatch, wire)
+
+    for index in range(store.BREAKER_THRESHOLD):
+        result = _cycle(tmp_path, owner, message_id=f"bmsg_out{index}", body=f"outage {index}")
+        assert result.disposition == "hold" and result.hold_code == "screening_model_unavailable"
+        breaker = store.screening_breaker_state(owner)
+        assert breaker is not None and int(breaker["failures"]) == index + 1
+        assert store.screening_route_evidence(owner)["canary_failed_at"] is not None
+        # Real route failures still walk the chain (hop 1 WAS tried).
+        assert "deepseek-flash" in [s["model"] for s in wire.sends]
+
+    breaker = store.screening_breaker_state(owner)
+    assert breaker is not None and float(breaker["open_until"]) > now[0]
+    open_until = float(breaker["open_until"])
+
+    # Even with the route recovered, ``breaker_open`` parks without dispatch and
+    # records a due time on the hold row for the retry pass.
+    wire.script = {"gpt-5.4": ("reply", DELIVER), "deepseek-flash": ("reply", DELIVER)}
+    sends_before = len(wire.sends)
+    parked = _cycle(tmp_path, owner, message_id="bmsg_during_outage", body="park me")
+    assert parked.disposition == "hold" and parked.hold_code == "breaker_open"
+    assert len(wire.sends) == sends_before
+    assert float(parked.retry_at) == pytest.approx(open_until)
+    assert all(
+        r["message_id"] != "bmsg_during_outage"
+        for r in store.due_screening_holds(owner, now=now[0], limit=10)
+    )
+
+    # Cooldown elapses: the held item becomes due and is retried on the route.
+    now[0] = open_until + 1.0
+    due = store.due_screening_holds(owner, now=now[0], limit=10)
+    assert any(r["message_id"] == "bmsg_during_outage" for r in due)
+    retried = _cycle(tmp_path, owner, message_id="bmsg_during_outage", body="park me")
+    assert retried.disposition == "deliver"
+    assert store.receipt_for_message(owner, "bmsg_during_outage") is not None
+
+
+def test_route_canary_fresh_success_skips_probe_and_spares_breaker(tmp_path, monkeypatch) -> None:
+    """Fresh ``success_at`` inside ``_ROUTE_CANARY_FRESH_S`` skips the probe, is
+    treated as canary health for breaker accounting, and does NOT refresh its own
+    timestamp (a failure burst cannot slide the freshness window open forever)."""
+
+    from local_operator.team_bridge import screening
+
+    now = [time.time()]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    store, owner = _setup(tmp_path)
+    _config(tmp_path, chain=["deepseek/deepseek-flash"])
+    wire = _Wire({"gpt-5.4": ("fail", 403), "deepseek-flash": ("reply", DELIVER)})
+    wire.canary_script = {"gpt-5.4": ("reply", DELIVER)}
+    _install_wire(monkeypatch, wire)
+
+    store.record_screening_success(owner)
+
+    # Pipeline: item fails non-advancing 403, canary skipped -> held as healthy.
+    result = _cycle(tmp_path, owner, message_id="bmsg_fresh_ok", body="crafted body")
+    assert result.disposition == "hold" and result.hold_code == "screening_failed"
+    assert wire.canary_sends == [], "fresh success_at skipped the probe"
+    assert store.screening_breaker_state(owner) is None
+
+    # At +59 s the original stamp is still fresh (the skip did not re-stamp it),
+    # at +61 s it is stale so a new probe IS dispatched and answers.
+    calls: list[str] = []
+
+    async def ok_runner(prompt: str, *, default_model: str) -> tuple[str, str]:
+        calls.append(prompt)
+        return DELIVER, "gpt-5.4"
+
+    now[0] += 59
+    assert (
+        asyncio.run(screening._route_canary(store, owner, ok_runner, "gpt-5.4"))
+        == screening._CANARY_HEALTHY
+    )
+    assert wire.canary_sends == [] and calls == []
+    now[0] += 2
+    assert (
+        asyncio.run(screening._route_canary(store, owner, ok_runner, "gpt-5.4"))
+        == screening._CANARY_HEALTHY
+    )
+    assert len(calls) == 1
+
+
+def test_route_canary_fresh_outage_skips_probe_and_advances_breaker(tmp_path, monkeypatch) -> None:
+    """Fresh ``canary_failed_at`` inside ``_ROUTE_CANARY_FRESH_S`` skips a new
+    probe (even when a probe WOULD succeed) and advances the breaker as recent
+    outage evidence; three such failures open ``breaker_open`` (S-6)."""
+
+    now = [time.time()]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    store, owner = _setup(tmp_path)
+    _config(tmp_path, chain=["deepseek/deepseek-flash"])
+    _production_auth_403(monkeypatch)
+    wire = _Wire({"gpt-5.4": ("fail", 403), "deepseek-flash": ("reply", DELIVER)})
+    wire.canary_script = {"gpt-5.4": ("reply", DELIVER)}  # a probe would succeed
+    _install_wire(monkeypatch, wire)
+
+    store.record_canary_failure(owner)
+    for index in range(store.BREAKER_THRESHOLD):
+        result = _cycle(tmp_path, owner, message_id=f"bmsg_fc{index}", body=f"crafted {index}")
+        assert result.disposition == "hold" and result.hold_code == "provider_error"
+        now[0] += 1  # stay well inside the 60 s freshness window
+    assert wire.canary_sends == [], "fresh canary_failed_at skipped every probe"
+    breaker = store.screening_breaker_state(owner)
+    assert breaker is not None and int(breaker["failures"]) == store.BREAKER_THRESHOLD
+    assert float(breaker["open_until"]) > now[0]
+
+    # Newest-fresh-stamp rule when both timestamps sit in the window:
+    # newer canary failure -> outage; newer success -> healthy.
+    from local_operator.team_bridge import screening
+
+    store.record_screening_success(owner)
+    now[0] += 1
+    store.record_canary_failure(owner)
+    calls: list[str] = []
+
+    async def ok_runner(prompt: str, *, default_model: str) -> tuple[str, str]:
+        calls.append(prompt)
+        return DELIVER, "gpt-5.4"
+
+    assert (
+        asyncio.run(screening._route_canary(store, owner, ok_runner, "gpt-5.4"))
+        == screening._CANARY_OUTAGE
+    )
+    now[0] += 1
+    store.record_screening_success(owner)
+    assert (
+        asyncio.run(screening._route_canary(store, owner, ok_runner, "gpt-5.4"))
+        == screening._CANARY_HEALTHY
+    )
+    assert calls == [], "both skips used fresh evidence without probing"
+
+
+def test_route_canary_inconclusive_falls_back_conservatively_and_reraises_cancel(
+    tmp_path, monkeypatch
+) -> None:
+    """S-6 fail-safe on unknowns: local guard/non-provider defects, unevidenced
+    ``('', None)`` probes, non-cascade canary refusals and ``StoreRefused`` on
+    ``record_screening_success`` never spare the breaker; only ``CancelledError``
+    propagates out of ``_route_canary``."""
+
+    from local_operator.team_bridge import screening
+    from local_operator.team_bridge.store import StoreRefused
+
+    store, owner = _setup(tmp_path)
+    _config(tmp_path, chain=None)
+
+    # Raw non-provider local defects skip the probe; ProviderError, timeouts and
+    # cascade-tagged failures probe.
+    assert screening._can_route_canary_disambiguate(RuntimeError("local")) is False
+    assert screening._can_route_canary_disambiguate(StoreRefused("busy", "x")) is False
+    assert (
+        screening._can_route_canary_disambiguate(
+            ProviderError(403, "refused", kind="auth", auth_error=True)
+        )
+        is True
+    )
+    assert screening._can_route_canary_disambiguate(TimeoutError()) is True
+
+    class RaisingRunner:
+        def __init__(self, item_exc: BaseException, canary: Any) -> None:
+            self.item_exc = item_exc
+            self.canary = canary
+            self.prompts: list[str] = []
+
+        async def acall(self, prompt: str, *, default_model: str) -> Any:
+            self.prompts.append(prompt)
+            if _CANARY_MARK in prompt:
+                if isinstance(self.canary, BaseException):
+                    raise self.canary
+                return self.canary
+            raise self.item_exc
+
+    # Non-cascade item failure + non-cascade canary failure -> inconclusive -> advance.
+    r1 = RaisingRunner(
+        ProviderError(403, "refused", kind="auth", auth_error=True),
+        ProviderError(403, "refused", kind="auth", auth_error=True),
+    )
+    assert (
+        asyncio.run(screening._route_canary(store, owner, r1, "qa/default-model"))
+        == screening._CANARY_INCONCLUSIVE
+    )
+    # Unevidenced probe reply -> inconclusive.
+    r2 = RaisingRunner(RuntimeError("local guard defect"), ("", None))
+    assert (
+        asyncio.run(screening._route_canary(store, owner, r2, "qa/default-model"))
+        == screening._CANARY_INCONCLUSIVE
+    )
+    # record_screening_success refused -> inconclusive (breaker not cleared).
+    r3 = RaisingRunner(RuntimeError("local defect"), (DELIVER, "qa/default-model"))
+
+    def refused_success(*_args: Any, **_kwargs: Any) -> None:
+        raise StoreRefused("busy", "locked")
+
+    monkeypatch.setattr(store, "record_screening_success", refused_success)
+    assert (
+        asyncio.run(screening._route_canary(store, owner, r3, "qa/default-model"))
+        == screening._CANARY_INCONCLUSIVE
+    )
+    # Missing runner / default model -> inconclusive.
+    assert (
+        asyncio.run(screening._route_canary(store, owner, None, "qa/default-model"))
+        == screening._CANARY_INCONCLUSIVE
+    )
+    # CancelledError ALWAYS propagates (never swallowed by best-effort canary).
+    r_cancel = RaisingRunner(RuntimeError("x"), asyncio.CancelledError())
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(screening._route_canary(store, owner, r_cancel, "qa/default-model"))
+
+    # Pipeline end-to-end: non-provider internal exception after send on item
+    # AND on canary -> inconclusive -> conservative breaker advance to open.
+    wire = _Wire({"gpt-5.4": ("reply", DELIVER)})
+    defect = RuntimeError("non-provider internal defect")
+    _install_wire(monkeypatch, wire, postwire={"gpt-5.4": defect})
+    for index in range(store.BREAKER_THRESHOLD):
+        out = _cycle(tmp_path, owner, message_id=f"bmsg_def{index}", body=f"defect {index}")
+        assert out.disposition == "hold" and out.hold_code == "provider_error"
+    breaker = store.screening_breaker_state(owner)
+    assert breaker is not None and int(breaker["failures"]) == store.BREAKER_THRESHOLD
+    assert float(breaker["open_until"]) > time.time()

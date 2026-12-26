@@ -776,10 +776,40 @@ function TaskItem({ task, children }: { task: ChecklistMarker; children: ReactNo
 	</>;
 }
 
-const MarkdownBlock = memo(function MarkdownBlock({ block: b, from, askChips = false, sessionChips = false, tasks, start = 0, source }: ChecklistProps & {
+// A streaming answer gets a fresh tasks Map (and source text) every frame. Only
+// re-render a block whose own parsed lines or whose own task markers changed.
+type MarkdownBlockProps = ChecklistProps & {
 	source?: string;
 	block: Block; from?: number; askChips?: boolean; sessionChips?: boolean;
-}) {
+};
+const lineIndentAt = (src: string | undefined, offset: number) =>
+	src?.slice(src.lastIndexOf("\n", offset - 1) + 1, offset).match(/^[ \t]*/)?.[0] ?? "";
+function sameMarkdownBlock(prev: MarkdownBlockProps, next: MarkdownBlockProps): boolean {
+	if (prev.block !== next.block || prev.from !== next.from || prev.askChips !== next.askChips ||
+		prev.sessionChips !== next.sessionChips || (prev.start ?? 0) !== (next.start ?? 0)) return false;
+	const b = prev.block;
+	if (b.kind !== "ul" && b.kind !== "ol") return true;
+	const start = prev.start ?? 0;
+	let mixed = false;
+	for (let i = 0; i < b.lineStarts.length; i++) {
+		const offset = b.lineStarts[i];
+		const t1 = prev.tasks?.get(start + offset);
+		const t2 = next.tasks?.get(start + offset);
+		if (t1 || t2) mixed = true;
+		if (t1 === t2) continue;
+		if (!t1 || !t2 || t1.message_id !== t2.message_id || t1.index !== t2.index ||
+			t1.initial !== t2.initial || !!t1.streaming !== !!t2.streaming ||
+			(!t1.streaming && t1.source !== t2.source)) return false;
+	}
+	if (mixed) {
+		for (const offset of b.lineStarts) {
+			if (lineIndentAt(prev.source, offset) !== lineIndentAt(next.source, offset)) return false;
+		}
+	}
+	return true;
+}
+
+const MarkdownBlock = memo(function MarkdownBlock({ block: b, from, askChips = false, sessionChips = false, tasks, start = 0, source }: MarkdownBlockProps) {
 	const line = (index: number) => renderInline(b.lines[index], from === undefined || index !== b.lines.length - 1
 		? undefined : Math.max(0, from - b.lineStarts[index]), askChips, sessionChips);
 	const ref = from !== undefined && b.start >= from ? revealText : undefined;
@@ -831,7 +861,7 @@ const MarkdownBlock = memo(function MarkdownBlock({ block: b, from, askChips = f
 				</span>)}
 			</p>;
 	}
-});
+}, sameMarkdownBlock);
 
 type SelectionGuardProps = { scope: () => Node | null; children: ReactNode };
 type SelectionSnapshot = { selection: Selection; anchor: Node; focus: Node; anchorOffset: number; focusOffset: number };

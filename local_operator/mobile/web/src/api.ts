@@ -446,6 +446,18 @@ export function resumeSession(
 	});
 }
 
+/** A hint, never a Start: no draft, destination, retry envelope or route referrer. */
+export function warmSession(signal: AbortSignal): Promise<{ ok: true }> {
+	return request("/api/sessions/warm", {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: "{}",
+		// Do not suppress Origin: the relay checks it on cookie-authenticated POSTs.
+		referrerPolicy: "origin",
+		signal,
+	});
+}
+
 /** Start a session, optionally in a named directory.
 
     THE WORKING DIRECTORY IS OPTIONAL, and that is the feature: the list's

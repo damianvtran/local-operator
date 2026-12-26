@@ -197,6 +197,41 @@ async def test_a_parked_approval_raises_an_inbox_item(
 
 
 @pytest.mark.asyncio
+async def test_withdrawal_during_inbox_raise_cancels_the_approval_future(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A steer can interrupt a visible card before the gate awaits its answer."""
+    _inbox_root(tmp_path, monkeypatch)
+    session = make_session(tmp_path / "top", RecordingStream())
+    handle = _handle(tmp_path, session)
+    raising = asyncio.Event()
+
+    async def hold_inbox(*args: Any) -> None:
+        raising.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(session, "raise_gate_item", hold_inbox)
+    parked = asyncio.ensure_future(handle._approval_gate("bash", "list files"))
+    try:
+        async with asyncio.timeout(_RAISE_BUDGET_S):
+            await raising.wait()
+            card = handle._fold.projection.pending
+            assert card is not None
+            answer = handle._pending_futures[card.request_id]
+            assert not answer.done()
+            parked.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await parked
+        assert answer.cancelled()
+        assert card.request_id not in handle._pending_futures
+        assert handle._fold.projection.pending is None
+    finally:
+        parked.cancel()
+        await asyncio.gather(parked, return_exceptions=True)
+        await handle.dispose()
+
+
+@pytest.mark.asyncio
 async def test_a_parked_ask_raises_an_inbox_item(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

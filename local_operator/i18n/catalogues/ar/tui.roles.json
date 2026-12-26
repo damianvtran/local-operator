@@ -1,0 +1,15 @@
+{
+  "tui.roles.aida": "آيدا",
+  "tui.roles.architect": "معماري البرمجيات",
+  "tui.roles.coder": "المبرمج",
+  "tui.roles.copy_reviewer": "مراجع النصوص",
+  "tui.roles.designer": "المصمم",
+  "tui.roles.librarian": "أمين المكتبة",
+  "tui.roles.manager": "المدير",
+  "tui.roles.qa_tester": "مُختبِر QA",
+  "tui.roles.reviewer": "مراجع الشيفرة",
+  "tui.roles.scout": "الباحث",
+  "tui.roles.task": "المهمة",
+  "tui.roles.tui_designer": "مصمم TUI",
+  "tui.roles.ux_reviewer": "مراجع UX"
+}

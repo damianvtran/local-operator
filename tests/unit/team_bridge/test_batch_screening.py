@@ -1496,3 +1496,307 @@ def test_an_aged_route_failed_single_batch_converts_to_owner_review(
     # S-1: nothing answered, so the row names no screener.
     assert decision["screener_model"] == "" and decision["screener_verdict"] == ""
     assert store.receipt_for_message(owner, "bmsg_1") is None
+
+
+# -- non-advancing 403 livelock: canary disambiguation on batch paths ----------
+
+
+_CANARY_PROMPT_MARK = "Team Bridge route check"
+
+
+def test_single_item_batch_non_advancing_403_with_healthy_canary_holds_without_breaker(
+    tmp_path: Path,
+) -> None:
+    """A 1-message batch IS that message's own dispatch (R1-m1). Non-advancing
+    403 (``tb_cascade_exhausted`` UNSET) with a healthy canary holds ONLY it under
+    S-13 ``screening_failed`` (Discard-only, closed ``auth_unusable`` class),
+    never advances the breaker, and never re-dispatches identical bytes."""
+
+    from local_operator.providers.failover import ProviderError
+    from local_operator.team_bridge import hold_release as hr
+
+    store, owner = _setup(tmp_path)
+
+    def vendor(prompt: str) -> str:
+        if _CANARY_PROMPT_MARK in prompt:
+            return SINGLE_DELIVER
+        raise ProviderError(403, "content policy refusal", kind="auth", auth_error=True)
+
+    runner = BatchRunner(vendor)
+    items = [_item(body=f"crafted {i}", message_id=f"bmsg_sb{i}") for i in range(5)]
+    for item in items:
+        results = _batch(owner, tmp_path, runner, [item])
+        assert len(results) == 1
+        assert results[0].disposition == "hold"
+        assert results[0].hold_code == "screening_failed"
+        assert results[0].hold_code in screening.HOLD_CODES
+        assert results[0].retry_at is None and results[0].route_failure is False
+        assert store.screening_breaker_state(owner) is None
+        hold = store.screening_hold(owner, item["message"]["id"])
+        assert hold is not None and hold["hold_code"] == "screening_failed"
+        decision = store.work_scope_decision(owner, item["message"]["id"])
+        assert decision is not None and hr.deliver_refused(decision) is True
+        with closing(sqlite3.connect(state_db_path(tmp_path))) as db:
+            cls = db.execute(
+                "SELECT failure_class FROM screening_holds WHERE message_id = ?",
+                (item["message"]["id"],),
+            ).fetchall()
+        assert cls == [("auth_unusable",)]
+
+    assert any(_CANARY_PROMPT_MARK in p for p in runner.calls)
+
+    # Re-driving identical bytes replays the decision row with ZERO model calls.
+    calls_before = len(runner.calls)
+    for item in items:
+        again = _single(owner, tmp_path, runner, item)
+        assert again.disposition == "hold" and again.hold_code == "screening_failed"
+    assert len(runner.calls) == calls_before
+
+    # Innocent single-item batches still screen and receipt immediately.
+    ok = _batch(
+        owner,
+        tmp_path,
+        Runner(reply=SINGLE_DELIVER),
+        [_item(body="ordinary", message_id="bmsg_sb_ok")],
+    )
+    assert ok[0].disposition == "deliver"
+    assert store.receipt_for_message(owner, "bmsg_sb_ok") is not None
+    assert store.screening_breaker_state(owner) is None
+
+
+def test_multi_item_batch_403_splits_to_solo_screens_without_penalizing_siblings(
+    tmp_path: Path,
+) -> None:
+    """S-10 keeps a failed MULTI-message batch out of the breaker and canary:
+    ``batch_unresolved`` re-screens each item ALONE, so innocent batch-mates are
+    never pinned ``screening_failed``/``retry_at=None`` for a neighbour's 403,
+    while the culprit alone holds Discard-only with the breaker still closed."""
+
+    from local_operator.providers.failover import ProviderError
+
+    store, owner = _setup(tmp_path)
+    poison = "CRAFTED-403-TRIGGER-BODY"
+
+    def vendor(prompt: str) -> str:
+        if _CANARY_PROMPT_MARK in prompt:
+            return SINGLE_DELIVER
+        if poison in prompt:
+            raise ProviderError(403, "content policy refusal", kind="auth", auth_error=True)
+        return deliver_everything(prompt, default_model="")[0]
+
+    runner = BatchRunner(vendor)
+    items = _items(f"{poison} payload", "status alpha", "status beta", "status gamma")
+    results = _batch(owner, tmp_path, runner, items)
+
+    # S-10 batch-level disposition: void into ``batch_unresolved``, no breaker,
+    # no canary call and no per-message terminal decision on any batch-mate.
+    assert [r.hold_code for r in results] == ["batch_unresolved"] * 4
+    assert store.screening_breaker_state(owner) is None
+    assert not [p for p in runner.calls if _CANARY_PROMPT_MARK in p]
+    for i in range(1, 5):
+        assert store.work_scope_decision(owner, f"bmsg_{i}") is None
+
+    # The connector's solo fallback (``take_result`` -> None -> single screen):
+    # ONLY the poison holds ``screening_failed``; every innocent sibling delivers.
+    solo_poison = _single(owner, tmp_path, runner, items[0])
+    assert solo_poison.disposition == "hold" and solo_poison.hold_code == "screening_failed"
+    solo_ok = [_single(owner, tmp_path, runner, item) for item in items[1:]]
+    assert [r.disposition for r in solo_ok] == ["deliver"] * 3
+    assert store.receipt_for_message(owner, "bmsg_1") is None
+    for i in (2, 3, 4):
+        receipt = store.receipt_for_message(owner, f"bmsg_{i}")
+        assert receipt is not None and receipt["verdict"] == "allow"
+        assert store.screening_hold(owner, f"bmsg_{i}") is None
+    assert store.screening_breaker_state(owner) is None
+
+
+def test_batch_route_outage_advances_breaker_and_keeps_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S-6 on batch paths: true route outage (item AND canary fail with
+    ``tb_cascade_exhausted``) advances the breaker on single-item batches until
+    ``breaker_open`` opens, and due retries still fire once cooldown elapses."""
+
+    store, owner = _setup(tmp_path)
+    clock = SimpleNamespace(now=time.time())
+    monkeypatch.setattr(time, "time", lambda: clock.now)
+
+    def down(prompt: str, *, default_model: str, images=None) -> Any:
+        raise _RouteDown("every hop unreachable")
+
+    for index in range(store.BREAKER_THRESHOLD):
+        mid = f"bmsg_bout{index}"
+        results = _batch(owner, tmp_path, down, [_item(body=f"outage {index}", message_id=mid)])
+        assert [r.hold_code for r in results] == ["screening_model_unavailable"]
+        assert store.screening_route_evidence(owner)["canary_failed_at"] is not None
+        breaker = store.screening_breaker_state(owner)
+        assert breaker is not None and int(breaker["failures"]) == index + 1
+
+    breaker = store.screening_breaker_state(owner)
+    assert breaker is not None and float(breaker["open_until"]) > clock.now
+    open_until = float(breaker["open_until"])
+
+    # While open, another batch holds ``breaker_open`` without dispatch.
+    def counting_down(prompt: str, *, default_model: str, images=None) -> Any:
+        raise AssertionError("breaker_open dispatched a batch")
+
+    parked = _batch(
+        owner,
+        tmp_path,
+        counting_down,
+        [_item(body="queued during outage", message_id="bmsg_bout_queued")],
+    )
+    assert [r.hold_code for r in parked] == ["breaker_open"]
+
+    # Cooldown elapses: durable outage holds become due and retry (and admit
+    # once the route answers again).
+    clock.now = open_until + 1.0
+    due_ids = {r["message_id"] for r in store.due_screening_holds(owner, now=clock.now, limit=50)}
+    assert {"bmsg_bout0", "bmsg_bout1", "bmsg_bout2", "bmsg_bout_queued"} <= due_ids
+    recovered = _single(
+        owner,
+        tmp_path,
+        Runner(reply=SINGLE_DELIVER),
+        _item(body="outage 0", message_id="bmsg_bout0"),
+    )
+    assert recovered.disposition == "deliver"
+    assert store.receipt_for_message(owner, "bmsg_bout0") is not None
+
+
+def test_multi_item_batch_outage_trips_breaker_through_solo_rescreens(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A multi-message outage batch itself never moves the breaker (S-10), but
+    its per-item solo re-screens DO meet the failing canary and trip ``breaker_open``
+    at threshold — fail-safe S-6 survives batch fan-out on real outages."""
+
+    store, owner = _setup(tmp_path)
+
+    def down(prompt: str, *, default_model: str, images=None) -> Any:
+        raise _RouteDown("every hop unreachable")
+
+    items = _items("m-one", "m-two", "m-three")
+    batched = _batch(owner, tmp_path, down, items)
+    assert [r.hold_code for r in batched] == ["batch_unresolved"] * 3
+    assert store.screening_breaker_state(owner) is None, "batch call itself is not route evidence"
+
+    for item in items:
+        solo = _single(owner, tmp_path, down, item)
+        assert solo.disposition == "hold" and solo.hold_code == "screening_model_unavailable"
+    breaker = store.screening_breaker_state(owner)
+    assert breaker is not None and int(breaker["failures"]) == store.BREAKER_THRESHOLD
+    assert float(breaker["open_until"]) > time.time()
+    assert store.screening_route_evidence(owner)["canary_failed_at"] is not None
+
+
+def test_connector_loop_403_livelock_regression_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """THE production livelock driven through the REAL connector loop
+    (``run_iteration`` -> batch prescreen -> S-10 solo split -> single screens ->
+    durable holds -> review/non-review retry passes -> pre-hub parking ->
+    no-model decision replay), with hop-0 ``ProviderError(403, kind='auth',
+    auth_error=True)`` on crafted bodies and a healthy canary:
+
+    * far more than ``BREAKER_THRESHOLD`` crafted messages (10, exceeding
+      threshold 3 and multiple backoff rungs) never open the breaker;
+    * 15 innocent messages (interleaved, in the same batches, and arriving
+      later) ALL get screened, receipted and handed off — zero ``breaker_open``;
+    * every crafted message stays HELD ``screening_failed`` (never delivered,
+      Discard-only) with ZERO re-dispatch on identical bytes across retry passes
+      hours later; hours after the attack new innocent messages still flow.
+    """
+
+    from local_operator.providers.failover import ProviderError
+    from local_operator.team_bridge.store import delivery_hold_class
+    from tests.unit.team_bridge import test_wake_every_message as rig
+
+    clock = rig.Clock()
+    monkeypatch.setattr(time, "time", clock)
+    owner = rig._owner("a", 1)
+    config_dir = tmp_path / "a"
+    config_dir.mkdir()
+    rig._enroll(config_dir, owner, "sess_a")
+    hub = rig.Hub(members=("bep_a",), caps=False)
+    wakes = rig._rig(monkeypatch, hub, {"a": config_dir})
+
+    poison = "CRAFTED-MODERATION-403-PROBE"
+
+    def vendor(prompt: str) -> str:
+        if _CANARY_PROMPT_MARK in prompt:
+            return SINGLE_DELIVER
+        if poison in prompt:
+            raise ProviderError(
+                403, "input flagged by content moderation", kind="auth", auth_error=True
+            )
+        return deliver_everything(prompt, default_model="")[0]
+
+    runner = BatchRunner(vendor)
+    real_screening(monkeypatch, runner)
+    store = Store(config_dir)
+
+    poison_ids: list[str] = []
+    innocent_ids: list[str] = []
+    sender_seq = itertools.count(1)
+    senders = (f"bep_s{n}" for n in sender_seq)
+
+    # Burst 1: a mixed multi-message batch with 3 poison bodies and 3 innocents.
+    burst: list[tuple[str, bool]] = [(f"{poison} {i}", False) for i in range(3)] + [
+        (f"#security-alerts advisory {i}", True) for i in range(3)
+    ]
+    for body, is_innocent in burst:
+        msg = hub.post(next(senders), body)
+        (innocent_ids if is_innocent else poison_ids).append(msg.id)
+    rig._iterate(owner, config_dir)
+
+    for pid in poison_ids:
+        assert store.receipt_for_message(owner, pid) is None
+    for iid in innocent_ids:
+        receipt = store.receipt_for_message(owner, iid)
+        assert receipt is not None and receipt["verdict"] == "allow", iid
+    assert len(innocent_ids) == 3  # innocents ALREADY delivered mid-poison
+
+    # 7 more poison bodies interleaved with 7 more innocents (10 poison total).
+    for round_index in range(7):
+        pmsg = hub.post(next(senders), f"{poison} round {round_index}")
+        imsg = hub.post(next(senders), f"teammate note after cooldown {round_index}")
+        poison_ids.append(pmsg.id)
+        innocent_ids.append(imsg.id)
+        clock.now += 5.0
+        rig._iterate(owner, config_dir)
+        breaker = store.screening_breaker_state(owner)
+        assert breaker is None or float(breaker.get("open_until", 0) or 0) <= clock.now
+        assert store.hold_count_readonly(owner, "breaker_open") == 0
+
+    assert len(poison_ids) == 10 > store.BREAKER_THRESHOLD
+    assert len(innocent_ids) == 10 >= 5
+    for iid in innocent_ids:
+        receipt = store.receipt_for_message(owner, iid)
+        assert receipt is not None and receipt["verdict"] == "allow", iid
+    for pid in poison_ids:
+        assert store.receipt_for_message(owner, pid) is None, f"never admitted: {pid}"
+        hold = store.screening_hold(owner, pid)
+        assert hold is not None and hold["hold_code"] == "screening_failed"
+        assert delivery_hold_class(hold["hold_code"]) == "awaiting_review"
+    wakes_before_quiet = len(wakes)
+    assert wakes_before_quiet > 0, "innocent messages really woke their session"
+
+    # Hours later, across multiple full connector iterations and past every
+    # backoff rung: ZERO new model calls (no retry on identical bytes, no canary
+    # churn) and ZERO wake cards handed off for the poisoned messages.
+    calls_before = len(runner.calls)
+    clock.now += 4 * 3600
+    for _ in range(4):
+        rig._iterate(owner, config_dir)
+    assert len(runner.calls) == calls_before, "held 403s never re-dispatched on retry"
+    assert len(wakes) == wakes_before_quiet, "held 403s never woke/delivered"
+    assert store.hold_count_readonly(owner, "breaker_open") == 0
+
+    # The account is still fully alive for fresh traffic hours after the flood.
+    fresh_ids = [
+        hub.post(next(senders), f"#security-alerts late advisory {n}").id for n in range(5)
+    ]
+    rig._iterate(owner, config_dir)
+    for fid in fresh_ids:
+        receipt = store.receipt_for_message(owner, fid)
+        assert receipt is not None and receipt["verdict"] == "allow", fid

@@ -104,6 +104,27 @@ async def test_smoke_tier_emits_a_complete_receipt(
 
 
 @pytest.mark.asyncio
+async def test_command_sequence_runs_multi_step_plan_in_one_call(
+    bench_script: ModuleType, isolated_env: Path
+) -> None:
+    """``op='command'``: ONE tool call executes a >=2-step vision-planned sequence."""
+    assert bench_scenarios.stage_for_tool_call({"op": "command"}) == bench_scenarios.STAGE_ACTION
+    run = await bench_script.run_bench(
+        scenarios=["command_sequence"],
+        workdir=isolated_env / "home",
+        receipts_dir=isolated_env / "receipts",
+    )
+    row = _rows(run.receipt)["command_sequence"]
+    assert row["status"] == "passed", row["notes"]
+    assert row["steps"] == 1, "the whole sequence must cost ONE assistant tool call"
+    assert "3 actions in 2 batches" in row["notes"]
+    assert run.exit_code == 0
+    # Each decision round is one metered fast-tier vision call (3 rounds here).
+    purposes = run.receipt["model_calls"]["by_purpose"]
+    assert purposes["computer_command_plan"]["calls"] == 3
+
+
+@pytest.mark.asyncio
 async def test_failover_scenario_serves_both_loops_from_the_secondary(
     bench_script: ModuleType, isolated_env: Path
 ) -> None:

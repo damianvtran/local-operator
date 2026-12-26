@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from local_operator.json_tolerant import JSON_UNREADABLE
+from local_operator.session.list_signal import touch_session_list_for_session
 
 CREATED_AT_NAME = "created_at.json"
 
@@ -92,6 +93,7 @@ def ensure_session_created_at(directory: Path, proposed: float) -> float:
     if stored is not None:
         return stored
     temporary: str | None = None
+    published = False
     try:
         with tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False) as handle:
             temporary = handle.name
@@ -100,6 +102,7 @@ def ensure_session_created_at(directory: Path, proposed: float) -> float:
             os.fsync(handle.fileno())
         try:
             os.link(temporary, directory / CREATED_AT_NAME)
+            published = True
         except FileExistsError:
             pass
     except OSError:
@@ -111,6 +114,13 @@ def ensure_session_created_at(directory: Path, proposed: float) -> float:
             except OSError:
                 pass
     stored = _stored(directory)
+    if published:
+        # Only the writer whose exclusive hard link actually published
+        # ``created_at.json`` rings the list doorbell -- repeat calls and racing
+        # losers must not. Speculative ``defer_materialise`` warmups never reach
+        # here until they genuinely materialise a transcript. Best-effort inside
+        # the helper so list decoration never changes the birth contract.
+        touch_session_list_for_session(directory)
     return stored if stored is not None else session_created_at(directory)
 
 

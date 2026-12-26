@@ -5,8 +5,10 @@ export type ChecklistMarker = {
 	index: number;
 	source: string;
 	initial: boolean;
+	/** True while the assistant message is still streaming; source is omitted until settle. */
+	streaming?: boolean;
 };
-export type ChecklistChange = Omit<ChecklistMarker, "initial"> & {
+export type ChecklistChange = Pick<ChecklistMarker, "message_id" | "index" | "source"> & {
 	checked: boolean;
 	expected_revision: number;
 };
@@ -72,7 +74,7 @@ function listContext() {
 	};
 }
 
-export function checklistMarkers(message_id: string, text: string) {
+export function checklistMarkers(message_id: string, text: string, streaming = false) {
 	const tasks = new Map<number, ChecklistMarker>();
 	if (!text.includes("[")) return tasks;
 	let stamp = 2166136261;
@@ -88,6 +90,7 @@ export function checklistMarkers(message_id: string, text: string) {
 				index,
 				initial: match[1] !== " ",
 				source: "",
+				streaming,
 			});
 		}
 		index++;
@@ -110,25 +113,212 @@ export function checklistMarkers(message_id: string, text: string) {
 export function createChecklist(
 	request: (change?: ChecklistChange) => Promise<ChecklistState>,
 	visible = () => typeof document === "undefined" || !document.hidden,
-) {
+	persistKey?: string,
+	) {
 	let state: ChecklistState = { revision: 0, items: {} };
 	let timer: ReturnType<typeof setInterval> | undefined;
 	let reading = false;
 	let status: "loading" | "ready" | "failed" | "unsupported" = "loading";
 	const listeners = new Set<() => void>();
 	const mounted = new Set<string>();
-	const pending = new Map<string, boolean>();
-	const failed = new Set<string>();
-	const key = (m: ChecklistMarker) => `${m.message_id}:${m.index}:${m.source}`;
+	// Desired overrides are keyed by `${message_id}:${index}` (append-stable
+	// candidate ordinal), never by the whole-answer stamp which churns on stream.
+	// They hold across journal-lag 404s until confirmed by a 200 or a definitive
+	// refusal (`reason: "index"` / `"revision"`), surviving reload via localStorage.
+	const liveDesired = new Map<string, boolean>();
+	const liveFlushing = new Set<string>();
+	const liveDrains = new Map<string, Promise<void>>();
+	const liveAttempts = new Map<string, number>();
+	const nextRetryAt = new Map<string, number>();
+	const liveFailed = new Set<string>();
+	const liveTimers = new Map<string, ReturnType<typeof setTimeout>>();
+	const lastMarkers = new Map<string, ChecklistMarker>();
+	let persisted: Record<string, { checked: boolean; at: number }> = {};
+		const STORAGE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+		const STORAGE_MAX_ITEMS = 500;
+	if (persistKey) {
+		try {
+			const raw = typeof localStorage !== "undefined" ? localStorage.getItem(persistKey) : null;
+			const parsed = raw ? JSON.parse(raw) as Record<string, { checked?: unknown; at?: unknown }> : null;
+			if (parsed && typeof parsed === "object") {
+				const now = Date.now();
+				const fresh = Object.entries(parsed)
+					.filter(([, v]) => v && typeof v.checked === "boolean" && typeof v.at === "number" &&
+						Math.abs(now - (v.at as number)) <= STORAGE_MAX_AGE_MS)
+					.sort((a, b) => (b[1].at as number) - (a[1].at as number))
+					.slice(0, STORAGE_MAX_ITEMS);
+				for (const [id, v] of fresh) {
+					liveDesired.set(id, v.checked as boolean);
+					nextRetryAt.set(id, 0);
+					persisted[id] = { checked: v.checked as boolean, at: v.at as number };
+				}
+			}
+		} catch { /* private mode or corrupt cache: start empty */ }
+	}
+	const savePersisted = () => {
+		if (!persistKey || typeof localStorage === "undefined") return;
+		try {
+			if (!Object.keys(persisted).length) localStorage.removeItem(persistKey);
+			else localStorage.setItem(persistKey, JSON.stringify(persisted));
+		} catch { /* quota or storage disabled */ }
+	};
+	const itemId = (m: Pick<ChecklistMarker, "message_id" | "index">) => `${m.message_id}:${m.index}`;
 	const current = (m: ChecklistMarker) => {
 		const item = state.items[m.message_id]?.[m.index];
 		return item?.source === m.source ? item : undefined;
 	};
-	const checked = (m: ChecklistMarker) =>
-		pending.get(key(m)) ?? current(m)?.checked ?? m.initial;
+	const checked = (m: ChecklistMarker) => {
+		const local = liveDesired.get(itemId(m));
+		if (local !== undefined) return local;
+		if (m.streaming) return state.items[m.message_id]?.[m.index]?.checked ?? m.initial;
+		return current(m)?.checked ?? m.initial;
+	};
 	const notify = () => {
 		for (const listener of listeners) listener();
 	};
+	const RETRY_DELAYS = [250, 500, 1000, 2000, 5000];
+	const clearLiveTimer = (id: string) => {
+		const t = liveTimers.get(id);
+		if (t !== undefined) clearTimeout(t);
+		liveTimers.delete(id);
+	};
+	const clearLiveTimers = () => {
+		for (const t of liveTimers.values()) clearTimeout(t);
+		liveTimers.clear();
+	};
+	const armTimer = (id: string, delayMs: number) => {
+		if (!listeners.size || !visible()) return;
+		clearLiveTimer(id);
+		const t = setTimeout(() => {
+			liveTimers.delete(id);
+			void flushLiveItem(id);
+		}, Math.max(0, delayMs));
+		liveTimers.set(id, t);
+	};
+	const scheduleBackoff = (id: string) => {
+		const attempt = liveAttempts.get(id) ?? 0;
+		// Attempts only shape interval growth; poll ticks never burn them.
+		liveAttempts.set(id, attempt + 1);
+		const delay = RETRY_DELAYS[Math.min(attempt, RETRY_DELAYS.length - 1)];
+		nextRetryAt.set(id, Date.now() + delay);
+		armTimer(id, delay);
+	};
+	const dropLive = (id: string) => {
+		liveDesired.delete(id);
+		liveAttempts.delete(id);
+		nextRetryAt.delete(id);
+		clearLiveTimer(id);
+		if (id in persisted) {
+			delete persisted[id];
+			savePersisted();
+		}
+	};
+	function kickLiveFlushes(messageId?: string) {
+		if (!listeners.size || status === "unsupported") return;
+		const now = Date.now();
+		for (const id of [...liveDesired.keys()]) {
+			if (messageId !== undefined && id.slice(0, id.lastIndexOf(":")) !== messageId) continue;
+			if (liveFlushing.has(id)) continue;
+			const due = nextRetryAt.get(id) ?? 0;
+			if (now >= due) void flushLiveItem(id);
+			else armTimer(id, due - now);
+		}
+	}
+	function flushLiveItem(id: string): Promise<void> {
+		const existing = liveDrains.get(id);
+		if (existing) return existing;
+		liveFlushing.add(id);
+		const run = drainLiveItem(id).finally(() => {
+			liveFlushing.delete(id);
+			liveDrains.delete(id);
+			// A kick arriving while the old drain was still unwinding (e.g. after
+			// setMarkers reset nextRetryAt to due-now) must not be dropped.
+			if (listeners.size && liveDesired.has(id) && Date.now() >= (nextRetryAt.get(id) ?? 0)) {
+				armTimer(id, 0);
+			}
+		});
+		liveDrains.set(id, run);
+		return run;
+	}
+	async function drainLiveItem(id: string) {
+		const at = id.lastIndexOf(":");
+		const messageId = id.slice(0, at);
+		const index = Number(id.slice(at + 1));
+		let sourceHint: string | undefined;
+		let expectedHint: number | undefined;
+		let immediateSourceRetries = 0;
+		for (;;) {
+			const desired = liveDesired.get(id);
+			if (desired === undefined || !listeners.size || !visible() || status === "unsupported") return;
+			const source = sourceHint ?? lastMarkers.get(id)?.source;
+			if (!source) {
+				scheduleBackoff(id);
+				return;
+			}
+			const item = state.items[messageId]?.[index];
+			const expected = expectedHint ?? (item && item.source === source ? item.revision : 0);
+			const sentExpected = expected;
+			expectedHint = undefined;
+			try {
+				const next = await request({
+					message_id: messageId,
+					index,
+					source,
+					checked: desired,
+					expected_revision: sentExpected,
+				});
+				if (next.revision >= state.revision) state = next;
+				if (liveDesired.get(id) !== desired) continue;
+				dropLive(id);
+				liveFailed.delete(id);
+				notify();
+				return;
+			} catch (error) {
+				if (liveDesired.get(id) !== desired) continue;
+				const err = error as { status?: number; body?: Record<string, unknown>; reason?: unknown } | null;
+				const code = err?.status;
+				if (code === 409) {
+					const body = (err?.body && typeof err.body === "object" ? err.body : err) as Record<string, unknown> | null | undefined;
+					const reason = body?.reason ?? err?.reason;
+					if (reason === "index") {
+						dropLive(id);
+						notify();
+						void refresh();
+						return;
+					}
+					if (reason === "source") {
+						const nextSource = body?.source;
+						const nextRev = body?.revision;
+						if (typeof nextSource === "string" && /^[0-9a-f]{8}$/.test(nextSource) &&
+							typeof nextRev === "number" && nextRev === sentExpected && immediateSourceRetries < 3) {
+							immediateSourceRetries++;
+							sourceHint = nextSource;
+							expectedHint = sentExpected;
+							continue;
+						}
+						// Never drop local intent on a source race; heal on a later attempt.
+						scheduleBackoff(id);
+						return;
+					}
+					// reason === "revision" or legacy 409 without reason.
+					dropLive(id);
+					liveFailed.add(id);
+					notify();
+					void refresh();
+					return;
+				}
+				if (code === 404 || code === 408 || code === undefined || code >= 500) {
+					scheduleBackoff(id);
+					return;
+				}
+				dropLive(id);
+				liveFailed.add(id);
+				notify();
+				void refresh();
+				return;
+			}
+		}
+	}
 	async function refresh() {
 		if (reading || !visible() || status === "unsupported") return;
 		reading = true;
@@ -155,6 +345,7 @@ export function createChecklist(
 			notify();
 		} finally {
 			reading = false;
+			if (status === "ready") kickLiveFlushes();
 		}
 	}
 	function subscribe(listener: () => void, id?: string) {
@@ -164,53 +355,59 @@ export function createChecklist(
 			void refresh();
 			timer = setInterval(refresh, 1500);
 		}
+		kickLiveFlushes();
 		return () => {
 			listeners.delete(listener);
 			if (id && mounted.delete(id) && status === "failed") notify();
-			if (!listeners.size) clearInterval(timer);
+			if (!listeners.size) {
+				clearInterval(timer);
+				clearLiveTimers();
+			}
 		};
+	}
+	function setMarkers(messageId: string, markers: Iterable<ChecklistMarker>, streaming = true) {
+		// Marker hints supply source/initial only; they are never a precondition
+		// for flushing and never cause local intent to be dropped.
+		let relevant = false;
+		for (const m of markers) {
+			const id = itemId(m);
+			const hadHint = lastMarkers.has(id);
+			lastMarkers.set(id, m);
+			if (liveDesired.has(id) && (!hadHint || !streaming)) {
+				clearLiveTimer(id);
+				nextRetryAt.set(id, 0);
+				relevant = true;
+			}
+		}
+		if (relevant) kickLiveFlushes(messageId);
 	}
 	async function toggle(m: ChecklistMarker) {
 		if (status !== "ready") return;
-		const id = key(m);
-		const busy = pending.has(id);
-		pending.set(id, !checked(m));
-		failed.delete(id);
+		const id = itemId(m);
+		lastMarkers.set(id, m);
+		liveFailed.delete(id);
+		liveAttempts.delete(id);
+		nextRetryAt.set(id, 0);
+		clearLiveTimer(id);
+		const desired = !checked(m);
+		liveDesired.set(id, desired);
+		persisted[id] = { checked: desired, at: Date.now() };
+		savePersisted();
 		notify();
-		if (busy) return;
-		// Serialize one item's writes and coalesce repeated presses to the last
-		// desired state. Never rebase a stale press onto another device's edit.
-		let revision = current(m)?.revision ?? 0;
-		try {
-			for (;;) {
-				const desired = pending.get(id) ?? m.initial;
-				const next = await request({
-					message_id: m.message_id,
-					index: m.index,
-					source: m.source,
-					checked: desired,
-					expected_revision: revision,
-				});
-				if (next.revision >= state.revision) state = next;
-				if (pending.get(id) === desired) break;
-				revision = next.items[m.message_id]?.[m.index]?.revision ?? 0;
-			}
-		} catch {
-			failed.add(id);
-			void refresh();
-		} finally {
-			pending.delete(id);
-			notify();
-		}
+		const drain = flushLiveItem(id);
+		// Settled callers awaiting toggle expect the write drain to complete;
+		// streaming taps enqueue optimistically and drain without blocking UI.
+		if (!m.streaming) await drain;
 	}
 	return {
 		subscribe,
+		setMarkers,
 		toggle,
 		checked,
 		// Only the first mounted item reports an unavailable initial read.
 		// It need not be occurrence zero (code, quotes or a virtualized page).
 		status: (id?: string) => status === "failed" && id && mounted.values().next().value !== id ? "loading" : status,
-		failed: (m: ChecklistMarker) => failed.has(key(m)),
+		failed: (m: ChecklistMarker) => liveFailed.has(itemId(m)),
 	};
 }
 

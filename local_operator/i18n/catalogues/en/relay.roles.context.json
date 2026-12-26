@@ -1,0 +1,67 @@
+{
+  "relay.roles.aida": {
+    "role": "built-in agent role display label",
+    "tone": "concise, neutral, professional noun label",
+    "note": "Short built-in role display label for badges, rosters and docks in the relay web SPA. Canonical wire/agent ID is 'aida' (always English on wire, in slash-command arguments and task(agent=...)); only this display label is localized. Keep compact (target <= ~16 cells/characters where natural; the TUI dock role column caps at 14 cells and falls back to the raw key above that, never mid-word). Aida persona name: follow i18n/glossary.md Aida transliteration decisions (ar 'آيدا', ko '아이다', uk 'Аїда' with ї, pt and other Latin-script locales 'Aida')."
+  },
+  "relay.roles.architect": {
+    "role": "built-in agent role display label",
+    "tone": "concise, neutral, professional noun label",
+    "note": "Short built-in role display label for badges, rosters and docks in the relay web SPA. Canonical wire/agent ID is 'architect' (always English on wire, in slash-command arguments and task(agent=...)); only this display label is localized. Keep compact (target <= ~16 cells/characters where natural; the TUI dock role column caps at 14 cells and falls back to the raw key above that, never mid-word)."
+  },
+  "relay.roles.coder": {
+    "role": "built-in agent role display label",
+    "tone": "concise, neutral, professional noun label",
+    "note": "Short built-in role display label for badges, rosters and docks in the relay web SPA. Canonical wire/agent ID is 'coder' (always English on wire, in slash-command arguments and task(agent=...)); only this display label is localized. Keep compact (target <= ~16 cells/characters where natural; the TUI dock role column caps at 14 cells and falls back to the raw key above that, never mid-word)."
+  },
+  "relay.roles.copy_reviewer": {
+    "role": "built-in agent role display label",
+    "tone": "concise, neutral, professional noun label",
+    "note": "Short built-in role display label for badges, rosters and docks in the relay web SPA. Canonical wire/agent ID is 'copy-reviewer' (always English on wire, in slash-command arguments and task(agent=...)); only this display label is localized. Keep compact (target <= ~16 cells/characters where natural; the TUI dock role column caps at 14 cells and falls back to the raw key above that, never mid-word)."
+  },
+  "relay.roles.designer": {
+    "role": "built-in agent role display label",
+    "tone": "concise, neutral, professional noun label",
+    "note": "Short built-in role display label for badges, rosters and docks in the relay web SPA. Canonical wire/agent ID is 'designer' (always English on wire, in slash-command arguments and task(agent=...)); only this display label is localized. Keep compact (target <= ~16 cells/characters where natural; the TUI dock role column caps at 14 cells and falls back to the raw key above that, never mid-word)."
+  },
+  "relay.roles.librarian": {
+    "role": "built-in agent role display label",
+    "tone": "concise, neutral, professional noun label",
+    "note": "Short built-in role display label for badges, rosters and docks in the relay web SPA. Canonical wire/agent ID is 'librarian' (always English on wire, in slash-command arguments and task(agent=...)); only this display label is localized. Keep compact (target <= ~16 cells/characters where natural; the TUI dock role column caps at 14 cells and falls back to the raw key above that, never mid-word)."
+  },
+  "relay.roles.manager": {
+    "role": "built-in agent role display label",
+    "tone": "concise, neutral, professional noun label",
+    "note": "Short built-in role display label for badges, rosters and docks in the relay web SPA. Canonical wire/agent ID is 'manager' (always English on wire, in slash-command arguments and task(agent=...)); only this display label is localized. Keep compact (target <= ~16 cells/characters where natural; the TUI dock role column caps at 14 cells and falls back to the raw key above that, never mid-word)."
+  },
+  "relay.roles.qa_tester": {
+    "role": "built-in agent role display label",
+    "tone": "concise, neutral, professional noun label",
+    "note": "Short built-in role display label for badges, rosters and docks in the relay web SPA. Canonical wire/agent ID is 'qa-tester' (always English on wire, in slash-command arguments and task(agent=...)); only this display label is localized. Keep compact (target <= ~16 cells/characters where natural; the TUI dock role column caps at 14 cells and falls back to the raw key above that, never mid-word). Initialism (QA/TUI/UX) casing convention follows the target locale's style guide for technical acronyms; keep the hyphenated key English on wire."
+  },
+  "relay.roles.reviewer": {
+    "role": "built-in agent role display label",
+    "tone": "concise, neutral, professional noun label",
+    "note": "Short built-in role display label for badges, rosters and docks in the relay web SPA. Canonical wire/agent ID is 'reviewer' (always English on wire, in slash-command arguments and task(agent=...)); only this display label is localized. Keep compact (target <= ~16 cells/characters where natural; the TUI dock role column caps at 14 cells and falls back to the raw key above that, never mid-word)."
+  },
+  "relay.roles.scout": {
+    "role": "built-in agent role display label",
+    "tone": "concise, neutral, professional noun label",
+    "note": "Short built-in role display label for badges, rosters and docks in the relay web SPA. Canonical wire/agent ID is 'scout' (always English on wire, in slash-command arguments and task(agent=...)); only this display label is localized. Keep compact (target <= ~16 cells/characters where natural; the TUI dock role column caps at 14 cells and falls back to the raw key above that, never mid-word)."
+  },
+  "relay.roles.task": {
+    "role": "built-in agent role display label",
+    "tone": "concise, neutral, professional noun label",
+    "note": "Short built-in role display label for badges, rosters and docks in the relay web SPA. Canonical wire/agent ID is 'task' (always English on wire, in slash-command arguments and task(agent=...)); only this display label is localized. Keep compact (target <= ~16 cells/characters where natural; the TUI dock role column caps at 14 cells and falls back to the raw key above that, never mid-word). Generic default task role label for unassigned/default agent='task' launches (where shown; TUI dock suppresses it)."
+  },
+  "relay.roles.tui_designer": {
+    "role": "built-in agent role display label",
+    "tone": "concise, neutral, professional noun label",
+    "note": "Short built-in role display label for badges, rosters and docks in the relay web SPA. Canonical wire/agent ID is 'tui-designer' (always English on wire, in slash-command arguments and task(agent=...)); only this display label is localized. Keep compact (target <= ~16 cells/characters where natural; the TUI dock role column caps at 14 cells and falls back to the raw key above that, never mid-word). Initialism (QA/TUI/UX) casing convention follows the target locale's style guide for technical acronyms; keep the hyphenated key English on wire."
+  },
+  "relay.roles.ux_reviewer": {
+    "role": "built-in agent role display label",
+    "tone": "concise, neutral, professional noun label",
+    "note": "Short built-in role display label for badges, rosters and docks in the relay web SPA. Canonical wire/agent ID is 'ux-reviewer' (always English on wire, in slash-command arguments and task(agent=...)); only this display label is localized. Keep compact (target <= ~16 cells/characters where natural; the TUI dock role column caps at 14 cells and falls back to the raw key above that, never mid-word). Initialism (QA/TUI/UX) casing convention follows the target locale's style guide for technical acronyms; keep the hyphenated key English on wire."
+  }
+}

@@ -568,6 +568,23 @@ export const BUNDLED_OWNED: Readonly<Record<string, Readonly<Record<string,
       "relay.pairing.withdrawn": "Pairing cancelled.",
     },
   },
+  "relay.roles": {
+    "en": {
+      "relay.roles.aida": "Aida",
+      "relay.roles.architect": "Architect",
+      "relay.roles.coder": "Coder",
+      "relay.roles.copy_reviewer": "Copy Reviewer",
+      "relay.roles.designer": "Designer",
+      "relay.roles.librarian": "Librarian",
+      "relay.roles.manager": "Manager",
+      "relay.roles.qa_tester": "QA tester",
+      "relay.roles.reviewer": "Reviewer",
+      "relay.roles.scout": "Scout",
+      "relay.roles.task": "Task",
+      "relay.roles.tui_designer": "TUI Designer",
+      "relay.roles.ux_reviewer": "UX Reviewer",
+    },
+  },
   "relay.session": {
     "en": {
       "relay.session.back_to_chats": "Back to sessions",

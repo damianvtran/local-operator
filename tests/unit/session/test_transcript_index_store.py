@@ -1022,6 +1022,73 @@ def test_a_huge_session_in_use_survives_another_sessions_refresh(
         assert decodes == []
 
 
+def test_a_huge_parse_survives_a_stream_of_small_sessions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cost-aware retention: the 4-slot LRU dropped a big parse after 4 small refreshes.
+
+    A daemon hosts dozens of live runtimes; under the old plain LRU touching
+    four small sessions evicted the 80 MB aida index and its next append paid a
+    whole re-hydration. Under the byte budgets a large entry is now retained
+    while the total fits, and over the count cap the CHEAPEST entry goes first.
+    """
+    ti._reset_for_tests()
+    big = "dd0000000001"
+    smalls = [f"dd00000001{n:02d}" for n in range(10)]
+    for name, count in ((big, 400), *((name, 4) for name in smalls)):
+        path = tmp_path / "sessions" / name / "transcript.jsonl"
+        path.parent.mkdir(parents=True)
+        path.write_text("".join(json.dumps(row) + "\n" for row in _rows(0, count)))
+    big_index = ti.refresh_index(tmp_path, big)
+    assert big_index is not None
+    big_weight = ti._estimate_index_bytes(big_index)
+    ti._reset_for_tests()
+    monkeypatch.setattr(ti, "_PARSED_MAX_BYTES", big_weight * 2)
+    monkeypatch.setattr(ti, "_PARSED_IN_USE_MAX_BYTES", big_weight * 4)
+    ti.refresh_index(tmp_path, big)
+    for name in smalls:
+        assert ti.refresh_index(tmp_path, name) is not None
+    assert _held(tmp_path, [big, *smalls]) == [big, *smalls], "a small stream evicted the big parse"
+    assert ti._PARSED_BYTES == sum(ti._PARSED_SIZES.values())
+
+    # The count cap is cost-aware too: over it the smallest entry goes, not the
+    # biggest, and among equal sizes the least-recently-used goes first.
+    monkeypatch.setattr(ti, "_PARSED_IN_USE_MAX_BYTES", big_weight * 100)
+    monkeypatch.setattr(ti, "_PARSED_SESSIONS", 2)
+    with ti._PARSED_LOCK:
+        ti._trim_parsed_locked()
+    assert _held(tmp_path, [big, *smalls]) == [big, smalls[-1]]
+
+    # The ceiling still evicts at once: push the total over it and the oldest
+    # entry is dropped even though it is in use and expensive.
+    monkeypatch.setattr(ti, "_PARSED_SESSIONS", 64)
+    monkeypatch.setattr(ti, "_PARSED_IN_USE_MAX_BYTES", ti._PARSED_BYTES - 1)
+    with ti._PARSED_LOCK:
+        ti._trim_parsed_locked()
+    assert _held(tmp_path, [big]) == []
+    assert ti._PARSED_BYTES <= ti._PARSED_IN_USE_MAX_BYTES
+
+    # The idle release is unchanged: over the resting budget with nothing idle
+    # the timer is armed and the entries stay; once idle they are released.
+    ti._reset_for_tests()
+    monkeypatch.setattr(ti, "_PARSED_MAX_BYTES", big_weight * 2)
+    monkeypatch.setattr(ti, "_PARSED_IN_USE_MAX_BYTES", big_weight * 4)
+    ti.refresh_index(tmp_path, big)
+    assert ti.refresh_index(tmp_path, smalls[0]) is not None
+    monkeypatch.setattr(ti, "_PARSED_MAX_BYTES", 1)
+    with ti._PARSED_LOCK:
+        ti._trim_parsed_locked()
+    assert _held(tmp_path, [big]) == [big], "an in-use entry is kept until it goes idle"
+    timer = ti._PARSED_TRIM
+    assert timer is not None and timer.daemon
+    timer.cancel()
+    _let_time_pass(ti._PARSED_IDLE_S * 2)
+    ti._trim_parsed_when_idle()
+    assert _held(tmp_path, [big, smalls[0]]) == []
+    assert ti._PARSED_BYTES == 0
+    assert ti._PARSED_TRIM is None
+
+
 def test_the_ceiling_evicts_the_oldest_even_while_it_is_in_use(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

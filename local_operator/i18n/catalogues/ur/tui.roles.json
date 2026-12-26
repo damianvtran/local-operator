@@ -1,0 +1,15 @@
+{
+  "tui.roles.aida": "Aida",
+  "tui.roles.architect": "آرکیٹیکٹ",
+  "tui.roles.coder": "کوڈر",
+  "tui.roles.copy_reviewer": "متن ریویور",
+  "tui.roles.designer": "ڈیزائنر",
+  "tui.roles.librarian": "لائبریرین",
+  "tui.roles.manager": "منتظم",
+  "tui.roles.qa_tester": "ٹیسٹر QA",
+  "tui.roles.reviewer": "ریویور",
+  "tui.roles.scout": "محقق",
+  "tui.roles.task": "ٹاسک",
+  "tui.roles.tui_designer": "ڈیزائنر TUI",
+  "tui.roles.ux_reviewer": "ریویور UX"
+}

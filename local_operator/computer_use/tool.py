@@ -170,6 +170,7 @@ ComputerOp = Literal[
     "ground",
     "act",
     "batch",
+    "command",
     "lease_acquire",
     "lease_update",
     "lease_release",
@@ -242,7 +243,7 @@ class ComputerParams(BaseModel):
     # Observe / lease fields
     mode: ObserveMode | LeaseMode | None = Field(
         default=None,
-        description="Observe mode; legacy lease_acquire alias (prefer lease_mode).",
+        description="Observe mode (legacy lease alias).",
     )
     base_observation_id: str | None = Field(
         default=None, description="Base observation_id for ax_diff."
@@ -275,7 +276,7 @@ class ComputerParams(BaseModel):
         default=None,
         ge=0.0,
         le=MAX_POINTER_HISTORY_S,
-        description=("Passive pointer trail seconds (observe, 0-30; needs user_pointer)."),
+        description=("Pointer trail seconds (observe, 0-30; needs user_pointer)."),
     )
     lease_mode: LeaseMode | None = Field(
         default=None,
@@ -291,7 +292,7 @@ class ComputerParams(BaseModel):
     )
     cursor_scope: CursorScope | None = Field(
         default=None,
-        description="Cursor scope; defaults to 'desktop' (cross-app); 'app' narrows to one app.",
+        description="Cursor scope; 'desktop' crosses apps, 'app' narrows.",
         json_schema_extra={"default": "desktop"},
     )
     lease_id: str | None = Field(default=None, description="Active desktop lease id.")
@@ -302,15 +303,15 @@ class ComputerParams(BaseModel):
         default=None, description="Ordered actions (batch, same observation_id)."
     )
     settle: Literal["none", "change", "idle"] = Field(
-        default="change", description="Post-action settle (act/batch)."
+        default="change", description="Post-action settle."
     )
     return_diff: bool = Field(
         default=False,
-        description="Post-action AX diff (act/batch).",
+        description="Post-action AX diff.",
     )
     return_screenshot: bool = Field(
         default=False,
-        description="Inline post-action screenshot (act/batch).",
+        description="Inline post-action screenshot.",
     )
     # Permissions guide
     permission: Literal["accessibility", "screen_recording", "microphone", "input"] | None = Field(
@@ -323,7 +324,10 @@ class ComputerParams(BaseModel):
         description="Narrowing-only app_id scope.",
     )
     max_steps: int | None = Field(
-        default=None, ge=1, le=MAX_WORKER_MAX_STEPS, description="Step cap (worker_start)."
+        default=None,
+        ge=1,
+        le=MAX_WORKER_MAX_STEPS,
+        description="Step cap (worker_start; command default 6, max 12).",
     )
     worker_id: str | None = Field(default=None, description="Target worker id.")
     from_step: int | None = Field(default=None, ge=0, description="Trajectory start step.")
@@ -336,8 +340,9 @@ class ComputerParams(BaseModel):
         le=30.0,
         description="Wait up to N s for state/step change (worker_status).",
     )
-    command: Literal["instruct", "pause", "resume", "cancel"] | None = Field(
-        default=None, description="Steer command (worker_steer)."
+    command: str | None = Field(
+        default=None,
+        description=("Natural-language command (command) or steer verb (worker_steer)."),
     )
     instruction: str | None = Field(default=None, description="Instruction (worker_steer).")
     escalation_id: str | None = Field(
@@ -471,6 +476,9 @@ def _describe_computer_approval(args: Mapping[str, Any], cwd: str = "") -> str:
     if op == "act" and isinstance(args.get("action"), Mapping):
         kind = args["action"].get("kind", "?")
         return f"computer act ({kind})" + (f" on {app_id}" if app_id else "")
+    if op == "command":
+        command = str(args.get("command") or "")[:80]
+        return f"computer command: {command}" + (f" on {app_id}" if app_id else "")
     if op == "worker_start":
         goal = str(args.get("goal") or "")[:80]
         return f"computer worker_start: {goal}"
@@ -1012,7 +1020,7 @@ def _extract_missing_permissions(
         or (params.mode is None and params.scope == "display" and params.app_id is None)
     ):
         return ["screen_recording"]
-    if params.op in ("ground", "record_start", "record_stop", "record_status"):
+    if params.op in ("ground", "record_start", "record_stop", "record_status", "command"):
         return ["screen_recording"]
     return ["accessibility"]
 
@@ -1350,7 +1358,7 @@ class _OpContext:
             return False
         if lease.cursor_scope != "desktop" or self.cursor_scope != "desktop":
             return False
-        is_foreground_op = params.op in ("act", "batch") or (
+        is_foreground_op = params.op in ("act", "batch", "command") or (
             params.op == "apps" and (params.operation or "list") in _WINDOW_MUTATING_APPS_OPS
         )
         if not is_foreground_op:
@@ -1421,6 +1429,7 @@ class _OpContext:
                 "ground",
                 "act",
                 "batch",
+                "command",
                 "lease_update",
                 "lease_release",
             ):
@@ -1447,7 +1456,7 @@ class _OpContext:
         if (
             not worker
             and self.controller.direct_interrupted
-            and params.op in ("lease_acquire", "apps", "act", "batch", "worker_start")
+            and params.op in ("lease_acquire", "apps", "act", "batch", "command", "worker_start")
         ):
             return _error_result(ErrorCode.USER_INTERRUPTED.value, "Stop until fresh instruction.")
         if params.op == "worker_start":
@@ -1523,7 +1532,7 @@ class _OpContext:
         if params.lease_mode == "stream" or (lease is not None and lease.mode == "stream"):
             # mode='stream' is strictly read-only for both active leases and
             # unleased workers pinned to required_mode='stream'.
-            if params.op in ("act", "batch"):
+            if params.op in ("act", "batch", "command"):
                 return _error_result(
                     ErrorCode.POLICY_DENIED.value,
                     "mode='stream' is strictly read-only; acquire mode='input' to act.",
@@ -1543,7 +1552,7 @@ class _OpContext:
                 params.mode == "screenshot" or params.scope == "display"
             ):
                 return _error_result(ErrorCode.POLICY_DENIED.value, "Use AX or window_screenshot.")
-            if params.op in ("act", "batch") and not lease:
+            if params.op in ("act", "batch", "command") and not lease:
                 return _error_result(
                     ErrorCode.LEASE_REQUIRED.value, "Acquire a background lease first."
                 )
@@ -1610,7 +1619,7 @@ class _OpContext:
                 self.effective_allowed_apps = _effective_allowed_app_ids(
                     self.effective_allowed_apps, [target.app_id]
                 )
-                if params.op in ("act", "batch", "ground") and params.app_id is None:
+                if params.op in ("act", "batch", "ground", "command") and params.app_id is None:
                     params.app_id = target.app_id
             if (
                 target
@@ -5049,6 +5058,368 @@ async def _op_batch(oc: _OpContext) -> ToolResult:
     return _mutation_result(oc, text_parts, result, post_error, extra_blocks=extra_blocks)
 
 
+#: Default/hard cap on ``command`` model decision rounds in ONE tool call.
+COMMAND_DEFAULT_MAX_STEPS = 6
+COMMAND_MAX_STEPS_HARD_CAP = 12
+#: Wall-clock budget for one ``command`` call (observe + plan + act per step).
+COMMAND_WALL_TIME_BUDGET_S = 25.0
+#: Minimum budget left to start another model round; below it the loop stops
+#: cleanly with ``stop_reason="time_budget"`` instead of paying for a call
+#: that cannot finish inside the budget.
+COMMAND_MIN_PLAN_BUDGET_S = 1.5
+#: Vision-call timeout ceiling; the remaining wall budget can shorten it.
+COMMAND_PLAN_TIMEOUT_S = 8.0
+#: Long-edge cap for command screenshots: the fast vision model only needs
+#: enough resolution to find targets, so cap tighter than the main model's bound.
+COMMAND_SHOT_MAX_EDGE = 1280
+
+
+async def _command_capture_screenshot(
+    oc: _OpContext, target: Target
+) -> tuple[Observation, bytes, str] | ToolResult:
+    """One cheap ``window_screenshot`` observe for a ``command`` step."""
+    params = oc.params
+    shot_max_edge = min(params.max_edge or _model_max_edge(), COMMAND_SHOT_MAX_EDGE)
+    observe_lease_id = _observe_lease_id_for_target(oc, target)
+    observation: Observation = await _observe_with_expired_direct_lease_fallback(
+        oc,
+        initial_lease_id=observe_lease_id,
+        rpc_fn=lambda lid: oc.client.observe(
+            target=target,
+            cursor_intent=_cursor_intent(oc, target),
+            mode="window_screenshot",
+            session_id=oc.session_id,
+            format="jpeg",
+            jpeg_quality=params.jpeg_quality,
+            scale=params.scale,
+            max_edge=shot_max_edge,
+            turn_id=oc.turn_id,
+            worker_id=oc.worker_id,
+            lease_id=lid,
+            cursor_scope=oc.cursor_scope,
+        ),
+    )
+    post_err = _check_returned_observation_policy(oc, observation, requested_app_id=target.app_id)
+    if post_err is not None:
+        return post_err
+    _cache_merged_observation(oc.controller, observation)
+    frame = observation.frame
+    if frame is None:
+        return _error_result(
+            ErrorCode.ACTION_FAILED.value, "command screenshot observe returned no frame."
+        )
+    raw_bytes = await asyncio.to_thread(_decode_frame_raw_bytes, frame)
+    if not raw_bytes:
+        return _error_result(
+            ErrorCode.ACTION_FAILED.value, "command screenshot frame was empty or invalid."
+        )
+    mime_type = frame.mime_type or "image/jpeg"
+    oc.controller.remember_frame(
+        observation_id=observation.observation_id,
+        frame_id=frame.frame_id,
+        image_bytes=raw_bytes,
+        mime_type=mime_type,
+        geometry=frame.geometry,
+        app_id=observation.target.app_id if observation.target is not None else target.app_id,
+        window_id=(
+            observation.target.window_id if observation.target is not None else target.window_id
+        ),
+    )
+    return observation, raw_bytes, mime_type
+
+
+async def _command_execute_step(oc: _OpContext, actions: Sequence[Mapping[str, Any]]) -> ToolResult:
+    """Run one planned action list through the SAME pipeline ``op='batch'`` uses."""
+    step_params = oc.params.model_copy(
+        update={
+            "op": "batch",
+            "actions": [dict(action) for action in actions],
+            "return_diff": False,
+            "return_screenshot": False,
+        }
+    )
+    return await _op_batch(replace(oc, params=step_params))
+
+
+def _command_stop_reason_for_code(code: str, *, default: str) -> str:
+    """Truthful ``stop_reason`` for an error the shared pipeline returned."""
+    if code in (
+        ErrorCode.POLICY_DENIED.value,
+        ErrorCode.HARD_DENIED_SURFACE.value,
+        ErrorCode.SECURE_INPUT_ACTIVE.value,
+    ):
+        return "policy_denied"
+    if code == ErrorCode.INVALID_REQUEST.value:
+        return "invalid_action"
+    if code == ErrorCode.USER_INTERRUPTED.value:
+        return "interrupted"
+    return default
+
+
+def _command_interrupt_refusal(oc: _OpContext) -> ToolResult | None:
+    """Cheap pre-round stop: never buy another vision call after an interrupt.
+
+    Direct sessions flip ``controller.direct_interrupted``; worker sessions
+    refuse through the same gate their RPCs do. Evaluated at the top of every
+    decision round so an interrupt that landed during a vision call costs no
+    further round trip.
+    """
+    if oc.worker_record is not None:
+        return _worker_call_refusal(oc.controller, oc.worker_record, "command")
+    if oc.controller.direct_interrupted:
+        return _error_result(
+            ErrorCode.USER_INTERRUPTED.value,
+            "Desktop control was interrupted by physical human input (user_interrupted). "
+            "Stop acting and report current state.",
+        )
+    return None
+
+
+async def _op_command(oc: _OpContext) -> ToolResult:
+    """ONE natural-language command, planned step-by-step by the fast vision tier.
+
+    Each round: cheap ``window_screenshot`` -> ONE System 1 vision call (``done``
+    or 1..N structured actions) -> those actions executed through the shared
+    ``batch`` pipeline (policy, leases, guardrails, settle, frame validation).
+    Stops on done, failure, policy denial, ``max_steps`` or the wall-time budget.
+    """
+    params = oc.params
+    command_text = (params.command or "").strip()
+    if not command_text:
+        return _error_result(
+            ErrorCode.INVALID_REQUEST.value, "op='command' requires a non-empty command."
+        )
+    max_steps = COMMAND_DEFAULT_MAX_STEPS if params.max_steps is None else int(params.max_steps)
+    if max_steps > COMMAND_MAX_STEPS_HARD_CAP:
+        return _error_result(
+            ErrorCode.INVALID_REQUEST.value,
+            f"op='command' max_steps exceeds hard cap {COMMAND_MAX_STEPS_HARD_CAP}.",
+        )
+    target_app = (
+        params.app_id
+        or (oc.lease.target.app_id if oc.lease is not None else None)
+        or (
+            oc.worker_record.target.app_id
+            if oc.worker_record is not None and oc.worker_record.target is not None
+            else None
+        )
+    )
+    if not target_app:
+        return _error_result(
+            ErrorCode.INVALID_REQUEST.value,
+            "op='command' requires app_id (or an active lease target).",
+        )
+    target = Target(app_id=target_app, window_id=params.window_id)
+    decision = oc.policy.check_target(
+        target, session_id=oc.session_id, allowed_app_ids=oc.effective_allowed_apps
+    )
+    if not decision.allowed:
+        return _policy_denied_result(decision, session_id=oc.session_id)
+
+    adapter = oc.controller.system1_adapter
+    route = await adapter.route_status()
+    if not route.get("system1_available"):
+        return _error_result(
+            ErrorCode.CAPABILITY_UNSUPPORTED.value,
+            "op='command' needs a configured fast vision model tier; none is available. "
+            "Use op='observe' with op='act' or op='batch' instead.",
+            details={"op": "command", "system1": route},
+        )
+
+    started = time.monotonic()
+    deadline = started + COMMAND_WALL_TIME_BUDGET_S
+    steps: list[dict[str, Any]] = []
+    stop_reason = "max_steps"
+    stop_error: ToolResult | None = None
+    last_observation: Observation | None = None
+
+    for step_index in range(max_steps):
+        interrupt = _command_interrupt_refusal(oc)
+        if interrupt is not None:
+            stop_error = interrupt
+            interrupt_payload = interrupt.details if isinstance(interrupt.details, Mapping) else {}
+            stop_reason = _command_stop_reason_for_code(
+                str(interrupt_payload.get("code") or ""), default="interrupted"
+            )
+            break
+        if deadline - time.monotonic() < COMMAND_MIN_PLAN_BUDGET_S:
+            stop_reason = "time_budget"
+            break
+        captured = await _command_capture_screenshot(oc, target)
+        if isinstance(captured, ToolResult):
+            stop_error = captured
+            capture_payload = captured.details if isinstance(captured.details, Mapping) else {}
+            stop_reason = _command_stop_reason_for_code(
+                str(capture_payload.get("code") or ""), default="observe_failed"
+            )
+            break
+        observation, image_bytes, mime_type = captured
+        last_observation = observation
+        frame = observation.frame
+        if frame is None:  # pragma: no cover - _command_capture_screenshot guarantees a frame
+            return _error_result(
+                ErrorCode.ACTION_FAILED.value, "command screenshot lost its frame."
+            )
+        # Re-sample AFTER the observe: a round only buys a vision call when one
+        # can still finish inside the wall budget.
+        remaining = deadline - time.monotonic()
+        if remaining < COMMAND_MIN_PLAN_BUDGET_S:
+            stop_reason = "time_budget"
+            break
+        plan = await adapter.plan_command_step(
+            command_text,
+            image_bytes=image_bytes,
+            mime_type=mime_type,
+            frame_geometry=frame.geometry,
+            observation_id=observation.observation_id,
+            frame_id=frame.frame_id,
+            history=steps,
+            max_steps=max_steps,
+            timeout_s=min(COMMAND_PLAN_TIMEOUT_S, remaining),
+            max_action_duration_ms=int(remaining * 1000),
+        )
+        if plan.mode == "unavailable":
+            stop_reason = "system1_unavailable"
+            stop_error = _error_result(
+                ErrorCode.CAPABILITY_UNSUPPORTED.value,
+                "op='command' fast vision tier became unavailable mid-command; "
+                "continue with op='observe' plus op='act' or op='batch'.",
+            )
+            break
+        if plan.error:
+            if time.monotonic() >= deadline - 0.05:
+                # The wall budget expired inside the vision call (its timeout was
+                # clamped to the remaining budget): a clean bounded stop, never an
+                # error for steps that already ran.
+                stop_reason = "time_budget"
+                break
+            stop_reason = "model_error"
+            stop_error = _error_result(
+                ErrorCode.ACTION_FAILED.value,
+                f"command plan failed: {plan.error}",
+                details={"step_index": step_index, "model_ms": plan.latency_ms},
+            )
+            break
+        if plan.done and not plan.actions:
+            stop_reason = "done"
+            steps.append(
+                {
+                    "index": step_index,
+                    "outcome": "done",
+                    "actions": [],
+                    "model_ms": plan.latency_ms,
+                }
+            )
+            break
+        # ``done=True`` with actions means "run these final actions, then stop":
+        # the actions are executed (never silently dropped) and the stop reason
+        # becomes ``done`` only if they all succeeded.
+        step_result = await _command_execute_step(oc, plan.actions)
+        step_details = step_result.details if isinstance(step_result.details, Mapping) else {}
+        # The shared batch pipeline auto-acquires or switches the foreground
+        # input lease; adopt it here so the next step reuses THAT lease instead
+        # of asking the host for a second, conflicting one.
+        if oc.worker_record is None and params.lease_id is None:
+            oc.lease = oc.controller.direct_lease
+        row: dict[str, Any] = {
+            "index": step_index,
+            "outcome": "ok" if not step_result.is_error else "failed",
+            "actions": [str(action.get("kind")) for action in plan.actions],
+            "model_ms": plan.latency_ms,
+        }
+        if not step_result.is_error:
+            row["completed"] = int(step_details.get("completed", len(plan.actions)) or 0)
+        if plan.done:
+            row["done"] = True
+        steps.append(row)
+        if step_result.is_error:
+            stop_error = step_result
+            code = str(step_details.get("code") or "")
+            stop_reason = _command_stop_reason_for_code(code, default="action_failed")
+            break
+        if plan.done:
+            stop_reason = "done"
+            break
+
+    elapsed_ms = max(0, int(round((time.monotonic() - started) * 1000)))
+    final_observation_id = last_observation.observation_id if last_observation is not None else None
+    final_frame_id = (
+        last_observation.frame.frame_id
+        if last_observation is not None and last_observation.frame is not None
+        else None
+    )
+    receipt: dict[str, Any] = {
+        "ok": stop_error is None,
+        "op": "command",
+        "stop_reason": stop_reason,
+        "steps": steps,
+        "decisions": len(steps),
+        "max_steps": max_steps,
+        "elapsed_ms": elapsed_ms,
+        "observation_id": final_observation_id,
+        "frame_id": final_frame_id,
+    }
+    if stop_error is not None:
+        payload = stop_error.details if isinstance(stop_error.details, Mapping) else {}
+        raw_inner = payload.get("details")
+        inner = dict(raw_inner) if isinstance(raw_inner, Mapping) else {}
+        inner.update(
+            {
+                "stop_reason": stop_reason,
+                "steps": steps,
+                "decisions": len(steps),
+                "max_steps": max_steps,
+                "elapsed_ms": elapsed_ms,
+            }
+        )
+        handoff = payload.get("permission_handoff")
+        return _error_result(
+            str(payload.get("code") or ErrorCode.ACTION_FAILED.value),
+            str(payload.get("message") or "command failed."),
+            details=inner,
+            permission_handoff=handoff if isinstance(handoff, dict) else None,
+        )
+
+    lines = [f"command stop={stop_reason} steps={len(steps)}/{max_steps} elapsed_ms={elapsed_ms}"]
+    for row in steps:
+        kinds = "+".join(row["actions"]) if row["actions"] else row["outcome"]
+        lines.append(
+            f"[{row['index']}] {row['outcome']} {kinds}"
+            + (f" completed={row['completed']}" if "completed" in row else "")
+        )
+    extra_blocks: list[Content] = []
+    post_error: str | None = None
+    if params.return_screenshot:
+        post = await _command_capture_screenshot(oc, target)
+        if isinstance(post, ToolResult):
+            err_payload = post.details if isinstance(post.details, Mapping) else {}
+            post_error = str(err_payload.get("code") or ErrorCode.ACTION_FAILED.value)
+        else:
+            final_obs, _final_bytes, _final_mime = post
+            final_frame = final_obs.frame
+            if final_frame is not None:
+                image_block, caption, _geom, _ref = await asyncio.to_thread(
+                    _decode_frame_to_image_content,
+                    final_frame,
+                    worker_record=oc.worker_record,
+                    observation_id=final_obs.observation_id,
+                )
+                if image_block is not None:
+                    extra_blocks.append(image_block)
+                    receipt["observation_id"] = final_obs.observation_id
+                    receipt["frame_id"] = final_frame.frame_id
+                    if caption:
+                        lines.append(caption)
+    oc.record_event(
+        "command",
+        step_delta=0,
+        target_app=target.app_id,
+        summary=f"command stop={stop_reason} steps={len(steps)}/{max_steps}",
+        data={"command": command_text[:200], "stop_reason": stop_reason, "steps": steps},
+    )
+    return _mutation_result(oc, lines, receipt, post_error, extra_blocks=extra_blocks)
+
+
 async def _op_lease_acquire(oc: _OpContext) -> ToolResult:
     params = oc.params
     resolved_app_id = (params.app_id or "").strip() or None
@@ -5511,6 +5882,11 @@ async def _op_worker_steer(oc: _OpContext) -> ToolResult:
             ErrorCode.INVALID_REQUEST.value,
             "op='worker_steer' requires worker_id and command.",
         )
+    if params.command not in ("instruct", "pause", "resume", "cancel"):
+        return _error_result(
+            ErrorCode.INVALID_REQUEST.value,
+            "op='worker_steer' command must be one of instruct, pause, resume, cancel.",
+        )
     target_ctrl, refusal = _resolve_authorized_worker_controller(oc, params.worker_id)
     if refusal is not None:
         return refusal
@@ -5775,6 +6151,7 @@ _OP_HANDLERS: dict[str, Callable[[_OpContext], Any]] = {
     "ground": _op_ground,
     "act": _op_act,
     "batch": _op_batch,
+    "command": _op_command,
     "lease_acquire": _op_lease_acquire,
     "lease_update": _op_lease_update,
     "lease_release": _op_lease_release,
@@ -6113,13 +6490,12 @@ def build_computer_tool(
         label="Computer",
         describe_approval=_describe_computer_approval,
         description=(
-            "Drive native desktop apps via Computer companion (auto-starts). "
-            "AX-first (auto-screenshots sparse AX), pointer/key/type actions, batches. "
-            "No prior observe: type/key and click/double_click/scroll/drag take display coords "
-            "on hosts with 'direct_actions' (else observe first). "
-            "Leases; steerable workers (executive_session_id/ask_executive). "
+            "Drive native desktop apps via the Computer companion. AX-first (auto-screenshots "
+            "sparse AX), pointer/key/type actions, batches, NL `command`. No prior observe on "
+            "'direct_actions' hosts (click/type/key/scroll/drag take display coords); else "
+            "observe first. Leases; steerable workers (executive_session_id/ask_executive). "
             "Use `browser` for web, `bash`/`console` for terminals. "
-            "background=one-window AX; input=foreground. Keep `i` public. `guide://computer`."
+            "background=one-window AX; input=foreground. `guide://computer`."
         ),
         parameters=schema,
         approval_tier="exec",

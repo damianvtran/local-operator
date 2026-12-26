@@ -367,6 +367,13 @@ async def test_checklist_uses_saved_journal_and_never_wakes_a_session(api) -> No
     assert written["items"]["row"]["0"]["checked"] is False
     assert (await client.get(path)).json()["result"] == written
     assert (await client.put(path, json=body | {"checked": True})).status_code == 409
+    rev = written["items"]["row"]["0"]["revision"]
+    stale = await client.put(path, json=body | {"source": "ffffffff", "expected_revision": rev})
+    assert stale.status_code == 409
+    detail = stale.json()["detail"]
+    assert detail["reason"] == "source"
+    assert detail["source"] == markers(text)[0].source
+    assert detail["revision"] == rev
     (directory / "checklist.json").write_text("broken")
     assert (await client.get(path)).status_code == 503
     assert (await client.put(path, json=body)).status_code == 503

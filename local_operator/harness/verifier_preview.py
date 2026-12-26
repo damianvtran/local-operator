@@ -4297,6 +4297,7 @@ async def pre_capture_verifier_artifacts(
         browser_snapshot_path, browser_summary, browser_pngs = (
             await pre_capture_browser_snapshot_to_dir(
                 verify_dir,
+                open_browser_tabs=open_browser_tabs,
                 needs_visual_audit=needs_visual_audit,
                 secrets=secrets,
                 ports=browser_ports,

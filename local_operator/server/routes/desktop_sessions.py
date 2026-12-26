@@ -7848,8 +7848,16 @@ async def change_checklist(session_id: str, body: checklist.Change, request: Req
         directory = await _checklist_target(request, session_id)
         try:
             return reply(await asyncio.to_thread(checklist.update, directory, body))
-        except checklist.Conflict:
-            raise HTTPException(409, {"code": "checklist_conflict"}) from None
+        except checklist.Conflict as exc:
+            raise HTTPException(
+                409,
+                {
+                    "code": "checklist_conflict",
+                    "reason": exc.reason,
+                    "source": exc.source,
+                    "revision": exc.revision,
+                },
+            ) from None
         except (OSError, compression.ArchiveError):
             raise HTTPException(503, {"code": "checklist_unavailable"}) from None
 
