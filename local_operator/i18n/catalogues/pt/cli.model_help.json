@@ -1,0 +1,7 @@
+{
+  "cli.model_help.model": "Trocar o modelo de outra sessão lop em execução (como /model nela)",
+  "cli.model_help.target": "nome da conversa / id da sessão / trecho do diretório de trabalho (sem diferenciar maiúsculas de minúsculas). Omita ao usar --pid/--session.",
+  "cli.model_help.selector": "o modelo para o qual trocar, por exemplo deepseek/deepseek-flash",
+  "cli.model_help.pid": "alvo pelo pid exato",
+  "cli.model_help.session": "alvo pelo id exato da sessão"
+}

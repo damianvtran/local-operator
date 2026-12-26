@@ -1,0 +1,9 @@
+{
+  "tui.session_move.ambiguous": "استخدم /move <path> لتحديد مجلد العمل، أو /move <session> --to <peer> لنقل جلسة.",
+  "tui.session_move.to_needs_device": "--to يتطلب جهازًا: /move --to <peer|local>",
+  "tui.session_move.cannot_wait": "لا يستطيع هذا العرض الانتظار — من الطرفية: `lop sessions move <id> --to <to> --wait <seconds>`",
+  "tui.session_move.unsupported_flag": "/move --to يقبل الخيارات التالية فقط: --keep، --queue، --drop-session-roles، --without-working-set؛ وليس {flag}",
+  "tui.session_move.cli_unavailable": "تعذّر بدء CLI ({reason})",
+  "tui.session_move.deadline_exceeded": "لم تنتهِ عملية النقل في الوقت المحدد؛ إعادة تشغيل `lop sessions move {session} --to {to}` تبلّغ بمدى ما وصلت إليه",
+  "tui.session_move.cli_no_answer": "أنهت CLI عملها برمز الخروج {code} دون رد"
+}

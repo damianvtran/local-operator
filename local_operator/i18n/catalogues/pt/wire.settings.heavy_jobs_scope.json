@@ -1,0 +1,6 @@
+{
+  "wire.settings.heavy_jobs_scope.choice.false.description": "somente a proteção de memória por amostragem",
+  "wire.settings.heavy_jobs_scope.choice.true.description": "o kernel impõe o limite",
+  "wire.settings.heavy_jobs_scope.help": "No Linux, executa cada build, verificação de tipos ou execução de testes da ferramenta bash dentro do próprio limite de memória do kernel (seu orçamento de memória mais uma folga, no máximo metade da RAM desta máquina), para que um pico acidental interrompa aquele comando em vez da máquina. É um teto, não uma barreira de segurança: um comando pode removê-lo. Desativado, executa sem ele; a proteção de memória por amostragem continua valendo. Só o operador pode desativá-lo.",
+  "wire.settings.heavy_jobs_scope.label": "Memória de tarefas pesadas"
+}

@@ -1,0 +1,17 @@
+{
+  "session.attachment.team_unrestored": "الفريق {team} غير مرفق: {reason} يمكن للمشغّل وحده إعادة إرفاقه، بتشغيل /team {team} في مربع إدخال هذه الجلسة (على هذا الجهاز أو من جهاز آخر يتحكم بها)؛ لا تحاول إرفاقه بنفسك.",
+  "session.attachment.reason_authority": "تعذّر التحقق من صلاحيته المسجّلة على هذا الجهاز (الجلسة أقدم من فحص صلاحية الفريق أو وصلت دون سجل فريق).",
+  "session.attachment.reason_unavailable": "تعريفه أو صلاحيته المسجّلة غير متاحة على هذا الجهاز.",
+  "session.attachment.agent_unrestored": "ملف التعريف {agent} غير مرفق: تعريفه غير متاح على هذا الجهاز. يمكن للمشغّل وحده إعادة إرفاقه، بتشغيل /agent {agent} في مربع إدخال هذه الجلسة.",
+  "session.attachment.refusal": "تعذّرت استعادة فريق هذه الجلسة أو ملف التعريف الخاص بها، لذا لم تُرسل الرسالة. أعد الإرفاق بتشغيل /team <name> أو /agent <name> في هذه الجلسة، أو افصل الإرفاق بتشغيل /team clear أو /agent clear.",
+  "session.attachment.team_definition_changed": "تغيّر الفريق {team} وهو غير نشط هنا — راجعه ثم شغّل /team {team} لإعادة الإرفاق.",
+  "session.attachment.team_definition_changed_here": "تغيّر الفريق {team} (حُدّث هنا في {updated_at}) وهو غير نشط. يمكن للمشغّل وحده إعادة إرفاقه. راجع التعريف ثم شغّل /team {team}.",
+  "session.attachment.team_definition_missing": "الفريق {team} غير متاح هنا بعد — انتظر مزامنة التعريفات ثم حاول مرة أخرى.",
+  "session.attachment.team_authority_missing": "الفريق {team} غير نشط هنا لأنه تعذّر التحقق من صلاحيته المسجّلة. يمكن للمشغّل وحده إعادة إرفاقه بالأمر /team {team}.",
+  "session.attachment.team_restore_unverified": "فريق هذه الجلسة غير نشط هنا لأنه تعذّر التحقق من إرفاقه. يمكن للمشغّل وحده إعادة إرفاقه بالأمر /team.",
+  "session.attachment.team_follow_pending": "الفريق {team} غير نشط هنا بعد — بانتظار تحديث موثَّق.",
+  "session.attachment.team_follow_updated": "تم تحديث الفريق {team} تلقائيًا.",
+  "session.attachment.team_follow_reattached": "تم تحديث الفريق {team} وإعادة إرفاقه تلقائيًا.",
+  "session.attachment.team_follow_refused": "تعذّر التحقق من الفريق {team} هنا — العمل الجديد محظور.",
+  "session.attachment.team_follow_execution_blocked": "الفريق {team} يتبع تعديلات مالكه، لكن العمل الجديد ضمنه محظور على هذا الجهاز في الوقت الحالي."
+}

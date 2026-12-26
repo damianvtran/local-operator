@@ -1,0 +1,18 @@
+{
+  "providers.meta_model_api.login.description": "종량제 Meta Model API 키 붙여넣기",
+  "providers.meta_model_api.login.picker_description": "Meta Model API 키 붙여넣기",
+  "providers.meta_model_api.key.subscription_key": "Muse Code 구독 키예요. Meta Model API에는 Meta Model API 대시보드에서 발급한 종량제 키가 필요해요. Muse Code 구독에는 /login meta-muse 명령을 사용하세요.",
+  "providers.meta_model_api.key.missing": "Meta Model API 키가 설정되지 않았어요. /login meta 명령을 실행하거나 META_API_KEY 환경 변수를 설정하세요.",
+  "providers.meta_model_api.inference.auth_failed": "Meta Model API에서 이 API 키를 받아들이지 않았어요(HTTP {status}). 키를 확인하거나 /login meta 명령을 다시 실행하세요.",
+  "providers.meta_model_api.inference.rate_limited": "이 팀의 Meta Model API 요청 한도에 도달했어요(HTTP 429). 잠시 기다린 뒤 다시 시도하거나 설정된 대체 모델로 전환하세요.",
+  "providers.meta_model_api.inference.request_rejected": "Meta Model API에서 이 요청을 거부했어요. 그대로 다시 시도하지 말고, 요청을 바꾸거나 /model 명령으로 다른 모델을 선택하세요.",
+  "providers.meta_model_api.inference.request_rejected_details": "Meta Model API에서 이 요청을 거부했어요. 그대로 다시 시도하지 말고, 요청을 바꾸거나 /model 명령으로 다른 모델을 선택하세요. 세부 정보: {details}.",
+  "providers.meta_model_api.inference.context_too_long": "이 대화는 모델의 컨텍스트 창에 비해 너무 길어요. 대화 컨텍스트를 줄이거나 새 대화를 시작하세요.",
+  "providers.meta_model_api.inference.request_failed": "Meta Model API에서 요청을 완료하지 못했어요(HTTP {status}).",
+  "providers.meta_model_api.inference.request_failed_unknown": "Meta Model API에서 요청을 완료하지 못했어요.",
+  "providers.meta_model_api.inference.connection_failed": "Meta Model API에 연결하지 못했어요.",
+  "providers.meta_model_api.inference.stream_failed": "Meta Model API 응답이 완료되기 전에 끝났어요.",
+  "providers.meta_model_api.inference.tool_choice_required": "Meta Model API에서는 자동 도구 선택만 지원해요.",
+  "providers.meta_model_api.inference.custom_tools": "Meta Model API에서는 사용자 지정 도구를 지원하지 않아요.",
+  "providers.meta_model_api.inference.contributor_refused": "lop에서는 Meta Model API의 기여자 모드 모델을 제공하지 않아요. 이 모델은 Meta에서 프롬프트와 응답을 모델 학습에 사용하도록 허용해요. /model 명령으로 표준 모드 모델을 선택하세요."
+}

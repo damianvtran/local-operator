@@ -1,0 +1,19 @@
+{
+  "cli.wake_help.wake": "예약 깨우기와 이를 실행하는 관리 프로세스 확인",
+  "cli.wake_help.status": "관리 프로세스 설치 여부와 다음에 실행할 항목",
+  "cli.wake_help.json": "기계가 읽을 수 있는 출력",
+  "cli.wake_help.status_install": "다음 예약을 기다리지 않고 지금 관리 프로세스 설치",
+  "cli.wake_help.status_uninstall": "관리 프로세스 제거. 이후 예약 깨우기는 세션이 열려 있을 때만 실행돼요",
+  "cli.wake_help.install": "관리 프로세스를 지금 설치하거나 복구(오래됐거나 중지된 프로세스는 다시 시작)",
+  "cli.wake_help.list": "이 기기의 모든 예약 깨우기(가장 빠른 순)",
+  "cli.wake_help.create": "세션의 깨우기 예약(필요하면 관리 프로세스를 설치)",
+  "cli.wake_help.create_session": "깨울 세션 ID",
+  "cli.wake_help.create_when": "실행 시점: 기간(“in 2m”, “45s”) 또는 시각(“at 09:30”)",
+  "cli.wake_help.create_message": "실행될 때 전달되는 자기 프롬프트(최대 {max}자)",
+  "cli.wake_help.create_every": "첫 실행 후 DURATION마다 반복(“5m”, “1h”, “8h30m”)",
+  "cli.wake_help.create_until": "이 시각 이후 반복 중지(“in 7d”, “at 09:30”)",
+  "cli.wake_help.create_limit": "N번 실행한 뒤 반복 중지",
+  "cli.wake_help.create_notify": "깨우기 턴이 완료되면 알림(기본값은 조용히: 스크립트로 만든 예약은 계약과 동일하게 동작하고, 오류가 난 턴은 항상 알림)",
+  "cli.wake_help.serve": "관리 프로세스를 포그라운드에서 실행(LaunchAgent의 실행 방식)",
+  "cli.wake_help.serve_once": "지금 실행할 차례인 항목을 모두 실행하고 종료"
+}

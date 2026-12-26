@@ -1,0 +1,11 @@
+{
+  "cli.config_help.config": "설정 관리",
+  "cli.config_help.open": "기본 편집기에서 설정 파일 열기",
+  "cli.config_help.edit": "설정 파일의 특정 설정 값 편집",
+  "cli.config_help.edit_key": "업데이트할 설정 키(예: hosting, model_name, conversation_length, detail_length, max_learnings_history, auto_save_conversation)",
+  "cli.config_help.edit_value": "설정 키의 새 값(키에 따라 형식이 자동으로 변환돼요)",
+  "cli.config_help.list": "사용 가능한 설정 옵션과 설명 보기",
+  "cli.config_help.create": "새 설정 파일 만들기",
+  "cli.config_help.instructions": "세션이 순서대로 조합하는 사용자 지정 지침 파일 보기(경로와 크기만 표시하고 내용은 표시하지 않아요)",
+  "cli.config_help.instructions_description": "세션이 조합하는 사용자 지정 지침 파일을 순서대로 보여 줘요. 파일마다 기여한 크기와, 중복이라 합쳐졌는지, 잘렸는지, 앞선 출처와 겹치는지도 함께 표시해요. 경로와 크기만 표시하고 내용은 표시하지 않아요."
+}

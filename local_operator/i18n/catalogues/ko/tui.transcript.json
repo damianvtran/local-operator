@@ -1,0 +1,22 @@
+{
+  "tui.transcript.ask.key_name": "{keys}(키 이름)",
+  "tui.transcript.ask.not_answered": "답변하지 않음",
+  "tui.transcript.ask.not_provided": "제공되지 않음",
+  "tui.transcript.attach.receipt": "↑ {count, plural, other {이미지 #개}} 첨부됨",
+  "tui.transcript.catchup.headline": "따라잡기 — {label}",
+  "tui.transcript.catchup.missed": "{count, plural, other {놓친 깨우기 #개}}",
+  "tui.transcript.queued.newest": "· 다음 런타임 대기 중 — esc 키로 되돌릴 수 있어요",
+  "tui.transcript.queued.older": "· 다음 런타임 대기 중",
+  "tui.transcript.sender.pid": "pid {pid}",
+  "tui.transcript.sender.unknown": "다른 세션",
+  "tui.transcript.group.messages": "메시지 · {count}",
+  "tui.transcript.group.actions": "{count, plural, other {동작 {label}개}}",
+  "tui.transcript.group.reply_requested": "{count, plural, other {답변 요청 {label}개}}",
+  "tui.transcript.group.steered": "{count, plural, other {조정 {label}회}}",
+  "tui.transcript.hub.reply_requested": "답변 요청됨",
+  "tui.transcript.hub.steered": "조정됨",
+  "tui.transcript.hub.from": "보낸 쪽: {identity}",
+  "tui.transcript.jump_to_latest": "최신으로 이동",
+  "tui.transcript.jump_to_latest.short": "최신",
+  "tui.transcript.checklist_failed": "이 체크리스트를 업데이트하지 못했어요. 다시 시도하세요."
+}

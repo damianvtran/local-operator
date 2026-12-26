@@ -1,0 +1,6 @@
+{
+  "wire.errors.session_host.unsupported": "이 컴퓨터는 백그라운드 세션 호스트를 실행할 수 없어서 세션이 시작되지 않았어요. 지원되는 백그라운드 서비스 관리자가 있는 컴퓨터를 사용하세요.",
+  "wire.errors.session_host.unavailable": "백그라운드 세션 호스트가 응답하지 않아서 세션이 시작되지 않았어요. 잠시 기다린 뒤 다시 시도하세요.",
+  "wire.errors.session_host.refused": "백그라운드 세션 호스트가 이 세션의 시작을 거부했어요. 세션이 시작되지 않았어요. 다시 시도하기 전에 Local Operator 설정 폴더의 logs/session-host.log 파일을 확인하세요.",
+  "wire.errors.session_host.dead_bootstrap": "이 프로세스가 macOS 시스템 서비스에 대한 접근 권한을 잃었어요. 워커가 시작되지 않았어요. 세션을 재개하는 중이라면 먼저 무엇이 실행됐는지 확인하세요. 별도의 정상 작동하는 터미널이나 앱에서 다시 시도하세요."
+}

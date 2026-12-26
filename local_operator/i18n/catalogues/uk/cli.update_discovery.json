@@ -1,0 +1,5 @@
+{
+  "cli.update_discovery.check.summary": "Виявлення оновлень: {source}; версія {version}; готовність {readiness}; вік кешу {age}.",
+  "cli.update_discovery.check.cached_unverified": "Не вдалося перевірити останню версію на PyPI. Версія з кешу {version} не є достовірною; нічого не встановлено.",
+  "cli.update_discovery.check.ahead": "Установлена версія local-operator {installed} новіша за версію {latest}, яку видно на PyPI; повернення до старішої версії не виконувалося."
+}

@@ -1,0 +1,9 @@
+{
+  "cli.refresh_help.refresh": "Pedir às sessões em execução que migrem para a build em disco no próximo ponto seguro (sem sinais)",
+  "cli.refresh_help.target": "nome da conversa / id da sessão / pid / trecho do diretório de trabalho (sem diferenciar maiúsculas de minúsculas)",
+  "cli.refresh_help.pid": "alvo pelo pid exato",
+  "cli.refresh_help.session": "alvo pelo id exato da sessão",
+  "cli.refresh_help.all": "pedir a todas as sessões ativas nesta máquina (sem confirmação: nada é encerrado)",
+  "cli.refresh_help.json": "resultado legível por máquina para cada alvo",
+  "cli.refresh_help.timeout": "espera por sessão pela resposta (padrão 10)"
+}

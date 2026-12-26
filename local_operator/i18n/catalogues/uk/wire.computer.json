@@ -1,0 +1,7 @@
+{
+  "wire.computer.opening": "Відкриття застосунку…",
+  "wire.computer.opened": "Застосунок на передньому плані.",
+  "wire.computer.blocked": "Computer не може відкрити цей застосунок.",
+  "wire.computer.unverified": "Не вдалося підтвердити, що застосунок вийшов на передній план.",
+  "wire.computer.interrupted": "Зупинено."
+}

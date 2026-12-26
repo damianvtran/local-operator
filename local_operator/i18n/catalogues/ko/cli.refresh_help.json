@@ -1,0 +1,9 @@
+{
+  "cli.refresh_help.refresh": "실행 중인 세션에 다음 경계에서 디스크의 빌드로 전환하도록 요청해요(시그널 없음)",
+  "cli.refresh_help.target": "대화 이름 / 세션 ID / pid / cwd 일부(대소문자 무시)",
+  "cli.refresh_help.pid": "정확한 pid 값으로 대상 지정",
+  "cli.refresh_help.session": "정확한 세션 ID 값으로 대상 지정",
+  "cli.refresh_help.all": "이 기기의 모든 실행 중인 세션에 요청해요(종료되는 것이 없어서 확인 없음)",
+  "cli.refresh_help.json": "대상별 기계 판독 가능 결과",
+  "cli.refresh_help.timeout": "세션별 응답 대기 시간(기본값 10)"
+}

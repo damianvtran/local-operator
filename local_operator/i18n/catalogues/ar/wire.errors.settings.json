@@ -1,0 +1,14 @@
+{
+  "wire.errors.settings.config_retrieve_failed": "خطأ في استرجاع الإعدادات: {error}",
+  "wire.errors.settings.config_unreadable": "تعذّرت قراءة ملف الإعدادات. أصلحه قبل الحفظ.",
+  "wire.errors.settings.config_update_failed": "خطأ في تحديث الإعدادات: {error}",
+  "wire.errors.settings.credential_key_empty": "لا يمكن أن يكون مفتاح بيانات الاعتماد فارغًا",
+  "wire.errors.settings.credential_retrieve_failed": "خطأ في استرجاع بيانات الاعتماد: {error}",
+  "wire.errors.settings.credential_update_failed": "خطأ في تحديث بيانات الاعتماد: {error}",
+  "wire.errors.settings.inline_credentials": "استخدم عنوان endpoint بدون بيانات اعتماد مضمّنة أو معاملات استعلام.",
+  "wire.errors.settings.invalid_value": "{error}",
+  "wire.errors.settings.no_update_fields": "لم تُقدَّم حقول تحديث صالحة",
+  "wire.errors.settings.not_registered": "هذا الإعداد غير مسجّل.",
+  "wire.errors.settings.system_prompt_retrieve_failed": "خطأ في استرجاع موجّه النظام: {error}",
+  "wire.errors.settings.system_prompt_update_failed": "خطأ في تحديث موجّه النظام: {error}"
+}

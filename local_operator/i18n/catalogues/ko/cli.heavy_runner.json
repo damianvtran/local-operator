@@ -1,0 +1,5 @@
+{
+  "cli.heavy_runner.leftovers_stopped": "남은 프로세스를 중지했어요: 명령이 종료된 뒤 {grace}초가 지나도 명령이 남겨 둔 프로세스가 계속 실행 중이어서 SIGTERM(이후 SIGKILL) 신호를 보냈고, 모두 사라진 뒤 슬롯을 해제했어요",
+  "cli.heavy_runner.holder_subagent": "{who}(세션 {owner}의 하위 에이전트)",
+  "cli.heavy_runner.holder_subagent_labelled": "{who}(하위 에이전트 “{label}”, 세션 {owner} 소속)"
+}

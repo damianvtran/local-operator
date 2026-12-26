@@ -1,0 +1,6 @@
+{
+  "wire.errors.sdk_startup.attach_hosting_unconfigured": "жодне живе середовище виконання не обслуговує {resume}, а цей корінь не може запустити його: {error} Налаштуйте хостинг для цього кореня (його config.yml), потім задійте id через spawn_session()/deliver() і приєднайтеся, коли середовище виконання з’явиться.",
+  "wire.errors.sdk_startup.attach_runtime_missing": "жодне живе середовище виконання не обслуговує {resume}; відкрийте його з mode=''own'', щоб запустити в цьому процесі, або спершу задійте його через spawn_session()/deliver() і приєднайтеся, коли середовище виконання з’явиться.",
+  "wire.errors.sdk_startup.profile_attach_failed": "Не вдалося приєднати профіль {profile}",
+  "wire.errors.sdk_startup.tool_inventory_mismatch": "spec.tools {spec_tools} і ApprovalPolicy.declared({policy_tools}) називають різні переліки інструментів; вкажіть охоплення запуску один раз"
+}

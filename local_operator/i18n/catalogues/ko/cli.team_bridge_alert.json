@@ -1,0 +1,6 @@
+{
+  "cli.team_bridge_alert.long_hold.title": "에이전트 메시지: 보류된 메시지가 대기 중이에요",
+  "cli.team_bridge_alert.long_hold.body": "{count, plural, other {메시지 #개가}} {minutes, plural, other {#분}} 넘게 보류되어 에이전트에 전달되지 않았어요. 자세한 내용은 `lop team-bridge receiver status` 명령을 실행하세요.",
+  "cli.team_bridge_alert.cleared.title": "에이전트 메시지: 오래 보류된 메시지가 없어요",
+  "cli.team_bridge_alert.cleared.body": "{minutes, plural, other {#분}} 넘게 보류된 메시지가 이제 없어요."
+}

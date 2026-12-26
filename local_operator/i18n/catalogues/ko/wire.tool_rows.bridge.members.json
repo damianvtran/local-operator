@@ -1,0 +1,10 @@
+{
+  "wire.tool_rows.bridge.members.add.failed": "방 멤버를 추가하지 못했어요",
+  "wire.tool_rows.bridge.members.add.running": "방 멤버 추가 중",
+  "wire.tool_rows.bridge.members.add.settled": "방 멤버를 추가했어요",
+  "wire.tool_rows.bridge.members.add.unchanged": "이미 방에 있어요",
+  "wire.tool_rows.bridge.members.remove.failed": "방 멤버를 제거하지 못했어요",
+  "wire.tool_rows.bridge.members.remove.running": "방 멤버 제거 중",
+  "wire.tool_rows.bridge.members.remove.settled": "방 멤버를 제거했어요",
+  "wire.tool_rows.bridge.members.remove.unchanged": "이미 방에 없어요"
+}

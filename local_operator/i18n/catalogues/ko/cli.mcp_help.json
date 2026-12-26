@@ -1,0 +1,21 @@
+{
+  "cli.mcp_help.mcp": "MCP 서버 관리",
+  "cli.mcp_help.list": "구성된 MCP 서버 나열(모든 소스 병합)",
+  "cli.mcp_help.add": "MCP 서버 추가(stdio 명령 또는 http/sse URL)",
+  "cli.mcp_help.add_name": "서버 이름",
+  "cli.mcp_help.add_command": "서버를 실행할 stdio 명령",
+  "cli.mcp_help.add_arg": "stdio 명령 인수(반복 가능)",
+  "cli.mcp_help.add_env": "stdio 서버용 환경 변수 KEY=VALUE(반복 가능)",
+  "cli.mcp_help.add_url": "HTTP/SSE 서버 URL(--command 대신 사용)",
+  "cli.mcp_help.add_scope": "기록할 구성 범위(기본값: 전역 ~/.local-operator/mcp.json)",
+  "cli.mcp_help.add_oauth": "원격 HTTP 서버에 OAuth 사용",
+  "cli.mcp_help.remove_server": "구성 범위에서 MCP 서버 제거",
+  "cli.mcp_help.remove_name": "제거할 서버 이름",
+  "cli.mcp_help.remove_scope": "제거할 구성 범위(기본값: global)",
+  "cli.mcp_help.login": "OAuth 사용 MCP 서버 하나 인증",
+  "cli.mcp_help.login_name": "인증할 서버 이름",
+  "cli.mcp_help.logout": "MCP 서버 하나의 저장된 OAuth 자격 증명 제거",
+  "cli.mcp_help.logout_name": "로그아웃할 서버 이름",
+  "cli.mcp_help.reauth": "OAuth MCP 서버 하나에서 로그아웃하고 새로 인가 실행",
+  "cli.mcp_help.reauth_name": "다시 인증할 서버 이름"
+}

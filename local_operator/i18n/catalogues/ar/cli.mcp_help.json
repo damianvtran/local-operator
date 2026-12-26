@@ -1,0 +1,21 @@
+{
+  "cli.mcp_help.mcp": "إدارة خوادم MCP",
+  "cli.mcp_help.list": "عرض خوادم MCP المهيّأة (مع دمج جميع المصادر)",
+  "cli.mcp_help.add": "إضافة خادم MCP (أمر stdio أو عنوان URL من نوع http/sse)",
+  "cli.mcp_help.add_name": "اسم الخادم",
+  "cli.mcp_help.add_command": "أمر stdio لتشغيل الخادم",
+  "cli.mcp_help.add_arg": "وسيطة أمر stdio (قابلة للتكرار)",
+  "cli.mcp_help.add_env": "متغير بيئة KEY=VALUE لخادم stdio (قابل للتكرار)",
+  "cli.mcp_help.add_url": "عنوان URL لخادم HTTP/SSE (بديل عن --command)",
+  "cli.mcp_help.add_scope": "نطاق الإعدادات المراد الكتابة إليه (الافتراضي: global ~/.local-operator/mcp.json)",
+  "cli.mcp_help.add_oauth": "تفعيل OAuth لخادم HTTP بعيد",
+  "cli.mcp_help.remove_server": "إزالة خادم MCP من نطاق إعدادات",
+  "cli.mcp_help.remove_name": "اسم الخادم المراد إزالته",
+  "cli.mcp_help.remove_scope": "نطاق الإعدادات المراد الإزالة منه (الافتراضي: global)",
+  "cli.mcp_help.login": "مصادقة خادم MCP واحد مفعّل فيه OAuth",
+  "cli.mcp_help.login_name": "اسم الخادم المراد مصادقته",
+  "cli.mcp_help.logout": "إزالة بيانات اعتماد OAuth المخزّنة لخادم MCP واحد",
+  "cli.mcp_help.logout_name": "اسم الخادم المراد تسجيل الخروج منه",
+  "cli.mcp_help.reauth": "تسجيل الخروج من خادم MCP واحد مفعّل فيه OAuth ثم إجراء تفويض جديد",
+  "cli.mcp_help.reauth_name": "اسم الخادم المراد إعادة مصادقته"
+}

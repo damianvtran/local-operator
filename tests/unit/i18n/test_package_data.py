@@ -56,11 +56,12 @@ def test_segment_wise_matching_rejects_deeper_nesting() -> None:
     assert not PurePosixPath("i18n/data/deep/x.json").match("i18n/data/*.json")
 
 
-def test_package_globs_include_exactly_eight_active_locales() -> None:
+def test_package_globs_include_exactly_twelve_active_locales() -> None:
     # Expand the actual setuptools catalogue glob, not a handwritten shipped
     # allowlist: the wheel packages present files, and the disposition gate (not
     # a packaging edit) is what keeps a held locale out of that tree. Chinese
-    # ships after its 2026-10-24 disposition, so its bytes must be present.
+    # ships after its 2026-10-24 disposition, and ar/ko/pt/uk have since shipped
+    # as well, so all twelve locale directories' bytes must be present.
     globs = _package_data_globs()
     included = {
         path
@@ -69,11 +70,15 @@ def test_package_globs_include_exactly_eight_active_locales() -> None:
         if path.is_file() and path.is_relative_to(PACKAGE / "i18n" / "catalogues")
     }
     assert {path.parent.name for path in included} == {
+        "ar",
         "en",
         "es",
         "fr",
         "hi",
+        "ko",
+        "pt",
         "ru",
+        "uk",
         "ur",
         "vi",
         "zh-CN",

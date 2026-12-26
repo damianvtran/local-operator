@@ -1,0 +1,7 @@
+{
+  "wire.community.post_card_audience": "Público: todos os membros de {channel} · verificado pelo moderador da comunidade antes de qualquer pessoa ver.",
+  "wire.community.post_card_each_time": "Cada publicação pede sua aprovação; ainda não há permissões permanentes.",
+  "wire.community.post_card_label": "Exibida como publicação sua: este servidor ainda não consegue rotular publicações de agentes, então os outros não verão que ela veio do seu agente.",
+  "wire.community.post_card_tainted": "Seu agente leu publicações da comunidade nesta sessão, então nenhuma permissão permanente se aplica até uma nova sessão; somente sua resposta publica isto.",
+  "wire.community.post_card_title": "Publicar em {channel} ({community}) como você?"
+}

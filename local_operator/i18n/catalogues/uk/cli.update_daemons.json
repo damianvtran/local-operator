@@ -1,0 +1,9 @@
+{
+  "cli.update_daemons.incomplete_heading": "оновлення встановлено, але ці служби досі працюють на старій збірці:",
+  "cli.update_daemons.incomplete_row": "  {name}: {remedy}",
+  "cli.update_daemons.remedy_fallback": "виконайте `lop services status`, щоб побачити причину та спосіб перевести службу на нову збірку",
+  "cli.update_daemons.migrate_needs_uv": "відмовлено в міграції: макет поколінь збирається за допомогою `uv`, а `uv` не знайдено в PATH. Установіть `uv`, потім знову виконайте `lop install migrate`; нічого не скопійовано",
+  "cli.update_daemons.migrate_next_update": "{installer} більше не змінює `lop` у PATH; оновлюйте його командою `lop update` (потрібен `uv`)",
+  "cli.update_daemons.migrate_next_services": "далі: виконайте `lop services restart`, щоб перевести демон serve і демони під наглядом на нову збірку, потім `lop refresh --all`, щоб перевести неактивні сесії",
+  "cli.update_daemons.inplace_daemons_advice": "встановлення замінено на місці, тож запущені демони досі працюють на попередній збірці, а `lop update` звідси не може їх перемкнути. Виконайте `lop install migrate`, потім `lop services restart`, або перезапустіть застосунок і його демони"
+}

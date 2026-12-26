@@ -1,0 +1,12 @@
+{
+  "wire.runtime_memory.approval_stop_local_force": "إيقاف {address} قسرًا: تُرسل إليه إشارات حتى أثناء عمله (SIGTERM، ثم تصريف محدود، ثم SIGKILL)، لذا يُقطع العمل الجاري",
+  "wire.runtime_memory.enabled.choice.false.description": "بلا حد أقصى",
+  "wire.runtime_memory.enabled.choice.true.description": "إنهاء الجلسات المنفلتة",
+  "wire.runtime_memory.enabled.help": "إنهاء بيئة تشغيل جلسة تبقى ذاكرتها الخاصة فوق الحد الأقصى أدناه لعدة فحوص متتالية (نحو ثلاث دقائق). تُجعل استيقاظاتها وعمليات مراقبتها خاملة لا محذوفة، وتُبلَّغ الجلسة بالسبب عند فتحها في المرة التالية. لا تُنهى نافذة TUI التي تعمل فيها أبدًا.",
+  "wire.runtime_memory.enabled.label": "إنهاء الجلسات المنفلتة",
+  "wire.runtime_memory.limit_mb.help": "مقدار الذاكرة، بوحدة MiB، الذي يجوز أن تحتفظ به بيئة تشغيل جلسة واحدة قبل أن ينهيها الحارس. الافتراضي أعلى بكثير من أكبر جلسة قيست في الاستخدام العادي؛ وتُتجاهل أي قيمة أقل من 1024، أو 0، ويُطبَّق الافتراضي.",
+  "wire.runtime_memory.limit_mb.label": "حد الجلسة (MiB)",
+  "wire.runtime_memory.section.description": "حد أقصى لذاكرة كل بيئة تشغيل جلسة، بحيث تُنهى الجلسة المنفلتة الواحدة بدلًا من دفع الجهاز كله إلى استخدام swap.",
+  "wire.runtime_memory.section.title": "حد ذاكرة الجلسة",
+  "wire.runtime_memory.stop_force_hint": "إذا طلب المستخدم إنهاء هذه الجلسة، أو كانت منفلتة الذاكرة، فاستدعِ stop مرة أخرى مع force=true: يرسل ذلك SIGTERM بعد التحقق من الهوية، وينتظر انتهاء تصريفه المحدود، ثم يرسل SIGKILL إلى تلك العملية بعينها، ويُقطع العمل الجاري. وإلا فهذا الرفض هو الجواب."
+}

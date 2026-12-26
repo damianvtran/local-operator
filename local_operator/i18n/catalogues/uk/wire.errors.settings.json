@@ -1,0 +1,14 @@
+{
+  "wire.errors.settings.config_retrieve_failed": "Помилка отримання конфігурації: {error}",
+  "wire.errors.settings.config_unreadable": "Файл конфігурації неможливо прочитати. Виправте його перед збереженням.",
+  "wire.errors.settings.config_update_failed": "Помилка оновлення конфігурації: {error}",
+  "wire.errors.settings.credential_key_empty": "Ключ облікових даних не може бути порожнім",
+  "wire.errors.settings.credential_retrieve_failed": "Помилка отримання облікових даних: {error}",
+  "wire.errors.settings.credential_update_failed": "Помилка оновлення облікових даних: {error}",
+  "wire.errors.settings.inline_credentials": "Вкажіть endpoint без вбудованих облікових даних і параметрів запиту.",
+  "wire.errors.settings.invalid_value": "{error}",
+  "wire.errors.settings.no_update_fields": "Не передано жодного чинного поля для оновлення",
+  "wire.errors.settings.not_registered": "Цей параметр не зареєстровано.",
+  "wire.errors.settings.system_prompt_retrieve_failed": "Помилка отримання системного промпту: {error}",
+  "wire.errors.settings.system_prompt_update_failed": "Помилка оновлення системного промпту: {error}"
+}

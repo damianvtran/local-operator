@@ -1,0 +1,6 @@
+{
+  "tui.model_persistence.persist": "/model default يحفظ هذا للجلسات الجديدة",
+  "tui.model_persistence.settings": "/settings يعدّل النموذج الافتراضي عند البدء أيضًا",
+  "tui.model_persistence.saved": "التبديل إلى النموذج الافتراضي عند البدء عبر /model saved",
+  "tui.model_persistence.with_model": "النموذج: {label} — {routes}"
+}

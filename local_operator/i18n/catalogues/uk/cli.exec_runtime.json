@@ -1,0 +1,16 @@
+{
+  "cli.exec_runtime.thinking": "· міркування…",
+  "cli.exec_runtime.tool_interrupted": "⊘ {name} припинено",
+  "cli.exec_runtime.tool_failed": "✗ {name}: помилка",
+  "cli.exec_runtime.output_check_failed": "! перевірку виводу не пройдено ({format}, спроба {attempt}/{max_attempts}): {reason}",
+  "cli.exec_runtime.retry": "[dim]повтор {attempt}: {error}[/dim]",
+  "cli.exec_runtime.model_fallback": "[dim]запасний варіант: {selector}[/dim]",
+  "cli.exec_runtime.model_switched": "[dim]перемкнуто на {selector}[/dim]",
+  "cli.exec_runtime.model_returned": "[dim]повернення до {selector}[/dim]",
+  "cli.exec_runtime.compacting": "[dim]стиснення контексту…[/dim]",
+  "cli.exec_runtime.error": "Помилка: {sentence}",
+  "cli.exec_runtime.aborted": "[red]перервано[/red]",
+  "cli.exec_runtime.temporary_agent_shell_refused": "тимчасовий чат ви починаєте самостійно; його не можна запустити з shell агента",
+  "cli.exec_runtime.temporary_conflicts_resume": "--temporary починає новий чат, тому його не можна поєднувати з --resume",
+  "cli.exec_runtime.temporary_conflicts_workstream": "--temporary не можна поєднувати з --workstream: робочий потік зберігається"
+}

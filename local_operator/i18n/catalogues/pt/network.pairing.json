@@ -1,0 +1,8 @@
+{
+  "network.pairing.refusal.answered": "Este pareamento não está mais aberto. Esta resposta não foi registrada.",
+  "network.pairing.refusal.expired": "Este pareamento não está mais aberto, então nada foi aprovado. Inicie um novo pareamento a partir do outro dispositivo.",
+  "network.pairing.refusal.mismatch": "{count, plural, =0 {Esse código não corresponde ao do outro dispositivo, e não restam tentativas.} one {Esse código não corresponde ao do outro dispositivo. Resta # tentativa.} other {Esse código não corresponde ao do outro dispositivo. Restam # tentativas.}}",
+  "network.pairing.refusal.needs_app": "Aprovar um pareamento de dispositivo aqui exige o aplicativo Local Operator assinado em um Mac. Nada foi aprovado. Você ainda pode responder a partir de um terminal neste dispositivo.",
+  "network.pairing.refusal.no_pending": "Nenhum dispositivo está aguardando para parear com este por esse convite.",
+  "network.pairing.refusal.not_ready": "O outro dispositivo ainda não digitou o código deste dispositivo, então não há nada a confirmar. Aguarde e tente novamente."
+}

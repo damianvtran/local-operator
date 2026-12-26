@@ -1,0 +1,8 @@
+{
+  "wire.music.label": "음악",
+  "wire.music.started": "음악 생성을 시작했어요 — 작업 {job}.",
+  "wire.music.progress": "음악: {completed}/{total}개 트랙 완료.",
+  "wire.music.ready": "음악이 준비됐어요 — 작업 {job}.",
+  "wire.music.failed": "음악 생성에 실패했어요: {error}",
+  "wire.music.cancel_requested": "{job} 작업의 취소를 요청했어요. 실행 중인 생성은 계속 완료되어 비용이 청구될 수 있으며, 결과는 계속 가져올 수 있어요."
+}

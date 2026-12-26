@@ -1,0 +1,9 @@
+{
+  "cli.guard_help.days": "분석할 로컬 승인 요청 기록 일수(1-90, 기본값 14)",
+  "cli.guard_help.diagnose_asks": "로컬 승인 요청 기록을 저장소, 팀, 에이전트, 스킬 파일과 대조해 불필요한 승인 대기를 일으키는 지침을 찾아요",
+  "cli.guard_help.guard": "로컬 Radient Guard 진단(오프라인)",
+  "cli.guard_help.json": "전체 진단 보고서를 JSON 형식으로 출력해요",
+  "cli.guard_help.max_findings": "표시할 순위별 발견 항목의 최대 개수(1-200, 기본값 15)",
+  "cli.guard_help.repo": "저장소 스캔과 승인 요청 대조를 로컬 디렉터리 하나로 제한해요",
+  "cli.guard_help.team": "승인 요청 대조와 팀 스캔을 팀 이름 하나로 제한해요"
+}

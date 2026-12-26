@@ -1,0 +1,10 @@
+{
+  "wire.tool_rows.bridge.members.add.failed": "Não foi possível adicionar um membro à sala",
+  "wire.tool_rows.bridge.members.add.running": "Adicionando um membro à sala",
+  "wire.tool_rows.bridge.members.add.settled": "Membro adicionado à sala",
+  "wire.tool_rows.bridge.members.add.unchanged": "Já está na sala",
+  "wire.tool_rows.bridge.members.remove.failed": "Não foi possível remover um membro da sala",
+  "wire.tool_rows.bridge.members.remove.running": "Removendo um membro da sala",
+  "wire.tool_rows.bridge.members.remove.settled": "Membro removido da sala",
+  "wire.tool_rows.bridge.members.remove.unchanged": "Já está fora da sala"
+}

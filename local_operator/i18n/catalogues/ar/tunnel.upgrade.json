@@ -1,0 +1,5 @@
+{
+  "tunnel.upgrade.client.label": "مطلوب تحديث عميل النفق",
+  "tunnel.upgrade.client.guidance": "تتطلب Radient عميل نفق يدعم المرحّل. شغّل {update_command}، وأزل تجاوز {override} من config.yml إن كان مضبوطًا، ثم أعد الاتصال عبر {reconnect_command}. تسجيل الدخول مرة أخرى أو تغيير الفوترة لن يحل هذه المشكلة.",
+  "tunnel.upgrade.client.plain": "حدّث Local Operator إلى إصدار يدعم أنفاق المرحّل فقط. في config.yml، أزل تجاوز tunnel.transport: cloudflare إن كان مضبوطًا، ثم أعد توصيل هذا الحاسوب. تسجيل الدخول مرة أخرى أو تغيير الفوترة لن يحل هذه المشكلة."
+}

@@ -1,0 +1,9 @@
+{
+  "cli.send_help.send": "다른 로컬 lop 세션에 메시지를 보내요(cmux 불필요)",
+  "cli.send_help.target": "대화 이름 / 세션 ID / cwd 일부(대소문자 무시). --pid 또는 --session 옵션으로 지정할 때는 생략하세요. 둘 다 쓰면 거부돼요.",
+  "cli.send_help.message": "메시지 본문. 생략하면 stdin에서 본문을 읽어요. --pid 또는 --session 옵션을 쓰면 위치 인자 하나가 곧 메시지이며, 본문을 파이프로 넘기면서 하나를 더 입력하면 거부돼요.",
+  "cli.send_help.pid": "정확한 pid 값으로 대상 지정",
+  "cli.send_help.session": "정확한 세션 ID 값으로 대상 지정",
+  "cli.send_help.steer": "기본 메일함 방식 대신 진행 중인 턴에 끼워 넣어요(steer)",
+  "cli.send_help.wake": "대상이 유휴 상태면 지금 바로 턴을 실행해요(메일함 모드에서만)"
+}

@@ -1,0 +1,6 @@
+{
+  "wire.errors.sdk_startup.attach_hosting_unconfigured": "لا توجد بيئة تشغيل حية تخدم {resume}، ولا يستطيع هذا الجذر بدء واحدة: {error} اضبط الاستضافة لهذا الجذر (في config.yml الخاص به)، ثم فعّل المعرّف عبر spawn_session()/deliver()، وأجرِ الإرفاق (attach) بعد وجود بيئة تشغيل.",
+  "wire.errors.sdk_startup.attach_runtime_missing": "لا توجد بيئة تشغيل حية تخدم {resume}؛ افتحها بالوضع mode=''own'' لتشغيلها في هذه العملية، أو فعّلها أولًا عبر spawn_session()/deliver() وأجرِ الإرفاق (attach) بعد وجود بيئة تشغيل.",
+  "wire.errors.sdk_startup.profile_attach_failed": "تعذّر إرفاق الملف الشخصي {profile}",
+  "wire.errors.sdk_startup.tool_inventory_mismatch": "جرد الأدوات مختلف: spec.tools {spec_tools} مقابل ApprovalPolicy.declared({policy_tools})؛ حدّد نطاق وصول التشغيل مرة واحدة"
+}

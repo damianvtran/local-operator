@@ -1,0 +1,8 @@
+{
+  "wire.settings.transcript_display.choice.by_response.description": "확정된 모든 응답",
+  "wire.settings.transcript_display.choice.by_response.label": "응답별",
+  "wire.settings.transcript_display.choice.by_turn.description": "턴마다 답변 하나",
+  "wire.settings.transcript_display.choice.by_turn.label": "턴별",
+  "wire.settings.transcript_display.help": "턴별은 각 턴을 최종 답변으로 줄여서 보여줘요. 응답별은 확정된 모든 응답을 화면에 유지하며, 턴의 최종 답변에는 계속 표시를 해요.",
+  "wire.settings.transcript_display.label": "대화 기록 표시"
+}

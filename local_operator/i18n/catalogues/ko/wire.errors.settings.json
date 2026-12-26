@@ -1,0 +1,14 @@
+{
+  "wire.errors.settings.config_retrieve_failed": "설정을 불러오는 중 오류가 발생했어요: {error}",
+  "wire.errors.settings.config_unreadable": "설정 파일을 읽을 수 없어요. 저장하기 전에 먼저 복구하세요.",
+  "wire.errors.settings.config_update_failed": "설정을 업데이트하는 중 오류가 발생했어요: {error}",
+  "wire.errors.settings.credential_key_empty": "자격 증명 키는 비워 둘 수 없어요",
+  "wire.errors.settings.credential_retrieve_failed": "자격 증명을 불러오는 중 오류가 발생했어요: {error}",
+  "wire.errors.settings.credential_update_failed": "자격 증명을 업데이트하는 중 오류가 발생했어요: {error}",
+  "wire.errors.settings.inline_credentials": "인라인 자격 증명이나 쿼리 매개변수가 없는 endpoint 주소를 사용하세요.",
+  "wire.errors.settings.invalid_value": "{error}",
+  "wire.errors.settings.no_update_fields": "유효한 업데이트 필드가 제공되지 않았어요",
+  "wire.errors.settings.not_registered": "등록되지 않은 설정이에요.",
+  "wire.errors.settings.system_prompt_retrieve_failed": "시스템 프롬프트를 불러오는 중 오류가 발생했어요: {error}",
+  "wire.errors.settings.system_prompt_update_failed": "시스템 프롬프트를 업데이트하는 중 오류가 발생했어요: {error}"
+}

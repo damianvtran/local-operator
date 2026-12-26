@@ -1,0 +1,13 @@
+{
+  "wire.voice_availability.radient_signed_in": "Вхід у Radient виконано.",
+  "wire.voice_availability.radient_signed_out": "Вхід у Radient не виконано.",
+  "wire.voice_availability.elevenlabs_stored": "Ключ API ElevenLabs збережено.",
+  "wire.voice_availability.elevenlabs_missing": "Ключ API ElevenLabs не збережено.",
+  "wire.voice_availability.openai_stored": "Ключ API OpenAI збережено.",
+  "wire.voice_availability.openai_missing": "Ключ API OpenAI не збережено.",
+  "wire.voice_availability.no_tts_provider": "Немає доступного провайдера синтезу мовлення: увійдіть у Radient або збережіть ключ API ElevenLabs чи OpenAI.",
+  "wire.voice_availability.fal_stored": "Ключ FAL збережено.",
+  "wire.voice_availability.fal_missing": "Ключ FAL не збережено.",
+  "wire.voice_availability.route_available": "Доступно.",
+  "wire.voice_availability.route_unavailable": "Недоступно."
+}

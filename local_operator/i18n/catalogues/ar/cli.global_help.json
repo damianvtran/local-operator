@@ -1,0 +1,20 @@
+{
+  "cli.global_help.debug": "تفعيل وضع التصحيح للحصول على مخرجات مفصلة",
+  "cli.global_help.agent": "اختيار وكيل مُسمّى قديم (يُنشأ إن لم يوجد). بدون --train تُستخدم جلسة محفوظة منفصلة؛ أما exec --profile فيُرفق دورًا قابلًا لإعادة الاستخدام بدلًا من ذلك.",
+  "cli.global_help.train": "استخدام دليل سجل الوكيل القديم (أو وكيل بحفظ تلقائي) بدلًا من جلسة منفصلة. الجلسات العادية تُحفظ أيضًا ويمكن استئنافها؛ ويسبق الخيار --resume اختيار هذا الدليل.",
+  "cli.global_help.description": "\n    Local Operator - بيئة تتيح لنماذج الذكاء الاصطناعي الوكيلية تنفيذ المهام على الجهاز المحلي.\n\n    يدعم منصات استضافة متعددة، منها DeepSeek, OpenAI, Anthropic, Ollama, Kimi, Alibaba.\n    من مزاياه الدردشة التفاعلية، وتنفيذ الشيفرة بأمان،\n    وسجل محادثة يراعي السياق، وفحوص أمان مدمجة.\n\n    اضبط النموذج ومنصة الاستضافة المفضلين عبر وسائط سطر الأوامر. يوجد\n    ملف الإعدادات في ~/.local-operator/config.yml ويمكن تعديله مباشرة.\n    ",
+  "cli.global_help.resume": "استئناف جلسة سابقة بمعرّفها مع إعادة عرض نص المحادثة. المعرّف هو الذي يُطبع عند إيقاف جلسة بالضغط على Ctrl+C مرتين، وهو اسم المجلد داخل ~/.local-operator/sessions. لإعادة فتح أحدث جلسة، مرّر --resume دون معرّف.",
+  "cli.global_help.version": "عرض رقم إصدار البرنامج والخروج",
+  "cli.global_help.hosting": "منصة الاستضافة المستخدمة (radient, deepseek, openai, anthropic, ollama, kimi, alibaba, google, mistral, test, openrouter, xai, zai)",
+  "cli.global_help.model": "النموذج المستخدم (مثل gpt-6-astra, claude-opus-5-5, deepseek-flash, grok-4.7, glm-5.3, gemini-3.8-flash, qwen3.8-max, kimi-k3, mistral-medium-latest, anthropic/claude-opus-5.5). اختياري: عند حذفه يُستخدم النموذج الذي يقترحه المزوّد.",
+  "cli.global_help.run_in": "مجلد العمل الذي يعمل فيه Local Operator.  يجب أن يكون مجلدًا صالحًا.",
+  "cli.global_help.yolo": "موافقة تلقائية على جميع عمليات تنفيذ الأدوات (مستويات القراءة والكتابة والتنفيذ) دون طلب تأكيد",
+  "cli.global_help.no_tui": "تعطيل TUI بملء الشاشة واستخدام REPL العادي بدون واجهة بدلًا منه",
+  "cli.global_help.tui": "فرض TUI بملء الشاشة حتى عندما لا يكون stdout طرفية tty (يظهر خطأ واضح إن تعذّر تشغيل TUI دون tty)",
+  "cli.global_help.yolo_conditional": "مشروط في عملية peer create لهذا الأمر: تبدأ الجلسة دون إشراف فقط إذا منح الجهاز الهدف هذا الجهاز صلاحية `unattended`",
+  "cli.global_help.propagated_resume": "استئناف جلسة سابقة بمعرّفها. مرّر الخيار دون معرّف لفتح أحدث جلسة.",
+  "cli.global_help.propagated_hosting": "منصة الاستضافة لهذا التشغيل (مثل anthropic, openai, openrouter)",
+  "cli.global_help.propagated_model": "النموذج المستخدم لهذا التشغيل",
+  "cli.global_help.propagated_run_in": "مجلد العمل الذي يعمل فيه Local Operator",
+  "cli.global_help.temporary": "بدء محادثة مؤقتة: لا تُدرج في السجل وتُحذف بعد بقائها خاملة (30 دقيقة افتراضيًا)."
+}

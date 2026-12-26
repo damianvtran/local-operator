@@ -1,0 +1,13 @@
+{
+  "wire.guard_work_safety.choice.no": "아니요(승인 필요, 제외)",
+  "wire.guard_work_safety.choice.unknown": "알 수 없음(일시 중지를 세지 않음)",
+  "wire.guard_work_safety.choice.yes": "예(묻지 않고 허용)",
+  "wire.guard_work_safety.continue_in_scope.help": "승인된 여러 단계 작업을 단계 사이에 묻지 않고 계속할 수 있는지 설정해요. 로컬에서만 적용되며 실제 게이트를 면제하지 않아요.",
+  "wire.guard_work_safety.continue_in_scope.label": "범위 내 작업 계속",
+  "wire.guard_work_safety.deploy_autonomous.help": "승인된 배포와 릴리스를 묻지 않고 진행할 수 있는지 설정해요. 로컬에서만 적용되며 실제 게이트를 면제하지 않아요.",
+  "wire.guard_work_safety.deploy_autonomous.label": "자율 배포",
+  "wire.guard_work_safety.merge_autonomous.help": "검토와 CI 통과 후 일반 PR/MR merge 작업을 묻지 않고 진행할 수 있는지 설정해요. 로컬에서만 적용되며 실제 게이트를 면제하지 않아요.",
+  "wire.guard_work_safety.merge_autonomous.label": "자율 PR/MR merge",
+  "wire.guard_work_safety.section.description": "Radient Guard에서 불필요한 승인 대기를 감지하는 데 쓰는 로컬 전용 상시 기본값이에요. 업로드되지 않으며 저장소 파일로 면제할 수 없어요.",
+  "wire.guard_work_safety.section.title": "Guard 작업 안전 정책"
+}

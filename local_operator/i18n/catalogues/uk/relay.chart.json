@@ -1,0 +1,13 @@
+{
+  "relay.chart.also": "Також: {items}",
+  "relay.chart.axis_value": "{label}: {value}",
+  "relay.chart.data_toggle": "Дані діаграми",
+  "relay.chart.more": "+{count} ще",
+  "relay.chart.no_data": "Немає даних",
+  "relay.chart.other": "Інше ({count})",
+  "relay.chart.position": "{index} з {count}",
+  "relay.chart.right_axis": "{label} · права вісь",
+  "relay.chart.role": "діаграма",
+  "relay.chart.share": "{share} від усього",
+  "relay.chart.total": "Разом"
+}

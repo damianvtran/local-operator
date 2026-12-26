@@ -1,0 +1,8 @@
+{
+  "wire.providers.connect.key_invalid_characters": "Цей ключ містить символи, яких не може бути в ключі API. Скопіюйте його ще раз і повторіть спробу.",
+  "wire.providers.connect.key_rejected": "{label}: цей ключ API відхилено. Перевірте його й повторіть спробу.",
+  "wire.providers.connect.key_rejected_cta": "{label}: цей ключ API відхилено. Перевірте його на панелі керування {label} (помилки, зайві пробіли, відкликання або оплата та дозволи), потім повторіть командою {command}.",
+  "wire.providers.connect.key_unreachable": "Не вдалося зв’язатися з {label}, щоб перевірити цей ключ. Його збережено без перевірки.",
+  "wire.providers.connect.key_unverified": "{label}: наразі не вдалося перевірити цей ключ (HTTP {status}). Його збережено без перевірки.",
+  "wire.providers.connect.suggested_automatic": "Автоматично"
+}

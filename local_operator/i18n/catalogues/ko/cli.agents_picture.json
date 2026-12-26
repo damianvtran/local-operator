@@ -1,0 +1,13 @@
+{
+  "cli.agents_picture.error.no_agent": "이름 또는 ID가 {agent}인 에이전트가 없어요.",
+  "cli.agents_picture.error.read_file": "{path} 파일을 읽을 수 없어요: {error}",
+  "cli.agents_picture.help.agent": "에이전트의 이름 또는 ID",
+  "cli.agents_picture.help.file": "PNG, JPEG, WebP, GIF 또는 HEIC 이미지 경로",
+  "cli.agents_picture.help.group": "에이전트의 프로필 사진 설정, 제거, 보기",
+  "cli.agents_picture.help.remove": "에이전트의 사진 제거",
+  "cli.agents_picture.help.set": "이미지 파일로 에이전트의 사진 설정",
+  "cli.agents_picture.help.show": "에이전트의 사진 메타데이터를 JSON으로 출력",
+  "cli.agents_picture.remove.done": "{agent}에서 사진을 제거했어요.",
+  "cli.agents_picture.remove.none": "{agent}에는 제거할 사진이 없어요.",
+  "cli.agents_picture.set.done": "{agent}의 사진을 설정했어요({mime}, {bytes}바이트)."
+}

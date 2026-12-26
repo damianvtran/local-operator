@@ -1,0 +1,19 @@
+{
+  "cli.mobile_help.mobile": "휴대폰 접근: 이 기기의 lop 세션 제어",
+  "cli.mobile_help.install": "데몬, 비밀번호, LaunchAgent 설치",
+  "cli.mobile_help.status": "데몬 상태, 게이트, 실행 중인 세션",
+  "cli.mobile_help.daemon_action": "데몬 {action, select, start{시작} stop{중지} restart{다시 시작} other{{action}}}",
+  "cli.mobile_help.logs": "데몬과 런타임 로그의 끝부분 표시",
+  "cli.mobile_help.logs_lines": "파일당 줄 수(최대 두 개 파일을 읽음)",
+  "cli.mobile_help.logs_follow": "이름으로 추적해 지켜보는 동안 새로 생성되거나 교체된 로그도 볼 수 있음(디스크립터 기준 추적은 둘 다 놓침)",
+  "cli.mobile_help.password": "포털 비밀번호 표시 또는 교체",
+  "cli.mobile_help.devices": "이 컴퓨터의 푸시 기기 목록 보기 또는 기기 하나의 권한 취소·복원",
+  "cli.mobile_help.devices_command": "list(기본값), revoke <device_id> 또는 unrevoke <device_id>",
+  "cli.mobile_help.devices_device_id": "`lop mobile devices` 명령이 나열하는 device_id. revoke/unrevoke에 필요",
+  "cli.mobile_help.devices_port": "모바일 데몬의 포트(기본값: 데몬 자체 기본값)",
+  "cli.mobile_help.uninstall": "LaunchAgent 제거",
+  "cli.mobile_help.uninstall_purge": "비밀번호도 함께 삭제",
+  "cli.mobile_help.serve": "데몬 실행(포그라운드)",
+  "cli.mobile_help.doctor": "휴대폰 접근용 읽기 전용 진단(공유해도 안전)",
+  "cli.mobile_help.doctor_json": "진단 결과를 JSON 형식으로 출력"
+}

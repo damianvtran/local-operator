@@ -1,0 +1,10 @@
+{
+  "relay.diagram.close": "Закрити діаграму",
+  "relay.diagram.copied": "Скопійовано",
+  "relay.diagram.copy": "Копіювати код",
+  "relay.diagram.copy_failed": "Не вдалося скопіювати",
+  "relay.diagram.error.title": "Не вдалося намалювати діаграму",
+  "relay.diagram.full_size": "Повний розмір",
+  "relay.diagram.save": "Зберегти SVG",
+  "relay.diagram.view": "Діаграма"
+}

@@ -1,0 +1,14 @@
+{
+  "cli.hub_help.hub": "Status de atualização do Agent Hub",
+  "cli.hub_help.status": "Mostrar quais agentes e equipes obtidos têm atualizações no hub",
+  "cli.hub_help.status_json": "Emitir o payload de rota do desktop",
+  "cli.hub_help.links": "Listar todos os links do hub (íntegros ou não) com origem, escopo e política",
+  "cli.hub_help.links_json": "Emitir o payload de links do desktop",
+  "cli.hub_help.link": "Editar a política independente de um link do hub",
+  "cli.hub_help.link_set": "Definir a política de subscribe e/ou auto_push deste link",
+  "cli.hub_help.link_set_link_id": "O ID do link, de `lop hub links`",
+  "cli.hub_help.link_set_subscribe": "Sincronização de entrada sem supervisão para este link",
+  "cli.hub_help.link_set_auto_push": "Publicação de saída sem supervisão para este link",
+  "cli.hub_help.link_set_expected_revision": "A revisão da política que você viu por último (CAS); se omitida, ela é lida de novo antes",
+  "cli.hub_help.link_set_confirm_public_egress": "Consentimento explícito para publicar alterações de sua autoria em uma origem PÚBLICA"
+}

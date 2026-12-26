@@ -1,0 +1,5 @@
+{
+  "wire.tool_rows.bridge.roster.verb.failed": "Não foi possível ler os membros da sala",
+  "wire.tool_rows.bridge.roster.verb.running": "Lendo os membros da sala",
+  "wire.tool_rows.bridge.roster.verb.settled": "Membros da sala lidos"
+}

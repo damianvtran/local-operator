@@ -1,0 +1,12 @@
+{
+  "wire.phone_access.title": "الوصول من الهاتف",
+  "wire.phone_access.description": "كيف يُبقي هذا الحاسوب نفق Radient الخاص بتطبيق الهاتف عاملًا. تُطبَّق التغييرات عند تسجيل الدخول التالي.",
+  "wire.phone_access.auto_setup.label": "إعادة ربط الوصول من الهاتف بعد تسجيل الدخول",
+  "wire.phone_access.auto_setup.help": "عند تسجيل الدخول إلى Radient على حاسوب لديه وصول من الهاتف، يُعاد ربط نفقه أو إصلاحه في الخلفية. لا يفعّل الفوترة ولا ينفق رصيدًا أبدًا؛ وإنما يُعرض عليك أي سعر أو رصيد ناقص.",
+  "wire.phone_access.away_after.label": "الإرسال إلى الهاتف عند ابتعادي عن حاسوبي لمدة",
+  "wire.phone_access.away_after.help": "المدة التي يمكن أن يقضيها هذا الحاسوب دون إدخال من لوحة المفاتيح أو الفأرة قبل أن تنتقل مهمة منتهية كانت ستظهر لك هنا إلى هاتفك بدلًا من ذلك. يُحتسب قفل الشاشة ابتعادًا فورًا. يتطلب تطبيق سطح المكتب.",
+  "wire.phone_access.away_after.choice.1m.label": "دقيقة واحدة",
+  "wire.phone_access.away_after.choice.2m.label": "دقيقتين",
+  "wire.phone_access.away_after.choice.5m.label": "5 دقائق",
+  "wire.phone_access.away_after.choice.10m.label": "10 دقائق"
+}

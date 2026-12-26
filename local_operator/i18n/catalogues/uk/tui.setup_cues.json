@@ -1,0 +1,4 @@
+{
+  "tui.setup_cues.setup_placeholder": "Введіть {command}, щоб почати",
+  "tui.setup_cues.no_provider_cue": "Спершу підключіть обліковий запис ШІ: введіть {command}"
+}

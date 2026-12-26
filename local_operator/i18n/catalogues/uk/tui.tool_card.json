@@ -1,0 +1,18 @@
+{
+  "tui.tool_card.chip.you": "ви:",
+  "tui.tool_card.fetch.cache": "кеш {state}",
+  "tui.tool_card.fetch.fetched": "Отримано: {url}",
+  "tui.tool_card.fetch.final": "(кінцевий: {url})",
+  "tui.tool_card.hint.collapse": "згорнути",
+  "tui.tool_card.hint.expand": "розгорнути",
+  "tui.tool_card.hint.interrupt": "{chord} — перервати",
+  "tui.tool_card.imagegen.requests_ahead": "{count, plural, one {{shown} запит попереду} few {{shown} запити попереду} many {{shown} запитів попереду} other {{shown} запиту попереду}}",
+  "tui.tool_card.live.earlier_lines": "{count, plural, one {{shown} попередній рядок} few {{shown} попередні рядки} many {{shown} попередніх рядків} other {{shown} попереднього рядка}}",
+  "tui.tool_card.live.earlier_output_hidden": "попередній вивід не показано",
+  "tui.tool_card.live.no_output_yet": "виводу ще немає",
+  "tui.tool_card.live.running": "виконується",
+  "tui.tool_card.more.diff_lines": "{count, plural, one {ще {shown} рядок diff} few {ще {shown} рядки diff} many {ще {shown} рядків diff} other {ще {shown} рядка diff}}",
+  "tui.tool_card.more.lines": "{count, plural, one {ще {shown} рядок} few {ще {shown} рядки} many {ще {shown} рядків} other {ще {shown} рядка}}",
+  "tui.tool_card.more.search_lines": "{count, plural, one {ще {shown} рядок пошуку} few {ще {shown} рядки пошуку} many {ще {shown} рядків пошуку} other {ще {shown} рядка пошуку}}",
+  "tui.tool_card.status.stop_unconfirmed": "зупинка: невідомо"
+}

@@ -1,0 +1,8 @@
+{
+  "wire.settings.transcript_display.choice.by_response.description": "كل رد مكتمل",
+  "wire.settings.transcript_display.choice.by_response.label": "حسب الرد",
+  "wire.settings.transcript_display.choice.by_turn.description": "إجابة واحدة لكل دور",
+  "wire.settings.transcript_display.choice.by_turn.label": "حسب الدور",
+  "wire.settings.transcript_display.help": "«حسب الدور» يختزل كل دور إلى إجابته. «حسب الرد» يُبقي كل رد مكتمل على الشاشة مع بقاء الإجابة النهائية للدور معلَّمة.",
+  "wire.settings.transcript_display.label": "عرض نص المحادثة"
+}

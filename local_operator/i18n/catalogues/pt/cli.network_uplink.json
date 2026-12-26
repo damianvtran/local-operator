@@ -1,0 +1,10 @@
+{
+  "cli.network_uplink.no_connection": "Este dispositivo não tem rota para a internet.",
+  "cli.network_uplink.dual": "este dispositivo tem rotas IPv4 e IPv6",
+  "cli.network_uplink.ipv4_only": "este dispositivo tem uma rota IPv4 e nenhuma rota IPv6",
+  "cli.network_uplink.ipv6_only": "este dispositivo tem uma rota IPv6 e nenhuma rota IPv4",
+  "cli.network_uplink.no_ipv4_for_peer": "A rede deste dispositivo não tem rota IPv4; {peer} tem apenas endereços IPv4",
+  "cli.network_uplink.no_ipv6_for_peer": "A rede deste dispositivo não tem rota IPv6; {peer} tem apenas endereços IPv6",
+  "cli.network_uplink.not_answering": "{peer} não está respondendo a partir desta rede",
+  "cli.network_uplink.check_network": "verifique a rede deste dispositivo"
+}

@@ -1,0 +1,8 @@
+{
+  "wire.providers.connect.key_invalid_characters": "يحتوي هذا المفتاح على أحرف لا يجوز أن يحتويها مفتاح API. أعد نسخه ثم أعد المحاولة.",
+  "wire.providers.connect.key_rejected": "رفض {label} مفتاح API هذا. تحقق منه ثم أعد المحاولة.",
+  "wire.providers.connect.key_rejected_cta": "رفض {label} مفتاح API هذا. تحقق منه في لوحة تحكم {label} (أخطاء الكتابة، أو المسافات الزائدة، أو الإلغاء، أو الفوترة والأذونات)، ثم أعد المحاولة عبر {command}.",
+  "wire.providers.connect.key_unreachable": "تعذّر الوصول إلى {label} للتحقق من هذا المفتاح. حُفظ دون التحقق منه.",
+  "wire.providers.connect.key_unverified": "تعذّر على {label} التحقق من هذا المفتاح الآن (HTTP {status}). حُفظ دون التحقق منه.",
+  "wire.providers.connect.suggested_automatic": "تلقائي"
+}

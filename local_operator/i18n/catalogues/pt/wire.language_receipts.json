@@ -1,0 +1,10 @@
+{
+  "wire.language_receipts.show_terminal": "idioma: {tag} ({name}) — /language <value>; espaço abre a lista",
+  "wire.language_receipts.show_options": "idioma: {tag} ({name}) — {options}",
+  "wire.language_receipts.unknown_terminal": "idioma desconhecido {echo} — pressione espaço para listar",
+  "wire.language_receipts.unknown_options": "idioma desconhecido {echo} — disponíveis: {options}",
+  "wire.language_receipts.already": "idioma: já é {key} — corresponde a {tag} ({name})",
+  "wire.language_receipts.unregistered": "idioma: a configuração não está registrada nesta build",
+  "wire.language_receipts.save_failed": "idioma: não foi possível salvar {key} — {error}",
+  "wire.language_receipts.saved": "idioma: {key} salvo — ativo {tag} ({name})"
+}

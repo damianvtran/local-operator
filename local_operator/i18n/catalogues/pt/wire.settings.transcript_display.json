@@ -1,0 +1,8 @@
+{
+  "wire.settings.transcript_display.choice.by_response.description": "cada resposta concluída",
+  "wire.settings.transcript_display.choice.by_response.label": "Por resposta",
+  "wire.settings.transcript_display.choice.by_turn.description": "uma resposta por turno",
+  "wire.settings.transcript_display.choice.by_turn.label": "Por turno",
+  "wire.settings.transcript_display.help": "Por turno condensa cada turno em sua resposta. Por resposta mantém cada resposta concluída na tela, com a resposta final do turno ainda marcada.",
+  "wire.settings.transcript_display.label": "Exibição da transcrição"
+}

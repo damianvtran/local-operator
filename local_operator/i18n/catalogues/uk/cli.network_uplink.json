@@ -1,0 +1,10 @@
+{
+  "cli.network_uplink.no_connection": "Цей пристрій не має маршруту до інтернету.",
+  "cli.network_uplink.dual": "цей пристрій має маршрути IPv4 та IPv6",
+  "cli.network_uplink.ipv4_only": "цей пристрій має маршрут IPv4 і не має маршруту IPv6",
+  "cli.network_uplink.ipv6_only": "цей пристрій має маршрут IPv6 і не має маршруту IPv4",
+  "cli.network_uplink.no_ipv4_for_peer": "Мережа цього пристрою не має маршруту IPv4; {peer} має лише адреси IPv4",
+  "cli.network_uplink.no_ipv6_for_peer": "Мережа цього пристрою не має маршруту IPv6; {peer} має лише адреси IPv6",
+  "cli.network_uplink.not_answering": "{peer} не відповідає з цієї мережі",
+  "cli.network_uplink.check_network": "перевірте мережу цього пристрою"
+}

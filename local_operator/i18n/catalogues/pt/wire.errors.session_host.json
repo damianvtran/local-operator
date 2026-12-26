@@ -1,0 +1,6 @@
+{
+  "wire.errors.session_host.unsupported": "Este computador não pode executar o host de sessões em segundo plano, então a sessão não foi iniciada. Use um computador com um gerenciador de serviços em segundo plano compatível.",
+  "wire.errors.session_host.unavailable": "O host de sessões em segundo plano não respondeu, então a sessão não foi iniciada. Aguarde um momento antes de tentar novamente.",
+  "wire.errors.session_host.refused": "O host de sessões em segundo plano recusou-se a iniciar esta sessão. A sessão não foi iniciada. Verifique logs/session-host.log na pasta de configuração do Local Operator antes de tentar novamente.",
+  "wire.errors.session_host.dead_bootstrap": "Este processo perdeu o acesso aos serviços do sistema do macOS. Nenhum worker foi iniciado. Se estiver retomando uma sessão, verifique o que foi executado antes. Tente novamente em um terminal ou aplicativo separado que esteja funcionando."
+}

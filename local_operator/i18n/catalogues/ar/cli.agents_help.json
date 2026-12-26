@@ -1,0 +1,23 @@
+{
+  "cli.agents_help.agents": "إدارة الوكلاء",
+  "cli.agents_help.list": "عرض جميع الوكلاء",
+  "cli.agents_help.list_page": "رقم الصفحة المراد عرضها (الافتراضي: 1)",
+  "cli.agents_help.list_perpage": "عدد الوكلاء في كل صفحة (الافتراضي: 10)",
+  "cli.agents_help.create": "إنشاء وكيل جديد",
+  "cli.agents_help.create_name": "اسم الوكيل المراد إنشاؤه",
+  "cli.agents_help.delete": "حذف وكيل (محليًا بالاسم أو من Radient بالمعرّف)",
+  "cli.agents_help.delete_name": "اسم الوكيل المراد حذفه محليًا",
+  "cli.agents_help.delete_id": "معرّف الوكيل المراد حذفه من Radient",
+  "cli.agents_help.delete_org": "حذف وكيل من مساحة عمل هذه المؤسسة بدلًا من المركز العام (مشاركة Agent Hub على مستوى المؤسسة؛ تتطلب `lop login radient`)",
+  "cli.agents_help.push": "عملية push (رفع) لوكيل إلى Radient؛ تمرّ عمليات النشر باستخدام `--org` أو `--hub-id` عبر مسار المعاينة والتأكيد (رموز الخروج: 0 تم النشر، 1 خطأ، 2 معاينة فقط مع وجود تغييرات معلّقة، 3 مرفوض، 130 ملغى)",
+  "cli.agents_help.push_name": "اسم الوكيل لعملية push إلى Radient",
+  "cli.agents_help.push_id": "معرّف الوكيل لعملية push إلى Radient (استبدال صريح)",
+  "cli.agents_help.push_org": "النشر في مساحة عمل هذه المؤسسة بدلًا من المركز العام (مشاركة Agent Hub على مستوى المؤسسة؛ تتطلب `lop login radient`)",
+  "cli.agents_help.push_hub_id": "إعادة نشر (استبدال) إدراج المركز هذا من الوكيل المحلي (مع فحص المراجع الشخصية أولًا)؛ يتطلب --name (علمًا بأن --id معرّف محلي)",
+  "cli.agents_help.pull": "عملية pull (تنزيل) لوكيل من Radient",
+  "cli.agents_help.pull_id": "معرّف الوكيل لعملية pull من Radient",
+  "cli.agents_help.pull_org": "عملية pull من مساحة عمل هذه المؤسسة بدلًا من المركز العام (مشاركة Agent Hub على مستوى المؤسسة؛ تتطلب `lop login radient`)",
+  "cli.agents_help.sync": "تحديث الوكلاء المبدئيين المثبّتين والوكلاء المسحوبين من المركز إلى أحدث نص لهم",
+  "cli.agents_help.sync_name": "مزامنة الملف المثبّت بهذا الاسم فقط",
+  "cli.agents_help.sync_all": "مزامنة كل وكيل مبدئي مثبّت وكل وكيل مسحوب من المركز (الافتراضي عند غياب --name)"
+}

@@ -1,0 +1,6 @@
+{
+  "network.skill_transfer.receipt.local_routing": "لم تُثبَّت أي لقطة للمهارات. ستختار الوجهة المهارات محليًا.",
+  "network.skill_transfer.receipt.pinned": "ثبّتت الوجهة اختيار المهارات الخاص بالمصدر؛ ولن تُحمَّل إلا المهارات المحلية المطابقة.",
+  "network.skill_transfer.receipt.unconfirmed": "لم تؤكد الوجهة لقطة المهارات. لا تفترض أنها تستخدم اختيار المصدر.",
+  "network.skill_transfer.receipt.write_failed": "تعذّر على الوجهة حفظ لقطة المهارات. أُبقيت النسخة المرحلية ولم تُنشر."
+}

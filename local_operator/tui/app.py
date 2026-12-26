@@ -22086,8 +22086,9 @@ class OperatorApp(App[None]):
                 # here and their chosen name a row above (fold resolution).
                 from local_operator.aida import naming as aida_naming
 
+                shown_name = aida_naming.localized_display_name(aida_naming.display_name())
                 return (
-                    f"{AIDA_MARKER} {aida_naming.display_name()} can't reply yet"
+                    f"{AIDA_MARKER} {shown_name} can't reply yet"
                     f"{unsent_part}: {AIDA_NO_PROVIDER_CUE}",
                     starting,
                 )
@@ -58097,8 +58098,9 @@ class OperatorApp(App[None]):
         if self._resume_factory is None:
             from local_operator.aida import naming as aida_naming
 
+            name = aida_naming.localized_display_name(aida_naming.display_name())
             self._system_notice(
-                _t(_x.aida_no_launcher(name=aida_naming.display_name())),
+                _t(_x.aida_no_launcher(name=name)),
                 "warning",
             )
             return
@@ -58123,26 +58125,27 @@ class OperatorApp(App[None]):
         # Never raises: the default stands in when the key is unset or the
         # stored value is unusable (see local_operator.aida.naming).
         name = aida_naming.display_name()
+        shown_name = aida_naming.localized_display_name(name)
         try:
             session_id = await ensure_session()
         except Exception as error:  # noqa: BLE001 — a boot path never raises
             logger.warning("aida: ensure failed", exc_info=True)
             self._system_notice(
-                _t(_x.aida_ensure_failed(marker=AIDA_MARKER, name=name, error=str(error))),
+                _t(_x.aida_ensure_failed(marker=AIDA_MARKER, name=shown_name, error=str(error))),
                 "warning",
             )
             return
         if session_id is None:
             if aida_state.env_disabled():
-                notice(_t(_x.aida_disabled_env(marker=AIDA_MARKER, name=name)), "warning")
+                notice(_t(_x.aida_disabled_env(marker=AIDA_MARKER, name=shown_name)), "warning")
             else:
-                notice(_t(_x.aida_disabled_config(marker=AIDA_MARKER, name=name)), "warning")
+                notice(_t(_x.aida_disabled_config(marker=AIDA_MARKER, name=shown_name)), "warning")
             return
         if self._conversation_id() == session_id:
             if text:
                 self._submit_command_prompt(text, attachments)
             elif not await self._aida_retry_greeting_in_place(session_id, name):
-                notice(f"{AIDA_MARKER} This conversation is {name}'s — already open.")
+                notice(f"{AIDA_MARKER} This conversation is {shown_name}'s — already open.")
             return
         if text:
             self._pending_aida_prompt = (session_id, text, attachments)
@@ -58169,13 +58172,14 @@ class OperatorApp(App[None]):
         # below — never raises (the default stands in). The fold's resolution
         # keeps her rename propagating through THIS first-run surface too.
         name = aida_naming.display_name()
+        shown_name = aida_naming.localized_display_name(name)
         self._aida_setup_view = True
         try:
             await aida_pkg.ensure_session()
         except Exception:  # noqa: BLE001 — the view must render regardless
             logger.warning("aida: ensure in the no-provider view failed", exc_info=True)
         block = (
-            f"{AIDA_MARKER} {name} — your chief of staff. She can't reply yet: "
+            f"{AIDA_MARKER} {shown_name} — your chief of staff. She can't reply yet: "
             f"{AIDA_NO_PROVIDER_CUE}"
         )
         if text:
@@ -58191,7 +58195,7 @@ class OperatorApp(App[None]):
         # frame reads as HER waiting state rather than generic setup; the
         # toast is the short form for a user who missed the block.
         self._announce_on_splash(
-            AIDA_NO_PROVIDER_CUE, "warning", headline=f"{name} — connect a provider"
+            AIDA_NO_PROVIDER_CUE, "warning", headline=f"{shown_name} — connect a provider"
         )
 
     async def _route_first_run_boot(self) -> bool:
@@ -58251,6 +58255,10 @@ class OperatorApp(App[None]):
 
     def _announce_aida_waking_outcome(self, outcome: str, name: str) -> None:
         """Paint the single-line waking status/warning splash with a state-carrying toast."""
+        from local_operator.aida import naming as aida_naming
+
+        # Display-only native-script default name; custom names pass through.
+        name = aida_naming.localized_display_name(name)
         if outcome == "paused":
             self._announce_on_splash(
                 _t(_x.aida_waking_paused(name=name)),
@@ -58422,6 +58430,7 @@ class OperatorApp(App[None]):
             if not aida_state.is_aida_session(root, sid):
                 return
             name = aida_naming.display_name()
+            shown_name = aida_naming.localized_display_name(name)
             prior = self._aida_first_run_outcome
             outcome: str | None = None
             if prior is not None and prior[0] == sid:
@@ -58450,13 +58459,14 @@ class OperatorApp(App[None]):
             if record.get("failed_at") is not None:
                 reason = str(record.get("last_error") or "provider error")
                 self._system_notice(
-                    _t(_x.aida_waking_failed_notice(name=name, reason=reason)), "warning"
+                    _t(_x.aida_waking_failed_notice(name=shown_name, reason=reason)),
+                    "warning",
                 )
                 self._announce_aida_waking_outcome("failed", name)
                 return
             self._aida_waking_greeting = True
             self._aida_waking_deadline = time.monotonic() + 30.0
-            self._working_fallback = _t(_x.aida_waking_activity(name=name))
+            self._working_fallback = _t(_x.aida_waking_activity(name=shown_name))
             self._start_working_block(ends_empty_state=False)
             if self._status is not None:
                 self._status.update(streaming=True)
@@ -58481,6 +58491,7 @@ class OperatorApp(App[None]):
 
             root = config_dir()
             name = aida_naming.display_name()
+            shown_name = aida_naming.localized_display_name(name)
             record = onboarding.greeting_record(root)
             state = record.get("state")
             failed_at = record.get("failed_at")
@@ -58493,7 +58504,8 @@ class OperatorApp(App[None]):
                 # Emit the unbounded failure detail ONCE in a wrapped transcript
                 # NoticeBlock and keep the single-line splash concise (<=74 cells).
                 self._system_notice(
-                    _t(_x.aida_waking_failed_notice(name=name, reason=reason)), "warning"
+                    _t(_x.aida_waking_failed_notice(name=shown_name, reason=reason)),
+                    "warning",
                 )
                 self._announce_aida_waking_outcome("failed", name)
                 return
@@ -58593,8 +58605,9 @@ class OperatorApp(App[None]):
 
         # Read OFF the try, so the failure receipt below can always name her:
         # ``display_name`` never raises (the default stands in for an unset or
-        # unusable value), which is exactly what makes that safe.
-        name = aida_naming.display_name()
+        # unusable value), which is exactly what makes that safe. ``name`` is
+        # only used in display strings below, never in routing or control args.
+        name = aida_naming.localized_display_name(aida_naming.display_name())
         try:
             root = config_dir()
             if word == "status":
@@ -58765,8 +58778,9 @@ class OperatorApp(App[None]):
         self._pending_aida_prompt = None
         from local_operator.aida import naming as aida_naming
 
+        shown_name = aida_naming.localized_display_name(aida_naming.display_name())
         self._system_notice(
-            f"{AIDA_MARKER} Request not sent — {aida_naming.display_name()}'s "
+            f"{AIDA_MARKER} Request not sent — {shown_name}'s "
             "conversation did not open, so nothing ran.",
             "warning",
         )
@@ -60131,7 +60145,8 @@ class OperatorApp(App[None]):
             from local_operator.paths import config_dir
 
             if aida.enabled() and onboarding.first_run_pending(config_dir()):
-                tail = f"opening {naming.display_name()}…"
+                opening_name = naming.localized_display_name(naming.display_name())
+                tail = f"opening {opening_name}…"
         except Exception:  # noqa: BLE001
             pass
         return f"✓ Connected {who} — {tail}"
@@ -61948,7 +61963,11 @@ class OperatorApp(App[None]):
                     if self._aida_waking_greeting:
                         from local_operator.aida import naming as aida_naming
 
-                        headline = _t(_x.aida_waking_headline(name=aida_naming.display_name()))
+                        headline = _t(
+                            _x.aida_waking_headline(
+                                name=aida_naming.localized_display_name(aida_naming.display_name())
+                            )
+                        )
                     self._announce_on_splash(receipt, "success", headline=headline)
                 if defer_phone_offer:
                     await self._offer_phone_access(notice, ends_empty_state=False)
@@ -62008,12 +62027,13 @@ class OperatorApp(App[None]):
             # than red "login failed" error (RFC §5.3 / D-4).
             from local_operator.i18n.keys import cli_login
             from local_operator.i18n.messages import render_record
+            from local_operator.i18n.resolve import RTL_LOCALES
             from local_operator.i18n.text import active_locale
             from local_operator.tui.i18n_status import wrapped_display_rows
 
             denied_msg = cli_login.denied()
             record = render_record(denied_msg.code, dict(denied_msg.params), locale=active_locale())
-            if record.source_locale == "ur":
+            if record.source_locale in RTL_LOCALES:
                 self._append_block(
                     NoticeBlock(
                         record.text,
@@ -67800,6 +67820,8 @@ class OperatorApp(App[None]):
             splash_headline = mfa_headline or getattr(message, "headline", "") or None
             self._announce_on_splash(splash_text, message.kind, headline=splash_headline)
             return
+        from local_operator.i18n.resolve import RTL_LOCALES
+
         if mfa_record is not None:
             from local_operator.tui.i18n_status import strip_display_controls
             from local_operator.tui.i18n_status import (
@@ -67811,7 +67833,7 @@ class OperatorApp(App[None]):
             spans = mfa_spans
 
             def mfa_display_rows(_raw: str, cells: int) -> list[str] | None:
-                if record.source_locale != "ur":
+                if record.source_locale not in RTL_LOCALES:
                     return None
                 try:
                     return mfa_wrapped_display_rows(record, cells, spans)
@@ -67852,7 +67874,7 @@ class OperatorApp(App[None]):
             def display_rows(_raw: str, cells: int) -> list[str] | None:
                 return (
                     wrapped_display_rows(record, cells, spans)
-                    if record.source_locale == "ur"
+                    if record.source_locale in RTL_LOCALES
                     else None
                 )
 

@@ -1,0 +1,4 @@
+{
+  "cli.logout_help.logout": "Sair de um provedor (remove as credenciais armazenadas)",
+  "cli.logout_help.provider": "Provedor do qual sair"
+}

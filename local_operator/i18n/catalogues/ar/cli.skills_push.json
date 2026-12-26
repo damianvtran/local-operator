@@ -1,0 +1,9 @@
+{
+  "cli.skills_push.stale_base": "انتقل المركز إلى {head} بعد خط أساس عملية push لهذا الارتباط {base}، لذا لم يُنشر شيء: فعملية merge مع خط أساس أقدم قد تعيد نشر نص استبدله المركز منذ ذلك الحين.",
+  "cli.skills_push.stale_base_next": "الخطوة التالية الآمنة: يشير خط أساس push الآن إلى رأس المركز {head}. راجع تغييرات المركز عبر `lop skills sync --name {name} --check`، ثم شغّل `lop skills push {name}` مرة أخرى؛ وستُعاد تعديلاتك المحلية فوق المستند الحالي في المركز.",
+  "cli.skills_push.stale_base_bundle_next": "الخطوة التالية الآمنة: اجلب شجرة المركز إلى نسختك عبر `lop skills sync --name {name}`، وأعد تطبيق تغييرك، ثم شغّل `lop skills push {name}` مرة أخرى.",
+  "cli.skills_push.merge_refused_next": "الخطوة التالية الآمنة: يشير خط أساس push الآن إلى رأس المركز{head}. شغّل `lop skills sync --name {name}` لجلب تغييرات المركز إلى نسختك (وحلّ أي تعارض يبلّغ عنه)، وأعد تطبيق تعديلك إن ضاع، ثم شغّل `lop skills push {name}`. لا تنسخ إصدارًا أقدم فوق نص المركز.",
+  "cli.skills_push.verified": "تم التحقق: رأس المركز {revision} يحتوي تمامًا على المستند الذي أرسلته عملية push هذه.",
+  "cli.skills_push.verify_mismatch": "تحذير: رأس المركز {revision} لا يطابق المستند الذي أرسلته عملية push هذه؛ وقد يحتوي المركز الآن على محتوى مختلف. افحصه عبر `lop skills sync --name {name} --check` قبل تنفيذ push مرة أخرى.",
+  "cli.skills_push.verify_unavailable": "لم يتم التحقق: تعذّرت إعادة قراءة المركز بعد عملية push ({reason}). تحقق منه عبر `lop skills sync --name {name} --check`."
+}

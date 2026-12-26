@@ -1,0 +1,5 @@
+{
+  "relay.agent_avatar.alt": "Foto de {name}",
+  "relay.agent_avatar.change": "Alterar a foto de {name}",
+  "relay.agent_avatar.desktop_hint": "Altere esta foto no aplicativo desktop"
+}

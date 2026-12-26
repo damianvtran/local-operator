@@ -1,0 +1,11 @@
+{
+  "cli.stop_help.stop": "Parar uma sessão lop em execução (encerramento cooperativo, depois sinais)",
+  "cli.stop_help.target": "nome da conversa / id da sessão / pid / trecho do diretório de trabalho (sem diferenciar maiúsculas de minúsculas)",
+  "cli.stop_help.pid": "alvo pelo pid exato",
+  "cli.stop_help.session": "alvo pelo id exato da sessão",
+  "cli.stop_help.all": "parar todas as sessões desta máquina (pede confirmação em um TTY; --yes para pular)",
+  "cli.stop_help.yes": "pular a confirmação de --all (obrigatório quando stdin não é um TTY)",
+  "cli.stop_help.json": "resultado legível por máquina para cada alvo",
+  "cli.stop_help.timeout": "tempo de espera por sessão para a parada cooperativa antes de enviar sinais (padrão 10)",
+  "cli.stop_help.force": "avançar além de uma recusa ou de um pulo: sinalizar um alvo cujo socket não consegue confirmar a identidade, um que informa um turno em andamento ou um que já está saindo após um sinal — cada um desses pode interromper o turno em que está. Desnecessário para um runtime cooperativo no meio de um turno: o stop simples o encerra rapidamente, pelo socket"
+}

@@ -1,0 +1,13 @@
+{
+  "wire.guard_work_safety.choice.no": "ні (потрібне схвалення; виключити)",
+  "wire.guard_work_safety.choice.unknown": "невідомо (паузи не враховувати)",
+  "wire.guard_work_safety.choice.yes": "так (дозволено без запиту)",
+  "wire.guard_work_safety.continue_in_scope.help": "Чи може дозволена багатокрокова робота тривати без запитів між кроками. Лише локально; ніколи не обходить справжню перевірку.",
+  "wire.guard_work_safety.continue_in_scope.label": "Продовжувати в межах завдання",
+  "wire.guard_work_safety.deploy_autonomous.help": "Чи можуть дозволені розгортання й випуски відбуватися без запитів. Лише локально; ніколи не обходить справжню перевірку.",
+  "wire.guard_work_safety.deploy_autonomous.label": "Автономні розгортання",
+  "wire.guard_work_safety.merge_autonomous.help": "Чи можна виконувати звичайні операції merge PR/MR без запитів після проходження перевірки коду та CI. Лише локально; ніколи не обходить справжню перевірку.",
+  "wire.guard_work_safety.merge_autonomous.label": "Автономний merge PR/MR",
+  "wire.guard_work_safety.section.description": "Локальні типові значення, які Radient Guard використовує, щоб виявляти зайві паузи для схвалення. Ніколи не надсилаються на сервер і не скасовуються файлами репозиторію.",
+  "wire.guard_work_safety.section.title": "Політика безпеки роботи Guard"
+}

@@ -1,0 +1,6 @@
+{
+  "tui.busy_delivery.queue_notice": "em fila — espera, ferramentas continuam",
+  "tui.busy_delivery.both_notice": "na fila — espera, depois guia se demorar",
+  "tui.busy_delivery.steer_notice": "guiando — pode parar uma ferramenta em execução",
+  "tui.busy_delivery.steer_joined_notice": "guiando — sai com a sua orientação"
+}

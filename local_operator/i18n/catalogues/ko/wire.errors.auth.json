@@ -1,0 +1,15 @@
+{
+  "wire.errors.auth.account_not_found": "공급자 계정을 찾을 수 없어요",
+  "wire.errors.auth.auth_refusal": "{error}",
+  "wire.errors.auth.credentials_missing": "이 공급자에 저장된 자격 증명이 없어요.",
+  "wire.errors.auth.input_invalid": "32768자 이하의 비어 있지 않은 값을 입력하세요.",
+  "wire.errors.auth.key_not_accepted": "이 공급자는 API 키를 받지 않아요. 대신 브라우저 로그인으로 연결하거나 다른 공급자를 선택하세요.",
+  "wire.errors.auth.key_rejected": "공급자가 이 API 키를 거부했어요. 오타, 불필요한 공백, 키 폐기 여부, 공급자 대시보드의 계정 결제 및 권한을 확인한 뒤 다시 시도하세요.",
+  "wire.errors.auth.local_probe_unreachable": "이 주소에서 응답하는 서버가 없어요. Ollama, LM Studio, vLLM 또는 로컬 서버를 시작하고 기본 URL과 포트를 확인한 뒤 다시 테스트하세요.",
+  "wire.errors.auth.local_server_only": "로컬 공급자의 서버만 테스트할 수 있어요.",
+  "wire.errors.auth.provider_refusal": "{error}",
+  "wire.errors.auth.server_address_missing": "이 공급자에는 테스트할 서버 주소가 없어요.",
+  "wire.errors.auth.sign_in_missing": "이 로그인은 더 이상 사용할 수 없어요. 처음부터 다시 시작하세요.",
+  "wire.errors.auth.sign_in_not_waiting": "이 로그인은 입력을 기다리고 있지 않아요.",
+  "wire.errors.auth.store_unreadable": "자격 증명 저장소를 읽을 수 없어요 — 공급자 현황 조회에 필요해요. Local Operator 설정 폴더의 권한을 확인하거나 `lop login status` 명령을 실행한 뒤 다시 시도하세요."
+}

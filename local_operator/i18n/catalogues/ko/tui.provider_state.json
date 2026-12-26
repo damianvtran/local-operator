@@ -1,0 +1,11 @@
+{
+  "tui.provider_state.logged_in": "로그인됨",
+  "tui.provider_state.env_key": "환경 변수 키",
+  "tui.provider_state.needs_login": "로그인 필요",
+  "tui.provider_state.local_ready": "서버 설정됨",
+  "tui.provider_state.local_unconfigured": "서버 설정 필요",
+  "tui.provider_state.mfa_enrollment_required": "{org_name} 조직은 2단계 인증이 필요해요. /login radient 명령을 실행해 설정하고 로그인하세요.",
+  "tui.provider_state.mfa_enrollment_required_generic": "조직에서 2단계 인증이 필요해요. /login radient 명령을 실행해 설정하고 로그인하세요.",
+  "tui.provider_state.mfa_reauth_required": "{org_name} 조직은 확인된 로그인이 필요해요. /login radient 명령을 실행해 코드로 로그인하세요.",
+  "tui.provider_state.mfa_reauth_required_generic": "조직에서 확인된 로그인이 필요해요. /login radient 명령을 실행해 코드로 로그인하세요."
+}

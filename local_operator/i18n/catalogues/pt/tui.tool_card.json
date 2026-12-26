@@ -1,0 +1,18 @@
+{
+  "tui.tool_card.chip.you": "eu:",
+  "tui.tool_card.fetch.cache": "cache {state}",
+  "tui.tool_card.fetch.fetched": "Obtido: {url}",
+  "tui.tool_card.fetch.final": "(final: {url})",
+  "tui.tool_card.hint.collapse": "recolher",
+  "tui.tool_card.hint.expand": "expandir",
+  "tui.tool_card.hint.interrupt": "{chord} para interromper",
+  "tui.tool_card.imagegen.requests_ahead": "{count, plural, one {{shown} solicitação à frente} other {{shown} solicitações à frente}}",
+  "tui.tool_card.live.earlier_lines": "{count, plural, one {{shown} linha anterior} other {{shown} linhas anteriores}}",
+  "tui.tool_card.live.earlier_output_hidden": "saída anterior não exibida",
+  "tui.tool_card.live.no_output_yet": "sem saída ainda",
+  "tui.tool_card.live.running": "rodando",
+  "tui.tool_card.more.diff_lines": "{count, plural, one {mais {shown} linha de diff} other {mais {shown} linhas de diff}}",
+  "tui.tool_card.more.lines": "{count, plural, one {mais {shown} linha} other {mais {shown} linhas}}",
+  "tui.tool_card.more.search_lines": "{count, plural, one {mais {shown} linha de busca} other {mais {shown} linhas de busca}}",
+  "tui.tool_card.status.stop_unconfirmed": "parada pendente"
+}

@@ -51,6 +51,68 @@ def test_existing_wave_plural_rules(count) -> None:
     assert plural_category("ur", count) == ("one" if count == 1 else "other")
 
 
+@pytest.mark.parametrize(
+    "tag, canonical, direction, plural_samples",
+    [
+        (
+            "ar_SA.UTF-8",
+            "ar",
+            "rtl",
+            {0: "zero", 1: "one", 2: "two", 3: "few", 11: "many", 100: "other"},
+        ),
+        ("ar-EG", "ar", "rtl", {0: "zero", 2: "two", 103: "few"}),
+        ("ko_KR.UTF-8", "ko", "ltr", {0: "other", 1: "other", 2: "other"}),
+        ("pt_BR.UTF-8", "pt", "ltr", {0: "one", 1: "one", 2: "other", 1000000: "many"}),
+        ("pt-PT", "pt", "ltr", {0: "one", 1: "one", 2: "other"}),
+        (
+            "uk_UA.UTF-8",
+            "uk",
+            "ltr",
+            {
+                0: "many",
+                1: "one",
+                2: "few",
+                5: "many",
+                11: "many",
+                21: "one",
+                22: "few",
+                1.5: "other",
+                1000000: "many",
+            },
+        ),
+        ("uk-UA", "uk", "ltr", {3: "few", 25: "many"}),
+    ],
+)
+def test_new_wave_recognition_direction_plurals_and_ship_gate(
+    tag, canonical, direction, plural_samples, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert resolve.normalise_locale(tag) == canonical
+    assert locale_direction(tag) == direction
+    for count, category in plural_samples.items():
+        assert plural_category(canonical, count) == category
+    # Audit receipts have passed for ar/ko/pt/uk: they are shipped, so live
+    # resolution and picker options admit them and direction metadata matches.
+    assert canonical in resolve.shipped_locales()
+    assert canonical in {value for value, _ in resolve.language_options()}
+    assert resolve.resolve_language(tag, environ={}, system="Linux") == canonical
+    assert locale_direction(canonical) == direction
+    # English metadata itself stays LTR regardless of a tag's direction.
+    assert locale_direction("en") == "ltr"
+    # Negative ship gate: if a locale's ledger pass is absent, live resolution
+    # falls back to English and picker options omit it again.
+    monkeypatch.setattr(
+        resolve,
+        "shipped_locales",
+        lambda: tuple(
+            loc
+            for loc in ("en", "fr", "es", "zh-CN", "ru", "vi", "ur", "hi", "ar", "ko", "pt", "uk")
+            if loc != canonical
+        ),
+    )
+    assert resolve.resolve_language(tag, environ={}, system="Linux") == "en"
+    assert canonical not in {value for value, _ in resolve.language_options()}
+
+
 @pytest.mark.parametrize("tag", ["ur_PK", "ur_IN", "zh_CN", "zh-Hans"])
 def test_existing_formats_use_rfc_latin_digits(tag) -> None:
     # ur-IN's regional Intl default differs; v1 intentionally normalizes to ur
@@ -89,7 +151,10 @@ async def test_mounted_capabilities_metadata_and_catalogue_gate(
                     f"/v1/i18n/catalogues/{locale}/{namespace}",
                     headers={"If-None-Match": "*"},
                 )
-                assert response.status_code == (304 if path.is_file() else 404), (locale, namespace)
+                # Unshipped locales 404 BEFORE disk reads even if catalogue
+                # files have started landing on disk ahead of audit receipts.
+                served = path.is_file() and locale in resolve.shipped_locales()
+                assert response.status_code == (304 if served else 404), (locale, namespace)
         for shipped in ("ur", "zh-CN", "en"):
             control = await client.get(
                 f"/v1/i18n/catalogues/{shipped}/wire.errors", headers={"If-None-Match": "*"}

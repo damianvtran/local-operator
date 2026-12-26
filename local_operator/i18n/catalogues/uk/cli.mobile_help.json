@@ -1,0 +1,19 @@
+{
+  "cli.mobile_help.mobile": "Доступ із телефона: керування сесіями lop на цьому пристрої",
+  "cli.mobile_help.install": "Встановити демон, пароль і LaunchAgent",
+  "cli.mobile_help.status": "Стан демона, шлюз доступу й активні сесії",
+  "cli.mobile_help.daemon_action": "{action, select, start{Запустити} stop{Зупинити} restart{Перезапустити} other{{action}}} демон",
+  "cli.mobile_help.logs": "Стежити за журналами демона та середовищ виконання",
+  "cli.mobile_help.logs_lines": "Рядків на файл (читаються до двох файлів)",
+  "cli.mobile_help.logs_follow": "Стежити за назвою, щоб бачити журнал, створений або ротований під час перегляду (стеження за дескриптором пропускає обидва випадки)",
+  "cli.mobile_help.password": "Показати або змінити пароль порталу",
+  "cli.mobile_help.devices": "Показати push-пристрої цього комп’ютера, відкликати або скасувати відкликання одного з них",
+  "cli.mobile_help.devices_command": "list (типово), revoke <device_id> або unrevoke <device_id>",
+  "cli.mobile_help.devices_device_id": "device_id зі списку `lop mobile devices`; потрібен для revoke/unrevoke",
+  "cli.mobile_help.devices_port": "порт мобільного демона (типово: власний типовий порт демона)",
+  "cli.mobile_help.uninstall": "Видалити LaunchAgent",
+  "cli.mobile_help.uninstall_purge": "Також видалити пароль",
+  "cli.mobile_help.serve": "Запустити демон (на передньому плані)",
+  "cli.mobile_help.doctor": "Діагностика для доступу з телефона лише для читання (безпечно ділитися)",
+  "cli.mobile_help.doctor_json": "Вивести діагностику у форматі JSON"
+}

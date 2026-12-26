@@ -278,22 +278,22 @@ def test_size_guard_passes_within_budget_and_warns_near_it(
 def test_size_guard_fails_over_budget(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     _sized(tmp_path / "a-1.0-py3-none-any.whl", SIZE["BUDGET"] + 1)
     assert SIZE["main"]([str(tmp_path)]) == 1
-    assert "over the 24 MiB budget" in capsys.readouterr().err
+    assert f"over the {SIZE['BUDGET'] / SIZE['MIB']:g} MiB budget" in capsys.readouterr().err
 
 
 def test_a_tighter_budget_fails_what_the_release_budget_passes(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """PR CI's ``--budget-mib 23.89`` goes red before the release's 24.0 MiB would."""
-    _sized(tmp_path / "a-1.0-py3-none-any.whl", int(23.95 * SIZE["MIB"]))
+    """PR CI's ``--budget-mib 24.89`` goes red before the release's 25.0 MiB would."""
+    _sized(tmp_path / "a-1.0-py3-none-any.whl", int(24.95 * SIZE["MIB"]))
     assert SIZE["main"]([str(tmp_path)]) == 0
-    assert SIZE["main"](["--budget-mib", "23.89", str(tmp_path)]) == 1
-    assert "over the 23.89 MiB budget" in capsys.readouterr().err
+    assert SIZE["main"](["--budget-mib", "24.89", str(tmp_path)]) == 1
+    assert "over the 24.89 MiB budget" in capsys.readouterr().err
 
 
 def test_the_budget_flag_cannot_raise_the_line(tmp_path: Path) -> None:
     with pytest.raises(SystemExit):
-        SIZE["main"](["--budget-mib", "24.5", str(tmp_path)])
+        SIZE["main"](["--budget-mib", str(SIZE["BUDGET"] / SIZE["MIB"] + 0.5), str(tmp_path)])
 
 
 def test_size_guard_fails_on_an_empty_directory(tmp_path: Path) -> None:

@@ -1,0 +1,6 @@
+{
+  "wire.errors.notifications.store_busy": "O armazenamento de notificações está ocupado no momento, então nada mudou. Tente novamente em instantes.",
+  "wire.errors.notifications.store_full": "Este computador está sem espaço em disco, então nada mudou. Libere espaço no volume que contém {where} e tente novamente.",
+  "wire.errors.notifications.store_unavailable": "Não foi possível ler ou gravar o armazenamento de notificações. Tentar novamente não ajudará; verifique {where} e o disco onde ele está.",
+  "wire.errors.notifications.unknown_item": "Essa notificação não está mais em Notificações."
+}

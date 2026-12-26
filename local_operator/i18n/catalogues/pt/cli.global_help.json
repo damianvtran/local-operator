@@ -1,0 +1,20 @@
+{
+  "cli.global_help.debug": "Ativar o modo de depuração com saída detalhada",
+  "cli.global_help.agent": "Selecionar um agente nomeado legado (cria se não existir). Sem --train, use uma sessão persistida separada; exec --profile anexa uma função reutilizável em vez disso.",
+  "cli.global_help.train": "Usar o diretório de histórico de agente legado (ou um agente de salvamento automático) em vez de uma sessão separada. Sessões comuns também são persistidas e retomáveis; --resume tem precedência sobre essa seleção de diretório.",
+  "cli.global_help.description": "\n    Local Operator - Um ambiente para modelos de IA agênticos executarem tarefas no dispositivo local.\n\n    Oferece suporte a várias plataformas de hospedagem, incluindo DeepSeek, OpenAI, Anthropic, Ollama, Kimi\n    e Alibaba. Entre os recursos estão chat interativo, execução segura de código,\n    histórico de conversa com reconhecimento de contexto e verificações de segurança integradas.\n\n    Configure seu modelo e sua plataforma de hospedagem preferidos por meio de argumentos de linha de comando. Seu\n    arquivo de configuração fica em ~/.local-operator/config.yml e pode ser editado diretamente.\n",
+  "cli.global_help.resume": "Retomar uma sessão anterior por ID, reproduzindo sua transcrição. O ID é o impresso quando uma sessão é interrompida com Ctrl+C duas vezes e é o nome do diretório em ~/.local-operator/sessions. Passe --resume sem ID para reabrir a sessão mais recente.",
+  "cli.global_help.version": "Mostrar o número da versão do programa e sair",
+  "cli.global_help.hosting": "Plataforma de hospedagem a usar (radient, deepseek, openai, anthropic, ollama, kimi, alibaba, google, mistral, test, openrouter, xai, zai)",
+  "cli.global_help.model": "Modelo a usar (ex.: gpt-6-astra, claude-opus-5-5, deepseek-flash, grok-4.7, glm-5.3, gemini-3.8-flash, qwen3.8-max, kimi-k3, mistral-medium-latest, anthropic/claude-opus-5.5). Opcional: quando omitido, o modelo sugerido pelo provedor é usado.",
+  "cli.global_help.run_in": "O diretório de trabalho em que executar o operador.  Deve ser um diretório válido.",
+  "cli.global_help.yolo": "Aprovar automaticamente todas as execuções de ferramentas (níveis de leitura/escrita/execução) sem perguntar",
+  "cli.global_help.no_tui": "Desativar a TUI em tela cheia; usar o REPL headless simples",
+  "cli.global_help.tui": "Forçar a TUI em tela cheia mesmo quando stdout não é um tty (dá erro claro se a TUI não puder rodar sem um tty)",
+  "cli.global_help.yolo_conditional": "Condicional para a criação de peer deste verbo: a sessão só inicia sem supervisão quando o dispositivo de destino concede a este a capacidade `unattended`",
+  "cli.global_help.propagated_resume": "Retomar uma sessão anterior por ID. Sem ID, retoma a mais recente.",
+  "cli.global_help.propagated_hosting": "Plataforma de hospedagem desta execução (ex.: anthropic, openai, openrouter)",
+  "cli.global_help.propagated_model": "Modelo a usar nesta execução",
+  "cli.global_help.propagated_run_in": "Diretório de trabalho em que executar o operador",
+  "cli.global_help.temporary": "Iniciar um chat temporário: ele fica fora do histórico e é excluído depois de ficar ocioso (30 minutos por padrão)."
+}

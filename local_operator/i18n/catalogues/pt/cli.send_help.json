@@ -1,0 +1,9 @@
+{
+  "cli.send_help.send": "Enviar uma mensagem a outra sessão lop local (sem precisar de cmux)",
+  "cli.send_help.target": "nome da conversa / id da sessão / trecho do diretório de trabalho (sem diferenciar maiúsculas de minúsculas). Omita ao usar --pid/--session; informar os dois é recusado.",
+  "cli.send_help.message": "texto da mensagem; omita para ler o corpo de stdin. Com --pid/--session, um único posicional É a mensagem, e digitar um enquanto também envia um corpo por pipe é recusado.",
+  "cli.send_help.pid": "alvo pelo pid exato",
+  "cli.send_help.session": "alvo pelo id exato da sessão",
+  "cli.send_help.steer": "injetar no meio do turno (guiar) em vez da caixa de correio padrão",
+  "cli.send_help.wake": "se o alvo estiver ocioso, iniciar um turno agora (somente no modo caixa de entrada)"
+}

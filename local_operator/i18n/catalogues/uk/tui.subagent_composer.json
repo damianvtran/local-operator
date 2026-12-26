@@ -1,0 +1,20 @@
+{
+  "tui.subagent_composer.actor_you": "Ви",
+  "tui.subagent_composer.note.live": "напишіть субагенту · esc поверне повідомлення з черги",
+  "tui.subagent_composer.note.paused": "призупинено — надсилання його відновить",
+  "tui.subagent_composer.note.pending": "у черзі до запуску",
+  "tui.subagent_composer.note.settled": "надсилання відновить цього субагента",
+  "tui.subagent_composer.note.unsupported": "середовище не підтримує повідомлення субагентам",
+  "tui.subagent_composer.placeholder": "Повідомлення для {label}…",
+  "tui.subagent_composer.receipt.injected": "спрямовано {label} — дійде на наступному кроці",
+  "tui.subagent_composer.receipt.paused": "{label} призупинено — надішліть повідомлення, щоб відновити",
+  "tui.subagent_composer.receipt.queued": "у черзі для {label} до запуску",
+  "tui.subagent_composer.receipt.resumed": "{label} відновлено з вашим повідомленням",
+  "tui.subagent_composer.refused.child_not_live": "{label} не виконується — натисніть enter ще раз, щоб відновити",
+  "tui.subagent_composer.refused.generic": "Повідомлення для {label} відхилено: {detail}",
+  "tui.subagent_composer.refused.model": "Зміну моделі для {label} відхилено: {detail}",
+  "tui.subagent_composer.model.effort_set": "{label} — рівень міркування: {effort}",
+  "tui.subagent_composer.model.effort_listing": "{label} — рівень міркування: {current} — рівні: {levels}",
+  "tui.subagent_composer.model.effort_unavailable": "{label}: рівні міркування не підтримуються",
+  "tui.subagent_composer.model.switched": "{label} — модель: {model}"
+}

@@ -1,0 +1,3 @@
+{
+  "wire.wakes_supervisor.shared_unit_mismatch": "이 저장소는 공유 유닛이 서비스하는 저장소가 아니라서 launchd에서는 관리할 수 없어요"
+}

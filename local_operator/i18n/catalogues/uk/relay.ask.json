@@ -1,0 +1,13 @@
+{
+  "relay.ask.context.messages": "{count, plural, one {# повідомлення від вас після запитання (останнє о {time})} few {# повідомлення від вас після запитання (останнє о {time})} many {# повідомлень від вас після запитання (останнє о {time})} other {# повідомлення від вас після запитання (останнє о {time})}}",
+  "relay.ask.dismiss.answered_in_chat": "Відповідь дано в розмові",
+  "relay.ask.dismiss.answered_in_chat_note": "Ви вже відповіли в розмові",
+  "relay.ask.dismiss.cancel": "Скасувати",
+  "relay.ask.dismiss.moot": "Більше не потрібно",
+  "relay.ask.dismiss.moot_note": "Агент перестає чекати на відповідь",
+  "relay.ask.dismiss.open": "Закрити…",
+  "relay.ask.dismiss.receipt": "Закрито — відповідь не надіслано",
+  "relay.ask.dismiss.receipt_answered_in_chat": "Закрито — відповідь дано в розмові",
+  "relay.ask.dismiss.receipt_moot": "Закрито — більше не потрібно",
+  "relay.ask.dismiss.title": "{count, plural, one {Закрити це запитання} few {Закрити ці запитання} many {Закрити ці запитання} other {Закрити ці запитання}}"
+}

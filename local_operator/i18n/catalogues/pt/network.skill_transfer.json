@@ -1,0 +1,6 @@
+{
+  "network.skill_transfer.receipt.local_routing": "Nenhum snapshot de habilidades foi fixado. O destino selecionará as habilidades localmente.",
+  "network.skill_transfer.receipt.pinned": "O destino fixou a seleção de habilidades da origem; somente habilidades locais correspondentes serão carregadas.",
+  "network.skill_transfer.receipt.unconfirmed": "O destino não confirmou um snapshot de habilidades. Não presuma que ele esteja usando a seleção da origem.",
+  "network.skill_transfer.receipt.write_failed": "O destino não conseguiu salvar o snapshot de habilidades. A cópia preparada foi mantida e não foi publicada."
+}

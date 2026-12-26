@@ -47,7 +47,13 @@ CONFIG_KEY = "language"
 #: The full supported value space, in the RFC's order. Membership here is
 #: NECESSARY for a tag to survive normalisation; SHIPMENT (the ledger) decides
 #: whether it can be selected — see :func:`shipped_locales`.
-SUPPORTED_LOCALES = ("en", "fr", "es", "zh-CN", "ru", "vi", "ur", "hi")
+SUPPORTED_LOCALES = ("en", "fr", "es", "zh-CN", "ru", "vi", "ur", "hi", "ar", "ko", "pt", "uk")
+
+#: Right-to-left scripts among the supported locales. Consumers that project
+#: bidi isolates or choose page direction key off this set (or
+#: :func:`locale_direction`) rather than naming ``ur`` alone, which left Arabic
+#: rendering without isolates once Arabic joined the supported set.
+RTL_LOCALES: frozenset[str] = frozenset({"ur", "ar"})
 
 
 def _data_path(name: str) -> Path:
@@ -401,6 +407,10 @@ _LANGUAGE_NAMES = {
     "vi": "Vietnamese",
     "ur": "Urdu",
     "hi": "Hindi",
+    "ar": "Arabic",
+    "ko": "Korean",
+    "pt": "Portuguese",
+    "uk": "Ukrainian",
 }
 
 
@@ -423,6 +433,10 @@ _NATIVE_NAMES = {
     "vi": "Tiếng Việt",
     "ur": "اردو",
     "hi": "हिन्दी",
+    "ar": "العربية",
+    "ko": "한국어",
+    "pt": "Português",
+    "uk": "Українська",
 }
 
 
@@ -430,13 +444,14 @@ def locale_direction(locale: str | None) -> str:
     """Recognized text direction, not permission to render or mirror a client.
 
     Use the same normalization vocabulary as language resolution so OS aliases
-    cannot disagree with their canonical tag. Urdu is the only RTL language in
-    this v1 supported set (RFC §2.7); unknown tags safely inherit English's LTR.
+    cannot disagree with their canonical tag. ``RTL_LOCALES`` (Urdu and Arabic)
+    are RTL; unknown tags safely inherit English's LTR.
     Callers negotiating live copy must pass the SHIPPED resolved language, not
-    the raw preference: held Urdu still renders English, whose direction is LTR.
-    This metadata does not claim TUI shaping or client RTL layout is implemented.
+    the raw preference: held RTL locales still render English, whose direction
+    is LTR. This metadata does not claim TUI shaping or client RTL layout is
+    implemented.
     """
-    return "rtl" if normalise_locale(locale) == "ur" else "ltr"
+    return "rtl" if normalise_locale(locale) in RTL_LOCALES else "ltr"
 
 
 def language_name(locale: str) -> str:

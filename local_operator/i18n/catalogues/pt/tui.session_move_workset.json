@@ -1,0 +1,13 @@
+{
+  "tui.session_move_workset.title_sends": "Enviar os arquivos de trabalho para {device}?",
+  "tui.session_move_workset.title_stays": "Mover sem os arquivos de trabalho?",
+  "tui.session_move_workset.checkbox_sends": "Tenho certeza de que {device} deve receber estes arquivos",
+  "tui.session_move_workset.checkbox_stays": "Entendo que estes arquivos de trabalho permanecem em {source}",
+  "tui.session_move_workset.confirm": "Mover",
+  "tui.session_move_workset.cancel": "Cancelar",
+  "tui.session_move_workset.loading": "Verificando os arquivos de trabalho desta conversa…",
+  "tui.session_move_workset.cancelled": "Movimentação cancelada — nada foi movido.",
+  "tui.session_move_workset.confirm_without": "Mover sem os arquivos de trabalho",
+  "tui.session_move_workset.checkbox_without": "Entendo que quaisquer arquivos de trabalho permanecem em {source}",
+  "tui.session_move_workset.title_blocked": "Ainda não é possível mover"
+}

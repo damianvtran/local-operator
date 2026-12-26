@@ -1,0 +1,17 @@
+{
+  "wire.sessions.approval_park_local": "estacionar {address} se estiver ociosa: encerra o runtime para liberar memória e mantém os despertares e monitores armados; recusado enquanto estiver em atividade",
+  "wire.sessions.approval_park_self": "estacionar esta sessão depois deste turno: encerra o runtime para liberar memória e mantém os despertares e monitores armados",
+  "wire.sessions.approval_stop_local": "parar {address} se estiver ociosa: libera o lease da sessão e nunca envia sinais; recusado enquanto estiver em atividade",
+  "wire.sessions.approval_stop_peer": "parar {address} em {peer}: sempre recusado nesta build, nada será enviado",
+  "wire.sessions.park_done": "Sessão “{name}” estacionada — {wakes, plural, one {# despertar} other {# despertares}} e {monitors, plural, one {# monitor} other {# monitores}} continuam armados; o supervisor a reabre quando um deles disparar",
+  "wire.sessions.park_self_refused_busy": "Esta sessão não pode se estacionar enquanto um subagente, uma tarefa em segundo plano ou uma pergunta em aberto ainda estiver pendente, então nada foi agendado. Estacione-a quando esse trabalho terminar.",
+  "wire.sessions.park_self_scheduled": "Esta sessão será estacionada assim que este turno terminar: o runtime sai para liberar memória e continuam armados {wakes, plural, one {# despertar} other {# despertares}} e {monitors, plural, one {# monitor} other {# monitores}}. Ela reabre quando um deles disparar ou chegar uma mensagem.",
+  "wire.sessions.stop_dormant_hint": "Parar torna os despertares e monitores dela DORMENTES até a sessão ser reaberta. Para liberar memória e mantê-los armados, use op='park'.",
+  "wire.sessions.stop_pending": "Parada aceita pela sessão “{name}”, mas ela não havia saído após {seconds} s. Nenhum sinal foi enviado — leia a lista de sessões antes de tentar de novo.",
+  "wire.sessions.stop_refused_busy": "A sessão “{name}” está em atividade agora (um turno, uma aprovação, um subagente ou uma tarefa em segundo plano), então nada foi parado e nenhum sinal foi enviado. Tente de novo quando ela estiver ociosa.",
+  "wire.sessions.stop_refused_old_owner": "A sessão “{name}” executa uma build mais antiga que não consegue garantir uma parada somente quando ociosa, então nada foi parado e nenhum sinal foi enviado. Tentar de novo não mudará isso — peça ao operador que a pare.",
+  "wire.sessions.stop_refused_unanswered": "A sessão “{name}” não respondeu, então não foi possível confirmar uma parada somente quando ociosa e nenhum sinal foi enviado. Leia a lista de sessões primeiro — ela pode já ter sumido.",
+  "wire.sessions.stop_refused_wake": "A sessão “{name}” está ociosa, mas um despertar agendado vence dentro da janela de espera, então nada foi parado e nenhum sinal foi enviado. Tente de novo depois que esse despertar disparar.",
+  "wire.sessions.stop_remote_refused": "Uma sessão em outro dispositivo não pode ser parada daqui nesta build: não é possível garantir uma saída somente quando ociosa e sem sinal, então nada foi enviado. O operador pode pará-la nesse dispositivo.",
+  "wire.sessions.stop_self_refused": "Esse alvo é esta sessão, e uma sessão não pode parar a si mesma. Pare-a a partir de outra sessão."
+}

@@ -1,0 +1,14 @@
+{
+  "relay.usage_reset.badge": "Скинути · {count}",
+  "relay.usage_reset.confirm_title": "{provider} · Обліковий запис {index} з {count}",
+  "relay.usage_reset.confirm_prompt": "{count, plural, one {Витрачає 1 кредит скидання з наявних (#); скидає вікна лімітів облікового запису.} few {Витрачає 1 кредит скидання з наявних (#); скидає вікна лімітів облікового запису.} many {Витрачає 1 кредит скидання з наявних (#); скидає вікна лімітів облікового запису.} other {Витрачає 1 кредит скидання з наявних (#); скидає вікна лімітів облікового запису.}}",
+  "relay.usage_reset.cancel": "Скасувати",
+  "relay.usage_reset.confirm": "Скинути",
+  "relay.usage_reset.busy": "Скидання…",
+  "relay.usage_reset.outcome_reset": "{count, plural, =0 {Скидання застосовано.} one {Скидання застосовано — очищено # вікно.} few {Скидання застосовано — очищено # вікна.} many {Скидання застосовано — очищено # вікон.} other {Скидання застосовано — очищено # вікна.}}",
+  "relay.usage_reset.outcome_already_redeemed": "Це скидання вже було застосовано.",
+  "relay.usage_reset.outcome_no_credit": "Кредитів скидання не залишилося.",
+  "relay.usage_reset.outcome_nothing_to_reset": "Жоден ліміт не перевищено, тому очищати вікна не довелося.",
+  "relay.usage_reset.outcome_failed": "Скидання не підтверджено. Повторіть, щоб перевірити — другий кредит не буде витрачено.",
+  "relay.usage_reset.refused": "Нічого не витрачено — скидання відхилено. Оновіть список."
+}

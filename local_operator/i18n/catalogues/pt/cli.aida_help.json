@@ -1,0 +1,6 @@
+{
+  "cli.aida_help.aida": "Notas do perfil da Aida: registre o que ela deve lembrar",
+  "cli.aida_help.note": "Anexar uma nota à seção “About the operator” de system_prompt.md",
+  "cli.aida_help.note_text": "A nota a registrar; omita para lê-la de STDIN",
+  "cli.aida_help.note_description": "Registra uma nota em <config root>/system_prompt.md, dentro da seção marcada “About the operator”, para que toda sessão e subagente futuros a vejam. O arquivo é resolvido a partir da raiz de configuração e nunca é um argumento; a nota não pode conter os marcadores de seção. Omita TEXT para ler a nota de STDIN (notas de várias linhas não precisam de aspas)."
+}

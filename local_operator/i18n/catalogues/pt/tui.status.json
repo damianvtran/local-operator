@@ -1,0 +1,10 @@
+{
+  "tui.status.agents": "{count, plural, one {# agente} other {# agentes}}",
+  "tui.status.band.starting": "iniciando…",
+  "tui.status.band.working": "trabalhando",
+  "tui.status.jobs": "{count, plural, one {# tarefa} other {# tarefas}}",
+  "tui.status.model.connecting": "conectando…",
+  "tui.status.model.setup": "configuração",
+  "tui.status.tunnel.parked": "acesso remoto desativado",
+  "tui.status.temporary": "temporário"
+}

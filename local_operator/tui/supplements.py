@@ -233,9 +233,9 @@ _WITHHELD_REASON_KEYS: Final = {
 
 #: The reasons list separator per locale -- the relay's ``Intl.ListFormat(unit, short)``
 #: answer, written out because Python has no CLDR list formatter in the dependency set.
-#: zh-CN joins with the ideographic comma and ur with the Arabic comma (i18n audit note);
-#: every other shipped locale uses ", ".
-_LIST_SEPARATORS: Final = {"zh-CN": "、", "ur": "، "}
+#: zh-CN joins with the ideographic comma and ur/ar with the Arabic comma (i18n audit note);
+#: every other shipped locale (including ko and pt) uses ", ".
+_LIST_SEPARATORS: Final = {"zh-CN": "、", "ur": "، ", "ar": "، "}
 
 
 def _list_separator(locale: str) -> str:

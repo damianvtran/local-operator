@@ -1,0 +1,11 @@
+{
+  "wire.settings.hub_defaults.agents.help": "Desativado pausa atualizações; ativado assina novos agentes/habilidades.",
+  "wire.settings.hub_defaults.agents.label": "Atualizar vínculos de agente/habilidade automaticamente",
+  "wire.settings.hub_defaults.agents.off.description": "pausar atualizações de todos os vínculos de agentes e habilidades",
+  "wire.settings.hub_defaults.agents.on.description": "assinar novos vínculos de agentes e habilidades",
+  "wire.settings.hub_defaults.model_default.note": "Os merges do hub usam seu modelo padrão atual. A antiga substituição de modelo do hub é ignorada.",
+  "wire.settings.hub_defaults.teams.help": "Padrão para novos vínculos de equipe; os atuais mantêm suas políticas.",
+  "wire.settings.hub_defaults.teams.label": "Assinar novos vínculos de equipe",
+  "wire.settings.hub_defaults.teams.off.description": "pausar atualizações recebidas de novos vínculos de equipe",
+  "wire.settings.hub_defaults.teams.on.description": "assinar novos vínculos de equipe"
+}

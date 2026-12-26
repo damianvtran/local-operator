@@ -1,0 +1,9 @@
+{
+  "wire.ask_receipts.name.secret_question": "비밀 정보 질문",
+  "wire.ask_receipts.response.answered": "답변함, 전달 중",
+  "wire.ask_receipts.response.declined": "거부함, 에이전트에 알림",
+  "wire.ask_receipts.response.dismissed": "{surface, select, remote{직접 닫음(휴대폰)} tui{직접 닫음(터미널)} chat{직접 닫음(채팅)} desktop{직접 닫음(데스크톱 앱)} other{직접 닫음}}, {reason, select, answered_in_chat{채팅에서 해결됨} other{더 이상 필요 없음}}",
+  "wire.ask_receipts.response.late": "늦게 답변함, 에이전트에 알림",
+  "wire.ask_receipts.timeout.timed_out": "{waited} 후 시간 초과, 에이전트가 답변 없이 진행해요",
+  "wire.ask_receipts.withdrawn.by_agent": "에이전트가 철회함"
+}

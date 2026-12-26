@@ -1,0 +1,14 @@
+{
+  "network.readiness.mcp.ref_other_network_remedy": "يزامن الجهاز {peer} المراجع {refs} عبر شبكة غير الشبكة التي رفض فيها الجهاز {owner} مزامنتها، لذا لا يمكن إعادة المحاولة في هذا الإصدار لا بتشغيل `lop network mcp credentials --repair` على {peer} ولا بإعادة المشاركة على {owner}؛ يلزم إجراء مزامنة موجّهة إلى الشبكة",
+  "network.readiness.mcp.ref_refused": "لا يستطيع الجهاز {peer} استخدام المراجع المشتركة {refs} للخادم {server}: رفض الجهاز {owner} آخر مزامنة لها (رُصد الرفض عند {when})",
+  "network.readiness.mcp.ref_refused_other_network": "آخر مزامنة للجهاز {peer} للمراجع المشتركة {refs} للخادم {server} من الجهاز {owner} رُفضت عند {when}، وقد يكون ذلك قديمًا؛ وسُجّل هذا الرفض في شبكة غير الشبكة التي يزامن الجهاز {peer} عبرها",
+  "network.readiness.mcp.ref_refused_other_network_undated": "آخر مزامنة للجهاز {peer} للمراجع المشتركة {refs} للخادم {server} من الجهاز {owner} رُفضت في وقت لم يُسجَّل، وقد يكون ذلك قديمًا؛ وسُجّل هذا الرفض في شبكة غير الشبكة التي يزامن الجهاز {peer} عبرها",
+  "network.readiness.mcp.ref_refused_remedy": "على {owner}، تأكد من بقاء المراجع {refs} معيّنة ومن استمرار مشاركتها مع {peer}، ثم شغّل `lop network mcp credentials --repair` هناك",
+  "network.readiness.mcp.ref_refused_stale": "آخر مزامنة للجهاز {peer} للمراجع المشتركة {refs} للخادم {server} من الجهاز {owner} رُفضت عند {when}، وقد يكون ذلك قديمًا؛ أعد محاولة المزامنة قبل تغيير أي شيء على {owner}",
+  "network.readiness.mcp.ref_refused_undated": "آخر مزامنة للجهاز {peer} للمراجع المشتركة {refs} للخادم {server} من الجهاز {owner} رُفضت في وقت لم يُسجَّل، وقد يكون ذلك قديمًا؛ أعد محاولة المزامنة قبل تغيير أي شيء على {owner}",
+  "network.readiness.mcp.ref_retry_remedy": "على {peer}، شغّل `lop network mcp credentials --repair` للمحاولة مجددًا",
+  "network.readiness.mcp.references_accepted": "مراجع بيانات الاعتماد للخادم {server} موجودة على {peer}؛ وآخر قبول لنسخته من {refs} الواردة من {owner} كان عند {when}؛ ولم يتم التحقق من استخدام خادم MCP لها",
+  "network.readiness.mcp.references_accepted_stale": "مراجع بيانات الاعتماد للخادم {server} موجودة على {peer}؛ وآخر قبول لنسخته من {refs} الواردة من {owner} كان عند {when}، وقد يكون ذلك قديمًا؛ ولم يتم التحقق من استخدام خادم MCP لها",
+  "network.readiness.mcp.references_accepted_undated": "مراجع بيانات الاعتماد للخادم {server} موجودة على {peer}؛ وآخر قبول لنسخته من {refs} الواردة من {owner} كان في وقت لم يُسجَّل، وقد يكون ذلك قديمًا؛ ولم يتم التحقق من استخدام خادم MCP لها",
+  "network.readiness.mcp.references_present": "مراجع بيانات الاعتماد للخادم {server} موجودة على {peer}؛ ولم يتم التحقق من إمكانية استخدامها"
+}

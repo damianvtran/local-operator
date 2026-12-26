@@ -1,0 +1,8 @@
+{
+  "cli.network_join.attestation_missing_field": "증명 파일 {path}에 비어 있지 않은 “{field}” 값이 없어요",
+  "cli.network_join.attestation_not_json": "증명 파일 {path}의 내용이 JSON 형식이 아니에요",
+  "cli.network_join.attestation_not_object": "증명 파일 {path}의 내용이 JSON 객체가 아니에요",
+  "cli.network_join.attestation_requires_automated": "--attestation 옵션은 풀 멤버를 승인하며, 기다릴 코드가 없어요. --automated 옵션을 추가하세요",
+  "cli.network_join.attestation_unreadable": "증명 파일 {path}의 내용을 읽을 수 없어요({error})",
+  "cli.network_join.flag_attestation": "풀 권한 부여 증명: 프로비저닝 플레인이 작성한 파일(JSON, 필드: payload_b64, signature, key_id). --automated 옵션 필요"
+}

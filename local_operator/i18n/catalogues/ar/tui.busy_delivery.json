@@ -1,0 +1,6 @@
+{
+  "tui.busy_delivery.queue_notice": "في قائمة الانتظار — تنتظر، والأدوات تواصل العمل",
+  "tui.busy_delivery.both_notice": "في قائمة الانتظار — تنتظر، ثم توجّه إن تأخرت",
+  "tui.busy_delivery.steer_notice": "توجيه — قد يوقف أداة قيد التشغيل",
+  "tui.busy_delivery.steer_joined_notice": "توجيه — تخرج مع توجيهك"
+}

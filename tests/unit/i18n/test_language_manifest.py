@@ -23,7 +23,13 @@ from typing import Any, NamedTuple
 import pytest
 
 from local_operator.i18n import catalogues
-from local_operator.i18n.resolve import SUPPORTED_LOCALES
+from local_operator.i18n.resolve import (
+    RTL_LOCALES,
+    SUPPORTED_LOCALES,
+    language_name,
+    language_native_name,
+    locale_direction,
+)
 
 REPO = Path(__file__).resolve().parents[3]
 MANIFEST = REPO / "i18n" / "languages.json"
@@ -286,6 +292,11 @@ def test_manifest_is_schema_versioned_and_matches_the_runtime_list() -> None:
         f"manifest-only={sorted(set(codes) - set(SUPPORTED_LOCALES))}, "
         f"runtime-only={sorted(set(SUPPORTED_LOCALES) - set(codes))}"
     )
+    # Pickers and wave ordering read both lists; they must agree on sequence,
+    # not merely on membership.
+    assert (
+        tuple(codes) == SUPPORTED_LOCALES
+    ), f"{MANIFEST} order {tuple(codes)} != SUPPORTED_LOCALES order {SUPPORTED_LOCALES}"
     assert set(catalogues.locales()) <= set(codes), (
         f"catalogue directories are not declared in {MANIFEST}: "
         f"{sorted(set(catalogues.locales()) - set(codes))}"
@@ -294,7 +305,21 @@ def test_manifest_is_schema_versioned_and_matches_the_runtime_list() -> None:
     assert [language["code"] for language in sources] == ["en"]
     directions = {language["code"]: language["dir"] for language in languages}
     assert directions["ur"] == "rtl"
-    assert all(direction == "ltr" for code, direction in directions.items() if code != "ur")
+    assert directions["ar"] == "rtl"
+    assert directions["uk"] == "ltr"
+    assert len(codes) == len(SUPPORTED_LOCALES) == 12
+    assert codes[-1] == "uk"
+    assert {code for code, direction in directions.items() if direction == "rtl"} == set(
+        RTL_LOCALES
+    )
+    assert all(
+        direction == "ltr" for code, direction in directions.items() if code not in RTL_LOCALES
+    )
+    for language in languages:
+        code = language["code"]
+        assert locale_direction(code) == language["dir"]
+        assert language_native_name(code) == language["native"]
+        assert language_name(code) == language["english"]
 
 
 def test_every_manifest_language_has_a_style_guide() -> None:

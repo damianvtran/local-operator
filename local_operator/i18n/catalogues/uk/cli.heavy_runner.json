@@ -1,0 +1,5 @@
+{
+  "cli.heavy_runner.leftovers_stopped": "залишки зупинено: процеси, які команда залишила запущеними, ще працювали через {grace} с після її завершення, тому їм надіслано SIGTERM (потім SIGKILL), а слот звільнено, щойно вони зникли",
+  "cli.heavy_runner.holder_subagent": "{who} (субагент сесії {owner})",
+  "cli.heavy_runner.holder_subagent_labelled": "{who} (субагент «{label}» сесії {owner})"
+}

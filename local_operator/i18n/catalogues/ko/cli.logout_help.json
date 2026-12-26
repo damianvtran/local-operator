@@ -1,0 +1,4 @@
+{
+  "cli.logout_help.logout": "공급자에서 로그아웃해요(저장된 자격 증명 제거)",
+  "cli.logout_help.provider": "로그아웃할 공급자"
+}

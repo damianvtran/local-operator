@@ -1,0 +1,5 @@
+{
+  "wire.tool_rows.bridge.roster.verb.failed": "Не вдалося отримати список учасників кімнати",
+  "wire.tool_rows.bridge.roster.verb.running": "Отримання списку учасників кімнати",
+  "wire.tool_rows.bridge.roster.verb.settled": "Список учасників кімнати отримано"
+}

@@ -1,0 +1,4 @@
+{
+  "tui.notification_kinds.word_closed": "완료됨",
+  "tui.notification_kinds.word_retired": "업데이트 때문에 종료됨"
+}

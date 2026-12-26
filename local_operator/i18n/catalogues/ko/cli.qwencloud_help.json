@@ -1,0 +1,7 @@
+{
+  "cli.qwencloud_help.qwencloud_ticket": "/usage 명령이 읽는 QwenCloud 콘솔 세션 쿠키를 저장해요",
+  "cli.qwencloud_help.set": "쿠키를 저장해요. 값은 STDIN에서 읽고 argv에는 절대 넣지 않아요",
+  "cli.qwencloud_help.status": "쿠키가 저장되어 있는지와 저장된 지 얼마나 됐는지 보여줘요. 값은 절대 표시하지 않아요",
+  "cli.qwencloud_help.rm": "저장된 쿠키를 제거해요",
+  "cli.qwencloud_help.migrate": "일반 텍스트 티켓을 암호화된 비밀 저장소로 옮겨요"
+}

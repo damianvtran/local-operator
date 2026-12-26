@@ -1,0 +1,23 @@
+{
+  "tui.settings_view.editor.contract": "{save_key} зберігає · {cancel_key} скасовує",
+  "tui.settings_view.editor.contract_unset": "{save_key} зберігає · {cancel_key} скасовує · очистіть, щоб скинути",
+  "tui.settings_view.editor.suggest_long": "{browse_keys} підказки · {complete_key} доповнює · {save_key} зберігає · {cancel_key}",
+  "tui.settings_view.editor.suggest_medium": "{browse_keys} огляд · {complete_key} доповнює · {save_key} зберігає",
+  "tui.settings_view.editor.suggest_short": "{browse_keys} · {complete_key} · {save_key} зберігає",
+  "tui.settings_view.pane.agents_empty": "агентів не налаштовано",
+  "tui.settings_view.pane.empty_hint": "{command} показує й підключає їх",
+  "tui.settings_view.pane.more": "{count, plural, one {… ще {shown}} few {… ще {shown}} many {… ще {shown}} other {… ще {shown}}}",
+  "tui.settings_view.pane.providers_empty": "немає входу — {command}",
+  "tui.settings_view.pane.providers_header": "провайдери",
+  "tui.settings_view.pane.tab_agents": "агенти",
+  "tui.settings_view.pane.tab_teams": "команди",
+  "tui.settings_view.pane.teams_empty": "команд не налаштовано",
+  "tui.settings_view.row.add_chain": "+ додати ланцюжок",
+  "tui.settings_view.row.add_hop": "+ додати крок",
+  "tui.settings_view.scope.live": "негайно",
+  "tui.settings_view.scope.never": "ніколи",
+  "tui.settings_view.scope.new_launch": "новий запуск",
+  "tui.settings_view.scope.new_sessions": "нові сесії",
+  "tui.settings_view.section.takes_effect": "застосовується: {scope}",
+  "tui.settings_view.too_short": "термінал надто низький для налаштувань — збільште його висоту"
+}

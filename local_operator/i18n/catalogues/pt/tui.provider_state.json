@@ -1,0 +1,11 @@
+{
+  "tui.provider_state.logged_in": "autenticado",
+  "tui.provider_state.env_key": "chave de ambiente",
+  "tui.provider_state.needs_login": "requer login",
+  "tui.provider_state.local_ready": "servidor configurado",
+  "tui.provider_state.local_unconfigured": "configurar servidor",
+  "tui.provider_state.mfa_enrollment_required": "{org_name} exige verificação em duas etapas. Execute /login radient para configurá-la e entrar.",
+  "tui.provider_state.mfa_enrollment_required_generic": "Sua organização exige verificação em duas etapas. Execute /login radient para configurá-la e entrar.",
+  "tui.provider_state.mfa_reauth_required": "{org_name} exige um login verificado. Execute /login radient para entrar com um código.",
+  "tui.provider_state.mfa_reauth_required_generic": "Sua organização exige um login verificado. Execute /login radient para entrar com um código."
+}

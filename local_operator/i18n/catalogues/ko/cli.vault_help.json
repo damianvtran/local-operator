@@ -1,0 +1,9 @@
+{
+  "cli.vault_help.vault": "이 기기의 에이전트가 팀원이 Radient Vault(Radient Team)에서 공유한 자격 증명을 읽도록 허용해요",
+  "cli.vault_help.connect": "이 에이전트의 키를 만들고, 지문을 보여주고, 승인 페이지를 열어요",
+  "cli.vault_help.no_open": "브라우저를 열지 않고 승인 링크를 출력해요",
+  "cli.vault_help.timeout": "승인을 기다리는 시간(초, 기본값 600)",
+  "cli.vault_help.status": "에이전트 접근이 가능한지, 이 에이전트의 키 지문, 승인 상태를 보여줘요",
+  "cli.vault_help.json": "상태를 JSON 형식으로 출력해요",
+  "cli.vault_help.disconnect": "이 기기의 에이전트 키를 삭제해요(접근 권한 해제는 콘솔에서 별도로 하세요)"
+}

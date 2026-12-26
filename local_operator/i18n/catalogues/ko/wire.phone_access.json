@@ -1,0 +1,12 @@
+{
+  "wire.phone_access.title": "휴대폰 접근",
+  "wire.phone_access.description": "휴대폰 앱이 이 컴퓨터에 계속 접속할 수 있도록 Radient 터널을 유지하는 방식이에요. 변경 사항은 다음 로그인부터 적용돼요.",
+  "wire.phone_access.auto_setup.label": "로그인 후 휴대폰 접근 다시 연결",
+  "wire.phone_access.auto_setup.help": "휴대폰 접근이 이미 설정된 컴퓨터에서 Radient에 로그인하면 백그라운드에서 터널을 다시 연결하거나 복구해요. 결제를 활성화하거나 크레딧을 사용하지 않으며, 가격이나 부족한 크레딧은 대신 직접 보여줘요.",
+  "wire.phone_access.away_after.label": "자리를 비운 지 다음 시간이 지나면 휴대폰으로 보내기:",
+  "wire.phone_access.away_after.help": "이 컴퓨터에서 키보드나 마우스 입력이 없는 시간이 얼마나 지나면, 여기에 표시했을 완료된 작업이 대신 휴대폰으로 가는지 설정해요. 화면을 잠그면 바로 자리 비움으로 간주해요. 데스크톱 앱이 필요해요.",
+  "wire.phone_access.away_after.choice.1m.label": "1분",
+  "wire.phone_access.away_after.choice.2m.label": "2분",
+  "wire.phone_access.away_after.choice.5m.label": "5분",
+  "wire.phone_access.away_after.choice.10m.label": "10분"
+}

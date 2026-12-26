@@ -1,0 +1,18 @@
+{
+  "tui.chrome.banners.body_approval": "Очікує схвалення",
+  "tui.chrome.banners.body_ask": "Очікує вашої відповіді",
+  "tui.chrome.banners.body_background": "Ви були в іншій сесії",
+  "tui.chrome.banners.body_background_digest": "Відкрийте панель сесій (Ctrl+B)",
+  "tui.chrome.banners.body_complete": "Завдання виконано",
+  "tui.chrome.banners.body_error": "Зупинено через помилку",
+  "tui.chrome.banners.body_interrupted": "Зупинено до завершення",
+  "tui.chrome.banners.body_update": "Агент позначив оновлення",
+  "tui.chrome.banners.context_attention": "Потрібна увага",
+  "tui.chrome.banners.context_complete": "Завершено",
+  "tui.chrome.banners.context_input_required": "Потрібне введення",
+  "tui.chrome.banners.context_interrupted": "Перервано",
+  "tui.chrome.banners.context_mixed": "Різні результати",
+  "tui.chrome.banners.context_retired": "Зміна версії",
+  "tui.chrome.banners.digest_title": "{total, plural, one {Завершено {count} сесію} few {Завершено {count} сесії} many {Завершено {count} сесій} other {Завершено {count} сесії}}",
+  "tui.chrome.banners.fallback_title": "Сесію завершено"
+}

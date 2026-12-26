@@ -1,0 +1,16 @@
+{
+  "cli.hub_org.ineligible": "فهارس المؤسسات ميزة ضمن Radient Team؛ هذا الحساب ليس ضمن مؤسسة بخطة فرق.",
+  "cli.hub_org.choose_org": "ينتمي حسابك إلى عدة مؤسسات بخطة فرق؛ مرّر --org بإحداها:",
+  "cli.hub_org.resolved": "تم تحديد «{ref}» → {hub_id}",
+  "cli.hub_org.ambiguous": "«{ref}» يطابق عدة عناصر؛ مرّر معرّف المركز أو اسمًا أطول:",
+  "cli.hub_org.not_found": "لا يوجد عنصر في المؤسسة «{org}» يطابق «{ref}».",
+  "cli.hub_org.unlinked_copies": "نسخ محلية غير مرتبطة: {names} — شغّل `lop hub org pull` لتبنّيها",
+  "cli.hub_org.plan": "{count, plural, zero {# عناصر} one {عنصر} two {عنصران} few {# عناصر} many {# عنصرًا} other {# عنصر}} لعملية pull، {conflicts, plural, zero {# نسخ محلية غير مرتبطة} one {نسخة محلية غير مرتبطة} two {نسختان محليتان غير مرتبطتين} few {# نسخ محلية غير مرتبطة} many {# نسخة محلية غير مرتبطة} other {# نسخة محلية غير مرتبطة}}؛ أعد التشغيل مع --yes للتطبيق.",
+  "cli.hub_org.adopted_heading": "النسخ المحلية المتبنّاة:",
+  "cli.hub_org.last_enrol": "آخر مزامنة تلقائية: {at}، {pulled, plural, zero {عناصر تمت لها عملية pull: #} one {عناصر تمت لها عملية pull: #} two {عناصر تمت لها عملية pull: #} few {عناصر تمت لها عملية pull: #} many {عناصر تمت لها عملية pull: #} other {عناصر تمت لها عملية pull: #}}",
+  "cli.hub_org.list_failed": "تعذّر سرد عناصر {kind} في المؤسسة: {cause}",
+  "cli.hub_org.ineligible_signed_out": "فهارس المؤسسات ميزة ضمن Radient Team؛ لم يتم تسجيل الدخول إلى Radient (lop login radient).",
+  "cli.hub_org.unknown_org": "لا توجد مؤسسة بخطة فرق تخصك تطابق «{ref}»؛ مرّر --org بإحدى المؤسسات التالية:",
+  "cli.hub_org.plan_empty": "كل شيء مرتبط بالفعل؛ لا يوجد ما يحتاج إلى عملية pull.",
+  "cli.hub_org.team_block_heading": "{org} (مؤسسة)"
+}

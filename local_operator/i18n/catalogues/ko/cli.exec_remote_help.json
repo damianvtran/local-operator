@@ -1,0 +1,15 @@
+{
+  "cli.exec_remote_help.budget_usd": "이번 실행의 지출 한도(미국 달러 기준, 기본값: 서버의 기본 허용 한도)",
+  "cli.exec_remote_help.cancel": "원격 실행을 취소하고 종료",
+  "cli.exec_remote_help.delete": "완료된 원격 실행을 삭제하고 종료",
+  "cli.exec_remote_help.detach": "실행을 지켜보지 않고 실행 ID와 멱등성 키를 출력한 뒤 종료",
+  "cli.exec_remote_help.idempotency_key": "새 키를 만드는 대신 재사용할 멱등성 키(제출한 실행을 재시도해도 두 번 실행되지 않음)",
+  "cli.exec_remote_help.max_hours": "서버가 중지하기 전까지 원격 실행을 허용할 시간(시간 단위, 기본값: 2, 최댓값은 서버가 제한)",
+  "cli.exec_remote_help.network": "실행을 제출할 네트워크의 이름 또는 ID. 이 기기가 둘 이상의 네트워크에 속해 있으면 필수",
+  "cli.exec_remote_help.remote": "이 기기 대신 Radient 원격 컴퓨팅(1단계: 단기 실행)에서 이 작업 실행",
+  "cli.exec_remote_help.repo": "원격 실행이 체크아웃할 Git URL. --remote 사용 시 필수(로컬 파일은 업로드되지 않음)",
+  "cli.exec_remote_help.sha": "--repo에서 체크아웃할 commit. --remote 사용 시 필수",
+  "cli.exec_remote_help.size": "원격 실행의 컴퓨팅 크기: s, m 또는 l(기본값: m)",
+  "cli.exec_remote_help.status": "JSON 형식으로 원격 실행 하나를 출력하고 종료",
+  "cli.exec_remote_help.yes": "--remote-delete 사용 시 묻는 삭제 여부를 미리 확인해 두는 옵션. 터미널이 없으면 필수"
+}

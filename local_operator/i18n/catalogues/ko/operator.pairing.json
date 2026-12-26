@@ -1,0 +1,16 @@
+{
+  "operator.pairing.gesture.mac": "Mac에서 Touch ID 또는 로그인 암호를 요청해요 — Radient 비밀번호가 아니라 Mac 자체의 확인이에요.",
+  "operator.pairing.gesture.windows": "Windows에서 이 작업을 허용할지 물어봐요 — Radient 비밀번호가 아니라 Windows 자체의 확인이에요.",
+  "operator.pairing.gesture.other": "컴퓨터에서 암호를 요청해요 — Radient 비밀번호가 아니라 컴퓨터 자체의 확인이에요.",
+  "operator.pairing.prompt.confirm": "Local Operator에서 이 컴퓨터의 휴대폰을 확인하려면 승인이 필요해요.",
+  "operator.pairing.prompt.remove": "Local Operator에서 이 컴퓨터의 휴대폰을 제거하려면 승인이 필요해요.",
+  "operator.pairing.prompt.setup": "Local Operator에서 이 컴퓨터의 휴대폰 승인 기능을 켜려면 승인이 필요해요.",
+  "operator.pairing.refusal.confirm_needs_code": "이 휴대폰은 Radient 계정을 통해 요청하지 않았으므로 이 컴퓨터에서 코드 비교로는 확인할 수 없어요. 아무것도 승인되지 않았어요. 대신 휴대폰에 표시된 여섯 자리 숫자를 입력하세요.",
+  "operator.pairing.refusal.request_changed": "이 페어링 카드는 표시된 이후 변경됐어요. 아무것도 승인되지 않았어요. 다시 검토하세요.",
+  "operator.pairing.refusal.unknown_request": "해당 ID의 페어링 요청이 없어요.",
+  "operator.pairing.refusal.withdraw_invalid": "철회 요청에는 휴대폰의 서명만 필요해요.",
+  "operator.pairing.refusal.withdraw_forbidden": "이 서명은 페어링을 요청한 휴대폰의 것이 아니에요. 아무것도 철회되지 않았어요.",
+  "operator.pairing.refusal.in_progress": "컴퓨터에서 이미 이 페어링을 확인하는 중이어서 지금은 휴대폰에서 취소할 수 없어요. 대신 컴퓨터에서 거부하세요.",
+  "operator.pairing.refusal.bad_device_id": "이 컴퓨터가 발급한 기기 ID가 아니에요.",
+  "operator.pairing.revoke.unfinished": "이 휴대폰은 더 이상 여기서 승인하거나 알림을 받을 수 없지만, operator 목록에서 제거하는 작업은 끝나지 않았어요. 같은 명령을 다시 실행해 제거를 마무리하세요."
+}

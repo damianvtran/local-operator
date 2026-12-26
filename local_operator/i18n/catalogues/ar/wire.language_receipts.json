@@ -1,0 +1,10 @@
+{
+  "wire.language_receipts.show_terminal": "اللغة: {tag} ({name}) — /language <value>؛ space للتصفح",
+  "wire.language_receipts.show_options": "اللغة: {tag} ({name}) — {options}",
+  "wire.language_receipts.unknown_terminal": "لغة غير معروفة {echo} — اضغط space لعرض القيم",
+  "wire.language_receipts.unknown_options": "لغة غير معروفة {echo} — المتاح: {options}",
+  "wire.language_receipts.already": "اللغة: {key} مضبوطة بالفعل — اللغة الفعلية {tag} ({name})",
+  "wire.language_receipts.unregistered": "اللغة: الإعداد غير مسجّل في هذا البناء",
+  "wire.language_receipts.save_failed": "اللغة: تعذّر حفظ {key} — {error}",
+  "wire.language_receipts.saved": "اللغة: تم حفظ {key} — المفعّلة الآن {tag} ({name})"
+}

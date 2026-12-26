@@ -1,0 +1,9 @@
+{
+  "tui.session_move.ambiguous": "Використовуйте /move <path> для робочого каталогу або /move <session> --to <peer>, щоб перемістити сесію.",
+  "tui.session_move.to_needs_device": "--to потребує пристрою: /move --to <peer|local>",
+  "tui.session_move.cannot_wait": "цей екран не підтримує очікування — виконайте в shell: `lop sessions move <id> --to <to> --wait <seconds>`",
+  "tui.session_move.unsupported_flag": "/move --to приймає лише --keep, --queue, --drop-session-roles і --without-working-set, а не {flag}",
+  "tui.session_move.cli_unavailable": "не вдалося запустити CLI ({reason})",
+  "tui.session_move.deadline_exceeded": "переміщення не завершилося вчасно; повторне виконання `lop sessions move {session} --to {to}` покаже, як далеко воно просунулося",
+  "tui.session_move.cli_no_answer": "CLI завершився з кодом {code} без відповіді"
+}

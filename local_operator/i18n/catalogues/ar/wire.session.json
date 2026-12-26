@@ -1,0 +1,3 @@
+{
+  "wire.session.status.scheduled": "مجدولة ({count, plural, zero {الاستيقاظات: #} one {الاستيقاظات: #} two {الاستيقاظات: #} few {الاستيقاظات: #} many {الاستيقاظات: #} other {الاستيقاظات: #}})"
+}

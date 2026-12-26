@@ -1,0 +1,8 @@
+{
+  "cli.failures.error_line": "{prog}: خطأ: {message}",
+  "cli.failures.required": "الوسائط التالية مطلوبة: {names}",
+  "cli.failures.invalid_choice": "الوسيطة {argument}: اختيار غير صالح: {value} (اختر من {choices})",
+  "cli.failures.invalid_command": "أمر {group} غير صالح: {command}",
+  "cli.failures.github_borrow_timeout": "لم تصل بيانات اعتماد GitHub من {owner} خلال {seconds} ثانية؛ أعد تشغيل الأمر",
+  "cli.failures.github_owner_offline": "تسجيل دخول GitHub مُعار من {owner}، وهو لا يستجيب حاليًا؛ وليس لدى هذه الجلسة وصول محفوظ لاستخدامه في الأثناء"
+}

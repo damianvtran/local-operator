@@ -1,0 +1,7 @@
+{
+  "cli.qwencloud_help.qwencloud_ticket": "تخزين ملف تعريف ارتباط جلسة وحدة تحكم QwenCloud الذي يقرؤه /usage",
+  "cli.qwencloud_help.set": "تخزين ملف تعريف الارتباط؛ تُقرأ القيمة من STDIN وليس من argv أبدًا",
+  "cli.qwencloud_help.status": "هل يوجد ملف تعريف ارتباط مخزَّن وكم عمره؛ دون عرض القيمة أبدًا",
+  "cli.qwencloud_help.rm": "إزالة ملف تعريف الارتباط المخزَّن",
+  "cli.qwencloud_help.migrate": "نقل تذكرة نصية صريحة إلى مخزن الأسرار المشفّر"
+}

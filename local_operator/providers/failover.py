@@ -8424,10 +8424,12 @@ def sign_in_required_text(
         )
         message = key(label=label, provider=provider)
     record = render_record(message.code, dict(message.params), locale=locale)
-    # Only Urdu-source copy is projected. The span validator also runs for
+    # Only RTL-source copy is projected. The span validator also runs for
     # other locales and refuses a command glued to prose, which is correct
     # Chinese typography (`使用/login …，`), so it must not see that copy.
-    if not display or record.source_locale != "ur":
+    from local_operator.i18n.resolve import RTL_LOCALES
+
+    if not display or record.source_locale not in RTL_LOCALES:
         return record.text
     spans: list[TechnicalSpan] = []
     commands = (

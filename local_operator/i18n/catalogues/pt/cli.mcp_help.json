@@ -1,0 +1,21 @@
+{
+  "cli.mcp_help.mcp": "Gerenciar servidores MCP",
+  "cli.mcp_help.list": "Listar os servidores MCP configurados (todas as origens combinadas)",
+  "cli.mcp_help.add": "Adicionar um servidor MCP (comando stdio ou URL http/sse)",
+  "cli.mcp_help.add_name": "Nome do servidor",
+  "cli.mcp_help.add_command": "Comando stdio para iniciar o servidor",
+  "cli.mcp_help.add_arg": "Argumento do comando stdio (repetível)",
+  "cli.mcp_help.add_env": "Variável de ambiente KEY=VALUE para o servidor stdio (repetível)",
+  "cli.mcp_help.add_url": "URL do servidor HTTP/SSE (alternativa a --command)",
+  "cli.mcp_help.add_scope": "Escopo de configuração em que gravar (padrão: global ~/.local-operator/mcp.json)",
+  "cli.mcp_help.add_oauth": "Ativar OAuth para um servidor HTTP remoto",
+  "cli.mcp_help.remove_server": "Remover um servidor MCP de um escopo de configuração",
+  "cli.mcp_help.remove_name": "Nome do servidor a remover",
+  "cli.mcp_help.remove_scope": "Escopo de configuração do qual remover (padrão: global)",
+  "cli.mcp_help.login": "Autenticar um servidor MCP com OAuth ativado",
+  "cli.mcp_help.login_name": "Nome do servidor a autenticar",
+  "cli.mcp_help.logout": "Remover a credencial OAuth armazenada de um servidor MCP",
+  "cli.mcp_help.logout_name": "Nome do servidor do qual sair",
+  "cli.mcp_help.reauth": "Sair de um servidor MCP com OAuth e executar uma nova autorização",
+  "cli.mcp_help.reauth_name": "Nome do servidor a reautenticar"
+}

@@ -1,0 +1,10 @@
+{
+  "wire.console.title": "Capacidade do console",
+  "wire.console.description": "Admissão de terminais ativos. O histórico concluído não consome vagas de processo. As alterações afetam inícios futuros e nunca encerram trabalhos em execução.",
+  "wire.console.max_live.label": "Limite de terminais ativos",
+  "wire.console.max_live.help": "32–256; padrão 128. A memória gerenciada, as células de terminal e os recursos nativos disponíveis podem admitir menos terminais. Isto não limita a memória de processos filhos.",
+  "wire.console.max_owner.label": "Terminais de agente por conversa",
+  "wire.console.max_owner.help": "1–32; padrão 8. Cada conversa compartilha o limite global de terminais ativos; terminais concluídos não contam.",
+  "wire.console.user_reserved.label": "Vagas reservadas a terminais do usuário",
+  "wire.console.user_reserved.help": "4–32; padrão 16, limitado a um quarto do limite de terminais ativos. Inícios de agentes não podem consumir estas vagas. O trabalho existente nunca é interrompido."
+}

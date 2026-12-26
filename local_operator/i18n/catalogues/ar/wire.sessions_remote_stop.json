@@ -1,0 +1,13 @@
+{
+  "wire.sessions_remote_stop.approval_stop_peer_force": "إيقاف {address} على {peer} بالقوة: يُرفض دائمًا — لا يُرسل الإيقاف القسري إلى جهاز آخر أبدًا، لذا لن يُرسل شيء",
+  "wire.sessions_remote_stop.approval_stop_peer_idle": "إيقاف {address} على {peer} إذا كانت خاملة هناك: لا ينهيها جهازها إلا عند تأكيد أنها خاملة، ولا يرسل إشارات أبدًا؛ ويُرفض الطلب إن كانت تعمل",
+  "wire.sessions_remote_stop.dormant_hint": "استيقاظاتها وعمليات مراقبتها على {peer} خاملة إلى أن تُفتح الجلسة من جديد هناك. لإعادة تفعيلها، أعد فتحها عبر `sessions op=resume session={address} peer={peer}`.",
+  "wire.sessions_remote_stop.force_refused": "لا يمكن إيقاف جلسة على جهاز آخر من هنا إلا إذا كانت خاملة: لا يُرسل الإيقاف القسري إلى جهاز نظير أبدًا، لذا لم يُرسل شيء. يستطيع المستخدم إيقافها قسرًا على ذلك الجهاز.",
+  "wire.sessions_remote_stop.not_running": "«{name}» ليست قيد التشغيل على {peer}، لذا لم يكن هناك ما يُوقَف.",
+  "wire.sessions_remote_stop.not_served": "لم ينفّذ {peer} الإيقاف للجلسات الخاملة فقط الذي أُرسل إليه، لذا لم يُوقَف شيء. حدّث ذلك الجهاز، أو اطلب من المستخدم إيقاف الجلسة هناك.",
+  "wire.sessions_remote_stop.pending": "قُبل الإيقاف من «{name}» على {peer}، لكن الجلسة لم تنتهِ بعد {seconds} ثانية. لم تُرسل أي إشارة — تحقق عبر `sessions op=list peer={peer}` قبل إعادة المحاولة.",
+  "wire.sessions_remote_stop.refused_unanswered": "الجلسة «{name}» على {peer} لم تردّ، لذا تعذّر تأكيد الإيقاف للجلسات الخاملة فقط ولم تُرسل أي إشارة. تحقق أولًا عبر `sessions op=list peer={peer}` — فقد تكون الجلسة قد اختفت بالفعل.",
+  "wire.sessions_remote_stop.relay_restart": "مرحّل هذا الجهاز أقدم من lop هذا ولا يستطيع إرسال إيقاف للجلسات الخاملة فقط، لذا لم يُرسل شيء ولم يُوقَف شيء. أعد تشغيله عبر `lop network restart`، ثم أعد المحاولة.",
+  "wire.sessions_remote_stop.unconfirmed": "غير مؤكد: قد تكون الجلسة أُوقفت على {peer} وقد لا تكون، ولم تُعد أي محاولة. تحقق عبر `sessions op=list peer={peer}` قبل إعادة المحاولة.",
+  "wire.sessions_remote_stop.unsupported": "{peer} يعمل ببناء لا يدعم الإيقاف للجلسات الخاملة فقط، لذا لم يُرسل شيء ولم يُوقَف شيء. حدّث ذلك الجهاز، أو اطلب من المستخدم إيقاف الجلسة هناك."
+}

@@ -1,0 +1,6 @@
+{
+  "providers.vertex_prompts.field.project_id": "ID проєкту Google Cloud",
+  "providers.vertex_prompts.field.service_account": "JSON облікового запису служби або шлях до файлу JSON",
+  "providers.vertex_prompts.hint.required": "Enter — надіслати; порожній Enter або Esc скасовує вхід.",
+  "providers.vertex_prompts.prompt.field": "Введіть {field} (порожнє — скасувати): "
+}

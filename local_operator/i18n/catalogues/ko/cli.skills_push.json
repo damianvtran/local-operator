@@ -1,0 +1,9 @@
+{
+  "cli.skills_push.stale_base": "허브가 {head} 리비전으로 이동했고 이 링크의 push 기준은 {base} 리비전이라서 아무것도 게시하지 않았어요. 더 오래된 기준으로 merge하면 허브가 이미 교체한 텍스트를 다시 게시할 수 있어요.",
+  "cli.skills_push.stale_base_next": "안전한 다음 단계: 이제 push 기준이 허브 헤드 {head} 리비전을 가리켜요. `lop skills sync --name {name} --check` 명령으로 허브의 변경 사항을 검토한 다음 `lop skills push {name}` 명령을 다시 실행하세요. 로컬 수정 내용은 허브의 현재 문서 위에 다시 적용돼요.",
+  "cli.skills_push.stale_base_bundle_next": "안전한 다음 단계: `lop skills sync --name {name}` 명령으로 허브의 트리를 내 복사본에 가져오고, 변경 내용을 다시 적용한 다음 `lop skills push {name}` 명령을 다시 실행하세요.",
+  "cli.skills_push.merge_refused_next": "안전한 다음 단계: push 기준을 허브 헤드{head} 시점으로 옮겼어요. `lop skills sync --name {name}` 명령으로 허브의 변경 사항을 내 복사본에 가져오세요(충돌이 보고되면 해결하세요). 수정 내용이 사라졌다면 다시 적용한 다음 `lop skills push {name}` 명령을 실행하세요. 더 오래된 버전을 허브의 텍스트 위에 덮어 복사하지 마세요.",
+  "cli.skills_push.verified": "확인했어요: 허브 헤드 {revision}에 이번 push 작업에서 보낸 문서가 그대로 들어 있어요.",
+  "cli.skills_push.verify_mismatch": "경고: 허브 헤드 {revision}의 내용이 이번 push 작업에서 보낸 문서와 일치하지 않아요. 허브에 다른 내용이 들어 있을 수 있어요. 다시 push하기 전에 `lop skills sync --name {name} --check` 명령으로 확인하세요.",
+  "cli.skills_push.verify_unavailable": "확인하지 못했어요: push 후 허브를 다시 읽을 수 없었어요({reason}). `lop skills sync --name {name} --check` 명령으로 확인하세요."
+}

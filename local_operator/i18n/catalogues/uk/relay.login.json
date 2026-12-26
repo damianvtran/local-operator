@@ -1,0 +1,6 @@
+{
+  "relay.login.page.title": "local operator — вхід",
+  "relay.login.password.label": "пароль",
+  "relay.login.submit.label": "увійти",
+  "relay.login.error.password": "Неправильний пароль."
+}

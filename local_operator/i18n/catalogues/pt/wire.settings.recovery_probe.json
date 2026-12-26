@@ -1,0 +1,10 @@
+{
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.choice.false.description": "manter fallback até a próxima mensagem",
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.choice.true.description": "sondar o principal periodicamente",
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.help": "Verifica periodicamente se o modelo principal se recuperou após um failover transitório.",
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.label": "Sonda de recuperação",
+  "wire.settings.recovery_probe.retry_recoveryprobeinitialdelayms.help": "Espera antes da primeira sonda de recuperação após o failover (60000–86400000; padrão 900000).",
+  "wire.settings.recovery_probe.retry_recoveryprobeinitialdelayms.label": "Atraso da sonda (ms)",
+  "wire.settings.recovery_probe.retry_recoveryprobeintervalms.help": "Espera entre sondas de recuperação enquanto o principal continua fora (60000–86400000; padrão 1800000).",
+  "wire.settings.recovery_probe.retry_recoveryprobeintervalms.label": "Intervalo da sonda (ms)"
+}

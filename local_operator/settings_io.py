@@ -1701,7 +1701,7 @@ def _language_choices() -> tuple[Choice, ...]:
     CALL time through ``choices_source``: the value space must reflect the
     shipped set of the process answering, not of import.
     """
-    from local_operator.i18n.resolve import language_options
+    from local_operator.i18n.resolve import RTL_LOCALES, language_options
 
     return tuple(
         Choice(
@@ -1712,7 +1712,7 @@ def _language_choices() -> tuple[Choice, ...]:
             (
                 # i18n: ignore renderer capability note (English, not catalogue copy)
                 "Terminal: best effort; requires bidi and Arabic shaping."
-                if value == "ur"
+                if value in RTL_LOCALES
                 else ""
             ),
         )

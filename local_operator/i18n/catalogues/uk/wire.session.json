@@ -1,0 +1,3 @@
+{
+  "wire.session.status.scheduled": "Заплановано ({count, plural, one {# пробудження} few {# пробудження} many {# пробуджень} other {# пробудження}})"
+}

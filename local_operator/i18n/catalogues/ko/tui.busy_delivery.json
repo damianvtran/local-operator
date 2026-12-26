@@ -1,0 +1,6 @@
+{
+  "tui.busy_delivery.queue_notice": "대기열 추가 — 기다리며 도구는 계속 실행돼요",
+  "tui.busy_delivery.both_notice": "대기열 추가 — 기다리다 늦으면 끼워 넣어요",
+  "tui.busy_delivery.steer_notice": "끼워 넣기 — 실행 중인 도구가 멈출 수 있어요",
+  "tui.busy_delivery.steer_joined_notice": "끼워 넣기 — 내 끼워 넣기와 함께 전송돼요"
+}

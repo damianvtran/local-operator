@@ -1,0 +1,17 @@
+{
+  "providers.google_ai_ultra.login.description": "تسجيل الدخول باستخدام Google",
+  "providers.google_ai_ultra.oauth.client_not_configured": "لم يُهيَّأ هذا الإصدار من Local Operator لتسجيل الدخول إلى Google AI Ultra.",
+  "providers.google_ai_ultra.oauth.client_changed": "تسجيل الدخول هذا إلى Google AI Ultra يخص عميل OAuth مختلفًا. سجّل الدخول مجددًا.",
+  "providers.google_ai_ultra.oauth.exchange_failed": "تعذّر على Google إكمال تسجيل الدخول إلى Google AI Ultra. حاول مرة أخرى.",
+  "providers.google_ai_ultra.inference.plan_unavailable": "خطة Google AI Ultra غير متاحة لحساب Google هذا. تحقق من الحساب واشتراكه.",
+  "providers.google_ai_ultra.inference.allowance_exhausted": "بلغ حساب Google هذا الحد المسموح به في Google AI Ultra للتطبيقات الخارجية. يمكنك المتابعة في Antigravity: {url}",
+  "providers.google_ai_ultra.inference.request_failed": "تعذّر على Google AI Ultra إكمال الطلب (HTTP {status}).",
+  "providers.google_ai_ultra.inference.stream_incomplete": "أنهى Google AI Ultra الرد قبل اكتماله.",
+  "providers.google_ai_ultra.accounts.select_help": "اختيار حساب Google AI Ultra مخزّن بمعرّفه. اعثر على المعرّفات باستخدام lop login-status.",
+  "providers.google_ai_ultra.accounts.remove_help": "إزالة حساب Google AI Ultra المخزّن بهذا المعرّف فقط.",
+  "providers.google_ai_ultra.accounts.actions": "استخدم /accounts select ID لتبديل حسابات Google AI Ultra، أو /accounts remove ID لتسجيل الخروج من أحدها.",
+  "providers.google_ai_ultra.accounts.selected": "محدّد",
+  "providers.google_ai_ultra.usage.exhaustion_observed": "أفادت Google بأن هذا الحساب بلغ حده الشهري. الحد الحالي ووقت إعادة الضبط غير معروفين.",
+  "providers.google_ai_ultra.usage.allowance_unknown": "لا توفّر Google معلومة عن الحد المتبقي قبل بلوغه.",
+  "providers.google_ai_ultra.usage.monthly_allowance": "الحد الشهري"
+}

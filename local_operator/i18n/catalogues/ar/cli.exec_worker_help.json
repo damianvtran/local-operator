@@ -1,0 +1,13 @@
+{
+  "cli.exec_worker_help.agent": "اختيار الوكيل بالاسم",
+  "cli.exec_worker_help.agent_id": "معرّف الوكيل",
+  "cli.exec_worker_help.control": "نشر سجل جلسة وتشغيل مقبس التحكم لهذا التشغيل",
+  "cli.exec_worker_help.hosting": "تجاوز منصة الاستضافة",
+  "cli.exec_worker_help.job_id": "معرّف مهمة السجل؛ عند تعيينه يضيف العامل سجلًا نهائيًا (finished_at + exit_code) إلى سجل JSONL عند الخروج",
+  "cli.exec_worker_help.json": "إخراج سطر JSON واحد لكل حدث وكيل",
+  "cli.exec_worker_help.model": "تجاوز النموذج",
+  "cli.exec_worker_help.prompt": "الموجّه المراد تنفيذه",
+  "cli.exec_worker_help.resume": "استئناف جلسة سابقة بمعرّفها (أو «@latest»)",
+  "cli.exec_worker_help.train": "وضع التدريب: إلحاق نص المحادثة بدليل الوكيل (--train القديم)",
+  "cli.exec_worker_help.yolo": "موافقة تلقائية على جميع مستويات الأدوات"
+}

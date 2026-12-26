@@ -1,0 +1,4 @@
+{
+  "tui.boot_prompt.returned_to_composer": "Seu prompt de inicialização não foi enviado — está na caixa de mensagem.",
+  "tui.boot_prompt.not_sent_kept_draft": "Seu prompt de inicialização não foi enviado: {prompt}"
+}

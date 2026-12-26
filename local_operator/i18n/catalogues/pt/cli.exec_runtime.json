@@ -1,0 +1,16 @@
+{
+  "cli.exec_runtime.thinking": "· pensando…",
+  "cli.exec_runtime.tool_interrupted": "⊘ chamada de {name} interrompida",
+  "cli.exec_runtime.tool_failed": "✗ {name} falhou",
+  "cli.exec_runtime.output_check_failed": "! verificação da saída falhou ({format}, tentativa {attempt}/{max_attempts}): {reason}",
+  "cli.exec_runtime.retry": "[dim]nova tentativa {attempt}: {error}[/dim]",
+  "cli.exec_runtime.model_fallback": "[dim]recorreu a {selector}[/dim]",
+  "cli.exec_runtime.model_switched": "[dim]trocou para {selector}[/dim]",
+  "cli.exec_runtime.model_returned": "[dim]de volta a {selector}[/dim]",
+  "cli.exec_runtime.compacting": "[dim]compactando o contexto…[/dim]",
+  "cli.exec_runtime.error": "Erro: {sentence}",
+  "cli.exec_runtime.aborted": "[red]abortado[/red]",
+  "cli.exec_runtime.temporary_agent_shell_refused": "um chat temporário é algo que você mesmo inicia; ele não pode ser iniciado a partir do shell de um agente",
+  "cli.exec_runtime.temporary_conflicts_resume": "--temporary inicia um novo chat, então não pode ser combinado com --resume",
+  "cli.exec_runtime.temporary_conflicts_workstream": "--temporary não pode ser combinado com --workstream: um workstream é mantido"
+}

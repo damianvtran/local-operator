@@ -1,0 +1,21 @@
+{
+  "cli.services_status.supervised_by": "관리하는 유닛: {unit}",
+  "cli.services_status.unsupervised_scope": "미관리: {scope}; systemd에서 다시 시작할 수 없어요",
+  "cli.services_status.unsupervised_unknown": "미관리: 확인된 systemd 유닛이 없어요; systemd에서 다시 시작할 수 없어요",
+  "cli.services_status.supervision_unknown": "관리 여부 알 수 없음: 확인된 systemd 유닛이 없어요",
+  "cli.services_status.install_service": "`{command}` 명령으로 설치하세요",
+  "cli.services_status.install_service_help": "Linux 전용: serve systemd 사용자 유닛 설치 및 활성화",
+  "cli.services_status.restart_supervision_limit": "`lop services restart` 명령은 다시 불러올 수 있지만 관리 대상으로 만들 수는 없어요",
+  "cli.services_status.serve_install_linux_only": "serve 서비스 설치는 Linux의 systemd --user 환경에서만 가능해요. macOS serve 동작은 그대로예요",
+  "cli.services_status.serve_unit_written": "기록했어요: {unit}",
+  "cli.services_status.serve_install_isolated_home": "유닛 파일은 기록했지만 이 HOME은 사용자의 systemd 관리자 홈이 아니라서 아무것도 활성화하지 않았어요",
+  "cli.services_status.serve_unit_enabled": "systemd 사용자 서비스를 활성화했어요: {unit}",
+  "cli.services_status.serve_linger_required": "linger 꺼짐: 로그아웃 후에도 유지하려면 `loginctl enable-linger` 실행하세요",
+  "cli.services_status.serve_install_not_serving": "serve 유닛은 활성화됐지만 해당 유닛의 프로세스가 요청을 처리하지 않았어요: {error}",
+  "cli.services_status.serve_install_wrong_cgroup": "serve 유닛이 응답했지만 해당 PID의 cgroup에서 local-operator-serve.service 유닛이 확인되지 않았어요",
+  "cli.services_status.restart_inplace_no_build": "경고: {kind} 설치에는 세대 포인터가 없고 읽을 수 있는 빌드도 없어서 serve 데몬을 새 빌드로 옮길 수 없고, 어떤 serve 데몬에도 시그널을 전혀 보내지 않았어요. `lop services restart` 명령은 관리 대상 데몬을 계속 다시 시작해요. `lop install migrate` 명령을 실행한 뒤 `lop services restart` 명령을 실행하거나, 앱과 데몬을 다시 시작하세요.",
+  "cli.services_status.install_inplace_no_build": "설치: {kind} 설치에는 세대 포인터가 없고 읽을 수 있는 빌드도 없어서 serve 데몬과 비교할 수 없어요",
+  "cli.services_status.serve_inplace_no_build": "세대 포인터가 없고 읽을 수 있는 빌드도 없어서 serve 데몬을 자동으로 옮길 수 없어요. `lop install migrate` 명령을 실행한 뒤 `lop services restart` 명령을 실행하거나, 앱과 데몬을 다시 시작하세요",
+  "cli.services_status.serve_inplace_drift": "경고: {name} 데몬은 {serving} 빌드에서 실행 중이고 설치된 빌드는 {installed} 버전이에요. 이 데몬에는 시그널을 전혀 보내지 않았어요",
+  "cli.services_status.serve_inplace_advice": "이 설치에는 세대 포인터가 없어서 `lop services restart` 명령으로 serve 데몬을 새 빌드로 옮길 수 없어요. 앱이나 `lop serve` 프로세스를 다시 시작하거나, `lop install migrate` 명령을 실행한 뒤 `lop services restart` 명령을 실행하세요."
+}

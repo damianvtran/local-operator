@@ -1,0 +1,7 @@
+{
+  "tui.transcript_display.save_failed": "Не вдалося зберегти відображення транскрипту: {reason}",
+  "tui.transcript_display.set": "Транскрипт: {mode}",
+  "tui.transcript_display.slash": "Згорнути транскрипт за ходом або за відповіддю",
+  "tui.transcript_display.unknown": "Невідомий режим {echo} · виберіть by-turn або by-response",
+  "tui.transcript_display.usage": "Транскрипт: {mode} · виберіть by-turn або by-response"
+}

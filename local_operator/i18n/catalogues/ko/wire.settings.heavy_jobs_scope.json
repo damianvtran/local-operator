@@ -1,0 +1,6 @@
+{
+  "wire.settings.heavy_jobs_scope.choice.false.description": "샘플링 메모리 가드만 사용",
+  "wire.settings.heavy_jobs_scope.choice.true.description": "커널이 한도를 적용",
+  "wire.settings.heavy_jobs_scope.help": "Linux에서는 bash 도구로 실행하는 빌드, 타입 검사, 테스트를 각각 전용 커널 메모리 한도(메모리 예산에 여유분을 더하되 이 기기 RAM의 절반 이하) 안에서 실행해서, 갑작스러운 사용량 급증이 기기 전체가 아니라 해당 명령만 멈추게 해요. 이는 상한일 뿐 보안 경계가 아니며, 명령이 이 한도를 해제할 수 있어요. 끄면 한도 없이 실행하며 샘플링 메모리 가드는 계속 적용돼요. 기기를 운영하는 사람만 끌 수 있어요.",
+  "wire.settings.heavy_jobs_scope.label": "무거운 작업 메모리 한도"
+}

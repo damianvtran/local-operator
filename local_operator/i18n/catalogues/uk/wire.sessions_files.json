@@ -1,0 +1,4 @@
+{
+  "wire.sessions_files.approval_pull": "отримати з {peer} · {file} · сесія {session} · зберегти тут як вкладення; у разі конфлікту пропустити копію в scratchpad",
+  "wire.sessions_files.approval_push": "надіслати на {peer} · {file} · сесія {session} · у його scratchpad; перейменувати копію, якщо ім’я зайняте"
+}

@@ -1,0 +1,10 @@
+{
+  "cli.network_uplink.no_connection": "لا يملك هذا الجهاز مسارًا إلى الإنترنت.",
+  "cli.network_uplink.dual": "لدى هذا الجهاز مسار IPv4 ومسار IPv6",
+  "cli.network_uplink.ipv4_only": "لدى هذا الجهاز مسار IPv4 ولا مسار IPv6",
+  "cli.network_uplink.ipv6_only": "لدى هذا الجهاز مسار IPv6 ولا مسار IPv4",
+  "cli.network_uplink.no_ipv4_for_peer": "شبكة هذا الجهاز بلا مسار IPv4؛ ولدى {peer} عناوين IPv4 فقط",
+  "cli.network_uplink.no_ipv6_for_peer": "شبكة هذا الجهاز بلا مسار IPv6؛ ولدى {peer} عناوين IPv6 فقط",
+  "cli.network_uplink.not_answering": "{peer} لا يرد من هذه الشبكة",
+  "cli.network_uplink.check_network": "تحقق من شبكة هذا الجهاز"
+}

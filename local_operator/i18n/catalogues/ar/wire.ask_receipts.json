@@ -1,0 +1,9 @@
+{
+  "wire.ask_receipts.name.secret_question": "سؤال سري",
+  "wire.ask_receipts.response.answered": "تم الرد، جارٍ التسليم",
+  "wire.ask_receipts.response.declined": "تم الرفض، وأُبلغ الوكيل",
+  "wire.ask_receipts.response.dismissed": "{surface, select, remote{تم التجاهل بقرارك (الهاتف)} tui{تم التجاهل بقرارك (الطرفية)} chat{تم التجاهل بقرارك (المحادثة)} desktop{تم التجاهل بقرارك (تطبيق سطح المكتب)} other{تم التجاهل بقرارك}}، {reason, select, answered_in_chat{حُسم في المحادثة} other{لم يعد مطلوبًا}}",
+  "wire.ask_receipts.response.late": "تم الرد متأخرًا، وأُبلغ الوكيل",
+  "wire.ask_receipts.timeout.timed_out": "انتهت المهلة بعد {waited}، ويمضي الوكيل دون ردك",
+  "wire.ask_receipts.withdrawn.by_agent": "سحبه الوكيل"
+}

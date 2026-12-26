@@ -1,0 +1,20 @@
+{
+  "tui.tool_card.status.cut_off": "cortado",
+  "tui.tool_card.status.error": "erro",
+  "tui.tool_card.status.interrupted": "interrompido",
+  "tui.tool_card.status.not_run": "não executado",
+  "tui.tool_card.status.partial": "Parcial",
+  "tui.tool_card.status.queued": "na fila",
+  "tui.tool_card.status.running": "rodando",
+  "tui.tool_card.status.send.delivery_unconfirmed": "entrega não confirmada",
+  "tui.tool_card.status.send.no_new_wake": "sem despertar",
+  "tui.tool_card.status.send.not_delivered": "não entregue",
+  "tui.tool_card.status.send.receipt_reused": "recibo reusado",
+  "tui.tool_card.status.send.wake_unconfirmed": "despertar sem resposta",
+  "tui.tool_card.status.session_reset": "reset da sessão",
+  "tui.tool_card.status.switch.partial": "trocado (erro)",
+  "tui.tool_card.status.switch.pending": "pendente",
+  "tui.tool_card.status.switch.switched": "trocado",
+  "tui.tool_card.status.switch.unchanged": "sem mudança",
+  "tui.tool_card.status.waiting": "aguarda"
+}

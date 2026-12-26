@@ -1,0 +1,14 @@
+{
+  "cli.hub_shared_help.publish_yes": "Pular as confirmações; não aceita valores não resolvidos (use --accept-unresolved para eles)",
+  "cli.hub_shared_help.publish_preview_only": "Executar a prévia e imprimir o diff sem publicar (sai com código 2 quando generalizaria algo)",
+  "cli.hub_shared_help.publish_json": "Saída da prévia legível por máquina; ela traz os valores de referência e o pin de commit de uso único, então trate-a como sensível",
+  "cli.hub_shared_help.publish_accept_unresolved": "Reconhecer todos os valores que a prévia não conseguiu classificar, publicando-os como estão",
+  "cli.hub_shared_help.publish_allow_internal_ops": "Consentir com a permissão de operações internas para uma publicação de organização (exige --org; mostra o texto de consentimento de forma interativa)",
+  "cli.hub_shared_help.sync_check": "Apenas informar o que está disponível; não alterar nada",
+  "cli.hub_shared_help.sync_prefer": "Resolver um conflito: manter o seu lado ou ficar com o do hub nas seções que ambos alteraram",
+  "cli.hub_shared_help.sync_accept_unknown_baseline": "Aplicar quando a linha de base é desconhecida: as adições do hub são incorporadas e nada do seu é removido",
+  "cli.hub_shared_help.sync_replace": "DESCARTAR sua cópia em favor da do hub (mostra o que descartou; exige --yes)",
+  "cli.hub_shared_help.sync_yes": "Confirmar --replace",
+  "cli.hub_shared_help.sync_dry_run": "Mostrar o que mudaria; não gravar linhas de agente",
+  "cli.hub_shared_help.sync_json": "Emitir o relatório como JSON"
+}

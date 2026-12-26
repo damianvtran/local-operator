@@ -1,0 +1,8 @@
+{
+  "wire.settings.hub_org.auto_enrol.help": "조직의 새 에이전트, 팀, 스킬을 pull하고 구독 상태를 유지해요.",
+  "wire.settings.hub_org.auto_enrol.label": "새 조직 항목 추가",
+  "wire.settings.hub_org.auto_enrol.off.description": "lop hub org pull 실행 시에만",
+  "wire.settings.hub_org.auto_enrol.on.description": "새 항목을 자동으로 추가",
+  "wire.settings.hub_org.description": "조직이 비공개 Agent Hub에서 에이전트, 팀, 스킬을 공유해요. 새 항목을 이 기기에 자동으로 추가할지 선택하세요.",
+  "wire.settings.hub_org.title": "조직 Agent Hub"
+}

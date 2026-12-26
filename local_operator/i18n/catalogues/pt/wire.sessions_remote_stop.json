@@ -1,0 +1,13 @@
+{
+  "wire.sessions_remote_stop.approval_stop_peer_force": "parar {address} em {peer} com force: sempre recusado — force nunca é enviado a outro dispositivo, então nada será enviado",
+  "wire.sessions_remote_stop.approval_stop_peer_idle": "parar {address} em {peer} se a sessão estiver ociosa lá: o dispositivo só a encerra quando confirma que ela está ociosa, e nunca envia sinal; recusado enquanto ela estiver trabalhando",
+  "wire.sessions_remote_stop.dormant_hint": "Seus despertares e monitores em {peer} ficam INATIVOS até a sessão ser reaberta lá. Para rearmá-los, reabra-a com `sessions op=resume session={address} peer={peer}`.",
+  "wire.sessions_remote_stop.force_refused": "Uma sessão em outro dispositivo só pode ser parada daqui se estiver ociosa: force nunca é enviado a um peer, então nada foi enviado. O operador pode forçar a parada nesse dispositivo.",
+  "wire.sessions_remote_stop.not_running": "“{name}” não está em execução em {peer}, então não havia nada a parar.",
+  "wire.sessions_remote_stop.not_served": "{peer} não executou o pedido recebido de parar a sessão apenas se estivesse ociosa, então nada foi parado. Atualize esse dispositivo ou peça ao operador que pare a sessão lá.",
+  "wire.sessions_remote_stop.pending": "pedido de parada aceito por “{name}” em {peer}, mas a sessão não havia saído após {seconds} s. Nenhum sinal foi enviado — verifique com `sessions op=list peer={peer}` antes de tentar de novo.",
+  "wire.sessions_remote_stop.refused_unanswered": "“{name}” não respondeu em {peer}, então não foi possível confirmar a parada restrita a sessões ociosas e nenhum sinal foi enviado. Verifique antes com `sessions op=list peer={peer}` — a sessão pode já ter sumido.",
+  "wire.sessions_remote_stop.relay_restart": "O retransmissor deste dispositivo é mais antigo que este lop e não consegue enviar um pedido de parada restrita a sessões ociosas, então nada foi enviado e nada foi parado. Reinicie-o com `lop network restart` e tente novamente.",
+  "wire.sessions_remote_stop.unconfirmed": "Não confirmado: a sessão pode ou não ter sido parada em {peer}, e nada foi tentado de novo. Verifique com `sessions op=list peer={peer}` antes de tentar novamente.",
+  "wire.sessions_remote_stop.unsupported": "{peer} executa uma build sem suporte à parada restrita a sessões ociosas, então nada foi enviado e nada foi parado. Atualize esse dispositivo ou peça ao operador que pare a sessão lá."
+}

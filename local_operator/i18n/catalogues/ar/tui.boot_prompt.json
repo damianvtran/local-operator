@@ -1,0 +1,4 @@
+{
+  "tui.boot_prompt.returned_to_composer": "لم يُرسل موجّه البدء — وهو موجود في مربع الرسالة.",
+  "tui.boot_prompt.not_sent_kept_draft": "لم يُرسل موجّه البدء: {prompt}"
+}

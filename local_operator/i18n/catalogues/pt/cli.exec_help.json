@@ -1,0 +1,23 @@
+{
+  "cli.exec_help.agent_id": "ID do agente a usar nesta execução (alternativa a --agent, que usa o nome)",
+  "cli.exec_help.background": "Desanexar a tarefa: inicia um worker em segundo plano com um arquivo de log e sai imediatamente",
+  "cli.exec_help.clear_goal": "Limpar o objetivo permanente retomado",
+  "cli.exec_help.command": "Prompt literal; ''-'' ou omitido com stdin em pipe lê o stdin; opcional em um loop",
+  "cli.exec_help.control": "Encaminhar aprovações e perguntas a um supervisor conectado (pode esperar). Sem esta flag, as aprovações sem TTY são negadas; descoberta e conexão ao vivo ficam disponíveis nos dois casos. --yolo continua sendo uma substituição explícita de aprovação.",
+  "cli.exec_help.effort": "Definir o esforço de raciocínio; validado em relação ao modelo selecionado",
+  "cli.exec_help.goal": "Definir um objetivo permanente literal. Diferente do /goal da TUI, isto NÃO envia o texto também como mensagem: combine com um prompt ou com --loop",
+  "cli.exec_help.json": "Emitir uma linha JSON por evento do agente em vez do texto final",
+  "cli.exec_help.loop": "Executar N iterações de continuação após o prompt opcional; requer um objetivo permanente",
+  "cli.exec_help.loop_goal": "Continuar e avaliar este objetivo até ser alcançado (sem número fixo de iterações)",
+  "cli.exec_help.name": "Definir o nome persistido da conversa",
+  "cli.exec_help.output_format": "Impor o formato da resposta FINAL do assistente. A execução falha (saída 1) se nenhum payload válido for produzido dentro de --output-retries. Padrão: sem imposição — o comportamento não muda.",
+  "cli.exec_help.output_retries": "Máximo de novas tentativas após uma resposta final com falha (0-5; padrão 2). Requer --output-format.",
+  "cli.exec_help.output_schema": "Arquivo de JSON Schema que o payload JSON/YAML/TOML decodificado deve satisfazer. Para --output-format markdown: um objeto JSON '{'''required_sections'': [...]'}'. Requer --output-format.",
+  "cli.exec_help.profile": "Anexar uma função/especialista reutilizável (equivalente de /agent; não o --agent legado)",
+  "cli.exec_help.status": "Ler o status de uma tarefa durável em segundo plano como JSON; não inicia uma sessão",
+  "cli.exec_help.supervisor_fd": "Gravar a capacidade de operador desta execução neste descritor herdado, para que o supervisor que segura a outra ponta possa APROVAR os cartões que esta execução deixa pendentes (etapa E). Requer --control; recusado com --background. Apenas números de descritor — o valor nunca passa por argv, pelo ambiente nem por um arquivo.",
+  "cli.exec_help.team": "Anexar uma equipe salva com seu gerente, elenco e briefings",
+  "cli.exec_help.tools": "Ferramentas, separadas por vírgula, que esta execução pode acessar — e SOMENTE essas. As ferramentas excluídas são inacessíveis, não apenas não aprovadas. A declaração vale como APROVAÇÃO apenas para os seus próprios membros e só onde ninguém pode ser consultado — uma execução sem TTY e sem --control; em um terminal, e sob --control, toda chamada de escrita/exec ainda passa pelo controle de aprovação. Um nome que esta versão não tem é inacessível e relatado",
+  "cli.exec_help.workstream": "Publica esta execução como um fluxo de trabalho paralelo de longa duração (WORKSTREAM) que o operador pediu: ela aparece na barra lateral, em /resume e na lista do celular, carrega a sessão que a abriu e pode ser acompanhada e guiada. Sem esta opção, uma execução aberta por um agente fica efêmera: oculta em todo lugar e silenciosa. Altera apenas a visibilidade da linha, nunca a forma como as aprovações são tratadas (combine com --control para isso). Não marca nada fora do shell de um agente",
+  "cli.exec_help.temporary": "Iniciar um chat temporário: ele fica fora do histórico e é excluído após ficar inativo (30 minutos por padrão)."
+}

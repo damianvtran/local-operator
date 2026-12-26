@@ -1,0 +1,7 @@
+{
+  "cli.serve_help.serve": "Iniciar o servidor FastAPI",
+  "cli.serve_help.host": "Endereço do host (padrão: 127.0.0.1). Somente loopback por política: toda associação fora do loopback é recusada. O serviço de arquivos não tem restrição em conexões loopback; acesse esta API remotamente por um túnel explícito ou por um encaminhamento de porta SSH.",
+  "cli.serve_help.port": "Porta do servidor (padrão: 1111)",
+  "cli.serve_help.reload": "Ativar hot reload do servidor",
+  "cli.serve_help.listener_fd": "Adota um socket de escuta já associado em vez de associar um novo. Definido por um daemon que substitui a própria imagem de processo por uma nova build (`server/reload`), para que a porta nunca fique um instante sem nada por trás. Não é uma flag voltada ao usuário."
+}

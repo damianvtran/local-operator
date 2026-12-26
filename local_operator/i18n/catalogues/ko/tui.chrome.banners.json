@@ -1,0 +1,18 @@
+{
+  "tui.chrome.banners.body_approval": "승인을 기다리는 중",
+  "tui.chrome.banners.body_ask": "답변을 기다리는 중",
+  "tui.chrome.banners.body_background": "다른 세션에 있었어요",
+  "tui.chrome.banners.body_background_digest": "Ctrl+B 키로 세션 사이드바를 열어 확인하세요",
+  "tui.chrome.banners.body_complete": "작업 완료",
+  "tui.chrome.banners.body_error": "오류로 중지됨",
+  "tui.chrome.banners.body_interrupted": "완료 전에 중단됨",
+  "tui.chrome.banners.body_update": "에이전트의 업데이트 알림",
+  "tui.chrome.banners.context_attention": "확인 필요",
+  "tui.chrome.banners.context_complete": "완료",
+  "tui.chrome.banners.context_input_required": "입력 필요",
+  "tui.chrome.banners.context_interrupted": "중단됨",
+  "tui.chrome.banners.context_mixed": "결과가 서로 다름",
+  "tui.chrome.banners.context_retired": "종료됨",
+  "tui.chrome.banners.digest_title": "{total, plural, other {세션 {count}개 완료}}",
+  "tui.chrome.banners.fallback_title": "세션이 끝났어요"
+}

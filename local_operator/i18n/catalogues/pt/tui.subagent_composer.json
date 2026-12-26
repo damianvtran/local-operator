@@ -1,0 +1,20 @@
+{
+  "tui.subagent_composer.actor_you": "Você",
+  "tui.subagent_composer.note.live": "mensagem ao subagente · esc recupera orientação na fila",
+  "tui.subagent_composer.note.paused": "pausado — enviar retoma este subagente",
+  "tui.subagent_composer.note.pending": "na fila até iniciar",
+  "tui.subagent_composer.note.settled": "enviar retoma este subagente",
+  "tui.subagent_composer.note.unsupported": "este runtime não tem mensagens a subagentes",
+  "tui.subagent_composer.placeholder": "Mensagem para {label}…",
+  "tui.subagent_composer.receipt.injected": "orientação enviada a {label} — entregue no próximo passo",
+  "tui.subagent_composer.receipt.paused": "{label} em pausa — envie uma mensagem para retomar",
+  "tui.subagent_composer.receipt.queued": "na fila para {label} até iniciar",
+  "tui.subagent_composer.receipt.resumed": "Retomada de {label} com a sua mensagem",
+  "tui.subagent_composer.refused.child_not_live": "{label} não está rodando — enter de novo para retomar",
+  "tui.subagent_composer.refused.generic": "{label} recusou a mensagem: {detail}",
+  "tui.subagent_composer.refused.model": "{label} recusou a troca de modelo: {detail}",
+  "tui.subagent_composer.model.effort_set": "{label}, esforço de raciocínio: {effort}",
+  "tui.subagent_composer.model.effort_listing": "{label}, esforço de raciocínio: {current} — níveis: {levels}",
+  "tui.subagent_composer.model.effort_unavailable": "{label} não aceita níveis de esforço de raciocínio",
+  "tui.subagent_composer.model.switched": "{label}, modelo: {model}"
+}

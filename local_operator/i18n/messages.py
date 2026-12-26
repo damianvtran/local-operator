@@ -27,6 +27,37 @@ from . import runtime as _runtime
 _logger = logging.getLogger(__name__)
 
 
+#: ``wire.errors.desktop`` message codes whose ``{name}`` parameter renders
+#: Aida's display name (``aida_greet_failed`` has no ``{name}``). Handled once
+#: here at render time so generated ``i18n/keys/`` modules stay untouched and
+#: every render path (``render``, ``render_resolved``, ``envelope``, ``tr``)
+#: localizes ``{name}`` in the exact locale the sentence renders in.
+_AIDA_NAMED_WIRE_CODES = frozenset(
+    {
+        "wire.errors.desktop.aida_bootstrap_failed",
+        "wire.errors.desktop.aida_disabled",
+        "wire.errors.desktop.aida_no_provider",
+    }
+)
+
+
+def display_params(code: str, params: Mapping[str, Any], locale: str | None) -> Mapping[str, Any]:
+    """Parameters to feed the formatter for ``code`` in effective ``locale``.
+
+    Only the three Aida ``wire.errors.desktop`` sentences interpolate ``{name}``
+    as her display name; ``params`` returned for the wire envelope and any
+    stored ``aida.name`` stay untouched. Custom names pass through unchanged.
+    Never raises and never mutates the caller's mapping.
+    """
+    if code not in _AIDA_NAMED_WIRE_CODES or "name" not in params:
+        return params
+    from local_operator.aida.naming import localized_display_name
+
+    resolved = dict(params)
+    resolved["name"] = localized_display_name(resolved.get("name"), locale=locale)
+    return resolved
+
+
 #: Resolution is FILE-derived, not string-derived: §2.2 keys are
 #: `<namespace>.<area>.<element>[.<state>]`, so a code may carry several segments
 #: after its namespace and "everything before the last dot" resolves the wrong
@@ -222,7 +253,9 @@ def render_record(
     # Formatting follows the source: Russian rules on English copy select
     # "one" for 21, producing "21 job" instead of the English "21 jobs".
     try:
-        rendered = _runtime.render_message(source, params, source_locale)
+        rendered = _runtime.render_message(
+            source, display_params(code, params, requested), source_locale
+        )
         provenance = None if _runtime.is_passthrough_message(source) else source_locale
         return RenderedMessage(rendered, provenance)
     except _runtime.MessageError:

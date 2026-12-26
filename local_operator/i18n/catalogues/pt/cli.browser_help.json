@@ -1,0 +1,22 @@
+{
+  "cli.browser_help.browser": "Conectar a ferramenta de navegador a uma extensão do Chromium",
+  "cli.browser_help.install": "Instalar o daemon da ponte",
+  "cli.browser_help.status": "Mostrar o status do daemon, da extensão e do pareamento",
+  "cli.browser_help.status_repair": "Reconciliar o estado anunciado com a realidade: descartar abas que não existem mais e republicar um novo heartbeat. Seguro com sessões ativas.",
+  "cli.browser_help.json": "saída legível por máquina",
+  "cli.browser_help.cleanup": "Fechar um proprietário de navegador comprovadamente encerrado, após revalidação",
+  "cli.browser_help.cleanup_yes": "Aprovar esta limpeza exata",
+  "cli.browser_help.daemon_action": "{action, select, start{Iniciar} stop{Parar} restart{Reiniciar} other{{action}}} o daemon",
+  "cli.browser_help.pair": "Mostrar o código de pareamento da extensão",
+  "cli.browser_help.pair_reset": "Revogar antes o navegador pareado",
+  "cli.browser_help.pair_list": "Listar as extensões de navegador autorizadas e qual delas está no controle",
+  "cli.browser_help.pair_revoke": "Revogar UMA extensão autorizada (seu id, um prefixo de id sem ambiguidade ou parte do rótulo), mantendo todas as outras pareadas",
+  "cli.browser_help.drive": "Escolher qual extensão autorizada controla o navegador",
+  "cli.browser_help.drive_target": "ID da extensão (ou um prefixo sem ambiguidade) ou parte do rótulo",
+  "cli.browser_help.logs": "Acompanhar o log do daemon",
+  "cli.browser_help.uninstall": "Remover o daemon da ponte",
+  "cli.browser_help.uninstall_purge": "Excluir também o estado de pareamento",
+  "cli.browser_help.serve": "Executar o daemon da ponte (em primeiro plano)",
+  "cli.browser_help.tabs": "Listar registros de propriedade duráveis e abas ativas (somente leitura)",
+  "cli.browser_help.reconcile": "Alias de “tabs”: inspeciona a propriedade sem fechar nada"
+}

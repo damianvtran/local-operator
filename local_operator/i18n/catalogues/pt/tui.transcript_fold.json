@@ -1,0 +1,19 @@
+{
+  "tui.transcript_fold.failed": "✗ {label} com falha",
+  "tui.transcript_fold.foot_actions": "{count, plural, one {{label} ação} other {{label} ações}} · {time}",
+  "tui.transcript_fold.foot_actions_no_time": "{count, plural, one {{label} ação} other {{label} ações}}",
+  "tui.transcript_fold.foot_failed": "turno com falha · {reason}",
+  "tui.transcript_fold.foot_failed_no_reason": "turno com falha",
+  "tui.transcript_fold.kind_messages": "mensagens",
+  "tui.transcript_fold.kind_shell": "shell",
+  "tui.transcript_fold.kind_subagents": "subagentes",
+  "tui.transcript_fold.legend_all": "+ abre todos os níveis deste turno; - restaura",
+  "tui.transcript_fold.legend_enter": "abrir ou fechar a barra",
+  "tui.transcript_fold.legend_failed": "f/F vai à próxima/anterior chamada com falha",
+  "tui.transcript_fold.legend_heading": "dobras da transcrição",
+  "tui.transcript_fold.legend_left_right": "esquerda fecha ou sai; direita abre ou entra",
+  "tui.transcript_fold.no_failed": "Nenhuma chamada com falha neste turno",
+  "tui.transcript_fold.times": "×{label}",
+  "tui.transcript_fold.turn": "turno",
+  "tui.transcript_fold.work": "trabalho"
+}

@@ -1,0 +1,12 @@
+{
+  "wire.guardrails.critical_override.help": "متوقف افتراضيًا. عند التفعيل تُرسل عمليات الحذف الحرجة (مجلد الحالة، والإعدادات، والأسرار، والمجلد الرئيسي) إلى فحص السلامة بدلًا من رفضها. لا يُعتمد إلا عند ضبطه من إعدادات هذا الجهاز، وليس عبر تعديل ملف.",
+  "wire.guardrails.critical_override.label": "مراجعة عمليات الحذف الحرجة",
+  "wire.guardrails.enabled.help": "يطبّق ملفات قواعد حواجز الحماية على استدعاءات الأدوات قبل تشغيلها. يبقى فحص dangerous-delete المضمَّن مفعّلًا في الحالتين.",
+  "wire.guardrails.enabled.label": "قواعد حواجز الحماية",
+  "wire.guardrails.judge_timeout_s.help": "المدة التي قد يستغرقها فحص السلامة قبل حظر الاستدعاء. الفحص الذي لا يستطيع الرد يحظر دائمًا.",
+  "wire.guardrails.judge_timeout_s.label": "مهلة فحص السلامة (ث)",
+  "wire.guardrails.rules_dir.help": "مجلد إضافي لملفات قواعد حواجز الحماية (*.md)، يُحمَّل إلى جانب مجلد القواعد في دليل الإعدادات.",
+  "wire.guardrails.rules_dir.label": "مجلد القواعد",
+  "wire.guardrails.section.description": "فحوص تعمل قبل استدعاء الأداة وقد ترفض الاستدعاءات الخطرة.",
+  "wire.guardrails.section.title": "حواجز الحماية"
+}

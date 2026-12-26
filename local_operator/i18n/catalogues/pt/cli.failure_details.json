@@ -1,0 +1,19 @@
+{
+  "cli.failure_details.unrecognized": "argumentos não reconhecidos: {arguments}",
+  "cli.failure_details.argument": "argumento {argument}: {message}",
+  "cli.failure_details.expected_one": "esperado um argumento",
+  "cli.failure_details.expected_optional": "esperado no máximo um argumento",
+  "cli.failure_details.expected_some": "esperado pelo menos um argumento",
+  "cli.failure_details.expected_count": "{count, plural, one {esperado # argumento} other {esperados # argumentos}}",
+  "cli.failure_details.invalid_number": "valor {type} inválido: {value}",
+  "cli.failure_details.ambiguous": "opção ambígua: {option} pode corresponder a {matches}",
+  "cli.failure_details.required_group": "um dos argumentos {names} é obrigatório",
+  "cli.failure_details.conflict": "não permitido com o argumento {argument}",
+  "cli.failure_details.ignored_value": "argumento explícito {value} ignorado",
+  "cli.failure_details.not_seconds": "{value} não é um número de segundos",
+  "cli.failure_details.finite_seconds": "deve ser um número finito de segundos",
+  "cli.failure_details.positive_seconds": "deve ser maior que zero",
+  "cli.failure_details.positional_pair": "{first} e {last}",
+  "cli.failure_details.exec_two": "exec aceita UM prompt posicional, mas recebeu {count} posicionais: {received}.\nO primeiro posicional é o prompt, não um título. Para dar um nome à execução, passe o título com --name:\n  {command}\n(--workstream é uma flag — ela publica a execução e não recebe valor.)",
+  "cli.failure_details.exec_many": "exec aceita UM prompt posicional, mas recebeu {count} posicionais: {received}.\nO primeiro posicional é o prompt, não um título: passe o título com --name e coloque o prompt entre aspas como o ÚNICO posicional — os posicionais extras não são consumidos.\n(--workstream é uma flag — ela publica a execução e não recebe valor.)"
+}

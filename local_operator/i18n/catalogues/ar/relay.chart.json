@@ -1,0 +1,13 @@
+{
+  "relay.chart.also": "أيضًا: {items}",
+  "relay.chart.axis_value": "{label}: {value}",
+  "relay.chart.data_toggle": "بيانات المخطط",
+  "relay.chart.more": "+{count} أخرى",
+  "relay.chart.no_data": "لا توجد بيانات",
+  "relay.chart.other": "أخرى ({count})",
+  "relay.chart.position": "{index} من {count}",
+  "relay.chart.right_axis": "{label} · المحور الأيمن",
+  "relay.chart.role": "مخطط",
+  "relay.chart.share": "{share} من الإجمالي",
+  "relay.chart.total": "الإجمالي"
+}

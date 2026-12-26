@@ -1,0 +1,20 @@
+{
+  "tui.subagent_composer.actor_you": "المستخدم",
+  "tui.subagent_composer.note.live": "مراسلة هذا الوكيل الفرعي · esc يسترجع توجيهًا معلّقًا",
+  "tui.subagent_composer.note.paused": "متوقف — الإرسال يستأنف هذا الوكيل الفرعي",
+  "tui.subagent_composer.note.pending": "في الانتظار حتى يبدأ",
+  "tui.subagent_composer.note.settled": "الإرسال يستأنف هذا الوكيل الفرعي",
+  "tui.subagent_composer.note.unsupported": "وقت التشغيل أقدم من مراسلة الوكلاء الفرعيين",
+  "tui.subagent_composer.placeholder": "مراسلة {label}…",
+  "tui.subagent_composer.receipt.injected": "تم إرسال توجيه إلى {label} — يُسلَّم عند خطوته التالية",
+  "tui.subagent_composer.receipt.paused": "تم إيقاف {label} مؤقتًا — أرسل رسالة لاستئنافه",
+  "tui.subagent_composer.receipt.queued": "رسالة في الانتظار إلى {label} حتى يبدأ",
+  "tui.subagent_composer.receipt.resumed": "تم استئناف {label} برسالتك",
+  "tui.subagent_composer.refused.child_not_live": "{label} لا يعمل — اضغط enter مجددًا لاستئنافه",
+  "tui.subagent_composer.refused.generic": "رفض {label} الرسالة: {detail}",
+  "tui.subagent_composer.refused.model": "رفض {label} تغيير النموذج: {detail}",
+  "tui.subagent_composer.model.effort_set": "جهد الاستدلال في {label}: {effort}",
+  "tui.subagent_composer.model.effort_listing": "جهد الاستدلال في {label}: {current} — المستويات: {levels}",
+  "tui.subagent_composer.model.effort_unavailable": "لا يدعم {label} مستويات جهد الاستدلال",
+  "tui.subagent_composer.model.switched": "نموذج {label}: {model}"
+}

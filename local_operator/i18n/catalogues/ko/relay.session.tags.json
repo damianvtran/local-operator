@@ -1,0 +1,21 @@
+{
+  "relay.session.tags.action": "태그…",
+  "relay.session.tags.sheet_title": "태그",
+  "relay.session.tags.loading": "불러오는 중…",
+  "relay.session.tags.empty": "아직 태그 카테고리가 없어요",
+  "relay.session.tags.empty_hint": "데스크톱 앱이나 터미널에서 만들 수 있어요",
+  "relay.session.tags.load_error": "태그 목록을 불러오지 못했어요.",
+  "relay.session.tags.retry": "다시 시도",
+  "relay.session.tags.limit_hint": "대화 하나에 태그를 최대 {count}개까지 붙일 수 있어요 — 다른 태그를 추가하려면 하나를 제거하세요.",
+  "relay.session.tags.primary": "대표",
+  "relay.session.tags.make_primary": "{name} 태그를 대표 태그로 지정",
+  "relay.session.tags.more": "{count, plural, other {태그 #개 더}}",
+  "relay.session.tags.missing": "목록에 없음",
+  "relay.session.tags.saving": "저장 중…",
+  "relay.session.tags.save_error": "태그를 저장하지 못했어요",
+  "relay.session.tags.remove_all": "모든 태그 제거",
+  "relay.session.tags.remove_all_confirm": "모든 태그를 제거할까요?",
+  "relay.session.tags.cancel": "취소",
+  "relay.session.tags.done": "완료",
+  "relay.session.tags.pin_and_tags_hint": "행을 길게 누르면 고정하거나 태그를 지정할 수 있어요"
+}

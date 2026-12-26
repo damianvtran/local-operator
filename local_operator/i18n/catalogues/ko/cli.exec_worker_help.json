@@ -1,0 +1,13 @@
+{
+  "cli.exec_worker_help.agent": "에이전트 이름 선택",
+  "cli.exec_worker_help.agent_id": "에이전트 ID",
+  "cli.exec_worker_help.control": "이 실행의 세션 기록을 게시하고 제어 소켓 제공",
+  "cli.exec_worker_help.hosting": "호스팅 플랫폼 재정의",
+  "cli.exec_worker_help.job_id": "원장 작업 ID. 설정하면 워커가 종료할 때 JSONL 원장에 최종 기록(finished_at + exit_code)을 추가해요",
+  "cli.exec_worker_help.json": "에이전트 이벤트마다 JSON 한 줄씩 출력",
+  "cli.exec_worker_help.model": "모델 재정의",
+  "cli.exec_worker_help.prompt": "실행할 프롬프트",
+  "cli.exec_worker_help.resume": "ID로 이전 세션 재개(또는 “@latest”)",
+  "cli.exec_worker_help.train": "학습 모드: 대화 기록을 에이전트 디렉터리에 추가(레거시 --train)",
+  "cli.exec_worker_help.yolo": "모든 도구 등급을 자동 승인"
+}

@@ -59,6 +59,47 @@ description: Contribute localized product copy, add message keys or locales, che
    and subagent spawn; context may override the reply language. Setting changes
    affect the next prefix/session, never mutate a cached prefix mid-turn.
 
+## Supported languages (12)
+
+`SUPPORTED_LOCALES` = `en, fr, es, zh-CN, ru, vi, ur, hi, ar, ko, pt, uk`; `en` is
+the source, the other 11 are translation targets (`i18n/languages.json`). Style guides
+live at `i18n/style-guides/{en,fr,es,zh-CN,ru,vi,ur,hi,ar,ko,pt,uk}.md`; read the
+target's guide and `i18n/glossary.md` before writing copy.
+
+| Code | Native name | Dir | Plural categories |
+|---|---|---|---|
+| `en` | English | ltr | one, other |
+| `fr` | Français | ltr | one, many, other |
+| `es` | Español | ltr | one, many, other |
+| `zh-CN` | 简体中文 | ltr | other |
+| `ru` | Русский | ltr | one, few, many, other |
+| `vi` | Tiếng Việt | ltr | other |
+| `ur` | اردو | **rtl** | one, other |
+| `hi` | हिन्दी | ltr | one, other |
+| `ar` | العربية | **rtl** | zero, one, two, few, many, other (author all six, non-empty) |
+| `ko` | 한국어 | ltr | other |
+| `pt` | Português | ltr | one, many, other |
+| `uk` | Українська | ltr | one, few, many, other |
+
+Region tags normalize to the language (`pt-BR`/`pt_BR`/`pt-PT` → `pt`, `uk-UA` → `uk`,
+`ar-*` → `ar`, `ko-*` → `ko`). RTL is exactly `RTL_LOCALES = {ur, ar}`: web/Electron/RN
+mirror both; the TUI keeps LTR layout and applies best-effort per-string bidi
+isolation (RLI…PDI, LRI…PDI around Latin tokens; storage order unchanged, no controls
+in catalogues; no terminal-shaping claim). Do not hand-insert bidi controls in `ur`/`ar`
+values (sole exception: `http(s)://` isolated in LRI…PDI on four mobile `own_tunnel`
+keys). Per-locale first pitfalls:
+
+- `ar`: Modern Standard Arabic, gender-neutral address via the suffix `ـك`
+  («جلستك»), never «ـكم» or gendered second-person verbs; all six plural arms.
+- `ko`: polite 해요체, never `당신`; counters attach with no space (`#개`, `#명`).
+- `pt`: Brazilian reference (`você`, not pt-PT forms); never `# de` after a bare numeral.
+- `uk`: typographic apostrophe `’` (U+2019), never ASCII `'` (FormatJS treats it as an
+  escape); `ru`-style `one/few/many/other` arms.
+
+Manifest `supported` ≠ shipped: a locale becomes selectable only once `shipped.json`
+lists it (every carried namespace has a `passed` ledger row for the current English
+hash). Newly added languages ship as their complete catalogues and audits land.
+
 **Verify current state, not a snapshot.** At the source revision in question,
 read generated `local_operator/i18n/data/shipped.json` and `SECURITY_HELD_LOCALES`
 in `scripts/i18n/generate.py` for eligibility. `i18n/coverage-allowance.json`

@@ -1,0 +1,19 @@
+{
+  "providers.openrouter.login.manual_instructions": "Схваліть доступ у браузері, а потім вставте нижче код або повну URL-адресу переспрямування. Код діє 10 хвилин; на введення відведено 9,5 хвилини. Натисніть Ctrl+C, щоб скасувати.",
+  "providers.openrouter.oauth.exchange_invalid_code": "Код входу OpenRouter недійсний, уже використаний або прострочений (код діє 10 хвилин). Повторіть вхід, щоб отримати новий код.",
+  "providers.openrouter.oauth.exchange_failed": "Не вдалося увійти через OpenRouter (HTTP {status}). Повторіть вхід, щоб отримати новий код.",
+  "providers.openrouter.oauth.exchange_unreachable": "Не вдалося завершити вхід через OpenRouter. Перевірте підключення до мережі та повторіть вхід.",
+  "providers.openrouter.oauth.manual_prompt_required": "Для входу через OpenRouter потрібне інтерактивне введення, щоб вставити код авторизації. Виконайте вхід в інтерактивному терміналі або скористайтеся lop login openrouter-key, щоб вставити API-ключ.",
+  "providers.openrouter.usage.credits_balance": "Баланс кредитів",
+  "providers.openrouter.usage.key_limit": "Ліміт ключа",
+  "providers.openrouter.usage.key_spend": "Витрати ключа",
+  "providers.openrouter.usage.available": "{amount} доступно",
+  "providers.openrouter.usage.grant_remaining": "{amount} грантових кредитів залишилося (можуть втратити чинність)",
+  "providers.openrouter.usage.spend_periods": "{daily} сьогодні · {weekly} цього тижня · {monthly} цього місяця",
+  "providers.openrouter.usage.workspace_budget": "Бюджет робочої області",
+  "providers.openrouter.usage.member_budget": "Бюджет учасника",
+  "providers.openrouter.usage.guardrail_budget": "Бюджет обмежень ключа",
+  "providers.openrouter.usage.budget_fallback": "Бюджет",
+  "providers.openrouter.usage.free_tier_note": "безкоштовний тариф — без ліміту кредитів (обмежено за частотою запитів)",
+  "providers.openrouter.usage.credits_unavailable": "Баланс кредитів облікового запису недоступний для цього ключа; показані витрати ключа та бюджет актуальні."
+}

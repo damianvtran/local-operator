@@ -45,6 +45,7 @@ from local_operator.harness_import.types import (
 )
 from local_operator.i18n import keys as i18n_keys
 from local_operator.i18n.messages import render_record
+from local_operator.i18n.resolve import RTL_LOCALES
 from local_operator.i18n.text import active_locale, tr
 from local_operator.paths import config_dir
 from local_operator.tui import theme as theme_mod
@@ -749,7 +750,7 @@ class HarnessImportView(Vertical):
                     text.append(line + "\n", style="yellow")
                 prefix = ""
             cells = width - cell_len(prefix)
-            if record.source_locale == "ur":
+            if record.source_locale in RTL_LOCALES:
                 spans = technical_parameter_spans(record, copy.params, ("file",))
                 spans += technical_literal_spans(record, ("ID",))
                 lines = wrapped_display_rows(record, cells, spans)

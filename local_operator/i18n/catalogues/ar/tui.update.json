@@ -1,0 +1,9 @@
+{
+  "tui.update.checking": "جارٍ التحقق من وجود تحديثات…",
+  "tui.update.updating": "جارٍ التحديث إلى v{version}… الجلسات العاملة تواصل العمل",
+  "tui.update.updating_in_place": "جارٍ التحديث إلى v{version} في مكانه؛ قد تنقطع الجلسات العاملة",
+  "tui.update.restarting": "تم التحديث إلى v{version}؛ جارٍ إعادة تشغيل هذه الطرفية. الجلسات مستمرة في العمل.",
+  "tui.update.restarting_in_place": "تم التحديث إلى v{version}؛ جارٍ إعادة تشغيل هذه الطرفية.",
+  "tui.update.relaunch_when_idle": "تم التحديث إلى v{version}؛ أعد التشغيل عندما يكون العمل المحلي خاملًا. الجلسات مستمرة في العمل.",
+  "tui.update.relaunch_when_idle_in_place": "تم التحديث إلى v{version}؛ أعد التشغيل عندما يكون العمل المحلي خاملًا."
+}

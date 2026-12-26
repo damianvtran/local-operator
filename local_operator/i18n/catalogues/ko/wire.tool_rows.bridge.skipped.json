@@ -1,0 +1,5 @@
+{
+  "wire.tool_rows.bridge.skipped.expanded": "게시하지 않았어요: 동일한 메시지를 방금 보냈기 때문에 이 사본은 건너뛰었어요.",
+  "wire.tool_rows.bridge.skipped.verb.channel_post": "게시 건너뜀:",
+  "wire.tool_rows.bridge.skipped.verb.dm": "메시지 건너뜀:"
+}

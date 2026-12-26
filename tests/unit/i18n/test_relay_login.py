@@ -96,8 +96,8 @@ def test_actual_shipped_missing_namespace_uses_english_metadata(
     carried = locale != "en" and all(key in own for key in _LOGIN_KEYS)
     wanted = own if carried else catalogues.load_catalogue("en", "relay.login")
     lang = locale if carried else "en"
-    # `dir` is stated, not computed through the resolver under test: only Urdu is RTL.
-    direction = "rtl" if lang == "ur" else "ltr"
+    # `dir` is stated, not computed through the resolver under test: only Urdu and Arabic are RTL.
+    direction = "rtl" if lang in ("ur", "ar") else "ltr"
     for response in [client.get("/login"), client.post("/login", data={"password": "wrong"})]:
         assert f'<html lang="{lang}" dir="{direction}">' in response.text
         assert f"<title>{html.escape(wanted[_LOGIN_KEYS[0]])}</title>" in response.text

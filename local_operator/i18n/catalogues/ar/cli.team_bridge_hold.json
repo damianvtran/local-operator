@@ -1,0 +1,12 @@
+{
+  "cli.team_bridge_hold.held.title": "رسائل الوكلاء: رسالة بانتظار مراجعتك",
+  "cli.team_bridge_hold.held.body": "احتُجزت رسالة موجّهة إلى وكيلك لأنها قد تطلب منه تولّي عمل جديد. افتح رسائل الوكلاء لتسليمها أو تجاهلها.",
+  "cli.team_bridge_hold.review.body": "احتُجزت رسالة موجّهة إلى وكيلك لمراجعتك. افتح رسائل الوكلاء لتسليمها أو تجاهلها.",
+  "cli.team_bridge_hold.more.title": "رسائل الوكلاء: رسائل أخرى بانتظار مراجعتك",
+  "cli.team_bridge_hold.more.body": "{count, plural, zero {# رسائل محتجزة أخرى} one {رسالة محتجزة أخرى} two {رسالتان محتجزتان أخريان} few {# رسائل محتجزة أخرى} many {# رسالة محتجزة أخرى} other {# رسالة محتجزة أخرى}} بانتظار مراجعتك. افتح رسائل الوكلاء لعرضها.",
+  "cli.team_bridge_hold.delivered.title": "رسائل الوكلاء: سُلّمت رسالة محتجزة بقرارك",
+  "cli.team_bridge_hold.delivered.body": "بقرارك، صار بإمكان وكيلك قراءة الرسالة المحتجزة.",
+  "cli.team_bridge_hold.discarded.title": "رسائل الوكلاء: تم تجاهل رسالة محتجزة بقرارك",
+  "cli.team_bridge_hold.discarded.body": "بقرارك، تم تجاهل الرسالة المحتجزة. وأُبلغ المرسل بأنها لم تُسلَّم.",
+  "cli.team_bridge_hold.superseded.body": "عُدّلت هذه الرسالة. راجع النسخة الجديدة بدلًا منها."
+}

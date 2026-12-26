@@ -1,0 +1,12 @@
+{
+  "wire.push_alert.attention_count": "{total, plural, zero {محادثات تنتظرك: {count}} one {محادثات تنتظرك: {count}} two {محادثات تنتظرك: {count}} few {محادثات تنتظرك: {count}} many {محادثات تنتظرك: {count}} other {محادثات تنتظرك: {count}}}",
+  "wire.push_alert.body_approval_detail": "موافقة مطلوبة: {detail}",
+  "wire.push_alert.body_approval_empty": "موافقة مطلوبة. افتح التطبيق للمراجعة والسماح.",
+  "wire.push_alert.body_ask_detail": "سؤال بانتظارك: {detail}",
+  "wire.push_alert.body_ask_empty": "سؤال بانتظارك. افتح التطبيق للرد.",
+  "wire.push_alert.body_error_detail": "خطأ: {detail}",
+  "wire.push_alert.body_error_empty": "توقف بسبب خطأ. افتح التطبيق للفحص أو إعادة المحاولة.",
+  "wire.push_alert.body_urgent_detail": "عاجل: {detail}",
+  "wire.push_alert.body_urgent_empty": "تحديث عاجل. افتح التطبيق للمراجعة.",
+  "wire.push_alert.body_urgent_private": "تحديث عاجل من وكيل"
+}

@@ -1,0 +1,4 @@
+{
+  "wire.aida_cadence.interval_hours.label": "체크인 간격(시간)",
+  "wire.aida_cadence.interval_hours.help": "0이면 매일 정해진 로컬 시각에 체크인해요. 1–168은 경과한 시간 기준이며, 4는 4시간마다 체크인해요. 설정을 바꿔도 이미 밀린 체크인은 유지돼요."
+}

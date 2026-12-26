@@ -1,7 +1,7 @@
 """`format.py` against the generated probes — the Python/`Intl` drift anchor.
 
 Every table carries golden `probes` (input -> the exact string Node produced).
-The loops below re-render ALL of them (plural samples for 8 locales, every
+The loops below re-render ALL of them (plural samples for all 11 locales, every
 number/percent probe) and compare; the hardcoded goldens are the composed
 outputs (dates, times, datetime joins, relative time) copied from the same
 `Intl` calls, so a change to the tables or to the formatter has to survive
@@ -12,11 +12,13 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
 
 from local_operator.i18n import format as fmt
+from local_operator.i18n.resolve import SUPPORTED_LOCALES
 
 DATA = Path(fmt.__file__).parent / "data"
 
@@ -33,7 +35,7 @@ ISOS = (
 def test_available_locales_are_the_wave_list() -> None:
     # Sorted: the emitter writes keys sorted for reproducibility; the WAVE
     # order that matters for pickers lives in `resolve.SUPPORTED_LOCALES`.
-    assert fmt.available_locales() == ("en", "es", "fr", "hi", "ru", "ur", "vi", "zh-CN")
+    assert fmt.available_locales() == tuple(sorted(SUPPORTED_LOCALES))
 
 
 def test_plural_categories_match_every_generated_sample() -> None:
@@ -78,6 +80,20 @@ def test_dates_and_times_match_goldens() -> None:
         ("en", "time", "short"): ["2:05 PM", "9:00 AM", "11:59 PM"],
         ("fr", "time", "short"): ["14:05", "09:00", "23:59"],
         ("zh-CN", "time", "medium"): ["14:05:09", "09:00:00", "23:59:00"],
+        ("ar", "date", "medium"): [
+            "19\u200f/07\u200f/2025",
+            "05\u200f/01\u200f/2025",
+            "31\u200f/12\u200f/1999",
+        ],
+        ("ar", "time", "short"): ["2:05 م", "9:00 ص", "11:59 م"],
+        ("ko", "date", "medium"): ["2025. 7. 19.", "2025. 1. 5.", "1999. 12. 31."],
+        ("ko", "time", "short"): ["오후 2:05", "오전 9:00", "오후 11:59"],
+        ("pt", "date", "medium"): [
+            "19 de jul. de 2025",
+            "5 de jan. de 2025",
+            "31 de dez. de 1999",
+        ],
+        ("pt", "time", "short"): ["14:05", "09:00", "23:59"],
     }
     for (locale, kind, style), wants in goldens.items():
         for want, iso in zip(wants, ISOS):
@@ -99,6 +115,9 @@ def test_datetime_joins_are_per_locale() -> None:
         "zh-CN": ["2025年7月19日 14:05", "2025年1月5日 09:00"],
         "vi": ["14:05 19 thg 7, 2025", "09:00 5 thg 1, 2025"],
         "ru": ["19 июл. 2025 г., 14:05", "5 янв. 2025 г., 09:00"],
+        "ar": ["19\u200f/07\u200f/2025، 2:05 م", "05\u200f/01\u200f/2025، 9:00 ص"],
+        "ko": ["2025. 7. 19. 오후 2:05", "2025. 1. 5. 오전 9:00"],
+        "pt": ["19 de jul. de 2025, 14:05", "5 de jan. de 2025, 09:00"],
     }
     for locale, wants in goldens.items():
         for want, iso in zip(wants, ISOS[:2]):
@@ -112,6 +131,45 @@ def test_relative_time_goldens() -> None:
     assert fmt.format_relative(-3, "day", "ru") == "3 дня назад"
     assert fmt.format_relative(-11, "day", "ru") == "11 дней назад"
     assert fmt.format_relative(-1, "minute", "fr") == "il y a 1 minute"
+    # Arabic `zero` (0) and `two` (2) are sampled via CATEGORY_SAMPLES and must
+    # not collapse into `other` or `one` templates.
+    assert fmt.format_relative(0, "day", "ar") == "خلال 0 يوم"
+    assert fmt.format_relative(-1, "day", "ar") == "قبل يوم واحد"
+    assert fmt.format_relative(1, "day", "ar") == "خلال يوم واحد"
+    assert fmt.format_relative(-2, "day", "ar") == "قبل يومين"
+    assert fmt.format_relative(2, "day", "ar") == "خلال يومين"
+    assert fmt.format_relative(-3, "day", "ar") == "قبل 3 أيام"
+    assert fmt.format_relative(-11, "day", "ar") == "قبل 11 يومًا"
+    assert fmt.format_relative(100, "day", "ar") == "خلال 100 يوم"
+
+
+def test_ar_ko_pt_plural_categories_and_percent() -> None:
+    ar_expected = {
+        "zero": [0, 0.0, Decimal("0.00")],
+        "one": [1, 1.0, Decimal("1.00")],
+        "two": [2, 2.0, Decimal("2.00")],
+        "few": [3, 10, 103, Decimal("3.0")],
+        "many": [11, 99, 111],
+        "other": [0.5, 1.5, 2.5, 3.5, 10.5, 11.5, 100, 101, 102, 103.5, 1000000],
+    }
+    for category, values in ar_expected.items():
+        for value in values:
+            assert fmt.plural_category("ar", value) == category, (value, category)
+    assert fmt.plural_categories("ar") == ("few", "many", "one", "other", "two", "zero")
+
+    for value in (0, 0.5, 1, 1.2, 1.5, 0.1, 0.2, 1.01, 1.1, -0.5, -1.5):
+        assert fmt.plural_category("pt", value) == "one", value
+    for value in (2, 10, 1000000.5, 1000001, Decimal("10.0")):
+        assert fmt.plural_category("pt", value) == "other", value
+    for value in (1000000, 2000000, 3000000):
+        assert fmt.plural_category("pt", value) == "many", value
+
+    for value in (0, 1, 2, 5, 1.5):
+        assert fmt.plural_category("ko", value) == "other"
+
+    # CLDR ar percent pattern carries LRM (U+200E) marks around `%`.
+    assert fmt.format_percent(0.25, "ar") == "25\u200e%\u200e"
+    assert fmt.format_number(1234567.5, "ar") == "1,234,567.5"
 
 
 def test_hi_and_ur_use_latin_digits() -> None:
@@ -149,3 +207,31 @@ def test_byte_sizes() -> None:
 def test_relative_time_rejects_unknown_units() -> None:
     with pytest.raises(ValueError):
         fmt.format_relative(1, "fortnight", "en")
+
+
+def test_uk_plural_categories_relative_time_and_formats() -> None:
+    # CLDR shares one rule set between ru and uk; the generated samples prove it
+    # against Node, this pins the named values and Ukrainian relative templates.
+    expected = {
+        "one": [1, 21, 101, 1.0],
+        "few": [2, 3, 4, 22, 24, 102],
+        "many": [0, 5, 11, 12, 14, 20, 25, 100, 1000000],
+        "other": [0.5, 1.5, 2.5, 21.5],
+    }
+    for category, values in expected.items():
+        for value in values:
+            assert fmt.plural_category("uk", value) == category, (value, category)
+    assert fmt.plural_categories("uk") == ("few", "many", "one", "other")
+    # Every category used by relative time has a template; none is empty.
+    for unit, sides in FORMATS["locales"]["uk"]["relative"].items():
+        for side, templates in sides.items():
+            assert set(templates) == {"one", "few", "many", "other"}, (unit, side)
+            assert all("{n}" in text for text in templates.values()), (unit, side)
+    assert fmt.format_relative(-1, "day", "uk") == "1 день тому"
+    assert fmt.format_relative(-3, "day", "uk") == "3 дні тому"
+    assert fmt.format_relative(-5, "day", "uk") == "5 днів тому"
+    assert fmt.format_relative(-21, "day", "uk") == "21 день тому"
+    assert fmt.format_relative(-1.5, "day", "uk") == "1,5 дня тому"
+    assert fmt.format_date(datetime(2025, 7, 19, 14, 5, 9), "uk") == "19 лип. 2025 р."
+    assert fmt.format_time(datetime(2025, 7, 19, 14, 5, 9), "uk") == "14:05"
+    assert fmt.format_percent(0.25, "uk") == "25%"

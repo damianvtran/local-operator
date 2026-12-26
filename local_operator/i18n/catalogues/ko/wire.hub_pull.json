@@ -1,0 +1,15 @@
+{
+  "wire.hub_pull.ask.local_edits": "* 내가 직접 수정한 내용이 있어요: 유지되거나 합쳐지며 덮어쓰이지 않아요.",
+  "wire.hub_pull.ask.more": "{names} 외 {count}개",
+  "wire.hub_pull.ask.new": "{count, plural, other {추가하고 최신 상태로 유지할 새 항목 #개}}: {names}",
+  "wire.hub_pull.ask.option.not_now": "나중에",
+  "wire.hub_pull.ask.option.not_now.description": "지금은 아무것도 바꾸지 않아요.",
+  "wire.hub_pull.ask.option.update": "지금 업데이트",
+  "wire.hub_pull.ask.option.update.description": "새 항목을 추가하고 이미 있는 항목을 업데이트해요. 내가 직접 수정한 내용은 유지돼요.",
+  "wire.hub_pull.ask.resubscribe": "{count, plural, other {다시 최신 상태로 유지할 항목 #개}}: {names}",
+  "wire.hub_pull.ask.title": "조직의 허브에서 {org} 항목을 업데이트할까요?",
+  "wire.hub_pull.ask.updates": "{count, plural, other {업데이트 #개}}: {names}",
+  "wire.hub_pull.team_subscription.ask.title": "{org}: 새 팀을 자동으로 추가할까요?",
+  "wire.hub_pull.team_subscription.ask.enable": "자동 가져오기 켜기",
+  "wire.hub_pull.team_subscription.ask.enable.description": "이 조직이 공유하는 새 팀을 사용할 수 있게 되면 이 기기에 추가해요."
+}

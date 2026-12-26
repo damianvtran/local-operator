@@ -1,0 +1,9 @@
+{
+  "tui.update.checking": "перевірка оновлень…",
+  "tui.update.updating": "оновлення до v{version}… запущені сесії продовжують працювати",
+  "tui.update.updating_in_place": "оновлення до v{version} на місці; запущені сесії можуть бути перервані",
+  "tui.update.restarting": "оновлено до v{version}; перезапуск цього терміналу. Сесії продовжують працювати.",
+  "tui.update.restarting_in_place": "оновлено до v{version}; перезапуск цього терміналу.",
+  "tui.update.relaunch_when_idle": "оновлено до v{version}; перезапустіть, коли локальна робота завершиться. Сесії продовжують працювати.",
+  "tui.update.relaunch_when_idle_in_place": "оновлено до v{version}; перезапустіть, коли локальна робота завершиться."
+}

@@ -1,0 +1,17 @@
+{
+  "tui.asks.context.messages": "{count, plural, zero {# رسائل منك منذ طرح هذا السؤال (آخرها {time})} one {رسالة منك منذ طرح هذا السؤال (آخرها {time})} two {رسالتان منك منذ طرح هذا السؤال (آخرها {time})} few {# رسائل منك منذ طرح هذا السؤال (آخرها {time})} many {# رسالة منك منذ طرح هذا السؤال (آخرها {time})} other {# رسالة منك منذ طرح هذا السؤال (آخرها {time})}}",
+  "tui.asks.dismiss.answered_in_chat": "تم الرد في المحادثة",
+  "tui.asks.dismiss.answered_in_chat_note": "ردّك موجود بالفعل في المحادثة",
+  "tui.asks.dismiss.fleet_gone": "لم يعد السؤال في سجل تلك المحادثة.",
+  "tui.asks.dismiss.hint": "enter تجاهل · esc إلغاء",
+  "tui.asks.dismiss.moot": "لم يعد مطلوبًا",
+  "tui.asks.dismiss.moot_note": "إيقاف الانتظار",
+  "tui.asks.dismiss.notice_answered_in_chat": "تم التجاهل — تم الرد في المحادثة",
+  "tui.asks.dismiss.notice_moot": "تم التجاهل — لم يعد مطلوبًا",
+  "tui.asks.dismiss.notice_no_reply": "تم التجاهل — لم يُرسل أي رد",
+  "tui.asks.dismiss.title": "تجاهل هذا السؤال",
+  "tui.asks.list.copied_id": "تم نسخ {ask_id}",
+  "tui.asks.list.copy_id_hint": "y نسخ المعرّف",
+  "tui.asks.list.no_such_ask": "لا يوجد سؤال {ask_id} في هذه المحادثة.",
+  "tui.asks.list.showing_all_settled": "عرض كل الأسئلة: {ask_id} منتهٍ."
+}

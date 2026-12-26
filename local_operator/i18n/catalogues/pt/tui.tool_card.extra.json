@@ -1,0 +1,18 @@
+{
+  "tui.tool_card.extra.compose.composed": "{size} compostos",
+  "tui.tool_card.extra.compose.composing": "compondo… {facts}",
+  "tui.tool_card.extra.compose.never_sent": "nunca enviada · {facts}",
+  "tui.tool_card.extra.compose.nothing_composed": "nada composto",
+  "tui.tool_card.extra.fetch.attempts": "{count, plural, one {{shown} tentativa} other {{shown} tentativas}}",
+  "tui.tool_card.extra.fetch.attempts_profiles": "{count, plural, one {{shown} tentativa ({profiles})} other {{shown} tentativas ({profiles})}}",
+  "tui.tool_card.extra.fetch.lines": "{count, plural, one {{shown} linha} other {{shown} linhas}}",
+  "tui.tool_card.extra.search.provider": "Provedor: {provider}",
+  "tui.tool_card.extra.search.provider_auth": "Provedor: {provider} ({auth_mode})",
+  "tui.tool_card.extra.search.sources": "Fontes:",
+  "tui.tool_card.extra.search.untitled": "Resultado sem título",
+  "tui.tool_card.extra.send.failed_reason": "{word}: {cause}",
+  "tui.tool_card.extra.send.mode.now": "agora",
+  "tui.tool_card.extra.send.mode.quiet": "discreto",
+  "tui.tool_card.extra.send.mode.wake": "desperta",
+  "tui.tool_card.extra.send.model": "modelo"
+}

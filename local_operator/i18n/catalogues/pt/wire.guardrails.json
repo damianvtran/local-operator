@@ -1,0 +1,12 @@
+{
+  "wire.guardrails.critical_override.help": "Desativado por padrão. Ativado, envia exclusões críticas (diretório de estado, configuração, segredos, home) à verificação de segurança em vez de recusá-las. Só vale quando definido nas configurações desta máquina, nunca por edição de arquivo.",
+  "wire.guardrails.critical_override.label": "Revisar exclusões críticas",
+  "wire.guardrails.enabled.help": "Aplica seus arquivos de regras de guardrail às chamadas de ferramenta antes de elas serem executadas. A verificação integrada dangerous-delete continua ativa de qualquer forma.",
+  "wire.guardrails.enabled.label": "Regras de guardrail",
+  "wire.guardrails.judge_timeout_s.help": "Quanto tempo a verificação de segurança pode levar antes de a chamada ser bloqueada. Uma verificação que não consegue responder sempre bloqueia.",
+  "wire.guardrails.judge_timeout_s.label": "Timeout da verificação (s)",
+  "wire.guardrails.rules_dir.help": "Uma pasta extra de arquivos de regras de guardrail (*.md), carregada além da pasta de regras no diretório de configuração.",
+  "wire.guardrails.rules_dir.label": "Pasta de regras",
+  "wire.guardrails.section.description": "Verificações executadas antes de uma chamada de ferramenta e que podem recusar as perigosas.",
+  "wire.guardrails.section.title": "Guardrails"
+}

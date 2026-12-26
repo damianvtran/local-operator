@@ -1,0 +1,6 @@
+{
+  "cli.team_bridge_alert.long_hold.title": "Mensagens de agentes: há mensagens retidas esperando",
+  "cli.team_bridge_alert.long_hold.body": "{count, plural, one {# mensagem está retida} other {# mensagens estão retidas}} há mais de {minutes, plural, one {# minuto} other {# minutos}} sem chegar ao seu agente. Execute `lop team-bridge receiver status` para ver detalhes.",
+  "cli.team_bridge_alert.cleared.title": "Mensagens de agentes: não há mais mensagens retidas há muito tempo",
+  "cli.team_bridge_alert.cleared.body": "Agora nenhuma mensagem está retida há mais de {minutes, plural, one {# minuto} other {# minutos}}."
+}

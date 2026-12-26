@@ -1,0 +1,8 @@
+{
+  "cli.network_join.attestation_missing_field": "ملف الإثبات {path} لا يحتوي على «{field}» غير فارغ",
+  "cli.network_join.attestation_not_json": "ملف الإثبات {path} ليس بصيغة JSON",
+  "cli.network_join.attestation_not_object": "ملف الإثبات {path} ليس كائن JSON",
+  "cli.network_join.attestation_requires_automated": "الخيار --attestation يقبل عضوًا في المجموعة، وهذا العضو لا يملك رمز تحقق لانتظاره؛ أضف --automated",
+  "cli.network_join.attestation_unreadable": "تعذّرت قراءة ملف الإثبات {path} ({error})",
+  "cli.network_join.flag_attestation": "إثبات منحة المجموعة: الملف الذي كتبه مستوى التزويد (JSON فيه الحقول: payload_b64، signature، key_id). يتطلب --automated"
+}

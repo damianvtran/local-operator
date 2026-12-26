@@ -1,0 +1,21 @@
+{
+  "tui.viewer.title": "عارض الملفات",
+  "tui.viewer.description": "عرض ملف نصي محلي",
+  "tui.viewer.usage": "الاستخدام: /view <path>",
+  "tui.viewer.loading": "جارٍ القراءة…",
+  "tui.viewer.legend": "↑↓←→ · PgUp/PgDn · Home/End\nw التفاف · r إعادة تحميل · y نسخ المسار · o فتح خارجيًا · esc إغلاق",
+  "tui.viewer.truncated": "تم اقتطاع المعاينة — الحد: 1 MiB / 20,000 سطر",
+  "tui.viewer.unreadable": "تعذّرت قراءة هذا الملف — فهو مفقود أو غير قابل للقراءة أو خارج الجذور المسموح بها",
+  "tui.viewer.unsupported": "لا توجد معاينة مضمّنة لهذا النوع من الملفات — افتحه خارجيًا",
+  "tui.viewer.binary": "لا يمكن معاينة ملف ثنائي",
+  "tui.viewer.changed": "تغيّر هذا الملف منذ إدراجه — أعد إدراجه قبل الفتح",
+  "tui.viewer.copied": "تم نسخ المسار",
+  "tui.viewer.copy_failed": "الحافظة غير متاحة — المسار: {path}",
+  "tui.viewer.open_failed": "تعذّر فتح هذا الملف خارجيًا",
+  "tui.viewer.kind_code": "شيفرة",
+  "tui.viewer.kind_markdown": "markdown",
+  "tui.viewer.kind_text": "نص",
+  "tui.viewer.header": "{path} · {kind} · {size} بايت",
+  "tui.viewer.wrap_on": "التفاف الأسطر مفعّل",
+  "tui.viewer.wrap_off": "التفاف الأسطر معطّل"
+}

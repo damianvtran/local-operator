@@ -1,0 +1,13 @@
+{
+  "cli.exec_worker_help.agent": "Seletor de nome do agente",
+  "cli.exec_worker_help.agent_id": "ID do agente",
+  "cli.exec_worker_help.control": "Publicar um registro de sessão e servir o socket de controle desta execução",
+  "cli.exec_worker_help.hosting": "Substituir a plataforma de hospedagem",
+  "cli.exec_worker_help.job_id": "ID da tarefa no ledger; quando definido, o worker acrescenta um registro terminal (finished_at + exit_code) ao ledger JSONL ao sair",
+  "cli.exec_worker_help.json": "Emitir uma linha JSON por evento do agente",
+  "cli.exec_worker_help.model": "Substituir o modelo",
+  "cli.exec_worker_help.prompt": "O prompt a executar",
+  "cli.exec_worker_help.resume": "Retomar uma sessão anterior por ID (ou “@latest”)",
+  "cli.exec_worker_help.train": "Modo de treinamento: acrescentar a transcrição ao diretório do agente (--train legado)",
+  "cli.exec_worker_help.yolo": "Aprovar automaticamente todos os níveis de ferramentas"
+}

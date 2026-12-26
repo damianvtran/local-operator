@@ -1,0 +1,5 @@
+{
+  "relay.agent_avatar.alt": "Зображення агента {name}",
+  "relay.agent_avatar.change": "Змінити зображення агента {name}",
+  "relay.agent_avatar.desktop_hint": "Змініть це зображення в настільному застосунку"
+}

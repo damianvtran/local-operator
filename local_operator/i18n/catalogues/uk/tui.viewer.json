@@ -1,0 +1,21 @@
+{
+  "tui.viewer.title": "перегляд файлу",
+  "tui.viewer.description": "Переглянути локальний текстовий файл",
+  "tui.viewer.usage": "Використання: /view <path>",
+  "tui.viewer.loading": "читання…",
+  "tui.viewer.legend": "↑↓←→ · PgUp/PgDn · Home/End\nw перенесення · r перезавантажити · y копіювати шлях · o відкрити ззовні · esc закрити",
+  "tui.viewer.truncated": "Перегляд обрізано — ліміт: 1 MiB / 20,000 рядків",
+  "tui.viewer.unreadable": "Не вдалося прочитати файл — його немає, він недоступний або розташований поза дозволеними кореневими каталогами",
+  "tui.viewer.unsupported": "Для цього типу файлу немає вбудованого перегляду — відкрийте його ззовні",
+  "tui.viewer.binary": "Двійковий файл переглянути не можна",
+  "tui.viewer.changed": "Цей файл змінився після того, як потрапив до списку — виведіть список ще раз перед відкриттям",
+  "tui.viewer.copied": "Шлях скопійовано",
+  "tui.viewer.copy_failed": "Буфер обміну недоступний — шлях: {path}",
+  "tui.viewer.open_failed": "Не вдалося відкрити цей файл ззовні",
+  "tui.viewer.kind_code": "код",
+  "tui.viewer.kind_markdown": "markdown",
+  "tui.viewer.kind_text": "текст",
+  "tui.viewer.header": "{path} · {kind} · {size} Б",
+  "tui.viewer.wrap_on": "Перенесення рядків увімкнено",
+  "tui.viewer.wrap_off": "Перенесення рядків вимкнено"
+}

@@ -1,0 +1,16 @@
+{
+  "operator.pairing.gesture.mac": "سيطلب جهاز Mac بصمة Touch ID أو كلمة مرور تسجيل الدخول الخاصة به — فهذا تأكيد من جهاز Mac نفسه وليس كلمة مرور Radient.",
+  "operator.pairing.gesture.windows": "سيطلب Windows منك السماح بذلك — فهذا تأكيد من Windows وليس كلمة مرور Radient.",
+  "operator.pairing.gesture.other": "سيطلب جهاز الكمبيوتر كلمة المرور الخاصة به — فهذا تأكيد من الكمبيوتر نفسه وليس كلمة مرور Radient.",
+  "operator.pairing.prompt.confirm": "يحتاج Local Operator إلى موافقتك لتأكيد هاتف على هذا الكمبيوتر.",
+  "operator.pairing.prompt.remove": "يحتاج Local Operator إلى موافقتك لإزالة هاتف من هذا الكمبيوتر.",
+  "operator.pairing.prompt.setup": "يحتاج Local Operator إلى موافقتك لتفعيل موافقات الهاتف على هذا الكمبيوتر.",
+  "operator.pairing.refusal.confirm_needs_code": "لم يرسل هذا الهاتف الطلب عبر حسابك على Radient، لذا لا يستطيع هذا الكمبيوتر تأكيده بمقارنة الرموز. لم تتم الموافقة على أي شيء؛ اكتب الأرقام الستة التي يعرضها الهاتف بدلًا من ذلك.",
+  "operator.pairing.refusal.request_changed": "تغيّرت بطاقة الاقتران هذه منذ عرضها. لم تتم الموافقة على أي شيء؛ راجعها مرة أخرى.",
+  "operator.pairing.refusal.unknown_request": "لا يوجد طلب اقتران بهذا المعرّف.",
+  "operator.pairing.refusal.withdraw_invalid": "يتطلب سحب الطلب توقيع الهاتف تحديدًا.",
+  "operator.pairing.refusal.withdraw_forbidden": "هذا التوقيع ليس من الهاتف الذي طلب الاقتران. لم يتم سحب أي شيء.",
+  "operator.pairing.refusal.in_progress": "يؤكد الكمبيوتر هذا الاقتران بالفعل، لذا لا يمكن إلغاؤه من الهاتف الآن. ارفضه على الكمبيوتر بدلًا من ذلك.",
+  "operator.pairing.refusal.bad_device_id": "هذا ليس معرّف جهاز يصدره هذا الكمبيوتر.",
+  "operator.pairing.revoke.unfinished": "لم يعد بإمكان هذا الهاتف الموافقة هنا أو تلقي الإشعارات، لكن إزالته من قائمة المشغّل لم تكتمل. شغّل الأمر نفسه مرة أخرى لإكمال إزالته."
+}

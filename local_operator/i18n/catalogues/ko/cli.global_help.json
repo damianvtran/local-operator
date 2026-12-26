@@ -1,0 +1,20 @@
+{
+  "cli.global_help.debug": "자세한 출력을 위한 디버그 모드 켜기",
+  "cli.global_help.agent": "레거시 이름 지정 에이전트를 선택해요(없으면 만들어요). --train 없이는 별도의 영구 세션을 사용해요. 재사용 가능한 역할을 연결하려면 exec --profile 옵션을 쓰세요.",
+  "cli.global_help.train": "별도 세션 대신 레거시 에이전트 기록 디렉터리(또는 자동 저장 에이전트)를 사용해요. 일반 세션도 저장되고 재개할 수 있어요. 이 디렉터리 선택보다 --resume 옵션이 우선해요.",
+  "cli.global_help.description": "\n    Local Operator - 로컬 기기에서 작업을 수행하는 에이전트형 AI 모델을 위한 환경이에요.\n\n    DeepSeek, OpenAI, Anthropic, Ollama, Kimi, Alibaba 등 여러 호스팅 플랫폼을 지원해요.\n    대화형 채팅, 안전한 코드 실행, 컨텍스트를 인식하는 대화 기록, 내장 안전 검사 기능을 제공해요.\n\n    명령줄 인자로 원하는 모델과 호스팅 플랫폼을 설정하세요. 설정 파일은\n    ~/.local-operator/config.yml에 있으며 직접 편집할 수 있어요.\n",
+  "cli.global_help.resume": "ID로 이전 세션을 재개하고 대화 기록을 다시 보여줘요. ID는 Ctrl+C 키를 두 번 눌러 세션을 중지할 때 출력되는 값이며, ~/.local-operator/sessions 아래의 디렉터리 이름이에요. ID 없이 --resume만 쓰면 가장 최근 세션을 다시 열어요.",
+  "cli.global_help.version": "프로그램 버전을 표시하고 종료",
+  "cli.global_help.hosting": "사용할 호스팅 플랫폼(radient, deepseek, openai, anthropic, ollama, kimi, alibaba, google, mistral, test, openrouter, xai, zai)",
+  "cli.global_help.model": "사용할 모델(예: gpt-6-astra, claude-opus-5-5, deepseek-flash, grok-4.7, glm-5.3, gemini-3.8-flash, qwen3.8-max, kimi-k3, mistral-medium-latest, anthropic/claude-opus-5.5). 선택 사항이며, 생략하면 공급자가 제안하는 모델을 사용해요.",
+  "cli.global_help.run_in": "실행 위치로 사용할 작업 디렉터리.  유효한 디렉터리여야 해요.",
+  "cli.global_help.yolo": "프롬프트 없이 모든 도구 실행(read/write/exec 등급)을 자동 승인",
+  "cli.global_help.no_tui": "전체 화면 TUI 대신 일반 헤드리스 REPL 사용",
+  "cli.global_help.tui": "stdout 대상이 tty 장치가 아니어도 전체 화면 TUI 강제 사용(tty 없이 TUI를 실행할 수 없으면 오류 표시)",
+  "cli.global_help.yolo_conditional": "이 명령의 피어 생성에는 조건부 적용: 대상 기기가 이 기기에 `unattended` 기능을 허용한 경우에만 세션이 무인으로 시작돼요",
+  "cli.global_help.propagated_resume": "ID로 이전 세션을 재개해요. ID를 생략하면 가장 최근 세션을 열어요.",
+  "cli.global_help.propagated_hosting": "이번 실행에 사용할 호스팅 플랫폼(예: anthropic, openai, openrouter)",
+  "cli.global_help.propagated_model": "이번 실행에 사용할 모델",
+  "cli.global_help.propagated_run_in": "실행 위치로 사용할 작업 디렉터리",
+  "cli.global_help.temporary": "임시 채팅을 시작해요. 기록에 남지 않고, 유휴 상태로 30분(기본값)이 지나면 삭제돼요."
+}

@@ -97,7 +97,7 @@ from local_operator.i18n import catalogues
 from local_operator.i18n.frames import config_frame_payload
 from local_operator.i18n.keys import relay_login
 from local_operator.i18n.messages import Msg, render
-from local_operator.i18n.resolve import resolve_language
+from local_operator.i18n.resolve import locale_direction, resolve_language
 from local_operator.macos_disclaim import DeadBootstrapError, spawn_disclaimed
 from local_operator.mobile import mesh as mobile_mesh
 from local_operator.mobile import projects as mobile_projects
@@ -18783,7 +18783,7 @@ def _render_login_html(*, error: bool = False) -> str:
 
     values = {
         "LANG": html.escape(locale, quote=True),
-        "DIR": "rtl" if locale == "ur" else "ltr",
+        "DIR": locale_direction(locale),
         "MARK_DATA_URI": html.escape(_mark_data_uri(), quote=True),
         "TITLE": text(messages["TITLE"]),
         "PASSWORD": text(messages["PASSWORD"]),
@@ -18796,8 +18796,8 @@ def _render_login_html(*, error: bool = False) -> str:
 
 
 # The password input alone carries `dir="ltr"` (design round 1, D7 / QA Q-9): the
-# page is `dir="rtl"` for Urdu, and a field inheriting it puts the caret, and any
-# Latin password, on the wrong edge. The label, submit and error keep the page
+# page is `dir="rtl"` for RTL locales (Urdu, Arabic), and a field inheriting it puts
+# the caret, and any Latin password, on the wrong edge. The label, submit and error keep the page
 # direction — they are translated copy.
 # Installed-app identity for "Add to Home Screen". ``display: standalone`` is what
 # gives the client its full-screen shell (and what ``isStandalone`` in

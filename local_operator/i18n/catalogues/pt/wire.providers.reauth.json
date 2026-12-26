@@ -1,0 +1,21 @@
+{
+  "wire.providers.reauth.sign_in_expired": "Seu login em {label} expirou e não pode ser renovado automaticamente. Entre de novo: /login {provider} no app ou lop login {provider} em um terminal.",
+  "wire.providers.reauth.session_policy": "Seu Google Workspace exige que você entre de novo em {label} (controle de sessão do Google Cloud), então o login não pode ser renovado automaticamente. Entre de novo: /login {provider} no app ou lop login {provider} em um terminal.",
+  "wire.providers.reauth.mfa_enrollment_required": "{org_name} exige verificação em duas etapas, então o seu login do Radient não pode ser renovado automaticamente. Entre de novo para configurar um app autenticador: /login radient no app ou lop login radient em um terminal.",
+  "wire.providers.reauth.mfa_enrollment_required_generic": "Sua organização exige verificação em duas etapas, então o seu login do Radient não pode ser renovado automaticamente. Entre de novo para configurar um app autenticador: /login radient no app ou lop login radient em um terminal.",
+  "wire.providers.reauth.mfa_reauth_required": "{org_name} exige um login do Radient verificado com verificação em duas etapas, então esta sessão não pode ser renovada automaticamente. Entre de novo com o código do seu autenticador: /login radient no app ou lop login radient em um terminal.",
+  "wire.providers.reauth.mfa_reauth_required_generic": "Sua organização exige um login do Radient verificado com verificação em duas etapas, então esta sessão não pode ser renovada automaticamente. Entre de novo com o código do seu autenticador: /login radient no app ou lop login radient em um terminal.",
+  "wire.providers.reauth.status_sign_in_required": "login necessário",
+  "wire.providers.reauth.status_session_policy": "login necessário (política do Workspace)",
+  "wire.providers.reauth.status_mfa_enrollment_required": "login necessário (configurar verificação em duas etapas)",
+  "wire.providers.reauth.status_mfa_reauth_required": "login necessário (verificar em duas etapas)",
+  "wire.providers.reauth.partial_sign_out": "1 de {total} logins de {label} está desconectado ({identity}). Entre de novo: /login {provider} no app ou lop login {provider} em um terminal.",
+  "wire.providers.reauth.org_mfa_enrollment_required": "{org_name} exige verificação em duas etapas para acessar esta organização. Entre de novo para configurar um app autenticador: /login radient no app ou lop login radient em um terminal.",
+  "wire.providers.reauth.org_mfa_enrollment_required_generic": "Sua organização exige verificação em duas etapas para o acesso. Entre de novo para configurar um app autenticador: /login radient no app ou lop login radient em um terminal.",
+  "wire.providers.reauth.org_mfa_reauth_required": "{org_name} exige um login do Radient verificado com verificação em duas etapas para acessar esta organização. Entre de novo com o código do seu autenticador: /login radient no app ou lop login radient em um terminal.",
+  "wire.providers.reauth.org_mfa_reauth_required_generic": "Sua organização exige um login do Radient verificado com verificação em duas etapas para o acesso. Entre de novo com o código do seu autenticador: /login radient no app ou lop login radient em um terminal.",
+  "wire.providers.reauth.desktop_org_mfa_enrollment_required": "{org_name} exige verificação em duas etapas para acessar esta organização. Escolha Entrar no Radient para configurar um app autenticador e restaurar o acesso.",
+  "wire.providers.reauth.desktop_org_mfa_enrollment_required_generic": "Sua organização exige verificação em duas etapas para o acesso. Escolha Entrar no Radient para configurar um app autenticador e restaurar o acesso.",
+  "wire.providers.reauth.desktop_org_mfa_reauth_required": "{org_name} exige um login do Radient verificado com verificação em duas etapas para acessar esta organização. Escolha Entrar no Radient para verificar com o código do seu autenticador e restaurar o acesso.",
+  "wire.providers.reauth.desktop_org_mfa_reauth_required_generic": "Sua organização exige um login do Radient verificado com verificação em duas etapas para o acesso. Escolha Entrar no Radient para verificar com o código do seu autenticador e restaurar o acesso."
+}

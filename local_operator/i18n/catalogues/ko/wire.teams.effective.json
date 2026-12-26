@@ -1,0 +1,11 @@
+{
+  "wire.teams.effective.team_missing": "{role} 팀을 찾을 수 없어요.",
+  "wire.teams.effective.registry_unreadable": "에이전트 레지스트리를 읽을 수 없어요. 에이전트 정의를 확인한 다음 다시 시도하세요.",
+  "wire.teams.effective.config_unreadable": "모델 설정을 읽을 수 없어요. 설정을 확인한 다음 다시 시도하세요.",
+  "wire.teams.effective.tier_invalid_value": "subagents.models.{tier}의 값이 올바르지 않아요. provider/model 선택자 또는 모델 매핑으로 설정하세요.",
+  "wire.teams.effective.tier_invalid_mapping": "subagents.models.{tier}의 매핑이 올바르지 않아요. model 필드를 provider/model 선택자로 설정하고, 필요하면 effort 필드를 지원되는 추론 강도로 설정하세요.",
+  "wire.teams.effective.tier_unconfigured": "subagents.models.{tier}에 설정된 모델이 없어요.",
+  "wire.teams.effective.tier_invalid_selector": "subagents.models.{tier}의 모델 선택자가 올바르지 않아요. provider/model 형식을 사용하세요.",
+  "wire.teams.effective.model_unresolvable": "{selector} 모델을 확인할 수 없어요. 모델 선택자와 공급자 설정을 확인하세요.",
+  "wire.teams.effective.unavailable": "이 팀원은 사용할 수 없어요. 모델 설정과 에이전트 정의를 확인하세요."
+}

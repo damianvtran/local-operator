@@ -1,0 +1,6 @@
+{
+  "wire.settings.network_forge.github_enabled.help": "이 기기의 GitHub 봇 계정이 다른 기기를 위해 작업하도록 허용해요. 이 기기의 config.yml에서 편집하세요.",
+  "wire.settings.network_forge.github_enabled.label": "GitHub 봇 계정",
+  "wire.settings.network_forge.workers.help": "이 기기가 다른 기기를 대신해 git 및 merge request 작업에 사용할 수 있는 봇 계정이에요. 이 기기의 config.yml에서 편집하세요.",
+  "wire.settings.network_forge.workers.label": "Git 봇 계정"
+}

@@ -1,0 +1,3 @@
+{
+  "cli.network_send.still_starting": "{session_id} لا يزال قيد البدء على {peer}؛ لم تُدرج الرسالة في قائمة الانتظار على الإطلاق"
+}

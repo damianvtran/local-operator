@@ -1,0 +1,17 @@
+{
+  "tui.asks.context.messages": "{count, plural, one {# mensagem sua desde que esta pergunta foi feita (última: {time})} other {# mensagens suas desde que esta pergunta foi feita (última: {time})}}",
+  "tui.asks.dismiss.answered_in_chat": "Respondida na conversa",
+  "tui.asks.dismiss.answered_in_chat_note": "você já respondeu na conversa",
+  "tui.asks.dismiss.fleet_gone": "a pergunta não está mais no log dessa conversa.",
+  "tui.asks.dismiss.hint": "enter dispensar · esc cancelar",
+  "tui.asks.dismiss.moot": "Não é mais necessária",
+  "tui.asks.dismiss.moot_note": "parar de esperar por ela",
+  "tui.asks.dismiss.notice_answered_in_chat": "Dispensada — respondida na conversa",
+  "tui.asks.dismiss.notice_moot": "Dispensada — não é mais necessária",
+  "tui.asks.dismiss.notice_no_reply": "Dispensada — nenhuma resposta enviada",
+  "tui.asks.dismiss.title": "Dispensar esta pergunta",
+  "tui.asks.list.copied_id": "Copiado: {ask_id}",
+  "tui.asks.list.copy_id_hint": "y copiar ID",
+  "tui.asks.list.no_such_ask": "Nenhuma pergunta {ask_id} nesta conversa.",
+  "tui.asks.list.showing_all_settled": "Mostrando todas as perguntas: {ask_id} está resolvida."
+}

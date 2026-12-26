@@ -1,0 +1,8 @@
+{
+  "relay.session_mentions.copy_id_label": "Copiar id da sessão {id}",
+  "relay.session_mentions.open_hint": "Selecione para abrir a sessão",
+  "relay.session_mentions.pill_label": "Abrir sessão {name} ({status})",
+  "relay.session_mentions.pill_label_current": "{name} (sessão atual)",
+  "relay.session_mentions.pill_label_unknown": "Abrir sessão {name}",
+  "relay.session_mentions.remote_device": "Em {device}"
+}

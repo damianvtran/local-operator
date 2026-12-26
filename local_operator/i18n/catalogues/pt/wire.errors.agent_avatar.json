@@ -1,0 +1,9 @@
+{
+  "wire.errors.agent_avatar.empty_body": "Nenhuma foto foi enviada. Envie os bytes da imagem como corpo da solicitação.",
+  "wire.errors.agent_avatar.imaging_unavailable": "As fotos precisam de suporte a imagens, que não está instalado. Reinstale o Local Operator com o extra images.",
+  "wire.errors.agent_avatar.not_found": "Este agente não tem foto.",
+  "wire.errors.agent_avatar.too_large": "Esta foto é grande demais. Escolha uma imagem com menos de {limit_mib} MB.",
+  "wire.errors.agent_avatar.too_many_pixels": "Esta foto tem pixels demais. Escolha uma imagem com menos de {limit_mp} megapixels.",
+  "wire.errors.agent_avatar.undecodable": "Não foi possível ler esta foto. O arquivo pode estar danificado.",
+  "wire.errors.agent_avatar.unsupported_type": "Esta foto não pode ser usada. Escolha uma imagem PNG, JPEG, WebP, GIF ou HEIC."
+}

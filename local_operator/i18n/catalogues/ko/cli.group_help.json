@@ -1,0 +1,12 @@
+{
+  "cli.group_help.skills": "허브 스킬 게시, pull, 동기화(문서 및 번들)",
+  "cli.group_help.skills_description": "번들 스킬에는 실행 파일을 넣을 수 없고(실행 비트가 하나라도 있으면 거부돼요), 번들을 설치해도 코드는 실행되지 않아요.",
+  "cli.group_help.tunnel": "로컬 하네스에 대한 Radient 원격 접속",
+  "cli.group_help.secret": "에이전트가 매번 묻지 않고 가져올 수 있는 암호화된 장기 시크릿",
+  "cli.group_help.network": "메시 네트워크: 기기 페어링, 기기 간 세션 제어",
+  "cli.group_help.disk": "디스크 압박 대응 도구: 먼저 측정하고, 안전하다고 입증된 것만 회수",
+  "cli.group_help.operator": "운영자 권한: 실행 중인 승인 게이트를 완화할 수 있는 키",
+  "cli.group_help.pair": "휴대폰을 운영자 기기로 페어링: 서명으로 한 번만 승인",
+  "cli.group_help.search": "부하 분산 웹 검색 설정 및 테스트",
+  "cli.group_help.fetch": "헤드리스 웹 가져오기 설정 및 테스트"
+}

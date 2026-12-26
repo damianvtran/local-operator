@@ -1,0 +1,5 @@
+{
+  "wire.tool_rows.bridge.roster.verb.failed": "방 멤버 목록을 확인하지 못했어요",
+  "wire.tool_rows.bridge.roster.verb.running": "방 멤버 목록 확인 중",
+  "wire.tool_rows.bridge.roster.verb.settled": "방 멤버 목록을 확인했어요"
+}

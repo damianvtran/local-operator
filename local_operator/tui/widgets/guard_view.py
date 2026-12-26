@@ -100,7 +100,7 @@ _GUARD_TECHNICAL_LITERALS: tuple[str, ...] = (
     "lop",
 )
 _GUARD_RECORD = tr_record("tui.guard")
-_TRAILING_PROSE_PUNCT = frozenset(".,;:!?۔؟،")
+_TRAILING_PROSE_PUNCT = frozenset(".,;:!?۔؟،؛")
 
 
 def _admissible_technical_span(text: str, span: TechnicalSpan) -> bool:
@@ -130,10 +130,12 @@ def _admissible_technical_span(text: str, span: TechnicalSpan) -> bool:
 
 
 def _t(message: Msg) -> str:
-    """Resolve ``tui.guard`` copy with safe, overlap-free Urdu BiDi isolation."""
+    """Resolve ``tui.guard`` copy with safe, overlap-free RTL BiDi isolation."""
+
+    from local_operator.i18n.resolve import RTL_LOCALES
 
     record = _GUARD_RECORD(message)
-    if record.source_locale != "ur":
+    if record.source_locale not in RTL_LOCALES:
         return record.text
     # Only promote dynamic params that are non-empty ASCII strings and safely
     # bounded in the rendered copy (never crashing on non-ASCII or brand-name orgs).

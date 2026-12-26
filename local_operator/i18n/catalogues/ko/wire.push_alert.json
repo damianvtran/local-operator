@@ -1,0 +1,12 @@
+{
+  "wire.push_alert.attention_count": "{total, plural, other {대화 {count}개가 확인을 기다려요}}",
+  "wire.push_alert.body_approval_detail": "승인 필요: {detail}",
+  "wire.push_alert.body_approval_empty": "승인이 필요해요. 열어서 검토하고 허용하세요.",
+  "wire.push_alert.body_ask_detail": "질문 대기 중: {detail}",
+  "wire.push_alert.body_ask_empty": "질문이 대기 중이에요. 열어서 답변하세요.",
+  "wire.push_alert.body_error_detail": "오류: {detail}",
+  "wire.push_alert.body_error_empty": "오류로 중지됐어요. 열어서 확인하거나 다시 시도하세요.",
+  "wire.push_alert.body_urgent_detail": "긴급: {detail}",
+  "wire.push_alert.body_urgent_empty": "긴급 업데이트가 있어요. 열어서 확인하세요.",
+  "wire.push_alert.body_urgent_private": "에이전트의 긴급 업데이트"
+}

@@ -1,0 +1,23 @@
+{
+  "tui.settings_view.editor.contract": "{save_key} للحفظ · {cancel_key} للإلغاء",
+  "tui.settings_view.editor.contract_unset": "{save_key} حفظ · {cancel_key} إلغاء · فرّغ للإزالة",
+  "tui.settings_view.editor.suggest_long": "{browse_keys} الاقتراحات · {complete_key} إكمال · {save_key} حفظ · {cancel_key}",
+  "tui.settings_view.editor.suggest_medium": "{browse_keys} تصفح · {complete_key} إكمال · {save_key} حفظ",
+  "tui.settings_view.editor.suggest_short": "{browse_keys} · {complete_key} · {save_key} حفظ",
+  "tui.settings_view.pane.agents_empty": "لم يتم إعداد أي وكلاء",
+  "tui.settings_view.pane.empty_hint": "{command} يعرضها ويرفقها",
+  "tui.settings_view.pane.more": "{count, plural, zero {… {shown} أخرى} one {… {shown} أخرى} two {… {shown} أخرى} few {… {shown} أخرى} many {… {shown} أخرى} other {… {shown} أخرى}}",
+  "tui.settings_view.pane.providers_empty": "لا حسابات مسجّلة — {command}",
+  "tui.settings_view.pane.providers_header": "المزوّدون",
+  "tui.settings_view.pane.tab_agents": "الوكلاء",
+  "tui.settings_view.pane.tab_teams": "الفرق",
+  "tui.settings_view.pane.teams_empty": "لم يتم إعداد أي فرق",
+  "tui.settings_view.row.add_chain": "+ إضافة سلسلة",
+  "tui.settings_view.row.add_hop": "+ إضافة خطوة",
+  "tui.settings_view.scope.live": "فورًا",
+  "tui.settings_view.scope.never": "لا يسري",
+  "tui.settings_view.scope.new_launch": "تشغيل جديد",
+  "tui.settings_view.scope.new_sessions": "جلسات جديدة",
+  "tui.settings_view.section.takes_effect": "يسري: {scope}",
+  "tui.settings_view.too_short": "الطرفية قصيرة جدًا للإعدادات — زد ارتفاعها"
+}

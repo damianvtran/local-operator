@@ -1,0 +1,10 @@
+{
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.choice.false.description": "лишатися на резервній до межі",
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.choice.true.description": "періодично перевіряти основну",
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.help": "Періодично перевіряти, чи основна модель відновилася після тимчасового перемикання.",
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.label": "Перевірка відновлення",
+  "wire.settings.recovery_probe.retry_recoveryprobeinitialdelayms.help": "Очікування перед першою перевіркою відновлення після перемикання (60000–86400000; типово 900000).",
+  "wire.settings.recovery_probe.retry_recoveryprobeinitialdelayms.label": "Затримка перевірки (мс)",
+  "wire.settings.recovery_probe.retry_recoveryprobeintervalms.help": "Очікування між перевірками відновлення, поки основна модель недоступна (60000–86400000; типово 1800000).",
+  "wire.settings.recovery_probe.retry_recoveryprobeintervalms.label": "Інтервал перевірки (мс)"
+}

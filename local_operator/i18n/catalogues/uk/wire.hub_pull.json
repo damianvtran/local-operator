@@ -1,0 +1,15 @@
+{
+  "wire.hub_pull.ask.local_edits": "* має ваші власні зміни: їх буде збережено або об’єднано, але ніколи не перезаписано.",
+  "wire.hub_pull.ask.more": "{names} та ще {count}",
+  "wire.hub_pull.ask.new": "{count, plural, one {# новий елемент для додавання й підтримання в актуальному стані} few {# нові елементи для додавання й підтримання в актуальному стані} many {# нових елементів для додавання й підтримання в актуальному стані} other {# нового елемента для додавання й підтримання в актуальному стані}}: {names}",
+  "wire.hub_pull.ask.option.not_now": "Не зараз",
+  "wire.hub_pull.ask.option.not_now.description": "Наразі нічого не змінювати.",
+  "wire.hub_pull.ask.option.update": "Оновити зараз",
+  "wire.hub_pull.ask.option.update.description": "Додати нові елементи й оновити наявні. Ваші власні зміни буде збережено.",
+  "wire.hub_pull.ask.resubscribe": "{count, plural, one {# елемент знову оновлюватиметься} few {# елементи знову оновлюватимуться} many {# елементів знову оновлюватимуться} other {# елемента знову оновлюватиметься}}: {names}",
+  "wire.hub_pull.ask.title": "Оновити елементи {org} із hub вашої організації?",
+  "wire.hub_pull.ask.updates": "{count, plural, one {# оновлення} few {# оновлення} many {# оновлень} other {# оновлення}}: {names}",
+  "wire.hub_pull.team_subscription.ask.title": "{org}: автоматично додавати нові команди?",
+  "wire.hub_pull.team_subscription.ask.enable": "Увімкнути автоімпорт",
+  "wire.hub_pull.team_subscription.ask.enable.description": "Додавати на цей пристрій нові команди, якими ділиться ця організація, щойно вони стануть доступними."
+}

@@ -1,0 +1,18 @@
+{
+  "tui.tool_card.chip.you": "منك:",
+  "tui.tool_card.fetch.cache": "ذاكرة التخزين المؤقت: {state}",
+  "tui.tool_card.fetch.fetched": "تم الجلب: {url}",
+  "tui.tool_card.fetch.final": "(النهائي: {url})",
+  "tui.tool_card.hint.collapse": "طي",
+  "tui.tool_card.hint.expand": "توسيع",
+  "tui.tool_card.hint.interrupt": "{chord} للمقاطعة",
+  "tui.tool_card.imagegen.requests_ahead": "{count, plural, zero {الطلبات قبله: {shown}} one {الطلبات قبله: {shown}} two {الطلبات قبله: {shown}} few {الطلبات قبله: {shown}} many {الطلبات قبله: {shown}} other {الطلبات قبله: {shown}}}",
+  "tui.tool_card.live.earlier_lines": "{count, plural, zero {الأسطر السابقة: {shown}} one {الأسطر السابقة: {shown}} two {الأسطر السابقة: {shown}} few {الأسطر السابقة: {shown}} many {الأسطر السابقة: {shown}} other {الأسطر السابقة: {shown}}}",
+  "tui.tool_card.live.earlier_output_hidden": "مخرجات سابقة غير معروضة",
+  "tui.tool_card.live.no_output_yet": "لا مخرجات بعد",
+  "tui.tool_card.live.running": "يعمل",
+  "tui.tool_card.more.diff_lines": "{count, plural, zero {أسطر فروق إضافية: {shown}} one {أسطر فروق إضافية: {shown}} two {أسطر فروق إضافية: {shown}} few {أسطر فروق إضافية: {shown}} many {أسطر فروق إضافية: {shown}} other {أسطر فروق إضافية: {shown}}}",
+  "tui.tool_card.more.lines": "{count, plural, zero {أسطر إضافية: {shown}} one {أسطر إضافية: {shown}} two {أسطر إضافية: {shown}} few {أسطر إضافية: {shown}} many {أسطر إضافية: {shown}} other {أسطر إضافية: {shown}}}",
+  "tui.tool_card.more.search_lines": "{count, plural, zero {أسطر بحث إضافية: {shown}} one {أسطر بحث إضافية: {shown}} two {أسطر بحث إضافية: {shown}} few {أسطر بحث إضافية: {shown}} many {أسطر بحث إضافية: {shown}} other {أسطر بحث إضافية: {shown}}}",
+  "tui.tool_card.status.stop_unconfirmed": "الإيقاف غير مؤكد"
+}

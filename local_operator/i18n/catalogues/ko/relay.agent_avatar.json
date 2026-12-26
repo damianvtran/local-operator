@@ -1,0 +1,5 @@
+{
+  "relay.agent_avatar.alt": "{name}의 프로필 사진",
+  "relay.agent_avatar.change": "{name}의 사진 변경",
+  "relay.agent_avatar.desktop_hint": "이 사진은 데스크톱 앱에서 변경하세요"
+}

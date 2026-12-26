@@ -1,0 +1,6 @@
+{
+  "relay.skills.tray.label": "Habilidades",
+  "relay.skills.tray.hidden": "ocultas",
+  "relay.skills.skipped": "Enviado sem {names} — {count, plural, one {essa habilidade não tem} other {essas habilidades não têm}} conteúdo para anexar.",
+  "relay.skills.too_large": "Estas habilidades são grandes demais para serem enviadas juntas. Remova uma habilidade e envie novamente."
+}

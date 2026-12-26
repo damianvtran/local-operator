@@ -1,0 +1,13 @@
+{
+  "tui.profile_actions.available": "[ تراجع ({shortcut}) ]",
+  "tui.profile_actions.check_status": "[ فحص الحالة ({shortcut}) ]",
+  "tui.profile_actions.checking": "[ جارٍ فحص التراجع… ]",
+  "tui.profile_actions.failed": "[ تراجع · لم يكتمل ]",
+  "tui.profile_actions.failed_reason": "تعذّر إكمال التراجع. افحص ملف التعريف الحالي قبل طلب تغيير آخر.",
+  "tui.profile_actions.reverted": "[ تم التراجع ]",
+  "tui.profile_actions.reverting": "[ جارٍ التراجع… ]",
+  "tui.profile_actions.stale": "[ تراجع · تغيّر ملف التعريف ]",
+  "tui.profile_actions.stale_reason": "تغيّر ملف التعريف بعد هذا الحفظ. افحص إصداره الحالي؛ لن يتراجع هذا الإجراء عن التعديلات اللاحقة.",
+  "tui.profile_actions.unavailable": "[ التراجع غير متاح ]",
+  "tui.profile_actions.unavailable_reason": "لا يمكن لهذه الجلسة التحقق من هذا الإجراء. افحص ملف التعريف الحالي قبل طلب تغيير آخر."
+}

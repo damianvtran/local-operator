@@ -1,0 +1,13 @@
+{
+  "cli.install_help.install": "Gerenciar as gerações de instalação local (layout do runtime estável do `lop`)",
+  "cli.install_help.prune": "Excluir gerações de instalação das quais nada está em execução",
+  "cli.install_help.keep": "Quantas gerações sem referência manter (padrão: %(default)s; 0 ou mais). Uma geração citada por uma sessão ativa ou salva, e aquela para a qual `current` aponta, nunca são removidas",
+  "cli.install_help.migrate": "Copiar esta instalação para o layout de gerações e apontar `current` para ela",
+  "cli.install_help.status": "Mostrar o layout da instalação: ponteiro, gerações e o que um novo `lop` carregaria",
+  "cli.install_help.check": "Verificar a consistência das dependências e executar uma checagem de `/health` do servidor em processo na instalação atual",
+  "cli.install_help.repair": "Recriar ou reinstalar as dependências do zero quando a instalação atual estiver quebrada, voltando a uma geração íntegra se a recriação falhar",
+  "cli.install_help.rollback": "Apontar `current` de volta para uma geração de instalação anterior comprovadamente íntegra, sem excluir nenhuma geração",
+  "cli.install_help.force": "Executar a reinstalação de reparo mesmo que a instalação atual já passe nas verificações de integridade",
+  "cli.install_help.generation": "Nome opcional do diretório da geração para a qual reverter (padrão: a geração anterior íntegra mais recente)",
+  "cli.install_help.no_services": "Não atualizar os daemons `lop serve` em execução nem os serviços supervisionados depois de reparar ou reverter"
+}

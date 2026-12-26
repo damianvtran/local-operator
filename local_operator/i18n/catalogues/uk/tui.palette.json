@@ -1,0 +1,9 @@
+{
+  "tui.palette.kind_agent": "агент",
+  "tui.palette.kind_command": "команда",
+  "tui.palette.kind_session": "сесія",
+  "tui.palette.kind_setting": "налаштування",
+  "tui.palette.kind_team": "команда ШІ",
+  "tui.palette.no_matches": "Нічого не знайдено",
+  "tui.palette.placeholder": "Пошук: команди, налаштування, сесії, агенти…"
+}

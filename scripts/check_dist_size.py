@@ -38,15 +38,28 @@ THE STATIC PER-WHEEL LINE IS A JUMP TRIPWIRE, re-derived from the cap. Measured
 2026-11-16: 19,249,689,996 B remaining, 6.43 releases/day over 30 days, two wheels per
 release; a per-wheel size of 23.78 MiB gives exactly 60 days of linear runway at that
 cadence. Re-measured 2026-12-24: 22,457,916,926 B remaining, 7.20 releases/day, so the
-60-day per-wheel size is now 24.79 MiB. The line was raised to 24.0 MiB because the
-slim pure wheel reached 24,526,958 B (23.39 MiB) against 202 B of PR-line headroom
-after legitimate code growth (#5808) — 766 B over the 23.39 line — while the release
-budget still had ~0.5 MiB headroom. At a 24.0 MiB pure wheel (plus the macOS wheel) the
-runway is ~61.9 days, still above the 60-day warning. So:
+60-day per-wheel size was then 24.79 MiB. The line was raised to 24.0 MiB on 2026-12-24
+because the slim pure wheel reached 24,526,958 B (23.39 MiB) against 202 B of PR-line
+headroom after legitimate code growth (#5808) — 766 B over the 23.39 line — while the
+release budget still had ~0.5 MiB headroom (at 24.0 MiB pure then, the runway was
+~61.9 days, above the 60-day warning).
 
-* ``BUDGET`` (24.0 MiB) FAILS the build: just under the 60-day size, so a wheel that
-  silently stopped being slimmed, or picked up a stray large asset, fails here instead
-  of on PyPI after a tag already exists.
+Re-derived 2026-12-25 to 25.0 MiB: four new shipped locale catalogue directories
+(``ar``, ``ko``, ``pt``, ``uk``) add 1,015,843 B (0.969 MiB compressed: ``ar``
+261,025 B, ``ko`` 247,628 B, ``pt`` 224,086 B, ``uk`` 283,104 B) plus ~0.07 MiB of lazy
+relay web bundles on top of a ~23.7 MiB ``main`` wheel, reaching 25,951,981 B
+(24.75 MiB) after ``slim_wheel.py`` (which already strips all removable build inputs
+and comments). Live PyPI measurement on 2026-12-25: 21,030,651,735 B remaining at
+8.17 releases/day (245 in 30 d). At that cadence a 24.75 MiB pure wheel (plus the
+macOS key-agent overhead) gives 49.5 days of runway, and even ``main`` without these
+locales (~23.71 MiB pure) gives ~51.7 days: the 60-day mark is already crossed on
+``main`` and serves as the retention warning signal (retention is the operator's
+decision, per AGENTS.md), while the 21-day hard fail (``RUNWAY_FAIL_DAYS``) is
+unchanged and keeps >28 days of headroom (~2.3x) at the new budget (49.5 days at the
+measured 24.75 MiB pure wheel, ~49.0 days at the 25.0 MiB ceiling). So:
+
+* ``BUDGET`` (25.0 MiB) FAILS the build: a wheel that silently stopped being slimmed,
+  or picked up a stray large asset, fails here instead of on PyPI after a tag exists.
 * ``WARN_AT`` (21.5 MiB) prints a ``::warning::``: growth is creeping toward the line.
 
 The line catches a sudden jump; gradual growth and cadence are the runway check's job.
@@ -57,12 +70,12 @@ build the phone bundle before ``python -m build``, exactly as ``publish.yml`` do
 they carry the bundle and are slimmed to the release shape (``slim_wheel.py`` drops the
 web build inputs once ``dist/`` is present). The remaining gap is the key-agent helper
 (~0.07 MiB, macOS wheel only); before that change the PR wheel also lacked the bundle
-and the gap was ~0.37 MiB. Checked against the plain 24.0 MiB budget, the first red
+and the gap was ~0.37 MiB. Checked against the plain 25.0 MiB budget, the first red
 would come from ``publish.yml``'s ``keyagent-macos`` job — after the tag exists.
-``ci.yml`` and ``release-gate.yml`` therefore pass ``--budget-mib 23.89``: the 24.0 MiB
-release budget minus the ~0.07 MiB helper overhead minus a 0.04 MiB margin
-(24.0 - 0.07 - 0.04 = 23.89), so a jump goes red on the PR that causes it while
-staying under the release budget and preserving 60+ days of PyPI runway.
+``ci.yml`` and ``release-gate.yml`` therefore pass ``--budget-mib 24.89``: the 25.0 MiB
+release budget minus the ~0.07 MiB key-agent overhead minus a 0.04 MiB margin
+(25.0 - 0.07 - 0.04 = 24.89), so a jump goes red on the PR that causes it while
+staying under the release budget.
 Re-measure the overhead (and this margin) if the helper changes size materially.
 The overhead was re-measured 2026-12-24 on the PyPI files of 0.131.0, 0.132.0,
 0.132.1 and 0.132.2: the macOS wheel is 72,822-72,865 B (~0.0695 MiB) larger than the
@@ -80,7 +93,7 @@ Usage::
 
     check_dist_size.py dist/                  # every *.whl within budget
     check_dist_size.py --wheels-only dist/    # ... and nothing in dist/ but wheels
-    check_dist_size.py --budget-mib 23.89 dist/  # PR CI: release budget minus overhead and margin
+    check_dist_size.py --budget-mib 24.89 dist/  # PR CI: release budget minus overhead and margin
     check_dist_size.py --runway dist/            # release: fail under 21 days of runway
     check_dist_size.py --runway-warn-only dist/  # PR CI: warn only, never block
 """
@@ -105,7 +118,10 @@ PROJECT_CAP = 30 * 1024**3
 #: Hard ceiling per wheel, derived from PROJECT_CAP (module docstring). Read that
 #: derivation before moving it: the real fix for a wheel over budget is to find what
 #: grew, not to move the line.
-BUDGET = int(24.0 * MIB)
+#: Re-derived 2026-12-25 (24.0 -> 25.0 MiB) for 4 new shipped locales (ar/ko/pt/uk):
+#: +1,015,843 B compressed catalogues (+~0.07 MiB lazy relay bundles), measured slim
+#: pure wheel 25,951,981 B (24.75 MiB).
+BUDGET = int(25.0 * MIB)
 
 #: Loud-warning threshold per wheel.
 WARN_AT = int(21.5 * MIB)

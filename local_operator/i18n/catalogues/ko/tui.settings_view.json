@@ -1,0 +1,23 @@
+{
+  "tui.settings_view.editor.contract": "{save_key} 저장 · {cancel_key} 취소",
+  "tui.settings_view.editor.contract_unset": "{save_key} 저장 · {cancel_key} 취소 · 비우면 해제",
+  "tui.settings_view.editor.suggest_long": "{browse_keys} 제안 · {complete_key} 완성 · {save_key} 저장 · {cancel_key}",
+  "tui.settings_view.editor.suggest_medium": "{browse_keys} 탐색 · {complete_key} 완성 · {save_key} 저장",
+  "tui.settings_view.editor.suggest_short": "{browse_keys} · {complete_key} · {save_key} 저장",
+  "tui.settings_view.pane.agents_empty": "구성된 에이전트 없음",
+  "tui.settings_view.pane.empty_hint": "{command} 명령으로 나열하고 연결해요",
+  "tui.settings_view.pane.more": "{count, plural, other {… {shown}개 더}}",
+  "tui.settings_view.pane.providers_empty": "로그인 없음 — {command}",
+  "tui.settings_view.pane.providers_header": "공급자",
+  "tui.settings_view.pane.tab_agents": "에이전트",
+  "tui.settings_view.pane.tab_teams": "팀",
+  "tui.settings_view.pane.teams_empty": "구성된 팀 없음",
+  "tui.settings_view.row.add_chain": "+ 체인 추가",
+  "tui.settings_view.row.add_hop": "+ 단계 추가",
+  "tui.settings_view.scope.live": "즉시",
+  "tui.settings_view.scope.never": "적용 안 됨",
+  "tui.settings_view.scope.new_launch": "다음 실행 시",
+  "tui.settings_view.scope.new_sessions": "새 세션부터",
+  "tui.settings_view.section.takes_effect": "적용 시점: {scope}",
+  "tui.settings_view.too_short": "터미널이 너무 낮아 설정을 표시할 수 없어요 — 더 높게 키우세요"
+}

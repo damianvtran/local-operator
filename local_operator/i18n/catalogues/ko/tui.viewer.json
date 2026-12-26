@@ -1,0 +1,21 @@
+{
+  "tui.viewer.title": "파일 뷰어",
+  "tui.viewer.description": "로컬 텍스트 파일 보기",
+  "tui.viewer.usage": "사용법: /view <path>",
+  "tui.viewer.loading": "읽는 중…",
+  "tui.viewer.legend": "↑↓←→ · PgUp/PgDn · Home/End\nw 줄 바꿈 · r 새로고침 · y 경로 복사 · o 외부 열기 · esc 닫기",
+  "tui.viewer.truncated": "미리 보기가 잘렸어요 — 제한: 1 MiB / 20,000줄",
+  "tui.viewer.unreadable": "이 파일을 읽을 수 없어요 — 없거나, 읽을 수 없거나, 허용된 루트 밖에 있어요",
+  "tui.viewer.unsupported": "이 파일 형식은 인라인 미리 보기를 지원하지 않아요 — 외부에서 여세요",
+  "tui.viewer.binary": "바이너리 파일은 미리 볼 수 없어요",
+  "tui.viewer.changed": "목록에 나온 뒤 이 파일이 변경됐어요 — 열기 전에 목록을 다시 불러오세요",
+  "tui.viewer.copied": "경로를 복사했어요",
+  "tui.viewer.copy_failed": "클립보드를 사용할 수 없어요 — 경로: {path}",
+  "tui.viewer.open_failed": "이 파일을 외부에서 열 수 없어요",
+  "tui.viewer.kind_code": "코드",
+  "tui.viewer.kind_markdown": "마크다운",
+  "tui.viewer.kind_text": "텍스트",
+  "tui.viewer.header": "{path} · {kind} · {size} B",
+  "tui.viewer.wrap_on": "줄 바꿈 켜짐",
+  "tui.viewer.wrap_off": "줄 바꿈 꺼짐"
+}

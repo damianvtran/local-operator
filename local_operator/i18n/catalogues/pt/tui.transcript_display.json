@@ -1,0 +1,7 @@
+{
+  "tui.transcript_display.save_failed": "Não foi possível salvar a exibição da transcrição: {reason}",
+  "tui.transcript_display.set": "Transcrição: {mode}",
+  "tui.transcript_display.slash": "Condensar a transcrição por turno ou por resposta",
+  "tui.transcript_display.unknown": "Modo desconhecido {echo} · escolha by-turn ou by-response",
+  "tui.transcript_display.usage": "Transcrição: {mode} · escolha by-turn ou by-response"
+}

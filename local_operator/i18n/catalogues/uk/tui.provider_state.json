@@ -1,0 +1,11 @@
+{
+  "tui.provider_state.logged_in": "виконано вхід",
+  "tui.provider_state.env_key": "ключ середовища",
+  "tui.provider_state.needs_login": "потрібен вхід",
+  "tui.provider_state.local_ready": "сервер налаштовано",
+  "tui.provider_state.local_unconfigured": "налаштувати сервер",
+  "tui.provider_state.mfa_enrollment_required": "{org_name} вимагає двоетапної перевірки. Виконайте /login radient, щоб налаштувати її й увійти.",
+  "tui.provider_state.mfa_enrollment_required_generic": "Ваша організація вимагає двоетапної перевірки. Виконайте /login radient, щоб налаштувати її й увійти.",
+  "tui.provider_state.mfa_reauth_required": "{org_name} вимагає підтвердженого входу. Виконайте /login radient, щоб увійти за допомогою коду.",
+  "tui.provider_state.mfa_reauth_required_generic": "Ваша організація вимагає підтвердженого входу. Виконайте /login radient, щоб увійти за допомогою коду."
+}

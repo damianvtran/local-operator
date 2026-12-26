@@ -1,0 +1,14 @@
+{
+  "cli.hub_help.hub": "حالة تحديثات Agent Hub",
+  "cli.hub_help.status": "عرض الوكلاء والفرق التي سبقت لها عملية pull وتتوفر لها تحديثات من المركز",
+  "cli.hub_help.status_json": "إخراج حمولة المسار لتطبيق سطح المكتب",
+  "cli.hub_help.links": "سرد كل روابط المركز (سليمة أو غير سليمة) مع مصدرها ونطاقها وسياستها",
+  "cli.hub_help.links_json": "إخراج حمولة الروابط لتطبيق سطح المكتب",
+  "cli.hub_help.link": "تعديل السياسة المستقلة لرابط واحد في المركز",
+  "cli.hub_help.link_set": "تعيين سياسة subscribe و/أو auto_push لهذا الرابط",
+  "cli.hub_help.link_set_link_id": "معرّف الرابط من `lop hub links`",
+  "cli.hub_help.link_set_subscribe": "مزامنة واردة دون إشراف لهذا الرابط",
+  "cli.hub_help.link_set_auto_push": "نشر صادر دون إشراف لهذا الرابط",
+  "cli.hub_help.link_set_expected_revision": "آخر مراجعة للسياسة تم الاطلاع عليها (CAS)؛ وعند حذفها تُقرأ المراجعة الحالية أولًا",
+  "cli.hub_help.link_set_confirm_public_egress": "موافقة صريحة على نشر التغييرات المحرَّرة إلى مصدر PUBLIC"
+}

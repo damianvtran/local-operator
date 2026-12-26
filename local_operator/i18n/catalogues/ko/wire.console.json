@@ -1,0 +1,10 @@
+{
+  "wire.console.title": "터미널 용량",
+  "wire.console.description": "실시간 터미널 허용량이에요. 완료된 기록은 프로세스 슬롯을 차지하지 않아요. 변경 사항은 이후 시작에만 적용되며, 실행 중인 작업을 종료하지 않아요.",
+  "wire.console.max_live.label": "실시간 터미널 상한",
+  "wire.console.max_live.help": "32–256, 기본값 128. 관리되는 메모리, 터미널 셀, 사용 가능한 네이티브 리소스에 따라 더 적은 수의 터미널만 허용될 수 있어요. 하위 프로세스 메모리는 제한하지 않아요.",
+  "wire.console.max_owner.label": "대화당 에이전트 터미널",
+  "wire.console.max_owner.help": "1–32, 기본값 8. 각 대화는 전역 실시간 허용량을 공유하며, 완료된 터미널은 포함되지 않아요.",
+  "wire.console.user_reserved.label": "사용자 터미널용 예약 슬롯",
+  "wire.console.user_reserved.help": "4–32, 기본값 16, 실시간 상한의 4분의 1까지예요. 에이전트가 시작할 때는 이 슬롯을 사용할 수 없어요. 기존 작업은 중지되지 않아요."
+}

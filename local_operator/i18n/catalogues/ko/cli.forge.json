@@ -1,0 +1,18 @@
+{
+  "cli.forge.refusal.access_off": "이 기기에는 이 저장소용 봇을 쓸 권한이 없어요. {detail}",
+  "cli.forge.refusal.wrong_org": "봇은 이 저장소에서 작업하지 않아요. {detail}",
+  "cli.forge.refusal.mac_only": "이 작업은 봇을 소유한 기기에서만 할 수 있어요. {detail}",
+  "cli.forge.refusal.mac_offline": "봇을 소유한 기기에서 응답이 없어요. 커밋은 이 기기에 안전하게 남아 있어요. {detail}",
+  "cli.forge.refusal.protected_branch": "봇은 이 브랜치에 push할 수 없어서 아무것도 push하지 않았어요. {detail}",
+  "cli.forge.refusal.branches_only": "브랜치만 push할 수 있어서 아무것도 push하지 않았어요. {detail}",
+  "cli.forge.refusal.no_delete": "봇은 브랜치를 삭제하지 않아요. {detail}",
+  "cli.forge.refusal.no_force": "이 push는 브랜치에 이미 있는 커밋을 없애므로 아무것도 push하지 않았어요. {detail}",
+  "cli.forge.refusal.author_not_bot": "새 커밋은 모두 작성자와 커미터가 봇이어야 해서 아무것도 push하지 않았어요. {detail}",
+  "cli.forge.refusal.branch_not_ours": "이 브랜치는 다른 사람의 것이라 아무것도 push하지 않았어요. {detail}",
+  "cli.forge.refusal.auto_merge_on": "열려 있는 요청이 자동으로 merge되도록 설정돼 있어서 아무것도 변경하지 않았어요. {detail}",
+  "cli.forge.refusal.workflow_file": "커밋에 워크플로 파일 변경이 있어서 아무것도 push하지 않았어요. {detail}",
+  "cli.forge.refusal.quick_action": "텍스트에 GitLab 또는 GitHub에서 명령으로 실행할 수 있는 줄이 있어서 아무것도 전송하지 않았어요. {detail}",
+  "cli.forge.refusal.not_ours": "봇이 연 요청이 아니라서 아무것도 변경하지 않았어요. {detail}",
+  "cli.forge.refusal.too_large": "한도를 넘어서 중단했어요. {detail}",
+  "cli.forge.refusal.forge_error": "작업을 끝내지 못했어요. {detail}"
+}

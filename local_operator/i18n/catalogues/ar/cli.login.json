@@ -1,0 +1,14 @@
+{
+  "cli.login.unknown_provider": "مزوّد غير معروف: {provider}. شغّل `lop login` لعرض كل المزوّدين المدعومين، أو `lop login radient` للبدء.",
+  "cli.login.no_interactive": "ليس لدى المزوّد «{provider}» تسجيل دخول تفاعلي. عيّن مفتاح API الخاص به في بيئتك، أو شغّل `lop login` لاختيار مزوّد آخر.",
+  "cli.login.failed_cta": "فشل تسجيل الدخول: {error}\nتحقق من بيانات الاعتماد أو الاتصال بالشبكة ثم أعد المحاولة بالأمر: lop login {provider}",
+  "cli.login.local_setup_failed_cta": "فشل الإعداد المحلي للخادم {label}: {error}\nأعد المحاولة بالأمر: lop login {provider}",
+  "cli.login.unavailable_build": "خطأ: دعم تسجيل الدخول إلى المزوّدين غير متاح في هذا الإصدار. أعد التثبيت باستخدام `lop-update` أو `pip install -e '.[all]'` ثم حاول مجددًا.",
+  "cli.login.non_chat_unchanged": "لم يتغير شيء — اربط مزوّد محادثة بالأمر `lop login <provider>` أو `lop config edit hosting <provider>`.",
+  "cli.login.not_chat_hint": "شغّل `lop login radient` لربط مزوّد محادثة، أو `lop config edit hosting <provider>`.",
+  "cli.login.denied": "تم إلغاء تسجيل الدخول في متصفحك. يمكنك البدء من جديد في أي وقت.",
+  "cli.login.org_mfa_enrollment_required": "يتطلب الوصول إلى {org_name} التحقق بخطوتين. شغّل lop login radient لإعداد تطبيق مصادقة ثم سجّل الدخول مجددًا.",
+  "cli.login.org_mfa_enrollment_required_generic": "تتطلب مؤسستك التحقق بخطوتين قبل الوصول إليها. شغّل lop login radient لإعداد تطبيق مصادقة ثم سجّل الدخول مجددًا.",
+  "cli.login.org_mfa_reauth_required": "يتطلب {org_name} تسجيل دخول إلى Radient موثّقًا بالتحقق بخطوتين. شغّل lop login radient لتسجيل الدخول مجددًا برمز المصادقة.",
+  "cli.login.org_mfa_reauth_required_generic": "تتطلب مؤسستك تسجيل دخول إلى Radient موثّقًا بالتحقق بخطوتين. شغّل lop login radient لتسجيل الدخول مجددًا برمز المصادقة."
+}

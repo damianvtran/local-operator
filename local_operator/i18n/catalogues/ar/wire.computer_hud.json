@@ -1,0 +1,4 @@
+{
+  "wire.computer_hud.turn_failed.step": "تعذّر الإنهاء",
+  "wire.computer_hud.turn_failed.text": "حدث خطأ قبل أن أتمكن من الرد. أعد المحاولة، أو تحقق من الجلسة لمعرفة التفاصيل."
+}

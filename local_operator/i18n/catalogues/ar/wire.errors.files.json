@@ -1,0 +1,13 @@
+{
+  "wire.errors.files.audio_type": "الملف ليس من أنواع الصوت المسموح بها: {mime_type}",
+  "wire.errors.files.heic_conversion": "فشل تحويل ملف HEIC/HEIF: {error}",
+  "wire.errors.files.html_type": "الملف ليس من أنواع HTML المسموح بها: {mime_type}",
+  "wire.errors.files.html_utf8": "ملف HTML ليس نصًا صالحًا بترميز UTF-8.",
+  "wire.errors.files.image_type": "الملف ليس من أنواع الصور المسموح بها: {mime_type}",
+  "wire.errors.files.internal_error": "خطأ داخلي في الخادم: {error}",
+  "wire.errors.files.sign_auth": "مطلوب رمز وصول محلي أو رمز bearer لسطح المكتب.",
+  "wire.errors.files.sign_path": "يجب ألا يكون المعامل path فارغًا.",
+  "wire.errors.files.sign_route": "يجب أن يكون route واحدًا من: {routes}",
+  "wire.errors.files.sign_ttl": "يجب أن تقع قيمة ttl_s في النطاق 1–{maximum}.",
+  "wire.errors.files.video_type": "الملف ليس من أنواع الفيديو المسموح بها: {mime_type}"
+}

@@ -1,0 +1,4 @@
+{
+  "wire.host_speed.retire_below_tps.label": "retirar host lento (tok/s)",
+  "wire.host_speed.retire_below_tps.help": "Experimental, desativado por padrão: a evidência vem de um modelo/execução. Um piso positivo para de fixar um host depois de três respostas longas abaixo desta taxa de tokens de saída por segundo, excluindo o tempo de consumo local. 0 limpa as exclusões por velocidade na próxima solicitação; exclusões por cache miss permanecem. Trocar de host pode iniciar um cache de prompt frio."
+}

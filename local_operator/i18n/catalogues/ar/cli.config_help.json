@@ -1,0 +1,11 @@
+{
+  "cli.config_help.config": "إدارة الإعدادات",
+  "cli.config_help.open": "فتح ملف الإعدادات في المحرر الافتراضي",
+  "cli.config_help.edit": "تعديل قيمة إعداد محددة في ملف الإعدادات",
+  "cli.config_help.edit_key": "مفتاح الإعداد المراد تحديثه (مثل hosting, model_name, conversation_length, detail_length, max_learnings_history, auto_save_conversation)",
+  "cli.config_help.edit_value": "القيمة الجديدة لمفتاح الإعداد (يُحوَّل النوع تلقائيًا بحسب المفتاح)",
+  "cli.config_help.list": "عرض خيارات الإعدادات المتاحة مع أوصافها",
+  "cli.config_help.create": "إنشاء ملف إعدادات جديد",
+  "cli.config_help.instructions": "عرض ملفات التعليمات المخصصة التي تجمعها الجلسة بالترتيب (المسارات والأحجام فقط، دون محتوياتها أبدًا)",
+  "cli.config_help.instructions_description": "عرض ملفات التعليمات المخصصة التي تجمعها الجلسة بالترتيب، مع حجم ما أسهم به كل ملف وما إذا طُوي بوصفه مكررًا أو اقتُطع أو يتداخل مع مصدر سابق. المسارات والأحجام فقط، دون المحتويات أبدًا."
+}

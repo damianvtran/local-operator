@@ -1,0 +1,4 @@
+{
+  "cli.login_help.login": "Fazer login em um provedor (OAuth ou chave de API)",
+  "cli.login_help.provider": "Provedor para o login (por exemplo, openai, anthropic, kimi, xai). Omita para listar os provedores compatíveis com login."
+}

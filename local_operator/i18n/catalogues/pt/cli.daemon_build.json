@@ -1,0 +1,7 @@
+{
+  "cli.daemon_build.install_restarted": "serviço em execução reiniciado na nova build (ele ainda executava {generation})",
+  "cli.daemon_build.install_restarted_unconfirmed": "serviço em execução reiniciado porque não foi possível confirmar que a build dele estava atual",
+  "cli.daemon_build.install_restart_failed": "não foi possível reiniciar o serviço em execução na nova build; execute `{command}` para migrá-lo",
+  "cli.daemon_build.install_unconfirmed": "não foi possível confirmar que o serviço em execução está na nova build; execute `{command}` se ele ainda se comportar como a build antiga",
+  "cli.daemon_build.status_stale": "executando uma build mais antiga ({generation}); execute `{command}` para reiniciá-lo na nova build"
+}

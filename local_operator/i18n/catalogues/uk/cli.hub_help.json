@@ -1,0 +1,14 @@
+{
+  "cli.hub_help.hub": "Стан оновлень Agent Hub",
+  "cli.hub_help.status": "Показати, для яких отриманих агентів і команд є оновлення в hub",
+  "cli.hub_help.status_json": "Вивести дані маршруту для настільного застосунку",
+  "cli.hub_help.links": "Показати кожне посилання hub (справне чи ні) з його джерелом, областю дії та політикою",
+  "cli.hub_help.links_json": "Вивести дані посилань для настільного застосунку",
+  "cli.hub_help.link": "Змінити незалежну політику одного посилання hub",
+  "cli.hub_help.link_set": "Задати політику subscribe та/або auto_push для цього посилання",
+  "cli.hub_help.link_set_link_id": "ID посилання з `lop hub links`",
+  "cli.hub_help.link_set_subscribe": "Синхронізація вхідних змін для цього посилання без нагляду",
+  "cli.hub_help.link_set_auto_push": "Публікація вихідних змін для цього посилання без нагляду",
+  "cli.hub_help.link_set_expected_revision": "Остання ревізія політики, яку ви бачили (CAS); якщо не вказано, спершу читається актуальна",
+  "cli.hub_help.link_set_confirm_public_egress": "Явна згода на публікацію власних змін у джерелі PUBLIC"
+}

@@ -1,0 +1,12 @@
+{
+  "wire.guardrails.critical_override.help": "기본값은 꺼짐이에요. 켜면 치명적인 삭제(상태 디렉터리, 설정, 비밀, 홈)를 거부하는 대신 안전 확인으로 보내요. 이 기기의 설정에서 지정할 때만 적용되며, 파일 편집으로는 적용되지 않아요.",
+  "wire.guardrails.critical_override.label": "치명적 삭제 검토",
+  "wire.guardrails.enabled.help": "도구 호출이 실행되기 전에 가드레일 규칙 파일을 적용해요. 기본 제공 dangerous-delete 검사는 어느 쪽이든 계속 켜져 있어요.",
+  "wire.guardrails.enabled.label": "가드레일 규칙",
+  "wire.guardrails.judge_timeout_s.help": "호출이 차단되기까지 안전 확인에 걸릴 수 있는 시간이에요. 응답하지 못하는 확인은 항상 차단해요.",
+  "wire.guardrails.judge_timeout_s.label": "안전 확인 제한 시간(초)",
+  "wire.guardrails.rules_dir.help": "설정 디렉터리의 규칙 폴더에 더해 추가로 불러오는 가드레일 규칙 파일(*.md) 폴더예요.",
+  "wire.guardrails.rules_dir.label": "규칙 폴더",
+  "wire.guardrails.section.description": "도구 호출 전에 실행되어 위험한 호출을 거부할 수 있는 검사예요.",
+  "wire.guardrails.section.title": "가드레일"
+}

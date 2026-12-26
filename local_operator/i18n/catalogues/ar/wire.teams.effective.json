@@ -1,0 +1,11 @@
+{
+  "wire.teams.effective.team_missing": "لم يُعثر على فريق باسم {role}.",
+  "wire.teams.effective.registry_unreadable": "تعذّرت قراءة سجل الوكلاء. تحقق من تعريفات الوكلاء ثم أعد المحاولة.",
+  "wire.teams.effective.config_unreadable": "تعذّرت قراءة إعدادات النموذج. تحقق من إعداداتك ثم أعد المحاولة.",
+  "wire.teams.effective.tier_invalid_value": "القيمة في subagents.models.{tier} غير صالحة. اضبطها على محدّد provider/model أو على كائن تعيين نموذج.",
+  "wire.teams.effective.tier_invalid_mapping": "التعيين في subagents.models.{tier} غير صالح. اضبط model على محدّد provider/model، واضبط effort اختياريًا على جهد استدلال مدعوم.",
+  "wire.teams.effective.tier_unconfigured": "لم يُضبط أي نموذج في subagents.models.{tier}.",
+  "wire.teams.effective.tier_invalid_selector": "محدّد النموذج في subagents.models.{tier} غير صالح. استخدم صيغة provider/model.",
+  "wire.teams.effective.model_unresolvable": "تعذّر تحديد النموذج {selector}. تحقق من محدّد النموذج وإعدادات المزوّد.",
+  "wire.teams.effective.unavailable": "عضو الفريق هذا غير متاح. تحقق من إعدادات نموذجه وتعريف وكيله."
+}

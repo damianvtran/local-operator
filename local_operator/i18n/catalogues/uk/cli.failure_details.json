@@ -1,0 +1,19 @@
+{
+  "cli.failure_details.unrecognized": "нерозпізнані аргументи: {arguments}",
+  "cli.failure_details.argument": "аргумент {argument}: {message}",
+  "cli.failure_details.expected_one": "очікується один аргумент",
+  "cli.failure_details.expected_optional": "очікується щонайбільше один аргумент",
+  "cli.failure_details.expected_some": "очікується щонайменше один аргумент",
+  "cli.failure_details.expected_count": "{count, plural, one {очікується # аргумент} few {очікуються # аргументи} many {очікується # аргументів} other {очікується # аргумента}}",
+  "cli.failure_details.invalid_number": "недійсне значення {type}: {value}",
+  "cli.failure_details.ambiguous": "неоднозначний параметр: {option} може відповідати {matches}",
+  "cli.failure_details.required_group": "потрібен один з аргументів {names}",
+  "cli.failure_details.conflict": "не можна використовувати разом з аргументом {argument}",
+  "cli.failure_details.ignored_value": "явний аргумент {value} проігноровано",
+  "cli.failure_details.not_seconds": "{value} — не кількість секунд",
+  "cli.failure_details.finite_seconds": "має бути скінченним числом секунд",
+  "cli.failure_details.positive_seconds": "має бути більшим за нуль",
+  "cli.failure_details.positional_pair": "{first} та {last}",
+  "cli.failure_details.exec_two": "exec приймає ОДИН позиційний промпт, отримано позиційних аргументів — {count}: {received}.\nПерший позиційний аргумент — це промпт, а не назва. Щоб назвати запуск, передайте назву через --name:\n  {command}\n(--workstream — це прапорець: він публікує запуск і не приймає значення.)",
+  "cli.failure_details.exec_many": "exec приймає ОДИН позиційний промпт, отримано позиційних аргументів — {count}: {received}.\nПерший позиційний аргумент — це промпт, а не назва: передайте назву через --name і візьміть промпт у лапки як ОДИН позиційний аргумент — зайві позиційні аргументи не обробляються.\n(--workstream — це прапорець: він публікує запуск і не приймає значення.)"
+}

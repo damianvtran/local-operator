@@ -1,0 +1,9 @@
+{
+  "wire.errors.agent_avatar.empty_body": "Зображення не надіслано. Надішліть байти зображення як тіло запиту.",
+  "wire.errors.agent_avatar.imaging_unavailable": "Для зображень потрібна підтримка роботи із зображеннями, яку не встановлено. Перевстановіть Local Operator з extra images.",
+  "wire.errors.agent_avatar.not_found": "У цього агента немає зображення.",
+  "wire.errors.agent_avatar.too_large": "Це зображення завелике. Виберіть зображення до {limit_mib} МБ.",
+  "wire.errors.agent_avatar.too_many_pixels": "У цьому зображенні забагато пікселів. Виберіть зображення до {limit_mp} мегапікселів.",
+  "wire.errors.agent_avatar.undecodable": "Не вдалося прочитати це зображення. Можливо, файл пошкоджено.",
+  "wire.errors.agent_avatar.unsupported_type": "Це зображення не можна використати. Виберіть зображення PNG, JPEG, WebP, GIF або HEIC."
+}

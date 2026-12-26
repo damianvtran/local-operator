@@ -1,0 +1,3 @@
+{
+  "wire.wakes_supervisor.shared_unit_mismatch": "هذا المخزن ليس المخزن الذي تخدمه الوحدة المشتركة؛ ولا يستطيع launchd الإشراف عليه"
+}

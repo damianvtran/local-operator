@@ -1,0 +1,10 @@
+{
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.choice.false.description": "경계까지 대체 모델 유지",
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.choice.true.description": "기본 모델을 주기적으로 확인",
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.help": "일시적인 장애 조치 후 기본 모델이 복구됐는지 주기적으로 확인해요.",
+  "wire.settings.recovery_probe.retry_recoveryprobeenabled.label": "복구 확인",
+  "wire.settings.recovery_probe.retry_recoveryprobeinitialdelayms.help": "장애 조치 후 첫 복구 확인까지 대기 시간(60000–86400000, 기본값 900000).",
+  "wire.settings.recovery_probe.retry_recoveryprobeinitialdelayms.label": "복구 확인 지연(ms)",
+  "wire.settings.recovery_probe.retry_recoveryprobeintervalms.help": "기본 모델이 계속 중단된 동안 복구 확인 사이의 대기 시간(60000–86400000, 기본값 1800000).",
+  "wire.settings.recovery_probe.retry_recoveryprobeintervalms.label": "복구 확인 간격(ms)"
+}

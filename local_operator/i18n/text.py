@@ -56,7 +56,7 @@ from collections.abc import Callable
 from . import catalogues
 from . import resolve as _locale
 from . import runtime as _runtime
-from .messages import Msg, RenderedMessage
+from .messages import Msg, RenderedMessage, display_params
 
 _logger = logging.getLogger(__name__)
 
@@ -145,7 +145,9 @@ def tr_record(namespace: str) -> Callable[[Msg], RenderedMessage]:
                 source_locale,
             )
         try:
-            parts = _runtime.render_message_parts(source, dict(message.params), source_locale)
+            parts = _runtime.render_message_parts(
+                source, display_params(message.code, message.params, locale), source_locale
+            )
             rendered = "".join(text for text, _ in parts)
             provenance = None if _runtime.is_passthrough_message(source) else source_locale
             return RenderedMessage(rendered, provenance, parts)

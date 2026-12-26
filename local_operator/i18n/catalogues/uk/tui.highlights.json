@@ -1,0 +1,7 @@
+{
+  "tui.highlights.withheld.line": "{count, plural, one {# файл не показано} few {# файли не показано} many {# файлів не показано} other {# файлу не показано}}: {reasons}",
+  "tui.highlights.withheld.reason.outside": "поза дозволеними розташуваннями",
+  "tui.highlights.withheld.reason.sensitive": "конфіденційний файл",
+  "tui.highlights.withheld.reason.missing": "файл більше не існує",
+  "tui.highlights.withheld.reason.too_large": "завеликий для попереднього перегляду"
+}

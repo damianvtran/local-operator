@@ -1,0 +1,16 @@
+{
+  "operator.pairing.gesture.mac": "Seu Mac vai pedir o Touch ID ou a senha de login dele — é o Mac confirmando, e não a senha da sua conta Radient.",
+  "operator.pairing.gesture.windows": "O Windows vai pedir que você permita isso — é o Windows confirmando, e não a senha da sua conta Radient.",
+  "operator.pairing.gesture.other": "Seu computador vai pedir a senha dele — é o seu computador confirmando, e não a senha da sua conta Radient.",
+  "operator.pairing.prompt.confirm": "O Local Operator precisa da sua aprovação para confirmar um celular neste computador.",
+  "operator.pairing.prompt.remove": "O Local Operator precisa da sua aprovação para remover um celular deste computador.",
+  "operator.pairing.prompt.setup": "O Local Operator precisa da sua aprovação para ativar as aprovações por celular neste computador.",
+  "operator.pairing.refusal.confirm_needs_code": "Este celular não fez a solicitação pela sua conta Radient, então este computador não pode confirmá-lo comparando códigos. Nada foi aprovado; digite os seis dígitos que o celular mostra.",
+  "operator.pairing.refusal.request_changed": "Este cartão de pareamento mudou desde que foi exibido. Nada foi aprovado; revise-o de novo.",
+  "operator.pairing.refusal.unknown_request": "Não há nenhuma solicitação de pareamento com esse ID.",
+  "operator.pairing.refusal.withdraw_invalid": "Para cancelar a solicitação, é necessária a assinatura do próprio celular.",
+  "operator.pairing.refusal.withdraw_forbidden": "Essa assinatura não é do celular que pediu o pareamento. Nada foi cancelado.",
+  "operator.pairing.refusal.in_progress": "Seu computador já está confirmando este pareamento, então ele não pode ser cancelado pelo celular agora. Negue-o no computador.",
+  "operator.pairing.refusal.bad_device_id": "Esse não é um ID de dispositivo emitido por este computador.",
+  "operator.pairing.revoke.unfinished": "Este celular não pode mais aprovar aqui nem receber notificações, mas a remoção dele da lista de operadores não foi concluída. Execute o mesmo comando de novo para concluir a remoção."
+}

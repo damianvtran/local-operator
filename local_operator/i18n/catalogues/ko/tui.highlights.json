@@ -1,0 +1,7 @@
+{
+  "tui.highlights.withheld.line": "{count, plural, other {파일 #개 표시 안 됨}}: {reasons}",
+  "tui.highlights.withheld.reason.outside": "허용된 위치 밖",
+  "tui.highlights.withheld.reason.sensitive": "민감한 파일",
+  "tui.highlights.withheld.reason.missing": "더 이상 없는 파일",
+  "tui.highlights.withheld.reason.too_large": "미리 볼 수 없는 큰 파일"
+}

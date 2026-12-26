@@ -1,0 +1,20 @@
+{
+  "tui.tool_card.status.cut_off": "обірвано",
+  "tui.tool_card.status.error": "помилка",
+  "tui.tool_card.status.interrupted": "припинено",
+  "tui.tool_card.status.not_run": "не виконано",
+  "tui.tool_card.status.partial": "Частково",
+  "tui.tool_card.status.queued": "у черзі",
+  "tui.tool_card.status.running": "працює",
+  "tui.tool_card.status.send.delivery_unconfirmed": "доставка: невідомо",
+  "tui.tool_card.status.send.no_new_wake": "без будіння",
+  "tui.tool_card.status.send.not_delivered": "не доставлено",
+  "tui.tool_card.status.send.receipt_reused": "стара квитанція",
+  "tui.tool_card.status.send.wake_unconfirmed": "пробудження: невідомо",
+  "tui.tool_card.status.session_reset": "сесію скинуто",
+  "tui.tool_card.status.switch.partial": "перемкнено (помилка)",
+  "tui.tool_card.status.switch.pending": "очікує",
+  "tui.tool_card.status.switch.switched": "перемкнено",
+  "tui.tool_card.status.switch.unchanged": "без змін",
+  "tui.tool_card.status.waiting": "очікує"
+}

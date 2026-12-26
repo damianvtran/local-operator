@@ -1,0 +1,7 @@
+{
+  "tui.transcript_display.save_failed": "대화 기록 표시 설정을 저장하지 못했어요: {reason}",
+  "tui.transcript_display.set": "대화 기록: {mode}",
+  "tui.transcript_display.slash": "대화 기록을 턴별 또는 응답별로 줄이기",
+  "tui.transcript_display.unknown": "알 수 없는 모드 {echo} · by-turn 또는 by-response 선택",
+  "tui.transcript_display.usage": "대화 기록: {mode} · by-turn 또는 by-response 선택"
+}

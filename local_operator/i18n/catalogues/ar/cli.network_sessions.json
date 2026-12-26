@@ -1,0 +1,5 @@
+{
+  "cli.network_sessions.next_page": "{kind, select, search {{peer}: عرض {shown, number} من {total, number} نتيجة مطابقة — الصفحة التالية: {command}} other {{peer}: عرض {shown, number} من {total, number} — الصفحة التالية: {command}}}",
+  "cli.network_sessions.paging_unsupported": "{kind, select, search {{peer}: بناؤه أسبق من ميزة البحث عن بُعد، لذا لم يُنفَّذ البحث هناك — لا صفوف منه} other {{peer}: بناؤه أسبق من ميزة التقسيم إلى صفحات عن بُعد، لذا هذه ليست قائمته الكاملة}}",
+  "cli.network_sessions.relay_unpaged": "المرحّل العامل على هذا الجهاز أسبق من ميزتي التقسيم إلى صفحات والبحث عن بُعد، لذا لم تُعرض قوائم أي جهاز على صفحات ولم يُجرَ بحث على أي جهاز — أعد تشغيل المرحّل لعرض القوائم على صفحات أو للبحث"
+}

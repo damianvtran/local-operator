@@ -1,0 +1,12 @@
+{
+  "cli.group_help.skills": "Publicar, fazer pull e sincronizar habilidades do hub (documentos e bundles)",
+  "cli.group_help.skills_description": "Habilidades em bundle não podem conter executáveis (qualquer bit de execução é recusado), e instalar uma nunca executa código.",
+  "cli.group_help.tunnel": "Acesso remoto Radient aos seus harnesses locais",
+  "cli.group_help.secret": "Segredos criptografados de longo prazo que um agente pode recuperar sem um prompt",
+  "cli.group_help.network": "Redes mesh: parear dispositivos e controlar sessões entre eles",
+  "cli.group_help.disk": "Ferramentas para pressão de disco: medir primeiro, recuperar só o que é comprovadamente seguro",
+  "cli.group_help.operator": "Autoridade do operador: a chave que pode afrouxar uma barreira de aprovação em execução",
+  "cli.group_help.pair": "Parear um celular como dispositivo operador: sua assinatura o autoriza, uma única vez",
+  "cli.group_help.search": "Configurar e testar a busca na web com balanceamento de carga",
+  "cli.group_help.fetch": "Configurar e testar a obtenção de conteúdo web em modo headless"
+}

@@ -1,0 +1,14 @@
+{
+  "cli.login.unknown_provider": "Невідомий провайдер: {provider}. Виконайте `lop login`, щоб побачити всіх підтримуваних провайдерів, або `lop login radient`, щоб почати.",
+  "cli.login.no_interactive": "У провайдера «{provider}» немає інтерактивного входу. Задайте його ключ API у середовищі або виконайте `lop login`, щоб вибрати іншого провайдера.",
+  "cli.login.failed_cta": "Не вдалося увійти: {error}\nПеревірте облікові дані або мережеве підключення й повторіть: lop login {provider}",
+  "cli.login.local_setup_failed_cta": "Не вдалося виконати локальне налаштування для {label}: {error}\nПовторіть: lop login {provider}",
+  "cli.login.unavailable_build": "Помилка: підтримка входу через провайдерів недоступна в цій збірці. Перевстановіть через `lop-update` або `pip install -e '.[all]'` і повторіть спробу.",
+  "cli.login.non_chat_unchanged": "Нічого не змінено — підключіть чат-провайдера через `lop login <provider>` або `lop config edit hosting <provider>`.",
+  "cli.login.not_chat_hint": "Виконайте `lop login radient`, щоб підключити чат-провайдера, або `lop config edit hosting <provider>`.",
+  "cli.login.denied": "Вхід скасовано у вашому браузері. Почніть знову, коли будете готові.",
+  "cli.login.org_mfa_enrollment_required": "Для доступу до {org_name} потрібна двоетапна перевірка. Виконайте lop login radient, щоб налаштувати застосунок-автентифікатор і увійти знову.",
+  "cli.login.org_mfa_enrollment_required_generic": "Для доступу до вашої організації потрібна двоетапна перевірка. Виконайте lop login radient, щоб налаштувати застосунок-автентифікатор і увійти знову.",
+  "cli.login.org_mfa_reauth_required": "Для {org_name} потрібен вхід у Radient, підтверджений двоетапною перевіркою. Виконайте lop login radient, щоб увійти знову з кодом автентифікатора.",
+  "cli.login.org_mfa_reauth_required_generic": "Вашій організації потрібен вхід у Radient, підтверджений двоетапною перевіркою. Виконайте lop login radient, щоб увійти знову з кодом автентифікатора."
+}

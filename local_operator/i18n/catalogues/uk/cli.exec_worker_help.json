@@ -1,0 +1,13 @@
+{
+  "cli.exec_worker_help.agent": "Вибір агента за іменем",
+  "cli.exec_worker_help.agent_id": "ID агента",
+  "cli.exec_worker_help.control": "Опублікувати запис сесії та обслуговувати сокет керування для цього запуску",
+  "cli.exec_worker_help.hosting": "Перевизначення платформи хостингу",
+  "cli.exec_worker_help.job_id": "ID завдання в реєстрі; якщо задано, робочий процес під час виходу дописує кінцевий запис (finished_at + exit_code) до реєстру JSONL",
+  "cli.exec_worker_help.json": "Виводити один рядок JSON на кожну подію агента",
+  "cli.exec_worker_help.model": "Перевизначення моделі",
+  "cli.exec_worker_help.prompt": "Промпт для виконання",
+  "cli.exec_worker_help.resume": "Відновити попередню сесію за ID (або «@latest»)",
+  "cli.exec_worker_help.train": "Режим навчання: дописувати транскрипт до каталогу агента (застарілий --train)",
+  "cli.exec_worker_help.yolo": "Автоматично схвалювати всі рівні інструментів"
+}

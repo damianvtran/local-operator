@@ -1,0 +1,14 @@
+{
+  "wire.errors.settings.config_retrieve_failed": "Erro ao recuperar a configuração: {error}",
+  "wire.errors.settings.config_unreadable": "Não foi possível ler o arquivo de configuração. Corrija-o antes de salvar.",
+  "wire.errors.settings.config_update_failed": "Erro ao atualizar a configuração: {error}",
+  "wire.errors.settings.credential_key_empty": "A chave da credencial não pode ficar vazia",
+  "wire.errors.settings.credential_retrieve_failed": "Erro ao recuperar as credenciais: {error}",
+  "wire.errors.settings.credential_update_failed": "Erro ao atualizar a credencial: {error}",
+  "wire.errors.settings.inline_credentials": "Use um endpoint sem credenciais embutidas nem parâmetros de consulta.",
+  "wire.errors.settings.invalid_value": "{error}",
+  "wire.errors.settings.no_update_fields": "Nenhum campo de atualização válido foi informado",
+  "wire.errors.settings.not_registered": "Esta configuração não está registrada.",
+  "wire.errors.settings.system_prompt_retrieve_failed": "Erro ao recuperar o prompt do sistema: {error}",
+  "wire.errors.settings.system_prompt_update_failed": "Erro ao atualizar o prompt do sistema: {error}"
+}

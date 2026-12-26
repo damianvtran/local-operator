@@ -1,0 +1,15 @@
+{
+  "relay.account_policy.title": "컴퓨터 설정",
+  "relay.account_policy.back": "뒤로",
+  "relay.account_policy.loading": "계정 라우팅 불러오는 중…",
+  "relay.account_policy.save": "정책 저장",
+  "relay.account_policy.saving": "저장 중…",
+  "relay.account_policy.saved": "이 컴퓨터에 저장했어요.",
+  "relay.account_policy.retry": "다시 시도",
+  "relay.account_policy.unavailable": "이 중계에서는 계정 라우팅 설정을 사용할 수 없어요. 이 컴퓨터에서 Local Operator 소프트웨어를 업데이트하세요.",
+  "relay.account_policy.error": "변경 사항을 확인하지 못했어요. 연결을 확인하고 새로 고쳐 현재 정책을 확인하세요.",
+  "relay.account_policy.scope": "변경 사항은 이 컴퓨터에만 적용돼요.",
+  "relay.account_policy.entry": "설정",
+  "relay.account_policy.rejected": "변경 사항이 저장되지 않았어요. 값이나 이 컴퓨터의 설정을 확인한 뒤 다시 시도하세요.",
+  "relay.account_policy.load_error": "계정 라우팅을 불러오지 못했어요. 연결을 확인한 뒤 다시 시도하세요."
+}

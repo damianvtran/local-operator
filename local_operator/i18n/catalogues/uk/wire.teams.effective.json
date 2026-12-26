@@ -1,0 +1,11 @@
+{
+  "wire.teams.effective.team_missing": "Команду з назвою {role} не знайдено.",
+  "wire.teams.effective.registry_unreadable": "Не вдалося прочитати реєстр агентів. Перевірте визначення агентів і повторіть спробу.",
+  "wire.teams.effective.config_unreadable": "Не вдалося прочитати конфігурацію моделей. Перевірте конфігурацію й повторіть спробу.",
+  "wire.teams.effective.tier_invalid_value": "Значення в subagents.models.{tier} недійсне. Задайте селектор provider/model або відображення моделі.",
+  "wire.teams.effective.tier_invalid_mapping": "Відображення в subagents.models.{tier} недійсне. Задайте для model селектор provider/model і, за бажанням, для effort — підтримуваний рівень зусиль міркування.",
+  "wire.teams.effective.tier_unconfigured": "У subagents.models.{tier} не налаштовано жодної моделі.",
+  "wire.teams.effective.tier_invalid_selector": "Селектор моделі в subagents.models.{tier} недійсний. Використайте формат provider/model.",
+  "wire.teams.effective.model_unresolvable": "Не вдалося визначити модель {selector}. Перевірте селектор моделі та конфігурацію провайдера.",
+  "wire.teams.effective.unavailable": "Цей учасник команди недоступний. Перевірте конфігурацію його моделі та визначення агента."
+}

@@ -1,0 +1,9 @@
+{
+  "tui.palette.kind_agent": "وكيل",
+  "tui.palette.kind_command": "أمر",
+  "tui.palette.kind_session": "جلسة",
+  "tui.palette.kind_setting": "إعداد",
+  "tui.palette.kind_team": "فريق",
+  "tui.palette.no_matches": "لم يتم العثور على نتائج",
+  "tui.palette.placeholder": "بحث في الأوامر والإعدادات والجلسات والوكلاء…"
+}

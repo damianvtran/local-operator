@@ -1,0 +1,5 @@
+{
+  "cli.update_discovery.check.summary": "업데이트 탐색: {source}; 버전 {version}; 준비 상태 {readiness}; 캐시 경과 시간 {age}.",
+  "cli.update_discovery.check.cached_unverified": "PyPI에서 최신 버전을 확인하지 못했어요. 캐시된 {version} 버전은 기준이 될 수 없어요. 아무것도 설치되지 않았어요.",
+  "cli.update_discovery.check.ahead": "설치된 local-operator {installed} 버전이 관측된 PyPI {latest} 버전보다 앞서 있어요. 다운그레이드는 시도하지 않았어요."
+}

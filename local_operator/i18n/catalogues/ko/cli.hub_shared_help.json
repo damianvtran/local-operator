@@ -1,0 +1,14 @@
+{
+  "cli.hub_shared_help.publish_yes": "확인 프롬프트를 건너뜀. 해결되지 않은 값은 수락하지 않음(해결되지 않은 값에는 --accept-unresolved 사용)",
+  "cli.hub_shared_help.publish_preview_only": "게시하지 않고 미리 보기를 실행해 diff 출력(무언가를 일반화하게 되면 종료 코드 2)",
+  "cli.hub_shared_help.publish_json": "기계가 읽을 수 있는 미리 보기 출력. 참조 값과 일회용 commit 고정값이 들어 있으므로 민감한 정보로 취급하세요",
+  "cli.hub_shared_help.publish_accept_unresolved": "미리 보기에서 분류하지 못한 모든 값을 확인하고 그대로 게시",
+  "cli.hub_shared_help.publish_allow_internal_ops": "조직 게시를 위한 내부 운영 허용에 동의(--org 필요, 동의 문구를 대화형으로 표시)",
+  "cli.hub_shared_help.sync_check": "사용 가능한 항목만 보고하고 아무것도 변경하지 않음",
+  "cli.hub_shared_help.sync_prefer": "충돌 해결: 양쪽이 모두 변경한 섹션에서 내 쪽을 유지하거나 허브 쪽을 사용",
+  "cli.hub_shared_help.sync_accept_unknown_baseline": "기준점을 알 수 없을 때 적용: 허브에서 추가된 내용은 반영하고 내 내용은 하나도 지워지지 않음",
+  "cli.hub_shared_help.sync_replace": "내 사본을 폐기하고 허브 사본으로 교체(폐기한 내용을 출력하며 --yes 필요)",
+  "cli.hub_shared_help.sync_yes": "--replace 확인",
+  "cli.hub_shared_help.sync_dry_run": "변경될 내용만 표시하고 에이전트 행은 쓰지 않음",
+  "cli.hub_shared_help.sync_json": "JSON 형식으로 보고서 출력"
+}

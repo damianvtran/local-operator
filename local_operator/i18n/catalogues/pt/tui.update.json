@@ -1,0 +1,9 @@
+{
+  "tui.update.checking": "verificando atualizações…",
+  "tui.update.updating": "atualizando para v{version}… as sessões em execução continuam funcionando",
+  "tui.update.updating_in_place": "atualizando para v{version} no lugar; as sessões em execução podem ser interrompidas",
+  "tui.update.restarting": "atualizado para v{version}; reiniciando este terminal. As sessões continuam em execução.",
+  "tui.update.restarting_in_place": "atualizado para v{version}; reiniciando este terminal.",
+  "tui.update.relaunch_when_idle": "atualizado para v{version}; reinicie quando o trabalho local estiver ocioso. As sessões continuam em execução.",
+  "tui.update.relaunch_when_idle_in_place": "atualizado para v{version}; reinicie quando o trabalho local estiver ocioso."
+}

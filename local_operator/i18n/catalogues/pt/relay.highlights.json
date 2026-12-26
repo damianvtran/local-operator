@@ -1,0 +1,7 @@
+{
+  "relay.highlights.withheld.line": "{count, plural, one {# arquivo não exibido} other {# arquivos não exibidos}}: {reasons}",
+  "relay.highlights.withheld.reason.outside": "fora dos locais permitidos",
+  "relay.highlights.withheld.reason.sensitive": "arquivo sensível",
+  "relay.highlights.withheld.reason.missing": "o arquivo não existe mais",
+  "relay.highlights.withheld.reason.too_large": "grande demais para pré-visualizar"
+}

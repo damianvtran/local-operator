@@ -1,0 +1,5 @@
+{
+  "tunnel.transient.authorization_unavailable.label": "Radient의 속도 조절 요청",
+  "tunnel.transient.authorization_unavailable.relay": "Radient 서비스가 이 컴퓨터에 중계 인증 확인 속도를 늦추라고 요청했어요. 보통 이 네트워크에서 한꺼번에 많은 요청이 들어왔기 때문이에요. 로그인과 이 컴퓨터에는 문제가 없고, Radient 서비스가 다시 응답하면 자동으로 다시 인증해요.",
+  "tunnel.transient.authorization_unavailable.terminal": "Radient 서비스가 커넥터의 인증 확인에 HTTP 429 또는 408(속도 늦추기)로 응답했으므로, 로그인, 결제, 이 컴퓨터는 원인이 아니에요. 커넥터는 마지막으로 성공한 확인 이후 최대 10분 동안 휴대폰에 계속 서비스하고, Radient 서비스가 요청하는 만큼 기다린 뒤 다시 확인하며, 스스로 다시 인증해요. 로컬 명령은 필요 없어요."
+}

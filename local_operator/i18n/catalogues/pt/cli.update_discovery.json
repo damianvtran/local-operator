@@ -1,0 +1,5 @@
+{
+  "cli.update_discovery.check.summary": "Descoberta de atualização: {source}; versão {version}; prontidão {readiness}; idade do cache {age}.",
+  "cli.update_discovery.check.cached_unverified": "Não foi possível verificar a versão mais recente no PyPI. A versão {version} em cache não é autoritativa; nada foi instalado.",
+  "cli.update_discovery.check.ahead": "O local-operator {installed} instalado está à frente da versão {latest} observada no PyPI; nenhum downgrade foi tentado."
+}

@@ -1,0 +1,6 @@
+{
+  "cli.team_bridge_alert.long_hold.title": "رسائل الوكلاء: رسائل محتجزة قيد الانتظار",
+  "cli.team_bridge_alert.long_hold.body": "لم تصل إلى وكيلك: {count, plural, zero {# رسائل محتجزة} one {رسالة محتجزة} two {رسالتان محتجزتان} few {# رسائل محتجزة} many {# رسالة محتجزة} other {# رسالة محتجزة}} لأكثر من {minutes, plural, zero {# دقائق} one {دقيقة} two {دقيقتين} few {# دقائق} many {# دقيقة} other {# دقيقة}}. شغّل `lop team-bridge receiver status` لمعرفة التفاصيل.",
+  "cli.team_bridge_alert.cleared.title": "رسائل الوكلاء: لا توجد رسائل محتجزة منذ مدة طويلة الآن",
+  "cli.team_bridge_alert.cleared.body": "لا توجد الآن أي رسالة محتجزة لأكثر من {minutes, plural, zero {# دقائق} one {دقيقة} two {دقيقتين} few {# دقائق} many {# دقيقة} other {# دقيقة}}."
+}

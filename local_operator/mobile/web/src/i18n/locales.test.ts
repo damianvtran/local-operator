@@ -40,9 +40,9 @@ describe("shipped locale contract", () => {
 		}
 	});
 
-	it("gives Urdu the RTL direction and every other shipped locale LTR", () => {
+	it("gives Urdu and Arabic the RTL direction and every other shipped locale LTR", () => {
 		for (const locale of shippedLocales()) {
-			expect([locale, directionFor(locale)]).toEqual([locale, locale === "ur" ? "rtl" : "ltr"]);
+			expect([locale, directionFor(locale)]).toEqual([locale, locale === "ur" || locale === "ar" ? "rtl" : "ltr"]);
 		}
 	});
 });

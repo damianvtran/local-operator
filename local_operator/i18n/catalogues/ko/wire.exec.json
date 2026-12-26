@@ -1,0 +1,19 @@
+{
+  "wire.exec.approval_advisory": "경고: 이 실행은 승인을 요청할 수 없어서(연결된 터미널 없음) 승인이 필요한 도구 호출은 모두 거부돼요.\n  해결 방법: --control 옵션은 카드를 감독자가 처리하도록 보류해요. --yolo 옵션은 모든 등급을 자동 승인해요. --tools NAME[,NAME] 옵션은 나열한 도구를 미리 승인하고 이 실행이 닿는 범위를 그 도구로 제한해요. 설정에서 tool_approval_mode: auto 값은 모든 실행에서 모든 호출에 같은 방식으로 응답해요.",
+  "wire.exec.clear_goal_needs_start": "--clear-goal 옵션은 실행을 조정할 뿐 새로 시작하지 않아요. --resume SESSION_ID 옵션과 프롬프트 또는 --loop 옵션을 함께 사용하세요.",
+  "wire.exec.error_line": "오류: {error}",
+  "wire.exec.error_preflight": "오류: 사전 점검 실패: {error}",
+  "wire.exec.exec_epilog": "예시:\n  lop exec 'Review the change' --team release --background\n  printf 'Inspect this report' | lop exec --profile reviewer\n  lop exec --goal 'Finish the checklist' --loop 3 --name 'Night audit'\n  lop exec --resume SESSION_ID --loop-goal 'Verify every acceptance criterion'\n  lop exec --status JOB_ID\n\n재개하면 대화 기록, 팀, 프로필, 목표, 이름을 먼저 복원해요. 명시한 시작 플래그는\n각자의 항목을 덮어써요. 팀과 프로필은 함께 쓸 수 있어요. 루프는 선택적인 초기\n프롬프트 뒤에 실행되며, --loop N 옵션은 이어지는 반복만 세요.\n저장된 루프 진행 상황은 재개할 때 볼 수 있지만 반복이 자동으로 다시 실행되지는 않아요.\n목표만으로는 모델이 실행되지 않아요. 프롬프트는 슬래시 명령이 아니라 입력한 그대로 처리돼요.\n--goal 옵션은 목표만 설정해요. TUI의 /goal 명령과 달리 그 텍스트를 메시지로\n보내지는 않아요. 프롬프트가 exec의 메시지 채널이기 때문이에요.\n--agent/--agent-id 옵션은 레거시 에이전트 데이터를 선택하며 함께 쓸 수 없어요.\n비TTY 환경에서 기본 승인은 거부예요. --control 옵션은 감독자를 기다릴 수 있고,\n--yolo 옵션은 명시적 재정의이며 --background 또는 --team 옵션으로는 암시되지 않아요.\n--tools 옵션은 실행이 닿을 수 있는 범위를 제한해요: 제외된 도구는 접근할 수 없어요.\n포그라운드 이벤트와 텍스트는 stdout으로, 실행 확인 기록은 stderr로 출력해요. 분리 실행은\n두 스트림을 모두 로그에 기록하고 서로 다른 작업/세션 ID를 출력해요. 실행 중인 작업을\n보거나 끝난 작업을 재개하려면 lop --resume SESSION_ID 명령을 사용하세요. 실행 중인\n소유자가 있으면 exec 명령은 거부해요.\n",
+  "wire.exec.exec_help": "TUI 실행 없이 저장되는 세션에서 작업이나 목표 루프를 실행",
+  "wire.exec.goal_only_sets_objective": "--goal 옵션은 목표만 설정하며 작업을 시작하지 않아요(TUI의 /goal 명령과 달라요). 프롬프트를 추가하거나, stdin에 파이프로 전달하거나(또는 “-”), --loop N 옵션으로 루프를 실행하세요.",
+  "wire.exec.log_pointer": "로그: {log_path}",
+  "wire.exec.no_exec_job": "{job_id} exec 작업이 없어요. 작업 ID는 --background 옵션이 출력하며 {jobs_path}에 기록돼요",
+  "wire.exec.no_prompt": "프롬프트가 없어요. 인수로 전달하거나, stdin에 파이프로 전달하거나(또는 “-”), --loop/--loop-goal 옵션으로 루프를 실행하세요",
+  "wire.exec.receipt_failure_suffix": " (실행 확인 기록) — {failure}",
+  "wire.exec.receipt_suffix": " (실행 확인 기록)",
+  "wire.exec.session_pointer": "세션: {session_id}(대화) — 연결 또는 재개: lop --resume {session_id}",
+  "wire.exec.status_pointer": "상태: lop exec --status {job_id}",
+  "wire.exec.tools_unreachable": "경고: --tools 옵션에 이 실행이 접근할 수 있는 도구가 없어요: {names}. 세션이 접근한 도구는 {count}개예요.",
+  "wire.exec.turn_did_not_complete": "턴이 완료되지 않았어요",
+  "wire.exec.waiting_on_you": "답변을 기다리는 중인가요? lop sessions 명령에서 실행에 필요한 항목을 볼 수 있어요"
+}

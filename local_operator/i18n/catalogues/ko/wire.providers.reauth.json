@@ -1,0 +1,21 @@
+{
+  "wire.providers.reauth.sign_in_expired": "{label} 로그인이 만료됐고 자동으로 갱신할 수 없어요. 다시 로그인하세요: 앱에서는 /login {provider}, 터미널에서는 lop login {provider} 명령을 사용하세요.",
+  "wire.providers.reauth.session_policy": "Google Workspace에서 {label}에 다시 로그인하도록 요구하므로(Google Cloud 세션 제어) 로그인을 자동으로 갱신할 수 없어요. 다시 로그인하세요: 앱에서는 /login {provider}, 터미널에서는 lop login {provider} 명령을 사용하세요.",
+  "wire.providers.reauth.mfa_enrollment_required": "{org_name} 조직이 2단계 인증을 요구하므로 Radient 로그인을 자동으로 갱신할 수 없어요. 다시 로그인해 인증 앱을 설정하세요: 앱에서는 /login radient, 터미널에서는 lop login radient 명령을 사용하세요.",
+  "wire.providers.reauth.mfa_enrollment_required_generic": "조직이 2단계 인증을 요구하므로 Radient 로그인을 자동으로 갱신할 수 없어요. 다시 로그인해 인증 앱을 설정하세요: 앱에서는 /login radient, 터미널에서는 lop login radient 명령을 사용하세요.",
+  "wire.providers.reauth.mfa_reauth_required": "{org_name} 조직은 2단계 인증으로 확인된 Radient 로그인이 필요하므로 이 세션을 자동으로 갱신할 수 없어요. 인증 앱 코드로 다시 로그인하세요: 앱에서는 /login radient, 터미널에서는 lop login radient 명령을 사용하세요.",
+  "wire.providers.reauth.mfa_reauth_required_generic": "조직은 2단계 인증으로 확인된 Radient 로그인이 필요하므로 이 세션을 자동으로 갱신할 수 없어요. 인증 앱 코드로 다시 로그인하세요: 앱에서는 /login radient, 터미널에서는 lop login radient 명령을 사용하세요.",
+  "wire.providers.reauth.status_sign_in_required": "로그인 필요",
+  "wire.providers.reauth.status_session_policy": "로그인 필요(Workspace 정책)",
+  "wire.providers.reauth.status_mfa_enrollment_required": "로그인 필요(2단계 인증 설정)",
+  "wire.providers.reauth.status_mfa_reauth_required": "로그인 필요(2단계 인증 확인)",
+  "wire.providers.reauth.partial_sign_out": "{total}개의 {label} 로그인 중 1개가 로그아웃됐어요({identity}). 다시 로그인하세요: 앱에서는 /login {provider}, 터미널에서는 lop login {provider} 명령을 사용하세요.",
+  "wire.providers.reauth.org_mfa_enrollment_required": "{org_name} 조직에 접근하려면 2단계 인증이 필요해요. 다시 로그인해 인증 앱을 설정하세요: 앱에서는 /login radient, 터미널에서는 lop login radient 명령을 사용하세요.",
+  "wire.providers.reauth.org_mfa_enrollment_required_generic": "조직에 접근하려면 2단계 인증이 필요해요. 다시 로그인해 인증 앱을 설정하세요: 앱에서는 /login radient, 터미널에서는 lop login radient 명령을 사용하세요.",
+  "wire.providers.reauth.org_mfa_reauth_required": "{org_name} 조직에 접근하려면 2단계 인증으로 확인된 Radient 로그인이 필요해요. 인증 앱 코드로 다시 로그인하세요: 앱에서는 /login radient, 터미널에서는 lop login radient 명령을 사용하세요.",
+  "wire.providers.reauth.org_mfa_reauth_required_generic": "조직에 접근하려면 2단계 인증으로 확인된 Radient 로그인이 필요해요. 인증 앱 코드로 다시 로그인하세요: 앱에서는 /login radient, 터미널에서는 lop login radient 명령을 사용하세요.",
+  "wire.providers.reauth.desktop_org_mfa_enrollment_required": "{org_name} 조직에 접근하려면 2단계 인증이 필요해요. Radient에 로그인 버튼을 눌러 인증 앱을 설정하고 접근 권한을 복구하세요.",
+  "wire.providers.reauth.desktop_org_mfa_enrollment_required_generic": "조직에 접근하려면 2단계 인증이 필요해요. Radient에 로그인 버튼을 눌러 인증 앱을 설정하고 접근 권한을 복구하세요.",
+  "wire.providers.reauth.desktop_org_mfa_reauth_required": "{org_name} 조직에 접근하려면 2단계 인증으로 확인된 Radient 로그인이 필요해요. Radient에 로그인 버튼을 눌러 인증 앱 코드로 확인하고 접근 권한을 복구하세요.",
+  "wire.providers.reauth.desktop_org_mfa_reauth_required_generic": "조직에 접근하려면 2단계 인증으로 확인된 Radient 로그인이 필요해요. Radient에 로그인 버튼을 눌러 인증 앱 코드로 확인하고 접근 권한을 복구하세요."
+}

@@ -1,0 +1,7 @@
+{
+  "cli.daemon_build.install_restarted": "запущену службу перезапущено на нову збірку (досі працювала збірка {generation})",
+  "cli.daemon_build.install_restarted_unconfirmed": "запущену службу перезапущено, бо не вдалося підтвердити, що її збірка актуальна",
+  "cli.daemon_build.install_restart_failed": "не вдалося перезапустити запущену службу на нову збірку; виконайте `{command}`, щоб перемкнути її",
+  "cli.daemon_build.install_unconfirmed": "не вдалося підтвердити, що запущена служба працює на новій збірці; виконайте `{command}`, якщо вона досі поводиться як стара",
+  "cli.daemon_build.status_stale": "працює старіша збірка ({generation}); виконайте `{command}`, щоб перезапустити службу на новій збірці"
+}

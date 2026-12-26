@@ -1,0 +1,18 @@
+{
+  "tui.tool_card.chip.you": "나:",
+  "tui.tool_card.fetch.cache": "캐시 {state}",
+  "tui.tool_card.fetch.fetched": "가져옴: {url}",
+  "tui.tool_card.fetch.final": "(최종: {url})",
+  "tui.tool_card.hint.collapse": "접기",
+  "tui.tool_card.hint.expand": "펼치기",
+  "tui.tool_card.hint.interrupt": "{chord} 키로 중단",
+  "tui.tool_card.imagegen.requests_ahead": "{count, plural, other {앞에 요청 {shown}개 대기}}",
+  "tui.tool_card.live.earlier_lines": "{count, plural, other {이전 줄 {shown}개}}",
+  "tui.tool_card.live.earlier_output_hidden": "이전 출력 숨김",
+  "tui.tool_card.live.no_output_yet": "아직 출력 없음",
+  "tui.tool_card.live.running": "실행 중",
+  "tui.tool_card.more.diff_lines": "{count, plural, other {diff 줄 {shown}개 더}}",
+  "tui.tool_card.more.lines": "{count, plural, other {줄 {shown}개 더}}",
+  "tui.tool_card.more.search_lines": "{count, plural, other {검색 결과 줄 {shown}개 더}}",
+  "tui.tool_card.status.stop_unconfirmed": "중지 미확인"
+}

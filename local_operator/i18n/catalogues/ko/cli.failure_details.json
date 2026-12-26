@@ -1,0 +1,19 @@
+{
+  "cli.failure_details.unrecognized": "인식할 수 없는 인수: {arguments}",
+  "cli.failure_details.argument": "인수 {argument}: {message}",
+  "cli.failure_details.expected_one": "인수가 하나 필요해요",
+  "cli.failure_details.expected_optional": "인수는 최대 하나만 쓸 수 있어요",
+  "cli.failure_details.expected_some": "인수가 하나 이상 필요해요",
+  "cli.failure_details.expected_count": "{count, plural, other {인수가 #개 필요해요}}",
+  "cli.failure_details.invalid_number": "{type} 값이 올바르지 않아요: {value}",
+  "cli.failure_details.ambiguous": "모호한 옵션: {option} 옵션과 일치할 수 있는 항목: {matches}",
+  "cli.failure_details.required_group": "인수 {names} 중 하나가 필요해요",
+  "cli.failure_details.conflict": "{argument} 인수와 함께 쓸 수 없어요",
+  "cli.failure_details.ignored_value": "명시적 인수가 무시됐어요: {value}",
+  "cli.failure_details.not_seconds": "{value} 값은 초 단위 숫자가 아니에요",
+  "cli.failure_details.finite_seconds": "초 단위의 유한한 숫자여야 해요",
+  "cli.failure_details.positive_seconds": "0보다 커야 해요",
+  "cli.failure_details.positional_pair": "{first} 및 {last}",
+  "cli.failure_details.exec_two": "exec 명령은 위치 인수로 프롬프트를 딱 하나만 받아요. 지금은 위치 인수가 {count}개예요: {received}.\n첫 번째 위치 인수는 제목이 아니라 프롬프트예요. 실행에 이름을 붙이려면 --name 플래그로 제목을 전달하세요:\n  {command}\n(--workstream 플래그는 값을 받지 않고 실행을 게시해요.)",
+  "cli.failure_details.exec_many": "exec 명령은 위치 인수로 프롬프트를 딱 하나만 받아요. 지금은 위치 인수가 {count}개예요: {received}.\n첫 번째 위치 인수는 제목이 아니라 프롬프트예요. 제목은 --name 플래그로 전달하고, 프롬프트는 하나의 위치 인수가 되도록 따옴표로 묶으세요. 나머지 위치 인수는 사용되지 않아요.\n(--workstream 플래그는 값을 받지 않고 실행을 게시해요.)"
+}

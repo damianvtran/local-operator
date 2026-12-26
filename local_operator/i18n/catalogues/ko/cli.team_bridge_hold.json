@@ -1,0 +1,12 @@
+{
+  "cli.team_bridge_hold.held.title": "에이전트 메시지: 검토를 기다리는 메시지가 있어요",
+  "cli.team_bridge_hold.held.body": "에이전트에게 온 메시지가 보류됐어요. 에이전트에게 새 작업을 요청하는 내용일 수 있기 때문이에요. 에이전트 메시지를 열어 전달하거나 폐기하세요.",
+  "cli.team_bridge_hold.review.body": "에이전트에게 온 메시지가 검토를 위해 보류됐어요. 에이전트 메시지를 열어 전달하거나 폐기하세요.",
+  "cli.team_bridge_hold.more.title": "에이전트 메시지: 검토를 기다리는 메시지가 더 있어요",
+  "cli.team_bridge_hold.more.body": "{count, plural, other {보류된 메시지 #개가 더}} 검토를 기다리고 있어요. 에이전트 메시지를 열어 확인하세요.",
+  "cli.team_bridge_hold.delivered.title": "에이전트 메시지: 보류된 메시지를 전달했어요",
+  "cli.team_bridge_hold.delivered.body": "보류된 메시지를 에이전트가 읽도록 허용했어요.",
+  "cli.team_bridge_hold.discarded.title": "에이전트 메시지: 보류된 메시지를 폐기했어요",
+  "cli.team_bridge_hold.discarded.body": "보류된 메시지를 폐기했어요. 발신자에게는 전달되지 않았다고 알렸어요.",
+  "cli.team_bridge_hold.superseded.body": "이 메시지는 수정됐어요. 대신 새 버전을 검토하세요."
+}

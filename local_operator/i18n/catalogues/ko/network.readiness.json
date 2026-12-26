@@ -1,0 +1,14 @@
+{
+  "network.readiness.mcp.ref_other_network_remedy": "{peer} 기기는 {refs} 참조를 {owner} 기기가 거부한 네트워크와 다른 네트워크로 동기화해요. 그래서 이 버전에서는 {peer} 기기의 `lop network mcp credentials --repair` 명령도, {owner} 기기에서의 다시 공유도 재시도할 수 없어요. 네트워크를 지정한 동기화가 필요해요",
+  "network.readiness.mcp.ref_refused": "{peer} 기기가 공유 {refs} 참조를 {server}용으로 사용할 수 없어요: {owner} 기기가 마지막 동기화를 거부했어요(거부 관측 시각: {when})",
+  "network.readiness.mcp.ref_refused_other_network": "{peer} 기기의 공유 {refs} 참조({server}용, 출처: {owner} 기기) 마지막 동기화는 {when}에 거부됐어요. 오래된 정보일 수 있어요. 이 거부는 {peer} 기기가 동기화에 쓰는 네트워크가 아닌 다른 네트워크에서 기록됐어요",
+  "network.readiness.mcp.ref_refused_other_network_undated": "{peer} 기기의 공유 {refs} 참조({server}용, 출처: {owner} 기기) 마지막 동기화는 기록되지 않은 시점에 거부됐어요. 오래된 정보일 수 있어요. 이 거부는 {peer} 기기가 동기화에 쓰는 네트워크가 아닌 다른 네트워크에서 기록됐어요",
+  "network.readiness.mcp.ref_refused_remedy": "{owner} 기기에서 {refs} 참조가 아직 설정되어 있고 {peer} 기기와 공유 중인지 확인한 뒤, 그 기기에서 `lop network mcp credentials --repair` 명령을 실행하세요",
+  "network.readiness.mcp.ref_refused_stale": "{peer} 기기의 공유 {refs} 참조({server}용, 출처: {owner} 기기) 마지막 동기화는 {when}에 거부됐어요. 오래된 정보일 수 있으니 {owner} 기기에서 무엇이든 바꾸기 전에 동기화를 다시 시도하세요",
+  "network.readiness.mcp.ref_refused_undated": "{peer} 기기의 공유 {refs} 참조({server}용, 출처: {owner} 기기) 마지막 동기화는 기록되지 않은 시점에 거부됐어요. 오래된 정보일 수 있으니 {owner} 기기에서 무엇이든 바꾸기 전에 동기화를 다시 시도하세요",
+  "network.readiness.mcp.ref_retry_remedy": "{peer} 기기에서 `lop network mcp credentials --repair` 명령을 실행해 다시 시도하세요",
+  "network.readiness.mcp.references_accepted": "{server}용 자격 증명 참조가 {peer} 기기에 있어요. {refs} 사본은 {owner} 기기에서 받은 것이며 {when}에 마지막으로 수락됐어요. MCP 서버에서의 사용 여부는 확인되지 않았어요",
+  "network.readiness.mcp.references_accepted_stale": "{server}용 자격 증명 참조가 {peer} 기기에 있어요. {refs} 사본은 {owner} 기기에서 받은 것이며 {when}에 마지막으로 수락됐고, 오래된 정보일 수 있어요. MCP 서버에서의 사용 여부는 확인되지 않았어요",
+  "network.readiness.mcp.references_accepted_undated": "{server}용 자격 증명 참조가 {peer} 기기에 있어요. {refs} 사본은 {owner} 기기에서 받은 것이며 기록되지 않은 시점에 마지막으로 수락됐고, 오래된 정보일 수 있어요. MCP 서버에서의 사용 여부는 확인되지 않았어요",
+  "network.readiness.mcp.references_present": "{server}용 자격 증명 참조가 {peer} 기기에 있어요. 사용 가능 여부는 확인되지 않았어요"
+}

@@ -1,0 +1,17 @@
+{
+  "tui.asks.context.messages": "{count, plural, one {# повідомлення від вас після запитання (останнє о {time})} few {# повідомлення від вас після запитання (останнє о {time})} many {# повідомлень від вас після запитання (останнє о {time})} other {# повідомлення від вас після запитання (останнє о {time})}}",
+  "tui.asks.dismiss.answered_in_chat": "Відповідь дано в чаті",
+  "tui.asks.dismiss.answered_in_chat_note": "ви вже відповіли в розмові",
+  "tui.asks.dismiss.fleet_gone": "запитання більше немає в журналі тієї розмови.",
+  "tui.asks.dismiss.hint": "enter закрити · esc скасувати",
+  "tui.asks.dismiss.moot": "Більше не потрібно",
+  "tui.asks.dismiss.moot_note": "не чекати на відповідь",
+  "tui.asks.dismiss.notice_answered_in_chat": "Закрито — відповідь дано в чаті",
+  "tui.asks.dismiss.notice_moot": "Закрито — більше не потрібно",
+  "tui.asks.dismiss.notice_no_reply": "Закрито — відповідь не надіслано",
+  "tui.asks.dismiss.title": "Закрити це запитання",
+  "tui.asks.list.copied_id": "Скопійовано {ask_id}",
+  "tui.asks.list.copy_id_hint": "y копія ID",
+  "tui.asks.list.no_such_ask": "У цій розмові немає запитання {ask_id}.",
+  "tui.asks.list.showing_all_settled": "Показано всі запитання: {ask_id} завершено."
+}

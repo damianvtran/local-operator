@@ -1,0 +1,9 @@
+{
+  "cli.update_daemons.incomplete_heading": "업데이트는 설치됐지만, 다음 서비스는 아직 이전 빌드예요:",
+  "cli.update_daemons.incomplete_row": "  {name}: {remedy}",
+  "cli.update_daemons.remedy_fallback": "`lop services status` 명령을 실행해 이유와 옮기는 방법을 확인하세요",
+  "cli.update_daemons.migrate_needs_uv": "마이그레이션을 거부했어요: 세대 레이아웃은 `uv` 도구로 빌드하는데, PATH에서 `uv` 도구를 찾을 수 없어요. `uv` 도구를 설치한 다음 `lop install migrate` 명령을 다시 실행하세요. 아무것도 복사되지 않았어요",
+  "cli.update_daemons.migrate_next_update": "{installer} 명령은 더 이상 PATH의 `lop` 실행 파일을 바꾸지 않아요. `lop update` 명령으로 업데이트하세요(`uv` 도구 필요)",
+  "cli.update_daemons.migrate_next_services": "다음 단계: `lop services restart` 명령으로 serve 데몬과 관리 대상 데몬을 새 빌드로 옮긴 다음, `lop refresh --all` 명령으로 유휴 세션을 옮기세요",
+  "cli.update_daemons.inplace_daemons_advice": "설치가 제자리에서 교체되어 실행 중인 데몬이 아직 이전 빌드이고, `lop update` 명령으로는 여기서 옮길 수 없어요. `lop install migrate` 명령을 실행한 다음 `lop services restart` 명령을 실행하거나, 앱과 데몬을 재시작하세요"
+}

@@ -1,0 +1,17 @@
+{
+  "tui.asks.context.messages": "{count, plural, other {질문 이후 내가 보낸 메시지 #개(마지막 {time})}}",
+  "tui.asks.dismiss.answered_in_chat": "대화에서 답변함",
+  "tui.asks.dismiss.answered_in_chat_note": "이미 대화에서 답장을 보냈어요",
+  "tui.asks.dismiss.fleet_gone": "해당 질문이 그 대화의 기록에 더 이상 없어요.",
+  "tui.asks.dismiss.hint": "enter 닫기 · esc 취소",
+  "tui.asks.dismiss.moot": "더 이상 필요 없음",
+  "tui.asks.dismiss.moot_note": "더 이상 기다리지 않아요",
+  "tui.asks.dismiss.notice_answered_in_chat": "닫았어요 — 대화에서 답변함",
+  "tui.asks.dismiss.notice_moot": "닫았어요 — 더 이상 필요 없음",
+  "tui.asks.dismiss.notice_no_reply": "닫았어요 — 답장은 보내지 않았어요",
+  "tui.asks.dismiss.title": "이 질문 닫기",
+  "tui.asks.list.copied_id": "{ask_id} 복사됨",
+  "tui.asks.list.copy_id_hint": "y ID 복사",
+  "tui.asks.list.no_such_ask": "이 대화에 {ask_id} 질문이 없어요.",
+  "tui.asks.list.showing_all_settled": "전체 질문 표시 중: {ask_id} 항목은 처리됐어요."
+}

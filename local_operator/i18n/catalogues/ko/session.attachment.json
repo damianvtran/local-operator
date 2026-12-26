@@ -1,0 +1,17 @@
+{
+  "session.attachment.team_unrestored": "{team} 팀이 연결되지 않았어요: {reason} 운영자만 이 세션의 입력창에서 /team {team} 명령을 실행해 다시 연결할 수 있어요(이 기기나 이 세션을 제어하는 다른 기기에서). 직접 연결하려고 시도하지 마세요.",
+  "session.attachment.reason_authority": "기록된 권한을 이 기기에서 확인할 수 없어요(이 세션이 팀 권한 확인 도입 이전의 것이거나 팀 기록 없이 도착했어요).",
+  "session.attachment.reason_unavailable": "정의 또는 기록된 권한을 이 기기에서 사용할 수 없어요.",
+  "session.attachment.agent_unrestored": "{agent} 프로필이 연결되지 않았어요: 이 기기에서 정의를 사용할 수 없어요. 운영자만 이 세션의 입력창에서 /agent {agent} 명령을 실행해 다시 연결할 수 있어요.",
+  "session.attachment.refusal": "이 세션의 팀 또는 프로필을 복원할 수 없어 메시지를 보내지 않았어요. 이 세션에서 /team <name> 또는 /agent <name> 명령을 실행해 다시 연결하거나, /team clear 또는 /agent clear 명령으로 연결을 해제하세요.",
+  "session.attachment.team_definition_changed": "{team} 팀이 변경돼 여기서는 활성 상태가 아니에요 — 검토한 뒤 /team {team} 명령을 실행해 다시 연결하세요.",
+  "session.attachment.team_definition_changed_here": "{team} 팀이 변경됐고({updated_at}에 여기서 업데이트됨) 활성 상태가 아니에요. 운영자만 다시 연결할 수 있어요. 정의를 검토한 뒤 /team {team} 명령을 실행하세요.",
+  "session.attachment.team_definition_missing": "{team} 팀을 여기서 아직 사용할 수 없어요 — 정의가 동기화될 때까지 기다린 뒤 다시 시도하세요.",
+  "session.attachment.team_authority_missing": "{team} 팀은 기록된 권한을 확인할 수 없어 여기서 활성 상태가 아니에요. 운영자만 /team {team} 명령으로 다시 연결할 수 있어요.",
+  "session.attachment.team_restore_unverified": "이 세션의 팀은 연결을 확인할 수 없어 여기서 활성 상태가 아니에요. 운영자만 /team 명령으로 다시 연결할 수 있어요.",
+  "session.attachment.team_follow_pending": "{team} 팀이 아직 여기서 활성 상태가 아니에요 — 검증된 업데이트를 기다리는 중이에요.",
+  "session.attachment.team_follow_updated": "{team} 팀이 자동으로 업데이트됐어요.",
+  "session.attachment.team_follow_reattached": "{team} 팀이 업데이트되어 자동으로 다시 연결됐어요.",
+  "session.attachment.team_follow_refused": "{team} 팀을 여기서 확인할 수 없어요 — 새 작업이 차단돼요.",
+  "session.attachment.team_follow_execution_blocked": "{team} 팀은 소유자의 수정 내용을 따르지만, 이 기기에서는 당분간 이 팀의 새 작업이 차단돼요."
+}

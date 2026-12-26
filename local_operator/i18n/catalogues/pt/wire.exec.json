@@ -1,0 +1,19 @@
+{
+  "wire.exec.approval_advisory": "Aviso: esta execução não pode pedir aprovação (nenhum terminal anexado), então qualquer chamada de ferramenta que precise de aprovação será negada.\n  Soluções: --control estaciona os cartões para um supervisor; --yolo aprova automaticamente todos os níveis; --tools NAME[,NAME] pré-aprova as ferramentas listadas e limita o alcance desta execução a elas; tool_approval_mode: auto na configuração responde a todas as chamadas da mesma forma em toda execução.",
+  "wire.exec.clear_goal_needs_start": "--clear-goal ajusta uma execução, não inicia uma. Combine com --resume SESSION_ID mais um prompt ou --loop.",
+  "wire.exec.error_line": "Erro: {error}",
+  "wire.exec.error_preflight": "Erro: falha na verificação prévia: {error}",
+  "wire.exec.exec_epilog": "Exemplos:\n  lop exec \"Revise a mudança\" --team release --background\n  printf \"Inspecione este relatório\" | lop exec --profile reviewer\n  lop exec --goal \"Conclua a checklist\" --loop 3 --name \"Auditoria noturna\"\n  lop exec --resume SESSION_ID --loop-goal \"Verifique cada critério de aceitação\"\n  lop exec --status JOB_ID\n\nRetomar restaura primeiro a transcrição, a equipe, o perfil, o objetivo e o nome;\nas opções de inicialização explícitas substituem seus próprios campos. Equipe e perfil podem coexistir. Um loop\nroda após o prompt inicial opcional; --loop N conta apenas as continuações.\nO progresso salvo do loop fica visível ao retomar, mas as iterações nunca são reexecutadas automaticamente.\nUm objetivo sozinho não executa um modelo. Os prompts são literais, não comandos de barra.\n--goal apenas DEFINE o objetivo; ao contrário do /goal da TUI, ele não envia esse texto como mensagem,\nporque o prompt é o canal de mensagem do exec.\n--agent/--agent-id selecionam dados de agentes legados e são mutuamente exclusivos.\nPor padrão, sem TTY, as aprovações são negadas. --control pode aguardar um supervisor; --yolo\né uma substituição explícita, nunca implícita em --background ou --team.\n--tools limita o que a execução pode alcançar: ferramentas excluídas ficam inacessíveis.\nEventos/texto em primeiro plano usam stdout; recibos usam stderr. Execuções desanexadas registram\nos dois fluxos e imprimem IDs distintos de tarefa e de sessão. Use lop --resume SESSION_ID\npara ver uma execução ativa ou retomar uma concluída; o exec recusa um proprietário ativo.",
+  "wire.exec.exec_help": "Executar uma tarefa ou loop de objetivo em uma sessão persistida sem iniciar a TUI",
+  "wire.exec.goal_only_sets_objective": "--goal define o objetivo, mas não inicia o trabalho (ao contrário do /goal da TUI). Adicione um prompt, envie um por stdin (ou \"-\") ou execute um loop com --loop N.",
+  "wire.exec.log_pointer": "Log: {log_path}",
+  "wire.exec.no_exec_job": "Nenhuma tarefa exec {job_id}; os IDs de tarefa são impressos por --background e registrados em {jobs_path}",
+  "wire.exec.no_prompt": "nenhum prompt. Passe um como argumento, envie-o por stdin (ou \"-\") ou execute um loop com --loop/--loop-goal",
+  "wire.exec.receipt_failure_suffix": " (recibo de execução) — {failure}",
+  "wire.exec.receipt_suffix": " (recibo de execução)",
+  "wire.exec.session_pointer": "Sessão: {session_id} (a conversa) — anexar ou retomar: lop --resume {session_id}",
+  "wire.exec.status_pointer": "Status: lop exec --status {job_id}",
+  "wire.exec.tools_unreachable": "Aviso: --tools não nomeia nenhuma ferramenta que esta execução pudesse alcançar: {names}. Ferramentas alcançadas pela sessão: {count}.",
+  "wire.exec.turn_did_not_complete": "o turno não foi concluído",
+  "wire.exec.waiting_on_you": "Esperando por você? lop sessions mostra o que uma execução precisa"
+}

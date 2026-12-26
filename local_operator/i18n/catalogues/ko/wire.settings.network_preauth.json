@@ -1,0 +1,6 @@
+{
+  "wire.settings.network_preauth.first_byte_timeout_s.help": "새 연결이 아무 데이터 없이 유지될 수 있는 시간(초)이며, 이후 연결이 닫혀요. 핸드셰이크 제한 시간에 포함되며 추가로 더해지지 않아요. 0이면 꺼져요.",
+  "wire.settings.network_preauth.first_byte_timeout_s.label": "첫 바이트 제한 시간",
+  "wire.settings.network_preauth.max_handshakes_per_source.help": "주소 하나가 동시에 유지할 수 있는 인증되지 않은 연결 수예요. 어느 한 주소가 전부 차지하지 못하도록 동시 핸드셰이크 상한보다 낮게 유지되며, 이를 넘는 연결은 응답 프레임 없이 수락 단계에서 끊겨요.",
+  "wire.settings.network_preauth.max_handshakes_per_source.label": "소스별 핸드셰이크"
+}

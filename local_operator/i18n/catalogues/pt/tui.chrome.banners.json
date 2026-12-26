@@ -1,0 +1,18 @@
+{
+  "tui.chrome.banners.body_approval": "Aguardando aprovação",
+  "tui.chrome.banners.body_ask": "Aguardando sua resposta",
+  "tui.chrome.banners.body_background": "Você estava em outra sessão",
+  "tui.chrome.banners.body_background_digest": "Veja na barra de sessões (Ctrl+B)",
+  "tui.chrome.banners.body_complete": "Tarefa concluída",
+  "tui.chrome.banners.body_error": "Parou com um erro",
+  "tui.chrome.banners.body_interrupted": "Parou antes de terminar",
+  "tui.chrome.banners.body_update": "Agente sinalizou atualização",
+  "tui.chrome.banners.context_attention": "Requer atenção",
+  "tui.chrome.banners.context_complete": "Concluído",
+  "tui.chrome.banners.context_input_required": "Entrada necessária",
+  "tui.chrome.banners.context_interrupted": "Interrompido",
+  "tui.chrome.banners.context_mixed": "Resultados variados",
+  "tui.chrome.banners.context_retired": "Encerrado",
+  "tui.chrome.banners.digest_title": "{total, plural, one {1 sessão concluída} other {{count} sessões concluídas}}",
+  "tui.chrome.banners.fallback_title": "Uma sessão terminou"
+}
