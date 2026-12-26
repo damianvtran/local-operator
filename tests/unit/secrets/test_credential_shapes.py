@@ -3436,6 +3436,43 @@ def test_every_spelling_of_a_longer_value_is_masked_before_a_prefix_value() -> N
         assert masked.count(REDACTION_MARKER) == 2
 
 
+def test_hex_spellings_preserve_byte_grouping_and_tie_order() -> None:
+    # An odd UTF-8 byte count distinguishes grouping from the left vs the right.
+    value = "0123456789zé"
+    expected = [
+        form for label, form in _spellings(value).items() if label.startswith(("hex", "backslash"))
+    ]
+    forms = redaction_shapes.credential_forms(value)
+    assert [form for form in forms if form in expected] == sorted(expected, key=len, reverse=True)
+
+
+def test_impossible_ascii_values_skip_expansion(monkeypatch: pytest.MonkeyPatch) -> None:
+    from local_operator import redaction_values
+
+    expanded: list[str] = []
+    original = redaction_values.credential_forms
+
+    def record(value: str) -> tuple[str, ...]:
+        expanded.append(value)
+        return original(value)
+
+    monkeypatch.setattr(redaction_values, "credential_forms", record)
+    assert redaction_values.scrub_values("abc", [SPELLED_VALUE, "abcd", "abc"]) == REDACTION_MARKER
+    assert expanded == ["abc"]
+
+
+def test_length_check_respects_marker_growth_and_custom_spellings() -> None:
+    # A same-length peer can match inside a marker introduced by the first pass.
+    scrub = redaction_shapes.scrub_values
+    assert scrub("12345678", ["12345678", "redacted"]) == f"[{REDACTION_MARKER}]"
+
+    class CustomValue(str):
+        def __repr__(self) -> str:
+            return "'short'"
+
+    assert scrub("short", [CustomValue(SPELLED_VALUE)]) == REDACTION_MARKER
+
+
 def test_the_spelling_list_is_closed_and_bounded() -> None:
     """A structural bound: the pass runs on every result, so its cost is a contract.
 
