@@ -576,3 +576,140 @@ def test_sessions_list_emits_live_state_and_agent_urgent_at_ms() -> None:
     assert "agent_urgent_at_ms" not in by_id[other]
     assert "agent_unread_at_ms" not in by_id[quiet]
     assert "agent_urgent_at_ms" not in by_id[quiet]
+
+
+def _counting_daemon(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[MobileDaemon, TestClient, dict[str, int]]:
+    daemon = MobileDaemon(port=0, password="pw123")
+    counts = {"invalidate": 0, "notify": 0}
+    real_invalidate = daemon.table.invalidate_merged_summaries
+    real_notify = daemon.table.notify_list_changed
+
+    def invalidate() -> None:
+        counts["invalidate"] += 1
+        real_invalidate()
+
+    def notify() -> None:
+        counts["notify"] += 1
+        real_notify()
+
+    monkeypatch.setattr(daemon.table, "invalidate_merged_summaries", invalidate)
+    monkeypatch.setattr(daemon.table, "notify_list_changed", notify)
+    client = TestClient(build_app(daemon), follow_redirects=False)
+    assert client.post("/login", data={"password": "pw123"}).status_code in (200, 303)
+    return daemon, client, counts
+
+
+def test_patch_notifications_invalidates_and_wakes_list_only_on_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    daemon, client, counts = _counting_daemon(monkeypatch)
+    item = _store().notify(SID, title="patch me", priority="high")
+    before_rev = daemon.table.list_revision
+    counts.update(invalidate=0, notify=0)
+
+    resp = client.patch(
+        "/api/notifications",
+        json={"op": "read", "ids": [{"id": item.item_id, "revision": item.revision}]},
+    )
+    assert resp.status_code == 200 and resp.json()["changed"] == [item.item_id]
+    assert counts["invalidate"] == 1 and counts["notify"] == 1
+    assert daemon.table.list_revision > before_rev
+
+    # Non-state-changing repeat write (``changed == []``) does not churn caches/SSE.
+    before_rev = daemon.table.list_revision
+    counts.update(invalidate=0, notify=0)
+    repeat = client.patch(
+        "/api/notifications",
+        json={"op": "read", "ids": [{"id": item.item_id, "revision": item.revision}]},
+    )
+    assert repeat.status_code == 200 and repeat.json()["changed"] == []
+    assert counts == {"invalidate": 0, "notify": 0}
+    assert daemon.table.list_revision == before_rev
+
+
+def test_seen_notifications_invalidates_and_wakes_list_only_on_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    daemon, client, counts = _counting_daemon(monkeypatch)
+    now_ms = int(time.time() * 1000)
+    item = _store().notify(
+        SID,
+        title="in view sync",
+        anchor_id="call_seen_sync",
+        priority="normal",
+        now=now_ms - 20_000,
+    )
+    payload = {
+        "items": [{"id": item.item_id, "revision": item.revision, "anchor_id": "call_seen_sync"}],
+        "evidence": {
+            "surface": "native",
+            "session_id": SID,
+            "input_kind": "touch",
+            "input_at_ms": now_ms - 5_000,
+            "visible_since_ms": now_ms - 10_000,
+        },
+    }
+    counts.update(invalidate=0, notify=0)
+
+    resp = client.post("/api/notifications/seen", json=payload)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["changed"] == [item.item_id], resp.text
+    assert counts["invalidate"] == 1 and counts["notify"] == 1
+
+    counts.update(invalidate=0, notify=0)
+    repeat = client.post("/api/notifications/seen", json=payload)
+    assert repeat.status_code == 200 and repeat.json()["changed"] == []
+    assert counts == {"invalidate": 0, "notify": 0}
+
+
+def test_cross_process_notification_read_reaches_next_list_frame(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An external (desktop-process) ``NotificationStore.apply('read')`` on a
+    session with unread ``notify`` items drops ``agent_unread_at_ms`` (and
+    ``agent_urgent_at_ms``) on the session row and ``notifications.unread_count``
+    on the freshly built list frame, and rings the list SSE doorbell via
+    ``_refresh_notifications_if_changed`` — even with ``_summaries_cache`` warm."""
+    import asyncio
+    import json
+
+    folder = Path(str(config_dir())) / "sessions" / SID
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "transcript.jsonl").write_text(
+        json.dumps({"role": "user", "content": "hi", "timestamp": 1.0}) + "\n",
+        encoding="utf-8",
+    )
+
+    writer = _store()
+    urgent = writer.notify(SID, title="Cross-process urgent", priority="high", now=1000)
+    normal = writer.notify(SID, title="Cross-process normal", priority="normal", now=900)
+
+    daemon, client, _counts = _counting_daemon(monkeypatch)
+    # Seed the fingerprint before the external write so the next refresh is a diff.
+    asyncio.run(daemon._refresh_notifications_if_changed())
+
+    warm = client.get("/api/sessions").json()
+    warm_row = {row["session_id"]: row for row in warm["sessions"]}[SID]
+    assert warm_row["agent_unread_at_ms"] == 1000
+    assert warm_row["agent_urgent_at_ms"] == 1000
+    assert warm["notifications"]["unread_count"] == 2
+    assert daemon.table._summaries_cache is not None, "merged summary cache must be warm"
+
+    # External write from a SEPARATE NotificationStore instance (not this daemon).
+    external = NotificationStore(config_dir())
+    result = external.apply(
+        "read", ids=[(urgent.item_id, urgent.revision), (normal.item_id, normal.revision)]
+    )
+    assert set(result.changed) == {urgent.item_id, normal.item_id}
+
+    rev_before_scan = daemon.table.list_revision
+    asyncio.run(daemon._refresh_notifications_if_changed())
+    assert daemon.table.list_revision > rev_before_scan, "scan fingerprint pass rang SSE doorbell"
+
+    after = client.get("/api/sessions").json()
+    after_row = {row["session_id"]: row for row in after["sessions"]}[SID]
+    assert "agent_unread_at_ms" not in after_row
+    assert "agent_urgent_at_ms" not in after_row
+    assert after["notifications"]["unread_count"] == 0

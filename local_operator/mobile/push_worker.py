@@ -228,6 +228,13 @@ ASK_LEDGER_MAX = 2048
 #: and parked gates (``gate:*``) bypass this cooldown.
 NOTIFICATION_PUSH_COOLDOWN_S = 30 * 60
 
+#: Inbox read-sync scan over ``notifications.db`` (all priorities and read
+#: states): page size, max pages per tick (so a large write backlog cannot stall
+#: one pass), and the in-memory ``{item_id: (is_read, is_dismissed)}`` baseline cap.
+INBOX_READ_BATCH = 256
+INBOX_READ_MAX_BATCHES = 4
+INBOX_READ_MARKS_CAP = 16384
+
 #: Each kind's value IS its ``type`` on the wire (a test asserts the three
 #: against ``push_payload``), and the three are deliberately not one form with
 #: flags: a completion names a record, an attention emit corrects the badge
@@ -269,6 +276,16 @@ class WorkerCursors:
     #: upgrading an older state file that predates this key, so an upgrade
     #: never replays historical inbox rows and never re-baselines ``attention.db``.
     notification_cursor: int = 0
+    #: Durable sequence cursor over ``notifications.db`` ``items.seq`` for the
+    #: cross-device READ/DISMISS invalidation scan. Separate from
+    #: ``notification_cursor`` (which tracks only unannounced high-priority
+    #: banners) so neither loop can advance past rows the other still needs.
+    #: Seeded to ``high_water()`` on fresh baseline and when missing from an
+    #: older state file, so startup and upgrade never emit a historical burst.
+    inbox_read_cursor: int = 0
+    #: Internal upgrade marker set only by :meth:`from_json` when an existing
+    #: file lacks ``inbox_read_cursor``; consumed once by :meth:`PushWorker._load`.
+    _inbox_read_cursor_missing: bool = field(default=False, repr=False, compare=False)
     #: Internal upgrade marker set only by :meth:`from_json` when an existing
     #: file lacks ``notification_cursor``; consumed once by :meth:`PushWorker._load`.
     _notification_cursor_missing: bool = field(default=False, repr=False, compare=False)
@@ -312,6 +329,7 @@ class WorkerCursors:
             "attention_sequence": self.attention_sequence,
             "enabled_at": self.enabled_at,
             "notification_cursor": self.notification_cursor,
+            "inbox_read_cursor": self.inbox_read_cursor,
             "digest_window": self.digest_window,
         }
         # NOT written until the ledger has been seeded: a file that said
@@ -359,6 +377,22 @@ class WorkerCursors:
             # NotificationStore.high_water().
             fields["notification_cursor"] = 0
             fields["_notification_cursor_missing"] = True
+        if "inbox_read_cursor" in data:
+            inbox_cursor = data.get("inbox_read_cursor")
+            if (
+                not isinstance(inbox_cursor, int)
+                or isinstance(inbox_cursor, bool)
+                or inbox_cursor < 0
+            ):
+                raise ValueError("push worker state has no usable 'inbox_read_cursor'")
+            fields["inbox_read_cursor"] = inbox_cursor
+            fields["_inbox_read_cursor_missing"] = False
+        else:
+            # Upgrade path: older state files lack inbox_read_cursor. Keep the
+            # existing attention.db and notification_cursor positions intact
+            # and let _load() seed from NotificationStore's current high_water.
+            fields["inbox_read_cursor"] = 0
+            fields["_inbox_read_cursor_missing"] = True
         fields["digest_window"] = _usable_digest_window(data.get("digest_window"))
         ledger = _usable_ask_ledger(data.get("asks"))
         if ledger is None:
@@ -680,6 +714,11 @@ class PushWorker:
         #: The previous tick's ``{conversation: acknowledged}``. In-memory on
         #: purpose (see :meth:`_load`).
         self._acks: dict[str, int] = {}
+        #: ``item_id -> (is_read, is_dismissed)`` for rows already observed (or
+        #: snapshotted at baseline/load). Seeded on load so a desktop ``read`` on
+        #: a pre-existing unread item is caught as a CHANGE on its very first
+        #: move after worker start, while rows written before load never emit.
+        self._inbox_read_marks: dict[str, tuple[bool, bool]] = {}
         #: The ``(device, conversation, acknowledged)`` hints a ``/seen`` nudge has
         #: left since the last pass. The ONE piece of state an off-tick thread may
         #: write (the route's), so it carries its own lock and is held for a
@@ -771,10 +810,30 @@ class PushWorker:
                 self._baseline(now)
             else:
                 self._acks = self.store.acknowledgement_map()
+                notif_store = self._notification_store()
+                # Seed the in-memory read/dismiss map from the SAME store snapshot
+                # as the high water. Unlike ``self._acks`` (re-baselined from the
+                # whole map on every restart), ``inbox_read_cursor`` IS durable:
+                # rows in ``(inbox_read_cursor, snapshot_hw]`` already hold their
+                # current state in ``marks`` so the first pass advances over them
+                # quietly (no restart burst, matching ``_acks``), while any write
+                # landing AFTER the snapshot has ``seq > snapshot_hw`` and differs
+                # from ``marks`` for an existing id — so it cannot be missed.
+                marks, snapshot_hw = notif_store.read_state_marks_with_high_water(
+                    limit=INBOX_READ_MARKS_CAP
+                )
+                self._inbox_read_marks = marks
+                upgraded = False
                 if self._cursors._notification_cursor_missing:
-                    self._cursors.notification_cursor = self._notification_store().high_water()
+                    self._cursors.notification_cursor = notif_store.high_water()
                     self._cursors._notification_cursor_missing = False
-                    # Persist the upgraded cursor without touching attention.db positions.
+                    upgraded = True
+                if self._cursors._inbox_read_cursor_missing:
+                    self._cursors.inbox_read_cursor = snapshot_hw
+                    self._cursors._inbox_read_cursor_missing = False
+                    upgraded = True
+                if upgraded:
+                    # Persist the upgraded cursor(s) without touching attention.db positions.
                     self._written = None
                 else:
                     # Record what is already on disk, so the write-skip in
@@ -795,15 +854,19 @@ class PushWorker:
         # prunes ``supersede_log`` to its newest 256 rows, and the newest row is
         # the only thing the baseline needs.
         superseded = self.store.superseded_since(0)
+        notif_store = self._notification_store()
+        marks, inbox_hw = notif_store.read_state_marks_with_high_water(limit=INBOX_READ_MARKS_CAP)
         self._cursors = WorkerCursors(
             publication_cursor=int(revision[0]),
             supersede_cursor=int(superseded[-1]["sequence"]) if superseded else 0,
             attention_sequence=0,
             enabled_at=now,
-            notification_cursor=self._notification_store().high_water(),
+            notification_cursor=notif_store.high_water(),
+            inbox_read_cursor=inbox_hw,
             # Seeded by the first :meth:`_collect_asks` of this same pass.
             _asks_missing=True,
         )
+        self._inbox_read_marks = marks
         self._acks = self.store.acknowledgement_map()
         self._save()
 
@@ -1079,8 +1142,67 @@ class PushWorker:
         # thing — re-read the machine — which is what §2.1's "at most one emit per
         # change" asks for. A shape that needs per-conversation addressing would
         # be a different emit type, not this one.
-        recipients = [device for device in devices if device not in exclude]
-        if acked and recipients:
+        # 3b. Inbox read/dismiss state on ``notifications.db``. Viewing or
+        #     dismissing inbox items on desktop writes ``read_rev``/``dismissed_at``
+        #     (re-stamping ``items.seq``) WITHOUT touching ``attention.db``
+        #     receipts, and phones otherwise keep stale blue dots and banners.
+        #     Reuse the same silent ``attention`` wake as a "re-read your inbox
+        #     and reconcile" hint — no new wire shape, so ``count`` stays the
+        #     listing unread count and no ``alert`` is ever attached.
+        inbox_read_moved = False
+        inbox_cursor = self._cursors.inbox_read_cursor
+        for _batch in range(INBOX_READ_MAX_BATCHES):
+            inbox_rows, batch_hw = notif_store.changes_since_with_high_water(
+                inbox_cursor, limit=INBOX_READ_BATCH
+            )
+            if not inbox_rows:
+                break
+            for inbox_row in inbox_rows:
+                inbox_cursor = max(inbox_cursor, int(inbox_row["seq"]))
+                item_id = str(inbox_row["id"])
+                # Compare the BOOLEAN read/dismiss verdict, not raw ``read_rev``:
+                # a content update bumps ``revision`` past ``read_rev`` (making
+                # the row unread again) without moving ``read_rev``, and a
+                # repeat write to an already-unread row changes neither flag.
+                state = (
+                    int(inbox_row["read_rev"]) >= int(inbox_row["revision"]),
+                    inbox_row["dismissed_at"] is not None,
+                )
+                previous = self._inbox_read_marks.get(item_id)
+                if previous is None:
+                    # First sighting of a NEW row after baseline is creation,
+                    # not a read-state move (section 2b owns pushing new urgent
+                    # rows). Record its baseline so a LATER read/dismiss of it
+                    # IS caught. Never evict tracked ids: evicting would turn a
+                    # known item back into "first sighting" and hide its next
+                    # change, so past the cap extra new ids simply go untracked.
+                    if len(self._inbox_read_marks) < INBOX_READ_MARKS_CAP:
+                        self._inbox_read_marks[item_id] = state
+                    continue
+                if previous != state:
+                    inbox_read_moved = True
+                    self._inbox_read_marks[item_id] = state
+            if len(inbox_rows) < INBOX_READ_BATCH:
+                # Fewer than a full page: the snapshot held nothing else past
+                # ``inbox_cursor`` up to ``batch_hw``, so skip any quiet tail.
+                inbox_cursor = max(inbox_cursor, batch_hw)
+                break
+        # Advance ``inbox_read_cursor`` independently of ``notification_cursor``
+        # and once folded into ``_inbox_read_marks`` above — the same detector-
+        # state rule as ``self._acks = current`` at line 1043. An unaccepted
+        # ``EVENT_ATTENTION`` stays in ``_pending`` under its own idempotency
+        # key and is retried by ``_drain``; re-reading consumed ``seq`` rows
+        # every tick would instead mint fresh keys for one logical change.
+        self._cursors.inbox_read_cursor = max(self._cursors.inbox_read_cursor, inbox_cursor)
+
+        # When ``inbox_read_moved`` is true, do NOT carry ``attention.db``'s
+        # actor ``exclude`` hints: an inbox read's actor is unknown to this scan
+        # (the ``/seen`` nudge may belong to a different change), and waking
+        # every live device — the actor's own idempotent reconcile included —
+        # is safe whereas excluding a device that missed the read is not.
+        effective_exclude = set() if inbox_read_moved else exclude
+        recipients = [device for device in devices if device not in effective_exclude]
+        if (acked or inbox_read_moved) and recipients:
             key = self._mint_emit()
             self._pending.setdefault(
                 key,
@@ -1088,7 +1210,7 @@ class PushWorker:
                     key=key,
                     kind=EVENT_ATTENTION,
                     emit_id=uuid.uuid4().hex,
-                    exclude=tuple(sorted(exclude)),
+                    exclude=tuple(sorted(effective_exclude)),
                 ),
             )
 

@@ -2587,7 +2587,11 @@ def test_deferred_notification_cancels_when_read_dismissed_or_attending_gate(
     notif.apply("read", ids=[(urgent.item_id, urgent.revision)])
     harness.presence.attended = False
     harness.worker.tick()
-    assert harness.plane.calls == []
+    # Cancelled deferred items emit NO notification/completion banner. Reading
+    # and dismissing inbox rows DOES queue a silent ``attention`` reconcile wake
+    # (``type='attention'``, no ``alert``) so other devices clear their trays.
+    assert [b for _k, b in harness.plane.calls if b["type"] != "attention"] == []
+    assert all("alert" not in b for _k, b in harness.plane.calls)
     assert harness.worker.pending() == 0
 
 
@@ -2758,3 +2762,247 @@ def test_notification_cursor_advances_across_non_high_and_already_read_tails(
     assert len(harness.plane.calls) == 1
     assert harness.plane.calls[0][1]["completion_token"] == f"notif:{urgent.item_id}:r1"
     assert harness.cursor()["notification_cursor"] == notif.high_water()
+
+
+# -- cross-device inbox read/dismiss sync (silent attention invalidation) -----
+
+
+def test_inbox_read_sync_baselines_preexisting_items_without_burst(tmp_path: Path) -> None:
+    """Items already in notifications.db at enablement never produce a burst of
+    historical ``attention`` emits on startup or on quiet follow-up ticks."""
+    from local_operator.notifications.store import NotificationStore
+
+    notif = NotificationStore(tmp_path)
+    notif.notify(session_id="aaaabbbbcccc", title="Normal before", priority="normal")
+    notif.notify(session_id="aaaabbbbcccc", title="High before", priority="high")
+
+    # Harness.arm() asserts the enabling tick returns zero records.
+    h = Harness(tmp_path)
+    assert h.plane.calls == []
+    assert h.cursor()["inbox_read_cursor"] == notif.high_water()
+    assert h.worker.tick() == []
+    assert h.plane.calls == []
+
+
+def test_inbox_read_sync_desktop_read_on_preexisting_item_emits_silent_attention(
+    tmp_path: Path,
+) -> None:
+    """A desktop read on an item created BEFORE the worker started is seen as a
+    state CHANGE (not a first-sighting baseline) on its first move, emits ONE
+    silent ``attention`` wake with accurate ``count`` and no ``alert``/``exclude``,
+    and does not repeat on quiet ticks."""
+    from local_operator.notifications.store import NotificationStore
+
+    notif = NotificationStore(tmp_path)
+    item = notif.notify(session_id="aaaabbbbcccc", title="Pre-existing", priority="normal")
+    store = AttentionStore(tmp_path / "attention.db")
+    plane = ControlPlane()
+    count_box = [4]
+    worker = PushWorker(
+        store=store,
+        transport=plane,
+        config_dir=tmp_path,
+        computer=COMPUTER,
+        clock=Clock(),
+        presence=Presence(False),
+        live_devices=Devices(True),
+        unread_count=lambda: count_box[0],
+        preferences=lambda: {},
+    )
+    assert worker.tick() == [], "baseline over a pre-existing unread item emits nothing"
+
+    # Simulate the desktop process writing straight into notifications.db.
+    desktop_store = NotificationStore(tmp_path)
+    count_box[0] = 2
+    result = desktop_store.apply("read", ids=[(item.item_id, item.revision)])
+    assert result.changed == [item.item_id]
+
+    records = worker.tick()
+    assert [r.kind for r in records] == [worker_module.EVENT_ATTENTION]
+    assert len(plane.calls) == 1
+    key, body = plane.calls[0]
+    assert key == attention_emit_key(1)
+    assert body["type"] == "attention"
+    assert body["computer"] == COMPUTER
+    assert body["count"] == 2
+    assert "alert" not in body
+    assert "conversation" not in body
+    assert "exclude" not in body
+    assert worker.pending() == 0
+    saved_cursor = json.loads(state_path(tmp_path).read_text())["inbox_read_cursor"]
+    assert saved_cursor == desktop_store.high_water()
+
+    # Quiet ticks after delivery do not re-emit.
+    assert worker.tick() == []
+    assert worker.tick() == []
+    assert len(plane.calls) == 1
+
+
+def test_inbox_read_sync_dismiss_unread_and_non_state_writes(tmp_path: Path) -> None:
+    """Dismiss/undismiss/unread transitions each emit once; new item creation,
+    content edits to still-unread items, and already-read repeats emit nothing."""
+    from local_operator.notifications.store import NotificationStore
+
+    h = Harness(tmp_path)
+    notif = NotificationStore(tmp_path)
+    sid = "ddddeeeeffff"
+
+    def attention_calls() -> list[dict[str, Any]]:
+        return [body for _k, body in h.plane.calls if body["type"] == "attention"]
+
+    # New low item after baseline: creation is recorded as baseline, no attention.
+    item = notif.notify(sid, title="Low note", key="low-key", priority="low")
+    assert h.worker.tick() == []
+
+    # Content update on a still-unread item (read_rev=0 -> revision=2): still
+    # boolean-unread and undismissed, so NO attention wake (only read/dismiss move it).
+    updated = notif.notify(sid, title="Low note edited", key="low-key", priority="low")
+    assert updated.revision == 2
+    assert h.worker.tick() == []
+    assert attention_calls() == []
+
+    # dismiss -> attention #1
+    assert notif.apply("dismiss", ids=[(item.item_id, 2)]).changed == [item.item_id]
+    h.worker.tick()
+    assert len(attention_calls()) == 1
+
+    # undismiss -> attention #2
+    assert notif.apply("undismiss", ids=[(item.item_id, 2)]).changed == [item.item_id]
+    h.worker.tick()
+    assert len(attention_calls()) == 2
+
+    # read -> attention #3; immediate repeat read is skipped and emits nothing.
+    assert notif.apply("read", ids=[(item.item_id, 2)]).changed == [item.item_id]
+    h.worker.tick()
+    assert len(attention_calls()) == 3
+    repeat = notif.apply("read", ids=[(item.item_id, 2)])
+    assert repeat.changed == [] and repeat.skipped[0]["reason"] == "already"
+    h.clock.advance(60.0)
+    assert h.worker.tick() == []
+    assert len(attention_calls()) == 3
+
+    # unread -> attention #4
+    assert notif.apply("unread", ids=[(item.item_id, 2)]).changed == [item.item_id]
+    h.worker.tick()
+    assert len(attention_calls()) == 4
+
+
+def test_inbox_read_cursor_upgrade_and_validation(tmp_path: Path) -> None:
+    """A cursor file without ``inbox_read_cursor`` loads cleanly, baselines from
+    the current store high_water without replaying history, and still catches
+    subsequent desktop reads on pre-existing unread items."""
+    from local_operator.mobile.push_worker import WorkerCursors
+    from local_operator.notifications.store import NotificationStore
+
+    notif = NotificationStore(tmp_path)
+    pre = notif.notify(session_id="aaaabbbbcccc", title="Urgent before upgrade", priority="high")
+    h = Harness(tmp_path, arm=False)
+    legacy_state = {
+        "publication_cursor": 0,
+        "supersede_cursor": 0,
+        "attention_sequence": 7,
+        "enabled_at": 100.0,
+        # Pin notification_cursor at current high_water so section 2b does not
+        # itself push ``pre`` — isolating the inbox_read_cursor upgrade under test.
+        "notification_cursor": notif.high_water(),
+        "digest_window": None,
+    }
+    state_path(tmp_path).write_text(json.dumps(legacy_state), encoding="utf-8")
+
+    restarted = h.restart()
+    assert restarted.tick() == [], "upgrade baselines inbox_read_cursor without a burst"
+    saved = h.cursor()
+    assert saved["inbox_read_cursor"] == notif.high_water()
+    assert saved["notification_cursor"] == notif.high_water()
+    assert saved["attention_sequence"] == 7
+
+    # A desktop read of the pre-existing unread item after upgrade IS detected.
+    desktop_store = NotificationStore(tmp_path)
+    desktop_store.apply("read", ids=[(pre.item_id, pre.revision)])
+    restarted.tick()
+    att = [body for _k, body in h.plane.calls if body["type"] == "attention"]
+    assert len(att) == 1 and "alert" not in att[0]
+
+    # Serialization round-trip and strict validation (mirrors notification_cursor).
+    cursor = restarted._cursors
+    assert (
+        WorkerCursors.from_json(cursor.as_json()).inbox_read_cursor == cursor.inbox_read_cursor == 2
+    )
+    for bad in (-1, True, "5", None):
+        with pytest.raises(ValueError):
+            WorkerCursors.from_json({**cursor.as_json(), "inbox_read_cursor": bad})
+
+
+def test_inbox_read_sync_preserves_ack_nudge_exclude_and_combines_safely(
+    harness: Harness,
+) -> None:
+    """Attention.db ack nudges keep their exact ``exclude`` when alone; when an
+    inbox read moves in the same pass, ``exclude`` is omitted so no device that
+    missed the inbox change is subtracted."""
+    from local_operator.notifications.store import NotificationStore
+
+    token = harness.publish("nudge-ack", kind="complete")
+    harness.worker.tick()
+    harness.plane.calls.clear()
+
+    # Ack-only pass with a device hint: exact exclude=[DEVICE_A], unchanged.
+    harness.route_ack("session/nudge-ack", token, device_id=DEVICE_A)
+    harness.worker.tick()
+    att = [body for _k, body in harness.plane.calls if body["type"] == "attention"]
+    assert len(att) == 1 and att[0]["exclude"] == [DEVICE_A]
+
+    # Now a second ack (with hint) PLUS an inbox read in the same pass.
+    harness.plane.calls.clear()
+    token2 = harness.publish("nudge-ack-2", kind="complete")
+    harness.worker.tick()
+    harness.plane.calls.clear()
+    notif = NotificationStore(harness.root)
+    inbox_item = notif.notify("aaaabbbbcccc", title="inbox item", priority="normal")
+    harness.worker.tick()  # baseline the new inbox item's (unread) state first
+    harness.route_ack("session/nudge-ack-2", token2, device_id=DEVICE_A)
+    notif.apply("read", ids=[(inbox_item.item_id, inbox_item.revision)])
+    harness.worker.tick()
+    att = [body for _k, body in harness.plane.calls if body["type"] == "attention"]
+    assert len(att) == 1
+    assert "exclude" not in att[0] and "alert" not in att[0]
+
+
+def test_inbox_read_sync_retries_unaccepted_attention_under_same_key(tmp_path: Path) -> None:
+    """Advancing ``inbox_read_cursor`` never drops retry accounting: a refused
+    ``attention`` emit stays in ``_pending`` and retries under its SAME key."""
+    from local_operator.notifications.store import NotificationStore
+
+    notif = NotificationStore(tmp_path)
+    item = notif.notify(session_id="aaaabbbbcccc", title="Retry me", priority="normal")
+    plane = ControlPlane(
+        verdicts=[EmitRefused(status=503), EmitAccepted(emit_id="e", accepted_at=1)]
+    )
+    clock = Clock()
+    worker = PushWorker(
+        store=AttentionStore(tmp_path / "attention.db"),
+        transport=plane,
+        config_dir=tmp_path,
+        computer=COMPUTER,
+        clock=clock,
+        presence=Presence(False),
+        live_devices=Devices(True),
+        preferences=lambda: {},
+    )
+    assert worker.tick() == []
+    NotificationStore(tmp_path).apply("read", ids=[(item.item_id, item.revision)])
+
+    first = worker.tick()
+    assert len(first) == 1 and not first[0].accepted
+    assert worker.pending() == 1
+    assert worker._cursors.inbox_read_cursor == notif.high_water()
+
+    # Before the retry interval elapses no new attempt is made.
+    assert worker.tick() == []
+    assert len(plane.calls) == 1
+
+    clock.advance(worker_module.EMIT_RETRY_INTERVAL_S)
+    retried = worker.tick()
+    assert len(retried) == 1 and retried[0].accepted
+    assert len(plane.calls) == 2
+    assert plane.keys[0] == plane.keys[1], "retry reuses one idempotency key"
+    assert worker.pending() == 0

@@ -1977,6 +1977,74 @@ class NotificationStore:
         rows, _high_water = self.high_priority_since_with_high_water(after_seq, limit=limit)
         return rows
 
+    def changes_since_with_high_water(
+        self, after_seq: int, *, limit: int = 256
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Items in ANY priority/read/dismiss state with ``seq > after_seq``, plus ``high_water``.
+
+        Read-only (never creates ``notifications.db``), bounded by ``limit`` and
+        executed inside one explicit read transaction so ``items`` and
+        ``meta.next_seq`` observe the same WAL snapshot. Unlike
+        :meth:`high_priority_since_with_high_water`, this applies no read,
+        dismiss or priority filter: the push worker's inbox read-sync cursor
+        watches it to catch ``read``/``dismiss`` writes (which re-stamp ``seq``)
+        on items of every priority, including already-read rows re-dismissing.
+        """
+        cap = max(1, int(limit))
+
+        def body(conn: sqlite3.Connection) -> tuple[list[dict[str, Any]], int]:
+            conn.execute("BEGIN")
+            try:
+                rows = conn.execute(
+                    "SELECT id, session_id, seq, priority, revision, read_rev, dismissed_at "
+                    "FROM items WHERE seq > ? ORDER BY seq ASC LIMIT ?",
+                    (int(after_seq), cap),
+                ).fetchall()
+                hw_row = conn.execute("SELECT v FROM meta WHERE k='next_seq'").fetchone()
+                high_water = max(0, int(hw_row[0]) - 1) if hw_row is not None else 0
+                return [dict(row) for row in rows], high_water
+            finally:
+                conn.rollback()
+
+        return self._read(body, ([], 0), "changes_since_with_high_water")
+
+    def read_state_marks_with_high_water(
+        self, *, limit: int = 16384
+    ) -> tuple[dict[str, tuple[bool, bool]], int]:
+        """Snapshot ``{item_id: (is_read, is_dismissed)}`` plus ``high_water``, ONE read snapshot.
+
+        Read-only (never creates ``notifications.db``). Pairing the marks map
+        with ``meta.next_seq`` inside a single read transaction lets the push
+        worker seed its baseline and its cursor without a gap: a write stamped
+        after that snapshot is guaranteed to be both ``seq > high_water`` and
+        (for a pre-existing row) different from the marks recorded here.
+        Bounded to the newest ``limit`` rows by ``seq`` if the table exceeds it.
+        """
+        cap = max(1, int(limit))
+
+        def body(conn: sqlite3.Connection) -> tuple[dict[str, tuple[bool, bool]], int]:
+            conn.execute("BEGIN")
+            try:
+                rows = conn.execute(
+                    "SELECT id, read_rev, revision, dismissed_at FROM items "
+                    "ORDER BY seq DESC LIMIT ?",
+                    (cap,),
+                ).fetchall()
+                hw_row = conn.execute("SELECT v FROM meta WHERE k='next_seq'").fetchone()
+                high_water = max(0, int(hw_row[0]) - 1) if hw_row is not None else 0
+                marks = {
+                    str(row["id"]): (
+                        int(row["read_rev"]) >= int(row["revision"]),
+                        row["dismissed_at"] is not None,
+                    )
+                    for row in rows
+                }
+                return marks, high_water
+            finally:
+                conn.rollback()
+
+        return self._read(body, ({}, 0), "read_state_marks_with_high_water")
+
     def get_by_key(self, session_id: str, key: str) -> dict[str, Any] | None:
         """The item a session holds under ``key``, or ``None``.
 

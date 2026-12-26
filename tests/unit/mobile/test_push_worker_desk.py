@@ -478,7 +478,11 @@ def test_g1_attending_gate_suppresses_after_active_input_or_gate_resolution(
     assert desk.worker.tick() == []
     assert desk.worker.pending() == 1
     notif.apply("dismiss", ids=[(gate_settled.item_id, gate_settled.revision)])
-    assert desk.worker.tick() == []
+    desk.worker.tick()
     assert desk.worker.pending() == 0
     desk.idle_beats(5 * 60)
-    assert desk.plane.calls == []
+    # The dismissed gate never raises a banner; only a silent ``attention``
+    # reconcile wake (no ``alert``) telling other devices to re-read is allowed.
+    assert all(
+        body["type"] == "attention" and "alert" not in body for _key, body in desk.plane.calls
+    )

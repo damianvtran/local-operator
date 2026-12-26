@@ -473,6 +473,79 @@ def test_session_counts_on_a_store_that_does_not_exist_is_empty(tmp_path: Path) 
     assert not store.path.exists()
 
 
+def test_changes_since_with_high_water_reads_all_states_without_creating_store(
+    tmp_path: Path,
+) -> None:
+    absent = NotificationStore(tmp_path)
+    assert absent.changes_since_with_high_water(0) == ([], 0)
+    assert absent.read_state_marks_with_high_water() == ({}, 0)
+    assert not absent.path.exists(), "read-only sync helpers must never create notifications.db"
+
+    store = NotificationStore(tmp_path)
+    normal = store.notify(SID, title="Normal", key="k-n", priority="normal")
+    low = store.notify(SID, title="Low", key="k-l", priority="low")
+    high = store.notify(OTHER, title="High", key="k-h", priority="high")
+
+    # Page with limit=2 while another write lands between pages: ordered seq
+    # cursor paging never drops or duplicates rows across the moving boundary.
+    page1, hw1 = store.changes_since_with_high_water(0, limit=2)
+    assert [row["id"] for row in page1] == [normal.item_id, low.item_id]
+    extra = store.notify(OTHER, title="Later", key="k-later", priority="low")
+    page2, _ = store.changes_since_with_high_water(int(page1[-1]["seq"]), limit=2)
+    page3, hw3 = store.changes_since_with_high_water(int(page2[-1]["seq"]), limit=2)
+    combined = page1 + page2 + page3
+    assert [row["id"] for row in combined] == [
+        normal.item_id,
+        low.item_id,
+        high.item_id,
+        extra.item_id,
+    ]
+    assert hw1 == 3 and hw3 == 4
+    for row in combined:
+        for key in ("id", "session_id", "seq", "priority", "revision", "read_rev", "dismissed_at"):
+            assert key in row
+
+    # Read + dismiss move seq and are visible to changes_since (unlike
+    # high_priority_since, which filters them out).
+    assert store.changes_since_with_high_water(hw3) == ([], hw3)
+    store.apply("read", ids=[(normal.item_id, normal.revision)])
+    store.apply("dismiss", ids=[(low.item_id, low.revision)])
+    rows, hw = store.changes_since_with_high_water(hw3)
+    assert len(rows) == 2
+    by_id = {row["id"]: row for row in rows}
+    assert by_id[normal.item_id]["read_rev"] == normal.revision
+    assert by_id[low.item_id]["dismissed_at"] is not None
+    assert hw == store.high_water() == int(rows[-1]["seq"])
+    # Unbounded-state cursor starting at 0 sees read/dismissed rows too.
+    all_rows, _ = store.changes_since_with_high_water(0, limit=50)
+    all_ids = {normal.item_id, low.item_id, high.item_id, extra.item_id}
+    assert {row["id"] for row in all_rows} == all_ids
+
+
+def test_read_state_marks_with_high_water_tracks_boolean_verdicts(tmp_path: Path) -> None:
+    store = NotificationStore(tmp_path)
+    item = store.notify(SID, title="v1", key="k-read", priority="normal", body_md="one")
+    marks, hw = store.read_state_marks_with_high_water()
+    assert marks == {item.item_id: (False, False)}
+    assert hw == item.seq
+
+    store.apply("read", ids=[(item.item_id, 1)])
+    marks, _ = store.read_state_marks_with_high_water()
+    assert marks[item.item_id] == (True, False)
+
+    store.apply("dismiss", ids=[(item.item_id, 1)])
+    marks, _ = store.read_state_marks_with_high_water()
+    assert marks[item.item_id] == (True, True)
+
+    # Content update on an already-read item bumps revision past read_rev WITHOUT
+    # changing raw read_rev: the boolean verdict flips back to unread.
+    store.notify(SID, title="v2", key="k-read", priority="normal", body_md="two")
+    updated = store.get_by_key(SID, "k-read")
+    assert updated is not None and updated["revision"] == 2 and updated["read_rev"] == 1
+    marks, _ = store.read_state_marks_with_high_water()
+    assert marks[item.item_id] == (False, True)
+
+
 # ---------------------------------------------------------------------------
 # Session-id grammar: 12 hex + the allowlisted core pseudo-sessions only
 # ---------------------------------------------------------------------------
