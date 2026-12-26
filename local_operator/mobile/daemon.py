@@ -242,6 +242,11 @@ PUSH_TICK_TIMEOUT_S = 45.0
 #: compare against -- see ``MobileDaemon._refresh_pins_if_changed``.
 _PINS_UNREAD = object()
 
+#: The list-doorbell fingerprint before the first scan pass has looked. Distinct
+#: from ``None`` ("no stamp file yet"), which is itself a real baseline: the
+#: first pass must only record it, never drop warm caches on daemon start.
+_LIST_SIGNAL_UNREAD = object()
+
 #: Backoff before re-dialing a refused control socket. A registrant whose
 #: record is fresh but whose socket refuses is mid-restart; hammering it
 #: buys nothing.
@@ -7090,6 +7095,7 @@ class MobileDaemon:
         from local_operator.session.attention import AttentionStore
 
         await self._refresh_pins_if_changed()
+        await self._refresh_list_signal_if_changed()
         await self._refresh_notifications_if_changed()
         await self.refresh_tags_if_changed()
         await self.refresh_temporary_if_changed()
@@ -7430,6 +7436,46 @@ class MobileDaemon:
         # frame and ``_notifications_block`` enriches those copies from fresh
         # store reads. Ringing the bell is therefore enough for cross-process
         # ``notifications.db`` writes to reach the next SSE list frame clean.
+        self.table.notify_list_changed()
+
+    async def _refresh_list_signal_if_changed(self) -> None:
+        """Wake the list stream when ANOTHER process changed a list-visible sidecar.
+
+        ``title.json`` rewrites and team/agent ``attachment.json`` rewrites
+        restore session-directory mtimes, and a non-registry birth adds no
+        discovery record, so ``registry.scan`` and live projection pushes do not
+        reliably ring for them. Producers ring the shared stamp
+        ``<config>/run/session_list_epoch`` ONLY on real list-visible changes
+        (never manifest-only or no-op rewrites).
+
+        Rides the existing ``_scan_once`` pass (``SCAN_INTERVAL_S``) with ONE
+        ``stat`` off the loop — no new task, timer or sleep. The FIRST
+        observation only records the baseline so a daemon booting on an existing
+        store does not stampede or drop its warm caches. On a subsequent move,
+        ``invalidate_durable_rows`` drops BOTH the durable rows cache (whose
+        10 s ``DURABLE_ROWS_TTL_S`` ``notify_list_changed`` alone would leave
+        serving stale titles) and the merged summaries cache while keeping
+        ``_durable_rows_last_good`` as fallback, and ``notify_list_changed``
+        runs on the loop where its ``put_nowait`` is safe.
+        """
+        from local_operator.paths import config_dir
+        from local_operator.session.list_signal import session_list_epoch_path
+
+        path = session_list_epoch_path(config_dir())
+
+        def fingerprint() -> tuple[int, int, int] | None:
+            try:
+                stat = path.stat()
+            except OSError:
+                return None
+            return (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+
+        current = await asyncio.to_thread(fingerprint)
+        previous = getattr(self, "_list_signal_fingerprint", _LIST_SIGNAL_UNREAD)
+        self._list_signal_fingerprint = current
+        if previous is _LIST_SIGNAL_UNREAD or previous == current:
+            return
+        self.table.invalidate_durable_rows()
         self.table.notify_list_changed()
 
     async def _refresh_pins_if_changed(self) -> None:

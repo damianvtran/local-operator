@@ -56,6 +56,7 @@ from local_operator.session import compression
 # module), so it costs this module's import budget nothing and the scan can read
 # it without a per-poll import.
 from local_operator.session.archived import archived_ids
+from local_operator.session.list_signal import touch_session_list_for_session
 
 #: Module level, not lazy, and deliberately so: this module sits on the CLI
 #: startup path, and ``session.errors`` is the one importable that costs
@@ -927,6 +928,8 @@ def write_session_title(
         else list(dict.fromkeys(normalized_past))
     )
     payload = {"text": normalized, "user_set": user_set, "names": names}
+    prior = _read_title_sidecar(session_dir)
+    prior_text = prior.text if prior is not None else ""
     try:
         try:
             previous = session_dir.stat().st_mtime
@@ -942,6 +945,12 @@ def write_session_title(
             os.utime(session_dir, (previous, previous))
     except (OSError, TypeError, ValueError):
         return
+    # The sidecar write preserves ``session_dir`` mtime and touches no transcript
+    # bytes, so another process's list probes cannot see it. Ring the shared
+    # doorbell ONLY when the displayed title text actually changed (an unchanged
+    # rewrite or ``names``-only bookkeeping append is not list-visible).
+    if prior_text != normalized:
+        touch_session_list_for_session(session_dir)
 
 
 class SessionAttachment(NamedTuple):
@@ -1108,14 +1117,17 @@ def write_session_attachment(
     # for a key: what is stored has to be what the resolver will compare.
     # Persona/goal edits also rewrite this file. Keep the transfer data when
     # those callers supply no manifest; an explicit {} is a real selection.
-    if skill_manifest is None:
-        stored = read_session_attachment(session_dir)
-        if stored is not None:
-            skill_manifest = stored.skill_manifest
-            skill_manifest_pinned = stored.skill_manifest_pinned
+    # Read ONCE up front: reused for both manifest inheritance and the
+    # before/after binding comparison that decides whether the doorbell rings.
+    stored = read_session_attachment(session_dir)
+    team_s = (team or "").strip()
+    agent_s = (agent or "").strip()
+    if skill_manifest is None and stored is not None:
+        skill_manifest = stored.skill_manifest
+        skill_manifest_pinned = stored.skill_manifest_pinned
     payload: dict[str, Any] = {
-        "team": (team or "").strip(),
-        "agent": (agent or "").strip(),
+        "team": team_s,
+        "agent": agent_s,
         "goal": (goal or "").strip(),
     }
     if skill_manifest is not None:
@@ -1146,6 +1158,11 @@ def write_session_attachment(
     if previous is not None:
         with contextlib.suppress(OSError):
             os.utime(session_dir, (previous, previous))
+    # Only team/agent drive sidebar grouping; goal and skill_manifest rewrites
+    # (and failed strict writes, which already raised above) must NOT ring.
+    prior_binding = (stored.team if stored else "", stored.agent if stored else "")
+    if prior_binding != (team_s, agent_s) and (stored is not None or bool(team_s or agent_s)):
+        touch_session_list_for_session(session_dir)
 
 
 class TeamState(NamedTuple):
