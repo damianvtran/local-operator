@@ -38,9 +38,11 @@ from local_operator.operator import trust
 HELPER_PATH = Path("/usr/local/libexec/local-operator/operator-admin")
 POLICY_PATH = Path("/usr/share/polkit-1/actions/com.local-operator.operator.admin.policy")
 ICON_DEST = Path("/usr/share/icons/hicolor/128x128/apps/local-operator.png")
-ICON_SOURCE = (
-    Path(__file__).resolve().parent.parent / "mobile" / "web" / "src" / "assets" / "brand-icon.png"
-)
+# Release slim wheels strip `mobile/web/src` once `dist/` exists, which silently dropped
+# the polkit icon on PyPI installs while policy XML still named `local-operator`.
+# `mobile/static/*` ships in `[tool.setuptools.package-data]` and is exempt from slimming;
+# keep this PNG byte-identical to `mobile/web/src/assets/brand-icon.png` (tested).
+ICON_SOURCE = Path(__file__).resolve().parent.parent / "mobile" / "static" / "brand-icon.png"
 
 ACTION_ID = "com.local-operator.operator.admin"
 EXEC_PATH_KEY = "org.freedesktop.policykit.exec.path"
