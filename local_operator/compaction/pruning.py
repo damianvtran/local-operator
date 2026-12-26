@@ -79,13 +79,14 @@ Prompt-cache guards (the whole point of doing this carefully):
 from __future__ import annotations
 
 import base64
+import json
 import logging
 import math
 import re
 import struct
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from dataclasses import dataclass
-from typing import Any, Collection, Sequence
+from typing import Any, Collection, Mapping, Sequence
 
 from local_operator.harness.replay_bound import MEMORY_RECOVERY_KEY
 from local_operator.harness.types import (
@@ -96,6 +97,7 @@ from local_operator.harness.types import (
     ImageContent,
     Message,
     TextContent,
+    ToolCall,
 )
 
 from .marker import marker_exists
@@ -119,6 +121,17 @@ __all__ = [
     "CapturePartition",
     "MIN_PRUNE_TOKENS",
     "OPENAI_IMAGE_TOKEN_ESTIMATE",
+    "PIGGYBACK_STALE_ACTION_ARGS_MIN_CHARS",
+    "PIGGYBACK_STALE_ACTION_ARGS_MIN_SAVED_CHARS",
+    "PIGGYBACK_STALE_ARGS_KEEP_RECENT_TURNS",
+    "PIGGYBACK_STALE_EVAL_CODE_HEAD_CHARS",
+    "PIGGYBACK_STALE_EVAL_CODE_MIN_CHARS",
+    "PIGGYBACK_STALE_EVAL_CODE_MIN_SAVED_CHARS",
+    "PIGGYBACK_STALE_EVAL_CODE_TAIL_CHARS",
+    "PIGGYBACK_STALE_TEXT_DEEP_KEEP_RECENT_TURNS",
+    "PIGGYBACK_STALE_TEXT_DEEP_MIN_CHARS",
+    "PIGGYBACK_STALE_TEXT_DEEP_MIN_SAVED_CHARS",
+    "PIGGYBACK_STALE_TEXT_DEEP_STUB_EDGE_CHARS",
     "PIGGYBACK_STALE_TEXT_KEEP_RECENT_TURNS",
     "PIGGYBACK_STALE_TEXT_MIN_CHARS",
     "PIGGYBACK_STALE_TEXT_MIN_SAVED_CHARS",
@@ -458,6 +471,22 @@ PIGGYBACK_STALE_TEXT_KEEP_RECENT_TURNS = 10
 PIGGYBACK_STALE_TEXT_MIN_CHARS = 1_536
 PIGGYBACK_STALE_TEXT_STUB_EDGE_CHARS = 200
 PIGGYBACK_STALE_TEXT_MIN_SAVED_CHARS = 1_000
+#: Deep-age Pass (d) tier for older (>=20 assistant turns) eval/bash text
+#: outputs (512..1535 chars) elided during an already-triggered flush=True.
+PIGGYBACK_STALE_TEXT_DEEP_KEEP_RECENT_TURNS = 20
+PIGGYBACK_STALE_TEXT_DEEP_MIN_CHARS = 512
+PIGGYBACK_STALE_TEXT_DEEP_STUB_EDGE_CHARS = 100
+PIGGYBACK_STALE_TEXT_DEEP_MIN_SAVED_CHARS = 250
+_PIGGYBACK_DEEP_ELIGIBLE_TOOLS: frozenset[str] = frozenset({"eval", "bash"})
+#: Pass (e): flush=True-only historical assistant tool_calls argument compaction
+#: preserving the newest 15 assistant turns verbatim.
+PIGGYBACK_STALE_ARGS_KEEP_RECENT_TURNS = 15
+PIGGYBACK_STALE_ACTION_ARGS_MIN_CHARS = 220
+PIGGYBACK_STALE_ACTION_ARGS_MIN_SAVED_CHARS = 120
+PIGGYBACK_STALE_EVAL_CODE_MIN_CHARS = 500
+PIGGYBACK_STALE_EVAL_CODE_MIN_SAVED_CHARS = 250
+PIGGYBACK_STALE_EVAL_CODE_HEAD_CHARS = 80
+PIGGYBACK_STALE_EVAL_CODE_TAIL_CHARS = 60
 _PIGGYBACK_SPILL_HANDLE_RE = re.compile(r"spill://[^\s)\]>\"']+")
 _PIGGYBACK_PROTECTED_TOOLS: frozenset[str] = frozenset({"skill", "todo", "no_reply"})
 
@@ -1828,7 +1857,6 @@ def _stale_flush_diagnosis(
         cache_read_to_write_ratio is not None
         and math.isfinite(cache_read_to_write_ratio)
         and 0.0 < cache_read_to_write_ratio <= 1.0
-        and stale_image_counts
     ):
         is_large_high_discount = (
             context_window is not None
@@ -1846,12 +1874,24 @@ def _stale_flush_diagnosis(
             if is_large_high_discount
             else STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS
         )
-        candidate_min_frames = (
-            min(econ_min_frames, STALE_FLUSH_HIGH_CONTEXT_TOKEN_MIN_FRAMES)
-            if is_large_high_discount
-            else econ_min_frames
+        has_measured_ctx = (
+            isinstance(measured_conversation_tokens, int)
+            and not isinstance(measured_conversation_tokens, bool)
+            and measured_conversation_tokens > 0
         )
-        if stale_images >= candidate_min_frames:
+        # On large high-discount routes, allow the >=100k combined tier
+        # (images + superseded reads + Pass (d) text + Pass (e) args) to
+        # evaluate whenever measured context >= 100k or context is unmeasured
+        # (computed from messages below), even with <12 stale images.
+        can_enter_high_ctx = is_large_high_discount and (
+            (
+                has_measured_ctx
+                and isinstance(measured_conversation_tokens, int)
+                and measured_conversation_tokens >= STALE_FLUSH_HIGH_CONTEXT_MIN_TOKENS
+            )
+            or not has_measured_ctx
+        )
+        if stale_images >= econ_min_frames or can_enter_high_ctx:
             # A batch flush lifts the sent-prefix guard for BOTH superseded
             # reads and stale frames. Because providers without a frozen cache
             # breakpoint immediately before ``earliest_victim`` re-write the
@@ -1884,7 +1924,7 @@ def _stale_flush_diagnosis(
                         surv_tok += blk_tok
                 if surv_tok:
                     surviving_img_tokens_by_idx[idx] = surv_tok
-            if freed_image_tokens >= STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS:
+            if freed_image_tokens >= STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS or can_enter_high_ctx:
                 raw_surviving_tokens = 0
                 freed_read_text_tokens = 0
                 for idx in range(len(messages)):
@@ -1907,36 +1947,37 @@ def _stale_flush_diagnosis(
                     raw_surviving_tokens += text_tokens_here + surviving_img_tokens_by_idx.get(
                         idx, 0
                     )
-                # Credit older text-only tool outputs that Pass (d) will elide
-                # on this exact flush=True rewrite (zero extra cache breaks),
-                # while keeping effective_ctx_tokens at the pre-flush context size
-                # and excluding protected anchor indices that prune_tool_outputs
-                # will intentionally preserve.
+                # Credit older text-only tool outputs (Pass d) and historical
+                # assistant tool_calls arguments (Pass e) at idx >= earliest_victim
+                # so accounting matches the exact prefix-safe flush rewrite.
                 piggyback_freed_text_tokens = sum(
                     saved_tok
                     for _pidx, _stub, saved_tok in _piggyback_stale_text_candidates(
                         messages,
                         excluded=read_indices,
                         protected_indices=protected_indices,
+                        min_index=earliest_victim,
                         measure_tokens=True,
                     )
                 )
-                surviving_rewrite_tokens = max(
-                    0, raw_surviving_tokens - piggyback_freed_text_tokens
+                piggyback_freed_arg_tokens = sum(
+                    saved_tok
+                    for _pidx, _args_map, saved_tok in _piggyback_stale_tool_arg_candidates(
+                        messages,
+                        min_index=earliest_victim,
+                        measure_tokens=True,
+                    )
                 )
-                has_measured_ctx = (
-                    isinstance(measured_conversation_tokens, int)
-                    and not isinstance(measured_conversation_tokens, bool)
-                    and measured_conversation_tokens > 0
+                total_piggyback_freed = piggyback_freed_text_tokens + piggyback_freed_arg_tokens
+                total_freed_tokens = (
+                    freed_image_tokens + freed_read_text_tokens + total_piggyback_freed
                 )
+                surviving_rewrite_tokens = max(0, raw_surviving_tokens - total_piggyback_freed)
                 if has_measured_ctx:
                     assert isinstance(measured_conversation_tokens, int)
                     wire_surviving_floor = max(
                         0,
-                        measured_conversation_tokens
-                        - freed_image_tokens
-                        - freed_read_text_tokens
-                        - piggyback_freed_text_tokens,
+                        measured_conversation_tokens - total_freed_tokens,
                     )
                     surviving_rewrite_tokens = max(surviving_rewrite_tokens, wire_surviving_floor)
                     effective_ctx_tokens = measured_conversation_tokens
@@ -1944,14 +1985,16 @@ def _stale_flush_diagnosis(
                     effective_ctx_tokens = (
                         raw_surviving_tokens + freed_image_tokens + freed_read_text_tokens
                     )
+                is_standard_tier = (
+                    stale_images >= econ_min_frames
+                    and freed_image_tokens >= STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS
+                )
                 is_high_context_tier = (
                     is_large_high_discount
                     and effective_ctx_tokens >= STALE_FLUSH_HIGH_CONTEXT_MIN_TOKENS
-                    and stale_images >= STALE_FLUSH_HIGH_CONTEXT_TOKEN_MIN_FRAMES
-                    and freed_image_tokens >= STALE_FLUSH_HIGH_CONTEXT_MIN_FREED_TOKENS
+                    and total_freed_tokens >= STALE_FLUSH_HIGH_CONTEXT_MIN_FREED_TOKENS
                 )
-                if stale_images >= econ_min_frames or is_high_context_tier:
-                    total_freed_tokens = freed_image_tokens + piggyback_freed_text_tokens
+                if (is_standard_tier or is_high_context_tier) and total_freed_tokens > 0:
                     write_to_read = 1.0 / cache_read_to_write_ratio
                     breakeven_turns = (
                         surviving_rewrite_tokens * write_to_read
@@ -1989,6 +2032,8 @@ def _stale_flush_diagnosis(
                         }
                         if piggyback_freed_text_tokens > 0:
                             diag_out["piggyback_freed_text_tokens"] = piggyback_freed_text_tokens
+                        if piggyback_freed_arg_tokens > 0:
+                            diag_out["piggyback_freed_arg_tokens"] = piggyback_freed_arg_tokens
                         return "stale_frames_economic", diag_out
     if stale_images:
         images = sum(
@@ -2456,11 +2501,13 @@ def _piggyback_stale_text_candidates(
     *,
     excluded: Collection[int] = (),
     protected_indices: Collection[int] = (),
+    min_index: int = 0,
     measure_tokens: bool = False,
 ) -> list[tuple[int, str, int]]:
-    # Identify older (>=10 assistant turns behind), large (>=1.5 KiB), text-only
-    # tool outputs eligible for compact head/tail elision during an ALREADY-
-    # TRIGGERED flush=True rewrite. Pure: reads messages, mutates nothing.
+    # Identify older (>=10 assistant turns, >=1.5 KiB; or >=20 assistant turns,
+    # >=512 chars for eval/bash) text-only tool outputs at idx >= min_index
+    # eligible for compact head/tail elision during an ALREADY-TRIGGERED
+    # flush=True rewrite. Pure: reads messages, mutates nothing.
     n = len(messages)
     if n == 0:
         return []
@@ -2474,11 +2521,11 @@ def _piggyback_stale_text_candidates(
             seen_assistants += 1
 
     candidates: list[tuple[int, str, int]] = []
-    edge = PIGGYBACK_STALE_TEXT_STUB_EDGE_CHARS
     for idx, msg in enumerate(messages):
-        if idx in excluded_set or idx in protected_set:
+        if idx < min_index or idx in excluded_set or idx in protected_set:
             continue
-        if assistant_turns_after[idx] < PIGGYBACK_STALE_TEXT_KEEP_RECENT_TURNS:
+        turns_after = assistant_turns_after[idx]
+        if turns_after < PIGGYBACK_STALE_TEXT_KEEP_RECENT_TURNS:
             continue
         if msg.role != "tool" or not _is_prunable(msg) or _is_pruned(msg):
             continue
@@ -2499,7 +2546,17 @@ def _piggyback_stale_text_candidates(
         original_text = "\n".join(
             block.text for block in msg.content if isinstance(block, TextContent) and block.text
         )
-        if len(original_text) < PIGGYBACK_STALE_TEXT_MIN_CHARS:
+        if len(original_text) >= PIGGYBACK_STALE_TEXT_MIN_CHARS:
+            edge = PIGGYBACK_STALE_TEXT_STUB_EDGE_CHARS
+            min_saved = PIGGYBACK_STALE_TEXT_MIN_SAVED_CHARS
+        elif (
+            turns_after >= PIGGYBACK_STALE_TEXT_DEEP_KEEP_RECENT_TURNS
+            and msg.tool_name in _PIGGYBACK_DEEP_ELIGIBLE_TOOLS
+            and len(original_text) >= PIGGYBACK_STALE_TEXT_DEEP_MIN_CHARS
+        ):
+            edge = PIGGYBACK_STALE_TEXT_DEEP_STUB_EDGE_CHARS
+            min_saved = PIGGYBACK_STALE_TEXT_DEEP_MIN_SAVED_CHARS
+        else:
             continue
 
         spills: list[str] = []
@@ -2530,7 +2587,7 @@ def _piggyback_stale_text_candidates(
         )
         stub = f"{header}\n{head}\n[...]\n{tail}"
         saved_chars = len(original_text) - len(stub)
-        if saved_chars < PIGGYBACK_STALE_TEXT_MIN_SAVED_CHARS:
+        if saved_chars < min_saved:
             continue
         if measure_tokens:
             orig_tok = estimate_tokens(msg)
@@ -2547,6 +2604,167 @@ def _piggyback_stale_text_candidates(
     return candidates
 
 
+def _compact_tool_call_arguments(call: ToolCall) -> dict[str, Any] | None:
+    # Build a wire-safe, schema-imitation-safe compacted arguments dict for a
+    # verbose historical tool call (batch `actions` arrays or long `eval` code).
+    args = call.arguments
+    if not isinstance(args, dict):
+        return None
+    actions = args.get("actions")
+    if isinstance(actions, list):
+        orig_str = (
+            call.raw_arguments
+            if isinstance(call.raw_arguments, str) and call.raw_arguments
+            else json.dumps(args, sort_keys=True)
+        )
+        if len(orig_str) < PIGGYBACK_STALE_ACTION_ARGS_MIN_CHARS:
+            return None
+        counts: Counter[str] = Counter()
+        wait_s = 0.0
+        for act in actions:
+            if isinstance(act, dict):
+                act_type = str(act.get("type") or act.get("kind") or "action").strip() or "action"
+                counts[act_type] += 1
+                if act_type.lower() == "wait":
+                    secs = act.get("seconds")
+                    if (
+                        isinstance(secs, (int, float))
+                        and not isinstance(secs, bool)
+                        and math.isfinite(secs)
+                        and secs > 0.0
+                    ):
+                        wait_s += float(secs)
+            else:
+                counts["action"] += 1
+        top_parts = [f"{kind}x{cnt}" for kind, cnt in counts.most_common(5)]
+        if len(counts) > 5:
+            top_parts.append(f"+{len(counts) - 5} types")
+        hist = ", ".join(top_parts) if top_parts else "empty"
+        wait_note = f" ({wait_s:.1f}s wait)" if wait_s > 0.0 else ""
+        compacted: dict[str, Any] = {
+            "_elided": (
+                f"[{len(actions)} actions elided during flush: "
+                f"{hist}{wait_note}; {len(orig_str):,} chars omitted]"
+            )
+        }
+        compacted_str = json.dumps(compacted, sort_keys=True)
+        if len(orig_str) - len(compacted_str) < PIGGYBACK_STALE_ACTION_ARGS_MIN_SAVED_CHARS:
+            return None
+        return compacted
+
+    if call.name == "eval" and isinstance(args.get("code"), str):
+        code = args["code"]
+        if len(code) < PIGGYBACK_STALE_EVAL_CODE_MIN_CHARS:
+            return None
+        head = code[:PIGGYBACK_STALE_EVAL_CODE_HEAD_CHARS].rstrip()
+        tail = code[-PIGGYBACK_STALE_EVAL_CODE_TAIL_CHARS:].lstrip()
+        omitted = max(0, len(code) - len(head) - len(tail))
+        stub_code = (
+            f"# [eval code elided during flush: {omitted:,} chars omitted]\n"
+            f"{head}\n# [...]\n{tail}"
+        )
+        if len(code) - len(stub_code) < PIGGYBACK_STALE_EVAL_CODE_MIN_SAVED_CHARS:
+            return None
+        compacted_eval = {k: v for k, v in args.items() if k != "code"}
+        compacted_eval["code"] = stub_code
+        return compacted_eval
+
+    return None
+
+
+def _piggyback_stale_tool_arg_candidates(
+    messages: Sequence[Message],
+    *,
+    min_index: int = 0,
+    measure_tokens: bool = False,
+) -> list[tuple[int, dict[str, dict[str, Any]], int]]:
+    # Identify historical (>=15 assistant turns behind, idx >= min_index)
+    # assistant tool_calls whose verbose arguments can be compacted during an
+    # ALREADY-TRIGGERED flush=True rewrite. Pure: reads messages, mutates nothing.
+    n = len(messages)
+    if n == 0:
+        return []
+    assistant_turns_after = [0] * n
+    seen_assistants = 0
+    for idx in range(n - 1, -1, -1):
+        assistant_turns_after[idx] = seen_assistants
+        if messages[idx].role == "assistant":
+            seen_assistants += 1
+
+    candidates: list[tuple[int, dict[str, dict[str, Any]], int]] = []
+    for idx, msg in enumerate(messages):
+        if idx < min_index:
+            continue
+        if assistant_turns_after[idx] < PIGGYBACK_STALE_ARGS_KEEP_RECENT_TURNS:
+            continue
+        if msg.role != "assistant" or not msg.tool_calls:
+            continue
+        if _payload_of(msg).get("tool_args_pruned"):
+            continue
+        if marker_exists([msg]):
+            continue
+        call_args_map: dict[str, dict[str, Any]] = {}
+        saved_chars = 0
+        for call in msg.tool_calls:
+            if not call.id:
+                continue
+            compacted = _compact_tool_call_arguments(call)
+            if compacted is None:
+                continue
+            orig_str = (
+                call.raw_arguments
+                if isinstance(call.raw_arguments, str) and call.raw_arguments
+                else json.dumps(call.arguments, sort_keys=True)
+            )
+            saved_chars += max(0, len(orig_str) - len(json.dumps(compacted, sort_keys=True)))
+            call_args_map[call.id] = compacted
+        if not call_args_map:
+            continue
+        if measure_tokens:
+            # Construct fresh Messages (new ids so estimate_tokens never hits
+            # _ESTIMATE_CACHE[msg.id]) carrying only the affected calls so
+            # content cancels out cleanly.
+            orig_calls = [c for c in msg.tool_calls if c.id in call_args_map]
+            new_calls = [
+                c.model_copy(update={"arguments": dict(call_args_map[c.id]), "raw_arguments": None})
+                for c in orig_calls
+            ]
+            orig_tok = estimate_tokens(Message(role="assistant", content=[], tool_calls=orig_calls))
+            new_tok = estimate_tokens(Message(role="assistant", content=[], tool_calls=new_calls))
+            saved_tokens = max(0, orig_tok - new_tok)
+        else:
+            saved_tokens = saved_chars // 4
+        candidates.append((idx, call_args_map, saved_tokens))
+    return candidates
+
+
+def _blank_tool_call_arguments(
+    message: Message,
+    call_args_map: Mapping[str, dict[str, Any]],
+) -> None:
+    # Compact historical assistant tool_calls arguments in place during flush=True.
+    # Always clears raw_arguments=None so wire serializers and token estimators
+    # use the compacted arguments dict, and stamps tool_args_pruned=True (never
+    # pruned=True, which would overwrite assistant prose during journaling).
+    if not message.tool_calls or not call_args_map:
+        return
+    message.tool_calls = [
+        (
+            call.model_copy(
+                update={"arguments": dict(call_args_map[call.id]), "raw_arguments": None}
+            )
+            if call.id in call_args_map
+            else call
+        )
+        for call in message.tool_calls
+    ]
+    message.provider_payload = {
+        **_payload_of(message),
+        "tool_args_pruned": True,
+    }
+    invalidate_message_cache(message)
+
+
 def prune_tool_outputs(
     messages: Sequence[Message],
     now_ms: int,
@@ -2556,6 +2774,7 @@ def prune_tool_outputs(
     flush: bool = False,
     cache_read_to_write_ratio: float | None = None,
     protected_indices: Collection[int] = (),
+    piggyback_min_index: int = 0,
 ) -> tuple[list[Message], bool]:
     """Blank superseded and useless tool outputs in place.
 
@@ -2684,17 +2903,25 @@ def prune_tool_outputs(
             _blank(message, notice)
             changed = True
 
-    # Pass (d): piggyback stale-text elision ONLY when a batch flush has
-    # already decided to rewrite the prefix (flush=True). Strictly zero
-    # mutation while warm (flush=False), so prompt caches stay byte-identical.
+    # Pass (d) & Pass (e): piggyback stale-text elision and historical assistant
+    # tool_calls argument compaction ONLY when a batch flush has already decided
+    # to rewrite the prefix (flush=True), strictly at idx >= piggyback_min_index
+    # so the pre-victim warm prefix stays 100% byte-identical.
     if flush:
         piggyback = _piggyback_stale_text_candidates(
             messages,
             excluded=superseded_set | set(useless) | set(invalid_arg_errors),
             protected_indices=protected_indices,
+            min_index=piggyback_min_index,
         )
         for idx, stub, _saved_tok in piggyback:
             _blank(messages[idx], stub)
+            changed = True
+        for idx, call_args_map, _saved_tok in _piggyback_stale_tool_arg_candidates(
+            messages,
+            min_index=piggyback_min_index,
+        ):
+            _blank_tool_call_arguments(messages[idx], call_args_map)
             changed = True
 
     return list(messages), changed

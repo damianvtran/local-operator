@@ -74,6 +74,7 @@ from local_operator.session.transcript import (
     _compaction_marker,
     _entry_to_message,
     _journal_injection_ids,
+    _merge_prune_value,
     _read_resolved_transcript_page,
     custom_type_proven_absent,
     find_row_for_custom_type,
@@ -172,6 +173,34 @@ class _FileFingerprint:
     mtime: float
 
 
+_JournalPrune = str | dict[str, Any]
+
+
+def _prune_value(entry: TranscriptEntry) -> _JournalPrune:
+    # Prefer structured replacement dicts (tool replacements or assistant
+    # tool_calls_arguments compactions) over legacy text notices so Mobile
+    # Relay never passes "" to _apply_prune and blanks assistant prose.
+    replacement = entry.payload.get("replacement")
+    if isinstance(replacement, dict):
+        return replacement
+    return str(entry.payload.get("notice", ""))
+
+
+def _collect_durable_prunes(entries: Sequence[TranscriptEntry]) -> dict[str, _JournalPrune]:
+    # Accumulate prunes in append order, merging disjoint tool_calls_arguments
+    # maps targeting the same assistant message instead of overwriting earlier ones.
+    prunes: dict[str, _JournalPrune] = {}
+    for entry in entries:
+        if entry.type != ENTRY_PRUNE:
+            continue
+        target = entry.payload.get("target")
+        if not target:
+            continue
+        key = str(target)
+        prunes[key] = _merge_prune_value(prunes.get(key), _prune_value(entry))
+    return prunes
+
+
 @dataclass
 class DurableFoldState:
     """One session's cached durable fold.
@@ -217,7 +246,7 @@ class DurableFoldState:
     #: instead of being asked for (review round 9's fix, round 10's MINOR-10-1).
     #: Every reader of this field degrades to the honest answer.
     scan_from_bof: bool = True
-    prunes: dict[str, str] = field(default_factory=dict)
+    prunes: dict[str, _JournalPrune] = field(default_factory=dict)
     #: Transcript entries consumed so far. Not read by the fold itself — it is
     #: the cheap invariant that says the incremental cursor and the file agree,
     #: which the cache tests assert against a full re-parse. After the windowed
@@ -446,12 +475,13 @@ class DurableFoldCache:
                 target = entry.payload.get("target")
                 if not target:
                     continue
-                notice = str(entry.payload.get("notice", ""))
-                state.prunes[str(target)] = notice
+                key = str(target)
+                notice = _merge_prune_value(state.prunes.get(key), _prune_value(entry))
+                state.prunes[key] = notice
                 # Blank the cached message the live session already blanked, so
                 # the render rebuilt below matches a fresh replay byte for byte.
                 for message in state.history:
-                    if message.id == str(target) and isinstance(message, Message):
+                    if message.id == key and isinstance(message, Message):
                         _apply_prune_to(message, notice)
                         break
                 rebuild_render = True
@@ -652,11 +682,7 @@ class DurableFoldCache:
         state.capped_transcript = None
         state.roster_fingerprint = None
         state.roster_rows = None
-        state.prunes = {
-            str(entry.payload.get("target")): str(entry.payload.get("notice", ""))
-            for entry in entries
-            if entry.type == ENTRY_PRUNE and entry.payload.get("target")
-        }
+        state.prunes = _collect_durable_prunes(entries)
         state.latest_customs = latest_customs
         supplements: dict[str, dict[str, Any]] = {}
         for entry in entries:
@@ -760,11 +786,7 @@ def _replay_with_prefix(
         if boundary > 0 or not at_bof:
             keep_start_id = entries[boundary].id
 
-    prunes = {
-        str(entry.payload.get("target")): str(entry.payload.get("notice", ""))
-        for entry in entries
-        if entry.type == ENTRY_PRUNE and entry.payload.get("target")
-    }
+    prunes = _collect_durable_prunes(entries)
     out: list[AgentMessage] = list(prefix)
     for entry in entries[start:]:
         if entry.type != ENTRY_MESSAGE:
@@ -892,8 +914,8 @@ def _rebuild_history_after_compaction(state: DurableFoldState, entry: Transcript
     return True
 
 
-def _apply_prune_to(message: Message, notice: str) -> None:
-    """The legacy mobile cache retains text notices, not replacement bodies."""
+def _apply_prune_to(message: Message, notice: _JournalPrune) -> None:
+    """Apply either a text prune notice or a structured replacement dict."""
     _apply_prune(message, notice)
 
 
@@ -1218,7 +1240,6 @@ def _cursor_candidates(row_id: str) -> Iterator[str]:
 
 
 _PRUNE_LINE_NEEDLE = b'"type":"prune"'
-_JournalPrune = str | dict[str, Any]
 #: Share the canonical page reader's source identity so a verified history
 #: read never applies the prune map of a different file state.
 _PRUNE_CACHE_MAX = 8
@@ -1228,7 +1249,9 @@ _PRUNE_CACHE: OrderedDict[
 _PRUNE_CACHE_LOCK = threading.Lock()
 
 
-def _journal_prunes(directory: Path, *, fallback: Mapping[str, str]) -> Mapping[str, _JournalPrune]:
+def _journal_prunes(
+    directory: Path, *, fallback: Mapping[str, _JournalPrune]
+) -> Mapping[str, _JournalPrune]:
     """Every prune the journal carries, for a reader that folded only a window.
 
     A prune marker is written ABOVE the row it blanks, so a reader that folds a
@@ -1273,9 +1296,17 @@ def _remember_journal_prune(
 ) -> None:
     target = entry.payload.get("target")
     if target:
-        notice = str(entry.payload.get("notice", ""))
-        replacement = entry.payload.get("replacement") if verify else None
-        prunes[str(target)] = replacement if isinstance(replacement, dict) else notice
+        key = str(target)
+        replacement = entry.payload.get("replacement")
+        # Always preserve structured tool_calls_arguments replacements even on
+        # verify=False scans so legacy cursor paging never blanks assistant prose.
+        if isinstance(replacement, dict) and (
+            verify or replacement.get("kind") == "tool_calls_arguments"
+        ):
+            value: _JournalPrune = replacement
+        else:
+            value = str(entry.payload.get("notice", ""))
+        prunes[key] = _merge_prune_value(prunes.get(key), value)
 
 
 def _read_journal_prunes(
@@ -1398,7 +1429,7 @@ def _pairing_messages(
 
 def journal_rows_older_than(
     directory: Path,
-    prunes: Mapping[str, str],
+    prunes: Mapping[str, _JournalPrune],
     *,
     before_id: str,
     limit: int,

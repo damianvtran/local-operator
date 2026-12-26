@@ -508,9 +508,9 @@ def test_gen26_pillar1_nested_mcp_schema_lifting_and_first_error_hint() -> None:
 async def test_gen26_pillar2_unshackled_4turn_8k_and_browser_bonus_turns(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert cv.COLD_VERIFIER_MAX_REQUESTS == 6
+    assert cv.COLD_VERIFIER_MAX_REQUESTS == 7
     assert cv.COLD_VERIFIER_MAX_INSPECTION_TURNS == 2
-    assert cv.MAX_BROWSER_INSPECT_BONUS_TURNS == 0
+    assert cv.MAX_BROWSER_INSPECT_BONUS_TURNS == 1
     assert cv.COLD_VERIFIER_WALL_TIMEOUT_S == 180.0
     assert cv.UNIFIED_RO_EVAL_OUTPUT_LIMIT_CHARS == 8 * 1024
     assert cv.COLD_DELTA_RECHECK_MAX_REQUESTS == 4
@@ -1867,9 +1867,9 @@ async def test_gen26_wave1_m3_browser_bonus_no_double_grant_and_preserves_verdic
             needs_visual_audit=False,
         )
         assert out_b.merged_verdict == "PASS"
-        # Gen 30: base=2 + 0 browser bonus + 1 recovery = effective=3 (max_extra=2)
-        # -> Turn 4 MUST be refused and total requests <= 6!
-        assert refused_turn_b == 4
+        # Gen 31: base=2 + 1 solo browser bonus + 1 recovery = effective=4 (max_extra=3)
+        # -> Turn 5 MUST be refused and total requests <= 7!
+        assert refused_turn_b == 5
         assert out_b.h1.requests <= cv.COLD_VERIFIER_MAX_REQUESTS
         cv.cleanup_contract_dir(out_b.contract_dir)
     finally:

@@ -557,7 +557,7 @@ async def test_budget_gated_host_tool_and_browser_inspect_tool(
 
     budget_state["refuse"] = True
     res2 = await wrapped.execute("c2", {"code": "2+2"}, None, None, None)  # type: ignore[arg-type]
-    assert res2.is_error is False  # Clean non-error refusal cue!
+    assert res2.is_error is True  # Hard-stop error refusal cue!
     assert res2.details and res2.details.get("budget_refused") is True
     assert isinstance(res2.content[0], TextContent)
     assert "submit_verdict" in res2.content[0].text
@@ -1257,13 +1257,13 @@ async def test_e2e_h1_budget_wrapper_reserves_final_request_for_submit_verdict(
         if child_turn == 2:
             # At max_requests=3, request 2 triggers budget refusal cue (2 >= 3 - 1)!
             return _tool_turn("eval", {"code": "print('should not run')"}, call_id="bw-2")
-        # Request 3 sees clean non-error refusal cue and calls submit_verdict alone!
+        # Request 3 sees hard-stop error refusal cue and calls submit_verdict alone!
         last_tool = next(
             (m for m in reversed(req.messages) if isinstance(m, Message) and m.role == "tool"),
             None,
         )
         if last_tool is not None:
-            assert last_tool.is_error is False
+            assert last_tool.is_error is True
             if "Inspection budget reached" in (last_tool.text or ""):
                 saw_refusal_cue = True
         return _tool_turn(

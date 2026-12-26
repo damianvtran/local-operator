@@ -5747,6 +5747,16 @@ def _pruned_ids(messages: Sequence[AgentMessage]) -> set[str]:
     }
 
 
+def _pruned_tool_args_ids(messages: Sequence[AgentMessage]) -> set[str]:
+    # Ids of assistant messages whose verbose tool_calls arguments were already
+    # compacted by Pass (e), taken before a sweep so only new compactions journal.
+    return {
+        message.id
+        for message in messages
+        if isinstance(message, Message) and (message.provider_payload or {}).get("tool_args_pruned")
+    }
+
+
 def _accepts_kwarg(fn: Any, name: str) -> bool:
     """Whether ``fn`` accepts ``name`` as a keyword argument (explicit or ``**kwargs``).
 
@@ -45916,6 +45926,7 @@ class Session:
             format_evidence_audit_git_summary,
         )
         from local_operator.harness.contract_verifier import (
+            CONTRACT_REPAIR_HIGH_CONTEXT_MIN_TOKENS,
             CONTRACT_VERIFY_REQUEST_MAX_CHARS,
             H1_MAX_DEFECTS,
             H1_MAX_GUARDRAIL_BLOCKS,
@@ -46311,8 +46322,26 @@ class Session:
             if outcome.h2 is not None and outcome.h2.verdict == "FAIL"
             else 0
         )
+        repair_ctx_tokens = getattr(getattr(self, "_last_usage", None), "context_tokens", None)
+        if (
+            isinstance(repair_ctx_tokens, int)
+            and not isinstance(repair_ctx_tokens, bool)
+            and repair_ctx_tokens >= CONTRACT_REPAIR_HIGH_CONTEXT_MIN_TOKENS
+        ):
+            # Best-effort pre-repair economic flush at >=100k context (strictly
+            # only_if_due=True so below-ceiling prefixes stay byte-identical).
+            try:
+                from local_operator.compaction import api as compaction_api
+
+                await self._flush_stale_if_due(
+                    compaction_api,
+                    self._compaction_settings or compaction_api.CompactionSettings(),
+                )
+            except Exception:  # noqa: BLE001 - pre-repair flush is purely an optimization
+                logger.debug("pre-repair stale flush skipped", exc_info=True)
+
         repair_budget, uninstall = self._install_completion_check_budget(
-            compute_contract_repair_budget(total_defects),
+            compute_contract_repair_budget(total_defects, context_tokens=repair_ctx_tokens),
             scope="contract-verify-repair",
         )
         self._turn_contract_verify_budget = repair_budget
@@ -47582,7 +47611,11 @@ class Session:
     # -- compaction ------------------------------------------------------------
 
     async def _journal_prunes(
-        self, llm_history: Sequence[AgentMessage], pruned_before: set[str]
+        self,
+        llm_history: Sequence[AgentMessage],
+        pruned_before: set[str],
+        *,
+        tool_args_pruned_before: set[str] | None = None,
     ) -> None:
         """Persist the blanking that ``prune_tool_outputs`` just did in memory."""
         # Pruning is the one place where the live context and the transcript
@@ -47600,11 +47633,32 @@ class Session:
             and message.id not in pruned_before
             and (message.provider_payload or {}).get("pruned")
         ]
-        if not newly:
+        prior_args = tool_args_pruned_before if tool_args_pruned_before is not None else set()
+        newly_args = [
+            message
+            for message in llm_history
+            if isinstance(message, Message)
+            and message.role == "assistant"
+            and bool(message.tool_calls)
+            and message.id not in prior_args
+            and (message.provider_payload or {}).get("tool_args_pruned")
+        ]
+        if not newly and not newly_args:
             return
         try:
             for message in newly:
                 await self._transcript.append_prune(message.id, message.text)
+            if newly_args and _accepts_kwarg(self._transcript.append_prune, "tool_calls_arguments"):
+                for message in newly_args:
+                    call_args_map = {
+                        c.id: dict(c.arguments) for c in (message.tool_calls or ()) if c.id
+                    }
+                    if call_args_map:
+                        await self._transcript.append_prune(
+                            message.id,
+                            "",
+                            tool_calls_arguments=call_args_map,
+                        )
             await self._transcript.compact_file()
         except OSError as exc:
             logger.warning("could not journal pruned tool outputs: %s", exc)
@@ -50750,7 +50804,19 @@ class Session:
                     )
                     >= base_text_ceiling
                 )
-                if has_stale_images or exceeds_base_text:
+                high_ctx_min = int(
+                    getattr(compaction_api, "STALE_FLUSH_HIGH_CONTEXT_MIN_TOKENS", 100_000)
+                )
+                last_ctx_for_ratio = getattr(
+                    getattr(self, "_last_usage", None), "context_tokens", None
+                )
+                high_ctx_reads = (
+                    bool(stale_reads)
+                    and isinstance(last_ctx_for_ratio, int)
+                    and not isinstance(last_ctx_for_ratio, bool)
+                    and last_ctx_for_ratio >= high_ctx_min
+                )
+                if has_stale_images or exceeds_base_text or high_ctx_reads:
                     ratio_lookup: Any = getattr(self, "_stale_flush_cache_ratio", None)
                     if callable(ratio_lookup):
                         ratio_awaitable: Any = ratio_lookup()
@@ -50932,6 +50998,7 @@ class Session:
         if only_if_due and not flush:
             return False
         pruned_before = _pruned_ids(llm_history)
+        tool_args_pruned_before = _pruned_tool_args_ids(llm_history)
         has_frame_wire_elisions = bool(getattr(self, "_duplicate_frame_wire_elisions", None))
         has_read_text_elisions = bool(getattr(self, "_duplicate_read_text_wire_elisions", None))
         has_wire_elisions = has_frame_wire_elisions or has_read_text_elisions
@@ -51027,17 +51094,40 @@ class Session:
             if warm_protected_dup_indices and not is_idle_sweep:
                 prune_target: list[Message] = []
                 mapped_protected: set[int] = set()
+                swept_to_target_idx: dict[int, int] = {}
                 for idx, msg in enumerate(swept):
                     if idx in warm_protected_dup_indices:
                         continue
+                    swept_to_target_idx[idx] = len(prune_target)
                     if idx in elided_only_anchor_indices:
                         mapped_protected.add(len(prune_target))
                     prune_target.append(msg)
             else:
                 prune_target = swept
                 mapped_protected = set(elided_only_anchor_indices)
+                swept_to_target_idx = {}
             if flush and mapped_protected and _accepts_kwarg(prune_outputs, "protected_indices"):
                 prune_extra["protected_indices"] = mapped_protected
+            if flush and stale is not None and _accepts_kwarg(prune_outputs, "piggyback_min_index"):
+                # Keep Pass (d)/(e) strictly at idx >= earliest_victim so the
+                # pre-victim warm prompt-cache prefix stays byte-identical.
+                victim_indices_fn: Any = getattr(stale, "indices", None)
+                victim_indices_raw: Any = victim_indices_fn() if callable(victim_indices_fn) else ()
+                if victim_indices_raw:
+                    raw_earliest = int(victim_indices_raw[0])
+                    if warm_protected_dup_indices and not is_idle_sweep:
+                        mapped_earliest = next(
+                            (
+                                target_pos
+                                for orig_idx, target_pos in swept_to_target_idx.items()
+                                if orig_idx >= raw_earliest
+                            ),
+                            len(prune_target),
+                        )
+                    else:
+                        mapped_earliest = raw_earliest
+                    if mapped_earliest > 0:
+                        prune_extra["piggyback_min_index"] = mapped_earliest
             try:
                 prune_outputs(prune_target, now_ms, last_ms, **prune_extra)
             except (ImportError, AttributeError):
@@ -51103,8 +51193,16 @@ class Session:
                     prune_frames(swept, now_ms=now_ms, last_activity_ms=last_ms, **frame_extra)
                 except (ImportError, AttributeError):
                     pass  # optional frame sweep absent; degrade to no sweep
-        if has_wire_elisions:
-            self._sync_pruned_swept_copies_to_canonical(swept, pruned_before)
+        if has_wire_elisions or any(
+            m.id not in tool_args_pruned_before
+            and (m.provider_payload or {}).get("tool_args_pruned")
+            for m in swept
+        ):
+            self._sync_pruned_swept_copies_to_canonical(
+                swept,
+                pruned_before,
+                tool_args_pruned_before=tool_args_pruned_before,
+            )
         if anchors_after_outputs:
             anchors_after_frames = _collect_wire_anchors()
             frame_pruned_anchors = anchors_after_outputs - anchors_after_frames
@@ -51112,13 +51210,22 @@ class Session:
                 self._prune_elided_duplicates_for_anchors(
                     swept, frame_pruned_anchors, compaction_api
                 )
-        await self._journal_prunes(llm_history, pruned_before)
+        if _accepts_kwarg(self._journal_prunes, "tool_args_pruned_before"):
+            await self._journal_prunes(
+                llm_history,
+                pruned_before,
+                tool_args_pruned_before=tool_args_pruned_before,
+            )
+        else:
+            await self._journal_prunes(llm_history, pruned_before)
         return flush
 
     def _sync_pruned_swept_copies_to_canonical(
         self,
         swept: Sequence[Message],
         pruned_before: set[str],
+        *,
+        tool_args_pruned_before: set[str] | None = None,
     ) -> None:
         """Mirror in-place prunes on wire-projected ``model_copy`` messages to canonical history.
 
@@ -51133,10 +51240,16 @@ class Session:
         read_text_elisions = getattr(self, "_duplicate_read_text_wire_elisions", None)
         canonical_by_id: dict[str, Message] | None = None
         invalidate: Any = None
+        prior_args = tool_args_pruned_before if tool_args_pruned_before is not None else set()
         for swept_msg in swept:
-            if not swept_msg.id or swept_msg.id in pruned_before:
+            if not swept_msg.id:
                 continue
-            if not (swept_msg.provider_payload or {}).get("pruned"):
+            payload = swept_msg.provider_payload or {}
+            newly_pruned = swept_msg.id not in pruned_before and bool(payload.get("pruned"))
+            newly_args_pruned = swept_msg.id not in prior_args and bool(
+                payload.get("tool_args_pruned")
+            )
+            if not newly_pruned and not newly_args_pruned:
                 continue
             if canonical_by_id is None:
                 canonical_by_id = {
@@ -51144,9 +51257,21 @@ class Session:
                 }
             canonical = canonical_by_id.get(swept_msg.id)
             if canonical is not None and canonical is not swept_msg:
-                if not (canonical.provider_payload or {}).get("pruned"):
+                canonical_updated = False
+                if newly_pruned and not (canonical.provider_payload or {}).get("pruned"):
                     canonical.content = list(swept_msg.content)
-                    canonical.provider_payload = dict(swept_msg.provider_payload or {})
+                    canonical.provider_payload = dict(payload)
+                    canonical_updated = True
+                if newly_args_pruned and not (canonical.provider_payload or {}).get(
+                    "tool_args_pruned"
+                ):
+                    canonical.tool_calls = list(swept_msg.tool_calls or ())
+                    canonical.provider_payload = {
+                        **(canonical.provider_payload or {}),
+                        "tool_args_pruned": True,
+                    }
+                    canonical_updated = True
+                if canonical_updated:
                     if invalidate is None:
                         from local_operator.compaction.tokens import (
                             invalidate_message_cache,
@@ -51154,11 +51279,11 @@ class Session:
 
                         invalidate = invalidate_message_cache
                     invalidate(canonical)
-            if elisions:
+            if newly_pruned and elisions:
                 stale_keys = [k for k in elisions if k[0] == swept_msg.id]
                 for key in stale_keys:
                     elisions.pop(key, None)
-            if read_text_elisions:
+            if newly_pruned and read_text_elisions:
                 stale_read_keys = [k for k in read_text_elisions if k[0] == swept_msg.id]
                 for key in stale_read_keys:
                     read_text_elisions.pop(key, None)

@@ -232,9 +232,9 @@ async def test_gen30_p1_1_8kib_stdout_inline_and_10kib_spill(tmp_path: Path) -> 
 async def test_gen30_p1_2_cv_budget_reversion_and_turn2_only_truncation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert cv.COLD_VERIFIER_MAX_REQUESTS == 6
+    assert cv.COLD_VERIFIER_MAX_REQUESTS == 7
     assert cv.COLD_VERIFIER_MAX_INSPECTION_TURNS == 2
-    assert cv.MAX_BROWSER_INSPECT_BONUS_TURNS == 0
+    assert cv.MAX_BROWSER_INSPECT_BONUS_TURNS == 1
     assert cv.COLD_VERIFIER_TARGET_EFFORT == "medium"
     assert cv.CONTRACT_REPAIR_BASE_REQUESTS == 8
     assert cv.CONTRACT_REPAIR_PER_DEFECT_REQUESTS == 4
@@ -1326,6 +1326,29 @@ def test_gen30_p3_2_p3_3_token_trigger_and_piggyback_stale_text_elision() -> Non
     # 4. Economic synergy: piggyback_freed_text_tokens lowers surviving_rewrite_tokens
     #    from >50k down under 50k and unlocks stale_frames_economic!
     synergy_msgs: list[Message] = [Message.user("Long mixed workflow")]
+    # Place the first stale frame before the old bash outputs so earliest_victim
+    # precedes them (preserving Gen 31's idx < earliest_victim prefix immunity).
+    synergy_msgs.append(Message(role="assistant", content=[TextContent(text="img 0")]))
+    synergy_msgs.append(
+        Message.tool_result(
+            ToolResult(
+                tool_call_id="syn-cs-0",
+                tool_name="eval",
+                content=[
+                    TextContent(text="sheet 0"),
+                    ImageContent(
+                        data=sheet_b64,
+                        mime_type="image/jpeg",
+                        captured_frame=CapturedFrame(
+                            producer_scope="builtin:eval",
+                            stream_id="show_image",
+                            revision_id="syn-0",
+                        ),
+                    ),
+                ],
+            )
+        )
+    )
     # Add 12 old large bash tool outputs (~6k chars each -> ~15k+ tokens of piggyback text!)
     for j in range(12):
         synergy_msgs.append(Message(role="assistant", content=[TextContent(text=f"prep {j}")]))
@@ -1342,8 +1365,8 @@ def test_gen30_p3_2_p3_3_token_trigger_and_piggyback_stale_text_elision() -> Non
                 )
             )
         )
-    # Add 38 contact sheets after them (>10 assistant turns later; 35 stale = 70k freed)
-    for i in range(38):
+    # Add 37 more contact sheets after them (38 total; 35 stale = 70k freed)
+    for i in range(1, 38):
         synergy_msgs.append(Message(role="assistant", content=[TextContent(text=f"img {i}")]))
         synergy_msgs.append(
             Message.tool_result(
@@ -1419,10 +1442,29 @@ async def test_gen30_p3_3_session_flush_journals_piggyback_and_protects_anchors(
         )
         history: list[Message] = [
             Message.user("Run"),
+            Message(role="assistant", content=[TextContent(text="step 0")]),
+            Message.tool_result(
+                ToolResult(
+                    tool_call_id="jf-0",
+                    tool_name="eval",
+                    content=[
+                        TextContent(text="view 0"),
+                        ImageContent(
+                            data=sheet_b64,
+                            mime_type="image/jpeg",
+                            captured_frame=CapturedFrame(
+                                producer_scope="builtin:eval",
+                                stream_id="show_image",
+                                revision_id="jf-0",
+                            ),
+                        ),
+                    ],
+                )
+            ),
             Message(role="assistant", content=[TextContent(text="a0")]),
             old_bash,
         ]
-        for i in range(38):
+        for i in range(1, 38):
             history.append(Message(role="assistant", content=[TextContent(text=f"step {i}")]))
             history.append(
                 Message.tool_result(
@@ -1497,7 +1539,29 @@ async def test_gen30_p3_3_wave1_protected_anchors_excluded_from_stale_flush_diag
     )
     try:
         sheet_b64 = base64.b64encode(_make_jpeg(1568, 1176)).decode("ascii")
-        history: list[Any] = [Message.user("Inspect large files and visual frames")]
+        history: list[Any] = [
+            Message.user("Inspect large files and visual frames"),
+            # First stale frame precedes the read anchors so earliest_victim <= anchor indices.
+            Message(role="assistant", content=[TextContent(text="frame 0")]),
+            Message.tool_result(
+                ToolResult(
+                    tool_call_id="anc-cs-0",
+                    tool_name="eval",
+                    content=[
+                        TextContent(text="sheet 0"),
+                        ImageContent(
+                            data=sheet_b64,
+                            mime_type="image/jpeg",
+                            captured_frame=CapturedFrame(
+                                producer_scope="builtin:eval",
+                                stream_id="show_image",
+                                revision_id="anc-cs-0",
+                            ),
+                        ),
+                    ],
+                )
+            ),
+        ]
 
         # 4 large read anchors (~8k tokens each -> ~32k total tokens).
         anchor_msgs: list[Message] = []
@@ -1539,8 +1603,8 @@ async def test_gen30_p3_3_wave1_protected_anchors_excluded_from_stale_flush_diag
         assert len(sess._duplicate_read_text_wire_elisions) == 4
         assert any("[unchanged:" in m.text for m in rendered_after_dups)
 
-        # Append 38 contact sheets (>10 assistant turns later; 35 stale * 2,000 = 70,000 freed).
-        for i in range(38):
+        # Append 37 more contact sheets (38 total; 35 stale * 2,000 = 70,000 freed).
+        for i in range(1, 38):
             history.append(Message(role="assistant", content=[TextContent(text=f"frame {i}")]))
             history.append(
                 Message.tool_result(
@@ -1666,8 +1730,10 @@ async def test_gen30_p3_3_wave1_protected_anchors_excluded_from_stale_flush_diag
                 ],
             )
         )
-        history.insert(1, Message(role="assistant", content=[TextContent(text="prep bash")]))
-        history.insert(2, old_bash)
+        # Insert right after anc-cs-0 (idx 2 == earliest_victim) so old_bash sits at
+        # idx >= earliest_victim (preserving idx < earliest_victim prefix immunity).
+        history.insert(3, Message(role="assistant", content=[TextContent(text="prep bash")]))
+        history.insert(4, old_bash)
         sess._context.messages = list(history)
         swept_with_bash = sess._render_for_compaction()
         sess._last_usage = Usage(

@@ -5219,18 +5219,50 @@ class Transcript:
         notice: str,
         *,
         replacement: Message | None = None,
+        tool_calls_arguments: Mapping[str, dict[str, Any]] | None = None,
         entry_id: str | None = None,
     ) -> TranscriptEntry:
-        """Journal that compaction blanked the tool result at ``target_entry_id``.
+        """Journal that compaction blanked a tool result or compacted assistant tool-call args.
 
         Without this the transcript and the live context disagree the moment
-        pruning fires: the session drops a 12 KB tool output down to a short
-        notice, then a resume replays the 12 KB back in and the resumed turn
-        costs more tokens than the turn it resumed from. Journalling instead
-        of rewriting the row keeps the store append-only on the hot path;
-        :meth:`compact_file` folds the journal in later, off the hot path.
+        pruning fires: the session drops a 12 KB tool output or verbose
+        historical tool-call arguments down to a short stub, then a resume
+        replays the original payload back in and the resumed turn costs more
+        tokens than the turn it resumed from. Journalling instead of rewriting
+        the row keeps the store append-only on the hot path; :meth:`compact_file`
+        folds the journal in later, off the hot path.
         """
-        payload: dict[str, Any] = {"target": target_entry_id, "notice": notice}
+        if replacement is not None and tool_calls_arguments is not None:
+            raise ValueError("cannot combine replacement and tool_calls_arguments")
+        if tool_calls_arguments is not None:
+            cleaned_args: dict[str, dict[str, Any]] = {}
+            for call_id, args in tool_calls_arguments.items():
+                if not isinstance(call_id, str) or not call_id or not isinstance(args, dict):
+                    raise ValueError(
+                        "tool_calls_arguments must map non-empty call ids to argument dicts"
+                    )
+                cleaned_args[call_id] = dict(args)
+            if not cleaned_args:
+                raise ValueError("tool_calls_arguments must not be empty")
+            target = next((row for row in self._entries if row.id == target_entry_id), None)
+            if target is None and self._prefix is not None:
+                position = self._prefix.positions.get(target_entry_id)
+                if position is not None:
+                    target = self._read_prefix_rows(position, position + 1)[0]
+            if target is not None and target.payload.get("role") != "assistant":
+                raise ValueError("tool_calls_arguments prune must target an assistant message")
+            # Store under "replacement" without "role": "tool" or "notice" so
+            # pre-Gen-31 builds cleanly treat it as a safe no-op.
+            payload: dict[str, Any] = {
+                "target": target_entry_id,
+                "replacement": {
+                    "kind": "tool_calls_arguments",
+                    "tool_calls_arguments": cleaned_args,
+                },
+            }
+            return await self._append(ENTRY_PRUNE, payload, entry_id=entry_id)
+
+        payload = {"target": target_entry_id, "notice": notice}
         if replacement is not None:
             # Continuations replace a queued result, not its call or identity.
             # Reuse the append-only overlay so forks/readers never see a second
@@ -7605,6 +7637,35 @@ def _pruned_entry(entry: TranscriptEntry, notice: str | dict[str, Any]) -> Trans
             if "spend_session_id" in entry.payload:
                 replacement["spend_session_id"] = entry.payload["spend_session_id"]
             return TranscriptEntry(id=entry.id, ts=entry.ts, type=entry.type, payload=replacement)
+        if (
+            notice.get("kind") == "tool_calls_arguments"
+            and entry.payload.get("role") == "assistant"
+            and isinstance(notice.get("tool_calls_arguments"), dict)
+        ):
+            args_map = notice["tool_calls_arguments"]
+            payload = dict(entry.payload)
+            raw_calls = payload.get("tool_calls")
+            if isinstance(raw_calls, list):
+                updated_calls: list[Any] = []
+                for tc in raw_calls:
+                    if (
+                        isinstance(tc, dict)
+                        and tc.get("id") in args_map
+                        and isinstance(args_map[tc["id"]], dict)
+                    ):
+                        tc_copy = dict(tc)
+                        tc_copy["arguments"] = dict(args_map[tc["id"]])
+                        tc_copy.pop("raw_arguments", None)
+                        updated_calls.append(tc_copy)
+                    else:
+                        updated_calls.append(tc)
+                payload["tool_calls"] = updated_calls
+            provider_payload = dict(payload.get("provider_payload") or {})
+            provider_payload["tool_args_pruned"] = True
+            # Drop now-invalidated native_replay so compact_file reclaims disk bytes.
+            provider_payload.pop("native_replay", None)
+            payload["provider_payload"] = provider_payload
+            return TranscriptEntry(id=entry.id, ts=entry.ts, type=entry.type, payload=payload)
         return entry
     payload = dict(entry.payload)
     payload["content"] = [TextContent(text=notice).model_dump()]
@@ -7920,9 +7981,9 @@ def fold_transcript_file_lines(
                 newest_prune = line_idx
                 target = entry.payload.get("target")
                 if target:
-                    prunes[str(target)] = entry.payload.get(
-                        "replacement", str(entry.payload.get("notice", ""))
-                    )
+                    key = str(target)
+                    value = entry.payload.get("replacement", str(entry.payload.get("notice", "")))
+                    prunes[key] = _merge_prune_value(prunes.get(key), value)
             elif entry.type == ENTRY_CUSTOM:
                 custom_type = entry.payload.get("custom_type")
                 if isinstance(custom_type, str) and custom_type in _COLLAPSIBLE_CUSTOM_TYPES:
@@ -8049,6 +8110,34 @@ def _compaction_marker(entry: TranscriptEntry) -> CustomMessage:
     )
 
 
+def _merge_prune_value(
+    prev: str | dict[str, Any] | None,
+    nxt: str | dict[str, Any],
+) -> str | dict[str, Any]:
+    """Merge sequential prune replacements targeting the same message.
+
+    When both ``prev`` and ``nxt`` are ``tool_calls_arguments`` maps, combine
+    their per-call-id argument dicts (later wins per call id) so disjoint
+    sequential prunes on the same assistant message keep earlier compacted call
+    ids instead of overwriting them. All other prune shapes remain last-wins.
+    """
+    if (
+        isinstance(prev, dict)
+        and isinstance(nxt, dict)
+        and prev.get("kind") == "tool_calls_arguments"
+        and nxt.get("kind") == "tool_calls_arguments"
+        and isinstance(prev.get("tool_calls_arguments"), dict)
+        and isinstance(nxt.get("tool_calls_arguments"), dict)
+    ):
+        merged = dict(nxt)
+        merged["tool_calls_arguments"] = {
+            **prev["tool_calls_arguments"],
+            **nxt["tool_calls_arguments"],
+        }
+        return merged
+    return nxt
+
+
 def collect_prunes(entries: Sequence[TranscriptEntry]) -> dict[str, str | dict[str, Any]]:
     """Map pruned message id -> notice, over the WHOLE journal.
 
@@ -8060,13 +8149,17 @@ def collect_prunes(entries: Sequence[TranscriptEntry]) -> dict[str, str | dict[s
     dead weight, which is a privacy and a size regression at once. The scan is
     a ``type ==`` test over already-parsed objects, so it costs no rehydration.
     """
-    return {
-        str(entry.payload.get("target")): entry.payload.get(
-            "replacement", str(entry.payload.get("notice", ""))
-        )
-        for entry in entries
-        if entry.type == ENTRY_PRUNE and entry.payload.get("target")
-    }
+    prunes: dict[str, str | dict[str, Any]] = {}
+    for entry in entries:
+        if entry.type != ENTRY_PRUNE:
+            continue
+        target = entry.payload.get("target")
+        if not target:
+            continue
+        key = str(target)
+        value = entry.payload.get("replacement", str(entry.payload.get("notice", "")))
+        prunes[key] = _merge_prune_value(prunes.get(key), value)
+    return prunes
 
 
 def usages_since_newest_shrink(entries: Sequence[TranscriptEntry]) -> list[dict[str, Any]]:
@@ -9045,9 +9138,13 @@ def replay_entries(
 
     prunes = collect_prunes(entries)
     if extra_prunes:
-        # Prefix prunes are older than every resident prune, and collect_prunes
-        # is last-wins in append order, so they go underneath.
-        prunes = {**extra_prunes, **prunes}
+        # Prefix prunes are older than every resident prune; merge resident
+        # values over prefix values so sequential tool_calls_arguments prunes
+        # combine disjoint call ids instead of overwriting earlier ones.
+        merged_prunes: dict[str, str | dict[str, Any]] = dict(extra_prunes)
+        for key, value in prunes.items():
+            merged_prunes[key] = _merge_prune_value(merged_prunes.get(key), value)
+        prunes = merged_prunes
     kept: list[AgentMessage] = []
     for entry in entries[start:]:
         if entry.type != ENTRY_MESSAGE:
@@ -9340,6 +9437,28 @@ def _apply_prune(message: Message, notice: str | dict[str, Any]) -> None:
             message.content = replacement.content
             message.provider_payload = replacement.provider_payload
             message.is_error = replacement.is_error
+            return
+        if (
+            notice.get("kind") == "tool_calls_arguments"
+            and message.role == "assistant"
+            and isinstance(notice.get("tool_calls_arguments"), dict)
+        ):
+            args_map = notice["tool_calls_arguments"]
+            if message.tool_calls:
+                message.tool_calls = [
+                    (
+                        call.model_copy(
+                            update={"arguments": dict(args_map[call.id]), "raw_arguments": None}
+                        )
+                        if call.id in args_map and isinstance(args_map[call.id], dict)
+                        else call
+                    )
+                    for call in message.tool_calls
+                ]
+            message.provider_payload = {
+                **(message.provider_payload or {}),
+                "tool_args_pruned": True,
+            }
         return
     message.content = [TextContent(text=notice)]
     message.provider_payload = {**(message.provider_payload or {}), "pruned": True}

@@ -121,10 +121,10 @@ UNIFIED_WARM_RECHECK_WALL_TIMEOUT_S = 60.0
 #: single cold unified verifier instead of appending a warm fork.
 WARM_VERIFIER_CONTEXT_SATURATION_FRAC = 0.85
 
-#: Gen 30 Cost-Calibrated Cold Adversarial Verifier budgets & defaults.
-COLD_VERIFIER_MAX_REQUESTS = 6
+#: Gen 31 Cost-Calibrated Cold Adversarial Verifier budgets & defaults.
+COLD_VERIFIER_MAX_REQUESTS = 7
 COLD_VERIFIER_MAX_INSPECTION_TURNS = 2
-MAX_BROWSER_INSPECT_BONUS_TURNS = 0
+MAX_BROWSER_INSPECT_BONUS_TURNS = 1
 COLD_VERIFIER_WALL_TIMEOUT_S = 180.0
 COLD_DELTA_RECHECK_MAX_REQUESTS = 4
 COLD_DELTA_RECHECK_WALL_TIMEOUT_S = 60.0
@@ -499,28 +499,172 @@ _CONCRETE_CONTRADICTING_VALUE_RE = re.compile(
 )
 
 
+# Explicit admission that a finding rests on an unverified inference without
+# checking the authoritative map/layout/diagram/backend/API.
+_UNVERIFIED_INFERENCE_ADMISSION_RE = re.compile(
+    r"(?:"
+    r"\bcould\s+not\s+(?:check|verify|inspect|confirm|load|open|view|access)\s+"
+    r"(?:(?:this|it|that|them|the)\s+(?:\w+\s+){0,3})?against\s+"
+    r"(?:the\s+)?(?:venue|seat|floor|room|layout|visual|backend|api|database|"
+    r"store|source|map|diagram|blueprint)"
+    r"|\b(?:verdict|finding|failure|conclusion|claim|check)\s+"
+    r"(?:rests?|relies?|relying|is\s+based|based)\s+on\s+"
+    r"(?:the\s+)?(?:(?:seat|item|row|element)\s+)?"
+    r"(?:ids?|numbers?|labels?|names?|codes?|strings?|titles?|headers?|"
+    r"numbering|naming|heuristics?|assumptions?|inference)\s+(?:alone|only)\b"
+    r"|\bwithout\s+(?:checking|verifying|inspecting|viewing|loading|opening|accessing)\s+"
+    r"(?:the\s+)?(?:actual\s+|live\s+|venue\s+|source\s+)?(?:seat\s+)?"
+    r"(?:map|layout|diagram|backend|api|database|store)\b"
+    r")",
+    re.IGNORECASE,
+)
+_API_FAILED_LOCAL_VIEW_ONLY_API_RE = re.compile(
+    r"\b(?:direct\s+)?(?:api|backend|database)\s+(?:access|read|query|request|check)\s+"
+    r"(?:failed|returned\s+4\d\d|was\s+unavailable|could\s+not\s+be\s+completed)\b",
+    re.IGNORECASE,
+)
+_LOCAL_TIMEZONE_UI_ONLY_CAVEAT_RE = re.compile(
+    r"(?:"
+    r"\btime\s*zone\b"
+    r"|\blocal\s+time\b"
+    r"|\butc\s+offset\b"
+    r"|\btimezone\s+shift\b"
+    r"|\b(?:HK|UTC|GMT|PST|PDT|EST|EDT|CST|CDT|BST|CET|JST|IST|AEST)\s+time\b"
+    r"|\bbrowser\s+(?:is|was)\s+in\s+\w+\s+time\b"
+    r")",
+    re.IGNORECASE,
+)
+# Hard deterministic disk/parse/runtime/test/HTTP defects that are NEVER
+# "inference alone" (prevents false downgrade when a defect cites a concrete
+# FileNotFoundError, exception/traceback, non-zero exit code, HTTP 5xx, or test failure).
+_HARD_ARTIFACT_ERROR_RE = re.compile(
+    r"\b(?:FileNotFoundError|No\s+such\s+file|does\s+not\s+exist|"
+    r"Syntax\s*Error|BadZipFile|JSONDecodeError|XMLSyntaxError|ParseError|"
+    r"AssertionError|Traceback|RuntimeError|TypeError|ValueError|KeyError|AttributeError|"
+    r"exit[_\s]?code\s*[=:]\s*[1-9]\d*|HTTP\s+5\d\d|FAILED\s+\S+\.py|"
+    r"corrupt(?:ed)?|0\s+bytes|empty\s+file|zero[\s-]byte)\b",
+    re.IGNORECASE,
+)
+_DEFECT_TOKEN_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "check",
+        "verify",
+        "verified",
+        "test",
+        "item",
+        "file",
+        "data",
+        "with",
+        "from",
+        "that",
+        "this",
+        "only",
+        "view",
+        "page",
+        "spec",
+        "fail",
+        "pass",
+        "output",
+        "deliverable",
+        "mismatch",
+        "error",
+        "actual",
+        "expected",
+    }
+)
+
+
+def _matches_unverified_inference(text: str) -> bool:
+    # Detect explicit admissions that a check rests on inference alone or on a
+    # local-timezone UI-only view after direct API/backend access failed.
+    if not text:
+        return False
+    if _UNVERIFIED_INFERENCE_ADMISSION_RE.search(text) is not None:
+        return True
+    return (
+        _API_FAILED_LOCAL_VIEW_ONLY_API_RE.search(text) is not None
+        and _LOCAL_TIMEZONE_UI_ONLY_CAVEAT_RE.search(text) is not None
+    )
+
+
+def _summary_matches_unverified_inference(
+    summary: str,
+    *,
+    check_name: str,
+    target_path: str,
+    total_defects: int,
+) -> bool:
+    # Single-defect summaries directly describe the sole defect; on multi-defect
+    # verdicts require a 4+-char non-stopword token from check_name/target_path
+    # to appear in the summary sentence(s) admitting the unverified inference so
+    # an unrelated concrete defect is never downgraded.
+    if not summary or not _matches_unverified_inference(summary):
+        return False
+    if total_defects <= 1:
+        return True
+    raw_tokens = re.findall(r"[a-z0-9]{4,}", f"{check_name} {target_path}".lower())
+    defect_tokens = {tok for tok in raw_tokens if tok not in _DEFECT_TOKEN_STOPWORDS}
+    if not defect_tokens:
+        return False
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", summary) if s.strip()]
+    has_api_fail = _API_FAILED_LOCAL_VIEW_ONLY_API_RE.search(summary) is not None
+    has_local_tz_caveat = _LOCAL_TIMEZONE_UI_ONLY_CAVEAT_RE.search(summary) is not None
+    for sent in sentences:
+        sent_tokens = set(re.findall(r"[a-z0-9]{4,}", sent.lower()))
+        if not (defect_tokens & sent_tokens):
+            continue
+        if _UNVERIFIED_INFERENCE_ADMISSION_RE.search(sent) is not None:
+            return True
+        if (
+            has_api_fail
+            and has_local_tz_caveat
+            and (
+                _LOCAL_TIMEZONE_UI_ONLY_CAVEAT_RE.search(sent) is not None
+                or _API_FAILED_LOCAL_VIEW_ONLY_API_RE.search(sent) is not None
+            )
+        ):
+            return True
+    return False
+
+
 def _is_incomplete_inspection_defect(
     *,
     actual: str,
     observed_evidence: str,
     any_output_truncated: bool = False,
     any_inspection_error: bool = False,
+    summary: str = "",
+    check_name: str = "",
+    target_path: str = "",
+    total_defects: int = 1,
 ) -> bool:
-    """Return True when a defect merely admits incomplete verification with no contradiction.
+    """Return True when a defect merely admits incomplete verification or unverified inference.
 
-    Prevents false FAILs when a verifier runs out of turns or hits stdout
-    truncation before checking a requirement, while preserving every real defect
-    that quotes a concrete contradicting observed value, missing/corrupt file,
-    non-zero exit code, exception/traceback, or ``FAIL:`` assertion.
+    Prevents false FAILs when a verifier runs out of turns, hits stdout
+    truncation, or admits a verdict rests on an unverified inference without
+    inspecting the authoritative venue/layout map or backend API, while
+    preserving every real defect that quotes a concrete contradicting observed
+    value, missing/corrupt file, non-zero exit code, exception/traceback, or
+    ``FAIL:`` assertion.
     """
-    combined = f"{actual or ''} {observed_evidence or ''}"
-    has_explicit_limit = _EXPLICIT_BUDGET_OR_TRUNCATION_RE.search(combined) is not None
-    has_generic_admission = _INCOMPLETE_INSPECTION_ADMISSION_RE.search(combined) is not None
-    if not has_explicit_limit and not (
-        has_generic_admission and (any_output_truncated or any_inspection_error)
-    ):
+    defect_surface = f"{actual or ''} {observed_evidence or ''}"
+    has_explicit_limit = _EXPLICIT_BUDGET_OR_TRUNCATION_RE.search(defect_surface) is not None
+    has_generic_admission = _INCOMPLETE_INSPECTION_ADMISSION_RE.search(defect_surface) is not None
+    if (
+        has_explicit_limit
+        or (has_generic_admission and (any_output_truncated or any_inspection_error))
+    ) and _CONCRETE_CONTRADICTING_VALUE_RE.search(defect_surface) is None:
+        return True
+    if _HARD_ARTIFACT_ERROR_RE.search(defect_surface) is not None:
         return False
-    return _CONCRETE_CONTRADICTING_VALUE_RE.search(combined) is None
+    if _matches_unverified_inference(defect_surface):
+        return True
+    return _summary_matches_unverified_inference(
+        summary,
+        check_name=check_name,
+        target_path=target_path,
+        total_defects=total_defects,
+    )
 
 
 _BEST_EFFORT_DISCLAIMER_RE = re.compile(
@@ -801,6 +945,8 @@ CONTRACT_REPAIR_BASE_REQUESTS = 8
 CONTRACT_REPAIR_PER_DEFECT_REQUESTS = 4
 CONTRACT_REPAIR_MIN_REQUESTS = 12
 CONTRACT_REPAIR_MAX_CAP_REQUESTS = 16
+CONTRACT_REPAIR_HIGH_CONTEXT_MIN_TOKENS = 100_000
+CONTRACT_REPAIR_HIGH_CONTEXT_MAX_CAP_REQUESTS = 10
 CONTRACT_REPAIR_MAX_REQUESTS = CONTRACT_REPAIR_MIN_REQUESTS
 CONTRACT_RECHECK_FOLLOWUP_MAX_REQUESTS = 6
 CONTRACT_RECHECK_TIMEOUT_S = 30.0
@@ -840,10 +986,6 @@ _WHITESPACE_RE = re.compile(r"\s+")
 _RECHECK_SCRIPT_ENV_ERROR_RE = re.compile(
     r"\b(?:ModuleNotFoundError|ImportError|SyntaxError|IndentationError|NameError)\b"
 )
-# Round-2 mid-cell recovery is scoped strictly to transient subprocess failures
-# (CalledProcessError) so Wave-1 PermissionError crashes after PASS lines never
-# burn extra turns.
-_R2_MID_CELL_RECOVERY_RE = re.compile(r"\bCalledProcessError\b")
 _PROMOTABLE_PREFLIGHT_HARD_CODES: frozenset[str] = frozenset(
     {
         "OFFICE_NATIVE_LOAD_FAILED",
@@ -1035,11 +1177,11 @@ _CHILD_INSPECTION_COMPLETE_FOOTER = (  # i18n: ignore model-facing prompt
     "[Inspection budget complete — call submit_verdict ALONE in your next turn.]"
 )
 
-#: Model-facing refusal cue when a child reaches its reserved final request.
+#: Model-facing refusal cue when a child exhausts its inspection turns.
 _CHILD_BUDGET_REFUSAL_CUE = (  # i18n: ignore model-facing prompt
-    "Inspection budget reached ({used} of {limit} requests used; final request reserved). "
-    "Do NOT run any further inspection tools — call `submit_verdict` ALONE right now using "
-    "the concrete evidence you have already observed."
+    "HARD STOP — Inspection budget reached ({used} of {limit} requests used; "
+    "0 inspection calls remain). Do NOT call `eval` or `browser_inspect` again; "
+    "call `submit_verdict` ALONE right now using the concrete evidence you have already observed."
 )
 
 #: H1 Blind Spec-First Contract Verifier instructions (~285 tokens).
@@ -1108,16 +1250,27 @@ H2_SYSTEM_INSTRUCTIONS = (  # i18n: ignore model-facing prompt
 )
 
 
-def compute_contract_repair_budget(total_defects: int) -> int:
-    """Scale warm repair budget proportionally to proven defect count: min(16, max(12, 8 + 4*n))."""
+def compute_contract_repair_budget(
+    total_defects: int,
+    *,
+    context_tokens: int | None = None,
+) -> int:
+    """Scale warm repair budget: min(16, max(12, 8 + 4*n)), capped at 10 when ctx >= 100k."""
     n = max(1, int(total_defects))
-    return min(
+    budget = min(
         CONTRACT_REPAIR_MAX_CAP_REQUESTS,
         max(
             CONTRACT_REPAIR_MIN_REQUESTS,
             CONTRACT_REPAIR_BASE_REQUESTS + CONTRACT_REPAIR_PER_DEFECT_REQUESTS * n,
         ),
     )
+    if (
+        isinstance(context_tokens, int)
+        and not isinstance(context_tokens, bool)
+        and context_tokens >= CONTRACT_REPAIR_HIGH_CONTEXT_MIN_TOKENS
+    ):
+        return min(budget, CONTRACT_REPAIR_HIGH_CONTEXT_MAX_CAP_REQUESTS)
+    return budget
 
 
 # ---------------------------------------------------------------------------
@@ -1484,8 +1637,10 @@ def _wrap_budget_gated_host_tool(
     # tool from ``ChildSurface.tool_gate`` so embedders can gate host tools
     # themselves. Wrapping ``ro-eval`` and ``browser_inspect`` BEFORE adding them
     # to ``ChildSurface.host_tools`` guarantees that once inspection turns are
-    # exhausted, further inspection calls return a clean non-error refusal cue
-    # reserving the next turn for ``submit_verdict``.
+    # exhausted, further inspection calls return an unmistakable hard-stop
+    # error refusal cue without dispatching, reserving the remaining turn(s)
+    # for ``submit_verdict``. ``on_host_tool_result`` returns early on
+    # ``budget_refused`` so ``is_error=True`` never taints ``any_inspection_error``.
     #
     # ``on_result`` runs only on executed (non-budget-refused) calls and sees the
     # raw :class:`ToolResult` BEFORE any ``transition_footer`` is appended so the
@@ -1506,7 +1661,7 @@ def _wrap_budget_gated_host_tool(
                 tool_call_id=tool_call_id,
                 tool_name=tool.name,
                 content=[TextContent(text=str(refusal))],
-                is_error=False,
+                is_error=True,
                 details={"budget_refused": True, "not_dispatched": True},
             )
         result = await inner(
@@ -2644,10 +2799,25 @@ def build_contract_repair_handoff(
                 "re-push/re-sync so persisted local and remote states match."
             ),  # i18n: ignore model-facing prompt
             (
-                "4. Best-effort completion: when a defect reports an unsubmitted or incomplete "
-                "requested order, booking, or submission and all hard constraints are met, "
-                "complete the requested submission despite standard best-effort vendor disclaimers "
-                "on soft preferences (noting caveats in your reply)."
+                "4. Best-effort completion: when the user explicitly requested a "
+                "completed order, booking, payment, or submission, all verifiable hard "
+                "constraints (route, date, price/budget, recipient, quantity, class) are "
+                "satisfied, and the vendor platform only exposes a user-requested attribute "
+                "(e.g. seat letter/position, room preference, delivery window) as a "
+                "best-effort or non-guaranteed selection prior to checkout, selecting the "
+                "requested option and completing checkout/payment satisfies the request — "
+                "do NOT leave an authorized transaction unpaid/unsubmitted or stop to ask "
+                "for confirmation solely because of standard best-effort vendor disclaimers "
+                "(note the caveat in your reply)."
+            ),  # i18n: ignore model-facing prompt
+            (
+                "5. Irreversible / non-refundable transaction lock: if a non-refundable "
+                "purchase, booking, payment, or external submission has ALREADY been "
+                "completed and cannot be cancelled or modified, NEVER submit a second "
+                "duplicate order or transaction to satisfy a disputed or unverified "
+                "verifier inference — use Rule 2 (fresh read-only inspection proving "
+                "compliance or documenting why the completed transaction must not be "
+                "duplicated)."
             ),  # i18n: ignore model-facing prompt
         ]
     )
@@ -3022,7 +3192,7 @@ async def _run_single_verifier_child(
         0,
         (int(max_requests) - reserved_verdict_slots) - base_inspection_turns,
     )
-    # Cap setup-error recovery to at most 1 turn so Wave 1 (max_extra=2) reserves
+    # Cap setup-error recovery to at most 1 turn so Wave 1 (max_extra=3) reserves
     # room for up to 1 recovery + adaptive FAIL-confirmation / Turn-2+ truncation
     # bonus turns without eroding reserved_verdict_slots, and Round 2 (max_extra=1)
     # preserves 1 recovery.
@@ -3089,13 +3259,15 @@ async def _run_single_verifier_child(
         non_verdict_tools = tuple(n for n in tool_names if n != SUBMIT_VERDICT_TOOL_NAME)
         on_parallel_flag(bool(non_verdict_tools and SUBMIT_VERDICT_TOOL_NAME in tool_names))
         state["turn_browser_only"] = bool(
-            non_verdict_tools and any(n == BROWSER_INSPECT_TOOL_NAME for n in non_verdict_tools)
+            non_verdict_tools
+            and BROWSER_INSPECT_TOOL_NAME in non_verdict_tools
+            and READONLY_EVAL_TOOL_NAME not in non_verdict_tools
         )
         used = _used_turns()
-        # Allow ``_refusal_turn()`` (``effective_inspection_turns + 1``) to
-        # receive the non-error budget refusal cue so the next turn can still
-        # settle ``submit_verdict``; cancel immediately on any further overshoot.
-        if non_verdict_tools and used > _refusal_turn():
+        # Never kill the child prematurely while request slots remain (< max_requests);
+        # check_budget returns an is_error=True HARD STOP without dispatching any tool
+        # so the child can still settle submit_verdict on its remaining turn(s).
+        if non_verdict_tools and used >= max_requests:
             overshoot.set()
 
     def check_budget(_tool_name: str = "", _args: dict[str, Any] | None = None) -> str | None:
@@ -3187,9 +3359,12 @@ async def _run_single_verifier_child(
         # at most ONE extra inspection turn is granted per assistant turn, and
         # total extra turns are strictly clamped to max_extra_inspection so
         # reserved_verdict_slots is always preserved.
-        # - Pure setup errors (zero PASS/FAIL lines, zero images) get +1 recovery.
-        # - Mid-cell crashes after PASS lines are recovered ONLY on Round 2 for
-        #   transient CalledProcessError (never for Wave-1 PermissionError).
+        # - Pure setup errors (zero PASS/FAIL lines, zero images) get +1 recovery
+        #   without incrementing inspection_calls.
+        # - Mid-cell crashes (is_error or cell_raised without FAIL lines) DID
+        #   produce partial evidence, so inspection_calls increments while still
+        #   receiving the single 1-shot recovery grant.
+        # - Solo browser_inspect (without batched eval) gets +1 bonus on Wave 1.
         # - On Wave 1, emitting a real FAIL: line grants +1 adaptive confirmation
         #   turn BEFORE transition_footer() runs so Turn 2 doesn't stop early.
         current_turn = int(state["assistant_messages"])
@@ -3197,13 +3372,7 @@ async def _run_single_verifier_child(
         is_pure_setup_error = (
             bool(result.is_error) and img_count == 0 and not fail_lines and not pass_lines
         )
-        is_mid_cell_r2_subprocess_crash = (
-            is_delta_recheck
-            and (bool(result.is_error) or cell_raised)
-            and not fail_lines
-            and bool(pass_lines)
-            and _R2_MID_CELL_RECOVERY_RE.search(joined) is not None
-        )
+        is_mid_cell_recoverable_error = (bool(result.is_error) or cell_raised) and not fail_lines
         if (
             is_pure_setup_error
             and not turn_already_granted
@@ -3234,7 +3403,7 @@ async def _run_single_verifier_child(
                 )
                 state["turn_extra_granted_turn"] = current_turn
             elif (
-                is_mid_cell_r2_subprocess_crash
+                is_mid_cell_recoverable_error
                 and not turn_already_granted
                 and int(state["recovery_turns_granted"]) < max_recovery_turns
                 and int(state["extra_inspection_turns"]) < max_extra_inspection
@@ -3245,7 +3414,8 @@ async def _run_single_verifier_child(
                 )
                 state["turn_extra_granted_turn"] = current_turn
             elif (
-                bool(state["turn_browser_only"])
+                not is_delta_recheck
+                and bool(state["turn_browser_only"])
                 and tool_name == BROWSER_INSPECT_TOOL_NAME
                 and not bool(result.is_error)
                 and not cell_raised
@@ -4677,13 +4847,17 @@ def validate_unified_submission(
             rejected_reasons.append(f"unsafe_credential_hardcode:{check_name}")
             continue
         # Deterministic Incomplete-Inspection Filter: drop any defect whose own
-        # actual/evidence admits the verifier never completed inspecting the
-        # requirement without quoting a concrete contradicting observed value.
+        # actual/evidence or verdict summary admits the verifier never completed
+        # inspecting the requirement or relied on unverified inference alone.
         if _is_incomplete_inspection_defect(
             actual=actual,
             observed_evidence=observed,
             any_output_truncated=any_output_truncated,
             any_inspection_error=any_inspection_error,
+            summary=payload.summary,
+            check_name=check_name,
+            target_path=raw.target_path.strip(),
+            total_defects=len(payload.defects),
         ):
             rejected_reasons.append(f"incomplete_inspection_defect:{check_name}")
             continue
@@ -5534,12 +5708,26 @@ COLD_VERIFIER_SYSTEM_INSTRUCTIONS = (  # i18n: ignore model-facing prompt
     "against persisted deliverables, raw primary source files on disk (ANTI-CIRCULARITY: "
     "never trust author-saved summary JSONs/CSVs alone), `RO_SCRATCH_DIR / "
     "'preflight_manifest.json'`, and `RO_SCRATCH_DIR / 'browser_snapshot.json'` (plus "
-    "`browser_inspect(target='all')` for live multi-tab checks if attached). "
-    "Re-run delivered code/scripts under "
-    "the default system runtime (not private scratchpad virtualenvs unless requested).\n"
+    "`browser_inspect(target='all')` for live multi-tab checks if attached). When both "
+    "live browser state and disk/API files matter, batch `browser_inspect(target='all')` "
+    "and your consolidated `eval` in the SAME Turn-1 call (never spend Turn 1 on "
+    "`browser_inspect` alone when `eval` is also needed). Re-run delivered code/scripts "
+    "under the default system runtime (not private scratchpad virtualenvs unless requested).\n"
     "   - Prefer pure-Python inspection (`urllib.request`, `zipfile`, "
     "`xml.etree.ElementTree`, `pypdf`, `sqlite3`, `ro_render_pages`, `pdfinfo`) over "
-    "spawning blocked/heavy CLIs (`soffice`, `curl`, `bash`, `docker`, `ss`).\n"
+    "spawning blocked/heavy CLIs (`soffice`, `curl`, `bash`, `docker`, `ss`). "
+    "`ffmpeg` and `ffprobe` are available in read-only `eval` for media/keyframe "
+    "inspection; timeline renderers such as `melt` are NOT on the read-only subprocess "
+    "allowlist (inspect native project XML in pure Python and rendered video keyframes "
+    "via `ffmpeg`/`ffprobe`).\n"
+    "   - Primary-source candidate selection & QA spot-check: when a spec asks to select "
+    "the largest, highest-scoring, main, or qualifying candidate/region from raw source "
+    "data, verify the chosen item against ALL raw source candidates (never just "
+    "consistency between output and report) and verify requested plots/tables include "
+    "every explicitly named primary metric. When the deliverable is a QA checklist or "
+    "audit report of an external app, file, or collection, spot-check a sample of "
+    "recorded PASS and FAIL items directly against raw source code/DOM/CSS/JS behavior "
+    "(not viewport-clamped visuals or checkbox formatting alone).\n"
     "   - Print compact structured lines:\n"
     "       R1 PASS: <observed value>\n"
     "       R2 FAIL: <short check name> | EXPECTED=<exact expected> | ACTUAL=<exact observed>\n"
@@ -5583,22 +5771,31 @@ COLD_VERIFIER_SYSTEM_INSTRUCTIONS = (  # i18n: ignore model-facing prompt
     "source subjects preserve original left/right orientation (never horizontally "
     "mirror/flip unless explicitly requested) and preserve interior RGB sharpness "
     "(never blur full RGB interior when feathering alpha edges); for video/timeline "
-    "edits inspect rendered keyframes across target timestamps (not XML alone); "
+    "edits verify native project XML preserves proper native-app schema/structure "
+    "(not stripped hand-rolled XML) and inspect rendered exact cut/transition cue "
+    "frames across target timestamps via `ffmpeg`/`ffprobe` (not XML alone); "
     "for 3D/CAD or layered geometry verify full feature/part enumeration, "
     "dimensions, coordinate/z-order math, and rendered views — do NOT emit "
     "`hard_violation` on minor CAD-kernel edge-curve/tolerance warnings when the "
     "solid is closed/valid (e.g. `isValid() == True`) and dimensions/features "
     "match.\n"
+    "   - Authoritative map & backend guard: never infer physical geometry/adjacency "
+    "from alphanumeric IDs alone without inspecting the venue/layout map, and never "
+    "fail calendar/event dates from local-timezone UI views when backend API reads "
+    "failed.\n"
     "   - Application plumbing integrity: for web/app code fixes, verify "
     "standard framework routing, auth, checkout, and redirect plumbing remains "
     "intact (flag monkey-patched redirects or bypassed flows as "
     "`hard_violation`). Never flag standard URL query parameters, pagination, or "
     "pre-existing behavior of a third-party/host web application the worker did "
     "not author.\n"
-    "   - Best-effort vendor disclaimers: when all hard task constraints are "
-    "satisfied and a soft preference was properly selected/submitted, NEVER "
-    "flag a standard best-effort/not-guaranteed vendor disclaimer as "
-    "hard_violation.\n"
+    "   - Best-effort vendor disclaimers: when the user explicitly requested a "
+    "completed order, booking, payment, or submission, all verifiable hard "
+    "constraints are satisfied, and the platform only exposes a user-requested "
+    "attribute (e.g. seat letter/position, room preference, delivery window) as "
+    "a best-effort or non-guaranteed selection prior to checkout, selecting it "
+    "and completing checkout satisfies the request — NEVER flag standard "
+    "best-effort/not-guaranteed vendor disclaimer text as `hard_violation`.\n"
     "   - Primary-Path Evidence Rule: never emit `hard_violation` overriding a passing "
     "primary-path check based on an inferred secondary UI/filter edge case not "
     "explicitly requested in the user prompt.\n"
