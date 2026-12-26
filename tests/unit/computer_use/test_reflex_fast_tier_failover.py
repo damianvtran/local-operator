@@ -298,3 +298,73 @@ async def test_reflex_forks_large_model_for_unplaceable_candidate_and_uses_it(
     assert seen["reflex_models"][:2] == ["claude-chat", "claude-new"]
     assert captured, "reflex lane recorded no receipt"
     assert captured[0].served_by == "anthropic/claude-new"
+
+
+@pytest.mark.asyncio()
+async def test_prompt_resolves_tiers_off_the_event_loop(
+    isolated_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A blocking cold tier resolve must not stall the event loop."""
+    sdir = isolated_env / "sessions" / "off_loop_tiers"
+    sdir.mkdir(parents=True)
+
+    async def _stream_fn(request: Any, signal: Any = None):
+        if getattr(request, "purpose", "") == "computer_reflex":
+            yield StreamStartEvent()
+            yield StreamTextDelta(delta=json.dumps(_REFLEX_ANSWER))
+            yield StreamEndEvent(stop_reason="stop")
+            return
+        await asyncio.sleep(0)
+        yield StreamStartEvent()
+        yield StreamTextDelta(delta="Google Chrome is frontmost.")
+        yield StreamEndEvent(stop_reason="stop")
+
+    cs = ComputerSession(
+        transcript=Transcript(sdir),
+        model=build_model_spec("anthropic", "claude-opus-5-5"),
+        stream_fn=_stream_fn,
+        tools=[],
+        system_blocks_provider=lambda _m=None: ["Head0", "Head1", "Tail"],
+        cwd=str(isolated_env),
+    )
+    real_cache = cs._desktop_context_cache
+    _install_cache(cs, _ScriptedDesktopCache(_snap()))
+
+    resolved_at: list[float] = []
+
+    def _blocking_resolve() -> ResolvedModelTiers:
+        time.sleep(0.4)  # a cold sqlite/secret probe on the calling thread
+        resolved_at.append(time.monotonic())
+        return _TIERS
+
+    async def _candidates(tiers: ResolvedModelTiers) -> tuple[TierTarget, ...]:
+        if tiers.fast is None:
+            return ()
+        return (tiers.fast, *tiers.fast_fallbacks)
+
+    monkeypatch.setattr(cs, "resolve_model_tiers", _blocking_resolve)
+    monkeypatch.setattr(cs._tier_resolver, "resolve_reflex_candidates", _candidates)
+
+    max_gap = 0.0
+    stop = asyncio.Event()
+
+    async def _ticker() -> None:
+        nonlocal max_gap
+        last = time.monotonic()
+        while not stop.is_set():
+            await asyncio.sleep(0.01)
+            now = time.monotonic()
+            max_gap = max(max_gap, now - last)
+            last = now
+
+    ticker = asyncio.create_task(_ticker())
+    try:
+        await asyncio.wait_for(cs.prompt("What app is currently open?"), timeout=5.0)
+    finally:
+        stop.set()
+        await ticker
+        if real_cache is not None:
+            await real_cache.aclose()
+
+    assert resolved_at, "tier resolution never ran"
+    assert max_gap < 0.25, f"event loop stalled {max_gap:.2f}s during tier resolution"

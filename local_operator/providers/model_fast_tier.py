@@ -11,12 +11,17 @@ ingest what a provider publishes about each model: capabilities, context window,
 price, reasoning-effort ladder, and any explicit tier/speed field. From that a
 provider's chat-capable models are ranked *provider-relatively*:
 
-1. an explicit published tier/speed field, when the provider states one;
-2. published speed (tokens/s, else time-to-first-token);
-3. price (input + output per million tokens), cheapest first;
-4. the model family inferred from the provider's own naming convention, ranked
+1. an explicit published tier field, when the provider states one;
+2. a canonical priced route: free promo routes (``:free`` / bare ``free``
+   router ids) and tagged listing variants (``:batch``, ``:tee``, ``~alias``)
+   are never the fast reflex lane's first choice;
+3. the provider's verified fast/mini roster (:data:`MINI_TIER_ROSTER`), so
+   known-fast models (Haiku, gpt-4.1-mini, ...) lead when the listing has them;
+4. published speed (tokens/s, else time-to-first-token);
+5. price (input + output per million tokens), cheapest first;
+6. the model family inferred from the provider's own naming convention, ranked
    by the family's median price across that provider's catalogue;
-5. model id, for a stable order.
+7. model id, for a stable order.
 
 Models the heuristics cannot place (no stated vision capability, or a listing
 with no comparable metadata at all) are labelled once per catalogue version by
@@ -55,6 +60,7 @@ from local_operator.providers.model_tiers import (
     FAST_PROVIDER_ORDER,
     FAST_VISION_MODEL_DEFAULTS,
     LOCAL_SINGLE_TIER_PROVIDERS,
+    MINI_TIER_ROSTER,
     ProviderModelTierResolver,
     TierSource,
     TierTarget,
@@ -445,6 +451,33 @@ def _speed_key(model: ModelMetadata) -> tuple[int, float]:
     return (2, 0.0)
 
 
+def _is_free_route(model: ModelMetadata) -> bool:
+    """Whether the row is a free/promo route rather than a priced fast model.
+
+    Discovery already flags stated-zero pricing as ``free``; the listing's
+    ``:free`` suffix and the aggregator's bare ``free`` router id spell the
+    same route without a price row, so they read as free too.
+    """
+    if model.free:
+        return True
+    model_id = model.model_id.strip().lower()
+    return model_id.endswith(":free") or model_id.rsplit("/", 1)[-1] == "free"
+
+
+def _is_route_variant(model_id: str) -> bool:
+    """A tagged variant of another model row (``:batch``, ``:tee``, ``~alias``).
+
+    Variants carry a pricing or routing modifier of the canonical model (batch
+    queues, TEE execution, an alias), never a faster real-time route.
+    """
+    return ":" in model_id or model_id.startswith("~")
+
+
+def _roster_ids(provider: str) -> frozenset[str]:
+    """The provider's verified fast/mini roster ids (canonical provider key)."""
+    return frozenset(model_id for model_id, _effort in MINI_TIER_ROSTER.get(provider, ()))
+
+
 def _fast_reasoning_effort(model: ModelMetadata) -> str | None:
     """Lowest ladder rung so adaptive thinking never slows a fast-tier call."""
     if model.reasoning is False:
@@ -593,6 +626,7 @@ def rank_fast_tier_candidates(provider: str, models: Sequence[ModelMetadata]) ->
         )
 
     family_ranks, unknown_family_rank = _family_price_ranks(eligible)
+    roster = _roster_ids(canonical)
 
     def _key(model: ModelMetadata) -> tuple[Any, ...]:
         cost = model.cost
@@ -600,6 +634,9 @@ def rank_fast_tier_candidates(provider: str, models: Sequence[ModelMetadata]) ->
         speed_class, speed_value = _speed_key(model)
         return (
             _tier_hint_rank(model.tier_hint),
+            1 if _is_free_route(model) else 0,
+            1 if _is_route_variant(model.model_id) else 0,
+            0 if model.model_id in roster else 1,
             speed_class,
             speed_value,
             0 if cost is not None else 1,

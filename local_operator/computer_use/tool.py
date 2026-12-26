@@ -46,7 +46,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Literal, TypeVar
+from typing import Any, Literal, TypeVar, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
@@ -102,6 +102,7 @@ from local_operator.computer_use.protocol import (
     Node,
     Observation,
     ObserveFormat,
+    ObserveMode,
     OcrBlock,
     RecordScope,
     Rect,
@@ -213,6 +214,10 @@ DEFAULT_AUTO_DIRECT_INPUT_TTL_S = 120
 #: zero extra RPCs while long multi-app runs never silently hit TTL expiry.
 DIRECT_LEASE_SLIDING_RENEW_WINDOW_S: float = 45.0
 
+#: Accepted ``observe`` modes — the same enum :class:`ComputerParams` publishes
+#: in its schema, so validation and the tool description cannot drift apart.
+OBSERVE_MODES: frozenset[str] = frozenset(get_args(ObserveMode))
+
 
 class ComputerParams(BaseModel):
     """Flat, op-discriminated parameters for the ``computer`` tool."""
@@ -235,9 +240,12 @@ class ComputerParams(BaseModel):
     width: int | None = Field(default=None, gt=0, description="Width px (apps resize).")
     height: int | None = Field(default=None, gt=0, description="Height px (apps resize).")
     # Observe / lease fields
-    mode: str | None = Field(
+    mode: ObserveMode | LeaseMode | None = Field(
         default=None,
-        description="observe mode; for lease_acquire use lease_mode.",
+        description=(
+            "observe mode: ax, ax_diff, window_screenshot, screenshot, stream_frames or ocr; "
+            "legacy lease_acquire alias for lease_mode (prefer lease_mode)."
+        ),
     )
     base_observation_id: str | None = Field(
         default=None, description="Base observation_id for ax_diff."
@@ -2972,7 +2980,7 @@ async def _op_observe(oc: _OpContext) -> ToolResult:
     obs_mode = params.mode or (
         "screenshot" if params.scope == "display" and params.app_id is None else "ax"
     )
-    if obs_mode not in ("ax", "ax_diff", "window_screenshot", "screenshot", "stream_frames", "ocr"):
+    if obs_mode not in OBSERVE_MODES:
         return _error_result(
             ErrorCode.INVALID_REQUEST.value,
             f"unsupported observe mode: {obs_mode!r}",
