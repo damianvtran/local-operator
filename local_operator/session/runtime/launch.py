@@ -985,6 +985,9 @@ def _spawn_runtime_local(
             finally:
                 adopt_handoff.close()
                 handle.close()
+            # The spare's worker has relinquished this child; a long-lived
+            # relay must reap it just like a detached cold spawn.
+            _harvest_on_exit(cast("subprocess.Popen[bytes]", adopted))
             return cast("subprocess.Popen[bytes]", adopted)
         # NOT ADOPTED: close the attempt's handoff WITHOUT delivering, so no copy
         # of this session's capability is left in a descriptor nobody will read.
@@ -1826,6 +1829,16 @@ async def engage_runtime(
                 admission = await asyncio.to_thread(
                     memory_guard.admission_check, "a session runtime"
                 )
+                if not admission.admitted:
+                    from local_operator.session.runtime import standby
+
+                    # Speculation may have consumed the last headroom since the
+                    # hint. Give it back before refusing real work, never bypass
+                    # the gate or count a spare's estimated RSS as available.
+                    if await asyncio.to_thread(standby.reclaim_on_pressure):
+                        admission = await asyncio.to_thread(
+                            memory_guard.admission_check, "a session runtime"
+                        )
                 if not admission.admitted:
                     logger.warning("engage: %s refused: %s", session_id, admission.reason)
                     raise RuntimeStartupError(admission.reason, actionable=admission.reason)

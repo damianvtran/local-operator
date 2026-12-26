@@ -385,6 +385,13 @@ Screens, following branding.md §7's agent-output hierarchy:
   it would resend — because the field is not where that text necessarily is any
   more.
 
+When `capabilities.session_start.prewarm` is true, an authenticated client
+can send `POST /api/sessions/warm` with `{}` while composing or dictating.
+`200 {"ok":true}` acknowledges the hint, not readiness. No draft or session ID
+travels with it. The relay can warm one interpreter for up to two idle minutes;
+only a real start, resume or cold prompt can turn it into a session. Never wait
+for the hint before sending. Without the flag or on failure, send as usual.
+
 ### Starting a chat as an agent or team (`GET /api/start-targets`)
 
 `POST /api/sessions/start` accepts an optional, mutually exclusive `agent` or
