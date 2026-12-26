@@ -720,3 +720,158 @@ async def test_eviction_keeps_the_accounted_total_inside_the_byte_budget(tmp_pat
         resident = [(k, p) for k, p in pages if cache.get(k) is p]
         assert cache.accounted_bytes == sum(retained_bytes(e, 1 << 40) or 0 for e in resident)
     assert cache.entry_count == 2, "the budget admits two of these pages, never three"
+
+
+# ---------------------------------------------------------------------------
+# Tail-page reuse across appends
+# ---------------------------------------------------------------------------
+
+
+def _append_rows(path: Path, entries: list[TranscriptEntry]) -> None:
+    with path.open("a", encoding="utf-8") as handle:
+        for entry in entries:
+            handle.write(entry.to_json() + "\n")
+
+
+def _message_entry(row_id: str, index: int) -> TranscriptEntry:
+    return TranscriptEntry(
+        row_id, float(index), ENTRY_MESSAGE, {"role": "user", "content": row_id}
+    )
+
+
+def _refuse_full_reads(monkeypatch: pytest.MonkeyPatch) -> None:
+    def forbidden(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("a tail page after an append re-decoded the journal")
+
+    monkeypatch.setattr(page_cache_module, "read_transcript_page", forbidden)
+
+
+@pytest.mark.asyncio
+async def test_a_tail_page_extends_across_an_append_without_a_full_read(
+    tmp_path, monkeypatch
+):
+    """The append-every-durable-row path: reuse the cached rows, decode only what grew."""
+    directory = tmp_path / "sess"
+    path = _journal(directory, [f"r{i:02d}" for i in range(12)])
+    first = await load_transcript_page(directory, limit=5)
+    assert _ids(first) == ["r07", "r08", "r09", "r10", "r11"]
+    assert page_cache()._anchors, "the cached tail page must carry a verified anchor"
+
+    _append_rows(path, [_message_entry(f"r{i:02d}", i) for i in range(12, 14)])
+    _refuse_full_reads(monkeypatch)
+    extended = await load_transcript_page(directory, limit=5)
+    monkeypatch.undo()
+
+    fresh = read_transcript_page(directory, limit=5)
+    assert _ids(extended) == _ids(fresh) == ["r09", "r10", "r11", "r12", "r13"]
+    assert extended.has_more is fresh.has_more is True
+    assert [entry.to_json() for entry in extended.entries] == [
+        entry.to_json() for entry in fresh.entries
+    ]
+    assert extended.source_signature == fresh.source_signature
+    assert extended.source_is_plain is True
+
+
+@pytest.mark.asyncio
+async def test_tail_extension_fills_from_the_cached_rows_or_the_new_ones(tmp_path, monkeypatch):
+    """Short appends borrow older cached rows; long appends return only the new tail."""
+    small = tmp_path / "small"
+    small_journal = _journal(small, ["a", "b"])
+    first = await load_transcript_page(small, limit=5)
+    assert _ids(first) == ["a", "b"] and first.has_more is False
+    _append_rows(small_journal, [_message_entry("c", 3)])
+    _refuse_full_reads(monkeypatch)
+    grown = await load_transcript_page(small, limit=5)
+    monkeypatch.undo()
+    fresh_small = read_transcript_page(small, limit=5)
+    assert _ids(grown) == _ids(fresh_small) == ["a", "b", "c"]
+    assert grown.has_more is fresh_small.has_more is False
+
+    big = tmp_path / "big"
+    big_journal = _journal(big, ["o0", "o1", "o2", "o3"])
+    await load_transcript_page(big, limit=3)
+    _append_rows(big_journal, [_message_entry(f"n{i}", i) for i in range(5)])
+    _refuse_full_reads(monkeypatch)
+    extended = await load_transcript_page(big, limit=3)
+    monkeypatch.undo()
+    fresh_big = read_transcript_page(big, limit=3)
+    assert _ids(extended) == _ids(fresh_big) == ["n2", "n3", "n4"]
+    assert extended.has_more is fresh_big.has_more is True
+
+
+@pytest.mark.asyncio
+async def test_tail_extension_respects_visible_only(tmp_path, monkeypatch):
+    directory = tmp_path / "sess"
+    path = _journal(directory, ["v1", "v2", "v3"])
+    first = await load_transcript_page(directory, limit=2, visible_only=True)
+    assert _ids(first) == ["v2", "v3"]
+    hidden = TranscriptEntry(
+        "h1", 9.0, ENTRY_MESSAGE, {"role": "tool", "tool_name": "patience", "content": []}
+    )
+    _append_rows(path, [hidden, _message_entry("v4", 4)])
+    _refuse_full_reads(monkeypatch)
+    extended = await load_transcript_page(directory, limit=2, visible_only=True)
+    monkeypatch.undo()
+    fresh = read_transcript_page(directory, limit=2, visible_only=True)
+    assert _ids(extended) == _ids(fresh) == ["v3", "v4"]
+    assert extended.has_more is fresh.has_more is True
+
+
+@pytest.mark.asyncio
+async def test_cursor_pages_after_an_append_are_unchanged(tmp_path):
+    """Only the tail extends: before_id/through_id pages still go through the reader."""
+    directory = tmp_path / "sess"
+    path = _journal(directory, ["a", "b", "c", "d"])
+    await load_transcript_page(directory, limit=2)
+    before = await load_transcript_page(directory, before_id="c", limit=2)
+    assert _ids(before) == ["a", "b"]
+    _append_rows(path, [_message_entry("e", 5)])
+    for kwargs in (
+        {"before_id": "c", "limit": 2},
+        {"before_id": "d", "limit": 2},
+        {"through_id": "b", "limit": 2},
+    ):
+        cached = await load_transcript_page(directory, **kwargs)
+        fresh = read_transcript_page(directory, **kwargs)
+        assert _ids(cached) == _ids(fresh)
+        assert cached.has_more == fresh.has_more
+        assert cached.reconciled == fresh.reconciled
+
+
+def test_extend_refuses_a_rewritten_suffix_and_a_replacement(tmp_path):
+    from local_operator.session.transcript import (
+        extend_cached_tail_page,
+        tail_anchor_for_page,
+    )
+
+    directory = tmp_path / "sess"
+    path = _journal(directory, ["a", "b", "c"])
+    page = read_transcript_page(directory, limit=2)
+    anchor = tail_anchor_for_page(directory, page)
+    assert anchor is not None
+    assert anchor.suffix_start > 0 and anchor.size == path.stat().st_size
+
+    # A same-inode rewrite of a row inside the suffix changes the digest.
+    path.write_text(path.read_text(encoding="utf-8").replace('"b"', '"B"'), encoding="utf-8")
+    _append_rows(path, [_message_entry("d", 4)])
+    assert (
+        extend_cached_tail_page(
+            directory, previous=page, anchor=anchor, inode=path.stat().st_ino, limit=2
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_tail_extension_falls_back_after_replacement(tmp_path):
+    directory = tmp_path / "sess"
+    path = _journal(directory, ["a", "b", "c"])
+    await load_transcript_page(directory, limit=2)
+    replacement = tmp_path / "replacement"
+    _journal(replacement, ["x", "y"])
+    _append_rows(replacement / TRANSCRIPT_FILENAME, [_message_entry("z", 9)])
+    os.replace(replacement / TRANSCRIPT_FILENAME, path)
+    page = await load_transcript_page(directory, limit=2)
+    fresh = read_transcript_page(directory, limit=2)
+    assert _ids(page) == _ids(fresh) == ["y", "z"]
+    assert page.source_signature == fresh.source_signature

@@ -23,7 +23,8 @@ from __future__ import annotations
 
 from array import array
 from collections.abc import Iterator, Mapping, Sequence
-from typing import Any
+from itertools import islice
+from typing import Any, cast
 
 #: ``source_projection_fact``'s ``source_class`` vocabulary, by stored code.
 SOURCE_CLASSES: tuple[str, ...] = (
@@ -73,11 +74,22 @@ _CODE_COMPACTION = CODE_COMPACTION
 
 
 def _flags_mask(flags: Any) -> int | None:
-    if not isinstance(flags, list):
-        return None
+    if type(flags) is not list:
+        if not isinstance(flags, list):
+            return None
+    if not flags:
+        return 0
+    if len(flags) == 1:
+        flag = flags[0]
+        if type(flag) is not str and not isinstance(flag, str):
+            return None
+        return _FLAG_BITS.get(flag)
     mask = 0
+    get = _FLAG_BITS.get
     for flag in flags:
-        bit = _FLAG_BITS.get(flag) if isinstance(flag, str) else None
+        if type(flag) is not str and not isinstance(flag, str):
+            return None
+        bit = get(flag)
         if bit is None:
             return None
         mask |= bit
@@ -85,28 +97,26 @@ def _flags_mask(flags: Any) -> int | None:
 
 
 def _flag_names(mask: int) -> list[str]:
+    if not mask:
+        return []
     return [name for index, name in enumerate(FLAG_NAMES) if mask & (1 << index)]
 
 
-def _encodable(fact: Any, seq: int) -> bool:
-    """Whether ``fact`` fits the packed columns and the sparse side maps exactly."""
-    if not isinstance(fact, dict) or set(fact) - _ALLOWED_KEYS:
-        return False
-    if type(fact.get("seq")) is not int or fact["seq"] != seq:
-        return False
-    if not isinstance(fact.get("id"), str) or not isinstance(fact.get("source_class"), str):
-        return False
-    if fact["source_class"] not in _CLASS_CODES or _flags_mask(fact.get("flags")) is None:
-        return False
+def _extras_encodable(fact: dict[str, Any]) -> bool:
+    """Whether ``fact``'s sparse extra keys fit the side maps verbatim."""
     for key in ("call_ids", "preserved_candidate_ids"):
-        if key in fact and (
-            not isinstance(fact[key], list)
-            or any(not isinstance(value, str) for value in fact[key])
-        ):
-            return False
+        if key in fact:
+            values = fact[key]
+            if not isinstance(values, list):
+                return False
+            for value in values:
+                if not isinstance(value, str):
+                    return False
     for key in ("result_call_id", "prune_target", "first_kept_entry_id"):
-        if key in fact and fact[key] is not None and not isinstance(fact[key], str):
-            return False
+        if key in fact:
+            value = fact[key]
+            if value is not None and not isinstance(value, str):
+                return False
     return True
 
 
@@ -160,66 +170,116 @@ class RowTableBuilder:
         self._extra.update({k: v for k, v in table.extra.items() if k < limit})
 
     def append(self, fact: dict[str, Any], start: int | None, end: int | None) -> None:
-        """Add the row for ordinal ``len(self)``; ``start``/``end`` may be unknown."""
+        """Add the row for ordinal ``len(self)``; ``start``/``end`` may be unknown.
+
+        The packable case is the whole hot path (296k rows on the largest live
+        session), so the encodability contract is checked and applied in one
+        read of the dict: a plain dict with only allowed keys, a matching
+        ordinal, a known class, a valid flag list and string-typed extras. Any
+        fact that does not fit falls back to the verbatim ``_extra`` row.
+        """
         seq = len(self._ids)
-        if not _encodable(fact, seq):
-            if not isinstance(fact, dict) or fact.get("seq") != seq:
-                raise ValueError(f"fact out of ordinal order at {seq}")
-            self._starts.append(start)
-            self._ends.append(end)
-            self._classes.append(0)
-            self._flags.append(_UNENCODED)
-            raw_id = fact.get("id")
-            self._ids.append(raw_id if isinstance(raw_id, str) else "")
-            self._extra[seq] = fact
-            return
+        if (
+            isinstance(fact, dict)
+            and fact.keys() <= _ALLOWED_KEYS
+            and type(fact.get("seq")) is int
+            and fact["seq"] == seq
+        ):
+            source_class = fact.get("source_class")
+            row_id = fact.get("id")
+            mask = _flags_mask(fact.get("flags"))
+            if (
+                isinstance(row_id, str)
+                and isinstance(source_class, str)
+                and source_class in _CLASS_CODES
+                and mask is not None
+            ):
+                code = _CLASS_CODES[source_class]
+                extras_ok = True
+                if len(fact) > 4:
+                    extras_ok = _extras_encodable(fact)
+                if extras_ok:
+                    self._starts.append(start)
+                    self._ends.append(end)
+                    self._classes.append(code)
+                    self._flags.append(mask)
+                    self._ids.append(row_id)
+                    if len(fact) > 4:
+                        if "call_ids" in fact:
+                            self._call_ids[seq] = tuple(fact["call_ids"])
+                        result = fact.get("result_call_id")
+                        if result:
+                            self._results[seq] = result
+                        prune = fact.get("prune_target")
+                        if prune:
+                            self._prunes[seq] = prune
+                        if "first_kept_entry_id" in fact or "preserved_candidate_ids" in fact:
+                            self._compactions[seq] = {
+                                key: fact[key]
+                                for key in ("first_kept_entry_id", "preserved_candidate_ids")
+                                if key in fact
+                            }
+                    return
+        if not isinstance(fact, dict) or fact.get("seq") != seq:
+            raise ValueError(f"fact out of ordinal order at {seq}")
         self._starts.append(start)
         self._ends.append(end)
-        self._classes.append(_CLASS_CODES[fact["source_class"]])
-        self._flags.append(_flags_mask(fact["flags"]) or 0)
-        self._ids.append(fact["id"])
-        if "call_ids" in fact:
-            self._call_ids[seq] = tuple(fact["call_ids"])
-        if fact.get("result_call_id"):
-            self._results[seq] = fact["result_call_id"]
-        if fact.get("prune_target"):
-            self._prunes[seq] = fact["prune_target"]
-        extras = {
-            key: fact[key]
-            for key in ("first_kept_entry_id", "preserved_candidate_ids")
-            if key in fact
-        }
-        if extras:
-            self._compactions[seq] = extras
+        self._classes.append(0)
+        self._flags.append(_UNENCODED)
+        raw_id = fact.get("id")
+        self._ids.append(raw_id if isinstance(raw_id, str) else "")
+        self._extra[seq] = fact
 
     def build(self) -> "RowTable":
         n = len(self._ids)
-        offsets = array("Q", [0]) * (n + 1)
-        ends: dict[int, int] = {}
-        running = 0
-        resolved_ends: list[int] = []
-        for i in range(n):
-            start = self._starts[i]
-            if start is None:
-                start = running if i else 0
-            elif i and running != start:
-                # The previous row ends where this one starts unless its recorded
-                # end says otherwise; an unknown previous end takes this start.
-                pass
-            offsets[i] = start
-            end = self._ends[i]
-            if end is None:
-                end = start
-            resolved_ends.append(end)
-            running = end
-        offsets[n] = resolved_ends[-1] if n else 0
-        # End of a row is the next start only where that is actually true; any row
-        # with a known end that differs (unnamed or duplicated rows whose span the
-        # cache never stored) keeps its own end in the sparse override map.
-        for i in range(n):
-            canonical = offsets[i + 1] if i + 1 <= n else offsets[n]
-            if resolved_ends[i] != canonical:
-                ends[i] = resolved_ends[i]
+        raw_starts = self._starts
+        raw_ends = self._ends
+        if n == 0:
+            return RowTable(
+                n=0,
+                offsets=array("Q", [0]),
+                ends={},
+                classes=bytes(self._classes),
+                flags=array("H", self._flags),
+                ids=self._ids,
+                call_ids=self._call_ids,
+                results=self._results,
+                prunes=self._prunes,
+                compactions=self._compactions,
+                extra=self._extra,
+            )
+        starts: list[int]
+        ends_src: list[int]
+        if None in raw_starts or None in raw_ends:
+            # Unknown spans resolve against the previous row's end.
+            resolved_starts = [0] * n
+            resolved_ends = [0] * n
+            running = 0
+            for i in range(n):
+                start = raw_starts[i]
+                if start is None:
+                    start = running if i else 0
+                resolved_starts[i] = start
+                end = raw_ends[i]
+                if end is None:
+                    end = start
+                resolved_ends[i] = end
+                running = end
+            starts, ends_src = resolved_starts, resolved_ends
+        else:
+            starts = cast("list[int]", raw_starts)
+            ends_src = cast("list[int]", raw_ends)
+        # Offsets are the starts plus the final row's end. A row ends where the
+        # next one starts unless its recorded end says otherwise; only that
+        # exception is kept in the sparse override map, and the last row can
+        # never be one (its end IS the table's trailing offset).
+        offsets = array("Q", starts)
+        offsets.append(ends_src[-1])
+        ends = {
+            i: end
+            for i, (end, next_start) in enumerate(zip(ends_src, islice(starts, 1, None)))
+            if end != next_start
+        }
         return RowTable(
             n=n,
             offsets=offsets,
@@ -451,24 +511,98 @@ class RowTable:
         spans_by_id: Mapping[str, Any] | None,
         journal_rows: Mapping[str, int],
     ) -> "RowTable":
-        """Build from the decoded document's fact list and journal range map."""
+        """Build from the decoded document's fact list and journal range map.
+
+        The row's span is only consulted for the ordinal its id is recorded at
+        (``journal_rows``), and every lookup is bound once: this loop runs once
+        per journal row on every cold index hydration.
+        """
         spans = spans_by_id if isinstance(spans_by_id, Mapping) else {}
         builder = cls.empty().builder()
+        append = builder.append
+        rows_get = journal_rows.get
+        spans_get = spans.get
         for seq, fact in enumerate(facts):
-            row_id = fact.get("id") if isinstance(fact, dict) else None
-            span: tuple[int, int] | None = None
-            if isinstance(row_id, str) and row_id and journal_rows.get(row_id) == seq:
-                try:
-                    raw_span = spans.get(row_id)
-                except (KeyError, TypeError):
-                    raw_span = None
-                if (
-                    isinstance(raw_span, (list, tuple))
-                    and len(raw_span) == 2
-                    and all(type(n) is int for n in raw_span)
-                ):
-                    span = (raw_span[0], raw_span[1])
-            builder.append(fact, span[0] if span else None, span[1] if span else None)
+            if isinstance(fact, dict):
+                row_id = fact.get("id")
+                if isinstance(row_id, str) and row_id and rows_get(row_id) == seq:
+                    try:
+                        raw_span = spans_get(row_id)
+                    except (KeyError, TypeError):
+                        raw_span = None
+                    if isinstance(raw_span, (list, tuple)) and len(raw_span) == 2:
+                        first, last = raw_span
+                        if type(first) is int and type(last) is int:
+                            append(fact, first, last)
+                            continue
+            append(fact, None, None)
+        return builder.build()
+
+    @classmethod
+    def from_validated_facts(
+        cls,
+        facts: Sequence[dict[str, Any]],
+        spans_by_id: Mapping[str, Any],
+        journal_rows: Mapping[str, int],
+    ) -> "RowTable":
+        """Build the same table as :meth:`from_facts` from VALIDATED facts.
+
+        ``facts`` must be what ``valid_source_projection_facts`` just accepted
+        and ``spans_by_id`` the validated ``id -> (start, end)`` ranges: that
+        validator proves every fact's keys, ordinal, class, flags and string
+        fields fit the packed columns and side maps (its class and flag
+        vocabularies ARE ``_CLASS_CODES`` and ``_FLAG_BITS``), so the per-row
+        encoding checks :meth:`RowTableBuilder.append` must make for arbitrary
+        input are not asked a second time. Anything not validated at the
+        document boundary goes through :meth:`from_facts` instead.
+        """
+        builder = cls.empty().builder()
+        starts = builder._starts
+        ends = builder._ends
+        classes = builder._classes
+        flags = builder._flags
+        ids = builder._ids
+        rows_get = journal_rows.get
+        spans_get = spans_by_id.get
+        class_codes = _CLASS_CODES
+        flag_bits = _FLAG_BITS
+        for seq, fact in enumerate(facts):
+            row_id = fact["id"]
+            start: int | None = None
+            end: int | None = None
+            if row_id and rows_get(row_id) == seq:
+                raw_span = spans_get(row_id)
+                if raw_span is not None and len(raw_span) == 2:
+                    start, end = raw_span[0], raw_span[1]
+            starts.append(start)
+            ends.append(end)
+            classes.append(class_codes[fact["source_class"]])
+            flag_list = fact["flags"]
+            if not flag_list:
+                mask = 0
+            elif len(flag_list) == 1:
+                mask = flag_bits[flag_list[0]]
+            else:
+                mask = 0
+                for flag in flag_list:
+                    mask |= flag_bits[flag]
+            flags.append(mask)
+            ids.append(row_id)
+            if len(fact) > 4:
+                if "call_ids" in fact:
+                    builder._call_ids[seq] = tuple(fact["call_ids"])
+                result = fact.get("result_call_id")
+                if result:
+                    builder._results[seq] = result
+                prune = fact.get("prune_target")
+                if prune:
+                    builder._prunes[seq] = prune
+                if "first_kept_entry_id" in fact or "preserved_candidate_ids" in fact:
+                    builder._compactions[seq] = {
+                        key: fact[key]
+                        for key in ("first_kept_entry_id", "preserved_candidate_ids")
+                        if key in fact
+                    }
         return builder.build()
 
 

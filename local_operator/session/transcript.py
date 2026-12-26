@@ -35,6 +35,7 @@ transcript does (the failure mode that fills a volume: 200 MB single files).
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import math
@@ -2166,6 +2167,196 @@ def _resolve_attachments(payload: dict[str, Any], attachments: AttachmentStore) 
 #: number that keeps genuinely tiny images (thumbnails, 1px spacers) out of
 #: the store entirely.
 _ATTACHMENT_FLOOR_BYTES = 1024
+
+
+def _line_start_before(handle: BinaryIO, end: int) -> int:
+    """Offset where the row whose bytes END at ``end`` begins.
+
+    ``end`` is a row END offset as the verified locator returns it: just past
+    the row's terminating newline, so the scan for the PREVIOUS newline starts
+    at ``end - 1`` (exclusive). Journal rows never contain a raw newline (JSON
+    escapes it), so the newline scan is the reader's own row boundary. Returns
+    0 when the row opens the file.
+    """
+    position = max(0, end - 1)
+    while position > 0:
+        start = max(0, position - _BACKWARD_CHUNK_BYTES)
+        handle.seek(start)
+        buf = handle.read(position - start)
+        index = buf.rfind(b"\n")
+        if index != -1:
+            return start + index + 1
+        position = start
+    return 0
+
+
+@dataclass(frozen=True)
+class TailAnchor:
+    """The verified byte suffix a cached tail page's rows were decoded from.
+
+    ``[suffix_start, size)`` spans every returned row (plus any skipped blank,
+    hidden or malformed lines between them) and ``digest`` is blake2b over
+    exactly those bytes. An APPEND leaves that range byte-identical, so a
+    digest match over the longer file proves the cached rows are still that
+    file suffix's rows; a rewrite or rotation changes the digest (or the inode)
+    and the caller falls back to a normal read.
+    """
+
+    suffix_start: int
+    size: int
+    digest: bytes
+
+
+_TAIL_ANCHOR_DIGEST_SIZE = 16
+#: An append larger than this is read from EOF instead: the normal tail reader
+#: already stops after ``limit + 1`` rows, so a huge catch-up gains nothing
+#: from extension.
+_TAIL_EXTEND_MAX_APPEND_BYTES = 4 << 20
+
+
+def _tail_digest(*chunks: bytes) -> bytes:
+    digest = hashlib.blake2b(digest_size=_TAIL_ANCHOR_DIGEST_SIZE)
+    for chunk in chunks:
+        digest.update(chunk)
+    return digest.digest()
+
+
+def tail_anchor_for_page(directory: str | Path, page: TranscriptPage) -> TailAnchor | None:
+    """Anchor for a just-read plain-journal tail page, or ``None`` if not reusable.
+
+    Only a page whose verified source signature still matches the file, rendered
+    from the plain journal (never an archive decode), with at least one row,
+    gets an anchor. The oldest returned row is located by the same verified
+    byte search the cursor reader uses; anything that does not line up simply
+    answers ``None`` — the cache then behaves exactly as it did before.
+    """
+    if (
+        page.source_signature is None
+        or page.source_is_plain is not True
+        or page.archive_generation is not None
+        or not page.entries
+    ):
+        return None
+    path = Path(directory) / TRANSCRIPT_FILENAME
+    try:
+        with path.open("rb") as handle:
+            st = os.fstat(handle.fileno())
+            if _page_source_signature(st) != page.source_signature:
+                return None
+            size = st.st_size
+            oldest_end = _locate_cursor_row(handle, size, page.entries[0].id)
+            if oldest_end is None:
+                return None
+            start = _line_start_before(handle, oldest_end)
+            if start >= size:
+                return None
+            handle.seek(start)
+            suffix = handle.read(size - start)
+    except OSError:
+        return None
+    if len(suffix) != size - start or not suffix.endswith(b"\n"):
+        return None
+    return TailAnchor(suffix_start=start, size=size, digest=_tail_digest(suffix))
+
+
+def extend_cached_tail_page(
+    directory: str | Path,
+    *,
+    previous: TranscriptPage,
+    anchor: TailAnchor,
+    inode: int,
+    limit: int,
+    visible_only: bool = False,
+) -> tuple[TranscriptPage, TailAnchor] | None:
+    """Extend a cached plain-journal tail page across an append, or ``None``.
+
+    The returned page has exactly the rows, order, ``has_more`` and source
+    witness :func:`read_transcript_page` would produce for the same tail
+    request on the same file snapshot: the cached rows are still the newest
+    ``len(previous.entries)`` rows BELOW the cached size once the anchored
+    suffix digest matches, and only bytes past that size are decoded (and only
+    as many as the page needs). ANY mismatch — different inode, a non-tail or
+    non-plain source, a rewritten or rotated suffix, an append too large to be
+    worth reading whole, a short read — answers ``None`` so the caller runs the
+    ordinary read, which is always correct.
+    """
+    if (
+        previous.source_is_plain is not True
+        or previous.archive_generation is not None
+        or inode <= 0
+        or anchor.suffix_start >= anchor.size
+    ):
+        return None
+    path = Path(directory) / TRANSCRIPT_FILENAME
+    try:
+        handle = path.open("rb")
+    except OSError:
+        return None
+    with handle:
+        try:
+            st = os.fstat(handle.fileno())
+        except OSError:
+            return None
+        source = _page_source_signature(st)
+        size = st.st_size
+        suffix_len = anchor.size - anchor.suffix_start
+        if (
+            st.st_ino != inode
+            or size <= anchor.size
+            or size - anchor.size > _TAIL_EXTEND_MAX_APPEND_BYTES
+        ):
+            return None
+        handle.seek(anchor.suffix_start)
+        suffix = handle.read(suffix_len)
+        if len(suffix) != suffix_len:
+            return None
+        if not suffix.endswith(b"\n") or _tail_digest(suffix) != anchor.digest:
+            return None
+        handle.seek(anchor.size)
+        appended = handle.read(size - anchor.size)
+        if len(appended) != size - anchor.size:
+            return None
+        try:
+            end_stat = os.fstat(handle.fileno())
+        except OSError:
+            return None
+    verified = source if _page_source_signature(end_stat) == source else None
+    new_entries: list[TranscriptEntry] = []
+    for raw in appended.split(b"\n"):
+        if not raw.strip():
+            continue
+        entry = TranscriptEntry.from_json(raw.decode("utf-8", errors="replace"))
+        if entry is None:
+            continue
+        if visible_only and not _is_visible_page_entry(entry):
+            continue
+        new_entries.append(entry)
+    old = previous.entries
+    old_count = len(old)
+    if len(new_entries) >= limit:
+        entries = tuple(new_entries[-limit:])
+        has_more = len(new_entries) > limit or old_count > 0 or previous.has_more
+    else:
+        need = limit - len(new_entries)
+        if old_count > need:
+            entries = old[old_count - need :] + tuple(new_entries)
+            has_more = True
+        else:
+            entries = old + tuple(new_entries)
+            has_more = previous.has_more
+    page = TranscriptPage(
+        entries=entries,
+        has_more=has_more,
+        source_signature=verified,
+        source_is_plain=True,
+        archive_generation=None,
+    )
+    new_anchor = TailAnchor(
+        suffix_start=anchor.suffix_start,
+        size=size,
+        digest=_tail_digest(suffix, appended),
+    )
+    return page, new_anchor
 
 
 @dataclass(frozen=True)

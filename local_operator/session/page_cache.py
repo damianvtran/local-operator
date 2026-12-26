@@ -39,6 +39,19 @@ rather than notifications anyone must remember to send:
 - a rollback may retain its old bytes but gets a fresh read witness, which is
   what consumers require when pairing pages to immutable index publications.
 
+TAIL PAGES REUSE ACROSS AN APPEND. A plain-journal tail read (no cursor) also
+stores a :class:`TailAnchor`: the blake2b digest of the journal suffix its
+returned rows were decoded from. After an append the size in the key makes the
+old entry a miss, but before paying a full page decode ``_read_and_publish``
+offers the newest anchored tail page of the same journal (directory, inode,
+limit, visible_only) to :func:`transcript.extend_cached_tail_page`, which
+verifies the digest, decodes only the bytes past the cached size, fills the
+remaining slots from the cached rows with the exact ``has_more`` the reader
+would compute, and returns the new suffix's anchor. Every mismatch — a
+rewritten suffix, a replaced inode, a cursor request, an oversized append —
+answers ``None`` and the ordinary read runs, so the extension can only make a
+miss cheaper, never different.
+
 NO WRITER CALLBACK, NO GENERATION SUBSCRIPTION, and no lock besides the one the
 pool already has (see ``DesktopSessions.session``): the fingerprint IS the
 invalidation. Anything that notified this cache would be a mechanism beside the
@@ -85,8 +98,11 @@ from pydantic import BaseModel
 
 from local_operator.session import compression, open_io, open_trace
 from local_operator.session.transcript import (
+    TailAnchor,
     TranscriptPage,
+    extend_cached_tail_page,
     read_transcript_page,
+    tail_anchor_for_page,
     validate_page_request,
 )
 
@@ -306,6 +322,10 @@ class TranscriptPageCache:
         self, *, entries: int = PAGE_CACHE_ENTRIES, byte_budget: int = PAGE_CACHE_BYTES
     ) -> None:
         self._entries: OrderedDict[PageKey, tuple[TranscriptPage, int]] = OrderedDict()
+        #: Tail anchors by the key they were measured under (only tail reads of
+        #: plain journals carry one). Dropped with their entry, so the anchor
+        #: set is bounded by the entry set.
+        self._anchors: dict[PageKey, TailAnchor] = {}
         self._accounted = 0
         self._entries_cap = entries
         self._byte_cap = byte_budget
@@ -360,12 +380,19 @@ class TranscriptPageCache:
         """
         self.put_sized(key, page, retained_bytes((key, page), self.admit_limit))
 
-    def put_sized(self, key: PageKey, page: TranscriptPage, size: int | None) -> None:
+    def put_sized(
+        self,
+        key: PageKey,
+        page: TranscriptPage,
+        size: int | None,
+        anchor: TailAnchor | None = None,
+    ) -> None:
         """Admit ``page`` at an already-measured ``size`` (``None`` = over :attr:`admit_limit`).
 
         ``size`` must be ``retained_bytes((key, page), self.admit_limit)`` for
         THIS cache, measured on the same unmutated page; the byte bound is only
-        as honest as that figure.
+        as honest as that figure. ``anchor``, when given, is the verified tail
+        suffix the page was decoded from (see :func:`tail_anchor_for_page`).
         """
         if size is None:
             self.oversize += 1
@@ -373,14 +400,66 @@ class TranscriptPageCache:
         previous = self._entries.pop(key, None)
         if previous is not None:
             self._accounted -= previous[1]
+        self._anchors.pop(key, None)
         while self._entries and (
             len(self._entries) >= self._entries_cap
             or self._accounted + size > self._byte_cap - _PAGE_CACHE_ALLOWANCE
         ):
-            _, (_, removed) = self._entries.popitem(last=False)
+            evicted_key, (_, removed) = self._entries.popitem(last=False)
+            self._anchors.pop(evicted_key, None)
             self._accounted -= removed
         self._entries[key] = (page, size)
+        if anchor is not None:
+            self._anchors[key] = anchor
         self._accounted += size
+
+    def reusable_tail_anchor(self, key: PageKey) -> tuple[TranscriptPage, TailAnchor] | None:
+        """Newest cached tail page that ``key`` can be extended from, if any.
+
+        Only a tail request (no cursor, no anchor window) of a plain journal can
+        extend: the matching cached entry is the newest page of the SAME journal
+        (same directory and inode) with the same ``limit`` and ``visible_only``
+        whose size is smaller than ``key``'s (the journal grew) and whose
+        verified anchor covers its whole returned suffix. Keyed by
+        ``(directory, inode)`` so a replaced file (new inode) never extends.
+        """
+        if (
+            key.before_id is not None
+            or key.through_id is not None
+            or key.around_id is not None
+            or key.before is not None
+            or key.after is not None
+            or key.archive_generation is not None
+        ):
+            return None
+        best: tuple[int, TranscriptPage, TailAnchor] | None = None
+        for old_key, anchor in self._anchors.items():
+            if (
+                old_key.directory != key.directory
+                or old_key.inode != key.inode
+                or old_key.limit != key.limit
+                or old_key.visible_only != key.visible_only
+                or old_key.size >= key.size
+                or anchor.size != old_key.size
+                or anchor.size <= anchor.suffix_start
+            ):
+                continue
+            cached = self._entries.get(old_key)
+            if cached is None:
+                continue
+            page = cached[0]
+            if (
+                page.source_signature is None
+                or page.source_is_plain is not True
+                or page.archive_generation is not None
+                or not page.entries
+            ):
+                continue
+            if best is None or anchor.size > best[0]:
+                best = (anchor.size, page, anchor)
+        if best is None:
+            return None
+        return best[1], best[2]
 
     def invalidate(self, directory: str | Path) -> None:
         """Drop every page of one session directory, whatever its identity.
@@ -392,11 +471,13 @@ class TranscriptPageCache:
         prefix = str(Path(directory))
         for key in [k for k in self._entries if k.directory == prefix]:
             _, removed = self._entries.pop(key)
+            self._anchors.pop(key, None)
             self._accounted -= removed
 
     def reset(self) -> None:
         """Drop everything, counters included. For tests and for a benchmark cell."""
         self._entries.clear()
+        self._anchors.clear()
         self._accounted = 0
         self.hits = 0
         self.misses = 0
@@ -518,8 +599,26 @@ async def _read_and_publish(
     the walk is bounded by ``admit_limit`` either way.
     """
     cache = _PAGE_CACHE
+    # The extension candidate is resolved HERE, on the loop: cache state is
+    # loop-owned (see the module docstring) while the read below runs in a
+    # worker thread, which only reads the frozen page and anchor it was handed.
+    candidate = cache.reusable_tail_anchor(key) if key is not None else None
 
-    def read_and_size() -> tuple[TranscriptPage, int | None]:
+    def read_and_size() -> tuple[TranscriptPage, int | None, TailAnchor | None]:
+        if candidate is not None:
+            previous, anchor = candidate
+            extended = extend_cached_tail_page(
+                directory,
+                previous=previous,
+                anchor=anchor,
+                inode=key.inode if key is not None else 0,
+                limit=limit,
+                visible_only=visible_only,
+            )
+            if extended is not None:
+                page_out, anchor_out = extended
+                size_out = retained_bytes((key, page_out), cache.admit_limit) if key else None
+                return page_out, size_out, anchor_out
         cursor_id = through_id or before_id or around_id
         offset_hint = _resolve_cursor_offset_hint(directory, cursor_id, key)
         page = read_transcript_page(
@@ -534,10 +633,18 @@ async def _read_and_publish(
             visible_only=visible_only,
         )
         if key is None:
-            return page, None
-        return page, retained_bytes((key, page), cache.admit_limit)
+            return page, None, None
+        size = retained_bytes((key, page), cache.admit_limit)
+        # Only a tail read of a plain journal is extendable after an append;
+        # ``tail_anchor_for_page`` itself answers None for archived/raced pages.
+        anchor_out = (
+            tail_anchor_for_page(directory, page)
+            if through_id is None and before_id is None and around_id is None
+            else None
+        )
+        return page, size, anchor_out
 
-    page, size = await open_io.offload(read_and_size)
+    page, size, anchor = await open_io.offload(read_and_size)
     if (
         key is not None
         # A re-stat of an archive binds the key, not the decoded rows. A
@@ -556,7 +663,7 @@ async def _read_and_publish(
         )
         == key
     ):
-        cache.put_sized(key, page, size)
+        cache.put_sized(key, page, size, anchor)
     return page
 
 
