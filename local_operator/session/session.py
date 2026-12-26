@@ -1017,6 +1017,178 @@ def _filter_intermediate_staging_candidates(
     return filtered
 
 
+def _lookup_baseline_stat_for_candidate(
+    baseline_stats: Mapping[str, tuple[int, int]],
+    raw_path: str,
+    resolved: Path,
+    *,
+    cwd: Path | None,
+) -> tuple[int, int] | None:
+    """Resolve a candidate path's baseline ``(mtime_ns, size)`` entry if present."""
+    rel_norm = _relative_gate_display_path(resolved, cwd=cwd)
+    entry = (
+        baseline_stats.get(rel_norm)
+        or baseline_stats.get(raw_path)
+        or baseline_stats.get(str(resolved))
+    )
+    if entry is not None:
+        return entry
+    try:
+        real_str = os.path.realpath(str(resolved))
+    except OSError:
+        return None
+    return baseline_stats.get(real_str)
+
+
+def _filter_non_target_working_copies(
+    entries: Sequence[tuple[str, Path]],
+    *,
+    cwd: Path | None,
+    request_text: str = "",
+    baseline_stats: Mapping[str, tuple[int, int]] | None = None,
+) -> list[tuple[str, Path]]:
+    """Drop unrequested newly-created working copies once a prompt-named target updated in place.
+
+    Zero-FP 4-part conjunction — drops candidate ``C`` iff ALL FOUR hold:
+    1. ``request_text`` is non-empty and does NOT explicitly request a new
+       filename/copy/export (``_EXPLICIT_NEW_FILENAME_RE``);
+    2. At least one prompt-named pre-existing file ``T`` of the same extension
+       is present in ``entries`` AND was modified in place since turn start
+       (``stat(T) != baseline_stats[T]``);
+    3. ``C`` (``C != T``, same extension) was NOT present in ``baseline_stats``
+       (newly created during this turn); AND
+    4. Neither ``C``'s path, filename, nor stem (when ``len(stem) >= 3``) is
+       mentioned in ``request_text``.
+    """
+    if len(entries) <= 1 or not request_text or not baseline_stats:
+        return list(entries)
+
+    from local_operator.harness.artifact_ledger import extract_prompt_mentioned_paths
+    from local_operator.harness.verifier_preview import _EXPLICIT_NEW_FILENAME_RE
+
+    if _EXPLICIT_NEW_FILENAME_RE.search(request_text) is not None:
+        return list(entries)
+
+    mentioned_reals: set[str] = set()
+    for raw_m in extract_prompt_mentioned_paths(request_text, cwd=cwd):
+        try:
+            mp = Path(raw_m).expanduser()
+            if not mp.is_absolute() and cwd is not None:
+                mp = cwd / mp
+            mentioned_reals.add(os.path.realpath(str(mp)))
+        except OSError:
+            continue
+
+    annotated: list[tuple[str, Path, str, str, tuple[int, int] | None, tuple[int, int] | None]] = []
+    modified_named_targets_by_ext: dict[str, set[str]] = {}
+    for raw, resolved in entries:
+        ext_low = resolved.suffix.lower()
+        try:
+            real_key = os.path.realpath(str(resolved))
+        except OSError:
+            real_key = str(resolved)
+        base_stat = _lookup_baseline_stat_for_candidate(baseline_stats, raw, resolved, cwd=cwd)
+        cur_stat: tuple[int, int] | None = None
+        try:
+            if resolved.is_file():
+                st = resolved.stat()
+                cur_stat = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            cur_stat = None
+
+        rel_norm = _relative_gate_display_path(resolved, cwd=cwd)
+        if (
+            ext_low
+            and base_stat is not None
+            and cur_stat is not None
+            and cur_stat != base_stat
+            and (
+                real_key in mentioned_reals
+                or _is_path_explicitly_named_in_request(rel_norm, resolved.name, request_text)
+            )
+        ):
+            modified_named_targets_by_ext.setdefault(ext_low, set()).add(real_key)
+        annotated.append((raw, resolved, ext_low, real_key, base_stat, cur_stat))
+
+    if not modified_named_targets_by_ext:
+        return list(entries)
+
+    filtered: list[tuple[str, Path]] = []
+    for raw, resolved, ext_low, real_key, base_stat, _cur_stat in annotated:
+        targets_for_ext = modified_named_targets_by_ext.get(ext_low)
+        if targets_for_ext and real_key not in targets_for_ext and base_stat is None:
+            rel_norm = _relative_gate_display_path(resolved, cwd=cwd)
+            path_or_name_named = _is_path_explicitly_named_in_request(
+                rel_norm, resolved.name, request_text
+            ) or _is_path_explicitly_named_in_request(
+                raw.replace("\\", "/"), resolved.name, request_text
+            )
+            stem = resolved.stem
+            stem_named = (
+                len(stem) >= 3
+                and re.search(rf"\b{re.escape(stem)}\b", request_text, re.IGNORECASE) is not None
+            )
+            if not path_or_name_named and not stem_named:
+                continue
+        filtered.append((raw, resolved))
+    return filtered
+
+
+_TIME_EXHAUSTION_REPORT_RE = re.compile(
+    r"\b(?:ran\s+out\s+of\s+time"
+    r"|out\s+of\s+time"
+    r"|insufficient\s+time\s+remaining"
+    r"|not\s+enough\s+time\s+remaining"
+    r"|time\s+(?:limit|budget)\s+(?:reached|exhausted|expired)"
+    r"|cannot\s+(?:finish|complete)\s+(?:in|within)\s+(?:the\s+)?remaining\s+time"
+    r"|timed?\s+out\s+waiting)\b",
+    re.IGNORECASE,
+)
+
+
+def _assistant_reported_time_exhaustion(text: str) -> bool:
+    """Return True when the assistant's closing text explicitly reports wall-time exhaustion."""
+    return bool(text and _TIME_EXHAUSTION_REPORT_RE.search(text) is not None)
+
+
+def _scan_contract_repair_dir(dir_path: Path) -> tuple[tuple[str, int, int], ...]:
+    """Return bounded sorted ``(name, mtime_ns, size)`` entries for regular non-ephemeral files."""
+    from local_operator.harness.artifact_ledger import (
+        INTERMEDIATE_STAGING_DIR_NAMES,
+        _is_ephemeral_or_lock_filename,
+    )
+
+    items: list[tuple[str, int, int]] = []
+    try:
+        if not dir_path.is_dir():
+            return ()
+        scanned = 0
+        with os.scandir(dir_path) as it:
+            for entry in it:
+                name = entry.name
+                if (
+                    not name
+                    or name.startswith(".")
+                    or name.lower() in INTERMEDIATE_STAGING_DIR_NAMES
+                    or _is_ephemeral_or_lock_filename(name)
+                ):
+                    continue
+                scanned += 1
+                if scanned > 512:
+                    break
+                try:
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                items.append((name, st.st_mtime_ns, st.st_size))
+    except OSError:
+        return ()
+    items.sort(key=lambda row: row[0])
+    return tuple(items[:256])
+
+
 def _resolve_deterministic_gate_path(
     raw_path: str,
     *,
@@ -8692,6 +8864,9 @@ class Session:
         self._turn_contract_verify_repair_start_tool_calls: int = 0
         self._turn_contract_verify_repair_start_explicit_writes: dict[str, int] = {}
         self._turn_contract_verify_repair_start_target_stats: dict[str, tuple[int, int] | None] = {}
+        self._turn_contract_verify_repair_start_dir_entries: dict[
+            str, tuple[tuple[str, int, int], ...]
+        ] = {}
         self._turn_contract_verify_repair_start_git_writes: int = 0
         self._turn_active_repair_gate_start_ns: int = 0
         self._turn_staged_publish_seen: dict[str, int] = {}
@@ -10384,19 +10559,22 @@ class Session:
     def _preserves_dispatched_reminders(self) -> bool:
         """Whether already-dispatched continuation reminders stay wire-immutable.
 
-        On Vertex AI Gemini 4+ (``gemini-4-neon``), retroactively deleting even
-        a single tail reminder from ``contents`` collapses
-        ``cachedContentTokenCount`` back to ``tools + systemInstruction``
-        (~23k-30k tokens), losing 100k-185k cached tokens in <1 s and often
-        triggering a 2-touch cold-read cascade. Pinning already-dispatched
-        reminders until compaction preserves an append-only prefix while
-        leaving unsent reminders' pre-dispatch expiry unchanged. Reads
-        ``self.effective_model`` so active fallback routes follow the serving
-        model.
+        On every prompt-cached route (``supports_prompt_cache=True``, including
+        Anthropic/Bedrock, OpenAI Responses/Chat, and Vertex/Gemini) as well as
+        Gemini 4+ routes whose spec may omit the flag, retroactively deleting an
+        already-dispatched tail reminder from ``messages`` invalidates the KV
+        prefix from that point onward (collapsing 50k-185k cached tokens on long
+        turns). Pinning already-dispatched reminders until compaction keeps the
+        wire prefix strictly append-only while leaving unsent pre-dispatch expiry
+        unchanged. Reads ``self.effective_model`` so active fallbacks follow the
+        serving model.
         """
         from local_operator.model.ids import is_gemini_4_or_later
 
-        return is_gemini_4_or_later(self.effective_model.model_id)
+        eff = self.effective_model
+        return bool(getattr(eff, "supports_prompt_cache", False)) or is_gemini_4_or_later(
+            eff.model_id
+        )
 
     def _prune_dispatched_reminders(self) -> None:
         """Drop pinned reminder wire records whose source row left ``_context.messages``."""
@@ -24192,6 +24370,71 @@ class Session:
         }
         return bool({"eval", "bash"} & held)
 
+    def _has_live_soft_detached_pid(self) -> bool:
+        """Whether any 5m-TTL soft-detached foreground bash watcher is still live."""
+        watchers = getattr(self, "_soft_detached_watchers", None)
+        if not isinstance(watchers, Mapping) or not watchers:
+            return False
+        return any(not task.done() for task in watchers.values())
+
+    def _last_tool_batch_was_soft_detach_or_poll(self) -> bool:
+        """Whether every call in the just-completed tool batch was a soft-detach or live poll."""
+        messages = self._context.messages
+        if not messages:
+            return False
+        tool_msgs: list[Message] = []
+        prev_assistant: Message | None = None
+        for msg in reversed(messages):
+            if not isinstance(msg, Message):
+                break
+            if msg.role == "tool":
+                tool_msgs.append(msg)
+                continue
+            if tool_msgs:
+                if msg.role == "assistant":
+                    prev_assistant = msg
+                break
+            if (
+                msg.role == "user"
+                and isinstance(msg.provider_payload, Mapping)
+                and msg.provider_payload.get(RENDERED_INJECTION_KEY)
+            ):
+                continue
+            break
+        if not tool_msgs:
+            return False
+
+        from local_operator.harness.loop import _is_soft_detached_poll_call
+
+        watchers = getattr(self, "_soft_detached_watchers", None)
+        live_pids: set[int] = (
+            {
+                int(pid)
+                for pid, task in watchers.items()
+                if isinstance(pid, int)
+                and not isinstance(pid, bool)
+                and pid > 0
+                and not task.done()
+            }
+            if isinstance(watchers, Mapping)
+            else set()
+        )
+        call_by_id = (
+            {tc.id: tc for tc in (prev_assistant.tool_calls or ())}
+            if prev_assistant is not None
+            else {}
+        )
+        for msg in tool_msgs:
+            payload = msg.provider_payload if isinstance(msg.provider_payload, Mapping) else {}
+            details = payload.get("details")
+            if isinstance(details, Mapping) and details.get("soft_detached") is True:
+                continue
+            tc = call_by_id.get(msg.tool_call_id or "")
+            if tc is not None and _is_soft_detached_poll_call(tc, tracked_pids=live_pids):
+                continue
+            return False
+        return True
+
     def _consume_scoped_budget_wrapup_notice(self) -> str | None:
         """Poll active scoped request budgets and one-shot mid-turn workflow advisories.
 
@@ -24217,6 +24460,23 @@ class Session:
                 max_reqs = int(getattr(budget, "max_requests", 0) or 0)
                 used_reqs = int(getattr(budget, "used", 0) or 0)
                 if enforced and scope in _SAVE_COMMIT_GRACE_SCOPES:
+                    # Refund 1 request on enforced completion-gate scopes while
+                    # actively polling a live soft-detached background render so
+                    # healthy polls do not burn through repair budgets or kill
+                    # the render mid-flight (bounded to 12 extensions & >=45s wall).
+                    rem_wall_soft = self._remaining_wall_s()
+                    if (
+                        self._has_live_soft_detached_pid()
+                        and self._last_tool_batch_was_soft_detach_or_poll()
+                        and (
+                            rem_wall_soft is None
+                            or (math.isfinite(rem_wall_soft) and rem_wall_soft >= 45.0)
+                        )
+                        and callable(getattr(budget, "grant_soft_detach_poll_extension", None))
+                    ):
+                        if budget.grant_soft_detach_poll_extension():
+                            rem_tools = int(getattr(budget, "remaining_tool_requests", 1))
+                            max_reqs = int(getattr(budget, "max_requests", 0) or 0)
                     # Publish-Now directive at rem == 2 (or 1 on tiny budgets)
                     # whenever a newer staged candidate sits in scratchpad.
                     publish_threshold = 2 if max_reqs >= 5 else 1
@@ -24312,6 +24572,7 @@ class Session:
                 and int(getattr(ledger, "gui_tool_calls", 0) or 0) >= GUI_THRASH_HINT_MIN_UI_CALLS
                 and int(getattr(ledger, "programmatic_tool_calls", 0) or 0)
                 <= GUI_THRASH_HINT_MAX_PROGRAMMATIC_CALLS
+                and bool(getattr(self._context, "gui_visually_stalled", True))
                 and self._has_programmatic_tools()
             ):
                 from local_operator.harness.completion_gate import (
@@ -42018,6 +42279,7 @@ class Session:
         self._turn_contract_verify_repair_start_tool_calls = 0
         self._turn_contract_verify_repair_start_explicit_writes = {}
         self._turn_contract_verify_repair_start_target_stats = {}
+        self._turn_contract_verify_repair_start_dir_entries = {}
         self._turn_contract_verify_repair_start_git_writes = 0
         self._turn_active_repair_gate_start_ns = 0
         self._turn_staged_publish_seen = {}
@@ -43679,6 +43941,12 @@ class Session:
             cwd=cwd_path,
             request_text=request_text,
         )
+        candidate_entries = _filter_non_target_working_copies(
+            candidate_entries,
+            cwd=cwd_path,
+            request_text=request_text,
+            baseline_stats=self._turn_baseline_stats,
+        )
 
         if not candidate_entries and not has_git_write_activity and not has_scratchpad_check:
             self._turn_integrity_gate_checked_watermark = watermark
@@ -43979,6 +44247,8 @@ class Session:
         if remaining_wall_s is not None and (
             not math.isfinite(remaining_wall_s) or remaining_wall_s < CONTRACT_VERIFY_MIN_WALL_S
         ):
+            return False
+        if self._should_skip_late_wall_time_exhaustion():
             return False
         remaining_usd = self._remaining_usd()
         if remaining_usd is not None and (
@@ -44872,7 +45142,7 @@ class Session:
 
         stats: dict[str, tuple[int, int] | None] = {}
         for raw_p in raw_paths:
-            if len(stats) >= 24:
+            if len(stats) >= 48:
                 break
             entry = self._resolve_contract_repair_target_entry(
                 raw_p, cwd_path=cwd_path, scratchpad_dir=scratchpad_dir
@@ -44880,6 +45150,47 @@ class Session:
             if entry is not None:
                 stats[entry[0]] = entry[1]
         return stats
+
+    def _snapshot_contract_repair_dir_entries(
+        self,
+        target_stats: Mapping[str, tuple[int, int] | None],
+    ) -> dict[str, tuple[tuple[str, int, int], ...]]:
+        """Snapshot bounded file listings of up to 8 unique target/cwd directories.
+
+        Detects indirect ``bash``/``eval`` edits, creates, renames, and ``rm``
+        deletes during ``contract-verify-repair`` even when passive discovery is
+        disabled under PR #5846, while staying unchanged on read-only checks.
+        """
+        candidate_dirs: list[Path] = []
+        for target_real in target_stats:
+            candidate_dirs.append(Path(target_real).parent)
+        if self._cwd:
+            candidate_dirs.append(Path(self._cwd).expanduser())
+
+        snaps: dict[str, tuple[tuple[str, int, int], ...]] = {}
+        for d in candidate_dirs:
+            if len(snaps) >= 8:
+                break
+            try:
+                if not d.is_dir():
+                    continue
+                d_real = os.path.realpath(str(d))
+            except OSError:
+                continue
+            if d_real in snaps:
+                continue
+            snaps[d_real] = _scan_contract_repair_dir(Path(d_real))
+        return snaps
+
+    def _should_skip_late_wall_time_exhaustion(self) -> bool:
+        """True iff wall-capped with <210s left and assistant reported time exhaustion.
+
+        Strictly a no-op when ``_remaining_wall_s()`` is ``None`` (#5622).
+        """
+        rem_wall = self._remaining_wall_s()
+        if rem_wall is None or not math.isfinite(rem_wall) or rem_wall >= 210.0:
+            return False
+        return _assistant_reported_time_exhaustion(self._last_turn_assistant_text())
 
     @staticmethod
     def _count_ledger_git_writes(ledger: Any) -> int:
@@ -44944,6 +45255,7 @@ class Session:
         # change, or new workspace delta) so conservative read-only eval / GUI
         # inspection calls never falsely trigger a wasted Round-2 recheck.
         start_target_stats = dict(self._turn_contract_verify_repair_start_target_stats)
+        start_dir_entries = dict(self._turn_contract_verify_repair_start_dir_entries)
         start_explicit_writes = dict(self._turn_contract_verify_repair_start_explicit_writes)
         start_step_seq = self._turn_contract_verify_repair_start_step_seq
         raw_cur_explicit_writes = (
@@ -44974,6 +45286,11 @@ class Session:
                 if prev_stat is not None:
                     target_stat_changed = True
                     break
+
+        dir_entries_changed = any(
+            _scan_contract_repair_dir(Path(dir_real)) != prev_entries
+            for dir_real, prev_entries in start_dir_entries.items()
+        )
 
         git_writes_advanced = (
             self._count_ledger_git_writes(ledger)
@@ -45011,7 +45328,12 @@ class Session:
         file_mut_increased = cur_file_mut > self._turn_contract_verify_repair_start_file_mutations
         gui_mut_increased = cur_gui_mut > self._turn_contract_verify_repair_start_gui_mutations
 
-        if explicit_write_advanced or target_stat_changed or git_writes_advanced:
+        if (
+            explicit_write_advanced
+            or target_stat_changed
+            or dir_entries_changed
+            or git_writes_advanced
+        ):
             edited_since_repair_start = True
         elif is_pure_local_file_repair:
             # Pure local-file repair where no tracked target changed and no
@@ -45231,6 +45553,12 @@ class Session:
                 recheck_candidates,
                 cwd=cwd_path_r2,
                 request_text=saved_req_text,
+            )
+            filtered_r2 = _filter_non_target_working_copies(
+                filtered_r2,
+                cwd=cwd_path_r2,
+                request_text=saved_req_text,
+                baseline_stats=self._turn_baseline_stats,
             )
             recheck_mutated_paths = [
                 _relative_gate_display_path(res_p, cwd=self._cwd or None)
@@ -45456,6 +45784,12 @@ class Session:
             resolved_candidates,
             cwd=cwd_path_cv,
             request_text=clean_request_text,
+        )
+        filtered_cv_candidates = _filter_non_target_working_copies(
+            filtered_cv_candidates,
+            cwd=cwd_path_cv,
+            request_text=clean_request_text,
+            baseline_stats=self._turn_baseline_stats,
         )
         for raw_path, resolved in filtered_cv_candidates:
             if len(mutated_entries) >= H1_MAX_MUTATED_FILES:
@@ -45692,6 +46026,10 @@ class Session:
             cleanup_contract_dir(outcome.contract_dir)
             return []
 
+        if self._should_skip_late_wall_time_exhaustion():
+            cleanup_contract_dir(outcome.contract_dir)
+            return []
+
         # Retain ephemeral contract_dir until Round-2 deterministic / H2 recheck completes.
         self._turn_contract_verify_dir = outcome.contract_dir
         self._turn_contract_verify_h1_dir = outcome.h1_dir
@@ -45728,6 +46066,11 @@ class Session:
                 self._turn_contract_verify_h1_defects,
                 self._turn_contract_verify_h2_defects,
                 ledger,
+            )
+        )
+        self._turn_contract_verify_repair_start_dir_entries = (
+            self._snapshot_contract_repair_dir_entries(
+                self._turn_contract_verify_repair_start_target_stats
             )
         )
         self._turn_contract_verify_repair_start_git_writes = self._count_ledger_git_writes(ledger)

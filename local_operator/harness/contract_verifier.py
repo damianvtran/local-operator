@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import math
@@ -120,10 +121,10 @@ UNIFIED_WARM_RECHECK_WALL_TIMEOUT_S = 60.0
 #: single cold unified verifier instead of appending a warm fork.
 WARM_VERIFIER_CONTEXT_SATURATION_FRAC = 0.85
 
-#: Gen 28 Precision-Calibrated Cold Adversarial Verifier budgets & defaults.
-COLD_VERIFIER_MAX_REQUESTS = 6
+#: Gen 29 Precision-Calibrated Cold Adversarial Verifier budgets & defaults.
+COLD_VERIFIER_MAX_REQUESTS = 7
 COLD_VERIFIER_MAX_INSPECTION_TURNS = 2
-MAX_BROWSER_INSPECT_BONUS_TURNS = 0
+MAX_BROWSER_INSPECT_BONUS_TURNS = 1
 COLD_VERIFIER_WALL_TIMEOUT_S = 180.0
 COLD_DELTA_RECHECK_MAX_REQUESTS = 4
 COLD_DELTA_RECHECK_WALL_TIMEOUT_S = 60.0
@@ -454,6 +455,85 @@ def _is_unsafe_credential_hardcode_demand(
     return False
 
 
+_INCOMPLETE_INSPECTION_ADMISSION_RE = re.compile(
+    r"\b(?:could\s+not\s+(?:verify|check|inspect|confirm)"
+    r"|unable\s+to\s+(?:verify|check|inspect|confirm)"
+    r"|not\s+(?:yet\s+)?(?:verified|checked|inspected)"
+    r"|inspection\s+(?:budget|turn\s+limit)\s+(?:exhausted|reached)"
+    r"|output\s+was\s+truncated\s+before"
+    r"|truncated\s+before\s+(?:printing|checking|verifying)"
+    r"|did\s+not\s+have\s+(?:enough\s+)?turns?\s+to\s+(?:verify|check|inspect))\b",
+    re.IGNORECASE,
+)
+_CONCRETE_CONTRADICTING_VALUE_RE = re.compile(
+    r"(?:\b(?:observed|found|got|returned|contains|equals|actual\s*=)"
+    r"\s*[:=]?\s*[\d\"'\[\{]|\bFAIL:)",
+    re.IGNORECASE,
+)
+
+
+def _is_incomplete_inspection_defect(
+    *,
+    actual: str,
+    observed_evidence: str,
+    any_output_truncated: bool = False,
+    any_inspection_error: bool = False,
+) -> bool:
+    """Return True when a defect merely admits incomplete verification with no contradiction.
+
+    Prevents false FAILs when a verifier runs out of turns or hits stdout
+    truncation before checking a requirement, while preserving every real defect
+    that quotes a concrete contradicting observed value or ``FAIL:`` assertion.
+    """
+    del any_output_truncated, any_inspection_error
+    combined = f"{actual or ''} {observed_evidence or ''}"
+    if _INCOMPLETE_INSPECTION_ADMISSION_RE.search(combined) is None:
+        return False
+    return _CONCRETE_CONTRADICTING_VALUE_RE.search(combined) is None
+
+
+_BEST_EFFORT_DISCLAIMER_RE = re.compile(
+    r"\b(?:best[\s-]?effort"
+    r"|not\s+guaranteed"
+    r"|cannot\s+(?:be\s+)?guaranteed?"
+    r"|subject\s+to\s+availability"
+    r"|preference\s+only"
+    r"|non[\s-]?binding\s+request"
+    r"|request\s+only"
+    r"|not\s+100%\s+guaranteed)\b",
+    re.IGNORECASE,
+)
+_HARD_SUBMISSION_OR_CONSTRAINT_MISS_RE = re.compile(
+    r"\b(?:not\s+(?:submitted|booked|placed|completed|selected|checked|applied|entered|saved)"
+    r"|left\s+(?:blank|unchecked|unselected|empty)"
+    r"|missing\s+(?:order|booking|confirmation|selection)"
+    r"|wrong\s+(?:date|time|price|item|quantity|address|name)"
+    r"|exceeds?\s+(?:budget|limit|cap))\b",
+    re.IGNORECASE,
+)
+
+
+def _is_best_effort_disclaimer_defect(
+    *,
+    check_name: str,
+    expected: str,
+    actual: str,
+    observed_evidence: str,
+) -> bool:
+    """Return True when a defect flags a standard vendor best-effort disclaimer.
+
+    Strictly rejects downgrade whenever ``actual`` reports an unsubmitted,
+    unselected, missing, wrong, or over-budget hard constraint failure.
+    """
+    del check_name
+    combined = f"{actual or ''} {observed_evidence or ''} {expected or ''}"
+    if _BEST_EFFORT_DISCLAIMER_RE.search(combined) is None:
+        return False
+    if _HARD_SUBMISSION_OR_CONSTRAINT_MISS_RE.search(actual or "") is not None:
+        return False
+    return True
+
+
 def _is_non_deliverable_visual_noise_defect(
     *,
     target: str,
@@ -711,6 +791,7 @@ CONTRACT_DIR_PREFIX = "lop-verify-"
 #: Regex matching strict ``FAIL:`` / ``R<k> FAIL:`` lines emitted by verifier cells.
 _FAIL_LINE_RE = re.compile(r"^\s*(?:R\d+\s+)?FAIL:\s*\S+.*$", re.MULTILINE)
 _PASS_LINE_RE = re.compile(r"^\s*(?:R\d+\s+)?PASS:\s*\S+.*$", re.MULTILINE)
+_UNVERIFIED_LINE_RE = re.compile(r"^\s*(?:R\d+\s+)?UNVERIFIED:\s*(.+)$", re.MULTILINE)
 _WHITESPACE_RE = re.compile(r"\s+")
 _RECHECK_SCRIPT_ENV_ERROR_RE = re.compile(
     r"\b(?:ModuleNotFoundError|ImportError|SyntaxError|IndentationError|NameError)\b"
@@ -725,6 +806,8 @@ _PROMOTABLE_PREFLIGHT_HARD_CODES: frozenset[str] = frozenset(
         "NATIVE_CLI_VALIDATION_FAILED",
         "XLSX_RECALC_FORMULA_ERRORS",
         "XLSX_CHART_BROKEN_SERIES_REF",
+        "XLSX_INPUT_CELLS_OVERWRITTEN_WITH_FORMULAS",
+        "XLSX_SUMMARY_ROW_DELETED",
         "MEDIA_PROBE_FAILED",
         "CAD_GEOMETRY_INVALID",
         "UNMODIFIED_NAMED_TARGET_WITH_NEW_SIBLING",
@@ -745,6 +828,22 @@ _PREFLIGHT_CODE_SIGNAL_KEYWORDS: Mapping[str, tuple[str, ...]] = {
         "formula error",
     ),
     "XLSX_CHART_BROKEN_SERIES_REF": ("chart", "series", "broken", "#ref!", "missing sheet"),
+    "XLSX_INPUT_CELLS_OVERWRITTEN_WITH_FORMULAS": (
+        "input",
+        "formula",
+        "overwritten",
+        "literal",
+        "numeric",
+        "hardcoded",
+    ),
+    "XLSX_SUMMARY_ROW_DELETED": (
+        "summary",
+        "total",
+        "subtotal",
+        "deleted",
+        "missing",
+        "row",
+    ),
     "MEDIA_PROBE_FAILED": ("ffprobe", "ffmpeg", "media", "corrupt", "stream", "codec"),
     "CAD_GEOMETRY_INVALID": ("cad", "mesh", "geometry", "non-manifold", "degenerate", "empty"),
     "UNMODIFIED_NAMED_TARGET_WITH_NEW_SIBLING": (
@@ -1397,6 +1496,13 @@ def parse_contract_script_pass_lines(stdout: str) -> tuple[str, ...]:
     if not stdout:
         return ()
     return tuple(line.strip() for line in _PASS_LINE_RE.findall(stdout) if line.strip())
+
+
+def parse_contract_script_unverified_lines(stdout: str) -> tuple[str, ...]:
+    """Extract strict ``[R<k> ]UNVERIFIED: <reason>`` lines from verifier stdout."""
+    if not stdout:
+        return ()
+    return tuple(line.strip() for line in _UNVERIFIED_LINE_RE.findall(stdout) if line.strip())
 
 
 _CHECK_NAME_SEP_RE = re.compile(r"[^a-z0-9]+")
@@ -2195,6 +2301,7 @@ def build_h1_blind_prompt(
     git_diff_stat: str | None = None,
     open_browser_tabs: Sequence[Mapping[str, str]] = (),
     guardrail_blocks: Sequence[str] = (),
+    pre_mutation_backups: Mapping[str, Path] | None = None,
     runtime_capabilities_text: str = "",
     secrets: Sequence[str] = (),
 ) -> str:
@@ -2246,6 +2353,16 @@ def build_h1_blind_prompt(
         sections.extend(f"- {item}" for item in clean_mutated)
     else:
         sections.append("Mutated / discovered workspace deliverables: (none recorded on disk)")
+
+    if pre_mutation_backups:
+        sections.append(
+            "Read-only pre-mutation backups (diff edited deliverables against originals in eval):"
+        )
+        for orig, backup in list(pre_mutation_backups.items())[:8]:
+            sections.append(
+                f"- {scrub_secrets(str(orig), secrets)} -> "
+                f"{scrub_secrets(str(backup), secrets)}"
+            )
 
     clean_inventory = [
         scrub_secrets(str(entry).strip(), secrets)
@@ -2768,6 +2885,29 @@ async def _watch_parent_steer_supersede(parent_session: Any, superseded: asyncio
         await asyncio.sleep(STEER_SUPERSEDE_POLL_S)
 
 
+def _build_static_verifier_prompt_cache_key(
+    *,
+    agent_role: str,
+    system_prompt: str,
+    tool_names: Sequence[str],
+) -> str:
+    """Deterministic static prompt-cache routing key for cold verifier children.
+
+    Hashes ONLY public code constants (role, static system instructions, sorted
+    tool names) — zero user prompt, session ID, workspace path, or secrets — so
+    identical static verifier prefixes reuse warm provider cache slots across
+    Wave 1 -> Round 2 and consecutive tasks while busting automatically whenever
+    prompt instructions or tool menus change.
+    """
+    raw = json.dumps(
+        [agent_role, system_prompt, sorted(tool_names)],
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+    return f"lop-cv-{digest}"
+
+
 async def _run_single_verifier_child(
     *,
     parent_session: Any,
@@ -2792,6 +2932,7 @@ async def _run_single_verifier_child(
     target_effort: str | None = None,
     ro_eval_output_limit_chars: int = H1_RO_EVAL_OUTPUT_LIMIT_CHARS,
     is_delta_recheck: bool = False,
+    multi_target_discovery: bool = False,
 ) -> dict[str, Any]:
     """Launch, observe, bound, and cleanly tear down one read-only verifier child."""
     from local_operator import memory_guard
@@ -2835,6 +2976,7 @@ async def _run_single_verifier_child(
         "follow_up_used": False,
         "recovery_turns_granted": 0,
         "fail_confirm_turns_granted": 0,
+        "truncation_bonus_turns_granted": 0,
         "extra_inspection_turns": 0,
         "browser_bonus_turns_granted": 0,
         "turn_browser_only": False,
@@ -2886,7 +3028,7 @@ async def _run_single_verifier_child(
         non_verdict_tools = tuple(n for n in tool_names if n != SUBMIT_VERDICT_TOOL_NAME)
         on_parallel_flag(bool(non_verdict_tools and SUBMIT_VERDICT_TOOL_NAME in tool_names))
         state["turn_browser_only"] = bool(
-            non_verdict_tools and all(n == BROWSER_INSPECT_TOOL_NAME for n in non_verdict_tools)
+            non_verdict_tools and any(n == BROWSER_INSPECT_TOOL_NAME for n in non_verdict_tools)
         )
         used = _used_turns()
         # Allow ``_refusal_turn()`` (``effective_inspection_turns + 1``) to
@@ -2965,7 +3107,10 @@ async def _run_single_verifier_child(
         if img_count > 0:
             holder["images_inspected"] = int(holder.get("images_inspected", 0) or 0) + img_count
         joined = "\n".join(texts)
-        if details.get("output_limit_hit") or "[output truncated]" in joined:
+        this_call_truncated = bool(
+            details.get("output_limit_hit") or "[output truncated]" in joined
+        )
+        if this_call_truncated:
             holder["any_output_truncated"] = True
         fail_lines = (
             parse_contract_script_fail_lines(joined)
@@ -2974,6 +3119,11 @@ async def _run_single_verifier_child(
         )
         pass_lines = (
             parse_contract_script_pass_lines(joined)
+            if (texts and tool_name == READONLY_EVAL_TOOL_NAME)
+            else ()
+        )
+        unverified_lines = (
+            parse_contract_script_unverified_lines(joined)
             if (texts and tool_name == READONLY_EVAL_TOOL_NAME)
             else ()
         )
@@ -3048,6 +3198,24 @@ async def _run_single_verifier_child(
                 and int(state["extra_inspection_turns"]) < max_extra_inspection
             ):
                 state["browser_bonus_turns_granted"] = int(state["browser_bonus_turns_granted"]) + 1
+                state["extra_inspection_turns"] = min(
+                    max_extra_inspection, int(state["extra_inspection_turns"]) + 1
+                )
+                state["turn_extra_granted_turn"] = current_turn
+            elif (
+                not is_delta_recheck
+                and tool_name == READONLY_EVAL_TOOL_NAME
+                and not bool(result.is_error)
+                and not cell_raised
+                and not turn_already_granted
+                and int(state["truncation_bonus_turns_granted"]) < 1
+                and int(state["extra_inspection_turns"]) < max_extra_inspection
+                and (
+                    this_call_truncated
+                    or (current_turn == 1 and multi_target_discovery and bool(unverified_lines))
+                )
+            ):
+                state["truncation_bonus_turns_granted"] = 1
                 state["extra_inspection_turns"] = min(
                     max_extra_inspection, int(state["extra_inspection_turns"]) + 1
                 )
@@ -3153,6 +3321,11 @@ async def _run_single_verifier_child(
         tool_gate=surface_tool_gate,
         follow_up_prompt=maybe_follow_up,
         stop_when=lambda: bool(holder.get("submitted")),
+        prompt_cache_key=_build_static_verifier_prompt_cache_key(
+            agent_role=agent_role,
+            system_prompt=str(getattr(profile, "instructions", "") or ""),
+            tool_names=[*ceiling, *(t.name for t in host_tools_list)],
+        ),
     )
 
     unsubscribe: Callable[[], None] | None = None
@@ -4446,7 +4619,29 @@ def validate_unified_submission(
         ):
             rejected_reasons.append(f"unsafe_credential_hardcode:{check_name}")
             continue
+        # Deterministic Incomplete-Inspection Filter: drop any defect whose own
+        # actual/evidence admits the verifier never completed inspecting the
+        # requirement without quoting a concrete contradicting observed value.
+        if _is_incomplete_inspection_defect(
+            actual=actual,
+            observed_evidence=observed,
+            any_output_truncated=any_output_truncated,
+            any_inspection_error=any_inspection_error,
+        ):
+            rejected_reasons.append(f"incomplete_inspection_defect:{check_name}")
+            continue
         severity: DefectSeverity = raw.severity
+        # Deterministic Best-Effort Disclaimer Gate: downgrade standard vendor
+        # best-effort / not-guaranteed preference disclaimers when no actual
+        # hard submission or constraint miss occurred.
+        if severity == "hard_violation" and _is_best_effort_disclaimer_defect(
+            check_name=check_name,
+            expected=expected,
+            actual=actual,
+            observed_evidence=observed,
+        ):
+            severity = "ambiguous_boundary"
+            rejected_reasons.append(f"best_effort_disclaimer:{check_name}")
 
         if raw.kind == "visual":
             if len(visual_defects) >= H2_MAX_DEFECTS:
@@ -5206,6 +5401,7 @@ async def run_cold_unified_verification(
             git_diff_stat=git_diff_stat,
             open_browser_tabs=open_browser_tabs,
             guardrail_blocks=guardrail_blocks,
+            pre_mutation_backups=pre_mutation_backups,
             runtime_capabilities_text=effective_caps_text,
             secrets=secrets,
         )
@@ -5306,14 +5502,29 @@ COLD_VERIFIER_SYSTEM_INSTRUCTIONS = (  # i18n: ignore model-facing prompt
     "broken native file load, unrendered/blank page/slide, or missing required "
     "section as `severity='hard_violation'`. Reserve `ambiguous_boundary` strictly "
     "for unstated stylistic choices where the spec is silent.\n"
-    "   - Backend persistence: when a task updates a system or app store (calendar "
-    "store, database, web API, git remote), verify the persisted backend state "
-    "directly — never accept an intermediate exported/downloaded file or GUI click "
-    "alone as proof.\n"
-    "   - Quantitative visual/geometry fidelity: for image edits, verify edited subject "
-    "interiors preserve sharpness (never blur full RGB interior when feathering alpha "
-    "edges); for layered layouts or geometry, verify exact coordinate and z-order "
-    "math directly in eval.\n"
+    "   - Backend & timezone truth: when a task updates a calendar, database, "
+    "web API, or git remote, verify persisted backend records directly "
+    "(comparing timestamps in UTC or the store's native timezone rather than "
+    "relying on local browser date rendering, exported files, or GUI clicks "
+    "alone).\n"
+    "   - Output format & formula fidelity: verify exact requested output "
+    "structure (e.g. 'Label: Value' paragraphs vs tables/JSON/CSV), required "
+    "numeric formatting/units, and exact mathematical definitions/formulas "
+    "stated in the prompt.\n"
+    "   - Visual, keyframe & geometry parity: for image edits verify subject "
+    "interiors preserve sharpness (never blur full RGB interior when feathering "
+    "alpha edges); for video/timeline edits inspect rendered keyframes across "
+    "target timestamps (not XML alone); for 3D/CAD or layered geometry verify "
+    "full feature/part enumeration, dimensions, coordinate/z-order math, and "
+    "rendered views.\n"
+    "   - Application plumbing integrity: for web/app code fixes, verify "
+    "standard framework routing, auth, checkout, and redirect plumbing remains "
+    "intact (flag monkey-patched redirects or bypassed flows as "
+    "hard_violation).\n"
+    "   - Best-effort vendor disclaimers: when all hard task constraints are "
+    "satisfied and a soft preference was properly selected/submitted, NEVER "
+    "flag a standard best-effort/not-guaranteed vendor disclaimer as "
+    "hard_violation.\n"
     "   - Primary-Path Evidence Rule: never emit `hard_violation` overriding a passing "
     "primary-path check based on an inferred secondary UI/filter edge case not "
     "explicitly requested in the user prompt.\n"
@@ -5782,6 +5993,9 @@ async def _execute_cold_verifier_round(
             target_effort=target_effort,
             ro_eval_output_limit_chars=UNIFIED_RO_EVAL_OUTPUT_LIMIT_CHARS,
             is_delta_recheck=is_delta_recheck,
+            multi_target_discovery=(
+                len(mutated_paths) >= 2 or (bool(open_browser_tabs) and bool(mutated_paths))
+            ),
         )
     except asyncio.CancelledError:
         if owns_contract_dir:
@@ -5935,6 +6149,7 @@ async def run_cold_adversarial_verification(
             git_diff_stat=git_diff_stat,
             open_browser_tabs=open_browser_tabs,
             guardrail_blocks=guardrail_blocks,
+            pre_mutation_backups=pre_mutation_backups,
             runtime_capabilities_text=effective_caps_text,
             secrets=secrets,
         )

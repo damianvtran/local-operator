@@ -692,7 +692,8 @@ MEASURED_TOKENS: dict[str, int] = {
     # The ordered-hunks and anchor-line descriptions were shortened without
     # changing their contract; this is the measured tool://edit cost (347 -> 326).
     # 326 -> 253 (-73, Gen 24 PR #5776): built-in wire schema diet.
-    "edit": 253,
+    # 253 -> 268 (+15, Gen 29 P2.4): root-cause & app-plumbing integrity clause.
+    "edit": 268,
     # 372 -> 763 (+391, `tool.steps`): the helper's whole contract — the call
     # shape, one gated call per step, the per-step line and which lines are the
     # harness's, notes and their repeat, what stops a sequence (and that a
@@ -982,7 +983,8 @@ MEASURED_TOKENS: dict[str, int] = {
     # 285 -> 293 (+8, visual-evidence ergonomics): the description now says a
     # read image is shown to the user in this session. Re-measured via this
     # test's print; no other entry moved.
-    "read": 293,
+    # 293 -> 295 (+2, Gen 29 P2.4): native local-image viewing guidance (no OCR scripts).
+    "read": 295,
     # NEW (redaction policy, PR #2796): the sanctioned public-copy reader.
     # 237 tokens measured through this test's own table; deliberately small —
     # it exists to avoid a bypass, not to be a second file browser.
