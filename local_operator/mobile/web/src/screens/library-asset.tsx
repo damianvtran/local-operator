@@ -28,6 +28,7 @@ import {
 	linkLibraryChat,
 } from "../api";
 import { useSessionStart } from "../lib/session-start";
+import { useSessionPrewarm } from "../lib/session-prewarm";
 import { hasPendingContinuation, submitContinuation } from "../continuation-command";
 import { capturePrivateScope } from "../private-storage";
 import { MetadataSheet } from "../components/library/metadata-sheet";
@@ -39,7 +40,7 @@ import { cn } from "../lib/cn";
 import { assetPrompt, formatBytes, kindLabel, originLabel } from "../lib/library";
 import { formatRelative } from "../lib/format";
 import { navigate, navigateUp, useRouteGuard } from "../router";
-import { getDraft, messageRuntime, setDraft, useDraft, useLocaleSnapshot } from "../store";
+import { getDraft, messageRuntime, retainSessionListStream, setDraft, useDraft, useLocaleSnapshot } from "../store";
 import type { LibraryAsset } from "../types";
 
 const TEXT_PREVIEW_LIMIT = 32_000;
@@ -217,6 +218,9 @@ export function LibraryAssetScreen({ assetId }: { assetId: string }) {
 	const composerRef = useRef<HTMLTextAreaElement>(null);
 	const { start: startSession, held, openHeld } = useSessionStart(draftKey);
 	const stillHere = useRouteGuard();
+	// A direct asset link need not have visited the list or paired for approvals.
+	useEffect(() => retainSessionListStream(), []);
+	const prewarm = useSessionPrewarm(!!asset && !sending && !held, asset?.chat?.session_id || target || undefined, composerRef);
 
 	const load = async (id: string) => {
 		setLoading(true);
@@ -448,7 +452,10 @@ export function LibraryAssetScreen({ assetId }: { assetId: string }) {
 					<textarea
 						ref={composerRef}
 						value={draft}
-						onChange={(event) => setDraftText(event.target.value)}
+						onChange={(event) => {
+							setDraftText(event.target.value);
+							prewarm.edit();
+						}}
 						rows={1}
 						placeholder="ask about this asset…"
 						aria-label="ask about this asset"

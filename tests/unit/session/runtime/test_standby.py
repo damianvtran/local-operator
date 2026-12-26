@@ -35,6 +35,7 @@ No timing is asserted (AGENTS.md "Timing, flakes"): the saving is measured by
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import signal
@@ -1658,6 +1659,87 @@ def _framed(payload: dict[str, Any]) -> bytes:
     return len(body).to_bytes(4, "big") + body
 
 
+@pytest.mark.parametrize("outcome", ["start", "continue", "refused", "idle", "failed"])
+def test_phone_standby_only_serves_one_ready_spawn(
+    root: Path, monkeypatch: pytest.MonkeyPatch, clean_slots: None, outcome: str
+) -> None:
+    """No blocking behind a pending fork, cross-surface theft, or automatic refill."""
+    _point_config_dir_at(monkeypatch, root)
+    entered, release = threading.Event(), threading.Event()
+    proc = _FakeProc()
+    reply = {"reason": "other-venv"} if outcome == "refused" else {"ok": True}
+    sock = _FakeSock(standby._READY + _framed(reply))
+    calls = []
+
+    def spawn(directory, interpreter, slot, *, idle_s):
+        calls.append((directory, idle_s))
+        entered.set()
+        assert release.wait(10)
+        if outcome == "failed":
+            raise OSError("fork unavailable")
+        return standby._Standby(cast(Any, proc), cast(Any, sock), directory, slot)
+
+    monkeypatch.setattr(standby, "_spawn_standby", spawn)
+    if outcome == "idle":
+        monkeypatch.setattr(standby, "_PHONE_IDLE_S", 0.01)
+    spare = standby.OnDemandStandby()
+    env = {"LOP_MOBILE_CHILD_RESUME": "fixture"}
+    try:
+        spare.hint()
+        assert entered.wait(10)
+        spare.hint()
+        assert spare.try_adopt(root, sys.executable, env, None, None) is None
+        release.set()
+        assert spare._worker is not None
+        if outcome not in ("idle", "failed"):
+            deadline = time.monotonic() + 10
+            while not spare.adoption_possible():
+                assert time.monotonic() < deadline
+                time.sleep(0.005)
+            assert not standby.adoption_possible()
+            if outcome == "start":
+                from local_operator.mobile import daemon
+
+                # Real phone watcher: no second spawn, and the adopted process
+                # still resolves the readiness-vs-exit race through wait().
+                monkeypatch.setattr(daemon, "spawn_disclaimed", lambda *a, **kw: pytest.fail())
+
+                async def watch():
+                    loop = asyncio.get_running_loop()
+                    exited = loop.create_future()
+                    child = await asyncio.to_thread(
+                        daemon._spawn_watched_runtime, loop, exited, [], spare=spare, env=env
+                    )
+                    assert await asyncio.wait_for(exited, 10) == 0
+                    return child
+
+                adopted = asyncio.run(watch())
+            elif outcome == "continue":
+                with spare.for_engage():
+                    assert standby.adoption_possible()
+                    adopted = standby.try_adopt(root, sys.executable, env, root / "log", 17)
+            else:
+                adopted = spare.try_adopt(root, sys.executable, env, None, None)
+            assert spare.try_adopt(root, sys.executable, env, None, None) is None
+            request = json.loads(sock.sent[0][4:])
+            assert request["has_cap_fd"] is (outcome == "continue")
+            assert request["env"] == env and bool(request["capture"]) is (outcome == "continue")
+            if outcome == "refused":
+                assert adopted is None
+            else:
+                assert adopted is not None and adopted.pid == proc.pid
+                assert adopted.wait() == 0
+        spare._worker.join(10)
+        assert not spare._worker.is_alive()
+        spare.hint()  # still in the burst cooldown, even after failure
+    finally:
+        release.set()
+        spare.close()
+    assert calls == [(root, standby._PHONE_IDLE_S)]
+    assert bool(proc.signals) is (outcome in ("idle", "refused"))
+    assert not standby._SLOTS and not standby._POOL
+
+
 class _SupervisorHarness:
     """A warming console's console-side state, on a clock the test controls.
 
@@ -2135,9 +2217,14 @@ def test_the_spawned_child_carries_the_slots_idle_window(
         seen.update(kwargs)
         return _Child()
 
+    from local_operator.wakes.owned_runtimes import OWNER_ENV, SUPERVISOR_PID_ENV
+
+    monkeypatch.setenv(OWNER_ENV, "inherited")
+    monkeypatch.setenv(SUPERVISOR_PID_ENV, "-1")
     monkeypatch.setattr(macos_disclaim, "spawn_disclaimed", _popen)
     daemon_spare = standby._spawn_standby(tmp_path, sys.executable, standby.SLOT_DAEMON)
     assert seen["env"][standby.STANDBY_IDLE_ENV] == "0"
+    assert OWNER_ENV not in seen["env"] and SUPERVISOR_PID_ENV not in seen["env"]
     daemon_spare.close()
     tui_spare = standby._spawn_standby(tmp_path, sys.executable, standby.SLOT_TUI)
     assert seen["env"][standby.STANDBY_IDLE_ENV] == str(int(standby.IDLE_REAP_S))

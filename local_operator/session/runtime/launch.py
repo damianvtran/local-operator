@@ -985,6 +985,9 @@ def _spawn_runtime_local(
             finally:
                 adopt_handoff.close()
                 handle.close()
+            # The spare's worker has relinquished this child; a long-lived
+            # relay must reap it just like a detached cold spawn.
+            _harvest_on_exit(cast("subprocess.Popen[bytes]", adopted))
             return cast("subprocess.Popen[bytes]", adopted)
         # NOT ADOPTED: close the attempt's handoff WITHOUT delivering, so no copy
         # of this session's capability is left in a descriptor nobody will read.
