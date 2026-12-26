@@ -35069,20 +35069,35 @@ class Session:
             _friction.end_turn(self)
             _guard_friction_v1: dict[str, Any] | None = None
             # A user-stop abort can cancel THIS task while the teardown below is
-            # mid-await (joining the keep-alive ping, evaluating Guard friction).
-            # Letting that CancelledError propagate from inside the finally
-            # unwound past the rest of the teardown — including
-            # ``_cleanup_computer_use_turn``, which releases the direct computer
-            # lease — leaving the desktop cursor overlay painted "Thinking..."
-            # until the 15 s heartbeat TTL expired (session b78fd6119b59). Defer
-            # the cancellation to the end of the finally so every teardown step
-            # still runs, then propagate it once.
+            # mid-await (joining the keep-alive ping, evaluating Guard friction,
+            # persisting progress, releasing the computer lease). Letting that
+            # CancelledError propagate from inside the finally unwound past the
+            # rest of the teardown — including ``_cleanup_computer_use_turn``,
+            # which releases the direct computer lease — leaving the desktop
+            # cursor overlay painted "Thinking..." until the 15 s heartbeat TTL
+            # expired (session b78fd6119b59). ``_teardown_step`` runs each
+            # awaited step shielded and defers the cancellation to the end of
+            # the finally so every teardown step still runs, then propagates it
+            # once.
             _teardown_cancel: asyncio.CancelledError | None = None
+
+            async def _teardown_step(step: Awaitable[Any]) -> Any:
+                nonlocal _teardown_cancel
+                task = asyncio.ensure_future(step)
+                while True:
+                    try:
+                        return await asyncio.shield(task)
+                    except asyncio.CancelledError as exc:
+                        if task.cancelled():
+                            # The step itself was cancelled; nothing to wait on.
+                            return None
+                        # Cancellation landed on THIS task, not the step. The
+                        # shielded step keeps going; wait for it to finish and
+                        # re-raise the cancellation once teardown is done.
+                        _teardown_cancel = exc
+
             try:
-                try:
-                    await self._stop_in_turn_keepalive(clear_tools=True)
-                except asyncio.CancelledError as exc:
-                    _teardown_cancel = exc
+                await _teardown_step(self._stop_in_turn_keepalive(clear_tools=True))
                 if _guard_ctx_token is not None and _teardown_cancel is None:
                     try:
                         from local_operator.guard import work_runtime as _guard_rt
@@ -35105,18 +35120,17 @@ class Session:
                             _seam = getattr(self, "supplement_seam", None)
                             _cls_svc = _seam() if callable(_seam) else None
                             if _cls_svc is not None:
-                                _guard_friction_v1 = await _guard_rt.evaluate_active_trace_friction(
-                                    self._config_dir,
-                                    self._session_id,
-                                    outcome=_pre_outcome,
-                                    classification_service=_cls_svc,
-                                    messages=new_messages,
-                                    enrichment={"tool_call_count": _guard_turn_tool_calls},
-                                    team_id=_pre_live_team_id or None,
+                                _guard_friction_v1 = await _teardown_step(
+                                    _guard_rt.evaluate_active_trace_friction(
+                                        self._config_dir,
+                                        self._session_id,
+                                        outcome=_pre_outcome,
+                                        classification_service=_cls_svc,
+                                        messages=new_messages,
+                                        enrichment={"tool_call_count": _guard_turn_tool_calls},
+                                        team_id=_pre_live_team_id or None,
+                                    )
                                 )
-                    except asyncio.CancelledError as exc:
-                        _teardown_cancel = exc
-                        _guard_friction_v1 = None
                     except Exception:  # noqa: BLE001 -- Guard friction never blocks turn close
                         _guard_friction_v1 = None
             finally:
@@ -35234,8 +35248,8 @@ class Session:
             # out of a turn that may already be unwinding, and a transcript
             # write that fails must not replace the original exception (which
             # is what the caller and the incident journal need to see).
-            await self._persist_progress(self._context.messages)
-            await self._journal_owed_reply_unanswered()
+            await _teardown_step(self._persist_progress(self._context.messages))
+            await _teardown_step(self._journal_owed_reply_unanswered())
             self._settle_pending_body()
             # …and the notices that turn queued are DISCARDED rather than flushed. What
             # that means depends on how the turn ended, and there are three cases:
@@ -35263,15 +35277,17 @@ class Session:
             # ends (Step 2.25 only runs inside the turn above) so untouched
             # workspace copies never linger in ``scratchpad/`` or leak into
             # ``network/sync`` session manifests across idle/read-only turns.
-            await self._cleanup_turn_pre_mutation_backups_async()
+            await _teardown_step(self._cleanup_turn_pre_mutation_backups_async())
             # Release any direct desktop input/stream lease acquired during this
             # attention turn (and cancel workers if the turn was aborted/cancelled).
             _turn_aborted = bool(
                 getattr(self, "_signal", None) is not None and self._signal.aborted
             )
-            await self._cleanup_computer_use_turn(
-                turn_id=getattr(self._context.tool_context, "send_turn_id", None),
-                cancel_workers=_turn_aborted,
+            await _teardown_step(
+                self._cleanup_computer_use_turn(
+                    turn_id=getattr(self._context.tool_context, "send_turn_id", None),
+                    cancel_workers=_turn_aborted,
+                )
             )
             self._signal = None
             self._is_streaming = False
@@ -35300,10 +35316,10 @@ class Session:
             # write of a HELD batch has to land before the turn releases the lock and
             # this process can decide it is finished -- a spawned write is precisely
             # what ``dispose`` cancels in flight.
-            await self._deliver_deferred_job_results()
+            await _teardown_step(self._deliver_deferred_job_results())
             # ...and whatever a busy latch parked for "the next boundary" on a
             # turn that never reached one again (see ``_flush_parked_deliveries``).
-            await self._flush_parked_deliveries()
+            await _teardown_step(self._flush_parked_deliveries())
             if _teardown_cancel is not None:
                 raise _teardown_cancel
 

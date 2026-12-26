@@ -1259,7 +1259,7 @@ def test_first_utterance_preroll_keeps_speech_onset_for_fallback_stt(
     with wave.open(io.BytesIO(seen_wavs[0]), "rb") as wav_in:
         assert wav_in.getnframes() == 16 * 2900  # 2.3 s pre-roll + 0.6 s live
         payload = wav_in.readframes(wav_in.getnframes())
-    assert payload[: onset_byte_offset] == bytes(onset_byte_offset)  # quiet lead-in intact
+    assert payload[:onset_byte_offset] == bytes(onset_byte_offset)  # quiet lead-in intact
     assert struct.unpack_from("<h", payload, onset_byte_offset)[0] == 3000  # onset marker
 
 
