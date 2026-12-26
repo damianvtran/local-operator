@@ -9307,6 +9307,356 @@ async def test_openrouter_responses_user_routing_preferences_win_and_are_deepcop
         await client.aclose()
 
 
+# OpenRouter cache pinning on image-input turns (`Filter by Image Support`)
+# ---------------------------------------------------------------------------
+
+
+def _vision_pin_spec() -> ModelSpec:
+    return ModelSpec(
+        provider="openrouter",
+        model_id="deepseek/deepseek-v4.1-flash",
+        supports_prompt_cache=True,
+        supports_images=True,
+    )
+
+
+async def _assistant_with_recorded_upstream(served_provider: str) -> Message:
+    """Produce an assistant turn whose `reasoning_details` carry `served_provider`.
+
+    Built by a real `client.stream` pass over SSE chunks rather than a hand-rolled
+    `provider_payload` dict so the replay fingerprint, endpoint scope, and
+    `served_provider` stamp match what a live turn persists.
+    """
+    client = _affinity_client(
+        {},
+        chunks=[
+            {
+                "id": "gen-vision-pin-1",
+                "provider": served_provider,
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "reasoning_details": [
+                                {
+                                    "type": "reasoning.text",
+                                    "text": "planning the read",
+                                    "index": 0,
+                                }
+                            ]
+                        },
+                    }
+                ],
+            },
+            {
+                "provider": served_provider,
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {"content": "calling read"},
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+            },
+        ],
+    )
+    try:
+        events = await _collect(
+            client.stream(
+                ChatRequest(model=_vision_pin_spec(), messages=[Message.user("look")]),
+                "sk-test",
+            )
+        )
+    finally:
+        await client.aclose()
+    end = next(e for e in reversed(events) if isinstance(e, StreamEndEvent))
+    msg = Message.assistant(
+        "calling read",
+        stop_reason=end.stop_reason,
+        provider_payload=end.provider_payload,
+    )
+    return Message.model_validate_json(msg.model_dump_json())
+
+
+def _image_tool_result() -> Message:
+    """A `read` screenshot result: text plus `ImageContent`, as tools return it."""
+    return Message(
+        role="tool",
+        tool_call_id="call-shot-1",
+        tool_name="read",
+        content=[
+            TextContent(text="Read image file (png):"),
+            ImageContent(data="aGVsbG8=", mime_type="image/png"),
+        ],
+    )
+
+
+@pytest.mark.parametrize("image_location", ["user", "tool"])
+@pytest.mark.parametrize("affinity", [None, "relace/fp8"])
+async def test_openrouter_image_turn_drops_cache_upstream_pin(
+    image_location: str, affinity: str | None
+) -> None:
+    """Regression: a text-only upstream pinned on earlier text turns (e.g.
+    `relace/fp8`) must not become `order` (or `allow_fallbacks: False`) once
+    images enter the request — OpenRouter drops it via `Filter by Image Support`
+    and every other host via `Filter by Fallback`, returning HTTP 404.
+
+    Also covers both pin sources: `provider_affinity` (`order` branch) and the
+    `reasoning_details` `served_provider` `pin_target` (`allow_fallbacks: False`).
+    """
+    prior = await _assistant_with_recorded_upstream("relace/fp8")
+    if image_location == "user":
+        tail = [
+            Message(
+                role="user",
+                content=[
+                    TextContent(text="what is in this screenshot?"),
+                    ImageContent(data="aGVsbG8=", mime_type="image/png"),
+                ],
+            )
+        ]
+    else:
+        tail = [_image_tool_result()]
+
+    captured: dict[str, Any] = {}
+    client = _affinity_client(captured)
+    try:
+        messages = [Message.user("hi"), prior, *tail]
+        await _collect(
+            client.stream(
+                ChatRequest(
+                    model=_vision_pin_spec(),
+                    messages=messages,
+                    provider_affinity=affinity,
+                ),
+                "sk-test",
+            )
+        )
+        body = captured["body"]
+        assert body.get("provider") is None or (
+            "order" not in body["provider"] and "allow_fallbacks" not in body["provider"]
+        )
+        # The image really is on the wire, and prior upstream-bound
+        # `reasoning_details` are NOT replayed to an unpinned vision route.
+        assert any(
+            isinstance(part, dict) and part.get("type") == "image_url"
+            for m in body["messages"]
+            if isinstance(m.get("content"), list)
+            for part in m["content"]
+        )
+        assistant_entries = [m for m in body["messages"] if m["role"] == "assistant"]
+        assert all("reasoning_details" not in m for m in assistant_entries)
+    finally:
+        await client.aclose()
+
+
+async def test_openrouter_image_turn_keeps_provider_avoid_without_allow_fallbacks_false() -> None:
+    """`provider_avoid` is an exclusion of failing hosts, not a single-host pin:
+    `ignore` survives on image turns without `order` or `allow_fallbacks: False`."""
+    prior = await _assistant_with_recorded_upstream("relace/fp8")
+    captured: dict[str, Any] = {}
+    client = _affinity_client(captured)
+    try:
+        await _collect(
+            client.stream(
+                ChatRequest(
+                    model=_vision_pin_spec(),
+                    messages=[Message.user("hi"), prior, _image_tool_result()],
+                    provider_avoid=["SiliconFlow", "GMICloud"],
+                ),
+                "sk-test",
+            )
+        )
+        assert captured["body"]["provider"] == {"ignore": ["GMICloud", "SiliconFlow"]}
+
+        # Same when the sticky host is also the one avoided.
+        await _collect(
+            client.stream(
+                ChatRequest(
+                    model=_vision_pin_spec(),
+                    messages=[Message.user("hi"), prior, _image_tool_result()],
+                    provider_affinity="relace/fp8",
+                    provider_avoid=["relace/fp8"],
+                ),
+                "sk-test",
+            )
+        )
+        assert captured["body"]["provider"] == {"ignore": ["relace/fp8"]}
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.parametrize("with_reasoning_details", [True, False])
+@pytest.mark.parametrize("affinity", [None, "relace/fp8"])
+async def test_openrouter_text_only_turn_keeps_cache_pinning_unchanged(
+    with_reasoning_details: bool, affinity: str | None
+) -> None:
+    """Text-only turns keep prompt-cache pinning 100% unchanged.
+
+    - `provider_affinity` alone without recorded `reasoning_details` pins `order`.
+    - `eligible_providers[-1]` / matching affinity pins `order` + `allow_fallbacks: False`.
+    """
+    messages: list[Message] = [Message.user("hi")]
+    if with_reasoning_details:
+        messages.append(await _assistant_with_recorded_upstream("relace/fp8"))
+    captured: dict[str, Any] = {}
+    client = _affinity_client(captured)
+    try:
+        await _collect(
+            client.stream(
+                ChatRequest(
+                    model=_vision_pin_spec(),
+                    messages=messages,
+                    provider_affinity=affinity,
+                ),
+                "sk-test",
+            )
+        )
+        provider = captured["body"].get("provider")
+        if with_reasoning_details:
+            expected_target = affinity or "relace/fp8"
+            assert provider == {
+                "order": [expected_target],
+                "allow_fallbacks": False,
+            }
+            assistant_entries = [
+                m for m in captured["body"]["messages"] if m["role"] == "assistant"
+            ]
+            assert assistant_entries[0]["reasoning_details"][0]["type"] == "reasoning.text"
+        else:
+            assert provider == ({"order": [affinity]} if affinity is not None else None)
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.parametrize(
+    ("preferences", "expected_provider"),
+    [
+        ({"order": ["Wafer"]}, {"order": ["Wafer"]}),
+        (
+            {"order": ["Wafer"], "allow_fallbacks": False},
+            {"order": ["Wafer"], "allow_fallbacks": False},
+        ),
+        ({"only": ["Wafer"]}, {"only": ["Wafer"]}),
+        ({"ignore": ["DeepInfra"]}, {"ignore": ["DeepInfra"]}),
+        ({"sort": "price"}, {"sort": "price"}),
+        # Non-routing user prefs survive without gaining `order`, and `ignore`
+        # from `provider_avoid` still merges because `user_has_routing` is False.
+        (
+            {"allow_fallbacks": False},
+            {"allow_fallbacks": False, "ignore": ["SiliconFlow"]},
+        ),
+        ({"zdr": True}, {"zdr": True, "ignore": ["SiliconFlow"]}),
+    ],
+)
+async def test_openrouter_image_turn_preserves_explicit_user_routing_preferences(
+    preferences: dict[str, Any], expected_provider: dict[str, Any]
+) -> None:
+    prior = await _assistant_with_recorded_upstream("relace/fp8")
+    captured: dict[str, Any] = {}
+    client = _affinity_client(captured, preferences=preferences)
+    try:
+        await _collect(
+            client.stream(
+                ChatRequest(
+                    model=_vision_pin_spec(),
+                    messages=[Message.user("hi"), prior, _image_tool_result()],
+                    provider_affinity="relace/fp8",
+                    provider_avoid=["SiliconFlow"],
+                ),
+                "sk-test",
+            )
+        )
+        assert captured["body"]["provider"] == expected_provider
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.parametrize("image_location", ["user", "tool"])
+async def test_openrouter_responses_image_turn_skips_affinity_order_pin(
+    image_location: str,
+) -> None:
+    """Responses wire renders `input_image` and must not pin a text-only host either."""
+    spec = _openrouter_responses_spec(model_id="deepseek/deepseek-v4.1-flash")
+    client = OpenAICompatClient("https://openrouter.ai/api/v1", openai_api="responses")
+    try:
+        if image_location == "user":
+            messages = [
+                Message(
+                    role="user",
+                    content=[
+                        TextContent(text="look"),
+                        ImageContent(data="aGVsbG8=", mime_type="image/png"),
+                    ],
+                )
+            ]
+        else:
+            messages = [
+                Message.assistant(
+                    "",
+                    tool_calls=[ToolCall(id="call-r1", name="read", arguments={"path": "a.png"})],
+                ),
+                Message(
+                    role="tool",
+                    tool_call_id="call-r1",
+                    tool_name="read",
+                    content=[ImageContent(data="aGVsbG8=", mime_type="image/png")],
+                ),
+            ]
+        req = ChatRequest(
+            model=spec,
+            messages=messages,
+            provider_affinity="relace/fp8",
+            provider_avoid=["SiliconFlow"],
+        )
+        body = client._build_responses_body(req)
+        assert body["provider"] == {"ignore": ["SiliconFlow"]}
+        serialized = json.dumps(body["input"])
+        assert "input_image" in serialized
+
+        # Text-only Responses turns keep sticky `order` unchanged.
+        text_body = client._build_responses_body(
+            ChatRequest(
+                model=spec,
+                messages=[Message.user("hi")],
+                provider_affinity="relace/fp8",
+                provider_avoid=["SiliconFlow"],
+            )
+        )
+        assert text_body["provider"] == {
+            "order": ["relace/fp8"],
+            "ignore": ["SiliconFlow"],
+        }
+    finally:
+        await client.aclose()
+
+
+async def test_openrouter_responses_image_turn_preserves_user_preferences() -> None:
+    spec = _openrouter_responses_spec(model_id="deepseek/deepseek-v4.1-flash")
+    prefs = {"order": ["Wafer"], "allow_fallbacks": False}
+    client = OpenAICompatClient(
+        "https://openrouter.ai/api/v1",
+        openai_api="responses",
+        openrouter_provider_preferences=prefs,
+    )
+    try:
+        body = client._build_responses_body(
+            ChatRequest(
+                model=spec,
+                messages=[
+                    Message(
+                        role="user",
+                        content=[ImageContent(data="aGVsbG8=", mime_type="image/png")],
+                    )
+                ],
+                provider_affinity="relace/fp8",
+            )
+        )
+        assert body["provider"] == prefs
+    finally:
+        await client.aclose()
+
+
 @pytest.mark.parametrize(
     ("base_url", "spec_provider", "client_kwargs", "expect_retention"),
     [
