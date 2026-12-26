@@ -17529,12 +17529,18 @@ def _phone_usage_projection(
     Every key added after the first release (``account_index``,
     ``account_count``, ``state``, ``credential_invalid``, ``provider_name``,
     ``resets_available``, ``credential_ref``, and per limit
-    ``remaining_fraction``/``tone``) is ADDITIVE: older phone builds read only
-    the original keys and must keep working.
+    ``remaining_fraction``/``tone``/``label``) is ADDITIVE: older phone builds
+    read only the original keys and must keep working. Per limit ``label`` is
+    emitted ONLY when :func:`phone_usage_label` allowlists a locally-rendered
+    catalogue label (currently OpenRouter rows); vendor strings never cross.
     """
     import math
 
-    from local_operator.providers.usage import passive_usage_note, usage_report_state
+    from local_operator.providers.usage import (
+        passive_usage_note,
+        phone_usage_label,
+        usage_report_state,
+    )
 
     def finite(value: Any) -> float | None:
         # Invalid numeric data is unavailable, never a fake zero or JSON NaN.
@@ -17590,8 +17596,12 @@ def _phone_usage_projection(
                 if limit.status in {"ok", "warning", "exhausted", "unknown"}
                 else amount.status() if finite_fraction is not None else "unknown"
             )
+            # Allowlisted local labels only; omitting ``label`` when None keeps
+            # every other row's wire shape byte-for-byte unchanged.
+            label = phone_usage_label(report, limit)
             limits.append(
                 {
+                    **({"label": label} if label is not None else {}),
                     "amount": {
                         "used": finite(amount.used),
                         "limit": finite(amount.limit),

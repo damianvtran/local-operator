@@ -7,6 +7,8 @@
   "providers.openrouter.usage.credits_balance": "Баланс кредитов",
   "providers.openrouter.usage.key_limit": "Лимит ключа",
   "providers.openrouter.usage.key_spend": "Расход ключа",
+  "providers.openrouter.usage.total_spend": "Общий расход",
+  "providers.openrouter.usage.purchased_total": "{amount} куплено",
   "providers.openrouter.usage.available": "{amount} доступно",
   "providers.openrouter.usage.grant_remaining": "Остаток промо-кредитов: {amount} (могут истечь)",
   "providers.openrouter.usage.spend_periods": "{daily} сегодня · {weekly} на этой неделе · {monthly} в этом месяце",

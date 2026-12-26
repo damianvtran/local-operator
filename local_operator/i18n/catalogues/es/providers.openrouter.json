@@ -7,6 +7,8 @@
   "providers.openrouter.usage.credits_balance": "Saldo de créditos",
   "providers.openrouter.usage.key_limit": "Límite de la clave",
   "providers.openrouter.usage.key_spend": "Gasto de la clave",
+  "providers.openrouter.usage.total_spend": "Gasto total",
+  "providers.openrouter.usage.purchased_total": "{amount} comprados",
   "providers.openrouter.usage.available": "{amount} disponibles",
   "providers.openrouter.usage.grant_remaining": "{amount} de crédito promocional restante (puede caducar)",
   "providers.openrouter.usage.spend_periods": "{daily} hoy · {weekly} esta semana · {monthly} este mes",

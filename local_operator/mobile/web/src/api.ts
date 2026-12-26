@@ -188,6 +188,9 @@ export type PhoneUsageLimit = {
 	   omits them; the sheet's model derives the same values from `amount`. */
 	remaining_fraction?: number | null;
 	tone?: PhoneUsageTone;
+	/* Additive allowlisted local label from newer daemons (OpenRouter rows);
+	   absent on older daemons, where rowLabel uses window/family fallbacks. */
+	label?: string | null;
 };
 export type PhoneUsageReport = {
 	provider: string; limits: PhoneUsageLimit[]; unavailable: boolean; fetched_at: number;

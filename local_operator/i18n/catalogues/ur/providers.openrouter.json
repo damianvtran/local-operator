@@ -7,6 +7,8 @@
   "providers.openrouter.usage.credits_balance": "کریڈٹ بیلنس",
   "providers.openrouter.usage.key_limit": "کلید کی حد",
   "providers.openrouter.usage.key_spend": "کلید کا خرچ",
+  "providers.openrouter.usage.total_spend": "کل خرچ",
+  "providers.openrouter.usage.purchased_total": "خریداری: {amount}",
   "providers.openrouter.usage.available": "{amount} دستیاب",
   "providers.openrouter.usage.grant_remaining": "باقی پروموشنل کریڈٹ: {amount} (میعاد ختم ہو سکتی ہے)",
   "providers.openrouter.usage.spend_periods": "{daily} آج · {weekly} اس ہفتے · {monthly} اس مہینے",
