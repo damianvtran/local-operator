@@ -11082,6 +11082,9 @@ class DesktopSessions:
         #: truthful reading was "create is in flight". Loop-only mutation, like
         #: ``self.drafts``.
         self._materialising: set[str] = set()
+        # Loop-only, bounded like drafts. Losing this hint (eviction/restart) is
+        # safe: a resumed attachment must use ordinary runtime admission.
+        self.first_prompt_targets: dict[str, str] = {}
         #: Active TTL-bounded resident pins keyed by UI binding (max 1 per binding).
         self._resident_pins: dict[str, _ResidentPin] = {}
         self._resident_lock = asyncio.Lock()
@@ -12405,7 +12408,7 @@ class DesktopSessions:
             session_id = uuid.uuid4().hex[:12]
         path = self.root / "sessions" / session_id
 
-        def persist() -> None:
+        def persist() -> str | None:
             # ``exist_ok`` ONLY for a materialising draft: the deferred engage
             # may already have written the session directory's residue
             # (``.execution-lease`` + ``.session.pid``; measured — the engage
@@ -12495,9 +12498,18 @@ class DesktopSessions:
                 write_desktop_marker(path, directory, model=model, purpose=purpose)
             else:
                 write_desktop_marker(path, directory, model=model, purpose=purpose, shape=shape)
+            if target and not purpose and not shape:
+                from local_operator.network.move_team import local_prompt_target
+
+                return local_prompt_target(path, created=binding)
+            return None
 
         try:
-            await run_interactive(self._executors, persist)
+            launch = await run_interactive(self._executors, persist)
+            if launch:
+                while len(self.first_prompt_targets) >= DRAFT_COUNT_MAX:
+                    del self.first_prompt_targets[next(iter(self.first_prompt_targets))]
+                self.first_prompt_targets[session_id] = launch
         finally:
             # The materialising window CLOSES here, on success or failure
             # (R2-1): until the marker is on disk the id is neither a draft

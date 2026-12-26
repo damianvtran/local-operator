@@ -30,6 +30,7 @@ import struct
 import time
 import uuid
 import zlib
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -1098,6 +1099,201 @@ async def test_cold_queue_excludes_attachment_and_prebinding_sidecars(
             "local_operator.session.runtime.inbox.live_inbox_owner", lambda *_a: None
         )
         assert await eligible_now("prewarmed clean chat") is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind,watch", [("team", False), ("team", True), ("agent", False)])
+async def test_new_target_prompt_does_not_wait_for_runtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, watch: bool
+) -> None:
+    from local_operator.agents import AgentRegistry
+    from local_operator.session.attached import AttachedSession
+    from local_operator.session.session import Session
+    from local_operator.teams import TeamEditFields, TeamRegistry
+    from tests.e2e.harness import TEST_MODEL
+
+    teams = TeamRegistry(tmp_path)
+    team = teams.create_team(TeamEditFields(name="probe-team", manager="manager"))
+    target = {"kind": kind, "name": team.name if kind == "team" else "manager"}
+    async with _ColdHarness(tmp_path) as harness:
+        assert harness.client is not None
+        created = await harness.client.post(
+            "/v1/desktop/sessions",
+            json={
+                "request_id": str(uuid.uuid4()),
+                "cwd": str(harness.workspace),
+                "target": target,
+            },
+        )
+        assert created.status_code == 200, created.text
+        harness.session_id = created.json()["result"]["session_id"]
+        store = AttachmentStore(harness.root / "attachments")
+        image = store.put_bytes(_PNG, "image/png")
+        document = store.put_bytes(_PDF, "application/pdf")
+        assert image is not None and document is not None
+        body = {
+            "request_id": str(uuid.uuid4()),
+            "text": "explain this screenshot",
+            "input_mode": "dictated" if kind == "team" else "typed",
+            "images": [{"digest": image.digest, "mime_type": "image/png"}],
+            "files": [{"digest": document.digest, "name": "report.pdf"}],
+        }
+        boot = _ParkedBoot()
+
+        async def bind(remote: AttachedSession, *, foreground: bool = True) -> None:
+            await boot.bind_instance(foreground=foreground)
+
+        monkeypatch.setattr(AttachedSession, "_ensure_bound", bind)
+
+        viewer = harness.pool.session(harness.session_id) if watch else nullcontext()
+        try:
+            async with viewer as bridge:
+                if bridge is not None:
+                    watcher = bridge.subscribe()
+                    await bridge.watch(watcher.id, visible=True, can_notify=True)
+                    await asyncio.wait_for(boot.entered.wait(), 5)
+                with monkeypatch.context() as publishing:
+                    if watch:
+                        # A published owner doesn't imply /watch has finished syncing.
+                        from local_operator.session.runtime.types import (
+                            INBOX_TARGET_CAPABILITY,
+                            LIVE_INBOX_CAPABILITY,
+                        )
+
+                        record = SimpleNamespace(
+                            pid=4242,
+                            session_id=harness.session_id,
+                            capabilities=(LIVE_INBOX_CAPABILITY, INBOX_TARGET_CAPABILITY),
+                        )
+                        publishing.setattr(
+                            attach_client, "find_runtime_record", lambda *_: (record, 4242)
+                        )
+                        publishing.setattr(inbox_module, "live_inbox_owner", lambda *_: record)
+                    response = await asyncio.wait_for(harness.post(body), DEADLOCK_GUARD_S)
+                assert response.status_code == 200, response.text
+                result = response.json()["result"]
+                assert result["status"] == "queued"
+                assert result["command_id"] == body["request_id"]
+                assert read_spooled_turn(harness.root, harness.session_id) is not None
+                rows = peek_inbox(harness.directory)
+                assert len(rows) == 1
+                assert rows[0].input_mode == body["input_mode"]
+                assert rows[0].image_refs[0]["digest"] == image.digest
+                assert rows[0].file_refs[0]["digest"] == document.digest
+            replay = await harness.post(body)
+            assert replay.json()["result"]["replayed"] is True
+            assert len(peek_inbox(harness.directory)) == 1
+            await asyncio.wait_for(boot.entered.wait(), 5)
+            assert boot.calls == [False]
+            conflict = await harness.post({**body, "text": "different request"})
+            assert conflict.status_code == 409
+        finally:
+            boot.release.set()
+
+        stream = ScriptedStream([text_turn(f"first response {i}") for i in range(5)])
+
+        def owner() -> ServingSessionHandle:
+            session = Session(
+                model=TEST_MODEL,
+                stream_fn=stream,
+                tools=[],
+                transcript=Transcript(harness.directory),
+                system_blocks_provider=lambda *_: [],
+                cwd=str(harness.workspace),
+                agent_registry=AgentRegistry(tmp_path),
+                team_registry=teams,
+            )
+            return ServingSessionHandle(
+                session, asyncio.get_running_loop(), cwd=str(harness.workspace)
+            )
+
+        if watch:
+            # The next owner has an entirely valid *different* target. Neither
+            # the prompt nor its image may be consumed there, even as a steer.
+            from local_operator.resume import bind_session_attachment
+
+            other = teams.create_team(TeamEditFields(name="other-team", manager="manager"))
+            assert bind_session_attachment(
+                harness.directory, team=other.name, agent="", root=tmp_path
+            )
+        handle = owner()
+        try:
+            if watch:
+                assert handle._session.active_team_name == other.name
+                assert not handle._session._run_spooled_owner_prompt(rows[0], seen=set())
+                assert await child_mod._drain_inbox_into(handle, live=True) == 0
+                assert len(peek_inbox(harness.directory)) == 1
+                assert read_spooled_turn(tmp_path, harness.session_id) is not None
+                assert not stream.requests
+                # Re-attaching the original team on the same live owner repairs
+                # the mismatch. No resubmission or fresh runtime is necessary.
+                handle._session.attach_team(team)
+            assert await child_mod._drain_inbox_into(handle, live=watch) == 1
+            await asyncio.wait_for(_idle(handle._session, handle), 30)
+            assert handle._session.active_team_name == (team.name if kind == "team" else "")
+            assert handle._session.active_agent == "manager"
+            users = [row for row in handle._session.history() if getattr(row, "role", "") == "user"]
+            assert len(users) == 1 and users[0].input_mode == body["input_mode"]
+            assert any(isinstance(part, ImageContent) for part in users[0].content)
+            assert any(isinstance(part, DocumentContent) for part in users[0].content)
+            assert not peek_inbox(harness.directory)
+            assert read_spooled_turn(tmp_path, harness.session_id) is None
+            after = await harness.post(body)
+            assert after.status_code == 200, after.text
+            assert after.json()["result"]["replayed"] is True
+            assert not peek_inbox(harness.directory)
+        finally:
+            await handle.dispose()
+
+
+def test_a_booting_or_published_reader_must_enforce_target_pins(tmp_path: Path) -> None:
+    from local_operator.session.runtime import journal
+    from local_operator.session.runtime.types import LIVE_INBOX_CAPABILITY
+
+    compatible = desktop_sessions._target_reader_compatible
+    sid, pid = "0123456789ab", 4242
+    older = SimpleNamespace(pid=pid, session_id=sid, capabilities=[LIVE_INBOX_CAPABILITY])
+    assert not compatible(tmp_path, sid, None, pid)
+    path = journal.write_boot_record(sid, None, root=tmp_path, pid=pid)
+    assert compatible(tmp_path, sid, None, pid)
+    assert not compatible(tmp_path, sid, older, pid)
+    assert not compatible(tmp_path, "0123456789ac", None, pid)
+    path.write_text(json.dumps(journal.BootRecord(pid=pid, session_id=sid).to_json()))
+    assert not compatible(tmp_path, sid, None, pid)
+
+
+@pytest.mark.asyncio
+async def test_checked_create_cannot_fast_queue_a_resume_or_changed_authority(
+    tmp_path: Path,
+) -> None:
+    from local_operator.network.move_team import LOCAL_BINDING_NAME
+    from local_operator.teams import TeamEditFields, TeamRegistry
+
+    teams = TeamRegistry(tmp_path)
+    team = teams.create_team(TeamEditFields(name="probe-team", manager="manager"))
+    async with _ColdHarness(tmp_path) as harness:
+        sid = await harness.pool.create(
+            str(harness.workspace), target={"kind": "team", "name": team.name}
+        )
+        directory = tmp_path / "sessions" / sid
+        hint = harness.pool.first_prompt_targets[sid]
+        eligible = desktop_sessions._cold_queue_conversation_eligible
+        assert eligible(directory, hint)
+        assert not eligible(directory)  # another pool, even with complete journals
+        binding = directory / LOCAL_BINDING_NAME
+        original = binding.read_bytes()
+        binding.unlink()
+        assert not eligible(directory, hint)  # pre-binding must migrate synchronously
+        binding.write_bytes(original)
+        stamp = directory / "mesh.json"
+        stamp.write_text("{}")
+        assert not eligible(directory, hint)
+        stamp.unlink()
+        team.instructions = "another brief"
+        assert teams.save_team(team).instructions == "another brief"
+        assert not eligible(directory, hint)
+        assert binding.read_bytes() == original  # no re-derivation by HTTP
+        assert not peek_inbox(directory)
 
 
 @pytest.mark.asyncio

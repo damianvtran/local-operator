@@ -4001,6 +4001,86 @@ def is_pending_definition(error: BaseException) -> bool:
     return isinstance(error, _DefinitionNotLoaded)
 
 
+def local_prompt_target(
+    directory: Path, *, created: dict[str, str] | None = None, session: Any = None
+) -> str | None:
+    """Fingerprint a pristine desktop launch; never grant, repair or update authority.
+
+    The desktop remembers the checked create, then repeats this comparison before
+    queuing. A restore that needs migration, re-derivation or recovery belongs to
+    ordinary runtime admission instead. The drain compares the actual restored
+    objects, not just a name from a sidecar that could have changed since enqueue.
+    """
+    from hashlib import sha256
+
+    from local_operator.agents import AgentRegistry
+    from local_operator.fork import FORK_BOUNDARY_NAME
+    from local_operator.resume import read_session_attachment_evidence
+    from local_operator.session.placement import MESH_STAMP_NAME
+    from local_operator.teams import TeamRegistry
+
+    try:
+        markers = (MESH_STAMP_NAME, FORK_BOUNDARY_NAME)
+        if any(os.path.lexists(directory / marker) for marker in markers):
+            return None
+        stored = read_session_attachment_evidence(directory)
+        if not stored or stored.goal or not (stored.team or stored.agent):
+            return None
+        if stored.team and stored.agent:
+            # A live /team reattach journals its manager in the agent slot,
+            # unlike create. Only the exact restored manager can account for
+            # that second name; HTTP never infers this from two stored names.
+            if (
+                session is None
+                or not session.active_team
+                or stored.agent != session.active_team.manager
+                or stored.agent != session.active_agent
+            ):
+                return None
+        if created is not None and created != {"team": stored.team, "agent": stored.agent}:
+            return None
+        root = directory.parent.parent
+        if stored.team:
+            bound = _local_binding(directory)
+            if (
+                not isinstance(bound, dict)
+                or bound.get("explicit_local") is not True
+                or bound.get(_PROSE_OWNER_SESSION_ID) != directory.name
+                or _FOLLOW_KEY in bound
+                or _REBIND_KEY in bound
+                or bound.get("name") != stored.team
+                or not _restore_record_shape(bound)
+            ):
+                return None
+            # The checked creator just published this snapshot. The sender
+            # must independently resolve it, and the owner must have adopted it.
+            if created is None:
+                if session is None:
+                    teams = TeamRegistry(root)
+                    team = restore_bound(directory, stored.team, teams)
+                    authority = _snapshot_at_root(root, team, teams, bound)
+                else:
+                    authority = getattr(session, "_team_authority", None)
+                    if not authority or session.active_team is not authority.team:
+                        return None
+                if any(bound.get(k) != v for k, v in authority.record().items()):
+                    return None
+            identity = {"team": bound}
+        else:
+            if not is_local_standalone_attachment(directory, stored.agent):
+                return None
+            if session is not None and (
+                session.active_team or session.active_agent != stored.agent
+            ):
+                return None
+            agents = AgentRegistry(root) if session is None else session.agent_registry
+            agents.require_complete_metadata()
+            identity = {"agent": _role_authority("", stored.agent, agents)[0]}
+        return sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    except Exception:  # noqa: BLE001 — incomplete evidence never enables asynchronous admission
+        return None
+
+
 def authorize_named_team(
     root: Path,
     directory: Path,

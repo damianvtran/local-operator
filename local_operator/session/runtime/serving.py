@@ -5145,6 +5145,7 @@ class ServingSessionHandle(SessionHandle):
         mesh_origin: Mapping[str, Any] | None = None,
         _goal_context: tuple[str, int] | None = None,
         _file_admission: Any = None,
+        _first_prompt_target: str | None = None,
         input_surface: str | None = None,
         inline_ui: bool = False,
         machine_input: bool = False,
@@ -5294,6 +5295,16 @@ class ServingSessionHandle(SessionHandle):
 
                 self._command_reservations.reject(command_id)
                 raise DocumentCarriageUnsupported()
+        if _first_prompt_target is not None:
+            # An in-flight draft warm can predate desktop create. Adopt its
+            # checked attachment before the normal owner recovery checks, not
+            # after admission. Never re-spool this row without its restriction
+            # during handover: the original obligation is already durable.
+            if self._updating or self._draining or self._retiring_cause or self._disposing:
+                raise ValueError("targeted prompt must remain queued during runtime handover")
+            if images and len(blocks) != len(images):
+                raise ValueError("targeted prompt could not restore its images")
+            self._session._adopt_stored_attachment()
         if not self._command_reservations.reserve(command_id, kind="prompt"):
             return "already admitted"
         if (
@@ -5333,6 +5344,14 @@ class ServingSessionHandle(SessionHandle):
                 resolve = getattr(self._session, "_resolve_profile_or_specialist", None)
                 if resolve is not None and resolve(team.manager)[0] is None:
                     unresolved = team.manager
+            if _first_prompt_target is not None and not unresolved:
+                from local_operator.network.move_team import local_prompt_target
+
+                actual = local_prompt_target(
+                    self._session.transcript.directory, session=self._session
+                )
+                if actual != _first_prompt_target:
+                    unresolved = _first_prompt_target
             if unresolved:
                 self._command_reservations.reject(command_id)
                 raise self._unresolved_attachment_error()

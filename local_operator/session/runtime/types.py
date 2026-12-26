@@ -290,6 +290,10 @@ IMAGE_REFS_CAPABILITY = "image-refs-v1"
 #: busy image/file sends spool cleanly instead of returning ``503 runtime_busy``.
 INBOX_IMAGE_REFS_CAPABILITY = "inbox-image-refs-v1"
 
+#: A targeted owner row must stay queued unless the exact checked launch was
+#: restored. Older readers ignore that restriction, even with live-inbox-v1.
+INBOX_TARGET_CAPABILITY = "inbox-target-v1"
+
 #: Additive attach capability: this owner's ``prompt`` accepts ``auto_steer=True``
 #: and routes straight to ``steer`` when a turn is already in flight (1 RTT
 #: instead of 2-RTT ``TurnInFlight -> steer`` fallback).

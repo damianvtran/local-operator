@@ -157,6 +157,7 @@ from local_operator.session.runtime.types import (
     HEARTBEAT_INTERVAL_S,
     IMAGE_REFS_CAPABILITY,
     INBOX_IMAGE_REFS_CAPABILITY,
+    INBOX_TARGET_CAPABILITY,
     INPUT_MODE_CAPABILITY,
     LIVE_INBOX_CAPABILITY,
     MESH_PEER_MESSAGE_CAPABILITY,
@@ -4043,7 +4044,7 @@ class RuntimeServer:
                 # spool while it runs. Read at record construction, which is
                 # after ``amain`` set the flag; a TUI host never sets it.
                 + (
-                    [LIVE_INBOX_CAPABILITY, INBOX_IMAGE_REFS_CAPABILITY]
+                    [LIVE_INBOX_CAPABILITY, INBOX_IMAGE_REFS_CAPABILITY, INBOX_TARGET_CAPABILITY]
                     if getattr(handle, "live_inbox_drain", False)
                     else []
                 )

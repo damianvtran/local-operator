@@ -5964,7 +5964,9 @@ async def _run_owner_prompt(
         # because the durable index dedupes any socket copy. A boot pass holds
         # no reservations (the socket is not listening yet), so it is unchanged.
         raise _LeaveQueued()
-    if live and getattr(line, "mode", "") != "steer" and _turn_in_flight(handle):
+    sender = getattr(line, "sender", None) or {}
+    targeted = "first_prompt_target" in sender
+    if (targeted or (live and getattr(line, "mode", "") != "steer")) and _turn_in_flight(handle):
         # Held back until the turn ends; see :func:`_turn_in_flight`.
         raise _LeaveQueued()
     # REFUSE, DO NOT WAIT: the serving handle now makes an accepted prompt wait
@@ -5982,6 +5984,11 @@ async def _run_owner_prompt(
     # field, so a pre-stamp row replays exactly as it did.
     parameters = inspect.signature(run).parameters
     fields: dict[str, Any] = {}
+    if targeted:
+        target = sender["first_prompt_target"]
+        if not isinstance(target, str) or not target or "_first_prompt_target" not in parameters:
+            raise _LeaveQueued()
+        fields["_first_prompt_target"] = target
     if "_file_admission" in parameters:
         from local_operator.session.file_provenance import CONTINUATION
 
@@ -6060,6 +6067,10 @@ async def _run_owner_prompt(
             await run(line.text, **fields)
         return
     except (AttachmentMissing, ValueError) as exc:
+        if targeted:
+            # A profile/authority refusal is also a ValueError. It is not a
+            # broken image and must never consume the acknowledged prompt.
+            raise _LeaveQueued() from exc
         if not image_refs:
             raise
         # A vanished or invalid spooled image ref is permanent; consume this row
@@ -6083,7 +6094,7 @@ async def _run_owner_prompt(
 
         if not isinstance(error, TurnInFlight) and "already streaming" not in str(error):
             raise
-        if live and getattr(line, "mode", "") != "steer":
+        if targeted or (live and getattr(line, "mode", "") != "steer"):
             raise _LeaveQueued() from None
         steer = getattr(handle, "steer", None)
         if not callable(steer):

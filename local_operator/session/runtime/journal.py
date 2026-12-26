@@ -226,12 +226,17 @@ class BootRecord:
     spawn_chain: list[dict[str, Any]] | None = None
     started_at: float = field(default_factory=_now)
     heartbeat_at: float = field(default_factory=_now)
+    # An adopted standby writes this before construction. Match only against
+    # an independently verified live owner pid and the exact session id; the
+    # boot record alone is neither proof of ownership nor of liveness.
+    targeted_inbox: bool = False
 
     def to_json(self) -> dict[str, Any]:
         return {
             "pid": self.pid,
             "kind": self.kind,
             "session_id": self.session_id,
+            **({"targeted_inbox": True} if self.targeted_inbox else {}),
             "parent_pid": self.parent_pid,
             "build_version": self.build_version,
             "build_ref": self.build_ref,
@@ -264,6 +269,7 @@ class BootRecord:
             install_root=str(data.get("install_root") or ""),
             cwd=str(data.get("cwd") or ""),
             spawn_chain=_parse_spawn_chain(data.get("spawn_chain")),
+            targeted_inbox=data.get("targeted_inbox") is True,
             started_at=float(data.get("started_at") or 0.0),
             heartbeat_at=float(data.get("heartbeat_at") or 0.0),
         )
@@ -314,6 +320,7 @@ def write_boot_record(
         install_root=_install_root(),
         cwd=cwd if cwd is not None else os.getcwd(),
         spawn_chain=spawn_chain,
+        targeted_inbox=True,
     )
     path = registry.publish(record, root, HOST_RUN_DIRNAME)
     if record.pid == os.getpid() and root is None:

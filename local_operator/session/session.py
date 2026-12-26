@@ -18403,6 +18403,11 @@ class Session:
         if command_id and self.has_admitted_command(command_id):
             logger.info("spooled prompt already in the transcript; not steering it twice")
             return True
+        if "first_prompt_target" in (getattr(line, "sender", None) or {}):
+            # A targeted launch requires ordinary prompt admission on its exact
+            # restored profile. This in-turn steer path checks neither that proof
+            # nor its attachments. Leave the row to the boot/live prompt drain.
+            return False
         if command_id and self._steer_is_live_queued(command_id):
             # THE SAME MESSAGE, ALREADY OWED BY THIS PROCESS. ``has_admitted_command``
             # only answers once the row is durable, and a queued steer is not

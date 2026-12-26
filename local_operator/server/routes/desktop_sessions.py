@@ -2313,7 +2313,7 @@ _INBOX_IMAGE_MIMES = frozenset({"image/png", "image/jpeg", "image/gif", "image/w
 
 
 def _stage_inbox_refs(
-    root: pathlib.Path, body: "Prompt"
+    root: pathlib.Path, body: "Prompt", *, verify_files: bool = False
 ) -> tuple[tuple[dict[str, Any], ...], tuple[dict[str, Any], ...]] | None:
     """Stage a prompt's images and files as store refs for an ``InboxLine``.
 
@@ -2365,6 +2365,10 @@ def _stage_inbox_refs(
             if img.origin_path:
                 entry["origin_path"] = img.origin_path
             staged_images.append(entry)
+    if verify_files and any(store.get_bytes(f.digest) is None for f in body.files):
+        # Preserve direct admission's missing-document refusal before making a
+        # targeted launch durable, even when the image was staged successfully.
+        return None
     staged_files = [f.model_dump() for f in body.files]
     return tuple(staged_images), tuple(staged_files)
 
@@ -2459,7 +2463,7 @@ _COLD_QUEUE_WARM_STOP_POLL_S = 5.0
 _COLD_QUEUE_WARM_TASKS: set[asyncio.Task[None]] = set()
 
 
-def _cold_queue_conversation_eligible(directory: pathlib.Path) -> bool:
+def _cold_queue_conversation_eligible(directory: pathlib.Path, target: str | None = None) -> bool:
     """Sync predicate (run in a thread): brand-new local chat with no binding owed.
 
     0. The directory is a local-door session (``_door_may_open``). Peer / hidden
@@ -2468,8 +2472,9 @@ def _cold_queue_conversation_eligible(directory: pathlib.Path) -> bool:
     1. The conversation is empty (no transcript / zero-byte plain, no archive).
        Non-empty follow-ups belong on direct ``admit_prompt`` (with our
        in-queue ``TurnInFlight`` retry + dispose spool), never inbox spool.
-    2. No ``attachment.json`` (team OR agent metadata must be restored and
-       authority-checked by ``admit_prompt`` — see ``smoke_team_session_upgrade``)
+    2. Only the very desktop that checked a targeted create may queue it,
+       and only while its exact attachment and local authority still match.
+       Otherwise no ``attachment.json`` (see ``smoke_team_session_upgrade``)
        and no ``local-team-binding.json`` or unbound ``mesh.json`` origin stamp
        (a team binding exists or was interrupted mid-write; direct admission
        restores ``local-team-binding.json`` or raises 409 ``unresolved_attachment``).
@@ -2485,6 +2490,10 @@ def _cold_queue_conversation_eligible(directory: pathlib.Path) -> bool:
         return False
     if not _conversation_is_empty(directory):
         return False
+    if target:
+        from local_operator.network.move_team import local_prompt_target
+
+        return local_prompt_target(directory) == target
     try:
         stored = read_session_attachment_evidence(directory)
     except Exception:  # noqa: BLE001 — unreadable attachment evidence: direct refusal owns it
@@ -2501,11 +2510,13 @@ def _cold_queue_conversation_eligible(directory: pathlib.Path) -> bool:
     return True
 
 
-async def _cold_queue_session_eligible(root: pathlib.Path, session_id: str, body: "Prompt") -> bool:
+async def _cold_queue_session_eligible(
+    root: pathlib.Path, session_id: str, body: "Prompt", target: str | None = None
+) -> bool:
     if not _cold_queue_body_eligible(body):
         return False
     return await asyncio.to_thread(
-        _cold_queue_conversation_eligible, root / "sessions" / session_id
+        _cold_queue_conversation_eligible, root / "sessions" / session_id, target
     )
 
 
@@ -2637,6 +2648,38 @@ def _start_held_warm(
     return task
 
 
+def _target_reader_compatible(
+    root: pathlib.Path, session_id: str, record: Any, owner_pid: int | None
+) -> bool:
+    """A fresh local boot, or an owner known to enforce the launch restriction."""
+    from local_operator.session.runtime.journal import BOOT_RECORD_KIND, read_boot_record
+    from local_operator.session.runtime.types import INBOX_TARGET_CAPABILITY, LIVE_INBOX_CAPABILITY
+
+    if record is not None:
+        caps = record.capabilities or ()
+        return (
+            record.session_id == session_id
+            and record.pid == owner_pid
+            and LIVE_INBOX_CAPABILITY in caps
+            and INBOX_TARGET_CAPABILITY in caps
+        )
+    if owner_pid is None:
+        return True
+    # Standby adoption precedes the socket. Unknown/older booting owners must
+    # bind directly, not silently ignore a pin they cannot interpret.
+    try:
+        boot = read_boot_record(owner_pid, root)
+    except (ValueError, TypeError, OverflowError):
+        return False
+    return (
+        boot is not None
+        and boot.kind == BOOT_RECORD_KIND
+        and boot.pid == owner_pid
+        and boot.session_id == session_id
+        and boot.targeted_inbox
+    )
+
+
 async def _queue_cold_first_prompt(
     request: Request,
     session_id: str,
@@ -2645,6 +2688,7 @@ async def _queue_cold_first_prompt(
     *,
     inline_ui: bool,
     cold_eligible_conversation: bool | None = None,
+    target: str | None = None,
 ) -> dict[str, Any] | None:
     """Queue a brand-new local first prompt to the durable inbox in <1s.
 
@@ -2654,7 +2698,7 @@ async def _queue_cold_first_prompt(
     ``owner_pid`` often already exists by send time; none of those prewarm signals
     disqualify an EMPTY, locally bound conversation. Scope exclusions are
     deliberate and shared with ``control_only_acquire`` via one predicate:
-    non-empty follow-ups, ``attachment.json``/pre-binding sessions, ``steer``/
+    non-empty follow-ups, resumed attachments/pre-binding sessions, ``steer``/
     ``queue``/``both``/raw audio/on_screen, explicitly stopped sessions, peer
     remotes and NON-COLD facades (``is_cold is not True``) keep direct admission
     (returning ``status: "admitted"`` once the runtime owns the turn, or the
@@ -2670,7 +2714,9 @@ async def _queue_cold_first_prompt(
     root = store_root(request)
     directory = root / "sessions" / session_id
     if cold_eligible_conversation is None:
-        cold_eligible_conversation = await _cold_queue_session_eligible(root, session_id, body)
+        cold_eligible_conversation = await _cold_queue_session_eligible(
+            root, session_id, body, target
+        )
     if not cold_eligible_conversation or not _cold_queue_body_eligible(body):
         return None
     remote = getattr(bridge, "remote", None)
@@ -2702,12 +2748,16 @@ async def _queue_cold_first_prompt(
     # row would sit until a later boot while we claimed a runtime will run it.
     # A prewarmed/booting runtime record or lease pid WITH live-inbox capability
     # (or still unpublished) does NOT disqualify — boot/live drain owns it.
-    record, _owner_pid = await asyncio.to_thread(find_runtime_record, root, session_id)
-    owner = await asyncio.to_thread(live_inbox_owner, root, session_id)
+    record, owner_pid = await asyncio.to_thread(find_runtime_record, root, session_id)
+    if target and (record is not None or owner_pid is not None):
+        if not await asyncio.to_thread(
+            _target_reader_compatible, root, session_id, record, owner_pid
+        ):
+            return None
     if (
-        owner is None
-        and record is not None
+        record is not None
         and LIVE_INBOX_CAPABILITY not in (record.capabilities or [])
+        and await asyncio.to_thread(live_inbox_owner, root, session_id) is None
     ):
         # Published record without live-inbox capability and no live inbox
         # owner: an in-process non-draining host (or older owner) — keep socket.
@@ -2730,12 +2780,16 @@ async def _queue_cold_first_prompt(
         except Exception:  # noqa: BLE001
             logger.debug("pre-queue hold cleanup failed", exc_info=True)
 
-    staged = await asyncio.to_thread(_stage_inbox_refs, root, body)
+    staged = await asyncio.to_thread(_stage_inbox_refs, root, body, verify_files=bool(target))
     if staged is None:
         await _give_up()
         return None
     image_refs, file_refs = staged
     line = _prompt_inbox_line(body, inline_ui=inline_ui, image_refs=image_refs, file_refs=file_refs)
+    if target:
+        # A restriction, never authority. The runtime must restore the same
+        # profile even after a crash, a late draft bind or a concurrent edit.
+        line.sender["first_prompt_target"] = target
     try:
         written = await await_spool_write(
             append_for_successor,
@@ -6168,18 +6222,32 @@ async def prompt(session_id: str, body: Prompt, request: Request):
                 root = store_root(request)
                 # Compute ONCE before pool.session(...) and use for BOTH door
                 # acquisition mode and _queue_cold_first_prompt so door and
-                # helper can never drift. Non-empty follow-ups and pre-binding /
-                # attachment sessions keep origin/main's normal join_warm +
-                # attach_existing acquisition and direct admit_prompt (with
-                # team/attachment restoration).
-                cold_eligible_conversation = (
-                    await _cold_queue_session_eligible(root, session_id, body)
+                # helper can never drift. Resumes and pre-binding sessions do
+                # not have a checked create in this pool and keep direct admission.
+                target = (
+                    pool.first_prompt_targets.get(session_id)
                     if isinstance(pool, DesktopSessions)
+                    else None
+                )
+                # A draft already attached before materialisation needs no
+                # second graph resolution at HTTP. Its owner adopts the target.
+                resident = pool.bridges.get(session_id) if target else None
+                already_bound = (
+                    resident is not None
+                    and resident.remote is not None
+                    and resident.remote.is_cold is False
+                )
+                cold_eligible_conversation = (
+                    await _cold_queue_session_eligible(root, session_id, body, target)
+                    if isinstance(pool, DesktopSessions) and not already_bound
                     else False
                 )
+                # A checked create can have a published owner while /watch is
+                # still syncing its facade. Don't join that warm here: the queue
+                # checks live-inbox capability and keeps attached sockets direct.
                 live_owner_at_door = (
                     await asyncio.to_thread(live_inbox_owner, root, session_id)
-                    if cold_eligible_conversation
+                    if cold_eligible_conversation and not target
                     else None
                 )
                 control_only_acquire = cold_eligible_conversation and live_owner_at_door is None
@@ -6214,6 +6282,7 @@ async def prompt(session_id: str, body: Prompt, request: Request):
                             bridge,
                             inline_ui=inline_ui,
                             cold_eligible_conversation=cold_eligible_conversation,
+                            target=target,
                         )
                         if cold_queued is not None:
                             # A durable row + owed turn is the owner's from here,
@@ -6384,6 +6453,12 @@ async def prompt(session_id: str, body: Prompt, request: Request):
                 busy_error = error
 
                 async def spool(inline_ui: bool) -> dict[str, Any]:
+                    # Do not route a targeted first turn rejected above through
+                    # the unpinned busy-owner spool (e.g. an older warm owner).
+                    if target and await asyncio.to_thread(
+                        _conversation_is_empty, root / "sessions" / session_id
+                    ):
+                        raise busy_error
                     result = await _queue_or_refuse(
                         request,
                         session_id,
