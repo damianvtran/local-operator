@@ -1,0 +1,32 @@
+{
+  "schema": 1,
+  "locale": "fr",
+  "namespace": "wire.errors.approval_signing",
+  "history_sha256": "4e1f14004e4fedb7ec9d0f88f4b9f4c15e7d46a9807672518eb58ec544d319fd",
+  "entries": [
+    {
+      "locale": "fr",
+      "namespace": "wire.errors.approval_signing",
+      "source_sha256": "db95a4e30bf3aad358e7af9232e4695e79e2155925dea595681a3489729fcf92",
+      "target_sha256": "11113bb869b0226cfcdfc6660b56648b1652e72fabd0cf08cdf823cb353cdb9f",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-25",
+        "fallback": "none"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-25",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "fallback_used": false,
+        "session": "34e291551149"
+      },
+      "status": "passed",
+      "note": "PR #5907 independent audit @ea8d1e417fa7 (i18n-auditor, kimi-k3.2-flash): 6/6 pass, 0 unresolved blocker/major, 0 placeholders. sha256+HEAD verified; U+202F/U+2019/guillemets, vous, Refuser label, commands OK. Deferred NIT: 'Cliquez' adds mouse-specific verb."
+    }
+  ]
+}

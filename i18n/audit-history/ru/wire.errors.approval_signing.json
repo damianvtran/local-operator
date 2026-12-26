@@ -1,0 +1,32 @@
+{
+  "schema": 1,
+  "locale": "ru",
+  "namespace": "wire.errors.approval_signing",
+  "history_sha256": "d0e2049c32ee540625e805fd3daf7476ac8ccabf9d3d17bbea6faa4fec1b6cc0",
+  "entries": [
+    {
+      "locale": "ru",
+      "namespace": "wire.errors.approval_signing",
+      "source_sha256": "db95a4e30bf3aad358e7af9232e4695e79e2155925dea595681a3489729fcf92",
+      "target_sha256": "2965a3e154d0561836fc69355285ade558698e5bc3bd456ec2cf27770d38b784",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-25",
+        "fallback": "none"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-25",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "fallback_used": false,
+        "session": "34e291551149"
+      },
+      "status": "passed",
+      "note": "PR #5907 independent audit @ea8d1e417fa7 (i18n-auditor, kimi-k3.2-flash): 6/6 pass, 0 unresolved blocker/major, 0 placeholders. sha256+HEAD verified; одобрения glossary, impersonal register, « » quotes, Одобрить/Запретить labels and Latin tokens OK."
+    }
+  ]
+}
