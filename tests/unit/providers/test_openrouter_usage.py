@@ -8,6 +8,7 @@ gateway/``OPENROUTER_API_BASE`` override can never receive an OpenRouter bearer.
 from __future__ import annotations
 
 import math
+import re
 import time
 from datetime import datetime, timezone
 from typing import Any
@@ -36,7 +37,11 @@ from local_operator.providers.usage_cache import (
     report_from_dict,
     report_to_dict,
 )
-from local_operator.tui.widgets.usage_panel import binding_limit, format_amount
+from local_operator.tui.widgets.usage_panel import (
+    binding_limit,
+    build_usage_body,
+    format_amount,
+)
 
 KEY_OAUTH = "sk-or-v1-" + "b" * 64
 KEY_PASTED = "sk-or-v1-" + "c" * 64
@@ -845,3 +850,51 @@ def test_phone_usage_label_allowlists_only_local_openrouter_labels() -> None:
             phone_usage_label(other, UsageLimit("x", "Credits balance", UsageAmount(unit="usd")))
             is None
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("negative_usage", [-25.0, -1e-9])
+async def test_negative_total_usage_never_inflates_balance_or_renders_negative_spend(
+    negative_usage: float,
+) -> None:
+    """Negative lifetime spend from /credits is rounding noise, never extra headroom.
+
+    Unclamped `total_usage = -25.0` on `total_credits = 100.0` produced 125.0 of
+    remaining purchased balance and painted `Total spend -25.00 USD`. Missing
+    `total_usage` must still leave `credits_valid` False rather than becoming $0.
+    """
+    async with _client(
+        _key_data(usage=12.5, limit=50.0, limit_remaining=37.5, limit_reset="monthly"),
+        (200, {"data": {"total_credits": 100.0, "total_usage": negative_usage}}),
+    ) as client:
+        report = await fetch_openrouter(client, KEY_OAUTH)
+    assert report is not None
+    _assert_all_numbers_finite(report)
+    rows = _by_id(report)
+    balance = rows["openrouter:balance"].amount
+    assert balance.remaining is not None and balance.remaining == pytest.approx(100.0)
+    assert balance.remaining <= 100.0
+    assert rows["openrouter:total-spend"].amount.used == 0.0
+    for limit in report.limits:
+        for value in (
+            limit.amount.used,
+            limit.amount.remaining,
+            limit.amount.limit,
+            limit.amount.used_fraction,
+        ):
+            assert value is None or value >= 0
+    now_ms = time.time() * 1000
+    painted = "\n".join(line.plain for line in build_usage_body([report], 80, now_ms, now_ms).lines)
+    assert not re.search(r"-\d", painted), painted
+    assert "Total spend" in painted
+
+    async with _client(
+        _key_data(),
+        (200, {"data": {"total_credits": 100.0, "total_usage": None}}),
+    ) as client:
+        missing = await fetch_openrouter(client, KEY_OAUTH)
+    assert missing is not None
+    mrows = _by_id(missing)
+    assert "openrouter:balance" not in mrows
+    assert "openrouter:total-spend" not in mrows
+    assert missing.notes == render_resolved(k.usage_credits_unavailable())

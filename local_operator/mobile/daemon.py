@@ -8862,10 +8862,7 @@ def build_app(daemon: MobileDaemon):
                 await _cleanup_stream(self._release)
 
     from local_operator.mobile import image_uploads
-    from local_operator.mobile.remote_sessions import (
-        RemoteSessionError,
-        RemoteViews,
-    )
+    from local_operator.mobile.remote_sessions import RemoteSessionError, RemoteViews
     from local_operator.mobile.remote_sessions import (
         admit_command as admit_remote_command,
     )

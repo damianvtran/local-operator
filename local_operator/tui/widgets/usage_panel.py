@@ -2628,18 +2628,18 @@ class UsagePanel(Static):
         are not rows the reader scrolled to, and clamping against the composed
         body would let a scroll position rest on a detail whose meter is behind
         it — a split floating under the title with nothing it could belong to.
+
+        The bottom stop is one viewport above the end of the content tree, NOT
+        the heading of whichever block contains that row. Snapping back to an
+        oversized block's heading made its middle and tail unreachable: every
+        Down, End and thumb drag was clamped straight back to that heading.
         """
         body = self._body()
         budget = self._body_budget()
         content = body.skeleton()
-        raw = max(0, len(content.lines) - budget)
-        # If the raw tail begins inside a provider block, start at its heading.
-        # `_window_rows` then removes notes/blank air and keeps the meters that
-        # fit, so End never shows anonymous numbers.
-        for start, end in content.blocks:
-            if start <= raw < end and end - start > budget:
-                return body.row_at(start)
-        return body.row_at(raw)
+        if len(content.lines) <= budget:
+            return 0
+        return body.row_at(len(content.lines) - budget)
 
     # -- scrollbar -----------------------------------------------------------
     # ONE source of truth for "which composed rows are the scrolling viewport",
@@ -3275,35 +3275,28 @@ class UsagePanel(Static):
     def _window_rows(self, body: UsageBody, budget: int) -> tuple[list[Text], int]:
         """Visible rows plus the source position represented by their tail.
 
-        A provider block taller than the short viewport is compacted
-        semantically: heading first, then the last meters that fit. The
-        decorative blank yields before identity or quota values.
+        A short viewport slides over the informative rows of a provider block
+        (heading, staleness notes, meters) rather than raw line numbers: on
+        initial open a tall block shows its heading and FIRST meters, and each
+        scroll step advances that slice so every meter is reachable, down to a
+        final window anchored on the bottom of the report. Decorative blank
+        rows are only painted back into gaps between the chosen rows after
+        meters have taken the room they need (and painted in `_window_rows`
+        before any leftover slots go to details).
 
-        A staleness note is kept AHEAD of the meters rather than yielding with
-        the other air. A cut point alone only made it *eligible*: the tail a
-        window keeps is the end of the block and the note is its first row, so it
-        was the first row discarded — which rendered a 169-minute-old meter with
-        nothing on the card saying so, the exact frame this panel was reported
-        for. The note qualifies the meters, so a budget that can show a meter can
-        show the sentence that says the meter is old; dropping a *meter* to keep
-        it is the honest trade, because an unlabelled stale number is worse than
-        one fewer number. ``_select_rows`` therefore reserves the note's rows
-        before it spends any on meters.
+        A staleness note keeps its place ahead of the meters it qualifies:
+        `items` in `_select_rows` orders each block's notes before its meters,
+        so the initial slice reserves those notes first rather than dropping
+        the sentence that says an old meter is old.
 
-        Compaction works on the METERS: the window is chosen over the tree
-        without the annotations (:meth:`UsageBody.skeleton`) and the details are
-        painted afterwards, out of rows the meters did not need. Two rules
-        follow, and the second one is what the first draft of this change got
-        wrong — it made a meter and its detail one indivisible unit, so a budget
-        that could not hold both kept neither, and the card announced a provider
-        with no numbers under it:
+        Windowing works on the detail-free tree (:meth:`UsageBody.skeleton`) and
+        paints details afterwards, out of rows the meters did not need. Two rules
+        follow:
 
-        * a detail is never painted without its meter in the same window — not
-          as the window's first row, not at any scroll offset, not compacted;
-        * the meter always wins a tie. At every budget and every offset this
-          window shows at least as many meters as the tree without annotations
-          showed, and in fact exactly as many: the annotation is decoration and
-          the number is the reason `/usage` was opened.
+        * a detail is never painted without its meter directly above it in the
+          same window — not as the window's first row, at any scroll offset;
+        * the meter always wins a tie. An annotation never costs the window a
+          meter row at the same content position and budget.
         """
         content = body.skeleton()
         kept = body.content_rows()
@@ -3340,30 +3333,71 @@ class UsagePanel(Static):
 
         Split out from :meth:`_window_rows` because the choice is made over the
         meters alone: an annotation must never be able to cost a window a
-        number, so the selection cannot see the details at all.
+        number, so the selection cannot see the details at all. Also pure in
+        ``(body, start, budget)`` so a body and its skeleton choose identical
+        meter rows at the same content position.
 
-        A block taller than the short viewport is compacted from its tail: its
-        heading, then the staleness notes it has room for, then as many of the
-        LAST meters as the budget still holds. Every row it takes is one row, so
-        a budget that can hold a meter always shows it — the earlier version
-        walked trailing units and broke on the first one too large for the room
-        left, which kept nothing at all (a heading with no numbers, one row of
-        the allowance unused) the moment a meter carried an annotation.
+        ``items`` lists every informative skeleton row in order — headings
+        (``blocks`` starts), notes (``notes``) and meter/window rows (a cut at
+        ``index + 1``) — leaving out decorative blanks. Each block's notes sit
+        ahead of its meters, so a slice starting at a heading automatically
+        reserves those notes before spending rows on meters (an unlabelled
+        stale number is worse than one fewer number). Slicing ``items`` rather
+        than tail-slicing a single oversized block gives three guarantees at
+        once: initial open (``start == 0``) leads with the heading and its FIRST
+        meters, successive ``start`` values slide through every item in turn,
+        and the last slice (``pos == max_k``) ends on the report's final items.
+
+        ``content_end`` is one past the last selected index, so the footer's
+        source position reflects the tail actually painted rather than the end
+        of a compacted block whose later meters are still hidden.
         """
-        for block_start, block_end in body.blocks:
-            if start == block_start and block_end - block_start > budget:
-                if budget <= 1:
-                    return [block_start], block_end
-                tails = [
-                    index for index in range(block_start + 1, block_end) if index + 1 in body.cuts
-                ]
-                notes = [index for index in tails if index in body.notes][: budget - 1]
-                meters = [index for index in tails if index not in body.notes]
-                room = budget - 1 - len(notes)
-                kept = meters[max(0, len(meters) - room) :] if room > 0 else []
-                return sorted([block_start, *notes, *kept]), block_end
-        end = self._window_end(body, start, budget)
-        return list(range(start, end)), end
+        total = len(body.lines)
+        if total == 0 or budget <= 0:
+            return [], 0
+        start = max(0, min(start, total - 1))
+        headings = {block_start for block_start, _ in body.blocks}
+        cuts = body.cuts
+        notes = body.notes
+        items = [index for index in range(total) if index in headings or index + 1 in cuts]
+        if not items:
+            end = min(start + budget, total)
+            return list(range(start, end)), end
+
+        count = len(items)
+        if count <= budget:
+            chosen = items
+        else:
+            max_k = max(0, count - budget)
+            pos = min(bisect.bisect_left(items, start), max_k)
+            chosen = items[pos : pos + budget]
+            # Hold back a trailing provider heading (and its notes) whose first
+            # meter did not fit: quiet ground above the meta beats announcing a
+            # provider with no numbers under it. A slice with no meter at all
+            # (e.g. a staleness note budgeted ahead of meters, or a note-only
+            # block) keeps its rows intact.
+            last_meter = None
+            for offset, index in enumerate(chosen):
+                if index + 1 in cuts and index not in notes and index not in headings:
+                    last_meter = offset
+            if last_meter is not None:
+                chosen = chosen[: last_meter + 1]
+
+        # Put interior decorative blanks back with leftover budget BEFORE
+        # `_window_rows` spends anything on details — chosen here, on the
+        # skeleton alone, so a body and its skeleton select identical rows.
+        chosen_set = set(chosen)
+        if len(chosen_set) < budget:
+            for index in range(chosen[0], chosen[-1] + 1):
+                if len(chosen_set) >= budget:
+                    break
+                if index not in chosen_set:
+                    # `chosen` is contiguous in `items`, so a gap inside its
+                    # span is always a decorative blank row, never a meter.
+                    chosen_set.add(index)
+
+        selected = sorted(chosen_set)
+        return selected, selected[-1] + 1
 
     def _window_end(self, body: UsageBody, start: int, budget: int) -> int:
         """Where a window opened at ``start`` stops: the last row that

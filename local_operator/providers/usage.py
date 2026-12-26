@@ -926,7 +926,12 @@ async def fetch_openrouter(client: httpx.AsyncClient, api_key: str) -> UsageRepo
         else None
     )
     total_credits = _num(credits_data.get("total_credits")) if credits_data else None
-    total_usage = _num(credits_data.get("total_usage")) if credits_data else None
+    total_usage_raw = _num(credits_data.get("total_usage")) if credits_data else None
+    # Clamp negative lifetime spend for the same reason as `usage` above: upstream
+    # rounding noise must never inflate remaining past lifetime purchased credits
+    # or paint a negative `Total spend`. Keep None when missing/unparseable so a
+    # partial /credits payload still invalidates `credits_valid` instead of $0.
+    total_usage = max(0.0, total_usage_raw) if total_usage_raw is not None else None
     credits_valid = total_credits is not None and total_usage is not None and total_credits >= 0
     grant_credits = _num(credits_data.get("grant_credits")) if credits_data else None
     grant_usage = _num(credits_data.get("grant_usage")) if credits_data else None
