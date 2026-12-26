@@ -9255,6 +9255,19 @@ def build_app(daemon: MobileDaemon):
         response.headers["Cache-Control"] = "no-store"
         return response
 
+    async def favicon_ico(request: Request) -> Response:
+        """The multi-size ICO — unauthenticated like ``mark_png`` because it is a
+        public brand asset fetched without a session cookie: by the browser's or
+        Electron's implicit ``/favicon.ico`` probe and the login page before auth."""
+        path = _STATIC_DIR / "favicon.ico"
+        if not path.exists():
+            return PlainTextResponse("favicon missing", status_code=404)
+        # no-store for the same reason as mark_png: a cached 404 or stale icon
+        # outlives the fix, and 4.5 KB is cheap to serve fresh every time.
+        response = FileResponse(path, media_type="image/x-icon")
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
     async def manifest(request: Request) -> Response:
         """The web app manifest — unauthenticated because the OS fetches it
         without the session cookie, and it holds nothing but the app's name,
@@ -16686,6 +16699,7 @@ def build_app(daemon: MobileDaemon):
         # which nothing above declares. See `mobile/community.py`.
         *community_routes(gate),
         Route("/mark.png", mark_png),
+        Route("/favicon.ico", favicon_ico),
         Route("/manifest.webmanifest", manifest),
         Route("/", index),
     ]
@@ -18956,6 +18970,11 @@ _LOGIN_HTML = """<!doctype html>
 <meta name="apple-mobile-web-app-title" content="local operator">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="mark.png">
+<!-- Inline PNG data URI needs no fetch behind Cloudflare Access or pre-auth and
+     sorts ahead of http(s) in TabFaviconStore candidates; the relative favicon.ico
+     link + route serve direct ICO fetchers without escaping a path-mounted tunnel. -->
+<link rel="icon" type="image/png" sizes="256x256" href="__MARK_DATA_URI__">
+<link rel="icon" type="image/x-icon" sizes="16x16 32x32 48x48" href="favicon.ico">
 <title>__TITLE__</title>
 <style>
   /* Values from local_operator/tui/theme.py BRAND_TOKENS.dark — the login
