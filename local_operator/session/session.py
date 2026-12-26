@@ -8262,6 +8262,23 @@ class Session:
         #: fewer than the truth; see :meth:`ask_context_line`.
         self._user_message_stamp_truncated = False
         self._seed_user_message_stamp()
+        # System 1 team self-suggestion state, computed ONCE at construction (never
+        # an O(history) scan per model step). ``_user_messages`` is the operator-only
+        # stamp ring seeded from replayed history above and appended by
+        # ``_note_admitted_user_message`` on the loop thread: on a brand-new chat it
+        # starts empty, holds ONE entry throughout the opening operator prompt's
+        # task (every model step, including late classification harvests), and
+        # reaches 2 as soon as a SECOND operator prompt is admitted. That pair
+        # (``_team_suggestions_new_chat`` + ``len(_user_messages) <= 1``) is our
+        # documented window: brand-new chat's opening request ONLY, never a
+        # resumed conversation and never a later follow-up turn.
+        self._team_ever_attached: bool = bool(self.active_team is not None)
+        self._team_suggestions_declined: bool = False
+        self._team_suggestions_new_chat: bool = not self._user_messages
+        # Memoized ``_is_subagent_session()``: that check reads ``origin.json``
+        # from disk, whereas ``_team_suggestions_eligible`` is also called from
+        # the off-loop prefetch worker and must stay pure in-memory.
+        self._team_subagent_cache: bool | None = None
         # Peer-arrival signal behind ToolContext.peer_arrival, so a blocking
         # `wait` can park on "a message reached my mailbox" alongside its job
         # settle events. Owned by the session because the ToolContext is
@@ -13899,6 +13916,11 @@ class Session:
             # Detach and reattach is a discontinuity even for the same team.
             friction.family.invalidate()
         self.active_team = team
+        if team is not None:
+            # Any real attach — restore, ``/team``, or ``team(op='attach')`` —
+            # marks this session as ever-teamed so System 1 never suggests a
+            # team here again (including after a later detach).
+            self._team_ever_attached = True
         try:
             from local_operator.guard import work_runtime as _guard_rt
 
@@ -14031,6 +14053,207 @@ class Session:
         self._bridge_session_agent_display = None
         self._attached_profile_tools = ()
         self._clear_unresolved("agent")
+
+    def _team_is_subagent(self) -> bool:
+        """Memoized ``_is_subagent_session()`` (pure in-memory after first read)."""
+        cached = self._team_subagent_cache
+        if cached is not None:
+            return cached
+        try:
+            value = bool(self._is_subagent_session())
+        except Exception:  # noqa: BLE001 — unknown provenance fails closed
+            value = True
+        self._team_subagent_cache = value
+        return value
+
+    def _team_control_available(self) -> bool:
+        """Whether THIS session may self-attach/detach its own team assignment.
+
+        Subagent children carry a delegated role brief and speaker that a team
+        attach would clobber mid-task, so team self-assignment belongs to
+        top-level conversation owners only. Confinement, side conversations,
+        unattended inventories and disposing sessions also stay with ``/team``.
+        """
+        try:
+            if self._team_is_subagent():
+                return False
+            if self._confinement_root is not None or self._shell_write_root is not None:
+                return False
+            if (
+                self._side_conversation
+                or self._declared_tools_unattended
+                or getattr(self, "_disposed", False)
+                or getattr(self, "_owned_work_closing", False)
+            ):
+                return False
+            return callable(getattr(self, "attach_team", None))
+        except Exception:  # noqa: BLE001 — fail closed on probe faults
+            return False
+
+    def _team_suggestions_eligible(self) -> bool:
+        """Pure in-memory System 1 team-suggestion gate (never raises, never I/O).
+
+        Safe to invoke from the off-loop prefetch worker thread: reads only
+        immutable/loop-maintained scalar flags and the bounded operator-message
+        ring's length, plus the memoized subagent bit. Never touches disk.
+        """
+        try:
+            if (
+                self.active_team is not None
+                or self._team_ever_attached
+                or self._team_suggestions_declined
+                or not self._team_suggestions_new_chat
+            ):
+                return False
+            if not self._team_control_available():
+                return False
+            if not any(getattr(tool, "name", "") == "team" for tool in self._tools):
+                return False
+            return len(self._user_messages) <= 1
+        except Exception:  # noqa: BLE001 — a classification probe never raises
+            return False
+
+    def _team_control(self, action: str, *, name: str | None = None) -> dict[str, Any]:
+        """Synchronous ``ToolContext.team_control`` door (attach/detach/status).
+
+        Synchronous because ``Session.attach_team`` is synchronous and serving's
+        ``/team`` handlers already call it inline on the loop thread where tool
+        calls execute — adding a thread hop would mutate session identity off
+        the loop. Expected refusals return ``{"ok": False, "error": ...}`` rather
+        than raising into the tool loop.
+        """
+        if not self._team_control_available():
+            return {
+                "ok": False,
+                "error": (
+                    "team self-assignment is not available in this session; "
+                    "the user can attach or clear a team with /team <name> or /team clear"
+                ),
+            }
+        if action == "status":
+            return {
+                "ok": True,
+                "active_team": self.active_team_name,
+                "manager": self._team_manager_name(),
+                "can_control": self._team_control_available(),
+            }
+        if action == "attach":
+            return self._team_control_attach(name)
+        if action == "detach":
+            return self._team_control_detach()
+        return {"ok": False, "error": f"unknown team control action {action!r}."}
+
+    def _team_control_attach(self, name: str | None) -> dict[str, Any]:
+        clean = (name or "").strip()
+        if not clean:
+            return {"ok": False, "error": "op='attach' needs a non-empty team 'name'."}
+        registry = self.team_registry
+        if registry is None or not callable(getattr(registry, "get_team_by_name", None)):
+            return {"ok": False, "error": "teams are unavailable in this session."}
+        # Best-effort refresh so a team created moments ago resolves; a refresh
+        # race must never block a lookup against the registry's own snapshot.
+        refresh = getattr(registry, "refresh", None)
+        if callable(refresh):
+            try:
+                refresh()
+            except Exception:  # noqa: BLE001 — registry lookup below still runs
+                pass
+        try:
+            team = registry.get_team_by_name(clean)
+        except Exception as exc:  # noqa: BLE001 — lock/recovery errors become tool refusals
+            return {"ok": False, "error": f"could not load team {clean!r}: {exc}"}
+        if team is None:
+            available: list[str] = []
+            try:
+                for row in registry.list_teams():
+                    candidate = str(getattr(row, "name", "") or "").strip()
+                    if candidate and candidate not in available:
+                        available.append(candidate)
+            except Exception:  # noqa: BLE001 — the hint is optional
+                available = []
+            hint = f" Available teams: {', '.join(sorted(available)[:10])}." if available else ""
+            return {
+                "ok": False,
+                "error": (
+                    f"no team named {clean!r}.{hint} "
+                    "Use team(op='list') to list teams, or team(op='create') to author one."
+                ),
+            }
+        team_name = str(getattr(team, "name", "") or "")
+        manager = str(getattr(team, "manager", "") or "")
+        active = self.active_team
+        if active is not None:
+            team_id = str(getattr(team, "id", "") or "")
+            active_id = str(getattr(active, "id", "") or "")
+            # Idempotent re-attach: skip re-binding authority, re-journaling
+            # and ``_note_team_follow`` churn for a team already in force.
+            if (team_id and team_id == active_id) or (
+                team_name and self.active_team_name == team_name
+            ):
+                return {
+                    "ok": True,
+                    "attached": True,
+                    "already_attached": True,
+                    "name": team_name,
+                    "label": str(getattr(team, "label", "") or ""),
+                    "manager": manager,
+                    "previous_team": self.active_team_name,
+                    "replaced_profile": "",
+                    "replaced_clause": "",
+                    "note": "Team was already attached; nothing changed.",
+                }
+        prior_team = str(getattr(self, "active_team_name", "") or "")
+        try:
+            replaced = self.attach_team(team)
+        except Exception as exc:  # noqa: BLE001 — mirror serving._team_attach_slash
+            return {"ok": False, "error": f"could not attach team {clean!r}: {exc}"}
+        self._team_ever_attached = True
+        from local_operator.teams import replaced_profile_clause
+
+        clause = (
+            replaced_profile_clause(str(replaced), manager, prior_team=prior_team)
+            if replaced
+            else ""
+        )
+        return {
+            "ok": True,
+            "attached": True,
+            "already_attached": False,
+            "name": team_name,
+            "label": str(getattr(team, "label", "") or ""),
+            "manager": manager,
+            "previous_team": prior_team,
+            "replaced_profile": str(replaced or ""),
+            "replaced_clause": clause,
+            "note": (
+                "Team briefs are now on this session's prompt tail and apply "
+                "from the next model step."
+            ),
+        }
+
+    def _team_control_detach(self) -> dict[str, Any]:
+        had_team = self.active_team is not None
+        previous_team = str(getattr(self, "active_team_name", "") or "")
+        try:
+            self.attach_team(None)
+        except Exception as exc:  # noqa: BLE001 — never raise into the tool loop
+            return {"ok": False, "error": f"could not detach the team: {exc}"}
+        # Deliberately removing the team suppresses further System 1 team
+        # suggestions for the rest of this session (advisory respects intent).
+        self._team_suggestions_declined = True
+        self._team_ever_attached = True
+        return {
+            "ok": True,
+            "detached": True,
+            "was_attached": had_team,
+            "previous_team": previous_team,
+            "name": "",
+            "note": (
+                "This session uses its base instructions from the next model step."
+                if had_team
+                else "No team was attached, so nothing was detached."
+            ),
+        }
 
     def _team_agent_slot_refusal(self, action: str) -> str:
         """The copy for a refused ``/agent`` while a team owns the slot.
@@ -22992,6 +23215,10 @@ class Session:
         # Team Bridge recommendation probe: same attach point, same reason
         # (session-owned state; the answer moves as admission settles).
         hooks.team_bridge_available = self._team_bridge_available
+        # Team kind: the EXACT scoped registry ``team`` attaches from (including
+        # conversation-scoped teams), plus this session's live eligibility probe.
+        hooks.team_registry = self.team_registry
+        hooks.team_suggestions_eligible = self._team_suggestions_eligible
         if hooks.org_hub_available:
             hooks.aida_team_routing = self._aida_is_hers()
 
@@ -36530,6 +36757,8 @@ class Session:
             session_control=(
                 self._session_control_factory() if self._session_control_factory else None
             ),
+            # Team self-assignment on THIS session only, and only where allowed.
+            team_control=self._team_control if self._team_control_available() else None,
             remaining_wall_s_provider=self._completion_remaining_wall_s_provider,
             cache_ttl_fg_soft_detach_provider=self._cache_ttl_fg_soft_detach_seconds,
             register_soft_detached_pid=self._register_soft_detached_pid,

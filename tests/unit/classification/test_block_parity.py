@@ -90,6 +90,43 @@ def test_a_bare_project_with_no_description_agrees_too() -> None:
     ) == render_block(one)
 
 
+def test_a_team_row_agrees_on_both_sides_including_mixed_skill_and_team_rows() -> None:
+    """``team:`` token lines (summary + attach hint) agree byte-for-byte on both sides.
+
+    ``hooks.team_suggestions_eligible`` must be True for team rows to pass the
+    wiring's render-time eligibility gate — default ``_KnowledgeHooks()`` fails
+    closed, which the wiring suite pins separately.
+    """
+    h = hooks()
+    h.team_suggestions_eligible = lambda: True
+    team = candidate(
+        "lopdev",
+        kind="team",
+        description="Ship local-operator features (roles: coder, reviewer)",
+        resource_url="team:lopdev",
+    )
+    bare_team = candidate("bare", kind="team", description="", resource_url="team:bare")
+    for resources in (
+        (team,),
+        (bare_team,),
+        (
+            candidate("minerva-deploy", resource_url="skill://minerva-deploy"),
+            team,
+            candidate(
+                "payments",
+                kind="project",
+                description="active · Payments",
+                resource_url="project:payments",
+            ),
+        ),
+    ):
+        wiring = session_factory._classification_block(
+            h, Recommendation(resources=resources), picked=(), catalogue=""
+        )
+        assert wiring == render_block(resources)
+        assert "- team:" in wiring
+
+
 def test_the_three_block_literals_are_the_same_strings_in_both_modules() -> None:
     """The same comparison at the LITERAL level, so a failure names the line.
 

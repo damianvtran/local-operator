@@ -2302,6 +2302,20 @@ class _KnowledgeHooks:
     #: simply never moves, which is the layer's pre-projects behaviour rather than
     #: a degraded one.
     project_registry: Any | None = None
+    #: The team authority behind the ``team`` tool (a scoped composite over the
+    #: conversation and account stores, or a plain ``TeamRegistry``). WRITTEN BY
+    #: THE SESSION in ``_refresh_tool_roster`` so classification sees the exact
+    #: registry ``team(op='attach')`` resolves against — never a wider global
+    #: registry a conversation-scoped session could not attach from. Only
+    #: ``list_teams()`` METADATA is read (never brief files).
+    team_registry: Any | None = None
+    #: Whether System 1 may offer ``team`` candidates right now. WRITTEN BY THE
+    #: SESSION (``Session._team_suggestions_eligible``): True only on a brand-new
+    #: unteamed chat's opening operator prompt, on a self-attach-capable
+    #: top-level session holding the ``team`` tool. Checked BOTH when building a
+    #: request AND when rendering the block, so a team attached (or detached)
+    #: mid-turn suppresses a late-harvested team line. ``None`` fails closed.
+    team_suggestions_eligible: Callable[[], bool] | None = None
     #: The session-management tools THIS session actually holds, as roster rows
     #: for the ``tool`` kind (see :func:`_tool_roster_rows`). WRITTEN BY THE
     #: SESSION, not here: the factory's construction-time context lacks the
@@ -2385,7 +2399,8 @@ class _KnowledgeHooks:
     #: per-message budget (see :func:`_classification_roster`).
     classification_roster: tuple[Any, ...] | None = None
     #: ``(index, row count, mcp server names, skill-tree fingerprint, projects
-    #: fingerprint)`` — the identity of the inputs the cached roster was built
+    #: fingerprint, tool roster, team metadata fingerprint, team eligibility)``
+    #: — the identity of the inputs the cached roster was built
     #: from. The index OBJECT, not just its size: a rebuild replaces it, and its
     #: ``skills`` list is never mutated in place.
     classification_roster_key: tuple[Any, ...] | None = None
@@ -2528,7 +2543,9 @@ class _ClassificationCandidate:
     stored project metadata routed back to the operator's own model (the same
     accepted case the package ``Candidate`` docstring names), or a ``tool``
     row's registration text — the description the tool itself ships, which is
-    release-owned exactly like the schema it belongs to. Config-authored or
+    release-owned exactly like the schema it belongs to. A ``team`` row carries
+    the operator's OWN local team registry metadata summary (``description``
+    plus roster role names, never hydrated brief files). Config-authored or
     remote-authored prose here would re-open the prompt-injection surface
     ``mcp/resources.py`` deliberately excludes — the option text is the one
     part of the request the model reads as a rubric.
@@ -2989,6 +3006,9 @@ class _PrefetchedRosterIO:
     discovered_checked: bool
     discovered_skills: tuple[Any, ...] | None
     project_rows: tuple[_ClassificationCandidate, ...] | None
+    team_registry: Any = None
+    teams_fp: tuple[tuple[str, str], ...] | None = None
+    team_rows: tuple[_ClassificationCandidate, ...] | None = None
 
     def matches_skills(self, hooks: _KnowledgeHooks) -> bool:
         return (
@@ -3182,9 +3202,18 @@ def _classification_roster(hooks: _KnowledgeHooks) -> tuple[_ClassificationCandi
     messages — MCP discovery landing, ``ask`` rescued by its handler — compares
     unequal here and the cached roster is rebuilt. The rows are a handful of
     small frozen objects, so the comparison stays per-message cheap.
+
+    THE LAST TWO ARE TEAMS. Team rows exist in the cached roster only while the
+    session's team-suggestion probe is True AND teams exist in its registry;
+    the metadata ``(name, summary)`` signature catches team create/edit/delete,
+    and the eligibility term catches attach/detach or leaving the opening
+    prompt window. Both are prefetched off-loop on the async path.
     """
     index = hooks.index
     fingerprint = _skills_fingerprint(hooks)
+    team_eligible = hooks.team_registry is not None and _probe_team_suggestions_eligible(
+        hooks.team_suggestions_eligible
+    )
     key: tuple[Any, ...] = (
         index,
         len(getattr(index, "skills", ()) or ()),
@@ -3192,6 +3221,8 @@ def _classification_roster(hooks: _KnowledgeHooks) -> tuple[_ClassificationCandi
         fingerprint,
         _projects_fingerprint(hooks),
         hooks.tool_roster,
+        _teams_fingerprint(hooks) if team_eligible else None,
+        team_eligible,
     )
     if hooks.classification_roster is not None and hooks.classification_roster_key == key:
         return hooks.classification_roster
@@ -3343,6 +3374,7 @@ def _build_classification_roster(hooks: _KnowledgeHooks) -> tuple[_Classificatio
             )
         )
     rows.extend(_project_roster_rows(hooks))
+    rows.extend(_team_roster_rows(hooks))
     rows.extend(hooks.tool_roster)
     return tuple(rows)
 
@@ -3389,6 +3421,10 @@ _TOOL_ROSTER_NAMES: tuple[str, ...] = (
     "music_status",
     "upload_music_reference",
     "overview",
+    # Team discovery/management: createIf-gated on ``team_registry``, and its
+    # membership here also lets the ``tool`` kind point at ``tool://team``
+    # (reading ``tool://team`` publishes the deferred ``team`` schema).
+    "team",
 )
 
 #: One tool row's description bound — the same scannable-row precedent the
@@ -3534,6 +3570,149 @@ def _project_roster_rows(hooks: _KnowledgeHooks) -> list[_ClassificationCandidat
     return _project_roster_rows_for_registry(hooks.project_registry)
 
 
+#: Bound on one team row's summary — the same 160-char scannable-row precedent
+#: as ``_PROJECT_ROSTER_DESCRIPTION_LIMIT``. The bound is applied AFTER
+#: collapsing whitespace so a multi-line description can never forge a block
+#: line (nor smuggle ``</resource_recommendations>`` onto its own line).
+_TEAM_ROSTER_DESCRIPTION_LIMIT = 160
+
+#: Generous METADATA bound only — NOT the per-kind vendor cap. Real per-kind
+#: capping belongs to ``shortlist``/``select_candidates`` (``maxCandidates``,
+#: default 12), which scores against the user's message with a name-match
+#: bonus; slicing to 12 alphabetically here would make team #13 unreachable
+#: even when the user named it. 64 keeps a pathological store bounded.
+_TEAM_ROSTER_METADATA_LIMIT = 64
+
+
+def _probe_team_suggestions_eligible(probe: Any) -> bool:
+    """Fail-closed call of ``hooks.team_suggestions_eligible`` (never raises)."""
+    if not callable(probe):
+        return False
+    try:
+        return bool(probe())
+    except Exception:  # noqa: BLE001 — a probe fault must never fail a turn
+        return False
+
+
+def _list_teams_for_roster(registry: Any) -> list[Any]:
+    """Metadata-only team list, deduped by casefolded name, sorted by name.
+
+    Never calls ``get_team_by_name`` or reads ``instructions``/``project``:
+    ``list_teams()`` is the registry's metadata-only read, so a candidate build
+    never hydrates brief files from disk. First-wins dedupe matters for
+    ``ScopedTeamRegistry.list_teams()``, which concatenates conversation teams
+    before account teams while ``get_team_by_name`` resolves a conversation
+    shadow first — first-wins keeps ``team:<name>`` bound to the same team an
+    ``attach`` would reach. Never raises.
+    """
+    if registry is None:
+        return []
+    try:
+        teams = list(registry.list_teams())
+    except Exception:  # noqa: BLE001 — one unreadable registry must not fail the roster
+        logger.debug("classification: team roster read failed", exc_info=True)
+        return []
+    deduped: dict[str, Any] = {}
+    for team in teams:
+        name = str(getattr(team, "name", "") or "").strip()
+        if name and name.casefold() not in deduped:
+            deduped[name.casefold()] = team
+    return sorted(
+        deduped.values(),
+        key=lambda team: (
+            str(getattr(team, "name", "") or "").casefold(),
+            str(getattr(team, "name", "") or ""),
+        ),
+    )
+
+
+def _team_summary(team: Any) -> str:
+    """One line, <=160 chars: ``description`` plus roles, or manager + roles.
+
+    Built strictly from metadata attributes so unloaded ``Team`` rows never
+    trigger brief-file hydration, and so a team with a generic (or empty)
+    description still gives the classifier roster-role signal.
+    """
+    roles: list[str] = []
+    seen_roles: set[str] = set()
+    for member in getattr(team, "members", None) or ():
+        role = str(getattr(member, "role", "") or "").strip()
+        if role and role.casefold() not in seen_roles:
+            seen_roles.add(role.casefold())
+            roles.append(role)
+    summary = " ".join(str(getattr(team, "description", "") or "").split())
+    if not summary:
+        manager = " ".join(str(getattr(team, "manager", "") or "").split()) or "manager"
+        summary = (
+            f"Team led by {manager} with {', '.join(roles)}" if roles else f"Team led by {manager}"
+        )
+    elif roles:
+        suffix = f" (roles: {', '.join(roles)})"
+        if len(summary) + len(suffix) <= _TEAM_ROSTER_DESCRIPTION_LIMIT:
+            summary = summary + suffix
+    if len(summary) > _TEAM_ROSTER_DESCRIPTION_LIMIT:
+        summary = summary[: _TEAM_ROSTER_DESCRIPTION_LIMIT - 1].rstrip() + "…"
+    return summary
+
+
+def _team_candidates_from_teams(teams: Sequence[Any]) -> list[_ClassificationCandidate]:
+    rows: list[_ClassificationCandidate] = []
+    for team in teams[:_TEAM_ROSTER_METADATA_LIMIT]:
+        name = str(getattr(team, "name", "") or "").strip()
+        if not name:
+            continue
+        rows.append(_ClassificationCandidate("team", name, _team_summary(team), f"team:{name}"))
+    return rows
+
+
+def _team_roster_rows_for_registry(registry: Any) -> list[_ClassificationCandidate]:
+    return _team_candidates_from_teams(_list_teams_for_roster(registry))
+
+
+def _team_roster_rows(hooks: _KnowledgeHooks) -> list[_ClassificationCandidate]:
+    """The ``team`` kind's rows, when this session's probe allows suggestions.
+
+    Uses ``_PREFETCHED_ROSTER_IO`` on the async path so ``list_teams()`` ran on
+    the worker thread; a direct/synchronous ``_classification_roster`` call
+    (unit tests, non-prefetch callers) reads metadata directly here, exactly as
+    ``_project_roster_rows`` does.
+    """
+    prefetched = _PREFETCHED_ROSTER_IO.get()
+    if (
+        prefetched is not None
+        and prefetched.team_rows is not None
+        and hooks.team_registry is prefetched.team_registry
+    ):
+        return list(prefetched.team_rows)
+    if hooks.team_registry is None or not _probe_team_suggestions_eligible(
+        hooks.team_suggestions_eligible
+    ):
+        return []
+    return _team_roster_rows_for_registry(hooks.team_registry)
+
+
+def _teams_fingerprint_for_teams(teams: Sequence[Any]) -> tuple[tuple[str, str], ...]:
+    """Exact ``(name, summary)`` signature of the rows the metadata slice yields."""
+    return tuple(
+        (str(getattr(team, "name", "") or "").strip(), _team_summary(team))
+        for team in teams[:_TEAM_ROSTER_METADATA_LIMIT]
+    )
+
+
+def _teams_fingerprint_for_registry(registry: Any) -> tuple[tuple[str, str], ...] | None:
+    if registry is None:
+        return None
+    return _teams_fingerprint_for_teams(_list_teams_for_roster(registry))
+
+
+def _teams_fingerprint(hooks: _KnowledgeHooks) -> tuple[tuple[str, str], ...] | None:
+    """Team metadata change detector for the roster cache key (never a gate)."""
+    prefetched = _PREFETCHED_ROSTER_IO.get()
+    if prefetched is not None and hooks.team_registry is prefetched.team_registry:
+        return prefetched.teams_fp
+    return _teams_fingerprint_for_registry(hooks.team_registry)
+
+
 def _mcp_capability_hint(server: str) -> str:
     """The harness-owned capability line for one configured MCP server (§6).
 
@@ -3563,6 +3742,8 @@ def _prefetch_roster_io(
     registry: Any,
     has_cached_roster: bool,
     cached_key: tuple[Any, ...] | None,
+    team_registry: Any = None,
+    team_suggestions_eligible: Callable[[], bool] | None = None,
 ) -> _PrefetchedRosterIO:
     """Run all filesystem/registry roster I/O off-loop without touching ``hooks``."""
     skills_fp = _skills_fingerprint_for_roots(
@@ -3585,6 +3766,17 @@ def _prefetch_roster_io(
             projects_fp, project_rows = None, ()
     else:
         projects_fp = _projects_fingerprint_for_registry(registry)
+    # ``team_suggestions_eligible`` is a session probe doing in-memory reads only
+    # (captured as a callable before ``asyncio.to_thread``); it never touches
+    # ``hooks``. Evaluated here so team metadata ``list_teams()`` runs off-loop.
+    team_eligible = team_registry is not None and _probe_team_suggestions_eligible(
+        team_suggestions_eligible
+    )
+    teams: list[Any] = []
+    teams_fp: tuple[tuple[str, str], ...] | None = None
+    if team_eligible:
+        teams = _list_teams_for_roster(team_registry)
+        teams_fp = _teams_fingerprint_for_teams(teams)
     expected_key: tuple[Any, ...] = (
         index,
         known_skills_len,
@@ -3592,6 +3784,8 @@ def _prefetch_roster_io(
         skills_fp,
         projects_fp,
         tool_roster,
+        teams_fp,
+        team_eligible,
     )
     if has_cached_roster and cached_key == expected_key:
         return _PrefetchedRosterIO(
@@ -3605,6 +3799,9 @@ def _prefetch_roster_io(
             discovered_checked=False,
             discovered_skills=None,
             project_rows=None,
+            team_registry=team_registry,
+            teams_fp=teams_fp,
+            team_rows=None,
         )
     discovered: list[Any] | None = None
     if skills_fp is not None and prev_skills_fp is not None and skills_fp != prev_skills_fp:
@@ -3615,6 +3812,9 @@ def _prefetch_roster_io(
         )
     if project_rows is None:
         project_rows = tuple(_project_roster_rows_for_registry(registry))
+    team_rows: tuple[_ClassificationCandidate, ...] = (
+        tuple(_team_candidates_from_teams(teams)) if team_eligible else ()
+    )
     return _PrefetchedRosterIO(
         skill_roots=skill_roots,
         skill_config_dir=skill_config_dir,
@@ -3626,6 +3826,9 @@ def _prefetch_roster_io(
         discovered_checked=True,
         discovered_skills=tuple(discovered) if discovered is not None else None,
         project_rows=project_rows,
+        team_registry=team_registry,
+        teams_fp=teams_fp,
+        team_rows=team_rows,
     )
 
 
@@ -3640,6 +3843,8 @@ async def _classification_request_async(
     """
     index = hooks.index
     known_skills_len = len(getattr(index, "skills", ()) or ())
+    team_registry = hooks.team_registry
+    team_probe = hooks.team_suggestions_eligible
     prefetched = await asyncio.to_thread(
         _prefetch_roster_io,
         index=index,
@@ -3653,6 +3858,8 @@ async def _classification_request_async(
         registry=hooks.project_registry,
         has_cached_roster=hooks.classification_roster is not None,
         cached_key=hooks.classification_roster_key,
+        team_registry=team_registry,
+        team_suggestions_eligible=team_probe,
     )
     token = _PREFETCHED_ROSTER_IO.set(prefetched)
     try:
@@ -4006,13 +4213,13 @@ async def _classification_recommendation(
 
 
 def _recommendation_line(resource: Any, *, inline_description: bool = False) -> str:
-    """One body line of the advisory block: the URL, plus a project's own state.
+    """One body line of the advisory block: URL, plus project/team token text.
 
-    Every kind but one renders as its URL — the URL is what the model reads
-    next. A project has no reader behind ``project:<name>`` (it is a token for
-    the ``project`` tool, not a document), so its line also carries the roster
-    row's ``"<status> · <description>"`` text, which is what lets the model
-    judge whether the project fits the request at all.
+    Every kind but two renders as its URL — the URL is what the model reads
+    next. A ``project`` or ``team`` token has no ``read`` URL behind it, so its
+    line carries the row's own text: ``"<status> · <description>"`` for a
+    project, and the team summary plus advisory ``team(op='attach')`` hint for
+    a team (the agent decides; classification itself never attaches).
 
     A deliberate second copy of the package's rule
     (``classification.recommend._recommendation_line``): the turn path must not
@@ -4021,8 +4228,16 @@ def _recommendation_line(resource: Any, *, inline_description: bool = False) -> 
     outputs line for line.
     """
     url = str(getattr(resource, "resource_url", "") or "")
-    if inline_description or str(getattr(resource, "kind", "") or "") == "project":
-        description = str(getattr(resource, "description", "") or "")
+    kind = str(getattr(resource, "kind", "") or "")
+    description = str(getattr(resource, "description", "") or "")
+    if kind == "team" and description:
+        name = str(getattr(resource, "name", "") or "")
+        return (
+            f"- {url} — {description} "
+            f"(attach with team op='attach' name='{name}' if it fits "
+            "and the user has not declined a team)"
+        )
+    if inline_description or kind == "project":
         if description:
             return f"- {url} — {description}"
     return f"- {url}"
@@ -4621,6 +4836,13 @@ def _is_recommendation_eligible(
     """
     kind = str(getattr(resource, "resource_type", None) or getattr(resource, "kind", "") or "")
     name = str(getattr(resource, "name", "") or "")
+    if kind == "team":
+        # Render-time gate (called by ``_classification_block`` on EVERY model
+        # step) as well as request-build gate: a team attached mid-turn after
+        # classification started still suppresses the stale ``team:`` line.
+        # Fail closed when hooks/probe are absent or raise.
+        probe = getattr(hooks, "team_suggestions_eligible", None) if hooks is not None else None
+        return _probe_team_suggestions_eligible(probe)
     if not name:
         return True
     user_intent = _strip_generated_worker_preamble(query)

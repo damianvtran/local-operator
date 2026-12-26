@@ -6,8 +6,9 @@ description: Turn smart agent hints on or off and troubleshoot them — the deci
 # Smart agent hints: the classification layer
 
 Once per user message a small decision model picks which of the installed skills,
-guides and MCP servers are worth reading for that request, and Local Operator
-appends a short advisory block to the prompt:
+guides, MCP servers, tools, projects — and, on a brand-new unteamed chat's opening
+request, teams — are worth offering for that request, and Local Operator appends
+a short advisory block to the prompt:
 
 ```
 <resource_recommendations>
@@ -51,6 +52,37 @@ the CLI spells it `classification.<key>`, which is what `lop config list` prints
 Nothing this layer does is drawn into the chat: a suggestion changes the prompt, not
 the transcript. The `notice` key is retired — it gated a one-line message in the chat
 that has been removed — and it may still appear in `lop config list` as inert.
+
+## Team suggestions (new chats only)
+
+`team` is one resource kind in the **same** `DecisionRequest` as `recommend_skill`,
+`recommend_guide`, `recommend_mcp`, `recommend_tool` and `recommend_project` — no
+second vendor call or extra network round-trip. Team candidates are offered only
+when ALL of these hold:
+
+- the chat is brand-new and still on its opening operator prompt (never a resumed
+  conversation or a later follow-up turn);
+- no team is attached and none has been attached yet this session;
+- teams exist in the exact registry the `team` tool uses, the `team` tool is held
+  on this session, and the session can self-attach (top-level, not a subagent,
+  confined, side conversation or unattended inventory).
+
+Each team row is a single-line summary built from registry metadata only (never
+hydrated brief files) and renders in `<resource_recommendations>` as a token line
+like `project:`, with an explicit attach hint:
+
+```
+- team:<name> — <summary> (attach with team op='attach' name='<name>' if it fits and the user has not declined a team)
+```
+
+Classification itself **never** attaches a team. The agent decides whether to
+call `team(op='attach', name='<name>')`, and can ignore the hint whenever the user
+asked not to use a team. Eligibility is re-checked at render time on every model
+step, so attaching (or detaching) a team mid-turn suppresses a late-arriving team
+line. In the state budget ladder `team` drops after `project` and `tool` and
+before `mcp`, `guide` and `skill`. When no team is suggested — or the layer is off,
+times out, or finds nothing — degradation is byte-identical: the prompt is
+exactly what it was before.
 
 ## The cascade, and a login for each leg
 
