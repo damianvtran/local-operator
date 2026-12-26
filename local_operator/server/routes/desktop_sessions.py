@@ -182,6 +182,7 @@ from local_operator.session.goal import GOAL_CONTROL_RECEIPTS, goal_control_payl
 from local_operator.session.goal_judge import goal_is_working
 from local_operator.session.index_prewarm import start_session_warm
 from local_operator.session.inline_ui import (
+    inline_ui_image_grid_opt_in,
     inline_ui_opt_in,
     inline_ui_provider_login_opt_in,
 )
@@ -196,7 +197,9 @@ from local_operator.session.row_clip import (
     wire_json,
 )
 from local_operator.session.runtime.inline_ui_egress import (
+    filter_desktop_image_grid,
     filter_desktop_provider_login,
+    filter_image_grid_carrier,
     filter_provider_login,
     strip_durable_inline_ui_nulls,
     without_desktop_inline_ui,
@@ -2149,6 +2152,11 @@ async def _refuse_remote_write(request: Request, session_id: str, *, noun: str) 
 def _provider_login_read_capable(inline_ui: int, viewer: int, bridge: Any) -> bool:
     """Base viewer read AND provider opt-in AND authenticated owner advertisement."""
     return bool(inline_ui and viewer and getattr(bridge, "inline_ui_provider_login_capable", False))
+
+
+def _image_grid_read_capable(inline_ui: int, viewer: int, bridge: Any) -> bool:
+    """Base viewer read AND image_grid opt-in AND authenticated owner advertisement."""
+    return bool(inline_ui and viewer and getattr(bridge, "inline_ui_image_grid_capable", False))
 
 
 def reply(result: Any) -> CRUDResponse[Any]:
@@ -4614,6 +4622,7 @@ async def snapshot(
     supplements: int = Query(default=0, ge=0),
     inline_ui: Annotated[int, Query(ge=0, le=1)] = 0,
     inline_ui_provider_login: Annotated[int, Query(ge=0, le=1)] = 0,
+    inline_ui_image_grid: Annotated[int, Query(ge=0, le=1)] = 0,
     # Viewer-declared (QA F5 on #3762): a client that can paint nested
     # write/edit binding rows sends 1; default 0 serves today's rows exactly.
     diff_bindings: Annotated[int, Query(ge=0, le=1)] = 0,
@@ -4680,6 +4689,9 @@ async def snapshot(
                     **inline_ui_provider_login_opt_in(
                         _provider_login_read_capable(inline_ui, inline_ui_provider_login, bridge)
                     ),
+                    **inline_ui_image_grid_opt_in(
+                        _image_grid_read_capable(inline_ui, inline_ui_image_grid, bridge)
+                    ),
                     entry_times=bool(entry_ts),
                     open_frame=bool(open_frame),
                     condensed=bool(condensed),
@@ -4699,6 +4711,10 @@ async def snapshot(
             )
             if inline_ui:
                 frame = filter_desktop_provider_login(frame, capable=provider_login_capable)
+                frame = filter_desktop_image_grid(
+                    frame,
+                    capable=_image_grid_read_capable(inline_ui, inline_ui_image_grid, bridge),
+                )
             # The temporary-chat object rides on the snapshot so an open chat shows
             # its pill and countdown without a list read. ``null`` for every other
             # conversation (a peer's id has no local mark, so it reads ``null`` too).
@@ -4774,6 +4790,7 @@ async def history(
     supplements: int = Query(default=0, ge=0),
     inline_ui: Annotated[int, Query(ge=0, le=1)] = 0,
     inline_ui_provider_login: Annotated[int, Query(ge=0, le=1)] = 0,
+    inline_ui_image_grid: Annotated[int, Query(ge=0, le=1)] = 0,
     # Viewer-declared (QA F5 on #3762): a client that can paint nested
     # write/edit binding rows sends 1; default 0 serves today's rows exactly.
     diff_bindings: Annotated[int, Query(ge=0, le=1)] = 0,
@@ -4825,6 +4842,9 @@ async def history(
             **inline_ui_provider_login_opt_in(
                 _provider_login_read_capable(inline_ui, inline_ui_provider_login, bridge)
             ),
+            **inline_ui_image_grid_opt_in(
+                _image_grid_read_capable(inline_ui, inline_ui_image_grid, bridge)
+            ),
             before_id=before_id,
             around_id=around_id,
             before=before,
@@ -4851,7 +4871,10 @@ async def history(
         )
         if inline_ui:
             answer = strip_durable_inline_ui_nulls(
-                filter_provider_login(answer, capable=provider_login_capable)
+                filter_image_grid_carrier(
+                    filter_provider_login(answer, capable=provider_login_capable),
+                    capable=_image_grid_read_capable(inline_ui, inline_ui_image_grid, bridge),
+                )
             )
         return reply(answer)
 
@@ -4875,6 +4898,7 @@ async def history_span(
     supplements: int = Query(default=0, ge=0),
     inline_ui: Annotated[int, Query(ge=0, le=1)] = 0,
     inline_ui_provider_login: Annotated[int, Query(ge=0, le=1)] = 0,
+    inline_ui_image_grid: Annotated[int, Query(ge=0, le=1)] = 0,
     diff_bindings: Annotated[int, Query(ge=0, le=1)] = 0,
 ):
     """Bounded forward slice of raw rows in ``[from_id..to_id]`` for lazy bar expand.
@@ -4902,13 +4926,19 @@ async def history_span(
             **inline_ui_provider_login_opt_in(
                 _provider_login_read_capable(inline_ui, inline_ui_provider_login, bridge)
             ),
+            **inline_ui_image_grid_opt_in(
+                _image_grid_read_capable(inline_ui, inline_ui_image_grid, bridge)
+            ),
         )
         provider_login_capable = _provider_login_read_capable(
             inline_ui, inline_ui_provider_login, bridge
         )
         if inline_ui:
             answer = strip_durable_inline_ui_nulls(
-                filter_provider_login(answer, capable=provider_login_capable)
+                filter_image_grid_carrier(
+                    filter_provider_login(answer, capable=provider_login_capable),
+                    capable=_image_grid_read_capable(inline_ui, inline_ui_image_grid, bridge),
+                )
             )
         return reply(answer)
 
@@ -9080,6 +9110,7 @@ async def events(
     supplements: int = Query(default=0, ge=0),
     inline_ui: Annotated[int, Query(ge=0, le=1)] = 0,
     inline_ui_provider_login: Annotated[int, Query(ge=0, le=1)] = 0,
+    inline_ui_image_grid: Annotated[int, Query(ge=0, le=1)] = 0,
     # Viewer-declared (QA F5 on #3762): a client that can paint nested
     # write/edit binding rows sends 1; default 0 serves today's rows exactly.
     diff_bindings: Annotated[int, Query(ge=0, le=1)] = 0,
@@ -9177,6 +9208,10 @@ async def events(
                         inline_ui, inline_ui_provider_login, bridge
                     ),
                     inline_ui_provider_login_requested=bool(inline_ui_provider_login),
+                    inline_ui_image_grid=_image_grid_read_capable(
+                        inline_ui, inline_ui_image_grid, bridge
+                    ),
+                    inline_ui_image_grid_requested=bool(inline_ui_image_grid),
                 )
             except LegacySubscriberDuringMove as error:
                 await context.__aexit__(None, None, None)
@@ -9292,15 +9327,21 @@ async def events(
                             else:
                                 frame = without_desktop_inline_ui(frame)
                         else:
-                            # Re-resolve live capability on every yielded frame so
+                            # Re-resolve live capabilities on every yielded frame so
                             # cold-to-warm attaches upgrade and owner downgrades
-                            # revoke provider cards immediately while preserving
+                            # revoke optional cards immediately while preserving
                             # single-serialize caching on PreEncodedFrame.
                             capable = bridge._sub_provider_login_capable(sub)
+                            grid_capable = bridge._sub_image_grid_capable(sub)
                             if isinstance(frame, PreEncodedFrame):
-                                frame = frame.with_provider_login(capable)
+                                frame = frame.for_inline_ui(
+                                    provider_login=capable, image_grid=grid_capable
+                                )
                             else:
-                                frame = filter_desktop_provider_login(frame, capable=capable)
+                                frame = filter_desktop_image_grid(
+                                    filter_desktop_provider_login(frame, capable=capable),
+                                    capable=grid_capable,
+                                )
                         ser_at = time.monotonic() if open_trace.enabled() else 0.0
                         kind = frame.get("type") if isinstance(frame, dict) else ""
                         is_snapshot = kind == "snapshot"

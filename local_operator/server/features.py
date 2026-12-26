@@ -777,6 +777,7 @@ def static_feature_flags() -> dict[str, Any]:
         "journal_order": 1,
         # Same v1 envelope on negotiated history, snapshots and live SSE.
         "inline_ui": 1,
+        "inline_ui_image_grid": 1,
         # Additive reader opt-in; requires inline_ui AND authenticated owner
         # negotiation. Other surfaces and legacy requests remain base-only.
         "inline_ui_provider_login": 1,

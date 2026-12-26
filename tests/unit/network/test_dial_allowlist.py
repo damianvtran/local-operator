@@ -57,6 +57,11 @@ _NOT_FORWARDED: dict[str, str] = {
         "across the mesh relay, so a relayed dial must not forward or enable "
         "provider-login capability."
     ),
+    "inline_ui_image_grid": (
+        "Inline image grids strictly require direct local inline_ui support "
+        "and are never transported across the mesh relay (which drops inline_ui "
+        "itself), so a relayed dial must not forward or enable image_grid capability."
+    ),
     "operator_nonce": (
         "Operator authority is LOCAL-ONLY, and the runtime says so at the point it "
         "matters: a connection with no nonce is one of 'a follower, or a RELAY', and "

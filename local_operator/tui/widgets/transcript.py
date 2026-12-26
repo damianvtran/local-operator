@@ -6022,6 +6022,7 @@ def _base_quiet_group_record_of(
     """
     from local_operator.tui.widgets.assistant import AssistantBlock
     from local_operator.tui.widgets.image_block import ImageBlock
+    from local_operator.tui.widgets.image_grid_block import ImageGridBlock
     from local_operator.tui.widgets.tool_card import ToolCard
 
     anchor = getattr(block, "navigation_anchor_id", "") or ""
@@ -6080,7 +6081,7 @@ def _base_quiet_group_record_of(
             # its own kind and splits by the definition's own text rule.
             return QuietGroupRecord(kind="other", id=record_id)
         return QuietGroupRecord(kind="assistant", id=record_id, text=text)
-    if isinstance(block, ImageBlock):
+    if isinstance(block, (ImageBlock, ImageGridBlock)):
         # THE DECISION TABLE for a picture's fold role (review round 8,
         # R8-1/Q-R9-A1). Written out as cases instead of an OR chain: an OR
         # let the legacy adjacency arm answer questions that known source
@@ -6184,6 +6185,7 @@ def work_record_of_block(block: TranscriptBlock) -> WorkRecord:
     """Read typed source classes and retained producer facts, never headline prose."""
     from local_operator.tui.widgets.assistant import AssistantBlock
     from local_operator.tui.widgets.image_block import ImageBlock
+    from local_operator.tui.widgets.image_grid_block import ImageGridBlock
     from local_operator.tui.widgets.tool_card import ToolCard
 
     anchor = getattr(block, "navigation_anchor_id", "") or ""
@@ -6250,7 +6252,7 @@ def work_record_of_block(block: TranscriptBlock) -> WorkRecord:
         if severity in ("warning", "error"):
             return WorkRecord(source_id, "notice", level=severity)
         return WorkRecord(source_id, "compaction")
-    if isinstance(block, ImageBlock):
+    if isinstance(block, (ImageBlock, ImageGridBlock)):
         return WorkRecord(source_id, "material", material=True)
     return WorkRecord(source_id, "notice")
 
@@ -6299,6 +6301,7 @@ def outline_row_of(block: TranscriptBlock) -> OutlineRow | None:
     """
     from local_operator.tui.widgets.assistant import AssistantBlock
     from local_operator.tui.widgets.image_block import ImageBlock
+    from local_operator.tui.widgets.image_grid_block import ImageGridBlock
     from local_operator.tui.widgets.tool_card import ToolCard
 
     row_id = _outline_row_id(block)
@@ -6338,7 +6341,7 @@ def outline_row_of(block: TranscriptBlock) -> OutlineRow | None:
         # this fold; the tools it hides are skipped by the layer (they belong
         # to the receipt, not to a run).
         return OutlineRow(row_id, "other_visible")
-    if isinstance(block, ImageBlock):
+    if isinstance(block, (ImageBlock, ImageGridBlock)):
         return OutlineRow(row_id, "other_visible")
     return OutlineRow(row_id, "other_visible")
 
@@ -6362,9 +6365,10 @@ def outline_row_is_exempt(block: TranscriptBlock) -> bool:
     new interactive notice inherits the rule.
     """
     from local_operator.tui.widgets.image_block import ImageBlock
+    from local_operator.tui.widgets.image_grid_block import ImageGridBlock
     from local_operator.tui.widgets.tool_card import ToolCard
 
-    if isinstance(block, (AskResponseBlock, ImageBlock)):
+    if isinstance(block, (AskResponseBlock, ImageBlock, ImageGridBlock)):
         return True
     if block.has_class("interactive-notice"):
         return True
@@ -10849,13 +10853,16 @@ class TranscriptView(ScrollableContainer):
         conservative reading in charge.
         """
         from local_operator.tui.widgets.image_block import ImageBlock
+        from local_operator.tui.widgets.image_grid_block import ImageGridBlock
 
         if index is None:
             return None, None
         start = index
         while start >= 0:
             block = self._blocks[start]
-            if getattr(block, "SPACING_TRANSIENT", False) or isinstance(block, ImageBlock):
+            if getattr(block, "SPACING_TRANSIENT", False) or isinstance(
+                block, (ImageBlock, ImageGridBlock)
+            ):
                 start -= 1
                 continue
             break

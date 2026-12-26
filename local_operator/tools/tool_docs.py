@@ -701,7 +701,8 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             "`+N more`) plus a `read` hint line; `read` one of those paths in "
             "your own session to show the image to the user: `read` shows it in "
             "this session's tool trace; embed `![caption](/abs/path.png)` "
-            "(absolute path) in reply text to also show it inline on desktop."
+            "(absolute path) in reply text to also show it inline on desktop; "
+            "group 2+ frames in one `lop-ui` `image_grid` when inline UI is offered."
         ),
     ),
     # -- network ------------------------------------------------------------

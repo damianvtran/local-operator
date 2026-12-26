@@ -4,6 +4,7 @@ import type { AssistantPart, ComputerSetupCard, InlineUi } from "../inline-ui-pa
 import { messageRuntime } from "../store";
 import { CategoryPlot, HeatmapPlot, ScatterPlot, SeriesPlot } from "./inline-ui-charts";
 import { Markdown } from "./markdown";
+import { InlineImageGrid } from "./inline-image-grid";
 import { ReplyPanel, replyKey } from "./inline-replies";
 
 type Cell = string | number | null;
@@ -267,9 +268,11 @@ function ComputerSetupNotice({ value }: { value: ComputerSetupCard }) {
 	);
 }
 
-function InlineUiPreview({ value, rowId, slot }: { value: InlineUi; rowId: string; slot: number }) {
+function InlineUiPreview({ value, rowId, slot, sessionId }: { value: InlineUi; rowId: string; slot: number; sessionId?: string }) {
 	const { title } = value;
 	switch (value.type) {
+		case "image_grid":
+			return <InlineImageGrid value={value} sessionId={sessionId ?? ""} />;
 		case "actions":
 		case "preferences": {
 			const source = replyKey(rowId, slot, value);
@@ -297,7 +300,7 @@ function InlineUiPreview({ value, rowId, slot }: { value: InlineUi; rowId: strin
 	}
 }
 
-export function AssistantContent({ text, messageId, rowId = messageId, overlay, live = false, streaming = false, askChips = false, sessionChips = false }: {
+export function AssistantContent({ text, messageId, rowId = messageId, overlay, live = false, streaming = false, askChips = false, sessionChips = false, sessionId }: {
 	messageId?: string;
 	/** Identity for streamed sidecars; checklist toggles flush once settled. */
 	rowId?: string;
@@ -312,6 +315,8 @@ export function AssistantContent({ text, messageId, rowId = messageId, overlay, 
 	askChips?: boolean;
 	/** Render `[Name](session://<id>)` mentions as interactive pills in prose. */
 	sessionChips?: boolean;
+	/** Session id for session-scoped lazy media routes (`image_grid` tiles). */
+	sessionId?: string;
 }) {
 	// Widgets split the render, not the identity. Use the envelope's own prose
 	// rather than the legacy fallback and retain one offset space across parts.
@@ -357,7 +362,7 @@ export function AssistantContent({ text, messageId, rowId = messageId, overlay, 
 				/* Only the last prose segment is still growing; pacing an earlier one
 				   would reveal it in parallel with the segment being written. */
 				? <Markdown key={`prose-${i}`} tasks={tasks} start={starts[i]} text={part.text} live={live && i === lastProse} askChips={askChips} sessionChips={sessionChips} />
-				: <InlineUiPreview key={`preview-${i}`} rowId={rowId ?? ""} slot={slot++} value={part.value} />)}
+				: <InlineUiPreview key={`preview-${i}`} rowId={rowId ?? ""} slot={slot++} value={part.value} sessionId={sessionId} />)}
 		</div>
 	);
 }

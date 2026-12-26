@@ -40,6 +40,7 @@ from local_operator.harness.types import (
     TextContent,
 )
 from local_operator.session.inline_ui_text import (
+    INLINE_UI_IMAGE_GRID_V1,
     INLINE_UI_PROVIDER_LOGIN_V1,
     INLINE_UI_V1,
     project_inline_ui,
@@ -480,6 +481,7 @@ def display_window(
     bound_oversized: bool = False,
     inline_ui_sidecars: bool = False,
     inline_ui_provider_login: bool = False,
+    inline_ui_image_grid: bool = False,
 ) -> DisplayHistoryWindow:
     """Reuse exact bounded display requests, never the mutable public replay.
 
@@ -513,6 +515,7 @@ def display_window(
         bound_oversized,
         inline_ui_sidecars,
         inline_ui_provider_login,
+        inline_ui_image_grid,
     )
     cached = cache.get(key)
     if cached is not None:
@@ -545,6 +548,7 @@ def display_window(
             inline_ui_sources,
             max_wire_bytes=max_wire_bytes,
             provider_login=inline_ui_provider_login,
+            image_grid=inline_ui_image_grid,
         )
     # A page whose peer-cycle proof is still ``building`` (no current index
     # was in memory; the refresh is armed, not awaited) is served but NOT
@@ -929,10 +933,11 @@ def _attach_page_inline_ui(
     *,
     max_wire_bytes: int,
     provider_login: bool = False,
+    image_grid: bool = False,
 ) -> None:
     from local_operator.session.runtime.inline_ui_egress import (
         _attach,
-        fit_provider_carrier,
+        fit_optional_carrier,
         strip_null_inline_ui_rows,
     )
 
@@ -944,6 +949,8 @@ def _attach_page_inline_ui(
     capabilities = {INLINE_UI_V1}
     if provider_login:
         capabilities.add(INLINE_UI_PROVIDER_LOGIN_V1)
+    if image_grid:
+        capabilities.add(INLINE_UI_IMAGE_GRID_V1)
     valid_rows: list[tuple[Message, Message]] = []
     original_messages: dict[str, Any] = {}
     for row in page.messages:
@@ -992,9 +999,10 @@ def _attach_page_inline_ui(
             base_out["inline_ui"] = extras["inline_ui"]
         return base_out
 
-    restored = fit_provider_carrier(
+    restored = fit_optional_carrier(
         original,
-        capable=provider_login,
+        provider_login=provider_login,
+        image_grid=image_grid,
         fit_base=fit_base,
         fits=lambda candidate: len(json.dumps({"inline_ui": candidate.get("inline_ui")}).encode())
         <= budget,
