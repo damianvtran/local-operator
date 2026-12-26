@@ -198,6 +198,7 @@ class RequestLog:
                 await app(scope, receive, send)
                 return
             written = False
+            pending: asyncio.Task[None] | None = None
 
             def claim(status: int | None) -> dict[str, Any] | None:
                 nonlocal written
@@ -224,12 +225,11 @@ class RequestLog:
                     and type(self).record is RequestLog.record
                 ):
                     return
-                # Offload blocking disk write + 512 KiB rollover off the event
-                # loop while still completing deterministically before the HTTP
-                # response finishes (no in-memory ring, immediate visibility).
+                # Both disk writes and the 512 KiB rollover stay off the loop.
                 await asyncio.to_thread(self.record, entry)
 
             async def logged_send(message: MutableMapping[str, Any]) -> None:
+                nonlocal pending
                 kind_ = message.get("type")
                 status: int | None = None
                 should_log = False
@@ -251,8 +251,11 @@ class RequestLog:
                 # Claim only after ``send`` succeeds: if ``send`` raises on
                 # ``http.response.start``, ``written`` stays False so the
                 # ``except`` / ``finally`` path still records the failed request.
-                if should_log:
-                    await persist(claim(status))
+                if should_log and (entry := claim(status)) is not None:
+                    # Stamp TTFB now and start the write even for long-lived SSE.
+                    # Waiting here would strand the body behind a saturated pool.
+                    # One task per request at most, joined on ASGI return below.
+                    pending = asyncio.create_task(persist(entry))
 
             try:
                 await app(scope, receive, logged_send)
@@ -263,6 +266,8 @@ class RequestLog:
                 await persist(claim(500 if kind == "http" else None))
                 raise
             finally:
+                if pending is not None:
+                    await asyncio.shield(pending)
                 trailing = claim(None)
                 if trailing is not None:
                     task = asyncio.current_task()

@@ -229,7 +229,7 @@ async def api(tmp_path: Path, monkeypatch):
     app.state.settings_applier = _applier(tmp_path, driver)
     app.include_router(desktop_settings_intents.router)
 
-    async def accept(provider_model: str, effort: str | None) -> None:
+    async def accept(provider_model: str, effort: str | None, *, executors: Any) -> None:
         if provider_model == "nope/missing":
             from fastapi import HTTPException
 
@@ -1274,6 +1274,50 @@ async def test_validate_model_accepts_auto_on_radient_auto_over_a_cached_row(mon
     with pytest.raises(HTTPException) as refused:
         await desktop_settings_intents._validate_model("radient/auto", "turbo")
     assert refused.value.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_local_pick_does_not_queue_behind_default_executor(tmp_path, monkeypatch) -> None:
+    """Probe submissions, not elapsed time: even one default hop can stall the POST."""
+    from local_operator.config import ConfigManager
+    from local_operator.server.utils.executors import ServerExecutors
+
+    _session(tmp_path)
+    _cached_radient_auto_row(monkeypatch)
+    app = FastAPI()
+    app.state.config_manager = ConfigManager(tmp_path)
+    app.include_router(desktop_settings_intents.router)
+    lanes = app.state.executors = ServerExecutors(interactive_workers=1, snapshot_workers=1)
+    applier = desktop_settings_intents.ensure_applier(app)
+    driver = FakeDriver()
+    driver.gate = asyncio.Event()
+    monkeypatch.setattr(applier.driver, "apply", driver.apply)
+    loop = asyncio.get_running_loop()
+    dispatch = loop.run_in_executor
+    submitted = []
+
+    def observe(executor, fn, *args):
+        submitted.append(executor)
+        return dispatch(executor, fn, *args)
+
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://localhost",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+        ) as client:
+            monkeypatch.setattr(loop, "run_in_executor", observe)
+            path = f"/v1/desktop/sessions/{SID}/settings-intents"
+            body = {"request_id": "r1", "kind": "model", "value": "radient/auto"}
+            answer = await client.post(path, json=body)
+            assert answer.status_code == 202, answer.text
+            assert (await client.post(path, json=body)).status_code == 200
+            assert set(submitted) == {lanes.interactive, lanes.snapshot}
+    finally:
+        driver.gate.set()
+        await applier.close()
+        await app.state.desktop_sessions.close()
+        lanes.shutdown()
 
 
 @pytest.mark.asyncio

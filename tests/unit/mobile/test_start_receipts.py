@@ -639,6 +639,7 @@ def test_capability_is_advertised_only_on_an_authenticated_listing(tmp_path, mon
     assert payload["capabilities"]["session_start"] == {
         "version": 1,
         "durable_idempotency": True,
+        "accept_starting": True,
         "receipt_capacity": 4096,
         "effort": True,
         "agent": True,
@@ -646,6 +647,133 @@ def test_capability_is_advertised_only_on_an_authenticated_listing(tmp_path, mon
     }
     anonymous = TestClient(build_app(r.daemon), follow_redirects=False)
     assert anonymous.get("/api/sessions").status_code in (401, 403)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("photo", [False, True])
+async def test_starting_queues_a_real_first_turn_before_ready(tmp_path, monkeypatch, photo):
+    """Hold the handshake, then reopen the spool with a real runtime and replay."""
+    from local_operator.mobile.daemon import PROMPT_WAKE_DEADLINE_S
+    from local_operator.session.model_selection import read_model_selection
+    from local_operator.session.runtime import inbox, process
+    from local_operator.session.runtime.serving import ServingSessionHandle
+    from local_operator.wakes import spooled
+    from local_operator.agents import AgentRegistry
+    from local_operator.session.session import Session
+    from local_operator.session.transcript import Transcript
+    from local_operator.teams import TeamRegistry
+    from tests.e2e.harness import TEST_MODEL, ScriptedStream, text_turn
+    from tests.unit.mobile.test_image_uploads import COMMAND, _chunk, _photo, _send
+    from tests.unit.session.runtime.test_prompt_admission_race import _idle
+
+    r = rig(tmp_path, monkeypatch)
+    _seed_targets(r.root)
+    # Never touch the host's OS wake supervisor. The durable obligation and
+    # the actual owner's boot drain, not the OS launcher, are under test.
+    monkeypatch.setattr(spooled, "_raise_reader", lambda *_: None)
+    ready = asyncio.Event()
+    starts = []
+
+    async def blocked(cwd, provider, model, sid, effort, *, on_spawned, ready_timeout_s):
+        assert ready_timeout_s == PROMPT_WAKE_DEADLINE_S
+        assert _attachment(r.root, sid) == {"team": "squad", "agent": "", "goal": ""}
+        selection = read_model_selection(r.root / "sessions" / sid)
+        assert selection.selector == f"{provider}/{model}"
+        assert selection.effort == effort == "high"
+        starts.append(sid)
+        on_spawned(970123)
+        await ready.wait()
+        return 970123
+
+    daemon = MobileDaemon(port=0, password="fixture-password")
+    monkeypatch.setattr(daemon, "_spawn_session", blocked)
+    transport = httpx.ASGITransport(app=build_app(daemon))
+    target = "/api/sessions/start"
+    payload = body(team="SQUAD", model_id="gpt-4o", effort="high", accept_starting=True)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        assert (await client.post(target, json=payload)).status_code in (401, 403)
+        await client.post("/login", data={"password": "fixture-password"})
+        bad = await client.post(target, json={**payload, "accept_starting": 1})
+        assert bad.status_code == 400 and not r.rows()
+        response = await asyncio.wait_for(client.post(target, json=payload), 10)
+        assert response.status_code == 200, response.text
+        sid = response.json()["session_id"]
+        assert response.json() == {"ok": True, "starting": True, "session_id": sid}
+        assert (await client.post(target, json=payload)).json() == response.json()
+        conflict = await client.post(target, json={**payload, "team": "elsewhere"})
+        assert conflict.status_code == 409 and conflict.json()["code"] == "create_conflict"
+        legacy = asyncio.create_task(
+            client.post(target, json={**payload, "accept_starting": False})
+        )
+        directory = r.root / "sessions" / sid
+        assert r.rows()[0][2:] == (sid, None)
+        command = {"op": "prompt", "text": "early hello", "command_id": COMMAND}
+        url = f"/api/sessions/{sid}/command"
+        unknown = await client.post("/api/sessions/no-such-chat/command", json=command)
+        assert unknown.status_code == 409
+        assert not (r.root / "sessions" / "no-such-chat").exists()
+        assert (await client.post(url, json={**command, "command_id": "bad"})).status_code == 422
+        for malformed in ({"digest": "f" * 32}, {"data_b64": 123}, {"data_b64": "invalid"}):
+            rejected = await client.post(url, json={**command, "images": [malformed]})
+            assert rejected.status_code == 422, rejected.text
+        with monkeypatch.context() as patch:
+            patch.setattr(inbox, "append_for_successor", lambda *a, **kw: False)
+            assert (await client.post(url, json=command)).status_code == 502
+        assert not inbox.peek_inbox(directory)
+        raw = _photo() if photo else b""
+        if photo:
+            assert (await _chunk(client, raw, session=sid)).status_code == 200
+            assert (await _send(client, [raw], session="no-such-chat")).status_code == 409
+
+        for _ in range(2):  # same command after a lost HTTP response
+            ack = await _send(client, [raw], session=sid) if photo else await client.post(
+                url, json=command
+            )
+            assert ack.json() == {"ok": True, "detail": "queued"}, ack.text
+        rows = inbox.peek_inbox(directory)
+        assert [row.command_id for row in rows] == [COMMAND]
+        assert rows[0].sender == {"remote_origin": True, "input_surface": "mobile"}
+        assert bool(rows[0].image_refs) == photo
+        assert spooled.read_spooled_turn(r.root, sid)["cwd"] == str(tmp_path.resolve())
+        assert not legacy.done() and starts == [sid]
+        ready.set()
+        assert (await legacy).json() == {"ok": True, "pid": 970123, "session_id": sid}
+        assert not daemon.start_receipts().starting
+
+    # No relay or HTTP client participates in delivery or deduplication.
+    stream = ScriptedStream([text_turn("done"), text_turn("unexpected duplicate")])
+    session = Session(
+        model=TEST_MODEL,
+        stream_fn=stream,
+        tools=[],
+        transcript=Transcript(directory),
+        system_blocks_provider=lambda *_: [],
+        cwd=str(tmp_path),
+        agent_registry=AgentRegistry(r.root),
+        team_registry=TeamRegistry(r.root),
+    )
+    assert session.active_team_name == "squad"
+    handle = ServingSessionHandle(session, asyncio.get_running_loop(), cwd=str(tmp_path))
+    try:
+        await asyncio.wait_for(process._drain_inbox_into(handle), 10)
+        await asyncio.wait_for(_idle(session, handle), 10)
+        assert handle.has_admitted_command(COMMAND)
+        assert not inbox.peek_inbox(directory)
+        assert spooled.read_spooled_turn(r.root, sid) is None
+        before = len(stream.requests)
+        assert before > 0
+        await handle.prompt("retry", command_id=COMMAND)
+        await asyncio.wait_for(_idle(session, handle), 10)
+        assert len(stream.requests) == before
+        users = [message for message in session.history() if getattr(message, "role", "") == "user"]
+        assert len(users) == 1
+        if photo:
+            assert any(
+                getattr(block, "digest", None) == rows[0].image_refs[0]["digest"]
+                for block in users[0].content
+            )
+    finally:
+        await handle.dispose()
 
 
 def test_protocol_doc_matches_the_advertised_contract():

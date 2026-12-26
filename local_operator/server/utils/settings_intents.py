@@ -74,6 +74,7 @@ from pathlib import Path
 from typing import Any, Literal, Protocol
 
 from local_operator.atomic_files import is_link
+from local_operator.server.utils.executors import ServerExecutors, run_interactive, run_snapshot
 from local_operator.session import transcript_index
 
 logger = logging.getLogger(__name__)
@@ -727,6 +728,7 @@ class SettingsApplier:
         config_dir: Path,
         driver: SettingsDriver,
         *,
+        executors: ServerExecutors | None = None,
         publish: Publisher | None = None,
         clock: Callable[[], float] = time.time,
         sleep: Callable[[float], Awaitable[Any]] | None = None,
@@ -736,6 +738,7 @@ class SettingsApplier:
         update_stopping: Callable[[], bool] | None = None,
     ) -> None:
         self.store = IntentStore(config_dir)
+        self._executors = executors
         self._config_dir = config_dir
         self.driver = driver
         self._publish = publish
@@ -798,12 +801,16 @@ class SettingsApplier:
         return state
 
     async def _load(self, session_id: str) -> dict[str, Any]:
-        return await asyncio.to_thread(self.store.load, session_id)
+        # A single slot document sits on the pick/confirmation path. Keep index
+        # walks and migration on the bulk lane, not ahead of these small reads.
+        return await run_interactive(self._executors, self.store.load, session_id)
 
     async def _save(
         self, session_id: str, document: Mapping[str, Any], *, durable: bool = True
     ) -> None:
-        await asyncio.to_thread(self.store.save, session_id, dict(document), durable=durable)
+        await run_interactive(
+            self._executors, self.store.save, session_id, dict(document), durable=durable
+        )
 
     async def submit(
         self,
@@ -917,7 +924,7 @@ class SettingsApplier:
         # right after it are applied as one attempt only while the second queues for
         # the lock ahead of the worker the first one woke.
         await state.lock.acquire()
-        writing = asyncio.ensure_future(asyncio.to_thread(record))
+        writing = asyncio.ensure_future(run_interactive(self._executors, record))
         writing.add_done_callback(lambda _done: state.lock.release())
         try:
             outcome = await asyncio.shield(writing)
@@ -965,7 +972,7 @@ class SettingsApplier:
             document = self.store.load(session_id)
             return True, document["slots"], request_id in document["seen"]
 
-        return await asyncio.to_thread(read)
+        return await run_interactive(self._executors, read)
 
     async def snapshot(self, session_id: str | None = None) -> dict[str, dict[str, Any]]:
         if session_id is not None:
@@ -1244,7 +1251,9 @@ class SettingsApplier:
         if callable(is_warm_probe):
             try:
                 # Off the loop: it stats the journal and probes the owner's pid.
-                use_warm = bool(await asyncio.to_thread(is_warm_probe, session_id, kind))
+                use_warm = bool(
+                    await run_interactive(self._executors, is_warm_probe, session_id, kind)
+                )
             except Exception:  # noqa: BLE001
                 use_warm = False
         semaphore = self._warm_limit if use_warm else self._limit
@@ -1642,8 +1651,11 @@ class BridgeDriver:
     transaction behind the TUI and desktop move. No watch refresh is involved.
     """
 
-    def __init__(self, pool_of: Callable[[], Any]) -> None:
+    def __init__(
+        self, pool_of: Callable[[], Any], *, executors: ServerExecutors | None = None
+    ) -> None:
         self._pool_of = pool_of
+        self._executors = executors
 
     def is_warm(self, session_id: str, kind: str) -> bool:
         """True when ``(session_id, kind)`` can apply without slow boot/mesh IO.
@@ -1755,7 +1767,7 @@ class BridgeDriver:
             else None
         )
         if live_reading is not None and live_reading.get("model") is not None:
-            marker = await asyncio.to_thread(read_desktop_marker, directory) or {}
+            marker = await run_interactive(self._executors, read_desktop_marker, directory) or {}
             return Current(
                 model=live_reading.get("model"),
                 effort=live_reading.get("effort"),
@@ -1794,7 +1806,9 @@ class BridgeDriver:
                 cwd=marker.get("cwd"),
             )
 
-        current = await asyncio.to_thread(read)
+        # A stale tail anchor can turn a cold selection into a full journal
+        # walk. Isolate it from both bulk work and live marker reads.
+        current = await run_snapshot(self._executors, read)
         if live_reading is not None and (
             live_reading.get("settings_result") is not None
             or live_reading.get("settings_results") is not None
@@ -1867,7 +1881,8 @@ class BridgeDriver:
                     and root is not None
                     and getattr(remote, "_client", None) is None
                 ):
-                    cold_outcome = await asyncio.to_thread(
+                    cold_outcome = await run_snapshot(
+                        self._executors,
                         _try_apply_cold_local,
                         Path(root),
                         session_id,

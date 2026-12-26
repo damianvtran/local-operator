@@ -72,7 +72,7 @@ from local_operator.resume import (
 from local_operator.server.models.desktop_sessions import AdmissionStatus, MoveReceipt
 from local_operator.server.retire import RETIRING_MESSAGE, DaemonRetiring
 from local_operator.server.utils.attention_coordinator import AttentionCoordinator
-from local_operator.server.utils.executors import run_interactive
+from local_operator.server.utils.executors import run_interactive, run_snapshot
 
 # The derived per-session index behind the checkpoint rail (design D1/D8/D9):
 # one module owns the scan, its cache and its invalidation, and this adapter is
@@ -11021,7 +11021,7 @@ class DesktopSessions:
         self._handouts: dict[str, int] = {}
         #: The COLD LOOKUP single-flight: ``session id -> (loop, task)`` for a
         #: ``locate()`` that is already running. The task is the pool's own
-        #: ``asyncio.to_thread(locate)``, so a second caller for the same cold
+        #: local lookup and peer fallback, so a second caller for the same cold
         #: session awaits the read instead of starting a second one — and, since
         #: the read is what constructs the opening ``cwd``, one session cannot be
         #: built twice. The loop is carried so an entry left behind by a torn-down
@@ -13501,8 +13501,8 @@ class DesktopSessions:
             raise ValueError("Too many active desktop sessions")
         return victim
 
-    def _locate(self, session_id: str) -> _LocatedSession:
-        """This session's opening directory — or the PEER that holds it.
+    def _locate(self, session_id: str) -> _LocatedSession | None:
+        """This session's local opening directory, or None to consult the mesh.
 
         The marker element is provenance, not decoration: it is what
         lets the caller ask
@@ -13511,15 +13511,7 @@ class DesktopSessions:
         or the checkpoint fallback for a pre-checkpoint transcript,
         which has no marker to doubt.
 
-        THE REMOTE ARM IS HERE, and this is the ONLY place the pool
-        decides that a session is another device's: every desktop
-        route resolves a session through this method, so one
-        decision covers the snapshot, the history page, the event
-        stream, the send path and the control verbs — the same
-        argument ``_ensure_facade`` makes for holding the only
-        bridge construction in the tree.
-
-        WHAT IT DOES NOT COST. A LOCAL ID NEVER DIALS: the
+        A LOCAL ID NEVER DIALS: the
         directory is checked first, and that is the order the
         session's own durability asks for (a conversation moved home
         has a directory HERE, and the peer cache can still hold a
@@ -13610,6 +13602,10 @@ class DesktopSessions:
                 str((checkpoint or {}).get("state", {}).get("cwd") or self.root.parent),
                 None,
             )
+        return None
+
+    def _locate_peer(self, session_id: str) -> _LocatedSession:
+        """Only after ruling out a local directory, resolve the id on the mesh."""
         from local_operator.session.remote_open import (
             PeerSessionUnresolved,
             remote_row_and_silence,
@@ -13657,7 +13653,7 @@ class DesktopSessions:
         return _LocatedSession("", None, row)
 
     def _locate_flight(
-        self, session_id: str, locate: Callable[[], _LocatedSession]
+        self, session_id: str, locate: Callable[[], _LocatedSession | None]
     ) -> asyncio.Task[_LocatedSession]:
         """The cold LOOKUP for ``session_id``, shared by every concurrent caller.
 
@@ -13675,7 +13671,16 @@ class DesktopSessions:
         entry = self._locate_flights.get(session_id)
         if entry is not None and entry[0] is loop:
             return entry[1]
-        task = asyncio.create_task(asyncio.to_thread(locate))
+
+        async def resolve() -> _LocatedSession:
+            # Markerless sessions can require a whole journal walk. Keep it off
+            # the fast lane, but don't pin snapshot workers waiting for peers.
+            local = await run_snapshot(self._executors, locate)
+            if local is not None:
+                return local
+            return await asyncio.to_thread(self._locate_peer, session_id)
+
+        task = asyncio.create_task(resolve())
         self._locate_flights[session_id] = (loop, task)
 
         def forget(settled: asyncio.Task[_LocatedSession]) -> None:
@@ -14311,7 +14316,8 @@ class DesktopSessions:
                     # lock, because it is I/O on the path this method exists to
                     # shorten. Only reached when this caller is the one that builds
                     # the bridge (or lost the race to build it).
-                    unconfirmed = await asyncio.to_thread(
+                    unconfirmed = await run_snapshot(
+                        self._executors,
                         _cwd_is_unconfirmed,
                         self.root,
                         session_id,
@@ -14437,7 +14443,7 @@ class DesktopSessions:
         to derive its cwd -- an entire journal pass when that marker is absent
         (measured on the marker-less gate8 fixture). The manifest never uses
         cwd, so a local admissible directory stops here instead. The peer arm
-        delegates to ``_locate`` unchanged: reachability, unresolved-peer and
+        delegates to the same placement checks: reachability, unresolved-peer and
         unknown-id refusals must remain the door's own answers.
         """
         path = self.root / "sessions" / session_id
@@ -14445,7 +14451,7 @@ class DesktopSessions:
             if not (path / DESKTOP_MARKER_NAME).exists() and session_activity(path) is None:
                 raise KeyError("Unknown session")
             return None
-        return self._locate(session_id).remote_row
+        return (self._locate(session_id) or self._locate_peer(session_id)).remote_row
 
     async def checkpoints(self, session_id: str) -> dict[str, Any]:
         """The checkpoint rail's manifest, answered WITHOUT taking a bridge.

@@ -30,6 +30,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 
 from local_operator.i18n.keys import wire_errors_desktop as _wd
+from local_operator.server import interaction_timing
 from local_operator.server.desktop import require_desktop
 from local_operator.server.models.desktop_settings_intents import (
     SettingsIntentIndex,
@@ -38,6 +39,7 @@ from local_operator.server.models.desktop_settings_intents import (
     SettingsIntentRequest,
 )
 from local_operator.server.models.schemas import CRUDResponse
+from local_operator.server.utils.executors import get_executors, run_interactive
 from local_operator.server.utils.settings_intents import (
     ACTIVE_STATES,
     BridgeDriver,
@@ -74,9 +76,13 @@ def ensure_applier(app: Any) -> SettingsApplier:
         if feed is not None:
             feed.publish_settings_intent(session_id, kind, intent)
 
+    executors = get_executors(app)
     applier = SettingsApplier(
         app.state.config_manager.config_dir,
-        BridgeDriver(lambda: desktop_sessions.host(shim)),  # type: ignore[arg-type]
+        BridgeDriver(
+            lambda: desktop_sessions.host(shim), executors=executors  # type: ignore[arg-type]
+        ),
+        executors=executors,
         publish=publish,
         update_stopping=lambda: stopping(app),
     )
@@ -137,7 +143,9 @@ def _generation_moved() -> HTTPException:
     )
 
 
-async def _validate_model(provider_model: str, effort: str | None) -> None:
+async def _validate_model(
+    provider_model: str, effort: str | None, *, executors: Any = None
+) -> None:
     """Refuse a model (and paired effort) the LOCAL catalogue says cannot run.
 
     The same boundary check a new draft pays (``_draft_model_spec``: provider
@@ -207,10 +215,10 @@ async def _validate_model(provider_model: str, effort: str | None) -> None:
             )
             raise HTTPException(422, message.envelope(code="effort_unsupported"))
 
-    await asyncio.to_thread(validate)
+    await run_interactive(executors, validate)
 
 
-async def _validate_fast(provider_model: str) -> None:
+async def _validate_fast(provider_model: str, *, executors: Any = None) -> None:
     """Refuse ``fast: true`` for a target model whose route cannot serve fast.
 
     WHY AT POST (QA Q1): the runtime answers an unsupported ``/fast on`` with an
@@ -242,7 +250,7 @@ async def _validate_fast(provider_model: str) -> None:
                 _wd.fast_mode_unsupported(model=model_id).envelope(code="fast_mode_unsupported"),
             )
 
-    await asyncio.to_thread(validate)
+    await run_interactive(executors, validate)
 
 
 async def _validate_cwd(target: str, base: str | None) -> str:
@@ -274,6 +282,7 @@ async def submit_settings_intent(session_id: str, body: SettingsIntentRequest, r
     because it is what the supersede rule compares against later: a reading equal
     to neither ``base`` nor the pick means someone else changed it.
     """
+    interaction_timing.note_pick(request, body.kind)
     applier = ensure_applier(request.app)
     local, existing, seen = await applier.admission(session_id, body.request_id)
     peer = not local
@@ -326,14 +335,14 @@ async def submit_settings_intent(session_id: str, body: SettingsIntentRequest, r
         # tier) comes back through the applier as the slot's terminal failure.
         pass
     elif body.kind == "model":
-        await _validate_model(str(value), body.effort)
+        await _validate_model(str(value), body.effort, executors=request.app)
     elif body.kind == "effort":
         if target:
-            await _validate_model(target, str(value))
+            await _validate_model(target, str(value), executors=request.app)
     elif body.kind == "fast" and value is True:
         # Only ON is gated: turning fast off is always possible.
         if target:
-            await _validate_fast(target)
+            await _validate_fast(target, executors=request.app)
     elif body.kind == "cwd":
         value = await _validate_cwd(str(value), current.cwd)
 
