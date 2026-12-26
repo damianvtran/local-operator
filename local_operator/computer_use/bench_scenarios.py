@@ -506,6 +506,162 @@ async def _command_sequence(env: ScenarioEnv) -> ScenarioOutcome:
     )
 
 
+#: One background-model round trip, in seconds: the measured median of the evidence
+#: session (b78fd6119b59, 22:46:08-22:49:44Z, v0.133.2): 23 ``computer`` tool calls
+#: over 201 s, 170.9 s of it between a tool result and the next assistant response
+#: (median 6.69 s, min 4.08 s, max 21.51 s) and 30.3 s in tool execution (median
+#: 0.61 s). Used only for the projected wall time the scenario reports; the
+#: scenario itself measures tool calls (round trips) and its own tool wall time.
+ON_SCREEN_ROUND_TRIP_MEDIAN_S = 6.69
+
+
+async def _multi_step_goal_round_trips(env: ScenarioEnv) -> ScenarioOutcome:
+    """A 7-action OpenTable-like flow: one ``command`` hand-off vs observe/act steps.
+
+    The on-screen loop pays one background-model round trip per ``computer`` tool
+    call; the measured median round trip is 6.69 s (85% of the wall time). The
+    ``command`` op hands the whole goal to the fast vision planner, which lands
+    several actions inside ONE call. This runs BOTH shapes on the same fake
+    companion, counts the tool calls (round trips) and reports the projected
+    on-screen wall time of each (fast-vision plan time excluded from both).
+    """
+    flow: tuple[dict[str, Any], ...] = (
+        {"kind": "click", "fx": 0.40, "fy": 0.08},
+        {"kind": "type", "text": "Hwaro"},
+        {"kind": "key", "keys": ["enter"]},
+        {"kind": "click", "fx": 0.30, "fy": 0.60},
+        {"kind": "click", "fx": 0.62, "fy": 0.52},
+        {"kind": "click", "fx": 0.70, "fy": 0.74},
+        {"kind": "key", "keys": ["enter"]},
+    )
+    expected_kinds = [step["kind"] for step in flow]
+
+    # The stepped path (what the on-screen loop did before): observe + act per
+    # action, one background-model round trip per tool call.
+    stepped = env.fresh("goal-stepped")
+    stepped_calls = 0
+    stepped_started = time.perf_counter()
+    for step in flow:
+        shot = await stepped.call(
+            {"op": "observe", "mode": "window_screenshot", "app_id": APP_NOTES}
+        )
+        stepped_calls += 1
+        expect(not shot.is_error, f"stepped observe failed: {shot.summary()}")
+        frame = shot.details.get("frame") or {}
+        geometry = (frame.get("geometry") or {}).get("model_visible") or {}
+        width = float(geometry.get("width") or 800)
+        height = float(geometry.get("height") or 500)
+        action: dict[str, Any] = {
+            "kind": step["kind"],
+            "observation_id": shot.details.get("observation_id"),
+        }
+        if step["kind"] == "click":
+            # Only the pointer action family takes a frame binding.
+            action["frame_id"] = frame.get("frame_id")
+            action["x"] = int(round(width * float(step["fx"])))
+            action["y"] = int(round(height * float(step["fy"])))
+        elif step["kind"] == "type":
+            action["text"] = step["text"]
+        elif step["kind"] == "key":
+            action["keys"] = list(step["keys"])
+        acted = await stepped.call(
+            {"op": "act", "app_id": APP_NOTES, "action": action, "settle": "none"}
+        )
+        stepped_calls += 1
+        expect(not acted.is_error, f"stepped {step['kind']} failed: {acted.summary()}")
+    stepped_ms = (time.perf_counter() - stepped_started) * 1000.0
+
+    # The command path (the on-screen default): the whole goal in ONE tool call.
+    command_env = env.fresh("goal-command")
+    command_env.script_command(
+        [
+            {
+                "done": False,
+                "actions": [
+                    {"kind": "click", "x": 0.40, "y": 0.08},
+                    {"kind": "type", "text": "Hwaro"},
+                ],
+                "note": "search OpenTable for the restaurant",
+            },
+            {"done": False, "actions": [{"kind": "key", "keys": ["enter"]}]},
+            {"done": False, "actions": [{"kind": "click", "x": 0.30, "y": 0.60}]},
+            {
+                "done": False,
+                "actions": [
+                    {"kind": "click", "x": 0.62, "y": 0.52},
+                    {"kind": "click", "x": 0.70, "y": 0.74},
+                ],
+            },
+            {"done": False, "actions": [{"kind": "key", "keys": ["enter"]}]},
+            {"done": True, "actions": [], "note": "reservation confirmed"},
+        ]
+    )
+    wire_before = len(command_env.wire("/batch"))
+    command_started = time.perf_counter()
+    call = await command_env.call(
+        {
+            "op": "command",
+            "command": (
+                "In OpenTable, search Hwaro for 2 guests at 7pm, open the first "
+                "result, pick the 7pm slot and confirm"
+            ),
+            "app_id": APP_NOTES,
+            "max_steps": 8,
+        }
+    )
+    command_ms = (time.perf_counter() - command_started) * 1000.0
+    expect(not call.is_error, f"command call failed: {call.summary()}")
+    expect(
+        call.details.get("stop_reason") == "done",
+        f"command stop_reason={call.details.get('stop_reason')!r}",
+    )
+    # The fake companion's wire log spans the whole run: slice this call's batches.
+    batches = command_env.wire("/batch")[wire_before:]
+    executed = [
+        action.get("kind")
+        for batch in batches
+        for action in (batch.get("actions") or [])
+        if isinstance(action, Mapping)
+    ]
+    expect(
+        executed == expected_kinds,
+        f"one command call did not run the {len(flow)}-action flow: {executed!r}",
+    )
+    command_plan_rounds = len(
+        [row for row in (call.details.get("steps") or []) if isinstance(row, Mapping)]
+    )
+    command_calls = 1
+    # One call covers 7 actions: at least a 3x round-trip cut against the
+    # observe+act-per-action shape (14 tool calls).
+    expect(
+        command_calls * 3 <= stepped_calls,
+        f"command cut only {stepped_calls}/{command_calls} round trips",
+    )
+    projected_stepped_s = round(
+        stepped_calls * ON_SCREEN_ROUND_TRIP_MEDIAN_S + stepped_ms / 1000.0, 2
+    )
+    projected_command_s = round(
+        command_calls * ON_SCREEN_ROUND_TRIP_MEDIAN_S + command_ms / 1000.0, 2
+    )
+    return ScenarioOutcome(
+        notes=(
+            f"{len(expected_kinds)} actions: stepped={stepped_calls} model round trips "
+            f"(~{projected_stepped_s}s) vs command={command_calls} call (~{projected_command_s}s)"
+        ),
+        metrics={
+            "actions": len(expected_kinds),
+            "stepped_tool_calls": stepped_calls,
+            "command_tool_calls": command_calls,
+            "command_plan_rounds": command_plan_rounds,
+            "round_trip_reduction": round(stepped_calls / command_calls, 1),
+            "stepped_wall_ms": round(stepped_ms, 1),
+            "command_wall_ms": round(command_ms, 1),
+            "projected_on_screen_stepped_s": projected_stepped_s,
+            "projected_on_screen_command_s": projected_command_s,
+        },
+    )
+
+
 async def _screen_question_reflex(env: ScenarioEnv) -> ScenarioOutcome:
     scripted = {
         "intent_class": "instant_answer",
@@ -920,6 +1076,14 @@ SCENARIOS: tuple[Scenario, ...] = (
         name="command_sequence",
         summary="one NL command call plans and runs >=2 sequential actions",
         run=_command_sequence,
+    ),
+    Scenario(
+        name="multi_step_goal_round_trips",
+        summary=(
+            "7-action goal: one command call (the on-screen default) vs observe+act per "
+            "action — round trips and projected wall time"
+        ),
+        run=_multi_step_goal_round_trips,
     ),
     Scenario(
         name="screen_question_reflex",

@@ -45,6 +45,7 @@ from local_operator.computer_use.dual_process import (
     WarmObservationSnapshot,
     classify_launch_track,
     decision_from_directive,
+    decision_from_goal_directive,
     deterministic_ack_step,
     evaluate_reflex_safety,
     execute_safe_reflex_action,
@@ -196,13 +197,22 @@ _COMPUTER_BASE_PREAMBLE = (
     "- Call `computer_hud` to drive the on-screen Computer card crisply: use short "
     '2-5 word `step` cues (`state="acting"` / `"thinking"` / `"delegated"`) while '
     'working, and concise 1-3 line final answers (`state="done"`).\n'
-    "- Never narrate internal tool JSON or verbose play-by-play into the HUD.\n\n"
+    "- Never narrate internal tool JSON or verbose play-by-play into the HUD.\n"
+    "- To hand the fast loop a multi-step goal while you keep thinking, call "
+    '`computer_hud(goal="<compact goal>", plan_hint="...")`: the fast vision tier plans '
+    "and runs the goal's on-screen steps itself and its result returns on the turn bus.\n\n"
     "## Desktop Workers & Continuous Steering\n"
     "- Use visible native `computer` actions for GUI requests, never shell substitutes. "
     'For a single app launch or focus, use `op="apps"` directly with `cursor_scope="desktop"`; '
     "if direct launch fails or does not focus the app, open it via the Dock, Spotlight "
     '(`key` with `["meta", "space"]`, type app name, `enter`), or Finder.\n'
-    "- For visible multi-step interaction delegate to a fast `ComputerUseWorker` with "
+    "- For a multi-step goal in the app already on screen, call "
+    '`computer(op="command", command="<the whole goal>", app_id=..., max_steps=...)` FIRST: '
+    "the fast vision tier plans from its own window screenshot and runs several steps "
+    "inside that ONE call (no observe-first turn, no per-action model round trip). Read its "
+    "step receipt (`stop_reason`, `steps`) and screenshot, then send a follow-up `command` "
+    "or reply.\n"
+    "- For long, cross-app, or unattended visible work delegate to a fast `ComputerUseWorker` with "
     '`computer(op="worker_start", lease_mode="input", cursor_scope="desktop", ...)`, even '
     'for one app (omit `app_ids` on `cursor_scope="desktop"` workers so they can use the '
     "Dock, Spotlight, helper processes like `*.helper`, and pivot across apps seamlessly on "
@@ -322,6 +332,7 @@ def _reflex_action_params(decision: ReflexDecision) -> dict[str, Any]:
             "keys": decision.keys,
             "ax_ref": decision.ax_ref,
             "worker_goal": decision.worker_goal,
+            "goal": decision.goal,
         }
     )
 
@@ -1715,16 +1726,20 @@ class ComputerSession(Session):
         plan_hint: str = "",
         *,
         action: Mapping[str, Any] | None = None,
+        goal: str | None = None,
     ) -> TurnEvent | None:
-        """Publish the brain's next concrete on-screen step for the reflex loop.
+        """Publish the brain's next step (or goal) for the reflex loop.
 
         ``action`` carries optional structured reflex-decision fields
         (``action_kind`` + coordinates/text/keys) so the reflex loop turns the
         directive straight into a tool call; without it the directive is prompt
-        context only.
+        context only. ``goal`` publishes a GOAL directive: one compact multi-step
+        goal the fast loop runs through the System-1 ``command`` planner.
         """
         if self._disposed:
             return None
+        if goal:
+            return self._turn_bus().publish_directive(text, plan_hint, action=action, goal=goal)
         return self._turn_bus().publish_directive(text, plan_hint, action=action)
 
     def _turn_bus_steering_note(self) -> str | None:
@@ -1899,12 +1914,6 @@ class ComputerSession(Session):
         itself. Re-entry for a directive passes ``publish_observation=False``.
         """
         try:
-            # Fast tier first (metadata-ranked + one-time classified), legacy
-            # mini roster deduped behind it as a backstop.
-            candidates = await self._tier_resolver.resolve_reflex_candidates(tiers)
-            if not candidates:
-                return
-
             controller = getattr(self, "_computer_worker", None)
 
             bus = self._turn_bus()
@@ -1925,9 +1934,19 @@ class ComputerSession(Session):
                 if self._claim_turn_directive(candidate_directive):
                     directive_event = candidate_directive
             if directive_event is not None:
-                decision = decision_from_directive(
+                decision = decision_from_goal_directive(
+                    directive_event, current_generation=bus.generation
+                ) or decision_from_directive(
                     directive_event, current_generation=bus.generation
                 )
+            if decision is None:
+                # Fast tier first (metadata-ranked + one-time classified), legacy
+                # mini roster deduped behind it as a backstop. A GOAL directive
+                # (``decision_from_goal_directive``) is carried by the System-1
+                # command planner itself, so it needs no reflex-tier candidate.
+                candidates = await self._tier_resolver.resolve_reflex_candidates(tiers)
+                if not candidates:
+                    return
             model_called = False
             if decision is None:
                 decision, model_called = await self._invoke_reflex_candidates(
@@ -1951,7 +1970,9 @@ class ComputerSession(Session):
                         # brain supersedes the model's own choice, so the lane must
                         # not also run it — one action per directive.
                         return
-                    late_decision = decision_from_directive(
+                    late_decision = decision_from_goal_directive(
+                        late_directive, current_generation=bus.generation
+                    ) or decision_from_directive(
                         late_directive, current_generation=bus.generation
                     )
                     if late_decision is None:

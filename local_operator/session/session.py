@@ -2870,11 +2870,19 @@ _PARKED_WAKE_FOLD_NOTE = (
 ON_SCREEN_NOTE = (
     "(This request came in through Local Operator Computer, the Option+Space HUD: "
     "the operator asked by voice and is watching this screen. Carry the whole "
-    "request out ON SCREEN with the `computer` tool — observe first (`status`, "
-    "`apps`, `observe`), then act (`act`, `batch`), and check the result on "
-    "screen before you reply. Do not hand a GUI or web step to another surface "
-    "or tool: the browser tool is not offered on this turn. If something cannot "
-    "be done on screen, say so rather than reaching for another way.)"
+    "request out ON SCREEN with the `computer` tool. For ANY multi-step goal (more "
+    "than one action in the same app) send the whole goal as ONE "
+    "`computer(op='command', command='<the goal>', app_id=...)` call: the fast "
+    "vision tier plans from its own window screenshot and runs several steps "
+    "inside that single call, so the work does not wait on one model round trip "
+    "per action. Do NOT walk a goal one `observe`/`act` call at a time; use a "
+    "single `apps`/`act` call only for a genuine one-step ask, and no `apps(list)` "
+    "turn when the goal names the app. Read the `command` "
+    "receipt (stop_reason, steps) and its screenshot, then reply or send a "
+    "follow-up `command` for what is still undone. Do not hand a GUI or web step "
+    "to another surface or tool: the browser tool is not offered on this turn. "
+    "If something cannot be done on screen, say so rather than reaching for "
+    "another way.)"
 )
 
 #: Tools that carry a request out on a surface OTHER than this machine's screen,
@@ -2891,7 +2899,7 @@ ON_SCREEN_WITHHELD_TOOLS: frozenset[str] = frozenset({"browser"})
 ON_SCREEN_TOOL_REFUSAL = (
     "{tool} is not available on this turn: the request came in through Local "
     "Operator Computer (Option+Space) and is carried out ON SCREEN with the "
-    "`computer` tool (observe, then act)."
+    "`computer` tool (`command` for a multi-step goal, else `act`)."
 )
 
 

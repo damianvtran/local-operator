@@ -327,7 +327,7 @@ class ComputerParams(BaseModel):
         default=None,
         ge=1,
         le=MAX_WORKER_MAX_STEPS,
-        description="Step cap (worker_start; command default 6, max 12).",
+        description="Step cap (worker_start; command default 8, max 12).",
     )
     worker_id: str | None = Field(default=None, description="Target worker id.")
     from_step: int | None = Field(default=None, ge=0, description="Trajectory start step.")
@@ -5059,10 +5059,11 @@ async def _op_batch(oc: _OpContext) -> ToolResult:
 
 
 #: Default/hard cap on ``command`` model decision rounds in ONE tool call.
-COMMAND_DEFAULT_MAX_STEPS = 6
+#: 8 covers a typical 6-8 action goal (open, search, pick, confirm) in ONE call.
+COMMAND_DEFAULT_MAX_STEPS = 8
 COMMAND_MAX_STEPS_HARD_CAP = 12
 #: Wall-clock budget for one ``command`` call (observe + plan + act per step).
-COMMAND_WALL_TIME_BUDGET_S = 25.0
+COMMAND_WALL_TIME_BUDGET_S = 40.0
 #: Minimum budget left to start another model round; below it the loop stops
 #: cleanly with ``stop_reason="time_budget"`` instead of paying for a call
 #: that cannot finish inside the budget.

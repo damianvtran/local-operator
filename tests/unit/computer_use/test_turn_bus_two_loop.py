@@ -21,15 +21,20 @@ import pytest
 
 from local_operator.computer_use import session as computer_session_mod
 from local_operator.computer_use.dual_process import (
+    REFLEX_DESKTOP_ACTIONS,
     FrontmostContextSnapshot,
     ReflexDecision,
     ReflexHandoff,
     classify_launch_track,
     decision_from_directive,
+    decision_from_goal_directive,
     deterministic_ack_step,
+    evaluate_reflex_safety,
+    execute_safe_reflex_action,
     initial_ack_step,
     reflex_handoff,
 )
+from local_operator.computer_use.policy import ComputerPolicyStore
 from local_operator.computer_use.session import ComputerSession
 from local_operator.computer_use.turn_bus import (
     ACTION_OWNER_REFLEX,
@@ -53,6 +58,7 @@ from local_operator.harness.types import (
     StreamStartEvent,
     StreamTextDelta,
     ToolContext,
+    ToolResult,
 )
 from local_operator.model.configure import build_model_spec
 from local_operator.providers.model_tiers import ResolvedModelTiers, TierTarget
@@ -702,6 +708,7 @@ class _HudFakeSession:
         self._pending_hud_steer = None
         self.emitted: list[dict[str, Any]] = []
         self.directives: list[tuple[str, str, dict[str, Any] | None]] = []
+        self.goals: list[str | None] = []
 
     def emit_hud_display(self, **kwargs: Any) -> Any:
         from types import SimpleNamespace
@@ -710,9 +717,15 @@ class _HudFakeSession:
         return SimpleNamespace(hud_seq=len(self.emitted), **kwargs)
 
     def publish_turn_directive(
-        self, text: str, plan_hint: str = "", *, action: dict[str, Any] | None = None
+        self,
+        text: str,
+        plan_hint: str = "",
+        *,
+        action: dict[str, Any] | None = None,
+        goal: str | None = None,
     ) -> None:
         self.directives.append((text, plan_hint, action))
+        self.goals.append(goal)
         return None
 
 
@@ -764,7 +777,48 @@ async def test_hud_tool_publishes_a_turn_bus_directive() -> None:
         ("click the #general channel", "Open channel", None),
         ("click Send", "Send", {"action_kind": "click", "x": 12, "y": 34}),
     ]
+    assert fake.goals == [None, None]
     assert len(fake.emitted) == 3
+
+
+@pytest.mark.asyncio()
+async def test_hud_tool_publishes_a_goal_directive() -> None:
+    """``computer_hud(goal=...)`` publishes a GOAL directive the fast loop plans."""
+    from local_operator.computer_use.hud_tool import build_computer_hud_tool
+
+    fake = _HudFakeSession()
+    tool = build_computer_hud_tool(fake)
+    ctx = ToolContext(session_id="hud-goal-session")
+    goal = "Search OpenTable for 2 at 7pm and select the first slot"
+    result = await tool.execute(
+        "tc-hud-goal",
+        {
+            "text": "Booking a table",
+            "state": "acting",
+            "step": "Booking",
+            "plan_hint": "Booking",
+            "goal": goal,
+            "action": {"target_app_id": "com.google.Chrome"},
+        },
+        None,
+        None,
+        ctx,
+    )
+    assert not result.is_error
+    assert fake.directives == [
+        (goal, "Booking", {"target_app_id": "com.google.Chrome"}),
+    ]
+    assert fake.goals == [goal]
+    # A plain step directive still carries no goal.
+    plain = await tool.execute(
+        "tc-hud-goal-2",
+        {"text": "opened", "state": "answering", "directive": "click Send"},
+        None,
+        None,
+        ctx,
+    )
+    assert not plain.is_error
+    assert fake.goals[-1] is None
 
 
 # ---------------------------------------------------------------------------
@@ -1062,6 +1116,205 @@ async def test_directive_during_lane_model_call_executes_exactly_one_action(
         assert len(calls) == 1
     finally:
         reflex_gate.set()
+        gate.set()
+        if not task.done():
+            task.cancel()
+        with suppress(asyncio.CancelledError, Exception):
+            await task
+        await cs.dispose()
+
+
+# ---------------------------------------------------------------------------
+# Goal directives: the background loop hands the fast loop a multi-step goal
+# ---------------------------------------------------------------------------
+
+
+def test_decision_from_goal_directive_maps_goal_and_fences_generation() -> None:
+    """A GOAL directive becomes the fast loop's multi-step ``command_goal`` decision."""
+    event = TurnEvent(
+        kind="directive",
+        generation=4,
+        payload={
+            "text": "book a table",
+            "goal": "Search OpenTable for 2 at 7pm and select the first slot",
+            "plan_hint": "Booking",
+            "action": {"target_app_id": "com.google.Chrome"},
+        },
+        seq=2,
+    )
+    decision = decision_from_goal_directive(event, current_generation=4)
+    assert decision is not None
+    assert decision.action_kind == "command_goal"
+    assert decision.goal == "Search OpenTable for 2 at 7pm and select the first slot"
+    assert decision.target_app_id == "com.google.Chrome"
+    assert decision.needs_system2 is False
+    assert decision.intent_class == "safe_immediate_action"
+    assert decision.hud_step == "Booking"
+    assert decision.action_kind in REFLEX_DESKTOP_ACTIONS
+    # Without goal text the event is an ordinary (step) directive, never a goal.
+    assert (
+        decision_from_goal_directive(
+            TurnEvent(kind="directive", generation=4, payload={"text": "click Send"}, seq=3),
+            current_generation=4,
+        )
+        is None
+    )
+    # A superseded generation is inert.
+    assert decision_from_goal_directive(event, current_generation=5) is None
+
+
+@pytest.mark.asyncio()
+async def test_evaluate_reflex_safety_gates_a_command_goal(
+    isolated_env: Path,
+) -> None:
+    """The goal directive rides the same code-enforced reflex safety gate."""
+    store = ComputerPolicyStore(isolated_env)
+    decision = decision_from_goal_directive(
+        TurnEvent(
+            kind="directive",
+            generation=1,
+            payload={"text": "x", "goal": "Search OpenTable"},
+            seq=1,
+        ),
+        current_generation=1,
+    )
+    assert decision is not None
+    verdict = await evaluate_reflex_safety(
+        decision=decision,
+        snapshot=_SNAP,
+        decision_generation=1,
+        current_generation=1,
+        pending_card=False,
+        system2_computer_active=False,
+        policy_store=store,
+    )
+    assert verdict.allowed is True
+    assert verdict.normalized_app_id == "com.apple.notes"
+    # An empty goal fails closed.
+    empty = ReflexDecision(
+        intent_class="safe_immediate_action", action_kind="command_goal", goal="  "
+    )
+    denied = await evaluate_reflex_safety(
+        decision=empty,
+        snapshot=_SNAP,
+        decision_generation=1,
+        current_generation=1,
+        pending_card=False,
+        system2_computer_active=False,
+        policy_store=store,
+    )
+    assert denied.allowed is False
+    assert denied.reason == "missing_command_goal"
+
+
+@pytest.mark.asyncio()
+async def test_execute_safe_reflex_action_command_goal_dispatches_op_command() -> None:
+    """The goal runs through the real System-1 command op, not one reflex action."""
+    decision = ReflexDecision(
+        intent_class="safe_immediate_action",
+        action_kind="command_goal",
+        goal="Search OpenTable for 2 at 7pm and select the first slot",
+        target_app_id="com.google.Chrome",
+        needs_system2=False,
+    )
+    dispatched: list[dict[str, Any]] = []
+
+    async def _dispatch(args: dict[str, Any]) -> ToolResult:
+        dispatched.append(dict(args))
+        return ToolResult(
+            tool_call_id="t",
+            tool_name="computer",
+            content=[],
+            details={"ok": True, "stop_reason": "done", "steps": []},
+            is_error=False,
+        )
+
+    ok, worker_id, err = await execute_safe_reflex_action(
+        decision=decision,
+        normalized_app_id="com.google.chrome",
+        controller=None,
+        dispatch=_dispatch,
+    )
+    assert (ok, worker_id, err) == (True, None, None)
+    assert dispatched == [
+        {
+            "op": "command",
+            "command": "Search OpenTable for 2 at 7pm and select the first slot",
+            "app_id": "com.google.Chrome",
+            "cursor_scope": "desktop",
+        }
+    ]
+
+    async def _fail(args: dict[str, Any]) -> ToolResult:
+        return ToolResult(
+            tool_call_id="t",
+            tool_name="computer",
+            content=[],
+            details={"ok": False, "code": "policy_denied"},
+            is_error=True,
+        )
+
+    ok, worker_id, err = await execute_safe_reflex_action(
+        decision=decision,
+        normalized_app_id="com.google.chrome",
+        controller=None,
+        dispatch=_fail,
+    )
+    assert (ok, err) == (False, "policy_denied")
+    # A missing goal never reaches the tool.
+    empty = ReflexDecision(
+        intent_class="safe_immediate_action",
+        action_kind="command_goal",
+        goal="",
+        target_app_id="com.google.Chrome",
+    )
+    ok, _, err = await execute_safe_reflex_action(
+        decision=empty,
+        normalized_app_id="com.google.chrome",
+        controller=None,
+        dispatch=_dispatch,
+    )
+    assert (ok, err) == (False, "missing_command_goal")
+    assert len(dispatched) == 1
+
+
+@pytest.mark.asyncio()
+async def test_after_lane_goal_directive_runs_the_command_planner_not_the_reflex_model(
+    isolated_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A goal directive after Lane 1 finished becomes the multi-step command decision."""
+    gate = asyncio.Event()
+    cs, seen = _session(
+        isolated_env,
+        "after_lane_goal",
+        reflex_body=_delegate_reflex_body(),
+        s2_gate=gate,
+    )
+    calls: list[Any] = []
+    _recording_exec(monkeypatch, calls)
+    await _install_cache(cs, _ScriptedDesktopCache(_SNAP))
+    bus = get_or_create(cs._session_id)
+    goal = "Search OpenTable for 2 at 7pm and select the first slot"
+    task = asyncio.create_task(cs.prompt("book a table for two at Hwaro on New Year's Eve"))
+    try:
+        await asyncio.wait_for(seen["s2_started"].wait(), timeout=3.0)
+        await _wait_lane_done(cs)
+        assert calls == [] and len(seen["reflex_prompts"]) == 1
+        cs.publish_turn_directive(
+            goal, "Booking", goal=goal, action={"target_app_id": "com.apple.Notes"}
+        )
+        await _wait_until(lambda: len(calls) == 1)
+        gate.set()
+        await asyncio.wait_for(task, timeout=5.0)
+        assert [str(d.action_kind) for d in calls] == ["command_goal"]
+        assert calls[0].goal == goal
+        assert calls[0].target_app_id == "com.apple.Notes"
+        # The goal runs the System-1 command planner: no fast-tier decision call.
+        assert len(seen["reflex_prompts"]) == 1
+        results = bus.events("result")
+        assert [r.payload["action_kind"] for r in results] == ["command_goal"]
+        assert [r.payload["status"] for r in results] == ["succeeded"]
+    finally:
         gate.set()
         if not task.done():
             task.cancel()
