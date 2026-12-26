@@ -6591,6 +6591,14 @@ async def command(session_id: str, body: Command, request: Request):
             elif outcome is None or outcome.get("kind") == "noop":
                 return {"command": spec.name, "result": native_action(spec, session_id, body.args)}
             outcome = SlashResult.model_validate(outcome)
+            if spec.name == "rename" and outcome.kind != "error":
+                # A manual rename can land on a TUI-owned session (no run/mobile
+                # record) or race the title sidecar; ring the doorbell on an
+                # already-running feed without constructing an idle one.
+                desktop_feed = getattr(request.app.state, "desktop_feed", None)
+                invalidate = getattr(desktop_feed, "invalidate_catalogue", None)
+                if callable(invalidate):
+                    invalidate()
             result = outcome.model_dump(mode="json")
             if outcome.kind == "error" and outcome.data.get("code") in {
                 "loop_invalid",
