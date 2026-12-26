@@ -5931,6 +5931,7 @@ class AttachedSession:
 
         delay = _BIND_RETRY_INITIAL_S
         last_error: BaseException | None = None
+        last_attempt_owner_present = False
         for attempt in range(_BIND_RETRY_ATTEMPTS):
             # Re-checked on EVERY attempt, not once on entry. The awaits
             # below (a dial, a sync wait, a backoff sleep) are all points
@@ -5962,6 +5963,7 @@ class AttachedSession:
             # down turns on the difference between "no owner" and "an owner that
             # published no live record" (§3.4).
             record, owner = await asyncio.to_thread(self._owner.locate)
+            last_attempt_owner_present = record is not None or owner is not None
             if wait_for_publication is not None and not self._disposed:
                 # Only the publication-waiting callers opt in (every remote
                 # pilot verb since 2026-11-25), only after a successful engage, and
@@ -6109,7 +6111,11 @@ class AttachedSession:
                 and "connect call failed" not in lowered
                 and not getattr(self, "_deliberate_stop", False)
                 and not self._disposed
-                and await self._runtime_present_for_queue()
+                # Reuse the final attempt's already-performed locate read
+                # (freshest observation before the final dial failure) so
+                # exhaustion never re-reads the record a 4th time: one
+                # discovery read per attempt is the contract callers price.
+                and last_attempt_owner_present
             ):
                 # Bind/sync TIMEOUT retries exhausted (or yielded budget) while
                 # a record or owner pid still exists: queueable slow-boot/busy

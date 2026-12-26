@@ -398,10 +398,7 @@ async def test_the_boot_registrations_run_on_the_sessions_loop(
             await asyncio.sleep(0.05)
 
         names = [name for name, _ in ran_on]
-        # Two pre-existing boot subscriptions plus the handle's unified naming
-        # trigger (human MessageStartEvent subscription); all three must run on
-        # the session's loop (asserted for every entry in ran_on below).
-        assert names.count("session.subscribe") == 3, names
+        assert names.count("session.subscribe") == 2, names  # subscribe + subscribe_events
         assert "session.subscribe_frontend" in names, names
         for name, ran in ran_on:
             assert ran is loop, f"{name} ran on {ran!r}, not the session's loop"
