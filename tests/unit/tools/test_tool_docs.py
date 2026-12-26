@@ -385,7 +385,12 @@ MEASURED_TOKENS: dict[str, int] = {
     # drops the retired signing-sheet wording): 1369 -> 1371 (+2). Measured
     # through this test's own printed table; no other entry moved.
     "ask": 1371,
-    "ask_withdraw": 389,
+    # ask_withdraw 389 -> 383 (-6, secret-question chat withdrawal): replaces the
+    # retired "secret question cannot be settled from chat" sentence with the
+    # ``<not provided>`` rule and tightens moot/empty-list phrasing; re-measured
+    # through this test's own printed table (wire description 773 -> 748 chars,
+    # strictly smaller on both ledgers).
+    "ask_withdraw": 383,
     # 295 -> 308 (highlights deliverables, #3392): the new ``deliver`` parameter
     # ("Files to show.") -- re-measured via this test's own print; bash is the only
     # entry that moved. eval carries no pin (context budget; see supplements.pins).
