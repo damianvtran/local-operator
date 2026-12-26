@@ -202,7 +202,7 @@ async def _assert_oversized_handoff(
     # concrete read() call printed in the footer resolves to omitted content.
     reconstructed = await _reconstruct_via_read_tool(ctx, handle)
     assert reconstructed == stored
-    assert f"read(path=\"{handle}\", range=\"" in result.text
+    assert f'read(path="{handle}", range="' in result.text
     footer_match = re.search(
         r'read\(path="(spill://[0-9a-f]{32})", range="(\d+-\d+)"\)', result.text
     )
@@ -276,7 +276,7 @@ async def test_small_auto_background_handoff_is_byte_identical(
     "target_command_chars,enforce_half",
     [
         (11_700, False),  # fleet failure size: ~11.7K heredoc + ~3.4K partial ≈ 15.3K total
-        (19_500, True),   # ~23K unbounded handoff: inline is < half of unbounded
+        (19_500, True),  # ~23K unbounded handoff: inline is < half of unbounded
     ],
     ids=["fleet-15kb", "large-23kb"],
 )
