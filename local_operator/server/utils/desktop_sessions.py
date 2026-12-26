@@ -72,7 +72,11 @@ from local_operator.resume import (
 from local_operator.server.models.desktop_sessions import AdmissionStatus, MoveReceipt
 from local_operator.server.retire import RETIRING_MESSAGE, DaemonRetiring
 from local_operator.server.utils.attention_coordinator import AttentionCoordinator
-from local_operator.server.utils.executors import run_interactive, run_snapshot
+from local_operator.server.utils.executors import (
+    run_background,
+    run_interactive,
+    run_snapshot,
+)
 
 # The derived per-session index behind the checkpoint rail (design D1/D8/D9):
 # one module owns the scan, its cache and its invalidation, and this adapter is
@@ -652,9 +656,9 @@ class _OpeningHistoryCut:
         # A restored plain file or newly preferred codec invalidates the archive.
         return (name, compression.journal_file_stamp(current)) != self.archive_generation
 
-    def start(self, directory: Path) -> asyncio.Task[bool]:
+    def start(self, directory: Path, executors: Any) -> asyncio.Task[bool]:
         """Begin the off-loop recheck; :meth:`settle` bounds the wait for it."""
-        return asyncio.ensure_future(open_io.offload(self.invalidated, directory))
+        return asyncio.create_task(run_background(executors, self.invalidated, directory))
 
     @staticmethod
     async def settle(probe: asyncio.Task[bool]) -> bool:
@@ -981,7 +985,7 @@ def _log_abandoned_frame_read(task: asyncio.Future[Any]) -> None:
 
 
 async def _bounded_frame_read(
-    deadline: float | None, func: Any, /, *args: Any, **kwargs: Any
+    deadline: float | None, func: Any, /, *args: Any, executors: Any = None, **kwargs: Any
 ) -> tuple[bool, Any]:
     """Run ``func`` on a worker thread, waiting at most until ``deadline``.
 
@@ -999,7 +1003,7 @@ async def _bounded_frame_read(
         # Spent before the read began: starting a worker only to discard it
         # would queue one more hop ahead of the next open.
         return False, None
-    read = asyncio.ensure_future(open_io.offload(func, *args, **kwargs))
+    read = asyncio.create_task(run_background(executors, func, *args, **kwargs))
     # Attached BEFORE the wait so a request cancelled mid-wait (the viewer
     # clicked elsewhere) also retrieves the abandoned read's exception.
     read.add_done_callback(_log_abandoned_frame_read)
@@ -2211,6 +2215,11 @@ class DesktopSessionBridge:
         on_computer_escalation: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.root, self.session_id, self.cwd = root, session_id, cwd
+        # Attention, companion facts and the opening-cut check can outlive their
+        # deadlines: cancelling an await cannot stop a running thread. Use the
+        # background lane for these so even two stuck reads leave snapshot
+        # workers free to load history and serialize the fallback SSE frames.
+        self._executors = executors
         self._open_worker = functools.partial(run_snapshot, executors)
         self._attention_coordinator: AttentionCoordinator | None = attention_coordinator
         self._on_computer_escalation = on_computer_escalation
@@ -4882,8 +4891,10 @@ class DesktopSessionBridge:
             # roster, on the loop, once per attention poll): see
             # ``_canonical_state``. Deep-copied because the caller owns the result.
             return copy.deepcopy(dict(getattr(self._canonical_state(), "attention", {}) or {}))
-        return await open_io.offload(
-            AttentionStore(self.root / "attention.db").state, f"session/{self.session_id}"
+        return await run_background(
+            self._executors,
+            AttentionStore(self.root / "attention.db").state,
+            f"session/{self.session_id}",
         )
 
     async def _maybe_publish_notification(
@@ -5575,8 +5586,7 @@ class DesktopSessionBridge:
         # a later mutation may conservatively cost a repair, but a metadata
         # stall must never block this loop or move the captured seq/epoch.
         if opening_cut is not None and opening_cut.attempted and self.remote_row is None:
-            with open_io.use_worker(self._open_worker):
-                probe = opening_cut.start(self.root / "sessions" / self.session_id)
+            probe = opening_cut.start(self.root / "sessions" / self.session_id, self._executors)
             try:
                 state = await self._wire_state_off_loop(capture)
             except BaseException:
@@ -7096,6 +7106,7 @@ class DesktopSessionBridge:
             self.root,
             self.session_id,
             source,
+            executors=self._executors,
             prefix_ok=transcript_index.companion_first(self.root, self.session_id),
         )
         if not finished:
@@ -7141,6 +7152,7 @@ class DesktopSessionBridge:
                 index_read_model.frame_facts,
                 self.root,
                 self.session_id,
+                executors=self._executors,
                 collected_ids=[row["id"] for row in collected],
                 reaches_eof=reaches_eof,
                 order_ids=order_ids,
@@ -7327,6 +7339,7 @@ class DesktopSessionBridge:
             index_read_model.order_facts,
             self.root,
             self.session_id,
+            executors=self._executors,
             collected_ids=[row["id"] for row in answer["entries"]],
             order_ids=ids,
             source=source,

@@ -6,6 +6,7 @@ import asyncio
 import json
 import re
 import socket
+import sqlite3
 import threading
 import time
 from collections.abc import AsyncIterator, Callable
@@ -373,30 +374,38 @@ async def test_cold_worker_trace_joins_real_sse_without_altering_the_frames(
     record_property("cold_worker_phases", [row["phase"] for row in workers])
 
 
+async def _cold_app(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, messages: dict[str, str]
+) -> tuple[FastAPI, Path, ServerExecutors]:
+    root = tmp_path / "config"
+    root.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(root))
+    monkeypatch.setenv("LOCAL_OPERATOR_DESKTOP_TOKEN", _BEARER)
+    config = ConfigManager(root)
+    config.set_config_value("hosting", "test")
+    config.set_config_value("model_name", "mock")
+    for sid, text in messages.items():
+        directory = root / "sessions" / sid
+        directory.mkdir(parents=True)
+        (directory / "desktop.json").write_text(json.dumps({"version": 1, "cwd": str(tmp_path)}))
+        await Transcript(directory).append_messages([Message.user(text)])
+    app = FastAPI()
+    app.state.config_manager = config
+    app.include_router(desktop_sessions.router)
+    app.add_middleware(EarlyPaintHoldMiddleware)
+    workers = app.state.executors = ServerExecutors(snapshot_workers=2)
+    return app, root, workers
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tracing", [False, True])
 async def test_cold_frame_and_create_do_not_queue_behind_default_workers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tracing: bool
 ) -> None:
     """The first paint must include validated history, not just speedy headers."""
-    root = tmp_path / "config"
-    root.mkdir()
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(root))
-    monkeypatch.setenv("LOCAL_OPERATOR_DESKTOP_TOKEN", _BEARER)
     monkeypatch.setattr(open_trace, "_PATH", str(tmp_path / "trace") if tracing else None)
-    config = ConfigManager(root)
-    config.set_config_value("hosting", "test")
-    config.set_config_value("model_name", "mock")
-    directory = root / "sessions" / _SID
-    directory.mkdir(parents=True)
-    (directory / "desktop.json").write_text(json.dumps({"version": 1, "cwd": str(tmp_path)}))
-    await Transcript(directory).append_messages([Message.user(_TEXT)])
-    app = FastAPI()
-    app.state.config_manager = config
-    app.include_router(desktop_sessions.router)
-    app.add_middleware(EarlyPaintHoldMiddleware)
-    workers = app.state.executors = ServerExecutors()
+    app, root, workers = await _cold_app(tmp_path, monkeypatch, {_SID: _TEXT})
     loop = asyncio.get_running_loop()
     release = threading.Event()
     base = "/v1/desktop/sessions"
@@ -437,6 +446,65 @@ async def test_cold_frame_and_create_do_not_queue_behind_default_workers(
                 await app.state.desktop_sessions.close()
                 app.state.desktop_receipts.close()
                 workers.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stall", ["attention", "companion", "cut"])
+async def test_abandoned_reads_cannot_starve_concurrent_first_frames(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stall: str
+) -> None:
+    """Both snapshots must serialize before either timed-out worker returns."""
+    from local_operator.server.utils import desktop_sessions as sessions
+
+    ids = (_SID, "abcdef012346")
+    app, root, workers = await _cold_app(tmp_path, monkeypatch, {sid: _TEXT + sid for sid in ids})
+    target, name = {
+        "attention": (sessions.AttentionStore, "state"),
+        "companion": (sessions.index_read_model, "summary"),
+        "cut": (sessions._OpeningHistoryCut, "invalidated"),
+    }[stall]
+    original = getattr(target, name)
+    loop = asyncio.get_running_loop()
+    entered = [asyncio.Event() for _ in ids]
+    arrivals = iter(entered)
+    release = threading.Event()
+    returned = threading.Event()
+
+    def held(*args, **kwargs):
+        if (arrival := next(arrivals, None)) is not None:
+            loop.call_soon_threadsafe(arrival.set)
+        try:
+            if stall != "attention":
+                assert release.wait(10)
+            return original(*args, **kwargs)
+        finally:
+            returned.set()
+
+    monkeypatch.setattr(target, name, held)
+    with closing(sqlite3.connect(root / "attention.db")) as db:
+        if stall == "attention":
+            db.execute("BEGIN EXCLUSIVE")
+        opens = [asyncio.create_task(_first_frame(app, sid=sid)) for sid in ids]
+        try:
+            async with asyncio.timeout(4):
+                await asyncio.gather(*(event.wait() for event in entered))
+                results = await asyncio.gather(*opens)
+            assert not returned.is_set()
+            for sid, (status, frames, wire) in zip(ids, results, strict=True):
+                assert status == 200 and frames[-1]["type"] == "snapshot"
+                history = frames[-1]["payload"]["history"]
+                if stall == "cut":
+                    assert history["cursor_missing"] and not history["entries"]
+                else:
+                    assert (_TEXT + sid).encode() in wire
+        finally:
+            release.set()
+            db.rollback()
+            for task in opens:
+                task.cancel()
+            await asyncio.gather(*opens, return_exceptions=True)
+            await app.state.desktop_sessions.close()
+            workers.shutdown()
 
 
 @pytest_asyncio.fixture
