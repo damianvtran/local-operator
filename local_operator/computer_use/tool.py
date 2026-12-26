@@ -342,9 +342,7 @@ class ComputerParams(BaseModel):
     )
     command: str | None = Field(
         default=None,
-        description=(
-            "Natural-language command (command) or steer verb (worker_steer)."
-        ),
+        description=("Natural-language command (command) or steer verb (worker_steer)."),
     )
     instruction: str | None = Field(default=None, description="Instruction (worker_steer).")
     escalation_id: str | None = Field(
@@ -5065,6 +5063,10 @@ COMMAND_DEFAULT_MAX_STEPS = 6
 COMMAND_MAX_STEPS_HARD_CAP = 12
 #: Wall-clock budget for one ``command`` call (observe + plan + act per step).
 COMMAND_WALL_TIME_BUDGET_S = 25.0
+#: Minimum budget left to start another model round; below it the loop stops
+#: cleanly with ``stop_reason="time_budget"`` instead of paying for a call
+#: that cannot finish inside the budget.
+COMMAND_MIN_PLAN_BUDGET_S = 1.5
 #: Vision-call timeout ceiling; the remaining wall budget can shorten it.
 COMMAND_PLAN_TIMEOUT_S = 8.0
 #: Long-edge cap for command screenshots: the fast vision model only needs
@@ -5097,9 +5099,7 @@ async def _command_capture_screenshot(
             cursor_scope=oc.cursor_scope,
         ),
     )
-    post_err = _check_returned_observation_policy(
-        oc, observation, requested_app_id=target.app_id
-    )
+    post_err = _check_returned_observation_policy(oc, observation, requested_app_id=target.app_id)
     if post_err is not None:
         return post_err
     _cache_merged_observation(oc.controller, observation)
@@ -5121,9 +5121,9 @@ async def _command_capture_screenshot(
         mime_type=mime_type,
         geometry=frame.geometry,
         app_id=observation.target.app_id if observation.target is not None else target.app_id,
-        window_id=observation.target.window_id
-        if observation.target is not None
-        else target.window_id,
+        window_id=(
+            observation.target.window_id if observation.target is not None else target.window_id
+        ),
     )
     return observation, raw_bytes, mime_type
 
@@ -5154,6 +5154,25 @@ def _command_stop_reason_for_code(code: str, *, default: str) -> str:
     if code == ErrorCode.USER_INTERRUPTED.value:
         return "interrupted"
     return default
+
+
+def _command_interrupt_refusal(oc: _OpContext) -> ToolResult | None:
+    """Cheap pre-round stop: never buy another vision call after an interrupt.
+
+    Direct sessions flip ``controller.direct_interrupted``; worker sessions
+    refuse through the same gate their RPCs do. Evaluated at the top of every
+    decision round so an interrupt that landed during a vision call costs no
+    further round trip.
+    """
+    if oc.worker_record is not None:
+        return _worker_call_refusal(oc.controller, oc.worker_record, "command")
+    if oc.controller.direct_interrupted:
+        return _error_result(
+            ErrorCode.USER_INTERRUPTED.value,
+            "Desktop control was interrupted by physical human input (user_interrupted). "
+            "Stop acting and report current state.",
+        )
+    return None
 
 
 async def _op_command(oc: _OpContext) -> ToolResult:
@@ -5215,8 +5234,15 @@ async def _op_command(oc: _OpContext) -> ToolResult:
     last_observation: Observation | None = None
 
     for step_index in range(max_steps):
-        remaining = deadline - time.monotonic()
-        if remaining <= 0.05:
+        interrupt = _command_interrupt_refusal(oc)
+        if interrupt is not None:
+            stop_error = interrupt
+            interrupt_payload = interrupt.details if isinstance(interrupt.details, Mapping) else {}
+            stop_reason = _command_stop_reason_for_code(
+                str(interrupt_payload.get("code") or ""), default="interrupted"
+            )
+            break
+        if deadline - time.monotonic() < COMMAND_MIN_PLAN_BUDGET_S:
             stop_reason = "time_budget"
             break
         captured = await _command_capture_screenshot(oc, target)
@@ -5234,6 +5260,12 @@ async def _op_command(oc: _OpContext) -> ToolResult:
             return _error_result(
                 ErrorCode.ACTION_FAILED.value, "command screenshot lost its frame."
             )
+        # Re-sample AFTER the observe: a round only buys a vision call when one
+        # can still finish inside the wall budget.
+        remaining = deadline - time.monotonic()
+        if remaining < COMMAND_MIN_PLAN_BUDGET_S:
+            stop_reason = "time_budget"
+            break
         plan = await adapter.plan_command_step(
             command_text,
             image_bytes=image_bytes,
@@ -5243,7 +5275,8 @@ async def _op_command(oc: _OpContext) -> ToolResult:
             frame_id=frame.frame_id,
             history=steps,
             max_steps=max_steps,
-            timeout_s=min(COMMAND_PLAN_TIMEOUT_S, max(0.05, remaining)),
+            timeout_s=min(COMMAND_PLAN_TIMEOUT_S, remaining),
+            max_action_duration_ms=int(remaining * 1000),
         )
         if plan.mode == "unavailable":
             stop_reason = "system1_unavailable"
@@ -5254,6 +5287,12 @@ async def _op_command(oc: _OpContext) -> ToolResult:
             )
             break
         if plan.error:
+            if time.monotonic() >= deadline - 0.05:
+                # The wall budget expired inside the vision call (its timeout was
+                # clamped to the remaining budget): a clean bounded stop, never an
+                # error for steps that already ran.
+                stop_reason = "time_budget"
+                break
             stop_reason = "model_error"
             stop_error = _error_result(
                 ErrorCode.ACTION_FAILED.value,
@@ -5261,7 +5300,7 @@ async def _op_command(oc: _OpContext) -> ToolResult:
                 details={"step_index": step_index, "model_ms": plan.latency_ms},
             )
             break
-        if plan.done:
+        if plan.done and not plan.actions:
             stop_reason = "done"
             steps.append(
                 {
@@ -5272,6 +5311,9 @@ async def _op_command(oc: _OpContext) -> ToolResult:
                 }
             )
             break
+        # ``done=True`` with actions means "run these final actions, then stop":
+        # the actions are executed (never silently dropped) and the stop reason
+        # becomes ``done`` only if they all succeeded.
         step_result = await _command_execute_step(oc, plan.actions)
         step_details = step_result.details if isinstance(step_result.details, Mapping) else {}
         # The shared batch pipeline auto-acquires or switches the foreground
@@ -5287,11 +5329,16 @@ async def _op_command(oc: _OpContext) -> ToolResult:
         }
         if not step_result.is_error:
             row["completed"] = int(step_details.get("completed", len(plan.actions)) or 0)
+        if plan.done:
+            row["done"] = True
         steps.append(row)
         if step_result.is_error:
             stop_error = step_result
             code = str(step_details.get("code") or "")
             stop_reason = _command_stop_reason_for_code(code, default="action_failed")
+            break
+        if plan.done:
+            stop_reason = "done"
             break
 
     elapsed_ms = max(0, int(round((time.monotonic() - started) * 1000)))
@@ -5333,9 +5380,7 @@ async def _op_command(oc: _OpContext) -> ToolResult:
             permission_handoff=handoff if isinstance(handoff, dict) else None,
         )
 
-    lines = [
-        f"command stop={stop_reason} steps={len(steps)}/{max_steps} elapsed_ms={elapsed_ms}"
-    ]
+    lines = [f"command stop={stop_reason} steps={len(steps)}/{max_steps} elapsed_ms={elapsed_ms}"]
     for row in steps:
         kinds = "+".join(row["actions"]) if row["actions"] else row["outcome"]
         lines.append(

@@ -123,6 +123,15 @@ CommandPlanMode = Literal["vision", "unavailable"]
 #: Actions one ``command`` step may carry (executed sequentially in one batch).
 COMMAND_MAX_ACTIONS_PER_STEP = 4
 
+#: Ceiling on vision-authored action durations (wait/drag ``duration_ms``,
+#: wait_until ``timeout_ms``): a fast-model plan can never hold the single
+#: ``command`` call (and the session action gate) for minutes. The loop also
+#: tightens this to the remaining wall budget for the step.
+COMMAND_MAX_ACTION_DURATION_MS = 5_000
+
+#: Declared action fields that express a blocking duration in milliseconds.
+_COMMAND_DURATION_FIELDS: tuple[str, ...] = ("duration_ms", "timeout_ms")
+
 #: Action fields that address the screenshot and therefore arrive as normalized
 #: fractions of the image (projected onto ``model_visible`` pixels here).
 _NORMALIZED_COORD_FIELDS: tuple[str, ...] = (
@@ -559,6 +568,32 @@ def _frame_visible_size(
     return None
 
 
+def _project_coordinate_fraction(
+    value: Any,
+    field_name: str,
+    visible_size: tuple[int, int] | None,
+) -> int:
+    """Project ONE normalized 0..1 fraction onto ``model_visible`` pixels."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field_name} must be a normalized 0..1 fraction")
+    frac = float(value)
+    if not math.isfinite(frac) or frac < 0.0 or frac > 1.0:
+        raise ValueError(f"{field_name}={value!r} is not a normalized 0..1 fraction")
+    if visible_size is None:
+        raise ValueError("frame geometry is required to project command coordinates")
+    span = visible_size[0] if field_name.endswith("x") else visible_size[1]
+    return max(0, min(span - 1, int(round(frac * (span - 1)))))
+
+
+def _clamp_command_duration(value: Any, field_name: str, max_ms: int) -> Any:
+    """Clamp one vision-authored duration into ``0..max_ms`` (schema validates type)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return value
+    if not math.isfinite(float(value)):
+        raise ValueError(f"{field_name} must be a finite duration")
+    return max(0, min(int(value), max_ms))
+
+
 def _project_command_action(
     raw_action: Mapping[str, Any],
     *,
@@ -566,27 +601,40 @@ def _project_command_action(
     visible_size: tuple[int, int] | None,
     observation_id: str | None,
     frame_id: str | None,
+    max_duration_ms: int,
 ) -> dict[str, Any]:
-    """Project normalized coordinate fractions onto ``model_visible`` pixels.
+    """Project one vision-authored action onto the tool's bounded action space.
 
-    Model-supplied ``observation_id``/``frame_id`` are always replaced by the
-    observation the model actually saw: a plan can never bind an action to a
-    different frame than the one it was planned against.
+    - Coordinate fields (top-level and drag ``waypoints``) arrive as normalized
+      0..1 fractions and are projected onto ``model_visible`` pixels.
+    - Duration fields are clamped to ``max_duration_ms``.
+    - Model-supplied ``observation_id``/``frame_id`` are always replaced by the
+      observation the model actually saw: a plan can never bind an action to a
+      different frame than the one it was planned against.
     """
     data = dict(raw_action)
     for field_name in _NORMALIZED_COORD_FIELDS:
         if field_name not in declared_fields or field_name not in data:
             continue
-        value = data[field_name]
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise ValueError(f"{field_name} must be a normalized 0..1 fraction")
-        frac = float(value)
-        if not math.isfinite(frac) or frac < 0.0 or frac > 1.0:
-            raise ValueError(f"{field_name}={value!r} is not a normalized 0..1 fraction")
-        if visible_size is None:
-            raise ValueError("frame geometry is required to project command coordinates")
-        span = visible_size[0] if field_name.endswith("x") else visible_size[1]
-        data[field_name] = max(0, min(span - 1, int(round(frac * (span - 1)))))
+        data[field_name] = _project_coordinate_fraction(data[field_name], field_name, visible_size)
+    if "waypoints" in declared_fields and isinstance(data.get("waypoints"), list):
+        projected: list[dict[str, Any]] = []
+        for waypoint in data["waypoints"]:
+            if not isinstance(waypoint, Mapping):
+                raise ValueError("waypoints must be objects with x/y fractions")
+            point = dict(waypoint)
+            for axis_field in ("x", "y"):
+                if axis_field in point:
+                    point[axis_field] = _project_coordinate_fraction(
+                        point[axis_field], axis_field, visible_size
+                    )
+            projected.append(point)
+        data["waypoints"] = projected
+    for field_name in _COMMAND_DURATION_FIELDS:
+        if field_name in declared_fields and field_name in data:
+            data[field_name] = _clamp_command_duration(
+                data[field_name], field_name, max_duration_ms
+            )
     if "observation_id" in declared_fields and observation_id:
         data["observation_id"] = observation_id
     if "frame_id" in declared_fields and frame_id:
@@ -1121,12 +1169,19 @@ class System1VisualAdapter:
         history: Sequence[Mapping[str, Any]] = (),
         max_steps: int = 1,
         timeout_s: float = 8.0,
+        max_action_duration_ms: int | None = None,
     ) -> CommandStepDecision:
         """Next bounded action(s) for a natural-language ``command`` (ONE vision call).
 
-        Returns ``done=True`` or 1..``COMMAND_MAX_ACTIONS_PER_STEP`` action dicts
-        ready for the shared ``act``/``batch`` pipeline. Any malformed reply
-        fails closed: ``error`` set, ``actions`` empty, ``done`` False.
+        Returns 1..``COMMAND_MAX_ACTIONS_PER_STEP`` action dicts ready for the
+        shared ``act``/``batch`` pipeline, plus ``done``: ``done=True`` with an
+        empty ``actions`` list means the command is complete; ``done=True`` with
+        actions means "run these final actions, then stop". ``done=False`` with
+        no actions, unknown/missing ``kind``, out-of-range fractions, or more
+        than ``COMMAND_MAX_ACTIONS_PER_STEP`` actions all fail closed: ``error``
+        set, ``actions`` empty, ``done`` False. Vision-authored durations are
+        clamped to ``max_action_duration_ms`` (itself capped by
+        ``COMMAND_MAX_ACTION_DURATION_MS``).
         """
         t_start = time.monotonic()
         command_text = command.strip()
@@ -1205,6 +1260,9 @@ class System1VisualAdapter:
         note = raw_note.strip()[:200] if isinstance(raw_note, str) and raw_note.strip() else None
         field_map = _action_field_map()
         visible_size = _frame_visible_size(frame_geometry)
+        max_duration_ms = COMMAND_MAX_ACTION_DURATION_MS
+        if max_action_duration_ms is not None:
+            max_duration_ms = max(0, min(max_duration_ms, int(max_action_duration_ms)))
         actions: list[dict[str, Any]] = []
         for raw_action in raw_actions:
             if not isinstance(raw_action, Mapping):
@@ -1220,6 +1278,7 @@ class System1VisualAdapter:
                         visible_size=visible_size,
                         observation_id=observation_id,
                         frame_id=frame_id,
+                        max_duration_ms=max_duration_ms,
                     )
                 )
             except ValueError as exc:
@@ -1344,6 +1403,7 @@ class System1VisualAdapter:
 
 __all__ = [
     "ACTION_KINDS",
+    "COMMAND_MAX_ACTION_DURATION_MS",
     "COMMAND_MAX_ACTIONS_PER_STEP",
     "NormalizedBox",
     "System1VisualAdapter",

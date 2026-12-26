@@ -1002,9 +1002,7 @@ class ToolBenchEnv:
             provider = "fake"
             model_id = "fast-vision"
 
-        adapter = System1VisualAdapter(
-            config_dir=self._config_root, session_id=self._session_id
-        )
+        adapter = System1VisualAdapter(config_dir=self._config_root, session_id=self._session_id)
         adapter._vision_model_spec = lambda: _BenchVisionSpec()  # type: ignore[method-assign]
 
         async def _run_vision_json(

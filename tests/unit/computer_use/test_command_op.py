@@ -7,19 +7,27 @@ shared ``batch`` pipeline) with no network.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 from collections.abc import AsyncIterator, Sequence
-from typing import TypeAlias
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeAlias
 
 import pytest
 
+from local_operator.computer_use import tool as command_tool
 from local_operator.computer_use.policy import ComputerPolicyStore
-from local_operator.computer_use.system1 import COMMAND_MAX_ACTIONS_PER_STEP, System1VisualAdapter
+from local_operator.computer_use.system1 import (
+    COMMAND_MAX_ACTION_DURATION_MS,
+    COMMAND_MAX_ACTIONS_PER_STEP,
+    System1VisualAdapter,
+)
 from local_operator.computer_use.tool import (
     COMMAND_DEFAULT_MAX_STEPS,
     COMMAND_MAX_STEPS_HARD_CAP,
+    COMMAND_MIN_PLAN_BUDGET_S,
+    COMMAND_PLAN_TIMEOUT_S,
     build_computer_tool,
 )
 from local_operator.computer_use.worker import ComputerUseWorkerController
@@ -35,20 +43,52 @@ _CommandEnv: TypeAlias = tuple[
     AgentTool,
     ToolContext,
     list[dict[str, Any]],
-    list[dict[str, Any]],
+    list[Any],
 ]
+
+
+@dataclass
+class _SlowReply:
+    """A scripted vision reply that takes ``delay_s`` before answering."""
+
+    delay_s: float
+    payload: dict[str, Any]
+
+
+@dataclass
+class _TimeoutReply:
+    """A scripted vision call that honours the granted timeout, then times out."""
+
+
+@dataclass
+class _ErrorReply:
+    """A scripted vision call that fails fast with a provider error."""
+
+    message: str
 
 
 def _command_adapter(
     replies: Sequence[Any],
     *,
     config_dir: Path,
-) -> tuple[System1VisualAdapter, list[dict[str, Any]], list[dict[str, Any]]]:
-    """System1 adapter whose per-step vision call returns the next scripted reply."""
-    queue = list(replies)
+    available_calls: int | None = None,
+) -> tuple[System1VisualAdapter, list[dict[str, Any]], list[Any]]:
+    """System1 adapter whose per-step vision call returns the next scripted reply.
+
+    ``available_calls`` models a fast vision tier that disappears after N calls
+    (``_vision_model_spec`` then resolves to ``None``).
+    """
+    queue: list[Any] = list(replies)
     calls: list[dict[str, Any]] = []
+    state = {"calls": 0}
     adapter = System1VisualAdapter(config_dir=config_dir, session_id="sess-command")
-    adapter._vision_model_spec = lambda: FakeVisionSpec()  # type: ignore[method-assign]
+
+    def _vision_model_spec() -> Any | None:
+        if available_calls is not None and state["calls"] >= available_calls:
+            return None
+        return FakeVisionSpec()
+
+    adapter._vision_model_spec = _vision_model_spec  # type: ignore[method-assign]
 
     async def _fake_run_vision_json(
         *,
@@ -58,6 +98,9 @@ def _command_adapter(
         mime_type: str,
         timeout_s: float,
     ) -> tuple[dict[str, Any] | None, list[dict[str, Any]], float | None, str | None]:
+        if _vision_model_spec() is None:
+            return None, [], None, "No configured vision model is available for System 1."
+        state["calls"] += 1
         calls.append(
             {
                 "system_prompt": system_prompt,
@@ -67,8 +110,18 @@ def _command_adapter(
                 "timeout_s": timeout_s,
             }
         )
-        payload = queue.pop(0) if queue else {"done": True, "actions": []}
-        return payload, [{"vendor": FakeVisionSpec.provider}], 0.0, None
+        reply: Any = queue.pop(0) if queue else {"done": True, "actions": []}
+        if callable(reply):
+            reply = reply()
+        if isinstance(reply, _TimeoutReply):
+            await asyncio.sleep(max(0.0, timeout_s))
+            return None, [], None, f"Vision call timed out after {timeout_s:.1f}s."
+        if isinstance(reply, _ErrorReply):
+            return None, [], None, reply.message
+        if isinstance(reply, _SlowReply):
+            await asyncio.sleep(reply.delay_s)
+            reply = reply.payload
+        return reply, [{"vendor": FakeVisionSpec.provider}], 0.0, None
 
     adapter._run_vision_json = _fake_run_vision_json  # type: ignore[method-assign]
     return adapter, calls, queue
@@ -94,6 +147,7 @@ async def _command_env(
     *,
     replies: Sequence[Any] | None = None,
     fast_vision: bool = True,
+    available_calls: int | None = None,
 ) -> AsyncIterator[_CommandEnv]:
     root = tmp_path / "config"
     root.mkdir(parents=True, exist_ok=True)
@@ -101,9 +155,11 @@ async def _command_env(
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(root))
     host = MockComputerHostServer(root)
     calls: list[dict[str, Any]] = []
-    queue: list[dict[str, Any]] = list(replies or [])
+    queue: list[Any] = list(replies or [])
     if fast_vision:
-        adapter, calls, queue = _command_adapter(queue, config_dir=root)
+        adapter, calls, queue = _command_adapter(
+            queue, config_dir=root, available_calls=available_calls
+        )
     else:
         adapter, calls = _unavailable_adapter(root)
     controller = ComputerUseWorkerController(
@@ -324,6 +380,7 @@ async def test_command_max_steps_cutoff_and_hard_cap(
     assert too_many.details["code"] == "invalid_request"
     assert str(COMMAND_MAX_STEPS_HARD_CAP) in too_many.text
     assert empty.is_error is True
+    assert empty.details is not None
     assert empty.details["code"] == "invalid_request"
     # Refusals happen before any host round-trip.
     assert len(_wire_paths(host, "/batch")) == 2
@@ -535,3 +592,296 @@ async def test_command_return_screenshot_returns_final_frame(
     # Decision observe + one final post-command screenshot.
     assert len(_wire_paths(host, "/observe")) == 2
     assert res.details["observation_id"] == "obs-2"
+
+
+@pytest.mark.asyncio
+async def test_command_wall_budget_stops_cleanly_before_a_doomed_vision_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Budget expiry between rounds is a clean ``time_budget`` stop, not an error."""
+    monkeypatch.setattr(command_tool, "COMMAND_WALL_TIME_BUDGET_S", 2.0)
+    replies: list[Any] = [
+        _SlowReply(1.2, {"done": False, "actions": [{"kind": "key", "keys": ["meta", "s"]}]})
+    ]
+    async with _command_env(tmp_path, monkeypatch, replies=replies) as (
+        host,
+        _controller,
+        tool,
+        ctx,
+        calls,
+        _queue,
+    ):
+        res = await tool.execute(
+            "c-budget",
+            {"op": "command", "command": "Save the note", "app_id": APP_A, "max_steps": 6},
+            None,
+            None,
+            ctx,
+        )
+
+    assert res.is_error is False, res.text
+    assert res.details is not None
+    assert res.details["stop_reason"] == "time_budget"
+    assert [row["outcome"] for row in res.details["steps"]] == ["ok"]
+    # The second round never bought a vision call that could not fit.
+    assert len(calls) == 1
+    assert calls[0]["timeout_s"] <= 2.0
+    assert len(_wire_paths(host, "/batch")) == 1
+
+
+@pytest.mark.asyncio
+async def test_command_budget_clamped_vision_timeout_is_time_budget_not_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A timeout caused by the budget clamp ends the loop as ``time_budget``."""
+    monkeypatch.setattr(command_tool, "COMMAND_WALL_TIME_BUDGET_S", 3.0)
+    replies: list[Any] = [
+        {"done": False, "actions": [{"kind": "key", "keys": ["meta", "s"]}]},
+        _TimeoutReply(),
+    ]
+    async with _command_env(tmp_path, monkeypatch, replies=replies) as (
+        host,
+        _controller,
+        tool,
+        ctx,
+        calls,
+        _queue,
+    ):
+        res = await tool.execute(
+            "c-budget-timeout",
+            {"op": "command", "command": "Save then keep going", "app_id": APP_A},
+            None,
+            None,
+            ctx,
+        )
+
+    assert res.is_error is False, res.text
+    assert res.details is not None
+    assert res.details["stop_reason"] == "time_budget"
+    assert [row["outcome"] for row in res.details["steps"]] == ["ok"]
+    assert len(calls) == 2
+    # The round-2 call was clamped to the remaining budget, not the full ceiling.
+    assert COMMAND_MIN_PLAN_BUDGET_S <= calls[1]["timeout_s"] < COMMAND_PLAN_TIMEOUT_S
+    assert len(_wire_paths(host, "/batch")) == 1
+
+
+@pytest.mark.asyncio
+async def test_command_vision_error_inside_budget_is_still_a_model_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    replies: list[Any] = [
+        {"done": False, "actions": [{"kind": "key", "keys": ["meta", "s"]}]},
+        _ErrorReply("vision provider returned 500"),
+    ]
+    async with _command_env(tmp_path, monkeypatch, replies=replies) as (
+        host,
+        _controller,
+        tool,
+        ctx,
+        calls,
+        _queue,
+    ):
+        res = await tool.execute(
+            "c-provider-error",
+            {"op": "command", "command": "Save then keep going", "app_id": APP_A},
+            None,
+            None,
+            ctx,
+        )
+
+    assert res.is_error is True
+    assert res.details is not None
+    assert res.details["code"] == "action_failed"
+    nested = _err_details(res)
+    assert nested["stop_reason"] == "model_error"
+    assert "vision provider returned 500" in res.details["message"]
+    assert [row["outcome"] for row in nested["steps"]] == ["ok"]
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_command_done_with_final_actions_executes_them_then_stops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``done=true`` plus actions runs those actions first; never a silent no-op."""
+    replies: list[Any] = [
+        {
+            "done": True,
+            "actions": [
+                {"kind": "key", "keys": ["meta", "s"]},
+                {"kind": "click", "x": 0.5, "y": 0.5},
+            ],
+            "note": "save and click done",
+        }
+    ]
+    async with _command_env(tmp_path, monkeypatch, replies=replies) as (
+        host,
+        _controller,
+        tool,
+        ctx,
+        calls,
+        _queue,
+    ):
+        res = await tool.execute(
+            "c-done-actions",
+            {"op": "command", "command": "Save and dismiss", "app_id": APP_A},
+            None,
+            None,
+            ctx,
+        )
+
+    assert res.is_error is False, res.text
+    assert res.details is not None
+    assert res.details["stop_reason"] == "done"
+    steps = res.details["steps"]
+    assert len(steps) == 1
+    assert steps[0]["outcome"] == "ok"
+    assert steps[0]["actions"] == ["key", "click"]
+    assert steps[0]["done"] is True
+    assert steps[0]["completed"] == 2
+    batches = _wire_paths(host, "/batch")
+    assert len(batches) == 1
+    actions = batches[0]["envelope"]["params"]["actions"]
+    assert [action["kind"] for action in actions] == ["key", "click"]
+    assert actions[1]["x"] == 400 and actions[1]["y"] == 250
+    assert actions[1]["observation_id"] == "obs-1"
+    assert actions[1]["frame_id"] == "frame-1"
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_command_mid_command_fast_tier_loss_stops_with_capability_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    replies: list[Any] = [
+        {"done": False, "actions": [{"kind": "key", "keys": ["meta", "s"]}]},
+        {"done": False, "actions": [{"kind": "click", "x": 0.5, "y": 0.5}]},
+    ]
+    async with _command_env(tmp_path, monkeypatch, replies=replies, available_calls=1) as (
+        host,
+        _controller,
+        tool,
+        ctx,
+        calls,
+        _queue,
+    ):
+        res = await tool.execute(
+            "c-tier-lost",
+            {"op": "command", "command": "Save then keep clicking", "app_id": APP_A},
+            None,
+            None,
+            ctx,
+        )
+
+    assert res.is_error is True
+    assert res.details is not None
+    assert res.details["code"] == "capability_unsupported"
+    nested = _err_details(res)
+    assert nested["stop_reason"] == "system1_unavailable"
+    assert [row["outcome"] for row in nested["steps"]] == ["ok"]
+    assert "observe" in res.text and "act" in res.text and "batch" in res.text
+    # Only the first round reached the vision tier; the second /batch never ran.
+    assert len(calls) == 1
+    assert len(_wire_paths(host, "/batch")) == 1
+
+
+@pytest.mark.asyncio
+async def test_command_interrupt_between_steps_skips_the_next_vision_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    holder: dict[str, Any] = {}
+
+    def _first_reply() -> dict[str, Any]:
+        # Physical input interrupts while the vision call is in flight.
+        holder["controller"].direct_interrupted = True
+        return {"done": False, "actions": [{"kind": "key", "keys": ["meta", "s"]}]}
+
+    replies: list[Any] = [_first_reply, {"done": True, "actions": []}]
+    async with _command_env(tmp_path, monkeypatch, replies=replies) as (
+        host,
+        controller,
+        tool,
+        ctx,
+        calls,
+        _queue,
+    ):
+        holder["controller"] = controller
+        res = await tool.execute(
+            "c-interrupt",
+            {"op": "command", "command": "Save then keep going", "app_id": APP_A},
+            None,
+            None,
+            ctx,
+        )
+
+    assert res.is_error is True
+    assert res.details is not None
+    assert res.details["code"] == "user_interrupted"
+    nested = _err_details(res)
+    assert nested["stop_reason"] == "interrupted"
+    assert [row["outcome"] for row in nested["steps"]] == ["ok"]
+    # No second observe / vision call / batch after the interrupt.
+    assert len(calls) == 1
+    assert len(_wire_paths(host, "/observe")) == 1
+    assert len(_wire_paths(host, "/batch")) == 1
+
+
+@pytest.mark.asyncio
+async def test_command_clamps_durations_and_projects_drag_waypoints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    replies: list[Any] = [
+        {
+            "done": False,
+            "actions": [
+                {"kind": "wait", "duration_ms": 300_000},
+                {"kind": "wait_until", "until": "ax_change", "timeout_ms": 999_999},
+                {
+                    "kind": "drag",
+                    "start_x": 0.1,
+                    "start_y": 0.1,
+                    "end_x": 0.5,
+                    "end_y": 0.5,
+                    "duration_ms": 60_000,
+                    "waypoints": [{"x": 0.3, "y": 0.3}],
+                },
+            ],
+        },
+        {"done": True, "actions": []},
+    ]
+    async with _command_env(tmp_path, monkeypatch, replies=replies) as (
+        host,
+        _controller,
+        tool,
+        ctx,
+        _calls,
+        _queue,
+    ):
+        res = await tool.execute(
+            "c-durations",
+            {
+                "op": "command",
+                "command": "Wait, then drag the divider",
+                "app_id": APP_A,
+                "settle": "none",
+            },
+            None,
+            None,
+            ctx,
+        )
+
+    assert res.is_error is False, res.text
+    batches = _wire_paths(host, "/batch")
+    assert len(batches) == 1
+    wait, wait_until, drag = batches[0]["envelope"]["params"]["actions"]
+    assert wait["duration_ms"] == COMMAND_MAX_ACTION_DURATION_MS
+    assert wait_until["timeout_ms"] == COMMAND_MAX_ACTION_DURATION_MS
+    assert drag["duration_ms"] == COMMAND_MAX_ACTION_DURATION_MS
+    assert (drag["start_x"], drag["start_y"], drag["end_x"], drag["end_y"]) == (
+        80,
+        50,
+        400,
+        250,
+    )
+    # Nested waypoints are projected with the same normalized-fraction contract.
+    assert drag["waypoints"] == [{"x": 240, "y": 150}]

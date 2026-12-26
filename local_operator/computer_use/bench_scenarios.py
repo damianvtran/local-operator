@@ -470,8 +470,7 @@ async def _command_sequence(env: ScenarioEnv) -> ScenarioOutcome:
     )
     steps = call.details.get("steps") or []
     expect(
-        [row.get("outcome") for row in steps if isinstance(row, Mapping)]
-        == ["ok", "ok", "done"],
+        [row.get("outcome") for row in steps if isinstance(row, Mapping)] == ["ok", "ok", "done"],
         f"unexpected command steps: {steps!r}",
     )
     batches = env.wire("/batch")
