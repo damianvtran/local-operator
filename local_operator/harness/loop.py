@@ -1114,12 +1114,14 @@ SEQUENTIAL_PROBE_BATCH_WARNING = 4
 MAX_SEQUENTIAL_PROBE_NUDGES = 2
 SEQUENTIAL_PROBE_COOLDOWN_STEPS = 12
 #: Minimum count of un-zoomed parallel ``read`` image results in one turn
-#: before auto-tiling them into a 1568px 2x2 labeled contact sheet (~770px/tile).
-#: Single ``read(img)`` calls (and explicit zoomed/ranged/cropped/max_edge
-#: calls) remain untouched at full resolution.
+#: before auto-tiling them into a tight non-upscaling labeled contact sheet
+#: (1024px for 2 tiles, 1280px for 3-4 tiles). Single ``read(img)`` calls (and
+#: explicit zoomed/ranged/cropped/max_edge calls) remain untouched at full
+#: resolution.
 READ_BATCH_CONTACT_SHEET_MIN_COUNT = 2
 READ_BATCH_CONTACT_SHEET_MAX_TILES = 4
-READ_BATCH_CONTACT_SHEET_MAX_EDGE = 1568
+READ_BATCH_CONTACT_SHEET_PAIR_MAX_EDGE = 1024
+READ_BATCH_CONTACT_SHEET_MAX_EDGE = 1280
 #: Remaining wall-clock threshold (seconds) for the once-per-run baseline-first
 #: final advisory (strictly gated on ``config.remaining_wall_s_provider is not
 #: None`` and ``config.autonomous_checkpoints`` -> 100% no-op on uncapped
@@ -1302,6 +1304,60 @@ GUI_SINGLE_ACTION_BATCH_NUDGE_PROMPT = (
     "or pan steps) into a single multi-action call where your GUI tool "
     "supports it (e.g. one `actions` call or parallel tool calls), or run "
     "batch logic via shell/eval where applicable, to cut turns and latency."
+)
+GUI_PRESERVING_BATCH_WINDOW = 6
+GUI_PRESERVING_BATCH_MAX_AVG_ACTIONS = 2.0
+GUI_REDUNDANT_TRAILING_SCREENSHOT_THRESHOLD = 4
+GUI_PRESERVING_BATCH_HINT_PROMPT = (
+    "GUI efficiency tip: recent GUI turns averaged <=2 actions per call or "
+    "appended redundant trailing `screenshot` actions. Stay on your working "
+    "GUI path, but batch predictable multi-step UI sequences (e.g. click + "
+    "type + key, sequential clicks, or multi-step scrolls) into ONE "
+    "`actions` call and omit trailing `screenshot` actions when the tool "
+    "already returns an updated screenshot automatically."
+)
+SCRIPTED_GUI_LOOP_ADVISORY_TURNS = 3
+RAPID_POLL_BACKOFF_MIN_TURNS = 3
+RAPID_POLL_BACKOFF_WINDOW_S = 90.0
+RAPID_POLL_MAX_SLEEP_S = 30.0
+_LOCAL_OCR_TOOL_RE = re.compile(
+    r"\b(?:tesseract|pytesseract|easyocr|paddleocr|rapidocr)\b", re.IGNORECASE
+)
+_LOCAL_IMAGE_EXT_OR_INSTALL_RE = re.compile(
+    r"\.(?:png|jpe?g|webp|bmp|gif|tiff?)\b|" r"\b(?:pip3?|uv\s+pip|apt(?:-get)?|brew)\s+install\b",
+    re.IGNORECASE,
+)
+_OCR_PDF_EXT_RE = re.compile(r"\.pdf\b", re.IGNORECASE)
+_OCR_INSTALL_RE = re.compile(r"\b(?:pip3?|uv\s+pip|apt(?:-get)?|brew)\s+install\b", re.IGNORECASE)
+_PROMPT_EXPLICIT_OCR_RE = re.compile(
+    r"\b(?:ocr|tesseract|pytesseract|easyocr|paddleocr|optical\s+character)\b",
+    re.IGNORECASE,
+)
+_SCRIPTED_GUI_CAPTURE_RE = re.compile(
+    r"\b(?:pyautogui|pynput|ImageGrab\.grab|mss\.mss|xdotool|xte|ydotool|"
+    r"cliclick|scrot|gnome-screenshot)\b|import\s+-window\b"
+)
+_PROMPT_EXPLICIT_GUI_SCRIPT_RE = re.compile(
+    r"\b(?:pyautogui|pynput|xdotool|ydotool|scrot|ImageGrab)\b", re.IGNORECASE
+)
+LOCAL_IMAGE_OCR_ADVISORY_PROMPT = (
+    "Tip: local image files can be viewed directly with `read(path=...)` in "
+    "this session (images render directly to your vision input — no need to "
+    "install or script CLI OCR tools just to read text from a local image)."
+)
+SCRIPTED_GUI_LOOP_ADVISORY_PROMPT = (
+    "Tip: you ran 3+ turns of scripted screen-capture/input commands via "
+    "shell/eval while a native desktop action tool is registered. Prefer "
+    "batched calls to the registered desktop action tool directly (which "
+    "handles screenshots, coordinate scaling, and frame lifecycle cleanly) "
+    "rather than scripting ad-hoc capture-and-click loops."
+)
+RAPID_POLL_BACKOFF_ADVISORY_PROMPT = (
+    "Tip: 3+ consecutive status/log/PID polls ran within <90s. To avoid "
+    "burning turns waiting on a running background job, back off in one "
+    "command (e.g. `sleep 60 && ps -p <pid> && tail -n 30 <log>`, `wait "
+    "<pid>`, or `tail --pid=<pid> -f <log>` with a generous timeout) "
+    "instead of polling rapidly turn-by-turn."
 )
 VISUAL_OSCILLATION_PIVOT_PROMPT = (
     f"Screen state is oscillating between the same 2 views across the last "
@@ -2797,25 +2853,29 @@ def _is_signal_zero_kill_argv(argv: Sequence[str]) -> bool:
     return False
 
 
-def _is_pure_passive_wait_shell_cmd(cmd: str) -> bool:
-    """Return True iff ``cmd`` only sleeps and runs read-only status/liveness polls."""
-    # Real work commands that include a brief ``sleep`` (e.g.
-    # ``python3 -m http.server & sleep 2 && curl http://localhost:8000``) return
-    # ``False`` so the wait-loop circuit breaker never blocks legitimate setup or
-    # readiness workflows.
-    if not _SLEEP_POLL_CMD_RE.search(cmd):
-        return False
+_RAPID_POLL_ACTIVE_HEADS: frozenset[str] = frozenset(
+    {"ps", "pgrep", "pidof", "tail", "ls", "stat", "jobs", "nvidia-smi", "kill"}
+)
+_RAPID_POLL_ALLOWED_HEADS: frozenset[str] = _PASSIVE_POLL_SHELL_COMMANDS | frozenset(
+    {"pidof", "jobs", "nvidia-smi", "sleep"}
+)
+
+
+def _split_safe_readonly_shell_segments(cmd: str) -> list[list[str]] | None:
+    # Parse a shell command into pipeline/chain argv segments while rejecting
+    # subshells, command substitution, background launches, or non-/dev/null
+    # file redirections.
     if "$(" in cmd or "`" in cmd:
-        return False
+        return None
     try:
         lexer = shlex.shlex(cmd, posix=True, punctuation_chars="();<>|&\n")
         lexer.whitespace = " \t\r"
         lexer.whitespace_split = True
         tokens = list(lexer)
     except ValueError:
-        return False
+        return None
     if not tokens:
-        return False
+        return None
 
     segments: list[list[str]] = []
     current: list[str] = []
@@ -2829,33 +2889,45 @@ def _is_pure_passive_wait_shell_cmd(cmd: str) -> bool:
             idx += 1
             continue
         if tok in ("&", "(", ")"):
-            # Background job launch (`cmd & sleep ...`) or subshell: not a pure wait.
-            return False
+            # Background job launch (`cmd & sleep ...`) or subshell: not a pure poll/wait.
+            return None
         if tok in (">", ">>", "&>", "&>>"):
             if idx + 1 >= len(tokens) or tokens[idx + 1] != "/dev/null":
-                return False
+                return None
             if current and current[-1].isdigit():
                 current.pop()
             idx += 2
             continue
         if tok == ">&":
             if idx + 1 >= len(tokens) or not (tokens[idx + 1].isdigit() or tokens[idx + 1] == "-"):
-                return False
+                return None
             if current and current[-1].isdigit():
                 current.pop()
             idx += 2
             continue
         if tok == "<":
             if idx + 1 >= len(tokens):
-                return False
+                return None
             idx += 2
             continue
         if tok[0] in ("<", ">", "&"):
-            return False
+            return None
         current.append(tok)
         idx += 1
     if current:
         segments.append(current)
+    return segments or None
+
+
+def _is_pure_passive_wait_shell_cmd(cmd: str) -> bool:
+    """Return True iff ``cmd`` only sleeps and runs read-only status/liveness polls."""
+    # Real work commands that include a brief ``sleep`` (e.g.
+    # ``python3 -m http.server & sleep 2 && curl http://localhost:8000``) return
+    # ``False`` so the wait-loop circuit breaker never blocks legitimate setup or
+    # readiness workflows.
+    if not _SLEEP_POLL_CMD_RE.search(cmd):
+        return False
+    segments = _split_safe_readonly_shell_segments(cmd)
     if not segments:
         return False
 
@@ -2874,6 +2946,172 @@ def _is_pure_passive_wait_shell_cmd(cmd: str) -> bool:
         elif head not in _PASSIVE_POLL_SHELL_COMMANDS:
             return False
     return saw_sleep
+
+
+def _is_non_mutating_status_poll_cmd(cmd: str) -> bool:
+    # Return True iff cmd only runs read-only status/log/PID polling commands
+    # with >=1 active status head (ps/pgrep/pidof/tail/ls/stat/jobs/nvidia-smi/
+    # kill -0) and total explicit sleep duration < 30s.
+    segments = _split_safe_readonly_shell_segments(cmd)
+    if not segments:
+        return False
+    saw_active_head = False
+    for seg in segments:
+        if seg and seg[0] == "!" and len(seg) > 1:
+            seg = seg[1:]
+        if not seg:
+            return False
+        head = seg[0].rsplit("/", 1)[-1]
+        if head == "kill":
+            if not _is_signal_zero_kill_argv(seg):
+                return False
+            saw_active_head = True
+        elif head not in _RAPID_POLL_ALLOWED_HEADS:
+            return False
+        elif head in _RAPID_POLL_ACTIVE_HEADS:
+            saw_active_head = True
+    if not saw_active_head:
+        return False
+    total_sleep_s = 0.0
+    for match in _SLEEP_POLL_CMD_RE.finditer(cmd):
+        try:
+            dur = float(match.group("dur"))
+        except (TypeError, ValueError):
+            continue
+        unit = (match.group("unit") or "s").lower()
+        sec = dur * _SLEEP_UNIT_SECONDS.get(unit, 1.0)
+        if math.isfinite(sec) and sec > 0.0:
+            total_sleep_s += sec
+    return total_sleep_s < RAPID_POLL_MAX_SLEEP_S
+
+
+def _shell_or_eval_code_text(call: ToolCall) -> str | None:
+    # Extract shell command or Python eval code for runtime coaching heuristics.
+    norm_name = _normalize_tool_name(call.name)
+    if norm_name == "eval":
+        args = call.arguments
+        if isinstance(args, Mapping):
+            code = args.get("code")
+            if isinstance(code, str) and code.strip():
+                return code
+        return None
+    return _sleep_poll_command_text(call)
+
+
+def _matches_local_image_ocr_antipattern(text: str) -> bool:
+    # Match CLI/Python OCR invocation or installation targeting local images
+    # while skipping PDF bulk extraction when not installing OCR packages.
+    if _LOCAL_OCR_TOOL_RE.search(text) is None:
+        return False
+    if _LOCAL_IMAGE_EXT_OR_INSTALL_RE.search(text) is None:
+        return False
+    if _OCR_PDF_EXT_RE.search(text) is not None and _OCR_INSTALL_RE.search(text) is None:
+        return False
+    return True
+
+
+def _initial_user_prompt_text(
+    initial_messages: Sequence[AgentMessage],
+    context_messages: Sequence[AgentMessage],
+) -> str:
+    # Extract the triggering non-injected user prompt text for advisory opt-out checks.
+    from local_operator.compaction.cutpoint import RENDERED_INJECTION_KEY
+
+    for pool in (initial_messages, context_messages):
+        for msg in reversed(pool):
+            if isinstance(msg, Message) and msg.role == "user":
+                payload = msg.provider_payload if isinstance(msg.provider_payload, Mapping) else {}
+                if payload.get(RENDERED_INJECTION_KEY):
+                    continue
+                text = msg.text.strip()
+                if text:
+                    return text
+    return ""
+
+
+@dataclass
+class _RuntimeAdvisoryTracker:
+    # Run-scoped once-per-run coaching advisories (strictly gated on
+    # config.autonomous_checkpoints; zero hard caps or tool refusals).
+    initial_user_prompt: str
+    gui_preserving_batch_hint_fired: bool = False
+    ocr_advisory_fired: bool = False
+    scripted_gui_advisory_fired: bool = False
+    scripted_gui_loop_turns: int = 0
+    rapid_poll_backoff_fired: bool = False
+    rapid_poll_timestamps: deque[float] = field(
+        default_factory=lambda: deque(maxlen=RAPID_POLL_BACKOFF_MIN_TURNS)
+    )
+
+    def collect_prompts(
+        self,
+        *,
+        calls: Sequence[ToolCall],
+        results: Sequence[ToolResult],
+        tools: Sequence[AgentTool],
+        model: Any,
+        gui_preserving_batch_hint: bool,
+        now_s: float | None = None,
+    ) -> list[str]:
+        prompts: list[str] = []
+        if gui_preserving_batch_hint and not self.gui_preserving_batch_hint_fired:
+            self.gui_preserving_batch_hint_fired = True
+            prompts.append(GUI_PRESERVING_BATCH_HINT_PROMPT)
+
+        if not calls:
+            self.rapid_poll_timestamps.clear()
+            return prompts
+
+        if (
+            not self.ocr_advisory_fired
+            and bool(getattr(model, "supports_images", False))
+            and any(t.name == "read" for t in tools)
+            and _PROMPT_EXPLICIT_OCR_RE.search(self.initial_user_prompt) is None
+        ):
+            for call in calls:
+                code_text = _shell_or_eval_code_text(call)
+                if code_text and _matches_local_image_ocr_antipattern(code_text):
+                    self.ocr_advisory_fired = True
+                    prompts.append(LOCAL_IMAGE_OCR_ADVISORY_PROMPT)
+                    break
+
+        if (
+            not self.scripted_gui_advisory_fired
+            and any(_is_gui_tool_name(t.name) for t in tools)
+            and _PROMPT_EXPLICIT_GUI_SCRIPT_RE.search(self.initial_user_prompt) is None
+        ):
+            matched_gui_script = any(
+                (code_text := _shell_or_eval_code_text(call)) is not None
+                and _SCRIPTED_GUI_CAPTURE_RE.search(code_text) is not None
+                for call in calls
+            )
+            if matched_gui_script:
+                self.scripted_gui_loop_turns += 1
+                if self.scripted_gui_loop_turns >= SCRIPTED_GUI_LOOP_ADVISORY_TURNS:
+                    self.scripted_gui_advisory_fired = True
+                    prompts.append(SCRIPTED_GUI_LOOP_ADVISORY_PROMPT)
+
+        has_errors = any(r.is_error for r in results)
+        all_rapid_polls = not has_errors and all(
+            (cmd := _sleep_poll_command_text(call)) is not None
+            and _is_non_mutating_status_poll_cmd(cmd)
+            for call in calls
+        )
+        if all_rapid_polls:
+            ts = time.monotonic() if now_s is None else now_s
+            self.rapid_poll_timestamps.append(ts)
+            if (
+                not self.rapid_poll_backoff_fired
+                and len(self.rapid_poll_timestamps) >= RAPID_POLL_BACKOFF_MIN_TURNS
+                and (self.rapid_poll_timestamps[-1] - self.rapid_poll_timestamps[0])
+                < RAPID_POLL_BACKOFF_WINDOW_S
+            ):
+                self.rapid_poll_backoff_fired = True
+                prompts.append(RAPID_POLL_BACKOFF_ADVISORY_PROMPT)
+        else:
+            self.rapid_poll_timestamps.clear()
+
+        return prompts
 
 
 def _is_soft_detached_poll_call(
@@ -2983,6 +3221,7 @@ class _BatchProgress:
     visual_oscillation_warn: bool = False
     sleep_poll_warn: bool = False
     gui_single_action_batch_warn: bool = False
+    gui_preserving_batch_hint: bool = False
     sequential_probe_warn: bool = False
     wait_circuit_soft_warn: bool = False
 
@@ -3001,8 +3240,37 @@ def is_executed_work(result: ToolResult) -> bool:
     )
 
 
-def _is_multi_action_gui_batch(calls: Sequence[ToolCall], results: Sequence[ToolResult]) -> bool:
-    """Return True when a GUI step batched >=2 actions or >=2 GUI calls."""
+def _gui_call_action_stats(call: ToolCall) -> tuple[int, bool]:
+    # Return (real_action_count, has_redundant_trailing_screenshot) for one GUI
+    # call, ignoring passive "screenshot" items when counting real UI actions.
+    args = call.arguments
+    if isinstance(args, Mapping):
+        actions = args.get("actions")
+        if isinstance(actions, (list, tuple)):
+            real_actions = 0
+            for item in actions:
+                if isinstance(item, Mapping):
+                    atype = str(item.get("type") or "").strip().lower()
+                    if atype != "screenshot":
+                        real_actions += 1
+                else:
+                    real_actions += 1
+            has_trailing_shot = (
+                len(actions) >= 2
+                and isinstance(actions[-1], Mapping)
+                and str(actions[-1].get("type") or "").strip().lower() == "screenshot"
+            )
+            return real_actions, has_trailing_shot
+        action = args.get("action")
+        if isinstance(action, str) and action.strip().lower() == "screenshot":
+            return 0, False
+    return 1, False
+
+
+def _collect_gui_driving_calls(
+    calls: Sequence[ToolCall], results: Sequence[ToolResult]
+) -> list[ToolCall]:
+    # Collect GUI-driving tool calls in this batch (deduplicated by call id).
     gui_calls: list[ToolCall] = []
     call_by_id = {call.id: call for call in calls}
     seen_ids: set[str] = set()
@@ -3019,32 +3287,22 @@ def _is_multi_action_gui_batch(calls: Sequence[ToolCall], results: Sequence[Tool
         if _is_gui_driving_visual_call(call.name):
             gui_calls.append(call)
             seen_ids.add(call.id)
-    if len(gui_calls) >= 2:
-        return True
-    for call in gui_calls:
-        args = call.arguments
-        if isinstance(args, Mapping):
-            actions = args.get("actions")
-            if isinstance(actions, (list, tuple)) and len(actions) >= 2:
-                return True
-    return False
+    return gui_calls
+
+
+def _is_multi_action_gui_batch(calls: Sequence[ToolCall], results: Sequence[ToolResult]) -> bool:
+    """Return True when a GUI step batched >=2 real (non-screenshot) actions."""
+    gui_calls = _collect_gui_driving_calls(calls, results)
+    if not gui_calls:
+        return False
+    return sum(_gui_call_action_stats(call)[0] for call in gui_calls) >= 2
 
 
 def _has_single_action_gui_call(calls: Sequence[ToolCall], results: Sequence[ToolResult]) -> bool:
     """Return True when a batch contains a single-action GUI-driving call."""
     if _is_multi_action_gui_batch(calls, results):
         return False
-    call_by_id = {call.id: call for call in calls}
-    for call in calls:
-        if _is_gui_tool_name(call.name):
-            return True
-    for index, result in enumerate(results):
-        if not any(isinstance(block, ImageContent) for block in result.content):
-            continue
-        call = call_by_id.get(result.tool_call_id) or (calls[index] if index < len(calls) else None)
-        if call is not None and _is_gui_driving_visual_call(call.name):
-            return True
-    return False
+    return bool(_collect_gui_driving_calls(calls, results))
 
 
 @dataclass
@@ -3080,6 +3338,10 @@ class _NoProgressGuard:
     sleep_poll_streak: int = 0
     long_sleep_poll_streak: int = 0
     consecutive_single_action_gui_steps: int = 0
+    recent_gui_real_action_counts: deque[int] = field(
+        default_factory=lambda: deque(maxlen=GUI_PRESERVING_BATCH_WINDOW)
+    )
+    redundant_trailing_screenshot_count: int = 0
     consecutive_single_probe_turns: int = 0
     cumulative_fruitless_wait_s: float = 0.0
     wait_circuit_soft_nudged: bool = False
@@ -3337,8 +3599,8 @@ class _NoProgressGuard:
                 self.last_sleep_poll_sig = None
                 self.sleep_poll_streak = 0
             # Track consecutive single-action GUI turns: reset on any multi-action
-            # GUI batch (`len(actions) >= 2`), non-GUI workspace progress, or
-            # non-GUI turn; increment on single-action GUI driving steps.
+            # GUI batch (>=2 real non-screenshot actions), non-GUI workspace
+            # progress, or non-GUI turn; increment on single-action GUI steps.
             if (
                 not had_non_gui_work_call
                 and not has_errors
@@ -3349,6 +3611,33 @@ class _NoProgressGuard:
                     batch.gui_single_action_batch_warn = True
             else:
                 self.consecutive_single_action_gui_steps = 0
+
+            # Track GUI-preserving batching density & redundant trailing
+            # screenshot items independently of programmatic-pivot nudges.
+            if had_non_gui_work_call:
+                self.recent_gui_real_action_counts.clear()
+            elif not has_errors:
+                gui_driving_calls = _collect_gui_driving_calls(calls, results)
+                if gui_driving_calls:
+                    batch_real_actions = 0
+                    batch_trailing_shot = False
+                    for gcall in gui_driving_calls:
+                        real_cnt, trailing_shot = _gui_call_action_stats(gcall)
+                        batch_real_actions += real_cnt
+                        if trailing_shot:
+                            batch_trailing_shot = True
+                    self.recent_gui_real_action_counts.append(batch_real_actions)
+                    if batch_trailing_shot:
+                        self.redundant_trailing_screenshot_count += 1
+                    if (
+                        len(self.recent_gui_real_action_counts) == GUI_PRESERVING_BATCH_WINDOW
+                        and sum(self.recent_gui_real_action_counts)
+                        <= GUI_PRESERVING_BATCH_WINDOW * GUI_PRESERVING_BATCH_MAX_AVG_ACTIONS
+                    ) or (
+                        self.redundant_trailing_screenshot_count
+                        >= GUI_REDUNDANT_TRAILING_SCREENSHOT_THRESHOLD
+                    ):
+                        batch.gui_preserving_batch_hint = True
 
             # Track consecutive single-tool execution turns (eval/bash/write/
             # edit). Strictly excludes read/glob/grep/todo/mcp__* and resets on
@@ -3564,6 +3853,8 @@ class _NoProgressGuard:
         self.sleep_poll_streak = 0
         self.long_sleep_poll_streak = 0
         self.consecutive_single_action_gui_steps = 0
+        self.recent_gui_real_action_counts.clear()
+        self.redundant_trailing_screenshot_count = 0
         self.consecutive_single_probe_turns = 0
         self.cumulative_fruitless_wait_s = 0.0
         self.wait_circuit_soft_nudged = False
@@ -4617,6 +4908,9 @@ class AgentLoop:
         had_persisted_deliverable = False
         gui_early_checkpoint_fired = False
         gui_streak_nudge_fired = False
+        runtime_advisories = _RuntimeAdvisoryTracker(
+            initial_user_prompt=_initial_user_prompt_text(initial_messages, context.messages)
+        )
         # Re-asks this run has spent on turns whose tool calls arrived with no
         # name; see ``MAX_NAMELESS_CALL_RECOVERIES``.
         nameless_call_recoveries = 0
@@ -6423,6 +6717,28 @@ class AgentLoop:
                         )
                     )
                     has_more_tool_calls = bool(assistant.tool_calls) and not context.quiet_candidate
+                    if has_more_tool_calls and config.autonomous_checkpoints:
+                        advisory_texts = runtime_advisories.collect_prompts(
+                            calls=assistant.tool_calls,
+                            results=tool_results,
+                            tools=context.tools,
+                            model=self._current_model(config),
+                            gui_preserving_batch_hint=progress.gui_preserving_batch_hint,
+                        )
+                        if advisory_texts:
+                            from local_operator.compaction.cutpoint import (
+                                RENDERED_INJECTION_KEY,
+                            )
+
+                            for advisory_text in advisory_texts:
+                                advisory_msg = Message.user(
+                                    advisory_text,
+                                    provider_payload={RENDERED_INJECTION_KEY: True},
+                                )
+                                context.messages.append(advisory_msg)
+                                new_messages.append(advisory_msg)
+                                yield MessageStartEvent(message=advisory_msg)
+                                yield MessageEndEvent(message=advisory_msg)
                     if (
                         has_more_tool_calls
                         and mcp_schema_error_nudges < MAX_MCP_SCHEMA_ERROR_NUDGES
@@ -11020,9 +11336,14 @@ class AgentLoop:
             hasher.update(hashlib.sha256(raw).digest())
             hasher.update(basename.encode("utf-8", "replace"))
 
+        sheet_max_edge = (
+            READ_BATCH_CONTACT_SHEET_PAIR_MAX_EDGE
+            if len(tiles) == 2
+            else READ_BATCH_CONTACT_SHEET_MAX_EDGE
+        )
         composed = compose_contact_sheet(
             tiles,
-            max_edge=READ_BATCH_CONTACT_SHEET_MAX_EDGE,
+            max_edge=sheet_max_edge,
         )
         if composed is None:
             return None

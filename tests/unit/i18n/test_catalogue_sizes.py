@@ -94,6 +94,11 @@ DEFERRED_MAX_BYTES = 160 * 1024
 #: wire.voice is NOT deferred: speakable, slot and desktop_voice carry its
 #: spoken.* keys to clients, so it is an envelope-identity namespace. 82 KiB
 #: leaves 1,832 B of headroom in hi; 81 KiB (82,944 B) would leave only 808 B.
+#:
+#: NOT raised for wire.errors.approval_signing (PR #5907): its 6 local signer
+#: refusal keys are rendered in-process to plain strings (mirrors
+#: wire.errors.approval); deferred, keeping hi at its origin/main eager total
+#: of 83,381 B (587 B headroom).
 EAGER_TOTAL_MAX_BYTES = 82 * 1024
 
 
@@ -165,6 +170,7 @@ def test_the_deferred_set_is_exactly_the_reviewed_one() -> None:
         "wire.team_integrations",
         "wire.credential_delete",
         "wire.errors.approval",
+        "wire.errors.approval_signing",
         "wire.hub_pull",
     }, (
         "The deferred set is a reviewed policy, not a place to park a large "

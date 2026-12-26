@@ -194,6 +194,35 @@ _ABSENT_PEER_DELIVERY: dict[str, Any] = {
 #: ``_admit_without_waiting_for_the_turn``.
 _ADMISSION_PRELUDE_TURNS = 3
 
+#: Backoff delays (seconds) after a failed/empty first-name naming attempt. Total
+#: budget is the initial attempt PLUS ``len(...)`` retries (4 attempts at the
+#: defaults), after which ``_pending_name_text`` clears so later turns cannot
+#: spin on a model that never answers. Patchable to ``0.0`` in tests — never
+#: sleep real seconds in unit tests.
+_NAME_RETRY_DELAYS_S = (5.0, 20.0, 60.0)
+
+#: Backoff delays (seconds) between Tier 3 opener-fallback heal attempts. A
+#: fallback stores an opener label immediately so the sidebar/header is readable,
+#: then up to ``len(...)`` heal attempts try to upgrade THAT standing fallback to
+#: a generated title (driven by timer AND turn boundaries, coalesced). A 429 on
+#: one heal therefore never freezes the opener quote permanently, and a model
+#: that keeps failing still stops instead of looping forever.
+_NAME_HEAL_RETRY_DELAYS_S = (15.0, 60.0)
+
+#: Pre-durable ``TurnInFlight`` retries inside ``_drain_prompt_queue`` before
+#: falling back to a durable successor-inbox spool. A wake/job/peer turn can win
+#: the turn lock between ``_await_turn_lock_free`` and ``Session.prompt``'s
+#: ``expand_references``; rejecting there lost prompts whose socket caller had
+#: already timed out. Backoff is 0.25 s doubling, capped at 2 s (base patched
+#: to 0 in tests so tests never sleep real seconds).
+_TURN_IN_FLIGHT_RETRIES = 8
+_TURN_IN_FLIGHT_RETRY_BASE_S = 0.25
+_TURN_IN_FLIGHT_RETRY_CAP_S = 2.0
+
+#: Shared wall-clock ceiling for spooling remaining in-memory queued prompts
+#: during dispose/teardown, so teardown never hangs on a wedged disk.
+_QUEUE_SPOOL_TEARDOWN_BUDGET_S = 2.0
+
 #: How long the ``abort`` op waits for cancelled children to actually go before
 #: it reports what is left. Cancellation is one fire-and-forget task per child,
 #: so a count taken at dispatch describes intent rather than outcome — the
@@ -204,6 +233,18 @@ _ADMISSION_PRELUDE_TURNS = 3
 #: child that will not die must delay the receipt by a beat, never hold it.
 _ABORT_SETTLE_BUDGET_S = 1.0
 _ABORT_SETTLE_POLL_S = 0.02
+
+
+def _is_turn_in_flight_error(exc: BaseException) -> bool:
+    """Structural + version-skew check for ``Session.prompt``'s busy refusal."""
+    from local_operator.session.errors import TURN_IN_FLIGHT, TurnInFlight
+
+    return (
+        isinstance(exc, TurnInFlight)
+        or getattr(exc, "code", None) in (TURN_IN_FLIGHT, "turn_in_flight")
+        or getattr(exc, "error_code", None) in (TURN_IN_FLIGHT, "turn_in_flight")
+        or TURN_IN_FLIGHT in str(exc)
+    )
 
 
 def _accepts_keyword(func: Any, name: str) -> bool:
@@ -995,6 +1036,11 @@ class _PromptCommand:
     input_surface: str | None = None
     # Only the in-memory warm prompt carries this negotiation, not the spool.
     inline_ui: bool = False
+    #: Set when this pre-durable command was handed to the successor inbox spool
+    #: rather than appended to THIS process's transcript. ``prompt()`` returns
+    #: ``SPOOL_RECEIPT_PROMPT`` for it instead of the misleading "prompt admitted"
+    #: or a ``FirstTurnFailed`` for a turn this process never ran.
+    spooled_receipt: str | None = None
     machine_input: bool = False
     #: ON-SCREEN TURN: the admitting surface was Local Operator Computer's own
     #: (the Option+Space HUD). Threaded to ``Session.prompt``'s ``on_screen``
@@ -1658,17 +1704,30 @@ class ServingSessionHandle(SessionHandle):
         self._name_requested = False
         # Opener of a naming attempt that returned nothing. Isolated naming
         # often 429s on a dead primary BEFORE the turn pins a fallback; the
-        # route edge re-fires this opener once a serving model exists.
+        # route edge, retry timer and turn boundary re-fire this opener while
+        # the bounded first-name attempt budget lasts.
         self._pending_name_text = ""
-        # Opener of an attempt that ended in the Tier 3 opener fallback (or in
-        # nothing). A fallback title is a STORE, so every other retry latch
-        # releases (the title is no longer empty, the once-only latch stays
-        # spent) and the session would wear an opener quote forever. This is
-        # the one-shot self-heal: handed the opener, it re-runs the acceptance
-        # pipeline ONCE at the next completed turn — a model that had a bad
-        # moment gets a second chance to answer properly. Never re-armed by the
-        # heal itself, so a persistent leak stops instead of looping.
+        # Opener of a Tier 3 fallback label, armed for a bounded self-heal
+        # upgrade (timer AND completed turns) — never cleared before trying, so
+        # one 429 cannot turn an opener quote into a permanent title.
         self._name_heal_text = ""
+        #: The first substantive human opener, preserved across retries so a
+        #: later "ok" / "continue" never becomes what retries title from.
+        self._name_opener_text: str = ""
+        #: Executed first-name attempts and post-fallback heal attempts.
+        self._name_attempts: int = 0
+        self._name_heal_attempts: int = 0
+        #: The exact fallback title this handle stored via Tier 3; heal may ONLY
+        #: replace this standing label (never a later title from another writer).
+        self._name_heal_title: str = ""
+        #: In-flight naming/heal task and retry timer live OUTSIDE
+        #: ``_background_tasks`` deliberately: ``is_busy()`` counts that set, and
+        #: neither a decorative naming model call nor a 60 s backoff sleep may
+        #: hold a session runtime resident or block its idle exit.
+        self._name_task: asyncio.Task[None] | None = None
+        self._name_retry_timer: asyncio.Task[None] | None = None
+        self._name_retry_kind: str = ""
+        self._unsubscribe_name_events: Callable[[], None] = lambda: None
         # Strong references to detached background tasks (the naming errand),
         # so the event loop cannot garbage-collect one mid-flight and drop the
         # title silently. Each task removes itself on completion.
@@ -1731,6 +1790,9 @@ class ServingSessionHandle(SessionHandle):
         # completed duplicates are recognized from transcript-backed history.
         self._prompt_commands: dict[str, _PromptCommand] = {}
         self._prompt_drain_task: asyncio.Task[None] | None = None
+        #: Command ids already handed to the successor inbox spool, so drain
+        #: cancellation and ``dispose`` never spool one command twice.
+        self._spooled_command_ids: set[str] = set()
         # ``child_input`` acks by ``(job_id, command_id)``: the composer family's
         # twin of ``_prompt_commands``. A replayed command (the relay re-sends a
         # frame whose ack it did not see) answers the ORIGINAL ack rather than
@@ -1862,6 +1924,10 @@ class ServingSessionHandle(SessionHandle):
         # stuck busy or a completion announced by nobody.
         if hasattr(session, "on_turn_settled"):
             session.on_turn_settled = self._on_turn_settled
+        # Naming fires from prompt() only (restored to base's single trigger):
+        # cold/live inbox drains deliver spooled prompts via handle.prompt(),
+        # so they reach prompt()'s naming call without a session-bus hook that
+        # would also fire on direct Session.prompt/replay rows and race turn 1.
         #: Strong reference to the in-flight rung-4 announcement. A bare
         #: ``create_task`` whose result nobody holds can be collected before it
         #: runs, which is the failure this attribute exists to prevent.
@@ -2818,6 +2884,8 @@ class ServingSessionHandle(SessionHandle):
         to ``self._session`` so the ordering (deny gates first) stays in one
         place and hosts cannot forget the claim release."""
         self._disposing = True
+        self._cancel_name_tasks()
+        self._unsubscribe_name_events()
         self._raise_reader_rerun = False
         raise_task = getattr(self, "_raise_reader_task", None)
         if raise_task is not None and not raise_task.done():
@@ -2866,8 +2934,22 @@ class ServingSessionHandle(SessionHandle):
         if drain is not None and not drain.done():
             drain.cancel()
             await asyncio.gather(drain, return_exceptions=True)
-        # Anything still queued has no durable receipt. Wake every producer so
-        # it can retain and retry the same identity rather than hanging forever.
+        # Anything still queued has no durable transcript receipt. First try to
+        # hand it to the successor inbox durably (off-loop via _spool_for_successor)
+        # under ONE shared teardown budget, releasing in-memory reservations for
+        # spooled rows inside the helper; then fail only what did not make it.
+        remaining = [c for c in list(self._prompt_queue) if not c.admitted.done()]
+        if remaining and not self._explicitly_user_stopped():
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(
+                        *(self._spool_queued_prompt_command(c) for c in remaining),
+                        return_exceptions=True,
+                    ),
+                    timeout=_QUEUE_SPOOL_TEARDOWN_BUDGET_S,
+                )
+            except Exception:  # noqa: BLE001 — survivors fail cleanly below
+                logger.warning("could not spool remaining queued prompts on dispose", exc_info=True)
         while self._prompt_queue:
             command = self._prompt_queue.popleft()
             self._prompt_commands.pop(command.command_id, None)
@@ -2875,7 +2957,11 @@ class ServingSessionHandle(SessionHandle):
                 command.admitted.set_exception(
                     RuntimeError("session closed before the prompt was admitted")
                 )
-            self._fold.note_prompt_rejected("session closed before the prompt was admitted")
+            # A prompt handed to the durable successor inbox WAS accepted:
+            # painting "not sent: session closed" on it tells the user a lie
+            # about a message that will run on the next runtime.
+            if command.spooled_receipt is None:
+                self._fold.note_prompt_rejected("session closed before the prompt was admitted")
         self._notify()
         # A grant parked on a browser round trip would otherwise outlive the
         # session it authenticates: it holds the loopback redirect port and a
@@ -3882,6 +3968,8 @@ class ServingSessionHandle(SessionHandle):
         bridge_meta: dict[str, Any] | None = None,
         image_refs: tuple[dict[str, Any], ...] = (),
         file_refs: tuple[dict[str, Any], ...] = (),
+        input_mode: str = "",
+        input_path: str = "",
         raise_reader: bool = True,
     ) -> str:
         """Spool one message for the successor runtime, and receipt it.
@@ -3999,6 +4087,8 @@ class ServingSessionHandle(SessionHandle):
                     bridge_meta=bridge_meta or {},
                     image_refs=image_refs if source == SOURCE_USER else (),
                     file_refs=file_refs if source == SOURCE_USER else (),
+                    input_mode=input_mode if source == SOURCE_USER else "",
+                    input_path=input_path if source == SOURCE_USER else "",
                 ),
                 raise_reader=raise_reader,
             )
@@ -5152,6 +5242,8 @@ class ServingSessionHandle(SessionHandle):
             # retry path this change exists to make safe, entered from the other
             # side (agent review round 2, MAJOR-1).
             await asyncio.shield(existing.admitted)
+            if existing.spooled_receipt is not None:
+                return existing.spooled_receipt
             return "already admitted"
         # Bounded BEFORE the reservation, deliberately: the bound is a thread
         # hop, and awaiting between reserving a producer identity and queueing
@@ -5538,6 +5630,11 @@ class ServingSessionHandle(SessionHandle):
         # await), which is the honest outcome: this sender gave up, the message
         # it sent is unaffected.
         await asyncio.shield(admitted)
+        if command.spooled_receipt is not None:
+            # Durable successor-inbox handoff, NOT a transcript append here:
+            # return the established spool receipt before waiting on `completed`
+            # (which belongs to a local turn that will never run on this handle).
+            return command.spooled_receipt
         self._command_reservations.accept(command_id)
         if completed is not None and not await asyncio.shield(completed):
             # A TYPED failure, so the caller can report "your message ran and the
@@ -6248,59 +6345,213 @@ class ServingSessionHandle(SessionHandle):
         # every turn it ran.
         self._publish_busy()
 
+    def _name_in_flight(self) -> bool:
+        """Whether a naming/heal task started through ``_spawn_name_worker`` runs."""
+        task = self._name_task
+        return task is not None and not task.done()
+
+    def _first_name_still_wanted(self) -> bool:
+        if getattr(self, "_disposing", False):
+            return False
+        state = getattr(self._session, "conversation_name_state", None)
+        if state is not None and bool(getattr(state, "user_set", False)):
+            return False
+        current = getattr(self._session, "conversation_name", "") or ""
+        return not str(current).strip()
+
+    def _heal_still_wanted(self) -> bool:
+        """Heal may run only while the standing label is still OUR fallback/empty."""
+        if getattr(self, "_disposing", False) or not self._name_heal_text:
+            return False
+        state = getattr(self._session, "conversation_name_state", None)
+        if state is not None and bool(getattr(state, "user_set", False)):
+            return False
+        current = getattr(self._session, "conversation_name", "") or ""
+        # Only our stored fallback (or an empty slot when fallback was unusable)
+        # may be upgraded; a different title from another writer is never clobbered.
+        return not current or current == self._name_heal_title
+
+    def _clear_name_heal(self) -> None:
+        self._name_heal_text = ""
+        self._name_heal_title = ""
+
+    def _cancel_name_retry_timer(self) -> None:
+        timer = self._name_retry_timer
+        self._name_retry_timer = None
+        self._name_retry_kind = ""
+        if timer is not None and timer is not asyncio.current_task() and not timer.done():
+            timer.cancel()
+
+    def _cancel_name_tasks(self) -> None:
+        self._cancel_name_retry_timer()
+        worker = self._name_task
+        if worker is not None and not worker.done():
+            worker.cancel()
+
+    def _arm_name_retry_timer(self, kind: str, delay: float) -> None:
+        if getattr(self, "_disposing", False):
+            return
+        existing = self._name_retry_timer
+        if existing is not None and not existing.done():
+            if self._name_retry_kind == kind:
+                return
+            self._cancel_name_retry_timer()
+        self._name_retry_kind = kind
+        task = asyncio.create_task(self._run_name_retry_timer(kind, delay))
+        self._name_retry_timer = task
+        task.add_done_callback(self._on_name_retry_timer_done)
+
+    async def _run_name_retry_timer(self, kind: str, delay: float) -> None:
+        await asyncio.sleep(max(0.0, delay))
+        if self._name_retry_timer is asyncio.current_task():
+            self._name_retry_timer = None
+            self._name_retry_kind = ""
+        if getattr(self, "_disposing", False):
+            return
+        self._spend_name_retry(kind)
+
+    @staticmethod
+    def _on_name_retry_timer_done(task: asyncio.Task[None]) -> None:
+        if task.cancelled():
+            return
+        error = task.exception()
+        if error is not None:
+            logger.warning("conversation naming retry timer failed", exc_info=error)
+
+    def _on_name_task_done(self, task: asyncio.Task[None]) -> None:
+        if self._name_task is task:
+            self._name_task = None
+        if task.cancelled():
+            # Teardown/external cancellation never reschedules a retry.
+            self._name_requested = False
+            return
+        error = task.exception()
+        if error is not None:
+            logger.warning("conversation naming task raised", exc_info=error)
+            self._name_requested = False
+        if getattr(self, "_disposing", False):
+            return
+        self._reschedule_name_retries()
+
+    def _reschedule_name_retries(self) -> None:
+        """Arm (or retire) the single retry timer from post-attempt state.
+
+        Called only AFTER a worker task has finished so the next timer can never
+        observe its own predecessor as still in flight — even when a test patches
+        backoff delays to ``0.0``.
+        """
+        if getattr(self, "_disposing", False):
+            return
+        if not self._first_name_still_wanted():
+            # First-name retries are only for an unnamed session — but a stored
+            # fallback title ALSO makes this false while heal is exactly what
+            # owns upgrading that label, so never clear heal from this branch.
+            self._pending_name_text = ""
+        if self._pending_name_text and self._name_heal_text:
+            # A fallback landed: heal owns the upgrade, never both phases.
+            self._pending_name_text = ""
+        if self._pending_name_text:
+            if self._name_attempts < 1 + len(_NAME_RETRY_DELAYS_S) and _NAME_RETRY_DELAYS_S:
+                delay = _NAME_RETRY_DELAYS_S[
+                    min(max(0, self._name_attempts - 1), len(_NAME_RETRY_DELAYS_S) - 1)
+                ]
+                self._arm_name_retry_timer("first", delay)
+            else:
+                # Budget exhausted: clear cleanly, no lingering retry state.
+                self._pending_name_text = ""
+                self._cancel_name_retry_timer()
+        elif self._name_heal_text:
+            if (
+                self._heal_still_wanted()
+                and self._name_heal_attempts < len(_NAME_HEAL_RETRY_DELAYS_S)
+                and _NAME_HEAL_RETRY_DELAYS_S
+            ):
+                delay = _NAME_HEAL_RETRY_DELAYS_S[
+                    min(self._name_heal_attempts, len(_NAME_HEAL_RETRY_DELAYS_S) - 1)
+                ]
+                self._arm_name_retry_timer("heal", delay)
+            else:
+                self._clear_name_heal()
+                self._cancel_name_retry_timer()
+        else:
+            self._cancel_name_retry_timer()
+
+    def _spend_name_retry(self, kind: str) -> bool:
+        """Spend one budgeted retry synchronously, coalesced against timer and worker.
+
+        Runs on the loop with NO ``await`` between the in-flight check, cancelling
+        a pending timer, incrementing the attempt count and spawning the worker —
+        so a timer expiry and ``_on_turn_settled`` in the same tick can NEVER both
+        spend an attempt or run naming calls concurrently.
+        """
+        if getattr(self, "_disposing", False) or self._name_in_flight():
+            return False
+        self._cancel_name_retry_timer()
+        if kind == "heal":
+            if not self._name_heal_text:
+                return False
+            if not self._heal_still_wanted():
+                self._clear_name_heal()
+                return False
+            if self._name_heal_attempts >= len(_NAME_HEAL_RETRY_DELAYS_S):
+                self._clear_name_heal()
+                return False
+            text = self._name_heal_text
+            self._name_heal_attempts += 1
+            self._spawn_name_worker(text, heal=True)
+            return True
+        if not self._pending_name_text:
+            return False
+        if not self._first_name_still_wanted():
+            self._pending_name_text = ""
+            return False
+        if self._name_attempts >= 1 + len(_NAME_RETRY_DELAYS_S):
+            self._pending_name_text = ""
+            return False
+        text = self._name_opener_text or self._pending_name_text
+        self._name_attempts += 1
+        self._spawn_name_worker(text, heal=False)
+        return True
+
+    def _maybe_retry_pending_name(self) -> None:
+        self._spend_name_retry("first")
+
     def _maybe_name_conversation(self, text: str) -> None:
-        """Name a still-unnamed conversation from its first real prompt.
+        """Name a still-unnamed conversation from its first substantive human row.
 
-        The TUI's OperatorApp runs the full naming/re-titling machinery; the
-        phone only needs the FIRST-name half, because a mobile session opens
-        unnamed and the list/header have nothing to show until it is named.
-        Mirrors OperatorApp._maybe_name_conversation: skip low-signal openers
-        (a bare "hi" is usually followed by the real ask, and latching on it
-        would leave the session named after the greeting), fire at most once,
-        and run the call as a background task so the title arrives ALONGSIDE
-        the turn rather than after it.
-
-        ``text`` is the SENT message, and a ``$skill`` invocation is the line
-        the user typed followed by a tail block carrying the bodies. Expansion
-        is the CLIENT's duty, so the harness sees that payload rather than the
-        typed line alone; ``harness.rows.user_row_text`` strips complete blocks,
-        which is what keeps the title on the user's words instead of titling the
-        thread "The user invoked the `research` skill…" and putting the whole
-        SKILL.md body in the list row — the defect
-        ``docs/design/history-fold-convergence.md`` row D8 calls out.
-
-        Collapsed HERE rather than at the one call site today, because this is
-        the gate every naming path on this handle passes through: the
-        provisional label below, the opener stashed for a route-edge retry and
-        the generation prompt then cannot disagree about what the user said.
-        It is the same rule the TUI applies by handing its own submit the typed
-        line (``tui/app.py`` ``named = typed or text``), read back out of the
-        payload's own ``invocation`` attribute rather than out of a second
-        store, so the two surfaces title the same conversation the same way.
-        A message that is not a payload comes back unchanged.
+        ``text`` is collapsed through ``user_row_text`` so a ``$skill`` payload
+        titles from the typed line rather than the SKILL.md body, and low-signal
+        greetings are skipped before touching any latch. In-flight dedupe keeps
+        repeated triggers for the same unnamed session harmless no-ops.
         """
         from local_operator.session import naming
 
         text = user_row_text(text)
-        if self._name_requested or naming.is_low_signal(text):
+        if getattr(self, "_disposing", False) or naming.is_low_signal(text):
             return
-        if getattr(self._session, "conversation_name", ""):
-            # Already named (a restored session, or a prior prompt named it).
-            self._name_requested = True
+        state = getattr(self._session, "conversation_name_state", None)
+        user_set = bool(getattr(state, "user_set", False)) if state is not None else False
+        existing = getattr(self._session, "conversation_name", "") or ""
+        if user_set or str(existing).strip():
+            # Already named (a restored/generated title, or a human rename).
+            self._pending_name_text = ""
+            if str(existing).strip():
+                self._name_requested = True
             return
+        if not self._name_opener_text:
+            self._name_opener_text = text
         # Wear the opener on the phone immediately — same stand-in the TUI
         # band shows — so the list/header are not "untitled" for the whole
-        # first turn (or forever, if the isolated naming call 429s).
+        # first turn. ONLY while there is no stored conversation_name and no
+        # provisional label already set, never over user_set, and NEVER written
+        # through ``session.set_conversation_name`` (precedence gate).
+        projection_name = (
+            getattr(getattr(self._fold, "projection", None), "conversation_name", "") or ""
+        )
         label = naming.provisional_title(text)
-        if label:
+        if label and not projection_name and not user_set and not existing:
             self._fold.set_state(conversation_name=label)
             self._notify()
-            # Mirror the stand-in to the analytics ledger at PROVISIONAL rank,
-            # exactly as the TUI band does. A mobile-started session goes
-            # through this path INSTEAD of the TUI's, so without this a phone
-            # session whose naming call failed is the same unreadable 12-hex row
-            # in ``/analytics``. Rank-gated, so the real title still overwrites
-            # it the moment ``set_conversation_name`` runs below.
             try:
                 from local_operator.analytics import get_recorder
                 from local_operator.analytics.store import SESSION_NAME_RANK_PROVISIONAL
@@ -6312,104 +6563,133 @@ class ServingSessionHandle(SessionHandle):
                     )
             except Exception:  # noqa: BLE001 — analytics is best-effort
                 logger.debug("analytics: provisional name mirror failed", exc_info=True)
-        self._name_requested = True
-        self._spawn_name_worker(text)
+        if self._name_requested or self._name_in_flight():
+            return
+        if self._pending_name_text:
+            # A later substantive human prompt is also an immediate retry trigger.
+            self._spend_name_retry("first")
+            return
+        if self._name_attempts >= 1 + len(_NAME_RETRY_DELAYS_S):
+            return
+        self._name_attempts += 1
+        self._spawn_name_worker(self._name_opener_text or text, heal=False)
 
     def _spawn_name_worker(self, text: str, *, heal: bool = False) -> None:
-        """Run one naming attempt as a detached task, strongly referenced.
+        """Run one naming attempt as a strongly referenced detached task.
 
-        Shared by the first-name path and the Tier 3 self-heal because both
-        owe the same lifecycle: a bare ``ensure_future`` is only weakly held by
-        the loop and can be collected before it runs, so the handle holds the
-        task until it settles.
+        Kept on ``_name_task`` (outside ``_background_tasks``) so ``is_busy`` does
+        not count a decorative model call as conversation work. In-flight guard
+        prevents concurrent naming calls even for direct callers.
         """
-        task = asyncio.ensure_future(self._name_conversation_worker(text, heal=heal))
-        self._background_tasks.add(task)
-        task.add_done_callback(self._background_tasks.discard)
+        if getattr(self, "_disposing", False) or self._name_in_flight():
+            return
+        if not heal:
+            self._name_requested = True
+        task = asyncio.create_task(self._name_conversation_worker(text, heal=heal))
+        self._name_task = task
+        task.add_done_callback(self._on_name_task_done)
 
     async def _name_conversation_worker(self, text: str, *, heal: bool = False) -> None:
-        """Ask the model for a title once, cheaply, off the turn's lock.
+        """Run one bounded acceptance attempt and settle title + retry state.
 
-        ``session.complete_once`` is the same isolated, cheap completion the
-        TUI's naming worker uses (one attempt, plus one auth re-resolve if the
-        bearer it drew is rejected outright) — a 429 here is swallowed by
-        ``generate_title`` and cannot touch the turn. On success the title is
-        stored on the session (which persists it), then the projection is
-        refreshed and pushed so the phone's header and list update live.
-
-        The acceptance cascade runs INSIDE the naming call
-        (``naming.generate_title_acceptance``): a wrapped or otherwise dirty
-        reply never reaches the store, a rejected sample buys one corrective
-        resample, and an attempt that exhausts every sample answers with the
-        Tier 3 opener fallback — which, being a stored title, would leave no
-        retry path at all. That is what ``_name_heal_text`` exists for: the
-        fallback arms it, and ``_maybe_heal_name`` spends it at the next
-        completed turn. ``heal=True`` is that one spent retry: it may replace
-        the standing fallback (that is its whole purpose — a normal landing
-        never displaces a stored title) and never re-arms itself.
+        The ENTIRE body (auto-tag intent/contract read and ``auto_tag.settle``
+        included) sits inside ``try``: an unexpected exception logs at WARNING,
+        releases ``_name_requested`` and leaves ``_pending_name_text`` armed so
+        the bounded retry ladder still gets its turn instead of wedging the
+        latch forever.
         """
-        from local_operator.session import auto_tag, naming
+        from local_operator.session import naming
 
-        # Auto-tagging is a FIRST-NAME path only. The heal's job is to upgrade
-        # a Tier 3 fallback title, and the attempt that stored that fallback
-        # already settled the intent; reading the sidecar again here would let
-        # a retry claim tags after the row has been visible — and corrected —
-        # in the list.
-        intent = None if heal else self._auto_tag_intent()
-        tag_contract = (
-            await asyncio.to_thread(auto_tag.live_contract, intent.root)
-            if intent is not None
-            else None
-        )
+        acceptance: Any = None
         try:
+            # Auto-tagging is a FIRST-NAME path only; the heal upgrades a fallback
+            # whose intent the original attempt already settled (or kept).
+            intent = None if heal else self._auto_tag_intent()
+            tag_contract = None
+            if intent is not None:
+                from local_operator.session import auto_tag
+
+                tag_contract = await asyncio.to_thread(auto_tag.live_contract, intent.root)
             acceptance = await naming.generate_title_acceptance(
                 text,
                 self._session.complete_once,
-                # Owner-only seam, read per attempt: a reduced host without the
-                # classification layer has no attribute and the cascade hedges
-                # instead of asking. See ``naming.title_fit_check``.
                 fit_check=getattr(self._session, "title_fit_check", None),
                 tag_contract=tag_contract,
             )
+            if intent is not None and acceptance.title:
+                from local_operator.session import auto_tag
+
+                await asyncio.to_thread(auto_tag.settle, intent, acceptance.tags)
+        except asyncio.CancelledError:
+            if not heal:
+                self._name_requested = False
+            raise
         except Exception:  # noqa: BLE001 — naming is decoration; never fail a turn
-            logger.debug("mobile conversation naming failed", exc_info=True)
+            logger.warning("mobile conversation naming failed", exc_info=True)
+            acceptance = None
+            if not heal:
+                self._name_requested = False
+                if not self._name_heal_text:
+                    self._pending_name_text = self._name_opener_text or text
             return
-        if intent is not None and acceptance.title:
-            # Any returned title spends the intent — including the Tier 3
-            # opener fallback, which carries no model tags but is still the
-            # answer this attempt settled on. Only a title-less answer (the
-            # sentinel, a failed call) keeps the sidecar for a retry. ``settle``
-            # is the one write and it never raises; a revision conflict inside
-            # it is a human edit winning rather than a failure worth surfacing
-            # from a detached task, and the heal path never reads the intent.
-            await asyncio.to_thread(auto_tag.settle, intent, acceptance.tags)
-        title = acceptance.title
-        existing = getattr(self._session, "conversation_name", "")
-        if not title or (existing and not heal):
-            # No title, or a user/restore named it while we were in flight.
-            # A heal run is exempt from that second arm: its whole job is to
-            # REPLACE the standing Tier 3 fallback, which is a stored title.
-            if not existing and not heal:
-                if acceptance.heal:
-                    # The model answered and every sample was refused: keep the
-                    # once-only latch spent and hand the retry to the next
-                    # completed turn's heal instead of a future prompt.
-                    self._name_heal_text = text
-                else:
-                    # A failed/absent call (429, cancel, sentinel): allow a
-                    # later substantive prompt to retry while still unnamed.
-                    self._name_requested = False
-                    self._pending_name_text = text
+
+        state = getattr(self._session, "conversation_name_state", None)
+        user_set = bool(getattr(state, "user_set", False)) if state is not None else False
+        existing = getattr(self._session, "conversation_name", "") or ""
+        if user_set:
+            # A human named it while the call was in flight: retire every latch.
+            self._pending_name_text = ""
+            self._clear_name_heal()
+            if not heal:
+                self._name_requested = True
             return
-        if acceptance.heal and not heal:
-            # This store IS the Tier 3 fallback: the session is about to be
-            # named, so every other retry latch releases and only the heal can
-            # still upgrade the opener quote to a generated title.
-            self._name_heal_text = text
-        self._pending_name_text = ""
-        self._session.set_conversation_name(title, user_set=False)
-        self._refresh_state()
-        self._notify()
+        if heal:
+            if acceptance.tier == naming.TIER_GENERATED and acceptance.title:
+                current = getattr(self._session, "conversation_name", "") or ""
+                # Replace ONLY our own standing fallback (or an empty slot) —
+                # never a title another writer stored meanwhile.
+                if not current or (self._name_heal_title and current == self._name_heal_title):
+                    self._session.set_conversation_name(acceptance.title, user_set=False)
+                    self._publish_name()
+                self._clear_name_heal()
+            # Non-generated heal outcome (429, timeout, decline, unfit): KEEP
+            # ``_name_heal_text`` — the bounded heal budget retries it.
+            return
+
+        if existing:
+            # Someone else named it while this attempt was in flight.
+            self._pending_name_text = ""
+            self._name_requested = True
+            return
+
+        title = acceptance.title or ""
+        opener = self._name_opener_text or text
+        if acceptance.tier == naming.TIER_FALLBACK:
+            # Store the clean opener fallback immediately so disk ``title.json``
+            # and header/sidebar get a readable label right away, and arm the
+            # bounded heal budget against that exact standing label.
+            stored = ""
+            if title:
+                stored = self._session.set_conversation_name(title, user_set=False)
+            self._publish_name()
+            self._pending_name_text = ""
+            self._name_heal_text = opener
+            self._name_heal_title = stored or title
+            self._name_heal_attempts = 0
+            self._name_requested = True
+            return
+        if acceptance.tier == naming.TIER_GENERATED and title:
+            self._session.set_conversation_name(title, user_set=False)
+            self._publish_name()
+            self._pending_name_text = ""
+            self._clear_name_heal()
+            self._name_attempts = 0
+            self._name_requested = True
+            return
+        # Failed/empty/declined first-name attempt: release latch and schedule
+        # a bounded retry (timer, turn-settled, prompt or route change).
+        self._name_requested = False
+        self._pending_name_text = opener
 
     def _auto_tag_intent(self) -> Any:
         """The child's fork-time auto-tag intent, or ``None`` when not asked for.
@@ -6438,34 +6718,16 @@ class ServingSessionHandle(SessionHandle):
         return auto_tag.read(root, session_id)
 
     def _maybe_heal_name(self) -> None:
-        """Spend the one-shot Tier 3 self-heal at a completed turn, if armed.
+        """Spend one budgeted Tier 3 self-heal at a completed turn, if armed.
 
-        Called from ``_on_turn_settled`` — the session's single turn-boundary
-        hook, which fires for EVERY turn (prompt-queue turns, peer wakes,
-        scheduled wakes, resume catch-up). The prompt-drain observer was the
-        other candidate named when this was designed; it covers only turns
-        that ran through the prompt queue, so the turn-boundary hook is the
-        superset and is where "the next completed turn" actually exists for
-        all openers.
-
-        SINGLE-SHOT by construction: the latch is consumed (cleared) before
-        anything can fail, and the heal run itself never re-arms it, so a
-        model that keeps leaking markup costs at most one extra acceptance
-        attempt per session — the bounded contract, not a polling loop.
+        Driven by BOTH ``_on_turn_settled`` and the backoff timer, coalesced via
+        the in-flight task and single timer slot (see ``_spend_name_retry``).
+        ``_name_heal_text`` survives a failed sample so one 429/timeout does not
+        freeze the opener label; it is cleared only when a ``TIER_GENERATED``
+        heal lands, budget exhausts, ``user_set`` lands, another title replaces
+        the fallback, or dispose begins.
         """
-        text = self._name_heal_text
-        if not text:
-            return
-        self._name_heal_text = ""
-        if self._disposing:
-            return
-        state = getattr(self._session, "conversation_name_state", None)
-        if state is not None and getattr(state, "user_set", False):
-            # A human renamed this conversation: generated titles have lost
-            # permanently, and asking again would spend a call to be refused.
-            return
-        logger.debug("spending the one-shot title self-heal")
-        self._spawn_name_worker(text, heal=True)
+        self._spend_name_retry("heal")
 
     async def _await_turn_lock_free(self) -> None:
         """Wait out a turn this queue did not open before handing it the head.
@@ -6516,6 +6778,91 @@ class ServingSessionHandle(SessionHandle):
         if isinstance(lock, asyncio.Lock) and lock.locked():
             async with lock:
                 pass
+
+    def _explicitly_user_stopped(self) -> bool:
+        """Positive evidence the user stopped the turn/session since admission.
+
+        ``_session_stop_noted`` is set by ``note_session_stop()`` and never
+        cleared (session-ending ``/stop`` / ``lop stop``); ``_deliberate_stop_noted``
+        is set by a person's turn stop and reset when a new prompt begins, so
+        together they distinguish "user stopped after this prompt" from "an
+        earlier stop, then the user typed again". Never wake such a session.
+        """
+        return bool(
+            getattr(self._session, "_session_stop_noted", False)
+            or getattr(self._session, "_deliberate_stop_noted", False)
+        )
+
+    async def _spool_queued_prompt_command(self, command: _PromptCommand) -> str | None:
+        """Durably hand one undelivered queued prompt to the successor inbox.
+
+        Returns ``SPOOL_RECEIPT_PROMPT`` ONLY once the spool write succeeded and
+        this handle's pre-durable reservation is released (so ``_run_owner_prompt``
+        is not held out by ``_reserved_by_owner`` forever). Returns ``None``
+        without touching ``command.admitted`` when spooling is unsafe or failed:
+        audio bytes cannot ride ``InboxLine``, an explicit user stop must never
+        be woken, or the command is already durable/spooled. Harness/judge
+        continuations are NEVER spooled as SOURCE_USER owner prompts: the judge
+        publishes ``waiting`` and re-arms at the next turn end with a fresh id.
+        """
+        if command.harness_injected or command.goal_context is not None:
+            return None
+
+        from local_operator.session.runtime.inbox import (
+            SOURCE_USER,
+            SPOOL_RECEIPT_PROMPT,
+        )
+
+        command_id = command.command_id
+        if not command_id or command_id in self._spooled_command_ids or command.audio:
+            return None
+        if command.admitted.done():
+            # Either already durable/admitted or already terminally failed.
+            return None
+        has_admitted = getattr(self, "has_admitted_command", None)
+        try:
+            if callable(has_admitted) and has_admitted(command_id):
+                return None
+        except Exception:  # noqa: BLE001 — unknown index is deduped at delivery too
+            pass
+        if self._explicitly_user_stopped():
+            return None
+        sender = _owner_sender(
+            command.owner_typed, command.input_surface, machine_input=command.machine_input
+        )
+        try:
+            image_refs, file_refs = await self._stage_refs_for_successor(
+                command.images or [], command.documents or []
+            )
+            receipt = await self._spool_for_successor(
+                command.text,
+                mode="mailbox",
+                wake=True,
+                sender=sender,
+                source=SOURCE_USER,
+                command_id=command_id,
+                harness_injected=command.harness_injected,
+                inline_ui=command.inline_ui,
+                mesh_origin=command.mesh_origin,
+                image_refs=image_refs,
+                file_refs=file_refs,
+                input_mode=command.input_mode or "",
+                input_path=command.input_path or "",
+                raise_reader=True,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 — caller falls back to terminal failure
+            logger.warning(
+                "could not spool undelivered queued prompt %s", command_id, exc_info=True
+            )
+            return None
+        self._spooled_command_ids.add(command_id)
+        self._command_reservations.reject(command_id)
+        command.spooled_receipt = receipt or SPOOL_RECEIPT_PROMPT
+        if not command.admitted.done():
+            command.admitted.set_result(None)
+        return command.spooled_receipt
 
     async def _drain_prompt_queue(self) -> None:
         """Run admitted ordinary prompts in owner order, one safe turn at a time.
@@ -6618,154 +6965,210 @@ class ServingSessionHandle(SessionHandle):
             # goal loop submits its next turn after the model already failed.
             unsubscribe_outcome = self._session.subscribe(observe_end)
             try:
-                if command.wait_for_turn:
-                    # A person's prompt is visible to the Team Bridge body path
-                    # while it waits out a foreign turn, so a body follow-up
-                    # does not start one more body turn ahead of it. Harness
-                    # rows (goal continuations) are not a person and do not
-                    # hold it; a session without the seam keeps the plain wait.
-                    # Annotated because ``getattr`` on the probe yields ``Any |
-                    # None`` and ``callable()`` narrows that to a callable
-                    # returning ``object``, which a ``with`` cannot enter. The
-                    # seam is ``Session.person_prompt_waiting``, a
-                    # ``contextlib.contextmanager``.
-                    waiting: Callable[[], contextlib.AbstractContextManager[object]] | None = (
-                        getattr(self._session, "person_prompt_waiting", None)
-                    )
-                    if callable(waiting) and not command.harness_injected:
-                        with waiting():
-                            await self._await_turn_lock_free()
-                    else:
-                        await self._await_turn_lock_free()
-                elif getattr(self._session, "_compacting", False):
-                    # A COMPACTION IS WAITED OUT EVEN BY A NO-WAIT CALLER. The
-                    # admission-time refusal above keys on ``is_streaming`` and
-                    # the queue, and a manual compaction holds the turn lock with
-                    # neither, so the command was admitted; skipping this wait
-                    # would hand it to ``Session.prompt``, whose compaction
-                    # refusal ("context compaction is running") is not the
-                    # TURN_IN_FLIGHT sentence the phone relay steers on — the
-                    # message would be failed after admission (review round 1,
-                    # MINOR-1). Steering is not an option there either: there is
-                    # no turn to join. Compaction is short and ends by itself, so
-                    # the prompt lands as a turn once it does, as it did before
-                    # ``wait_for_turn=False`` existed. A streaming turn still takes
-                    # the immediate refusal and the steer path.
-                    await self._await_turn_lock_free()
-                if command.interrupted:
-                    self._refuse_admitted(command.command_id)
-                    if not command.admitted.done():
-                        command.admitted.set_exception(RuntimeError("Computer prompt interrupted"))
-                    continue
-                # An iteration can already be queued behind a user turn that
-                # stops it. Withdraw only that unadmitted iteration, never the
-                # user's turn or the queue drain that owns them both.
-                if (
-                    command.command_id == self._loop_command_id
-                    and self._goal_loop is not None
-                    and self._goal_loop.should_stop()
-                ):
-                    self._command_reservations.reject(command.command_id)
-                    if not command.admitted.done():
-                        command.admitted.set_exception(RuntimeError("loop no longer current"))
-                    continue
-                if command.goal_context is not None and not self._goal_prompt_current(
-                    command.goal_context
-                ):
-                    # Withdrawn like the iteration above, not raised: a stop or a
-                    # newer turn overtook it, and a raise would journal that as a
-                    # failed turn.
-                    self._command_reservations.reject(command.command_id)
-                    if not command.admitted.done():
-                        command.admitted.set_exception(
-                            RuntimeError("goal continuation no longer current")
+
+                async def _hand_off_head() -> None:
+                    nonlocal succeeded
+                    if command.wait_for_turn:
+                        # A person's prompt is visible to the Team Bridge body path
+                        # while it waits out a foreign turn, so a body follow-up
+                        # does not start one more body turn ahead of it. Harness
+                        # rows (goal continuations) are not a person and do not
+                        # hold it; a session without the seam keeps the plain wait.
+                        # Annotated because ``getattr`` on the probe yields ``Any |
+                        # None`` and ``callable()`` narrows that to a callable
+                        # returning ``object``, which a ``with`` cannot enter. The
+                        # seam is ``Session.person_prompt_waiting``, a
+                        # ``contextlib.contextmanager``.
+                        waiting: Callable[[], contextlib.AbstractContextManager[object]] | None = (
+                            getattr(self._session, "person_prompt_waiting", None)
                         )
-                    continue
-                parameters = inspect.signature(self._session.prompt).parameters
-                if "message_id" in parameters:
-                    fields: dict[str, Any] = {
-                        "message_id": command.command_id,
-                        "admitted": command.admitted,
-                    }
-                    if "producer_command_id" in parameters:
-                        fields["producer_command_id"] = command.command_id
-                    if "harness_injected" in parameters:
-                        # Probed like the two above rather than passed
-                        # unconditionally: a reduced or third-party session that
-                        # predates the keyword would raise on it, and the
-                        # keyword's whole job is to stamp a marker those hosts
-                        # never read.
-                        fields["harness_injected"] = command.harness_injected
-                    # The queue can also contain human turns and unrelated
-                    # harness continuations while an iteration waits its turn.
+                        if callable(waiting) and not command.harness_injected:
+                            with waiting():
+                                await self._await_turn_lock_free()
+                        else:
+                            await self._await_turn_lock_free()
+                    elif getattr(self._session, "_compacting", False):
+                        # A COMPACTION IS WAITED OUT EVEN BY A NO-WAIT CALLER. The
+                        # admission-time refusal above keys on ``is_streaming`` and
+                        # the queue, and a manual compaction holds the turn lock with
+                        # neither, so the command was admitted; skipping this wait
+                        # would hand it to ``Session.prompt``, whose compaction
+                        # refusal ("context compaction is running") is not the
+                        # TURN_IN_FLIGHT sentence the phone relay steers on — the
+                        # message would be failed after admission (review round 1,
+                        # MINOR-1). Steering is not an option there either: there is
+                        # no turn to join. Compaction is short and ends by itself, so
+                        # the prompt lands as a turn once it does, as it did before
+                        # ``wait_for_turn=False`` existed. A streaming turn still takes
+                        # the immediate refusal and the steer path.
+                        await self._await_turn_lock_free()
+                    if command.interrupted:
+                        self._refuse_admitted(command.command_id)
+                        if not command.admitted.done():
+                            command.admitted.set_exception(
+                                RuntimeError("Computer prompt interrupted")
+                            )
+                        return
+                    # An iteration can already be queued behind a user turn that
+                    # stops it. Withdraw only that unadmitted iteration, never the
+                    # user's turn or the queue drain that owns them both.
                     if (
                         command.command_id == self._loop_command_id
-                        and "_loop_iteration" in parameters
+                        and self._goal_loop is not None
+                        and self._goal_loop.should_stop()
                     ):
-                        fields["_loop_iteration"] = True
-                    if "_file_capture" in parameters:
-                        fields["_file_capture"] = command._file_capture
-                    if "owner_typed" in parameters and not command.owner_typed:
-                        fields["owner_typed"] = False
-                    if "machine_input" in parameters and command.machine_input:
-                        fields["machine_input"] = True
-                    if "mesh_origin" in parameters and command.mesh_origin is not None:
-                        fields["mesh_origin"] = command.mesh_origin
-                    if "input_surface" in parameters and command.input_surface is not None:
-                        fields["input_surface"] = command.input_surface
-                    if "inline_ui" in parameters and (
-                        command.inline_ui or command.input_surface == "tui"
+                        self._command_reservations.reject(command.command_id)
+                        if not command.admitted.done():
+                            command.admitted.set_exception(RuntimeError("loop no longer current"))
+                        return
+                    if command.goal_context is not None and not self._goal_prompt_current(
+                        command.goal_context
                     ):
-                        fields["inline_ui"] = command.inline_ui
-                    if "input_mode" in parameters:
-                        fields["input_mode"] = command.input_mode
-                    if "input_path" in parameters:
-                        fields["input_path"] = command.input_path
-                    # The on-screen marker, probed like the silent metadata
-                    # above: a session from before the keyword never receives
-                    # it, and False leaves an ordinary turn's call unchanged.
-                    if "on_screen" in parameters and command.on_screen:
-                        fields["on_screen"] = True
-                    # The recording, probed like the silent metadata above: a
-                    # session from before the audio carriage never receives
-                    # the keyword, and the wire-dict decode already happened in
-                    # this command's prelude.
-                    if "audio" in parameters:
-                        fields["audio"] = command.audio
-                    # Documents, probed the same way. The reservation path
-                    # already refused a session without this keyword when the
-                    # command carried documents, so the probe cannot silently
-                    # drop them here; it keeps a reduced test session that
-                    # never sees documents on its exact old call shape.
-                    if "documents" in parameters:
-                        fields["documents"] = command.documents
-                    await self._session.prompt(command.text, command.images, **fields)
-                else:
-                    # Legacy tests/third-party handles have no admission seam;
-                    # preserve their historical queue-insertion receipt. Real
-                    # Session implementations always take the durable branch.
-                    if not command.admitted.done():
-                        command.admitted.set_result(None)
-                    await self._session.prompt(command.text, command.images)
-                succeeded = not emitted_failure
+                        # Withdrawn like the iteration above, not raised: a stop or a
+                        # newer turn overtook it, and a raise would journal that as a
+                        # failed turn.
+                        self._command_reservations.reject(command.command_id)
+                        if not command.admitted.done():
+                            command.admitted.set_exception(
+                                RuntimeError("goal continuation no longer current")
+                            )
+                        return
+                    parameters = inspect.signature(self._session.prompt).parameters
+                    if "message_id" in parameters:
+                        fields: dict[str, Any] = {
+                            "message_id": command.command_id,
+                            "admitted": command.admitted,
+                        }
+                        if "producer_command_id" in parameters:
+                            fields["producer_command_id"] = command.command_id
+                        if "harness_injected" in parameters:
+                            # Probed like the two above rather than passed
+                            # unconditionally: a reduced or third-party session that
+                            # predates the keyword would raise on it, and the
+                            # keyword's whole job is to stamp a marker those hosts
+                            # never read.
+                            fields["harness_injected"] = command.harness_injected
+                        # The queue can also contain human turns and unrelated
+                        # harness continuations while an iteration waits its turn.
+                        if (
+                            command.command_id == self._loop_command_id
+                            and "_loop_iteration" in parameters
+                        ):
+                            fields["_loop_iteration"] = True
+                        if "_file_capture" in parameters:
+                            fields["_file_capture"] = command._file_capture
+                        if "owner_typed" in parameters and not command.owner_typed:
+                            fields["owner_typed"] = False
+                        if "machine_input" in parameters and command.machine_input:
+                            fields["machine_input"] = True
+                        if "mesh_origin" in parameters and command.mesh_origin is not None:
+                            fields["mesh_origin"] = command.mesh_origin
+                        if "input_surface" in parameters and command.input_surface is not None:
+                            fields["input_surface"] = command.input_surface
+                        if "inline_ui" in parameters and (
+                            command.inline_ui or command.input_surface == "tui"
+                        ):
+                            fields["inline_ui"] = command.inline_ui
+                        if "input_mode" in parameters:
+                            fields["input_mode"] = command.input_mode
+                        if "input_path" in parameters:
+                            fields["input_path"] = command.input_path
+                        # The on-screen marker, probed like the silent metadata
+                        # above: a session from before the keyword never receives
+                        # it, and False leaves an ordinary turn's call unchanged.
+                        if "on_screen" in parameters and command.on_screen:
+                            fields["on_screen"] = True
+                        # The recording, probed like the silent metadata above: a
+                        # session from before the audio carriage never receives
+                        # the keyword, and the wire-dict decode already happened in
+                        # this command's prelude.
+                        if "audio" in parameters:
+                            fields["audio"] = command.audio
+                        # Documents, probed the same way. The reservation path
+                        # already refused a session without this keyword when the
+                        # command carried documents, so the probe cannot silently
+                        # drop them here; it keeps a reduced test session that
+                        # never sees documents on its exact old call shape.
+                        if "documents" in parameters:
+                            fields["documents"] = command.documents
+                        await self._session.prompt(command.text, command.images, **fields)
+                    else:
+                        # Legacy tests/third-party handles have no admission seam;
+                        # preserve their historical queue-insertion receipt. Real
+                        # Session implementations always take the durable branch.
+                        if not command.admitted.done():
+                            command.admitted.set_result(None)
+                        await self._session.prompt(command.text, command.images)
+                    succeeded = not emitted_failure
+
+                # Pre-durable TurnInFlight recovery: a foreign turn (wake, job
+                # result, peer message) can grab _turn_lock during expand_references
+                # AFTER _await_turn_lock_free released it. Rejecting there loses the
+                # prompt once a socket caller has timed out. Retry THIS head with
+                # FIFO preserved (never pop between attempts); if the bounded
+                # budget is still beaten, spool durably to the successor inbox.
+                retries_left = _TURN_IN_FLIGHT_RETRIES
+                retry_step = 0
+                while True:
+                    try:
+                        await _hand_off_head()
+                        if command.spooled_receipt is not None:
+                            succeeded = True
+                        break
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001 — classified below
+                        if not command.admitted.done() and _is_turn_in_flight_error(exc):
+                            if (
+                                not command.harness_injected
+                                and command.goal_context is None
+                                and retries_left > 0
+                                and not self._disposing
+                                and not command.interrupted
+                            ):
+                                retries_left -= 1
+                                delay = min(
+                                    _TURN_IN_FLIGHT_RETRY_BASE_S * (2**retry_step),
+                                    _TURN_IN_FLIGHT_RETRY_CAP_S,
+                                )
+                                retry_step += 1
+                                await asyncio.sleep(delay if delay > 0 else 0)
+                                await self._await_turn_lock_free()
+                                continue
+                            if not self._disposing:
+                                receipt = await self._spool_queued_prompt_command(command)
+                                if receipt is not None:
+                                    succeeded = True
+                                    break
+                        raise
             except asyncio.CancelledError:
-                if not command.admitted.done():
+                spooled = False
+                if not command.admitted.done() and not self._explicitly_user_stopped():
+                    # Best-effort durable handoff before failing the producer's
+                    # future. Bounded so cancellation never wedges teardown.
+                    try:
+                        receipt = await asyncio.wait_for(
+                            self._spool_queued_prompt_command(command),
+                            timeout=_QUEUE_SPOOL_TEARDOWN_BUDGET_S,
+                        )
+                        spooled = receipt is not None
+                    except BaseException:  # noqa: BLE001 — re-raise cancellation below
+                        spooled = False
+                if not spooled and not command.admitted.done():
                     # RELEASED for the same reason the failing arm below releases:
                     # a cancelled admission is not in the transcript, so an id
-                    # left reserved here would answer a retry "already admitted"
-                    # — Q1-5's silent drop, rearranged. Today only ``dispose``
-                    # cancels this drain and clears the map two statements later,
-                    # which is what makes this latent rather than live.
+                    # left reserved here would answer a retry "already admitted".
                     self._command_reservations.reject(command.command_id)
                     command.admitted.set_exception(
                         RuntimeError("session closed before the prompt was admitted")
                     )
-                # The in-flight admission is popped by finally, so record its
-                # terminal rejection here; dispose handles only those still queued.
-                self._projection.streaming = False
-                self._fold.note_prompt_rejected(
-                    "session closed before the admitted prompt could complete"
-                )
+                if not spooled:
+                    # The in-flight admission is popped by finally, so record its
+                    # terminal rejection here; dispose handles queued rows below.
+                    self._projection.streaming = False
+                    self._fold.note_prompt_rejected(
+                        "session closed before the admitted prompt could complete"
+                    )
                 self._notify()
                 # Cancellation is control flow and must remain cancellation.
                 raise
@@ -9741,6 +10144,7 @@ class ServingSessionHandle(SessionHandle):
                 logger.debug("turn journal close failed", exc_info=True)
         self._publish_busy_soon()
         self._schedule_completion_announce()
+        self._maybe_retry_pending_name()
         self._maybe_heal_name()
         self._schedule_rehome_retry()
 
@@ -12081,11 +12485,26 @@ class ServingSessionHandle(SessionHandle):
         # title no longer in force, and storing over it would strip the latch
         # protecting the words the user just typed.
         standing = getattr(session, "conversation_name", "") or ""
-        if not result.changed or standing != current:
+        if standing != current:
+            # A human rename landing mid-refresh won: the standing title is the
+            # human's, so this is information, not a refresh failure.
             return SlashResult(
                 kind="notice",
                 text=naming.refresh_receipt(result, standing, stored=False),
                 style="info",
+            )
+        if not result.changed:
+            # Provider timeout/failure and nothing-new-yet are warning receipts
+            # (``refresh_receipt`` states the cause); only TITLE_UNCHANGED is info.
+            style = (
+                "warning"
+                if result.outcome in (naming.TITLE_UNAVAILABLE, naming.TITLE_NOTHING_YET)
+                else "info"
+            )
+            return SlashResult(
+                kind="notice",
+                text=naming.refresh_receipt(result, standing, stored=False),
+                style=style,
             )
         state = getattr(session, "conversation_name_state", None)
         release = getattr(state, "release_user_set", None)
@@ -14758,17 +15177,28 @@ class ServingSessionHandle(SessionHandle):
         self._fold.reconcile_streaming(bool(getattr(self._session, "is_streaming", False)))
 
     def _retry_naming_after_route_change(self) -> None:
-        """Re-fire a failed naming attempt once a fallback is actually serving.
+        """Re-fire a pending naming attempt once a fallback is actually serving.
 
         Isolated naming has no fallback chain, so a quota 429 on the primary
         returns None while the turn is still pinning the rescue route. The
-        opener is stashed; this spends it the moment the serving model exists.
+        original opener is stashed; this spends it immediately within the
+        remaining attempt budget, cancelling the backoff timer cleanly.
         """
-        pending = self._pending_name_text
-        if not pending or getattr(self._session, "conversation_name", ""):
+        if self._disposing or self._name_in_flight() or not self._pending_name_text:
             return
+        if not self._first_name_still_wanted():
+            self._pending_name_text = ""
+            self._cancel_name_retry_timer()
+            return
+        if self._name_attempts >= 1 + len(_NAME_RETRY_DELAYS_S):
+            self._pending_name_text = ""
+            self._cancel_name_retry_timer()
+            return
+        text = self._name_opener_text or self._pending_name_text
         self._pending_name_text = ""
-        self._maybe_name_conversation(pending)
+        self._cancel_name_retry_timer()
+        self._name_attempts += 1
+        self._spawn_name_worker(text, heal=False)
 
     def _refresh_todos(self) -> None:
         try:

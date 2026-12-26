@@ -760,8 +760,8 @@ async def test_pillar1_kickoff_positive_only_and_gui_streak_stagnation_gate(
 
 
 def test_pillar1_eval_10kib_cap_and_adaptive_44k_stale_flush() -> None:
-    assert builtin.EVAL_OUTPUT_LIMIT_CHARS == 4 * 1024
-    assert builtin.EXEC_OUTPUT_LIMIT_CHARS == 4 * 1024
+    assert builtin.EVAL_OUTPUT_LIMIT_CHARS == 8 * 1024
+    assert builtin.EXEC_OUTPUT_LIMIT_CHARS == 8 * 1024
     assert builtin.READ_OUTPUT_LIMIT_CHARS == 8 * 1024
     assert builtin.READ_RANGE_OUTPUT_LIMIT_CHARS == 16 * 1024
     assert STALE_FLUSH_ECONOMIC_MAX_REWRITE_TOKENS == 32_000

@@ -321,21 +321,21 @@ def result_inline_limit(context: ToolContext | None) -> int:
     return UNREADABLE_SPILL_INLINE_LIMIT_CHARS
 
 
-#: Inline output budget for ``bash`` command execution (4 KiB, cutting verbose
-#: stdout prefix carry in half while keeping routine summaries inline) while
-#: remaining 100% lossless via ``spill://`` handles.
-EXEC_OUTPUT_LIMIT_CHARS = 4 * 1024
+#: Inline output budget for ``bash`` command execution (8 KiB, avoiding
+#: spill-and-reprint round-trip churn on routine diagnostics while remaining
+#: 100% lossless via ``spill://`` handles).
+EXEC_OUTPUT_LIMIT_CHARS = 8 * 1024
 
 #: Back-compat name for the bash-specific budget.
 BASH_OUTPUT_LIMIT_CHARS = EXEC_OUTPUT_LIMIT_CHARS
 
 #: Inline output budget for the Python ``eval`` tool on successful execution
-#: (4 KiB; ``UNIFIED_RO_EVAL_OUTPUT_LIMIT_CHARS`` stays at 8 KiB for short-lived
-#: cold verifiers and ``EVAL_ERROR_OUTPUT_LIMIT_CHARS`` stays at 6 KiB for full
-#: tracebacks). Structured ``FAIL:`` / ``UNCHECKED:`` / ``PASS:`` outputs are
+#: (8 KiB; matches ``UNIFIED_RO_EVAL_OUTPUT_LIMIT_CHARS`` while
+#: ``EVAL_ERROR_OUTPUT_LIMIT_CHARS`` stays at 6 KiB for full tracebacks).
+#: Structured ``FAIL:`` / ``UNCHECKED:`` / ``PASS:`` outputs are
 #: priority-preserved inside ``eval.py`` while full stdout stays 100% lossless
 #: via ``spill://`` handles.
-EVAL_OUTPUT_LIMIT_CHARS = 4 * 1024
+EVAL_OUTPUT_LIMIT_CHARS = 8 * 1024
 
 #: Inline output budget for ``eval`` error/traceback results (6 KiB) so Python
 #: stack traces and assertion diffs remain generous without cutting mid-trace.

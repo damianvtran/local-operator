@@ -4403,6 +4403,17 @@ def _plan_radient_meta_replay(
     return planned
 
 
+def _messages_have_image_input(messages: Sequence[Message]) -> bool:
+    """Whether any message carries an ``ImageContent`` block for the model.
+
+    Both OpenAI-compatible wires render ``ImageContent`` as an image part
+    (``image_url`` in chat and tool results, ``input_image`` in Responses),
+    which makes OpenRouter apply ``Filter by Image Support``. Attachment and
+    document blocks are not image parts on these wires.
+    """
+    return any(isinstance(block, ImageContent) for message in messages for block in message.content)
+
+
 def _effective_single_upstream(
     provider_obj: Mapping[str, Any],
     *,
@@ -4979,6 +4990,7 @@ class OpenAICompatClient:
             _fold_chat_inline_ui_hint(messages, request.inline_ui_hint)
         wire_messages = request.wire_messages()
         renderable_messages = _without_unrenderable_tool_calls(wire_messages)
+        has_image_input = _messages_have_image_input(renderable_messages)
 
         # Resolve the effective OpenRouter ``provider`` routing block BEFORE
         # replaying messages so upstream-bound ``reasoning_details`` (e.g.
@@ -5043,7 +5055,12 @@ class OpenAICompatClient:
             # provider`). OpenRouter accepts it as an `order` entry and
             # silently ignores an entry it does not recognize, so a stale or
             # renamed host degrades to default routing rather than erroring.
-            if request.provider_affinity:
+            # Image turns skip the sticky `order` pin: a host pinned on text
+            # turns may be text-only, and OpenRouter's `Filter by Image Support`
+            # drops it (image tokens also do not share text-only upstream caches).
+            # `provider_avoid` `ignore` below still applies so retired/failing
+            # hosts stay avoided without narrowing to one upstream.
+            if request.provider_affinity and not has_image_input:
                 provider_obj["order"] = [request.provider_affinity]
             # Verified live that the two compose: with `order` naming one host
             # and `ignore` another, the ordered host serves every call and the
@@ -5057,11 +5074,18 @@ class OpenAICompatClient:
         # so OpenRouter cannot silently fall back to a different upstream while
         # carrying the first upstream's opaque signature. Never alters
         # ``provider_obj`` when no eligible upstream-bound ``reasoning_details``
-        # exist or when the user configured any routing/fallback preference.
+        # exist, when the user configured any routing/fallback preference, or
+        # when the request carries image input. On image turns a text-only
+        # recorded upstream is removed by OpenRouter's `Filter by Image Support`
+        # and `allow_fallbacks: False` then removes every fallback host via
+        # `Filter by Fallback` — a hard HTTP 404 on the vision turn. Leaving the
+        # route unpinned also leaves `effective_single_upstream` None, so prior
+        # upstream-bound `reasoning_details` are not replayed onto another host.
         if (
             request.model.provider == "openrouter"
             and not user_has_routing
             and not user_has_fallbacks
+            and not has_image_input
         ):
             eligible_providers: list[str] = []
             for message in renderable_messages:
@@ -5883,12 +5907,15 @@ class OpenAICompatClient:
             user_prefs = self._openrouter_provider_preferences or {}
             provider_obj: dict[str, Any] = copy.deepcopy(dict(user_prefs)) if user_prefs else {}
             user_has_routing = bool(user_prefs.keys() & {"order", "only", "ignore", "sort"})
+            has_image_input = _messages_have_image_input(wire_messages)
             if (
                 (request.provider_affinity or request.provider_avoid)
                 and request.model.supports_prompt_cache
                 and not user_has_routing
             ):
-                if request.provider_affinity:
+                # Same image-turn rule as Chat Completions: `input_image` parts
+                # need OpenRouter's vision-capable pool, not a text-pinned host.
+                if request.provider_affinity and not has_image_input:
                     provider_obj["order"] = [request.provider_affinity]
                 if request.provider_avoid:
                     provider_obj["ignore"] = sorted(request.provider_avoid)

@@ -121,10 +121,10 @@ UNIFIED_WARM_RECHECK_WALL_TIMEOUT_S = 60.0
 #: single cold unified verifier instead of appending a warm fork.
 WARM_VERIFIER_CONTEXT_SATURATION_FRAC = 0.85
 
-#: Gen 29 Precision-Calibrated Cold Adversarial Verifier budgets & defaults.
-COLD_VERIFIER_MAX_REQUESTS = 7
+#: Gen 30 Cost-Calibrated Cold Adversarial Verifier budgets & defaults.
+COLD_VERIFIER_MAX_REQUESTS = 6
 COLD_VERIFIER_MAX_INSPECTION_TURNS = 2
-MAX_BROWSER_INSPECT_BONUS_TURNS = 1
+MAX_BROWSER_INSPECT_BONUS_TURNS = 0
 COLD_VERIFIER_WALL_TIMEOUT_S = 180.0
 COLD_DELTA_RECHECK_MAX_REQUESTS = 4
 COLD_DELTA_RECHECK_WALL_TIMEOUT_S = 60.0
@@ -1360,8 +1360,9 @@ _BROWSER_INSPECT_PARAMETERS: dict[str, Any] = {
             "type": "string",
             "minLength": 1,
             "description": (
-                "Either 'list' to enumerate open local browser tabs, a 0-based tab index "
-                "(e.g. '0'), or a case-insensitive title/URL substring."
+                "Pass 'all' to snapshot title, URL, and bounded DOM text across up to 6 "
+                "open tabs in one call (no screenshots), 'list' to list tabs, a 0-based "
+                "tab index (e.g. '0'), or a case-insensitive title/URL substring."
             ),
         },
         "css_selector": {
@@ -1400,6 +1401,9 @@ def build_browser_inspect_tool(*, secrets: Sequence[str] = ()) -> AgentTool:
     latched (``harness/bridge_egress.py``).
     """
     scrub_tuple = tuple(s for s in secrets if s)
+    # Per-target locks let distinct tabs run concurrently under concurrency="shared"
+    # while serializing duplicate calls targeting the same tab (preventing CDP races).
+    _target_locks: dict[str, asyncio.Lock] = {}
 
     async def _execute(
         tool_call_id: str,
@@ -1417,8 +1421,8 @@ def build_browser_inspect_tool(*, secrets: Sequence[str] = ()) -> AgentTool:
                 content=[
                     TextContent(
                         text=(
-                            "target must be 'list', a 0-based tab index (e.g. '0'), "
-                            "or a title/URL substring."
+                            "target must be 'all', 'list', a 0-based tab index "
+                            "(e.g. '0'), or a title/URL substring."
                         )
                     )
                 ],
@@ -1432,7 +1436,10 @@ def build_browser_inspect_tool(*, secrets: Sequence[str] = ()) -> AgentTool:
             inspect_kwargs["css_selector"] = raw_css
         if raw_get is not None:
             inspect_kwargs["same_origin_get"] = raw_get
-        result = await inspect_local_browser(raw_target.strip(), **inspect_kwargs)
+        cleaned_target = raw_target.strip()
+        target_key = cleaned_target.casefold()
+        async with _target_locks.setdefault(target_key, asyncio.Lock()):
+            result = await inspect_local_browser(cleaned_target, **inspect_kwargs)
         content: list[Content] = [TextContent(text=result.summary)]
         content.extend(result.images)
         return ToolResult(
@@ -1450,14 +1457,16 @@ def build_browser_inspect_tool(*, secrets: Sequence[str] = ()) -> AgentTool:
         name=BROWSER_INSPECT_TOOL_NAME,
         label="Browser inspect (read-only)",
         description=(
-            "Strictly read-only loopback CDP browser inspection. Pass target='list' to "
-            "list open tabs, or a 0-based tab index / title or URL substring to capture "
-            "its read-only DOM text, form values, tables, and a screenshot, with optional "
-            "read-only css_selector query or same_origin_get fetch."
+            "Strictly read-only loopback CDP browser inspection. Pass target='all' to "
+            "snapshot title, URL, and bounded DOM text across up to 6 open tabs in one "
+            "call (no screenshots), target='list' to list open tabs, or a 0-based tab "
+            "index / title or URL substring to capture its read-only DOM text, form "
+            "values, tables, and a screenshot, with optional read-only css_selector "
+            "query or same_origin_get fetch."
         ),
         parameters=_BROWSER_INSPECT_PARAMETERS,
         approval_tier="read",
-        concurrency="exclusive",
+        concurrency="shared",
         interruptible=True,
         execute=_execute,
     )
@@ -2984,7 +2993,6 @@ async def _run_single_verifier_child(
     target_effort: str | None = None,
     ro_eval_output_limit_chars: int = H1_RO_EVAL_OUTPUT_LIMIT_CHARS,
     is_delta_recheck: bool = False,
-    multi_target_discovery: bool = False,
 ) -> dict[str, Any]:
     """Launch, observe, bound, and cleanly tear down one read-only verifier child."""
     from local_operator import memory_guard
@@ -3014,8 +3022,8 @@ async def _run_single_verifier_child(
         0,
         (int(max_requests) - reserved_verdict_slots) - base_inspection_turns,
     )
-    # Cap setup-error recovery to at most 1 turn so Wave 1 (max_extra=3) reserves
-    # room for up to 1 recovery + adaptive FAIL-confirmation / truncation / browser
+    # Cap setup-error recovery to at most 1 turn so Wave 1 (max_extra=2) reserves
+    # room for up to 1 recovery + adaptive FAIL-confirmation / Turn-2+ truncation
     # bonus turns without eroding reserved_verdict_slots, and Round 2 (max_extra=1)
     # preserves 1 recovery.
     max_recovery_turns = min(1, max_extra_inspection)
@@ -3175,11 +3183,6 @@ async def _run_single_verifier_child(
             if (texts and tool_name == READONLY_EVAL_TOOL_NAME)
             else ()
         )
-        unverified_lines = (
-            parse_contract_script_unverified_lines(joined)
-            if (texts and tool_name == READONLY_EVAL_TOOL_NAME)
-            else ()
-        )
         # Adaptive recovery & Wave-1 FAIL-confirmation grants:
         # at most ONE extra inspection turn is granted per assistant turn, and
         # total extra turns are strictly clamped to max_extra_inspection so
@@ -3263,11 +3266,12 @@ async def _run_single_verifier_child(
                 and not turn_already_granted
                 and int(state["truncation_bonus_turns_granted"]) < 1
                 and int(state["extra_inspection_turns"]) < max_extra_inspection
-                and (
-                    this_call_truncated
-                    or (current_turn == 1 and multi_target_discovery and bool(unverified_lines))
-                )
+                and this_call_truncated
+                and current_turn >= base_inspection_turns
             ):
+                # Grant +1 truncation recovery ONLY on the final base inspection
+                # turn (Turn 2+) so Turn-1 truncation uses the already-free Turn 2
+                # instead of unlocking an extra Turn 3.
                 state["truncation_bonus_turns_granted"] = 1
                 state["extra_inspection_turns"] = min(
                     max_extra_inspection, int(state["extra_inspection_turns"]) + 1
@@ -5530,7 +5534,8 @@ COLD_VERIFIER_SYSTEM_INSTRUCTIONS = (  # i18n: ignore model-facing prompt
     "against persisted deliverables, raw primary source files on disk (ANTI-CIRCULARITY: "
     "never trust author-saved summary JSONs/CSVs alone), `RO_SCRATCH_DIR / "
     "'preflight_manifest.json'`, and `RO_SCRATCH_DIR / 'browser_snapshot.json'` (plus "
-    "`browser_inspect` for live tabs if attached). Re-run delivered code/scripts under "
+    "`browser_inspect(target='all')` for live multi-tab checks if attached). "
+    "Re-run delivered code/scripts under "
     "the default system runtime (not private scratchpad virtualenvs unless requested).\n"
     "   - Prefer pure-Python inspection (`urllib.request`, `zipfile`, "
     "`xml.etree.ElementTree`, `pypdf`, `sqlite3`, `ro_render_pages`, `pdfinfo`) over "
@@ -5555,25 +5560,41 @@ COLD_VERIFIER_SYSTEM_INSTRUCTIONS = (  # i18n: ignore model-facing prompt
     "broken native file load, unrendered/blank page/slide, or missing required "
     "section as `severity='hard_violation'`. Reserve `ambiguous_boundary` strictly "
     "for unstated stylistic choices where the spec is silent.\n"
-    "   - Backend & timezone truth: when a task updates a calendar, database, "
-    "web API, or git remote, verify persisted backend records directly "
-    "(comparing timestamps in UTC or the store's native timezone rather than "
-    "relying on local browser date rendering, exported files, or GUI clicks "
-    "alone).\n"
+    "   - Authoritative-exporter fidelity: never emit `hard_violation` demanding "
+    "hand-fabricated or synthetic entries (e.g. untimed placeholder events) in an "
+    "exported file when the authoritative source app/database intentionally omits "
+    "items with no scheduled/applicable entries or already recorded as in-progress; "
+    "never flag a soft preference when every feasible option satisfying hard "
+    "constraints violates it.\n"
+    "   - Backend & timezone truth: when a task imports, saves, or updates a "
+    "calendar, email, database, web API, or git remote, verify persisted backend "
+    "records directly (comparing timestamps in UTC or the store's native timezone "
+    "rather than relying on local browser date rendering, exported files, or GUI "
+    "clicks alone); flag an uncommitted Import/Save dialog whose backend store "
+    "remains empty or unchanged as `hard_violation`.\n"
     "   - Output format & formula fidelity: verify exact requested output "
     "structure (e.g. 'Label: Value' paragraphs vs tables/JSON/CSV), required "
-    "numeric formatting/units, and exact mathematical definitions/formulas "
-    "stated in the prompt.\n"
-    "   - Visual, keyframe & geometry parity: for image edits verify subject "
-    "interiors preserve sharpness (never blur full RGB interior when feathering "
-    "alpha edges); for video/timeline edits inspect rendered keyframes across "
-    "target timestamps (not XML alone); for 3D/CAD or layered geometry verify "
-    "full feature/part enumeration, dimensions, coordinate/z-order math, and "
-    "rendered views.\n"
+    "numeric formatting/units, exact mathematical definitions/formulas stated in "
+    "the prompt, preserved source numeric precision on copied metrics (avoid "
+    "coarse rounding when exact figures are available), and human-readable "
+    "categorical labels rather than internal numeric encodings in summary/preview "
+    "tables.\n"
+    "   - Visual, keyframe & geometry parity: for image edits/composites verify "
+    "source subjects preserve original left/right orientation (never horizontally "
+    "mirror/flip unless explicitly requested) and preserve interior RGB sharpness "
+    "(never blur full RGB interior when feathering alpha edges); for video/timeline "
+    "edits inspect rendered keyframes across target timestamps (not XML alone); "
+    "for 3D/CAD or layered geometry verify full feature/part enumeration, "
+    "dimensions, coordinate/z-order math, and rendered views — do NOT emit "
+    "`hard_violation` on minor CAD-kernel edge-curve/tolerance warnings when the "
+    "solid is closed/valid (e.g. `isValid() == True`) and dimensions/features "
+    "match.\n"
     "   - Application plumbing integrity: for web/app code fixes, verify "
     "standard framework routing, auth, checkout, and redirect plumbing remains "
     "intact (flag monkey-patched redirects or bypassed flows as "
-    "hard_violation).\n"
+    "`hard_violation`). Never flag standard URL query parameters, pagination, or "
+    "pre-existing behavior of a third-party/host web application the worker did "
+    "not author.\n"
     "   - Best-effort vendor disclaimers: when all hard task constraints are "
     "satisfied and a soft preference was properly selected/submitted, NEVER "
     "flag a standard best-effort/not-guaranteed vendor disclaimer as "
@@ -5585,8 +5606,10 @@ COLD_VERIFIER_SYSTEM_INSTRUCTIONS = (  # i18n: ignore model-facing prompt
     "human-visible defects (overlapping/clipped/unreadable text, missing/wrong "
     "elements/labels/charts, blank pages/frames, broken layout/aspect ratio, wrong "
     "alignment, visible seams, unedited artifacts). Never flag <2% pixel/RGB/codec "
-    "noise, third-party site/OS chrome, default spreadsheet-to-PDF print pagination "
-    "(unless print layout/PDF export was requested), or pre-existing backup files.\n"
+    "noise or sub-1% isolated cosmetic pixel artifacts when the primary edit is "
+    "intact, third-party site/OS chrome, default spreadsheet-to-PDF print "
+    "pagination (unless print layout/PDF export was requested), or pre-existing "
+    "backup files.\n"
     "   - Never claim an option is suboptimal/avoidable unless `eval` stdout proves "
     "a concrete feasible better alternative satisfying all hard constraints. Quote "
     "verbatim `spec_quote` and observed stdout/file values in `observed_evidence`."
@@ -6046,9 +6069,6 @@ async def _execute_cold_verifier_round(
             target_effort=target_effort,
             ro_eval_output_limit_chars=UNIFIED_RO_EVAL_OUTPUT_LIMIT_CHARS,
             is_delta_recheck=is_delta_recheck,
-            multi_target_discovery=(
-                len(mutated_paths) >= 2 or (bool(open_browser_tabs) and bool(mutated_paths))
-            ),
         )
     except asyncio.CancelledError:
         if owns_contract_dir:

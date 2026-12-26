@@ -3093,6 +3093,93 @@ def test_the_status_probe_reads_only_the_records_and_never_walks_the_store(tmp_p
     asyncio.run(feed.close())
 
 
+def test_a_live_session_title_sidecar_write_emits_a_catalogue_invalidation(tmp_path):
+    """A ``title.json`` write moves none of ``_catalogue_probe``'s terms, yet the
+    sidebar must refetch promptly — and ONLY for live record sessions."""
+    from local_operator.resume import write_session_title
+
+    root = tmp_path
+    sid = "a1" * 6
+    cold_sid = "b2" * 6
+    _listable_session(root, sid)
+    _listable_session(root, cold_sid)
+    feed = _feed(root)
+    rec_path = _record_publish(root, sid)
+    feed._take_baseline()
+    subscription = feed.subscribe()
+
+    def tick_status() -> list[dict[str, Any]]:
+        feed._status_probed_at = 0.0
+        feed._catalogue_probed_at = time.monotonic()
+        _tick(feed)
+        return [f for f in _queued(subscription) if f["type"] == "catalogue"]
+
+    # Baseline status + title stamps, then drain the startup edge frames.
+    asyncio.run(feed._probe_status())
+    tick_status()
+    _queued(subscription)
+    assert feed._title_stamps == {sid: None}
+    assert cold_sid not in feed._title_stamps
+
+    token_before = feed._catalogue_probe()[0]
+    write_session_title(
+        root / "sessions" / sid,
+        "First generated billing title",
+        user_set=False,
+        past_names=[],
+    )
+    assert (
+        feed._catalogue_probe()[0] == token_before
+    ), "fixture must reproduce the blind spot: membership token unchanged"
+    frames = tick_status()
+    assert len(frames) == 1, frames
+    first_rev = frames[0]["payload"]["revision"]
+
+    # Quiet follow-up poll emits nothing further (stamps committed).
+    assert tick_status() == []
+
+    # A second rename with a different length moves size/mtime again.
+    write_session_title(
+        root / "sessions" / sid,
+        "A revised billing reconciliation title",
+        user_set=False,
+        past_names=[],
+    )
+    frames2 = tick_status()
+    assert len(frames2) == 1
+    assert frames2[0]["payload"]["revision"] > first_rev
+
+    # Cold session with NO runtime record is never scanned by the 1 Hz stamp probe.
+    write_session_title(
+        root / "sessions" / cold_sid, "Cold session rename", user_set=True, past_names=[]
+    )
+    assert tick_status() == []
+    assert cold_sid not in feed._title_stamps
+
+    # Explicit writer doorbell coalesces into the next tick.
+    feed.invalidate_catalogue()
+    _tick(feed)
+    assert len([f for f in _queued(subscription) if f["type"] == "catalogue"]) == 1
+
+    # Vanished record prunes its stamp; a reappearing record baselines fresh.
+    rec_path.unlink()
+    tick_status()  # losing a live record may itself emit a status catalogue
+    assert feed._title_stamps == {}
+    _queued(subscription)
+    _record_publish(root, sid)
+    tick_status()  # a reappearing live record may itself emit a status catalogue
+    _queued(subscription)
+    assert sid in feed._title_stamps
+    write_session_title(
+        root / "sessions" / sid,
+        "Title after runtime recreate",
+        user_set=False,
+        past_names=[],
+    )
+    assert len(tick_status()) >= 1
+    asyncio.run(feed.close())
+
+
 # ----------------------------------------------------------------------------
 # Remediation round 1 (review + QA): the reader's I/O, the clock in one label,
 # the invalidation a section move needs, and the order a row is painted in.

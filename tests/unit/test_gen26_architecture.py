@@ -222,8 +222,8 @@ async def test_gen26_pillar1_rollback_oversteering_and_50pct_wall_removed(tmp_pa
     assert loop_mod.AUTONOMOUS_GUI_EARLY_MIN_STEPS == 32
     assert loop_mod.AUTONOMOUS_GUI_STREAK_NUDGE_STEPS == 35
     assert loop_mod.MCP_SCHEMA_ERROR_NUDGE_THRESHOLD == 2
-    assert builtin.EXEC_OUTPUT_LIMIT_CHARS == 4 * 1024
-    assert builtin.BASH_OUTPUT_LIMIT_CHARS == 4 * 1024
+    assert builtin.EXEC_OUTPUT_LIMIT_CHARS == 8 * 1024
+    assert builtin.BASH_OUTPUT_LIMIT_CHARS == 8 * 1024
     assert builtin.BASH_5M_TTL_SOFT_DETACH_SECONDS == 260.0
     assert DUPLICATE_READ_TEXT_MAX_AGE_ASSISTANT_TURNS == 6
 
@@ -257,7 +257,7 @@ async def test_gen26_pillar1_rollback_oversteering_and_50pct_wall_removed(tmp_pa
     eval_desc = eval_tool.build_eval_tool().description
     assert "Prefer over bash" not in eval_desc
     assert "Use for Python computation" in eval_desc
-    assert ">=2 without max_edge" in eval_desc
+    assert ">=3 without max_edge" in eval_desc
 
     # Ranged reads never inject the anti-read 3rd-page tip.
     log_file = tmp_path / "big.txt"
@@ -362,11 +362,12 @@ async def test_gen26_pillar1_vision_and_context_retention_recovery() -> None:
     assert hasattr(loop_mod.AgentLoop, "_compose_read_image_chunk")
     assert loop_mod.READ_BATCH_CONTACT_SHEET_MIN_COUNT == 2
     assert loop_mod.READ_BATCH_CONTACT_SHEET_MAX_TILES == 4
-    assert loop_mod.READ_BATCH_CONTACT_SHEET_MAX_EDGE == 1568
+    assert loop_mod.READ_BATCH_CONTACT_SHEET_PAIR_MAX_EDGE == 1024
+    assert loop_mod.READ_BATCH_CONTACT_SHEET_MAX_EDGE == 1280
     assert eval_tool.EVAL_IMAGE_DEFAULT_EDGE == 896
     assert eval_tool.EVAL_IMAGE_BATCH_DEFAULT_EDGE == 896
-    assert eval_tool.EVAL_IMAGE_CONTACT_SHEET_MIN_COUNT == 2
-    assert eval_tool.EVAL_IMAGE_CONTACT_SHEET_MAX_EDGE == 1568
+    assert eval_tool.EVAL_IMAGE_CONTACT_SHEET_MIN_COUNT == 3
+    assert eval_tool.EVAL_IMAGE_CONTACT_SHEET_MAX_EDGE == 1280
     assert eval_worker._IMAGE_SHRINK_DEFAULT_EDGE == 896
     assert pruning.STALE_TOOL_READ_IMAGES_TRIGGER == 12
     assert pruning.STALE_TOOL_READ_IMAGES_KEEP == 4
@@ -384,7 +385,7 @@ async def test_gen26_pillar1_vision_and_context_retention_recovery() -> None:
     assert len(blocks_4) == 1
     assert any("contact sheet: 4 images tiled" in ln for ln in lines_4)
     with Image.open(io.BytesIO(base64.b64decode(blocks_4[0].data))) as sheet4:
-        assert max(sheet4.size) <= 1568
+        assert max(sheet4.size) <= 1280
         assert max(sheet4.size) > 1024
 
     # Single image stays individual at 896px.
@@ -406,7 +407,7 @@ async def test_gen26_pillar1_vision_and_context_retention_recovery() -> None:
     assert len(blocks_5) == 1
     assert any("contact sheet: 5 images tiled" in ln for ln in lines_5)
     with Image.open(io.BytesIO(base64.b64decode(blocks_5[0].data))) as sheet:
-        assert max(sheet.size) <= 1568
+        assert max(sheet.size) <= 1280
         assert max(sheet.size) > 1024  # sharper than Gen 25's 1024px cap!
 
     # 5 images WITH explicit max_edge=1280 respect explicit zoom (no silent tiling)!
@@ -507,9 +508,9 @@ def test_gen26_pillar1_nested_mcp_schema_lifting_and_first_error_hint() -> None:
 async def test_gen26_pillar2_unshackled_4turn_8k_and_browser_bonus_turns(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert cv.COLD_VERIFIER_MAX_REQUESTS == 7
+    assert cv.COLD_VERIFIER_MAX_REQUESTS == 6
     assert cv.COLD_VERIFIER_MAX_INSPECTION_TURNS == 2
-    assert cv.MAX_BROWSER_INSPECT_BONUS_TURNS == 1
+    assert cv.MAX_BROWSER_INSPECT_BONUS_TURNS == 0
     assert cv.COLD_VERIFIER_WALL_TIMEOUT_S == 180.0
     assert cv.UNIFIED_RO_EVAL_OUTPUT_LIMIT_CHARS == 8 * 1024
     assert cv.COLD_DELTA_RECHECK_MAX_REQUESTS == 4
@@ -1866,9 +1867,9 @@ async def test_gen26_wave1_m3_browser_bonus_no_double_grant_and_preserves_verdic
             needs_visual_audit=False,
         )
         assert out_b.merged_verdict == "PASS"
-        # Gen 29: base=2 + 1 browser bonus + 1 recovery = effective=4 (max_extra=3)
-        # -> Turn 5 MUST be refused and total requests <= 7!
-        assert refused_turn_b == 5
+        # Gen 30: base=2 + 0 browser bonus + 1 recovery = effective=3 (max_extra=2)
+        # -> Turn 4 MUST be refused and total requests <= 6!
+        assert refused_turn_b == 4
         assert out_b.h1.requests <= cv.COLD_VERIFIER_MAX_REQUESTS
         cv.cleanup_contract_dir(out_b.contract_dir)
     finally:

@@ -1,0 +1,32 @@
+{
+  "schema": 1,
+  "locale": "ur",
+  "namespace": "wire.errors.approval_signing",
+  "history_sha256": "b2bcf2022f8e227a0a41ec354e4b86074183daff4b6407470f28a06fb0d4a81d",
+  "entries": [
+    {
+      "locale": "ur",
+      "namespace": "wire.errors.approval_signing",
+      "source_sha256": "db95a4e30bf3aad358e7af9232e4695e79e2155925dea595681a3489729fcf92",
+      "target_sha256": "f23572b4e0b60a25ec9ad7a168cefd69e14f7fe7c0e5b59f7e9cc48b17bed224",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-25",
+        "fallback": "none"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-25",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "fallback_used": false,
+        "session": "34e291551149"
+      },
+      "status": "passed",
+      "note": "PR #5907 independent audit @ea8d1e417fa7 (i18n-auditor, kimi-k3.2-flash): 6/6 pass, 0 unresolved blocker/major, 0 placeholders. sha256+HEAD verified; logical order, 0 bidi controls, Urdu ں/ک/ی codepoints, (nonce) gloss, Latin commands and انکار کریں label OK."
+    }
+  ]
+}

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "local-operator"
-version = "0.132.49"
+version = "0.132.52"
 description = "A team of proactive AI assistants that can work together behind the scenes to help you get mundane tasks done so you can focus on the fun stuff."
 readme = "README.md"
 authors = [{ name = "Radient Inc.", email = "contact@radienthq.com" }]
@@ -412,10 +412,14 @@ local_operator = [
     # identity and the provisioning profile, so it is never in a source tree — the
     # release job builds it and `packaging/macos/make_macos_wheel.py` injects it at
     # `local_operator/operator/macos/lop-keyagent.app/`, which is where
-    # `keyagent.helper_bundle_path()` looks. A source install or a non-macOS wheel
-    # therefore has no helper at all, and `lop operator status` says so in as many
-    # words (a broken install, not a host without a presence store) rather than
-    # silently dropping to a file-backed key. `packaging/macos/` ships in the sdist
+    # `keyagent.helper_bundle_path()` looks. A source wheel therefore omits a bundle
+    # of its own. On macOS, generation snapshot installs (`install_into_generation`)
+    # carry over a verified `lop-keyagent.app` from an existing generation into the
+    # candidate and refuse promotion on `secure-enclave`-anchor hosts if none is
+    # available (`update.py::_ensure_source_keyagent`), so `lop-update` after a merge
+    # does not strand Secure Enclave while PyPI publishes; a non-macOS source install
+    # has no helper, which `lop operator status` reports as a broken install rather
+    # than silently dropping to a file-backed key. `packaging/macos/` ships in the sdist
     # because it is referenced from the repository root, and that is the point: the
     # build inputs are public, the signed output is not committed.
     "mobile/web/.gitignore",

@@ -120,9 +120,11 @@ _INLINE_AUTH_TOKEN_RE = re.compile(
 )
 _INLINE_BEARER_RE = re.compile(r"(?i)(\bBearer\s+)([A-Za-z0-9._~+/=-]{6,})")
 #: Maximum non-blank tabs snapshotted concurrently in ``target="all"`` mode.
-MAX_MULTI_TAB_SNAPSHOTS = 4
+MAX_MULTI_TAB_SNAPSHOTS = 6
 #: Maximum formatted characters per tab in ``target="all"`` multi-tab mode.
-MULTI_TAB_PER_TAB_TEXT_CHARS = 1_500
+MULTI_TAB_PER_TAB_TEXT_CHARS = 1_000
+#: Combined character cap for ``target="all"`` multi-tab text summaries.
+MAX_MULTI_TAB_TOTAL_CHARS = 6 * 1024
 #: Overall wall timeout for ``target="all"`` multi-tab batch snapshots.
 DEFAULT_MULTI_TAB_TIMEOUT_S = 5.0
 #: Maximum tab PNG screenshots pre-captured into ``RO_SCRATCH_DIR`` for visual audit.
@@ -2224,6 +2226,11 @@ async def inspect_local_browser(
         if tz_header:
             header_lines.append(scrub_secrets(tz_header, secrets))
         combined_summary = "\n".join(header_lines) + "\n\n" + "\n\n---\n\n".join(summary_chunks)
+        if len(combined_summary) > MAX_MULTI_TAB_TOTAL_CHARS:
+            combined_summary = (
+                combined_summary[: MAX_MULTI_TAB_TOTAL_CHARS - 32].rstrip()
+                + "\n[...multi-tab snapshot capped]"
+            )
         return BrowserInspectResult(
             images=[],
             summary=combined_summary,

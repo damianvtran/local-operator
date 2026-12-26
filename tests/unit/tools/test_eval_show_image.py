@@ -339,7 +339,7 @@ async def test_max_edge_default_and_clamping_bounds(context: ToolContext, tmp_pa
 async def test_four_image_cap_returns_clear_message_without_failing_cell(
     context: ToolContext,
 ) -> None:
-    png = _make_png_bytes(64, 64)
+    png = _make_png_bytes(800, 600)
     b64 = base64.b64encode(png).decode("ascii")
 
     code = (
@@ -562,7 +562,7 @@ async def test_show_image_caption_scrubs_multiline_and_boundary_straddling_secre
     store.store_credential("K_STRAD", straddle_secret, "vault", trim=False)
     ctx = ToolContext(cwd=str(tmp_path), session_id="eval-img-secret-edge", variables=store)
 
-    png = _make_png_bytes(64, 64)
+    png = _make_png_bytes(800, 600)
     b64 = base64.b64encode(png).decode("ascii")
 
     # Cell 1 binds both secrets; Cell 2 passes them into show_image() captions so

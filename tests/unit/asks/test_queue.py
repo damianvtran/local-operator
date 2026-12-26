@@ -1471,6 +1471,35 @@ def test_a_revision_while_the_append_is_in_flight_is_refused(tmp_path: Path):
     assert refused["ok"] is False and refused["error"] == DELIVERED_REFUSAL
 
 
+@pytest.mark.parametrize("inline, fail_append", [(True, False), (True, True), (False, False)])
+def test_answer_kick_only_reconciles_if_handoff_still_needed(
+    tmp_path: Path, inline: bool, fail_append: bool
+) -> None:
+    """RPCs reconcile inline; a synchronous answer can rely on the fallback alone."""
+    session = FakeSession(persist_at_delivery=False)
+    queue = _queue(tmp_path, session)
+    ask_id = queue.enqueue(_questions(), None)["details"]["ask_id"]
+    row_id = store.response_row_id(ask_id)
+    published: list[bool] = []
+    session.publish_ask_state = lambda: published.append(True)  # type: ignore[attr-defined]
+
+    async def scenario() -> None:
+        assert queue.respond(ask_id, {"q0": ["yes"]})["ok"]
+        if inline:
+            assert await queue.reconcile() == [row_id]
+        if fail_append:
+            queue.begin_row_commit(row_id)
+            queue.finish_row_commit(row_id, durable=False)
+        published.clear()
+        await asyncio.gather(*session.spawned)
+        assert len(published) == int(not inline or fail_append)
+        assert len(session.batches) == 1 + int(fail_append)
+        assert queue.projection()[0]["delivered"] is False
+        queue.dispose()
+
+    _run(scenario())
+
+
 def test_a_failed_append_releases_the_handoff_so_the_next_reconcile_retries(
     tmp_path: Path,
 ):

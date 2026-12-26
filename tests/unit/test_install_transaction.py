@@ -39,6 +39,21 @@ def isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
     monkeypatch.setattr(update, "_download_candidate_artifact", download)
     monkeypatch.setattr(update, "_verify_candidate_runtime", lambda _generation: None)
+    # Never read the developer host's real /Library operator anchor when
+    # verifying synthetic source candidates (macOS secure-enclave gate).
+    from local_operator.operator import trust
+
+    monkeypatch.setattr(
+        trust,
+        "load_anchor",
+        lambda uid=None: trust.AnchorLoad(
+            anchor=None,
+            path=trust.anchor_path(uid),
+            root_owned=False,
+            reason="synthetic fixture: no installed anchor",
+            exists=False,
+        ),
+    )
     return tmp_path
 
 

@@ -28,6 +28,7 @@ import pytest
 from local_operator import heavy_lease
 from local_operator.agents import AgentRegistry
 from local_operator.config import ConfigManager
+from local_operator.session import naming
 from local_operator.session.attached import AttachedSession
 from local_operator.session.runtime import registry
 from tests.e2e.harness import NO_NOTIFY_ENV
@@ -59,6 +60,17 @@ class Rig:
     # -- the model
     def reply(self, body: dict[str, Any]) -> tuple[str, dict[str, Any]] | str:
         messages = body.get("messages", [])
+        naming_prompts = (naming.TITLE_SYSTEM_PROMPT, naming.THEME_SYSTEM_PROMPT)
+        is_naming = (
+            messages
+            and messages[0].get("role") == "system"
+            and messages[0].get("content") in naming_prompts
+        )
+        # Prompt-door naming shares the provider endpoint: answer title/retitle calls
+        # with the no-title sentinel without appending naming wires or running turn/child
+        # tool routing, so `self.wires` holds only real turn bodies.
+        if is_naming:
+            return "<title/>"
         wire = json.dumps(messages)
         self.wires.append(wire)
         called = [

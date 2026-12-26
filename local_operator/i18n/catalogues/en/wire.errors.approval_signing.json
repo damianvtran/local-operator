@@ -1,0 +1,8 @@
+{
+  "wire.errors.approval_signing.signer_unavailable_card": "This approval is still waiting: local operator-key signing isn't working on this computer (the key helper is missing, unverified, or failed to run), so nothing was sent. Repair this install with lop update or by reinstalling Local Operator, or approve from a paired phone. Denying it works from here.",
+  "wire.errors.approval_signing.signer_unavailable_command": "This session's gate is still at ask: local operator-key signing isn't working on this computer (the key helper is missing, unverified, or failed to run), so nothing was sent. Repair this install with lop update or by reinstalling Local Operator, or loosen it from a paired phone. /approvals ask still tightens it here.",
+  "wire.errors.approval_signing.gesture_not_completed_card": "Authorisation wasn't completed (cancelled or timed out) — nothing was approved. Approve again to retry, or deny.",
+  "wire.errors.approval_signing.gesture_not_completed_command": "Authorisation wasn't completed (cancelled or timed out) — the command wasn't sent and nothing changed. Run it again to retry. /approvals ask still tightens it here.",
+  "wire.errors.approval_signing.challenge_unavailable_card": "This approval is still waiting: this computer couldn't get a fresh authorisation challenge from the session, so nothing was sent and nothing was approved. Try approving again. Denying it works from here.",
+  "wire.errors.approval_signing.challenge_unavailable_command": "This session's gate is still at ask: this computer couldn't get a fresh authorisation challenge from the session, so the command wasn't sent and nothing changed. Try the command again in a moment. /approvals ask still tightens it here."
+}

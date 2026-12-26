@@ -106,7 +106,7 @@ from local_operator.mobile.types import (
 )
 from local_operator.profile_actions import ProfileActionReply
 from local_operator.providers.local import LOCAL_PROVIDER_IDS
-from local_operator.session import open_trace
+from local_operator.session import open_io, open_trace
 from local_operator.session.attachments import AttachmentStore, store_for_transcript_dir
 from local_operator.session.cold_metadata import (
     ColdMetadata,
@@ -2418,7 +2418,7 @@ class AttachedSession:
             with trace.phase("transcript_exists") if trace else contextlib.nullcontext():
                 directory = config_dir / "sessions" / session_id
                 has_transcript = _compression.has_transcript(directory)
-                self._cold_boundary = await asyncio.to_thread(spend_boundary, directory)
+                self._cold_boundary = await open_io.offload(spend_boundary, directory)
             # THE DEFERRED RECORD IS READ BEFORE THE SYNTHESIS, so a HIT can hand the
             # model resolution the journal's selection the record already proved
             # (``ColdMetadata.selection``) instead of re-scanning the journal for it —
@@ -2473,7 +2473,7 @@ class AttachedSession:
                 # Children can persist a roster before the parent's first transcript
                 # row. Absence of that file must not hide independently durable spend.
                 state = await self._restore_cold_details(state)
-                state = await asyncio.to_thread(self._cold_goal, state)
+                state = await open_io.offload(self._cold_goal, state)
             with trace.phase("install_prepare") if trace else contextlib.nullcontext():
                 # THE INSTALL'S STATE-SIZED WORK, PAID OFF THE CALLER'S LOOP. The
                 # desktop opens cold facades on the ONE serving event loop, and on
@@ -2486,7 +2486,7 @@ class AttachedSession:
                 # object: nothing else holds it, and nothing is published until
                 # ``_install_frontend`` below, which stays synchronous so the
                 # install itself is still one step on the loop.
-                frozen, detached_jobs = await asyncio.to_thread(_prepare_cold_install, state)
+                frozen, detached_jobs = await open_io.offload(_prepare_cold_install, state)
             with trace.phase("install_finalize") if trace else contextlib.nullcontext():
                 # THE ONE INSTALL THAT IS A RESTORE. Everything in ``state`` here was
                 # read out of the durable checkpoint, so the MCP round it carries is
@@ -2723,7 +2723,7 @@ class AttachedSession:
             # worker may.
             trace = getattr(self, "_cold_open_trace", None)
             if trace is None:
-                durable = await asyncio.to_thread(FrontendSessionState.model_validate, raw)
+                durable = await open_io.offload(FrontendSessionState.model_validate, raw)
             else:
                 durable = await trace.worker(
                     open_trace.ColdWorkerPhase.DURABLE_VALIDATE,
@@ -2759,7 +2759,7 @@ class AttachedSession:
         # registry (directory + brief files), and every other read this open
         # makes is off the loop for the same reason (agent review round 1,
         # MINOR-3). Best-effort either way.
-        cold_agent, cold_team, cold_identity = await asyncio.to_thread(
+        cold_agent, cold_team, cold_identity = await open_io.offload(
             self._cold_attachment_slots, durable.active_agent, durable.active_team
         )
         restored = state.model_copy(
@@ -3947,7 +3947,7 @@ class AttachedSession:
             # owner delegates to that same function, so THIS DEVICE'S BEHAVIOUR IS
             # UNCHANGED, and a remote owner asks the peer and reproduces both of
             # its states ("no owner" and "an owner that published no record").
-            record, owner = await asyncio.to_thread(self._owner.locate)
+            record, owner = await open_io.offload(self._owner.locate)
             if _owner_lookup_trace is not None:
                 # Observe the existing result before local recovery can turn
                 # PID-only into a record. Memo/retained/cancelled reads that
@@ -3971,7 +3971,7 @@ class AttachedSession:
                 # ``locate`` has already asked the peer both of the questions this
                 # fallback exists for, and its answer is the only one that can be
                 # true here.
-                record = await asyncio.to_thread(dialable_owner_record, self._config_dir, owner)
+                record = await open_io.offload(dialable_owner_record, self._config_dir, owner)
             if record is None or self._disposed:
                 if budget is not None:
                     self._note_read_cold_reason(record, owner)
@@ -4498,6 +4498,11 @@ class AttachedSession:
         except (ApprovalDetailReviewRequired, OperatorAuthorityRequired):
             # These refusals leave the card parked (the route replies 422 with
             # ``still_pending``). A retry must never turn one into a receipt.
+            # Includes AttachClient's pre-send local signing refusals
+            # (OperatorSignerUnavailable / OperatorGestureNotCompleted /
+            # OperatorChallengeUnavailable / OperatorAuthorityUnconfigured),
+            # which subclass OperatorAuthorityRequired and are also raised
+            # directly by the first _issue above (outside this except's reach).
             raise
         except (OwnerAckTimeout, ValueError, RuntimeError) as error:
             # NARROW ON PURPOSE (agent review round 1, MINOR-1). These are the
@@ -4776,13 +4781,21 @@ class AttachedSession:
         """
         try:
             await call()
+        except OperatorAuthorityRequired as exc:
+            # An authority/signer refusal leaves the ask UNDECIDED and carries a
+            # stable ``code`` the desktop answer route answers as 422
+            # ``still_pending: true`` rather than a 409 that tells the renderer
+            # the card is gone. The verdict-dict shape is kept (TUI callers read
+            # ``ok``/``error``), with ``code`` named exactly as
+            # ``Session.bridge_decide``'s ``_refuse_with_code`` already names it.
+            return {"ok": False, "error": str(exc), "code": exc.code}
         except (ValueError, RuntimeError, ConnectionError) as exc:
             return {"ok": False, "error": str(exc) or "the ask was refused"}
-        # The OWNER's exact shape: ``{"ok": ...}`` and an ``"error"`` when it is
-        # False, with nothing else. The wire returns a detail string, but the
-        # dock reads only these two keys, and a third one here would be a
-        # second contract the caller has to know about (agent review round 5,
-        # NIT).
+        # The OWNER's exact shape for an ordinary refusal/acceptance:
+        # ``{"ok": ...}`` and an ``"error"`` when it is False, with nothing else.
+        # The wire returns a detail string, but the dock reads only these two
+        # keys (agent review round 5, NIT); only typed authority refusals above
+        # carry ``code``, on the ``Session.bridge_decide`` refusal precedent.
         return {"ok": True}
 
     async def _ask_client_method(
@@ -5747,6 +5760,19 @@ class AttachedSession:
                 if not self._foreground_waiting:
                     self._foreground_arrived.clear()
 
+    async def _runtime_present_for_queue(self) -> bool:
+        """Whether a runtime record or owner pid exists (off-loop, never raises).
+
+        Used by bind timeouts/exhaustion to tell a slow-booting or busy owner
+        (queueable by the desktop inbox) apart from a genuinely absent/stopped
+        session (which keeps ``runtime_unreachable``).
+        """
+        try:
+            record, pid = await asyncio.to_thread(self._owner.locate)
+        except Exception:  # noqa: BLE001 — an unreadable registry proves nothing alive
+            return False
+        return record is not None or pid is not None
+
     async def _bind_under_lock(
         self,
         *,
@@ -5810,12 +5836,18 @@ class AttachedSession:
                 )
             except TimeoutError as error:
                 # The engage ran out of deadline — either its own 30 s or, when a
-                # foreground caller arrived, the yield budget above. Both mean the
-                # same thing to this caller (no runtime was reached in the time
-                # available), and `_ensure_bound` is documented to fail with
-                # `ConnectionError`, so a bare `TimeoutError` escaping here would
-                # reach surfaces that only catch the latter.
+                # foreground caller arrived, the yield budget above. Still a
+                # `ConnectionError` subtype so existing catchers are unaffected;
+                # but when a runtime record or owner pid exists the owner is
+                # slow-booting or busy, NOT unreachable: raise
+                # RuntimeUnresponsiveError so desktop admission queues durably
+                # instead of answering 503 runtime_unreachable.
                 logger.debug("engage timed out for %s: %s", self._session_id, error)
+                if (
+                    not getattr(self, "_deliberate_stop", False)
+                    and await self._runtime_present_for_queue()
+                ):
+                    raise RuntimeUnresponsiveError(self._unavailable_reason()) from error
                 raise ConnectionError(self._unavailable_reason()) from error
             except RuntimeStartupError as error:
                 # engage_runtime now fails FAST once no candidate can start,
@@ -5927,6 +5959,7 @@ class AttachedSession:
 
         delay = _BIND_RETRY_INITIAL_S
         last_error: BaseException | None = None
+        last_attempt_owner_present = False
         for attempt in range(_BIND_RETRY_ATTEMPTS):
             # Re-checked on EVERY attempt, not once on entry. The awaits
             # below (a dial, a sync wait, a backoff sleep) are all points
@@ -5958,6 +5991,7 @@ class AttachedSession:
             # down turns on the difference between "no owner" and "an owner that
             # published no live record" (§3.4).
             record, owner = await asyncio.to_thread(self._owner.locate)
+            last_attempt_owner_present = record is not None or owner is not None
             if wait_for_publication is not None and not self._disposed:
                 # Only the publication-waiting callers opt in (every remote
                 # pilot verb since 2026-11-25), only after a successful engage, and
@@ -6044,6 +6078,13 @@ class AttachedSession:
                 # arms above deliberately keep the error as-is: disposal says
                 # nothing about whether the owner lives.
                 if last_error is not None:
+                    # Narrow the downgrade ONLY for runtime_alive (a sync
+                    # envelope that timed out on a live socket). An
+                    # owner_alive welcome timeout followed by a vanished
+                    # record still proves the owner has gone since (R1-1),
+                    # so its disposition drops to plain ConnectionError.
+                    if getattr(last_error, "runtime_alive", False):
+                        raise last_error
                     if getattr(last_error, "owner_alive", False):
                         raise ConnectionError(str(last_error)) from last_error
                     raise last_error
@@ -6088,6 +6129,33 @@ class AttachedSession:
                 await asyncio.sleep(min(delay, remaining))
                 delay = min(delay * _BIND_RETRY_FACTOR, _BIND_RETRY_DELAY_CAP_S)
         if last_error is not None:
+            lowered = str(last_error).lower()
+            if (
+                isinstance(last_error, TimeoutError)
+                and not isinstance(last_error, (RuntimeUnresponsiveError, ConnectionRefusedError))
+                and not getattr(last_error, "owner_alive", False)
+                and not getattr(last_error, "actionable", False)
+                and "connection refused" not in lowered
+                and "connect call failed" not in lowered
+                and not getattr(self, "_deliberate_stop", False)
+                and not self._disposed
+                # Reuse the final attempt's already-performed locate read
+                # (freshest observation before the final dial failure) so
+                # exhaustion never re-reads the record a 4th time: one
+                # discovery read per attempt is the contract callers price.
+                and last_attempt_owner_present
+            ):
+                # ONLY a local TimeoutError sync timeout qualifies: retries
+                # exhausted (or yielded budget) while a record or owner pid
+                # still exists is a queueable slow-boot/busy owner. ConnectionError
+                # is broader than load — it also covers remote-stream transport
+                # observations (RemoteStreamUnresponsiveError) and explicit
+                # refusal frames (RemoteStreamRefused) that must keep their own
+                # disposition at surfaces like the network pilot (pinned by
+                # test_pilot_remote_busy), not relabelled as runtime load. A
+                # refused connection (closed port) likewise never converts:
+                # nothing is listening there to read a queue or boot further.
+                raise RuntimeUnresponsiveError(str(last_error)) from last_error
             raise last_error
 
     async def _consume_model_override(self) -> None:
@@ -7079,7 +7147,7 @@ class AttachedSession:
         self._live_message_phase = {}
         self._seed_skipped_replay_durable_ids(frontend)
         delta = (
-            await asyncio.to_thread(
+            await open_io.offload(
                 read_appended_messages_since,
                 self._config_dir / "sessions" / self._session_id,
                 expected_ino=prev_wm[0],
@@ -7095,7 +7163,7 @@ class AttachedSession:
             if messages:
                 self._replay_durable_suffix(messages)
         else:
-            self._local_replay_watermark = await asyncio.to_thread(
+            self._local_replay_watermark = await open_io.offload(
                 self._capture_local_journal_watermark
             )
             resync = self._history_resync_callback
@@ -7134,7 +7202,7 @@ class AttachedSession:
             self._history_ids = set()
             self._live_message_phase = {}
             self._seed_skipped_replay_durable_ids(frontend)
-            self._local_replay_watermark = await asyncio.to_thread(
+            self._local_replay_watermark = await open_io.offload(
                 self._capture_local_journal_watermark
             )
             self._filter_known_messages()
@@ -8105,7 +8173,7 @@ class AttachedSession:
         if replay is None:
             replay = await load_cold_replay(
                 key,
-                lambda: asyncio.to_thread(
+                lambda: open_io.offload(
                     self._cold_replay,
                     key=key,
                     want_checkpoint=want_checkpoint,
@@ -8197,14 +8265,14 @@ class AttachedSession:
         trace = getattr(self, "_cold_open_trace", None)
         if witness is None or path is None:
             return None
-        record = await asyncio.to_thread(read_cold_metadata, path, witness_for(witness))
+        record = await open_io.offload(read_cold_metadata, path, witness_for(witness))
         if trace is not None:
             trace.fields["metadata_record"] = "hit" if record is not None else "miss"
         if record is None:
             # A traced MISS records only the proof's fixed reasons, counts
             # and times. No stats allocation or lookup clock on untraced opens.
             stats: dict[str, Any] | None = {} if trace is not None else None
-            record = await asyncio.to_thread(build_cold_tail_metadata, witness, path, stats)
+            record = await open_io.offload(build_cold_tail_metadata, witness, path, stats)
             if trace is not None and stats is not None:
                 trace.fields.update(stats)
         if record is None:

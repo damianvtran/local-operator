@@ -1394,6 +1394,22 @@ async def test_the_desktop_route_cannot_loosen_a_runtime_this_backend_did_not_st
     remote = None
     try:
         remote = await _follower(tmp_path, live.record)
+        # A non-spawning AttachClient on a signature-advertising runtime now
+        # refuses LOCALLY (typed) when local signing fails rather than sending a
+        # doomed unsigned frame. Pin the local no-key condition explicitly so
+        # this cell exercises the unconfigured category on every OS/backend
+        # (macOS Secure Enclave absent helper vs Linux file-only no key) instead
+        # of depending on what the test machine happens to have installed.
+        import local_operator.mobile.attach_client as attach_mod
+        from local_operator.operator.keychain import KeyBackendError
+
+        def no_local_key(**_kw: Any) -> Any:
+            raise KeyBackendError(
+                "no operator key on this machine — ask Local Operator to set up "
+                "operator authority (one approval and one admin password prompt)"
+            )
+
+        monkeypatch.setattr(attach_mod, "sign_challenge", no_local_key)
         # THE TYPED CATEGORY, not a bare RuntimeError: the desktop route (and the
         # relay, and the attach screen) carry this by its ``code`` and render its
         # copy, which is what stops the desktop answering 503
@@ -1422,6 +1438,21 @@ async def test_the_desktop_route_cannot_loosen_a_runtime_this_backend_did_not_st
             refused.value
         )
         assert live.handle._auto_approve is False
+
+        # The RUNTIME's own unconfigured refusal on an unsigned wire frame is
+        # unchanged too (raw dial bypassing client-side signing).
+        raw = await _dial(live.record, client="attach")
+        try:
+            refused_frame = await _send(
+                raw,
+                None,
+                {"op": "slash_result", "command": "approvals", "args": "auto", "images": []},
+            )
+            assert refused_frame["op"] == "error", refused_frame
+            assert refused_frame.get("error_code") == "operator_authority_unconfigured"
+            assert OPERATOR_AUTHORITY_REQUIRED_UNCONFIGURED_NOTICE in refused_frame["message"]
+        finally:
+            raw.close()
     finally:
         if remote is not None:
             await remote.dispose()
