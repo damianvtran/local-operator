@@ -46,7 +46,7 @@ import {
 	resetAttemptSettled, resetAttemptStart, resetFlowCancel, resetFlowConfirm,
 	resetFlowSettle, resetFlowStart, resetFlowLate, resetOutcomeKey, resetRefreshPhase, resetTarget,
 	RESET_ATTEMPTS_EMPTY, RESET_FLOW_IDLE,
-	type RefreshPhase, type ResetAttempts, type ResetFlow, type ResetTarget, type UsageAccount, type UsageRow,
+	type RefreshPhase, type ResetAttempts, type ResetFlow, type ResetTarget, type SpendRunRateSummary, type UsageAccount, type UsageRow,
 } from "./usage-sheet.model";
 
 const t = messageRuntime.t;
@@ -199,6 +199,26 @@ function LimitRow({ row, dim, now, locale }: { row: UsageRow; dim: boolean; now:
 		</div>}
 		{row.kind === "paid" && row.limit.available === false && <p className="text-meta text-danger"><span aria-hidden>✕ </span>{t("relay.shell.usage.blocked")}</p>}
 		{row.kind === "paid" && row.limit.available === null && <p className="text-meta text-ink-dim">{t("relay.shell.usage.eligibility_unknown")}</p>}
+	</div>;
+}
+
+/** Compact velocity footer at the bottom of a card: no bar, no tone verdict,
+ *  just the estimated daily/monthly USD figures and whose spend they measure. */
+function SpendRunRateBlock({ rate }: { rate: SpendRunRateSummary }) {
+	const unit = t("relay.shell.usage.unit_usd");
+	const scopeText = rate.scope === "key"
+		? t("relay.shell.usage.run_rate_scope_key")
+		: t("relay.shell.usage.run_rate_scope_account");
+	return <div className="flex min-w-0 flex-col gap-1.5">
+		<div className="flex min-w-0 items-baseline justify-between gap-3">
+			<span className="min-w-0 truncate text-body-sm text-ink-muted">{t("relay.shell.usage.daily_run_rate")}</span>
+			<span className="shrink-0 font-mono text-mono-sm tabular-nums text-ink-muted">{t("relay.shell.usage.run_rate_amount", { value: rate.dailyUsd, unit })}</span>
+		</div>
+		<div className="flex min-w-0 items-baseline justify-between gap-3">
+			<span className="min-w-0 truncate text-body-sm text-ink-muted">{t("relay.shell.usage.monthly_run_rate")}</span>
+			<span className="shrink-0 font-mono text-mono-sm tabular-nums text-ink-muted">{t("relay.shell.usage.run_rate_amount", { value: rate.monthlyUsd, unit })}</span>
+		</div>
+		<p className="text-meta text-ink-dim">{scopeText}</p>
 	</div>;
 }
 
@@ -470,6 +490,7 @@ function AccountCard({ account, name, now, locale, flow, attempts, busy, exhaust
 			{account.continues && <Note glyph="→" tone="text-ink-muted">{t("relay.shell.usage.continue")}</Note>}
 			{account.familyRestricted && <Note glyph="⚠" tone="text-warning">{t("relay.shell.usage.family_caps")}</Note>}
 		</div>}
+		{account.runRate !== null && <SpendRunRateBlock rate={account.runRate} />}
 	</div>;
 }
 

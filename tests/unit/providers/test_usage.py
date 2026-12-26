@@ -3447,6 +3447,9 @@ async def test_radient_usage_resolves_authenticated_tenant_without_tunnel_billin
         assert request.url.host == "api.radienthq.com"
         if request.url.path == "/v1/me":
             return httpx.Response(200, json={"result": {"account": {"tenant_id": "tenant-123"}}})
+        if request.url.path == "/v1/me/spend/series":
+            # Best-effort own-spend series: unavailable here leaves balance alone.
+            return httpx.Response(404, json={"msg": "not deployed"})
         assert request.url.path == "/v1/tenants/tenant-123/billing/credits"
         return httpx.Response(200, json={"result": {"balance": balance}})
 
@@ -3458,7 +3461,13 @@ async def test_radient_usage_resolves_authenticated_tenant_without_tunnel_billin
     assert report.limits[0].amount.remaining == float(balance)
     assert report.limits[0].amount.limit is None
     assert report.limits[0].effective_status() == ("ok" if float(balance) > 0 else "exhausted")
-    assert len(requests) == 2
+    assert [lim.id for lim in report.limits] == ["radient:balance"]
+    assert len(requests) == 3
+    assert {r.url.path for r in requests} == {
+        "/v1/me",
+        "/v1/tenants/tenant-123/billing/credits",
+        "/v1/me/spend/series",
+    }
 
 
 @pytest.mark.asyncio
@@ -3503,7 +3512,14 @@ async def test_radient_balance_does_not_follow_redirects_or_use_plain_api_keys()
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(handler), follow_redirects=True
     ) as client:
+        # Plain API keys now have their own route (`/me/spend/series` ONLY — never
+        # OAuth `/me` or tenant billing) and must never follow a redirect.
         assert await fetch_usage(client, "radient", api_key="not-an-oauth-login") is None
-        assert not requests
+        assert len(requests) == 1
+        assert requests[0].url.path == "/v1/me/spend/series"
+        assert requests[0].headers["authorization"] == "Bearer not-an-oauth-login"
+        # OAuth tokens resolve /me first and likewise never follow redirects.
         assert await fetch_usage(client, "radient", access_token="selected-login") is None
-    assert len(requests) == 1
+    assert len(requests) == 2
+    assert requests[1].url.path == "/v1/me"
+    assert all(r.url.host == "api.radienthq.com" for r in requests)

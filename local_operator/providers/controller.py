@@ -2396,6 +2396,7 @@ class ProviderController:
                     limits=list(reading.limits),
                     notes=reading.notes,
                     resets_available=reading.resets_available,
+                    spend_run_rate=reading.spend_run_rate,
                     credential_ref=ref,
                 )
             if at is None:

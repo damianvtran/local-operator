@@ -78,6 +78,7 @@ from pathlib import Path
 from typing import Any
 
 from local_operator.paths import config_dir
+from local_operator.providers.spend_run_rate import SpendRunRate
 from local_operator.providers.usage import UsageAmount, UsageLimit, UsageReport
 
 logger = logging.getLogger("local_operator.providers.usage_cache")
@@ -344,6 +345,7 @@ def report_from_dict(data: Any) -> UsageReport | None:
             credential_ref=credential_ref,
             grant_dead_reason=grant_dead_reason if credential_invalid else None,
             grant_dead_org_name=grant_dead_org_name if credential_invalid else None,
+            spend_run_rate=SpendRunRate.from_dict(data.get("spend_run_rate")),
         )
     except Exception:  # noqa: BLE001 — a bad row is a miss, not a failure
         logger.debug("usage cache: unparseable report row dropped", exc_info=True)

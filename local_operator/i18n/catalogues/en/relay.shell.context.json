@@ -383,5 +383,30 @@
     "role": "usage sheet display",
     "tone": "Factual, concise; no guarantee beyond explicit eligibility.",
     "note": "Same as row_a11y_bare plus the reset phrase (resets_in or reset_now). Not shown visually."
+  },
+  "relay.shell.usage.daily_run_rate": {
+    "role": "usage sheet display",
+    "tone": "Factual, concise; no guarantee beyond explicit eligibility.",
+    "note": "Label for estimated USD spend per day in the run-rate footer at the bottom of a usage card on the phone's usage sheet. Sentence case, concise."
+  },
+  "relay.shell.usage.monthly_run_rate": {
+    "role": "usage sheet display",
+    "tone": "Factual, concise; no guarantee beyond explicit eligibility.",
+    "note": "Label for estimated USD spend per 30-day month in the run-rate footer at the bottom of a usage card on the phone's usage sheet. Sentence case, concise."
+  },
+  "relay.shell.usage.run_rate_amount": {
+    "role": "usage sheet display",
+    "tone": "Factual, concise; no guarantee beyond explicit eligibility.",
+    "note": "Formatted USD run-rate value for the phone usage sheet (e.g. '12.34 USD'). {value} is an already-computed non-negative USD rate formatted by ICU number; {unit} is the localized USD unit label. No 'used' or 'left' suffix — this is a velocity, not a window amount."
+  },
+  "relay.shell.usage.run_rate_scope_account": {
+    "role": "cached usage sheet display",
+    "tone": "Factual, concise; no guarantee beyond explicit eligibility.",
+    "note": "Small caption under the run-rate footer for a shared USD wallet estimated from balance drawdown."
+  },
+  "relay.shell.usage.run_rate_scope_key": {
+    "role": "cached usage sheet display",
+    "tone": "Factual, concise; no guarantee beyond explicit eligibility.",
+    "note": "Small caption under the run-rate footer clarifying the estimate covers only this API key's spend."
   }
 }

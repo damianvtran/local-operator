@@ -1260,6 +1260,76 @@ def _current_ultra_report(report: UsageReport, now_ms: float) -> UsageReport:
     return replace(report, limits=[], fetched_at=0, notes=_tu(_ultra.usage_allowance_unknown()))
 
 
+def _append_spend_run_rate(
+    report,  # noqa: ANN001
+    lines: list[Text],
+    cuts: set[int],
+    details: set[int],
+    width: int,
+    columns: _Columns,
+) -> None:
+    """Append daily/monthly run-rate rows and a droppable scope hint to a block.
+
+    Run rates live on ``report.spend_run_rate``, NEVER in ``report.limits``, so
+    they cannot enter ``collect_stats``, ``binding_limit``, meter bars or quota
+    verdicts. Each rate row closes its own cut so ``_select_rows`` treats it as a
+    scrollable content row (always reachable, never dropped as decoration like
+    a detail row), while the scope hint rides in ``details`` so a short viewport
+    sheds the prose before any dollar figure.
+    """
+    from local_operator.providers.spend_run_rate import valid_spend_run_rate
+
+    rr = valid_spend_run_rate(getattr(report, "spend_run_rate", None))
+    if rr is None:
+        return
+    dim = Style(color=theme_mod.semantic_color("dim"))
+    label_style = Style(color=theme_mod.semantic_color("muted"))
+    value_style = Style(color=theme_mod.semantic_color("fg"))
+    # Align the value's right edge with the panel's meter number column so the
+    # block still reads as one table, without drawing a fraction bar.
+    num_end = 2 + columns.label + ((2 + columns.bar) if columns.bar else 0) + 2 + columns.numbers
+    right_edge_target = min(max(1, width), num_end)
+
+    for label, value in (
+        (_t(_x.daily_run_rate()), f"{rr.daily_usd:.2f} USD"),
+        (_t(_x.monthly_run_rate()), f"{rr.monthly_usd:.2f} USD"),
+    ):
+        # Run-rate labels are longer than short meter labels ("Key spend" is 9
+        # cells, "Monthly run rate" is 16). A 1-cell left margin lets the full
+        # label plus value fit on a 40-column card (31-cell body width), with
+        # ellipsis only on terminals narrower than that.
+        avail_label = max(1, width - cell_len(value) - 3)
+        lbl = truncate_cells(label, avail_label)
+        right_edge = min(
+            max(1, width), max(right_edge_target, 1 + cell_len(lbl) + 2 + cell_len(value))
+        )
+        gap = max(2, right_edge - 1 - cell_len(lbl) - cell_len(value))
+        row = Text()
+        row.append(" ", style=dim)
+        row.append(lbl, style=label_style)
+        row.append(" " * gap)
+        row.append(value, style=value_style)
+        row.truncate(max(1, width), overflow="ellipsis")
+        lines.append(row)
+        cuts.add(len(lines))
+
+    if rr.basis == "balance_drawdown":
+        hint = _t(_x.run_rate_scope_account())
+    elif rr.scope == "key":
+        hint = _t(_x.run_rate_scope_key())
+    else:
+        hint = _t(_x.run_rate_scope_own())
+    hint_row = Text(f"{TIER_INDENT}{hint}", style=dim)
+    hint_row.truncate(max(1, width), overflow="ellipsis")
+    lines.append(hint_row)
+    details.add(len(lines) - 1)
+    # Re-close the last run-rate row's group over its hint: `skeleton()` maps
+    # this cut to one past the monthly row (bisect_left collapses the pre-hint
+    # and post-hint cuts to the same index), and `_window_rows` finds the hint
+    # at `kept[index] + 1` directly beneath its row.
+    cuts.add(len(lines))
+
+
 def build_usage_body(  # noqa: ANN001
     reports,
     width: int,
@@ -1471,6 +1541,7 @@ def build_usage_body(  # noqa: ANN001
             if not muse_note:
                 lines.append(Text(_t(_x.no_windows()), style=dim))
             cuts.add(len(lines))
+            _append_spend_run_rate(report, lines, cuts, details, width, columns)
             blocks.append((block_start, len(lines)))
             continue
         lines.append(Text())
@@ -1506,6 +1577,7 @@ def build_usage_body(  # noqa: ANN001
             # chosen over the meters, so a budget that cannot hold the split
             # keeps the meter and drops the annotation.
             cuts.add(len(lines))
+        _append_spend_run_rate(report, lines, cuts, details, width, columns)
         blocks.append((block_start, len(lines)))
     return UsageBody(lines, frozenset(cuts), tuple(blocks), frozenset(notes), frozenset(details))
 

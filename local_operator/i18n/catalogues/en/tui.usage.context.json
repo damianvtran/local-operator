@@ -200,5 +200,30 @@
     "role": "receipt: an armed confirmation was withdrawn because the credits moved",
     "tone": "States both facts: the account's credits changed and nothing was spent.",
     "note": "Shown when a refresh lands under an open band and the account it named no longer holds a credit."
+  },
+  "tui.usage.daily_run_rate": {
+    "role": "label",
+    "tone": "plain",
+    "note": "Run-rate summary row label under a provider's usage rows for estimated USD spend per day. Keep concise for narrow panels."
+  },
+  "tui.usage.monthly_run_rate": {
+    "role": "label",
+    "tone": "plain",
+    "note": "Run-rate summary row label under a provider's usage rows for estimated USD spend per 30-day month. Keep concise for narrow panels."
+  },
+  "tui.usage.run_rate_scope_account": {
+    "role": "annotation",
+    "tone": "plain",
+    "note": "Small hint line under run-rate figures for a shared USD wallet (e.g. DeepSeek balance drawdown). States the estimate is derived from recent account wallet spend."
+  },
+  "tui.usage.run_rate_scope_key": {
+    "role": "annotation",
+    "tone": "plain",
+    "note": "Small hint line under run-rate figures estimated from one API key's usage. Clarifies the scope is this key alone."
+  },
+  "tui.usage.run_rate_scope_own": {
+    "role": "annotation",
+    "tone": "plain",
+    "note": "Small hint line under account-scoped run-rate figures clarifying they cover the signed-in user's own usage and never total organization spend."
   }
 }

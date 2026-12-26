@@ -590,6 +590,7 @@ export type MessageParams = {
   "relay.shell.usage.countdown_hour": { "hours": number };
   "relay.shell.usage.countdown_hours": { "hours": number; "minutes": number };
   "relay.shell.usage.countdown_minutes": { "minutes": number };
+  "relay.shell.usage.daily_run_rate": undefined;
   "relay.shell.usage.eligibility_unknown": undefined;
   "relay.shell.usage.empty": undefined;
   "relay.shell.usage.family": undefined;
@@ -603,6 +604,7 @@ export type MessageParams = {
   "relay.shell.usage.included": undefined;
   "relay.shell.usage.last_known": undefined;
   "relay.shell.usage.loading": undefined;
+  "relay.shell.usage.monthly_run_rate": undefined;
   "relay.shell.usage.paid": undefined;
   "relay.shell.usage.reauth": undefined;
   "relay.shell.usage.reauth_short": undefined;
@@ -625,6 +627,9 @@ export type MessageParams = {
   "relay.shell.usage.row_a11y_reset": { "label": string; "value": string; "tone": string; "reset": string };
   "relay.shell.usage.row_family": { "label": string; "family": string; "window": string; "value": string };
   "relay.shell.usage.row_label_family": { "family": string; "window": string };
+  "relay.shell.usage.run_rate_amount": { "value": number; "unit": string };
+  "relay.shell.usage.run_rate_scope_account": undefined;
+  "relay.shell.usage.run_rate_scope_key": undefined;
   "relay.shell.usage.stale": undefined;
   "relay.shell.usage.throttled": { "seconds": number };
   "relay.shell.usage.title": undefined;

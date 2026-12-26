@@ -87,6 +87,10 @@ def usage_countdown_minutes(*, minutes: int | float) -> Msg:
     return Msg("relay.shell.usage.countdown_minutes", {"minutes": minutes})
 
 
+def usage_daily_run_rate() -> Msg:
+    return Msg("relay.shell.usage.daily_run_rate", {})
+
+
 def usage_eligibility_unknown() -> Msg:
     return Msg("relay.shell.usage.eligibility_unknown", {})
 
@@ -137,6 +141,10 @@ def usage_last_known() -> Msg:
 
 def usage_loading() -> Msg:
     return Msg("relay.shell.usage.loading", {})
+
+
+def usage_monthly_run_rate() -> Msg:
+    return Msg("relay.shell.usage.monthly_run_rate", {})
 
 
 def usage_paid() -> Msg:
@@ -234,6 +242,18 @@ def usage_row_family(*, label: str, family: str, window: str, value: str) -> Msg
 
 def usage_row_label_family(*, family: str, window: str) -> Msg:
     return Msg("relay.shell.usage.row_label_family", {"family": family, "window": window})
+
+
+def usage_run_rate_amount(*, value: int | float, unit: str) -> Msg:
+    return Msg("relay.shell.usage.run_rate_amount", {"value": value, "unit": unit})
+
+
+def usage_run_rate_scope_account() -> Msg:
+    return Msg("relay.shell.usage.run_rate_scope_account", {})
+
+
+def usage_run_rate_scope_key() -> Msg:
+    return Msg("relay.shell.usage.run_rate_scope_key", {})
 
 
 def usage_stale() -> Msg:

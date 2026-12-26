@@ -75,5 +75,10 @@
   "relay.shell.usage.row_a11y": "{label}: {value}, {tone}",
   "relay.shell.usage.row_a11y_reset": "{label}: {value}, {tone}, {reset}",
   "relay.shell.usage.row_a11y_bare": "{label}: {value}",
-  "relay.shell.usage.row_a11y_bare_reset": "{label}: {value}, {reset}"
+  "relay.shell.usage.row_a11y_bare_reset": "{label}: {value}, {reset}",
+  "relay.shell.usage.daily_run_rate": "Daily run rate",
+  "relay.shell.usage.monthly_run_rate": "Monthly run rate",
+  "relay.shell.usage.run_rate_amount": "{value, number} {unit}",
+  "relay.shell.usage.run_rate_scope_account": "Estimated from recent account spend.",
+  "relay.shell.usage.run_rate_scope_key": "Estimated from recent spend on this API key."
 }

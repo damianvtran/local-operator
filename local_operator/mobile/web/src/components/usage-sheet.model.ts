@@ -49,6 +49,14 @@ export type UsageAccount = {
 	continues: boolean;
 	/** A family cap is exhausted and no paid allowance supersedes family caps. */
 	familyRestricted: boolean;
+	/** Estimated daily/monthly USD spend run rate, or null when unmeasured/hidden. */
+	runRate: SpendRunRateSummary | null;
+};
+
+export type SpendRunRateSummary = {
+	dailyUsd: number;
+	monthlyUsd: number;
+	scope: "key" | "account";
 };
 
 export type UsageProvider = {
@@ -130,6 +138,20 @@ function reportState(report: PhoneUsageReport): NonNullable<PhoneUsageReport["st
 	return report.unavailable || !report.limits.length ? "unavailable" : "available";
 }
 
+/** Validated run-rate estimate, shown only while current usage numbers are shown
+ *  (same visibility rule as live rows: unavailable/reauth cards carry no current
+ *  reading to extrapolate from). Never inferred from quota fractions. */
+export function spendRunRate(report: PhoneUsageReport): SpendRunRateSummary | null {
+	const raw = report.spend_run_rate;
+	if (!raw || typeof raw !== "object") return null;
+	if (!finite(raw.daily_usd) || raw.daily_usd < 0) return null;
+	if (!finite(raw.monthly_usd) || raw.monthly_usd < 0) return null;
+	if (raw.scope !== "key" && raw.scope !== "account") return null;
+	const state = reportState(report);
+	if (state === "unavailable" || state === "reauth_required") return null;
+	return { dailyUsd: raw.daily_usd, monthlyUsd: raw.monthly_usd, scope: raw.scope };
+}
+
 function ultraResetAt(limit: PhoneUsageLimit): number | null {
 	return limit.window === "1mo" && limit.shared && limit.exhausted && finite(limit.resets_at_ms)
 		? limit.resets_at_ms : null;
@@ -198,6 +220,7 @@ export function buildUsageModel(reports: PhoneUsageReport[], collator: Intl.Coll
 				continues: paidContinues && sharedSpent,
 				familyRestricted: rows.some((row) => row.kind === "family" && row.limit.exhausted)
 					&& !rows.some((row) => row.limit.payable && row.limit.supersedes_tiers),
+				runRate: spendRunRate(report),
 			};
 		});
 		let attention = 3;

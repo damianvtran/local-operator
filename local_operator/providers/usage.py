@@ -75,6 +75,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import re
 import time
@@ -91,6 +92,15 @@ from local_operator.providers.registry import (
     credential_provider_id,
     get_provider_definition,
 )
+from local_operator.providers.spend_run_rate import (
+    SpendRunRate,
+    balance_drawdown_run_rate,
+    openrouter_run_rate,
+    radient_series_run_rate,
+    radient_spend_summary,
+)
+
+logger = logging.getLogger(__name__)
 
 #: Human labels for the unit a usage amount is measured in. The renderer reads
 #: this rather than interpolating the raw key, so an amount prints ``519.86 USD``
@@ -234,6 +244,7 @@ FetcherKind = Literal[
     "qwencloud-console-usage",
     "zai-quota",
     "radient-balance",
+    "radient-spend",
     "meta-muse-observation",
     "google-ai-ultra-observation",
 ]
@@ -260,7 +271,7 @@ FetcherKind = Literal[
 #: entry, the credential path and this fetcher landed together; the pairing is
 #: the point, and re-adding one without the others would recreate the defect.
 _FETCHERS: dict[str, tuple[FetcherKind | None, FetcherKind | None]] = {
-    "radient": ("radient-balance", None),
+    "radient": ("radient-balance", "radient-spend"),
     # Muse's OAuth row owns the passive receipt, not a public balance API.
     # Register it here so enumeration, shared caching and every surface use
     # the same report; probing inference for quota would spend the allowance.
@@ -493,6 +504,11 @@ class UsageReport:
     #: when the enforcing org was named by the IdP. Cleared whenever
     #: ``credential_invalid`` clears.
     grant_dead_org_name: str | None = None
+    #: Backend-computed estimated daily/monthly USD run rate on the user's OWN
+    #: key or account spend — never total org spend. Deliberately a report
+    #: field rather than a ``limits`` row so routing, failover, ``usage_health``,
+    #: ``binding_limit`` and meter tallies never read it as a quota gate.
+    spend_run_rate: SpendRunRate | None = None
 
 
 def usage_report_state(report: UsageReport) -> str:
@@ -905,10 +921,18 @@ async def fetch_openrouter(client: httpx.AsyncClient, api_key: str) -> UsageRepo
 
     # Upstream numeric fields are USD floats; clamp tiny negative rounding noise
     # on spend and reject negative caps rather than rendering negative meters.
-    usage = max(0.0, _num(data.get("usage"), 0.0) or 0.0)
-    usage_daily = max(0.0, _num(data.get("usage_daily"), 0.0) or 0.0)
-    usage_weekly = max(0.0, _num(data.get("usage_weekly"), 0.0) or 0.0)
-    usage_monthly = max(0.0, _num(data.get("usage_monthly"), 0.0) or 0.0)
+    # Keep the UNCLAMPED / missing-None raw window figures for anchor math:
+    # the display rows below clamp missing windows to $0 for rendering, but
+    # turning a missing `usage_daily` into 0.0 would fabricate a midnight
+    # cumulative anchor at lifetime `usage` and inject a false spend spike.
+    raw_usage_cum = _num(data.get("usage"))
+    raw_daily_win = _num(data.get("usage_daily"))
+    raw_weekly_win = _num(data.get("usage_weekly"))
+    raw_monthly_win = _num(data.get("usage_monthly"))
+    usage = max(0.0, raw_usage_cum if raw_usage_cum is not None else 0.0)
+    usage_daily = max(0.0, raw_daily_win if raw_daily_win is not None else 0.0)
+    usage_weekly = max(0.0, raw_weekly_win if raw_weekly_win is not None else 0.0)
+    usage_monthly = max(0.0, raw_monthly_win if raw_monthly_win is not None else 0.0)
     limit = _num(data.get("limit"))
     if limit is not None and limit < 0:
         limit = None
@@ -1133,11 +1157,62 @@ async def fetch_openrouter(client: httpx.AsyncClient, api_key: str) -> UsageRepo
         # user balance is unknown — never invent `$0 remaining`.
         note_parts.append(render_resolved(k.usage_credits_unavailable()))
 
-    return UsageReport(
+    report = UsageReport(
         provider="openrouter",
         limits=limits,
         notes=" · ".join(note_parts) if note_parts else None,
     )
+    report.spend_run_rate = await _safe_openrouter_run_rate(
+        api_key,
+        report.fetched_at,
+        raw_usage_cum,
+        raw_daily_win,
+        raw_weekly_win,
+        raw_monthly_win,
+    )
+    return report
+
+
+async def _safe_openrouter_run_rate(
+    api_key: str,
+    t_ms: int,
+    usage_cum: float | None,
+    usage_daily: float | None,
+    usage_weekly: float | None,
+    usage_monthly: float | None,
+) -> SpendRunRate | None:
+    """Attach OpenRouter counter run rate without ever failing quota reporting."""
+    if usage_cum is None or not math.isfinite(usage_cum) or usage_cum < 0:
+        return None
+    try:
+        return await asyncio.to_thread(
+            openrouter_run_rate,
+            api_key,
+            t_ms,
+            usage_cum,
+            usage_daily,
+            usage_weekly,
+            usage_monthly,
+        )
+    except Exception:  # noqa: BLE001 — informational estimate never breaks usage
+        logger.debug("openrouter run-rate estimation failed", exc_info=True)
+        return None
+
+
+async def _safe_balance_run_rate(
+    provider: str,
+    secret: str,
+    t_ms: int,
+    balance_usd: float,
+) -> SpendRunRate | None:
+    """Attach USD balance drawdown run rate without ever failing balance reporting."""
+    try:
+        return await asyncio.to_thread(
+            balance_drawdown_run_rate, provider, secret, t_ms, balance_usd
+        )
+    except Exception:  # noqa: BLE001 — informational estimate never breaks usage
+        logger.debug("balance drawdown run-rate estimation failed", exc_info=True)
+        return None
 
 
 def moonshot_balance_target(base_url: str | None = None) -> tuple[str, str, str]:
@@ -1197,7 +1272,7 @@ async def fetch_moonshot_balance(
     cash = _num(data.get("cash_balance"))
     if voucher is not None and cash is not None:
         notes = f"voucher {symbol}{voucher:.2f} + cash {symbol}{cash:.2f}"
-    return UsageReport(
+    report = UsageReport(
         provider="kimi",
         limits=[
             UsageLimit(
@@ -1209,6 +1284,131 @@ async def fetch_moonshot_balance(
         ],
         notes=notes,
     )
+    # USD wallets only: a mainland (.cn) balance is CNY with `unit="unknown"`
+    # and must never draw down into a dollar run rate.
+    if unit == "usd" and math.isfinite(available) and available >= 0:
+        report.spend_run_rate = await _safe_balance_run_rate(
+            "kimi", api_key, report.fetched_at, available
+        )
+    return report
+
+
+def _radient_series_t_ref_ms(result: dict[str, Any], buckets: list[Any]) -> int | None:
+    """Reference clock for a spend series: ``window.as_of``, ``window.end``, or tail bucket end."""
+    window = result.get("window")
+    if isinstance(window, dict):
+        as_of = _parse_iso_ms(window.get("as_of"))
+        if as_of is not None:
+            return as_of
+        end_ms = _parse_iso_ms(window.get("end"))
+        if end_ms is not None:
+            return end_ms
+    starts = []
+    for item in buckets:
+        if isinstance(item, dict):
+            ts = _parse_iso_ms(item.get("timestamp"))
+            if ts is not None:
+                starts.append(ts)
+    if starts:
+        return max(starts) + 3_600_000
+    return None
+
+
+def _valid_usd_series_result(result: Any) -> bool:
+    """True when a `/me/spend/series` result is a well-formed USD bucket payload."""
+    if not isinstance(result, dict):
+        return False
+    currency = result.get("currency")
+    if not isinstance(currency, str) or currency.upper() != "USD":
+        return False
+    return isinstance(result.get("buckets"), list)
+
+
+async def _radient_spend_row_and_rate(
+    result: dict[str, Any],
+    *,
+    row_id: str,
+    label: str,
+    run_scope: str,
+) -> tuple[UsageLimit, SpendRunRate | None] | None:
+    """Build the spend row and run-rate estimate from validated USD hourly buckets."""
+    buckets = result["buckets"]
+    t_ref_ms = _radient_series_t_ref_ms(result, buckets)
+    if t_ref_ms is None:
+        return None
+    used_window, last_24h, last_7d = radient_spend_summary(buckets, t_ref_ms)
+    from local_operator.i18n.keys import providers_radient as kr
+    from local_operator.i18n.messages import render_resolved
+
+    row = UsageLimit(
+        id=row_id,
+        label=label,
+        # Mirror OpenRouter `Key spend`: `used` only (no limit/remaining) so
+        # `fraction()` is None and the row never reads as exhausted on an
+        # unbounded wallet, and never enters `usage_health` as a meter.
+        amount=UsageAmount(used=used_window, unit="usd"),
+        window="lifetime",
+        detail=render_resolved(
+            kr.usage_spend_periods(daily=_or_usd(last_24h), weekly=_or_usd(last_7d))
+        ),
+    )
+    try:
+        run_rate = await asyncio.to_thread(
+            radient_series_run_rate, buckets, t_ref_ms, scope=run_scope
+        )
+    except Exception:  # noqa: BLE001 — run-rate failure must not drop spend row
+        logger.debug("radient spend series run-rate estimation failed", exc_info=True)
+        run_rate = None
+    return row, run_rate
+
+
+async def fetch_radient_spend(client: httpx.AsyncClient, secret: str) -> UsageReport | None:
+    """Radient spend for an API key from ``GET /me/spend/series``.
+
+    ``agent-server`` resolves the bearer credential: an API key yields the
+    key's OWN spend (``scope="api_key"`` -> ``scope="key"``), never total org
+    spend. Any non-200 (including a 404/401 while `agent-server` is still
+    rolling out) or malformed payload returns ``None`` so the shared usage
+    cache's normal failure/backoff path handles it. Tokens and bodies are
+    never logged.
+    """
+    from local_operator.i18n.keys import providers_radient as kr
+    from local_operator.i18n.messages import render_resolved
+
+    if not secret:
+        return None
+    try:
+        response = await client.get(
+            RADIENT_API_URL + "/me/spend/series?rollup=hourly&hours=840",
+            headers={**_bearer(secret), **radient_client_headers()},
+            timeout=10,
+            follow_redirects=False,
+        )
+        if response.status_code != 200:
+            logger.debug("radient spend series returned status %s", response.status_code)
+            return None
+        payload = response.json()
+    except (httpx.HTTPError, ValueError):
+        logger.debug("radient spend series request failed", exc_info=True)
+        return None
+    result = payload.get("result") if isinstance(payload, dict) else None
+    if not _valid_usd_series_result(result) or result.get("scope") not in ("api_key", "account"):
+        return None
+    server_scope = result["scope"]
+    pair = await _radient_spend_row_and_rate(
+        result,
+        row_id="radient:key-spend",
+        label=render_resolved(kr.usage_key_spend()),
+        run_scope="key" if server_scope == "api_key" else "account",
+    )
+    if pair is None:
+        return None
+    row, run_rate = pair
+    return UsageReport(
+        provider="radient",
+        limits=[row],
+        spend_run_rate=run_rate,
+    )
 
 
 async def fetch_radient_balance(client: httpx.AsyncClient, access_token: str) -> UsageReport | None:
@@ -1218,6 +1418,13 @@ async def fetch_radient_balance(client: httpx.AsyncClient, access_token: str) ->
     endpoint. These two existing read endpoints work even when tunnels are off.
     The usage cache is informational; enrollment rechecks its exact login with
     ``lop tunnel billing --json`` immediately before any setup mutation.
+
+    Also fetches the signed-in user's OWN account spend series
+    (``/me/spend/series`` with a personal JWT filters by the human ``account_id``
+    on `agent-server`, NEVER ``tenant_id`` org spend). That second request is
+    strictly additive and best-effort: a non-200 (e.g. 404 before `agent-server`
+    deploys) or malformed payload leaves the original `radient:balance` row and
+    ``UsageReport`` semantics untouched.
     """
 
     async def read(path: str) -> dict[str, Any] | None:
@@ -1243,23 +1450,49 @@ async def fetch_radient_balance(client: httpx.AsyncClient, access_token: str) ->
     tenant = account.get("tenant_id")
     if not isinstance(tenant, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", tenant):
         return None
-    credits = await read(f"/tenants/{tenant}/billing/credits")
+    credits_res, series_res = await asyncio.gather(
+        read(f"/tenants/{tenant}/billing/credits"),
+        read("/me/spend/series?rollup=hourly&hours=840"),
+        return_exceptions=True,
+    )
+    credits = credits_res if isinstance(credits_res, dict) else None
     raw = credits.get("balance") if credits else None
     balance = None if isinstance(raw, bool) else _num(raw)
     if balance is None:
         return None
+
+    from local_operator.i18n.keys import providers_radient as kr
+    from local_operator.i18n.messages import render_resolved
+
+    limits = [
+        UsageLimit(
+            id="radient:balance",
+            label=render_resolved(kr.usage_credit_balance()),
+            amount=UsageAmount(remaining=balance),
+            window="lifetime",
+            status="ok" if balance > 0 else "exhausted",
+            shared=True,
+        )
+    ]
+    run_rate: SpendRunRate | None = None
+    if isinstance(series_res, dict) and _valid_usd_series_result(series_res):
+        if series_res.get("scope") == "account":
+            pair = await _radient_spend_row_and_rate(
+                series_res,
+                row_id="radient:user-spend",
+                label=render_resolved(kr.usage_user_spend()),
+                run_scope="account",
+            )
+            if pair is not None:
+                limits.append(pair[0])
+                run_rate = pair[1]
+    else:
+        logger.debug("radient spend series unavailable; returning credit balance only")
+
     return UsageReport(
         provider="radient",
-        limits=[
-            UsageLimit(
-                id="radient:balance",
-                label="Credit balance (USD)",
-                amount=UsageAmount(remaining=balance),
-                window="lifetime",
-                status="ok" if balance > 0 else "exhausted",
-                shared=True,
-            )
-        ],
+        limits=limits,
+        spend_run_rate=run_rate,
     )
 
 
@@ -1323,7 +1556,20 @@ async def fetch_deepseek_balance(client: httpx.AsyncClient, api_key: str) -> Usa
     if not limits:
         return None
     notes = None if available else "account not available for requests"
-    return UsageReport(provider="deepseek", limits=limits, notes=notes)
+    report = UsageReport(provider="deepseek", limits=limits, notes=notes)
+    usd_balances = [
+        lim.amount.remaining
+        for lim in limits
+        if lim.amount.unit == "usd"
+        and lim.amount.remaining is not None
+        and math.isfinite(lim.amount.remaining)
+        and lim.amount.remaining >= 0
+    ]
+    if usd_balances:
+        report.spend_run_rate = await _safe_balance_run_rate(
+            "deepseek", api_key, report.fetched_at, usd_balances[0]
+        )
+    return report
 
 
 def _deepseek_split(item: dict[str, Any], currency: str) -> str:
@@ -3366,16 +3612,28 @@ def passive_usage_note(report: UsageReport) -> str | None:
 
 
 def phone_usage_label(report: UsageReport, limit: UsageLimit) -> str | None:
-    """Allowlist locally-rendered OpenRouter row labels for the phone tunnel.
+    """Allowlist locally-rendered OpenRouter and Radient labels for the phone.
 
-    Labels come SOLELY from local ``providers.openrouter`` catalogue strings
-    rendered via ``render_resolved`` (never upstream/vendor prose, which could
-    carry account or workspace identifiers), and only when
-    ``report.provider == "openrouter"``. The phone's message locale follows
+    Labels come SOLELY from local ``providers.openrouter`` / ``providers.radient``
+    catalogue strings rendered via ``render_resolved`` (never upstream/vendor
+    prose, which could carry account or workspace identifiers), and only when
+    ``report.provider`` matches that namespace. The phone's message locale follows
     backend ``language``/``backendLocale``, so these labels match the locale
     the phone sheet itself renders in. ``None`` means omit ``label`` on the
     wire so the phone falls back to its own window/family labels.
     """
+    if report.provider == "radient":
+        from local_operator.i18n.keys import providers_radient as kr
+        from local_operator.i18n.messages import render_resolved
+
+        if not isinstance(limit.label, str) or not limit.label:
+            return None
+        allowed_radient = {
+            render_resolved(kr.usage_credit_balance()),
+            render_resolved(kr.usage_key_spend()),
+            render_resolved(kr.usage_user_spend()),
+        }
+        return limit.label if limit.label in allowed_radient else None
     if report.provider != "openrouter":
         return None
     if not isinstance(limit.label, str) or not limit.label:
@@ -3515,6 +3773,8 @@ async def _run_fetcher(
         return await fetch_deepseek_balance(client, secret)
     if kind == "radient-balance":
         return await fetch_radient_balance(client, secret)
+    if kind == "radient-spend":
+        return await fetch_radient_spend(client, secret)
     if kind == "zai-quota":
         return await fetch_zai_quota(client, secret)
     if kind == "xai-oauth":

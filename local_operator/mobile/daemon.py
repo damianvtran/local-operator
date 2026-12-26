@@ -17675,6 +17675,24 @@ def _phone_usage_projection(
             # reported 0 stays 0: nothing was withheld, there is simply nothing
             # to spend.
             resets_available = None
+        raw_rate = getattr(report, "spend_run_rate", None)
+        spend_run_rate = None
+        if raw_rate is not None and not isinstance(raw_rate, dict):
+            r_daily = finite(getattr(raw_rate, "daily_usd", None))
+            r_monthly = finite(getattr(raw_rate, "monthly_usd", None))
+            r_scope = getattr(raw_rate, "scope", None)
+            if (
+                r_daily is not None
+                and r_daily >= 0
+                and r_monthly is not None
+                and r_monthly >= 0
+                and r_scope in ("key", "account")
+            ):
+                spend_run_rate = {
+                    "daily_usd": r_daily,
+                    "monthly_usd": r_monthly,
+                    "scope": r_scope,
+                }
         result.append(
             {
                 "provider": provider,
@@ -17690,6 +17708,7 @@ def _phone_usage_projection(
                 "account_index": account_index,
                 "account_count": account_count,
                 "state": usage_report_state(report),
+                "spend_run_rate": spend_run_rate,
                 "credential_invalid": report.credential_invalid,
                 "resets_available": resets_available,
                 # The pointer at ONE stored login, offered only where there is a

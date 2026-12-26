@@ -206,6 +206,14 @@ export type PhoneUsageReport = {
 	   vendor reported nothing trustworthy; only the count crosses the tunnel for
 	   a row with nothing to spend. */
 	resets_available?: number | null;
+	/* Backend-computed run rate on this key/account's own USD spend. Additive
+	   and optional: older daemons omit it (or send null when data is too thin).
+	   Never org-wide spend and never a quota window. */
+	spend_run_rate?: {
+		daily_usd: number;
+		monthly_usd: number;
+		scope: string;
+	} | null;
 	/* An ALIAS for the one stored login this row describes: `r1:<hex>`, an HMAC
 	   of the row's identity key under a secret the daemon never publishes.
 	   Published ONLY on a row with a credit to spend. It names no person and is
