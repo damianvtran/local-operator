@@ -630,9 +630,7 @@ async def _lease_contention(env: ScenarioEnv) -> ScenarioOutcome:
         isinstance(active, Mapping) and active.get("lease_id") == desktop_id,
         f"desktop lease is not the active lease: {active!r}",
     )
-    release_desktop = await desktop_holder.call(
-        {"op": "lease_release", "lease_id": desktop_id}
-    )
+    release_desktop = await desktop_holder.call({"op": "lease_release", "lease_id": desktop_id})
     expect(
         not release_desktop.is_error,
         f"desktop lease release failed: {release_desktop.summary()}",

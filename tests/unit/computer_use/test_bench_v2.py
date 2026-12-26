@@ -353,12 +353,32 @@ def test_fake_companion_lease_conflicts_mirror_native_refusal(
     assert {held_a, held_b} < set(companion.leases)
 
     # The held leases survive the refusals and renew in place.
+    pre_renew_expires_at = companion.leases[held_a]["expires_at"]
     renewed_status, renewed = companion._lease(
-        "req", {"operation": "update", "action": "renew"}, "sess-a", held_a
+        "req", {"operation": "update", "action": "renew", "ttl_s": 120}, "sess-a", held_a
     )
     assert renewed_status == 200 and renewed["ok"]
-    assert renewed["result"]["lease"]["lease_id"] == held_a
-    assert renewed["result"]["lease"]["expires_at"] >= companion.leases[held_a]["acquired_at"]
+    renewed_lease = renewed["result"]["lease"]
+    assert renewed_lease["lease_id"] == held_a
+    assert renewed_lease["ttl_s"] == 120
+    assert renewed_lease["expires_at"] > pre_renew_expires_at
+
+    # Renewing without ttl_s resets to the mode default (30 s), like native renew.
+    default_status, default_renewed = companion._lease(
+        "req", {"operation": "update", "action": "renew"}, "sess-a", held_a
+    )
+    assert default_status == 200 and default_renewed["ok"]
+    assert default_renewed["result"]["lease"]["ttl_s"] == 30
+
+    # Release is owner-checked like native; wrong session or unknown id is refused.
+    wrong_status, wrong = companion._lease(
+        "req", {"operation": "release", "lease_id": held_a}, "sess-b", held_a
+    )
+    assert wrong_status == 409 and wrong["error"]["code"] == "lease_owner_mismatch"
+    missing_status, missing = companion._lease(
+        "req", {"operation": "release", "lease_id": "no-such-lease"}, "sess-a", None
+    )
+    assert missing_status == 409 and missing["error"]["code"] == "lease_expired"
 
     # Release everything the held sessions own, then the desktop acquire succeeds.
     for lease_id, session in (
@@ -371,8 +391,6 @@ def test_fake_companion_lease_conflicts_mirror_native_refusal(
         )
         assert status == 200 and released["ok"]
     assert companion.leases == {}
-    status, body_desktop = acquire(
-        "input", "com.example.Notes", session="sess-c"
-    )
+    status, body_desktop = acquire("input", "com.example.Notes", session="sess-c")
     assert (status, body_desktop["ok"]) == (200, True)
     assert body_desktop["result"]["lease"]["mode"] == "input"

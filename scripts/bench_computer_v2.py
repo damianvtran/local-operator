@@ -219,9 +219,7 @@ class FakeCompanion:
             del self.leases[expired]
         return self.leases
 
-    def _status_lease(
-        self, session_id: str | None, worker_id: str | None
-    ) -> dict[str, Any] | None:
+    def _status_lease(self, session_id: str | None, worker_id: str | None) -> dict[str, Any] | None:
         """Native ``statusLease``: the caller's own lease, else a redacted busy slot."""
         with self._lock:
             live = self._live_leases_locked()
@@ -338,7 +336,12 @@ class FakeCompanion:
                         ttl_error = self._ttl_error(raw_ttl)
                         if ttl_error is not None:
                             return self._err(400, req_id, "invalid_params", ttl_error)
-                    ttl_s = int(raw_ttl) if raw_ttl is not None else int(lease["ttl_s"])
+                    # Native renew resets to the mode default when ttl_s is omitted.
+                    ttl_s = (
+                        int(raw_ttl)
+                        if raw_ttl is not None
+                        else _LEASE_DEFAULT_TTL_S[str(lease["mode"])]
+                    )
                     lease["ttl_s"] = ttl_s
                     lease["expires_at"] = now + float(ttl_s)
                 return self._ok(req_id, {"lease_id": lease["lease_id"], "lease": {**lease}})
@@ -346,7 +349,16 @@ class FakeCompanion:
             target_id = str(params.get("lease_id") or lease_id or "")
             with self._lock:
                 self._live_leases_locked()
-                self.leases.pop(target_id, None)
+                lease = self.leases.get(target_id)
+                if lease is None:
+                    return self._err(
+                        409, req_id, "lease_expired", "lease is no longer active", retryable=True
+                    )
+                if session_id is not None and lease["session_id"] != session_id:
+                    return self._err(
+                        409, req_id, "lease_owner_mismatch", "Lease belongs to another session."
+                    )
+                del self.leases[target_id]
             return self._ok(req_id, {"lease_id": target_id, "lease": None})
         return self._ok(req_id, {"ok": True})
 

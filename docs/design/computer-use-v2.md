@@ -219,8 +219,8 @@ Two lease kinds, both held by a stable owner id (session id + worker id):
 | Scope | whole device: system pointer, keyboard focus, app switching, display screenshots | one app, or one app window |
 | Exclusivity | **at most one holder machine-wide** | many in parallel on distinct targets |
 | Grants | everything an `app` lease grants, plus cross-app actions and global input | observe (AX/screenshot), AX actions, window-scope input where the OS permits (`CGEventPostToPid`, AX set-value), window management |
-| Conflicts | second acquire gets `desktop_busy` with holder info (optional short wait) | same target held by another → `target_busy`; distinct targets coexist |
-| Preemption | acquiring `desktop` pauses app leases (holders get `preempted` and may re-acquire on release) | — |
+| Conflicts | any held lease conflicts → acquire refused 409 `desktop_busy` (retryable:true, `details.expires_in_s` = holder's remaining TTL, ≤ 300 s) | same app (case-insensitive), same pinned window or same pid held by another → same `desktop_busy` refusal; distinct apps/windows coexist |
+| Preemption | none — no preemption or queue: wait for release/expiry and retry (only a user interrupt revokes a lease) | — |
 | Expiry | TTL + heartbeat; released on turn end / idle / explicit release | same |
 
 Rules:
