@@ -24,7 +24,7 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -2187,6 +2187,9 @@ def detect_skipped_verification_admissions(
     max_snippets: int = 3,
     max_chars: int = 500,
     only_abandoned_transaction: bool = False,
+    remaining_wall_s: float | None = None,
+    remaining_usd: float | None = None,
+    early_surrender_out: list[bool] | None = None,
 ) -> list[str]:
     """Return up to ``max_snippets`` high-precision incomplete-action admissions.
 
@@ -2305,6 +2308,19 @@ def detect_skipped_verification_admissions(
         total_chars += len(snippet)
         if len(collected) >= max_snippets:
             break
+    if not only_abandoned_transaction and remaining_wall_s is not None:
+        surrender_hits = detect_early_surrender_admissions(
+            text,
+            no_ask=no_ask,
+            remaining_wall_s=remaining_wall_s,
+            remaining_usd=remaining_usd,
+        )
+        if surrender_hits:
+            if early_surrender_out is not None:
+                early_surrender_out.append(True)
+            for hit in surrender_hits:
+                if hit not in collected:
+                    collected.append(hit)
     return collected
 
 
@@ -2896,3 +2912,310 @@ def build_evidence_audit_zero_tool_nudge(
             "target(s) now, fix only if confirmed broken, then conclude concisely."
         )
     return scrub_secrets(prompt, secrets)
+
+
+# ---------------------------------------------------------------------------
+# Gen 33 Pillar 1 & Pillar 4: Warm Evidence-Grounded Adversarial Verification
+# & Early-Surrender Guard
+# ---------------------------------------------------------------------------
+
+#: Minimum executed tool calls in the turn before running Step 2.35 warm verify.
+WARM_EVIDENCE_VERIFY_MIN_TOOL_CALLS = 3
+#: Minimum remaining wall-clock headroom (seconds) to run Step 2.35 warm verify.
+WARM_EVIDENCE_VERIFY_MIN_WALL_S = 60.0
+#: Minimum remaining USD headroom (when capped) to run Step 2.35 warm verify.
+WARM_EVIDENCE_VERIFY_MIN_USD = 0.10
+#: Scoped request budget for Step 2.35 warm verify (counting-only when uncapped).
+WARM_EVIDENCE_VERIFY_BUDGET_REQUESTS = 10
+#: Minimum read/inspection checks strictly after the last mutation to permit a
+#: clean 1-turn zero-tool fast exit when all $0 host evidence is clean.
+WARM_EVIDENCE_VERIFY_FAST_EXIT_READ_CHECKS = 3
+#: Maximum host-rendered contact-sheet images attached to Step 2.35 warm verify.
+WARM_EVIDENCE_VERIFY_MAX_INITIAL_IMAGES = 2
+#: Maximum wall-clock seconds spent on host pre-render before Step 2.35 warm verify.
+WARM_EVIDENCE_VERIFY_PREFLIGHT_BUDGET_S = 25.0
+
+#: Minimum remaining wall-clock headroom (seconds) required for Early-Surrender detection.
+EARLY_SURRENDER_MIN_WALL_S = 600.0
+#: Minimum remaining USD headroom (when capped) required for Early-Surrender detection.
+EARLY_SURRENDER_MIN_USD = 2.0
+
+_EARLY_SURRENDER_STOPPING_RE = re.compile(
+    r"\b(?:stopping|pausing|halting|ending|wrapping\s+up|leaving\s+it)\s+"
+    r"(?:here|now|at\s+this\s+point|for\s+now)\b",
+    re.IGNORECASE,
+)
+_EARLY_SURRENDER_INCOMPLETE_CUE_RE = re.compile(
+    r"\b(?:haven't|have\s+not|didn't|did\s+not|not\s+yet|couldn't|could\s+not|"
+    r"unable\s+to|only\s+(?:completed?|finished?|cleared?|passed?|solved?|beaten?|reached?)\s+"
+    r"\d+\s*(?:/|of|out\s+of)\s*\d+)\b",
+    re.IGNORECASE,
+)
+_EARLY_SURRENDER_PARTIAL_COUNT_RE = re.compile(
+    r"\b(?:only\s+(?:completed?|finished?|cleared?|passed?|solved?|beaten?)|"
+    r"completed?\s+only|finished\s+only)\b[^.!?\n]{0,60}\b"
+    r"(?:\d+\s*(?:/|of|out\s+of)\s*\d+|"
+    r"remaining\s+(?:levels?|stages?|steps?|items?|tasks?|parts?|sections?|pages?|tests?))\b",
+    re.IGNORECASE,
+)
+_EARLY_SURRENDER_UNFINISHED_MILESTONE_RE = re.compile(
+    r"\b(?:i|we|still)\s+(?:still\s+)?(?:haven't|have\s+not|didn't|did\s+not)\s+"
+    r"(?:yet\s+)?(?:completed?|finished?|beaten?|cleared?|solved?|passed?|reached?)\s+"
+    r"(?:the\s+)?(?:remaining|rest\s+of|all|final|target|next|level|stage|step|goal|task)\b",
+    re.IGNORECASE,
+)
+_EARLY_SURRENDER_RESOLVED_HISTORY_RE = re.compile(
+    r"\b(?:originally|initially|previously|earlier|at\s+first|before\s+fixing|"
+    r"then\s+fixed|now\s+(?:completed?|finished?|beaten?|cleared?|solved?|passed?|resolved)|"
+    r"eventually\s+(?:completed?|finished?|beaten?|cleared?|solved?|passed?))\b",
+    re.IGNORECASE,
+)
+_EARLY_SURRENDER_EXEMPTION_RE = re.compile(
+    r"\b(?:as\s+requested|per\s+your\s+instructions?|intentionally\s+skipped|as\s+instructed|"
+    r"permission\s+denied|access\s+denied|unauthorized|http\s*401|http\s*403|"
+    r"401\s+unauthorized|403\s+forbidden|server\s+unavailable|service\s+unavailable|"
+    r"connection\s+refused|read-?only\s+filesystem|out\s+of\s+credits|quota\s+exceeded|"
+    r"no\s+api\s+key|missing\s+api\s+key|out\s+of\s+time|time\s+limit|budget\s+exhausted|"
+    r"spend\s+limit|wall[- ]clock\s+limit)\b",
+    re.IGNORECASE,
+)
+
+
+def detect_early_surrender_admissions(
+    text: str,
+    *,
+    no_ask: bool = False,
+    remaining_wall_s: float | None = None,
+    remaining_usd: float | None = None,
+    max_items: int = 2,
+    max_chars: int = 400,
+) -> list[str]:
+    """Detect premature surrender admissions on autonomous capped runs with ample budget.
+
+    Strictly returns ``[]`` when ``no_ask=False`` (interactive chat) or when
+    ``remaining_wall_s`` is ``None`` (uncapped ``#5622`` sessions) or below
+    :data:`EARLY_SURRENDER_MIN_WALL_S` (600 s), or when ``remaining_usd`` is
+    finite and below :data:`EARLY_SURRENDER_MIN_USD` ($2.00).
+    """
+    if not no_ask or not isinstance(text, str) or not text.strip():
+        return []
+    if max_items <= 0 or max_chars <= 0:
+        return []
+    if (
+        remaining_wall_s is None
+        or not math.isfinite(remaining_wall_s)
+        or remaining_wall_s < EARLY_SURRENDER_MIN_WALL_S
+    ):
+        return []
+    if remaining_usd is not None and (
+        not math.isfinite(remaining_usd) or remaining_usd < EARLY_SURRENDER_MIN_USD
+    ):
+        return []
+
+    stripped_text = _strip_fenced_code_blocks(text)
+    if not stripped_text.strip():
+        return []
+
+    sentences: list[tuple[str, str]] = []
+    for block in _logical_lines(stripped_text):
+        for raw in _split_sentences(block):
+            item = _WHITESPACE_RE.sub(" ", raw).strip()
+            if item:
+                sentences.append((item, _normalize_typographic_quotes(item)))
+    if not sentences:
+        return []
+
+    # If the closing prose explicitly attributes stopping to a hard external
+    # blocker or user-requested scope, avoid false positives across the reply.
+    reply_has_external_blocker = any(
+        _EARLY_SURRENDER_EXEMPTION_RE.search(norm) is not None for _s, norm in sentences
+    )
+    if reply_has_external_blocker:
+        return []
+
+    reply_has_incomplete_cue = any(
+        _EARLY_SURRENDER_INCOMPLETE_CUE_RE.search(norm) is not None for _s, norm in sentences
+    )
+
+    seen: set[str] = set()
+    collected: list[str] = []
+    total_chars = 0
+    for item, normalized in sentences:
+        if _EARLY_SURRENDER_EXEMPTION_RE.search(normalized) is not None:
+            continue
+        matched = False
+        if _EARLY_SURRENDER_STOPPING_RE.search(normalized) is not None and reply_has_incomplete_cue:
+            matched = True
+        elif _EARLY_SURRENDER_PARTIAL_COUNT_RE.search(normalized) is not None:
+            matched = True
+        elif (
+            _EARLY_SURRENDER_UNFINISHED_MILESTONE_RE.search(normalized) is not None
+            and _EARLY_SURRENDER_RESOLVED_HISTORY_RE.search(normalized) is None
+        ):
+            matched = True
+
+        if not matched:
+            continue
+        dedup_key = normalized.lower()
+        if dedup_key in seen:
+            continue
+        remaining = max_chars - total_chars
+        if remaining <= 0:
+            break
+        out_item = item
+        if len(out_item) > remaining:
+            if collected:
+                break
+            out_item = _truncate_snippet(out_item, remaining)
+        seen.add(dedup_key)
+        collected.append(out_item)
+        total_chars += len(out_item)
+        if len(collected) >= max_items:
+            break
+    return collected
+
+
+def build_warm_evidence_verify_prompt(
+    *,
+    mutated_entries: Sequence[str] = (),
+    structural_diff: str = "",
+    preflight_hard_failures: Sequence[str] = (),
+    open_browser_tabs: Sequence[Mapping[str, str]] = (),
+    flagged_admissions: Sequence[str] = (),
+    attached_image_labels: Sequence[str] = (),
+    used_fallback_screen: bool = False,
+    allow_zero_tool_fast_exit: bool = False,
+    no_ask: bool = False,
+    secrets: Sequence[str] = (),
+) -> str:
+    """Build the compact tail-only Step 2.35 warm evidence-grounded verification prompt."""
+    from local_operator.redaction_shapes import scrub_secrets
+
+    del no_ask  # Clause 3 applies consistently; admissions already respect no_ask gating.
+    sections: list[str] = [  # i18n: ignore model-facing prompt
+        "=== FINAL EVIDENCE-GROUNDED VERIFICATION (HOST-COMPUTED GROUND TRUTH) ==="
+    ]
+
+    clean_mutated = [
+        _WHITESPACE_RE.sub(" ", str(item)).strip()
+        for item in mutated_entries
+        if isinstance(item, str) and item.strip()
+    ]
+    if clean_mutated:
+        shown = clean_mutated[:8]
+        extra = (
+            f" (+{len(clean_mutated) - len(shown)} more)" if len(clean_mutated) > len(shown) else ""
+        )
+        sections.append("Mutated deliverables: " + "; ".join(shown) + extra)
+
+    clean_diff = structural_diff.strip() if isinstance(structural_diff, str) else ""
+    if clean_diff:
+        sections.append(
+            "Pre-mutation structural diff ($0 factual — verify every delta against the request):\n"
+            + clean_diff
+        )
+
+    clean_hard = [
+        _WHITESPACE_RE.sub(" ", str(item)).strip()
+        for item in preflight_hard_failures
+        if isinstance(item, str) and item.strip()
+    ]
+    if clean_hard:
+        sections.append(
+            "Host preflight deterministic failures ($0 — must inspect & fix if real):\n"
+            + "\n".join(f"- {h}" for h in clean_hard[:6])
+        )
+
+    tab_lines: list[str] = []
+    for tab in open_browser_tabs[:6]:
+        if not isinstance(tab, Mapping):
+            continue
+        title = _WHITESPACE_RE.sub(" ", str(tab.get("title") or "")).strip()[:80]
+        url = _WHITESPACE_RE.sub(" ", str(tab.get("url") or "")).strip()[:160]
+        if title or url:
+            tab_lines.append(f"- {title or '(untitled)'}: {url}")
+    if tab_lines:
+        sections.append("Open local browser tabs:\n" + "\n".join(tab_lines))
+
+    clean_admissions = [
+        _WHITESPACE_RE.sub(" ", str(item)).strip()
+        for item in flagged_admissions
+        if isinstance(item, str) and item.strip()
+    ]
+    if clean_admissions:
+        sections.append(
+            "Flagged incomplete/surrender admission(s) in your draft reply:\n"
+            + "\n".join(f'- "{a}"' for a in clean_admissions[:4])
+        )
+
+    clean_labels = [
+        _WHITESPACE_RE.sub(" ", str(lbl)).strip()
+        for lbl in attached_image_labels
+        if isinstance(lbl, str) and lbl.strip()
+    ]
+    if clean_labels:
+        sections.append("Host-rendered visual evidence attached: " + ", ".join(clean_labels[:4]))
+    elif used_fallback_screen:
+        sections.append(
+            "Visual evidence attached: latest captured live screen state (inspect directly)."
+        )
+
+    fast_exit_clause = (  # i18n: ignore model-facing prompt
+        "5. Fast clean exit (Do-No-Harm): Fresh post-mutation verification is already on record "
+        "and $0 host checks above are clean. If the attached evidence confirms every requirement "
+        "passes with zero unrequested structural drift, reply in 1-2 concise sentences with zero "
+        "edits. Otherwise run targeted read-only check(s) first, fix ONLY confirmed defects, and "
+        "re-verify before concluding."
+        if allow_zero_tool_fast_exit
+        else "5. Verify before concluding (Do-No-Harm): Run targeted read-only check(s) on the "
+        "actual persisted deliverables/live state (and inspect every diff, preflight failure, "
+        "visual attachment, or flagged admission above) BEFORE editing. Fix ONLY confirmed "
+        "defects, re-verify after any fix, and conclude concisely without speculative edits."
+    )
+
+    rubric = (  # i18n: ignore model-facing prompt
+        "Audit checklist:\n"
+        "1. Primary-source & atomic requirements: Verify every explicit requirement, "
+        "clarification, source file/drawing, and exact count/value/format directly against "
+        "persisted files or live backend state (never trust scratch JSONs or memory).\n"
+        "2. Baseline preservation diff: Inspect every structural diff entry above (renamed "
+        "item/bullet/column/row labels, added columns, relocated ranges, dropped shapes/"
+        "charts/tables/slides, unrequested edits to untouched sections) and revert anything "
+        "not explicitly requested.\n"
+        "3. Hard-vs-preference completion & no premature surrender: When all hard constraints "
+        "pass and only best-effort/non-guaranteed preferences remain, complete the requested "
+        "submission/checkout/action now rather than abandoning it; do not stop early on "
+        "multi-step goals while ample budget remains. Never duplicate or cancel already-"
+        "completed external submissions.\n"
+        "4. Live-UI atomic isolation & visual/temporal inspection: Verify multi-item UI "
+        "checklists atomically via real interaction; inspect boundary frames (t-1, t, t+1) "
+        "for timeline/video cuts and 1:1 zoomed seams for image/layout edits without "
+        "introducing destructive distortion.\n"
+        f"{fast_exit_clause}"
+    )
+    sections.append(rubric)
+    return scrub_secrets("\n\n".join(sections), secrets)
+
+
+def build_warm_evidence_zero_tool_nudge(
+    *,
+    has_visual_surface: bool = False,
+    has_structural_diff: bool = False,
+    has_flagged_admissions: bool = False,
+) -> str:
+    """Build the 1-shot anti-rubber-stamp nudge when Step 2.35 exits with 0 tool calls."""
+    reasons: list[str] = []
+    if has_flagged_admissions:
+        reasons.append("resolve the flagged incomplete/surrender admission(s)")
+    if has_structural_diff:
+        reasons.append("verify the pre-mutation structural diff against the request")
+    if has_visual_surface:
+        reasons.append("verify the live UI / rendered visual output")
+    if not reasons:
+        reasons.append("run a direct read-only check on the persisted deliverable(s)")
+    detail = "; ".join(reasons)
+    return (  # i18n: ignore model-facing prompt
+        f"No tool ran during final verification. Do not rely on memory: use tools now to "
+        f"{detail}. Fix ONLY defects confirmed by fresh tool output, re-verify if edited, "
+        "then conclude concisely."
+    )

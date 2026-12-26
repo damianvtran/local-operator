@@ -102,7 +102,7 @@ def _make_session(ws: Path, tmp_path: Path, tag: str, *, stream: Any = None) -> 
         cwd=str(ws),
         system_blocks_provider=lambda: ["stable", "env"],
     )
-    sess.set_completion_verification("auto", strategy="deterministic")
+    sess.set_completion_verification("auto", strategy="cold_critic")
     sess._context.messages.extend(
         [
             Message(role="user", content=[TextContent(text="Do the task")]),

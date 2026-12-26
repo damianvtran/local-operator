@@ -994,12 +994,15 @@ _PROMOTABLE_PREFLIGHT_HARD_CODES: frozenset[str] = frozenset(
         "NATIVE_CLI_VALIDATION_FAILED",
         "XLSX_RECALC_FORMULA_ERRORS",
         "XLSX_CHART_BROKEN_SERIES_REF",
+        "XLSX_CHART_BROKEN_XML",
         "XLSX_INPUT_CELLS_OVERWRITTEN_WITH_FORMULAS",
         "XLSX_SUMMARY_ROW_DELETED",
         "MEDIA_PROBE_FAILED",
         "CAD_GEOMETRY_INVALID",
         "UNMODIFIED_NAMED_TARGET_WITH_NEW_SIBLING",
         "MLT_INVALID_TRACK_SCHEMA",
+        "ODP_UNEMBEDDED_MEDIA",
+        "PPTX_UNEMBEDDED_MEDIA",
     }
 )
 _PREFLIGHT_CODE_SIGNAL_KEYWORDS: Mapping[str, tuple[str, ...]] = {
@@ -1017,6 +1020,9 @@ _PREFLIGHT_CODE_SIGNAL_KEYWORDS: Mapping[str, tuple[str, ...]] = {
         "formula error",
     ),
     "XLSX_CHART_BROKEN_SERIES_REF": ("chart", "series", "broken", "#ref!", "missing sheet"),
+    "XLSX_CHART_BROKEN_XML": ("chart", "xml", "series", "title", "dpt", "point", "index", "tx"),
+    "ODP_UNEMBEDDED_MEDIA": ("unembedded", "media", "image", "file:", "external", "embed"),
+    "PPTX_UNEMBEDDED_MEDIA": ("unembedded", "media", "image", "file:", "external", "embed"),
     "XLSX_INPUT_CELLS_OVERWRITTEN_WITH_FORMULAS": (
         "input",
         "formula",
@@ -1567,7 +1573,11 @@ _BROWSER_INSPECT_PARAMETERS: dict[str, Any] = {
 # ---------------------------------------------------------------------------
 
 
-def build_browser_inspect_tool(*, secrets: Sequence[str] = ()) -> AgentTool:
+def build_browser_inspect_tool(
+    *,
+    secrets: Sequence[str] = (),
+    spill_dir: Path | None = None,
+) -> AgentTool:
     """Build the standalone read-only loopback CDP ``browser_inspect`` host tool.
 
     Attached to H1/H2 ``ChildSurface.host_tools`` ONLY when open loopback CDP
@@ -1614,6 +1624,8 @@ def build_browser_inspect_tool(*, secrets: Sequence[str] = ()) -> AgentTool:
             inspect_kwargs["same_origin_get"] = raw_get
         if raw_peek is not None:
             inspect_kwargs["peek_url"] = raw_peek
+        if spill_dir is not None:
+            inspect_kwargs["spill_dir"] = spill_dir
         cleaned_target = raw_target.strip()
         target_key = (
             f"peek:{cleaned_target.casefold()}"
@@ -1951,13 +1963,28 @@ def _extract_evidence_token_groups(text: str) -> list[tuple[str, ...]]:
     return groups
 
 
+#: Visual-observation cues allowing screenshot/contact-sheet-grounded H1 defects
+#: when ``total_visual_coverage >= 1`` (prevents downgrading valid screen-observed
+#: failures on pure-GUI or contact-sheet audits when stdout corpus is empty).
+_SCREEN_VISUAL_OBSERVATION_RE = re.compile(
+    r"\b(?:screenshot|screen(?:\s+capture)?|attached\s+(?:image|screen|preview|sheet)|"
+    r"contact\s+sheet|rendered\s+(?:page|slide|preview|image)|"
+    r"(?:shown|displayed|visible)\s+(?:on|in)\s+(?:the\s+)?"
+    r"(?:screen|ui|window|page|dialog|canvas|viewport)|"
+    r"(?:ui|window|screen|dialog|canvas)\s+(?:shows?|displays?))\b",
+    re.IGNORECASE,
+)
+
+
 def _is_h1_defect_grounded(
     defect: ContractDefect,
     *,
     captured_outputs: Sequence[str],
     script_fail_lines: Sequence[str],
+    total_visual_coverage: int = 0,
+    has_disk_deliverables: bool = True,
 ) -> bool:
-    """Verify that an H1 defect is grounded in actual captured tool output (3-tier)."""
+    """Verify that an H1 defect is grounded in captured tool output or attached visuals."""
     # Returns ``True`` iff ANY of the following hold:
     # * Tier 1: ``verify_contract.py`` (or ``eval``) emitted at least one ``FAIL:``
     # line in captured stdout.
@@ -1968,38 +1995,54 @@ def _is_h1_defect_grounded(
     # tokens (numbers, file paths, or code/domain identifiers excluding
     # stopwords) from ``actual`` + ``observed_evidence`` match with word
     # boundaries inside the normalized captured tool output corpus.
+    # * Tier 4 (visual observation grounding): ``total_visual_coverage >= 1``,
+    # ``observed_evidence`` meets minimum length, and either there are no disk
+    # deliverables (pure-GUI screen audit) or the defect explicitly cites the
+    # attached screen/contact-sheet observation.
     if script_fail_lines:
         return True
-    if not captured_outputs:
-        return False
-    norm_corpus = _normalize_for_grounding("\n".join(captured_outputs))
-    if not norm_corpus:
-        return False
-
-    norm_obs = _normalize_for_grounding(defect.observed_evidence)
-    if len(norm_obs) >= CONTRACT_DEFECT_MIN_EVIDENCE_CHARS and norm_obs in norm_corpus:
-        return True
-
-    norm_actual = _normalize_for_grounding(defect.actual)
-    if len(norm_actual) >= 4 and norm_actual not in _COMMON_NON_EVIDENCE_TOKENS:
-        if _token_matches_corpus(norm_actual, norm_corpus):
-            return True
-
-    # Allow structured observed_evidence containing a verbatim clause (e.g.
-    # "check_sum printed: actual=95 expected=100") split on common delimiters.
-    for clause in re.split(r"[|;\n:]", defect.observed_evidence):
-        norm_clause = _normalize_for_grounding(clause)
-        if len(norm_clause) >= 10 and norm_clause in norm_corpus:
-            return True
-
-    # Tier 3: >= 2 distinct specific observed tokens grounded with word boundaries.
-    token_groups = _extract_evidence_token_groups(f"{defect.actual} {defect.observed_evidence}")
-    matched_groups = 0
-    for group in token_groups:
-        if any(_token_matches_corpus(cand, norm_corpus) for cand in group):
-            matched_groups += 1
-            if matched_groups >= 2:
+    if captured_outputs:
+        norm_corpus = _normalize_for_grounding("\n".join(captured_outputs))
+        if norm_corpus:
+            norm_obs = _normalize_for_grounding(defect.observed_evidence)
+            if len(norm_obs) >= CONTRACT_DEFECT_MIN_EVIDENCE_CHARS and norm_obs in norm_corpus:
                 return True
+
+            norm_actual = _normalize_for_grounding(defect.actual)
+            if len(norm_actual) >= 4 and norm_actual not in _COMMON_NON_EVIDENCE_TOKENS:
+                if _token_matches_corpus(norm_actual, norm_corpus):
+                    return True
+
+            # Allow structured observed_evidence containing a verbatim clause (e.g.
+            # "check_sum printed: actual=95 expected=100") split on common delimiters.
+            for clause in re.split(r"[|;\n:]", defect.observed_evidence):
+                norm_clause = _normalize_for_grounding(clause)
+                if len(norm_clause) >= 10 and norm_clause in norm_corpus:
+                    return True
+
+            # Tier 3: >= 2 distinct specific observed tokens grounded with word boundaries.
+            token_groups = _extract_evidence_token_groups(
+                f"{defect.actual} {defect.observed_evidence}"
+            )
+            matched_groups = 0
+            for group in token_groups:
+                if any(_token_matches_corpus(cand, norm_corpus) for cand in group):
+                    matched_groups += 1
+                    if matched_groups >= 2:
+                        return True
+
+    if (
+        total_visual_coverage >= 1
+        and len(defect.observed_evidence.strip()) >= CONTRACT_DEFECT_MIN_EVIDENCE_CHARS
+        and (
+            not has_disk_deliverables
+            or _SCREEN_VISUAL_OBSERVATION_RE.search(
+                f"{defect.target_path} {defect.observed_evidence}"
+            )
+            is not None
+        )
+    ):
+        return True
 
     return False
 
@@ -3405,19 +3448,32 @@ async def _run_single_verifier_child(
             bool(result.is_error) and img_count == 0 and not fail_lines and not pass_lines
         )
         is_mid_cell_recoverable_error = (bool(result.is_error) or cell_raised) and not fail_lines
-        if (
-            is_pure_setup_error
-            and not turn_already_granted
-            and int(state["recovery_turns_granted"]) < max_recovery_turns
-            and int(state["extra_inspection_turns"]) < max_extra_inspection
-        ):
-            state["recovery_turns_granted"] = int(state["recovery_turns_granted"]) + 1
-            state["extra_inspection_turns"] = min(
-                max_extra_inspection, int(state["extra_inspection_turns"]) + 1
-            )
-            state["turn_extra_granted_turn"] = current_turn
+        if is_pure_setup_error:
+            # Pure setup errors (crashed tool call with zero images and zero
+            # PASS/FAIL output) must NEVER increment ``inspection_calls`` or
+            # ``successful_inspection_calls``, even once recovery grants are
+            # exhausted — otherwise 2/2 crashed cells can look like a valid PASS.
+            if (
+                not turn_already_granted
+                and int(state["recovery_turns_granted"]) < max_recovery_turns
+                and int(state["extra_inspection_turns"]) < max_extra_inspection
+            ):
+                state["recovery_turns_granted"] = int(state["recovery_turns_granted"]) + 1
+                state["extra_inspection_turns"] = min(
+                    max_extra_inspection, int(state["extra_inspection_turns"]) + 1
+                )
+                state["turn_extra_granted_turn"] = current_turn
         else:
             holder["inspection_calls"] = int(holder.get("inspection_calls", 0) or 0) + 1
+            if (
+                (not result.is_error and not cell_raised)
+                or img_count > 0
+                or bool(pass_lines)
+                or bool(fail_lines)
+            ):
+                holder["successful_inspection_calls"] = (
+                    int(holder.get("successful_inspection_calls", 0) or 0) + 1
+                )
             is_fail_confirmation_eligible = (
                 not is_delta_recheck
                 and tool_name == READONLY_EVAL_TOOL_NAME
@@ -3511,7 +3567,7 @@ async def _run_single_verifier_child(
     )
     host_tools_list: list[AgentTool] = [gated_ro_eval, submit_verdict_tool]
     if open_browser_tabs:
-        browser_tool_raw = build_browser_inspect_tool(secrets=secrets)
+        browser_tool_raw = build_browser_inspect_tool(secrets=secrets, spill_dir=ro_dir)
         gated_browser = _wrap_budget_gated_host_tool(
             browser_tool_raw,
             check_budget,
@@ -3538,6 +3594,9 @@ async def _run_single_verifier_child(
         if is_error:
             return
         holder["inspection_calls"] = int(holder.get("inspection_calls", 0) or 0) + 1
+        holder["successful_inspection_calls"] = (
+            int(holder.get("successful_inspection_calls", 0) or 0) + 1
+        )
         if img_count > 0:
             holder["images_inspected"] = int(holder.get("images_inspected", 0) or 0) + img_count
         if texts:
@@ -3852,6 +3911,7 @@ async def _run_h1_verifier(
         "passing_checks": (),
         "summary": "",
         "inspection_calls": 0,
+        "successful_inspection_calls": 0,
         "images_inspected": 0,
         "captured_outputs": [],
         "script_fail_lines": [],
@@ -4022,6 +4082,7 @@ async def _run_h2_visual_inspector(
         "defects": (),
         "summary": "",
         "inspection_calls": 0,
+        "successful_inspection_calls": 0,
         "images_inspected": 0,
         "captured_outputs": [],
         "tool_trace": [],
@@ -4800,17 +4861,41 @@ def validate_unified_submission(
     preflight_hard_failures: Sequence[str] = (),
     request_text: str = "",
     mutated_paths: Sequence[str] = (),
+    successful_inspection_calls: int | None = None,
 ) -> UnifiedValidationResult:
     """Apply unified Proof Gate, Visual Proportionality Gate, and severity calibration."""
     passing = tuple(
         item.strip() for item in payload.passing_checks[:H1_MAX_PASSING_CHECKS] if item.strip()
     )
     total_visual_coverage = max(0, int(images_inspected)) + max(0, int(initial_images_count))
+    effective_successful = (
+        max(0, int(inspection_calls))
+        if successful_inspection_calls is None
+        else max(0, int(successful_inspection_calls))
+    )
     # Kept as an accepted no-op kwarg for caller backwards compatibility after
     # Gen 28 deleted the non-productive needs_complete_coverage PASS gate.
     del allow_coverage_retry
 
     if payload.verdict == "PASS":
+        if effective_successful < 1 and (inspection_calls >= 1 or any_inspection_error):
+            if allow_retry:
+                return UnifiedValidationResult(
+                    verdict="PASS",
+                    outcome="needs_empirical_check",
+                    passing_checks=passing,
+                    needs_retry_prompt=(  # i18n: ignore model-facing prompt
+                        "Your prior inspection call(s) crashed without producing valid "
+                        "verification evidence. Run one clean 'eval' call checking persisted "
+                        "deliverables against every explicit requirement before submitting "
+                        "your verdict."
+                    ),
+                )
+            return UnifiedValidationResult(
+                verdict="PASS",
+                outcome="fail_open_crashed_inspection",
+                passing_checks=passing,
+            )
         if inspection_calls < 1:
             if allow_retry:
                 return UnifiedValidationResult(
@@ -5048,6 +5133,8 @@ def validate_unified_submission(
             candidate,
             captured_outputs=grounding_outputs,
             script_fail_lines=script_fail_lines,
+            total_visual_coverage=total_visual_coverage,
+            has_disk_deliverables=bool(mutated_paths),
         ):
             rejected_reasons.append(f"ungrounded_evidence:{check_name}")
             continue
@@ -5191,6 +5278,7 @@ class _WarmVerifierToolRouter:
             kernel_managed_by_session=False,
         )
         self.inspection_calls: int = 0
+        self.successful_inspection_calls: int = 0
         self.images_inspected: int = 0
         self.captured_outputs: list[str] = []
         self.script_fail_lines: list[str] = []
@@ -5265,20 +5353,26 @@ class _WarmVerifierToolRouter:
             self.images_inspected += img_count
 
         text = scrub_secrets(result.text or "", self._secrets)
+        new_fail_lines: tuple[str, ...] = ()
+        new_pass_lines: tuple[str, ...] = ()
         if text:
             self.captured_outputs.append(text)
-            for ln in parse_contract_script_fail_lines(text):
+            new_fail_lines = tuple(parse_contract_script_fail_lines(text))
+            new_pass_lines = tuple(parse_contract_script_pass_lines(text))
+            for ln in new_fail_lines:
                 self.script_fail_lines.append(ln)
-            for ln in parse_contract_script_pass_lines(text):
+            for ln in new_pass_lines:
                 self.script_pass_lines.append(ln)
 
         cell_raised = bool(details.get("cell_raised"))
         if result.is_error or cell_raised:
             self.any_inspection_error = True
-            if img_count > 0:
+            if img_count > 0 or new_pass_lines or new_fail_lines:
                 self.inspection_calls += 1
+                self.successful_inspection_calls += 1
         else:
             self.inspection_calls += 1
+            self.successful_inspection_calls += 1
             if name == "eval":
                 code = str(args.get("code") or "").strip()
                 if code:
@@ -6109,6 +6203,7 @@ def _new_cold_verdict_holder() -> dict[str, Any]:
         "rejected_reasons": (),
         "summary": "",
         "inspection_calls": 0,
+        "successful_inspection_calls": 0,
         "images_inspected": 0,
         "captured_outputs": [],
         "script_fail_lines": [],
@@ -6180,6 +6275,11 @@ def _build_unified_cold_submit_verdict_tool(
             spec_corpus_provider() if spec_corpus_provider is not None else ()
         )
         allow_retry = not bool(holder.get("grounding_retry_used"))
+        successful_calls = (
+            int(holder.get("successful_inspection_calls", 0) or 0)
+            if "successful_inspection_calls" in holder
+            else None
+        )
         validation = validate_unified_submission(
             payload,
             inspection_calls=int(holder.get("inspection_calls", 0) or 0),
@@ -6196,6 +6296,7 @@ def _build_unified_cold_submit_verdict_tool(
             preflight_hard_failures=preflight_hard_failures,
             request_text=request_text,
             mutated_paths=mutated_paths,
+            successful_inspection_calls=successful_calls,
         )
         if validation.needs_retry_prompt and allow_retry:
             holder["grounding_retry_used"] = True

@@ -476,7 +476,7 @@ async def test_step235_runs_before_step245_and_latch_allows_pass_failopen_and_mu
         cwd=str(ws_a),
         system_blocks_provider=lambda: ["stable", "env"],
     )
-    sess_a.set_completion_verification("auto", strategy="deterministic")
+    sess_a.set_completion_verification("auto", strategy="cold_critic")
     sess_a.set_completion_verification_context(remaining_wall_s_provider=lambda: 600.0)
     orig_install_a = sess_a.install_scoped_request_budget
 
@@ -578,7 +578,7 @@ async def test_step235_runs_before_step245_and_latch_allows_pass_failopen_and_mu
         cwd=str(ws_b),
         system_blocks_provider=lambda: ["stable", "env"],
     )
-    sess_b.set_completion_verification("auto", strategy="deterministic")
+    sess_b.set_completion_verification("auto", strategy="cold_critic")
     sess_b.set_completion_verification_context(remaining_wall_s_provider=lambda: 600.0)
     orig_install_b = sess_b.install_scoped_request_budget
 
@@ -693,7 +693,7 @@ async def test_stage2_split_budget_preserves_5622_uncapped_safety(
         cwd=str(ws),
         system_blocks_provider=lambda: ["stable", "env"],
     )
-    sess.set_completion_verification("auto", strategy="deterministic")
+    sess.set_completion_verification("auto", strategy="cold_critic")
     orig_install = sess.install_scoped_request_budget
 
     def _rec_u(budget: ScopedRequestBudget) -> Callable[[], None]:
@@ -919,7 +919,7 @@ async def test_mid_turn_gui_thrash_advisory_hint_oneshot_conditions_and_zero_cap
         cwd=str(ws),
         system_blocks_provider=lambda: ["stable", "env"],
     )
-    sess_e2e.set_completion_verification("auto", strategy="deterministic")
+    sess_e2e.set_completion_verification("auto", strategy="cold_critic")
     try:
         await sess_e2e.prompt("Complete UI workflow.")
     finally:

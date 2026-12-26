@@ -6530,6 +6530,22 @@ async def _job_delivery_image_hint_for(subagent_comms: Any, job: Any) -> tuple[s
         return "", []
 
 
+def _is_custom_anthropic_proxy_base_url(base_url: str | None) -> bool:
+    """Return True when ``base_url`` points to a non-first-party Anthropic proxy host.
+
+    Strictly inspects ``ModelSpec.base_url`` (zero ambient ``os.environ`` reads).
+    """
+    if not isinstance(base_url, str) or not base_url.strip():
+        return False
+    from urllib.parse import urlsplit
+
+    try:
+        host = (urlsplit(base_url.strip()).hostname or "").strip().lower()
+    except ValueError:
+        return False
+    return bool(host) and host != "api.anthropic.com"
+
+
 class Session:
     """The session facade. Satisfies ``SessionProtocol``."""
 
@@ -7218,7 +7234,7 @@ class Session:
         # ``"verified"``, ``"finisher"``, and ``"critic"`` remain opt-in.
         self._completion_verification_mode: Literal["off", "auto", "on"] = "off"
         self._completion_verification_strategy: Literal[
-            "verified", "deterministic", "finisher", "critic"
+            "verified", "deterministic", "cold_critic", "finisher", "critic"
         ] = "deterministic"
         self._completion_verification_effort: str | None = "adaptive"
         self._completion_finisher_max_requests: int = 12
@@ -7299,6 +7315,11 @@ class Session:
         self._warm_verify_completed_tool_calls: int = 0
         self._warm_verify_nudge_sent: bool = False
         self._warm_verify_budget_hit: bool = False
+        self._warm_evidence_verify_ran: bool = False
+        self._warm_evidence_verify_fast_exit: bool = False
+        self._warm_evidence_verify_images_attached: int = 0
+        self._warm_evidence_verify_structural_diff_chars: int = 0
+        self._early_surrender_triggered: bool = False
         self._structural_diff_defects: int = 0
         self._git_secret_leak_defects: int = 0
         #: Bumped in the pipeline ``finally`` AFTER ``on_turn_settled``; the supplement job
@@ -8934,6 +8955,7 @@ class Session:
         self._turn_passive_discovery_allowed: bool | None = None
         self._turn_initial_fingerprints: dict[str, Any] = {}
         self._turn_initial_backups: dict[str, Path] = {}
+        self._turn_initial_markup_backups: dict[str, Path] = {}
         self._turn_backup_dir: Path | None = None
         self._turn_artifact_ledger: Any = None
         self._turn_ledger_folded: bool = False
@@ -9022,6 +9044,19 @@ class Session:
         self._turn_in_pre_cv_abandoned_tx: bool = False
         self._turn_pre_cv_abandoned_tx_budget: Any = None
         self._turn_pre_cv_abandoned_tx_uninstall: Callable[[], None] | None = None
+        self._turn_warm_evidence_verify_attempted: bool = False
+        self._turn_warm_evidence_verify_triggered: bool = False
+        self._turn_in_warm_evidence_verify: bool = False
+        self._turn_warm_evidence_verify_budget: Any = None
+        self._turn_warm_evidence_verify_uninstall: Callable[[], None] | None = None
+        self._turn_warm_evidence_verify_start_step_seq: int = 0
+        self._turn_warm_evidence_verify_nudge_sent: bool = False
+        self._turn_warm_evidence_verify_allow_fast_exit: bool = False
+        self._turn_warm_evidence_verify_has_struct_diff: bool = False
+        self._turn_warm_evidence_verify_has_admissions: bool = False
+        self._turn_warm_evidence_verify_has_visual: bool = False
+        self._turn_warm_evidence_verify_requests: int = 0
+        self._turn_warm_evidence_verify_tool_calls: int = 0
         self._turn_skipped_verification_attempted: bool = False
         self._turn_in_skipped_verification: bool = False
         self._turn_skipped_verification_budget: Any = None
@@ -23781,7 +23816,9 @@ class Session:
         effort: str | None | _UnsetType = _UNSET,
         screenshot_provider: Callable[[], Any] | None | _UnsetType = _UNSET,
         strategy: (
-            Literal["verified", "deterministic", "finisher", "critic"] | None | _UnsetType
+            Literal["verified", "deterministic", "cold_critic", "finisher", "critic"]
+            | None
+            | _UnsetType
         ) = _UNSET,
         finisher_max_requests: int | None | _UnsetType = _UNSET,
         finisher_wall_s: float | None | _UnsetType = _UNSET,
@@ -23825,10 +23862,10 @@ class Session:
                 raise ValueError("completion_screenshot_provider must be callable or None")
             self._completion_screenshot_provider = screenshot_provider
         if not isinstance(strategy, _UnsetType) and strategy is not None:
-            if strategy not in ("verified", "deterministic", "finisher", "critic"):
+            if strategy not in ("verified", "deterministic", "cold_critic", "finisher", "critic"):
                 raise ValueError(
                     "completion_verification strategy must be 'verified', 'deterministic', "
-                    f"'finisher', or 'critic' (got {strategy!r})"
+                    f"'cold_critic', 'finisher', or 'critic' (got {strategy!r})"
                 )
             self._completion_verification_strategy = strategy
         if not isinstance(finisher_max_requests, _UnsetType) and finisher_max_requests is not None:
@@ -23916,7 +23953,7 @@ class Session:
     @property
     def completion_verification_strategy(
         self,
-    ) -> Literal["verified", "deterministic", "finisher", "critic"]:
+    ) -> Literal["verified", "deterministic", "cold_critic", "finisher", "critic"]:
         return self._completion_verification_strategy
 
     @property
@@ -24075,6 +24112,28 @@ class Session:
                 else 0
             )
             active_warm_verify_tool_calls = max(self._turn_warm_verify_tool_calls, live_wv_tools)
+        if self._turn_in_warm_evidence_verify:
+            active_wev_budget_used = (
+                int(getattr(self._turn_warm_evidence_verify_budget, "used", 0) or 0)
+                if self._turn_warm_evidence_verify_budget is not None
+                else 0
+            )
+            active_warm_verify_requests += max(
+                active_wev_budget_used, self._turn_warm_evidence_verify_requests
+            )
+            wev_ledger = self._turn_artifact_ledger
+            live_wev_tools = (
+                max(
+                    0,
+                    int(getattr(wev_ledger, "step_seq", 0) or 0)
+                    - self._turn_warm_evidence_verify_start_step_seq,
+                )
+                if wev_ledger is not None
+                else 0
+            )
+            active_warm_verify_tool_calls += max(
+                self._turn_warm_evidence_verify_tool_calls, live_wev_tools
+            )
         return {
             "mode": self._completion_verification_mode,
             "strategy": self._completion_verification_strategy,
@@ -24252,8 +24311,17 @@ class Session:
             ),
             "warm_verify_nudge_sent": self._warm_verify_nudge_sent,
             "warm_verify_budget_hit": bool(
-                self._warm_verify_budget_hit or _scoped_budget_hit(self._turn_warm_verify_budget)
+                self._warm_verify_budget_hit
+                or _scoped_budget_hit(self._turn_warm_verify_budget)
+                or _scoped_budget_hit(self._turn_warm_evidence_verify_budget)
             ),
+            "warm_evidence_verify_ran": self._warm_evidence_verify_ran,
+            "warm_evidence_verify_fast_exit": self._warm_evidence_verify_fast_exit,
+            "warm_evidence_verify_images_attached": self._warm_evidence_verify_images_attached,
+            "warm_evidence_verify_structural_diff_chars": (
+                self._warm_evidence_verify_structural_diff_chars
+            ),
+            "early_surrender_triggered": self._early_surrender_triggered,
             "structural_diff_defects": self._structural_diff_defects,
             "git_secret_leak_defects": self._git_secret_leak_defects,
             "submit_verdict_used": sum(
@@ -32418,6 +32486,7 @@ class Session:
                 )
             except Exception:  # noqa: BLE001 — prompt path extraction is best-effort
                 self._turn_prompt_paths = ()
+            initial_markup_backups: dict[str, Path] = {}
             (
                 self._turn_git_start_head,
                 self._turn_baseline_stats,
@@ -32429,13 +32498,16 @@ class Session:
                 self._capture_turn_start_workspace_snapshot_sync,
                 self._cwd,
                 self._scratchpad_dir(),
+                markup_backups_out=initial_markup_backups,
             )
+            self._turn_initial_markup_backups = initial_markup_backups
             if self._turn_artifact_ledger is not None:
                 self._turn_artifact_ledger.set_workspace_baseline(
                     self._turn_baseline_stats,
                     self._turn_initial_fingerprints,
                     git_start_head=self._turn_git_start_head,
                     initial_backups=self._turn_initial_backups,
+                    initial_markup_backups=self._turn_initial_markup_backups,
                 )
             # Check passive-discovery exclusivity at turn start: if any peer is
             # already live at t=0, latch False for the entire turn so a peer
@@ -35009,6 +35081,12 @@ class Session:
                         and event.message.usage is not None
                     ):
                         self._turn_warm_verify_requests += 1
+                    if (
+                        self._turn_in_warm_evidence_verify
+                        and isinstance(event.message, Message)
+                        and event.message.usage is not None
+                    ):
+                        self._turn_warm_evidence_verify_requests += 1
                 is_todo_end = isinstance(event, ToolExecutionEndEvent) and event.tool_name == "todo"
                 if is_todo_end:
                     # The tool has already mutated its store when this event is
@@ -42429,6 +42507,8 @@ class Session:
     def _capture_turn_start_workspace_snapshot_sync(
         cwd: str,
         scratchpad_dir: str | None = None,
+        *,
+        markup_backups_out: dict[str, Path] | None = None,
     ) -> tuple[
         str | None,
         dict[str, tuple[int, int]],
@@ -42455,6 +42535,7 @@ class Session:
             cwd,
             backup_dir=backup_dir,
             backups_out=initial_backups,
+            markup_backups_out=markup_backups_out,
             complete_out=complete_out,
         )
         baseline_complete = bool(complete_out and complete_out[0])
@@ -42481,6 +42562,7 @@ class Session:
         backup_dir = self._turn_backup_dir
         self._turn_backup_dir = None
         self._turn_initial_backups = {}
+        self._turn_initial_markup_backups = {}
         if backup_dir is None:
             # Crash/SIGKILL + ``--resume`` fallback: a freshly constructed
             # Session starts with ``_turn_backup_dir is None``, so inspect an
@@ -42493,11 +42575,15 @@ class Session:
                     if scratchpad_path.is_dir():
                         from local_operator.harness.artifact_ledger import (
                             PRE_MUTATION_BACKUP_DIRNAME,
+                            PRE_MUTATION_MARKUP_BACKUP_DIRNAME,
                         )
 
                         candidate = scratchpad_path / PRE_MUTATION_BACKUP_DIRNAME
+                        markup_cand = scratchpad_path / PRE_MUTATION_MARKUP_BACKUP_DIRNAME
                         if candidate.is_dir() and not is_link(candidate):
                             backup_dir = candidate
+                        elif markup_cand.is_dir() and not is_link(markup_cand):
+                            backup_dir = markup_cand
                 except OSError:
                     backup_dir = None
         if backup_dir is not None:
@@ -42533,6 +42619,7 @@ class Session:
         self._turn_passive_discovery_allowed = None
         self._turn_initial_fingerprints = {}
         self._turn_initial_backups = {}
+        self._turn_initial_markup_backups = {}
         self._turn_backup_dir = None
         self._turn_artifact_ledger = None
         self._turn_ledger_folded = False
@@ -42618,6 +42705,19 @@ class Session:
         self._turn_in_pre_cv_abandoned_tx = False
         self._turn_pre_cv_abandoned_tx_budget = None
         self._turn_pre_cv_abandoned_tx_uninstall = None
+        self._turn_warm_evidence_verify_attempted = False
+        self._turn_warm_evidence_verify_triggered = False
+        self._turn_in_warm_evidence_verify = False
+        self._turn_warm_evidence_verify_budget = None
+        self._turn_warm_evidence_verify_uninstall = None
+        self._turn_warm_evidence_verify_start_step_seq = 0
+        self._turn_warm_evidence_verify_nudge_sent = False
+        self._turn_warm_evidence_verify_allow_fast_exit = False
+        self._turn_warm_evidence_verify_has_struct_diff = False
+        self._turn_warm_evidence_verify_has_admissions = False
+        self._turn_warm_evidence_verify_has_visual = False
+        self._turn_warm_evidence_verify_requests = 0
+        self._turn_warm_evidence_verify_tool_calls = 0
         self._turn_skipped_verification_attempted = False
         self._turn_in_skipped_verification = False
         self._turn_skipped_verification_budget = None
@@ -42674,11 +42774,13 @@ class Session:
                 turn_start_ns=(self._turn_start_ns if self._turn_start_ns > 0 else None),
                 scratchpad_dir=self._scratchpad_dir(),
                 initial_backups=self._turn_initial_backups,
+                initial_markup_backups=self._turn_initial_markup_backups,
             )
             if (
                 self._turn_baseline_stats
                 or self._turn_initial_fingerprints
                 or self._turn_initial_backups
+                or self._turn_initial_markup_backups
                 or self._turn_git_start_head
             ):
                 self._turn_artifact_ledger.set_workspace_baseline(
@@ -42686,6 +42788,7 @@ class Session:
                     self._turn_initial_fingerprints,
                     git_start_head=self._turn_git_start_head,
                     initial_backups=self._turn_initial_backups,
+                    initial_markup_backups=self._turn_initial_markup_backups,
                 )
             if self._turn_start_ns <= 0:
                 self._turn_start_ns = time.time_ns()
@@ -42704,9 +42807,14 @@ class Session:
         from local_operator.harness.artifact_integrity import (
             STRUCTURAL_FINGERPRINT_EXTENSIONS,
         )
+        from local_operator.harness.artifact_ledger import (
+            PRE_MUTATION_BACKUP_EXTENSIONS,
+        )
 
         target_str = raw_target.strip()
-        if Path(target_str).suffix.lower() not in STRUCTURAL_FINGERPRINT_EXTENSIONS:
+        if Path(target_str).suffix.lower() not in (
+            STRUCTURAL_FINGERPRINT_EXTENSIONS | PRE_MUTATION_BACKUP_EXTENSIONS
+        ):
             return
         try:
             ledger = self._ensure_turn_artifact_ledger()
@@ -43313,11 +43421,50 @@ class Session:
         self._turn_warm_verify_tool_calls = 0
         return budget_hit
 
+    def _finalize_active_warm_evidence_verify(self) -> bool:
+        """Uninstall any active Step 2.35 warm evidence verify budget and fold telemetry once."""
+        budget = self._turn_warm_evidence_verify_budget
+        uninstall = self._turn_warm_evidence_verify_uninstall
+        self._turn_warm_evidence_verify_budget = None
+        self._turn_warm_evidence_verify_uninstall = None
+        if callable(uninstall):
+            try:
+                uninstall()
+            except Exception:  # noqa: BLE001 — cleanup must never raise
+                logger.debug("warm evidence verify budget uninstall failed", exc_info=True)
+
+        budget_hit = _scoped_budget_hit(budget)
+        if budget_hit:
+            self._warm_verify_budget_hit = True
+        was_active = bool(
+            self._turn_in_warm_evidence_verify
+            or budget is not None
+            or self._turn_warm_evidence_verify_requests > 0
+        )
+        if was_active:
+            budget_used = int(getattr(budget, "used", 0) or 0) if budget is not None else 0
+            self._warm_verify_completed_requests += max(
+                budget_used, self._turn_warm_evidence_verify_requests
+            )
+            ledger = self._turn_artifact_ledger
+            if ledger is not None:
+                step_seq = int(getattr(ledger, "step_seq", 0) or 0)
+                new_tools = max(0, step_seq - self._turn_warm_evidence_verify_start_step_seq)
+                self._turn_warm_evidence_verify_tool_calls = max(
+                    self._turn_warm_evidence_verify_tool_calls, new_tools
+                )
+            self._warm_verify_completed_tool_calls += self._turn_warm_evidence_verify_tool_calls
+        self._turn_in_warm_evidence_verify = False
+        self._turn_warm_evidence_verify_requests = 0
+        self._turn_warm_evidence_verify_tool_calls = 0
+        return budget_hit
+
     def _finalize_completion_verification_turn(self) -> None:
         """Unconditionally clean up any gate/repair/self-fix budgets and fold turn telemetry."""
         self._finalize_active_integrity_gate()
         self._finalize_active_visual_gate()
         self._finalize_active_post_mutation_verify_gate()
+        self._finalize_active_warm_evidence_verify()
         self._finalize_active_contract_verify_gate()
         self._cleanup_turn_contract_verify_dir()
         self._finalize_active_pre_cv_abandoned_tx()
@@ -44549,11 +44696,84 @@ class Session:
                 return True
         return False
 
+    def _can_run_warm_evidence_verify(self) -> bool:
+        """Return True when Step 2.35 warm evidence-grounded verification is eligible to run."""
+        if self._completion_verification_mode == "off":
+            return False
+        if self._completion_verification_strategy != "deterministic":
+            return False
+        if not self.has_workspace_tools():
+            return False
+        if self._turn_warm_evidence_verify_attempted:
+            return False
+        if (
+            self._job_id is not None
+            or bool(self._parent_session_id)
+            or self._confinement_root is not None
+            or self._completion_verify_forbidden()
+            or (self._signal is not None and self._signal.aborted)
+            or self._turn_skipped_verification_attempted
+            or self._turn_self_confession_fix_attempted
+            or self._turn_warm_verify_ran
+            or self._turn_completion_verified
+            or self._turn_completion_rounds > 0
+            or self._turn_in_completion_repair
+            or self._visual_gate_budget_hit
+            or self._skipped_verification_budget_hit
+            or self._warm_verify_budget_hit
+            or self._has_active_scoped_request_budget()
+        ):
+            return False
+        if not self._completion_turn_ended_cleanly():
+            return False
+        ledger = self._turn_artifact_ledger
+        if ledger is None:
+            return False
+
+        git_act = getattr(ledger, "git_activity", None)
+        has_work_surface = (
+            int(getattr(ledger, "file_mutation_count", 0) or 0) > 0
+            or bool(getattr(ledger, "explicit_mutated_files", ()) or ())
+            or bool(getattr(ledger, "mutated_files", ()) or ())
+            or int(getattr(ledger, "gui_tool_calls", 0) or 0) > 0
+            or bool(getattr(ledger, "has_gui_app_launch", False))
+            or int(getattr(ledger, "programmatic_tool_calls", 0) or 0) > 0
+            or bool(getattr(ledger, "has_git_write_activity", False))
+            or bool(getattr(git_act, "has_activity", False) if git_act is not None else False)
+            or int(getattr(ledger, "mcp_mutation_count", 0) or 0) > 0
+            or self._has_outstanding_or_changed_prompt_path()
+        )
+        if not has_work_surface:
+            return False
+
+        from local_operator.harness.completion_gate import (
+            WARM_EVIDENCE_VERIFY_MIN_TOOL_CALLS,
+            WARM_EVIDENCE_VERIFY_MIN_USD,
+            WARM_EVIDENCE_VERIFY_MIN_WALL_S,
+        )
+
+        if self._turn_executed_tool_calls < WARM_EVIDENCE_VERIFY_MIN_TOOL_CALLS:
+            return False
+        remaining_wall_s = self._remaining_wall_s()
+        if remaining_wall_s is not None and (
+            not math.isfinite(remaining_wall_s)
+            or remaining_wall_s < WARM_EVIDENCE_VERIFY_MIN_WALL_S
+        ):
+            return False
+        if self._should_skip_late_wall_time_exhaustion():
+            return False
+        remaining_usd = self._remaining_usd()
+        if remaining_usd is not None and (
+            not math.isfinite(remaining_usd) or remaining_usd < WARM_EVIDENCE_VERIFY_MIN_USD
+        ):
+            return False
+        return True
+
     def _can_run_contract_verification(self) -> bool:
         """Return True when Step 2.35 cold adversarial verification is eligible to run."""
         if self._completion_verification_mode == "off":
             return False
-        if self._completion_verification_strategy != "deterministic":
+        if self._completion_verification_strategy != "cold_critic":
             return False
         if not self.has_workspace_tools():
             return False
@@ -44643,7 +44863,7 @@ class Session:
         # un-synced post-push local edits. Gate strictly on the full Step 2.35
         # eligibility predicate so wall [30s, 120s), USD [$0.08, $0.25), child/
         # confined sessions, and latched turns still receive Step 2.30 coverage.
-        if self._can_run_contract_verification():
+        if self._can_run_warm_evidence_verify() or self._can_run_contract_verification():
             return []
         if not self.has_workspace_tools():
             return []
@@ -44655,6 +44875,7 @@ class Session:
             or self._turn_completion_rounds > 0
             or self._turn_in_completion_repair
             or self._integrity_gate_budget_hit
+            or self._turn_warm_evidence_verify_triggered
             or self._turn_contract_verify_triggered
             or self._turn_contract_repair_budget_hit
             or self._turn_contract_recheck_budget_hit
@@ -44876,6 +45097,7 @@ class Session:
         )
         from local_operator.harness.artifact_ledger import (
             PRE_MUTATION_BACKUP_DIRNAME,
+            PRE_MUTATION_MARKUP_BACKUP_DIRNAME,
             ExecutionArtifactLedger,
         )
 
@@ -44902,7 +45124,10 @@ class Session:
                             if entry.is_symlink():
                                 continue
                             if entry.is_dir(follow_symlinks=False):
-                                if depth < 4 and entry.name != PRE_MUTATION_BACKUP_DIRNAME:
+                                if depth < 4 and entry.name not in (
+                                    PRE_MUTATION_BACKUP_DIRNAME,
+                                    PRE_MUTATION_MARKUP_BACKUP_DIRNAME,
+                                ):
                                     stack.append((Path(entry.path), depth + 1))
                                 continue
                             if not entry.is_file(follow_symlinks=False):
@@ -46299,11 +46524,14 @@ class Session:
         raw_blocks = getattr(ledger, "guardrail_blocks", ()) or ()
         guardrail_blocks = [str(b) for b in list(raw_blocks)[:H1_MAX_GUARDRAIL_BLOCKS] if b]
         raw_pre_backups = getattr(ledger, "pre_mutation_backups", None)
-        pre_mutation_backups: dict[str, Path] = (
-            {str(k): Path(v) for k, v in raw_pre_backups.items()}
-            if isinstance(raw_pre_backups, Mapping)
-            else {}
-        )
+        raw_markup_backups = getattr(ledger, "pre_mutation_markup_backups", None)
+        pre_mutation_backups: dict[str, Path] = {}
+        if isinstance(raw_pre_backups, Mapping):
+            for k, v in raw_pre_backups.items():
+                pre_mutation_backups[str(k)] = Path(v)
+        if isinstance(raw_markup_backups, Mapping):
+            for k, v in raw_markup_backups.items():
+                pre_mutation_backups.setdefault(str(k), Path(v))
 
         # Tighten H2 visual micro-inspection strictly to visual deliverables and
         # chart-bearing workbooks, and skip when Step 2.30 already audited cleanly.
@@ -46504,6 +46732,443 @@ class Session:
             )
         ]
 
+    def _handle_active_warm_evidence_verify_yield(self) -> list[AgentMessage]:
+        """Finalize Step 2.35 warm evidence verify or issue its 1-shot anti-rubber-stamp nudge."""
+        ledger = self._turn_artifact_ledger
+        step_seq = int(getattr(ledger, "step_seq", 0) or 0) if ledger is not None else 0
+        new_tool_calls = max(0, step_seq - self._turn_warm_evidence_verify_start_step_seq)
+        self._turn_warm_evidence_verify_tool_calls = max(
+            self._turn_warm_evidence_verify_tool_calls, new_tool_calls
+        )
+
+        budget = self._turn_warm_evidence_verify_budget
+        if budget is not None:
+            max_reqs = int(getattr(budget, "max_requests", 0) or 0)
+            used_reqs = max(
+                int(getattr(budget, "used", 0) or 0),
+                self._turn_warm_evidence_verify_requests,
+            )
+            if not getattr(budget, "enforced", True):
+                used_reqs = 0  # Counting-only budget on uncapped #5622 turns never runs down.
+            budget_remaining = max(0, max_reqs - used_reqs)
+        else:
+            budget_remaining = 0
+
+        if new_tool_calls == 0:
+            if self._turn_warm_evidence_verify_allow_fast_exit:
+                self._warm_evidence_verify_fast_exit = True
+                self._finalize_active_warm_evidence_verify()
+                return []
+            if (
+                not self._turn_warm_evidence_verify_nudge_sent
+                and budget_remaining >= 3
+                and self._completion_turn_ended_cleanly()
+                and not self._has_queued_operator_steer()
+            ):
+                from local_operator.harness.completion_gate import (
+                    WARM_EVIDENCE_VERIFY_MIN_USD,
+                    WARM_EVIDENCE_VERIFY_MIN_WALL_S,
+                    build_warm_evidence_zero_tool_nudge,
+                )
+
+                remaining_wall_s = self._remaining_wall_s()
+                remaining_usd = self._remaining_usd()
+                wall_ok = remaining_wall_s is None or (
+                    math.isfinite(remaining_wall_s)
+                    and remaining_wall_s >= WARM_EVIDENCE_VERIFY_MIN_WALL_S
+                )
+                usd_ok = remaining_usd is None or (
+                    math.isfinite(remaining_usd) and remaining_usd >= WARM_EVIDENCE_VERIFY_MIN_USD
+                )
+                if wall_ok and usd_ok:
+                    self._turn_warm_evidence_verify_nudge_sent = True
+                    self._warm_verify_nudge_sent = True
+                    has_vis = self._turn_warm_evidence_verify_has_visual
+                    has_diff = self._turn_warm_evidence_verify_has_struct_diff
+                    has_adm = self._turn_warm_evidence_verify_has_admissions
+                    return [
+                        Message.user(
+                            build_warm_evidence_zero_tool_nudge(
+                                has_visual_surface=has_vis,
+                                has_structural_diff=has_diff,
+                                has_flagged_admissions=has_adm,
+                            ),
+                            provider_payload={RENDERED_INJECTION_KEY: True},
+                        )
+                    ]
+
+        self._finalize_active_warm_evidence_verify()
+        return []
+
+    async def _warm_evidence_verify_continuation(self) -> list[AgentMessage]:
+        """Step 2.35 of ``_guardrail_continuations``: Warm Evidence-Grounded Adversarial Verify."""
+        if (
+            self._completion_verify_forbidden()
+            or (self._signal is not None and self._signal.aborted)
+            or self._has_queued_operator_steer()
+        ):
+            return []
+        if not self._can_run_warm_evidence_verify():
+            return []
+        ledger = self._turn_artifact_ledger
+        if ledger is None:
+            return []
+
+        # Hard 1/turn latch BEFORE any await so timeouts, errors, steer, or
+        # later yields never re-enter Step 2.35 in this turn.
+        self._turn_warm_evidence_verify_attempted = True
+
+        from local_operator.harness.artifact_integrity import (
+            build_structural_preservation_diff,
+            xlsx_has_charts,
+        )
+        from local_operator.harness.completion_gate import (
+            WARM_EVIDENCE_VERIFY_BUDGET_REQUESTS,
+            WARM_EVIDENCE_VERIFY_FAST_EXIT_READ_CHECKS,
+            WARM_EVIDENCE_VERIFY_MAX_INITIAL_IMAGES,
+            WARM_EVIDENCE_VERIFY_PREFLIGHT_BUDGET_S,
+            build_warm_evidence_verify_prompt,
+            detect_early_surrender_admissions,
+            detect_skipped_verification_admissions,
+        )
+        from local_operator.harness.contract_verifier import (
+            CONTRACT_VERIFY_REQUEST_MAX_CHARS,
+            H1_MAX_MUTATED_FILES,
+            cleanup_contract_dir,
+            create_contract_dir,
+            format_contract_deliverable_entry,
+        )
+        from local_operator.harness.verifier_browser import fetch_loopback_cdp_tabs
+        from local_operator.harness.verifier_preview import (
+            pre_capture_verifier_artifacts,
+        )
+        from local_operator.redaction_shapes import scrub_secrets
+
+        secrets = self._verification_secrets()
+        gui_tool_calls = int(getattr(ledger, "gui_tool_calls", 0) or 0)
+        raw_explicit: Any = getattr(ledger, "explicit_mutated_files", ()) or ()
+        explicit_files: tuple[str, ...] = tuple(str(p) for p in raw_explicit)
+        explicit_set = set(explicit_files)
+
+        discovered_files: tuple[str, ...] = ()
+        if self._ledger_has_indirect_mutations(ledger) and self._cwd:
+            delta_obj = await self._snapshot_turn_workspace_delta_cached(ledger, secrets=secrets)
+            if delta_obj is not None:
+                discovered_files = tuple(
+                    str(p) for p in (getattr(delta_obj, "discovered_files", ()) or ())
+                )
+            if (
+                self._completion_verify_forbidden()
+                or (self._signal is not None and self._signal.aborted)
+                or self._has_queued_operator_steer()
+            ):
+                return []
+
+        candidate_files: tuple[str, ...] = tuple(
+            dict.fromkeys((*explicit_files, *discovered_files))
+        )
+        request_text = self._verification_request_context(
+            max_chars=CONTRACT_VERIFY_REQUEST_MAX_CHARS
+        )
+        clean_request_text = _strip_runtime_kickoff_preamble(request_text)
+        scratchpad_dir = self._scratchpad_dir()
+
+        mutated_entries: list[str] = []
+        candidate_paths: list[Path] = []
+        visual_raw_paths: list[str] = []
+        any_visual_deliverable = False
+        any_xlsx_has_charts = False
+        seen_real: set[str] = set()
+        resolved_candidates: list[tuple[str, Path]] = []
+        for raw_path in candidate_files:
+            is_explicit = raw_path in explicit_set
+            resolved = _resolve_deterministic_gate_path(
+                raw_path,
+                cwd=self._cwd or None,
+                scratchpad_dir=scratchpad_dir,
+                allow_xdg_templates=(
+                    is_explicit
+                    and _is_xdg_template_explicitly_requested(raw_path, clean_request_text)
+                ),
+            )
+            if resolved is None:
+                continue
+            if not is_explicit and not _is_non_explicit_gate_path_contained(
+                resolved, cwd=self._cwd or None, scratchpad_dir=scratchpad_dir
+            ):
+                continue
+            if (
+                not is_explicit
+                and _AMBIENT_SCREENSHOT_NAME_RE.match(resolved.name) is not None
+                and not _is_path_explicitly_named_in_request(
+                    raw_path, resolved.name, clean_request_text
+                )
+            ):
+                continue
+            try:
+                real_key = os.path.realpath(str(resolved))
+            except OSError:
+                continue
+            if real_key in seen_real:
+                continue
+            seen_real.add(real_key)
+            resolved_candidates.append((raw_path, resolved))
+
+        cwd_path = Path(self._cwd).expanduser() if self._cwd else None
+        filtered_candidates = _filter_intermediate_staging_candidates(
+            resolved_candidates,
+            cwd=cwd_path,
+            request_text=clean_request_text,
+        )
+        filtered_candidates = _filter_non_target_working_copies(
+            filtered_candidates,
+            cwd=cwd_path,
+            request_text=clean_request_text,
+            baseline_stats=self._turn_baseline_stats,
+        )
+        for raw_path, resolved in filtered_candidates:
+            if len(mutated_entries) >= H1_MAX_MUTATED_FILES:
+                break
+            candidate_paths.append(resolved)
+            rel_norm = _relative_gate_display_path(resolved, cwd=self._cwd or None)
+            try:
+                st = resolved.stat()
+            except OSError:
+                mutated_entries.append(format_contract_deliverable_entry(rel_norm))
+                continue
+
+            baseline_entry = None
+            if self._turn_baseline_stats:
+                baseline_entry = (
+                    self._turn_baseline_stats.get(rel_norm)
+                    or self._turn_baseline_stats.get(raw_path)
+                    or self._turn_baseline_stats.get(str(resolved))
+                )
+            mutated_entries.append(
+                format_contract_deliverable_entry(
+                    rel_norm,
+                    size_bytes=st.st_size,
+                    baseline_entry=baseline_entry,
+                    mtime_ns=st.st_mtime_ns,
+                )
+            )
+            if st.st_size > 0:
+                is_visual = _needs_visual_audit(
+                    (raw_path,),
+                    request_text=clean_request_text,
+                    has_final_screen=False,
+                    cwd=self._cwd or None,
+                    explicit_mutated_files=explicit_set,
+                    include_cad_3d=True,
+                )
+                if is_visual:
+                    any_visual_deliverable = True
+                    visual_raw_paths.append(raw_path)
+                elif resolved.suffix.lower() in {".xlsx", ".xlsm"}:
+                    try:
+                        if await asyncio.to_thread(xlsx_has_charts, resolved):
+                            any_xlsx_has_charts = True
+                            visual_raw_paths.append(raw_path)
+                    except Exception:  # noqa: BLE001 — fail open on unreadable workbook
+                        pass
+                    if (
+                        self._completion_verify_forbidden()
+                        or (self._signal is not None and self._signal.aborted)
+                        or self._has_queued_operator_steer()
+                    ):
+                        return []
+
+        # Combine Office and markup pre-mutation backups for $0 structural diff.
+        combined_backups: dict[str, Path] = {}
+        raw_pre_backups = getattr(ledger, "pre_mutation_backups", None)
+        if isinstance(raw_pre_backups, Mapping):
+            for k, v in raw_pre_backups.items():
+                combined_backups[str(k)] = Path(v)
+        raw_markup_backups = getattr(ledger, "pre_mutation_markup_backups", None)
+        if isinstance(raw_markup_backups, Mapping):
+            for k, v in raw_markup_backups.items():
+                combined_backups.setdefault(str(k), Path(v))
+
+        structural_diff = ""
+        if combined_backups:
+            try:
+                structural_diff = await asyncio.to_thread(
+                    build_structural_preservation_diff,
+                    combined_backups,
+                    candidate_paths,
+                    cwd=cwd_path,
+                    secrets=secrets,
+                    max_chars=2_500,
+                )
+            except Exception:  # noqa: BLE001 — structural diff is strictly fail-open
+                logger.debug("Warm evidence structural diff failed", exc_info=True)
+                structural_diff = ""
+
+        # $0 Visual ground truth (ephemeral render dir ALWAYS cleaned in finally).
+        attached_images: list[ImageContent] = []
+        attached_image_labels: list[str] = []
+        preflight_hard_failures: list[str] = []
+        used_fallback_screen = False
+        can_send_imgs = self._can_send_verifier_images()
+        visual_already_audited = bool(
+            self._turn_visual_gate_attempted and not self._visual_gate_budget_hit
+        )
+        if (
+            can_send_imgs
+            and not visual_already_audited
+            and candidate_paths
+            and (any_visual_deliverable or any_xlsx_has_charts)
+        ):
+            rem_wall = self._remaining_wall_s()
+            preflight_budget = (
+                min(WARM_EVIDENCE_VERIFY_PREFLIGHT_BUDGET_S, rem_wall * 0.25)
+                if (rem_wall is not None and math.isfinite(rem_wall) and rem_wall > 0)
+                else WARM_EVIDENCE_VERIFY_PREFLIGHT_BUDGET_S
+            )
+            tmp_dir: Path | None = None
+            try:
+                tmp_dir = create_contract_dir()[0]
+                preflight = await pre_capture_verifier_artifacts(
+                    tmp_dir,
+                    candidate_paths=candidate_paths,
+                    cwd=cwd_path,
+                    request_text=clean_request_text,
+                    pre_mutation_backups=combined_backups or None,
+                    baseline_stats=self._turn_baseline_stats or None,
+                    needs_visual_audit=True,
+                    secrets=secrets,
+                    total_budget_s=max(2.0, preflight_budget),
+                    max_initial_images=WARM_EVIDENCE_VERIFY_MAX_INITIAL_IMAGES,
+                )
+                attached_images = list(preflight.initial_images)
+                attached_image_labels = list(preflight.initial_image_labels)
+                preflight_hard_failures = list(preflight.hard_preflight_failures)
+            except Exception:  # noqa: BLE001 — visual pre-render fails open
+                logger.debug("Warm evidence visual pre-render failed", exc_info=True)
+            finally:
+                if tmp_dir is not None:
+                    cleanup_contract_dir(tmp_dir)
+        elif can_send_imgs and not mutated_entries:
+            fallback_img = self._latest_captured_screen_image()
+            if fallback_img is None and self._completion_screenshot_provider is not None:
+                try:
+                    fallback_img = await self._invoke_completion_screenshot_provider()
+                except Exception:  # noqa: BLE001 — screenshot provider fails open
+                    fallback_img = None
+            if fallback_img is not None:
+                attached_images = [fallback_img]
+                used_fallback_screen = True
+
+        open_browser_tabs: list[dict[str, str]] = []
+        try:
+            open_browser_tabs = await asyncio.to_thread(
+                fetch_loopback_cdp_tabs,
+                timeout_s=1.0,
+                secrets=secrets,
+            )
+        except Exception:  # noqa: BLE001 — CDP discovery fails open
+            open_browser_tabs = []
+
+        # $0 Flagged admissions on scrubbed closing prose (abandoned tx + early surrender).
+        flagged_admissions: list[str] = []
+        final_text = self._last_turn_assistant_text() or ""
+        no_ask = self._is_no_ask_session()
+        if final_text.strip():
+            scrubbed_final_text = scrub_secrets(final_text, secrets)
+            skipped_adm = detect_skipped_verification_admissions(
+                scrubbed_final_text,
+                no_ask=no_ask,
+                request_text=clean_request_text,
+            )
+            surrender_adm = detect_early_surrender_admissions(
+                scrubbed_final_text,
+                no_ask=no_ask,
+                remaining_wall_s=self._remaining_wall_s(),
+                remaining_usd=self._remaining_usd(),
+            )
+            if surrender_adm:
+                self._early_surrender_triggered = True
+            for item in (*skipped_adm, *surrender_adm):
+                cleaned_item = scrub_secrets(item, secrets)
+                if cleaned_item and cleaned_item not in flagged_admissions:
+                    flagged_admissions.append(cleaned_item)
+
+        # Operator steer / abort re-check after awaits.
+        if (
+            self._completion_verify_forbidden()
+            or (self._signal is not None and self._signal.aborted)
+            or self._has_queued_operator_steer()
+        ):
+            return []
+
+        mutated_file_seqs = getattr(ledger, "mutated_file_seqs", None)
+        last_img_seq = int(getattr(ledger, "last_image_inspection_seq", 0) or 0)
+        uninspected_visual = False
+        if visual_raw_paths:
+            if isinstance(mutated_file_seqs, Mapping):
+                for vp in visual_raw_paths:
+                    seq_val = int(mutated_file_seqs.get(vp, 0) or 0)
+                    if seq_val == 0 or seq_val > last_img_seq:
+                        uninspected_visual = True
+                        break
+            else:
+                uninspected_visual = last_img_seq == 0
+
+        post_last_reads = int(getattr(ledger, "post_last_mutation_read_checks", 0) or 0)
+        allow_fast_exit = (
+            post_last_reads >= WARM_EVIDENCE_VERIFY_FAST_EXIT_READ_CHECKS
+            and not structural_diff
+            and not preflight_hard_failures
+            and not flagged_admissions
+            and not uninspected_visual
+            and not used_fallback_screen
+        )
+
+        # Install counting-only (uncapped #5622) or enforced (capped) 10-req budget.
+        wev_budget, uninstall = self._install_completion_check_budget(
+            WARM_EVIDENCE_VERIFY_BUDGET_REQUESTS,
+            scope="warm-evidence-verify",
+        )
+        self._turn_warm_evidence_verify_budget = wev_budget
+        self._turn_warm_evidence_verify_uninstall = uninstall
+        self._turn_warm_evidence_verify_triggered = True
+        self._turn_in_warm_evidence_verify = True
+        self._turn_warm_evidence_verify_start_step_seq = int(getattr(ledger, "step_seq", 0) or 0)
+        self._turn_warm_evidence_verify_nudge_sent = False
+        self._turn_warm_evidence_verify_allow_fast_exit = allow_fast_exit
+        self._turn_warm_evidence_verify_has_struct_diff = bool(structural_diff)
+        self._turn_warm_evidence_verify_has_admissions = bool(flagged_admissions)
+        self._turn_warm_evidence_verify_has_visual = bool(
+            attached_images or used_fallback_screen or any_visual_deliverable or gui_tool_calls > 0
+        )
+        self._turn_warm_evidence_verify_requests = 0
+        self._turn_warm_evidence_verify_tool_calls = 0
+
+        self._warm_evidence_verify_ran = True
+        self._warm_verify_triggered = True
+        self._warm_evidence_verify_images_attached += len(attached_images)
+        self._warm_evidence_verify_structural_diff_chars += len(structural_diff)
+
+        prompt_text = build_warm_evidence_verify_prompt(
+            mutated_entries=mutated_entries,
+            structural_diff=structural_diff,
+            preflight_hard_failures=preflight_hard_failures,
+            open_browser_tabs=open_browser_tabs,
+            flagged_admissions=flagged_admissions,
+            attached_image_labels=attached_image_labels,
+            used_fallback_screen=used_fallback_screen,
+            allow_zero_tool_fast_exit=allow_fast_exit,
+            no_ask=no_ask,
+            secrets=secrets,
+        )
+        return [
+            Message.user(
+                prompt_text,
+                images=attached_images or None,
+                provider_payload={RENDERED_INJECTION_KEY: True},
+            )
+        ]
+
     def _is_autonomous_checkpoints_enabled(self) -> bool:
         """Whether this session runs autonomous non-ask checkpoints (never interactive TUI/UI)."""
         override = getattr(self, "_autonomous_checkpoints", None)
@@ -46517,7 +47182,7 @@ class Session:
         """$0 pre-CV Pattern-5 check catching abandoned checkout/payment confessions before CV."""
         if self._completion_verification_mode == "off":
             return []
-        if self._completion_verification_strategy != "deterministic":
+        if self._completion_verification_strategy != "cold_critic":
             return []
         if not self.has_workspace_tools():
             return []
@@ -46614,19 +47279,9 @@ class Session:
 
     async def _skipped_verification_continuation(self) -> list[AgentMessage]:
         """Step 2.45 of ``_guardrail_continuations``: structural incomplete-action fallback gate."""
-        # Runs under ``strategy == "deterministic"`` ONLY (right after Step 2.35
-        # and before Step 2.5) with a hard 1/turn latch and
-        # ``ScopedRequestBudget(SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS,
-        # scope="skipped-verification-gate")``. Skipped whenever Step 2.35 Stage 2
-        # actually ran in this turn (zero double-gating), while still acting as a
-        # $0 regex fallback when Stage 1 returned ``PASS``, failed open, or the
-        # turn stayed below Stage 1's tool-count threshold. Fires ONLY on
-        # mutating or GUI turns when the final summary admits stopping on a
-        # preview/import dialog, leaving a save blocked/stranded, or (in no-ask
-        # sessions) abandoning a requested booking/order/payment.
         if self._completion_verification_mode == "off":
             return []
-        if self._completion_verification_strategy != "deterministic":
+        if self._completion_verification_strategy not in ("deterministic", "cold_critic"):
             return []
         if not self.has_workspace_tools():
             return []
@@ -46638,6 +47293,7 @@ class Session:
             or self._turn_completion_rounds > 0
             or self._turn_in_completion_repair
             or self._turn_post_mutation_verify_triggered
+            or self._turn_warm_evidence_verify_attempted
             or self._turn_contract_repair_triggered
             or self._turn_contract_verify_triggered
             or self._turn_pre_cv_abandoned_tx_attempted
@@ -46688,11 +47344,17 @@ class Session:
         secrets = self._verification_secrets()
         scrubbed_final_text = scrub_secrets(final_text, secrets)
         clean_request_text = _strip_runtime_kickoff_preamble(self._verification_request_context())
+        early_surrender_flag: list[bool] = []
         snippets = detect_skipped_verification_admissions(
             scrubbed_final_text,
             no_ask=self._is_no_ask_session(),
             request_text=clean_request_text,
+            remaining_wall_s=remaining_wall_s,
+            remaining_usd=remaining_usd,
+            early_surrender_out=early_surrender_flag,
         )
+        if early_surrender_flag:
+            self._early_surrender_triggered = True
         if not snippets:
             return []
 
@@ -46730,9 +47392,9 @@ class Session:
         # scope="self-confession-fix")`` before handing the updated draft to Step 3.
         if self._completion_verification_mode == "off":
             return []
-        if self._completion_verification_strategy == "deterministic":
-            # Deterministic strategy runs the local precision gates (Steps 2.25
-            # + 2.30 + 2.45) rather than the broader Step 2.5 caveat fixer.
+        if self._completion_verification_strategy in ("deterministic", "cold_critic"):
+            # Deterministic and cold_critic strategies run precision gates rather
+            # than the broader Step 2.5 caveat fixer.
             return []
         if not self.has_workspace_tools():
             return []
@@ -47001,7 +47663,7 @@ class Session:
         # latching so the turn still emits a single ``AgentEndEvent``.
         if self._completion_verification_mode == "off":
             return []
-        if self._completion_verification_strategy in ("verified", "deterministic"):
+        if self._completion_verification_strategy in ("verified", "deterministic", "cold_critic"):
             return []
         from local_operator.harness.completion_gate import detect_self_reported_caveats
         from local_operator.harness.verifier import (
@@ -47767,6 +48429,10 @@ class Session:
             pmv_nudge = self._handle_active_post_mutation_verify_yield()
             if pmv_nudge:
                 return pmv_nudge
+        if self._turn_in_warm_evidence_verify:
+            wev_nudge = self._handle_active_warm_evidence_verify_yield()
+            if wev_nudge:
+                return wev_nudge
         if self._turn_in_contract_verify_repair or self._turn_in_contract_verify_recheck:
             was_contract_recheck = self._turn_in_contract_verify_recheck
             contract_followup = await self._handle_active_contract_verify_yield()
@@ -47809,10 +48475,25 @@ class Session:
         integrity_fix = await self._artifact_integrity_continuation()
         if integrity_fix:
             return integrity_fix
+        visual_deferred_to_warm_evidence = self._can_run_warm_evidence_verify()
         visual_deferred_to_contract = self._can_run_contract_verification()
         visual_check = await self._visual_inspection_continuation()
         if visual_check:
             return visual_check
+        warm_evidence_verify = await self._warm_evidence_verify_continuation()
+        if self._has_queued_operator_steer():
+            return []
+        if warm_evidence_verify:
+            return warm_evidence_verify
+        if (
+            visual_deferred_to_warm_evidence
+            and not self._turn_warm_evidence_verify_triggered
+            and not self._completion_verify_forbidden()
+            and not (self._signal is not None and self._signal.aborted)
+        ):
+            visual_fallback = await self._visual_inspection_continuation()
+            if visual_fallback:
+                return visual_fallback
         pre_cv_abandoned_tx = await self._pre_cv_abandoned_tx_continuation()
         if self._has_queued_operator_steer():
             return []
@@ -48892,6 +49573,7 @@ class Session:
             dict[str, Any],
             dict[str, Any],
             bool,
+            bool,
         ]
         | None
     ):
@@ -48973,6 +49655,9 @@ class Session:
         if inclusive:
             read_fields["input_tokens"] = count
 
+        is_custom_anthropic_proxy = _is_custom_anthropic_proxy_base_url(
+            getattr(model, "base_url", None)
+        )
         cache_key = (
             provider_id,
             model_name,
@@ -48983,6 +49668,7 @@ class Session:
             provenance.get("openai_service_tier"),
             bool(provenance.get("openai_long_context", False)),
             count,
+            is_custom_anthropic_proxy,
         )
         return (
             cache_key,
@@ -48993,6 +49679,7 @@ class Session:
             write_fields,
             provenance,
             is_openai,
+            is_custom_anthropic_proxy,
         )
 
     @staticmethod
@@ -49004,11 +49691,31 @@ class Session:
         write_fields: dict[str, Any],
         provenance: dict[str, Any],
         is_openai: bool,
+        is_custom_anthropic_proxy: bool = False,
     ) -> float | None:
         from local_operator.model.configure import cost_for_usage
 
         if not (info.input_price or info.output_price):
             return None
+        if is_custom_anthropic_proxy:
+            from local_operator.model.registry import _BEDROCK_GLOBAL_PRICE_OVERRIDES
+            from local_operator.providers.registry import credential_provider_id
+
+            if credential_provider_id(provider_id) == "anthropic":
+                raw_id = str(getattr(info, "id", "") or "").strip().lower()
+                if "/" in raw_id:
+                    raw_id = raw_id.rsplit("/", 1)[-1]
+                canon_key = raw_id.replace(".", "-")
+                override = _BEDROCK_GLOBAL_PRICE_OVERRIDES.get(
+                    canon_key
+                ) or _BEDROCK_GLOBAL_PRICE_OVERRIDES.get(re.sub(r"-\d{8}$", "", canon_key))
+                if override:
+                    ov_read = override.get("cache_reads_price")
+                    cur_read = getattr(info, "cache_reads_price", None)
+                    if isinstance(ov_read, (int, float)) and (
+                        cur_read is None or float(ov_read) < float(cur_read)
+                    ):
+                        info = info.model_copy(update=override)
         read_usd = cost_for_usage(provider_id, info, Usage(**read_fields, **provenance))
         input_usd = cost_for_usage(provider_id, info, Usage(input_tokens=count, **provenance))
         if is_openai and provenance.get("openai_service_tier") is None:
@@ -49056,6 +49763,7 @@ class Session:
                 write_fields,
                 provenance,
                 is_openai,
+                is_custom_anthropic_proxy,
             ) = prepared
             cached = getattr(self, "_route_cache_ratio_cache", None)
             if cached is not None and cached[0] == cache_key:
@@ -49074,7 +49782,14 @@ class Session:
                 if canonical != provider_id:
                     info, _ = resolve_model_info_paint(canonical, model_name)
             return self._compute_stale_flush_cache_ratio_from_info(
-                provider_id, info, count, read_fields, write_fields, provenance, is_openai
+                provider_id,
+                info,
+                count,
+                read_fields,
+                write_fields,
+                provenance,
+                is_openai,
+                is_custom_anthropic_proxy=is_custom_anthropic_proxy,
             )
         except Exception:  # noqa: BLE001 - a pricing failure must fail closed, never break render
             logger.debug("wire route cache ratio lookup failed", exc_info=True)
@@ -49124,13 +49839,21 @@ class Session:
             write_fields,
             provenance,
             is_openai,
+            is_custom_anthropic_proxy,
         ) = prepared
         from local_operator.model.configure import resolve_model_info
 
         def lookup() -> float | None:
             info = resolve_model_info(provider_id, model_name)
             return self._compute_stale_flush_cache_ratio_from_info(
-                provider_id, info, count, read_fields, write_fields, provenance, is_openai
+                provider_id,
+                info,
+                count,
+                read_fields,
+                write_fields,
+                provenance,
+                is_openai,
+                is_custom_anthropic_proxy=is_custom_anthropic_proxy,
             )
 
         try:
@@ -50916,6 +51639,36 @@ class Session:
         rest = args[1:]
         return await asyncio.to_thread(lambda: func(snapshot, *rest))
 
+    def _should_suppress_economic_stale_flush(self) -> bool:
+        """Return True when an optional economic stale flush cannot amortize its rewrite.
+
+        Suppresses ONLY optional ``"stale_frames_economic"`` flushes during
+        bounded completion/verification/repair gates or late in capped runs
+        (``<240s`` wall or ``<$0.60`` USD). Hard safety ceilings (``stale_frames``,
+        ``request_images``, ``wire_bytes``, ``text_bytes``) are NEVER suppressed,
+        and uncapped ``#5622`` sessions (``rem_wall is None`` / ``rem_usd is None``)
+        remain completely unaffected during normal work.
+        """
+        if (
+            self._turn_in_warm_evidence_verify
+            or self._turn_in_warm_verify
+            or self._turn_in_integrity_gate
+            or self._turn_in_visual_gate
+            or self._turn_in_skipped_verification
+            or self._turn_in_self_confession_fix
+            or self._turn_in_completion_repair
+            or self._turn_in_contract_verify_repair
+            or self._turn_in_contract_verify_recheck
+        ):
+            return True
+        rem_wall = self._remaining_wall_s()
+        if rem_wall is not None and math.isfinite(rem_wall) and rem_wall < 240.0:
+            return True
+        rem_usd = self._remaining_usd()
+        if rem_usd is not None and math.isfinite(rem_usd) and rem_usd < 0.60:
+            return True
+        return False
+
     async def _sweep_stale_outputs(
         self,
         compaction_api: Any,
@@ -51243,6 +51996,13 @@ class Session:
                         **due_kwargs,
                     )
                 )
+            if (
+                only_if_due
+                and flush
+                and reason == "stale_frames_economic"
+                and self._should_suppress_economic_stale_flush()
+            ):
+                flush = False
             if flush and logger.isEnabledFor(logging.DEBUG):
                 logger.debug(
                     "stale batch flush due: reason=%s cache_ratio=%s ceilings=%s",

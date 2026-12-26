@@ -127,8 +127,18 @@ PRE_MUTATION_BACKUP_EXTENSIONS: frozenset[str] = frozenset(
 PRE_MUTATION_BACKUP_MAX_BYTES = 25 * 1024 * 1024
 #: Hard cap on pre-mutation OOXML backup copies per turn.
 PRE_MUTATION_BACKUP_MAX_COUNT = 4
+#: Dedicated lightweight markup backup extensions (kept separate from
+#: :data:`PRE_MUTATION_BACKUP_EXTENSIONS` so ``.tex``/``.md`` files never
+#: evict Office backups from the 4-file Office cap).
+PRE_MUTATION_MARKUP_BACKUP_EXTENSIONS: frozenset[str] = frozenset({".tex", ".md"})
+#: Hard cap on pre-mutation markup backup copies per turn.
+PRE_MUTATION_MARKUP_BACKUP_MAX_COUNT = 4
+#: Maximum file size eligible for a pre-mutation markup backup copy (2 MiB).
+PRE_MUTATION_MARKUP_BACKUP_MAX_BYTES = 2 * 1024 * 1024
 #: Dedicated hidden subdirectory under session scratchpad holding per-turn backups.
 PRE_MUTATION_BACKUP_DIRNAME = ".pre_mutation_backups"
+#: Dedicated hidden subdirectory under session scratchpad holding per-turn markup backups.
+PRE_MUTATION_MARKUP_BACKUP_DIRNAME = ".pre_mutation_markup_backups"
 #: Upper clock-skew slack (2 s) on passive mtime delta scans so future-dated OS
 #: image files on backdated VMs never enter ``mutated_files``.
 _UPPER_MTIME_SLACK_NS = 2_000_000_000
@@ -455,6 +465,7 @@ SKIP_DIR_NAMES: frozenset[str] = frozenset(
         ".thumbnails",
         ".nv",
         PRE_MUTATION_BACKUP_DIRNAME,
+        PRE_MUTATION_MARKUP_BACKUP_DIRNAME,
     }
 )
 
@@ -1386,8 +1397,9 @@ def _maybe_copy_pre_mutation_backup(
     *,
     max_backups: int = PRE_MUTATION_BACKUP_MAX_COUNT,
     max_bytes: int = PRE_MUTATION_BACKUP_MAX_BYTES,
+    allowed_extensions: frozenset[str] = PRE_MUTATION_BACKUP_EXTENSIONS,
 ) -> Path | None:
-    """Copy a pristine pre-mutation OOXML file into ``backup_dir`` when eligible.
+    """Copy a pristine pre-mutation deliverable into ``backup_dir`` when eligible.
 
     Bounded to ``max_backups`` files per turn and ``<= max_bytes`` per file,
     deduplicated by canonical resolved path, collision-free across identically
@@ -1395,7 +1407,7 @@ def _maybe_copy_pre_mutation_backup(
     """
     if backup_dir is None or max_backups <= 0:
         return None
-    if disk_path.suffix.lower() not in PRE_MUTATION_BACKUP_EXTENSIONS:
+    if disk_path.suffix.lower() not in allowed_extensions:
         return None
     canon = _canonical_backup_key(disk_path)
     existing = backups.get(canon)
@@ -1439,14 +1451,18 @@ def _maybe_copy_pre_mutation_backup(
 
 
 def cleanup_pre_mutation_backups(backup_dir: Path | str | None) -> None:
-    """Remove the dedicated per-turn ``.pre_mutation_backups`` directory safely."""
+    """Remove the dedicated per-turn pre-mutation backup directories safely."""
     if backup_dir is None:
         return
     try:
         target = Path(backup_dir)
-        if target.name != PRE_MUTATION_BACKUP_DIRNAME:
+        if target.name not in (PRE_MUTATION_BACKUP_DIRNAME, PRE_MUTATION_MARKUP_BACKUP_DIRNAME):
             return
         shutil.rmtree(target, ignore_errors=True)
+        if target.name == PRE_MUTATION_BACKUP_DIRNAME:
+            sibling_markup = target.parent / PRE_MUTATION_MARKUP_BACKUP_DIRNAME
+            if sibling_markup.exists() or is_link(sibling_markup):
+                shutil.rmtree(sibling_markup, ignore_errors=True)
     except OSError:
         pass
 
@@ -1670,6 +1686,7 @@ def capture_workspace_baseline(
     max_fingerprints: int = DEFAULT_BASELINE_MAX_FINGERPRINTS,
     backup_dir: Path | str | None = None,
     backups_out: dict[str, Path] | None = None,
+    markup_backups_out: dict[str, Path] | None = None,
     max_backups: int = PRE_MUTATION_BACKUP_MAX_COUNT,
     max_backup_bytes: int = PRE_MUTATION_BACKUP_MAX_BYTES,
     complete_out: list[bool] | None = None,
@@ -1712,6 +1729,8 @@ def capture_workspace_baseline(
 
     baseline_stats: dict[str, tuple[int, int]] = {}
     fp_candidates: list[tuple[str, Path]] = []
+    odf_backup_candidates: list[Path] = []
+    markup_backup_candidates: list[Path] = []
     state = _WorkspaceBfsState()
 
     for entry in _walk_workspace_files_bfs(
@@ -1732,12 +1751,25 @@ def capture_workspace_baseline(
                 continue
             st = entry.stat(follow_symlinks=False)
             baseline_stats[rel_path] = (st.st_mtime_ns, st.st_size)
+            entry_suffix = Path(entry_name).suffix.lower()
             if (
                 fp_limit > 0
                 and len(fp_candidates) < fp_limit
-                and Path(entry_name).suffix.lower() in STRUCTURAL_FINGERPRINT_EXTENSIONS
+                and entry_suffix in STRUCTURAL_FINGERPRINT_EXTENSIONS
             ):
                 fp_candidates.append((rel_path, Path(entry.path)))
+            elif (
+                backups_out is not None
+                and len(odf_backup_candidates) < max_backups
+                and entry_suffix in PRE_MUTATION_BACKUP_EXTENSIONS
+            ):
+                odf_backup_candidates.append(Path(entry.path))
+            if (
+                markup_backups_out is not None
+                and len(markup_backup_candidates) < PRE_MUTATION_MARKUP_BACKUP_MAX_COUNT
+                and entry_suffix in PRE_MUTATION_MARKUP_BACKUP_EXTENSIONS
+            ):
+                markup_backup_candidates.append(Path(entry.path))
         except OSError:
             continue
 
@@ -1755,9 +1787,9 @@ def capture_workspace_baseline(
             if file_path.suffix.lower() in PRE_MUTATION_BACKUP_EXTENSIONS:
                 fingerprinted_ooxml.append(file_path)
 
-    if backup_dir is not None and backups_out is not None and fingerprinted_ooxml:
+    if backup_dir is not None and backups_out is not None:
         resolved_backup_dir = Path(backup_dir).expanduser()
-        for file_path in fingerprinted_ooxml:
+        for file_path in (*fingerprinted_ooxml, *odf_backup_candidates):
             if len(backups_out) >= max_backups:
                 break
             _maybe_copy_pre_mutation_backup(
@@ -1766,6 +1798,25 @@ def capture_workspace_baseline(
                 backups_out,
                 max_backups=max_backups,
                 max_bytes=max_backup_bytes,
+            )
+
+    if backup_dir is not None and markup_backups_out is not None and markup_backup_candidates:
+        resolved_backup_dir = Path(backup_dir).expanduser()
+        resolved_markup_dir = (
+            resolved_backup_dir.parent / PRE_MUTATION_MARKUP_BACKUP_DIRNAME
+            if resolved_backup_dir.name == PRE_MUTATION_BACKUP_DIRNAME
+            else resolved_backup_dir
+        )
+        for file_path in markup_backup_candidates:
+            if len(markup_backups_out) >= PRE_MUTATION_MARKUP_BACKUP_MAX_COUNT:
+                break
+            _maybe_copy_pre_mutation_backup(
+                file_path,
+                resolved_markup_dir,
+                markup_backups_out,
+                max_backups=PRE_MUTATION_MARKUP_BACKUP_MAX_COUNT,
+                max_bytes=PRE_MUTATION_MARKUP_BACKUP_MAX_BYTES,
+                allowed_extensions=PRE_MUTATION_MARKUP_BACKUP_EXTENSIONS,
             )
 
     if complete_out is not None:
@@ -4357,6 +4408,7 @@ class ExecutionArtifactLedger:
         git_start_head: str | None = None,
         scratchpad_dir: Path | str | None = None,
         initial_backups: Mapping[str, Path] | None = None,
+        initial_markup_backups: Mapping[str, Path] | None = None,
     ) -> None:
         self._cwd: Path | None = Path(cwd) if cwd is not None else None
         self._secrets: tuple[str, ...] = tuple(secrets)
@@ -4397,6 +4449,11 @@ class ExecutionArtifactLedger:
             if self._scratchpad_dir is not None
             else None
         )
+        self._markup_backup_dir: Path | None = (
+            self._scratchpad_dir / PRE_MUTATION_MARKUP_BACKUP_DIRNAME
+            if self._scratchpad_dir is not None
+            else None
+        )
         self._pre_mutation_backups: dict[str, Path] = {}
         if initial_backups:
             for raw_key, backup_path in initial_backups.items():
@@ -4404,6 +4461,13 @@ class ExecutionArtifactLedger:
                     break
                 canon = _canonical_backup_key(raw_key)
                 self._pre_mutation_backups[canon] = Path(backup_path)
+        self._pre_mutation_markup_backups: dict[str, Path] = {}
+        if initial_markup_backups:
+            for raw_key, backup_path in initial_markup_backups.items():
+                if len(self._pre_mutation_markup_backups) >= PRE_MUTATION_MARKUP_BACKUP_MAX_COUNT:
+                    break
+                canon = _canonical_backup_key(raw_key)
+                self._pre_mutation_markup_backups[canon] = Path(backup_path)
         self._file_mutation_count: int = 0
         # Non-desktop MCP calls without a read-only declaration. Kept separate
         # from file/indirect mutation counts because remote side effects do not
@@ -4418,6 +4482,8 @@ class ExecutionArtifactLedger:
         self._has_gui_app_launch: bool = False
         self._has_localhost_url: bool = False
         self._post_mutation_read_checks: int = 0
+        self._last_mutation_seq: int = 0
+        self._post_last_mutation_read_checks: int = 0
         self._last_post_mutation_read_seq: int = 0
         self._last_post_mutation_read_ns: int = 0
         # Monotonic tool-execution sequence, last indirect-mutation sequence,
@@ -4448,6 +4514,7 @@ class ExecutionArtifactLedger:
         *,
         git_start_head: str | None = None,
         initial_backups: Mapping[str, Path] | None = None,
+        initial_markup_backups: Mapping[str, Path] | None = None,
     ) -> None:
         """Attach a turn-start workspace baseline without overwriting prior fingerprints."""
         self._baseline_stats = dict(baseline_stats)
@@ -4466,13 +4533,24 @@ class ExecutionArtifactLedger:
                     and len(self._pre_mutation_backups) < PRE_MUTATION_BACKUP_MAX_COUNT
                 ):
                     self._pre_mutation_backups[canon] = Path(backup_path)
+        if initial_markup_backups:
+            for raw_key, backup_path in initial_markup_backups.items():
+                canon = _canonical_backup_key(raw_key)
+                if (
+                    canon not in self._pre_mutation_markup_backups
+                    and len(self._pre_mutation_markup_backups)
+                    < PRE_MUTATION_MARKUP_BACKUP_MAX_COUNT
+                ):
+                    self._pre_mutation_markup_backups[canon] = Path(backup_path)
         if isinstance(git_start_head, str) and git_start_head.strip():
             self._git_start_head = git_start_head.strip()
 
     def clear_backups(self) -> None:
-        """Remove any per-turn pre-mutation OOXML backups without dropping telemetry."""
+        """Remove any per-turn pre-mutation backups without dropping telemetry."""
         cleanup_pre_mutation_backups(self._backup_dir)
+        cleanup_pre_mutation_backups(self._markup_backup_dir)
         self._pre_mutation_backups.clear()
+        self._pre_mutation_markup_backups.clear()
 
     def clear(self) -> None:
         """Reset tracked turn artifacts and remove any per-turn pre-mutation backups."""
@@ -4498,6 +4576,8 @@ class ExecutionArtifactLedger:
         self._has_gui_app_launch = False
         self._has_localhost_url = False
         self._post_mutation_read_checks = 0
+        self._last_mutation_seq = 0
+        self._post_last_mutation_read_checks = 0
         self._last_post_mutation_read_seq = 0
         self._last_post_mutation_read_ns = 0
         self._step_seq = 0
@@ -4530,9 +4610,11 @@ class ExecutionArtifactLedger:
             return existing
         if cleaned in self._mutated_files:
             return None
-        if len(self._pre_mutation_fingerprints) >= MAX_PRE_MUTATION_FINGERPRINTS:
-            return None
-        if Path(cleaned).suffix.lower() not in STRUCTURAL_FINGERPRINT_EXTENSIONS:
+        suffix = Path(cleaned).suffix.lower()
+        is_fp_ext = suffix in STRUCTURAL_FINGERPRINT_EXTENSIONS
+        is_office_backup_ext = suffix in PRE_MUTATION_BACKUP_EXTENSIONS
+        is_markup_backup_ext = suffix in PRE_MUTATION_MARKUP_BACKUP_EXTENSIONS
+        if not is_fp_ext and not is_office_backup_ext and not is_markup_backup_ext:
             return None
         try:
             expanded = Path(raw_str).expanduser()
@@ -4547,25 +4629,49 @@ class ExecutionArtifactLedger:
             # pre-mutation backup directory (e.g. when a session inspects its
             # own backup copy during Step 2.25 remediation).
             real_disk_path = Path(os.path.realpath(str(disk_path)))
-            if PRE_MUTATION_BACKUP_DIRNAME in real_disk_path.parts:
+            if (
+                PRE_MUTATION_BACKUP_DIRNAME in real_disk_path.parts
+                or PRE_MUTATION_MARKUP_BACKUP_DIRNAME in real_disk_path.parts
+            ):
                 return None
-            if self._backup_dir is not None:
-                real_backup_root = Path(os.path.realpath(str(self._backup_dir)))
-                try:
-                    real_disk_path.relative_to(real_backup_root)
-                    return None
-                except ValueError:
-                    pass
+            for bdir in (self._backup_dir, self._markup_backup_dir):
+                if bdir is not None:
+                    real_backup_root = Path(os.path.realpath(str(bdir)))
+                    try:
+                        real_disk_path.relative_to(real_backup_root)
+                        return None
+                    except ValueError:
+                        pass
         except OSError:
+            return None
+        if not is_fp_ext:
+            if is_office_backup_ext:
+                _maybe_copy_pre_mutation_backup(
+                    disk_path,
+                    self._backup_dir,
+                    self._pre_mutation_backups,
+                )
+            return None
+        if len(self._pre_mutation_fingerprints) >= MAX_PRE_MUTATION_FINGERPRINTS:
             return None
         fp = capture_structural_fingerprint(disk_path)
         if fp is not None:
             self._pre_mutation_fingerprints[cleaned] = fp
-            _maybe_copy_pre_mutation_backup(
-                disk_path,
-                self._backup_dir,
-                self._pre_mutation_backups,
-            )
+            if is_office_backup_ext:
+                _maybe_copy_pre_mutation_backup(
+                    disk_path,
+                    self._backup_dir,
+                    self._pre_mutation_backups,
+                )
+            elif is_markup_backup_ext:
+                _maybe_copy_pre_mutation_backup(
+                    disk_path,
+                    self._markup_backup_dir,
+                    self._pre_mutation_markup_backups,
+                    max_backups=PRE_MUTATION_MARKUP_BACKUP_MAX_COUNT,
+                    max_bytes=PRE_MUTATION_MARKUP_BACKUP_MAX_BYTES,
+                    allowed_extensions=PRE_MUTATION_MARKUP_BACKUP_EXTENSIONS,
+                )
         return fp
 
     @property
@@ -4621,6 +4727,11 @@ class ExecutionArtifactLedger:
     def post_mutation_read_checks(self) -> int:
         """Successful read/inspection checks executed after at least one mutation."""
         return self._post_mutation_read_checks
+
+    @property
+    def post_last_mutation_read_checks(self) -> int:
+        """Successful read/inspection checks executed strictly after the most recent mutation."""
+        return self._post_last_mutation_read_checks
 
     @property
     def last_post_mutation_read_seq(self) -> int:
@@ -4793,6 +4904,11 @@ class ExecutionArtifactLedger:
         """Read-only copy of canonical resolved path -> pristine pre-mutation OOXML backup."""
         return dict(self._pre_mutation_backups)
 
+    @property
+    def pre_mutation_markup_backups(self) -> dict[str, Path]:
+        """Read-only copy of canonical resolved path -> pristine pre-mutation markup backup."""
+        return dict(self._pre_mutation_markup_backups)
+
     def _add_source_read(
         self,
         raw_path: Any,
@@ -4831,7 +4947,8 @@ class ExecutionArtifactLedger:
         if (
             cleaned not in self._pre_mutation_fingerprints
             and cleaned not in self._mutated_files
-            and Path(cleaned).suffix.lower() in STRUCTURAL_FINGERPRINT_EXTENSIONS
+            and Path(cleaned).suffix.lower()
+            in (STRUCTURAL_FINGERPRINT_EXTENSIONS | PRE_MUTATION_BACKUP_EXTENSIONS)
         ):
             self.capture_pre_mutation_fingerprint(raw_path)
 
@@ -5083,9 +5200,15 @@ class ExecutionArtifactLedger:
                 preserve_existing_order=True,
             )
 
+    def _note_mutation_seq(self) -> None:
+        """Record a real mutation step and reset post-last-mutation read checks."""
+        self._last_mutation_seq = self._step_seq
+        self._post_last_mutation_read_checks = 0
+
     def _note_post_mutation_read_check(self, is_error: bool) -> None:
         if not is_error and self.mutation_count > 0:
             self._post_mutation_read_checks += 1
+            self._post_last_mutation_read_checks += 1
             self._last_post_mutation_read_seq = self._step_seq
             self._last_post_mutation_read_ns = time.time_ns()
 
@@ -5252,6 +5375,7 @@ class ExecutionArtifactLedger:
         if name in _EXPLICIT_MUTATION_TOOLS:
             if not is_error:
                 self._file_mutation_count += 1
+                self._note_mutation_seq()
                 canonical = detail_map.get("path")
                 if isinstance(canonical, str) and canonical.strip():
                     self._add_mutated_file(
@@ -5348,14 +5472,17 @@ class ExecutionArtifactLedger:
                         exit_status=exit_status,
                     )
                 )
-                if (
+                is_pure_verify_pass = (
                     is_verification_cmd
                     and had_prior_mutation
                     and not is_error
                     and exit_status == "0"
                     and not step_mutated_deliverable
-                ):
+                )
+                if is_pure_verify_pass:
                     self._note_post_mutation_read_check(is_error)
+                else:
+                    self._note_mutation_seq()
             else:
                 self._note_post_mutation_read_check(is_error)
             return
@@ -5462,6 +5589,7 @@ class ExecutionArtifactLedger:
                 if not is_error and prompt_paths:
                     self._record_prompt_path_mutations(prompt_paths, pre_step_stats)
                 self._file_mutation_count += 1
+                self._note_mutation_seq()
                 self._indirect_mutation_count += 1
                 self._last_indirect_mutation_seq = self._step_seq
                 stored = scrub_secrets(_collapse_ws(code), self._secrets)[
@@ -5488,6 +5616,7 @@ class ExecutionArtifactLedger:
                     self._add_url(url)
             if not is_error:
                 self._file_mutation_count += 1
+                self._note_mutation_seq()
                 self._indirect_mutation_count += 1
                 self._last_indirect_mutation_seq = self._step_seq
             return
@@ -5520,6 +5649,7 @@ class ExecutionArtifactLedger:
             if not is_error and prompt_paths:
                 self._record_prompt_path_mutations(prompt_paths, pre_step_stats)
             self._gui_mutation_count += 1
+            self._note_mutation_seq()
             self._last_indirect_mutation_seq = self._step_seq
             return
 

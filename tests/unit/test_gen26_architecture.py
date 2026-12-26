@@ -1060,7 +1060,7 @@ async def test_gen26_pillar2_cat0_empty_target_catch_and_step230_unification(
             assert im.size == (400, 300)
 
         # 2. Step 2.30 visual_gate skips when deterministic Step 2.35 will run (>=3 tool calls).
-        sess_img.set_completion_verification("auto", strategy="deterministic")
+        sess_img.set_completion_verification("auto", strategy="cold_critic")
         sess_img._turn_executed_tool_calls = 3
         assert await sess_img._visual_inspection_continuation() == []
     finally:
@@ -1105,7 +1105,7 @@ async def test_gen26_pillar2_cat0_empty_target_catch_and_step230_unification(
         cwd=str(ws),
         system_blocks_provider=lambda: ["stable", "env"],
     )
-    sess_cat0.set_completion_verification("auto", strategy="deterministic")
+    sess_cat0.set_completion_verification("auto", strategy="cold_critic")
     # Even if Step 2.25 hit budget earlier, Step 2.35 must NOT be locked out!
     sess_cat0._integrity_gate_budget_hit = True
     try:
@@ -1473,7 +1473,7 @@ async def test_gen26_wave1_m1_step230_fires_when_step235_ineligible_or_fail_open
             remaining_wall_s_provider=(lambda: wall_s) if wall_s is not None else None,
             remaining_usd_provider=(lambda: usd) if usd is not None else None,
         )
-        sess.set_completion_verification("auto", strategy="deterministic")
+        sess.set_completion_verification("auto", strategy="cold_critic")
         ledger = ExecutionArtifactLedger(cwd=str(ws))
         for _ in range(3):
             ledger.record_tool_execution("read", {"path": "spec.txt"}, "spec")
