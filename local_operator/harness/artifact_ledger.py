@@ -154,6 +154,15 @@ INTERMEDIATE_STAGING_DIR_NAMES: frozenset[str] = frozenset(
         "_renders",
         "scratch",
         "_scratch",
+        "scr",
+        "wip",
+        "unpacked",
+        "repack",
+        "backup",
+        "backups",
+        "bak",
+        "orig",
+        "original",
     }
 )
 #: Ephemeral, lock, swap, and partial-download filename suffixes excluded from

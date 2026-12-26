@@ -375,14 +375,13 @@ STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_REQUEST_IMAGES = 125
 #: for a full-prefix rewrite on large contexts.
 STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_TEXT_BYTES = 512_000
 
-#: Calibrated per-image token estimate for OpenAI routes (direct OpenAI or
-#: aggregator ``openai/*``). Empirically measured on ``gpt-6.2-sol`` via
-#: ``/v1/responses`` (Gen 15 forensics: ``59,722`` actual tokens freed across
-#: ``82`` flushed screenshots = ``728 tok/img`` vs ``1,200 tok/img`` for
-#: Anthropic). Using 1,200 overestimated freed tokens by 65% and collapsed
-#: ``wire_surviving_floor`` to 0, triggering unprofitable cache wipes whose real
-#: payback was ~13 turns.
-OPENAI_IMAGE_TOKEN_ESTIMATE = 750
+#: Calibrated per-image fallback token estimate for OpenAI routes (direct OpenAI
+#: or aggregator ``openai/*``) when image headers cannot be sniffed. Calibrated
+#: to measured 1280x720 OpenAI vision billing (~1,140 tok/img, aligned with the
+#: header-sniffed ``1.2 * patches = 1,104`` formula in
+#: :func:`_block_image_token_estimate`) so fallback accounting does not undercount
+#: vision tokens by ~34% relative to provider billing.
+OPENAI_IMAGE_TOKEN_ESTIMATE = 1140
 
 #: Minimum stale image count before the economic breakeven flush check
 #: evaluates whether blanking stale images repays rewriting the uncached

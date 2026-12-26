@@ -1115,8 +1115,9 @@ MAX_SEQUENTIAL_PROBE_NUDGES = 2
 SEQUENTIAL_PROBE_COOLDOWN_STEPS = 12
 #: Minimum count of un-zoomed parallel ``read`` image results in one turn
 #: before auto-tiling them into a 1568px 2x2 labeled contact sheet (~770px/tile).
-#: 1-3 parallel ``read(img)`` calls remain untouched at full resolution.
-READ_BATCH_CONTACT_SHEET_MIN_COUNT = 4
+#: Single ``read(img)`` calls (and explicit zoomed/ranged/cropped/max_edge
+#: calls) remain untouched at full resolution.
+READ_BATCH_CONTACT_SHEET_MIN_COUNT = 2
 READ_BATCH_CONTACT_SHEET_MAX_TILES = 4
 READ_BATCH_CONTACT_SHEET_MAX_EDGE = 1568
 #: Remaining wall-clock threshold (seconds) for the once-per-run baseline-first
@@ -1133,6 +1134,32 @@ _COMPUTE_LOOP_TOOL_NAMES = frozenset({"bash", "shell", "eval"})
 WAIT_CIRCUIT_BREAKER_SOFT_S = 120.0
 WAIT_CIRCUIT_BREAKER_SINGLE_BATCH_SOFT_S = 60.0
 WAIT_CIRCUIT_BREAKER_HARD_S = 240.0
+#: Minimum explicit wait seconds inside a mixed ``actions[]`` batch before
+#: classifying it as wait-dominated (e.g. ``5 × wait(30) + click(refresh)``).
+WAIT_DOMINATED_MIN_SECONDS = 30.0
+#: Maximum trivial non-wait, non-screenshot actions (e.g. refresh click/F5)
+#: allowed inside a wait-dominated mixed batch.
+WAIT_DOMINATED_MAX_TRIVIAL_ACTIONS = 2
+#: Minimum 0-255 grayscale thumbnail MAD required for a wait-dominated batch's
+#: visual change to count as major page navigation and reset fruitless wait
+#: accounting (ignoring trivial countdown/spinner/refresh ticks).
+WAIT_RESET_SIGNIFICANT_MAD = 8.0
+#: Trivial non-input GUI action types allowed in wait-dominated refresh/poll
+#: batches (strictly excludes ``type``/``write``/``paste``/``drag``/``select``).
+_WAIT_DOMINATED_TRIVIAL_ACTION_TYPES = frozenset(
+    {
+        "wait",
+        "sleep",
+        "screenshot",
+        "click",
+        "double_click",
+        "move",
+        "scroll",
+        "key",
+        "hotkey",
+        "press",
+    }
+)
 #: Consecutive pure-GUI steps (with no programmatic tool calls) before an
 #: autonomous turn with workspace/shell tools and stalled screen progress
 #: (``visual_stagnation_streak >= 2``) receives a once-per-turn strategy nudge
@@ -1301,14 +1328,16 @@ SEQUENTIAL_PROBE_BATCH_NUDGE_PROMPT = (  # i18n: ignore model-facing prompt
     "cell or batch independent tool calls in parallel."
 )
 WAIT_CIRCUIT_BREAKER_SOFT_PROMPT = (  # i18n: ignore model-facing prompt
-    "Wait-loop guard: >120s cumulative spent in passive waits on unchanged "
-    "state. Stop polling this branch and explore alternative routes, options, "
-    "or parameters directly."
+    "Wait-loop guard: >120s cumulative spent in passive waits/refresh polling "
+    "on unchanged state. Stop waiting on this view — broaden exploration "
+    "immediately (check alternate routes, filters, tabs, pages, or options "
+    "directly)."
 )
 WAIT_CIRCUIT_BREAKER_HARD_PROMPT = (  # i18n: ignore model-facing prompt
-    "Wait-loop circuit breaker: >240s spent waiting on unchanged state under "
-    "an active wall-time cap. Switch immediately to an alternative option or "
-    "route instead of waiting."
+    "Wait-loop circuit breaker: >240s spent waiting/polling under an active "
+    "wall-time cap. Passive wait/refresh batches are blocked — switch "
+    "immediately to alternate routes, tabs, filters, or options instead of "
+    "waiting."
 )
 
 
@@ -1347,16 +1376,29 @@ def autonomous_gui_early_checkpoint_prompt(
     )
 
 
-def autonomous_checkpoint_prompt(step: int, *, gui_steps: int = 0) -> str:
+def autonomous_checkpoint_prompt(
+    step: int,
+    *,
+    gui_steps: int = 0,
+    gui_visually_stalled: bool = True,
+) -> str:
     """Compact (~50-65 token) strategic checkpoint for long autonomous runs.
 
-    When GUI/browser actions dominate (``>= 75%`` of steps), emits a specialized
+    When GUI/browser actions dominate (``>= 75%`` of steps) and visual progress
+    is stalled (or no visual frames were observed), emits a specialized
     GUI-pivot checkpoint citing the exact ``gui_steps/step`` ratio so runaway
     click loops shift to direct shell/CLI/file/DOM/script inspection rather than
-    repeating stuck GUI clicks — while always respecting explicit GUI-only task
-    constraints.
+    repeating stuck GUI clicks. When screenshots are actively advancing, emits a
+    calm progress checkpoint that keeps working GUI paths on track.
     """
     if step > 0 and gui_steps >= AUTONOMOUS_GUI_CHECKPOINT_RATIO * step:
+        if not gui_visually_stalled:
+            return (
+                f"Strategic checkpoint (step {step}): visual progress is active "
+                f"({gui_steps}/{step} GUI steps). Stay on your working path, batch "
+                "predictable UI steps where safe, focus only on remaining unmet "
+                "requirements, verify deliverables, and finish cleanly."
+            )
         return (
             f"Strategic checkpoint (step {step}): {gui_steps}/{step} steps have been "
             "GUI/browser actions without finishing. Stop clicking step-by-step — "
@@ -1912,6 +1954,10 @@ class LoopContext:
     # Only the plan guard sets this. Coalesce a whole batch, including nested calls,
     # without trusting result text or retaining any part of a refused value.
     memory_write_refused: bool = False
+    # Mirrors ``_NoProgressGuard.gui_visually_stalled`` after each batch so
+    # ``Session._consume_scoped_budget_wrapup_notice`` gates its GUI-thrash
+    # advisory on genuine visual stagnation (defaults True for text-only loops).
+    gui_visually_stalled: bool = True
 
 
 @dataclass
@@ -2886,6 +2932,37 @@ def _is_pure_passive_wait_call(call: ToolCall) -> bool:
     return norm_name in ("wait", "sleep") or norm_name.endswith(("_wait", "_sleep"))
 
 
+def _is_wait_dominated_call(call: ToolCall) -> bool:
+    """True for pure passive waits OR wait-dominated mixed refresh/poll batches.
+
+    Matches e.g. ``5 × wait(30) + click(refresh) + screenshot`` (``>= 30s``
+    explicit wait with ``<= 2`` trivial non-input actions) while never matching
+    real multi-step form/text interactions.
+    """
+    if _is_pure_passive_wait_call(call):
+        return True
+    wait_s = _passive_wait_seconds(call)
+    if wait_s < WAIT_DOMINATED_MIN_SECONDS:
+        return False
+    args = call.arguments
+    if not (isinstance(args, Mapping) and isinstance(args.get("actions"), list)):
+        return False
+    trivial_non_wait = 0
+    for item in args["actions"]:
+        if not isinstance(item, Mapping):
+            return False
+        atype = str(item.get("type") or "").strip().lower()
+        if atype in ("wait", "sleep", "screenshot"):
+            continue
+        if atype in _WAIT_DOMINATED_TRIVIAL_ACTION_TYPES:
+            trivial_non_wait += 1
+            if trivial_non_wait > WAIT_DOMINATED_MAX_TRIVIAL_ACTIONS:
+                return False
+        else:
+            return False
+    return True
+
+
 def _is_simple_single_probe_call(call: ToolCall) -> bool:
     """True when ``call`` is a single-tool execution call eligible for batching tips.
 
@@ -2996,6 +3073,9 @@ class _NoProgressGuard:
     #: window so A/B alternation with 1-px cursor or rendering jitter
     #: deduplicates ``A1`` vs ``A2`` cleanly.
     _recent_visual_states: list[tuple[str, bytes]] = field(default_factory=list)
+    gui_visual_frames_observed: int = 0
+    recent_gui_visual_changed: deque[bool] = field(default_factory=lambda: deque(maxlen=10))
+    visual_oscillation_events: int = 0
     last_sleep_poll_sig: str | None = None
     sleep_poll_streak: int = 0
     long_sleep_poll_streak: int = 0
@@ -3010,6 +3090,31 @@ class _NoProgressGuard:
     soft_detached_pid_logs: dict[int, str] = field(default_factory=dict)
     soft_detached_logs: set[str] = field(default_factory=set)
     exited_soft_detached_pids: set[int] = field(default_factory=set)
+
+    @property
+    def gui_visually_stalled(self) -> bool:
+        """True when GUI visual progress is genuinely stalled or no visuals exist.
+
+        Returns ``True`` when:
+        - No visual frames have been compared yet (preserves text-only GUI loop
+          protection and non-visual accessibility loops), OR
+        - Current stagnation streak ``>= 2``, OR
+        - At least 4 of the last 10 frames (``>= 40%``) were perceptually
+          unchanged, OR
+        - Visual A/B oscillation has fired and has not yet cleared via non-GUI
+          workspace progress or sustained visual recovery.
+
+        Returns ``False`` when screenshots are actively advancing (e.g.
+        ``>= 70%`` of recent frames changed and not currently stuck).
+        """
+        if self.gui_visual_frames_observed == 0:
+            return True
+        if self.visual_stagnation_streak >= 2 or self.visual_oscillation_events > 0:
+            return True
+        if len(self.recent_gui_visual_changed) >= 4:
+            unchanged_recent = sum(1 for ch in self.recent_gui_visual_changed if not ch)
+            return unchanged_recent * 10 >= len(self.recent_gui_visual_changed) * 4
+        return False
 
     def observe_batch(
         self,
@@ -3094,19 +3199,27 @@ class _NoProgressGuard:
             if had_non_gui_work_call:
                 self._recent_visual_digests.clear()
                 self._recent_visual_states.clear()
+                self.visual_oscillation_events = 0
             had_prior_visual = self.last_visual_digest is not None
             is_same_screen = False
+            visual_mad = 0.0
             if batch_visual is not None:
                 cur_digest, cur_raw = batch_visual
                 if self.last_visual_digest is not None:
                     if cur_digest == self.last_visual_digest:
                         is_same_screen = True
+                        visual_mad = 0.0
                     elif self.last_visual_raw is not None:
                         from local_operator.imaging import perceptual_screens_similar
 
-                        is_same_screen, _mad = perceptual_screens_similar(
+                        is_same_screen, visual_mad = perceptual_screens_similar(
                             self.last_visual_raw, cur_raw
                         )
+                    else:
+                        visual_mad = 255.0
+                if had_prior_visual:
+                    self.gui_visual_frames_observed += 1
+                    self.recent_gui_visual_changed.append(not is_same_screen)
                 if is_same_screen:
                     self.visual_stagnation_streak += 1
                     canonical_digest = self.last_visual_digest or cur_digest
@@ -3165,8 +3278,24 @@ class _NoProgressGuard:
                         )
                         if transitions >= VISUAL_OSCILLATION_MIN_TRANSITIONS:
                             batch.visual_oscillation_warn = True
+                            self.visual_oscillation_events += 1
                             self._recent_visual_digests.clear()
                             self._recent_visual_states.clear()
+                # Clear a prior oscillation latch once the agent sustains 4
+                # consecutive changing frames across > VISUAL_OSCILLATION_MAX_STATES
+                # distinct visual states (proving genuine forward progress rather
+                # than continued A/B toggling).
+                if (
+                    self.visual_oscillation_events > 0
+                    and not batch.visual_oscillation_warn
+                    and self.visual_stagnation_streak < 2
+                    and len(self.recent_gui_visual_changed) >= 4
+                    and all(list(self.recent_gui_visual_changed)[-4:])
+                    and len(self._recent_visual_digests) >= 4
+                    and len(set(list(self._recent_visual_digests)[-4:]))
+                    > VISUAL_OSCILLATION_MAX_STATES
+                ):
+                    self.visual_oscillation_events = 0
             sleep_sigs = [_sleep_poll_signature(call) for call in calls]
             sleep_durs = [_sleep_poll_duration_seconds(call) for call in calls]
             has_errors = any(r.is_error for r in results)
@@ -3249,18 +3378,23 @@ class _NoProgressGuard:
                     if isinstance(det_log, str) and det_log.strip():
                         self.soft_detached_logs.add(det_log.strip())
 
-            # Cumulative fruitless passive wait accounting (covers BOTH pure
-            # passive shell sleep/poll commands and polymorphic MCP
-            # actions[].type == "wait" / "sleep"). Resets cleanly whenever real
-            # non-wait progress work runs or screen/poll output advances.
-            # Caller gates enforcement strictly on remaining_wall_s_provider +
-            # autonomous_checkpoints (100% #5622 no-op on uncapped sessions).
+            # Cumulative fruitless passive wait accounting (covers pure passive
+            # shell sleep/poll commands, pure wait MCP actions, AND wait-dominated
+            # mixed refresh/poll batches such as ``5×wait(30) + click(refresh)``).
+            # Resets cleanly whenever real non-wait progress work runs, a non-wait
+            # GUI interaction runs, poll text advances, or a major visual change
+            # (``visual_mad >= WAIT_RESET_SIGNIFICANT_MAD``) occurs. Trivial
+            # refresh/spinner/clock ticks (``visual_mad < 8.0``) do NOT reset the
+            # wait accumulator. Caller gates enforcement strictly on
+            # remaining_wall_s_provider + autonomous_checkpoints (100% #5622
+            # no-op on uncapped sessions).
             visual_actually_changed = (
                 batch_visual is not None and had_prior_visual and not is_same_screen
             )
             had_non_wait_progress_work = newly_soft_detached
-            pure_wait_s = 0.0
-            pure_wait_digests: list[bytes] = []
+            batch_wait_s = 0.0
+            wait_digests: list[bytes] = []
+            has_non_wait_gui_work = False
             polled_soft_cmds: list[str] = []
             for idx_call, (c, r) in enumerate(zip(calls, results, strict=True)):
                 if (r.details or {}).get("wait_circuit_breaker"):
@@ -3275,15 +3409,14 @@ class _NoProgressGuard:
                     if soft_cmd is not None:
                         polled_soft_cmds.append(soft_cmd)
                     continue
-                if _is_pure_passive_wait_call(c):
-                    pure_wait_s += _passive_wait_seconds(c)
-                    pure_wait_digests.append(result_digests[idx_call])
-                elif (
-                    is_executed_work(r)
-                    and not r.is_error
-                    and _normalize_tool_name(c.name) in _VISUAL_OSCILLATION_RESET_TOOL_NAMES
-                ):
-                    had_non_wait_progress_work = True
+                if _is_wait_dominated_call(c):
+                    batch_wait_s += _passive_wait_seconds(c)
+                    wait_digests.append(result_digests[idx_call])
+                elif is_executed_work(r) and not r.is_error:
+                    if _normalize_tool_name(c.name) in _VISUAL_OSCILLATION_RESET_TOOL_NAMES:
+                        had_non_wait_progress_work = True
+                    else:
+                        has_non_wait_gui_work = True
 
             # Once a real soft-detached PID has exited AND been polled (so the
             # model observed completion), retire it from exemption so an
@@ -3310,27 +3443,34 @@ class _NoProgressGuard:
 
             wait_output_changed = False
             cur_wait_digest: bytes | None = None
-            if pure_wait_digests and batch_visual is None:
-                cur_wait_digest = hashlib.sha256(b"".join(pure_wait_digests)).digest()
+            if wait_digests and batch_visual is None:
+                cur_wait_digest = hashlib.sha256(b"".join(wait_digests)).digest()
                 if (
                     self.last_passive_wait_result_digest is not None
                     and cur_wait_digest != self.last_passive_wait_result_digest
                 ):
                     wait_output_changed = True
 
-            if visual_actually_changed or had_non_wait_progress_work:
+            if had_non_wait_progress_work:
                 self.cumulative_fruitless_wait_s = 0.0
                 self.wait_circuit_soft_nudged = False
                 self.last_passive_wait_result_digest = None
-            elif pure_wait_s > 0.0:
-                if wait_output_changed:
+            elif batch_wait_s == 0.0 and (visual_actually_changed or has_non_wait_gui_work):
+                self.cumulative_fruitless_wait_s = 0.0
+                self.wait_circuit_soft_nudged = False
+                self.last_passive_wait_result_digest = None
+            elif batch_wait_s > 0.0:
+                major_visual_change = (
+                    visual_actually_changed and visual_mad >= WAIT_RESET_SIGNIFICANT_MAD
+                )
+                if major_visual_change or wait_output_changed:
                     self.cumulative_fruitless_wait_s = 0.0
                     self.wait_circuit_soft_nudged = False
                 else:
-                    self.cumulative_fruitless_wait_s += pure_wait_s
+                    self.cumulative_fruitless_wait_s += batch_wait_s
                     if not self.wait_circuit_soft_nudged and (
                         self.cumulative_fruitless_wait_s >= WAIT_CIRCUIT_BREAKER_SOFT_S
-                        or pure_wait_s > WAIT_CIRCUIT_BREAKER_SINGLE_BATCH_SOFT_S
+                        or batch_wait_s > WAIT_CIRCUIT_BREAKER_SINGLE_BATCH_SOFT_S
                     ):
                         batch.wait_circuit_soft_warn = True
                         self.wait_circuit_soft_nudged = True
@@ -3417,6 +3557,9 @@ class _NoProgressGuard:
         self.visual_stagnation_streak = 0
         self._recent_visual_digests.clear()
         self._recent_visual_states.clear()
+        self.gui_visual_frames_observed = 0
+        self.recent_gui_visual_changed.clear()
+        self.visual_oscillation_events = 0
         self.last_sleep_poll_sig = None
         self.sleep_poll_streak = 0
         self.long_sleep_poll_streak = 0
@@ -4509,6 +4652,7 @@ class AgentLoop:
                         last_error_batch = None
                         repeated_error_batches = 0
                         no_progress.reset()
+                        context.gui_visually_stalled = True
                     self._drain_pending(pending, context)
                     pending = []
 
@@ -6079,6 +6223,7 @@ class AgentLoop:
                         check_unchanged=config.final_response_gate is not None
                         and not contract_advised,
                     )
+                    context.gui_visually_stalled = no_progress.gui_visually_stalled
                     fingerprint = progress.error_fingerprint
                     repeated_error_batches = (
                         repeated_error_batches + 1
@@ -6332,6 +6477,7 @@ class AgentLoop:
                         and not gui_early_checkpoint_fired
                         and tool_steps == AUTONOMOUS_GUI_EARLY_CHECKPOINT_STEP
                         and gui_tool_steps >= AUTONOMOUS_GUI_EARLY_MIN_STEPS
+                        and no_progress.gui_visually_stalled
                         and _has_workspace_or_shell_tools(context.tools)
                     ):
                         from local_operator.compaction.cutpoint import (
@@ -6361,7 +6507,11 @@ class AgentLoop:
 
                         checkpoint_steps_fired.add(tool_steps)
                         checkpoint = Message.user(
-                            autonomous_checkpoint_prompt(tool_steps, gui_steps=gui_tool_steps),
+                            autonomous_checkpoint_prompt(
+                                tool_steps,
+                                gui_steps=gui_tool_steps,
+                                gui_visually_stalled=no_progress.gui_visually_stalled,
+                            ),
                             provider_payload={RENDERED_INJECTION_KEY: True},
                         )
                         context.messages.append(checkpoint)
@@ -8305,7 +8455,7 @@ class AgentLoop:
             seen_ids.add(call.id)
             if (
                 wait_circuit_breaker_active
-                and _is_pure_passive_wait_call(call)
+                and _is_wait_dominated_call(call)
                 and not _is_soft_detached_poll_call(
                     call,
                     tracked_pids=soft_detached_pids,
@@ -10897,10 +11047,10 @@ class AgentLoop:
         context: LoopContext,
         results: list[ToolResult],
     ) -> list[ToolResult]:
-        """Auto-tile >=4 parallel ``read`` image results into 1568px 2x2 contact sheets.
+        """Auto-tile >=2 parallel ``read`` image results into 1568px 2x2 contact sheets.
 
-        Preserves every ``tool_call_id`` pairing and keeps 1-3 image reads (and
-        any ranged/zoomed/cropped reads) completely untouched at full ``read``
+        Preserves every ``tool_call_id`` pairing and keeps single image reads (and
+        any ranged/zoomed/cropped/max_edge reads) completely untouched at full ``read``
         resolution. Runs BEFORE appending ``role == "tool"`` messages so
         ``_frame_victims`` immutability and KV cache prefixes remain intact.
         """
@@ -10916,7 +11066,7 @@ class AgentLoop:
             if any(
                 (isinstance(args, Mapping) and args.get(k) is not None)
                 or details.get(k) is not None
-                for k in ("range", "offset", "limit", "pages", "zoom", "crop")
+                for k in ("range", "offset", "limit", "pages", "zoom", "crop", "max_edge")
             ):
                 continue
             eligible_indices.append(idx)

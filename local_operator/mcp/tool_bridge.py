@@ -535,6 +535,20 @@ def _normalize_schema_array_arg(
             if dropped > 0:
                 working = kept
                 notes.append(f"{key}: dropped {dropped} placeholder item(s)")
+        elif working:
+            # Every item in the batch is a placeholder/noop filler: if the item
+            # schema declares a read-only ``"screenshot"`` action with no other
+            # required fields, coerce cleanly to a single screenshot observation
+            # instead of letting schema validation fail unnecessarily.
+            req_item_fields = set(items_schema.get("required") or ())
+            for field_name, (enum_set, _by_lower) in enum_fields.items():
+                if "screenshot" in enum_set and (req_item_fields <= {field_name}):
+                    working = [{field_name: "screenshot"}]
+                    notes.append(
+                        f"{key}: coerced {len(value)} placeholder-only item(s) -> "
+                        f"read-only {field_name}='screenshot'"
+                    )
+                    break
     return working, notes
 
 

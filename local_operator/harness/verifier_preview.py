@@ -4186,9 +4186,9 @@ async def pre_capture_verifier_artifacts(
                 )
             for p in batch_paths:
                 if p.suffix.lower() in (".xlsx", ".xlsm"):
+                    key = os.path.realpath(str(p))
                     uncached = check_xlsx_uncached_formula_count(p)
                     if uncached is not None:
-                        key = os.path.realpath(str(p))
                         integrity_by_real.setdefault(key, []).append(
                             {
                                 "code": uncached.code,
@@ -4199,6 +4199,27 @@ async def pre_capture_verifier_artifacts(
                                 "affected_count": uncached.affected_count,
                             }
                         )
+                    bp = backup_map.get(key) or backup_map.get(str(p))
+                    if bp is not None and bp.is_file():
+                        from local_operator.harness.artifact_integrity import (
+                            _check_xlsx_baseline_diff,
+                        )
+
+                        for bf in _check_xlsx_baseline_diff(
+                            p,
+                            bp,
+                            request_text=request_text,
+                        ):
+                            integrity_by_real.setdefault(key, []).append(
+                                {
+                                    "code": bf.code,
+                                    "severity": bf.severity,
+                                    "location": bf.location,
+                                    "message": bf.message,
+                                    "blocking": bf.blocking,
+                                    "affected_count": bf.affected_count,
+                                }
+                            )
 
         artifacts: list[HostPreflightArtifact] = []
         hard_failures: list[str] = []
@@ -4297,6 +4318,11 @@ async def pre_capture_verifier_artifacts(
         "hard_preflight_failures": dedup_hard,
         "browser_snapshot_path": str(browser_snapshot_path) if browser_snapshot_path else None,
         "active_processes": active_procs,
+        "pre_mutation_backups": {
+            scrub_secrets(str(k), secrets): scrub_secrets(str(v), secrets)
+            for k, v in list((pre_mutation_backups or {}).items())[:8]
+            if Path(v).is_file()
+        },
     }
     try:
         manifest_path.write_text(

@@ -694,7 +694,7 @@ async def test_gen27_a3_incomplete_coverage_pass_rejection_and_r_prefixed_ground
     tmp_path: Path,
 ) -> None:
     assert cv.COLD_VERIFIER_TARGET_EFFORT == "medium"
-    assert cv.COLD_VERIFIER_MAX_REQUESTS == 6
+    assert cv.COLD_VERIFIER_MAX_REQUESTS == 7
     assert "unverified_requirements" in cv._UNIFIED_COLD_SUBMIT_VERDICT_PARAMETERS["properties"]
 
     # 1. R<k> PASS: and R<k> FAIL: parsing & check-name extraction.
@@ -1286,7 +1286,7 @@ async def test_gen27_b1_b2_persistent_eval_kickoff_and_exec_only_batching_nudge(
     eval_desc = eval_tool.build_eval_tool().description
     assert "variables, imports, and helpers persist across calls" in eval_desc
     assert "Use for Python computation" in eval_desc
-    assert ">=5 without max_edge" in eval_desc
+    assert ">=2 without max_edge" in eval_desc
     assert "Prefer over bash" not in eval_desc
 
     # 2. Execution-only 4+ sequential batching nudge (autonomous_checkpoints=True):
@@ -1434,11 +1434,11 @@ async def test_gen27_b3_b4_read_tiling_4plus_1568px_pruning_and_mcp_enum_normali
     assert pruning.SHOW_IMAGE_STREAM_KEEP == 3
     assert eval_tool.EVAL_IMAGE_DEFAULT_EDGE == 896
     assert eval_tool.EVAL_IMAGE_CONTACT_SHEET_MAX_EDGE == 1568
-    assert loop_mod.READ_BATCH_CONTACT_SHEET_MIN_COUNT == 4
+    assert loop_mod.READ_BATCH_CONTACT_SHEET_MIN_COUNT == 2
     assert loop_mod.READ_BATCH_CONTACT_SHEET_MAX_TILES == 4
     assert loop_mod.READ_BATCH_CONTACT_SHEET_MAX_EDGE == 1568
 
-    # 2. Parallel read(img) tiling: 1, 2, 3 stay untiled; 4 tile into one 1568px 2x2 sheet!
+    # 2. Gen 29 P1.2 parallel read(img) tiling: 1 stays untiled; 2-4 tile into one 1568px sheet!
     loop = loop_mod.AgentLoop()
     img_b64 = base64.b64encode(_make_png(1200, 900, (50, 140, 210))).decode("ascii")
 
@@ -1470,14 +1470,17 @@ async def test_gen27_b3_b4_read_tiling_4plus_1568px_pruning_and_mcp_enum_normali
         )
         return ctx, results
 
-    for n_untiled in (1, 2, 3):
-        ctx_u, res_u = _make_read_batch(n_untiled)
-        out_u = await loop._maybe_tile_read_image_batch(ctx_u, res_u)
-        assert len(out_u) == n_untiled
-        assert all(sum(1 for b in r.content if isinstance(b, ImageContent)) == 1 for r in out_u)
-        assert all(
-            next(b for b in r.content if isinstance(b, ImageContent)).data == img_b64 for r in out_u
-        )
+    # Single read(img) stays untiled at full resolution.
+    ctx_1, res_1 = _make_read_batch(1)
+    out_1 = await loop._maybe_tile_read_image_batch(ctx_1, res_1)
+    assert len(out_1) == 1
+    assert sum(1 for b in out_1[0].content if isinstance(b, ImageContent)) == 1
+    assert next(b for b in out_1[0].content if isinstance(b, ImageContent)).data == img_b64
+
+    # 2 parallel un-zoomed reads tile into ONE 1568px contact sheet!
+    ctx_2, res_2 = _make_read_batch(2)
+    out_2 = await loop._maybe_tile_read_image_batch(ctx_2, res_2)
+    assert [sum(1 for b in r.content if isinstance(b, ImageContent)) for r in out_2] == [0, 1]
 
     # 4 parallel un-zoomed reads -> 1 1568px contact sheet on last result, 3 text placeholders!
     ctx_4, res_4 = _make_read_batch(4)
@@ -1493,15 +1496,10 @@ async def test_gen27_b3_b4_read_tiling_4plus_1568px_pruning_and_mcp_enum_normali
         assert max(sheet_im.size) <= 1568
         assert max(sheet_im.size) > 1024  # crisp ~770px/tile vs old blurry 1024px cap!
 
-    # 4 parallel reads where 1 has crop -> only 3 eligible (<4) -> stays untiled!
-    ctx_crop, res_crop = _make_read_batch(4, ranged_idx=2)
+    # 2 parallel reads where 1 has crop -> only 1 eligible (<2) -> stays untiled!
+    ctx_crop, res_crop = _make_read_batch(2, ranged_idx=2)
     out_crop = await loop._maybe_tile_read_image_batch(ctx_crop, res_crop)
-    assert [sum(1 for b in r.content if isinstance(b, ImageContent)) for r in out_crop] == [
-        1,
-        1,
-        1,
-        1,
-    ]
+    assert [sum(1 for b in r.content if isinstance(b, ImageContent)) for r in out_crop] == [1, 1]
 
     # 3. B4 generic schema-guided MCP enum alias & trailing placeholder normalization.
     props: dict[str, Any] = {
@@ -1544,7 +1542,8 @@ async def test_gen27_b3_b4_read_tiling_4plus_1568px_pruning_and_mcp_enum_normali
     assert "normalized schema alias/placeholder before sending" in note
     assert "Use exact declared enum values." in note
 
-    # Sole placeholder or all-placeholder array MUST NOT be dropped!
+    # Sole/all-placeholder array stays untouched when schema has NO "screenshot" enum;
+    # coerces cleanly to [{"type": "screenshot"}] when "screenshot" IS declared (Gen 29 P2.4).
     sole_ph = {"actions": [{"type": "wait_placeholder"}]}
     prep_sole = clean_outbound_args(sole_ph, props, required=["actions"])
     assert prep_sole.cleaned["actions"] == [{"type": "wait_placeholder"}]
@@ -1554,6 +1553,12 @@ async def test_gen27_b3_b4_read_tiling_4plus_1568px_pruning_and_mcp_enum_normali
     prep_all = clean_outbound_args(all_ph, props, required=["actions"])
     assert len(prep_all.cleaned["actions"]) == 2
     assert prep_all.normalizations == ()
+
+    props_with_shot = json.loads(json.dumps(props))
+    props_with_shot["actions"]["items"]["properties"]["type"]["enum"].append("screenshot")
+    prep_coerced = clean_outbound_args(sole_ph, props_with_shot, required=["actions"])
+    assert prep_coerced.cleaned["actions"] == [{"type": "screenshot"}]
+    assert any("coerced 1 placeholder-only item(s)" in n for n in prep_coerced.normalizations)
 
     # Click alias is NOT rewritten when schema enum does NOT declare "click".
     non_click_props: dict[str, Any] = {

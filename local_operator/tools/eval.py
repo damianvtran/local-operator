@@ -315,7 +315,7 @@ _PROTOCOL_FRAME_LIMIT = 32 * 1024 * 1024
 #: ``EVAL_IMAGE_BATCH_DEFAULT_EDGE`` (``896``) on multi-image calls
 #: (``2-4`` images), or ``EVAL_IMAGE_TALL_DOC_EDGE`` (``1280`` single /
 #: ``896`` batch) for tall portrait text pages (``height > width`` and
-#: ``height >= 1300``). When ``>= EVAL_IMAGE_CONTACT_SHEET_MIN_COUNT`` (5)
+#: ``height >= 1300``). When ``>= EVAL_IMAGE_CONTACT_SHEET_MIN_COUNT`` (2)
 #: images are queued in one cell without explicit ``max_edge``, up to
 #: ``EVAL_IMAGE_CONTACT_SHEET_MAX_TILES`` (6) are auto-tiled into ONE labeled
 #: 2-column contact sheet bounded to ``EVAL_IMAGE_CONTACT_SHEET_MAX_EDGE``
@@ -326,7 +326,7 @@ EVAL_IMAGE_BATCH_DEFAULT_EDGE = 896
 EVAL_IMAGE_TALL_DOC_EDGE = 1280
 EVAL_IMAGE_TALL_DOC_BATCH_EDGE = 896
 EVAL_IMAGE_MAX_COUNT = 4
-EVAL_IMAGE_CONTACT_SHEET_MIN_COUNT = 5
+EVAL_IMAGE_CONTACT_SHEET_MIN_COUNT = 2
 EVAL_IMAGE_CONTACT_SHEET_MAX_TILES = 6
 EVAL_IMAGE_CONTACT_SHEET_MAX_EDGE = 1568
 EVAL_IMAGE_FULL_FRAME_MIN_SHORT_EDGE = 500
@@ -2682,10 +2682,10 @@ def _process_eval_images(
     # a compact text error line and NEVER produce a broken :class:`ImageContent`
     # block (which would trigger an unrecoverable provider 400).
     #
-    # When ``>= EVAL_IMAGE_CONTACT_SHEET_MIN_COUNT`` (3) valid images are queued
+    # When ``>= EVAL_IMAGE_CONTACT_SHEET_MIN_COUNT`` (2) valid images are queued
     # in one call with no explicit caller ``max_edge`` and no tool-level zoom
     # override, up to ``EVAL_IMAGE_CONTACT_SHEET_MAX_TILES`` (6) images are
-    # auto-tiled into ONE labeled 2-column contact sheet (``1024px``) to cut
+    # auto-tiled into ONE labeled 2-column contact sheet (``1568px``) to cut
     # vision-token overhead while preserving individual full-resolution zoom
     # whenever ``max_edge`` is supplied.
     #
@@ -2858,7 +2858,7 @@ def _process_eval_images(
             and max(w, h) >= EVAL_IMAGE_FULL_FRAME_MIN_LONG_EDGE
         )
 
-    # Auto-tile >=5 valid images only when no explicit max_edge was supplied,
+    # Auto-tile >=2 valid images only when no explicit max_edge was supplied,
     # respecting explicit zoom/resolution requests.
     can_auto_tile = (
         might_auto_tile
@@ -2910,7 +2910,7 @@ def _process_eval_images(
             )
             return blocks, lines
 
-    # Non-tiled path (1..2 images, explicit max_edge zoom crops, tool-level
+    # Non-tiled path (1 image, explicit max_edge zoom crops, tool-level
     # zoom override, or Pillow fallback): emit up to EVAL_IMAGE_MAX_COUNT blocks.
     lines.extend(msg for idx, msg in entry_errors if idx < EVAL_IMAGE_MAX_COUNT)
     individual_entries = [entry for entry in decoded_entries if entry[0] < EVAL_IMAGE_MAX_COUNT][
@@ -4044,7 +4044,7 @@ def build_readonly_eval_tool(
             "os.environ['RO_SCRATCH_DIR']) or tempfile.gettempdir() (never "
             "'/tmp/...'). Subprocesses: argv list only (never shell=True). "
             "State survives across calls; show_image(source, caption='', "
-            "max_edge=...) renders visuals (>=5 auto-tile)."
+            "max_edge=...) renders visuals (>=2 auto-tile)."
         ),
         parameters=ReadonlyEvalParams.model_json_schema(),
         approval_tier="read",
@@ -4077,7 +4077,7 @@ def build_eval_tool(
             "return supported). Use for Python computation, data/XML transforms, and "
             "library checks — define helpers once and call them in concise follow-ups "
             "instead of writing temp scripts. display(value) renders user-only output; "
-            "show_image(source, caption='', max_edge=...) returns inline images (>=5 "
+            "show_image(source, caption='', max_edge=...) returns inline images (>=2 "
             "without max_edge auto-tile); foreground tool(name, **args) invokes another "
             "tool. Background kernels omit tool()/show_image()."
         ),

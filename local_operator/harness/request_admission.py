@@ -5,6 +5,10 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Literal
 
+#: Maximum per-budget +1 request extensions while polling a live soft-detached
+#: background render/build PID inside an enforced completion-gate repair scope.
+SOFT_DETACH_POLL_MAX_EXTENSIONS = 12
+
 
 class RequestAdmissionRefused(Exception):
     """A host policy declined dispatch, not a provider error or a retry signal."""
@@ -60,6 +64,7 @@ class ScopedRequestBudget:
         self.tool_calls_refused = 0
         self._wrapup_notice_sent = False
         self._save_commit_grace_used = False
+        self._soft_detach_poll_extensions = 0
 
     @property
     def remaining(self) -> int:
@@ -149,6 +154,26 @@ class ScopedRequestBudget:
             return False
         self.max_requests += extra_requests
         self._save_commit_grace_used = True
+        return True
+
+    def grant_soft_detach_poll_extension(
+        self, max_extensions: int = SOFT_DETACH_POLL_MAX_EXTENSIONS
+    ) -> bool:
+        """Refund 1 request while polling a live soft-detached background render.
+
+        No-op on unenforced (#5622) budgets or once ``max_extensions`` is reached
+        so root wall/USD limits remain dominant and infinite polling cannot spin.
+        """
+        if (
+            not self.enforced
+            or isinstance(max_extensions, bool)
+            or not isinstance(max_extensions, int)
+            or max_extensions < 1
+            or self._soft_detach_poll_extensions >= max_extensions
+        ):
+            return False
+        self.max_requests += 1
+        self._soft_detach_poll_extensions += 1
         return True
 
     def publish_now_notice(

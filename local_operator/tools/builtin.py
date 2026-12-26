@@ -321,20 +321,21 @@ def result_inline_limit(context: ToolContext | None) -> int:
     return UNREADABLE_SPILL_INLINE_LIMIT_CHARS
 
 
-#: Inline output budget for ``bash`` command execution (8 KiB, matching
-#: :data:`TOOL_OUTPUT_LIMIT_CHARS` and :data:`EVAL_OUTPUT_LIMIT_CHARS`) while
+#: Inline output budget for ``bash`` command execution (4 KiB, cutting verbose
+#: stdout prefix carry in half while keeping routine summaries inline) while
 #: remaining 100% lossless via ``spill://`` handles.
-EXEC_OUTPUT_LIMIT_CHARS = 8 * 1024
+EXEC_OUTPUT_LIMIT_CHARS = 4 * 1024
 
 #: Back-compat name for the bash-specific budget.
 BASH_OUTPUT_LIMIT_CHARS = EXEC_OUTPUT_LIMIT_CHARS
 
 #: Inline output budget for the Python ``eval`` tool on successful execution
-#: (8 KiB, aligned with ``TOOL_OUTPUT_LIMIT_CHARS`` and
-#: ``UNIFIED_RO_EVAL_OUTPUT_LIMIT_CHARS``). Structured ``FAIL:`` /
-#: ``UNCHECKED:`` / ``PASS:`` outputs are priority-preserved inside ``eval.py``
-#: while full stdout stays 100% lossless via ``spill://`` handles.
-EVAL_OUTPUT_LIMIT_CHARS = 8 * 1024
+#: (4 KiB; ``UNIFIED_RO_EVAL_OUTPUT_LIMIT_CHARS`` stays at 8 KiB for short-lived
+#: cold verifiers and ``EVAL_ERROR_OUTPUT_LIMIT_CHARS`` stays at 6 KiB for full
+#: tracebacks). Structured ``FAIL:`` / ``UNCHECKED:`` / ``PASS:`` outputs are
+#: priority-preserved inside ``eval.py`` while full stdout stays 100% lossless
+#: via ``spill://`` handles.
+EVAL_OUTPUT_LIMIT_CHARS = 4 * 1024
 
 #: Inline output budget for ``eval`` error/traceback results (6 KiB) so Python
 #: stack traces and assertion diffs remain generous without cutting mid-trace.
@@ -8184,9 +8185,9 @@ async def _execute_bash(
 
         msg = (  # i18n: ignore model-facing tool result
             f"[Still running after {detach_s:g}s — detached (NOT killed) to preserve "
-            f"5m prompt cache: pid={process.pid}, log={log_path}. Check progress with "
-            f"'ps -p {process.pid} && tail -n 30 {log_path}' or "
-            f"'sleep 60 && ps -p {process.pid} && tail -n 30 {log_path}'.]"
+            f"5m prompt cache: pid={process.pid}, log={log_path}. Check progress at ~60s "
+            f"intervals with 'sleep 60 && ps -p {process.pid} && tail -n 30 {log_path}' "
+            f"(or 'ps -p {process.pid} && tail -n 30 {log_path}').]"
         )
         return ToolResult(
             tool_call_id=tool_call_id,
@@ -13212,9 +13213,10 @@ def build_read_tool() -> AgentTool:
         label="Read",
         description=(
             "Read a file, line range, or internal URL (skill://, guide://, mcp://, "
-            "scratchpad://, tool://). Images viewable — shown to the user in this "
-            "session; PDF/Office/video/ICS extract text (visual=true renders images). "
-            "Whole .py returns summary (range/raw=true for verbatim)."
+            "scratchpad://, tool://). View local images directly (no OCR scripts "
+            "needed; shown in session); PDF/Office/video/ICS extract text "
+            "(visual=true renders images). Whole .py returns summary "
+            "(range/raw=true for verbatim)."
         ),
         parameters=ReadParams.model_json_schema(),
         approval_tier="read",
@@ -14585,7 +14587,9 @@ def build_edit_tool() -> AgentTool:
         description=(
             "Apply ordered SEARCH/REPLACE hunks ('edits' list for multiple edits; "
             "exact then whitespace-tolerant; anchor_line disambiguates). Unmatched "
-            "hunks write nothing and show closest lines. Scratch: scratchpad://<name>."
+            "hunks write nothing and show closest lines. Fix root causes cleanly; "
+            "keep standard app routing/auth/checkout plumbing intact. Scratch: "
+            "scratchpad://<name>."
         ),
         parameters=EditParams.model_json_schema(),
         approval_tier="write",

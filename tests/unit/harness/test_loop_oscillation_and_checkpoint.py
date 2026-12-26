@@ -516,7 +516,13 @@ async def test_autonomous_checkpoint_gui_ratio_pivots_at_65_and_120_only_when_gu
         for m in end_img.messages
         if isinstance(m, Message) and m.text.startswith("Strategic checkpoint (step ")
     ]
-    assert [m.text for m in img_checkpoints] == [autonomous_checkpoint_prompt(65, gui_steps=65)]
+    # Gen 29 P3.1: 66 distinct changing frames -> visual progress is active, so step 65
+    # emits the calm progress checkpoint (NO "Stop clicking" derailment!).
+    assert [m.text for m in img_checkpoints] == [
+        autonomous_checkpoint_prompt(65, gui_steps=65, gui_visually_stalled=False)
+    ]
+    assert "visual progress is active" in img_checkpoints[0].text
+    assert "Stop clicking" not in img_checkpoints[0].text
     assert "65/65" in img_checkpoints[0].text
 
     # 3. Below 75% threshold (40 GUI + 26 bash -> 40/65 = 61.5%) emits standard checkpoint.
