@@ -39679,7 +39679,10 @@ class Session:
             # Best-effort: a failed early write must not fail the settle path
             # or the pending delivery. The safe boundary retries before commit;
             # the turn-end fallback remains the recovery of last resort.
-            message = self._job_result_message(job_id, text, job)
+            image_hint, image_paths = await self._job_delivery_image_hint(job)
+            message = self._job_result_message(
+                job_id, text, job, image_hint=image_hint, image_paths=image_paths
+            )
             try:
                 await self._transcript.append_message(message)
             except Exception:  # noqa: BLE001 -- visibility must not fail the delivery
@@ -39755,6 +39758,11 @@ class Session:
                 len(results),
             )
             messages = None
+        # Computed once per batch off the event loop and reused across both the
+        # held and live arms so a job never triggers two transcript reads.
+        image_hints = await asyncio.gather(
+            *(self._job_delivery_image_hint(job) for _job_id, _text, job in results)
+        )
         if self._leaving_deliveries:
             # THE DEPARTURE LATCH. A job delivery is NOT an admission, which is
             # what makes this arm necessary: ``ServingSessionHandle.begin_drain``
@@ -39798,20 +39806,43 @@ class Session:
                     (
                         message
                         if self._transcript.has_entry(message.id)
-                        else self._job_result_message(job_id, text, job, held=True)
+                        else self._job_result_message(
+                            job_id,
+                            text,
+                            job,
+                            held=True,
+                            image_hint=image_hint,
+                            image_paths=image_paths,
+                        )
                     )
-                    for (job_id, text, job), message in zip(results, messages, strict=True)
+                    for (job_id, text, job), message, (image_hint, image_paths) in zip(
+                        results, messages, image_hints, strict=True
+                    )
                 ]
             else:
                 held = [
-                    self._job_result_message(job_id, text, job, held=True)
-                    for job_id, text, job in results
+                    self._job_result_message(
+                        job_id,
+                        text,
+                        job,
+                        held=True,
+                        image_hint=image_hint,
+                        image_paths=image_paths,
+                    )
+                    for (job_id, text, job), (image_hint, image_paths) in zip(
+                        results, image_hints, strict=True
+                    )
                 ]
             await self._hold_job_results_for_next_turn(results, held)
             return
         if messages is None:
             messages = [
-                self._job_result_message(job_id, text, job) for job_id, text, job in results
+                self._job_result_message(
+                    job_id, text, job, image_hint=image_hint, image_paths=image_paths
+                )
+                for (job_id, text, job), (image_hint, image_paths) in zip(
+                    results, image_hints, strict=True
+                )
             ]
         self._spawn_background(self._prompt_messages(list(messages), opener="job_result"))
 
@@ -40418,9 +40449,43 @@ class Session:
         # follow-up refused to start while leaving.
         self._rearm_pending_body_followup()
 
+    async def _job_delivery_image_hint(self, job: Any) -> tuple[str, list[str]]:
+        """Best-effort ``(hint, paths)`` of recent child screenshots for delivery.
+
+        A manager that never called ``wait`` (the child finished mid-turn and
+        arrived via background delivery) otherwise gets only text and backticked
+        filenames, which it cannot render inline. Reads ``_subagent_comms``
+        directly rather than the lazy property (no comms side effects when a
+        host has none), runs disk parsing off-loop, and never raises.
+        """
+        if getattr(job, "type", "") != "task" or getattr(job, "status", "") != "completed":
+            return "", []
+        comms = getattr(self, "_subagent_comms", None)
+        session_dir_of = getattr(comms, "session_dir_of", None)
+        if not callable(session_dir_of):
+            return "", []
+        job_id = str(getattr(job, "id", "") or "")
+        if not job_id:
+            return "", []
+        try:
+            session_dir = session_dir_of(job_id)
+            if session_dir is None:
+                return "", []
+            from local_operator.harness.comms import child_image_hint_for_session_dir
+
+            return await asyncio.to_thread(child_image_hint_for_session_dir, session_dir)
+        except Exception:  # noqa: BLE001 — frame hints must never fail delivery
+            return "", []
+
     @staticmethod
     def _job_result_message(
-        job_id: str, text: str, job: Any, *, held: bool = False
+        job_id: str,
+        text: str,
+        job: Any,
+        *,
+        held: bool = False,
+        image_hint: str = "",
+        image_paths: list[str] | None = None,
     ) -> CustomMessage:
         """The model-facing row for one settled job's result.
 
@@ -40508,7 +40573,11 @@ class Session:
                 delivery += f"; WIP checkpoint: {ref} (resume with hub op='resume')"
             if summary:
                 delivery += "; result: " + " ".join(summary.split())
+        if image_hint and status == "completed" and getattr(job, "type", "") == "task":
+            delivery += f"\n{image_hint}"
         details: dict[str, Any] = {"job_id": job_id, "text": delivery}
+        if image_paths and status == "completed" and getattr(job, "type", "") == "task":
+            details["image_paths"] = list(image_paths)
         if held:
             details["held"] = True
         if getattr(job, "type", "") in ("video", "music"):
