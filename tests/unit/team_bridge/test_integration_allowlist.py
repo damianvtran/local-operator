@@ -1404,6 +1404,8 @@ class _IntSpineHub:
             self.file_id = desc.id
         self.body_reads = 0
         self.admits: list[dict[str, Any]] = []
+        self.admit_attempts: list[dict[str, Any]] = []
+        self.admit_failures: list[Any] = []
         self.admission: dict[str, Any] | None = None
 
     def body_response(self) -> dict[str, Any]:
@@ -1494,6 +1496,9 @@ class _IntSpineWire:
                 k: kw[k] for k in ("attachments_hash", "files_hash", "template_sha256") if kw.get(k)
             },
         }
+        self.hub.admit_attempts.append(row)
+        if self.hub.admit_failures:
+            raise self.hub.admit_failures.pop(0)
         self.hub.admits.append(row)
         self.hub.admission = row
         self.hub.image_hub.admission = row
@@ -1798,9 +1803,21 @@ def test_m4_removing_app_from_allowlist_model_allow_supersedes_sentinel_cleanly(
         ).fetchone()[0]
     assert bcount >= 1, "probe E2 requires a body_reservations row"
 
-    # ``write_once_resolution`` must resolve an intact sentinel allow, never CORRUPT.
+    # ``write_once_resolution`` resolves an intact sentinel allow when live
+    # allowlist membership is supplied; without the flag (default False) it is
+    # fail-closed (never returns a stale allow on a caller that did not check).
+    assert (
+        store.write_once_resolution(
+            owner, MESSAGE_ID, body_sha256=env.body_sha256, envelope_digest=env.envelope_digest
+        )
+        is None
+    )
     resolved = store.write_once_resolution(
-        owner, MESSAGE_ID, body_sha256=env.body_sha256, envelope_digest=env.envelope_digest
+        owner,
+        MESSAGE_ID,
+        body_sha256=env.body_sha256,
+        envelope_digest=env.envelope_digest,
+        allowlisted_integration=True,
     )
     assert resolved is not None and resolved["verdict"] == "allow", resolved
 
@@ -1970,3 +1987,273 @@ def test_m5_allowlisted_file_alert_delivers_text_with_files_withheld(
     assert store.owner_release(owner, MESSAGE_ID) is None
     rec = store.receipt_for_message(owner, MESSAGE_ID)
     assert rec is not None and rec["template_sha256"] == INTEGRATION_ALLOWLIST_SHA256
+
+
+def _raw_receipt_row(config_dir: Path, mid: str) -> dict[str, Any] | None:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            "SELECT * FROM screening_receipts WHERE message_id = ?", (mid,)
+        ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def _table_count(config_dir: Path, table: str, mid: str) -> int:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn:
+        return int(
+            conn.execute(f"SELECT COUNT(*) FROM {table} WHERE message_id = ?", (mid,)).fetchone()[0]
+        )
+
+
+def _pass1_unsent_sentinel_503(
+    rig: Any, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Any, Any, Any, _AllowlistSpine, dict[str, Any]]:
+    """Pass 1: allowlist commits sentinel allow, hub admit 503s -> unsent allow."""
+
+    import tests.unit.team_bridge.test_attachments as ta
+
+    config_dir, store, owner = rig
+    _write_config(config_dir, allow=[VECTOR_APP])
+    sp = _make_allowlist_spine(monkeypatch, config_dir, owner)
+    sp.hub.admit_failures.append(
+        ta.BridgeRefusal("upstream_unavailable", "hub 503", http_status=503)
+    )
+    out1 = sp.run()
+    assert out1["action"] == "hold", out1
+    rec1 = store.receipt_for_message(owner, MESSAGE_ID)
+    assert rec1 is not None and rec1["template_sha256"] == INTEGRATION_ALLOWLIST_SHA256
+    assert _table_count(config_dir, "body_reservations", MESSAGE_ID) == 0
+    assert _table_count(config_dir, "ack_intents", MESSAGE_ID) == 0
+    assert sp.wakes == []
+    return config_dir, store, owner, sp, out1
+
+
+def test_w2m1_a_revoked_unsent_sentinel_never_overrides_model_reject(
+    rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R-W2M1-a exact repro: revoke app after unsent 503; model reject governs."""
+
+    config_dir, store, owner, sp, _out1 = _pass1_unsent_sentinel_503(rig, monkeypatch)
+
+    # Operator removes app from allowlist in live config.yml (real config read).
+    _write_config(config_dir, allow=[])
+    assert allowed_integration_senders(config_dir) == ()
+
+    attempts_before = len(sp.hub.admit_attempts)
+    model_runner = Runner("VERDICT: bounce\nREASON: A personal_info_request about the user.")
+    sp.state["runner"] = _trusted_runner(model_runner, Policy())
+
+    out2 = sp.run()
+    assert out2["action"] != "delivered", f"revoked sentinel must not deliver: {out2}"
+    assert model_runner.calls >= 1, "revoked sentinel must not mask a fresh model screen"
+    assert not [
+        a for a in sp.hub.admit_attempts[attempts_before:] if a["verdict"] == "allow"
+    ], f"no allow conversation_admit after revocation: {sp.hub.admit_attempts}"
+    assert all(a["verdict"] != "allow" for a in sp.hub.admits)
+    assert sp.wakes == [], f"no session wake after revocation model reject: {sp.wakes}"
+
+    # Receipt / receipt_authority / admit_read_content agree (no split brain).
+    rec_now = _raw_receipt_row(config_dir, MESSAGE_ID)
+    pol_row = store.current_screening_policy(owner)
+    assert pol_row is not None
+    if rec_now is not None:
+        decoded, damage, _note = receipt_authority(owner, dict(pol_row), rec_now)
+        assert damage != RECEIPT_CORRUPT, f"unexpected receipt damage: {damage}"
+        assert decoded is None or decoded["verdict"] != "allow"
+        assert rec_now["verdict"] != "allow"
+    ctx = rc.ReceiveReadContext(
+        owner=owner,
+        access=SimpleNamespace(
+            kind="oauth", credential_id=owner.credential_id, account_id=owner.account_id
+        ),
+    )
+    proof = store.content_proof_readonly(owner, [MESSAGE_ID])[MESSAGE_ID]
+    adm = rc.admit_read_content(ctx, sp.screened_items[-1], proof, config_dir=config_dir)
+    assert adm.admitted is False and adm.text is None
+
+
+def test_w2m1_b_still_allowlisted_unsent_redrive_redelivers_without_model(
+    rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R-W2M1-b: still allowlisted unsent re-drive re-mints in 5c with 0 model calls."""
+
+    config_dir, store, owner, sp, _out1 = _pass1_unsent_sentinel_503(rig, monkeypatch)
+    # Allowlist STILL on; hub healthy again.
+    assert allowed_integration_senders(config_dir) == (VECTOR_APP,)
+    mrunner = Runner(DELIVER)
+    sp.state["runner"] = _trusted_runner(mrunner, Policy())
+
+    out2 = sp.run()
+    assert out2["action"] == "delivered", out2
+    assert (
+        mrunner.calls == 0
+    ), f"still-allowlisted re-drive must not spend model calls: {mrunner.calls}"
+    assert len(sp.hub.admits) == 1 and sp.hub.admits[0]["verdict"] == "allow"
+    assert len(sp.wakes) == 1
+    rec = _raw_receipt_row(config_dir, MESSAGE_ID)
+    assert rec is not None and rec["template_sha256"] == INTEGRATION_ALLOWLIST_SHA256
+    assert _table_count(config_dir, "screening_receipts", MESSAGE_ID) == 1
+    pol_row = store.current_screening_policy(owner)
+    assert pol_row is not None
+    decoded, damage, _note = receipt_authority(
+        owner, dict(pol_row), rec, allowlisted_integration=True
+    )
+    assert damage is None and decoded is not None and decoded["verdict"] == "allow"
+    assert store.screening_hold(owner, MESSAGE_ID) is None
+    assert _listed_item(config_dir, owner, MESSAGE_ID) is None
+
+
+def test_w2m1_b_revoked_unsent_model_allow_resolves_cleanly(
+    rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R-W2M1-b: revoked unsent sentinel + next model allow -> clean model allow."""
+
+    config_dir, store, owner, sp, _out1 = _pass1_unsent_sentinel_503(rig, monkeypatch)
+    _write_config(config_dir, allow=[])
+    mrunner = Runner(DELIVER)
+    sp.state["runner"] = _trusted_runner(mrunner, Policy())
+    out2 = sp.run()
+    assert out2["action"] == "delivered", out2
+    assert mrunner.calls == 1, "revoked unsent sentinel must be replaced by a real model screen"
+    rec = _raw_receipt_row(config_dir, MESSAGE_ID)
+    assert rec is not None and rec["verdict"] == "allow"
+    assert rec["template_sha256"] == Policy().template_sha256
+    pol_row = store.current_screening_policy(owner)
+    assert pol_row is not None
+    decoded, damage, _note = receipt_authority(owner, dict(pol_row), rec)
+    assert damage is None and decoded is not None and decoded["verdict"] == "allow"
+    assert store.screening_hold(owner, MESSAGE_ID) is None
+
+
+def test_w2m1_b_reservation_bound_revocation_offers_working_discard(rig) -> None:
+    """R-W2M1-b: body_reservations-bound sentinel on revocation -> Discard works."""
+
+    config_dir, store, owner = rig
+    item = _integration_item()
+    _write_config(config_dir, allow=[VECTOR_APP])
+    res1 = _run_screen(config_dir, owner, item, _trusted_runner(Runner(DOUBT), Policy()))
+    assert res1.disposition == "deliver"
+    pol_row = store.current_screening_policy(owner)
+    assert pol_row is not None
+    rec = _raw_receipt_row(config_dir, MESSAGE_ID)
+    assert rec is not None and rec["template_sha256"] == INTEGRATION_ALLOWLIST_SHA256
+    assert store.record_body_reservation(
+        owner,
+        conversation_id=CONVERSATION_ID,
+        message_id=MESSAGE_ID,
+        conversation_seq=1,
+        mention=False,
+        body_sha256=str(rec["body_sha256"]),
+        screening_fingerprint=hashlib.sha256(b"reservation-fp").hexdigest(),
+        policy_epoch=int(pol_row["epoch"]),
+        consent_version=None,
+        designated_session=store.designated_session_for(owner) or "sess_a",
+        now=time.time(),
+    )
+    assert _table_count(config_dir, "body_reservations", MESSAGE_ID) == 1
+
+    _write_config(config_dir, allow=[])
+    assert allowed_integration_senders(config_dir) == ()
+    model_runner = Runner("VERDICT: bounce\nREASON: A personal_info_request about the user.")
+    res2 = _run_screen(config_dir, owner, item, _trusted_runner(model_runner, Policy()))
+    assert res2.disposition != "deliver", f"reserved revoked allow must not deliver: {res2}"
+    assert model_runner.calls >= 1
+    rec_after2 = _raw_receipt_row(config_dir, MESSAGE_ID)
+    assert rec_after2 is not None and rec_after2["template_sha256"] == (
+        INTEGRATION_ALLOWLIST_SHA256
+    ), "reservation-bound head was not retired"
+
+    listed = _listed_item(config_dir, owner, MESSAGE_ID)
+    assert listed is not None and listed["can_discard"] is True, listed
+    assert listed["can_deliver"] is False
+    receipt_row = _decide(config_dir, owner, MESSAGE_ID, "discard")
+    assert isinstance(receipt_row, dict)
+    rel = store.owner_release(owner, MESSAGE_ID)
+    assert rel is not None and rel["word"] == "discard"
+    after_list = _listed_item(config_dir, owner, MESSAGE_ID)
+    assert after_list is None or after_list["actionable"] is False
+
+    # Content never readable under revoked sentinel proof, and Discard holds next drive.
+    ctx = rc.ReceiveReadContext(
+        owner=owner,
+        access=SimpleNamespace(
+            kind="oauth", credential_id=owner.credential_id, account_id=owner.account_id
+        ),
+    )
+    proof = store.content_proof_readonly(owner, [MESSAGE_ID])[MESSAGE_ID]
+    adm = rc.admit_read_content(ctx, item, proof, config_dir=config_dir)
+    assert adm.admitted is False and adm.text is None
+    res3 = _run_screen(config_dir, owner, item, _trusted_runner(Runner(DELIVER), Policy()))
+    assert res3.disposition != "deliver"
+
+
+def test_w2m1_c_body_different_and_live_resolution_flag(rig) -> None:
+    """R-W2M1-c: default fail-closed flag; live flag; body-different never resolved."""
+
+    config_dir, store, owner = rig
+    body_a = "allowlisted alert body A"
+    item_a = _integration_item(body=body_a)
+    _write_config(config_dir, allow=[VECTOR_APP])
+    res_a = _run_screen(config_dir, owner, item_a, _trusted_runner(Runner(DOUBT), Policy()))
+    assert res_a.disposition == "deliver"
+    env_a, code = validate_envelope(owner, item_a)
+    assert env_a is not None, code
+
+    # Default (no flag) is fail-closed even while app is allowlisted.
+    assert (
+        store.write_once_resolution(
+            owner,
+            MESSAGE_ID,
+            body_sha256=env_a.body_sha256,
+            envelope_digest=env_a.envelope_digest,
+        )
+        is None
+    )
+    resolved_live = store.write_once_resolution(
+        owner,
+        MESSAGE_ID,
+        body_sha256=env_a.body_sha256,
+        envelope_digest=env_a.envelope_digest,
+        allowlisted_integration=True,
+    )
+    assert resolved_live is not None and resolved_live["verdict"] == "allow"
+    # _resolve_write_once_conflict computes live allowlist membership itself.
+    live_res = screening._resolve_write_once_conflict(store, owner, env_a)
+    assert live_res is not None and live_res.disposition == "deliver"
+
+    _write_config(config_dir, allow=[])
+    assert (
+        store.write_once_resolution(
+            owner,
+            MESSAGE_ID,
+            body_sha256=env_a.body_sha256,
+            envelope_digest=env_a.envelope_digest,
+            allowlisted_integration=False,
+        )
+        is None
+    )
+    assert screening._resolve_write_once_conflict(store, owner, env_a) is None
+
+    # Body-different / envelope-different requests NEVER resolve to allow, even
+    # when allowlisted_integration=True is supplied or allowlist re-enabled.
+    _write_config(config_dir, allow=[VECTOR_APP])
+    item_b = _integration_item(body="different body B that must never be admitted")
+    env_b, code_b = validate_envelope(owner, item_b)
+    assert env_b is not None, code_b
+    assert env_b.body_sha256 != env_a.body_sha256
+    assert (
+        store.write_once_resolution(
+            owner,
+            MESSAGE_ID,
+            body_sha256=env_b.body_sha256,
+            envelope_digest=env_b.envelope_digest,
+            allowlisted_integration=True,
+        )
+        is None
+    )
+    out_b = screening._admit_allowlisted_integration(
+        store, owner, env_b, int(store.current_screening_policy(owner)["epoch"])
+    )
+    assert out_b is not None and out_b.disposition != "deliver", out_b
+    still = _raw_receipt_row(config_dir, MESSAGE_ID)
+    assert still is not None and still["body_sha256"] == env_a.body_sha256

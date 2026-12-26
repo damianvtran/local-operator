@@ -8921,7 +8921,6 @@ class Store:
                 "AND body_sha256 = ? "
                 "AND verdict = 'allow' AND COALESCE(screener_preferred, 0) != 1 "
                 "AND template_sha256 != ? "
-                "AND template_sha256 != ? "
                 "AND NOT EXISTS (SELECT 1 FROM ack_intents WHERE owner_key = ? AND message_id = ?) "
                 "AND NOT EXISTS (SELECT 1 FROM body_reservations "
                 "WHERE owner_key = ? AND message_id = ?)",
@@ -8930,7 +8929,6 @@ class Store:
                     message_id,
                     body_sha256,
                     OWNER_RELEASE_SHA256,
-                    INTEGRATION_ALLOWLIST_SHA256,
                     key,
                     message_id,
                     key,
@@ -8946,6 +8944,7 @@ class Store:
         *,
         body_sha256: str,
         envelope_digest: str,
+        allowlisted_integration: bool = False,
     ) -> dict[str, Any] | None:
         """The committed receipt a ``write_once_conflict`` may be answered with, or ``None``.
 
@@ -8960,7 +8959,10 @@ class Store:
 
         Also required: the same body and envelope (sender, type, request
         block); an ``allow`` from a PREFERRED screener (an unsent fallback allow
-        is provisional and is re-screened, never revived here); and, when the
+        is provisional and is re-screened, never revived here); a local
+        integration-allowlist sentinel additionally requires
+        ``allowlisted_integration=True`` (computed by the caller from the live
+        allowlist on the validated envelope; default False fails closed); and, when the
         privacy pass is on or the policy was minted with it, a FINAL privacy
         allow for this message, envelope, revision and the CURRENT control
         generation (the same proof :meth:`_require_privacy_proof` demands of a
@@ -8991,14 +8993,16 @@ class Store:
                 ):
                     return None
                 if receipt_row.get("template_sha256") == INTEGRATION_ALLOWLIST_SHA256:
-                    # Local non-model allow proof class: not a model template
-                    # and ``screener_preferred`` is NULL, so the model branch
-                    # below would refuse it and ``receipt_authority`` with
-                    # default ``allowlisted_integration=False`` would mislabel
-                    # it ``RECEIPT_CORRUPT`` and wedge a conflict. Resolve only
-                    # an intact, current-revision ``allow`` for this exact body
-                    # and envelope; once removed from the allowlist a fresh
-                    # model pass supersedes it via ``_write_once_transition``.
+                    # Local non-model allow proof class: its authority exists
+                    # ONLY while the app is still on the live integration
+                    # allowlist. ``allowlisted_integration`` defaults False
+                    # (fail closed for callers without a validated live
+                    # envelope); on revocation (False) return None so a stale
+                    # sentinel ``allow`` never overrides a fresh model verdict.
+                    # Also resolve only an intact, current-revision ``allow``
+                    # for this exact body and envelope.
+                    if not allowlisted_integration:
+                        return None
                     if (
                         receipt_row.get("verdict") != "allow"
                         or receipt_row.get("admission_revision") != policy["revision"]

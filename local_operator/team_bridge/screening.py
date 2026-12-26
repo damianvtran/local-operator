@@ -2504,7 +2504,11 @@ def _resolve_write_once_conflict(
     (template, serving model, admission revision, creator generation, closed
     categories and verdict) with only the epoch waived, and requires these
     exact body bytes and envelope, a PREFERRED screener for an ``allow``, and a
-    final privacy allow when the privacy pass is on. A receipt the owner has
+    final privacy allow when the privacy pass is on. A committed integration
+    sentinel ``allow`` additionally requires LIVE allowlist membership computed
+    here from this validated envelope (never a cached flag or stored label) — on
+    revocation ``allowlisted_integration=False`` yields ``None`` so a revoked
+    local ``allow`` never overrides a fresh model reject. A receipt the owner has
     since superseded keeps the hold: the current pass's answer is never
     overridden by an older policy's. Every outcome still passes
     ``pre_handoff_gate`` and the ACK. Nothing is written.
@@ -2514,16 +2518,34 @@ def _resolve_write_once_conflict(
     it would only park the message again downstream (``attachments_unbound`` /
     ``files_unbound`` in the connector) and re-spend a screen on every re-drive.
 
-    ``None`` (keep holding) on anything else, including an unreadable row.
+    ``None`` (keep holding / normal write-once handling) on anything else.
     """
 
     if envelope.attachments_hash is not None or envelope.files_hash is not None:
         return None
+    from local_operator.team_bridge.settings import (
+        allowed_integration_senders,
+        is_allowlisted_integration_sender,
+    )
+
+    # Same envelope-field convention as ``_admit_allowlisted_integration``;
+    # every field comes from the freshly validated envelope and live config.
+    allowlisted_integration = is_allowlisted_integration_sender(
+        sender_account=envelope.sender_account,
+        sender_kind=envelope.sender_kind,
+        prompt_sender_kind=envelope.prompt_sender_kind,
+        conversation_id=envelope.conversation_id,
+        is_external=envelope.is_external,
+        sender_tenant_id=envelope.sender_tenant_id or None,
+        owner_tenant_id=owner.tenant_id,
+        entries=allowed_integration_senders(store.config_dir),
+    )
     existing = store.write_once_resolution(
         owner,
         envelope.message_id,
         body_sha256=envelope.body_sha256,
         envelope_digest=envelope.envelope_digest,
+        allowlisted_integration=allowlisted_integration,
     )
     if existing is None:
         return None
