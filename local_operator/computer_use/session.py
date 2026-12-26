@@ -645,9 +645,9 @@ class ComputerSession(Session):
         op = str(params_map.get("op") or "").strip()
         # Ensure any speech-onset warm observation is registered in the worker
         # controller before Turn-1 act/batch/ground validates observation_id/frame_id.
-        if op in {"act", "batch", "ground"}:
+        if op in {"act", "batch", "ground", "command"}:
             self._sync_warm_observation_to_controller()
-        is_mutating = op in {"worker_start", "act", "batch", "apps"}
+        is_mutating = op in {"worker_start", "act", "batch", "command", "apps"}
         if not is_mutating:
             return await orig_execute(tool_call_id, raw_params, signal, on_update, call_context)
 

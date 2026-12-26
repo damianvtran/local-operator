@@ -697,7 +697,11 @@ MEASURED_TOKENS: dict[str, int] = {
     # the 8,192-char soft cap): trimmed redundant enum repetition in mode and
     # duplicate prose in build_computer_tool back under 8,192 chars; 2161 -> 2166
     # deferred tokens; no other tool moved.
-    "computer": 2166,
+    # RE-MEASURED 2026-12-26 via this ledger (op='command' natural-language batch
+    # loop: new op row + note + widened `command` description): trimmed redundant
+    # mode/cursor_scope/settle/return_* prose and per-op field hints back to 8,150
+    # chars; 2166 -> 2165 deferred tokens; no other tool moved.
+    "computer": 2165,
     "console": 1228,
     # The ordered-hunks and anchor-line descriptions were shortened without
     # changing their contract; this is the measured tool://edit cost (347 -> 326).
