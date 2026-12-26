@@ -5732,6 +5732,19 @@ class AttachedSession:
                 if not self._foreground_waiting:
                     self._foreground_arrived.clear()
 
+    async def _runtime_present_for_queue(self) -> bool:
+        """Whether a runtime record or owner pid exists (off-loop, never raises).
+
+        Used by bind timeouts/exhaustion to tell a slow-booting or busy owner
+        (queueable by the desktop inbox) apart from a genuinely absent/stopped
+        session (which keeps ``runtime_unreachable``).
+        """
+        try:
+            record, pid = await asyncio.to_thread(self._owner.locate)
+        except Exception:  # noqa: BLE001 — an unreadable registry proves nothing alive
+            return False
+        return record is not None or pid is not None
+
     async def _bind_under_lock(
         self,
         *,
@@ -5795,12 +5808,18 @@ class AttachedSession:
                 )
             except TimeoutError as error:
                 # The engage ran out of deadline — either its own 30 s or, when a
-                # foreground caller arrived, the yield budget above. Both mean the
-                # same thing to this caller (no runtime was reached in the time
-                # available), and `_ensure_bound` is documented to fail with
-                # `ConnectionError`, so a bare `TimeoutError` escaping here would
-                # reach surfaces that only catch the latter.
+                # foreground caller arrived, the yield budget above. Still a
+                # `ConnectionError` subtype so existing catchers are unaffected;
+                # but when a runtime record or owner pid exists the owner is
+                # slow-booting or busy, NOT unreachable: raise
+                # RuntimeUnresponsiveError so desktop admission queues durably
+                # instead of answering 503 runtime_unreachable.
                 logger.debug("engage timed out for %s: %s", self._session_id, error)
+                if (
+                    not getattr(self, "_deliberate_stop", False)
+                    and await self._runtime_present_for_queue()
+                ):
+                    raise RuntimeUnresponsiveError(self._unavailable_reason()) from error
                 raise ConnectionError(self._unavailable_reason()) from error
             except RuntimeStartupError as error:
                 # engage_runtime now fails FAST once no candidate can start,
@@ -6029,6 +6048,13 @@ class AttachedSession:
                 # arms above deliberately keep the error as-is: disposal says
                 # nothing about whether the owner lives.
                 if last_error is not None:
+                    # Narrow the downgrade ONLY for runtime_alive (a sync
+                    # envelope that timed out on a live socket). An
+                    # owner_alive welcome timeout followed by a vanished
+                    # record still proves the owner has gone since (R1-1),
+                    # so its disposition drops to plain ConnectionError.
+                    if getattr(last_error, "runtime_alive", False):
+                        raise last_error
                     if getattr(last_error, "owner_alive", False):
                         raise ConnectionError(str(last_error)) from last_error
                     raise last_error
@@ -6073,6 +6099,23 @@ class AttachedSession:
                 await asyncio.sleep(min(delay, remaining))
                 delay = min(delay * _BIND_RETRY_FACTOR, _BIND_RETRY_DELAY_CAP_S)
         if last_error is not None:
+            lowered = str(last_error).lower()
+            if (
+                isinstance(last_error, (ConnectionError, TimeoutError))
+                and not isinstance(last_error, (RuntimeUnresponsiveError, ConnectionRefusedError))
+                and not getattr(last_error, "owner_alive", False)
+                and not getattr(last_error, "actionable", False)
+                and "connection refused" not in lowered
+                and "connect call failed" not in lowered
+                and not getattr(self, "_deliberate_stop", False)
+                and not self._disposed
+                and await self._runtime_present_for_queue()
+            ):
+                # Bind/sync TIMEOUT retries exhausted (or yielded budget) while
+                # a record or owner pid still exists: queueable slow-boot/busy
+                # owner. A refused connection (closed port) never converts:
+                # nothing is listening there to read a queue or boot further.
+                raise RuntimeUnresponsiveError(str(last_error)) from last_error
             raise last_error
 
     async def _consume_model_override(self) -> None:

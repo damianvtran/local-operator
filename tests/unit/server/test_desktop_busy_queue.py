@@ -24,6 +24,7 @@ import asyncio
 import json
 import uuid
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -457,9 +458,9 @@ async def test_a_capable_owner_busy_delivery_to_a_busy_owner_is_refused_not_down
     calls: list[str | None] = []
     real = ds._queue_or_refuse
 
-    async def spy(request, session_id, body, error):  # type: ignore[no-untyped-def]
+    async def spy(request, session_id, body, error, **kwargs):  # type: ignore[no-untyped-def]
         calls.append(body.delivery)
-        return await real(request, session_id, body, error)
+        return await real(request, session_id, body, error, **kwargs)
 
     monkeypatch.setattr(ds, "_queue_or_refuse", spy)
     park = asyncio.Event()
@@ -669,8 +670,6 @@ async def test_busy_runtime_returning_turn_in_flight_admits_immediately_over_htt
     200 ``admitted`` immediately (no 15 s ``OwnerAckTimeout`` and zero inbox
     spooling).
     """
-    from typing import Any
-
     from local_operator.session.errors import TURN_IN_FLIGHT
 
     class _TurnInFlightOwner(_FakeOwner):
@@ -754,3 +753,89 @@ async def test_busy_runtime_returning_turn_in_flight_admits_immediately_over_htt
             assert peek_inbox(tmp_path / "sessions" / harness.session_id) == []
         finally:
             await owner.stop()
+
+
+# -- C: _queue_or_refuse during boot/transition when live_inbox_owner is None --
+
+
+@pytest.mark.asyncio
+async def test_queue_or_refuse_during_boot_queues_with_raise_reader_and_warm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """live_inbox_owner is None while a runtime record/pid exists and bridge is cold:
+    write durably with raise_reader=True, warm in background, answer queued."""
+    from types import SimpleNamespace
+
+    from local_operator.server.routes import desktop_sessions as ds
+    from local_operator.session.attached import RuntimeUnresponsiveError
+    from local_operator.session.runtime.inbox import SPOOL_RECEIPT_PROMPT
+    from local_operator.wakes import spooled as spooled_module
+
+    raised: list[tuple[Path, str]] = []
+    monkeypatch.setattr(
+        spooled_module, "_raise_reader", lambda cfg, sid: raised.append((Path(cfg), sid))
+    )
+    async with _Harness(tmp_path) as harness:
+        directory = tmp_path / "sessions" / harness.session_id
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / ".session.pid").write_text("4242")
+        # Booting cold bridge, no live_inbox_owner.
+        monkeypatch.setattr(
+            "local_operator.session.runtime.inbox.live_inbox_owner", lambda *_a: None
+        )
+        from local_operator.session.runtime.types import LIVE_INBOX_CAPABILITY
+
+        monkeypatch.setattr(
+            attach_client,
+            "find_runtime_record",
+            lambda *_a, **_k: (
+                SimpleNamespace(pid=4242, capabilities=(LIVE_INBOX_CAPABILITY,)),
+                4242,
+            ),
+        )
+        warm_calls: list[int] = []
+
+        class _Remote:
+            is_cold = True
+            owner_reachable = False
+            cwd = str(harness.inputs)
+
+            async def session_was_stopped(self) -> bool:
+                return False
+
+        class _Bridge:
+            remote_row = None
+            warm_task = None
+            cwd = str(harness.inputs)
+            remote = _Remote()
+
+            async def warm(self) -> str:
+                warm_calls.append(1)
+                return "warming"
+
+        body = ds.Prompt(request_id=str(uuid.uuid4()), text="queued while booting")
+        err = RuntimeUnresponsiveError("owner is still starting")
+        out = await ds._queue_or_refuse(
+            _fake_req(tmp_path), harness.session_id, body, err, bridge=_Bridge()
+        )
+        assert out["status"] == "queued" and out["detail"] == SPOOL_RECEIPT_PROMPT
+        rows = peek_inbox(directory)
+        assert len(rows) == 1 and rows[0].command_id == body.request_id
+        assert warm_calls == [1]
+        assert len(raised) == 1 and raised[0][1] == harness.session_id
+
+        # Pinned delivery and stopped sessions keep the refusal, unchanged.
+        pinned = ds.Prompt(request_id=str(uuid.uuid4()), text="hold", delivery="queue")
+        with pytest.raises(RuntimeUnresponsiveError):
+            await ds._queue_or_refuse(
+                _fake_req(tmp_path), harness.session_id, pinned, err, bridge=_Bridge()
+            )
+        assert len(peek_inbox(directory)) == 1
+
+
+def _fake_req(root: Path) -> Any:
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(config_manager=SimpleNamespace(config_dir=root)))
+    )

@@ -2371,6 +2371,11 @@ def _prompt_inbox_line(
         inline_ui=inline_ui,
         image_refs=image_refs,
         file_refs=file_refs,
+        # Dictation provenance rides the row so a queued voice prompt keeps its
+        # voice-summary note / input path when the drain replays it. Empty values
+        # are omitted on serialization, keeping typed rows byte-identical.
+        input_mode=body.input_mode or "",
+        input_path=body.input_path or "",
     )
 
 
@@ -2399,28 +2404,24 @@ def _conversation_is_empty(directory: pathlib.Path) -> bool:
 
 
 def _cold_queue_body_eligible(body: "Prompt") -> bool:
-    """Whether this prompt body is the narrow shape a cold inbox row can carry.
+    """Whether this prompt body can be carried faithfully by an inbox row.
 
-    A steer and a pinned ``queue``/``both`` delivery describe work on a RUNNING
-    owner (the inbox row has no delivery field, and the boot drain deliberately
-    ignores ``mode``); a recording has no row field; an STT receipt claim has
-    its own binding protocol; and ``on_screen`` is the Computer directive the
-    row cannot carry. All of them keep today's blocking admission.
+    Carried: ``mode == "prompt"``, text, staged ``image_refs``/``file_refs``,
+    ``input_mode``/``input_path`` (dictated and mixed prompts included — the row
+    carries them so the drain's prompt keeps its voice-summary provenance), and
+    ``stt_receipt_ids`` (claimed once AFTER the durable queue write, never in the
+    owner's prompt frame).
 
-    The row carries the same field set as the busy-owner spool, which has no
-    ``input_mode``/``input_path``. Only the ordinary typed (or unset) input
-    provenance is queued: a dictated/mixed prompt can trigger a voice summary
-    note in ``Session.prompt`` and must not lose its provenance on the boot
-    drain, so those keep blocking admission.
+    Refused (keeps blocking admission): a ``steer`` mode, pinned ``queue``/``both``
+    delivery (the row has no delivery field and a live drain would read it as an
+    urgent steer), raw ``body.audio`` (recordings have no inbox field), and
+    ``on_screen`` Computer directives.
     """
     return (
         body.mode == "prompt"
         and not body.audio
-        and not body.stt_receipt_ids
         and body.delivery not in ("queue", "both")
         and not body.on_screen
-        and body.input_mode in (None, "typed")
-        and body.input_path is None
     )
 
 
@@ -2432,107 +2433,82 @@ async def _queue_cold_first_prompt(
     *,
     inline_ui: bool,
 ) -> dict[str, Any] | None:
-    """Queue a NEW conversation's first prompt instead of awaiting its cold boot.
+    """Queue a local cold / not-yet-ready prompt to the durable inbox in <1s.
 
-    THE INCIDENT THIS EXISTS FOR (2026-12-25 ~13:44-13:46 ET). A new desktop
-    chat's first send held its HTTP request across the cold runtime boot
-    (``admit_prompt`` -> ``_ensure_bound``: 30 s engage plus foreground sync,
-    behind a 20 s client deadline). On a loaded host the boot outlasted the
-    client, which reported that it could not confirm the send; the retry no
-    longer carried the screenshot, and empty zero-message conversations were
-    left behind. Nothing was wrong with the conversation: a brand-new chat has
-    no transcript and no turn in flight, so the first prompt can be made
-    durable BEFORE the runtime exists and the runtime can boot off the request
-    path.
+    SUB-SECOND NEW-CHAT + SEND. Cold HTTP admission used to hold the request
+    across engage/sync (measured 11-17 s under load — longer than the client's
+    deadline). Desktop also prewarms drafts, so by send time a runtime record or
+    owner pid ALREADY exists, and follow-up sends target non-empty transcripts.
+    Gating on an empty transcript or absent runtime record dropped all of those
+    into blocking ``admit_prompt``.
 
-    THE SAME QUEUE THE BUSY OWNER USES. A row written to ``inbox.jsonl`` by
-    ``append_for_successor`` is delivered by the runtime's BOOT drain
-    (``process.amain`` -> ``_drain_inbox_into``) before the control socket
-    listens, through the same admission the request would have had. ``wake=True``
-    + ``source=SOURCE_USER`` record the turn as OWED, so the wake supervisor can
-    raise a successor when the bridge-bound fire-and-forget ``warm()`` cannot
-    outlive the request or the daemon retires; the owner row also makes the
-    drain deliver the user's own words through the ordinary prompt path rather
-    than as a peer card. Images and files are staged as the same store refs the
-    busy queue writes, never dropped.
+    Instead, whenever this is a LOCAL bridge (``remote_row is None``) whose
+    facade is cold, not ``owner_reachable`` or ``recovering``, an eligible
+    ordinary prompt is made durable in ``inbox.jsonl`` FIRST via
+    ``append_for_successor(..., raise_reader=True)`` (which also records the
+    owed turn so the wake supervisor raises a reader if warm cannot), then
+    fire-and-forget ``bridge.warm()`` is scheduled and ``queued`` is returned.
+    Only a warm, reachable owner takes direct ``admit_prompt`` (already bound,
+    so fast). Pre-existing runtime records / owner pids and non-empty or
+    compressed transcripts do NOT disqualify: both boot drain and live drain
+    deliver ``SOURCE_USER`` rows and dedupe by ``command_id``.
 
-    ONLY the narrow unambiguous shape takes this path: local non-peer bridge,
-    cold facade, an empty conversation (no transcript or a zero-byte plain
-    one, no archive), no live inbox owner and no live runtime record, an
-    ordinary prompt (no steer), no audio, no STT receipt claims, no pinned
-    ``queue``/``both`` delivery, no on-screen Computer directive, no
-    dictated/mixed input provenance (the row cannot carry those fields), and
-    not a stopped session. Anything else — and a staging or spool failure, so
-    a picture can never vanish behind a "queued" — returns ``None`` and the
-    caller runs today's blocking admission. A live inbox owner in particular
-    reaches the existing busy path unchanged.
+    Safety gates kept:
+    - ``session_was_stopped()`` is never queued or woken (fail closed on read error).
+    - staging failure returns ``None`` rather than dropping an attachment.
+    - ``stt_receipt_ids`` are claimed after the durable write via ``_claim_stt``
+      (``replay=False``). This helper runs ONLY inside ``receipts.run_prompt``'s
+      original callback, never on a cached replay; ``/messages``'s replay path
+      uses ``replay=True`` which only repairs an already-bound handoff.
 
-    RETRY SEMANTICS. The caller invokes this inside
-    ``receipts(request).run_prompt(...)``, so the queued receipt is journalled
-    under the request id and a retry replays it without reaching here; the row
-    carries the id as ``command_id`` for the owner's durable dedupe if a crash
-    lands between the append and the receipt commit.
-
-    Returns the ``queued`` receipt (the busy path's shape, with
-    ``SPOOL_RECEIPT_PROMPT``'s honest "the next runtime will run it" detail) or
-    ``None`` when the request must take the ordinary blocking path.
+    Retries replay the journalled receipt (and carry ``command_id=request_id``
+    on the row for transcript-index dedupe), so they never write a second row.
     """
     if not _cold_queue_body_eligible(body):
         return None
     remote = getattr(bridge, "remote", None)
     if remote is None or getattr(bridge, "remote_row", None) is not None:
         return None
-    # ``is_cold`` is "no synchronized runtime attached", which is ALSO true for
-    # a connected facade mid-resync and for a recovering/released one. Neither
-    # is a conversation with no runtime yet: both keep the ordinary path.
-    if getattr(remote, "owner_reachable", False) or getattr(remote, "recovering", False):
+    if not getattr(remote, "can_ever_bind", True):
         return None
-    # Default ``False``: an object that never states "I am cold" is not evidence
-    # of a cold start (a stub/older remote keeps the ordinary path).
-    if not getattr(remote, "is_cold", False) or not getattr(remote, "can_ever_bind", True):
+    # Warm AND reachable AND not recovering: bind is already warm and fast, so
+    # direct admit_prompt (which preserves steer/TurnInFlight semantics on a
+    # live socket) is strictly better than a spool hop.
+    if (
+        getattr(remote, "owner_reachable", False)
+        and not getattr(remote, "is_cold", False)
+        and not getattr(remote, "recovering", False)
+    ):
         return None
-
-    root = store_root(request)
-    directory = root / "sessions" / session_id
-    if not await asyncio.to_thread(_conversation_is_empty, directory):
+    try:
+        if await remote.session_was_stopped():
+            return None
+    except Exception:  # noqa: BLE001 — an unreadable stop fact is not permission to queue/wake
         return None
 
     from local_operator.mobile.attach_client import find_runtime_record
     from local_operator.session.runtime.inbox import (
         SPOOL_RECEIPT_PROMPT,
         append_for_successor,
-        live_inbox_owner,
     )
+    from local_operator.session.runtime.types import LIVE_INBOX_CAPABILITY
     from local_operator.wakes.spooled import await_spool_write
 
-    # A live owner means this is not a cold start: the ordinary admission (or
-    # its busy-owner queue) owns the request. ``live_inbox_owner`` covers a
-    # wedged live-inbox owner ``find_runtime_record`` (live only) would miss;
-    # the latter covers a live owner with no live-inbox capability, whose
-    # existing runtime the boot drain would never reach.
-    if await asyncio.to_thread(live_inbox_owner, root, session_id) is not None:
+    root = store_root(request)
+    directory = root / "sessions" / session_id
+    # Never cold-spool into a published LIVE owner that lacks ``live-inbox-v1``
+    # (an older build or TUI host whose loop never runs _watch_live_inbox): its
+    # row would sit until a later boot while we claimed a runtime will run it.
+    # A prewarmed/booting runtime record or lease pid WITH live-inbox capability
+    # (or still unpublished) does NOT disqualify — boot/live drain owns it.
+    record, _owner_pid = await asyncio.to_thread(find_runtime_record, root, session_id)
+    if record is not None and LIVE_INBOX_CAPABILITY not in (
+        getattr(record, "capabilities", ()) or ()
+    ):
         return None
-    record, owner_pid = await asyncio.to_thread(find_runtime_record, root, session_id)
-    if record is not None or owner_pid is not None:
-        return None
-    try:
-        if await remote.session_was_stopped():
-            return None
-    except Exception:  # noqa: BLE001 — an unreadable stop fact is not permission to queue
-        return None
-    if not getattr(remote, "is_cold", False):
-        # A warm landed while the lookups above ran: this is an ordinary
-        # admission to a live runtime now, not a cold start.
-        return None
-
     staged = await asyncio.to_thread(_stage_inbox_refs, root, body)
     if staged is None:
-        # A missing/invalid image or an unwritable store is the ordinary
-        # admission's refusal to make. Queueing the text alone would answer a
-        # different message; never drop the attachment.
-        return None
-    if not getattr(remote, "is_cold", False):
-        # Staging awaits a worker thread; a concurrent warm can land inside it.
+        # Never promise "queued" for a message whose picture could not be staged.
         return None
     image_refs, file_refs = staged
     line = _prompt_inbox_line(body, inline_ui=inline_ui, image_refs=image_refs, file_refs=file_refs)
@@ -2542,44 +2518,36 @@ async def _queue_cold_first_prompt(
             root,
             directory,
             line,
-            # The supervisor's raise is the fallback for exactly the case the
-            # bridge-bound warm cannot cover (this route is the bridge's last
-            # holder, or the daemon latches): the obligation record is what
-            # makes ``wake=True`` a promise rather than a comment. The cwd
-            # rides the record so that fallback spawns in the conversation's
-            # own directory.
             cwd=str(getattr(remote, "cwd", "") or getattr(bridge, "cwd", "") or ""),
             raise_reader=True,
         )
     except Exception:  # noqa: BLE001 — an unwritable spool falls back, never a crash
         logger.warning(
-            "could not queue the first prompt for cold session %s", session_id, exc_info=True
+            "could not queue prompt for cold/not-ready session %s", session_id, exc_info=True
         )
         written = False
     if not written:
         return None
 
-    # Start the runtime off the request path: ``warm()`` schedules the engage
-    # and returns "warming" without awaiting it (fire-and-forget), and the boot
-    # drain reads the row written above. A bridge-holding event subscription
-    # keeps that task alive; the ``wake=True`` obligation covers the case where
-    # nothing does.
-    if getattr(remote, "is_cold", False):
-        try:
-            await bridge.warm()
-        except Exception:  # noqa: BLE001 — the row + obligation are already durable
-            # Most importantly DaemonRetiring: the daemon latched after the door
-            # let this request in. The message IS queued, so the honest receipt
-            # is still "queued for the next runtime" — the successor daemon's
-            # wake supervisor raises the runtime from the obligation.
-            logger.info(
-                "desktop message %s queued for cold session %s; warm not started",
-                body.request_id,
-                session_id,
-                exc_info=True,
-            )
+    # Bind the dictation spend receipt to this session once, AFTER the durable
+    # row landed and inside the non-replayed receipt callback.
+    if body.stt_receipt_ids:
+        await _claim_stt(request, session_id, body)
+
+    # Start (or join — ``warm()`` is idempotent) the runtime off the request path.
+    # Even on DaemonRetiring the row + owed-turn record are already durable, so
+    # the honest receipt remains "queued".
+    try:
+        await bridge.warm()
+    except Exception:  # noqa: BLE001 — the row + obligation are already durable
+        logger.info(
+            "desktop message %s queued for session %s; warm not started",
+            body.request_id,
+            session_id,
+            exc_info=True,
+        )
     logger.info(
-        "desktop message %s queued for cold-empty session %s",
+        "desktop message %s queued inbox-first for cold/not-ready session %s",
         body.request_id,
         session_id,
     )
@@ -2592,74 +2560,93 @@ async def _queue_cold_first_prompt(
 
 
 async def _queue_or_refuse(
-    request: Request, session_id: str, body: "Prompt", error: BaseException
+    request: Request,
+    session_id: str,
+    body: "Prompt",
+    error: BaseException,
+    *,
+    bridge: Any | None = None,
 ) -> dict[str, Any]:
-    """Queue ONE message for a live-but-busy owner, or re-raise its busy refusal.
+    """Queue ONE message for a live-but-busy or booting owner, or re-raise.
 
-    THE REQUIREMENT: a message typed to a busy session is queued or steered,
-    never rejected. The owner's own spool (``inbox.jsonl``) is the queue: a row
-    written here is read by the owner's live drain (``process._watch_live_inbox``)
-    the next time its loop runs, and run through the same admission the socket
-    frame would have had -- a ``prompt`` waits its turn, a ``steer`` joins the
-    turn in flight.
+    Healthy live inbox owners (``live-inbox-v1``) keep the exact existing
+    ``raise_reader=False`` live-drain spool with ``SPOOL_RECEIPT_LIVE``.
 
-    AT-MOST-ONCE, and this is the property that makes queueing safe after an ack
-    timeout. The owner may already have taken the socket write that timed out,
-    so the message can now exist twice: once in the owner's admission queue and
-    once in the spool. Both carry the client's ``request_id`` as their
-    ``command_id``, and the owner's delivery of the spooled row is answered as a
-    duplicate by the same identity (``process._run_owner_prompt``: the
-    in-memory reservation through ``prompt``/``steer``, then the durable
-    transcript index). The receipt journal (``receipts().run``) records the
-    queued outcome under the same key, so a client retry REPLAYS it instead of
-    spooling a second row.
+    BOOT / TRANSITION FALLBACK: while a runtime is still booting or re-attaching,
+    ``live_inbox_owner`` is None even though a runtime record / owner pid exists
+    or the bridge is cold/warming — refusing there gave a 503 ``runtime_busy``
+    for a runtime seconds away from draining its boot inbox. When the facade is
+    not a warm attached non-draining owner, the bridge is local, the session is
+    not explicitly stopped, and a runtime record/owner pid exists (or the
+    bridge is cold / warm in flight), write the row with ``raise_reader=True``,
+    schedule ``bridge.warm()`` and answer ``queued``. At-most-once is preserved
+    by ``command_id=body.request_id`` and the receipt journal, exactly as above.
 
-    WHEN QUEUEING IS NOT HONEST, the original busy refusal is re-raised and the
-    renderer's existing resend applies:
-
-    * the owner does not drain live (``inbox.live_inbox_owner`` is ``None``): an
-      older build, a TUI-hosted owner, a dead pid, or a conversation a mesh peer
-      owns -- a row would sit until some later boot, and "queued" would promise a
-      delivery nothing is going to make;
-    * the message carries a recording, which ``inbox.InboxLine`` has no field for,
-      or an image or file this route cannot stage as a store reference: queueing
-      the words alone would answer a question the user did not ask;
-    * the send pinned a delivery mode the spool cannot carry
-      (``body.delivery`` is ``queue``/``both``): the row below writes
-      ``InboxLine(mode='steer'|...)`` with NO delivery field, so the live
-      drain would deliver it as an URGENT steer (``process._run_owner_prompt``
-      joins it to the turn in flight) — a silent downgrade of the mode the
-      composer watched the user pick. The busy refusal is the honest answer
-      here: the renderer's resend applies, and a resend after the turn moves
-      admits normally.
+    Refusals kept unchanged in ALL branches: pinned ``delivery`` in
+    ``("queue", "both")`` and raw ``body.audio`` are never downgraded or dropped.
     """
     if body.delivery in ("queue", "both"):
-        # See the third arm above: the spool vehicle is text
-        # (``InboxLine.mode``) and carries no delivery mode, so accepting
-        # this send would answer "queued" for a message delivered urgently.
-        # Refuse, never downgrade.
         raise error
     if body.audio:
-        # Audio stays unspooled (see attached.py contract).
         raise error
+    from local_operator.mobile.attach_client import find_runtime_record
     from local_operator.session.runtime.inbox import (
         SPOOL_RECEIPT_LIVE,
+        SPOOL_RECEIPT_PROMPT,
         append_for_successor,
         live_inbox_owner,
     )
-    from local_operator.session.runtime.types import INBOX_IMAGE_REFS_CAPABILITY
+    from local_operator.session.runtime.types import (
+        INBOX_IMAGE_REFS_CAPABILITY,
+        LIVE_INBOX_CAPABILITY,
+    )
     from local_operator.wakes.spooled import await_spool_write
 
     root = store_root(request)
+    directory = root / "sessions" / session_id
     owner = await asyncio.to_thread(live_inbox_owner, root, session_id)
+    boot_transition = False
+    remote = getattr(bridge, "remote", None) if bridge is not None else None
     if owner is None:
-        raise error
+        local = bridge is None or getattr(bridge, "remote_row", None) is None
+        record, owner_pid = await asyncio.to_thread(find_runtime_record, root, session_id)
+        # Read capability from the DURABLE record, not bridge flags: on an
+        # exception path pool.session has already released (and possibly
+        # detached) the bridge, whose is_cold then flips True.
+        if record is not None and LIVE_INBOX_CAPABILITY not in (
+            getattr(record, "capabilities", ()) or ()
+        ):
+            # A published LIVE owner without live-inbox-v1 (older build, TUI
+            # host) will not read its inbox until some later boot: keep its
+            # busy refusal rather than parking a row nobody live reads.
+            raise error
+        warm_task = getattr(bridge, "warm_task", None) if bridge is not None else None
+        warm_in_flight = warm_task is not None and not warm_task.done()
+        booting_owner = (
+            record is not None
+            or owner_pid is not None
+            or warm_in_flight
+            or bridge is None
+            or remote is None
+            or bool(getattr(remote, "is_cold", False))
+        )
+        not_stopped = True
+        if remote is not None and hasattr(remote, "session_was_stopped"):
+            try:
+                not_stopped = not await remote.session_was_stopped()
+            except Exception:  # noqa: BLE001 — unreadable stop fact fails closed
+                not_stopped = False
+        if not (local and booting_owner and not_stopped):
+            raise error
+        boot_transition = True
+
     image_refs: tuple[dict[str, Any], ...] = ()
     file_refs: tuple[dict[str, Any], ...] = ()
     if body.images or body.files:
-        owner_caps = getattr(owner, "capabilities", ()) or ()
-        if INBOX_IMAGE_REFS_CAPABILITY not in owner_caps:
-            raise error
+        if owner is not None:
+            owner_caps = getattr(owner, "capabilities", ()) or ()
+            if INBOX_IMAGE_REFS_CAPABILITY not in owner_caps:
+                raise error
         staged = await asyncio.to_thread(_stage_inbox_refs, root, body)
         if staged is None:
             raise error
@@ -2668,21 +2655,42 @@ async def _queue_or_refuse(
         body, inline_ui=body.inline_ui, image_refs=image_refs, file_refs=file_refs
     )
     try:
+        spool_kwargs: dict[str, Any] = {"raise_reader": boot_transition}
+        if boot_transition:
+            spool_kwargs["cwd"] = str(
+                getattr(remote, "cwd", "") or getattr(bridge, "cwd", "") or ""
+            )
         written = await await_spool_write(
             append_for_successor,
             root,
-            root / "sessions" / session_id,
+            directory,
             line,
-            # The owner is alive and will read the row itself; raising the
-            # supervisor (a ``launchctl`` hop) is only for the owner-died case,
-            # which the obligation record already covers on its next pass.
-            raise_reader=False,
+            **spool_kwargs,
         )
     except Exception:  # noqa: BLE001 — an unwritable spool is the busy refusal, not a crash
-        logger.warning("could not queue a message for busy session %s", session_id, exc_info=True)
+        logger.warning("could not queue a message for session %s", session_id, exc_info=True)
         written = False
     if not written:
         raise error
+
+    if boot_transition:
+        if bridge is not None:
+            try:
+                await bridge.warm()
+            except Exception:  # noqa: BLE001 — row + raise_reader already guarantee a reader
+                logger.info("queued message %s warm not started", body.request_id, exc_info=True)
+        logger.info(
+            "desktop message %s queued for booting/transition session %s",
+            body.request_id,
+            session_id,
+        )
+        return {
+            "status": "queued",
+            "command_id": body.request_id,
+            "duplicate": False,
+            "detail": SPOOL_RECEIPT_PROMPT,
+        }
+
     logger.info(
         "desktop message %s queued for busy session %s (owner pid %s)",
         body.request_id,
@@ -5896,15 +5904,45 @@ async def prompt(session_id: str, body: Prompt, request: Request):
         #: viewer the text was dropped while the turn is running. The
         #: acknowledgement resolves through the turn's own frames instead.
         admitted = False
+        bridge: Any | None = None
         try:
             try:
-                # ``admit_prompt`` binds/engages via ``_ensure_bound`` right below,
-                # so opt into ``join_warm`` on real ``DesktopSessions`` pools to
-                # avoid preempting an already-in-flight warm with a redundant
-                # ``attach_existing`` probe.
+                # Ordinary local prompts take the inbox-first cold queue or
+                # the busy spool, neither of which needs display attachment at
+                # bridge acquisition. ``control_only=True`` skips ONLY
+                # ``acquire``'s ``attach_existing`` dial to any published runtime
+                # record (a prewarmed but still-booting record otherwise costs
+                # seconds or a failed dial BEFORE the cold queue can run).
+                # Lookup, draft refusal, daemon-retire gate and reference
+                # lifetime are unchanged, and warm/ready admission still binds
+                # in ``admit_prompt``'s ``_ensure_bound``. Steer/audio/pinned
+                # delivery keep the existing ``join_warm`` acquisition.
+                from local_operator.session.runtime.inbox import live_inbox_owner
+
                 pool = host(request)
+                root = store_root(request)
+                # Only skip display-attach at bridge acquisition when no LIVE
+                # inbox-capable owner is already running (prewarm/boot window).
+                # A live inbox owner keeps normal acquisition so socket
+                # admission / TurnInFlight->steer / SPOOL_RECEIPT_LIVE busy
+                # queue semantics stay unchanged on warm and busy sessions.
+                live_owner_at_door = (
+                    await asyncio.to_thread(live_inbox_owner, root, session_id)
+                    if isinstance(pool, DesktopSessions)
+                    else None
+                )
+                control_only_acquire = (
+                    body.mode == "prompt"
+                    and not body.audio
+                    and body.delivery not in ("queue", "both")
+                    and live_owner_at_door is None
+                )
                 session_cm = (
-                    pool.session(session_id, join_warm=True)
+                    pool.session(
+                        session_id,
+                        control_only=control_only_acquire,
+                        join_warm=not control_only_acquire,
+                    )
                     if isinstance(pool, DesktopSessions)
                     else pool.session(session_id)
                 )
@@ -6001,54 +6039,61 @@ async def prompt(session_id: str, body: Prompt, request: Request):
                         admitted = True
                         if isinstance(admission_outcome, dict):
                             admission_outcome["admitted"] = True
-                        if body.mode == "steer" and not duplicate:
-                            # Forward mid-turn steers directly to any live
-                            # non-terminal ComputerUseWorker owned by this session
-                            # strictly AFTER owner admission succeeds (and only on
-                            # a non-duplicate admission), so failed 503/409
-                            # admissions and idempotent replays never mutate worker
-                            # generation/trajectory or emit duplicate SSE events.
-                            from local_operator.computer_use.worker import (
-                                find_active_workers_for_session,
-                            )
+                        try:
+                            if body.mode == "steer" and not duplicate:
+                                # Forward mid-turn steers directly to any live
+                                # non-terminal ComputerUseWorker owned by this session
+                                # strictly AFTER owner admission succeeds (and only on
+                                # a non-duplicate admission), so failed 503/409
+                                # admissions and idempotent replays never mutate worker
+                                # generation/trajectory or emit duplicate SSE events.
+                                from local_operator.computer_use.worker import (
+                                    find_active_workers_for_session,
+                                )
 
-                            for worker_ctrl, worker_rec in find_active_workers_for_session(
-                                session_id
-                            ):
-                                try:
-                                    await worker_ctrl.steer(
-                                        worker_rec.worker_id,
-                                        command="instruct",
-                                        instruction=body.text,
-                                    )
-                                    announce_steer = getattr(
-                                        pool, "announce_computer_worker_steered", None
-                                    )
-                                    if callable(announce_steer):
-                                        res = announce_steer(
-                                            session_id,
-                                            worker_id=worker_rec.worker_id,
-                                            generation=worker_rec.generation,
-                                            request_id=body.request_id,
+                                for worker_ctrl, worker_rec in find_active_workers_for_session(
+                                    session_id
+                                ):
+                                    try:
+                                        await worker_ctrl.steer(
+                                            worker_rec.worker_id,
+                                            command="instruct",
+                                            instruction=body.text,
                                         )
-                                        if inspect.isawaitable(res):
-                                            await res
-                                except Exception:  # noqa: BLE001 — parent steer still proceeds
-                                    logger.debug(
-                                        "direct computer worker steer skipped for %s",
-                                        worker_rec.worker_id,
-                                        exc_info=True,
-                                    )
-                        if body.stt_receipt_ids and getattr(bridge, "remote_row", None) is None:
-                            await _claim_stt(request, session_id, body)
-                        # Admission can bind a cold viewer while an event
-                        # subscription is already open. Apply its still-live
-                        # lease in the background so HTTP 200 never stalls up
-                        # to 5 s waiting for a watch-ack round trip.
-                        pending_watch = _schedule_bridge_refresh_watch(bridge)
-                        if pending_watch is not None:
-                            await pending_watch
-                        _bump_list_epoch(pool)
+                                        announce_steer = getattr(
+                                            pool, "announce_computer_worker_steered", None
+                                        )
+                                        if callable(announce_steer):
+                                            res = announce_steer(
+                                                session_id,
+                                                worker_id=worker_rec.worker_id,
+                                                generation=worker_rec.generation,
+                                                request_id=body.request_id,
+                                            )
+                                            if inspect.isawaitable(res):
+                                                await res
+                                    except Exception:  # noqa: BLE001 — parent steer still proceeds
+                                        logger.debug(
+                                            "direct computer worker steer skipped for %s",
+                                            worker_rec.worker_id,
+                                            exc_info=True,
+                                        )
+                            if body.stt_receipt_ids and getattr(bridge, "remote_row", None) is None:
+                                await _claim_stt(request, session_id, body)
+                            # Admission can bind a cold viewer while an event
+                            # subscription is already open. Apply its still-live
+                            # lease in the background so HTTP 200 never stalls up
+                            # to 5 s waiting for a watch-ack round trip.
+                            pending_watch = _schedule_bridge_refresh_watch(bridge)
+                            if pending_watch is not None:
+                                await pending_watch
+                            _bump_list_epoch(pool)
+                        except Exception:  # noqa: BLE001 — runtime already owns this turn
+                            logger.warning(
+                                "post-admission tail failed for %s after owner admission",
+                                body.request_id,
+                                exc_info=True,
+                            )
                         return {
                             "status": "admitted",
                             "command_id": body.request_id,
@@ -6091,6 +6136,7 @@ async def prompt(session_id: str, body: Prompt, request: Request):
                         session_id,
                         body.model_copy(update={"inline_ui": inline_ui}),
                         busy_error,
+                        bridge=bridge,
                     )
                     # Only a live LOCAL inbox can return a queued receipt.
                     if body.stt_receipt_ids:

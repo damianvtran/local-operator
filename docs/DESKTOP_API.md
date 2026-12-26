@@ -806,7 +806,7 @@ readings.
 | GET `.../{id}/bridge-cards/{entry_id}/body` | — | `{v:1,items:[{message_id,conversation_id,state:admitted\|pending\|held\|refused\|not_admitted\|unavailable,body?,source?:local\|hub,hold?:{class:awaiting_review\|transient,held_for_s},reason?:signed_out\|other_account\|not_member\|deleted\|hub_unsupported\|offline}],more,card?:{received_at?:ISO-8601 UTC,thread_reply:bool}}` (**read envelope**) — what one inbound Team Bridge card's messages are to THIS viewer (`team_bridge_card_body`; relay twin `/api/sessions/{id}/bridge-cards/{entry_id}/body`). Keyed by a `team_bridge_message` row (404 otherwise); `body` is UNTRUSTED markdown; ≤20 items, rest counted in `more`. Sources: the local display store, local hold/reservation state, then the hub's admitted-only history read — never the classification fetch |
 | GET `.../{id}/files/{file_id}/content` | optional `Range` | raw bytes (200, or 206 for a `Range`) of one row of a PEER's conversation, fetched from the owner on miss and streamed; local sessions answer 404 (`remote_files`); see §"Remote files" |
 | POST `.../{id}/files/{file_id}/download` | — | `{path,name,bytes,sha256,created,origin_device}`; lands one row of a PEER's conversation on THIS device (`remote_files`); see §"Remote files" |
-| POST `.../{id}/messages` | `{request_id,text,images?,mode?:prompt|steer}` | `{status:admitted|queued,command_id,duplicate,detail,replayed?}`; `queued` is a durable inbox row (busy owner, or a brand-new empty local conversation whose first prompt is queued before its cold runtime boot — see §"Admission and retry semantics") |
+| POST `.../{id}/messages` | `{request_id,text,images?,mode?:prompt|steer}` | `{status:admitted|queued,command_id,duplicate,detail,replayed?}`; `queued` is a durable inbox row (a busy live-inbox owner, or any local session that is cold, recovering or not yet `owner_reachable` — made durable before waiting on runtime bind/warm; staged image/file refs and dictated `input_mode`/`input_path` ride the row and `stt_receipt_ids` are claimed once after queueing — see §"Admission and retry semantics") |
 | POST `.../{id}/commands` | `{request_id,command,args?,images?}` | `{command,result:SlashResult,replayed?}` |
 | POST `.../{id}/answers` | `{epoch,request_id,value,question_index}` OR `{epoch,request_id,approved}` OR `{ask_id,answers,images?}` / `{ask_id,decline:true}` | runtime receipt; stale runtime/request/question409. A **queued ask** is answered by `ask_id` with NO epoch check (an ask outlives the owner that queued it), and the refusal is the ask's own sentence (expired / already answered by `<surface>` / already declined) as a `409`. **`dismiss`** (`features.ask_dismiss >= 1`): `{ask_id,dismiss:true,reason?}` with `reason` one of `answered_in_chat` \| `moot` (default `moot`) puts an OPEN ask away — the fourth body shape, and the same epoch-free queued-ask door. It carries no `answers`/`decline`/`revise`/`images` (a body that does is a `422`), it is accepted while the agent is RUNNING (mid-turn the receipt reaches the model at the runner's next boundary; an idle live session holds it with no turn), and it **boots nothing**: a session with no live owner is settled by the no-boot door, and only an owner that is present is dialled. `200 {detail:"dismissed"}`; the ask's own sentence as a `409` (already answered / already dismissed / relayed / team-bridge / not in this session's queue). `dismiss:false` is the same statement as omitting it; `reason` without `dismiss` is a `422`. A relayed or team-bridge OPEN ask stays refused — it is settled where its own model reads it. A body with neither answers nor `decline:true` is a `422`: `decline:false` is not a way to answer with nothing **`images`** (`features.ask_attachments >= 1`): at most 8 `{question_id,data_b64,mime_type}` objects, valid only beside `answers` (never with `decline`, `revise` or a gate body); every `question_id` must be a key of `answers`; the whole body is capped at 900,000 B. A violation of those shapes is the route's generic `422` (`The request has invalid fields.` — the validator's own sentence is not surfaced, so a client pre-gates the shapes). An owner runtime that predates image answers refuses the answer in words (`this session's runtime predates image answers; update the runtime or send the answer as text`, a `409`) and records **nothing** — the text is not kept without its pictures; a secret question refuses images. The images are stored once and the ask row publishes REFS only (`attachments: {question_id:[{attachment,mime_type,bytes}]}`, `null`/absent when none); the model receives them in question order. Revisions stay text-only. **`consent_bearing`** (`features.ask_consent_bearing >= 1`): an ask answer or revision receipt is `{detail, consent_bearing: bool}` (`null` on a decline, a gate answer, a dismissal or a bridge decision: a decline is never consent, whatever proof was presented). `true` only when this backend holds the operator capability of the runtime it answered (it started that runtime) and presented the proof, so the runtime stamped `desktop`; `false` means the runtime stamped `unverified` — the answer is recorded and settles the ask but can never authorise a delete or move (incident a-48e3: a runtime started by the wake supervisor). Computed server-side from the attach handshake; a body field of that name is a `422` (`Answer` forbids unknown fields). A peer conversation always reads `false`. A hint for the card, never consent itself |
 | GET `/v1/desktop/asks` | — | `{asks:[PendingAsk + {session_id,cwd}]}`. An OPEN row also carries `user_messages_since` and `last_user_message_at` (ms) when the writing runtime could count them — how many operator messages were admitted after the ask was raised, and when the latest one arrived, for the card's "N messages from you since this was asked" line. ABSENT (never `0`) means the writer could not count it: an older runtime, a session with no operator message yet, or an ask older than the runtime's retained window. `0` is a fact and draws no line. Index-backed: served with nothing running, from `<config_dir>/asks/<sid>.json`. **The key is a plain list here**: unlike a session frame, its presence is NOT the queued-ask capability proxy — this route only exists on a build that has the feature, and an empty list is the ordinary "nothing is waiting" answer |
@@ -2240,23 +2240,30 @@ attaches to it BOUNDED (see "A read never needs an answering owner" above),
 never starts one, and answers from disk if it does not.
 HTTP shutdown/last-reader cleanup only disposes the viewer; it never stops work.
 
-**A brand-new empty local conversation's FIRST prompt is queued, not awaited
-across the runtime boot.** When the conversation has no transcript (or a
-zero-byte plain one, with no archive), has no live owner/runtime, and the
-request is an ordinary typed (or unset-input-mode) prompt with no audio, STT
-receipt claims, pinned `queue`/`both` delivery, on-screen Computer directive or
-dictated/mixed input provenance, `POST .../{id}/messages` writes the same
-durable `inbox.jsonl` row the busy-owner path writes (`wake=True`,
-`source=user`, `command_id=request_id`, with staged `image_refs`/`file_refs`),
-starts the runtime with the existing background `warm()`, and answers
+**A local conversation whose runtime is cold or not yet ready is queued
+inbox-first, not awaited across the bind.** When the bridge is local and not a
+peer row, `remote.is_cold` or `not remote.owner_reachable` or `remote.recovering`
+holds, the session is not explicitly stopped, and the request is an ordinary
+`mode="prompt"` with no raw `audio`, pinned `queue`/`both` delivery or on-screen
+Computer directive, `POST .../{id}/messages` writes the durable `inbox.jsonl`
+row up front (`wake=True`, `source=user`, `command_id=request_id`, staged
+`image_refs`/`file_refs`, and `input_mode`/`input_path` carried on the row),
+starts or joins the background `warm()`, and answers
 `200 {status:"queued", detail:"queued for the next runtime — it will run it"}`
-immediately instead of holding the HTTP request for the cold engage. The
-runtime's boot drain delivers the row (with its attachments) through the
-ordinary prompt admission; the queued receipt replays on a retry. Every other
-request — an existing or compressed conversation, a stopped session, a peer, a
-live inbox owner (whose existing busy-owner queue applies), `steer`, audio, STT
-receipts, pinned delivery modes, an on-screen Computer turn, or dictated/mixed
-input provenance — keeps today's blocking admission.
+immediately — whether or not a transcript already exists, and whether or not a
+prewarmed runtime record or `owner_pid` is already published. Dictated/mixed
+`input_mode` and `stt_receipt_ids` ARE eligible: `input_mode`/`input_path` ride
+the spool row into `handle.prompt` on the boot/live drain, and `stt_receipt_ids`
+are claimed once after the durable queue write (replays only run `replay=True`
+handoff repair and never double-claim). When `live_inbox_owner` is absent only
+because the runtime is still booting/transitioning (record/pid or cold/warming
+bridge, and not stopped), `_queue_or_refuse` likewise writes with
+`raise_reader=True` plus background `warm()` instead of returning a 503; healthy
+live owners keep `raise_reader=False`. Only a warm, reachable, non-recovering
+local owner falls through to direct `admit_prompt`. Still never queued:
+`steer`, raw audio, pinned delivery modes, an on-screen Computer turn, peer
+bridges, or a stopped session. Post-admission bookkeeping after the owner has
+accepted a turn is best-effort and never turns an owned turn into a 5xx.
 
 The private0600 `desktop-receipts.db` stores request fingerprints and completed
 non-secret responses, not raw request or answer bodies. Reusing a UUID with

@@ -882,7 +882,7 @@ async def test_exhausted_turn_in_flight_spools_and_real_inbox_drain_delivers_onc
             timeout=15,
         )
         assert receipt == SPOOL_RECEIPT_PROMPT, receipt
-        assert handle._prompt_queue == deque_empty(), "command left in queue"
+        assert not handle._prompt_queue, "command left in queue"
         assert not handle._command_reservations.holds(
             "spool-tif-1"
         ), "reservation still held: _run_owner_prompt would _LeaveQueued forever"
@@ -921,12 +921,6 @@ async def test_exhausted_turn_in_flight_spools_and_real_inbox_drain_delivers_onc
         assert _user_rows(directory, "voice note about overdue invoices") == 1
     finally:
         await handle.dispose()
-
-
-def deque_empty() -> list[Any]:
-    from collections import deque
-
-    return deque()
 
 
 @pytest.mark.asyncio

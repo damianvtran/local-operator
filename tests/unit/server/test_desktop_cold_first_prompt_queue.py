@@ -208,9 +208,18 @@ class _DrainHandle:
         command_id: str | None = None,
         images: list[dict[str, Any]] | None = None,
         files: list[dict[str, Any]] | None = None,
+        input_mode: str | None = None,
+        input_path: str | None = None,
     ) -> str:
         self.calls.append(
-            {"text": text, "command_id": command_id, "images": images, "files": files}
+            {
+                "text": text,
+                "command_id": command_id,
+                "images": images,
+                "files": files,
+                "input_mode": input_mode,
+                "input_path": input_path,
+            }
         )
         return "prompt admitted"
 
@@ -486,34 +495,135 @@ async def test_an_absent_or_zero_byte_transcript_is_still_a_new_conversation(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["non-empty", "compressed"])
-async def test_an_existing_conversation_keeps_the_blocking_admission(
+async def test_a_cold_existing_conversation_queues_followups_without_blocking(
     tmp_path: Path, kind: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Old/real conversations are not "first prompts": nothing about them is queued."""
+    """Cold follow-ups (non-empty plain OR compressed transcript) queue inbox-first:
+    admit_prompt is NEVER called and the response returns while bind is parked."""
     async with _ColdHarness(tmp_path) as harness:
-        if kind == "non-empty":
-            journal = Transcript(harness.directory)
-            await journal.append_message(Message.user("an earlier question"))
-            await journal.append_message(Message.assistant("an earlier answer"))
-        else:
-            journal = Transcript(harness.directory)
-            await journal.append_message(Message.user("an earlier question"))
+        journal = Transcript(harness.directory)
+        await journal.append_message(Message.user("an earlier question"))
+        if kind == "compressed":
             raw = (harness.directory / "transcript.jsonl").read_bytes()
             (harness.directory / "transcript.jsonl.gz").write_bytes(gzip.compress(raw))
             (harness.directory / "transcript.jsonl").unlink()
         calls, admit = _admit_recorder()
+        boot = _ParkedBoot()
+        request_id = str(uuid.uuid4())
         async with harness.pool.session(harness.session_id) as bridge:
-            assert bridge.remote is not None
+            assert bridge.remote is not None and bridge.remote.is_cold
             monkeypatch.setattr(bridge.remote, "admit_prompt", admit)
+            bridge.remote._ensure_bound = boot.bind_instance  # type: ignore[method-assign]
             response = await asyncio.wait_for(
-                harness.post({"request_id": str(uuid.uuid4()), "text": "follow up"}),
+                harness.post({"request_id": request_id, "text": "follow up"}),
                 DEADLOCK_GUARD_S,
             )
             assert response.status_code == 200, response.text
-            assert response.json()["result"]["status"] == "admitted", response.text
-            assert len(calls) == 1, calls
-            assert peek_inbox(harness.directory) == []
-            assert bridge.warm_task is None
+            result = response.json()["result"]
+            assert result["status"] == "queued", result
+            assert result["detail"] == SPOOL_RECEIPT_PROMPT
+            assert calls == [], "cold queue must not call admit_prompt"
+            assert len(peek_inbox(harness.directory)) == 1
+            assert not boot.release.is_set()
+            boot.release.set()
+            if bridge.warm_task is not None:
+                await asyncio.wait_for(bridge.warm_task, timeout=5)
+
+            again = await asyncio.wait_for(
+                harness.post({"request_id": request_id, "text": "follow up"}),
+                DEADLOCK_GUARD_S,
+            )
+            assert again.json()["result"]["replayed"] is True
+            assert len(peek_inbox(harness.directory)) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_prewarmed_runtime_record_and_pid_still_queue_subsecond(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _isolated: list[tuple[Path, str]]
+) -> None:
+    """Desktop prewarm publishes a runtime record/owner_pid before send: that must
+    NOT push a cold viewer into blocking admit_prompt."""
+    import os
+
+    from local_operator.server.utils.desktop_sessions import DesktopSessionBridge
+    from local_operator.session.attached import AttachedSession
+    from local_operator.session.runtime import registry
+    from local_operator.session.runtime.types import LIVE_INBOX_CAPABILITY
+    from tests.unit.session.test_ownerless_read import _record
+
+    async with _ColdHarness(tmp_path) as harness:
+        # A prewarmed runtime child (unlike a TUI host) advertises live-inbox-v1
+        # on its published record; patch live_inbox_owner to None to model the
+        # boot window where the viewer's drain has not been classified ready.
+        rec = _record(harness.session_id, 59911, cwd=harness.workspace)
+        rec.pid = os.getpid()
+        rec.capabilities = [*rec.capabilities, LIVE_INBOX_CAPABILITY]
+        registry.publish(rec, harness.root)
+        (harness.directory / ".session.pid").write_text(str(os.getpid()))
+        monkeypatch.setattr(inbox_module, "live_inbox_owner", lambda *_a: None)
+
+        admit_mock_calls: list[Any] = []
+
+        async def forbidden_admit(self: Any, *a: Any, **k: Any) -> Any:
+            admit_mock_calls.append((a, k))
+            raise AssertionError("admit_prompt must not be called on cold inbox-first path")
+
+        warm_calls: list[str] = []
+
+        async def fake_warm(self: Any) -> str:
+            warm_calls.append(self.session_id)
+            return "warming"
+
+        monkeypatch.setattr(AttachedSession, "admit_prompt", forbidden_admit)
+        monkeypatch.setattr(DesktopSessionBridge, "warm", fake_warm)
+
+        request_id = str(uuid.uuid4())
+        started = time.perf_counter()
+        response = await asyncio.wait_for(
+            harness.post(
+                {
+                    "request_id": request_id,
+                    "text": "send right after warmId prewarm",
+                    "images": [],
+                }
+            ),
+            DEADLOCK_GUARD_S,
+        )
+        elapsed = time.perf_counter() - started
+        assert response.status_code == 200, response.text
+        result = response.json()["result"]
+        assert result["status"] == "queued" and result["command_id"] == request_id, result
+        assert result["detail"] == SPOOL_RECEIPT_PROMPT
+        assert admit_mock_calls == []
+        assert elapsed < 2.0, f"cold queue took {elapsed:.3f}s"
+        (row,) = peek_inbox(harness.directory)
+        assert row.command_id == request_id and row.source == SOURCE_USER
+        assert len(warm_calls) == 1
+        assert (harness.root, harness.session_id) in _isolated
+
+
+@pytest.mark.asyncio
+async def test_a_warm_reachable_owner_falls_through_to_direct_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Warm and ready local bridge: direct admit_prompt is fast and owns delivery."""
+    from local_operator.session.attached import AttachedSession
+
+    monkeypatch.setattr(AttachedSession, "owner_reachable", property(lambda self: True))
+    monkeypatch.setattr(AttachedSession, "is_cold", property(lambda self: False))
+    calls, admit = _admit_recorder()
+    monkeypatch.setattr(AttachedSession, "admit_prompt", lambda self, text, **kw: admit(text, **kw))
+
+    async with _ColdHarness(tmp_path) as harness:
+        request_id = str(uuid.uuid4())
+        response = await asyncio.wait_for(
+            harness.post({"request_id": request_id, "text": "already warm"}),
+            DEADLOCK_GUARD_S,
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["result"]["status"] == "admitted"
+        assert len(calls) == 1
+        assert peek_inbox(harness.directory) == []
 
 
 @pytest.mark.asyncio
@@ -550,18 +660,7 @@ async def test_a_stopped_session_keeps_the_blocking_admission(
             {"audio": [{"data_b64": base64.b64encode(b"RIFF").decode(), "mime_type": "audio/wav"}]},
             {"audio": [{"data_b64": base64.b64encode(b"RIFF").decode(), "mime_type": "audio/wav"}]},
         ),
-        # STT receipts are claimed alongside the admission, not forwarded in
-        # the owner's prompt frame; the assertion is that the blocking path ran
-        # at all (no queued receipt, no inbox row).
-        ("stt-receipt-ids", {"stt_receipt_ids": ["stt-1"]}, {}),
         ("on-screen", {"on_screen": True}, {"on_screen": True}),
-        ("input-mode-dictated", {"input_mode": "dictated"}, {"input_mode": "dictated"}),
-        ("input-mode-mixed", {"input_mode": "mixed"}, {"input_mode": "mixed"}),
-        (
-            "input-path",
-            {"input_mode": "dictated", "input_path": "provider_stt_radient"},
-            {"input_mode": "dictated", "input_path": "provider_stt_radient"},
-        ),
     ],
 )
 async def test_body_shapes_outside_the_narrow_queue_keep_todays_admission(
@@ -571,13 +670,10 @@ async def test_body_shapes_outside_the_narrow_queue_keep_todays_admission(
     expected: dict[str, Any],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Audio, steer, pinned delivery, STT claims, on-screen and dictated provenance stay blocking.
+    """Steer, pinned delivery, raw audio and on-screen directives stay off the cold queue.
 
-    Each is a fact the inbox row cannot carry (or a mode the boot drain would
-    silently alter), so the request must reach the existing admission with its
-    metadata intact -- never a queued receipt. ``dictated``/``mixed`` input
-    provenance is not carried by ``InboxLine`` (the busy spool has the same
-    limitation) and can trigger a voice summary note in ``Session.prompt``.
+    Each is either a mode the boot drain would alter or a payload the row cannot
+    carry, so the request reaches ordinary admission unchanged.
     """
     async with _ColdHarness(tmp_path) as harness:
         calls, admit = _admit_recorder()
@@ -668,46 +764,117 @@ async def test_a_peer_bridge_is_not_eligible_for_the_cold_queue(
 
 
 @pytest.mark.asyncio
-async def test_a_live_inbox_owner_or_live_runtime_keeps_the_existing_path(
+@pytest.mark.parametrize("case", ["dictated", "mixed", "dictated-stt"])
+async def test_dictated_and_stt_prompts_queue_and_stt_is_claimed_once(
+    tmp_path: Path, case: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Dictated/mixed input_mode, input_path and stt_receipt_ids ride the spool safely."""
+    extra: dict[str, Any]
+    if case == "dictated":
+        extra = {"input_mode": "dictated", "input_path": "provider_stt_radient"}
+    elif case == "mixed":
+        extra = {"input_mode": "mixed"}
+    else:
+        extra = {
+            "input_mode": "dictated",
+            "input_path": "provider_stt_radient",
+            "stt_receipt_ids": ["stt-1"],
+        }
+    claim_calls: list[tuple[str, list[str], bool]] = []
+
+    async def spy_claim(request: Any, session_id: str, body: Any, *, replay: bool = False) -> None:
+        claim_calls.append((session_id, list(body.stt_receipt_ids), replay))
+
+    monkeypatch.setattr(desktop_sessions, "_claim_stt", spy_claim)
+    request_id = str(uuid.uuid4())
+    body = {"request_id": request_id, "text": "dictated opener about invoices", **extra}
+
+    async with _ColdHarness(tmp_path) as harness:
+        boot = _ParkedBoot()
+        admit_calls: list[Any] = []
+
+        async def forbidden_admit(*a: Any, **k: Any) -> Any:
+            admit_calls.append((a, k))
+            raise AssertionError("dictated cold send must queue, not call admit_prompt")
+
+        async with harness.pool.session(harness.session_id) as bridge:
+            assert bridge.remote is not None
+            monkeypatch.setattr(bridge.remote, "admit_prompt", forbidden_admit)
+            bridge.remote._ensure_bound = boot.bind_instance  # type: ignore[method-assign]
+
+            first = await asyncio.wait_for(harness.post(body), DEADLOCK_GUARD_S)
+            assert first.status_code == 200, first.text
+            assert first.json()["result"]["status"] == "queued", first.text
+            assert admit_calls == []
+            (row,) = peek_inbox(harness.directory)
+            assert row.input_mode == extra["input_mode"]
+            assert row.input_path == extra.get("input_path", "")
+            assert row.command_id == request_id and row.source == SOURCE_USER and row.wake
+            if case == "dictated-stt":
+                assert claim_calls == [(harness.session_id, ["stt-1"], False)]
+            else:
+                assert claim_calls == []
+
+            replay = await asyncio.wait_for(harness.post(body), DEADLOCK_GUARD_S)
+            assert replay.json()["result"]["replayed"] is True
+            assert len(peek_inbox(harness.directory)) == 1
+            if case == "dictated-stt":
+                # Exactly ONE replay=False acquisition; any replay repair uses
+                # replay=True only (never acquires a new receipt).
+                assert [c for c in claim_calls if not c[2]] == [
+                    (harness.session_id, ["stt-1"], False)
+                ]
+
+        # The real inbox drain hands input_mode / input_path to handle.prompt.
+        handle = _DrainHandle(harness.directory)
+        delivered = await asyncio.wait_for(child_mod._drain_inbox_into(handle), 10)
+        assert delivered == 1 and len(handle.calls) == 1, (delivered, handle.calls)
+        assert handle.calls[0]["input_mode"] == extra["input_mode"]
+        assert (handle.calls[0]["input_path"] or "") == (extra.get("input_path") or "")
+        assert handle.calls[0]["command_id"] == request_id
+        assert peek_inbox(harness.directory) == []
+
+
+@pytest.mark.asyncio
+async def test_a_live_inbox_owner_or_runtime_record_does_not_disqualify_cold_bridge(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The helper steps aside for ANY live owner; the busy path then owns the send."""
+    """A cold/not-reachable bridge queues even with a live inbox record or pid on disk;
+    only a warm, reachable, non-recovering bridge steps aside."""
     async with _ColdHarness(tmp_path) as harness:
         async with harness.pool.session(harness.session_id) as bridge:
             assert bridge.remote is not None and bridge.remote.is_cold
-            body = desktop_sessions.Prompt(request_id=str(uuid.uuid4()), text="hello")
             request = _fake_request(harness.root)
+            warmed: list[int] = []
 
+            async def fake_warm() -> str:
+                warmed.append(1)
+                return "warming"
+
+            monkeypatch.setattr(bridge, "warm", fake_warm)
             monkeypatch.setattr(
                 inbox_module,
                 "live_inbox_owner",
                 lambda _root, _sid: SimpleNamespace(pid=4242, capabilities=()),
             )
-            assert (
-                await desktop_sessions._queue_cold_first_prompt(
-                    request, harness.session_id, body, bridge, inline_ui=False
-                )
-                is None
-            )
-            assert peek_inbox(harness.directory) == []
-            assert bridge.warm_task is None
+            from local_operator.session.runtime.types import LIVE_INBOX_CAPABILITY
 
-            # Now an owner without live-inbox capability: find_runtime_record
-            # sees it while live_inbox_owner does not.
-            monkeypatch.setattr(inbox_module, "live_inbox_owner", lambda _root, _sid: None)
             monkeypatch.setattr(
                 attach_client,
                 "find_runtime_record",
-                lambda _root, _sid, **_k: (SimpleNamespace(pid=7), 7),
+                lambda _root, _sid, **_k: (
+                    SimpleNamespace(pid=7, capabilities=(LIVE_INBOX_CAPABILITY,)),
+                    7,
+                ),
             )
-            assert (
-                await desktop_sessions._queue_cold_first_prompt(
+            for tag in ("live-owner", "record-and-pid"):
+                body = desktop_sessions.Prompt(request_id=str(uuid.uuid4()), text=f"hello {tag}")
+                result = await desktop_sessions._queue_cold_first_prompt(
                     request, harness.session_id, body, bridge, inline_ui=False
                 )
-                is None
-            )
-            assert peek_inbox(harness.directory) == []
-            assert bridge.warm_task is None
+                assert result is not None and result["status"] == "queued", result
+            assert len(peek_inbox(harness.directory)) == 2
+            assert len(warmed) == 2
 
 
 @pytest.mark.asyncio
@@ -750,7 +917,7 @@ async def test_without_a_bridge_holder_the_row_and_owed_turn_outlive_the_cancell
 async def test_an_in_flight_watch_warm_is_joined_not_replaced(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The existing ``/watch`` warm is joined, not replaced; STT claims never queue.
+    """The existing ``/watch`` warm is joined, not replaced.
 
     A brand-new pane's visible watch lease can arm a warm before the first
     prompt. The route then calls ``bridge.warm()``, which must recognise the

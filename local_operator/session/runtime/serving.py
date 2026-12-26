@@ -1941,7 +1941,7 @@ class ServingSessionHandle(SessionHandle):
                 logger.debug("conversation naming subscription unavailable", exc_info=True)
             else:
                 if callable(unsubscribe_name):
-                    name_unsub_box: list[Callable[[], None] | None] = [unsubscribe_name]
+                    name_unsub_box: list[Callable[[], Any] | None] = [unsubscribe_name]
 
                     def _close_name_subscription() -> None:
                         fn, name_unsub_box[0] = name_unsub_box[0], None
