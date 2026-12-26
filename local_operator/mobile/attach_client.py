@@ -1246,6 +1246,16 @@ def _local_signing_refusal(exc: Exception, *, trigger: str) -> Exception:
     if status is None and keyagent_error is not None:
         status = keyagent_error.status
 
+    # A timeout in ``load()`` -> ``public()`` key lookup happens BEFORE any
+    # presence sheet exists (MINOR-1): a wedged helper, not a user gesture.
+    if (
+        keyagent_error is not None
+        and keyagent_error.kind == "timeout"
+        and isinstance(exc, KeyBackendError)
+        and exc.phase == "load"
+    ):
+        return OperatorSignerUnavailable(trigger=trigger)
+
     # Gesture not completed: dismissed sheet, helper timeout, or Touch ID/auth
     # failure status (whether reported directly on KeyBackendError or nested).
     if keyagent_error is not None and keyagent_error.kind in ("cancelled", "timeout"):
@@ -2278,11 +2288,13 @@ class AttachClient:
         connection's reader task — and every other session multiplexed onto the
         same TUI — for as long as the prompt is on screen.
         """
-        from local_operator.session.errors import (
-            OperatorChallengeUnavailable,
-        )
+        from local_operator.session.errors import OperatorChallengeUnavailable
 
-        trigger = "approval_answer" if action == "approve" else "slash_result"
+        # ``decide`` is a bridge/site decision card, never a session-gate
+        # loosening (``slash_result`` copy names ``/approvals`` and would lie).
+        trigger = {"approve": "approval_answer", "decide": "bridge_decide"}.get(
+            action, "slash_result"
+        )
         cached = self._operator_signatures.pop((action, request_id), None)
         if cached is not None:
             return cached
@@ -2321,6 +2333,14 @@ class AttachClient:
         challenge = reply.get("challenge") if isinstance(reply, Mapping) else None
         if not isinstance(reply, Mapping) or reply.get("op") == "error":
             logger.info("attach: the owner refused an operator challenge: %s", reply)
+            if action == "decide" and isinstance(reply, Mapping):
+                # The runtime's challenge refusal on a bridge/site decision
+                # names the decision's OWN remedy (e.g. the site card's
+                # "answer from your own computer, not from a phone" copy).
+                # Replacing it with generic challenge copy hid that remedy.
+                detail = reply.get("message")
+                if isinstance(detail, str) and detail.strip():
+                    raise OperatorChallengeUnavailable(detail, trigger=trigger)
             raise OperatorChallengeUnavailable(trigger=trigger)
         if not isinstance(challenge, str) or not is_wire_hex(challenge):
             logger.warning("attach: the owner sent no usable operator challenge")

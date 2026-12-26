@@ -3555,9 +3555,7 @@ def _secure_enclave_anchor_usable() -> bool:
 
     loaded = load_anchor()
     return bool(
-        loaded.usable
-        and loaded.anchor is not None
-        and loaded.anchor.backend == "secure-enclave"
+        loaded.usable and loaded.anchor is not None and loaded.anchor.backend == "secure-enclave"
     )
 
 

@@ -161,7 +161,7 @@ class KeyBackendError(RuntimeError):
     who has a gesture to make).
     """
 
-    def __init__(self, message: str, *, status: int | None = None) -> None:
+    def __init__(self, message: str, *, status: int | None = None, phase: str = "") -> None:
         """``status`` is the ``OSStatus`` the OS returned, when there was ONE such code.
 
         An attribute rather than only prose because a caller sometimes has to BRANCH on
@@ -177,6 +177,11 @@ class KeyBackendError(RuntimeError):
         """
         super().__init__(message)
         self.status = status
+        #: Where in a key lifecycle the backend failed: ``"load"`` (key lookup,
+        #: before any presence sheet exists) or ``"sign"`` (the signing gesture),
+        #: empty when a caller did not name one. ``KeyagentError.kind == "timeout"``
+        #: is raised by BOTH sites, and only the second is a gesture timeout.
+        self.phase = phase
 
 
 # ---------------------------------------------------------------------------
@@ -831,7 +836,9 @@ class SecureEnclaveBackend:
         except keyagent.KeyagentError as exc:
             if exc.kind == "no-key":
                 return None
-            raise KeyBackendError(keyagent_refusal_message(exc), status=exc.status) from exc
+            raise KeyBackendError(
+                keyagent_refusal_message(exc), status=exc.status, phase="load"
+            ) from exc
         return _KeyagentSigner(
             KeyHandle(
                 backend=SECURE_ENCLAVE,
@@ -867,7 +874,9 @@ class _KeyagentSigner(Signer):
                 message, timeout=timeout if timeout is not None else self._timeout
             )
         except keyagent.KeyagentError as exc:
-            raise KeyBackendError(keyagent_refusal_message(exc), status=exc.status) from exc
+            raise KeyBackendError(
+                keyagent_refusal_message(exc), status=exc.status, phase="sign"
+            ) from exc
 
     def close(self) -> None:
         """Nothing to release HERE: the signature is one shot, and the helper is gone.

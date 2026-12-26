@@ -66,6 +66,9 @@ def test_shipped_wire_namespaces_exist() -> None:
         "wire.errors",
         "wire.errors.agents",
         "wire.errors.approval",
+        # Local signer/gesture/challenge refusals on approvals (this PR): all 7
+        # translated locales carry passed audit ledger rows for all 6 keys.
+        "wire.errors.approval_signing",
         "wire.errors.auth",
         "wire.errors.desktop",
         # Receipt-bound skill adoption owns its preview/consent vocabulary.
@@ -310,6 +313,7 @@ def test_shipped_wire_namespaces_exist() -> None:
     assert catalogues.load_catalogue("en", "wire.credential_delete") != {}
     assert catalogues.load_catalogue("en", "wire.sessions_files") != {}
     assert catalogues.load_catalogue("en", "wire.errors.approval") != {}
+    assert catalogues.load_catalogue("en", "wire.errors.approval_signing") != {}
     assert "tui.welcome" in catalogues.namespaces("en")
     assert catalogues.load_catalogue("en", "tui.welcome") != {}
 

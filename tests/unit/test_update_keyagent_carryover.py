@@ -13,7 +13,7 @@ import stat
 import sys
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Callable
 
 import pytest
 
@@ -51,9 +51,7 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(update_mod, "write_stable_launchers", lambda _g: ([], []))
     monkeypatch.setattr(update_mod, "ensure_daemon_image", lambda _g: None)
     monkeypatch.setattr(update_mod, "_HOST_IS_MACOS", True)
-    monkeypatch.setattr(
-        trust, "load_anchor", lambda uid=None: _se_anchor_load(None)
-    )
+    monkeypatch.setattr(trust, "load_anchor", lambda uid=None: _se_anchor_load(None))
 
     # Path-specific destination failure hook: (app_path, marker_bytes) -> raise or None
     hooks: list[Callable[[Path, bytes], None] | None] = [None]
@@ -78,9 +76,7 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
             raise KeyagentError("unverified", "bad test bundle")
         return "fake verified"
 
-    monkeypatch.setattr(
-        "local_operator.operator.macos.keyagent.verify_bundle", fake_verify_bundle
-    )
+    monkeypatch.setattr("local_operator.operator.macos.keyagent.verify_bundle", fake_verify_bundle)
     monkeypatch.setattr(update_mod, "_TEST_VERIFY_HOOKS", hooks, raising=False)
     monkeypatch.setattr(update_mod, "_TEST_VERIFIED_PATHS", verified_paths, raising=False)
     return tmp_path
@@ -178,10 +174,20 @@ def _snapshot_tree(root: Path) -> dict[str, tuple[int, int, bytes]]:
         if p.is_symlink():
             out[rel] = (stat.S_IMODE(st.st_mode), st.st_mtime_ns, os.readlink(p).encode())
         elif p.is_file():
-            out[rel] = (stat.S_IMODE(st.st_mode), st.st_mtime_ns, hashlib.sha256(p.read_bytes()).digest())
+            out[rel] = (
+                stat.S_IMODE(st.st_mode),
+                st.st_mtime_ns,
+                hashlib.sha256(p.read_bytes()).digest(),
+            )
         else:
             out[rel] = (stat.S_IMODE(st.st_mode), st.st_mtime_ns, b"dir")
     return out
+
+
+def _current_resolved() -> Path:
+    current = update_mod.current_generation()
+    assert current is not None
+    return current.resolve()
 
 
 def test_carries_from_current_preserving_modes_bytes_symlinks_and_source_readonly(
@@ -206,13 +212,11 @@ def test_carries_from_current_preserving_modes_bytes_symlinks_and_source_readonl
         runner=_fake_runner("0.70.7"),
     )
     assert promoted.resolve() != donor.resolve()
-    assert update_mod.current_generation().resolve() == promoted.resolve()
+    assert _current_resolved() == promoted.resolve()
 
     dest_app = _bundle(promoted)
     assert (dest_app / "Contents" / "bundle.marker").read_bytes() == b"GOOD-CURRENT"
-    assert (dest_app / "Contents" / "MacOS" / "lop-keyagent").read_bytes() == (
-        exe_src.read_bytes()
-    )
+    assert (dest_app / "Contents" / "MacOS" / "lop-keyagent").read_bytes() == (exe_src.read_bytes())
     assert stat.S_IMODE((dest_app / "Contents" / "MacOS" / "lop-keyagent").stat().st_mode) == 0o755
     assert (dest_app / "Contents" / "marker-link").is_symlink()
     assert (dest_app / "Contents" / "marker-link").read_bytes() == b"GOOD-CURRENT"
@@ -221,9 +225,9 @@ def test_carries_from_current_preserving_modes_bytes_symlinks_and_source_readonl
     assert _snapshot_tree(donor / "tools") == before
     assert not (promoted / tx.ATTEMPT_NAME).exists()
     verified: list[Path] = getattr(update_mod, "_TEST_VERIFIED_PATHS")
-    assert any(p.resolve() == dest_app.resolve() for p in verified), (
-        "verify_bundle must run on the DESTINATION candidate bundle"
-    )
+    assert any(
+        p.resolve() == dest_app.resolve() for p in verified
+    ), "verify_bundle must run on the DESTINATION candidate bundle"
 
 
 def test_candidate_already_carrying_verified_bundle_is_kept(
@@ -248,7 +252,10 @@ def test_carryover_tries_next_source_after_failed_destination_verify_and_cleans_
     # current the failing donor so current-first priority is exercised too.
     good = _make_generation("20261201T000000Z-good", marker=b"GOOD-NEXT", mtime_offset=-500.0)
     bad = _make_generation(
-        "20261202T000000Z-bad", marker=b"HOOK-FAIL", extra_file="stale-from-bad", mtime_offset=-100.0
+        "20261202T000000Z-bad",
+        marker=b"HOOK-FAIL",
+        extra_file="stale-from-bad",
+        mtime_offset=-100.0,
     )
     update_mod.flip_pointer(bad)
 
@@ -269,9 +276,9 @@ def test_carryover_tries_next_source_after_failed_destination_verify_and_cleans_
     )
     dest_app = _bundle(promoted)
     assert (dest_app / "Contents" / "bundle.marker").read_bytes() == b"GOOD-NEXT"
-    assert not (dest_app / "Contents" / "stale-from-bad").exists(), (
-        "partial copy from failed donor must be removed before next donor"
-    )
+    assert not (
+        dest_app / "Contents" / "stale-from-bad"
+    ).exists(), "partial copy from failed donor must be removed before next donor"
     assert good.resolve() != promoted.resolve()
 
 
@@ -313,9 +320,11 @@ def test_secure_enclave_host_refuses_without_bundle_leaves_pointer_and_no_leak(
     monkeypatch.setattr(trust, "load_anchor", lambda uid=None: _se_anchor_load("secure-enclave"))
     prev = _make_generation("20261201T000000Z-prev", marker=None)
     update_mod.flip_pointer(prev)
-    before_ops = set((update_mod.stable_root() / ".update-operations").glob("*.json")) if (
-        update_mod.stable_root() / ".update-operations"
-    ).exists() else set()
+    before_ops = (
+        set((update_mod.stable_root() / ".update-operations").glob("*.json"))
+        if (update_mod.stable_root() / ".update-operations").exists()
+        else set()
+    )
 
     with pytest.raises(update_mod.UpdateError) as caught:
         update_mod.install_into_generation(
@@ -329,7 +338,7 @@ def test_secure_enclave_host_refuses_without_bundle_leaves_pointer_and_no_leak(
     assert "lop update" in text and "--backend file-only" in text
 
     # Prior current pointer unchanged.
-    assert update_mod.current_generation().resolve() == prev.resolve()
+    assert _current_resolved() == prev.resolve()
     # No leftover generation directories, no attempt records.
     gens = sorted(p.name for p in update_mod.generations_dir().iterdir())
     assert gens == [prev.name], gens
@@ -358,7 +367,7 @@ def test_source_install_without_bundle_unchanged_when_not_secure_enclave_host(
     promoted = update_mod.install_into_generation(
         home / "src", version="0.70.7", runner=_fake_runner("0.70.7")
     )
-    assert update_mod.current_generation().resolve() == promoted.resolve()
+    assert _current_resolved() == promoted.resolve()
     assert not _bundle(promoted).exists()
 
 

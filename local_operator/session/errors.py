@@ -634,6 +634,35 @@ class ApprovalDetailReviewRequired(ValueError, RuntimeError):
         super().__init__(render_resolved(wire_errors_approval.review_in_terminal()))
 
 
+#: ``bridge_decide`` decision refusals are NOT session-gate loosenings and BOTH of
+#: their words (approve and deny) are authority-increasing. These notices follow the
+#: plain-constant convention ``OPERATOR_AUTHORITY_REQUIRED_NOTICE`` and
+#: ``CARD_APPROVAL_REFUSED_NOTICE`` already set on ``bridge_decide`` refusals: rebuilt
+#: locally from the closed ``code`` + enumerated ``trigger``, never read off peer
+#: prose. They never mention ``/approvals`` (no session gate is at stake here), never
+#: offer a paired phone (a node's ``site:v1:`` card refuses phone answers), and never
+#: claim ``Denying it works from here`` (a bridge deny also needs signing).
+DECISION_AUTHORITY_REQUIRED_NOTICE = (
+    "This decision is still waiting: only the operator can decide it and this "
+    "connection could not prove operator authority, so nothing was sent. Answer it "
+    "from Local Operator on your computer (updated to the latest release), or from "
+    "the console that started this session. The card stays open until you answer it."
+)
+DECISION_AUTHORITY_UNCONFIGURED_NOTICE = (
+    "This decision is still waiting: operator authority is not set up on this "
+    "computer (no operator key is installed here), so nothing was signed or sent. "
+    "Ask Local Operator to set up operator authority on this computer, then answer "
+    "it again. The card stays open until you answer it."
+)
+DECISION_SIGNER_UNAVAILABLE_NOTICE = (
+    "This decision is still waiting: local operator-key signing isn't working on "
+    "this computer (the key helper is missing, unverified, or failed to run), so "
+    "nothing was signed or sent. Repair this install with lop update or by "
+    "reinstalling Local Operator, then answer it again from this computer. "
+    "The card stays open until you answer it."
+)
+
+
 class OperatorAuthorityRequired(ValueError, RuntimeError):
     """This request would loosen a running gate, and did not come from its console.
 
@@ -683,7 +712,11 @@ class OperatorAuthorityRequired(ValueError, RuntimeError):
     def __init__(self, message: str | None = None, *, trigger: str = "") -> None:
         # Kept so the transport can forward the TOKEN rather than any prose, and
         # so the far side picks the same sentence locally.
-        self.trigger = trigger if trigger in ("slash", "slash_result", "approval_answer") else ""
+        self.trigger = (
+            trigger
+            if trigger in ("slash", "slash_result", "approval_answer", "bridge_decide")
+            else ""
+        )
         if message is None:
             from local_operator.harness.approval import (
                 CARD_APPROVAL_REFUSED_NOTICE,
@@ -692,7 +725,13 @@ class OperatorAuthorityRequired(ValueError, RuntimeError):
                 OPERATOR_AUTHORITY_REQUIRED_UNCONFIGURED_NOTICE,
             )
 
-            if self.trigger in self.CARD_OPS:
+            if self.trigger == "bridge_decide":
+                message = (
+                    DECISION_AUTHORITY_UNCONFIGURED_NOTICE
+                    if self.unconfigured
+                    else DECISION_AUTHORITY_REQUIRED_NOTICE
+                )
+            elif self.trigger in self.CARD_OPS:
                 message = (
                     CARD_APPROVAL_REFUSED_UNCONFIGURED_NOTICE
                     if self.unconfigured
@@ -749,11 +788,14 @@ class OperatorSignerUnavailable(OperatorAuthorityRequired):
             from local_operator.i18n.keys import wire_errors_approval_signing
             from local_operator.i18n.messages import render_resolved
 
-            message = render_resolved(
-                wire_errors_approval_signing.signer_unavailable_card()
-                if trigger in self.CARD_OPS
-                else wire_errors_approval_signing.signer_unavailable_command()
-            )
+            if trigger == "bridge_decide":
+                message = DECISION_SIGNER_UNAVAILABLE_NOTICE
+            else:
+                message = render_resolved(
+                    wire_errors_approval_signing.signer_unavailable_card()
+                    if trigger in self.CARD_OPS
+                    else wire_errors_approval_signing.signer_unavailable_command()
+                )
         super().__init__(message, trigger=trigger)
 
 
@@ -774,7 +816,7 @@ class OperatorGestureNotCompleted(OperatorAuthorityRequired):
 
             message = render_resolved(
                 wire_errors_approval_signing.gesture_not_completed_card()
-                if trigger in self.CARD_OPS
+                if trigger in self.CARD_OPS or trigger == "bridge_decide"
                 else wire_errors_approval_signing.gesture_not_completed_command()
             )
         super().__init__(message, trigger=trigger)
@@ -797,10 +839,25 @@ class OperatorChallengeUnavailable(OperatorAuthorityRequired):
 
             message = render_resolved(
                 wire_errors_approval_signing.challenge_unavailable_card()
-                if trigger in self.CARD_OPS
+                if trigger in self.CARD_OPS or trigger == "bridge_decide"
                 else wire_errors_approval_signing.challenge_unavailable_command()
             )
         super().__init__(message, trigger=trigger)
+
+
+#: Closed ``code`` vocabulary of :class:`OperatorAuthorityRequired` and its typed
+#: subclasses. Routes that receive a dict verdict rather than an exception (such as
+#: ``AttachedSession.bridge_decide``) use it to tell an authority/signer refusal
+#: (card still undecided, 422) from an ordinary settled-ask refusal (409).
+OPERATOR_AUTHORITY_REFUSAL_CODES = frozenset(
+    {
+        OperatorAuthorityRequired.code,
+        OperatorAuthorityUnconfigured.code,
+        OperatorSignerUnavailable.code,
+        OperatorGestureNotCompleted.code,
+        OperatorChallengeUnavailable.code,
+    }
+)
 
 
 class ProfileRegistryUnavailable(ValueError):

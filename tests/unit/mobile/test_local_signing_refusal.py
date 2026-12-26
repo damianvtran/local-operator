@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -25,8 +26,8 @@ from local_operator.mobile.attach_client import AttachClient
 from local_operator.operator import trust
 from local_operator.operator.keychain import KeyBackendError
 from local_operator.operator.macos.keyagent import USAGE_REFUSED, KeyagentError
-from local_operator.operator.verify import key_id_for
 from local_operator.session.errors import (
+    DECISION_SIGNER_UNAVAILABLE_NOTICE,
     OperatorAuthorityRequired,
     OperatorAuthorityUnconfigured,
     OperatorChallengeUnavailable,
@@ -43,7 +44,7 @@ from tests.unit.session.runtime.test_approval_authority_seam import (
 
 
 @pytest.fixture
-def config_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+def config_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
     monkeypatch.setenv("HOME", str(tmp_path))
     reset_operator_caps_for_tests()
@@ -189,8 +190,12 @@ async def test_usage_refusal_is_broken_signer_not_user_cancel() -> None:
     [
         lambda: _key_err_from_keyagent(KeyagentError("cancelled", "user cancelled")),
         lambda: _key_err_from_keyagent(KeyagentError("timeout", "timed out")),
-        lambda: _key_err_from_keyagent(KeyagentError("refused", "cancelled", status=-128, site="signature")),
-        lambda: _key_err_from_keyagent(KeyagentError("refused", "touch id failed", status=-25293, site="signature")),
+        lambda: _key_err_from_keyagent(
+            KeyagentError("refused", "cancelled", status=-128, site="signature")
+        ),
+        lambda: _key_err_from_keyagent(
+            KeyagentError("refused", "touch id failed", status=-25293, site="signature")
+        ),
         lambda: KeyBackendError("auth failed", status=-25293),
     ],
 )
@@ -271,16 +276,31 @@ async def test_challenge_minting_failures_raise_challenge_unavailable(mode: str)
 
 @pytest.mark.asyncio
 async def test_new_codes_round_trip_through_admission_error_and_deny_is_ordinary() -> None:
-    for cls in (OperatorSignerUnavailable, OperatorGestureNotCompleted, OperatorChallengeUnavailable):
+    for cls in (
+        OperatorSignerUnavailable,
+        OperatorGestureNotCompleted,
+        OperatorChallengeUnavailable,
+    ):
         for trigger in ("approval_answer", "slash_result"):
             raised = cls(trigger=trigger)
             rebuilt = admission_error(cls.code, None, trigger)
             assert type(rebuilt) is cls
             assert str(rebuilt) == str(raised)
             assert rebuilt.code == cls.code
+        # ``bridge_decide`` round-trips as its own closed token with decision copy
+        # that never names ``/approvals`` gate loosening or a paired phone.
+        decision = cls(trigger="bridge_decide")
+        rebuilt_decision = admission_error(cls.code, None, "bridge_decide")
+        assert type(rebuilt_decision) is cls
+        assert rebuilt_decision is not None and rebuilt_decision.trigger == "bridge_decide"
+        assert str(rebuilt_decision) == str(decision)
+        assert "/approvals" not in str(decision)
+        assert "phone" not in str(decision).lower()
+
         # Unknown trigger is dropped to "" and yields the command sentence.
         fallback = admission_error(cls.code, None, "evil prose; rm -rf /")
-        assert fallback is not None and fallback.trigger == ""
+        assert isinstance(fallback, OperatorAuthorityRequired)
+        assert fallback.trigger == ""
 
     # Deny (approved=False) and non-loosening frames never reach signing on a non-capable client.
     client, wire_calls = _bare_client()
@@ -495,9 +515,8 @@ async def test_loopback_real_file_only_signature_admits_approval_and_loosening(
 async def test_spawn_capability_path_is_prompt_free_and_old_runtime_still_sends_unsigned(
     config_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from local_operator.harness.approval import remember_operator_cap
-
     import local_operator.mobile.attach_client as ac
+    from local_operator.harness.approval import remember_operator_cap
     from local_operator.session.attached import AttachedSession
 
     anchor = _file_only_installed_anchor(monkeypatch, config_root)
@@ -533,14 +552,16 @@ async def test_spawn_capability_path_is_prompt_free_and_old_runtime_still_sends_
             live.record, "sess-1", config_dir=config_root, takeover_factory=_never_take_over
         )
         remote.subscribe(lambda _e: None)
-        assert remote._client._authority_bearing is True
+        client2 = remote._client
+        assert client2 is not None
+        assert client2._authority_bearing is True
         monkeypatch.setattr(
             ac, "sign_challenge", lambda **_kw: pytest.fail("capable path must never sign")
         )
         card2 = await _park_a_card(live.handle)
         pending2 = live.handle._fold.projection.pending
         assert pending2 is not None and pending2.request_id != rid
-        await asyncio.wait_for(remote._client.approval_answer(pending2.request_id, True), 10)
+        await asyncio.wait_for(client2.approval_answer(pending2.request_id, True), 10)
         assert await asyncio.wait_for(card2, timeout=5) is True
         assert live.handle._fold.projection.pending is None
     finally:
@@ -570,7 +591,7 @@ async def test_desktop_http_route_loopback_422_still_pending_and_deny_200(
     expected_code: str,
     expected_cls: type,
 ) -> None:
-    """Full real path: FastAPI route -> AttachedSession.answer_gate -> AttachClient -> RuntimeServer."""
+    """Full real path: FastAPI route -> AttachedSession.answer_gate -> client -> RuntimeServer."""
     import os
 
     from fastapi import FastAPI
@@ -603,16 +624,19 @@ async def test_desktop_http_route_loopback_422_still_pending_and_deny_200(
         real_sign = ac.sign_challenge
 
         if sign_failure == "absent_keyagent":
+
             def broken_sign(**_kw: Any) -> Any:
                 raise _key_err_from_keyagent(KeyagentError("absent", "missing bundle"))
 
             monkeypatch.setattr(ac, "sign_challenge", broken_sign)
         elif sign_failure == "cancelled":
+
             def cancelled_sign(**_kw: Any) -> Any:
                 raise _key_err_from_keyagent(KeyagentError("cancelled", "user cancelled"))
 
             monkeypatch.setattr(ac, "sign_challenge", cancelled_sign)
         elif sign_failure == "no_key":
+
             def no_key_sign(**_kw: Any) -> Any:
                 raise KeyBackendError("no operator key on this machine — setup needed")
 
@@ -742,3 +766,298 @@ async def test_desktop_prv_branch_keeps_422_without_still_pending(
                 assert "still_pending" not in detail
     finally:
         await pool.close()
+
+
+def test_keyagent_lookup_timeout_vs_sign_timeout_classification(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MINOR-1: lookup timeout (before any sheet) is a signer failure; sign timeout is a gesture."""
+    from local_operator.mobile.attach_client import _local_signing_refusal
+    from local_operator.operator.keychain import SecureEnclaveBackend
+    from local_operator.operator.macos import keyagent as keyagent_mod
+
+    def timeout_public() -> bytes:
+        raise KeyagentError("timeout", "the key agent did not answer within 10s")
+
+    backend = SecureEnclaveBackend()
+    monkeypatch.setattr(backend, "_client", lambda: SimpleNamespace(public=timeout_public))
+    with pytest.raises(KeyBackendError) as lookup_caught:
+        backend.load()
+    assert lookup_caught.value.phase == "load"
+    for trig in ("bridge_decide", "approval_answer", "slash_result"):
+        refusal = _local_signing_refusal(lookup_caught.value, trigger=trig)
+        assert isinstance(refusal, OperatorSignerUnavailable), trig
+        assert refusal.code == "operator_signer_unavailable"
+        assert refusal.trigger == trig
+
+    # Sign site: a real load() returns a signer, then its sign() times out after the sheet.
+    point = b"\x04" + b"\x01" * 64
+
+    class _TimeoutSignClient:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+
+        def public(self) -> bytes:
+            return point
+
+        def sign(self, _message: bytes, *, timeout: float) -> bytes:
+            raise KeyagentError("timeout", "the key agent did not answer within 60s")
+
+    monkeypatch.setattr(keyagent_mod, "KeyagentClient", _TimeoutSignClient)
+    signer = SecureEnclaveBackend().load()
+    assert signer is not None
+    with pytest.raises(KeyBackendError) as sign_caught:
+        signer.sign(b"message")
+    assert sign_caught.value.phase == "sign"
+    sign_refusal = _local_signing_refusal(sign_caught.value, trigger="bridge_decide")
+    assert isinstance(sign_refusal, OperatorGestureNotCompleted)
+    assert sign_refusal.code == "operator_gesture_not_completed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("site_target", [True, False])
+async def test_bridge_decide_local_failures_are_decision_typed_not_gate_copy(
+    site_target: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import local_operator.mobile.attach_client as ac
+    from local_operator.browser_bridge.site_approval import site_ask_question
+
+    ask_id = "a-site" if site_target else "a-bridge"
+    if site_target:
+        card = site_ask_question(
+            origin="https://docs.example",
+            node_name="node-a",
+            node_device_id="d_node",
+            entry_id="e-1",
+        )
+        qid = str(card["question_id"])
+    else:
+        qid = "bmsg_" + "cd" * 16
+
+    def absent_sign(**_kw: Any) -> Any:
+        raise _key_err_from_keyagent(KeyagentError("absent", "bundle missing"))
+
+    monkeypatch.setattr(ac, "sign_challenge", absent_sign)
+    client, wire_calls = _bare_client()
+    frame = {"op": "bridge_decide", "ask_id": ask_id, "question_id": qid, "word": "approve"}
+    with pytest.raises(OperatorSignerUnavailable) as caught:
+        await client._present_operator_signature(dict(frame))
+    assert caught.value.code == "operator_signer_unavailable"
+    assert caught.value.trigger == "bridge_decide"
+    assert str(caught.value) == DECISION_SIGNER_UNAVAILABLE_NOTICE
+    assert "/approvals" not in str(caught.value)
+    assert "phone" not in str(caught.value).lower()
+    assert "gate" not in str(caught.value).lower()
+    assert wire_calls == ["operator_challenge"], wire_calls
+
+    # Gesture cancelled / timed out: reuses the phone-free, /approvals-free card copy.
+    def cancel_sign(**_kw: Any) -> Any:
+        raise _key_err_from_keyagent(KeyagentError("cancelled", "user cancelled"))
+
+    monkeypatch.setattr(ac, "sign_challenge", cancel_sign)
+    client, wire_calls = _bare_client()
+    with pytest.raises(OperatorGestureNotCompleted) as gesture_caught:
+        await client._present_operator_signature(dict(frame))
+    assert gesture_caught.value.trigger == "bridge_decide"
+    assert "/approvals" not in str(gesture_caught.value)
+    assert "phone" not in str(gesture_caught.value).lower()
+    assert wire_calls == ["operator_challenge"]
+
+    # No operator key on this computer: unconfigured code with no gate or phone copy.
+    def no_key_sign(**_kw: Any) -> Any:
+        raise KeyBackendError("no operator key on this machine — set up operator authority")
+
+    monkeypatch.setattr(ac, "sign_challenge", no_key_sign)
+    client, _ = _bare_client()
+    with pytest.raises(OperatorAuthorityUnconfigured) as unconf_caught:
+        await client._present_operator_signature(dict(frame))
+    assert unconf_caught.value.trigger == "bridge_decide"
+    assert "/approvals" not in str(unconf_caught.value)
+    assert "phone" not in str(unconf_caught.value).lower()
+
+    # Capability holder (spawn capability) never challenges/signs: frame untouched.
+    client_cap, cap_calls = _bare_client()
+    client_cap._authority_bearing = True
+    assert await client_cap._present_operator_signature(dict(frame)) == frame
+    assert cap_calls == []
+
+
+@pytest.mark.asyncio
+async def test_ask_verdict_keeps_typed_authority_code_and_plain_refusal_shape() -> None:
+    from local_operator.session.attached import AttachedSession
+
+    facade = object.__new__(AttachedSession)
+
+    async def raise_authority() -> str:
+        raise OperatorSignerUnavailable(trigger="bridge_decide")
+
+    verdict = await facade._ask_verdict(raise_authority)
+    assert verdict == {
+        "ok": False,
+        "error": DECISION_SIGNER_UNAVAILABLE_NOTICE,
+        "code": "operator_signer_unavailable",
+    }
+
+    async def raise_plain() -> str:
+        raise RuntimeError("already answered by desktop.")
+
+    assert await facade._ask_verdict(raise_plain) == {
+        "ok": False,
+        "error": "already answered by desktop.",
+    }
+
+
+@pytest.mark.asyncio
+async def test_unnoted_site_bridge_decide_keeps_runtime_challenge_refusal_message(
+    config_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real runtime refuses an unverified site decide challenge; its specific copy survives."""
+    import local_operator.mobile.attach_client as ac
+    from local_operator.browser_bridge.site_approval import site_ask_question
+
+    anchor = _file_only_installed_anchor(monkeypatch, config_root)
+    live = await _serve(config_root, operator_cap=mint_operator_cap(), operator_anchor=anchor)
+    remote = None
+    try:
+        remote = await _connected_follower(config_root, live.record)
+        card = site_ask_question(
+            origin="https://docs.example",
+            node_name="node-a",
+            node_device_id="d_node",
+            entry_id="entry-unnoted",
+        )
+        qid = str(card["question_id"])
+        wire_ops: list[str] = []
+        orig_on_request = live.runtime._on_request
+
+        async def spy_on_request(frame: dict[str, Any], conn: Any) -> None:
+            if frame.get("op"):
+                wire_ops.append(str(frame["op"]))
+            await orig_on_request(frame, conn)
+
+        monkeypatch.setattr(live.runtime, "_on_request", spy_on_request)
+        monkeypatch.setattr(
+            ac,
+            "sign_challenge",
+            lambda **_kw: pytest.fail("must never sign when challenge was refused"),
+        )
+
+        # Direct bridge_decide without bridge_decision_target's verification note:
+        # operator_challenge refuses at server.py's site_card_verified gate.
+        verdict = await remote.bridge_decide("a-site", qid, "approve")
+        assert verdict["ok"] is False, verdict
+        assert verdict.get("code") == "operator_challenge_unavailable", verdict
+        assert "not from a phone or the node itself" in str(verdict["error"]), verdict
+        assert "updated to the latest release" in str(verdict["error"]), verdict
+        assert "/approvals" not in str(verdict["error"])
+        assert "operator_challenge" in wire_ops and "bridge_decide" not in wire_ops
+    finally:
+        if remote is not None:
+            await remote.dispose()
+        await live.close(config_root)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("word", ["Approve", "Deny"])
+async def test_desktop_route_bridge_decide_signer_failure_422_not_409_and_card_open(
+    config_root: Path, monkeypatch: pytest.MonkeyPatch, word: str
+) -> None:
+    """Site bridge_decide local signer failure: 422 typed code + still_pending, not 409."""
+    import os
+
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    from local_operator.browser_bridge.site_approval import site_ask_question
+    from local_operator.config import ConfigManager
+    from local_operator.server.routes import capabilities, desktop_sessions
+    from local_operator.server.utils.desktop_sessions import DesktopSessions
+
+    for name in list(os.environ):
+        if name.startswith("CMUX_"):
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("LOCAL_OPERATOR_DESKTOP_TOKEN", "decide-token")
+
+    anchor = _file_only_installed_anchor(monkeypatch, config_root)
+    live = await _serve(config_root, operator_cap=mint_operator_cap(), operator_anchor=anchor)
+    remote = None
+    pool = DesktopSessions(config_root)
+    try:
+        remote = await _connected_follower(config_root, live.record)
+        card_q = site_ask_question(
+            origin="https://docs.example",
+            node_name="node-a",
+            node_device_id="d_node",
+            entry_id="entry-route",
+        )
+        ask_row = SimpleNamespace(ask_id="a-site", questions=[card_q])
+        remote._frontend_store = SimpleNamespace(
+            state=SimpleNamespace(epoch="epoch-1", asks=[ask_row])
+        )
+
+        wire_ops: list[str] = []
+        orig_on_request = live.runtime._on_request
+
+        async def spy_on_request(frame: dict[str, Any], conn: Any) -> None:
+            if frame.get("op"):
+                wire_ops.append(str(frame["op"]))
+            await orig_on_request(frame, conn)
+
+        monkeypatch.setattr(live.runtime, "_on_request", spy_on_request)
+
+        import local_operator.mobile.attach_client as ac
+
+        def broken_sign(**_kw: Any) -> Any:
+            raise _key_err_from_keyagent(KeyagentError("absent", "missing bundle"))
+
+        monkeypatch.setattr(ac, "sign_challenge", broken_sign)
+
+        app = FastAPI()
+        app.state.config_manager = ConfigManager(config_root)
+        app.state.desktop_sessions = pool
+        app.include_router(desktop_sessions.router)
+        app.include_router(capabilities.router)
+        sid = await pool.create(str(config_root))
+
+        async with pool.session(sid) as bridge:
+            bridge.remote = remote
+            async with AsyncClient(
+                transport=ASGITransport(app=app),
+                base_url="http://localhost",
+                headers={"Authorization": "Bearer decide-token"},
+            ) as http:
+                url = f"/v1/desktop/sessions/{sid}/answers"
+                refused = await http.post(
+                    url,
+                    json={"ask_id": "a-site", "answers": {"site-access": [word]}},
+                )
+                assert refused.status_code == 422, refused.text
+                detail = refused.json()["detail"]
+                assert detail["code"] == "operator_signer_unavailable", detail
+                assert detail["still_pending"] is True, detail
+                assert detail["text"] == DECISION_SIGNER_UNAVAILABLE_NOTICE
+                assert "/approvals" not in detail["text"]
+                assert "phone" not in detail["text"].lower()
+                assert "operator_challenge" in wire_ops
+                assert "bridge_decide" not in wire_ops, wire_ops
+                assert remote._frontend_store.state.asks == [ask_row]
+
+                # Ordinary non-authority refusal verdicts on the same branch keep 409.
+                async def plain_refuse(*_a: Any) -> dict[str, Any]:
+                    return {"ok": False, "error": "already answered by desktop."}
+
+                bridge.remote = _inert_remote(
+                    frontend_state=SimpleNamespace(epoch="epoch-1", asks=[ask_row]),
+                    bridge_decide=plain_refuse,
+                )
+                ordinary = await http.post(
+                    url,
+                    json={"ask_id": "a-site", "answers": {"site-access": [word]}},
+                )
+                assert ordinary.status_code == 409, ordinary.text
+                assert ordinary.json()["detail"] == "already answered by desktop."
+    finally:
+        await pool.close()
+        if remote is not None:
+            await remote.dispose()
+        await live.close(config_root)
