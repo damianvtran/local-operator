@@ -3414,6 +3414,29 @@ async def run_guest_worker(
                 and not isinstance(raw_git_secret_defects, bool)
                 else 0
             )
+            core_warm_evidence_verify_ran = bool(
+                core_cv_telemetry.get("warm_evidence_verify_ran", False)
+            )
+            core_warm_evidence_verify_fast_exit = bool(
+                core_cv_telemetry.get("warm_evidence_verify_fast_exit", False)
+            )
+            raw_wev_imgs = core_cv_telemetry.get("warm_evidence_verify_images_attached", 0)
+            core_warm_evidence_verify_images_attached = (
+                int(raw_wev_imgs)
+                if isinstance(raw_wev_imgs, int) and not isinstance(raw_wev_imgs, bool)
+                else 0
+            )
+            raw_wev_diff_chars = core_cv_telemetry.get(
+                "warm_evidence_verify_structural_diff_chars", 0
+            )
+            core_warm_evidence_verify_structural_diff_chars = (
+                int(raw_wev_diff_chars)
+                if isinstance(raw_wev_diff_chars, int) and not isinstance(raw_wev_diff_chars, bool)
+                else 0
+            )
+            core_early_surrender_triggered = bool(
+                core_cv_telemetry.get("early_surrender_triggered", False)
+            )
 
             elapsed_s = round(time.monotonic() - started_monotonic, 3)
             outcome: dict[str, Any] = {
@@ -3539,6 +3562,13 @@ async def run_guest_worker(
                 "warm_verify_budget_hit": core_warm_verify_budget_hit,
                 "structural_diff_defects": core_structural_diff_defects,
                 "git_secret_leak_defects": core_git_secret_leak_defects,
+                "warm_evidence_verify_ran": core_warm_evidence_verify_ran,
+                "warm_evidence_verify_fast_exit": core_warm_evidence_verify_fast_exit,
+                "warm_evidence_verify_images_attached": (core_warm_evidence_verify_images_attached),
+                "warm_evidence_verify_structural_diff_chars": (
+                    core_warm_evidence_verify_structural_diff_chars
+                ),
+                "early_surrender_triggered": core_early_surrender_triggered,
                 "warm_audit_triggered": warm_audit_triggered,
                 "warm_audit_rounds_completed": warm_audit_rounds_completed,
                 "warm_audit_caveats_detected": warm_audit_caveats_detected,

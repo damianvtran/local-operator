@@ -1288,12 +1288,17 @@ def _format_same_origin_get_result(
     header = f"Same-origin GET ({safe_url}) -> HTTP {status} ({ctype or 'unknown'}){trunc_note}:"
     inline_text_body = safe_body
     if spill_note:
-        # Reserve room so the spill pointer survives the 3,500-char targeted
-        # summary cap even for long URLs.
-        max_inline_for_note = max(512, MAX_SAME_ORIGIN_GET_BODY_CHARS - len(spill_note) - 4)
+        # Place the spill pointer immediately after the header AND reserve
+        # header + spill_note + tab-header headroom against _inspect_tab_via_cdp's
+        # 3,500-char targeted_cap so the pointer always survives truncation even
+        # on long API URLs.
+        tab_header_headroom = 384
+        targeted_get_cap = 3_500
+        available = targeted_get_cap - tab_header_headroom - len(header) - len(spill_note) - 4
+        max_inline_for_note = max(256, min(MAX_SAME_ORIGIN_GET_BODY_CHARS, available))
         inline_text_body = safe_body[:max_inline_for_note]
     formatted = (
-        f"{header}\n{inline_text_body}{spill_note}"
+        f"{header}{spill_note}\n{inline_text_body}"
         if inline_text_body
         else f"{header} (empty body){spill_note}"
     )

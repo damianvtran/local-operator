@@ -3034,7 +3034,9 @@ def detect_early_surrender_admissions(
         return []
 
     reply_has_incomplete_cue = any(
-        _EARLY_SURRENDER_INCOMPLETE_CUE_RE.search(norm) is not None for _s, norm in sentences
+        _EARLY_SURRENDER_INCOMPLETE_CUE_RE.search(norm) is not None
+        and _EARLY_SURRENDER_RESOLVED_HISTORY_RE.search(norm) is None
+        for _s, norm in sentences
     )
 
     seen: set[str] = set()
@@ -3043,14 +3045,22 @@ def detect_early_surrender_admissions(
     for item, normalized in sentences:
         if _EARLY_SURRENDER_EXEMPTION_RE.search(normalized) is not None:
             continue
+        is_resolved_history = _EARLY_SURRENDER_RESOLVED_HISTORY_RE.search(normalized) is not None
         matched = False
-        if _EARLY_SURRENDER_STOPPING_RE.search(normalized) is not None and reply_has_incomplete_cue:
+        if (
+            _EARLY_SURRENDER_STOPPING_RE.search(normalized) is not None
+            and reply_has_incomplete_cue
+            and not is_resolved_history
+        ):
             matched = True
-        elif _EARLY_SURRENDER_PARTIAL_COUNT_RE.search(normalized) is not None:
+        elif (
+            _EARLY_SURRENDER_PARTIAL_COUNT_RE.search(normalized) is not None
+            and not is_resolved_history
+        ):
             matched = True
         elif (
             _EARLY_SURRENDER_UNFINISHED_MILESTONE_RE.search(normalized) is not None
-            and _EARLY_SURRENDER_RESOLVED_HISTORY_RE.search(normalized) is None
+            and not is_resolved_history
         ):
             matched = True
 

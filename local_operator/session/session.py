@@ -6540,7 +6540,7 @@ def _is_custom_anthropic_proxy_base_url(base_url: str | None) -> bool:
     from urllib.parse import urlsplit
 
     try:
-        host = (urlsplit(base_url.strip()).hostname or "").strip().lower()
+        host = (urlsplit(base_url.strip()).hostname or "").strip().lower().rstrip(".")
     except ValueError:
         return False
     return bool(host) and host != "api.anthropic.com"
@@ -46875,7 +46875,7 @@ class Session:
 
         mutated_entries: list[str] = []
         candidate_paths: list[Path] = []
-        visual_raw_paths: list[str] = []
+        visual_targets: list[tuple[str, Path]] = []
         any_visual_deliverable = False
         any_xlsx_has_charts = False
         seen_real: set[str] = set()
@@ -46963,12 +46963,12 @@ class Session:
                 )
                 if is_visual:
                     any_visual_deliverable = True
-                    visual_raw_paths.append(raw_path)
+                    visual_targets.append((raw_path, resolved))
                 elif resolved.suffix.lower() in {".xlsx", ".xlsm"}:
                     try:
                         if await asyncio.to_thread(xlsx_has_charts, resolved):
                             any_xlsx_has_charts = True
-                            visual_raw_paths.append(raw_path)
+                            visual_targets.append((raw_path, resolved))
                     except Exception:  # noqa: BLE001 — fail open on unreadable workbook
                         pass
                     if (
@@ -47103,12 +47103,28 @@ class Session:
 
         mutated_file_seqs = getattr(ledger, "mutated_file_seqs", None)
         last_img_seq = int(getattr(ledger, "last_image_inspection_seq", 0) or 0)
+        last_img_ns = int(getattr(ledger, "last_image_inspection_ns", 0) or 0)
         uninspected_visual = False
-        if visual_raw_paths:
+        if visual_targets:
             if isinstance(mutated_file_seqs, Mapping):
-                for vp in visual_raw_paths:
+                for vp, vp_resolved in visual_targets:
                     seq_val = int(mutated_file_seqs.get(vp, 0) or 0)
-                    if seq_val == 0 or seq_val > last_img_seq:
+                    if seq_val == 0:
+                        # Files discovered via workspace delta (e.g. bash/pdflatex/ffmpeg)
+                        # are absent from mutated_file_seqs. Mirror Step 2.30's disk-mtime
+                        # check so already-inspected deliverables permit clean fast exit,
+                        # failing open to uninspected if stat() fails or mtime is newer.
+                        if last_img_ns <= 0:
+                            uninspected_visual = True
+                            break
+                        try:
+                            if last_img_ns < vp_resolved.stat().st_mtime_ns:
+                                uninspected_visual = True
+                                break
+                        except OSError:
+                            uninspected_visual = True
+                            break
+                    elif seq_val > last_img_seq:
                         uninspected_visual = True
                         break
             else:
@@ -56243,6 +56259,7 @@ class Session:
                         mutated_entries or delta_visual_defects or _tab_pngs
                     ),
                     allow_retry=(not retry_used and (req_idx + 1) < max_requests),
+                    successful_inspection_calls=router.successful_inspection_calls,
                 )
                 if validation.needs_retry_prompt is not None:
                     retry_used = True

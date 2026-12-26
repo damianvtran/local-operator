@@ -4446,6 +4446,10 @@ def _collect_unembedded_archive_media(
                         ).strip().lower() == "external"
                         unquoted = urllib.parse.unquote(raw_target).split("#", 1)[0].strip()
                         resolved = resolve_ooxml_target(source_member, unquoted)
+                        if not is_external and _lookup_member(member_map, resolved) is not None:
+                            # Valid ECMA-376 internal OPC target (including root-relative
+                            # "/ppt/media/image1.png") confirmed embedded inside the archive.
+                            continue
                         escapes_ppt = unquoted.startswith(
                             "../"
                         ) and not resolved.lower().startswith("ppt/")
@@ -4663,16 +4667,23 @@ def _estimate_formula_range_points(formula: str) -> int:
 
 
 def _extract_chart_val_point_count(val_elem: ET.Element, f_text: str) -> int:
-    """Return number of data points in a ``<c:val>``/``<c:yVal>`` element (0 if unknown)."""
+    """Return number of data points in a ``<c:val>``/``<c:yVal>`` element (0 if unknown).
+
+    Prefer the authoritative ``<c:f>`` range over optional ``<c:numCache>``
+    because openpyxl and programmatic XML edits commonly leave stale cached
+    ``<c:ptCount>`` values until Excel recalculates.
+    """
+    formula_pts = _estimate_formula_range_points(f_text)
+    if formula_pts > 0:
+        return formula_pts
     for elem in val_elem.iter():
         if _local_name(elem.tag) == "ptCount":
             raw_val = (elem.attrib.get("val") or "").strip()
             if raw_val.isdigit():
-                return int(raw_val)
-    pt_count = sum(1 for elem in val_elem.iter() if _local_name(elem.tag) == "pt")
-    if pt_count > 0:
-        return pt_count
-    return _estimate_formula_range_points(f_text)
+                parsed = int(raw_val)
+                if parsed > 0:
+                    return parsed
+    return sum(1 for elem in val_elem.iter() if _local_name(elem.tag) == "pt")
 
 
 @dataclass(frozen=True)
@@ -8894,7 +8905,7 @@ def _diff_markup_structure(
             matches = difflib.get_close_matches(old_lbl, added_pool, n=1, cutoff=0.55)
             if matches:
                 new_lbl = matches[0]
-                added_pool.remove(new_lbl)
+                del added_pool[added_pool.index(new_lbl)]
                 renamed_pairs.append(f"{old_lbl!r}->{new_lbl!r}")
             else:
                 truly_removed.append(old_lbl)
@@ -9029,6 +9040,36 @@ def _diff_odp_structure(pre_path: Path, post_path: Path) -> list[str]:
     return deltas
 
 
+_SIBLING_REVISION_SUFFIX_RE = re.compile(
+    r"(?:[_\-\s.]+(?:v\d+|rev\d*|r\d+|copy|new|old|orig|original|backup|bak|"
+    r"draft|final|updated|edited|revised|fixed|clean|mod|modified|out|output))+$",
+    re.IGNORECASE,
+)
+
+
+def _sibling_stems_related(orig_stem: str, backup_stem: str) -> bool:
+    """Return True when two file stems share a meaningful lineage (min length 3).
+
+    Accepts prefix relationships (``deck`` <-> ``deck_updated``,
+    ``report`` <-> ``report_v2``) and identical/prefix base stems after stripping
+    common revision suffixes (``report_v1`` <-> ``report_v2``), while rejecting
+    short 1–2 char prefixes and unrelated filenames like ``README`` vs ``REPORT``.
+    """
+    o = orig_stem.lower().strip("_- ")
+    b = backup_stem.lower().strip("_- ")
+    if min(len(o), len(b)) < 3:
+        return False
+    if o.startswith(b) or b.startswith(o):
+        return True
+    o_base = _SIBLING_REVISION_SUFFIX_RE.sub("", o).strip("_- ")
+    b_base = _SIBLING_REVISION_SUFFIX_RE.sub("", b).strip("_- ")
+    if min(len(o_base), len(b_base)) >= 3 and (
+        o_base == b_base or o_base.startswith(b_base) or b_base.startswith(o_base)
+    ):
+        return True
+    return False
+
+
 def _resolve_sibling_backup(
     orig_path: Path,
     pre_mutation_backups: Mapping[str, str | Path],
@@ -9044,7 +9085,7 @@ def _resolve_sibling_backup(
     except OSError:
         return None
 
-    candidates: list[tuple[Path, str, str]] = []
+    candidates: list[tuple[Path, str, str, bool]] = []
     for raw_orig, raw_backup in pre_mutation_backups.items():
         if not raw_orig or not raw_backup:
             continue
@@ -9065,22 +9106,31 @@ def _resolve_sibling_backup(
         b_path = Path(raw_backup).expanduser()
         if not b_path.is_absolute() and base_cwd is not None:
             b_path = base_cwd / b_path
-        candidates.append((b_path, b_orig.name, b_orig.stem.lower().strip("_- ")))
+        try:
+            b_orig_exists = b_orig.exists()
+        except OSError:
+            b_orig_exists = True
+        candidates.append((b_path, b_orig.name, b_orig.stem.lower().strip("_- "), b_orig_exists))
 
     if not candidates:
         return None
-    if len(candidates) == 1:
-        b_path, b_name, _stem = candidates[0]
+    # Only allow an unconditional single-candidate fallback for non-markup Office
+    # files whose original baseline was moved/deleted (renamed in place). For
+    # .md/.tex or whenever the baseline still exists untouched on disk, require
+    # meaningful stem relatedness so brand-new REPORT.md never diffs README.md.
+    is_markup = suffix in (".md", ".tex")
+    if not is_markup and len(candidates) == 1 and not candidates[0][3]:
+        b_path, b_name, _stem, _exists = candidates[0]
         return b_path, b_name
 
     orig_stem = orig_path.stem.lower().strip("_- ")
-    prefix_matches = [
+    related_matches = [
         (b_path, b_name)
-        for b_path, b_name, b_stem in candidates
-        if b_stem and (orig_stem.startswith(b_stem) or b_stem.startswith(orig_stem))
+        for b_path, b_name, b_stem, _exists in candidates
+        if _sibling_stems_related(orig_stem, b_stem)
     ]
-    if len(prefix_matches) == 1:
-        return prefix_matches[0]
+    if len(related_matches) == 1:
+        return related_matches[0]
     return None
 
 

@@ -1419,6 +1419,558 @@ async def test_gen33_p4_early_surrender_guard_and_step245_fallback(tmp_path: Pat
     assert tel["skipped_verification_triggered"] is True
 
 
+# ===========================================================================
+# Wave 1 Remediation Regressions (M1-M4, m1-m4, B1 symlink safety, telemetry)
+# ===========================================================================
+
+
+def test_gen33_w1_m1_pptx_opc_root_relative_embedded_media(tmp_path: Path) -> None:
+    """M1: Valid ECMA-376 OPC root-relative Target='/ppt/media/image1.png' must not FP."""
+    valid_root_rel = tmp_path / "opc_root_rel.pptx"
+    with zipfile.ZipFile(valid_root_rel, "w") as zf:
+        zf.writestr(
+            "[Content_Types].xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" '
+            'ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Default Extension="png" ContentType="image/png"/></Types>',
+        )
+        zf.writestr(
+            "ppt/presentation.xml",
+            "<p:presentation "
+            'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"/>',
+        )
+        zf.writestr(
+            "ppt/slides/slide1.xml",
+            '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"/>',
+        )
+        zf.writestr(
+            "ppt/slides/_rels/slide1.xml.rels",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" '
+            'Target="/ppt/media/image1.png"/></Relationships>',
+        )
+        zf.writestr("ppt/media/image1.png", _make_png(16, 16))
+
+    assert ai.check_unembedded_archive_media(valid_root_rel) == []
+
+    # Missing absolute path, file://, Windows drive, escaping ../, and TargetMode="External"
+    # MUST still be caught as blocking PPTX_UNEMBEDDED_MEDIA.
+    bad_pptx = tmp_path / "bad_media.pptx"
+    with zipfile.ZipFile(bad_pptx, "w") as zf:
+        zf.writestr(
+            "ppt/slides/slide1.xml",
+            '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"/>',
+        )
+        zf.writestr(
+            "ppt/slides/_rels/slide1.xml.rels",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" '
+            'Target="/tmp/unembedded.png"/>'
+            '<Relationship Id="rId2" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" '
+            'Target="file:///tmp/photo.png"/>'
+            '<Relationship Id="rId3" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" '
+            'Target="C:\\Users\\a\\pic.png"/>'
+            '<Relationship Id="rId4" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" '
+            'Target="../../escape.png"/>'
+            '<Relationship Id="rId5" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" '
+            'Target="/ppt/media/image1.png" TargetMode="External"/>'
+            "</Relationships>",
+        )
+        zf.writestr("ppt/media/image1.png", _make_png(16, 16))
+
+    findings = ai.check_unembedded_archive_media(bad_pptx)
+    assert len(findings) == 1
+    assert findings[0].code == "PPTX_UNEMBEDDED_MEDIA"
+    assert findings[0].blocking is True
+    assert findings[0].affected_count == 5
+
+
+def test_gen33_w1_m2_xlsx_chart_prefers_formula_over_stale_numcache(tmp_path: Path) -> None:
+    """M2: Authoritative <c:f> overrides stale <c:numCache><c:ptCount> (fixes both FP & FN)."""
+
+    def _pie_chart(f_range: str, cache_pt_count: int, dpt_indices: list[int]) -> str:
+        dpts = "".join(f'<c:dPt><c:idx val="{i}"/></c:dPt>' for i in dpt_indices)
+        pts = "".join(
+            f'<c:pt idx="{i}"><c:v>{(i + 1) * 10}</c:v></c:pt>' for i in range(cache_pt_count)
+        )
+        return (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">'
+            "<c:chart><c:plotArea><c:pieChart><c:ser>"
+            "<c:tx><c:v>Revenue</c:v></c:tx>"
+            f"{dpts}"
+            f"<c:val><c:numRef><c:f>{f_range}</c:f>"
+            f'<c:numCache><c:ptCount val="{cache_pt_count}"/>{pts}</c:numCache>'
+            "</c:numRef></c:val>"
+            "</c:ser></c:pieChart></c:plotArea></c:chart></c:chartSpace>"
+        )
+
+    base_cells: list[tuple[str, str | int]] = [("A1", "Cat"), ("B1", "Val"), ("B2", 10)]
+    pre = _build_xlsx(
+        tmp_path / "pre_pie.xlsx",
+        sheets={"Data": base_cells},
+        charts={"xl/charts/chart1.xml": _pie_chart("Data!$B$2:$B$5", 4, [0, 1, 2, 3])},
+    )
+    # Valid expansion B2:B6 (5 pts) + 5 dPts with stale numCache ptCount=4 -> ZERO findings!
+    post_expand = _build_xlsx(
+        tmp_path / "post_expand.xlsx",
+        sheets={"Data": base_cells},
+        charts={"xl/charts/chart1.xml": _pie_chart("Data!$B$2:$B$6", 4, [0, 1, 2, 3, 4])},
+    )
+    assert ai.inspect_xlsx_chart_integrity(post_expand, backup_path=pre) == []
+
+    # Broken shrink B2:B4 (3 pts) + dangling dPt idx=4 with stale numCache ptCount=5 -> CAUGHT!
+    post_shrink = _build_xlsx(
+        tmp_path / "post_shrink.xlsx",
+        sheets={"Data": base_cells},
+        charts={"xl/charts/chart1.xml": _pie_chart("Data!$B$2:$B$4", 5, [0, 1, 2, 3, 4])},
+    )
+    shrink_findings = ai.inspect_xlsx_chart_integrity(post_shrink)
+    assert any(f.code == "XLSX_CHART_BROKEN_XML" and f.blocking for f in shrink_findings)
+
+    # Fallback when formula has no parseable 1-D range (e.g. literal / empty <c:f>):
+    import xml.etree.ElementTree as ET
+
+    lit_elem = ET.fromstring(
+        '<c:val xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">'
+        '<c:numLit><c:ptCount val="3"/>'
+        '<c:pt idx="0"><c:v>1</c:v></c:pt><c:pt idx="1"><c:v>2</c:v></c:pt>'
+        '<c:pt idx="2"><c:v>3</c:v></c:pt></c:numLit></c:val>'
+    )
+    assert ai._extract_chart_val_point_count(lit_elem, "") == 3
+
+    zero_ptcount_elem = ET.fromstring(
+        '<c:val xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">'
+        '<c:numLit><c:ptCount val="0"/>'
+        '<c:pt idx="0"><c:v>1</c:v></c:pt><c:pt idx="1"><c:v>2</c:v></c:pt>'
+        "</c:numLit></c:val>"
+    )
+    assert ai._extract_chart_val_point_count(zero_ptcount_elem, "") == 2
+
+
+def test_gen33_w1_m3_sibling_backup_rejects_unrelated_md_and_short_stems(tmp_path: Path) -> None:
+    """M3: Untouched README.md never diffs brand-new REPORT.md; short stems never FP."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    readme = repo / "README.md"
+    readme.write_text(
+        "# My Project\n\n## Install\n- Python: 3.12\n- License: MIT\n", encoding="utf-8"
+    )
+    pad = tmp_path / "pad"
+    backups: dict[str, Path] = {}
+    markup_backups: dict[str, Path] = {}
+    al.capture_workspace_baseline(
+        repo,
+        backup_dir=pad / al.PRE_MUTATION_BACKUP_DIRNAME,
+        backups_out=backups,
+        markup_backups_out=markup_backups,
+    )
+    combined = {**backups, **markup_backups}
+
+    # Brand-new REPORT.md alongside untouched README.md -> empty diff!
+    report = repo / "REPORT.md"
+    report.write_text("# Q4 Findings\n\n- Revenue: $1.2M\n", encoding="utf-8")
+    assert ai.build_structural_preservation_diff(combined, [report], cwd=repo) == ""
+
+    # Short 1-2 char stems ("a.md", "re.md") must never prefix-match unrelated files!
+    short_dir = tmp_path / "short_stems"
+    short_dir.mkdir()
+    a_md = short_dir / "a.md"
+    re_md = short_dir / "re.md"
+    a_md.write_text("# Short A\n- Key: 1\n", encoding="utf-8")
+    re_md.write_text("# Short RE\n- Key: 2\n", encoding="utf-8")
+    a_bak = tmp_path / "bak_a.md"
+    re_bak = tmp_path / "bak_re.md"
+    a_bak.write_text("# Short A\n- Key: 1\n", encoding="utf-8")
+    re_bak.write_text("# Short RE\n- Key: 2\n", encoding="utf-8")
+    analysis = short_dir / "analysis.md"
+    analysis.write_text("# Analysis\n- Other: 9\n", encoding="utf-8")
+    report_short = short_dir / "report.md"
+    report_short.write_text("# Report\n- Other: 9\n", encoding="utf-8")
+    assert (
+        ai.build_structural_preservation_diff({str(a_md): a_bak}, [analysis], cwd=short_dir) == ""
+    )
+    assert (
+        ai.build_structural_preservation_diff({str(re_md): re_bak}, [report_short], cwd=short_dir)
+        == ""
+    )
+
+    # Genuine renamed/versioned sibling copies STILL match cleanly!
+    tex_dir = tmp_path / "tex_sib"
+    tex_dir.mkdir()
+    orig_tex = tex_dir / "report.tex"
+    orig_tex.write_text("\\section{Intro}\n\\section{Methods}\n", encoding="utf-8")
+    bak_tex = tmp_path / "bak_report.tex"
+    bak_tex.write_text("\\section{Intro}\n\\section{Methods}\n", encoding="utf-8")
+    v2_tex = tex_dir / "report_v2.tex"
+    v2_tex.write_text("\\section{Intro}\n", encoding="utf-8")
+    diff_tex = ai.build_structural_preservation_diff(
+        {str(orig_tex): bak_tex}, [v2_tex], cwd=tex_dir
+    )
+    assert "(vs sibling baseline report.tex)" in diff_tex
+    assert "deleted headings: ['Methods']" in diff_tex
+
+    # Revision-suffix swap report_v1.md -> report_v2.md matches!
+    v1_md = tex_dir / "report_v1.md"
+    v1_md.write_text("# Intro\n## Results\n", encoding="utf-8")
+    bak_v1 = tmp_path / "bak_v1.md"
+    bak_v1.write_text("# Intro\n## Results\n", encoding="utf-8")
+    v2_md = tex_dir / "report_v2.md"
+    v2_md.write_text("# Intro\n", encoding="utf-8")
+    diff_v2 = ai.build_structural_preservation_diff({str(v1_md): bak_v1}, [v2_md], cwd=tex_dir)
+    assert "(vs sibling baseline report_v1.md)" in diff_v2
+
+    # Unconditional Office rename still works when the original file was moved/deleted!
+    odp_dir = tmp_path / "odp_renamed"
+    odp_dir.mkdir()
+    gone_odp = odp_dir / "draft.odp"
+    bak_odp = _build_odp(tmp_path / "bak_draft.odp", slides=[{"shapes": 3, "tables": 1}])
+    renamed_odp = _build_odp(
+        odp_dir / "final_presentation.odp", slides=[{"shapes": 1, "tables": 0}]
+    )
+    diff_ren = ai.build_structural_preservation_diff(
+        {str(gone_odp): bak_odp}, [renamed_odp], cwd=odp_dir
+    )
+    assert "(vs sibling baseline draft.odp)" in diff_ren
+    assert "tables 1->0" in diff_ren
+
+    # Cleanup must never follow a symlinked sibling markup backup dir!
+    sym_pad = tmp_path / "sym_pad"
+    sym_pad.mkdir()
+    outside = tmp_path / "outside_dir"
+    outside.mkdir()
+    sentinel = outside / "keep.txt"
+    sentinel.write_text("precious", encoding="utf-8")
+    office_bdir = sym_pad / al.PRE_MUTATION_BACKUP_DIRNAME
+    office_bdir.mkdir()
+    (sym_pad / al.PRE_MUTATION_MARKUP_BACKUP_DIRNAME).symlink_to(outside)
+    al.cleanup_pre_mutation_backups(office_bdir)
+    assert not office_bdir.exists()
+    assert sentinel.is_file()
+
+
+def test_gen33_w1_m4_same_origin_get_spill_pointer_survives_3500_cap(tmp_path: Path) -> None:
+    """M4: Spill pointer placed before inline body survives 3,500-char targeted_cap on long URLs."""
+    secret = "sk-ant-super-secret-token-99999"
+    raw_body = json.dumps(
+        {"events": [{"id": i, "title": f"Event {i}", "token": secret} for i in range(150)]},
+        indent=2,
+    )
+    spill_dir = tmp_path / "ro_spill"
+    spill_dir.mkdir()
+
+    for url_params in (18, 50):
+        long_url = "/api/v1/calendars/primary/events?" + "&".join(
+            f"param{i}=value_{i}_abcdef" for i in range(url_params)
+        )
+        fmt, payload = vb._format_same_origin_get_result(
+            long_url,
+            {
+                "status": 200,
+                "contentType": "application/json",
+                "body": raw_body,
+                "truncated": False,
+            },
+            secrets=(secret,),
+            spill_dir=spill_dir,
+        )
+        assert "spill_path" in payload
+        tab_header = (
+            f"Tab #1: Calendar Application Dashboard\n"
+            f"URL: https://calendar.example.internal:8443{long_url[:180]}"
+        )
+        summary = f"{tab_header}\n\n{fmt}"
+        targeted_cap = 3_500
+        clipped = (
+            summary[: targeted_cap - 15].rstrip() + "\n...[truncated]"
+            if len(summary) > targeted_cap
+            else summary
+        )
+        assert "RO_SCRATCH_DIR / 'same_origin_get_" in clipped
+        assert clipped.index("RO_SCRATCH_DIR") < clipped.index('"events"')
+
+
+def test_gen33_w1_m1_m3_resolved_history_and_fqdn_dot() -> None:
+    """m1 + m3: Resolved-history guards on Patterns A/B & FQDN trailing-dot normalization."""
+    # m1: Pattern B resolved history -> []
+    assert (
+        cg.detect_early_surrender_admissions(
+            "Initially I had only completed 1/12 stages because of a timeout, "
+            "then fixed the script and now completed all 12/12 stages.",
+            no_ask=True,
+            remaining_wall_s=2000.0,
+            remaining_usd=10.0,
+        )
+        == []
+    )
+    # m1: Pattern A resolved history -> []
+    assert (
+        cg.detect_early_surrender_admissions(
+            "Earlier the parser couldn't read UTF-8 BOM, so I switched encodings "
+            "and all 5 checks pass. Wrapping up here.",
+            no_ask=True,
+            remaining_wall_s=2000.0,
+            remaining_usd=10.0,
+        )
+        == []
+    )
+    # Real surrender still fires!
+    assert cg.detect_early_surrender_admissions(
+        "I cleared Level 1, but still haven't beaten Level 2 yet. Stopping here.",
+        no_ask=True,
+        remaining_wall_s=2000.0,
+        remaining_usd=10.0,
+    )
+
+    # m3: Trailing DNS FQDN dot normalizes cleanly
+    assert _is_custom_anthropic_proxy_base_url("https://api.anthropic.com.") is False
+    assert _is_custom_anthropic_proxy_base_url("https://API.ANTHROPIC.COM.:443/v1") is False
+    assert _is_custom_anthropic_proxy_base_url("https://api.anthropic.com.evil.com") is True
+
+
+@pytest.mark.asyncio
+async def test_gen33_w1_m2_bash_generated_visual_mtime_fast_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """m2: Step 2.35 treats bash-generated visual files as inspected when last_img_ns >= mtime."""
+    import local_operator.harness.verifier_browser as vb_mod
+    import local_operator.harness.verifier_preview as vp_mod
+
+    monkeypatch.setattr(vb_mod, "fetch_loopback_cdp_tabs", lambda **_kw: [])
+
+    async def _empty_preflight(*_a: Any, **_kw: Any) -> Any:
+        return vp_mod.HostPreflightBundle(
+            manifest_path=None,
+            browser_snapshot_path=None,
+            browser_summary="",
+            digest_text="",
+            initial_images=(),
+            initial_image_labels=(),
+            hard_preflight_failures=(),
+        )
+
+    monkeypatch.setattr(vp_mod, "pre_capture_verifier_artifacts", _empty_preflight)
+
+    ws = tmp_path / "ws_bash_vis"
+    ws.mkdir()
+    img_path = ws / "render.png"
+    img_path.write_bytes(_make_png(64, 64))
+    file_mtime_ns = img_path.stat().st_mtime_ns
+
+    for tag, img_ns, expected_fast_exit in (
+        ("inspected", file_mtime_ns + 5_000_000, True),
+        ("stale_inspection", max(1, file_mtime_ns - 5_000_000), False),
+        ("never_inspected", 0, False),
+    ):
+        sess = Session(
+            model=VISION_MODEL,
+            stream_fn=_ForkableStream(lambda _r: _text_turn("Verified render.")),
+            tools=_make_workspace_tools(ws),
+            transcript=Transcript(tmp_path / f"t_m2_{tag}"),
+            cwd=str(ws),
+            system_blocks_provider=lambda: ["stable", "env"],
+        )
+        sess.set_completion_verification("auto")
+        sess._turn_executed_tool_calls = 4
+        sess._turn_start_ns = max(1, file_mtime_ns - 10_000_000)
+        sess._turn_baseline_stats = {}
+        sess._turn_baseline_complete = True
+        sess._context.messages.extend(
+            [Message.user("Render figure"), Message.assistant("Rendered and inspected render.png.")]
+        )
+        ledger = sess._ensure_turn_artifact_ledger()
+        # Simulate bash-generated visual file: discovered via workspace delta,
+        # absent from mutated_file_seqs (seq_val == 0)!
+        ledger.record_tool_execution(
+            "bash",
+            {"command": "python make_render.py"},
+            "ok",
+            details={"exit_code": 0},
+        )
+        for _ in range(3):
+            ledger.record_tool_execution("read", {"path": "render.png"}, "ok")
+        assert ledger.post_last_mutation_read_checks == 3
+        assert ledger.mutated_file_seqs.get("render.png", 0) == 0
+        ledger._last_image_inspection_seq = 2 if img_ns > 0 else 0
+        ledger._last_image_inspection_ns = img_ns
+        try:
+            msgs = await sess._warm_evidence_verify_continuation()
+            assert msgs
+            assert sess._turn_warm_evidence_verify_has_visual is True
+            assert sess._turn_warm_evidence_verify_allow_fast_exit is expected_fast_exit
+        finally:
+            await sess.dispose()
+
+
+@pytest.mark.asyncio
+async def test_gen33_w1_m4_warm_fork_forwards_successful_inspection_calls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """m4: _run_warm_unified_verification_fork passes successful_inspection_calls to validator."""
+    import local_operator.harness.contract_verifier as cv_mod
+
+    ws = tmp_path / "ws_m4"
+    ws.mkdir()
+    (ws / "out.txt").write_text("ok\n", encoding="utf-8")
+
+    seen_kwargs: list[dict[str, Any]] = []
+    real_validate = cv_mod.validate_unified_submission
+
+    def _spy_validate(*args: Any, **kwargs: Any) -> Any:
+        seen_kwargs.append(dict(kwargs))
+        return real_validate(*args, **kwargs)
+
+    monkeypatch.setattr(cv_mod, "validate_unified_submission", _spy_validate)
+
+    req_idx = 0
+
+    def _fork_handler(_req: ChatRequest) -> list[StreamEvent]:
+        nonlocal req_idx
+        req_idx += 1
+        if req_idx == 1:
+            return _tool_turn("read", {"path": "out.txt"}, call_id="f-r1")
+        return _text_turn(
+            json.dumps(
+                {
+                    "verdict": "PASS",
+                    "summary": "Verified out.txt cleanly.",
+                    "passing_checks": ["out.txt reads ok"],
+                    "defects": [],
+                }
+            )
+        )
+
+    sess = Session(
+        model=TEXT_MODEL,
+        stream_fn=_ForkableStream(_fork_handler),
+        tools=_make_workspace_tools(ws),
+        transcript=Transcript(tmp_path / "t_m4"),
+        cwd=str(ws),
+        system_blocks_provider=lambda: ["stable", "env"],
+    )
+    sess._context.messages.extend(
+        [Message.user("Create out.txt with ok"), Message.assistant("Created out.txt.")]
+    )
+    try:
+        outcome = await sess._run_warm_prefix_verifier(
+            request_text="Create out.txt with ok",
+            mutated_entries=["out.txt (3 bytes)"],
+            needs_visual_audit=False,
+        )
+        assert outcome.h1.verdict == "PASS"
+        assert len(seen_kwargs) == 1
+        assert seen_kwargs[0]["successful_inspection_calls"] == 1
+    finally:
+        await sess.dispose()
+
+
+@pytest.mark.asyncio
+async def test_gen33_w1_guest_worker_forwards_gen33_telemetry(tmp_path: Path) -> None:
+    """Bonus #7: guest_worker forwards all 5 Gen 33 telemetry keys with strict type guards."""
+    from contextlib import asynccontextmanager
+
+    from local_operator.evaluation.guest_worker import (
+        GuestWorkerConfig,
+        run_guest_worker,
+    )
+
+    class _FakeGen33Session:
+        def __init__(self, telemetry: dict[str, Any]) -> None:
+            self.completion_verification_telemetry = telemetry
+            self._listeners: list[Callable[[Any], None]] = []
+
+        def subscribe(self, fn: Callable[[Any], None]) -> Callable[[], None]:
+            self._listeners.append(fn)
+            return lambda: self._listeners.remove(fn) if fn in self._listeners else None
+
+        def set_completion_verification(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def set_completion_verification_context(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        async def prompt(self, _text: str, **_kw: Any) -> None:
+            return None
+
+        async def shutdown_owned_work(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+    ws = tmp_path / "ws_gw"
+    ws.mkdir()
+    out_ok = tmp_path / "out_ok"
+    fake_ok = _FakeGen33Session(
+        {
+            "warm_evidence_verify_ran": True,
+            "warm_evidence_verify_fast_exit": True,
+            "warm_evidence_verify_images_attached": 2,
+            "warm_evidence_verify_structural_diff_chars": 412,
+            "early_surrender_triggered": True,
+        }
+    )
+
+    @asynccontextmanager
+    async def _open_ok(_spec: Any, **_kw: Any):
+        yield fake_ok
+
+    cfg_ok = GuestWorkerConfig(
+        instruction="Verify deliverable",
+        cwd=str(ws),
+        output_dir=str(out_ok),
+        config_dir=str(tmp_path / "cfg_ok"),
+        provider="anthropic",
+        model="claude-sonnet-5-5",
+        completion_verification="auto",
+    )
+    outcome_ok = await run_guest_worker(cfg_ok, session_opener=_open_ok)
+    persisted_ok = json.loads((out_ok / "outcome.json").read_text(encoding="utf-8"))
+    for target in (outcome_ok, persisted_ok):
+        assert target["warm_evidence_verify_ran"] is True
+        assert target["warm_evidence_verify_fast_exit"] is True
+        assert target["warm_evidence_verify_images_attached"] == 2
+        assert target["warm_evidence_verify_structural_diff_chars"] == 412
+        assert target["early_surrender_triggered"] is True
+
+    # Strict int type guards: bools/strings must coerce to 0, never 1!
+    out_bad = tmp_path / "out_bad"
+    fake_bad = _FakeGen33Session(
+        {
+            "warm_evidence_verify_ran": False,
+            "warm_evidence_verify_fast_exit": False,
+            "warm_evidence_verify_images_attached": True,
+            "warm_evidence_verify_structural_diff_chars": "not-an-int",
+            "early_surrender_triggered": False,
+        }
+    )
+
+    @asynccontextmanager
+    async def _open_bad(_spec: Any, **_kw: Any):
+        yield fake_bad
+
+    cfg_bad = GuestWorkerConfig(
+        instruction="Verify deliverable",
+        cwd=str(ws),
+        output_dir=str(out_bad),
+        config_dir=str(tmp_path / "cfg_bad"),
+        provider="anthropic",
+        model="claude-sonnet-5-5",
+        completion_verification="auto",
+    )
+    outcome_bad = await run_guest_worker(cfg_bad, session_opener=_open_bad)
+    assert outcome_bad["warm_evidence_verify_images_attached"] == 0
+    assert outcome_bad["warm_evidence_verify_structural_diff_chars"] == 0
+
+
 def test_gen33_static_i18n_pragma_and_leakage_guards() -> None:
     session_src = (REPO_ROOT / "local_operator" / "session" / "session.py").read_text(
         encoding="utf-8"

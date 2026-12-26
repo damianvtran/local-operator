@@ -1458,11 +1458,13 @@ def cleanup_pre_mutation_backups(backup_dir: Path | str | None) -> None:
         target = Path(backup_dir)
         if target.name not in (PRE_MUTATION_BACKUP_DIRNAME, PRE_MUTATION_MARKUP_BACKUP_DIRNAME):
             return
-        shutil.rmtree(target, ignore_errors=True)
+        dirs_to_remove: list[Path] = [target]
         if target.name == PRE_MUTATION_BACKUP_DIRNAME:
-            sibling_markup = target.parent / PRE_MUTATION_MARKUP_BACKUP_DIRNAME
-            if sibling_markup.exists() or is_link(sibling_markup):
-                shutil.rmtree(sibling_markup, ignore_errors=True)
+            dirs_to_remove.append(target.parent / PRE_MUTATION_MARKUP_BACKUP_DIRNAME)
+        for d in dirs_to_remove:
+            # Never pass symlinks to shutil.rmtree (avoids OSError and traversal).
+            if not is_link(d) and d.is_dir():
+                shutil.rmtree(d, ignore_errors=True)
     except OSError:
         pass
 
