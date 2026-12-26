@@ -7533,14 +7533,46 @@ async def test_the_events_route_negotiates_the_replacement_flag(move_api, monkey
             inline = await client.get(url, params=params)
             assert inline.status_code == 200, inline.text
             assert inline_ui_flags[-1] == expected, params
+        # The image-grid hand-off mirrors provider_login on the same seam and is
+        # recorded as ``(inline_ui_image_grid, inline_ui_image_grid_requested)``:
+        # slot 0 is the EFFECTIVE flag the subscription acts on (base
+        # ``inline_ui`` AND grid opt-in AND the authenticated owner's
+        # advertisement, via ``_image_grid_read_capable``), and slot 1 is the RAW
+        # request kept so a cold/attach acquisition can revalidate it once an
+        # owner advertisement lands. This bridge has no owner advertisement, so
+        # only the raw half of a grid opt-in is True here.
         for params, expected_grid in (
-            ({"inline_ui": 1, "inline_ui_image_grid": 1}, (True, True)),
+            ({"inline_ui": 1, "inline_ui_image_grid": 1}, (False, True)),
+            # A grid opt-in without the base opt-in records the raw request but
+            # never enables the effective flag.
             ({"inline_ui_image_grid": 1}, (False, True)),
             ({}, (False, False)),
         ):
             grid_resp = await client.get(url, params=params)
             assert grid_resp.status_code == 200, grid_resp.text
             assert inline_grid_flags[-1] == expected_grid, params
+
+        # Pin owner-capability gating explicitly: without a capable-owner case,
+        # a route that hardcoded the effective flag to False would pass above.
+        # Patch the class-level read-only property inside its own patch context
+        # so it cannot leak into the provider_login assertions above (or undo
+        # this test's outer ``subscribe``/``events`` patches on exit).
+        with monkeypatch.context() as grid_patch:
+            grid_patch.setattr(
+                type(bridge),
+                "inline_ui_image_grid_capable",
+                property(lambda self: True),
+            )
+            for params, expected_grid in (
+                ({"inline_ui": 1, "inline_ui_image_grid": 1}, (True, True)),
+                # Base ``inline_ui`` still gates the effective flag even with
+                # both the grid opt-in and the owner advertisement present.
+                ({"inline_ui_image_grid": 1}, (False, True)),
+                ({}, (False, False)),
+            ):
+                grid_resp = await client.get(url, params=params)
+                assert grid_resp.status_code == 200, grid_resp.text
+                assert inline_grid_flags[-1] == expected_grid, params
 
 
 @pytest.mark.asyncio
