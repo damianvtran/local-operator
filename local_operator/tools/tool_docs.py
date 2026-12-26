@@ -1740,7 +1740,7 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             '{"kind":"wait_until","until":"ax_change"|"window_title"|"element_present"'
             '|"visual_change"|"motion_stop"}\n'
             "command: default for a multi-step goal in one app (no prior observe): fast vision "
-            "screenshots each step and plans done or 1-4 actions (0..1 coords) run via act/batch "
+            "screenshots each step and plans done or 1-6 actions (0..1 coords) run via act/batch "
             "policy; stops on done/failure/policy/max_steps/~40s; needs a fast vision model.\n"
             "Rules: Never bypass browser denials. Foreground auto-acquires lease; "
             "cursor_scope='desktop' crosses apps. hover/mouse_down/mouse_up default "

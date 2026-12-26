@@ -149,7 +149,7 @@ Agents must never run `tccutil reset`, trigger prompts or operate consent UI.
    pick → confirm), send the WHOLE goal in one
    `computer(op="command", command="<goal>", app_id=..., max_steps=...)` call.
    The fast vision tier screenshots the target window each step, plans the next
-   1-4 actions (normalized 0..1 coordinates) and runs them through the same
+   1-6 actions (normalized 0..1 coordinates) and runs them through the same
    policy/lease batch pipeline — no prior `observe` needed, and several steps
    land per model round trip. Read the returned receipt (`stop_reason`,
    `steps`); `stop_reason="max_steps"` or `"time_budget"` means send a

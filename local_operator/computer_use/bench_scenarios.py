@@ -580,19 +580,26 @@ async def _multi_step_goal_round_trips(env: ScenarioEnv) -> ScenarioOutcome:
                 "actions": [
                     {"kind": "click", "x": 0.40, "y": 0.08},
                     {"kind": "type", "text": "Hwaro"},
+                    {"kind": "key", "keys": ["enter"]},
                 ],
                 "note": "search OpenTable for the restaurant",
             },
-            {"done": False, "actions": [{"kind": "key", "keys": ["enter"]}]},
-            {"done": False, "actions": [{"kind": "click", "x": 0.30, "y": 0.60}]},
             {
                 "done": False,
                 "actions": [
+                    {"kind": "click", "x": 0.30, "y": 0.60},
                     {"kind": "click", "x": 0.62, "y": 0.52},
-                    {"kind": "click", "x": 0.70, "y": 0.74},
                 ],
+                "note": "open the first result and pick the 7pm slot",
             },
-            {"done": False, "actions": [{"kind": "key", "keys": ["enter"]}]},
+            {
+                "done": False,
+                "actions": [
+                    {"kind": "click", "x": 0.70, "y": 0.74},
+                    {"kind": "key", "keys": ["enter"]},
+                ],
+                "note": "confirm the reservation",
+            },
             {"done": True, "actions": [], "note": "reservation confirmed"},
         ]
     )
