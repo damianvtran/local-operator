@@ -12,7 +12,6 @@ network I/O and never triggers OAuth token refreshes or mesh borrows.
 
 from __future__ import annotations
 
-import asyncio
 import functools
 import logging
 import os
@@ -1243,9 +1242,12 @@ class ProviderModelTierResolver:
         )
 
         primary = _canonical_provider(tiers.large.provider) or tiers.large.provider
-        # Credential/listing probes touch the secret store, auth sqlite and the
-        # listing cache: run them off the event loop, one pass per provider.
-        plans = await asyncio.to_thread(self._fast_tier_plans, primary)
+        # These probes are local and memoised per pass, and they must stay
+        # synchronous: the reflex lane's claim/generation-fence prefix assumes
+        # no suspension point before it (a ``to_thread`` hop here let the
+        # bounded directive listener and pending background steers run first,
+        # stealing the directive and retiring the lane's generation).
+        plans = self._fast_tier_plans(primary)
         out: list[TierTarget] = []
         for provider, models, ranking, memo in plans:
             try:
@@ -1287,9 +1289,12 @@ class ProviderModelTierResolver:
     ) -> list[tuple[str, tuple[Any, ...], FastTierRanking, _ProbeMemo]]:
         """Credentialed providers whose listing has unplaced models for the fork.
 
-        Blocking local probes only — called through ``asyncio.to_thread`` from
-        the async reflex path so they never stall the event loop. The ranking
-        is computed here once and handed to ``fast_tier_candidates``.
+        Blocking local probes only (secret store, auth sqlite, listing cache),
+        memoised per pass. Called inline from the async reflex path on purpose:
+        the reflex lane must reach its directive claim and generation fence
+        without yielding to the event loop first (see
+        :meth:`_classified_fast_targets`). The heavy full tier ``resolve()`` is
+        the call that belongs on a worker thread.
         """
         from local_operator.providers.model_fast_tier import (
             provider_model_metadata,
