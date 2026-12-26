@@ -24,6 +24,7 @@ import threading
 import time
 import zlib
 from collections import deque
+from collections.abc import AsyncIterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -38,6 +39,9 @@ from local_operator.harness.types import (
     DocumentContent,
     ImageContent,
     Message,
+    StreamEndEvent,
+    StreamEvent,
+    StreamTextDelta,
 )
 from local_operator.harness.wake import WakeSchedule, WakeScheduler
 from local_operator.mobile.command_reservation import CommandReservations
@@ -1713,10 +1717,43 @@ def _run_rows(session: Session) -> list[Any]:
     ]
 
 
+class _TurnOnlyScriptedStream(ScriptedStream):
+    """Keep concurrent title errands off the turn tape and ``requests`` list.
+
+    The handle names a conversation from human ``MessageStartEvent`` rows
+    (steers and drained prompts included) via ``complete_once``, which runs an
+    isolated ``purpose=\"naming\"`` call on the same ``_stream_fn`` concurrently
+    with the turn. Assertions in these cells count TURNS (``stream.requests``,
+    ``text in request.messages``); letting title calls consume the turn tape
+    shifts every turn's scripted reply, and counting them in ``requests``
+    matches the opener quoted inside the title prompt. Title calls answer from
+    their own ``<title>`` tape and are recorded in ``naming_requests`` instead.
+    """
+
+    def __init__(self, turns: list[Any]) -> None:
+        super().__init__(turns)
+        self.naming_requests: list[Any] = []
+        self._title_stream = ScriptedStream(
+            [
+                [
+                    StreamTextDelta(delta="<title>Held delivery update</title>"),
+                    StreamEndEvent(stop_reason="stop"),
+                ]
+                for _ in range(64)
+            ]
+        )
+
+    def __call__(self, request: Any, signal: Any = None) -> AsyncIterator[StreamEvent]:
+        if getattr(request, "purpose", None) == "naming":
+            self.naming_requests.append(request)
+            return self._title_stream(request, signal)
+        return super().__call__(request, signal)
+
+
 def _delivery_host(
     tmp_path: Path, turns: int = 4
 ) -> tuple[ServingSessionHandle, Session, ScriptedStream]:
-    stream = ScriptedStream([text_turn(f"reply {i}") for i in range(turns)])
+    stream = _TurnOnlyScriptedStream([text_turn(f"reply {i}") for i in range(turns)])
     session = build_session(tmp_path / "sess", stream)
     handle = ServingSessionHandle(session, asyncio.get_running_loop(), cwd=str(tmp_path))
     return handle, session, stream

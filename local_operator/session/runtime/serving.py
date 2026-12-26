@@ -214,6 +214,20 @@ _NAME_RETRY_DELAYS_S = (5.0, 20.0, 60.0)
 #: that keeps failing still stops instead of looping forever.
 _NAME_HEAL_RETRY_DELAYS_S = (15.0, 60.0)
 
+#: Pre-durable ``TurnInFlight`` retries inside ``_drain_prompt_queue`` before
+#: falling back to a durable successor-inbox spool. A wake/job/peer turn can win
+#: the turn lock between ``_await_turn_lock_free`` and ``Session.prompt``'s
+#: ``expand_references``; rejecting there lost prompts whose socket caller had
+#: already timed out. Backoff is 0.25 s doubling, capped at 2 s (base patched
+#: to 0 in tests so tests never sleep real seconds).
+_TURN_IN_FLIGHT_RETRIES = 8
+_TURN_IN_FLIGHT_RETRY_BASE_S = 0.25
+_TURN_IN_FLIGHT_RETRY_CAP_S = 2.0
+
+#: Shared wall-clock ceiling for spooling remaining in-memory queued prompts
+#: during dispose/teardown, so teardown never hangs on a wedged disk.
+_QUEUE_SPOOL_TEARDOWN_BUDGET_S = 2.0
+
 #: How long the ``abort`` op waits for cancelled children to actually go before
 #: it reports what is left. Cancellation is one fire-and-forget task per child,
 #: so a count taken at dispatch describes intent rather than outcome — the
@@ -224,6 +238,18 @@ _NAME_HEAL_RETRY_DELAYS_S = (15.0, 60.0)
 #: child that will not die must delay the receipt by a beat, never hold it.
 _ABORT_SETTLE_BUDGET_S = 1.0
 _ABORT_SETTLE_POLL_S = 0.02
+
+
+def _is_turn_in_flight_error(exc: BaseException) -> bool:
+    """Structural + version-skew check for ``Session.prompt``'s busy refusal."""
+    from local_operator.session.errors import TURN_IN_FLIGHT, TurnInFlight
+
+    return (
+        isinstance(exc, TurnInFlight)
+        or getattr(exc, "code", None) in (TURN_IN_FLIGHT, "turn_in_flight")
+        or getattr(exc, "error_code", None) in (TURN_IN_FLIGHT, "turn_in_flight")
+        or TURN_IN_FLIGHT in str(exc)
+    )
 
 
 def _accepts_keyword(func: Any, name: str) -> bool:
@@ -1015,6 +1041,11 @@ class _PromptCommand:
     input_surface: str | None = None
     # Only the in-memory warm prompt carries this negotiation, not the spool.
     inline_ui: bool = False
+    #: Set when this pre-durable command was handed to the successor inbox spool
+    #: rather than appended to THIS process's transcript. ``prompt()`` returns
+    #: ``SPOOL_RECEIPT_PROMPT`` for it instead of the misleading "prompt admitted"
+    #: or a ``FirstTurnFailed`` for a turn this process never ran.
+    spooled_receipt: str | None = None
     machine_input: bool = False
     #: ON-SCREEN TURN: the admitting surface was Local Operator Computer's own
     #: (the Option+Space HUD). Threaded to ``Session.prompt``'s ``on_screen``
@@ -1764,6 +1795,9 @@ class ServingSessionHandle(SessionHandle):
         # completed duplicates are recognized from transcript-backed history.
         self._prompt_commands: dict[str, _PromptCommand] = {}
         self._prompt_drain_task: asyncio.Task[None] | None = None
+        #: Command ids already handed to the successor inbox spool, so drain
+        #: cancellation and ``dispose`` never spool one command twice.
+        self._spooled_command_ids: set[str] = set()
         # ``child_input`` acks by ``(job_id, command_id)``: the composer family's
         # twin of ``_prompt_commands``. A replayed command (the relay re-sends a
         # frame whose ack it did not see) answers the ORIGINAL ack rather than
@@ -2927,8 +2961,22 @@ class ServingSessionHandle(SessionHandle):
         if drain is not None and not drain.done():
             drain.cancel()
             await asyncio.gather(drain, return_exceptions=True)
-        # Anything still queued has no durable receipt. Wake every producer so
-        # it can retain and retry the same identity rather than hanging forever.
+        # Anything still queued has no durable transcript receipt. First try to
+        # hand it to the successor inbox durably (off-loop via _spool_for_successor)
+        # under ONE shared teardown budget, releasing in-memory reservations for
+        # spooled rows inside the helper; then fail only what did not make it.
+        remaining = [c for c in list(self._prompt_queue) if not c.admitted.done()]
+        if remaining and not self._explicitly_user_stopped():
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(
+                        *(self._spool_queued_prompt_command(c) for c in remaining),
+                        return_exceptions=True,
+                    ),
+                    timeout=_QUEUE_SPOOL_TEARDOWN_BUDGET_S,
+                )
+            except Exception:  # noqa: BLE001 — survivors fail cleanly below
+                logger.warning("could not spool remaining queued prompts on dispose", exc_info=True)
         while self._prompt_queue:
             command = self._prompt_queue.popleft()
             self._prompt_commands.pop(command.command_id, None)
@@ -2936,7 +2984,7 @@ class ServingSessionHandle(SessionHandle):
                 command.admitted.set_exception(
                     RuntimeError("session closed before the prompt was admitted")
                 )
-            self._fold.note_prompt_rejected("session closed before the prompt was admitted")
+                self._fold.note_prompt_rejected("session closed before the prompt was admitted")
         self._notify()
         # A grant parked on a browser round trip would otherwise outlive the
         # session it authenticates: it holds the loopback redirect port and a
@@ -3943,6 +3991,8 @@ class ServingSessionHandle(SessionHandle):
         bridge_meta: dict[str, Any] | None = None,
         image_refs: tuple[dict[str, Any], ...] = (),
         file_refs: tuple[dict[str, Any], ...] = (),
+        input_mode: str = "",
+        input_path: str = "",
         raise_reader: bool = True,
     ) -> str:
         """Spool one message for the successor runtime, and receipt it.
@@ -4060,6 +4110,8 @@ class ServingSessionHandle(SessionHandle):
                     bridge_meta=bridge_meta or {},
                     image_refs=image_refs if source == SOURCE_USER else (),
                     file_refs=file_refs if source == SOURCE_USER else (),
+                    input_mode=input_mode if source == SOURCE_USER else "",
+                    input_path=input_path if source == SOURCE_USER else "",
                 ),
                 raise_reader=raise_reader,
             )
@@ -5213,6 +5265,8 @@ class ServingSessionHandle(SessionHandle):
             # retry path this change exists to make safe, entered from the other
             # side (agent review round 2, MAJOR-1).
             await asyncio.shield(existing.admitted)
+            if existing.spooled_receipt is not None:
+                return existing.spooled_receipt
             return "already admitted"
         # Bounded BEFORE the reservation, deliberately: the bound is a thread
         # hop, and awaiting between reserving a producer identity and queueing
@@ -5599,6 +5653,11 @@ class ServingSessionHandle(SessionHandle):
         # await), which is the honest outcome: this sender gave up, the message
         # it sent is unaffected.
         await asyncio.shield(admitted)
+        if command.spooled_receipt is not None:
+            # Durable successor-inbox handoff, NOT a transcript append here:
+            # return the established spool receipt before waiting on `completed`
+            # (which belongs to a local turn that will never run on this handle).
+            return command.spooled_receipt
         self._command_reservations.accept(command_id)
         if completed is not None and not await asyncio.shield(completed):
             # A TYPED failure, so the caller can report "your message ran and the
@@ -6765,6 +6824,86 @@ class ServingSessionHandle(SessionHandle):
             async with lock:
                 pass
 
+    def _explicitly_user_stopped(self) -> bool:
+        """Positive evidence the user stopped the turn/session since admission.
+
+        ``_session_stop_noted`` is set by ``note_session_stop()`` and never
+        cleared (session-ending ``/stop`` / ``lop stop``); ``_deliberate_stop_noted``
+        is set by a person's turn stop and reset when a new prompt begins, so
+        together they distinguish "user stopped after this prompt" from "an
+        earlier stop, then the user typed again". Never wake such a session.
+        """
+        return bool(
+            getattr(self._session, "_session_stop_noted", False)
+            or getattr(self._session, "_deliberate_stop_noted", False)
+        )
+
+    async def _spool_queued_prompt_command(self, command: _PromptCommand) -> str | None:
+        """Durably hand one undelivered queued prompt to the successor inbox.
+
+        Returns ``SPOOL_RECEIPT_PROMPT`` ONLY once the spool write succeeded and
+        this handle's pre-durable reservation is released (so ``_run_owner_prompt``
+        is not held out by ``_reserved_by_owner`` forever). Returns ``None``
+        without touching ``command.admitted`` when spooling is unsafe or failed:
+        audio bytes cannot ride ``InboxLine``, an explicit user stop must never
+        be woken, or the command is already durable/spooled.
+        """
+        from local_operator.session.runtime.inbox import (
+            SOURCE_USER,
+            SPOOL_RECEIPT_PROMPT,
+        )
+
+        command_id = command.command_id
+        if not command_id or command_id in self._spooled_command_ids or command.audio:
+            return None
+        if command.admitted.done():
+            # Either already durable/admitted or already terminally failed.
+            return None
+        has_admitted = getattr(self, "has_admitted_command", None)
+        try:
+            if callable(has_admitted) and has_admitted(command_id):
+                return None
+        except Exception:  # noqa: BLE001 — unknown index is deduped at delivery too
+            pass
+        if self._explicitly_user_stopped():
+            return None
+        sender = _owner_sender(
+            command.owner_typed, command.input_surface, machine_input=command.machine_input
+        )
+        try:
+            image_refs, file_refs = await self._stage_refs_for_successor(
+                command.images or [], command.documents or []
+            )
+            receipt = await self._spool_for_successor(
+                command.text,
+                mode="mailbox",
+                wake=True,
+                sender=sender,
+                source=SOURCE_USER,
+                command_id=command_id,
+                harness_injected=command.harness_injected,
+                inline_ui=command.inline_ui,
+                mesh_origin=command.mesh_origin,
+                image_refs=image_refs,
+                file_refs=file_refs,
+                input_mode=command.input_mode or "",
+                input_path=command.input_path or "",
+                raise_reader=True,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 — caller falls back to terminal failure
+            logger.warning(
+                "could not spool undelivered queued prompt %s", command_id, exc_info=True
+            )
+            return None
+        self._spooled_command_ids.add(command_id)
+        self._command_reservations.reject(command_id)
+        command.spooled_receipt = receipt or SPOOL_RECEIPT_PROMPT
+        if not command.admitted.done():
+            command.admitted.set_result(None)
+        return command.spooled_receipt
+
     async def _drain_prompt_queue(self) -> None:
         """Run admitted ordinary prompts in owner order, one safe turn at a time.
 
@@ -6866,154 +7005,204 @@ class ServingSessionHandle(SessionHandle):
             # goal loop submits its next turn after the model already failed.
             unsubscribe_outcome = self._session.subscribe(observe_end)
             try:
-                if command.wait_for_turn:
-                    # A person's prompt is visible to the Team Bridge body path
-                    # while it waits out a foreign turn, so a body follow-up
-                    # does not start one more body turn ahead of it. Harness
-                    # rows (goal continuations) are not a person and do not
-                    # hold it; a session without the seam keeps the plain wait.
-                    # Annotated because ``getattr`` on the probe yields ``Any |
-                    # None`` and ``callable()`` narrows that to a callable
-                    # returning ``object``, which a ``with`` cannot enter. The
-                    # seam is ``Session.person_prompt_waiting``, a
-                    # ``contextlib.contextmanager``.
-                    waiting: Callable[[], contextlib.AbstractContextManager[object]] | None = (
-                        getattr(self._session, "person_prompt_waiting", None)
-                    )
-                    if callable(waiting) and not command.harness_injected:
-                        with waiting():
-                            await self._await_turn_lock_free()
-                    else:
-                        await self._await_turn_lock_free()
-                elif getattr(self._session, "_compacting", False):
-                    # A COMPACTION IS WAITED OUT EVEN BY A NO-WAIT CALLER. The
-                    # admission-time refusal above keys on ``is_streaming`` and
-                    # the queue, and a manual compaction holds the turn lock with
-                    # neither, so the command was admitted; skipping this wait
-                    # would hand it to ``Session.prompt``, whose compaction
-                    # refusal ("context compaction is running") is not the
-                    # TURN_IN_FLIGHT sentence the phone relay steers on — the
-                    # message would be failed after admission (review round 1,
-                    # MINOR-1). Steering is not an option there either: there is
-                    # no turn to join. Compaction is short and ends by itself, so
-                    # the prompt lands as a turn once it does, as it did before
-                    # ``wait_for_turn=False`` existed. A streaming turn still takes
-                    # the immediate refusal and the steer path.
-                    await self._await_turn_lock_free()
-                if command.interrupted:
-                    self._refuse_admitted(command.command_id)
-                    if not command.admitted.done():
-                        command.admitted.set_exception(RuntimeError("Computer prompt interrupted"))
-                    continue
-                # An iteration can already be queued behind a user turn that
-                # stops it. Withdraw only that unadmitted iteration, never the
-                # user's turn or the queue drain that owns them both.
-                if (
-                    command.command_id == self._loop_command_id
-                    and self._goal_loop is not None
-                    and self._goal_loop.should_stop()
-                ):
-                    self._command_reservations.reject(command.command_id)
-                    if not command.admitted.done():
-                        command.admitted.set_exception(RuntimeError("loop no longer current"))
-                    continue
-                if command.goal_context is not None and not self._goal_prompt_current(
-                    command.goal_context
-                ):
-                    # Withdrawn like the iteration above, not raised: a stop or a
-                    # newer turn overtook it, and a raise would journal that as a
-                    # failed turn.
-                    self._command_reservations.reject(command.command_id)
-                    if not command.admitted.done():
-                        command.admitted.set_exception(
-                            RuntimeError("goal continuation no longer current")
+
+                async def _hand_off_head() -> None:
+                    nonlocal succeeded
+                    if command.wait_for_turn:
+                        # A person's prompt is visible to the Team Bridge body path
+                        # while it waits out a foreign turn, so a body follow-up
+                        # does not start one more body turn ahead of it. Harness
+                        # rows (goal continuations) are not a person and do not
+                        # hold it; a session without the seam keeps the plain wait.
+                        # Annotated because ``getattr`` on the probe yields ``Any |
+                        # None`` and ``callable()`` narrows that to a callable
+                        # returning ``object``, which a ``with`` cannot enter. The
+                        # seam is ``Session.person_prompt_waiting``, a
+                        # ``contextlib.contextmanager``.
+                        waiting: Callable[[], contextlib.AbstractContextManager[object]] | None = (
+                            getattr(self._session, "person_prompt_waiting", None)
                         )
-                    continue
-                parameters = inspect.signature(self._session.prompt).parameters
-                if "message_id" in parameters:
-                    fields: dict[str, Any] = {
-                        "message_id": command.command_id,
-                        "admitted": command.admitted,
-                    }
-                    if "producer_command_id" in parameters:
-                        fields["producer_command_id"] = command.command_id
-                    if "harness_injected" in parameters:
-                        # Probed like the two above rather than passed
-                        # unconditionally: a reduced or third-party session that
-                        # predates the keyword would raise on it, and the
-                        # keyword's whole job is to stamp a marker those hosts
-                        # never read.
-                        fields["harness_injected"] = command.harness_injected
-                    # The queue can also contain human turns and unrelated
-                    # harness continuations while an iteration waits its turn.
+                        if callable(waiting) and not command.harness_injected:
+                            with waiting():
+                                await self._await_turn_lock_free()
+                        else:
+                            await self._await_turn_lock_free()
+                    elif getattr(self._session, "_compacting", False):
+                        # A COMPACTION IS WAITED OUT EVEN BY A NO-WAIT CALLER. The
+                        # admission-time refusal above keys on ``is_streaming`` and
+                        # the queue, and a manual compaction holds the turn lock with
+                        # neither, so the command was admitted; skipping this wait
+                        # would hand it to ``Session.prompt``, whose compaction
+                        # refusal ("context compaction is running") is not the
+                        # TURN_IN_FLIGHT sentence the phone relay steers on — the
+                        # message would be failed after admission (review round 1,
+                        # MINOR-1). Steering is not an option there either: there is
+                        # no turn to join. Compaction is short and ends by itself, so
+                        # the prompt lands as a turn once it does, as it did before
+                        # ``wait_for_turn=False`` existed. A streaming turn still takes
+                        # the immediate refusal and the steer path.
+                        await self._await_turn_lock_free()
+                    if command.interrupted:
+                        self._refuse_admitted(command.command_id)
+                        if not command.admitted.done():
+                            command.admitted.set_exception(
+                                RuntimeError("Computer prompt interrupted")
+                            )
+                        return
+                    # An iteration can already be queued behind a user turn that
+                    # stops it. Withdraw only that unadmitted iteration, never the
+                    # user's turn or the queue drain that owns them both.
                     if (
                         command.command_id == self._loop_command_id
-                        and "_loop_iteration" in parameters
+                        and self._goal_loop is not None
+                        and self._goal_loop.should_stop()
                     ):
-                        fields["_loop_iteration"] = True
-                    if "_file_capture" in parameters:
-                        fields["_file_capture"] = command._file_capture
-                    if "owner_typed" in parameters and not command.owner_typed:
-                        fields["owner_typed"] = False
-                    if "machine_input" in parameters and command.machine_input:
-                        fields["machine_input"] = True
-                    if "mesh_origin" in parameters and command.mesh_origin is not None:
-                        fields["mesh_origin"] = command.mesh_origin
-                    if "input_surface" in parameters and command.input_surface is not None:
-                        fields["input_surface"] = command.input_surface
-                    if "inline_ui" in parameters and (
-                        command.inline_ui or command.input_surface == "tui"
+                        self._command_reservations.reject(command.command_id)
+                        if not command.admitted.done():
+                            command.admitted.set_exception(RuntimeError("loop no longer current"))
+                        return
+                    if command.goal_context is not None and not self._goal_prompt_current(
+                        command.goal_context
                     ):
-                        fields["inline_ui"] = command.inline_ui
-                    if "input_mode" in parameters:
-                        fields["input_mode"] = command.input_mode
-                    if "input_path" in parameters:
-                        fields["input_path"] = command.input_path
-                    # The on-screen marker, probed like the silent metadata
-                    # above: a session from before the keyword never receives
-                    # it, and False leaves an ordinary turn's call unchanged.
-                    if "on_screen" in parameters and command.on_screen:
-                        fields["on_screen"] = True
-                    # The recording, probed like the silent metadata above: a
-                    # session from before the audio carriage never receives
-                    # the keyword, and the wire-dict decode already happened in
-                    # this command's prelude.
-                    if "audio" in parameters:
-                        fields["audio"] = command.audio
-                    # Documents, probed the same way. The reservation path
-                    # already refused a session without this keyword when the
-                    # command carried documents, so the probe cannot silently
-                    # drop them here; it keeps a reduced test session that
-                    # never sees documents on its exact old call shape.
-                    if "documents" in parameters:
-                        fields["documents"] = command.documents
-                    await self._session.prompt(command.text, command.images, **fields)
-                else:
-                    # Legacy tests/third-party handles have no admission seam;
-                    # preserve their historical queue-insertion receipt. Real
-                    # Session implementations always take the durable branch.
-                    if not command.admitted.done():
-                        command.admitted.set_result(None)
-                    await self._session.prompt(command.text, command.images)
-                succeeded = not emitted_failure
+                        # Withdrawn like the iteration above, not raised: a stop or a
+                        # newer turn overtook it, and a raise would journal that as a
+                        # failed turn.
+                        self._command_reservations.reject(command.command_id)
+                        if not command.admitted.done():
+                            command.admitted.set_exception(
+                                RuntimeError("goal continuation no longer current")
+                            )
+                        return
+                    parameters = inspect.signature(self._session.prompt).parameters
+                    if "message_id" in parameters:
+                        fields: dict[str, Any] = {
+                            "message_id": command.command_id,
+                            "admitted": command.admitted,
+                        }
+                        if "producer_command_id" in parameters:
+                            fields["producer_command_id"] = command.command_id
+                        if "harness_injected" in parameters:
+                            # Probed like the two above rather than passed
+                            # unconditionally: a reduced or third-party session that
+                            # predates the keyword would raise on it, and the
+                            # keyword's whole job is to stamp a marker those hosts
+                            # never read.
+                            fields["harness_injected"] = command.harness_injected
+                        # The queue can also contain human turns and unrelated
+                        # harness continuations while an iteration waits its turn.
+                        if (
+                            command.command_id == self._loop_command_id
+                            and "_loop_iteration" in parameters
+                        ):
+                            fields["_loop_iteration"] = True
+                        if "_file_capture" in parameters:
+                            fields["_file_capture"] = command._file_capture
+                        if "owner_typed" in parameters and not command.owner_typed:
+                            fields["owner_typed"] = False
+                        if "machine_input" in parameters and command.machine_input:
+                            fields["machine_input"] = True
+                        if "mesh_origin" in parameters and command.mesh_origin is not None:
+                            fields["mesh_origin"] = command.mesh_origin
+                        if "input_surface" in parameters and command.input_surface is not None:
+                            fields["input_surface"] = command.input_surface
+                        if "inline_ui" in parameters and (
+                            command.inline_ui or command.input_surface == "tui"
+                        ):
+                            fields["inline_ui"] = command.inline_ui
+                        if "input_mode" in parameters:
+                            fields["input_mode"] = command.input_mode
+                        if "input_path" in parameters:
+                            fields["input_path"] = command.input_path
+                        # The on-screen marker, probed like the silent metadata
+                        # above: a session from before the keyword never receives
+                        # it, and False leaves an ordinary turn's call unchanged.
+                        if "on_screen" in parameters and command.on_screen:
+                            fields["on_screen"] = True
+                        # The recording, probed like the silent metadata above: a
+                        # session from before the audio carriage never receives
+                        # the keyword, and the wire-dict decode already happened in
+                        # this command's prelude.
+                        if "audio" in parameters:
+                            fields["audio"] = command.audio
+                        # Documents, probed the same way. The reservation path
+                        # already refused a session without this keyword when the
+                        # command carried documents, so the probe cannot silently
+                        # drop them here; it keeps a reduced test session that
+                        # never sees documents on its exact old call shape.
+                        if "documents" in parameters:
+                            fields["documents"] = command.documents
+                        await self._session.prompt(command.text, command.images, **fields)
+                    else:
+                        # Legacy tests/third-party handles have no admission seam;
+                        # preserve their historical queue-insertion receipt. Real
+                        # Session implementations always take the durable branch.
+                        if not command.admitted.done():
+                            command.admitted.set_result(None)
+                        await self._session.prompt(command.text, command.images)
+                    succeeded = not emitted_failure
+
+                # Pre-durable TurnInFlight recovery: a foreign turn (wake, job
+                # result, peer message) can grab _turn_lock during expand_references
+                # AFTER _await_turn_lock_free released it. Rejecting there loses the
+                # prompt once a socket caller has timed out. Retry THIS head with
+                # FIFO preserved (never pop between attempts); if the bounded
+                # budget is still beaten, spool durably to the successor inbox.
+                retries_left = _TURN_IN_FLIGHT_RETRIES
+                retry_step = 0
+                while True:
+                    try:
+                        await _hand_off_head()
+                        if command.spooled_receipt is not None:
+                            succeeded = True
+                        break
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001 — classified below
+                        if not command.admitted.done() and _is_turn_in_flight_error(exc):
+                            if retries_left > 0 and not self._disposing and not command.interrupted:
+                                retries_left -= 1
+                                delay = min(
+                                    _TURN_IN_FLIGHT_RETRY_BASE_S * (2**retry_step),
+                                    _TURN_IN_FLIGHT_RETRY_CAP_S,
+                                )
+                                retry_step += 1
+                                await asyncio.sleep(delay if delay > 0 else 0)
+                                await self._await_turn_lock_free()
+                                continue
+                            if not self._disposing:
+                                receipt = await self._spool_queued_prompt_command(command)
+                                if receipt is not None:
+                                    succeeded = True
+                                    break
+                        raise
             except asyncio.CancelledError:
-                if not command.admitted.done():
+                spooled = False
+                if not command.admitted.done() and not self._explicitly_user_stopped():
+                    # Best-effort durable handoff before failing the producer's
+                    # future. Bounded so cancellation never wedges teardown.
+                    try:
+                        receipt = await asyncio.wait_for(
+                            self._spool_queued_prompt_command(command),
+                            timeout=_QUEUE_SPOOL_TEARDOWN_BUDGET_S,
+                        )
+                        spooled = receipt is not None
+                    except BaseException:  # noqa: BLE001 — re-raise cancellation below
+                        spooled = False
+                if not spooled and not command.admitted.done():
                     # RELEASED for the same reason the failing arm below releases:
                     # a cancelled admission is not in the transcript, so an id
-                    # left reserved here would answer a retry "already admitted"
-                    # — Q1-5's silent drop, rearranged. Today only ``dispose``
-                    # cancels this drain and clears the map two statements later,
-                    # which is what makes this latent rather than live.
+                    # left reserved here would answer a retry "already admitted".
                     self._command_reservations.reject(command.command_id)
                     command.admitted.set_exception(
                         RuntimeError("session closed before the prompt was admitted")
                     )
-                # The in-flight admission is popped by finally, so record its
-                # terminal rejection here; dispose handles only those still queued.
-                self._projection.streaming = False
-                self._fold.note_prompt_rejected(
-                    "session closed before the admitted prompt could complete"
-                )
+                if not spooled:
+                    # The in-flight admission is popped by finally, so record its
+                    # terminal rejection here; dispose handles queued rows below.
+                    self._projection.streaming = False
+                    self._fold.note_prompt_rejected(
+                        "session closed before the admitted prompt could complete"
+                    )
                 self._notify()
                 # Cancellation is control flow and must remain cancellation.
                 raise

@@ -15990,7 +15990,19 @@ class Session:
                 "text": self._conversation_name.text,
                 "user_set": self._conversation_name.user_set,
             }
-            await self._transcript.append_custom(CONVERSATION_NAME_CUSTOM_TYPE, payload)
+            appended = True
+            try:
+                await self._transcript.append_custom(CONVERSATION_NAME_CUSTOM_TYPE, payload)
+            except Exception:  # noqa: BLE001 — sidecar must still land for O(1) readers
+                # A failed journal append must NOT skip title.json: O(1) readers
+                # (sidebar, stored_session_title) read the sidecar and would
+                # otherwise keep showing the old title while RAM already has the
+                # new one. Stay dirty so this bounded loop and the dispose flush
+                # retry the transcript entry.
+                appended = False
+                logger.warning(
+                    "failed to journal conversation name; writing sidecar", exc_info=True
+                )
             # Journal the same title to the sidecar the picker reads O(1), on
             # the SAME event that writes it to the transcript. This is what
             # makes a title in the untouched middle of a large transcript
@@ -16012,7 +16024,9 @@ class Session:
                 payload["text"],
                 payload["user_set"],
             ):
-                self._conversation_name_dirty = False
+                # Unchanged holder: stop here. Dirty stays True on a failed append
+                # so the next flush retries rather than hammering a broken mount.
+                self._conversation_name_dirty = not appended
                 return
             # The title moved under the append. Chase it now rather than leaving
             # the newer name to the dispose flush: a session can run for hours

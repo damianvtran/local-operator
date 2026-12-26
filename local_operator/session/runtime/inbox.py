@@ -320,6 +320,12 @@ class InboxLine:
     #: returning ``503 runtime_busy`` (``inbox-image-refs-v1``).
     image_refs: tuple[dict[str, Any], ...] = ()
     file_refs: tuple[dict[str, Any], ...] = ()
+    #: Owner prompt silent input provenance (``Message.input_mode`` / ``input_path``,
+    #: e.g. ``"dictated"``). Additive defaulted strings: older readers build
+    #: ``InboxLine`` via ``from_json``'s explicit keys and ignore unknown JSON keys,
+    #: and rows without them serialize byte-identically (key omitted when "").
+    input_mode: str = ""
+    input_path: str = ""
 
     @classmethod
     def from_json(cls, payload: dict[str, Any]) -> "InboxLine":
@@ -355,6 +361,8 @@ class InboxLine:
             inline_ui=(payload.get("source") == SOURCE_USER and payload.get("inline_ui") is True),
             image_refs=_owner_attachment_refs(payload, "image_refs"),
             file_refs=_owner_attachment_refs(payload, "file_refs"),
+            input_mode=_owner_text_field(payload, "input_mode"),
+            input_path=_owner_text_field(payload, "input_path"),
         )
 
     def to_json(self) -> dict[str, Any]:
@@ -395,6 +403,16 @@ class InboxLine:
                 if self.source == SOURCE_USER and self.file_refs
                 else {}
             ),
+            **(
+                {"input_mode": self.input_mode}
+                if self.source == SOURCE_USER and self.input_mode
+                else {}
+            ),
+            **(
+                {"input_path": self.input_path}
+                if self.source == SOURCE_USER and self.input_path
+                else {}
+            ),
         }
 
 
@@ -406,6 +424,14 @@ def _owner_attachment_refs(payload: dict[str, Any], key: str) -> tuple[dict[str,
     if not isinstance(raw, list):
         return ()
     return tuple(dict(item) for item in raw if isinstance(item, dict))
+
+
+def _owner_text_field(payload: dict[str, Any], key: str) -> str:
+    """Optional string provenance honoured on ``SOURCE_USER`` rows only."""
+    if _known_source(payload.get("source")) != SOURCE_USER:
+        return ""
+    raw = payload.get(key)
+    return raw if isinstance(raw, str) else ""
 
 
 def _owner_mesh_origin(payload: dict[str, Any]) -> dict[str, Any] | None:
