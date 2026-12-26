@@ -844,6 +844,7 @@ class SecureEnclaveBackend:
                 presence=True,
             ),
             tag=APPLICATION_TAG,
+            reason=_main_touch_id_reason(),
         )
 
     def _window_client(self, bundle: Path | None = None) -> "keyagent.KeyagentClient":
@@ -900,7 +901,25 @@ class SecureEnclaveBackend:
             tag=WINDOW_APPLICATION_TAG,
             timeout=timeout,
             bundle=bundle,
+            reason=None,
         )
+
+
+def _main_touch_id_reason() -> str | None:
+    """Localized `LAContext.localizedReason` for the main key (best-effort).
+
+    Rendered lazily on each main-key signer load so a locale switch takes effect
+    and a catalogue/i18n hiccup degrades to `None` (default helper reason) rather
+    than ever breaking signing.
+    """
+    try:
+        from local_operator.i18n.keys import operator_pairing as copy
+        from local_operator.i18n.messages import render_resolved
+
+        text = render_resolved(copy.prompt_window_touch_id_reason())
+        return text if isinstance(text, str) and text else None
+    except Exception:
+        return None
 
 
 class _KeyagentSigner(Signer):
@@ -909,14 +928,16 @@ class _KeyagentSigner(Signer):
     For ``APPLICATION_TAG`` (``UserPresence`` ACL) EVERY call raises the presence
     prompt. The prompt is the tier: it is raised by the OS inside the entitled process, so no
     caller of this — in-process, in a subprocess, or a model's tool child — can obtain a
-    signature without a human gesture. The sheet cannot carry this project's copy
-    (``SecKeyCreateSignature`` takes no parameters dictionary and ``kSecUseOperationPrompt``
-    was deprecated in macOS 11), so what names the session and the effect is the caller's
-    own line on stderr (``sign.py``); what this adds is the bound — past its ``timeout``
-    the helper is killed and nothing is signed.
+    signature without a human gesture. The sheet's reason line now carries a concise
+    localized purpose via `LAContext.localizedReason` (passed as `--reason` and applied
+    with `kSecUseAuthenticationContext` on `SecItemCopyMatching` on macOS 11+;
+    `kSecUseOperationPrompt` remains unused because it was deprecated in macOS 11).
+    The exact session and effect still come from the caller's `effect_copy` line
+    on stderr/UI (`sign.py`), and what this class adds is the bound — past its
+    ``timeout`` the helper is killed and nothing is signed.
 
     For ``WINDOW_APPLICATION_TAG`` (no ``UserPresence`` ACL) calls are prompt-free
-    and the caller supplies a short timeout (`sign.py` caps at 5 s).
+    (``reason=None``) and the caller supplies a short timeout (`sign.py` caps at 5 s).
     """
 
     def __init__(
@@ -926,18 +947,22 @@ class _KeyagentSigner(Signer):
         tag: str,
         timeout: float | None = None,
         bundle: Path | None = None,
+        reason: str | None = None,
     ) -> None:
         super().__init__(handle)
         self._tag = tag
         self._timeout = timeout if timeout is not None else keyagent.SIGN_TIMEOUT_SECONDS
         self._bundle = bundle
+        self._reason = reason
 
     def sign(self, message: bytes, *, timeout: float | None = None) -> bytes:
         """Sign exactly these bytes through the entitled process."""
+        bound = timeout if timeout is not None else self._timeout
+        client = keyagent.KeyagentClient(tag=self._tag, bundle=self._bundle)
         try:
-            return keyagent.KeyagentClient(tag=self._tag, bundle=self._bundle).sign(
-                message, timeout=timeout if timeout is not None else self._timeout
-            )
+            if self._reason is None or self._tag == WINDOW_APPLICATION_TAG:
+                return client.sign(message, timeout=bound)
+            return client.sign(message, timeout=bound, reason=self._reason)
         except keyagent.KeyagentError as exc:
             raise KeyBackendError(keyagent_refusal_message(exc), status=exc.status) from exc
 

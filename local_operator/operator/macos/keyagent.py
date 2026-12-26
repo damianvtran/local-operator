@@ -40,6 +40,7 @@ import plistlib
 import signal
 import subprocess
 import tempfile
+import unicodedata
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -583,7 +584,12 @@ class KeyagentClient:
     # -- protocol -----------------------------------------------------------
 
     def _invoke(
-        self, verb: str, *, payload: bytes = b"", timeout: float | None = None
+        self,
+        verb: str,
+        *,
+        payload: bytes = b"",
+        timeout: float | None = None,
+        extra_args: Sequence[str] = (),
     ) -> dict[str, Any]:
         """One verb, one process, one JSON object — or a :class:`KeyagentError`.
 
@@ -593,7 +599,7 @@ class KeyagentClient:
         """
         executable = self.executable()
         self._preflight(self.bundle)
-        argv = [str(executable), verb, "--tag", self.tag]
+        argv = [str(executable), verb, "--tag", self.tag, *extra_args]
         bound = self.sign_timeout if timeout is None and verb == "sign" else timeout
         if bound is None:
             bound = self.quick_timeout
@@ -718,9 +724,30 @@ class KeyagentClient:
         """Whether the entitled process can see a key under the tag."""
         return bool(self._invoke("exists").get("present"))
 
-    def sign(self, message: bytes, *, timeout: float | None = None) -> bytes:
-        """Sign exactly these bytes. THIS RAISES THE PRESENCE PROMPT."""
-        reply = self._invoke("sign", payload=message, timeout=timeout)
+    def sign(
+        self,
+        message: bytes,
+        *,
+        timeout: float | None = None,
+        reason: str | None = None,
+    ) -> bytes:
+        """Sign exactly these bytes. THIS RAISES THE PRESENCE PROMPT on the main key.
+
+        ``reason`` (optional) sets the concise localized `LAContext.localizedReason`
+        shown on the Touch ID sheet for a presence-gated key. Validated BEFORE any
+        subprocess is spawned: 1..160 characters, no NUL/newline/control characters.
+        """
+        if reason is not None and (
+            not (1 <= len(reason) <= 160)
+            or any(unicodedata.category(ch).startswith("C") for ch in reason)
+        ):
+            raise ValueError("sign reason must be 1..160 characters with no control characters")
+        if reason is not None:
+            reply = self._invoke(
+                "sign", payload=message, timeout=timeout, extra_args=("--reason", reason)
+            )
+        else:
+            reply = self._invoke("sign", payload=message, timeout=timeout)
         encoded = reply.get("signature")
         if not isinstance(encoded, str):
             raise KeyagentError("protocol", "the key agent returned no signature")

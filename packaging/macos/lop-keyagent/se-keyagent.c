@@ -62,7 +62,8 @@
 
    Build (see .github/workflows/publish.yml, job `keyagent-macos`):
      clang -O2 -arch arm64 -arch x86_64 -mmacosx-version-min=11 \
-       -o lop-keyagent se-keyagent.c -framework Security -framework CoreFoundation
+       -o lop-keyagent se-keyagent.c -framework Security -framework CoreFoundation \
+       -framework Foundation -framework LocalAuthentication
 */
 
 #include <CoreFoundation/CoreFoundation.h>
@@ -70,6 +71,8 @@
 #include <Security/SecItem.h>
 #include <Security/SecKey.h>
 #include <mach-o/dyld.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -93,6 +96,15 @@
     hard-locked to THIS tag and `create` refuses it, so neither tag can ever be
     created with the other's access-control policy. */
 #define WINDOW_TAG "com.local-operator.operator.window.v1"
+
+/*: Keychain item display labels (`kSecAttrLabel`). Metadata ONLY: a label never
+    alters `kSecAttrAccessControl`, the tag, or the Touch ID ACL on the main key. */
+#define MAIN_KEY_LABEL "Local Operator"
+#define WINDOW_KEY_LABEL "Local Operator Approval Window"
+
+static const char *label_for_tag(const char *tagtext) {
+    return strcmp(tagtext, WINDOW_TAG) == 0 ? WINDOW_KEY_LABEL : MAIN_KEY_LABEL;
+}
 
 /*: Exit codes. See docs/design/operator-key-agent.md §4.3. */
 #define EXIT_CANCELLED 2 /* the human cancelled the presence prompt (-128)    */
@@ -250,6 +262,60 @@ static void emit_usage_error(const char *detail) {
  * The key: find, and the public half
  * ------------------------------------------------------------------------- */
 
+/*: Best-effort `kSecAttrLabel` update for the key stored under `tag`.
+ *
+ *  Metadata-only `SecItemUpdate` (never touches `kSecAttrAccessControl`, never
+ *  prompts). Its OSStatus is deliberately ignored: a label cosmetic must never
+ *  fail a user's create, ensure or sign operation. */
+static void set_item_label(CFDataRef tag, const char *label_cstr) {
+    if (!tag || !label_cstr) return;
+    CFStringRef label = CFStringCreateWithCString(NULL, label_cstr, kCFStringEncodingUTF8);
+    if (!label) return;
+    const void *qkeys[] = {kSecClass, kSecAttrApplicationTag, kSecAttrKeyType,
+                           kSecMatchLimit};
+    const void *qvalues[] = {kSecClassKey, tag, kSecAttrKeyTypeECSECPrimeRandom,
+                             kSecMatchLimitOne};
+    CFDictionaryRef query = CFDictionaryCreate(NULL, qkeys, qvalues, 4,
+                                              &kCFTypeDictionaryKeyCallBacks,
+                                              &kCFTypeDictionaryValueCallBacks);
+    const void *ukeys[] = {kSecAttrLabel};
+    const void *uvalues[] = {label};
+    CFDictionaryRef attrs = CFDictionaryCreate(NULL, ukeys, uvalues, 1,
+                                              &kCFTypeDictionaryKeyCallBacks,
+                                              &kCFTypeDictionaryValueCallBacks);
+    if (query && attrs) {
+        (void)SecItemUpdate(query, attrs);
+    }
+    if (attrs) CFRelease(attrs);
+    if (query) CFRelease(query);
+    CFRelease(label);
+}
+
+/*: A fresh +1 retained LAContext carrying `reason` as `localizedReason`, or NULL
+ *  when LocalAuthentication is unavailable (caller then signs with no context).
+ *
+ *  Passed via `kSecUseAuthenticationContext` on `SecItemCopyMatching` inside
+ *  `cmd_sign` ONLY (macOS 11+): the returned SecKeyRef retains this context, so
+ *  `SecKeyCreateSignature` shows its `localizedReason` on the Touch ID sheet.
+ *  The context's auth-reuse duration is NEVER set, so it stays at the system
+ *  default of 0 — zero reuse; every main-key signature requires a fresh gesture. */
+static id make_auth_context(CFStringRef reason) {
+    Class cls = objc_getClass("LAContext");
+    if (!cls) return NULL;
+    id alloced = ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("alloc"));
+    if (!alloced) return NULL;
+    id ctx = ((id (*)(id, SEL))objc_msgSend)(alloced, sel_registerName("init"));
+    if (!ctx) {
+        ((void (*)(id, SEL))objc_msgSend)(alloced, sel_registerName("release"));
+        return NULL;
+    }
+    if (reason) {
+        ((void (*)(id, SEL, id))objc_msgSend)(
+            ctx, sel_registerName("setLocalizedReason:"), (id)(void *)reason);
+    }
+    return ctx;
+}
+
 /*: The key stored under `tag`, or NULL with `*status` set.
  *
  *  The returned SecKeyRef is +1 (SecItemCopyMatching follows the CF ownership
@@ -258,13 +324,18 @@ static void emit_usage_error(const char *detail) {
  *  path, the round trip is identical with and without it (both the create this
  *  file does and this find), so carrying it would be an unvalidated attribute.
  *  What puts a Secure Enclave key in the data-protection keychain is
- *  kSecAttrTokenIDSecureEnclave, not this attribute. */
-static SecKeyRef find_key(CFDataRef tag, OSStatus *status) {
+ *  kSecAttrTokenIDSecureEnclave, not this attribute.
+ *
+ *  `auth_context` (borrowed, not retained by this query) is added ONLY when
+ *  non-NULL (`cmd_sign` with `--reason`); every other caller passes NULL and
+ *  gets the exact original 5-key lookup unchanged. */
+static SecKeyRef find_key(CFDataRef tag, CFTypeRef auth_context, OSStatus *status) {
     const void *keys[] = {kSecClass, kSecAttrApplicationTag, kSecAttrKeyType,
-                          kSecReturnRef, kSecMatchLimit};
+                          kSecReturnRef, kSecMatchLimit, kSecUseAuthenticationContext};
     const void *values[] = {kSecClassKey, tag, kSecAttrKeyTypeECSECPrimeRandom,
-                            kCFBooleanTrue, kSecMatchLimitOne};
-    CFDictionaryRef query = CFDictionaryCreate(NULL, keys, values, 5,
+                            kCFBooleanTrue, kSecMatchLimitOne, auth_context};
+    CFIndex count = auth_context != NULL ? 6 : 5;
+    CFDictionaryRef query = CFDictionaryCreate(NULL, keys, values, count,
                                               &kCFTypeDictionaryKeyCallBacks,
                                               &kCFTypeDictionaryValueCallBacks);
     CFTypeRef found = NULL;
@@ -476,8 +547,9 @@ static int cmd_create(CFDataRef tag) {
        cause in front of the reader, so the status is accepted here and deliberately not
        reported. */
     OSStatus seen_status = errSecSuccess;
-    SecKeyRef seen = find_key(tag, &seen_status);
+    SecKeyRef seen = find_key(tag, NULL, &seen_status);
     if (seen) {
+        set_item_label(tag, MAIN_KEY_LABEL);
         CFDataRef point = public_point(seen);
         CFRelease(seen);
         return emit_key_reply(point, 1, NULL);
@@ -492,13 +564,14 @@ static int cmd_create(CFDataRef tag) {
                    platform that refuses the duplicate — so report the one that is
                    there, and never a second key. */
                 OSStatus found_status = errSecSuccess;
-                SecKeyRef existing = find_key(tag, &found_status);
+                SecKeyRef existing = find_key(tag, NULL, &found_status);
                 if (!existing) {
                     refusal_t one = {0};
                     record_refusal(&one, "key lookup", "", found_status, NULL);
                     emit_failure(&one, 1, &one);
                     return EXIT_REFUSED;
                 }
+                set_item_label(tag, MAIN_KEY_LABEL);
                 CFDataRef point = public_point(existing);
                 CFRelease(existing);
                 return emit_key_reply(point, 1, NULL);
@@ -506,6 +579,7 @@ static int cmd_create(CFDataRef tag) {
             refusals[count++] = refusal;
             continue;
         }
+        set_item_label(tag, MAIN_KEY_LABEL);
         CFDataRef point = public_point(key);
         CFRelease(key);
         return emit_key_reply(point, 0, LADDER[i]);
@@ -519,7 +593,7 @@ static int cmd_create(CFDataRef tag) {
 /*: public / exists share the one query; the difference is what they report. */
 static int cmd_public_or_exists(CFDataRef tag, int existence_only) {
     OSStatus status = errSecSuccess;
-    SecKeyRef key = find_key(tag, &status);
+    SecKeyRef key = find_key(tag, NULL, &status);
     if (!key) {
         /* `exists` answers a QUESTION, so "there is none" is its success reply,
            not a failure: the caller that must tell the two apart is `public`,
@@ -556,7 +630,7 @@ static int cmd_public_or_exists(CFDataRef tag, int existence_only) {
  *
  *  A cancelled sheet is exit 2 rather than a failure: the human said no, which is
  *  a normal outcome and is reported as "nothing was signed". */
-static int cmd_sign(CFDataRef tag) {
+static int cmd_sign(CFDataRef tag, const char *tagtext, const char *reason_cstr) {
     unsigned char *message = NULL;
     size_t length = 0;
     unsigned char buffer[8192];
@@ -573,24 +647,52 @@ static int cmd_sign(CFDataRef tag) {
         length += got;
     }
 
+    /* Optional localized Touch ID reason via a fresh LAContext on the key lookup.
+       Default auth-reuse duration is 0 (never modified), so this never relaxes
+       the per-signature UserPresence requirement on the main key. */
+    CFStringRef reason_cf = NULL;
+    id ctx = NULL;
+    if (reason_cstr != NULL) {
+        reason_cf = CFStringCreateWithCString(NULL, reason_cstr, kCFStringEncodingUTF8);
+        if (!reason_cf) {
+            free(message);
+            emit_usage_error("sign --reason must be valid UTF-8 text");
+            return EXIT_USAGE;
+        }
+        ctx = make_auth_context(reason_cf);
+    }
+
     OSStatus status = errSecSuccess;
-    SecKeyRef key = find_key(tag, &status);
+    SecKeyRef key = find_key(tag, (CFTypeRef)ctx, &status);
     if (!key) {
         free(message);
+        if (ctx) {
+            ((void (*)(id, SEL))objc_msgSend)(ctx, sel_registerName("release"));
+        }
+        if (reason_cf) CFRelease(reason_cf);
         refusal_t one = {0};
         record_refusal(&one, "key lookup", "", status, NULL);
         emit_failure(&one, 1, &one);
         return (status == errSecItemNotFound) ? EXIT_NO_KEY : EXIT_REFUSED;
     }
 
+    set_item_label(tag, label_for_tag(tagtext));
+
     CFDataRef payload = CFDataCreate(NULL, message, (CFIndex)length);
     free(message);
     CFErrorRef err = NULL;
     CFDataRef signature = SecKeyCreateSignature(
         key, kSecKeyAlgorithmECDSASignatureMessageX962SHA256, payload, &err);
-    /* Released here, once, on both paths: the call does not take ownership. */
+    /* Released here, once, on both paths: the call does not take ownership.
+       `ctx` must stay alive until AFTER SecKeyCreateSignature returns because
+       the SecKeyRef retains it and signing uses it inside this call; it is then
+       released exactly once here on both the success and refusal paths. */
     CFRelease(payload);
     CFRelease(key);
+    if (ctx) {
+        ((void (*)(id, SEL))objc_msgSend)(ctx, sel_registerName("release"));
+    }
+    if (reason_cf) CFRelease(reason_cf);
     if (!signature) {
         OSStatus refused = err ? (OSStatus)CFErrorGetCode(err) : errSecParam;
         refusal_t one = {0};
@@ -653,7 +755,7 @@ static int cmd_doctor(CFDataRef tag, const char *tagtext) {
     }
 
     OSStatus query_status = errSecSuccess;
-    SecKeyRef key = find_key(tag, &query_status);
+    SecKeyRef key = find_key(tag, NULL, &query_status);
     if (key) CFRelease(key);
 
     char executable[4096];
@@ -949,8 +1051,9 @@ static int cmd_window_ensure(CFDataRef tag, const char *tagtext) {
     }
 
     OSStatus seen_status = errSecSuccess;
-    SecKeyRef seen = find_key(tag, &seen_status);
+    SecKeyRef seen = find_key(tag, NULL, &seen_status);
     if (seen) {
+        set_item_label(tag, WINDOW_KEY_LABEL);
         CFDataRef point = public_point(seen);
         CFRelease(seen);
         return emit_key_reply(point, 1, NULL);
@@ -984,13 +1087,14 @@ static int cmd_window_ensure(CFDataRef tag, const char *tagtext) {
         if (status == errSecDuplicateItem) {
             if (err) CFRelease(err);
             OSStatus found_status = errSecSuccess;
-            SecKeyRef existing = find_key(tag, &found_status);
+            SecKeyRef existing = find_key(tag, NULL, &found_status);
             if (!existing) {
                 refusal_t lookup = {0};
                 record_refusal(&lookup, "key lookup", "", found_status, NULL);
                 emit_failure(&lookup, 1, &lookup);
                 return EXIT_REFUSED;
             }
+            set_item_label(tag, WINDOW_KEY_LABEL);
             CFDataRef point = public_point(existing);
             CFRelease(existing);
             return emit_key_reply(point, 1, NULL);
@@ -1001,6 +1105,7 @@ static int cmd_window_ensure(CFDataRef tag, const char *tagtext) {
         return EXIT_REFUSED;
     }
 
+    set_item_label(tag, WINDOW_KEY_LABEL);
     CFDataRef point = public_point(key);
     CFRelease(key);
     return emit_key_reply(point, 0, LADDER[1]);
@@ -1008,8 +1113,10 @@ static int cmd_window_ensure(CFDataRef tag, const char *tagtext) {
 
 
 static void usage(void) {
-    fputs("usage: lop-keyagent <create|public|exists|sign|window-ensure|doctor|selftest|purge> [--tag <tag>]\n"
-          "  sign reads the message to sign from stdin\n"
+    fputs("usage: lop-keyagent <create|public|exists|sign|window-ensure|doctor|selftest|purge>"
+          " [--tag <tag>] [--reason <text>]\n"
+          "  sign reads the message to sign from stdin; optional --reason <text>\n"
+          "       sets the Touch ID sheet reason (1-256 UTF-8 bytes, sign only)\n"
           "  window-ensure ensures the non-presence window key (dedicated window tag only)\n"
           "  selftest asserts this binary's CoreFoundation ownership model (no keychain)\n",
           stderr);
@@ -1023,14 +1130,36 @@ int main(int argc, char **argv) {
     }
     const char *verb = argv[1];
     const char *tagtext = DEFAULT_TAG;
+    const char *reason = NULL;
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--tag") == 0 && i + 1 < argc) {
             tagtext = argv[++i];
+        } else if (strcmp(argv[i], "--reason") == 0 && i + 1 < argc) {
+            reason = argv[++i];
         } else {
             emit_usage_error("unknown argument");
             usage();
             return EXIT_USAGE;
         }
+    }
+
+    /* --reason is sign-only and bounded BEFORE any keychain call is made. */
+    if (reason != NULL && strcmp(verb, "sign") != 0) {
+        emit_usage_error("--reason is accepted only by the sign verb");
+        return EXIT_USAGE;
+    }
+    if (reason != NULL) {
+        size_t rlen = strlen(reason);
+        if (rlen < 1 || rlen > 256) {
+            emit_usage_error("--reason must be 1 to 256 UTF-8 bytes");
+            return EXIT_USAGE;
+        }
+        CFStringRef probe = CFStringCreateWithCString(NULL, reason, kCFStringEncodingUTF8);
+        if (!probe) {
+            emit_usage_error("--reason must be valid UTF-8 text");
+            return EXIT_USAGE;
+        }
+        CFRelease(probe);
     }
 
     /* create must never mint the non-presence window tag, and window-ensure never
@@ -1056,7 +1185,7 @@ int main(int argc, char **argv) {
     if (strcmp(verb, "create") == 0) rc = cmd_create(tag);
     else if (strcmp(verb, "public") == 0) rc = cmd_public_or_exists(tag, 0);
     else if (strcmp(verb, "exists") == 0) rc = cmd_public_or_exists(tag, 1);
-    else if (strcmp(verb, "sign") == 0) rc = cmd_sign(tag);
+    else if (strcmp(verb, "sign") == 0) rc = cmd_sign(tag, tagtext, reason);
     else if (strcmp(verb, "window-ensure") == 0) rc = cmd_window_ensure(tag, tagtext);
     else if (strcmp(verb, "doctor") == 0) rc = cmd_doctor(tag, tagtext);
     else if (strcmp(verb, "selftest") == 0) rc = cmd_selftest(tag);

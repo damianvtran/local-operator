@@ -549,11 +549,13 @@ def is_site_decide_target(request_id: str) -> bool:
 def window_action_allowed(action: str, request_id: str) -> bool:
     """Whether a presence window may authorise this ``(action, request_id)``.
 
-    Only approval/loosening actions and NON-site ``decide`` actions qualify.
-    ``answer`` (phone ask-answer proofs) and headless ``site:v1:`` card
-    ``decide`` actions NEVER use window keys: the former is a distinct consent
-    domain, and the latter's proof is forwarded to an external headless
-    extension that verifies against the anchor point, not a window key.
+    Approval/loosening actions and NON-site Team Bridge ``bridge_decide`` decisions
+    (``approve``/``deny`` words on ``ask#question#word``) ARE covered by the window.
+    ``answer`` (phone ask-answer proofs) and ``site:v1:`` extension-verified card
+    ``decide`` actions NEVER use window keys and remain on the main key: an external
+    verifier checks ``operator_sig`` against the main anchor point (the browser
+    extension for ``site:v1:`` cards), and phone-ask answers are a distinct consent
+    domain outside this window.
     """
     if not isinstance(action, str):
         return False

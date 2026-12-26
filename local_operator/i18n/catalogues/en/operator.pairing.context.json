@@ -68,5 +68,30 @@
     "role": "Phone pairing (approve a phone from this computer)",
     "tone": "Plain, calm, non-technical",
     "note": "Terminal message after `lop operator devices --revoke` when the OS prompt was cancelled: the phone is blocked but the privileged step is unfinished."
+  },
+  "operator.pairing.prompt.window_touch_id_reason": {
+    "role": "macOS Touch ID prompt reason",
+    "tone": "Concise, plain, reassuring",
+    "note": "Concise reason line shown inside the macOS Touch ID prompt (LAContext.localizedReason) when signing an operator action. Keep it short, one phrase; no session IDs, no quotes."
+  },
+  "operator.pairing.prompt.uac_prelude_title": {
+    "role": "Windows UAC prelude dialog title",
+    "tone": "Clear, calm, trust-building",
+    "note": "Title of the native Windows shield-icon dialog shown just before the Windows UAC consent prompt opens, explaining why PowerShell appears."
+  },
+  "operator.pairing.prompt.uac_prelude_body": {
+    "role": "Windows UAC prelude dialog body",
+    "tone": "Plain, calm, instructive",
+    "note": "Body of the pre-UAC dialog. Tells the user to check Program: Windows PowerShell and Verified publisher: Microsoft Windows in the next Windows prompt. Keep 'Program:' and 'Verified publisher:' recognizable as Windows UAC field labels; do not add commands."
+  },
+  "operator.pairing.prompt.polkit_policy_description": {
+    "role": "Linux polkit policy description",
+    "tone": "Plain, concise, non-technical",
+    "note": "Short action description shown in the Linux polkit authentication dialog title/body for managing Local Operator security settings."
+  },
+  "operator.pairing.prompt.polkit_policy_message": {
+    "role": "Linux polkit policy message",
+    "tone": "Plain, calm, reassuring",
+    "note": "Message explaining why administrator authorization is needed to install or update the root-owned operator anchor, proving a person is at this computer."
   }
 }

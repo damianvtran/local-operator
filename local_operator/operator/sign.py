@@ -351,9 +351,10 @@ def window_prompt_notice(
         if effective_window_s % 60 == 0
         else f"{effective_window_s} seconds"
     )
+    subject = "Team Bridge decisions" if purpose == "decide" else "approvals"
     return (
-        f"Effect: this Touch ID also authorises approvals on this Mac for the next {span} "
-        "(no further approval prompts until then; phone pairing and headless site "
+        f"Effect: this Touch ID also authorises {subject} on this Mac for the next {span} "
+        "(no further Touch ID prompts for these until then; phone pairing and headless site "
         "approvals still ask every time)."
     )
 
@@ -373,6 +374,10 @@ def _window_challenge_signature(
     (`_WINDOW_PROCESS_LOCK`): only ONE process pays the main-key gesture and
     everyone else re-checks the cache INSIDE the lock and reuses its grant.
     """
+    # Windows/macOS POSIX ratchet scans ASTs without following caller guards:
+    # refuse non-darwin explicitly before `import fcntl` (SE windows are macOS-only).
+    if sys.platform != "darwin":
+        raise KeyBackendError("operator approval presence window requires macOS Secure Enclave")
     import fcntl
 
     from local_operator.atomic_files import atomic_write_text

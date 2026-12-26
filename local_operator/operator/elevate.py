@@ -62,6 +62,61 @@ PURPOSE_REMOVE = "remove"
 PURPOSE_SETUP = "setup"
 
 
+_UAC_PRELUDE_TITLE_EN = "Local Operator — Administrator approval"
+_UAC_PRELUDE_BODY_EN = (
+    "Local Operator is about to use Windows administrator consent to update its "
+    "operator security settings. In the Windows prompt that opens next, check "
+    "Program: Windows PowerShell and Verified publisher: Microsoft Windows — that "
+    "is Windows' built-in prompt Local Operator uses."
+)
+
+
+#: `MB_ICONSHIELD` (0x00000040) | `MB_OK` (0x00000000) for the pre-UAC prelude dialog.
+_MB_ICONSHIELD_OK = 0x00000040
+
+
+def _message_box_w(title: str, body: str, flags: int) -> None:
+    """Thin seam around `user32.MessageBoxW` (monkeypatchable in tests).
+
+    Uses `getattr` so pyright never needs a platform-specific ignore on `ctypes.windll`.
+    """
+    import ctypes
+
+    windll = getattr(ctypes, "windll", None)
+    user32 = getattr(windll, "user32", None) if windll is not None else None
+    if user32 is None:
+        raise RuntimeError("user32.MessageBoxW is unavailable on this host")
+    user32.MessageBoxW(None, body, title, flags)
+
+
+def _windows_uac_prelude() -> None:
+    """Show a native shield-icon prelude dialog right BEFORE Windows UAC opens.
+
+    Windows `run_elevated` elevates `powershell.exe` via `Start-Process -Verb RunAs`,
+    so the UAC secure desktop names `Windows PowerShell` and its icon (which we do
+    NOT fake). Naming that exact Program and `Microsoft Windows` publisher in our
+    own dialog first lets the human recognise and verify the real Windows prompt.
+
+    Best-effort ONLY: translation or ctypes/user32 failures (headless/service hosts)
+    are swallowed so UAC always still launches.
+    """
+    title = _UAC_PRELUDE_TITLE_EN
+    body = _UAC_PRELUDE_BODY_EN
+    try:
+        from local_operator.i18n.keys import operator_pairing as copy
+        from local_operator.i18n.text import tr
+
+        t = tr("operator.pairing")
+        title = t(copy.prompt_uac_prelude_title())
+        body = t(copy.prompt_uac_prelude_body())
+    except Exception:
+        pass
+    try:
+        _message_box_w(title, body, _MB_ICONSHIELD_OK)
+    except Exception:
+        pass
+
+
 def _purpose_prompt(purpose: str) -> str | None:
     """The keyed dialog sentence for ``purpose`` (``operator.pairing.prompt.*``)."""
     from local_operator.i18n.keys import operator_pairing as copy
@@ -272,10 +327,14 @@ def run_elevated(
     elif sys.platform == "darwin":
         argv = _macos_prompt(command, purpose)
     elif (pkexec := pkexec_path()) is not None:
-        from local_operator.operator import format_install_commands
+        from local_operator.operator import format_install_commands, polkit_branding
 
-        # The ABSOLUTE trusted path, so the binary checked is the binary run (R1-5).
-        argv = [pkexec, "sh", "-c", format_install_commands(_without_sudo(command))]
+        branded = polkit_branding.pkexec_install_argv(pkexec, command)
+        if branded is not None:
+            argv = branded
+        else:
+            # The ABSOLUTE trusted path, so the binary checked is the binary run (R1-5).
+            argv = [pkexec, "sh", "-c", format_install_commands(_without_sudo(command))]
         via_pkexec = True
     elif not terminal_sudo:
         return ElevationResult(
@@ -287,6 +346,9 @@ def run_elevated(
         argv = ["sh", "-c", " && ".join(shlex.join(row) for row in command)]
     darwin = sys.platform == "darwin" and not is_windows
     try:
+        if is_windows:
+            # Runs strictly on Windows, immediately before UAC's subprocess starts.
+            _windows_uac_prelude()
         # Only osascript's stderr is captured: it carries the cancel number and no
         # secret, while sudo/pkexec keep the terminal they prompt on. ``text=True``
         # everywhere so the captured stream is always ``str`` (with nothing captured

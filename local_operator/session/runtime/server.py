@@ -8207,9 +8207,12 @@ class RuntimeServer:
         Returns `0` unless ALL hold: a usable anchor whose backend is
         ``secure-enclave`` with ``presence is True`` (Touch ID is enrolled as this
         Mac's operator presence backend), `window_action_allowed(action,
-        request_id)` (never `answer`, never a headless site-card `decide`), and a
-        positive configured `operator.presence_window_s` (default 900, clamped
-        `[0, 900]`). Because BOTH the `operator_challenge` ack and
+        request_id)` — so non-site Team Bridge `bridge_decide` decisions
+        (`approve`/`deny` words on `ask#question#word`) ARE covered, while `answer`
+        phone-ask proofs and `site:v1:` extension-verified cards stay on the main
+        key because an external verifier checks `operator_sig` against the main
+        anchor point — and a positive configured `operator.presence_window_s`
+        (default 900, clamped `[0, 900]`). Because BOTH the `operator_challenge` ack and
         `_operator_signature_check` call this same helper, setting
         `operator.presence_window_s: 0` disables warm-window acceptance on this
         live runtime on the very next check — already-minted grants stop being

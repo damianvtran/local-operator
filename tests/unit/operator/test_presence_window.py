@@ -1912,3 +1912,231 @@ def test_config_keys_are_nested_under_values_path() -> None:
 
     assert DEFAULT_CONFIG.values["operator"]["presence_window_s"] == 900
     assert PRESENCE_WINDOW_S == DEFAULT_PRESENCE_WINDOW_S == 900
+
+
+# ---------------------------------------------------------------------------
+# Round 1 additions: Team Bridge window coverage, key label & LAContext reason
+# ---------------------------------------------------------------------------
+
+
+def test_window_action_allowed_covers_non_site_bridge_decide_only() -> None:
+    """Non-site Team Bridge `decide` (approve AND deny) qualifies; site/answer do not."""
+    assert window_action_allowed("decide", "askA#msgA#approve") is True
+    assert window_action_allowed("decide", "askB#msgB#deny") is True
+    assert window_action_allowed("decide", "askA#site:v1:" + "ab" * 32 + "#approve") is False
+    assert window_action_allowed("answer", "askA#msgA") is False
+    assert window_action_allowed("approve", "card-1") is True
+    assert window_action_allowed("loosen", "gate-1") is True
+
+
+def test_window_prompt_notice_reads_naturally_for_bridge_decide(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _SeWindowRig(tmp_path, monkeypatch)
+    notice = sign.window_prompt_notice(
+        purpose="decide", config_root=tmp_path, request_id="askA#msgA#deny", window_s=900
+    )
+    assert "Team Bridge decisions" in notice and "15 minutes" in notice and "Touch ID" in notice
+    assert "pairing" in notice
+    approve_notice = sign.window_prompt_notice(
+        purpose="approve", config_root=tmp_path, request_id="card-9", window_s=900
+    )
+    assert "authorises approvals" in approve_notice and "15 minutes" in approve_notice
+
+
+def test_bridge_decide_window_signature_not_transferable_across_word_or_card(
+    anchor_pair: _KeyPair, window_pair: _KeyPair
+) -> None:
+    token = _grant_token(anchor_pair, window_pair, ttl=900)
+    challenge = "cd" * 32
+    target = "askA#msgA#approve"
+    message = signed_message(
+        action="decide", session_id="sess-b", request_id=target, challenge=challenge
+    )
+    sig = _der_sign(window_pair.private, message).hex()
+    now = int(time.time())
+
+    def verdict(rid: str, sig_hex: str = sig, ch: str = challenge) -> bool | None:
+        return signature_verdict(
+            action="decide",
+            session_id="sess-b",
+            request_id=rid,
+            challenge=ch,
+            signature_hex=sig_hex,
+            operator_spki=anchor_pair.spki,
+            operator_key_id=window_pair.key_id,
+            operator_cert=None,
+            device_spki=None,
+            now=now,
+            window_cert=token,
+            window_s=900,
+            anchor_backend="secure-enclave",
+        )
+
+    assert verdict(target) is True
+    assert verdict("askA#msgA#deny") is False  # different word, same ask/question
+    assert verdict("askB#msgB#approve") is False  # different card
+    # Even a fresh signature on the right message fails against another challenge.
+    assert verdict(target, ch="ef" * 32) is False
+    # A site target refuses a window cert even with a valid window-key signature.
+    site_target = "askA#site:v1:" + "ab" * 32 + "#approve"
+    assert verdict(site_target) is False
+
+
+def test_c_key_label_and_lacontext_reason_source_pins() -> None:
+    import plistlib
+
+    raw_c = _HELPER_C.read_text(encoding="utf-8")
+    assert "touchIDAuthenticationAllowableReuseDuration" not in raw_c
+
+    code = _c_code()
+    assert '#define MAIN_KEY_LABEL "Local Operator"' in code
+    assert '#define WINDOW_KEY_LABEL "Local Operator Approval Window"' in code
+    assert "kSecAttrLabel" in code and "SecItemUpdate(query, attrs)" in code
+    label_fn = code.split("static void set_item_label", 1)[1].split("\n}\n", 1)[0]
+    assert "kSecAttrAccessControl" not in label_fn
+    assert "kSecMatchLimitOne" in label_fn
+
+    # LAContext is attached via kSecUseAuthenticationContext on find_key in sign ONLY.
+    sign_fn = code.split("static int cmd_sign(", 1)[1].split("\n}\n", 1)[0]
+    assert "make_auth_context(reason_cf)" in sign_fn
+    assert "find_key(tag, (CFTypeRef)ctx, &status)" in sign_fn
+    assert "set_item_label(tag, label_for_tag(tagtext))" in sign_fn
+    # Two `release` sites on separate exit branches (`!key` and post-sign), never both:
+    # the post-sign one runs AFTER SecKeyCreateSignature returns.
+    assert sign_fn.count('sel_registerName("release")') == 2
+    assert sign_fn.index("SecKeyCreateSignature(") < sign_fn.rindex('sel_registerName("release")')
+    ctx_fn = code.split("static id make_auth_context(", 1)[1].split("\n}\n", 1)[0]
+    assert 'objc_getClass("LAContext")' in ctx_fn
+    assert 'sel_registerName("setLocalizedReason:")' in ctx_fn
+
+    for other_sig, end_marker in (
+        ("static int cmd_create(CFDataRef tag) {", "static int cmd_public_or_exists"),
+        ("static int cmd_public_or_exists(", "static int cmd_sign("),
+        ("static int cmd_window_ensure(", "static void usage("),
+    ):
+        block = code[code.index(other_sig) : code.index(end_marker, code.index(other_sig))]
+        assert "kSecUseAuthenticationContext" not in block
+        assert "make_auth_context" not in block
+
+    # All non-sign find_key calls pass NULL context explicitly.
+    find_calls = re.findall(r"find_key\([^;\n]+\)", code)
+    assert find_calls, "expected find_key call sites"
+    for call in find_calls:
+        if "find_key(CFDataRef" in call:
+            continue
+        assert (
+            call.endswith(", &status)")
+            or call.endswith(", &seen_status)")
+            or call.endswith(", &query_status)")
+            or call.endswith(", &found_status)")
+        ), call
+
+    repo_root = Path(__file__).resolve().parents[3]
+    plist_path = repo_root / "packaging" / "macos" / "lop-keyagent" / "Info.plist"
+    info = plistlib.loads(plist_path.read_bytes())
+    assert info["CFBundleName"] == "Local Operator"
+    assert info["CFBundleDisplayName"] == "Local Operator"
+    assert info["CFBundleIconFile"] == "icon"
+    assert info["CFBundleIdentifier"] == "com.local-operator.lopkeyagent"
+    assert info["CFBundleExecutable"] == "lop-keyagent"
+    assert info["LSUIElement"] is True
+
+    script = (repo_root / "packaging" / "macos" / "assemble_keyagent_bundle.sh").read_text(
+        encoding="utf-8"
+    )
+    assert script.count("-framework Foundation -framework LocalAuthentication") == 2
+    assert "Contents/Resources/icon.icns" in script
+    assert "icon.icns" in script and "exit 2" in script
+
+
+def test_keyagent_client_sign_reason_argv_and_validation(
+    tmp_path: Path, window_pair: _KeyPair
+) -> None:
+    seen: list[list[str]] = []
+
+    def fake_runner(
+        argv: list[str], *, payload: bytes = b"", timeout: float = 0.0
+    ) -> subprocess.CompletedProcess[bytes]:
+        seen.append(list(argv))
+        out = json.dumps(
+            {"ok": True, "protocol": keyagent.PROTOCOL, "signature": _b64(b"\x30\x03\x02\x01\x01")}
+        ).encode()
+        return subprocess.CompletedProcess(argv, 0, out, b"")
+
+    client = keyagent.KeyagentClient(
+        tag=keychain.APPLICATION_TAG,
+        bundle=tmp_path / "lop-keyagent.app",
+        preflight=lambda _app: "ok",
+        runner=fake_runner,
+    )
+    assert client.sign(b"payload", reason="Approve actions") == b"\x30\x03\x02\x01\x01"
+    assert seen[-1][1:] == [
+        "sign",
+        "--tag",
+        keychain.APPLICATION_TAG,
+        "--reason",
+        "Approve actions",
+    ]
+    assert client.sign(b"payload") == b"\x30\x03\x02\x01\x01"
+    assert seen[-1][1:] == ["sign", "--tag", keychain.APPLICATION_TAG]
+
+    before = len(seen)
+    for bad in ("", "x" * 161, "line\nbreak", "nul\x00byte", "tab\there", "\u200b"):
+        with pytest.raises(ValueError):
+            client.sign(b"payload", reason=bad)
+    assert len(seen) == before, "invalid reason must not spawn the helper"
+
+
+def test_keyagent_signer_passes_reason_to_main_never_window(
+    monkeypatch: pytest.MonkeyPatch, window_pair: _KeyPair
+) -> None:
+    seen: list[dict[str, Any]] = []
+
+    class _RecClient:
+        def __init__(self, *, tag: str, bundle: Any = None) -> None:
+            self.tag = tag
+
+        def public(self) -> bytes:
+            return window_pair.spki
+
+        def sign(
+            self, message: bytes, *, timeout: float | None = None, reason: str | None = None
+        ) -> bytes:
+            seen.append({"tag": self.tag, "timeout": timeout, "reason": reason})
+            return b"\x30\x03\x02\x01\x02"
+
+    monkeypatch.setattr(keyagent, "KeyagentClient", _RecClient)
+    backend = keychain.SecureEnclaveBackend()
+    monkeypatch.setattr(keychain, "_main_touch_id_reason", lambda: "Localized reason")
+    main_signer = backend.load()
+    assert main_signer is not None
+    main_signer.sign(b"m")
+    assert seen[-1] == {
+        "tag": keychain.APPLICATION_TAG,
+        "timeout": keyagent.SIGN_TIMEOUT_SECONDS,
+        "reason": "Localized reason",
+    }
+
+    win_signer = backend.window_signer(window_pair.spki, timeout=5.0)
+    win_signer.sign(b"w")
+    assert seen[-1]["tag"] == WINDOW_APPLICATION_TAG and seen[-1]["reason"] is None
+
+    monkeypatch.setattr(keychain, "_main_touch_id_reason", lambda: None)
+    fallback_main = backend.load()
+    assert fallback_main is not None
+    fallback_main.sign(b"m2")
+    assert seen[-1]["reason"] is None
+
+
+def test_main_touch_id_reason_renders_en_and_survives_catalogue_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert keychain._main_touch_id_reason() == "Approve actions in Local Operator on this Mac"
+    import local_operator.i18n.messages as msg_mod
+
+    def boom(_msg: Any) -> str:
+        raise RuntimeError("catalogue unavailable")
+
+    monkeypatch.setattr(msg_mod, "render_resolved", boom)
+    assert keychain._main_touch_id_reason() is None
