@@ -544,6 +544,25 @@ async def test_a_sentinel_answer_is_not_corrected() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("empty_reply", ["", "   \n\t  "])
+async def test_whitespace_empty_reply_is_not_corrected(empty_reply: str) -> None:
+    """Empty/whitespace completion is not a malformed title: land nothing, no
+    corrective call, no Tier 3 opener fallback (turn-settled rearm handles it)."""
+    for contract in (None, _tag_contract()):
+        replies = _Replies(empty_reply, "<title>Should never be sampled</title>")
+        acceptance = await naming.generate_title_acceptance(
+            "recover the release notes",
+            replies,
+            fit_check=_FitCheck(naming.TITLE_FITS),
+            tag_contract=contract,
+        )
+        assert acceptance.title == ""
+        assert acceptance.tier == naming.TIER_NONE
+        assert acceptance.heal is False
+        assert len(replies.calls) == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "bad_reply",
     [
@@ -551,7 +570,6 @@ async def test_a_sentinel_answer_is_not_corrected() -> None:
         "word " * 30,  # over-cap untagged essay
         "<think>planning a title but never closing the envelope",  # unclosed thinking
         "Sure, I'll name this.\nLet me think about the topic some more.",  # preamble only
-        "",  # empty non-sentinel body
         "<title></title>",  # closed empty tag is not the <title/> sentinel
     ],
 )

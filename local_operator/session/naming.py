@@ -994,6 +994,11 @@ class _TitleSample:
     #: answer beside it). Over-cap, unclosed-thinking and preamble-only replies
     #: also parse to ``title=None`` but are malformed answers, not a decline.
     no_topic: bool = False
+    #: True when the model returned an empty / whitespace-only completion. That
+    #: is an empty answer, not a non-empty malformed title candidate, so it
+    #: lands no title here (owner retry / turn-settled rearm handles transient
+    #: empties) rather than spending corrective + Tier 3 opener fallback.
+    empty: bool = False
 
 
 async def _ask_for_sample(
@@ -1094,12 +1099,17 @@ def _parse_sample(raw: str, tag_contract: TagContract | None) -> _TitleSample:
     title-only caller's parse is byte- and behaviour-identical.
     """
     if tag_contract is None:
-        return _TitleSample(title=parse_title(raw), no_topic=_no_topic_sentinel(raw))
+        return _TitleSample(
+            title=parse_title(raw),
+            no_topic=_no_topic_sentinel(raw),
+            empty=not str(raw or "").strip(),
+        )
     remainder, body = _split_trailing_tags(raw)
     return _TitleSample(
         title=parse_title(remainder),
         tags=_select_tags(body, tag_contract),
         no_topic=_no_topic_sentinel(remainder),
+        empty=not str(raw or "").strip(),
     )
 
 
@@ -1767,14 +1777,15 @@ async def _accept_generated_title(
         )
 
     if isinstance(first, _TitleSample):
-        if first.no_topic:
-            # Explicit ``<title/>``: the model said there is nothing to name.
-            # Respect that decline — neither a corrective resample nor Tier 3.
+        if first.no_topic or first.empty:
+            # Explicit ``<title/>`` decline or empty completion: land nothing in
+            # the cascade (neither corrective resample nor Tier 3). Bounded
+            # naming retry / turn-settled rearm handles transient empty calls.
             return TitleAcceptance()
         # Gate-rejected (dirty) OR unparsed for a non-sentinel reason (over-cap,
-        # unclosed thinking, chatty preamble, empty non-sentinel body): the model
-        # produced an unusable answer, not a decline. Spend the one corrective
-        # sample, then Tier 3 (or no title when ``opener_fallback`` is False).
+        # unclosed thinking, chatty preamble, non-empty wrapper with no title):
+        # the model produced an unusable non-empty answer, not a decline. Spend
+        # the one corrective sample, then Tier 3 (or unchanged if no fallback).
         return await _corrective_acceptance(
             system,
             prompt,

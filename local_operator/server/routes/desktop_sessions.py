@@ -2439,6 +2439,9 @@ _COLD_QUEUE_WARM_TASKS: set[asyncio.Task[None]] = set()
 def _cold_queue_conversation_eligible(directory: pathlib.Path) -> bool:
     """Sync predicate (run in a thread): brand-new local chat with no binding owed.
 
+    0. The directory is a local-door session (``_door_may_open``). Peer / hidden
+       origin sessions resolve to a remote bridge; taking ``control_only=True``
+       for them skips ``attach_existing`` and breaks peer externalisation.
     1. The conversation is empty (no transcript / zero-byte plain, no archive).
        Non-empty follow-ups belong on direct ``admit_prompt`` (with our
        in-queue ``TurnInFlight`` retry + dispose spool), never inbox spool.
@@ -2453,7 +2456,10 @@ def _cold_queue_conversation_eligible(directory: pathlib.Path) -> bool:
         needs_reauthorization,
     )
     from local_operator.resume import read_session_attachment_evidence
+    from local_operator.server.utils.desktop_sessions import _door_may_open
 
+    if not (directory.is_dir() and _door_may_open(directory)):
+        return False
     if not _conversation_is_empty(directory):
         return False
     try:

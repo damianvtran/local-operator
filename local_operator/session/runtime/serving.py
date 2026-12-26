@@ -74,15 +74,10 @@ from local_operator.harness.approval import (
 )
 from local_operator.harness.approval import transition_authority
 from local_operator.harness.jobs import TRAJECTORY_SEQ_KEY
-from local_operator.harness.rows import (
-    is_harness_chrome,
-    is_harness_injection,
-    user_row_text,
-)
+from local_operator.harness.rows import user_row_text
 from local_operator.harness.types import (
     AgentEndEvent,
     AgentEvent,
-    MessageStartEvent,
     ModelChangeEvent,
     SubagentEndEvent,
     SubagentStartEvent,
@@ -1929,32 +1924,10 @@ class ServingSessionHandle(SessionHandle):
         # stuck busy or a completion announced by nobody.
         if hasattr(session, "on_turn_settled"):
             session.on_turn_settled = self._on_turn_settled
-        # Unified auto-naming trigger: observe the session's OWN event stream so
-        # human turns admitted through steer, TurnInFlight->steer fallback, cold
-        # inbox boot drain, or update-window spool (all of which bypass
-        # ``prompt()``'s naming call) still fire naming on their user row.
-        subscribe_events = getattr(session, "subscribe", None)
-        if callable(subscribe_events):
-            try:
-                unsubscribe_name = subscribe_events(self._on_session_name_event)
-            except Exception:  # noqa: BLE001 — naming must never break handle boot
-                logger.debug("conversation naming subscription unavailable", exc_info=True)
-            else:
-                if callable(unsubscribe_name):
-                    name_unsub_box: list[Callable[[], Any] | None] = [unsubscribe_name]
-
-                    def _close_name_subscription() -> None:
-                        fn, name_unsub_box[0] = name_unsub_box[0], None
-                        if fn is not None:
-                            try:
-                                fn()
-                            except Exception:  # noqa: BLE001 — teardown is best-effort
-                                logger.debug("naming unsubscribe failed", exc_info=True)
-
-                    self._unsubscribe_name_events = _close_name_subscription
-                    add_hook = getattr(session, "add_dispose_hook", None)
-                    if callable(add_hook):
-                        add_hook(_close_name_subscription)
+        # Naming fires from prompt() only (restored to base's single trigger):
+        # cold/live inbox drains deliver spooled prompts via handle.prompt(),
+        # so they reach prompt()'s naming call without a session-bus hook that
+        # would also fire on direct Session.prompt/replay rows and race turn 1.
         #: Strong reference to the in-flight rung-4 announcement. A bare
         #: ``create_task`` whose result nobody holds can be collected before it
         #: runs, which is the failure this attribute exists to prevent.
@@ -6372,27 +6345,6 @@ class ServingSessionHandle(SessionHandle):
         # every turn it ran.
         self._publish_busy()
 
-    def _on_session_name_event(self, event: AgentEvent[Any]) -> None:
-        """Fire naming from human ``MessageStartEvent`` rows on the session bus.
-
-        Steers, ``TurnInFlight``->steer fallbacks, cold inbox boot drains and
-        update-window spool drains all bypass ``prompt()``'s naming line, yet
-        ``Session`` emits ``MessageStartEvent`` for the user row they admit.
-        Filtering here by provenance (not by admission door) names every human
-        turn exactly once without titling harness chrome or injections.
-        """
-        if getattr(self, "_disposing", False) or not isinstance(event, MessageStartEvent):
-            return
-        message = event.message
-        if getattr(message, "role", None) != "user":
-            return
-        if is_harness_injection(message):
-            return
-        text = getattr(message, "text", "") or ""
-        if not isinstance(text, str) or is_harness_chrome(text):
-            return
-        self._maybe_name_conversation(text)
-
     def _name_in_flight(self) -> bool:
         """Whether a naming/heal task started through ``_spawn_name_worker`` runs."""
         task = self._name_task
@@ -6569,9 +6521,8 @@ class ServingSessionHandle(SessionHandle):
 
         ``text`` is collapsed through ``user_row_text`` so a ``$skill`` payload
         titles from the typed line rather than the SKILL.md body, and low-signal
-        greetings are skipped before touching any latch. In-flight dedupe makes
-        duplicate triggers (``prompt()`` + ``MessageStartEvent`` for the same row)
-        harmless no-ops.
+        greetings are skipped before touching any latch. In-flight dedupe keeps
+        repeated triggers for the same unnamed session harmless no-ops.
         """
         from local_operator.session import naming
 

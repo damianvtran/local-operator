@@ -1722,46 +1722,40 @@ def _quiet_turn_settled(handle: ServingSessionHandle) -> None:
 
 
 @pytest.mark.asyncio
-async def test_message_start_event_names_human_rows_and_ignores_harness_rows() -> None:
-    from local_operator.compaction.cutpoint import RENDERED_INJECTION_KEY
-    from local_operator.harness.rows import harness_chrome_prompts
+async def test_prompt_door_names_human_opener_and_bus_rows_do_not() -> None:
     from local_operator.harness.types import Message, MessageStartEvent
 
     handle, session = make_handle()
     session.title_reply = "<title>Steer durability gap</title>"
 
-    # Assistant rows, stamped harness injections and harness chrome never name.
-    assistant_row = Message(role="assistant", content=[])
-    session.emit(MessageStartEvent(message=assistant_row))
-    injected = Message.user("continue the deployment runbook now").model_copy(
-        update={"provider_payload": {RENDERED_INJECTION_KEY: True}}
-    )
-    session.emit(MessageStartEvent(message=injected))
-    chrome_text = next(iter(harness_chrome_prompts()))
-    session.emit(MessageStartEvent(message=Message.user(chrome_text)))
-    await _pump(20)
-    assert session._complete_calls == [], "non-human rows spent naming calls"
-    assert handle._name_requested is False
-
-    # A human user row delivered on the session bus (as steer / spool drains do)
-    # fires naming without prompt() ever being called on the handle.
+    # Restored to base's single prompt() naming trigger: a bus MessageStartEvent
+    # alone never fires a concurrent model errand (which stole turn 1's stream).
     session.emit(
         MessageStartEvent(message=Message.user("reconcile the mobile steer durability gap"))
     )
+    await _pump(20)
+    assert session._complete_calls == [], "bus row spent naming calls"
+    assert handle._name_requested is False
+
+    # Low-signal greetings on the prompt door are skipped before latching.
+    handle._maybe_name_conversation("thanks!")
+    await _pump(10)
+    assert session._complete_calls == [] and handle._name_requested is False
+
+    # handle.prompt (also used by _run_owner_prompt inbox drain) fires naming.
+    task = asyncio.create_task(handle.prompt("reconcile the mobile steer durability gap"))
     await _pump(30)
     assert session.conversation_name == "Steer durability gap"
     assert any("mobile steer durability gap" in p for _, p in session._complete_calls)
+    session.prompt_release.set()
+    await asyncio.wait_for(task, timeout=5)
 
 
 @pytest.mark.asyncio
-async def test_message_start_event_trigger_stops_after_dispose_or_human_title() -> None:
-    from local_operator.harness.types import Message, MessageStartEvent
-
+async def test_prompt_trigger_stops_after_dispose_or_human_title() -> None:
     handle, session = make_handle()
     await handle.dispose()
-    session.emit(
-        MessageStartEvent(message=Message.user("reconcile the mobile steer durability gap"))
-    )
+    handle._maybe_name_conversation("reconcile the mobile steer durability gap")
     await _pump(10)
     assert session._complete_calls == []
 
