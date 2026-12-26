@@ -2676,9 +2676,14 @@ def _unknown_parameter_hint() -> str:
     )
 
 
+#: Maximum number of per-field ``ValidationError`` lines rendered to the model.
+_MAX_VALIDATION_ERROR_LINES = 25
+
+
 def _validation_error(tool_call_id: str, tool_name: str, exc: ValidationError) -> ToolResult:
-    """One ``invalid arguments:`` line per field — no traceback. The model can
-    correct its call from the message; the stack trace could not.
+    """Up to ``_MAX_VALIDATION_ERROR_LINES`` ``invalid arguments:`` field lines
+    (plus an omitted/total summary when more failed) — no traceback. The model
+    can correct its call from the message; the stack trace could not.
 
     Marked as a model fault ONLY when the rejection is a pure function of the
     arguments — ``extra="forbid"``, a type error, a constrained int, a
@@ -2695,10 +2700,19 @@ def _validation_error(tool_call_id: str, tool_name: str, exc: ValidationError) -
     accuracy figure — see ``_validate_effort_tier``, the case that proved it.
     """
     errors = exc.errors()
+    # A malformed 715-item batch produced 51 KB / 712 repeated lines of pure
+    # token waste; 25 actionable lines plus an omitted/total summary preserve
+    # what to fix while bounding output. Truncate ONLY the rendered lines: the
+    # classification checks below still scan ALL errors so an extra_forbidden
+    # or environmental rejection past the cutoff is not lost.
+    total = len(errors)
+    omitted = total - _MAX_VALIDATION_ERROR_LINES
     lines = [
         f"- {'.'.join(str(part) for part in err['loc']) or '<root>'}: {err['msg']}"
-        for err in errors
+        for err in errors[:_MAX_VALIDATION_ERROR_LINES]
     ]
+    if omitted > 0:
+        lines.append(f"- … {omitted} more validation errors ({total} total); fix these and retry.")
     body = "invalid arguments:\n" + "\n".join(lines)
     if any(err["type"] == "extra_forbidden" and len(err["loc"]) == 1 for err in errors):
         body += _unknown_parameter_hint()
