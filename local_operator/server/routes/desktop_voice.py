@@ -140,7 +140,11 @@ mirrors Hop 1's framing so the bridge forwards frames rather than re-encoding:
            covering the hub's transcript AND the insufficient_audio fallback
            STT over buffered PCM). The outcome fires only when no transcript
            can arrive anymore: a transcript that still lands for an ended turn
-           is dropped, never admitted as a ghost turn.
+           is dropped, never admitted as a ghost turn. A hub reconnect
+           (``session.reconnecting`` -> ``session.ready``) carries an open
+           verifying turn across it with the same deadline, so the utterance
+           still admits its transcript once after the resume or still ends
+           with this visible outcome when none can arrive.
           {"type":"transcript.admitted","segment_seq","episode_id","text","path":
            "radient_voice_lock_live","admission":{...MessageAdmission},
            "speaker_isolation":{...}}   (unverified when no verdict rode with it)
@@ -1752,6 +1756,14 @@ class _LiveStream:
         self._suppressed_listening_episode_id: int | None = None
         self._verifying_watchdog_task: asyncio.Task[None] | None = None
         self._verifying_watchdog_gen: int = 0
+        #: Generation of the open verifying turn carried across a hub reconnect
+        #: (``None`` when no turn is carried). While set the client cue is
+        #: ``reconnecting``, but the turn's generation, active episode, absolute
+        #: deadline and armed watchdog stay bound so the utterance can still be
+        #: admitted once the hub resumes, or still ends with the visible
+        #: ``turn_timeout`` outcome when none can arrive (``note_reconnecting`` /
+        #: ``note_ready``).
+        self._carried_turn_gen: int | None = None
         #: Absolute ``time.monotonic()`` deadline of the open turn (from
         #: ``verifying`` / speech end), or None when no turn is open. The
         #: fallback STT budget is whatever remains of it, so the turn watchdog
@@ -1916,6 +1928,7 @@ class _LiveStream:
     def begin_speech_episode(self, episode_id: int | None) -> int:
         """Start a new speech episode; cancels any older verifying watchdog and
         supersedes any previously suppressed ``listening`` frame."""
+        self._drop_carried_turn()
         self._episode_gen += 1
         self._active_episode_id = episode_id
         self._client_state = "speech_detected"
@@ -1938,6 +1951,7 @@ class _LiveStream:
         ``reason: turn_timeout`` fires only at the deadline, when none can.
         """
         if not (self._client_state == "speech_detected" and self._active_episode_id == episode_id):
+            self._drop_carried_turn()
             self._episode_gen += 1
             self._active_episode_id = episode_id
         self._client_state = "verifying"
@@ -1962,6 +1976,7 @@ class _LiveStream:
         its ``_LIVE_INSUFFICIENT_AUDIO_TIMEOUT_S`` budget still has time left.
         """
         if not (self._client_state == "verifying" and self._active_episode_id == episode_id):
+            self._drop_carried_turn()
             self._episode_gen += 1
             self._active_episode_id = episode_id
             self._client_state = "verifying"
@@ -2048,6 +2063,14 @@ class _LiveStream:
             return self._episode_gen
         return None
 
+    def _drop_carried_turn(self, episode_gen: int | None = None) -> None:
+        """Forget a turn carried across a hub reconnect (optionally one generation)."""
+        if self._carried_turn_gen is None:
+            return
+        if episode_gen is not None and self._carried_turn_gen != episode_gen:
+            return
+        self._carried_turn_gen = None
+
     def resolve_episode_if_current(self, episode_gen: int | None) -> None:
         """Mark ``episode_gen`` resolved, turn over, and disarm its watchdog.
 
@@ -2063,6 +2086,7 @@ class _LiveStream:
         self.disarm_verifying_watchdog(only_gen=episode_gen)
         self._turn_deadline_at = None
         self.note_turn_over(episode_gen, self._active_episode_id)
+        self._drop_carried_turn(episode_gen)
         self._client_state = "resolved"
 
     def note_suppressed_listening(self, episode_id: int | None) -> None:
@@ -2087,23 +2111,45 @@ class _LiveStream:
         self._turn_deadline_at = None
         self._suppressed_listening = False
         self._suppressed_listening_episode_id = None
+        self._drop_carried_turn()
         self.disarm_verifying_watchdog()
 
     async def note_reconnecting(self) -> None:
         """Transition client state to ``reconnecting`` atomically under ``_send_lock``.
 
-        Disarms any pre-disconnect verifying watchdog, bumps ``_episode_gen``, and
-        clears suppressed ``listening`` so neither a stale timer nor a finishing
+        Clears suppressed ``listening`` so neither a stale timer nor a finishing
         fallback can emit ``status: listening`` over the client's ``reconnecting``
         HUD state while the upstream hub socket is down.
+
+        Without an open turn, any pre-disconnect verifying watchdog is disarmed
+        and ``_episode_gen`` is bumped. An open verifying turn that has not
+        settled (its hub transcript or fallback STT is still in flight) is
+        carried across the reconnect instead: its generation, active episode,
+        absolute deadline and armed watchdog stay bound while the cue is
+        ``reconnecting``, so the utterance can still be admitted once the hub
+        resumes and, when none can arrive, the turn deadline still ends it with
+        the visible ``turn_timeout`` outcome. A reconnect never extends the
+        deadline.
         """
         async with self._send_lock:
+            self._suppressed_listening = False
+            self._suppressed_listening_episode_id = None
+            if self._client_state == "reconnecting":
+                # A repeated reconnect attempt keeps the carried turn (same
+                # generation, deadline and watchdog) untouched.
+                return
+            if (
+                self._client_state == "verifying"
+                and self._episode_gen not in self._closed_turns
+            ):
+                self._carried_turn_gen = self._episode_gen
+                self._client_state = "reconnecting"
+                return
+            self._carried_turn_gen = None
             self._episode_gen += 1
             self._active_episode_id = None
             self._client_state = "reconnecting"
             self._turn_deadline_at = None
-            self._suppressed_listening = False
-            self._suppressed_listening_episode_id = None
             self.disarm_verifying_watchdog()
 
     def note_ready(self) -> None:
@@ -2113,13 +2159,30 @@ class _LiveStream:
         ``session.ready``, so any stale pre-reconnect watchdog or suppressed
         ``listening`` must be cleared even if an earlier fallback task is still
         running in the background.
+
+        A verifying turn carried across the reconnect (``note_reconnecting``)
+        stays open in ``verifying``: its generation, active episode, absolute
+        deadline and watchdog survived the reconnect unextended, so a transcript
+        that still lands (a resumed hub redelivery or the fallback STT in
+        flight) is admitted once and the turn deadline still emits the visible
+        ``turn_timeout`` outcome when none can.
         """
+        self._suppressed_listening = False
+        self._suppressed_listening_episode_id = None
+        carried = self._carried_turn_gen
+        self._carried_turn_gen = None
+        if (
+            carried is not None
+            and not self.closed
+            and self._episode_gen == carried
+            and carried not in self._closed_turns
+        ):
+            self._client_state = "verifying"
+            return
         self._episode_gen += 1
         self._active_episode_id = None
         self._client_state = "listening"
         self._turn_deadline_at = None
-        self._suppressed_listening = False
-        self._suppressed_listening_episode_id = None
         self.disarm_verifying_watchdog()
 
     def arm_verifying_watchdog(
@@ -2175,6 +2238,18 @@ class _LiveStream:
         except asyncio.CancelledError:
             raise
 
+    def _turn_open_for_outcome(self, episode_gen: int) -> bool:
+        """True when ``episode_gen`` is the open turn a visible outcome may end.
+
+        ``verifying`` is the live turn state; a turn carried across a hub
+        reconnect (``reconnecting`` with ``_carried_turn_gen``) is still the same
+        open turn, so its deadline watchdog may still end it with the visible
+        outcome instead of letting it vanish behind the reconnecting cue.
+        """
+        if self._client_state == "verifying":
+            return True
+        return self._client_state == "reconnecting" and self._carried_turn_gen == episode_gen
+
     async def emit_turn_timeout(
         self,
         episode_gen: int,
@@ -2208,8 +2283,8 @@ class _LiveStream:
             if (
                 self.closed
                 or self._episode_gen != episode_gen
-                or self._client_state != "verifying"
                 or episode_gen in self._closed_turns
+                or not self._turn_open_for_outcome(episode_gen)
             ):
                 return False
             self._verifying_watchdog_task = None
@@ -2218,6 +2293,7 @@ class _LiveStream:
             self._turn_deadline_at = None
             self._suppressed_listening = False
             self._suppressed_listening_episode_id = None
+            self._drop_carried_turn(episode_gen)
             # The turn is over: close its generation (a transcript that
             # still lands is dropped, never admitted) and cancel the
             # fallback STT still running inside the expired budget.
@@ -2261,6 +2337,7 @@ class _LiveStream:
             self._suppressed_listening_episode_id = None
             self._client_state = "listening"
             self._turn_deadline_at = None
+            self._drop_carried_turn()
             self.disarm_verifying_watchdog()
             frame: dict[str, Any] = {"type": "status", "state": "listening"}
             if episode_id is not None:
@@ -3001,9 +3078,11 @@ async def _on_live_event(
             return
         await stream.enqueue_or_refuse_admission(websocket, event, episode_gen=ep_gen)
     elif isinstance(event, rl.LiveReconnecting):
-        # Disarm any pre-disconnect verifying watchdog and clear suppressed
-        # listening BEFORE draining/sending session.reconnecting so neither can
-        # emit status: listening over the client's reconnecting HUD cue.
+        # Clear suppressed listening and either carry the open verifying turn
+        # (its watchdog keeps the original deadline, so the visible turn_timeout
+        # outcome still lands) or disarm the stale watchdog, BEFORE draining and
+        # sending session.reconnecting, so a settled turn never emits a bare
+        # status: listening over the client's reconnecting HUD cue.
         await stream.note_reconnecting()
         # Drain already-queued transcripts from the rotating socket before
         # emitting session.reconnecting, bounded so slow admissions never stall.

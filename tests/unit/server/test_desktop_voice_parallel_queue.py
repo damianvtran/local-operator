@@ -927,11 +927,15 @@ def test_desktop_disconnect_during_hub_live_ended_drain_aborts_immediately(
     assert live.pool.remote.admissions == []
 
 
-def test_reconnecting_disarms_verifying_watchdog_without_emitting_listening(
+def test_reconnecting_carries_open_verifying_turn_to_its_visible_outcome(
     live: Any, monkeypatch: pytest.MonkeyPatch  # noqa: F811
 ) -> None:
-    """MAJOR-1: verifying followed by 1012 LiveReconnecting disarms the stale
-    watchdog so status: listening never clobbers session.reconnecting."""
+    """Verifying followed by 1012 LiveReconnecting carries the open turn across
+    the reconnect with its original deadline (gap B supersedes MAJOR-1's drop):
+    a reconnect delay longer than the watchdog still ends the turn with the
+    visible ``turn_timeout`` outcome instead of a silent HUD reset, and once the
+    turn has settled a further reconnect emits no stale ``status: listening``
+    that could clobber ``session.reconnecting``."""
     monkeypatch.setattr(desktop_voice, "_LIVE_TURN_DEADLINE_S", 0.12)
 
     async def first(conn: FakeConn) -> None:
@@ -944,9 +948,16 @@ def test_reconnecting_disarms_verifying_watchdog_without_emitting_listening(
 
     async def second(conn: FakeConn) -> None:
         await conn.ready()
+        await asyncio.sleep(0.2)
+        # A later rotation happens after the turn already settled: nothing may
+        # be emitted for it over the reconnecting / resumed-ready HUD states.
+        await conn.close(1012, reason="server_shutdown", reconnect_after_ms=100)
+
+    async def third(conn: FakeConn) -> None:
+        await conn.ready()
         await conn.drain()
 
-    live.hub.scripts.extend([first, second])
+    live.hub.scripts.extend([first, second, third])
     with live.client.websocket_connect(_url(), headers=AUTH) as ws:
         assert ws.receive_json()["type"] == "session.ready"
         ws.send_bytes(audio(0))
@@ -954,13 +965,27 @@ def test_reconnecting_disarms_verifying_watchdog_without_emitting_listening(
         assert ws.receive_json() == {"type": "status", "state": "verifying", "episode_id": 1}
         reconnecting = ws.receive_json()
         assert reconnecting["type"] == "session.reconnecting"
+        # The carried turn's deadline expires while the hub socket is still down,
+        # so the visible outcome lands ahead of the resumed ``session.ready``.
+        assert ws.receive_json() == {
+            "type": "status",
+            "state": "listening",
+            "episode_id": 1,
+            "reason": "turn_timeout",
+        }
         resumed_ready = ws.receive_json()
         assert resumed_ready["type"] == "session.ready"
         assert resumed_ready["resumed"] is True
-        # Even after resumed session.ready + another watchdog period, no stale listening.
+        # Second rotation of the settled turn: only session.reconnecting and the
+        # resumed session.ready reach the desktop, then nothing stale.
+        assert ws.receive_json()["type"] == "session.reconnecting"
+        second_ready = ws.receive_json()
+        assert second_ready["type"] == "session.ready"
+        assert second_ready["resumed"] is True
         time.sleep(0.18)
         ws.send_text(json.dumps({"type": "ping", "ts_ms": 88}))
         assert ws.receive_json() == {"type": "pong", "ts_ms": 88}
+    assert live.pool.remote.admissions == []
 
 
 @pytest.mark.asyncio
