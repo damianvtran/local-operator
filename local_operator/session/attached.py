@@ -4483,6 +4483,11 @@ class AttachedSession:
         except (ApprovalDetailReviewRequired, OperatorAuthorityRequired):
             # These refusals leave the card parked (the route replies 422 with
             # ``still_pending``). A retry must never turn one into a receipt.
+            # Includes AttachClient's pre-send local signing refusals
+            # (OperatorSignerUnavailable / OperatorGestureNotCompleted /
+            # OperatorChallengeUnavailable / OperatorAuthorityUnconfigured),
+            # which subclass OperatorAuthorityRequired and are also raised
+            # directly by the first _issue above (outside this except's reach).
             raise
         except (OwnerAckTimeout, ValueError, RuntimeError) as error:
             # NARROW ON PURPOSE (agent review round 1, MINOR-1). These are the

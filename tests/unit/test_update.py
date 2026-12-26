@@ -6037,8 +6037,9 @@ def test_route_lines_promise_presence_only_where_it_can_be_delivered() -> None:
         "warning: building from source — no release tag points at v1.2.3 @ aaaaaaaaaaaa"
     )
     assert fallback_lines[1] == (
-        "warning: this build does not carry the macOS key agent (lop-keyagent.app); "
-        "only the published macOS wheel does"
+        "warning: this source build has no key agent of its own; a verified "
+        "lop-keyagent.app is carried from an existing generation, or Secure "
+        "Enclave hosts refuse the install if none is available"
     )
 
     platform = update_mod.SnapshotRoute(
@@ -6179,7 +6180,8 @@ def test_from_snapshot_unreleased_ref_falls_back_loudly_and_records_the_reason(
         in captured.err
     )
     assert (
-        "warning: this build does not carry the macOS key agent (lop-keyagent.app)" in captured.err
+        "warning: this source build has no key agent of its own; a verified "
+        "lop-keyagent.app is carried from an existing generation" in captured.err
     )
     assert "building from source" not in captured.out, "the fallback is a warning, not progress"
 

@@ -3511,14 +3511,205 @@ def _reuse_exact_current(built: PublicationEvidence | None) -> Path | None:
     return None
 
 
+#: Bounds on the source-generation carry-over search: ``current`` first, then
+#: newest-first local generations, never an unbounded scan of install history.
+_KEYAGENT_CARRYOVER_MAX_DIRS = 64
+_KEYAGENT_CARRYOVER_MAX_SOURCES = 16
+
+
+def _source_keyagent_bundle(generation: Path) -> Path | None:
+    site = _site_packages(_generation_install_root(generation))
+    if site is None:
+        return None
+    return site / "local_operator" / "operator" / "macos" / "lop-keyagent.app"
+
+
+def _keyagent_bundle_verifies(app: Path | None) -> bool:
+    """Whether ``app`` is a real bundle directory passing ``verify_bundle``.
+
+    Never executes the helper: ``verify_bundle`` runs only ``codesign`` and
+    ``security cms`` pre-flights. Missing directories return False without
+    spawning a subprocess at all.
+    """
+    if app is None or is_link(app) or not app.is_dir():
+        return False
+    import subprocess
+
+    from local_operator.operator.macos.keyagent import KeyagentError, verify_bundle
+
+    try:
+        verify_bundle(app)
+    except (KeyagentError, OSError, subprocess.TimeoutExpired):
+        return False
+    return True
+
+
+def _secure_enclave_anchor_usable() -> bool:
+    """Whether this host has an installed, root-owned ``secure-enclave`` anchor.
+
+    ``load_anchor`` never raises and never follows a symlink. Read at call time
+    (not import time) so tests can monkeypatch ``trust.load_anchor`` and never
+    consult the machine's real ``/Library`` anchor.
+    """
+    from local_operator.operator.trust import load_anchor
+
+    loaded = load_anchor()
+    return bool(
+        loaded.usable
+        and loaded.anchor is not None
+        and loaded.anchor.backend == "secure-enclave"
+    )
+
+
+def _keyagent_carryover_sources(generation: Path) -> list[Path]:
+    """Donor generations for a key-agent carry-over, in priority order.
+
+    ``current`` comes first (the install whose Touch ID signing we must preserve),
+    then other generations newest-first by mtime. Symlinks, non-directories,
+    ``.partial``/``.attempt`` names, in-flight trees holding an attempt record,
+    and the candidate itself are all excluded.
+    """
+    gen_resolved = generation.resolve()
+    current = current_generation()
+
+    def _mtime(path: Path) -> float:
+        try:
+            return path.lstat().st_mtime
+        except OSError:
+            return 0.0
+
+    gdir = generations_dir()
+    try:
+        raw = list(gdir.iterdir()) if gdir.is_dir() else []
+    except OSError:
+        raw = []
+    ordered = sorted(raw, key=lambda p: (_mtime(p), p.name), reverse=True)
+
+    out: list[Path] = []
+    seen: set[Path] = set()
+    for path in ([current] if current is not None else []) + ordered:
+        try:
+            resolved = path.resolve()
+        except (OSError, RuntimeError):
+            continue
+        if resolved == gen_resolved or resolved in seen:
+            continue
+        seen.add(resolved)
+        if is_link(path) or not path.is_dir():
+            continue
+        if path.name.endswith(".attempt") or ".partial" in path.name:
+            continue
+        if (path / install_transaction.ATTEMPT_NAME).exists():
+            continue
+        out.append(path)
+        if len(out) >= _KEYAGENT_CARRYOVER_MAX_DIRS:
+            break
+    return out
+
+
+def _ensure_source_keyagent(generation: Path) -> None:
+    """Carry a verified signed ``lop-keyagent.app`` into a macOS source candidate.
+
+    WHY: source builds omit ``lop-keyagent.app`` because only CI's signed build
+    injects it into the PyPI macOS universal2 wheel. ``lop-update`` run right after
+    a release merges (or on an unreleased ref) falls back to a source build; before
+    this carry-over it promoted a generation with no helper and broke Secure Enclave
+    Touch ID signing host-wide while the root-owned anchor still said
+    ``secure-enclave``.
+
+    READ-ONLY SOURCE, BYTE-PRESERVING COPY. Donor generations are never modified;
+    ``shutil.copytree(..., symlinks=True)`` copies bytes, modes and internal bundle
+    symlinks into THIS un-promoted candidate, the exec bit on
+    ``Contents/MacOS/lop-keyagent`` is ensured, and ``verify_bundle`` runs on the
+    DESTINATION path (so a broken copy or stale signature never passes on the
+    donor's say-so). Any partial copy from a failing donor is removed and the next
+    donor tried.
+
+    PROTOCOL SAFETY. ``KeyagentClient`` checks ``PROTOCOL`` on every reply and
+    raises ``KeyagentError("protocol", ...)`` when the carried helper's protocol
+    differs from this runtime's, so a helper carried from another build can never
+    silently sign the wrong bytes — it fails closed before signing.
+    """
+    if not _HOST_IS_MACOS:
+        return
+    import subprocess
+
+    from local_operator.operator.macos.keyagent import KeyagentError, verify_bundle
+
+    dest = _source_keyagent_bundle(generation)
+    if dest is None:
+        raise UpdateError("candidate has no site-packages; nothing was promoted")
+    if _keyagent_bundle_verifies(dest):
+        return
+
+    tried = 0
+    for source in _keyagent_carryover_sources(generation):
+        if tried >= _KEYAGENT_CARRYOVER_MAX_SOURCES:
+            break
+        src = _source_keyagent_bundle(source)
+        if src is None or is_link(src) or not src.is_dir():
+            continue
+        if not _keyagent_bundle_verifies(src):
+            continue
+        tried += 1
+        # Clear any unverified bundle already in the candidate so copytree never
+        # merges into a stale tree. ``dest`` lives inside our own candidate.
+        if dest.exists() or is_link(dest):
+            _remove_tree(dest)
+        try:
+            shutil.copytree(src, dest, symlinks=True)
+            exe = dest / "Contents" / "MacOS" / "lop-keyagent"
+            if exe.exists() and not os.access(exe, os.X_OK):
+                os.chmod(exe, exe.stat().st_mode | 0o111)
+            verify_bundle(dest)
+        except (KeyagentError, OSError, shutil.Error, subprocess.TimeoutExpired) as exc:
+            logger.info(
+                "key agent carry-over from %s did not verify on destination (%s); "
+                "trying the next source generation",
+                source.name,
+                exc,
+            )
+            _remove_tree(dest)
+            continue
+        logger.info(
+            "carried verified lop-keyagent.app into %s from %s",
+            generation.name,
+            source.name,
+        )
+        return
+
+
 def _verify_signed_candidate(generation: Path, mode: str) -> None:
-    if mode == "source" or not _HOST_IS_MACOS:
+    if not _HOST_IS_MACOS:
         return
     import subprocess
 
     from local_operator.operator.macos.keyagent import KeyagentError, verify_bundle
 
     site = _site_packages(_generation_install_root(generation))
+    if mode == "source":
+        dest = _source_keyagent_bundle(generation)
+        if dest is None:
+            raise UpdateError("candidate has no site-packages; nothing was promoted")
+        if dest.exists() or is_link(dest):
+            # A carried/existing bundle is verified on the candidate path itself;
+            # a partial or corrupt copy is never promoted even off SE hosts.
+            try:
+                verify_bundle(dest)
+            except (KeyagentError, OSError, subprocess.TimeoutExpired) as exc:
+                raise UpdateError(
+                    f"candidate signed key agent verification failed: {exc}; nothing was promoted"
+                ) from exc
+            return
+        if _secure_enclave_anchor_usable():
+            raise UpdateError(
+                "snapshot source build has no lop-keyagent.app and none could be carried "
+                "from an existing generation; promoting it would break Secure Enclave "
+                "Touch ID signing on this host. Run `lop update` for the published PyPI "
+                "macOS wheel instead, or run `lop operator init --backend file-only` only "
+                "if you deliberately want a file-only key. Nothing was promoted"
+            )
+        return
     if site is None:
         raise UpdateError("candidate has no site-packages; nothing was promoted")
     try:
@@ -3539,6 +3730,12 @@ def _promotion_transaction(
     freshness requirement into an unbounded loop. Signature verification uses
     the existing bounded verifier and never executes the candidate helper.
     """
+    if mode == "source" and _HOST_IS_MACOS:
+        # Carry-over BEFORE verification and before the pointer-flip transaction,
+        # so every promotion path through here preserves Secure Enclave signing.
+        _ensure_source_keyagent(generation)
+    # Also enforces the secure-enclave-anchor requirement on source candidates,
+    # as belt-and-braces for every caller of _promotion_transaction.
     _verify_signed_candidate(generation, mode)
     if built is not None:
         _verify_candidate_origin(generation, built)
@@ -3696,6 +3893,35 @@ def _discard_candidate(generation: Path, nonce: str) -> None:
         # A failed cleanup retains an owned record for crash-safe later prune,
         # and must not replace the refusal/cancellation that reached this path.
         logger.debug("candidate cleanup could not finish", exc_info=True)
+
+
+def _discard_prepared_candidate(
+    operation: install_transaction.UpdateOperation,
+    generation: Path,
+    nonce: str,
+    exc: BaseException,
+) -> None:
+    """Finalize a failed pre-promotion operation and discard its candidate.
+
+    WHY ADVANCE ``failed`` EXPLICITLY: ``_discard_candidate`` removes the attempt
+    record and tree, but the durable operation record lives under the stable
+    root's ``.update-operations/`` and outlives the tree. ``recovery_manifest``
+    treats ``phase in {"queued", "preparing", "prepared"}`` as a live ref
+    (``prepared_ref``) forever — a refused source install that only discarded its
+    tree leaked a protected active operation slot toward the admission cap.
+    Only mark ``failed`` while the pointer does not name this candidate (never
+    overwrite ``promoted`` after an exposed flip).
+    """
+    try:
+        exposed = current_generation() == generation.resolve()
+    except OSError:
+        exposed = False
+    if not exposed:
+        try:
+            operation.advance("failed", failure=type(exc).__name__)
+        except install_transaction.InstallTransactionError:
+            logger.debug("could not mark update operation failed", exc_info=True)
+    _discard_candidate(generation, nonce)
 
 
 def _generation_env(generation: Path) -> dict[str, str]:
@@ -5036,11 +5262,11 @@ def install_into_generation(
                         f"could not point current at {generation.name}: {exc}"
                     ) from exc
                 install_transaction.preserve_publication(generation, nonce)
-            except BaseException:
+            except BaseException as exc:
                 # A pointer operation could expose B before a later refusal or
                 # rollback. Only the owned discard guard may reclaim a candidate
                 # that never reached publication; unknown/exposed roots stay.
-                _discard_candidate(generation, nonce)
+                _discard_prepared_candidate(operation, generation, nonce, exc)
                 raise
             operation.advance("promoted", current=str(generation))
             install_transaction.finish_attempt(generation, nonce)
@@ -5061,8 +5287,10 @@ def install_into_generation(
             # very run that creates the layout (review round 1, R-2).
             ensure_daemon_image(generation)
             return generation
-    except BaseException:
-        _discard_candidate(generation, nonce)
+    except BaseException as exc:
+        # Covers failures BEFORE the inner block too (key-agent carry-over or
+        # _promotion_transaction's signed-candidate / secure-enclave refusal).
+        _discard_prepared_candidate(operation, generation, nonce, exc)
         raise
 
 
@@ -7118,10 +7346,12 @@ class SnapshotRoute:
 
     ``install_from_wheel`` is the narrow YES: install ``version`` from PyPI
     through the PyPI path (:func:`install_into_generation` with ``source=None``),
-    which is the only shape that carries the signed ``lop-keyagent.app``. Every
-    other case is the source build the command always took, with ``reason`` and
-    ``detail`` recording why the published wheel was not used so the caller can
-    print it and the marker can keep it.
+    which brings the freshly signed ``lop-keyagent.app`` inside the wheel itself.
+    Every other case is the source build the command always took, with ``reason``
+    and ``detail`` recording why the published wheel was not used so the caller
+    can print it and the marker can keep it. A source candidate carries over a
+    verified ``lop-keyagent.app`` from an existing generation where one is
+    available (see ``_ensure_source_keyagent``).
 
     The defaults ARE the conservative answer: a route built without evidence is
     a source build that claims nothing.
@@ -7177,17 +7407,19 @@ def classify_snapshot_install(
     """Decide whether a resolved snapshot can install a PUBLISHED wheel instead.
 
     THE PROBLEM THIS SOLVES, stated once: ``--from-snapshot`` builds the tree it
-    was handed, and a generation built from a git ref carries no
-    ``lop-keyagent.app`` — the signed bundle only ever rides inside the macOS
-    universal2 wheel that the release pipeline builds. The operator-key presence
-    path on such an install refuses loudly, but it is dead, and it was dead on
-    every generation install of a ref. A ref that IS a published release can
-    take the wheel instead; everything else must keep the source build.
+    was handed, and a generation built from a git ref does not contain its own
+    ``lop-keyagent.app`` — the signed bundle is only produced by the release
+    pipeline inside the macOS universal2 wheel. A ref that IS a published release
+    with a live PyPI wheel can install that wheel directly. Everything else keeps
+    the source build, which since ``_ensure_source_keyagent`` carries over a
+    verified bundle from an existing local generation (and refuses on hosts with
+    a usable ``secure-enclave`` anchor if none can be carried, rather than
+    promoting a generation whose Touch ID signing is dead).
 
-    THE ONE WRONG ANSWER is accepting a ref that is not exactly a published
-    release — that installs a presence-less build behind the wheel's presence
-    promise. So the confirmation is POSITIVE on every axis, and every inability
-    to confirm falls toward the source build:
+    THE WHEEL-ROUTE RULE is still positive proof on every axis: only a ref that
+    is exactly a published release whose signed wheel PyPI actually serves takes
+    the wheel route, because that route promises the wheel's OWN freshly signed
+    bundle, not a carried one:
 
     1. the snapshot must be the ARCHIVED-REF shape (``temporary``): a directory
        is installed AS IT STANDS by contract, so its HEAD matching a tag
@@ -7379,14 +7611,14 @@ def snapshot_route_lines(snapshot: SnapshotSource, route: SnapshotRoute) -> tupl
     """The lines ``--from-snapshot`` prints for this route, in order.
 
     ONE owner for both directions, so the wheel announcement and the fallback
-    marker cannot drift apart. The wheel lines promise the key agent only where
-    the confirmation above proved it can be delivered — the macOS universal2
-    wheel, on macOS — and every fallback NAMES THE ROUTE AND THE REASON, never
-    a capability: it states plainly that this build does not carry the key
-    agent, so nothing here can be misread as presence being present, likely or
-    restorable (design review D2/D4). The platform case does not talk about a
-    missing thing to repair: off macOS the key agent is not a capability this
-    platform has, and the wording says exactly that.
+    marker cannot drift apart. The wheel lines promise the wheel's own key agent
+    only where the confirmation above proved that exact artefact can be delivered
+    — the macOS universal2 wheel, on macOS. A source fallback names the route and
+    the reason and never promises presence is guaranteed: source builds omit a
+    bundle of their own, so only a verified carried copy from an existing
+    generation preserves it (and without one, Secure Enclave hosts refuse the
+    promotion). The platform case does not talk about a missing thing to repair:
+    off macOS the key agent is not a capability this platform has.
 
     Channel discipline is deliberate, and visible at the call site: the wheel
     lines are ordinary progress under the command's own prefix (stdout), while
@@ -7414,8 +7646,9 @@ def snapshot_route_lines(snapshot: SnapshotSource, route: SnapshotRoute) -> tupl
         tail = "warning: the macOS key agent is not available on this platform"
     else:
         tail = (
-            "warning: this build does not carry the macOS key agent "
-            "(lop-keyagent.app); only the published macOS wheel does"
+            "warning: this source build has no key agent of its own; a verified "
+            "lop-keyagent.app is carried from an existing generation, or Secure "
+            "Enclave hosts refuse the install if none is available"
         )
     return (head, tail)
 

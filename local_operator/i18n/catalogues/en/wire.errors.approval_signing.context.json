@@ -1,0 +1,32 @@
+{
+  "wire.errors.approval_signing.signer_unavailable_card": {
+    "role": "Refusal shown on a still-pending approval card when local operator-key signing failed because this computer's key helper is broken or missing",
+    "tone": "plain, calm, honest and actionable",
+    "note": "Raised locally before any approval frame is sent, on a desktop or attached client that cannot sign with the local operator key (broken key agent install), not because the runtime lacks authority. The card remains pending and the tool remains blocked. Must never imply a Touch ID prompt ran or that the reader should authorise from another machine, and must never suggest file-only keys. 'lop update' and 'Deny' are commands/actions; keep them recognizable. No fixed display width."
+  },
+  "wire.errors.approval_signing.signer_unavailable_command": {
+    "role": "Refusal shown for a gate-loosening command (/approvals auto) when local operator-key signing failed on this computer's broken key helper",
+    "tone": "plain, calm, honest and actionable",
+    "note": "Raised locally before any command frame is sent. Nothing was changed; the session's approval gate stays at ask. Commands named verbatim: lop update, /approvals ask ('gate at ask' means approval mode 'ask'). Never suggest file-only keys or claim Touch ID is working. No fixed display width."
+  },
+  "wire.errors.approval_signing.gesture_not_completed_card": {
+    "role": "Refusal on a still-pending approval card when the human cancelled or timed out the OS presence prompt (Touch ID)",
+    "tone": "reassuring, plain, brief",
+    "note": "Nothing was approved and nothing was signed; the card is still pending and Deny still works. Cancelled or timed out refers to the biometric/password presence prompt, NOT a password prompt for setup. No placeholders, no fixed width."
+  },
+  "wire.errors.approval_signing.gesture_not_completed_command": {
+    "role": "Refusal for a gate-loosening command when the human cancelled or timed out the OS presence prompt",
+    "tone": "reassuring, plain, brief",
+    "note": "The command was never sent to the session, so nothing changed. /approvals ask is a command to keep verbatim. No fixed display width."
+  },
+  "wire.errors.approval_signing.challenge_unavailable_card": {
+    "role": "Refusal on a still-pending approval card when this computer could not obtain a fresh authorisation challenge from the session",
+    "tone": "plain, calm, actionable",
+    "note": "A challenge is a single-use nonce minted by the session runtime for signing; do not translate 'challenge' as a dare — 'authorisation challenge' is the security nonce. Nothing was sent or approved; card remains pending; retrying may work; Deny works. No fixed display width."
+  },
+  "wire.errors.approval_signing.challenge_unavailable_command": {
+    "role": "Refusal for a gate-loosening command when this computer could not obtain a fresh authorisation challenge from the session",
+    "tone": "plain, calm, actionable",
+    "note": "'authorisation challenge' means a single-use cryptographic nonce from the session. Nothing was sent or changed; retrying later may work. /approvals ask is a command to keep verbatim. No fixed display width."
+  }
+}

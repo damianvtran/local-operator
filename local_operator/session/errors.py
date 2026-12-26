@@ -728,6 +728,81 @@ class OperatorAuthorityUnconfigured(OperatorAuthorityRequired):
     unconfigured = True
 
 
+class OperatorSignerUnavailable(OperatorAuthorityRequired):
+    """Local operator-key signing is broken on THIS computer, so nothing was sent.
+
+    Raised by ``AttachClient`` before an increasing frame touches the socket when
+    ``sign_challenge`` failed for a local installation reason (key helper absent,
+    unverified, killed, protocol mismatch, or an OS/framework refusal that is not
+    a human cancel/timeout). Previously that failure was swallowed and the frame
+    went out unsigned, replacing the real cause with "authorise it from the
+    machine running the session (Touch ID)" — on the very computer whose signer
+    is broken. Subclassing ``OperatorAuthorityRequired`` keeps every existing
+    route's 422 / still-pending / pane-re-arm handling while giving callers a
+    truthful ``code`` and sentence.
+    """
+
+    code = "operator_signer_unavailable"
+
+    def __init__(self, message: str | None = None, *, trigger: str = "") -> None:
+        if message is None:
+            from local_operator.i18n.keys import wire_errors_approval_signing
+            from local_operator.i18n.messages import render_resolved
+
+            message = render_resolved(
+                wire_errors_approval_signing.signer_unavailable_card()
+                if trigger in self.CARD_OPS
+                else wire_errors_approval_signing.signer_unavailable_command()
+            )
+        super().__init__(message, trigger=trigger)
+
+
+class OperatorGestureNotCompleted(OperatorAuthorityRequired):
+    """The operator presence gesture was cancelled, timed out or auth-failed.
+
+    Nothing was signed and nothing was sent to the runtime. Distinct from
+    ``OperatorSignerUnavailable`` because the install is fine — the human did
+    not finish (or did not pass) the gesture, and a retry is the natural remedy.
+    """
+
+    code = "operator_gesture_not_completed"
+
+    def __init__(self, message: str | None = None, *, trigger: str = "") -> None:
+        if message is None:
+            from local_operator.i18n.keys import wire_errors_approval_signing
+            from local_operator.i18n.messages import render_resolved
+
+            message = render_resolved(
+                wire_errors_approval_signing.gesture_not_completed_card()
+                if trigger in self.CARD_OPS
+                else wire_errors_approval_signing.gesture_not_completed_command()
+            )
+        super().__init__(message, trigger=trigger)
+
+
+class OperatorChallengeUnavailable(OperatorAuthorityRequired):
+    """This computer could not get a fresh operator challenge from the session.
+
+    Raised before signing when ``operator_challenge`` timed out, raised, answered
+    ``error`` on a runtime that advertised ``operator-signature-v1``, or returned
+    a malformed challenge. Nothing was sent; retrying may work.
+    """
+
+    code = "operator_challenge_unavailable"
+
+    def __init__(self, message: str | None = None, *, trigger: str = "") -> None:
+        if message is None:
+            from local_operator.i18n.keys import wire_errors_approval_signing
+            from local_operator.i18n.messages import render_resolved
+
+            message = render_resolved(
+                wire_errors_approval_signing.challenge_unavailable_card()
+                if trigger in self.CARD_OPS
+                else wire_errors_approval_signing.challenge_unavailable_command()
+            )
+        super().__init__(message, trigger=trigger)
+
+
 class ProfileRegistryUnavailable(ValueError):
     code = "profile_registry_unavailable"
 
@@ -1253,6 +1328,12 @@ def admission_error(
         # ``trigger`` — one token from a closed set — only chooses which of the
         # two constants that is (a refused command vs a refused card).
         return OperatorAuthorityRequired(trigger=trigger if isinstance(trigger, str) else "")
+    if code == OperatorSignerUnavailable.code:
+        return OperatorSignerUnavailable(trigger=trigger if isinstance(trigger, str) else "")
+    if code == OperatorGestureNotCompleted.code:
+        return OperatorGestureNotCompleted(trigger=trigger if isinstance(trigger, str) else "")
+    if code == OperatorChallengeUnavailable.code:
+        return OperatorChallengeUnavailable(trigger=trigger if isinstance(trigger, str) else "")
     if code == ProfileRegistryUnavailable.code:
         if not isinstance(count, int) or isinstance(count, bool) or count < 0:
             count = None

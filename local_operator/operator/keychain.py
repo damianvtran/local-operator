@@ -587,7 +587,7 @@ _KEYAGENT_REMEDY = (
     "  fix  : reinstall the macOS wheel — `uv tool install local-operator --force`\n"
     "  or   : `lop operator init --backend file-only` — no presence prompt; any process "
     "running as you can read it (level `operator-file-only`)\n"
-    "  note : `lop-update` rebuilds a checkout"
+    "  note : `lop-update` rebuilds from source and carries over an existing helper"
 )
 
 #: The first line of every broken-install block: the CAUSE, on the same aligned
