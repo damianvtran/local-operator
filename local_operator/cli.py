@@ -380,6 +380,48 @@ def _add_services_heavy_parser(
     )
 
 
+def _add_serve_parser(
+    subparsers: argparse._SubParsersAction[Any],
+    parent_parser: argparse.ArgumentParser,
+    help_locale: str | None,
+) -> None:
+    """One registration for ordinary CLI parsing and the restart hot path."""
+    serve_parser = subparsers.add_parser(
+        "serve", help=_sv.serve().envelope(locale=help_locale)["text"], parents=[parent_parser]
+    )
+    serve_parser.add_argument(
+        "--host",
+        type=str,
+        default="127.0.0.1",
+        help=(_sv.host().envelope(locale=help_locale)["text"]),
+    )
+    serve_parser.add_argument(
+        "--port",
+        type=int,
+        default=1111,
+        help=_sv.port().envelope(locale=help_locale)["text"],
+    )
+    serve_parser.add_argument(
+        "--reload",
+        action="store_true",
+        help=_sv.reload().envelope(locale=help_locale)["text"],
+    )
+    serve_parser.add_argument(
+        "--install-service",
+        action="store_true",
+        help=_svc.install_service_help().envelope(locale=help_locale)["text"],
+    )
+    serve_parser.add_argument(
+        "--listener-fd",
+        type=int,
+        default=None,
+        help=(_sv.listener_fd().envelope(locale=help_locale)["text"]),
+    )
+
+    # Private desktop spawn contract; never a user-facing stop option.
+    serve_parser.add_argument("--desktop-idle-update-fd", type=int, help=argparse.SUPPRESS)
+
+
 def _common_parser(help_locale: str | None) -> LocalizedArgumentParser:
     """The flags every subcommand accepts, for ``parents=[...]``."""
     parent_parser = LocalizedArgumentParser(add_help=False)
@@ -405,9 +447,9 @@ def _common_parser(help_locale: str | None) -> LocalizedArgumentParser:
 
 def _parse_argv(argv: list[str]) -> tuple[LocalizedArgumentParser, argparse.Namespace]:
     """Parse one ``lop`` command line; a usage error or ``--help`` exits here."""
-    from local_operator.heavy_parse import parse_heavy
+    from local_operator.heavy_parse import parse_quick
 
-    quick = parse_heavy(argv, _common_parser, _add_services_heavy_parser)
+    quick = parse_quick(argv, _common_parser, _add_services_heavy_parser, _add_serve_parser)
     if quick is not None:
         return quick
     parser = build_cli_parser()
@@ -1271,41 +1313,7 @@ def build_cli_parser() -> LocalizedArgumentParser:
         help="Print the machine-readable JSON snapshot",
     )
 
-    # Serve command to start the API server
-    serve_parser = subparsers.add_parser(
-        "serve", help=_sv.serve().envelope(locale=help_locale)["text"], parents=[parent_parser]
-    )
-    serve_parser.add_argument(
-        "--host",
-        type=str,
-        default="127.0.0.1",
-        help=(_sv.host().envelope(locale=help_locale)["text"]),
-    )
-    serve_parser.add_argument(
-        "--port",
-        type=int,
-        default=1111,
-        help=_sv.port().envelope(locale=help_locale)["text"],
-    )
-    serve_parser.add_argument(
-        "--reload",
-        action="store_true",
-        help=_sv.reload().envelope(locale=help_locale)["text"],
-    )
-    serve_parser.add_argument(
-        "--install-service",
-        action="store_true",
-        help=_svc.install_service_help().envelope(locale=help_locale)["text"],
-    )
-    serve_parser.add_argument(
-        "--listener-fd",
-        type=int,
-        default=None,
-        help=(_sv.listener_fd().envelope(locale=help_locale)["text"]),
-    )
-
-    # Private desktop spawn contract; never a user-facing stop option.
-    serve_parser.add_argument("--desktop-idle-update-fd", type=int, help=argparse.SUPPRESS)
+    _add_serve_parser(subparsers, parent_parser, help_locale)
 
     # Mobile command: the phone-facing control plane (daemon + supervision).
     # Same lazy-import rule as ``serve`` — the mobile modules pull starlette/
