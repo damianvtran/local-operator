@@ -850,14 +850,21 @@ async def test_gen31_p2_unverified_inference_gate_repair_rules_and_3x3_preflight
     assert len(sheets27) == 3
     assert "P19-P27" in cands27[2][1]
 
-    # render_deliverable_preview on a 21-page PDF stays 4 grids of 2x3 untouched!
+    # Default _compose_contact_sheets (used by render_deliverable_preview) stays 4 grids of 2x3
+    # unconditionally, even on CI runners without pdftoppm/gs on PATH.
+    default_grids, default_notes = vp._compose_contact_sheets(
+        [(idx, path.read_bytes()) for idx, path in enumerate(p21, start=1)],
+        max_edge=1280,
+    )
+    assert len(default_grids) == 4
+    assert "P1-P6" in default_notes[0]
+    assert "P19-P21" in default_notes[3]
+
+    # When pdftoppm/gs is available locally, verify full render_deliverable_preview too.
     pdf21 = tmp_path / "deck21.pdf"
     pdf21.write_bytes(_make_pdf_bytes(21))
-    try:
-        prev21 = vp.render_deliverable_preview(pdf21, pages="all")
-    except vp.PreviewUnavailableError:
-        pass
-    else:
+    prev21 = vp.render_deliverable_preview(pdf21, pages="all")
+    if not prev21.preview_unavailable:
         assert len(prev21.images) == 4
         assert "P1-P6" in prev21.summary
         assert "P19-P21" in prev21.summary
