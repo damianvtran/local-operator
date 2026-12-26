@@ -1,0 +1,6 @@
+{
+  "providers.radient.usage.credit_balance": "크레딧 잔액(USD)",
+  "providers.radient.usage.key_spend": "키 사용 금액",
+  "providers.radient.usage.spend_periods": "지난 24시간 {daily} · 지난 7일 {weekly}",
+  "providers.radient.usage.user_spend": "내 사용 금액"
+}

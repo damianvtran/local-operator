@@ -38,5 +38,10 @@
   "tui.usage.resets.confirm_title_account": "{identity} · खाता {account} का उपयोग रीसेट करें?",
   "tui.usage.resets.dismiss": "बंद करें",
   "tui.usage.resets.recheck": "फिर जाँचें",
-  "tui.usage.resets.changed": "{identity} के रीसेट क्रेडिट बदल गए — कुछ खर्च नहीं हुआ"
+  "tui.usage.resets.changed": "{identity} के रीसेट क्रेडिट बदल गए — कुछ खर्च नहीं हुआ",
+  "tui.usage.daily_run_rate": "दैनिक खर्च",
+  "tui.usage.monthly_run_rate": "मासिक खर्च",
+  "tui.usage.run_rate_scope_account": "खाते के हालिया खर्च से अनुमानित।",
+  "tui.usage.run_rate_scope_key": "इस API कुंजी के हालिया खर्च से अनुमानित।",
+  "tui.usage.run_rate_scope_own": "आपके अपने हालिया उपयोग से अनुमानित, संगठन के कुल खर्च से नहीं।"
 }

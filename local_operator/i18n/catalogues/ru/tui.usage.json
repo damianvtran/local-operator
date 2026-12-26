@@ -38,5 +38,10 @@
   "tui.usage.resets.confirm_title_account": "Сбросить использование для {identity} · аккаунт {account}?",
   "tui.usage.resets.dismiss": "закрыть",
   "tui.usage.resets.recheck": "перепроверить",
-  "tui.usage.resets.changed": "Число сбросов для {identity} изменилось — ничего не списано"
+  "tui.usage.resets.changed": "Число сбросов для {identity} изменилось — ничего не списано",
+  "tui.usage.daily_run_rate": "Расход в день",
+  "tui.usage.monthly_run_rate": "Расход в месяц",
+  "tui.usage.run_rate_scope_account": "Оценено по недавним расходам аккаунта.",
+  "tui.usage.run_rate_scope_key": "Оценено по недавним расходам этого ключа API.",
+  "tui.usage.run_rate_scope_own": "Оценено по вашему недавнему использованию, а не по общему расходу организации."
 }

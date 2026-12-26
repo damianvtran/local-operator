@@ -75,5 +75,10 @@
   "relay.shell.usage.row_a11y": "{label}: {value}, {tone}",
   "relay.shell.usage.row_a11y_reset": "{label}: {value}, {tone}, {reset}",
   "relay.shell.usage.row_a11y_bare": "{label}: {value}",
-  "relay.shell.usage.row_a11y_bare_reset": "{label}: {value}, {reset}"
+  "relay.shell.usage.row_a11y_bare_reset": "{label}: {value}, {reset}",
+  "relay.shell.usage.daily_run_rate": "Gasto por dia",
+  "relay.shell.usage.monthly_run_rate": "Gasto por mês",
+  "relay.shell.usage.run_rate_amount": "{value, number} {unit}",
+  "relay.shell.usage.run_rate_scope_account": "Estimado a partir do gasto recente da conta.",
+  "relay.shell.usage.run_rate_scope_key": "Estimado a partir do gasto recente desta chave de API."
 }

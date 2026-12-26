@@ -75,5 +75,10 @@
   "relay.shell.usage.row_a11y": "{label}: {value}، {tone}",
   "relay.shell.usage.row_a11y_reset": "{label}: {value}، {tone}، {reset}",
   "relay.shell.usage.row_a11y_bare": "{label}: {value}",
-  "relay.shell.usage.row_a11y_bare_reset": "{label}: {value}، {reset}"
+  "relay.shell.usage.row_a11y_bare_reset": "{label}: {value}، {reset}",
+  "relay.shell.usage.daily_run_rate": "معدل الإنفاق اليومي",
+  "relay.shell.usage.monthly_run_rate": "معدل الإنفاق الشهري",
+  "relay.shell.usage.run_rate_amount": "{value, number} {unit}",
+  "relay.shell.usage.run_rate_scope_account": "التقدير بناءً على الإنفاق الأخير للحساب.",
+  "relay.shell.usage.run_rate_scope_key": "التقدير بناءً على الإنفاق الأخير لمفتاح API هذا."
 }

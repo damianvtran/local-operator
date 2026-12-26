@@ -75,5 +75,10 @@
   "relay.shell.usage.row_a11y": "{label}: {value}، {tone}",
   "relay.shell.usage.row_a11y_reset": "{label}: {value}، {tone}، {reset}",
   "relay.shell.usage.row_a11y_bare": "{label}: {value}",
-  "relay.shell.usage.row_a11y_bare_reset": "{label}: {value}، {reset}"
+  "relay.shell.usage.row_a11y_bare_reset": "{label}: {value}، {reset}",
+  "relay.shell.usage.daily_run_rate": "روزانہ خرچ",
+  "relay.shell.usage.monthly_run_rate": "ماہانہ خرچ",
+  "relay.shell.usage.run_rate_amount": "{value, number} {unit}",
+  "relay.shell.usage.run_rate_scope_account": "حالیہ اکاؤنٹ خرچ سے تخمینہ لگایا گیا ہے۔",
+  "relay.shell.usage.run_rate_scope_key": "اس API کلید کے حالیہ خرچ سے تخمینہ لگایا گیا ہے۔"
 }

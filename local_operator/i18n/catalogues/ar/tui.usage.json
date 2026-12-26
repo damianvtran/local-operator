@@ -38,5 +38,10 @@
   "tui.usage.resets.confirm_title_account": "تصفير الاستخدام للحساب {identity} · الحساب {account}؟",
   "tui.usage.resets.dismiss": "تجاهل",
   "tui.usage.resets.recheck": "إعادة الفحص",
-  "tui.usage.resets.changed": "تغيّرت أرصدة التصفير للحساب {identity} — لم يُستهلك شيء"
+  "tui.usage.resets.changed": "تغيّرت أرصدة التصفير للحساب {identity} — لم يُستهلك شيء",
+  "tui.usage.daily_run_rate": "معدل الإنفاق اليومي",
+  "tui.usage.monthly_run_rate": "معدل الإنفاق الشهري",
+  "tui.usage.run_rate_scope_account": "التقدير بناءً على الإنفاق الأخير للحساب.",
+  "tui.usage.run_rate_scope_key": "التقدير بناءً على الإنفاق الأخير لمفتاح API هذا.",
+  "tui.usage.run_rate_scope_own": "التقدير بناءً على استخدامك الأخير، وليس إجمالي إنفاق المؤسسة."
 }

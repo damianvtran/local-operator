@@ -75,5 +75,10 @@
   "relay.shell.usage.row_a11y": "{label}: {value}, {tone}",
   "relay.shell.usage.row_a11y_reset": "{label}: {value}, {tone}, {reset}",
   "relay.shell.usage.row_a11y_bare": "{label}: {value}",
-  "relay.shell.usage.row_a11y_bare_reset": "{label}: {value}, {reset}"
+  "relay.shell.usage.row_a11y_bare_reset": "{label}: {value}, {reset}",
+  "relay.shell.usage.daily_run_rate": "Витрати на день",
+  "relay.shell.usage.monthly_run_rate": "Витрати на місяць",
+  "relay.shell.usage.run_rate_amount": "{value, number} {unit}",
+  "relay.shell.usage.run_rate_scope_account": "Оцінено на основі недавніх витрат облікового запису.",
+  "relay.shell.usage.run_rate_scope_key": "Оцінено на основі недавніх витрат цього ключа API."
 }

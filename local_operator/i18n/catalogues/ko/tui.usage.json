@@ -38,5 +38,10 @@
   "tui.usage.resets.confirm_title_account": "{identity} 계정({account}번째)의 사용량을 초기화할까요?",
   "tui.usage.resets.dismiss": "닫기",
   "tui.usage.resets.recheck": "다시 확인",
-  "tui.usage.resets.changed": "{identity} 계정의 초기화 크레딧이 바뀌었어요 — 아무것도 사용되지 않았어요"
+  "tui.usage.resets.changed": "{identity} 계정의 초기화 크레딧이 바뀌었어요 — 아무것도 사용되지 않았어요",
+  "tui.usage.daily_run_rate": "일일 사용 금액",
+  "tui.usage.monthly_run_rate": "월간 사용 금액",
+  "tui.usage.run_rate_scope_account": "최근 계정 사용 금액을 기준으로 추정해요.",
+  "tui.usage.run_rate_scope_key": "이 API 키의 최근 사용 금액을 기준으로 추정해요.",
+  "tui.usage.run_rate_scope_own": "조직의 총 사용 금액이 아닌 최근 내 사용량을 기준으로 추정해요."
 }

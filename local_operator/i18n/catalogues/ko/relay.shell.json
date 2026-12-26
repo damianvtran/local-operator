@@ -75,5 +75,10 @@
   "relay.shell.usage.row_a11y": "{label}: {value}, {tone}",
   "relay.shell.usage.row_a11y_reset": "{label}: {value}, {tone}, {reset}",
   "relay.shell.usage.row_a11y_bare": "{label}: {value}",
-  "relay.shell.usage.row_a11y_bare_reset": "{label}: {value}, {reset}"
+  "relay.shell.usage.row_a11y_bare_reset": "{label}: {value}, {reset}",
+  "relay.shell.usage.daily_run_rate": "일일 사용 금액",
+  "relay.shell.usage.monthly_run_rate": "월간 사용 금액",
+  "relay.shell.usage.run_rate_amount": "{value, number} {unit}",
+  "relay.shell.usage.run_rate_scope_account": "최근 계정 사용 금액을 기준으로 추정해요.",
+  "relay.shell.usage.run_rate_scope_key": "이 API 키의 최근 사용 금액을 기준으로 추정해요."
 }

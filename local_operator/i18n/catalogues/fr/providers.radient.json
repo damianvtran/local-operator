@@ -1,0 +1,6 @@
+{
+  "providers.radient.usage.credit_balance": "Solde de crédits (USD)",
+  "providers.radient.usage.key_spend": "Dépense de la clé",
+  "providers.radient.usage.spend_periods": "{daily} sur 24 h · {weekly} sur 7 jours",
+  "providers.radient.usage.user_spend": "Vos dépenses"
+}
