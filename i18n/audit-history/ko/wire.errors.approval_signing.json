@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "locale": "ko",
+  "namespace": "wire.errors.approval_signing",
+  "history_sha256": "4f1e3d707540126c52f5194dd87eaf8ca1e4ebac4334fadecf8b69e09540a647",
+  "entries": [
+    {
+      "locale": "ko",
+      "namespace": "wire.errors.approval_signing",
+      "source_sha256": "db95a4e30bf3aad358e7af9232e4695e79e2155925dea595681a3489729fcf92",
+      "target_sha256": "86ed653ef636de334ebaaa30d3da3ac0917d50bcb65aa6ebc1448d287544f46b",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openrouter/anthropic/claude-sonnet-4.6",
+        "date": "2026-12-26"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openrouter/anthropic/claude-sonnet-4.6",
+        "date": "2026-12-26",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Native translation proposer job 49d90ba2e794 (claude-sonnet-4.6) -> independent native auditor cross-review job 057ad622da67 (openai/gpt-6.1-sol) with native replacements applied -> final independent native confirmation PASSED on exact strings by fresh auditor job b6f865280c07 (claude-sonnet-4.6) in session d500b4018780. 6개 문자열 모두 해요체 존댓말로 일관되게 작성되었으며, 기술 토큰은 원문 그대로 유지되고 의미가 정확하게 전달되어 있습니다. auditor job b6f865280c07.",
+      "keys_reviewed": [
+        "wire.errors.approval_signing.challenge_unavailable_card",
+        "wire.errors.approval_signing.challenge_unavailable_command",
+        "wire.errors.approval_signing.gesture_not_completed_card",
+        "wire.errors.approval_signing.gesture_not_completed_command",
+        "wire.errors.approval_signing.signer_unavailable_card",
+        "wire.errors.approval_signing.signer_unavailable_command"
+      ]
+    }
+  ]
+}
