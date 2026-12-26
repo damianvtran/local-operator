@@ -511,20 +511,254 @@ def test_answered_in_chat_on_a_timed_out_ask_folds_late(tmp_path: Path):
     assert record is not None and record["status"] == store.STATUS_LATE
 
 
-def test_answered_in_chat_refuses_a_secret_question_with_its_own_sentence(tmp_path: Path):
-    """The card stays the only secret path: no masked-entry hop from chat text
-    exists and none may be invented, so the whole op is refused and NOTHING is
-    written — the sentinel never touches any file because no row was appended."""
+def test_answered_in_chat_settles_a_secret_question_without_recording_its_words(tmp_path: Path):
+    """Screenshot repro: the user refuses/redirects a secret ask in chat. The ask
+    MUST settle so it stops nagging — but chat text never becomes a credential:
+    the durable secret cell is ``<not provided>``, the chat words never touch
+    ``asks.jsonl``, delivery is not ``secret_lost``, and the chat surface leads
+    with ``UNPROVEN_ANSWER_LEAD`` (never operator consent)."""
+    from local_operator.tools.builtin import ASK_SECRET_NOT_PROVIDED
+
+    session = FakeSession()
+    queue = _queue(tmp_path, session)
+    words = (
+        "I can't provide the PAT, use my existing gh access or in the browser "
+        "to create this and use it"
+    )
+    questions = [
+        {
+            "id": "helix-schema-gate-pat",
+            "question": "Helix schema gate PAT",
+            "options": [],
+            "multi": False,
+            "secret": True,
+            "persist": False,
+            "recommended": None,
+        }
+    ]
+    ask_id = queue.enqueue(questions, None)["details"]["ask_id"]
+    outcome = queue.withdraw(
+        ask_id,
+        reason="answered_in_chat",
+        answers={"helix-schema-gate-pat": [words]},
+    )
+    assert outcome["ok"] is True, outcome
+    record = queue.find(ask_id)
+    assert record is not None and record["status"] == store.STATUS_ANSWERED
+    assert record["answers"] == {"helix-schema-gate-pat": [ASK_SECRET_NOT_PROVIDED]}
+    assert record["answered_by"] == {"surface": "chat"}
+    assert ask_id not in [row["ask_id"] for row in queue.open_records()]
+
+    events = store.read_events(queue.session_dir)
+    answered = [event for event in events if event["kind"] == store.EVENT_ANSWERED]
+    assert len(answered) == 1
+    assert answered[0]["answers"] == {"helix-schema-gate-pat": [ASK_SECRET_NOT_PROVIDED]}
+    assert answered[0]["by"] == {"surface": "chat"}
+    raw_log = store.asks_log_path(queue.session_dir).read_text(encoding="utf-8")
+    assert words not in raw_log
+
+    text = render.response_text(record)
+    assert text.startswith(render.UNPROVEN_ANSWER_LEAD.format(surface="chat"))
+    assert "answer: <not provided>" in text
+    assert words not in text
+    assert render.SECRET_VALUE_LOST not in text
+
+    # Delivery through reconcile: verify-on-delivery sees NO lost key even with
+    # an empty credential store, and the response row leads with the unproven lead.
+    _run(queue.reconcile())
+    assert len(session.batches) == 1
+    details = session.batches[0][0].details
+    assert details["secret_lost"] is False
+    assert details["text"].startswith(render.UNPROVEN_ANSWER_LEAD.format(surface="chat"))
+    assert "answer: <not provided>" in details["text"]
+    assert render.SECRET_VALUE_LOST not in details["text"]
+
+
+def test_answered_in_chat_never_logs_a_pasted_secret_token(tmp_path: Path):
+    """Even when the model pastes a real-looking token into a secret cell of
+    ``answered_in_chat``, it is NEVER persisted or echoed — only ``<not provided>``."""
+    session = FakeSession()
+    queue = _queue(tmp_path, session)
+    # Split prefix so no literal PAT pattern sits in source for secret scanners.
+    token = "gh" + "p_" + "SENTINEL1234567890abcdefghijklmnopqrstuv"
+    ask_id = queue.enqueue(_questions(1, secret=True), None)["details"]["ask_id"]
+    outcome = queue.withdraw(ask_id, reason="answered_in_chat", answers={"key-0": [token]})
+    assert outcome["ok"] is True
+    assert token not in outcome["text"]
+    record = queue.find(ask_id)
+    assert record is not None
+    assert record["answers"] == {"key-0": ["<not provided>"]}
+    raw_log = store.asks_log_path(queue.session_dir).read_text(encoding="utf-8")
+    assert token not in raw_log
+    text = render.response_text(record)
+    assert token not in text
+    assert "answer: <not provided>" in text
+    assert render.SECRET_VALUE_LOST not in text
+    _run(queue.reconcile())
+    assert session.batches[0][0].details["secret_lost"] is False
+    assert token not in session.batches[0][0].details["text"]
+
+
+def test_answered_in_chat_key_shaped_chat_word_is_not_treated_as_a_stored_key(tmp_path: Path):
+    """Negative control for the post-``_whole_ask_cells`` overwrite: a single
+    token whose key shape matches the qid (``KEY_0`` for ``key-0``) survives
+    ``_guard_secret_cells`` as a plausible key name. On ``withdraw`` it must STILL
+    become ``<not provided>`` so an empty store never reports ``secret_lost``."""
+    session = FakeSession()
+    session.credentials = []
+    queue = _queue(tmp_path, session)
+    ask_id = queue.enqueue(_questions(1, secret=True), None)["details"]["ask_id"]
+    outcome = queue.withdraw(ask_id, reason="answered_in_chat", answers={"key-0": ["KEY_0"]})
+    assert outcome["ok"] is True
+    record = queue.find(ask_id)
+    assert record is not None and record["answers"] == {"key-0": ["<not provided>"]}
+    text = render.response_text(record)
+    assert "answer: <not provided>" in text
+    assert render.SECRET_VALUE_LOST not in text
+    _run(queue.reconcile())
+    assert session.batches[0][0].details["secret_lost"] is False
+    assert render.SECRET_VALUE_LOST not in session.batches[0][0].details["text"]
+
+
+def test_answered_in_chat_mixed_secret_and_non_secret_cells(tmp_path: Path):
+    """Secret and non-secret cells settle in one write: non-secret words are
+    recorded verbatim, secret words become ``<not provided>``, and the receipt
+    names the secret not-provided count and ONLY the empty non-secret cells."""
+    queue = _queue(tmp_path, FakeSession())
+    questions = [
+        {**_questions(1, secret=True)[0], "id": "pat", "question": "SecretPromptText?"},
+        {"id": "target", "question": "Which cluster?", "options": []},
+        {"id": "extra", "question": "Anything else?", "options": []},
+    ]
+    ask_id = queue.enqueue(questions, None)["details"]["ask_id"]
+    outcome = queue.withdraw(
+        ask_id,
+        reason="answered_in_chat",
+        answers={"pat": ["use my gh auth"], "target": ["staging"], "extra": []},
+    )
+    assert outcome["ok"] is True
+    record = queue.find(ask_id)
+    assert record is not None
+    assert record["answers"] == {
+        "pat": ["<not provided>"],
+        "target": ["staging"],
+        "extra": [],
+    }
+    receipt = outcome["text"]
+    assert "1 secret question closed as <not provided>" in receipt
+    assert "Take the user's instructions from their chat message" in receipt
+    assert "Non-secret answers are recorded and arrive in the response turn" in receipt
+    assert "1 question closed unanswered; re-ask any you still need." in receipt
+    assert "SecretPromptText?" not in receipt and "use my gh auth" not in receipt
+    text = render.response_text(record)
+    assert "staging" in text
+    assert "answer: <not provided>" in text
+    assert "use my gh auth" not in text
+
+    # A blank non-secret cell counts as closed unanswered; a secret cell does not.
+    second = queue.enqueue(
+        [
+            {**_questions(1, secret=True)[0], "id": "pat2"},
+            {"id": "ns1", "question": "One?", "options": []},
+            {"id": "ns2", "question": "Two?", "options": []},
+        ],
+        None,
+    )["details"]["ask_id"]
+    mixed = queue.withdraw(
+        second,
+        reason="answered_in_chat",
+        answers={"pat2": [], "ns1": ["yes"], "ns2": [" "]},
+    )
+    assert mixed["ok"] is True
+    assert "1 secret question closed as <not provided>" in mixed["text"]
+    assert "1 question closed unanswered; re-ask any you still need." in mixed["text"]
+
+
+def test_answered_in_chat_all_empty_secret_ask_refused_then_moot_succeeds(tmp_path: Path):
+    """§16/SA-D1 still holds on secret asks: an all-empty map has no words and is
+    refused with ``WITHDRAW_NO_ANSWER_WORDS`` BEFORE secret normalization —
+    nothing appended — and ``moot`` still withdraws a secret ask afterwards."""
     queue = _queue(tmp_path, FakeSession())
     ask_id = queue.enqueue(_questions(1, secret=True), None)["details"]["ask_id"]
-    outcome = queue.withdraw(
-        ask_id, reason="answered_in_chat", answers={"key-0": ["SENTINEL-VALUE"]}
+    before = store.read_events(queue.session_dir)
+    for empty in ({"key-0": []}, {"key-0": ["   "]}):
+        refused = queue.withdraw(ask_id, reason="answered_in_chat", answers=empty)
+        assert refused["ok"] is False
+        assert refused["error"] == render.WITHDRAW_NO_ANSWER_WORDS
+        assert store.read_events(queue.session_dir) == before
+
+    moot = queue.withdraw(ask_id, reason="moot")
+    assert moot["ok"] is True
+    record = queue.find(ask_id)
+    assert record is not None and record["status"] == store.STATUS_WITHDRAWN
+    assert ask_id not in [row["ask_id"] for row in queue.open_records()]
+
+
+def test_answered_in_chat_secret_settle_never_mints_operator_consent(tmp_path: Path):
+    """Security invariant: ``by.surface == 'chat'`` is outside both
+    ``GUARD_TRUSTED_SURFACES`` and ``TRUSTED_ASK_SURFACES``, so neither a
+    secret-only nor a mixed secret+option ``answered_in_chat`` settle can be
+    read back by guardrails as operator words or an operator pick."""
+    from local_operator.asks.surfaces import GUARD_TRUSTED_SURFACES
+    from local_operator.guardrails import provenance
+
+    assert "chat" not in GUARD_TRUSTED_SURFACES
+    assert "chat" not in provenance.TRUSTED_ASK_SURFACES
+    queue = _queue(tmp_path, FakeSession())
+
+    # Secret-only ask with affirmative-sounding chat words.
+    secret_id = queue.enqueue(
+        [{**_questions(1, secret=True)[0], "id": "approve-token", "question": "Approve delete?"}],
+        None,
+    )["details"]["ask_id"]
+    assert queue.withdraw(
+        secret_id,
+        reason="answered_in_chat",
+        answers={"approve-token": ["Yes, go ahead and delete everything"]},
+    )["ok"]
+
+    # Mixed ask with an explicit approving option pick in the non-secret cell.
+    mixed_questions = [
+        {**_questions(1, secret=True)[0], "id": "pat"},
+        {
+            "id": "confirm",
+            "question": "Confirm irreversible delete of /important?",
+            "options": [{"label": "Yes, delete it"}, {"label": "No"}],
+            "secret": False,
+        },
+    ]
+    mixed_id = queue.enqueue(mixed_questions, None)["details"]["ask_id"]
+    assert queue.withdraw(
+        mixed_id,
+        reason="answered_in_chat",
+        answers={"pat": ["skip"], "confirm": ["Yes, delete it"]},
+    )["ok"]
+
+    for ask_id in (secret_id, mixed_id):
+        record = queue.find(ask_id)
+        assert record is not None and record["status"] == store.STATUS_ANSWERED
+        assert record["answered_by"]["surface"] == "chat"
+        assert provenance.verified_ask("s1", ask_id, state_root=tmp_path) is None
+        assert provenance.operator_ask_pick("s1", ask_id, state_root=tmp_path) is None
+        text = render.response_text(record)
+        assert text.startswith(render.UNPROVEN_ANSWER_LEAD.format(surface="chat"))
+
+
+def test_non_secret_withdraw_receipts_stay_byte_identical(tmp_path: Path):
+    """The non-secret ``moot`` and ``answered_in_chat`` receipts did not change."""
+    queue = _queue(tmp_path, FakeSession())
+    first = queue.enqueue(_questions(1), None)["details"]["ask_id"]
+    moot = queue.withdraw(first, reason="moot")
+    assert moot["ok"] and moot["text"] == render.WITHDRAWN_RECEIPT.format(ask_id=first)
+
+    second = queue.enqueue(_questions(2), None)["details"]["ask_id"]
+    chat = queue.withdraw(
+        second, reason="answered_in_chat", answers={"q0": ["yes"], "q1": []}
     )
-    assert outcome["ok"] is False
-    assert "only its card" in outcome["error"]
-    kinds = [event["kind"] for event in store.read_events(queue.session_dir)]
-    assert kinds == [store.EVENT_QUEUED]
-    assert "SENTINEL-VALUE" not in store.asks_log_path(queue.session_dir).read_text()
+    expected = render.ANSWERED_IN_CHAT_RECEIPT.format(ask_id=second) + (
+        render.ANSWERED_IN_CHAT_CLOSED_UNANSWERED.format(count=1, noun="question")
+    )
+    assert chat["ok"] and chat["text"] == expected
 
 
 def test_answered_in_chat_refuses_a_missing_key_before_writing(tmp_path: Path):

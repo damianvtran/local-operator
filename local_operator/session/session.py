@@ -21981,8 +21981,14 @@ class Session:
         caller — reaches the queue.
 
         There is deliberately NO secret hop here, unlike :meth:`respond_ask`:
-        the ``answered_in_chat`` reason refuses secret questions outright, so no
-        chat text can ever reach a credential cell.
+        chat text is never a credential, so ``apply_secret_answers`` and
+        ``variables.store_credential`` must NOT run on this path. Both ``moot``
+        and ``answered_in_chat`` settle secret-bearing asks here; on
+        ``answered_in_chat`` the queue records each secret cell as
+        ``<not provided>`` and non-secret cells verbatim, and the model takes
+        the user's instructions from their chat message (already in context).
+        ``by.surface`` stays ``"chat"`` (outside ``GUARD_TRUSTED_SURFACES``), so
+        the settled ask is unproven and never operator consent.
 
         Under the kill switch this refuses in words exactly like
         :meth:`respond_ask`: with no queue there is nothing to withdraw, and the

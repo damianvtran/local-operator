@@ -16,6 +16,7 @@ The invariants these tests exist for:
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -200,3 +201,152 @@ async def test_a_context_without_the_door_is_a_wiring_fault_never_a_settled_ask(
     )
     assert result.is_error is True
     assert "no ask was settled" in result.text
+
+
+def test_description_states_the_secret_chat_rule_without_the_old_refusal() -> None:
+    """The advertised description no longer bans secret asks from
+    ``answered_in_chat``; it states that chat never records a secret value."""
+    tool = _tools(_context(withdraw=lambda *_a, **_k: {"ok": True}))["ask_withdraw"]
+    text = " ".join(tool.description.split())
+    assert "cannot be settled from chat" not in text
+    assert "only its card can answer it" not in text
+    assert "chat text is never recorded as a secret value" in text
+    assert "<not provided>" in text
+    assert "secret value comes only from its card" in text
+
+
+@pytest.mark.asyncio
+async def test_execute_ask_withdraw_settles_secret_asks_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """REAL path: ``execute_ask_withdraw`` -> ``Session.withdraw_ask`` (bound via
+    ``Session._ask_withdraw_callable``) -> ``AskQueue.withdraw`` on a real
+    ``Session`` with a real ``AskQueue`` and log on disk.
+
+    Proves:
+    * secret ``answered_in_chat`` succeeds, records ``<not provided>``, never
+      calls ``store_credential`` or ``apply_secret_answers`` and never writes
+      chat words or a pasted token to ``asks.jsonl``;
+    * all-empty secret ``answered_in_chat`` refuses with ``WITHDRAW_NO_ANSWER_WORDS``
+      and ``moot`` still withdraws that secret ask;
+    * non-secret ``answered_in_chat`` and ``moot`` receipts are byte-identical.
+    """
+    from local_operator.asks import render, store
+    from local_operator.session.goal import GoalState
+    from tests.unit.session.test_open_asks_section import (
+        ScriptedStream,
+        _install_queue,
+        _make_session,
+    )
+
+    session = _make_session(tmp_path / "sess", ScriptedStream(), GoalState())
+    queue = _install_queue(session, monkeypatch)
+    try:
+        credential_calls: list[Any] = []
+
+        def _forbid_store_credential(*args: Any, **kwargs: Any) -> Any:
+            credential_calls.append((args, kwargs))
+            raise AssertionError("variables.store_credential must not run on withdraw")
+
+        # Patch on the class so a lazily-created ``session._variables`` is caught
+        # too (a bare minimal session leaves ``_variables`` as None until used).
+        from local_operator.variables import VariableStore
+
+        monkeypatch.setattr(VariableStore, "store_credential", _forbid_store_credential)
+        secret_hops: list[Any] = []
+
+        def _forbid_secret_hop(*args: Any, **kwargs: Any) -> Any:
+            secret_hops.append((args, kwargs))
+            raise AssertionError("apply_secret_answers must not run on withdraw")
+
+        monkeypatch.setattr(render, "apply_secret_answers", _forbid_secret_hop)
+
+        withdraw_cb = session._ask_withdraw_callable()
+        assert callable(withdraw_cb)
+        context = ToolContext(
+            cwd=str(tmp_path),
+            session_id=str(session.session_id),
+            has_ui=True,
+            withdraw_ask=withdraw_cb,
+        )
+        assert builtin.build_ask_withdraw_tool(context) is not None
+
+        async def call(args: dict[str, Any]) -> ToolResult:
+            return await builtin.execute_ask_withdraw(
+                "call-e2e", args, None, None, context
+            )
+
+        def secret_q(qid: str, text: str) -> dict[str, Any]:
+            return {"id": qid, "question": text, "options": [], "secret": True}
+
+        # 1. Screenshot repro through the real tool + session.
+        words = "I can't provide the PAT, use my existing gh access or the browser"
+        a1 = queue.enqueue(
+            [secret_q("helix-schema-gate-pat", "Helix PAT")], 3600
+        )["details"]["ask_id"]
+        r1 = await call(
+            {
+                "ask_id": a1,
+                "reason": "answered_in_chat",
+                "answers": {"helix-schema-gate-pat": [words]},
+            }
+        )
+        assert r1.is_error is False, r1.text
+        assert "1 secret question closed as <not provided>" in r1.text
+        rec1 = queue.find(a1)
+        assert rec1 is not None and rec1["status"] == store.STATUS_ANSWERED
+        assert rec1["answers"] == {"helix-schema-gate-pat": ["<not provided>"]}
+        assert rec1["answered_by"] == {"surface": "chat"}
+        log_text = store.asks_log_path(queue.session_dir).read_text(encoding="utf-8")
+        assert words not in log_text
+        assert "<not provided>" in render.response_text(rec1)
+
+        # 2. Pasted token is never written to disk or echoed.
+        token = "gh" + "p_" + "SENTINEL999888777abcdefghijklmnopqrstuvwxyz"
+        a2 = queue.enqueue([secret_q("gh-pat", "GitHub PAT")], 3600)["details"]["ask_id"]
+        r2 = await call(
+            {"ask_id": a2, "reason": "answered_in_chat", "answers": {"gh-pat": [token]}}
+        )
+        assert r2.is_error is False
+        assert token not in r2.text
+        assert token not in store.asks_log_path(queue.session_dir).read_text(encoding="utf-8")
+
+        # 3. All-empty secret map refused; then moot withdraws it on the same ask.
+        a3 = queue.enqueue([secret_q("other-pat", "Other PAT")], 3600)["details"]["ask_id"]
+        r3_empty = await call(
+            {"ask_id": a3, "reason": "answered_in_chat", "answers": {"other-pat": []}}
+        )
+        assert r3_empty.is_error is True
+        assert r3_empty.text == render.WITHDRAW_NO_ANSWER_WORDS
+        rec3_open = queue.find(a3)
+        assert rec3_open is not None and rec3_open["status"] == store.STATUS_OPEN
+        r3_moot = await call({"ask_id": a3, "reason": "moot"})
+        assert r3_moot.is_error is False
+        assert r3_moot.text == render.WITHDRAWN_RECEIPT.format(ask_id=a3)
+        rec3 = queue.find(a3)
+        assert rec3 is not None and rec3["status"] == store.STATUS_WITHDRAWN
+
+        # 4. Non-secret receipts stay byte-identical end to end.
+        a4 = queue.enqueue(
+            [{"id": "scope", "question": "Which scope?", "options": []}],
+            3600,
+        )["details"]["ask_id"]
+        r4 = await call(
+            {"ask_id": a4, "reason": "answered_in_chat", "answers": {"scope": ["read-only"]}}
+        )
+        assert r4.is_error is False
+        assert r4.text == render.ANSWERED_IN_CHAT_RECEIPT.format(ask_id=a4)
+
+        a5 = queue.enqueue(
+            [{"id": "scope2", "question": "Another scope?", "options": []}],
+            3600,
+        )["details"]["ask_id"]
+        r5 = await call({"ask_id": a5, "reason": "moot"})
+        assert r5.is_error is False
+        assert r5.text == render.WITHDRAWN_RECEIPT.format(ask_id=a5)
+
+        assert secret_hops == []
+        assert credential_calls == []
+        assert store.asks_log_path(queue.session_dir).is_file()
+    finally:
+        await session.dispose()
