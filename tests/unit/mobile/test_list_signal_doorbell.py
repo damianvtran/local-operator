@@ -41,6 +41,8 @@ def _isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         if key.startswith("CMUX_"):
             monkeypatch.delenv(key, raising=False)
     (root / "sessions").mkdir(parents=True, exist_ok=True)
+    # Real hosts always have <config>/run/; doorbell touches never create it.
+    (root / "run").mkdir(parents=True, exist_ok=True)
     yield
 
 

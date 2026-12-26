@@ -60,6 +60,8 @@ def _session_dir(root: Path, sid: str, *, transcript: bool = True) -> Path:
 
 def test_write_session_title_rings_epoch_only_on_text_change(tmp_path: Path) -> None:
     root = tmp_path / "store"
+    # Real stores always have <config>/run/ (run/host, run/mobile, run/attest).
+    (root / "run").mkdir(parents=True, exist_ok=True)
     sdir = _session_dir(root, "s1")
 
     write_session_title(sdir, "  First   billing title ", user_set=False, past_names=[])
@@ -89,6 +91,7 @@ def test_write_session_title_preserves_mtime_and_swallows_doorbell_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = tmp_path / "store"
+    (root / "run").mkdir(parents=True, exist_ok=True)
     sdir = _session_dir(root, "s1")
     os.utime(sdir, (1_700_000_000, 1_700_000_000))
     before_mtime = sdir.stat().st_mtime
@@ -113,6 +116,7 @@ def test_write_session_attachment_rings_epoch_only_on_binding_change(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = tmp_path / "store"
+    (root / "run").mkdir(parents=True, exist_ok=True)
     sdir = _session_dir(root, "s1")
     os.utime(sdir, (1_700_000_100, 1_700_000_100))
     mtime = sdir.stat().st_mtime
@@ -175,6 +179,7 @@ def test_write_session_attachment_rings_epoch_only_on_binding_change(
 
 def test_ensure_session_created_at_rings_only_on_first_publish(tmp_path: Path) -> None:
     root = tmp_path / "store"
+    (root / "run").mkdir(parents=True, exist_ok=True)
     sdir = _session_dir(root, "birth1", transcript=False)
 
     got = ensure_session_created_at(sdir, 1_700_000_500.0)
@@ -204,6 +209,7 @@ def test_ensure_session_created_at_rings_only_on_first_publish(tmp_path: Path) -
 
 def test_transcript_materialisation_rings_but_speculative_prewarm_does_not(tmp_path: Path) -> None:
     root = tmp_path / "store"
+    (root / "run").mkdir(parents=True, exist_ok=True)
     warm_dir = root / "sessions" / "warm-preengage"
     warm_dir.mkdir(parents=True)
 
@@ -238,6 +244,12 @@ def test_touch_session_list_epoch_helpers_and_error_tolerance(tmp_path: Path) ->
     assert list_signal.session_list_root_for_session(root / "sessions" / "abc") == root
     assert list_signal.session_list_epoch_path_for_session(tmp_path / "plain") is None
     assert list_signal.session_list_root_for_session(tmp_path / "plain") is None
+
+    # Existing run/ dir is required for any write; touching never creates it.
+    list_signal.touch_session_list_epoch(root)
+    assert _epoch_fp(root) is None
+    assert not (root / "run").exists()
+    (root / "run").mkdir(parents=True)
 
     list_signal.touch_session_list_epoch(root)
     fp1 = _epoch_fp(root)
@@ -291,12 +303,68 @@ def test_touch_session_list_for_session_ignores_non_sessions_layouts(tmp_path: P
     list_signal.touch_session_list_for_session(bare_dir)
     assert not (tmp_path / "run").exists()
 
-    # Positive control: <root>/sessions/<id> still rings <root>/run/session_list_epoch.
+    # Positive control: <root>/sessions/<id> rings <root>/run/session_list_epoch
+    # once <root>/run exists, and never creates run/ itself.
     store_root = tmp_path / "store"
     sdir = _session_dir(store_root, "real-session", transcript=False)
     list_signal.touch_session_list_for_session(sdir)
+    assert _epoch_fp(store_root) is None
+    assert not (store_root / "run").exists()
+    (store_root / "run").mkdir(parents=True)
+    list_signal.touch_session_list_for_session(sdir)
     assert _epoch_fp(store_root) is not None
     assert not (store_root / "sessions" / "run").exists()
+
+
+def test_sidecar_and_birth_writes_never_create_missing_run_dir(tmp_path: Path) -> None:
+    """Bare stores without a runtime ``run/`` dir must never grow one.
+
+    Pins the attention run-record invariant broken in merge-gate run 52015097319:
+    ``test_attention.py::test_stop_marker_event_order_has_no_process_identity_tolerance``
+    constructs ``Transcript(tmp_path / "sessions" / sid)`` and asserts
+    ``not (tmp_path / "run").exists()`` so no process run record exists.
+    Doorbell touches on sidecar/birth writes must NEVER ``mkdir`` ``<root>/run``
+    (nor any parent) or write anything outside ``sessions/``; only when
+    ``<root>/run`` already exists (real host topology) do they publish/move the
+    epoch stamp.
+    """
+
+    def _outside_sessions(root: Path) -> set[Path]:
+        return {
+            p.relative_to(root)
+            for p in root.rglob("*")
+            if p.relative_to(root).parts[0] != "sessions"
+        }
+
+    root = tmp_path
+    assert _outside_sessions(root) == set()
+    assert not (root / "run").exists()
+
+    sdir = root / "sessions" / "barestore01"
+    # Real Transcript construction publishes created_at -> doorbell touch.
+    Transcript(sdir)
+    ensure_session_created_at(sdir, 1_700_000_000.0)
+    write_session_title(sdir, "First bare title", user_set=True, past_names=[])
+    write_session_attachment(sdir, team="lopdev", agent="coder", goal="")
+
+    assert not (root / "run").exists(), "doorbell touch must NEVER create <root>/run"
+    assert (
+        _outside_sessions(root) == set()
+    ), f"doorbell must create zero files outside sessions/: {_outside_sessions(root)}"
+    # Sanity: the sidecars/birth themselves did land inside sessions/<sid>/.
+    assert (sdir / CREATED_AT_NAME).is_file()
+    assert (sdir / resume.TITLE_SIDECAR_NAME).is_file()
+    assert (sdir / "attachment.json").is_file()
+
+    # Positive control: once <root>/run exists, subsequent title changes ring.
+    (root / "run").mkdir()
+    write_session_title(sdir, "Second bare title longer", user_set=True, past_names=[])
+    first = _epoch_fp(root)
+    assert first is not None, "existing run/ dir must receive the epoch stamp"
+
+    write_session_title(sdir, "Third bare title even longer", user_set=True, past_names=[])
+    assert _epoch_fp(root) != first, "subsequent title change must move the epoch file"
+    assert _outside_sessions(root) == {Path("run"), EPOCH_REL}
 
 
 def test_load_catalog_refreshes_title_from_row_cache_without_transcript_append(

@@ -3187,6 +3187,8 @@ def test_cross_process_list_doorbell_publishes_catalogue_and_fresh_name(tmp_path
     from local_operator.session import catalog as catalog_mod
 
     root = tmp_path
+    # Real stores always have <config>/run/; doorbell touches never create it.
+    (root / "run").mkdir(parents=True, exist_ok=True)
     cold_sid = "c4" * 6
     sdir = _listable_session(root, cold_sid)
     catalog_mod._ROW_CACHE.clear()

@@ -71,13 +71,20 @@ def touch_session_list_epoch(config_root: Path) -> None:
 
     Uses ``atomic_write_text`` (unique sibling temp + ``os.replace``) with a
     ``time.time_ns()`` payload so ``(st_ino, st_size, st_mtime_ns)`` moves on every
-    real touch, and ``run/`` is created on demand. Swallows ``OSError``,
+    real touch. Writes ONLY when ``<root>/run`` ALREADY exists as a directory:
+    real hosts always have ``<config>/run/`` (``run/host``, ``run/mobile``,
+    ``run/attest``), while bare stores without a runtime ``run/`` dir (tests and
+    offline fixtures) must NEVER grow one — attention run-record invariants rely
+    on ``not (root / "run").exists()`` (e.g. ``test_attention.py``). Never creates
+    ``run/`` or any parent directory (``atomic_write_text`` only writes a sibling
+    temp + ``os.replace`` and never ``mkdir``s parents). Swallows ``OSError``,
     ``TypeError`` and ``ValueError``: ringing the list is decoration and must
     NEVER fail a turn or a strict transfer write.
     """
     target = session_list_epoch_path(config_root)
     try:
-        target.parent.mkdir(parents=True, exist_ok=True)
+        if not target.parent.is_dir():
+            return
         atomic_write_text(target, f"{time.time_ns()}\n", mode=0o600)
     except (OSError, TypeError, ValueError):
         pass
