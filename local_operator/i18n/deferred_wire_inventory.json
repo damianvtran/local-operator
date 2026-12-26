@@ -784,6 +784,19 @@
         "session/errors.py": 2
       }
     },
+    "wire.errors.approval_signing": {
+      "reason": "Local signer, gesture and challenge refusals rendered in-process by session/errors.py through render_resolved; exceptions and HTTP/socket responses carry finished plain text under a machine code, never a catalogue key (deferred alongside wire.errors.approval)",
+      "render_points": [
+        {
+          "path": "local_operator/session/errors.py",
+          "symbol": "OperatorSignerUnavailable.__init__ / OperatorGestureNotCompleted.__init__ / OperatorChallengeUnavailable.__init__",
+          "note": "render_resolved renders all 6 keys to plain strings inside __init__ before the exception is raised; downstream consumers (session/attached.py, mobile/attach_client.py, server/routes/desktop_sessions.py) carry str(error) and a stable machine code, never a catalogue key"
+        }
+      ],
+      "references": {
+        "session/errors.py": 9
+      }
+    },
     "wire.hub_pull": {
       "reason": "Hub pull and Team subscription consent copy rendered in-process by hub_org/consent.py; the queued questions, option labels and descriptions carry finished strings, never catalogue keys",
       "render_points": [
