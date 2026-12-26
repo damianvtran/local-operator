@@ -670,6 +670,14 @@ ANSWERED_IN_CHAT_RECEIPT = (
     "Ask {ask_id} answered from the user's chat message — their words are recorded "
     "as its answer; the response arrives as an ask response turn."
 )
+#: Secret-bearing variant: secret cells never carry chat text, so claiming "their
+#: words are recorded" alone would mislead the model about what reached the log.
+ANSWERED_IN_CHAT_SECRET_RECEIPT = (
+    "Ask {ask_id} settled from the user's chat message — no secret value is recorded "
+    "from chat; {count} secret {noun} closed as <not provided>. Take the user's "
+    "instructions from their chat message (already in this conversation). Non-secret "
+    "answers are recorded and arrive in the response turn."
+)
 #: What an ``answered_in_chat`` receipt adds when some cells were EMPTY (design
 #: §16/SA-D1). An empty list is how the map says "this message does not answer
 #: that question", so those questions close UNANSWERED in the same write — and
@@ -697,24 +705,30 @@ WITHDRAW_NO_ANSWER_WORDS = (
     "the question no longer needs an answer; nothing was recorded."
 )
 
-#: `answered_in_chat`'s secret refusal (design §12): there is no masked-entry
-#: hop from chat text and there must not be one, so the card remains the only
-#: secret path. Nothing is written, and the sentence says so.
-WITHDRAW_SECRET_REFUSAL = (
-    "this ask has a secret question — only its card can answer it; nothing was recorded."
-)
 
-
-def withdraw_receipt(ask_id: str, reason: str, unanswered: int = 0) -> str:
+def withdraw_receipt(
+    ask_id: str,
+    reason: str,
+    unanswered: int = 0,
+    secret_unprovided: int = 0,
+) -> str:
     """The receipt a successful ``AskQueue.withdraw`` hands back (design §12).
 
-    ``unanswered`` is how many cells the chat answer left empty: those questions
-    closed with the ask, so the receipt names the count rather than claiming the
-    whole ask was answered from the message (§16/SA-D1).
+    ``unanswered`` is how many NON-secret cells the chat answer left empty: those
+    questions closed with the ask, so the receipt names the count rather than
+    claiming the whole ask was answered from the message (§16/SA-D1).
+    ``secret_unprovided`` is how many secret questions closed as ``<not provided>``
+    (0 keeps the non-secret receipt byte-identical).
     """
     if reason != "answered_in_chat":
         return WITHDRAWN_RECEIPT.format(ask_id=ask_id)
-    text = ANSWERED_IN_CHAT_RECEIPT.format(ask_id=ask_id)
+    if secret_unprovided > 0:
+        noun = "question" if secret_unprovided == 1 else "questions"
+        text = ANSWERED_IN_CHAT_SECRET_RECEIPT.format(
+            ask_id=ask_id, count=secret_unprovided, noun=noun
+        )
+    else:
+        text = ANSWERED_IN_CHAT_RECEIPT.format(ask_id=ask_id)
     if unanswered > 0:
         noun = "question" if unanswered == 1 else "questions"
         text += ANSWERED_IN_CHAT_CLOSED_UNANSWERED.format(count=unanswered, noun=noun)

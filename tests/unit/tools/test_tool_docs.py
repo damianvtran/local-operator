@@ -385,7 +385,12 @@ MEASURED_TOKENS: dict[str, int] = {
     # drops the retired signing-sheet wording): 1369 -> 1371 (+2). Measured
     # through this test's own printed table; no other entry moved.
     "ask": 1371,
-    "ask_withdraw": 389,
+    # ask_withdraw 389 -> 383 (-6, secret-question chat withdrawal): replaces the
+    # retired "secret question cannot be settled from chat" sentence with the
+    # ``<not provided>`` rule and tightens moot/empty-list phrasing; re-measured
+    # through this test's own printed table (wire description 773 -> 748 chars,
+    # strictly smaller on both ledgers).
+    "ask_withdraw": 383,
     # 295 -> 308 (highlights deliverables, #3392): the new ``deliver`` parameter
     # ("Files to show.") -- re-measured via this test's own print; bash is the only
     # entry that moved. eval carries no pin (context budget; see supplements.pins).
@@ -687,7 +692,12 @@ MEASURED_TOKENS: dict[str, int] = {
     # rendered doc to 8,341 chars, over the soft cap): trimmed the purpose line,
     # the pointer_history_s description and the computer notes back to 8,171
     # chars; 2157 -> 2161 deferred tokens; no other tool moved.
-    "computer": 2161,
+    # RE-MEASURED 2026-12-26 via this ledger (PR #5937 typed ComputerParams.mode as
+    # ObserveMode | LeaseMode | None, pushing the rendered doc to 8,393 chars over
+    # the 8,192-char soft cap): trimmed redundant enum repetition in mode and
+    # duplicate prose in build_computer_tool back under 8,192 chars; 2161 -> 2166
+    # deferred tokens; no other tool moved.
+    "computer": 2166,
     "console": 1228,
     # The ordered-hunks and anchor-line descriptions were shortened without
     # changing their contract; this is the measured tool://edit cost (347 -> 326).

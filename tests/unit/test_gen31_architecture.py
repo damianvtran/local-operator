@@ -162,8 +162,8 @@ class _ForkableCaptureStream:
 async def test_gen31_p1_solo_browser_bonus_mid_cell_recovery_and_hard_stop_no_overshoot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert cv.COLD_VERIFIER_MAX_REQUESTS == 7
-    assert cv.COLD_VERIFIER_MAX_INSPECTION_TURNS == 2
+    assert cv.COLD_VERIFIER_MAX_REQUESTS == 9
+    assert cv.COLD_VERIFIER_MAX_INSPECTION_TURNS == 4
     assert cv.MAX_BROWSER_INSPECT_BONUS_TURNS == 1
     assert cv.COLD_DELTA_RECHECK_MAX_REQUESTS == 4
 
@@ -245,7 +245,7 @@ async def test_gen31_p1_solo_browser_bonus_mid_cell_recovery_and_hard_stop_no_ov
             open_browser_tabs=[{"index": "0", "title": "App", "url": "http://127.0.0.1:8080/"}],
         )
         assert out_solo.merged_verdict == "PASS"
-        assert solo_state["refused"] == 4
+        assert solo_state["refused"] == 6
         cv.cleanup_contract_dir(out_solo.contract_dir)
     finally:
         await sess_solo.dispose()
@@ -303,7 +303,7 @@ async def test_gen31_p1_solo_browser_bonus_mid_cell_recovery_and_hard_stop_no_ov
             open_browser_tabs=[{"index": "0", "title": "App", "url": "http://127.0.0.1:8080/"}],
         )
         assert out_bat.merged_verdict == "PASS"
-        assert batched_state["refused"] == 3
+        assert batched_state["refused"] == 5
         cv.cleanup_contract_dir(out_bat.contract_dir)
     finally:
         await sess_bat.dispose()
@@ -446,8 +446,8 @@ async def test_gen31_p1_solo_browser_bonus_mid_cell_recovery_and_hard_stop_no_ov
             mutated_entries=["out.txt (9 B)", "sample.png (img)"],
         )
         assert out_mc.merged_verdict == "PASS"
-        assert mc_state["refused"] == 4  # base=2 + 1 (capped at 1 despite 2 crashes!)
-        assert out_mc.h1.inspection_calls >= 3
+        assert mc_state["refused"] == 6  # base=4 + 1 (capped at 1 despite 2 crashes!)
+        assert out_mc.h1.inspection_calls >= 5
         cv.cleanup_contract_dir(out_mc.contract_dir)
     finally:
         await sess_mc.dispose()
@@ -467,9 +467,9 @@ async def test_gen31_p1_solo_browser_bonus_mid_cell_recovery_and_hard_stop_no_ov
         if last_tool is not None and "HARD STOP" in (last_tool.text or ""):
             assert last_tool.is_error is True
             stubborn_state["refusal_errors"] += 1
-        if t <= 4:
-            # Turns 1..2 execute; Turn 3 refused (used=3 < 7); Turn 4 STILL calls eval
-            # (used=4 < 7 -> refused again instead of premature overshoot cancel!).
+        if t <= 6:
+            # Turns 1..4 execute; Turn 5 refused (used=5 < 9); Turn 6 STILL calls eval
+            # (used=6 < 9 -> refused again instead of premature overshoot cancel!).
             return _tool_turn([("eval", {"code": f"print('R{t} PASS: ok')"}, f"st-{t}")])
         return _tool_turn(
             [
@@ -503,7 +503,7 @@ async def test_gen31_p1_solo_browser_bonus_mid_cell_recovery_and_hard_stop_no_ov
         assert out_st.merged_verdict == "PASS"
         assert out_st.h1.outcome == "pass"
         assert stubborn_state["refusal_errors"] == 2
-        assert out_st.h1.requests == 5 <= cv.COLD_VERIFIER_MAX_REQUESTS
+        assert out_st.h1.requests == 7 <= cv.COLD_VERIFIER_MAX_REQUESTS
         cv.cleanup_contract_dir(out_st.contract_dir)
     finally:
         await sess_st.dispose()
@@ -1040,12 +1040,9 @@ async def test_gen31_p3_min_index_pass_d_e_wire_serialization_transcript_replay_
     assert "1.5s wait" in post_gui_asst.tool_calls[0].arguments["_elided"]
 
     assert post_eval_asst.tool_calls[0].raw_arguments is None
-    assert post_eval_asst.tool_calls[0].arguments["timeout"] == 30
-    assert (
-        post_eval_asst.tool_calls[0]
-        .arguments["code"]
-        .startswith("# [eval code elided during flush:")
-    )
+    assert "_elided" in post_eval_asst.tool_calls[0].arguments
+    assert "code" not in post_eval_asst.tool_calls[0].arguments
+    assert "[eval code elided during flush:" in post_eval_asst.tool_calls[0].arguments["_elided"]
     assert recent_gui_asst.tool_calls[0].raw_arguments == gui_raw
     assert "actions" in recent_gui_asst.tool_calls[0].arguments
 

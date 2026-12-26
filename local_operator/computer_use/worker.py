@@ -572,6 +572,12 @@ class ComputerUseWorkerController:
             str, tuple[str, str, str, tuple[int, int] | None]
         ] = {}
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+        #: Turn-lease release tasks. Deliberately SEPARATE from ``_bg_tasks``:
+        #: ``dispose()`` bulk-cancels ``_bg_tasks``, and cancelling an in-flight
+        #: ``lease_release`` dropped the release this teardown exists to land
+        #: (leaving the lease and its "Thinking..." overlay alive until the 15 s
+        #: heartbeat TTL). Each is bounded by the client's own request timeout.
+        self._lease_release_tasks: set[asyncio.Task[Any]] = set()
         self._cursor_heartbeat_interval_s: float = CURSOR_HEARTBEAT_INTERVAL_S
         self._cursor_heartbeat_tasks: dict[str, asyncio.Task[None]] = {}
         self._last_cursor_activity_mono: dict[str, float] = {}
@@ -3456,7 +3462,12 @@ class ComputerUseWorkerController:
         turn_id: str | None = None,
         cancel_workers: bool = False,
     ) -> None:
-        """Attention-turn teardown hook: release direct leases and optionally cancel workers."""
+        """Attention-turn teardown hook: release direct leases and optionally cancel workers.
+
+        The direct-lease release is awaited shielded in ``_lease_release_tasks`` so a
+        user stop mid-turn still clears the agent cursor's "Thinking..." label on
+        completion instead of leaving the lease to the 15 s heartbeat TTL.
+        """
         lease = self.direct_lease
         self.direct_interrupted = False
         self.pending_direct_cursor_scope = None
@@ -3464,19 +3475,59 @@ class ComputerUseWorkerController:
             lease_id = lease.lease_id
             self.direct_lease = None
             self.stop_cursor_heartbeat(lease_id)
-            try:
-                await self._client.lease_release(
+            # The release runs as its own task and is shielded from this caller's
+            # cancellation: a user-stop abort cancels the turn task while the
+            # release is in flight, and the bare await raised CancelledError out
+            # of the request — the daemon never heard the release, so the lease
+            # (and the desktop cursor overlay's "Thinking...") stayed painted
+            # until the heartbeat TTL (15 s) expired. Same shape as the reflex
+            # lease cleanup in ``tool.py``.
+            release = asyncio.ensure_future(
+                self._client.lease_release(
                     lease_id=lease_id,
                     session_id=self.session_id or "session",
                     turn_id=turn_id,
                     timeout_s=3.0,
                 )
+            )
+            # Strong reference: a second cancellation can detach this call from
+            # the still-running release, which must finish (and be collected).
+            # Held in ``_lease_release_tasks`` rather than ``_bg_tasks`` so
+            # ``dispose()`` (which bulk-cancels ``_bg_tasks``) cannot cancel the
+            # release when it overlaps an in-flight ``cleanup_turn``.
+            self._lease_release_tasks.add(release)
+            release.add_done_callback(self._lease_release_tasks.discard)
+            cancelled: asyncio.CancelledError | None = None
+            release_landed = False
+            try:
+                # Wait for the release to settle. ``asyncio.wait`` never cancels
+                # the task it watches, so a cancellation landing on THIS caller
+                # is recorded and re-raised only after the release has landed. A
+                # release task that is itself cancelled (or fails) leaves
+                # ``release_landed`` False and falls through to the best-effort
+                # fallback below instead of dropping the lease on the floor.
+                while not release.done():
+                    try:
+                        await asyncio.wait({release})
+                    except asyncio.CancelledError as exc:
+                        cancelled = exc
+                if not release.cancelled():
+                    release.result()  # re-raise a release failure, if any
+                    release_landed = True
             except Exception:  # noqa: BLE001 - teardown never raises
+                release_landed = False
+            finally:
+                # Stop again after the release settles: nothing may keep painting
+                # "Thinking..." for a lease that is already gone.
+                self.stop_cursor_heartbeat(lease_id)
+            if not release_landed:
                 await release_session_lease_best_effort(
                     self.session_id,
                     root=self._config_dir,
                     lease_id=lease_id,
                 )
+            if cancelled is not None:
+                raise cancelled
 
         if cancel_workers:
             for worker_id, record in list(self._workers.items()):
@@ -3509,6 +3560,13 @@ class ComputerUseWorkerController:
                     task.cancel()
             if bg:
                 await asyncio.gather(*bg, return_exceptions=True)
+            # Direct-lease release tasks are NOT cancelled here: they are
+            # bounded by the client's 3 s request timeout and must land before
+            # the HTTP pool closes below. ``asyncio.wait`` leaves them running
+            # if dispose itself is cancelled.
+            releases = [task for task in self._lease_release_tasks if not task.done()]
+            if releases:
+                await asyncio.wait(releases, timeout=5.0)
         finally:
             self._workers.clear()
             self._runner_factory = None

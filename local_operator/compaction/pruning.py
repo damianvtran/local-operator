@@ -209,7 +209,7 @@ INVALID_ARGUMENTS_NOTICE = "[Pruned invalid-arguments error — resolved on retr
 
 #: Exact placeholder written over a screenshot that a newer view of the same
 #: surface has superseded (see :func:`prune_stale_frames`).
-STALE_FRAME_NOTICE = "[screenshot omitted: superseded by a more recent view of the same surface]"
+STALE_FRAME_NOTICE = "[screenshot omitted]"
 
 #: Minimum size for the Fix C oversized-supersede exception (see
 #: :func:`prune_tool_outputs`). The sent-prefix guard exists because blanking
@@ -1948,15 +1948,17 @@ def _stale_flush_diagnosis(
                         idx, 0
                     )
                 # Credit older text-only tool outputs (Pass d) and historical
-                # assistant tool_calls arguments (Pass e) at idx >= earliest_victim
-                # so accounting matches the exact prefix-safe flush rewrite.
+                # assistant tool_calls arguments (Pass e) across the full
+                # unfrozen slice (min_index=0) so accounting matches the full
+                # messages[0:] flush rewrite (Radient Saver's frozen prefix is
+                # already sliced out before this function is called).
                 piggyback_freed_text_tokens = sum(
                     saved_tok
                     for _pidx, _stub, saved_tok in _piggyback_stale_text_candidates(
                         messages,
                         excluded=read_indices,
                         protected_indices=protected_indices,
-                        min_index=earliest_victim,
+                        min_index=0,
                         measure_tokens=True,
                     )
                 )
@@ -1964,7 +1966,7 @@ def _stale_flush_diagnosis(
                     saved_tok
                     for _pidx, _args_map, saved_tok in _piggyback_stale_tool_arg_candidates(
                         messages,
-                        min_index=earliest_victim,
+                        min_index=0,
                         measure_tokens=True,
                     )
                 )
@@ -2656,17 +2658,17 @@ def _compact_tool_call_arguments(call: ToolCall) -> dict[str, Any] | None:
         code = args["code"]
         if len(code) < PIGGYBACK_STALE_EVAL_CODE_MIN_CHARS:
             return None
-        head = code[:PIGGYBACK_STALE_EVAL_CODE_HEAD_CHARS].rstrip()
-        tail = code[-PIGGYBACK_STALE_EVAL_CODE_TAIL_CHARS:].lstrip()
-        omitted = max(0, len(code) - len(head) - len(tail))
-        stub_code = (
-            f"# [eval code elided during flush: {omitted:,} chars omitted]\n"
-            f"{head}\n# [...]\n{tail}"
+        orig_str = (
+            call.raw_arguments
+            if isinstance(call.raw_arguments, str) and call.raw_arguments
+            else json.dumps(args, sort_keys=True)
         )
-        if len(code) - len(stub_code) < PIGGYBACK_STALE_EVAL_CODE_MIN_SAVED_CHARS:
+        compacted_eval: dict[str, Any] = {
+            "_elided": f"[eval code elided during flush: {len(code):,} chars omitted]"
+        }
+        compacted_str = json.dumps(compacted_eval, sort_keys=True)
+        if len(orig_str) - len(compacted_str) < PIGGYBACK_STALE_EVAL_CODE_MIN_SAVED_CHARS:
             return None
-        compacted_eval = {k: v for k, v in args.items() if k != "code"}
-        compacted_eval["code"] = stub_code
         return compacted_eval
 
     return None
@@ -2927,6 +2929,131 @@ def prune_tool_outputs(
     return list(messages), changed
 
 
+_GUI_CAPTURE_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "desktop_actions",
+        "desktop_screenshot",
+        "desktop_inspect_region",
+        "screenshot",
+        "computer",
+        "computer_use",
+        "episode_actions_apply_actions",
+    }
+)
+_GUI_CAPTURE_SCOPE_PREFIXES: tuple[str, ...] = (
+    "mcp:desktop",
+    "desktop:",
+    "computer:",
+    "screen:",
+)
+_GUI_CAPTURE_MCP_SERVERS: frozenset[str] = frozenset(
+    {
+        "desktop",
+        "computer",
+        "screen",
+        "episode-actions",
+        "episode_actions",
+    }
+)
+_GUI_CAPTURE_MCP_TOOLS: frozenset[str] = frozenset(
+    {
+        "desktop_actions",
+        "desktop_screenshot",
+        "desktop_inspect_region",
+        "screenshot",
+        "computer",
+        "computer_use",
+        "apply_actions",
+    }
+)
+_NON_GUI_PRESERVE_TEXT_TOOLS: frozenset[str] = frozenset({"eval", "read", "read_file"})
+_NON_GUI_PRESERVE_TEXT_SCOPES: frozenset[str] = frozenset({"builtin:eval", "builtin:read"})
+
+
+def _is_gui_capture_tool_name(tool_name: str) -> bool:
+    """Return True when ``tool_name`` names a desktop/GUI screen-capture tool."""
+    base = re.sub(r"_\d+$", "", tool_name.strip().lower())
+    if not base:
+        return False
+    if base in _GUI_CAPTURE_TOOL_NAMES:
+        return True
+    return any(base.endswith(f"_{suffix}") for suffix in _GUI_CAPTURE_TOOL_NAMES)
+
+
+def _is_gui_capture_producer_scope(producer_scope: str) -> bool:
+    """Return True when ``producer_scope`` identifies a desktop/GUI capture stream.
+
+    Matches both short scopes (``mcp:desktop``, ``desktop:...``, ``computer:...``,
+    ``screen:...``) and the live MCP bridge format stamped by
+    ``tool_bridge.capture_producer_scope`` (``mcp:<session_id>:<server>:<tool>``
+    for ``desktop_mcp.py`` and ``action_server.py``).
+    """
+    low = producer_scope.strip().lower()
+    if not low or low in _NON_GUI_PRESERVE_TEXT_SCOPES or low.startswith("builtin:"):
+        return False
+    if low in ("mcp:desktop", "desktop", "computer", "screen") or low.startswith(
+        _GUI_CAPTURE_SCOPE_PREFIXES
+    ):
+        return True
+    parts = low.split(":")
+    if len(parts) >= 4 and parts[0] == "mcp":
+        server_part = parts[-2]
+        tool_part = parts[-1]
+        if server_part in _GUI_CAPTURE_MCP_SERVERS and (
+            tool_part in _GUI_CAPTURE_MCP_TOOLS or tool_part.endswith("_screenshot")
+        ):
+            return True
+        if tool_part in (
+            "desktop_actions",
+            "desktop_screenshot",
+            "desktop_inspect_region",
+            "computer_use",
+        ):
+            return True
+    return False
+
+
+def _is_captured_stream_frame_message(
+    message: Message,
+    *,
+    positions: Collection[int] | None = None,
+) -> bool:
+    """True when ``message`` is a non-error desktop/GUI capture stream frame.
+
+    Desktop/GUI capture tools (``mcp__desktop_actions``,
+    ``mcp__desktop_inspect_region``, ``mcp__episode_actions_apply_actions``,
+    etc.) emit repetitive boilerplate geometry/sha256 text on every screenshot
+    frame; once the frame is superseded, collapsing that boilerplate to
+    :data:`STALE_FRAME_NOTICE` shrinks each pruned frame from ~78 to ~15 tokens.
+
+    Non-GUI tools that attach ``captured_frame`` alongside substantive text —
+    specifically ``eval`` (``show_image`` with ``print(...)`` stdout),
+    ``read``/``read_file`` (file-path captions and contact sheets), and generic
+    non-GUI MCP tools — return ``False`` so their text is ALWAYS preserved.
+    """
+    if message.role != "tool" or message.is_error:
+        return False
+    tool_name = (message.tool_name or "").strip().lower()
+    if tool_name in _NON_GUI_PRESERVE_TEXT_TOOLS:
+        return False
+    tool_is_gui = _is_gui_capture_tool_name(tool_name)
+    saw_image = False
+    for pos, block in enumerate(message.content):
+        if positions is not None and pos not in positions:
+            continue
+        if isinstance(block, ImageContent):
+            saw_image = True
+            frame = block.captured_frame
+            if frame is None:
+                return False
+            scope_low = frame.producer_scope.strip().lower()
+            if scope_low in _NON_GUI_PRESERVE_TEXT_SCOPES or scope_low.startswith("builtin:"):
+                return False
+            if not (tool_is_gui or _is_gui_capture_producer_scope(scope_low)):
+                return False
+    return saw_image
+
+
 def _blank_frames(
     message: Message,
     *,
@@ -2937,16 +3064,16 @@ def _blank_frames(
 
     In place, like :func:`prune_tool_outputs` blanks tool outputs — the session
     owns its messages, and its prune journal persists the blanking by the
-    ``pruned`` marker afterwards. Text survives (a frame's caption names the
-    file it came from, so the model can re-read pixels that are gone), and
-    images fold to ONE notice: a message that carried three views of a surface
-    reads as "a screenshot was here", not as three lines of the same
-    boilerplate. When every image in ``message`` is reclaimable (the universal
-    single-frame and legacy browser cases), the whole content collapses to a
-    single text block because the journal replays ``message.text`` as one block
-    (``append_prune`` → ``_pruned_entry``); keeping the original text blocks and
-    appending a notice would make a resumed context differ in block structure
-    from the live one.
+    ``pruned`` marker afterwards. Text survives for ``read`` / unstamped image
+    frames (a frame's caption names the file it came from, so the model can
+    re-read pixels that are gone), whereas superseded GUI capture stream frames
+    collapse directly to :data:`STALE_FRAME_NOTICE` to avoid retaining redundant
+    per-frame geometry/hash boilerplate. When every image in ``message`` is
+    reclaimable (the universal single-frame and legacy browser cases), the whole
+    content collapses to a single text block because the journal replays
+    ``message.text`` as one block (``append_prune`` → ``_pruned_entry``);
+    keeping the original text blocks and appending a notice would make a resumed
+    context differ in block structure from the live one.
 
     When ``reclaimable`` is given and ``message`` ALSO contains protected image
     blocks (unstamped images or a stream's latest capture), ONLY the reclaimable
@@ -2960,10 +3087,13 @@ def _blank_frames(
         dropped = sum(1 for block in message.content if isinstance(block, ImageContent))
         if dropped == 0:
             return 0
-        text = "".join(
-            block.text for block in message.content if isinstance(block, TextContent)
-        ).strip()
-        folded = f"{text}\n{STALE_FRAME_NOTICE}" if text else STALE_FRAME_NOTICE
+        if _is_captured_stream_frame_message(message):
+            folded = STALE_FRAME_NOTICE
+        else:
+            text = "".join(
+                block.text for block in message.content if isinstance(block, TextContent)
+            ).strip()
+            folded = f"{text}\n{STALE_FRAME_NOTICE}" if text else STALE_FRAME_NOTICE
         message.content = [TextContent(text=folded)]
         message.provider_payload = {**_payload_of(message), "pruned": True}
         invalidate_message_cache(message)
@@ -2980,10 +3110,13 @@ def _blank_frames(
     if dropped == 0:
         return 0
     if protected_images == 0:
-        text = "".join(
-            block.text for block in message.content if isinstance(block, TextContent)
-        ).strip()
-        folded = f"{text}\n{STALE_FRAME_NOTICE}" if text else STALE_FRAME_NOTICE
+        if _is_captured_stream_frame_message(message):
+            folded = STALE_FRAME_NOTICE
+        else:
+            text = "".join(
+                block.text for block in message.content if isinstance(block, TextContent)
+            ).strip()
+            folded = f"{text}\n{STALE_FRAME_NOTICE}" if text else STALE_FRAME_NOTICE
         message.content = [TextContent(text=folded)]
         message.provider_payload = {**_payload_of(message), "pruned": True}
         invalidate_message_cache(message)
