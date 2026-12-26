@@ -633,6 +633,41 @@ def owner_reviewable(
     return bool(store.write_once_conflict_deliverable(owner, message_id, body_sha256=body_sha256))
 
 
+def discard_reviewable(
+    store: Any,
+    owner: Any,
+    message_id: str,
+    decision: Mapping[str, Any] | None,
+    hold_code: str,
+) -> bool:
+    """THE shared Discard review gate read by ``list_holds`` and ``decide``.
+
+    ``hold_code`` MUST be ``decision['hold_code']`` — the release signs the
+    DECISION row's code/body, and a Discard racing a decision rewrite
+    (#4546 S-4) must judge the decision row still in place rather than a
+    half-written new hold row's code. One predicate for both ``list_holds``
+    (where ``eligible`` additionally aligns ``row_code == decision.hold_code``)
+    and ``decide`` so static row states never offer-and-409 Discard. Signature,
+    release-match and body-hash/token checks stay on ``decide`` itself.
+    """
+
+    if (
+        decision is None
+        or str(decision.get("hold_code") or "") != hold_code
+        or not decision.get("eligible")
+        or not trusted_decision(decision)
+        or hold_code not in RELEASABLE_HOLD_CODES
+    ):
+        return False
+    return owner_reviewable(
+        store,
+        owner,
+        message_id,
+        hold_code,
+        body_sha256=str(decision.get("body_sha256") or ""),
+    )
+
+
 def deliver_refused(decision: Mapping[str, Any]) -> bool:
     """Is this decision row Discard-only (no Deliver may be offered, signed or admitted)?
 

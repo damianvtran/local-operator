@@ -8921,6 +8921,7 @@ class Store:
                 "AND body_sha256 = ? "
                 "AND verdict = 'allow' AND COALESCE(screener_preferred, 0) != 1 "
                 "AND template_sha256 != ? "
+                "AND template_sha256 != ? "
                 "AND NOT EXISTS (SELECT 1 FROM ack_intents WHERE owner_key = ? AND message_id = ?) "
                 "AND NOT EXISTS (SELECT 1 FROM body_reservations "
                 "WHERE owner_key = ? AND message_id = ?)",
@@ -8929,6 +8930,7 @@ class Store:
                     message_id,
                     body_sha256,
                     OWNER_RELEASE_SHA256,
+                    INTEGRATION_ALLOWLIST_SHA256,
                     key,
                     message_id,
                     key,
@@ -8988,6 +8990,38 @@ class Store:
                     or receipt_row.get("envelope_digest") != envelope_digest
                 ):
                     return None
+                if receipt_row.get("template_sha256") == INTEGRATION_ALLOWLIST_SHA256:
+                    # Local non-model allow proof class: not a model template
+                    # and ``screener_preferred`` is NULL, so the model branch
+                    # below would refuse it and ``receipt_authority`` with
+                    # default ``allowlisted_integration=False`` would mislabel
+                    # it ``RECEIPT_CORRUPT`` and wedge a conflict. Resolve only
+                    # an intact, current-revision ``allow`` for this exact body
+                    # and envelope; once removed from the allowlist a fresh
+                    # model pass supersedes it via ``_write_once_transition``.
+                    if (
+                        receipt_row.get("verdict") != "allow"
+                        or receipt_row.get("admission_revision") != policy["revision"]
+                        or _receipt_int(receipt_row.get("creator_generation"), -1)
+                        != owner.enrollment_generation
+                    ):
+                        return None
+                    sentinel_cats, _cat_note = receipt_integrity(receipt_row)
+                    if sentinel_cats is None:
+                        return None
+                    return {
+                        "verdict": "allow",
+                        "model": receipt_row.get("model"),
+                        "prompt_version": receipt_row.get("prompt_version"),
+                        "template_sha256": receipt_row.get("template_sha256"),
+                        "body_sha256": receipt_row.get("body_sha256"),
+                        "categories": sentinel_cats,
+                        "envelope_digest": receipt_row.get("envelope_digest"),
+                        "admission_revision": receipt_row.get("admission_revision"),
+                        "policy_epoch": receipt_row.get("policy_epoch"),
+                        "creator_generation": receipt_row.get("creator_generation"),
+                        "screener_preferred": False,
+                    }
                 decoded, _damage, _note = receipt_authority(
                     owner, dict(policy), receipt_row, epoch_bound=False
                 )
@@ -10880,6 +10914,28 @@ class Store:
             or receipt.model not in serving
         ):
             return None
+        if existing["template_sha256"] == INTEGRATION_ALLOWLIST_SHA256:
+            # Local non-model allow head: never pass it to ``receipt_authority``
+            # with default ``allowlisted_integration=False`` (that labels it
+            # CORRUPT damage, which blocks supersession). Its own integrity is
+            # checked here; while the app is allowlisted the admission gate's
+            # idempotent replay keeps it stable, and once removed a live,
+            # current, preferred model ``allow`` for the SAME body and envelope
+            # supersedes it cleanly (ALLOW -> ALLOW only; never a reject or a
+            # non-preferred/non-current pass).
+            sentinel_cats, _cat_note = receipt_integrity(dict(existing))
+            if (
+                existing["verdict"] != "allow"
+                or sentinel_cats != []
+                or receipt.verdict != "allow"
+                or receipt.categories
+                or receipt.screener_preferred is not True
+                or receipt.template_sha256 != policy_row.get("template_sha256")
+                or fresh_revision != policy_row.get("revision")
+                or int(policy_row.get("epoch") or -1) != int(expected_epoch)
+            ):
+                return None
+            return "supersede"
         decoded, damage, _note = receipt_authority(
             owner, policy_row, dict(existing), epoch_bound=False
         )
@@ -10905,8 +10961,7 @@ class Store:
         if (
             existing["verdict"] == "allow"
             and committed_categories == []
-            and existing["template_sha256"]
-            not in (_owner_release_sha256(), OWNER_PRINCIPAL_SHA256, INTEGRATION_ALLOWLIST_SHA256)
+            and existing["template_sha256"] not in (_owner_release_sha256(), OWNER_PRINCIPAL_SHA256)
             and receipt.verdict == "allow"
             and not receipt.categories
             and receipt.screener_preferred is True
@@ -11854,39 +11909,6 @@ class Store:
                 return True
         except (sqlite3.Error, StoreRefused):
             return False
-
-    def hold_receipt_sender(
-        self, owner: OwnerSnapshot, message_id: str
-    ) -> tuple[str, str, str] | None:
-        """``(sender_account_id, prompt_sender_kind, conversation_id)`` of this
-        message's committed hub-verified receipt row, or ``None`` if absent/incomplete.
-
-        Read-only, and only for the connector's WAKE decision ("worth one
-        ``GET /body`` to re-verify on the envelope?"): the authoritative
-        allowlist admission still checks the freshly validated envelope.
-        """
-
-        try:
-            with self._connect_readonly() as conn:
-                if conn is None:
-                    return None
-                row = conn.execute(
-                    "SELECT sender_account_id, prompt_sender_kind, conversation_id "
-                    "FROM screening_receipts WHERE owner_key = ? AND message_id = ?",
-                    (_owner_key(owner), str(message_id)),
-                ).fetchone()
-        except sqlite3.Error:
-            return None
-        if row is None:
-            return None
-        account = row["sender_account_id"]
-        kind = row["prompt_sender_kind"]
-        conv = row["conversation_id"]
-        if not account or not isinstance(account, str):
-            return None
-        if not kind or not isinstance(kind, str):
-            return None
-        return account, kind, conv if isinstance(conv, str) else ""
 
     def screening_route_evidence(self, owner: OwnerSnapshot) -> dict[str, float | None]:
         """``success_at``, ``message_success_at``, ``canary_failed_at`` (read-only).
@@ -14577,8 +14599,7 @@ class Store:
         if not (
             existing["verdict"] == "allow"
             and existing["body_sha256"] == body_sha256
-            and existing["template_sha256"]
-            not in (_owner_release_sha256(), OWNER_PRINCIPAL_SHA256, INTEGRATION_ALLOWLIST_SHA256)
+            and existing["template_sha256"] not in (_owner_release_sha256(), OWNER_PRINCIPAL_SHA256)
         ):
             return False
         # A DAMAGED committed row never supersedes (PR #4533 round 1, m2): the
@@ -14591,6 +14612,14 @@ class Store:
         committed_categories, _damage_note = receipt_integrity(dict(existing))
         if committed_categories != []:
             return False
+        if existing["template_sha256"] == INTEGRATION_ALLOWLIST_SHA256:
+            # Intact local non-model allow head for these exact body bytes: a
+            # verified owner Deliver (re-checked in ``_owner_deliver_supersedes``
+            # in this same write transaction) may supersede it just like a stale
+            # screener allow. Never call ``receipt_authority`` here with default
+            # ``allowlisted_integration=False`` (that misreads the sentinel as
+            # CORRUPT and would wedge ``write_once_conflict_deliverable``).
+            return True
         policy = conn.execute(
             "SELECT * FROM screening_policy WHERE owner_key = ?", (key,)
         ).fetchone()
@@ -14748,6 +14777,26 @@ class Store:
             ).fetchone()
             if policy is None or int(policy["epoch"]) != int(expected_epoch):
                 raise StoreRefused("policy_stale", "accepted policy changed before the release")
+            if receipt.template_sha256 == INTEGRATION_ALLOWLIST_SHA256:
+                # Mid-pass TOCTOU linearization (Wave 1 M1): step 5b consumed
+                # owner releases BEFORE the allowlist gate ran, but a signed
+                # Discard can be committed between that read and this write.
+                # Inside this ``BEGIN IMMEDIATE`` transaction the discard read
+                # and the receipt/hold mutations below linearize against
+                # ``holds.decide``. Scoped to the allowlist sentinel ONLY (owner
+                # principal and signed-release callers keep prior semantics);
+                # fail closed on ANY discard row, verified or not — step 5b on
+                # the next pass verifies and settles its outcome.
+                self._ensure_work_scope_tables(conn)
+                discard = conn.execute(
+                    "SELECT 1 FROM owner_releases WHERE owner_key = ? "
+                    "AND message_id = ? AND word = 'discard' LIMIT 1",
+                    (key, message_id),
+                ).fetchone()
+                if discard is not None:
+                    raise StoreRefused(
+                        "owner_discard", "owner discard signed before allowlist commit"
+                    )
             self._ensure_receipt_rendered_template_column(conn)
             existing = conn.execute(
                 "SELECT * FROM screening_receipts WHERE owner_key = ? AND message_id = ?",

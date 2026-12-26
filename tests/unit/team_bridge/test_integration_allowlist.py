@@ -13,6 +13,7 @@ Pins the three coherent changes:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import sqlite3
 import time
@@ -51,6 +52,7 @@ from local_operator.team_bridge.store import (
     RECEIPT_CORRUPT,
     Store,
     receipt_authority,
+    screening_hold_message_id,
     state_db_path,
 )
 from local_operator.team_bridge.types import ConversationFeedRef, ScreeningReceipt
@@ -1219,88 +1221,125 @@ def test_auto_rescreen_item_dispatched_solo_never_batch_unresolved(rig) -> None:
     )
 
 
-def test_allowlisted_model_hold_receipt_sender_wakes_and_admits_without_model(rig) -> None:
+def test_allowlisted_model_hold_decision_digest_wakes_and_delivers_on_spine(
+    rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wave 1 M3: real Runner(DOUBT) model_hold has ZERO screening_receipts rows.
+
+    Wake hint must read ``work_scope_decisions.sender_digest`` (not receipt rows),
+    flow through real ``_unpark_stale_review_holds`` + ``_pre_hub_hold_disposition``
+    + ``retry_due_holds`` + real ``handle_conversation_available``, and deliver via
+    allowlist with zero model calls. Non-matching account digest and mismatched
+    channel scope stay parked with ZERO ``GET /body``.
+    """
+
     config_dir, store, owner = rig
     mid = "bcmsg_almh01"
-    item = _integration_item(message_id=mid)
     _write_config(config_dir, allow=[])
-    env, code = validate_envelope(owner, item)
-    assert env is not None, code
-
-    # 1) Real model_hold decision + hold created while allowlist is OFF.
     pol = Policy()
-    res = _screen(config_dir, owner, Runner(DOUBT), item=item, policy=pol)
-    assert res.disposition == "hold"
-    pol_row = store.current_screening_policy(owner)
-    assert pol_row is not None
-    # Ensure decision epoch/template match live policy for policy_same.
-    d = store.work_scope_decision(owner, mid)
-    assert d is not None
-    if int(d["policy_epoch"]) != int(pol_row["epoch"]) or str(d["template_sha256"]) != str(
-        pol_row["template_sha256"]
-    ):
-        with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
-            conn.execute(
-                "UPDATE work_scope_decisions SET policy_epoch = ?, "
-                "template_sha256 = ?, eligible = 1 WHERE message_id = ?",
-                (int(pol_row["epoch"]), str(pol_row["template_sha256"]), mid),
-            )
+    sp = _make_allowlist_spine(monkeypatch, config_dir, owner, body=BODY, message_id=mid)
+    sp.state["runner"] = _trusted_runner(Runner(DOUBT), pol)
 
-    # 2) Commit a real integrity-signed receipt row carrying hub-verified sender fields.
-    prior_receipt = ScreeningReceipt(
-        verdict="allow",
-        model=INTEGRATION_ALLOWLIST_MODEL,
-        prompt_version=INTEGRATION_ALLOWLIST_PROMPT_VERSION,
-        template_sha256=INTEGRATION_ALLOWLIST_SHA256,
-        body_sha256=env.body_sha256,
-        categories=(),
-        observation=None,
-    )
-    store.commit_owner_release(
-        owner,
-        mid,
-        receipt=prior_receipt,
-        envelope_digest=env.envelope_digest,
-        expected_epoch=int(pol_row["epoch"]),
-        sender_account_id=VECTOR_APP,
-        conversation_id=CONVERSATION_ID,
-        thread_root_id=None,
-        prompt_sender_kind="integration",
-        prompt_addressed=None,
-    )
-    assert store.hold_receipt_sender(owner, mid) == (VECTOR_APP, "integration", CONVERSATION_ID)
-
-    # Re-create the stale model_hold decision + parked hold row that predated delivery.
+    held = sp.run()
+    assert held["action"] == "hold" and held["code"] == "model_hold", held
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn:
+        receipt_rows = conn.execute(
+            "SELECT COUNT(*) FROM screening_receipts WHERE message_id = ?", (mid,)
+        ).fetchone()[0]
+    assert receipt_rows == 0, "held messages never commit a screening_receipts row"
+    decision = store.work_scope_decision(owner, mid)
+    assert decision is not None and decision["hold_code"] == "model_hold"
+    assert str(decision.get("sender_digest") or "") == hr.sender_digest(VECTOR_APP)
     store.persist_hold(owner, mid, "model_hold", retry_at=None)
     store.persist_hold(owner, _ref(mid, seq=9).encode(), "model_hold", retry_at=None)
     store.park_holds_for_message(owner, mid)
-    listed_before = _listed_item(config_dir, owner, mid)
-    assert listed_before is not None and listed_before["hold_code"] == "model_hold"
+    due_parked = store.due_screening_holds(owner, now=time.time(), limit=50)
+    assert not [r for r in due_parked if screening_hold_message_id(str(r["message_id"])) == mid]
 
-    # 3) Enable allowlist: unpark and pre-hub both let it reach screening.
+    # Enable allowlist for VECTOR_APP: real unpark + pre-hub + retry_due_holds pass.
     _write_config(config_dir, allow=[VECTOR_APP])
     now = time.time()
     loop_mod._unpark_stale_review_holds(store, owner, config_dir, now=now)
     due = [
         r
         for r in store.due_screening_holds(owner, now=now, limit=50)
-        if r["message_id"] in (mid, _ref(mid, seq=9).encode())
+        if screening_hold_message_id(str(r["message_id"])) == mid
     ]
-    assert due, "allowlisted model_hold row with matching receipt sender must unpark"
+    assert due, "allowlisted model_hold must unpark from decision sender_digest alone"
+    access = SimpleNamespace(credential_id=owner.credential_id, kind="oauth")
     remaining, _outcomes = asyncio.run(
         loop_mod._pre_hub_hold_disposition(
-            store, owner, due, config_dir=config_dir, access=None, auth_store=None, now=now
+            store, owner, due, config_dir=config_dir, access=access, auth_store=None, now=now
         )
     )
-    assert remaining, "allowlisted model_hold row must reach GET /body, not be re-parked"
+    assert any(
+        screening_hold_message_id(str(r["message_id"])) == mid for r in remaining
+    ), "allowlisted model_hold must reach GET /body in pre-hub disposition, not re-park"
 
-    # 4) Screening admits via allowlist with ZERO model calls and clears stale hold.
-    spy = Runner(DOUBT)
-    out = _run_screen(config_dir, owner, item, _trusted_runner(spy, Policy()))
-    assert out.disposition == "deliver" and spy.calls == 0
-    assert out.receipt.template_sha256 == INTEGRATION_ALLOWLIST_SHA256
-    assert store.work_scope_decision(owner, mid) is None
+    admit_runner = Runner(DOUBT)
+    sp.state["runner"] = _trusted_runner(admit_runner, pol)
+    reads_before = sp.hub.body_reads
+    sp.run_retry_due_holds(loop_mod)
+    assert sp.hub.body_reads > reads_before, "woken message must reach hub GET /body"
+    delivered_admits = [a for a in sp.hub.admits if a["verdict"] == "allow"]
+    assert len(delivered_admits) == 1, f"hub conversation_admit allow expected: {sp.hub.admits}"
+    assert len(sp.wakes) == 1, f"session wake expected once: {len(sp.wakes)}"
+    assert admit_runner.calls == 0, f"no model screen on allowlist admission: {admit_runner.calls}"
+    receipt = store.receipt_for_message(owner, mid)
+    assert receipt is not None and receipt["template_sha256"] == INTEGRATION_ALLOWLIST_SHA256
     assert store.screening_hold(owner, mid) is None
+    assert _listed_item(config_dir, owner, mid) is None
+    assert store.owner_release(owner, mid) is None
+
+    # Negative cases: wrong account digest and wrong channel scope stay parked.
+    for label, mid_bad, acct_bad, entries_bad in (
+        ("other_account", "bcmsg_almh02", OTHER_APP, [VECTOR_APP]),
+        ("wrong_channel", "bcmsg_almh03", VECTOR_APP, [f"{VECTOR_APP}:{HEX_CONV}"]),
+    ):
+        cdir = config_dir
+        sp2 = _make_allowlist_spine(
+            monkeypatch,
+            cdir,
+            owner,
+            account=acct_bad,
+            body=f"body for {label}",
+            message_id=mid_bad,
+            conversation_id=CONVERSATION_ID,
+        )
+        _write_config(cdir, allow=[])
+        sp2.state["runner"] = _trusted_runner(Runner(DOUBT), Policy())
+        h2 = sp2.run()
+        assert h2["action"] == "hold" and h2.get("code") == "model_hold", (label, h2)
+        store.persist_hold(owner, mid_bad, "model_hold", retry_at=None)
+        store.park_holds_for_message(owner, mid_bad)
+        _write_config(cdir, allow=entries_bad)
+        now2 = time.time()
+        loop_mod._unpark_stale_review_holds(store, owner, cdir, now=now2)
+        due2 = store.due_screening_holds(owner, now=now2, limit=50)
+        matching = [r for r in due2 if screening_hold_message_id(str(r["message_id"])) == mid_bad]
+        if matching:
+            rem2, _ = asyncio.run(
+                loop_mod._pre_hub_hold_disposition(
+                    store,
+                    owner,
+                    matching,
+                    config_dir=cdir,
+                    access=access,
+                    auth_store=None,
+                    now=now2,
+                )
+            )
+            assert not [
+                r for r in rem2 if screening_hold_message_id(str(r["message_id"])) == mid_bad
+            ], f"{label}: pre-hub must re-park"
+        # Even direct run of retry_due_holds must never GET /body for it.
+        reads0 = sp2.hub.body_reads
+        runner2 = Runner(DELIVER)
+        sp2.state["runner"] = _trusted_runner(runner2, Policy())
+        sp2.run_retry_due_holds(loop_mod)
+        assert sp2.hub.body_reads == reads0, f"{label}: must not GET /body while parked"
+        assert runner2.calls == 0
+        assert all(a["verdict"] != "allow" for a in sp2.hub.admits)
 
 
 def test_allowlisted_admit_body_fields_are_text_only_no_file_or_image_grant(rig) -> None:
@@ -1321,3 +1360,613 @@ def test_allowlisted_admit_body_fields_are_text_only_no_file_or_image_grant(rig)
     assert _text_admit_template(out) is None
     assert _file_grant_template(out, out.receipt) is None
     assert _image_grant_template(out, out.receipt) is None
+
+
+# --------------------------------------------------------------------------
+# Wave 1 remediation regressions (M1-M5): real spine + real screening pipeline
+# --------------------------------------------------------------------------
+
+
+class _IntSpineHub:
+    """Hub state for real ``handle_conversation_available`` with an app sender.
+
+    Uses ``test_attachments.Hub`` for verified image descriptors/hashes and D1
+    fetch closure after a text-only admit, plus optional verified text file.
+    """
+
+    def __init__(
+        self,
+        *,
+        account: str,
+        body: str,
+        message_id: str,
+        conversation_id: str,
+        images: list[bytes] | None = None,
+        file_payload: bytes | None = None,
+    ) -> None:
+        from tests.unit.team_bridge import test_agent_file_reads as tafr
+        from tests.unit.team_bridge import test_attachments as ta
+
+        self.account = account
+        self.body = body
+        self.message_id = message_id
+        self.conversation_id = conversation_id
+        self.image_hub = ta.Hub(list(images or []), body=body)
+        self.file_payload = file_payload
+        self.files_row: dict[str, Any] | None = None
+        self.files_hash: str | None = None
+        self.file_id: str | None = None
+        self.files_admission_hash = tafr.files_admission_hash
+        if file_payload is not None:
+            desc = tafr._descriptor(data=file_payload)
+            self.files_row = tafr._row(desc)
+            self.files_hash = tafr.files_admission_hash((desc,))
+            self.file_id = desc.id
+        self.body_reads = 0
+        self.admits: list[dict[str, Any]] = []
+        self.admission: dict[str, Any] | None = None
+
+    def body_response(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "message_id": self.message_id,
+            "body": self.body,
+            "body_hash": hashlib.sha256(self.body.encode("utf-8")).hexdigest(),
+            "conversation_name": "#security-alerts",
+            "conversation_kind": "channel",
+            "sender_account_id": self.account,
+            "sender_kind": "integration",
+            "sender_label": "Vector security alerts",
+        }
+        if self.image_hub.images:
+            out["attachments"] = self.image_hub.descriptors
+            out["attachments_hash"] = self.image_hub.attachments_hash
+        if self.files_row is not None and self.files_hash is not None:
+            out["files"] = [self.files_row]
+            out["files_hash"] = self.files_hash
+        return out
+
+    def history(self) -> dict[str, Any]:
+        return {
+            "messages": [
+                {
+                    "id": self.message_id,
+                    "conversation_id": self.conversation_id,
+                    "seq": 1,
+                    "sender": {
+                        "account_id": self.account,
+                        "kind": "integration",
+                        "display_label": "Vector security alerts",
+                    },
+                    "body": self.body,
+                    "body_hash": hashlib.sha256(self.body.encode("utf-8")).hexdigest(),
+                    "created_at": "2026-12-26T00:00:00Z",
+                }
+            ]
+        }
+
+
+class _IntSpineWire:
+    def __init__(self, hub: _IntSpineHub) -> None:
+        self.hub = hub
+
+    async def conversation(self, conversation_id: str, **kwargs: Any) -> dict[str, Any]:
+        return {
+            "id": self.hub.conversation_id,
+            "kind": "channel",
+            "name": "#security-alerts",
+            "members": [],
+        }
+
+    async def conversation_messages(self, conversation_id: str, **kwargs: Any) -> dict[str, Any]:
+        return self.hub.history()
+
+    async def conversation_body(
+        self, conversation_id: str, message_id: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        self.hub.body_reads += 1
+        return self.hub.body_response()
+
+    async def status(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        from tests.unit.team_bridge import test_agent_file_reads as tafr
+
+        return tafr._status_payload(agent_read=True)
+
+    async def fetch_attachment(
+        self, cid: Any, mid: Any, aid: Any, *, purpose: Any = None, **k: Any
+    ) -> Any:
+        from tests.unit.team_bridge import test_agent_file_reads as tafr
+        from tests.unit.team_bridge import test_attachments as ta
+
+        image_ids = [d["id"] for d in self.hub.image_hub.descriptors]
+        if aid in image_ids:
+            return self.hub.image_hub.fetch(aid, purpose)
+        if self.hub.file_payload is not None and aid == self.hub.file_id:
+            return self.hub.file_payload, tafr.FILE_SERVED_MIME
+        raise ta.BridgeRefusal("attachment_not_found", "nf", http_status=404)
+
+    async def conversation_admit(
+        self, cid: Any, mid: Any, *, verdict: str, body_hash: str, **kw: Any
+    ) -> dict[str, Any]:
+        row: dict[str, Any] = {
+            "verdict": verdict,
+            "body_hash": body_hash,
+            **{
+                k: kw[k] for k in ("attachments_hash", "files_hash", "template_sha256") if kw.get(k)
+            },
+        }
+        self.hub.admits.append(row)
+        self.hub.admission = row
+        self.hub.image_hub.admission = row
+        return {"ok": True, "status": "recorded"}
+
+
+class _AllowlistSpine:
+    """Real ``handle_conversation_available`` + real ``screen_message_async``.
+
+    Only the hub transport (``wire``) and the model reply (``state['runner']``)
+    are doubles; allowlist gating, receipts, holds, releases, hub admit,
+    reservation and card handoff all run through production code.
+    """
+
+    def __init__(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        config_dir: Path,
+        owner: Any,
+        *,
+        hub: _IntSpineHub,
+        policy: Any,
+        runner: Any,
+    ) -> None:
+        from local_operator.team_bridge.connector import coalesce
+        from local_operator.team_bridge.connector import conversation as conv
+
+        self.config_dir = config_dir
+        self.owner = owner
+        self.hub = hub
+        self.wire = _IntSpineWire(hub)
+        self.wakes: list[str] = []
+        self.screened_items: list[dict[str, Any]] = []
+        self.spine_outs: list[dict[str, Any]] = []
+        self.state: dict[str, Any] = {"runner": runner}
+        self.access = SimpleNamespace(credential_id=owner.credential_id, kind="oauth")
+        self.ref = ConversationFeedRef(
+            conversation_id=hub.conversation_id,
+            message_id=hub.message_id,
+            conversation_seq=1,
+            mention=False,
+        ).validated()
+        self.coalescer = coalesce.WakeCoalescer(window_s=0.0)
+
+        async def wire_for(*args: Any, **kwargs: Any) -> Any:
+            return self.wire
+
+        async def screen_item(o: Any, item: Any, *, config_dir: Path, **kw: Any) -> Any:
+            self.screened_items.append(dict(item))
+            return await screening.screen_message_async(
+                o, item, config_dir=config_dir, policy=policy, runner=self.state["runner"]
+            )
+
+        async def deliver_wake(o: Any, payload: str, **kw: Any) -> str:
+            self.wakes.append(payload)
+            return "delivered and woke the session"
+
+        monkeypatch.setattr(conv, "_wire_for", wire_for)
+        monkeypatch.setattr(conv, "screen_item", screen_item)
+        monkeypatch.setattr(conv, "deliver_wake", deliver_wake)
+        monkeypatch.setattr(conv, "engagement_hold", lambda designation, config_dir: "")
+        monkeypatch.setattr(conv, "_screener_sees_images", lambda _d: True)
+        monkeypatch.setattr(coalesce, "CONNECTOR_COALESCER", self.coalescer)
+
+    def run(self, ref: Any = None) -> dict[str, Any]:
+        from local_operator.team_bridge.connector import conversation as conv
+
+        target_ref = ref if ref is not None else self.ref
+
+        async def go() -> dict[str, Any]:
+            out = await conv.handle_conversation_available(
+                self.owner,
+                target_ref,
+                config_dir=self.config_dir,
+                auth_store=None,
+                access=self.access,
+                wire=self.wire,
+            )
+            await self.coalescer.flush_due(
+                deliver=conv.deliver_wake, now=10**12, config_dir=self.config_dir
+            )
+            return dict(out)
+
+        return asyncio.run(go())
+
+    def run_retry_due_holds(self, loop_module: Any) -> Any:
+        from local_operator.team_bridge.connector import conversation as conv
+
+        async def real_hca(owner_arg: Any, ref_arg: Any, **kw: Any) -> Any:
+            out = await conv.handle_conversation_available(
+                owner_arg,
+                ref_arg,
+                config_dir=self.config_dir,
+                auth_store=None,
+                access=kw.get("access") or self.access,
+                wire=self.wire,
+            )
+            self.spine_outs.append(dict(out))
+            return out
+
+        async def noop_prescreen(*args: Any, **kwargs: Any) -> int:
+            return 0
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(loop_module, "handle_conversation_available", real_hca)
+            mp.setattr(loop_module, "prescreen_conversation_refs", noop_prescreen)
+            loop_module._RETRY_ATTEMPTS.clear()
+            return asyncio.run(
+                loop_module.retry_due_holds(
+                    self.owner,
+                    config_dir=self.config_dir,
+                    access=self.access,
+                    auth_store=None,
+                )
+            )
+
+
+def _make_allowlist_spine(
+    monkeypatch: pytest.MonkeyPatch,
+    config_dir: Path,
+    owner: Any,
+    *,
+    account: str = VECTOR_APP,
+    body: str = BODY,
+    images: list[bytes] | None = None,
+    file_payload: bytes | None = None,
+    message_id: str = MESSAGE_ID,
+    conversation_id: str = CONVERSATION_ID,
+) -> _AllowlistSpine:
+    from tests.unit.team_bridge import test_attachments as ta
+
+    hub = _IntSpineHub(
+        account=account,
+        body=body,
+        message_id=message_id,
+        conversation_id=conversation_id,
+        images=images if images is not None else None,
+        file_payload=file_payload,
+    )
+    assert ta.MID == MESSAGE_ID or message_id == MESSAGE_ID or hub.message_id == message_id
+    return _AllowlistSpine(
+        monkeypatch,
+        config_dir,
+        owner,
+        hub=hub,
+        policy=Policy(),
+        runner=_trusted_runner(Runner(DOUBT), Policy()),
+    )
+
+
+def test_m1_discard_signed_between_5b_and_5c_blocks_allow_on_real_spine(
+    rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wave 1 M1: signed Discard after step 5b linearizes before allow commit."""
+
+    config_dir, store, owner = rig
+    _write_config(config_dir, allow=[])
+    sp = _make_allowlist_spine(monkeypatch, config_dir, owner)
+    held = sp.run()
+    assert held["action"] == "hold" and held["code"] == "model_hold", held
+
+    # Turn allowlist on and inject a REAL signed Discard inside step 5b right
+    # after ``_consume_owner_release`` returned None (before step 5c runs).
+    _write_config(config_dir, allow=[VECTOR_APP])
+    injected = {"done": False}
+    real_consume = screening._consume_owner_release
+
+    with monkeypatch.context() as m:
+
+        def wrapped_consume(*args: Any, **kwargs: Any) -> Any:
+            res = real_consume(*args, **kwargs)
+            if res is None and not injected["done"]:
+                injected["done"] = True
+                _decide(config_dir, owner, MESSAGE_ID, "discard")
+            return res
+
+        m.setattr(screening, "_consume_owner_release", wrapped_consume)
+        out = sp.run()
+
+    assert injected["done"] is True
+    assert out["action"] == "hold", f"must not deliver after owner Discard: {out}"
+    assert all(a["verdict"] != "allow" for a in sp.hub.admits), sp.hub.admits
+    assert sp.wakes == [], "session must NOT wake on a Discard race"
+    assert store.receipt_for_message(owner, MESSAGE_ID) is None, "no sentinel receipt may commit"
+    assert store.screening_hold(owner, MESSAGE_ID) is not None, "hold rows must remain"
+    rel = store.owner_release(owner, MESSAGE_ID)
+    assert rel is not None and rel["word"] == "discard"
+
+    # Next pass: unpatched step 5b consumes the signed Discard normally.
+    sp.hub.admits.clear()
+    out2 = sp.run()
+    assert out2["action"] != "delivered", out2
+    assert all(a["verdict"] != "allow" for a in sp.hub.admits), sp.hub.admits
+    assert sp.wakes == []
+    rel_after = store.owner_release(owner, MESSAGE_ID)
+    assert rel_after is not None and str(rel_after.get("outcome") or "") not in ("", "pending")
+
+
+def test_m2_model_allow_receipt_plus_transient_hold_enabling_allowlist_delivers(
+    rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wave 1 M2(a): prior model allow + transient hold + allowlist on delivers."""
+
+    from local_operator.team_bridge.store import StoreRefused as _SR  # noqa: F401
+
+    config_dir, store, owner = rig
+    _write_config(config_dir, allow=[])
+    item = _integration_item()
+    pol = Policy()
+    first = _run_screen(config_dir, owner, item, _trusted_runner(Runner(DELIVER), pol))
+    assert first.disposition == "deliver"
+    prior = store.receipt_for_message(owner, MESSAGE_ID)
+    assert prior is not None and prior["verdict"] == "allow"
+    assert prior["template_sha256"] == pol.template_sha256
+
+    # Transient retry hold left after the committed model allow.
+    store.persist_hold(owner, MESSAGE_ID, "retry_later", retry_at=None)
+    _write_config(config_dir, allow=[VECTOR_APP])
+
+    spy = Runner(DELIVER)
+    res = _run_screen(config_dir, owner, item, _trusted_runner(spy, pol))
+    assert res.disposition == "deliver", f"must deliver cleanly, got {res}"
+    assert res.hold_code != "write_once_conflict"
+    assert store.screening_hold(owner, MESSAGE_ID) is None
+    assert store.receipt_for_message(owner, MESSAGE_ID)["verdict"] == "allow"
+
+
+def test_m2_allowlist_write_once_refusal_uses_resolution_path(
+    rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wave 1 M2: even if commit hits write_once_conflict, resolve — never bare hold."""
+
+    config_dir, store, owner = rig
+    _write_config(config_dir, allow=[])
+    item = _integration_item()
+    pol = Policy()
+    first = _run_screen(config_dir, owner, item, _trusted_runner(Runner(DELIVER), pol))
+    assert first.disposition == "deliver"
+    env, code = validate_envelope(owner, item)
+    assert env is not None, code
+    pol_row = store.current_screening_policy(owner)
+    assert pol_row is not None
+
+    _write_config(config_dir, allow=[VECTOR_APP])
+    # Bypass the pre-check short-circuit only; ``commit_owner_release`` and
+    # ``write_once_resolution`` run for real against the real committed model row.
+    s = Store(config_dir)
+    monkeypatch.setattr(s, "receipt_for_message", lambda *a, **k: None)
+    out = screening._admit_allowlisted_integration(s, owner, env, int(pol_row["epoch"]))
+    assert out is not None and out.disposition == "deliver", out
+    assert out.receipt is not None and out.receipt.template_sha256 == pol.template_sha256
+    assert Store(config_dir).screening_hold(owner, env.message_id) is None
+
+
+def test_m2_sentinel_allow_second_drive_is_idempotent_deliver(
+    rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wave 1 M2(b): committed sentinel allow replays idempotently, 1 row, 0 holds."""
+
+    config_dir, store, owner = rig
+    _write_config(config_dir, allow=[VECTOR_APP])
+    sp = _make_allowlist_spine(monkeypatch, config_dir, owner)
+    r1 = sp.run()
+    assert r1["action"] == "delivered", r1
+    r2 = sp.run()
+    # Spine reservation dedup answers "duplicate" once a reservation is recorded;
+    # direct screening replay below is the write-once deliver path.
+    assert r2["action"] in ("delivered", "duplicate"), r2
+
+    spy = Runner(DOUBT)
+    again = _run_screen(config_dir, owner, sp.screened_items[-1], _trusted_runner(spy, Policy()))
+    assert again.disposition == "deliver" and spy.calls == 0
+    assert again.receipt is not None
+    assert again.receipt.template_sha256 == INTEGRATION_ALLOWLIST_SHA256
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn:
+        n = conn.execute(
+            "SELECT COUNT(*) FROM screening_receipts WHERE message_id = ?", (MESSAGE_ID,)
+        ).fetchone()[0]
+    assert n == 1
+    assert store.screening_hold(owner, MESSAGE_ID) is None
+    assert _listed_item(config_dir, owner, MESSAGE_ID) is None
+    assert store.owner_release(owner, MESSAGE_ID) is None
+
+
+def test_m4_removing_app_from_allowlist_model_allow_supersedes_sentinel_cleanly(
+    rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wave 1 M4 (probe E2): body_reservations exist, app removed -> clean supersede."""
+
+    config_dir, store, owner = rig
+    _write_config(config_dir, allow=[VECTOR_APP])
+    sp = _make_allowlist_spine(monkeypatch, config_dir, owner)
+    r1 = sp.run()
+    assert r1["action"] == "delivered", r1
+    env, code = validate_envelope(owner, sp.screened_items[-1])
+    assert env is not None, code
+
+    # body_reservations row exists (retains the unsent retirement fence).
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn:
+        bcount = conn.execute(
+            "SELECT COUNT(*) FROM body_reservations WHERE message_id = ?", (MESSAGE_ID,)
+        ).fetchone()[0]
+    assert bcount >= 1, "probe E2 requires a body_reservations row"
+
+    # ``write_once_resolution`` must resolve an intact sentinel allow, never CORRUPT.
+    resolved = store.write_once_resolution(
+        owner, MESSAGE_ID, body_sha256=env.body_sha256, envelope_digest=env.envelope_digest
+    )
+    assert resolved is not None and resolved["verdict"] == "allow", resolved
+
+    # While STILL allowlisted: stable short-circuit, no model call, no supersede.
+    spy_same = Runner(DELIVER)
+    same = _run_screen(
+        config_dir, owner, sp.screened_items[-1], _trusted_runner(spy_same, Policy())
+    )
+    assert same.disposition == "deliver" and spy_same.calls == 0
+    assert same.receipt is not None
+    assert same.receipt.template_sha256 == INTEGRATION_ALLOWLIST_SHA256
+
+    # Remove app from allowlist -> model re-screen (allow) supersedes cleanly.
+    _write_config(config_dir, allow=[])
+    pol = Policy()
+    rescreen = _run_screen(
+        config_dir, owner, sp.screened_items[-1], _trusted_runner(Runner(DELIVER), pol)
+    )
+    assert rescreen.disposition == "deliver", f"must not wedge write_once_conflict: {rescreen}"
+    assert rescreen.receipt is not None
+    assert rescreen.receipt.template_sha256 == pol.template_sha256
+    assert rescreen.receipt.model != INTEGRATION_ALLOWLIST_MODEL
+    assert store.receipt_for_message(owner, MESSAGE_ID)["template_sha256"] == pol.template_sha256
+    hold_after = store.screening_hold(owner, MESSAGE_ID)
+    assert hold_after is None or hold_after["hold_code"] != "write_once_conflict"
+    listed = _listed_item(config_dir, owner, MESSAGE_ID)
+    assert listed is None or listed.get("actionable") is True
+
+
+def test_m4_can_discard_and_decide_discard_never_disagree(rig) -> None:
+    """Wave 1 M4(b): list_holds.can_discard and decide(discard) share one gate."""
+
+    from local_operator.server.utils.desktop_team_bridge_holds import HoldRefused
+
+    config_dir, store, owner = rig
+
+    def _plant_conflict_decision(mid: str, *, commit_sentinel: bool) -> tuple[Any, str]:
+        mid_item = _integration_item(message_id=mid, body=f"conflict fixture body for {mid}")
+        _write_config(config_dir, allow=[])
+        held = _run_screen(config_dir, owner, mid_item, _trusted_runner(Runner(DOUBT), Policy()))
+        assert held.disposition == "hold"
+        assert store.work_scope_decision(owner, mid) is not None
+        env, code = validate_envelope(owner, mid_item)
+        assert env is not None, code
+        if commit_sentinel:
+            pol_row = store.current_screening_policy(owner)
+            assert pol_row is not None
+            store.commit_owner_release(
+                owner,
+                mid,
+                receipt=ScreeningReceipt(
+                    verdict="allow",
+                    model=INTEGRATION_ALLOWLIST_MODEL,
+                    prompt_version=INTEGRATION_ALLOWLIST_PROMPT_VERSION,
+                    template_sha256=INTEGRATION_ALLOWLIST_SHA256,
+                    body_sha256=env.body_sha256,
+                    categories=(),
+                    observation=None,
+                ),
+                envelope_digest=env.envelope_digest,
+                expected_epoch=int(pol_row["epoch"]),
+            )
+        decision_body_hash = env.body_sha256 if commit_sentinel else "0" * 64
+        with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
+            conn.execute(
+                "UPDATE work_scope_decisions SET hold_code = 'write_once_conflict', "
+                "body_sha256 = ?, screener_verdict = 'bounce' WHERE message_id = ?",
+                (decision_body_hash, mid),
+            )
+        store.persist_hold(owner, mid, "write_once_conflict", retry_at=None)
+        store.persist_hold(owner, _ref(mid).encode(), "write_once_conflict", retry_at=None)
+        return env, decision_body_hash
+
+    # Case 1: non-reviewable conflict (no committed allow for decision body) ->
+    # list offers neither word AND decide refuses Discard with the same 409.
+    _env_no, _bh_no = _plant_conflict_decision("bcmsg_wocno1", commit_sentinel=False)
+    row_no = _listed_item(config_dir, owner, "bcmsg_wocno1")
+    assert row_no is not None and row_no["can_discard"] is False, row_no
+    assert row_no["can_deliver"] is False and row_no["actionable"] is False
+    d_no = store.work_scope_decision(owner, "bcmsg_wocno1")
+    assert d_no is not None
+    with pytest.raises(HoldRefused) as exc_no:
+        holds.decide(
+            config_dir,
+            owner,
+            message_id="bcmsg_wocno1",
+            conversation_id=str(d_no["conversation_id"]),
+            body_sha256=str(d_no["body_sha256"]),
+            word="discard",
+            account_id=owner.account_id,
+        )
+    assert exc_no.value.status == 409 and exc_no.value.code == "hold_not_releasable"
+
+    # Case 2: reviewable conflict over an intact committed sentinel allow (head
+    # is a local allow an owner Deliver could supersede) -> Discard offered AND
+    # accepted by decide on the unchanged row state.
+    env_yes, _bh_yes = _plant_conflict_decision("bcmsg_wocyes1", commit_sentinel=True)
+    row_yes = _listed_item(config_dir, owner, "bcmsg_wocyes1")
+    assert row_yes is not None and row_yes["can_discard"] is True, row_yes
+    d_yes = store.work_scope_decision(owner, "bcmsg_wocyes1")
+    assert d_yes is not None
+    receipt_row = holds.decide(
+        config_dir,
+        owner,
+        message_id="bcmsg_wocyes1",
+        conversation_id=str(d_yes["conversation_id"]),
+        body_sha256=str(d_yes["body_sha256"]),
+        word="discard",
+        account_id=owner.account_id,
+    )
+    assert isinstance(receipt_row, dict) and env_yes is not None
+    assert store.owner_release(owner, "bcmsg_wocyes1")["word"] == "discard"
+
+
+def test_m5_allowlisted_image_alert_delivers_text_with_images_withheld(
+    rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wave 1 M5: verified image set on allowlisted alert -> text delivered, pixels withheld."""
+
+    from tests.unit.team_bridge import test_attachments as ta
+
+    config_dir, store, owner = rig
+    _write_config(config_dir, allow=[VECTOR_APP])
+    sp = _make_allowlist_spine(monkeypatch, config_dir, owner, images=[ta._png()])
+    mrunner = Runner(DOUBT)
+    sp.state["runner"] = _trusted_runner(mrunner, Policy())
+
+    out = sp.run()
+    assert out["action"] == "delivered", out
+    assert len(sp.hub.admits) == 1
+    admit = sp.hub.admits[0]
+    assert admit["verdict"] == "allow"
+    assert "attachments_hash" not in admit and "files_hash" not in admit
+    assert "template_sha256" not in admit, "no image grant template may ride a text-only allow"
+    assert len(sp.wakes) == 1 and "withheld" in sp.wakes[0]
+    assert mrunner.calls == 0, "allowlisted admission never calls the model"
+    assert store.owner_release(owner, MESSAGE_ID) is None
+    rec = store.receipt_for_message(owner, MESSAGE_ID)
+    assert rec is not None and rec["template_sha256"] == INTEGRATION_ALLOWLIST_SHA256
+    # Hub D1 context read for images stays closed (never granted unscreened).
+    with pytest.raises(ta.BridgeRefusal):
+        sp.hub.image_hub.fetch(sp.hub.image_hub.descriptors[0]["id"], "context")
+
+
+def test_m5_allowlisted_file_alert_delivers_text_with_files_withheld(
+    rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wave 1 M5: verified file set on allowlisted alert -> text delivered, files withheld."""
+
+    config_dir, store, owner = rig
+    _write_config(config_dir, allow=[VECTOR_APP])
+    sp = _make_allowlist_spine(
+        monkeypatch, config_dir, owner, file_payload=b"region,count\nemea,3\n"
+    )
+    mrunner = Runner(DOUBT)
+    sp.state["runner"] = _trusted_runner(mrunner, Policy())
+
+    out = sp.run()
+    assert out["action"] == "delivered", out
+    assert len(sp.hub.admits) == 1
+    admit = sp.hub.admits[0]
+    assert admit["verdict"] == "allow"
+    assert "files_hash" not in admit and "attachments_hash" not in admit
+    assert "template_sha256" not in admit
+    assert len(sp.wakes) == 1 and "withheld" in sp.wakes[0]
+    assert mrunner.calls == 0
+    assert store.owner_release(owner, MESSAGE_ID) is None
+    rec = store.receipt_for_message(owner, MESSAGE_ID)
+    assert rec is not None and rec["template_sha256"] == INTEGRATION_ALLOWLIST_SHA256

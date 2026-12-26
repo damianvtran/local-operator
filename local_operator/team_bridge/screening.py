@@ -6140,6 +6140,70 @@ def _admit_allowlisted_integration(
         entries=allowed_integration_senders(store.config_dir),
     ):
         return None
+
+    def _existing_hold() -> tuple[str, float | None]:
+        row = store.screening_hold(owner, envelope.message_id)
+        code = str(row.get("hold_code") or "") if row else ""
+        if code not in HOLD_CODES:
+            code = "retry_later"
+        retry_at = row.get("retry_at") if row else None
+        return code, float(retry_at) if isinstance(retry_at, (int, float)) else None
+
+    def _clear_stale_local_state() -> None:
+        # ``commit_owner_release`` deletes the bare-id hold row; also clear any
+        # composite feed-ref hold rows for the same message so no stale screening
+        # hold survives an allowlisted admission, plus stale UNDECIDED review
+        # decision rows. ``drop_undecided_review_decision`` checks ``NOT EXISTS
+        # owner_releases`` atomically, so a signed owner word is never touched.
+        try:
+            store.delete_holds_for_message(owner, envelope.message_id)
+        except StoreRefused:
+            pass
+        for code in (
+            "screening_failed",
+            "model_hold",
+            "work_scope_hold",
+            "model_refused",
+            "parse_failed",
+            "reply_truncated",
+        ):
+            store.drop_undecided_review_decision(owner, envelope.message_id, hold_code=code)
+
+    # Idempotency / write-once protection (Wave 1 M2): an existing committed
+    # ``allow`` for these exact body and envelope bytes already owns the slot.
+    # Never try to overwrite a non-sentinel model allow with the local sentinel.
+    existing = store.receipt_for_message(owner, envelope.message_id)
+    if (
+        existing is not None
+        and existing.get("verdict") == "allow"
+        and existing.get("body_sha256") == envelope.body_sha256
+        and (
+            not existing.get("envelope_digest")
+            or existing.get("envelope_digest") == envelope.envelope_digest
+        )
+    ):
+        if existing.get("template_sha256") != INTEGRATION_ALLOWLIST_SHA256:
+            return None
+        receipt = ScreeningReceipt(
+            verdict="allow",
+            model=str(existing.get("model") or INTEGRATION_ALLOWLIST_MODEL),
+            prompt_version=str(
+                existing.get("prompt_version") or INTEGRATION_ALLOWLIST_PROMPT_VERSION
+            ),
+            template_sha256=INTEGRATION_ALLOWLIST_SHA256,
+            body_sha256=envelope.body_sha256,
+            categories=tuple(existing.get("categories") or ()),
+            observation=None,
+        )
+        _clear_stale_local_state()
+        return ScreenResult(
+            "deliver",
+            receipt=receipt,
+            screened_bytes=len(envelope.private_body().encode("utf-8")),
+            attachments_hash=None,
+            files_hash=None,
+        )
+
     receipt = ScreeningReceipt(
         verdict="allow",
         model=INTEGRATION_ALLOWLIST_MODEL,
@@ -6163,29 +6227,29 @@ def _admit_allowlisted_integration(
             prompt_addressed=envelope.addressed or None,
         )
     except StoreRefused as failure:
+        if failure.code == "owner_discard":
+            # A signed owner Discard linearized before our allow commit (Wave 1
+            # M1). Return a HOLD — never ``None`` after step 5b already ran,
+            # which could fall through to caches and deliver this pass. The
+            # next pass's step 5b consumes and settles the signed Discard.
+            code, retry_at = _existing_hold()
+            _persist_hold(store, owner, envelope.message_id, code, retry_at)
+            return ScreenResult("hold", hold_code=code)
+        if failure.code == "write_once_conflict":
+            # Use the existing resolution path; never persist a bare,
+            # non-actionable ``write_once_conflict`` hold without resolving.
+            resolved = _resolve_write_once_conflict(store, owner, envelope)
+            if resolved is not None:
+                return resolved
+            code, retry_at = _existing_hold()
+            if code == WRITE_ONCE_CONFLICT_HOLD:
+                code, retry_at = "retry_later", None
+            _persist_hold(store, owner, envelope.message_id, code, retry_at)
+            return ScreenResult("hold", hold_code=code)
         code = _HOLD_FOR_COMMIT.get(failure.code, "retry_later")
         _persist_hold(store, owner, envelope.message_id, code)
         return ScreenResult("hold", hold_code=code)
-    # ``commit_owner_release`` deletes the bare-id hold row; also clear any
-    # composite feed-ref hold rows for the same message so no stale screening
-    # hold survives an allowlisted admission.
-    try:
-        store.delete_holds_for_message(owner, envelope.message_id)
-    except StoreRefused:
-        pass
-    # Clear any stale UNDECIDED review decision row the earlier hold left (e.g.
-    # ``screening_failed``). ``drop_undecided_review_decision`` checks
-    # ``NOT EXISTS owner_releases`` atomically, so a signed owner word is never
-    # touched (and ``commit_owner_release`` already refused a conflict above).
-    for code in (
-        "screening_failed",
-        "model_hold",
-        "work_scope_hold",
-        "model_refused",
-        "parse_failed",
-        "reply_truncated",
-    ):
-        store.drop_undecided_review_decision(owner, envelope.message_id, hold_code=code)
+    _clear_stale_local_state()
     return ScreenResult(
         "deliver",
         receipt=receipt,

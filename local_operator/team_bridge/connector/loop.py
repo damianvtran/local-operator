@@ -465,30 +465,41 @@ def _wake_for_auto_rescreen_or_allowlist(
     """Shared wake predicate for ``_unpark_stale_review_holds`` and pre-hub pass.
 
     True ONLY when the row is an undecided, eligible review/work-scope hold with
-    ``d_code == row_code``, ``review_held`` on and matching live policy epoch &
-    template, AND either:
+    ``d_code == row_code``, its own release setting enabled
+    (``hold_release.enabled_for``: ``review_held`` for review codes, ``hold_release``
+    for ``work_scope_hold``) and matching live policy epoch & template, AND either:
 
     * ``d_code == screening_failed`` and an automatic re-screen slot is due
       (``Store.screening_auto_rescreen_due`` — at most 2 lifetime, >=10 min apart), OR
-    * ``d_code`` in ``(work_scope_hold, model_hold)`` and the message's committed
-      ``screening_receipts`` sender fields match ``allowed_integration_senders``.
+    * ``d_code`` in ``(work_scope_hold, model_hold)`` and the decision row's
+      ``sender_digest`` matches ``hr.sender_digest(account)`` of an entry in
+      ``allowed_integration_senders`` (plus its ``:<conversation_id>`` scope
+      when channel-scoped).
 
-    The allowlist arm is a WAKE HINT ONLY (``is_external=False`` because
-    ``screening_receipts`` has no ``is_external`` column): the authoritative gate
-    on the fetched envelope (``_admit_allowlisted_integration``) re-checks
-    ``envelope.is_external`` and every envelope field before admitting anything,
-    so a non-matching wake costs at most one ``GET /body`` before re-parking.
+    Why ``work_scope_decisions`` and NOT ``screening_receipts``: a held message
+    never committed an allow receipt — ``model_hold`` / ``work_scope_hold``
+    write a decision row and ``screening_holds`` rows with ZERO
+    ``screening_receipts`` rows (Wave 1 M3).
+
+    WAKE HINT ONLY. The digest is a one-way hash of the account id and
+    ``work_scope_decisions`` is local store state — neither proves sender class,
+    external flag or tenant on its own. ``_admit_allowlisted_integration`` on the
+    freshly fetched, validated envelope (``sender_kind == ""``,
+    ``prompt_sender_kind == "integration"``, channel scope, non-external,
+    tenant match) remains the SOLE admission authority, so a false-positive
+    wake costs at most one ``GET /body`` before re-parking.
     """
 
     from local_operator.team_bridge import hold_release as hr
-    from local_operator.team_bridge.settings import (
-        allowed_integration_senders,
-        is_allowlisted_integration_sender,
-    )
+    from local_operator.team_bridge.settings import allowed_integration_senders
     from local_operator.team_bridge.store import StoreRefused
 
     try:
-        if not hr.review_enabled(config_dir) or not decision.get("eligible") or d_code != row_code:
+        if (
+            not hr.enabled_for(config_dir, d_code)
+            or not decision.get("eligible")
+            or d_code != row_code
+        ):
             return False
         if policy is None:
             policy = store.current_screening_policy(owner)
@@ -502,21 +513,18 @@ def _wake_for_auto_rescreen_or_allowlist(
         if d_code == hr.SCREENING_FAILED_HOLD:
             return bool(store.screening_auto_rescreen_due(owner, bare_id, now=now))
         if d_code in (hr.WORK_SCOPE_HOLD, "model_hold"):
-            sender = store.hold_receipt_sender(owner, bare_id)
-            if sender is None:
+            sender_digest = str(decision.get("sender_digest") or "")
+            if not sender_digest:
                 return False
-            account, prompt_kind, conv = sender
-            if not account or not prompt_kind:
-                return False
-            return is_allowlisted_integration_sender(
-                sender_account=account,
-                sender_kind="",
-                prompt_sender_kind=prompt_kind,
-                conversation_id=conv,
-                is_external=False,  # wake hint only; envelope gate checks real value
-                owner_tenant_id=str(getattr(owner, "tenant_id", "") or "") or None,
-                entries=allowed_integration_senders(config_dir),
-            )
+            conversation_id = str(decision.get("conversation_id") or "")
+            for entry in allowed_integration_senders(config_dir):
+                account, sep, channel = entry.partition(":")
+                if hr.sender_digest(account) != sender_digest:
+                    continue
+                if sep and conversation_id != channel:
+                    continue
+                return True
+            return False
     except (StoreRefused, KeyError, TypeError, ValueError):
         return False
     return False

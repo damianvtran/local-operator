@@ -595,8 +595,9 @@ allowed channel when the entry names one — never a display name, body text,
 human or agent account, or external sender. Your own signed **Deliver** or
 **Discard** in Approvals always runs first and outranks the allowlist, so an
 owner Discard is never overridden. Only the message text is admitted this way;
-attachments are not granted by the allowlist and stay withheld unless screened
-on another path.
+attachments and files are never granted by the allowlist and stay withheld (with
+an explicit withheld note on the delivered card) unless screened on another
+path.
 
 ### Which held messages clear on their own, and which wait for a person
 
