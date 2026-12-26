@@ -389,6 +389,12 @@ class UsageLimit:
     #: Free-form display text, never parsed back — a fetcher that has no split
     #: to report leaves it empty and the renderer emits no line.
     detail: str = ""
+    #: Optional localized plain-language explanation of what ``detail`` means,
+    #: surfaced behind an info tooltip on hover-capable surfaces. ``detail``
+    #: stays the compact composition line; ``detail_hint`` is display-only
+    #: (never parsed back or read by ``usage_health``/``binding_limit``), and a
+    #: fetcher with no extra explanation leaves it empty.
+    detail_hint: str = ""
     #: Paid allowance is an ALTERNATIVE to included quota, never an additional
     #: gate. Eligibility must be explicit vendor evidence, not inferred from an
     #: id suffix or a positive wallet the account cannot actually spend.
@@ -2313,6 +2319,54 @@ def _openai_extra_slug(entry: dict[str, Any]) -> tuple[str, str]:
     return slug, limit_name or slug.replace("-", " ").title()
 
 
+def _openai_credit_estimates(credits: dict[str, Any], unlimited: bool) -> tuple[str, str]:
+    """Localized extra-credit message estimates as ``(detail, detail_hint)``.
+
+    WHAM's ``approx_local_messages`` / ``approx_cloud_messages`` are ``[low, high]``
+    min–max ranges of how many messages the remaining extra-credit balance can
+    buy (low = heavier per-message cost, high = lighter), NOT ``used/limit`` pairs
+    — joining them with ``/`` made ``[0, 0]`` read ``0/0`` ("0 out of zero") and
+    made real ranges look like fractions. Zero-capacity bounds and unlimited-
+    credit accounts carry no meaningful estimate, so they emit no line at all.
+    """
+    if unlimited:
+        return "", ""
+
+    from local_operator.i18n.keys import providers_openai as ko
+    from local_operator.i18n.messages import render_resolved
+
+    parts: list[str] = []
+    for key, kind in (("approx_local_messages", "local"), ("approx_cloud_messages", "cloud")):
+        counts = credits.get(key)
+        # ``type(n) is int`` (not ``isinstance``): ``True``/``False`` are ints in
+        # Python and must never be read as a message count.
+        if (
+            not isinstance(counts, list)
+            or len(counts) not in (1, 2)
+            or not all(type(n) is int and n >= 0 for n in counts)
+        ):
+            continue
+        lo, hi = min(counts), max(counts)
+        if hi == 0:
+            continue
+        if kind == "local":
+            msg = (
+                ko.usage_est_local_one(count=lo)
+                if lo == hi
+                else ko.usage_est_local_range(low=lo, high=hi)
+            )
+        else:
+            msg = (
+                ko.usage_est_cloud_one(count=lo)
+                if lo == hi
+                else ko.usage_est_cloud_range(low=lo, high=hi)
+            )
+        parts.append(render_resolved(msg))
+    if not parts:
+        return "", ""
+    return " · ".join(parts), render_resolved(ko.usage_credits_estimate_hint())
+
+
 async def fetch_openai_oauth(
     client: httpx.AsyncClient,
     access_token: str,
@@ -2394,15 +2448,7 @@ async def fetch_openai_oauth(
             and spend.get("reached") is False
         )
         unlimited = credits.get("unlimited") is True
-        estimates = []
-        for key, label in (("approx_local_messages", "local"), ("approx_cloud_messages", "cloud")):
-            counts = credits.get(key)
-            if (
-                isinstance(counts, list)
-                and counts
-                and all(type(n) is int and n >= 0 for n in counts)
-            ):
-                estimates.append(f"approx. {label} messages: {'/'.join(str(n) for n in counts)}")
+        detail, detail_hint = _openai_credit_estimates(credits, unlimited)
         limits.append(
             UsageLimit(
                 id="openai:credits",
@@ -2411,7 +2457,8 @@ async def fetch_openai_oauth(
                 paid_fallback=True,
                 available=eligible,
                 unlimited=unlimited,
-                detail=" · ".join(estimates),
+                detail=detail,
+                detail_hint=detail_hint,
                 # No evidence that credits supersede additional Spark caps.
                 supersedes_tiers=False,
             )

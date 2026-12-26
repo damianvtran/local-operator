@@ -194,7 +194,7 @@ function LimitRow({ row, dim, now, locale, runRate }: { row: UsageRow; dim: bool
 			<span className="shrink-0 font-mono text-mono-sm tabular-nums text-ink-muted">{value}</span>
 		</div>
 		<Bar row={row} dim={dim} valueText={a11y} />
-		{detail !== null && <p className="min-w-0 break-words text-meta text-ink-dim">{detail}</p>}
+		{detail !== null && <p className="min-w-0 break-words text-meta text-ink-dim" title={row.limit.detail_hint || undefined}>{detail}</p>}
 		{(tone || reset !== null) && <div className="flex min-w-0 items-center justify-between gap-3 text-meta">
 			<span className={cn("min-w-0 truncate", row.tone === "exhausted" && !dim ? "text-danger" : "text-ink-dim")}>{tone}</span>
 			{reset !== null && <ResetToggle at={reset} now={now} locale={locale} />}

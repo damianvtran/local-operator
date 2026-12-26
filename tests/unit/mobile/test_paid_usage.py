@@ -626,6 +626,32 @@ def test_get_keeps_original_keys_and_adds_only(monkeypatch):
     assert original_limit <= set(rows[0]["limits"][0])
 
 
+def test_phone_usage_projection_projects_detail_hint():
+    report = UsageReport(
+        provider="openai",
+        limits=[
+            UsageLimit(
+                "openai:credits",
+                "Extra credits",
+                UsageAmount(remaining=62500, unit="credits"),
+                detail="~15,625–81,250 local messages",
+                detail_hint="Rough estimate from OpenAI of how many messages extra credits buy.",
+                paid_fallback=True,
+                available=True,
+            ),
+            UsageLimit("openai:plain", "Plain", UsageAmount(remaining=1, unit="credits")),
+        ],
+    )
+    rows = mobile._phone_usage_projection([report])
+    limits = {row["id"]: row for row in rows[0]["limits"]}
+    assert limits["openai:credits"]["detail"] == "~15,625–81,250 local messages"
+    assert (
+        limits["openai:credits"]["detail_hint"]
+        == "Rough estimate from OpenAI of how many messages extra credits buy."
+    )
+    assert limits["openai:plain"]["detail_hint"] == ""
+
+
 def test_refresh_updated_time_counts_only_reports_this_refresh_fetched(monkeypatch):
     """A reauth account's last-good row keeps yesterday's fetched_at; it must
     not become the status line's "Updated" time (review round 1, R2). The

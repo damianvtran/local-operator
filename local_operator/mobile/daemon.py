@@ -17718,6 +17718,9 @@ def _phone_usage_projection(
                     "id": limit.id,
                     **({"label": label} if label is not None else {}),
                     "detail": detail,
+                    # Optional tooltip explanation for `detail`; empty string
+                    # when the row carries no hint.
+                    "detail_hint": limit.detail_hint,
                     "amount": {
                         "used": finite(amount.used),
                         "limit": finite(amount.limit),

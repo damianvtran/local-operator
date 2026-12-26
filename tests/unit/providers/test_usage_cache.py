@@ -76,9 +76,40 @@ def test_round_trip_keeps_a_limits_detail_line() -> None:
     split would show on a cold `/usage` and vanish on every warm one."""
     report = _report()
     report.limits[0].detail = "100.00 USD paid · 20.00 USD granted"
+    report.limits[0].detail_hint = "Granted credit expires first; paid credit does not."
     restored = report_from_dict(report_to_dict(report))
     assert restored is not None
     assert restored.limits[0].detail == "100.00 USD paid · 20.00 USD granted"
+    assert restored.limits[0].detail_hint == "Granted credit expires first; paid credit does not."
+
+
+def test_usage_cache_store_round_trip_keeps_detail_hint_and_legacy_defaults(tmp_path) -> None:
+    """The real SQLite cache (not just dict helpers) preserves ``detail_hint``
+    on warm reads, and rows cached before the field existed decode as ``""``."""
+    from local_operator.providers.usage_cache import UsageCacheStore
+
+    store = UsageCacheStore(tmp_path / "usage_cache.db")
+    key = account_preflight_key("anthropic", "account-detail-hint")
+    report = _report()
+    report.limits[0].detail = "~15,625–81,250 local messages"
+    report.limits[0].detail_hint = "Rough estimate from OpenAI of message buying power."
+    try:
+        store.set(key, "anthropic", [report], expires_at_ms=store._now_ms() + 60_000)
+        cached = store.get(key)
+        assert cached is not None
+        assert cached[0].limits[0].detail_hint == (
+            "Rough estimate from OpenAI of message buying power."
+        )
+
+        # Simulate a pre-detail_hint cache row written by an older lop process.
+        legacy = report_to_dict(report)
+        for lim in legacy["limits"]:
+            lim.pop("detail_hint")
+        decoded = report_from_dict(legacy)
+        assert decoded is not None
+        assert decoded.limits[0].detail_hint == ""
+    finally:
+        store.close()
 
 
 def test_a_null_decodes_as_absent_rather_than_as_the_word_none() -> None:
@@ -89,10 +120,12 @@ def test_a_null_decodes_as_absent_rather_than_as_the_word_none() -> None:
     foreign-written row: exactly the row a decoder must not trust."""
     payload = report_to_dict(_report())
     payload["limits"][0]["detail"] = None
+    payload["limits"][0]["detail_hint"] = None
     payload["limits"][0]["tier"] = None
     restored = report_from_dict(payload)
     assert restored is not None
     assert restored.limits[0].detail == ""
+    assert restored.limits[0].detail_hint == ""
     assert restored.limits[0].tier == ""
 
 
@@ -676,11 +709,12 @@ def test_paid_metadata_cache_roundtrip_and_legacy_defaults() -> None:
     assert decoded is not None and decoded == report
     assert usage_health(decoded, "gpt-codex").state == "healthy"
     assert usage_health(decoded, "gpt-codex").remaining_fraction is None
-    for field in ("paid_fallback", "available", "supersedes_tiers", "unlimited"):
+    for field in ("paid_fallback", "available", "supersedes_tiers", "unlimited", "detail_hint"):
         encoded["limits"][0].pop(field)
     legacy = report_from_dict(encoded)
     assert legacy is not None
     assert legacy.limits[0].paid_fallback is False
+    assert legacy.limits[0].detail_hint == ""
     assert usage_health(legacy, "gpt-codex").state == "unknown"
 
 

@@ -71,6 +71,23 @@ it("renders an attached run-rate lane without altering row figures or card bindi
 	expect(screen.queryByText("Monthly run rate")).toBeNull();
 });
 
+it("exposes detail_hint as the detail line title tooltip without painting extra text", async () => {
+	const hint = "Rough estimate from OpenAI of how many messages your remaining extra credits can buy.";
+	const detailText = "~15,625–81,250 local messages · ~1,200–3,000 cloud tasks";
+	vi.mocked(getUsage).mockResolvedValue(envelope([report({
+		provider: "openai",
+		limits: [
+			limit({ id: "openai:credits", window: "lifetime", label: "Extra credits", detail: detailText, detail_hint: hint, amount: { used: null, limit: null, remaining: 62500, used_fraction: null, unit: "credits" } }),
+			limit({ id: "openai:plain", window: "lifetime", label: "Plain", detail: "plain detail", detail_hint: "", amount: { used: null, limit: null, remaining: 1, used_fraction: null, unit: "credits" } }),
+		],
+	})]));
+	render(<UsageSheet open onClose={() => undefined} />);
+	const detailEl = await screen.findByText(detailText);
+	expect(detailEl.getAttribute("title")).toBe(hint);
+	expect(screen.queryByText(hint)).toBeNull();
+	expect(screen.getByText("plain detail").hasAttribute("title")).toBe(false);
+});
+
 it("paints the cached GET, then refreshes unforced on open", async () => {
 	vi.mocked(getUsage).mockResolvedValue(envelope([report({ provider_name: "OpenAI (ChatGPT Plus/Pro)" })]));
 	render(<UsageSheet open onClose={() => undefined} />);

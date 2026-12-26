@@ -197,6 +197,8 @@ export type PhoneUsageLimit = {
 	/* Secondary composition/period detail from the daemon (null/absent on older
 	   daemons or rows without a detail line). */
 	detail?: string | null;
+	/* Optional tooltip explanation for `detail` from newer daemons. */
+	detail_hint?: string | null;
 };
 export type PhoneUsageReport = {
 	provider: string; limits: PhoneUsageLimit[]; unavailable: boolean; fetched_at: number;
