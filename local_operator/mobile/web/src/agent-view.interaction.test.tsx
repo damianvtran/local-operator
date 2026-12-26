@@ -756,7 +756,7 @@ describe("AgentConversation", () => {
 		expect(screen.queryByText("Agent")).toBeNull();
 		expect(screen.queryByText("Loading activity")).toBeNull();
 		// Effort tier spelled out to match the session footer (D3): "hi" → "high".
-		expect(screen.getByText(/reviewer · high/)).toBeTruthy();
+		expect(screen.getByText(/Reviewer · high/)).toBeTruthy();
 	});
 
 	it("keeps a running child's dropped poll quiet while its rows are on screen", async () => {

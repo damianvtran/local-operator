@@ -1,0 +1,15 @@
+{
+  "tui.roles.aida": "Aida",
+  "tui.roles.architect": "Kiến trúc sư",
+  "tui.roles.coder": "Lập trình viên",
+  "tui.roles.copy_reviewer": "Rà soát văn bản",
+  "tui.roles.designer": "Nhà thiết kế",
+  "tui.roles.librarian": "Thủ thư",
+  "tui.roles.manager": "Quản lý",
+  "tui.roles.qa_tester": "Kiểm thử QA",
+  "tui.roles.reviewer": "Rà soát mã",
+  "tui.roles.scout": "Nghiên cứu",
+  "tui.roles.task": "Tác vụ",
+  "tui.roles.tui_designer": "Nhà thiết kế TUI",
+  "tui.roles.ux_reviewer": "Rà soát UX"
+}

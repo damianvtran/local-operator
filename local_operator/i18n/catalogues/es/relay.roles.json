@@ -1,0 +1,15 @@
+{
+  "relay.roles.aida": "Aida",
+  "relay.roles.architect": "Arquitecto",
+  "relay.roles.coder": "Programador",
+  "relay.roles.copy_reviewer": "Revisor de textos",
+  "relay.roles.designer": "Diseñador",
+  "relay.roles.librarian": "Bibliotecario",
+  "relay.roles.manager": "Responsable",
+  "relay.roles.qa_tester": "Probador QA",
+  "relay.roles.reviewer": "Revisor",
+  "relay.roles.scout": "Explorador",
+  "relay.roles.task": "Tarea",
+  "relay.roles.tui_designer": "Diseñador TUI",
+  "relay.roles.ux_reviewer": "Revisor UX"
+}

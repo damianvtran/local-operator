@@ -706,8 +706,9 @@ def test_a_row_names_the_childs_role_when_there_is_room_for_it() -> None:
     )
     # Between the clock and the context, in the panel's own ` · ` seam: the
     # role qualifies WHAT the child is, so it leads the numbers rather than
-    # trailing them (the full-page title reads `Subagent · reviewer · <label>`).
-    assert " · reviewer · " in _plain(job, 120)
+    # trailing them (the full-page title reads `Subagent · Reviewer · <label>`).
+    # Pinned to `en` by tests/conftest.py's restore_active_locale autouse pin.
+    assert " · Reviewer · " in _plain(job, 120)
 
 
 def test_the_default_task_role_is_never_printed() -> None:
@@ -730,7 +731,7 @@ def test_the_role_is_the_first_thing_the_ladder_sheds() -> None:
         agent_role="reviewer",
         usage=Usage(input_tokens=48_000, output_tokens=9_000, context_tokens=48_200),
     )
-    role_widths = [w for w in range(120, 53, -1) if "reviewer" in _plain(job, w)]
+    role_widths = [w for w in range(120, 53, -1) if "Reviewer" in _plain(job, w)]
     cost_widths = [w for w in range(120, 53, -1) if "$" in _plain(job, w)]
     assert role_widths and cost_widths
     # The narrowest width still showing the role is wider than the narrowest
@@ -808,7 +809,7 @@ def test_one_long_role_does_not_evict_its_peers_roles() -> None:
     for job in jobs:
         job.usage = Usage(input_tokens=48_000, output_tokens=9_000, context_tokens=48_200)
     rows = _column(jobs, 100)
-    assert "reviewer" in rows[0], rows
+    assert "Reviewer" in rows[0], rows
     assert long_name not in rows[1], "the role is rendered untruncated"
     # Assert the renderer's role field directly. Splitting on a bare `·` can
     # silently select the wrong segment when an operator-authored label or the

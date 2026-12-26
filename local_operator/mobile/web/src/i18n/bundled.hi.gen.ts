@@ -568,6 +568,23 @@ export const BUNDLED_LOCALE: Readonly<Record<string, Readonly<Record<string,
       "relay.pairing.withdrawn": "\u091c\u094b\u0921\u093c\u0928\u093e \u0930\u0926\u094d\u0926 \u0915\u093f\u092f\u093e \u0917\u092f\u093e\u0964",
     },
   },
+  "relay.roles": {
+    "hi": {
+      "relay.roles.aida": "Aida",
+      "relay.roles.architect": "\u0906\u0930\u094d\u0915\u093f\u091f\u0947\u0915\u094d\u091f",
+      "relay.roles.coder": "\u0915\u094b\u0921\u0930",
+      "relay.roles.copy_reviewer": "\u0938\u093e\u092e\u0917\u094d\u0930\u0940 \u0938\u092e\u0940\u0915\u094d\u0937\u0915",
+      "relay.roles.designer": "\u0921\u093f\u091c\u093c\u093e\u0907\u0928\u0930",
+      "relay.roles.librarian": "\u0932\u093e\u0907\u092c\u094d\u0930\u0947\u0930\u093f\u092f\u0928",
+      "relay.roles.manager": "\u092e\u0948\u0928\u0947\u091c\u0930",
+      "relay.roles.qa_tester": "QA \u091f\u0947\u0938\u094d\u091f\u0930",
+      "relay.roles.reviewer": "\u0915\u094b\u0921 \u0938\u092e\u0940\u0915\u094d\u0937\u0915",
+      "relay.roles.scout": "\u0905\u0928\u094d\u0935\u0947\u0937\u0915",
+      "relay.roles.task": "\u0915\u093e\u0930\u094d\u092f",
+      "relay.roles.tui_designer": "TUI \u0921\u093f\u091c\u093c\u093e\u0907\u0928\u0930",
+      "relay.roles.ux_reviewer": "UX \u0938\u092e\u0940\u0915\u094d\u0937\u0915",
+    },
+  },
   "relay.session": {
     "hi": {
       "relay.session.back_to_chats": "\u0938\u0924\u094d\u0930\u094b\u0902 \u092a\u0930 \u0935\u093e\u092a\u0938",

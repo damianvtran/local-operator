@@ -1,0 +1,15 @@
+{
+  "tui.roles.aida": "Аїда",
+  "tui.roles.architect": "Архітектор",
+  "tui.roles.coder": "Програміст",
+  "tui.roles.copy_reviewer": "Рев’юер текстів",
+  "tui.roles.designer": "Дизайнер",
+  "tui.roles.librarian": "Librarian",
+  "tui.roles.manager": "Менеджер",
+  "tui.roles.qa_tester": "Тестувальник QA",
+  "tui.roles.reviewer": "Рев’юер коду",
+  "tui.roles.scout": "Дослідник",
+  "tui.roles.task": "Завдання",
+  "tui.roles.tui_designer": "Дизайнер TUI",
+  "tui.roles.ux_reviewer": "Рев’юер UX"
+}

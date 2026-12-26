@@ -1,0 +1,34 @@
+{
+  "schema": 1,
+  "locale": "ur",
+  "namespace": "tui.roles",
+  "history_sha256": "ba55517dfadb7b6ea58adaccc5982b4be81f4732eef3148743fec3ed692a3c57",
+  "entries": [
+    {
+      "locale": "ur",
+      "namespace": "tui.roles",
+      "source_sha256": "b26c713d008a6fee83daf21c7fcb83079cb56c7214e431bb383cffb6de53cb8a",
+      "target_sha256": "c9ddc5a002d5e16e8129af1bf4fab7ccaf6e2c3ae414eb025cc2da9d8c3b8562",
+      "translator": {
+        "agent": "i18n-translator (lopdev team role; task job e37d16bab8a1; Wave 2 value refinement verified on final bytes)",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "fallback": "none observed (job ran on parent session model openrouter/moonshotai/kimi-k3.2-flash)",
+        "date": "2026-12-26"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (independent cross-vendor audit; lopdev i18n-auditor role; did not write translations)",
+        "session": "7c9677b3872c",
+        "model": "openrouter/deepseek/deepseek-v4.1-flash-1214",
+        "fallback": "none observed (explicit served model openrouter/deepseek/deepseek-v4.1-flash-1214 on resume dfbf4c15be54)",
+        "date": "2026-12-26",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 0
+      },
+      "status": "passed",
+      "note": "Cross-vendor LLM audit PASS (0 BLOCKER/0 MAJOR/0 MINOR/0 open NIT) on all 13 built-in role display labels; values byte-identical to auditor approved_table and mobile.roles.json. Canonical role IDs (task(agent=...), wire profile keys, stored labels) unchanged; only human-facing render labels localized. aida and librarian exact values match shipped wire.settings titles; Wave 2 refinements (ar qa-tester vocalization, zh-CN scout 探索者) included in audited bytes. Target ur/tui.roles.json sha256 c9ddc5a002d5e16e8129af1bf4fab7ccaf6e2c3ae414eb025cc2da9d8c3b8562. Evidence: i18n-audit Wave 2 session 7c9677b3872c (role-audit-final.json)."
+    }
+  ]
+}

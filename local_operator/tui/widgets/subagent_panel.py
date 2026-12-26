@@ -939,6 +939,14 @@ def _read_row(
                 agent_role = strip_control_sequences(str(resolved)).strip()
         except Exception:  # noqa: BLE001 — a display lookup must not take the row down
             pass
+    elif agent_role:
+        # Standalone hosts passing no ``role_display`` still localize built-in
+        # role IDs at paint time (custom strings pass through unchanged). Bidi
+        # isolates for RTL provenance are zero-width and ``truncate_cells``
+        # closes any isolate a later fit cuts through.
+        from local_operator.i18n.role_labels import capped_role_text
+
+        agent_role = capped_role_text(agent_role, ROLE_CEILING)
     return RowFacts(
         label=strip_control_sequences(str(getattr(job, "label", "") or fallback_id)),
         status=status,

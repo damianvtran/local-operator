@@ -89,7 +89,8 @@ from local_operator.harness.types import FAULT_KEY, INTERRUPTED_FAULTS
 # import block so no later import reads as not-at-top (E402).
 from local_operator.i18n.keys import tui_small as _x
 from local_operator.i18n.keys import tui_subagent_composer as _composer_keys
-from local_operator.i18n.text import tr
+from local_operator.i18n.role_labels import role_paint_text
+from local_operator.i18n.text import active_locale, tr
 from local_operator.session.attachments import AttachmentStore, store_for_transcript_dir
 from local_operator.session.page_cache import load_transcript_page
 from local_operator.session.transcript import (
@@ -3986,6 +3987,9 @@ class SubagentView(Vertical):
             width,
             spinner,
             self._agent_role,
+            # The role label localizes at paint time, so a live locale move
+            # must invalidate the title memo even when the role key is unchanged.
+            active_locale(),
             self._effort,
             # The ANCESTORS belong here for the same reason role and effort do:
             # they are painted (by the breadcrumb) and nothing else in this key
@@ -4159,7 +4163,14 @@ class SubagentView(Vertical):
         # hold, broken for ``completed``/``done`` where the word is long. The
         # default ``task`` role is never shown: every child is a task unless
         # told otherwise, so the word says nothing a reader did not assume.
-        role_seg = self._agent_role if self._agent_role and self._agent_role != "task" else ""
+        # ``role_paint_text`` passes non-built-in strings (and labels the app
+        # already resolved via ``_agent_role_display``) through unchanged, and
+        # localizes raw built-in role IDs handed straight to ``show``.
+        role_seg = (
+            role_paint_text(self._agent_role)
+            if self._agent_role and self._agent_role != "task"
+            else ""
+        )
         # Most disposable first. The glyph is never dropped: it is the one
         # field that survives a colourless frame and the only one that still
         # answers "is this running" at a width where nothing else fits.
