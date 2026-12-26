@@ -449,3 +449,60 @@ async def test_bind_retries_exhausted_with_live_record_queue_as_unresponsive(
             await viewer2._bind_under_lock(foreground=True, deadline=None)
     finally:
         await viewer2.dispose()
+
+
+@pytest.mark.asyncio
+async def test_bind_exhausted_remote_stream_unresponsive_keeps_transport_type(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A silent remote stream is transport evidence, never local runtime load."""
+    from local_operator.mobile.attach_client import RemoteStreamUnresponsiveError
+    from local_operator.session import attached as attached_mod
+    from local_operator.session.attached import RuntimeUnresponsiveError
+
+    monkeypatch.setattr(attached_mod, "_BIND_RETRY_ATTEMPTS", 2)
+    monkeypatch.setattr(attached_mod, "_BIND_RETRY_INITIAL_S", 0.0)
+    owner = _FixedLocateOwner((SUCCESSOR, 4321))
+    viewer, _ = await _viewer(tmp_path, monkeypatch, owner)
+
+    async def failing_bind(*_a: Any, **_k: Any) -> None:
+        raise RemoteStreamUnresponsiveError("stream silent")
+
+    monkeypatch.setattr(viewer, "_bind_to", failing_bind)
+    try:
+        with pytest.raises(RemoteStreamUnresponsiveError) as raised:
+            await viewer._bind_under_lock(foreground=True, deadline=None)
+        assert type(raised.value) is RemoteStreamUnresponsiveError
+        assert not isinstance(raised.value, RuntimeUnresponsiveError)
+        assert str(raised.value) == "stream silent"
+    finally:
+        await viewer.dispose()
+
+
+@pytest.mark.asyncio
+async def test_bind_exhausted_remote_stream_refusal_keeps_refusal_type_and_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An explicit mesh refusal frame keeps its code and sentence, not busy copy."""
+    from local_operator.network.projection import RemoteStreamRefused
+    from local_operator.session import attached as attached_mod
+    from local_operator.session.attached import RuntimeUnresponsiveError
+
+    monkeypatch.setattr(attached_mod, "_BIND_RETRY_ATTEMPTS", 2)
+    monkeypatch.setattr(attached_mod, "_BIND_RETRY_INITIAL_S", 0.0)
+    owner = _FixedLocateOwner((SUCCESSOR, 4321))
+    viewer, _ = await _viewer(tmp_path, monkeypatch, owner)
+
+    async def failing_bind(*_a: Any, **_k: Any) -> None:
+        raise RemoteStreamRefused("session_unreachable", "owner explicitly refused this stream")
+
+    monkeypatch.setattr(viewer, "_bind_to", failing_bind)
+    try:
+        with pytest.raises(RemoteStreamRefused) as raised:
+            await viewer._bind_under_lock(foreground=True, deadline=None)
+        assert type(raised.value) is RemoteStreamRefused
+        assert not isinstance(raised.value, RuntimeUnresponsiveError)
+        assert raised.value.code == "session_unreachable"
+        assert str(raised.value) == "owner explicitly refused this stream"
+    finally:
+        await viewer.dispose()
