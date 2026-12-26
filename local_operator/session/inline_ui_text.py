@@ -6,9 +6,10 @@ import json
 import math
 import re
 import unicodedata
+import urllib.parse
 from collections.abc import Iterator, Sequence
 from decimal import Decimal, DecimalException
-from typing import Any, Literal, NotRequired, TypedDict, TypeGuard
+from typing import Any, Literal, NotRequired, TypeAlias, TypedDict, TypeGuard
 
 from markdown_it import MarkdownIt
 from rich.cells import cell_len
@@ -95,6 +96,15 @@ _MAX_GRID_LABEL = 128
 _GRID_MIN_COLUMNS = 1
 _GRID_MAX_COLUMNS = 4
 _DEFAULT_GRID_COLUMNS = 2
+# Producer-only raster allowlist: every suffix here decodes in Pillow for the TUI
+# and renders natively in Chrome/Android <img> AND is served by media.py's
+# INLINE_IMAGE_TYPES (never HEIC/SVG/TIFF/AVIF which fail on at least one viewer).
+# Web/phone TS decoders intentionally omit this extension check on the forged
+# wire because only the Python producer emits placements; its span/F guards stay.
+ALLOWED_GRID_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"})
+_GRID_SUFFIXES = tuple(sorted(ALLOWED_GRID_EXTENSIONS))
+InlineGridSegment: TypeAlias = tuple[Literal["prose"], str] | tuple[Literal["grid"], dict[str, Any]]
+_MD_CONTROL_OR_BIDI_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\ufeff]+")
 # Generated assistant-message content, not static Desktop chrome: every viewer
 # needs the same trustworthy noninteractive fallback, byte-for-byte.
 _PROVIDER_LOGIN_GUIDANCE = {
@@ -621,6 +631,8 @@ def _grid_src_text(src: object) -> str | None:
         return None
     if any(unicodedata.category(ch).startswith("C") for ch in s):
         return None
+    if not s.lower().endswith(_GRID_SUFFIXES):
+        return None
     return s
 
 
@@ -630,9 +642,89 @@ def _grid_label_text(label: object) -> str | None:
     t = label.strip()
     if not t or _utf16_length(t) > _MAX_GRID_LABEL:
         return None
-    if any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in t):
+    # Bidi override/isolate controls are rejected alongside C0/C1 so labels
+    # cannot visually reverse or spoof neighbouring tile text.
+    if any(
+        ord(ch) < 0x20
+        or 0x7F <= ord(ch) <= 0x9F
+        or 0x202A <= ord(ch) <= 0x202E
+        or 0x2066 <= ord(ch) <= 0x2069
+        for ch in t
+    ):
         return None
     return t
+
+
+def _md_image_dest(src: str) -> str:
+    """Plain ``![alt](dest)`` destination parsed by CommonMark AND phone-web's regex.
+
+    Angle-bracket destinations never match phone-web's ``([^)\\s]+)`` image regex,
+    while raw spaces or parentheses break plain destinations. Emit bare paths
+    verbatim and percent-encode only paths that carry whitespace or ``()<>``.
+    """
+    if re.search(r"[\s()<>]", src):
+        return urllib.parse.quote(src, safe="/:@.-_~+")
+    return src
+
+
+def _cap_utf16(value: str, limit: int) -> str:
+    if _utf16_length(value) <= limit:
+        return value
+    return value.encode("utf-16-le")[: limit * 2].decode("utf-16-le", "ignore")
+
+
+def _invalid_image_grid_replacement(raw_content: str, literal_fence: str) -> str | None:
+    """Recover fallback ``F`` (or literal fence) for a rejected ``image_grid``.
+
+    ``image_grid`` is assistant text, so a rejected grid gives the model no tool
+    error — silently dropping its fence would erase every image the user asked
+    to see. Non-grid widgets keep their historical drop-on-invalid behavior.
+    """
+    if len(raw_content) > 64 * 1024:
+        return None
+    try:
+        value = json.loads(raw_content, parse_constant=_invalid_constant)
+    except (ValueError, RecursionError, DecimalException, OverflowError):
+        return None
+    if not isinstance(value, dict) or value.get("type") != "image_grid":
+        return None
+
+    images = value.get("images")
+    markdown_images: list[str] = []
+    if isinstance(images, list):
+        for item in images:
+            if not isinstance(item, dict) or not isinstance(item.get("src"), str):
+                continue
+            s = item["src"].strip()
+            if (
+                not s
+                or _utf16_length(s) > _MAX_GRID_SRC
+                or not ((s.startswith("/") and not s.startswith("//")) or s.startswith("~/"))
+                or ".." in s.split("/")
+                or _MD_CONTROL_OR_BIDI_RE.search(s)
+            ):
+                continue
+            # Odd extensions are fine in fallback links (never in grid tiles).
+            raw_label = item.get("label")
+            label_text = ""
+            if isinstance(raw_label, str):
+                label_text = _md_collapse_ws(_MD_CONTROL_OR_BIDI_RE.sub(" ", raw_label))
+            if not label_text:
+                label_text = s.rstrip("/").rsplit("/", 1)[-1]
+            alt = _md_escape_alt(_cap_utf16(label_text, _MAX_GRID_LABEL))
+            markdown_images.append(f"![{alt}]({_md_image_dest(s)})")
+
+    if not markdown_images:
+        # Nothing recoverable: keep the literal fenced block rather than erase it.
+        return literal_fence.strip("\r\n")
+    lines: list[str] = []
+    raw_title = value.get("title")
+    if isinstance(raw_title, str):
+        title_text = _md_collapse_ws(_MD_CONTROL_OR_BIDI_RE.sub(" ", raw_title))
+        if title_text:
+            lines.append(f"**{_md_escape_inline(_cap_utf16(title_text, _MAX_TEXT))}**")
+    lines.append("\n\n".join(markdown_images))
+    return "\n\n".join(lines)
 
 
 def _validate_image_grid(value: dict[str, Any]) -> _Widget | None:
@@ -663,7 +755,7 @@ def _validate_image_grid(value: dict[str, Any]) -> _Widget | None:
             clean_item["label"] = t
             alt = t
         clean_images.append(clean_item)
-        markdown_images.append(f"![{_md_escape_alt(alt)}](<{s}>)")
+        markdown_images.append(f"![{_md_escape_alt(alt)}]({_md_image_dest(s)})")
     # Top-level unknown keys are stripped, matching data widgets.
     title = value["title"]
     payload = {
@@ -947,6 +1039,13 @@ def _parts(source: str, *, streaming: bool) -> Iterator[str | _Widget]:
             separator = "\r" if prefix.endswith("\r") else "\n"
         if widget is not None:
             yield widget
+        elif closed and confirmed and info == _TAG:
+            # Invalid image_grid fences degrade to fallback F (or literal fence)
+            # in basis text for ALL viewers, so `overlay.text == text` and
+            # capability-independent `text` stay intact with zero placements.
+            salvage = _invalid_image_grid_replacement(token.content, source[low:high])
+            if salvage is not None:
+                yield salvage
         yield separator
         cursor = high
     yield source[cursor:]
@@ -1071,32 +1170,72 @@ def terminal_inline_ui(
     return "".join(text)
 
 
+def _clean_grid_prose(text: str) -> str:
+    """Trim blank edges/gaps left by a lifted fence without eating code indents."""
+    collapsed = re.sub(r"(?:\r?\n){3,}", "\n\n", text)
+    return collapsed.strip("\r\n")
+
+
+def extract_terminal_image_grid_segments(
+    source: str,
+    *,
+    streaming: bool,
+    replies: list[dict[str, Any]] | None = None,
+) -> list[InlineGridSegment]:
+    """Ordered ``("prose", md)`` / ``("grid", payload)`` segments of marked source.
+
+    Capable viewers render grids in place between surrounding prose runs. Empty
+    or whitespace-only prose runs (including pure-grid messages and adjacent
+    grids) are omitted so no stray blank ``AssistantBlock`` rail is mounted.
+    """
+    segments: list[InlineGridSegment] = []
+    run: list[str] = []
+
+    def flush_run() -> None:
+        if not run:
+            return
+        prose = _clean_grid_prose("".join(run))
+        run.clear()
+        if prose.strip():
+            segments.append(("prose", prose))
+
+    for part in _parts(source, streaming=streaming):
+        if isinstance(part, str):
+            run.append(part)
+        elif part["payload"]["type"] == "image_grid":
+            flush_run()
+            segments.append(("grid", part["payload"]))
+        else:
+            run.append(f"\n{part['terminal']}\n")
+            if replies is not None and not streaming and _reply_card(part):
+                replies.append(part["payload"])
+    flush_run()
+    return segments
+
+
 def extract_terminal_image_grids(
     source: str,
     *,
     streaming: bool,
     replies: list[dict[str, Any]] | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
-    """Lower marked source like :func:`terminal_inline_ui` while lifting image grids.
+    """Lower marked source while lifting image grids (flat compatibility view).
 
-    ``image_grid`` fences are replaced by a ``"\\n"`` separator in the returned
-    Markdown and their validated payloads returned in source order, so TUI hosts
-    can render pixel tiles instead of fallback image links. Sources with no
-    ``image_grid`` widget produce text byte-identical to :func:`terminal_inline_ui`.
+    Prefer :func:`extract_terminal_image_grid_segments` when mounting widgets so
+    prose keeps its source position relative to grids. Sources with no lifted
+    ``image_grid`` are byte-identical to :func:`terminal_inline_ui`.
     """
-    text: list[str] = []
+    segments = extract_terminal_image_grid_segments(source, streaming=streaming, replies=replies)
     grids: list[dict[str, Any]] = []
-    for part in _parts(source, streaming=streaming):
-        if isinstance(part, str):
-            text.append(part)
-        elif part["payload"]["type"] == "image_grid":
-            grids.append(part["payload"])
-            text.append("\n")
-        else:
-            text.append(f"\n{part['terminal']}\n")
-            if replies is not None and not streaming and _reply_card(part):
-                replies.append(part["payload"])
-    return "".join(text), grids
+    prose: list[str] = []
+    for kind, value in segments:
+        if kind == "grid" and isinstance(value, dict):
+            grids.append(value)
+        elif kind == "prose" and isinstance(value, str):
+            prose.append(value)
+    if not grids:
+        return terminal_inline_ui(source, streaming=streaming), []
+    return "\n\n".join(prose), grids
 
 
 def _grid_span_end_offset(
@@ -1301,3 +1440,109 @@ def extract_image_grids_overlay(
     if replies is not None:
         replies.extend(cards)
     return "\n\n".join(chunks), grids
+
+
+def extract_image_grid_segments_overlay(
+    text: str,
+    message_id: str,
+    envelope: object,
+    *,
+    replies: list[dict[str, Any]] | None = None,
+) -> list[InlineGridSegment]:
+    """Ordered prose/grid segments for a settled or streaming overlay row.
+
+    Only non-overlapping ``image_grid`` placements with valid line-bounded
+    ``span`` slices lift out of ``basis``; every other case keeps the full
+    overlay-lowered prose (with ``F`` intact) as one prose segment.
+    """
+
+    def single_prose(value: str) -> list[InlineGridSegment]:
+        return [("prose", value)] if value.strip() else []
+
+    def overlay_fallback() -> list[InlineGridSegment]:
+        local_cards: list[dict[str, Any]] = []
+        lowered = terminal_inline_ui_overlay(text, message_id, envelope, replies=local_cards)
+        if replies is not None:
+            replies.extend(local_cards)
+        return single_prose(lowered)
+
+    if (
+        not isinstance(envelope, dict)
+        or type(envelope.get("version")) is not int
+        or envelope.get("version") != 1
+    ):
+        return single_prose(text)
+    messages = envelope.get("messages")
+    row = messages.get(message_id) if isinstance(messages, dict) else None
+    if (
+        not isinstance(row, dict)
+        or type(row.get("version")) is not int
+        or row.get("version") != 1
+        or not isinstance(basis := row.get("text"), str)
+        or (replies is not None and basis != text)
+        or not isinstance(widgets := row.get("widgets"), list)
+    ):
+        return single_prose(text)
+    if not any(
+        isinstance(item, dict)
+        and isinstance(item.get("payload"), dict)
+        and item["payload"].get("type") == "image_grid"
+        for item in widgets
+    ):
+        return overlay_fallback()
+
+    try:
+        wire = basis.encode("utf-16-le")
+        ordered = sorted(
+            widgets,
+            key=lambda it: (
+                it["offset"] if isinstance(it, dict) and type(it.get("offset")) is int else -1
+            ),
+        )
+        segments: list[InlineGridSegment] = []
+        cards: list[dict[str, Any]] = []
+        run: list[str] = []
+        lower = 0
+
+        def flush_run() -> None:
+            if not run:
+                return
+            prose = _clean_grid_prose("".join(run))
+            run.clear()
+            if prose.strip():
+                segments.append(("prose", prose))
+
+        for item in ordered:
+            if not isinstance(item, dict) or type(offset := item.get("offset")) is not int:
+                return overlay_fallback()
+            upper = offset * 2
+            if not lower <= upper <= len(wire) or not (
+                widget := _validate_widget(item.get("payload"))
+            ):
+                return overlay_fallback()
+            kind = widget["payload"]["type"]
+            if kind == "image_grid":
+                end_offset = _grid_span_end_offset(item, widget, offset, wire)
+                if end_offset is None:
+                    return overlay_fallback()
+                run.append(wire[lower:upper].decode("utf-16-le"))
+                flush_run()
+                segments.append(("grid", widget["payload"]))
+                lower = end_offset * 2
+                continue
+            if kind == "provider-login":
+                run.append(wire[lower:upper].decode("utf-16-le"))
+                lower = upper
+                continue
+            run.extend((wire[lower:upper].decode("utf-16-le"), "\n\n", widget["terminal"], "\n\n"))
+            if _reply_card(widget):
+                cards.append(widget["payload"])
+            lower = upper
+        run.append(wire[lower:].decode("utf-16-le"))
+        flush_run()
+    except UnicodeError:
+        return single_prose(text)
+
+    if replies is not None:
+        replies.extend(cards)
+    return segments

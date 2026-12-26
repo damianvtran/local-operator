@@ -171,6 +171,39 @@ describe("image_grid decoder and span slicing", () => {
 		expect(decodeRow([simpleGridWidget({ payload })], SIMPLE_BASIS)).toBeUndefined();
 	});
 
+	it("accepts emoji and astral CJK src on a valid span as an image_grid ui part", () => {
+		for (const src of ["/tmp/chart-📊.png", `/tmp/\u{20000}.png`]) {
+			const payload = { type: "image_grid", title: "G", images: [{ src }] };
+			const widgets = [simpleGridWidget({ payload })];
+			const wire = { version: 1, messages: { m1: { version: 1, text: SIMPLE_BASIS, widgets } } };
+			const messages = readInlineUiMessages(wire, [{ id: "m1", kind: "assistant" }]);
+			expect(messages?.get("m1")).toEqual([
+				{ kind: "markdown", text: "Hi\n\n" },
+				{ kind: "ui", value: { type: "image_grid", title: "G", columns: 2, images: [{ src }] } },
+				{ kind: "markdown", text: "\nBye" },
+			]);
+		}
+	});
+
+	it.each([
+		["soft hyphen U+00AD", "/tmp/\u00AD.png"],
+		["arabic letter mark U+061C", "/tmp/\u061C.png"],
+		["mongolian vowel separator U+180E", "/tmp/\u180E.png"],
+		["lone high surrogate U+D800", "/tmp/\uD800.png"],
+		["lone low surrogate U+DC00", "/tmp/\uDC00.png"],
+		["supplementary private use U+F0000", `/tmp/\u{F0000}.png`],
+		["BMP private use U+E000", "/tmp/\uE000.png"],
+		["unassigned U+0378", "/tmp/\u0378.png"],
+	])("rejects category-C src (%s) by decode and fails closed to basis text", (_name, src) => {
+		const payload = { type: "image_grid", title: "G", images: [{ src }] };
+		const widgets = [simpleGridWidget({ payload })];
+		const wire = { version: 1, messages: { m1: { version: 1, text: SIMPLE_BASIS, widgets } } };
+		expect(decodeRow(widgets, SIMPLE_BASIS)).toBeUndefined();
+		// Fail-closed envelope rule: readInlineUiMessages returns undefined so the
+		// caller renders the row's basis text (F retained) instead of the grid.
+		expect(readInlineUiMessages(wire, [{ id: "m1", kind: "assistant" }])).toBeUndefined();
+	});
+
 	it.each([
 		["negative span", -1],
 		["float span", 0.5],

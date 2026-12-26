@@ -6024,9 +6024,9 @@ def _inline_ui_frame(
         if row["text"].strip() != messages[row_id]["text"].strip():
             continue
         filtered = base_inline_ui_envelope({"version": 1, "messages": {row_id: messages[row_id]}})
-        filtered = filter_image_grid({"inline_ui": filtered}, capable=image_grid).get(
-            "inline_ui"
-        ) or {}
+        filtered = (
+            filter_image_grid({"inline_ui": filtered}, capable=image_grid).get("inline_ui") or {}
+        )
         row_envelope = filtered.get("messages", {}).get(row_id)
         if not isinstance(row_envelope, dict) or not row_envelope.get("widgets"):
             # A row whose only placement was image_grid on a non-opted phone

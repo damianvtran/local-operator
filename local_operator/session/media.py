@@ -624,9 +624,12 @@ def resolve_inline_image(
     from local_operator.scratchpad import scratchpad_root
     from local_operator.supplements import denylist
 
-    # Same `src` grammar as `inline_ui_text._grid_src_text` and the web decoder:
-    # BOM checked BEFORE strip (JS trim strips BOM, Python's does not), and the
-    # explicit BMP ranges shared by all decoders keep every surface in lockstep.
+    # HTTP `/inline-image` route filesystem/path-safety guard: its explicit BMP
+    # path rules below are its own and intentionally NOT identical to the wire
+    # `src` validator (`inline_ui_text._grid_src_text` rejects all `unicodedata`
+    # category `C` characters, mirrored by phone-web `inline-ui-parts.ts` via
+    # `/[\p{C}\P{Assigned}]/u`). Both check BOM before strip (JS trim strips BOM,
+    # Python's does not).
     if not isinstance(src, str) or "\ufeff" in src:
         return INLINE_IMAGE_MISSING
     s = src.strip()
@@ -672,9 +675,7 @@ def resolve_inline_image(
         )
         if root
     ]
-    if not any(
-        resolved == root or resolved.is_relative_to(root) for root in allowed_roots
-    ):
+    if not any(resolved == root or resolved.is_relative_to(root) for root in allowed_roots):
         return INLINE_IMAGE_MISSING
 
     suffix = resolved.suffix.lower()

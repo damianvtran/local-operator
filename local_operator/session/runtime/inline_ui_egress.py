@@ -922,7 +922,7 @@ def _restore_typed_carrier(
     *,
     widget_type: str,
     capable: bool,
-    valid_placement: Callable[[Any], bool],
+    valid_placement: Callable[[Any], TypeGuard[InlineWidgetPlacement]],
     filter_carrier: Callable[..., Any],
     fits: Callable[[Any], bool],
 ) -> dict[str, Any]:
@@ -964,8 +964,10 @@ def _restore_typed_carrier(
         if not isinstance(original_base_messages, dict):
             original_base_messages = {}
         for message_id, original_row in original_messages.items():
-            if not isinstance(original_row, dict) or not isinstance(
-                original_row.get("widgets"), list
+            if (
+                not isinstance(message_id, str)
+                or not isinstance(original_row, dict)
+                or not isinstance(original_row.get("widgets"), list)
             ):
                 continue
             original_base_row = original_base_messages.get(message_id)

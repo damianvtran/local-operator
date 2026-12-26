@@ -12186,7 +12186,7 @@ async def test_image_grid_history_sse_and_capabilities_negotiate(move_api, monke
     assert rich_types == ["image_grid", "bar"], rich_types
     # Text (basis with F fallback and bar placement offsets) is identical.
     assert base_row["text"] == rich_row["text"]
-    assert "![Before](</tmp/b.png>)" in base_row["text"]
+    assert "![Before](/tmp/b.png)" in base_row["text"]
     bar_base = [w for w in base_row["widgets"] if w["payload"]["type"] == "bar"][0]
     bar_rich = [w for w in rich_row["widgets"] if w["payload"]["type"] == "bar"][0]
     assert bar_base == bar_rich

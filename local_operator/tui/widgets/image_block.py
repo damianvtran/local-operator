@@ -145,6 +145,8 @@ class ImageBlock(TranscriptBlock):
         max_rows: int | None = None,
         indent_cols: int = SPINE_INDENT,
         fixed_box: bool = False,
+        tile_reason: str | None = None,
+        tile_mode: bool = False,
     ) -> None:
         super().__init__()
         self.add_class("image-block")
@@ -156,6 +158,11 @@ class ImageBlock(TranscriptBlock):
         self._max_rows = max_rows
         self._indent_cols = max(0, indent_cols)
         self._fixed_box = fixed_box
+        # Grid tile receipts (D3): caption lives in .grid-caption below, so the
+        # receipt must never repeat it and must lead with a short reason that
+        # cannot be ellipsized away. Standalone ImageBlocks keep label-led text.
+        self._tile_mode = tile_mode
+        self._tile_reason = tile_reason
         # Before the first `_build`/`_grid`: the grid is chosen from the width
         # (see `UserBlock.__init__` for why a hint supplied later is a width
         # nothing reads). Zero keeps construction's 80-column guess, which
@@ -251,7 +258,9 @@ class ImageBlock(TranscriptBlock):
             return receipt
         self.styles.height = rows
         lines = [line.plain for line in receipt.split("\n")][:rows]
-        top_pad = max(0, (rows - len(lines)) // 2)
+        # Grid tile receipts stay top-aligned so the reason sits at the top of
+        # the row box rather than floating mid-void above its caption.
+        top_pad = 0 if self._tile_mode else max(0, (rows - len(lines)) // 2)
         padded = [""] * top_pad + lines
         padded += [""] * (rows - len(padded))
         out = Text(no_wrap=True)
@@ -368,7 +377,18 @@ class ImageBlock(TranscriptBlock):
         if (frame.width, frame.height) == box:
             return frame
         canvas = PIL_Image.new("RGBA", box, (0, 0, 0, 0))
-        canvas.paste(frame, ((box[0] - frame.width) // 2, (box[1] - frame.height) // 2))
+        # Match _build_halfcell's placement anchor: grid tiles anchor top-left
+        # at (0, 0) so kitty and halfcell top/left edges agree with captions;
+        # standalone hero images keep centered letterboxing.
+        pos = (
+            (0, 0)
+            if self._fixed_box
+            else (
+                (box[0] - frame.width) // 2,
+                (box[1] - frame.height) // 2,
+            )
+        )
+        canvas.paste(frame, pos)
         return canvas
 
     def _build_halfcell(self, cols: int, rows: int) -> Text:
@@ -444,6 +464,8 @@ class ImageBlock(TranscriptBlock):
         """Text mode: one dim row acknowledging the image without pixels."""
         self.styles.height = 1
         detail = f"{self._px_width}x{self._px_height}"
+        if self._tile_mode:
+            return self._receipt_row(detail, glyph=_ATTACHED_GLYPH)
         if self._label:
             detail = f"'{self._label}', {detail}"
         return self._receipt_row(f"image attached ({detail})", glyph=_ATTACHED_GLYPH)
@@ -451,6 +473,8 @@ class ImageBlock(TranscriptBlock):
     def _build_unavailable(self) -> Text:
         """The missing-image receipt: what was here, and why it is not."""
         self.styles.height = 1
+        if self._tile_mode:
+            return self._receipt_row(self._tile_reason or "Decode failed")
         reason = self._unavailable or "unavailable"
         # Quoted: an unquoted filename spliced into the sentence reads as a
         # typo (`image dashboard.png unavailable`) — design round 1, D4.

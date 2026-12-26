@@ -5857,7 +5857,7 @@ class DesktopSessionBridge:
         diff_bindings: bool,
         inline_ui: bool,
         inline_ui_provider_login: bool,
-        inline_ui_image_grid: bool,
+        inline_ui_image_grid: bool = False,
     ) -> dict[str, Any] | None:
         """Project and append same-inode tail entries, or return ``None`` to fail closed."""
         if not new_entries:

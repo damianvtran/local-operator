@@ -30,10 +30,12 @@ import os
 from collections.abc import Iterable
 from typing import Any, ClassVar
 
+from rich.cells import set_cell_size
 from rich.console import Console
 from rich.text import Text
 from textual.widgets import Static
 
+from local_operator.session.media import INLINE_IMAGE_MAX_BYTES
 from local_operator.tui import images as images_mod
 from local_operator.tui.widgets.image_block import ImageBlock
 from local_operator.tui.widgets.transcript import SPINE_INDENT, TranscriptBlock
@@ -45,13 +47,20 @@ __all__ = ["ImageGridBlock"]
 #: (~18 half-cell rows), without a portrait capture dominating a screen.
 _GRID_MAX_ROWS = min(images_mod.MAX_ROWS, 18)
 #: Fallback row box height when a whole row has no decodable image (receipts).
-_DEFAULT_RECEIPT_ROWS = 6
+#: Kept at 2 rows so all-missing rows never paint tall mostly-blank boxes (D3).
+_DEFAULT_RECEIPT_ROWS = 2
 #: Horizontal gutter between tile columns, in terminal cells.
 _GUTTER_COLS = 2
 #: Minimum available column budget per tile before narrowing effective column
-#: count. Keeps tiles at ~24+ cells; 2 columns stays 2 whenever avail >= 52.
-_MIN_COLS_BUDGET = 26
+#: count. 22 lets 3 columns render on an 80-col terminal (avail=74 -> tile 23)
+#: instead of orphaning the third tile onto a second row (D7).
+_MIN_COLS_BUDGET = 22
+#: Cap single-column tile width when narrowing from a multi-column request so a
+#: narrow screen does not blow a tile up beyond a readable measure.
+_MAX_NARROW_TILE_COLS = 44
 _MAX_CAPTION_LINES = 2
+_LRI = "\u2066"
+_PDI = "\u2069"
 
 _RASTER_MIMES: dict[str, str] = {
     ".png": "image/png",
@@ -64,7 +73,7 @@ _RASTER_MIMES: dict[str, str] = {
     ".heif": "image/heif",
     ".avif": "image/avif",
 }
-_MAX_LOCAL_BYTES = 32 * 1024 * 1024
+_MAX_LOCAL_BYTES = INLINE_IMAGE_MAX_BYTES
 
 # Console only supplies wrapping policy (`width` is passed per wrap call);
 # output is plain strings written into Static widgets.
@@ -75,9 +84,9 @@ def _load_local_image(src: str, *, cwd: str | None = None) -> tuple[str | None, 
     """Read a local raster file (base64, mime, px_w, px_h); (None, mime, 0, 0) on failure.
 
     Paths are validated by the schema (``/...`` or ``~/...``, no ``..`` segments);
-    even so, only regular files of raster suffixes within 32 MiB are opened and
-    every filesystem/decode error degrades to ``data_b64=None`` (the unavailable
-    receipt) rather than ever raising into transcript dispatch.
+    even so, only regular files of raster suffixes within the shared 20 MiB
+    ``INLINE_IMAGE_MAX_BYTES`` cap are opened and every filesystem/decode error
+    degrades to ``data_b64=None`` rather than ever raising into dispatch.
     """
     ext = os.path.splitext(src)[1].lower()
     mime = _RASTER_MIMES.get(ext, "image/png")
@@ -117,14 +126,55 @@ def _wrap_caption(caption: str, width: int) -> list[str]:
         return [""]
     wrapped = Text(text).wrap(_WRAP_CONSOLE, w, overflow="fold")
     lines = [line.plain.rstrip() for line in wrapped] or [""]
+    if len(lines) <= _MAX_CAPTION_LINES:
+        return lines
     kept = lines[:_MAX_CAPTION_LINES]
-    if len(lines) > _MAX_CAPTION_LINES:
-        # truncate() measures terminal cells (CJK-safe) and appends "…" inside
-        # the budget rather than slicing raw code points past a wide glyph.
-        last = Text(kept[-1])
-        last.truncate(max(1, w), overflow="ellipsis")
-        kept[-1] = last.plain
+    # `wrap` already folds each line to <= w cells, so truncate() alone never
+    # fires on line 2; reserve 1 cell explicitly via cell-aware trimming so CJK
+    # and wide glyphs never overflow and line 3's loss is always signalled.
+    trimmed = set_cell_size(kept[-1], max(1, w - 1)).rstrip()
+    kept[-1] = trimmed + "…"
     return kept
+
+
+def _ellipsize(text: str, width: int) -> str:
+    """Truncate ``text`` to ``width`` terminal cells with a real trailing ``…``."""
+    t = Text(text)
+    t.truncate(max(1, int(width)), overflow="ellipsis")
+    return t.plain
+
+
+def _isolate_line(line: str) -> str:
+    """Wrap non-empty display text in FSI/PDI isolates (pattern: i18n_status)."""
+    return f"{_LRI}{line}{_PDI}" if line else ""
+
+
+def _caption_block(caption: str, tile_cols: int, cap_rows: int) -> str:
+    lines = _wrap_caption(caption, tile_cols)
+    padded = lines + [""] * (cap_rows - len(lines))
+    return "\n".join(_isolate_line(ln) for ln in padded)
+
+
+def _unavailable_tile_reason(src: str, data_b64: str | None) -> str:
+    """Short, width-safe reason for an unrenderable tile (never label-led).
+
+    Kept <=12 cells so the reason itself is never ellipsized even at narrow
+    3-column tile widths (~18-23 cells); the label lives in ``.grid-caption``.
+    """
+    if data_b64 is not None:
+        return "Decode failed"
+    ext = os.path.splitext(src)[1].lower()
+    if ext not in _RASTER_MIMES:
+        return "Bad format"
+    path = os.path.expanduser(src)
+    try:
+        if not os.path.isfile(path):
+            return "File missing"
+        if os.path.getsize(path) > _MAX_LOCAL_BYTES:
+            return "Over 20 MiB"
+    except OSError:
+        return "File missing"
+    return "Unreadable"
 
 
 class _FixedBox(Static):
@@ -151,6 +201,9 @@ class ImageGridBlock(TranscriptBlock):
     """One labeled multi-column image grid in the transcript."""
 
     SPACING_KIND: ClassVar[str] = "image"
+    #: Adjacent grids (e.g. two consecutive fences with no prose between) still
+    #: get one blank row above rather than touching caption-to-title (D5).
+    SPACING_AIRY: ClassVar[bool] = True
     DEFAULT_CSS = ""
 
     def __init__(
@@ -168,7 +221,10 @@ class ImageGridBlock(TranscriptBlock):
         raw_cols = payload.get("columns", 2)
         self._requested_columns = max(1, min(4, raw_cols if type(raw_cols) is int else 2))
         title = " ".join(str(payload.get("title") or "").split())
-        self._title_widget = Static(title, classes="grid-title")
+        self._title_raw = title
+        initial_title = _isolate_line(_ellipsize(title, max(16, fold_width - SPINE_INDENT)))
+        self._title_rendered = initial_title
+        self._title_widget = Static(initial_title, classes="grid-title")
         self._title_widget.styles.width = "1fr"
         self._title_widget.styles.height = 1
 
@@ -176,6 +232,7 @@ class ImageGridBlock(TranscriptBlock):
         # on self._items so a column-count refit can instantiate fresh tiles
         # without re-reading files from disk; heights come from pixel headers.
         self._items: list[tuple[str | None, str, str, int, int]] = []
+        self._srcs: list[str] = []
         for item in payload.get("images") or ():
             if not isinstance(item, dict):
                 continue
@@ -188,6 +245,7 @@ class ImageGridBlock(TranscriptBlock):
             )
             data_b64, mime, px_w, px_h = _load_local_image(src, cwd=cwd)
             self._items.append((data_b64, mime, caption, px_w, px_h))
+            self._srcs.append(src)
 
         self._rows: list[_FixedBox] = []
         self._row_blocks: list[list[ImageBlock]] = []
@@ -212,24 +270,55 @@ class ImageGridBlock(TranscriptBlock):
         hint = self._fold_hint or fallback_hint or 80
         return max(16, hint - SPINE_INDENT)
 
-    def _compute_plan(self, avail: int) -> dict[str, Any]:
+    def _viewport_rows(self) -> int:
+        if self.is_mounted:
+            try:
+                h = int(self.screen.size.height)
+                if h > 0:
+                    return h
+            except Exception:
+                pass
+        return 40
+
+    def _title_content_width(self, avail: int) -> int:
+        if self._title_widget.is_mounted and self._title_widget.content_region.width > 0:
+            return self._title_widget.content_region.width
+        return avail
+
+    def _sync_title(self, avail: int) -> None:
+        text = _isolate_line(_ellipsize(self._title_raw, self._title_content_width(avail)))
+        if self._title_rendered != text:
+            self._title_rendered = text
+            self._title_widget.update(text)
+
+    def _compute_plan(self, avail: int, viewport_rows: int | None = None) -> dict[str, Any]:
         avail = max(16, int(avail))
+        pixel = images_mod.detect_mode() != "text"
+        vp = self._viewport_rows() if viewport_rows is None else max(8, int(viewport_rows))
         cols = max(1, min(self._requested_columns, max(1, avail // _MIN_COLS_BUDGET)))
         tile_cols = max(8, (avail - _GUTTER_COLS * (cols - 1)) // cols)
+        if cols == 1 and self._requested_columns > 1:
+            tile_cols = min(tile_cols, _MAX_NARROW_TILE_COLS)
+        # On short viewports keep one image row plus its caption co-visible.
+        max_row_h = max(3, min(_GRID_MAX_ROWS, vp - 13))
         row_specs: list[tuple[int, int, int]] = []
         row_items: list[list[int]] = []
         for start in range(0, len(self._items), cols):
             idxs = list(range(start, min(start + cols, len(self._items))))
+            if not pixel:
+                # Text / NO_COLOR / TERM=dumb / images=false: compact 2-line
+                # rows (status/reason + detail), never tall blank ImageBoxes.
+                row_specs.append((2, 0, len(idxs)))
+                row_items.append(idxs)
+                continue
             fitted = [
-                images_mod.fit_cells(
-                    self._items[k][3], self._items[k][4], tile_cols, _GRID_MAX_ROWS
-                )[1]
+                images_mod.fit_cells(self._items[k][3], self._items[k][4], tile_cols, max_row_h)[1]
                 for k in idxs
-                if self._items[k][3] > 0 and self._items[k][4] > 0
+                if self._items[k][0] is not None and self._items[k][3] > 0 and self._items[k][4] > 0
             ]
             row_h = max(
                 1,
-                min(_GRID_MAX_ROWS, max(fitted) if fitted else _DEFAULT_RECEIPT_ROWS),
+                min(max_row_h, max(fitted) if fitted else _DEFAULT_RECEIPT_ROWS),
             )
             cap_rows = 1
             for k in idxs:
@@ -245,9 +334,10 @@ class ImageGridBlock(TranscriptBlock):
             if i:
                 heights.append(1)
             heights.append(row_h + cap_rows)
-        shape = (cols, tile_cols, tuple(row_specs))
+        shape = (1 if pixel else 0, cols, tile_cols, tuple(row_specs))
         return {
             "avail": avail,
+            "pixel": pixel,
             "cols": cols,
             "tile_cols": tile_cols,
             "rows": row_specs,
@@ -259,6 +349,8 @@ class ImageGridBlock(TranscriptBlock):
     def _make_row(
         self, plan: dict[str, Any], row_index: int
     ) -> tuple[_FixedBox, list[ImageBlock], list[Static]]:
+        if not plan["pixel"]:
+            return self._make_text_row(plan, row_index)
         row_h, cap_rows, _count = plan["rows"][row_index]
         tile_cols = plan["tile_cols"]
         avail = plan["avail"]
@@ -271,17 +363,20 @@ class ImageGridBlock(TranscriptBlock):
             im = ImageBlock(
                 data_b64,
                 mime,
-                label=caption,
+                label="",
                 fold_width=tile_cols,
                 max_cols=tile_cols,
                 max_rows=row_h,
                 indent_cols=0,
                 fixed_box=True,
+                tile_mode=True,
+                tile_reason=_unavailable_tile_reason(self._srcs[item_index], data_b64),
             )
             im.styles.width = tile_cols
             im.styles.height = row_h
             lines = _wrap_caption(caption, tile_cols)
-            cap_text = "\n".join(lines + [""] * (cap_rows - len(lines)))
+            cap_text = _caption_block(caption, tile_cols, cap_rows)
+            assert len(lines) <= cap_rows
             cap_widget = Static(cap_text, classes="grid-caption")
             cap_widget.styles.width = tile_cols
             cap_widget.styles.height = cap_rows
@@ -333,6 +428,55 @@ class ImageGridBlock(TranscriptBlock):
         )
         return row, blocks, caps
 
+    def _make_text_row(
+        self, plan: dict[str, Any], row_index: int
+    ) -> tuple[_FixedBox, list[ImageBlock], list[Static]]:
+        row_h, cap_rows, _count = plan["rows"][row_index]
+        tile_cols = plan["tile_cols"]
+        avail = plan["avail"]
+        idxs = plan["row_items"][row_index]
+        height = row_h + cap_rows
+        col_boxes: list[_FixedBox] = []
+        text_widgets: list[Static] = []
+        for item_index in idxs:
+            data_b64, _mime, caption, px_w, px_h = self._items[item_index]
+            src = self._srcs[item_index]
+            basename = src.rstrip("/").rsplit("/", 1)[-1] or src
+            if data_b64 is None:
+                l1 = f"{_LRI}▨ {_unavailable_tile_reason(src, None)}{_PDI}"
+                l2 = _isolate_line(_ellipsize(caption, tile_cols))
+            else:
+                l1 = _isolate_line(_ellipsize(f"↑ {caption}", tile_cols))
+                detail = (
+                    f"{basename} · {px_w}×{px_h}" if basename != caption else f"{px_w}×{px_h} px"
+                )
+                l2 = _isolate_line(_ellipsize(detail, tile_cols))
+            s1 = Static(l1, classes="grid-text-line1")
+            s1.styles.width = tile_cols
+            s1.styles.height = 1
+            s2 = Static(l2, classes="grid-caption")
+            s2.styles.width = tile_cols
+            s2.styles.height = max(1, row_h - 1)
+            text_widgets.extend((s1, s2))
+            col_boxes.append(
+                _FixedBox((s1, s2), width=tile_cols, height=height, classes="grid-tile-text")
+            )
+
+        while len(col_boxes) < plan["cols"]:
+            col_boxes.append(
+                _FixedBox((), width=tile_cols, height=height, classes="grid-tile-empty")
+            )
+
+        row_children: list[Any] = []
+        for j, cb in enumerate(col_boxes):
+            if j:
+                row_children.append(
+                    _FixedBox((), width=_GUTTER_COLS, height=height, classes="grid-col-gutter")
+                )
+            row_children.append(cb)
+        row = _FixedBox(tuple(row_children), width=avail, height=height, classes="grid-row")
+        return row, [], text_widgets
+
     def _make_gap(self) -> _FixedBox:
         return _FixedBox((), width="1fr", height=1, classes="grid-row-gap")
 
@@ -374,17 +518,22 @@ class ImageGridBlock(TranscriptBlock):
     # -- width refit --------------------------------------------------------
 
     def refit_width(self, width: int) -> None:
+        avail = self._avail_width(width)
+        self._sync_title(avail)
         if self.is_mounted and any(not r.is_mounted for r in self._rows):
             # compose() is mid-mount; layout's Resize pass reconciles next.
             return
-        avail = self._avail_width(width)
         plan = self._compute_plan(avail)
         if plan["shape"] == self._plan_shape:
             return
         old_shape = self._plan_shape
-        old_cols, _, old_rows_meta = old_shape
         new_cols = plan["cols"]
-        same_topology = old_cols == new_cols and len(old_rows_meta) == len(plan["rows"])
+        same_topology = (
+            plan["pixel"]
+            and old_shape[0] == 1
+            and old_shape[1] == new_cols
+            and len(old_shape[3]) == len(plan["rows"])
+        )
 
         if same_topology and self._rows and len(self._row_blocks) == len(plan["rows"]):
             # Same column/row topology: retune every widget in place. Zero
@@ -416,8 +565,9 @@ class ImageGridBlock(TranscriptBlock):
                         im.set_fold_hint(tile_cols)
                         im._repaint()
                         item_index = plan["row_items"][i][slot]
-                        lines = _wrap_caption(self._items[item_index][2], tile_cols)
-                        cap_w.update("\n".join(lines + [""] * (cap_rows - len(lines))))
+                        cap_w.update(
+                            _caption_block(self._items[item_index][2], tile_cols, cap_rows)
+                        )
                         cap_w.styles.width = tile_cols
                         cap_w.styles.height = cap_rows
                     else:

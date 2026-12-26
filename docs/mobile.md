@@ -773,25 +773,41 @@ assistant message marked with `source_version == 1`.
   items of exactly `{src, label?}` (no other keys — a typo like `caption` fails
   closed). `src` is a local absolute `/...` (never `//`) or `~/...` path, stripped,
   ≤1024 UTF-16 units (checked after `.strip()`, with raw `U+FEFF` BOM rejected
-  before stripping), with no `..` path segment and no `<`/`>`, C0/C1 controls
-  (`<0x20`, `0x7F–0x9F`), `U+200B–200F`, `U+202A–202E`, `U+2060–206F` or BMP
-  private-use `U+E000–F8FF` characters. `label`, when
-  present, is non-blank after stripping, ≤128 UTF-16 units, and free of C0/C1
-  controls; when omitted, viewers caption the tile with the filename basename.
+  before stripping), with no `..` path segment and no `<`/`>` or Unicode category
+  `C` (`Cc`/`Cf`/`Co`/`Cn`/`Cs`: control, format, private-use, unassigned or
+  surrogate code points) characters, and `src` must have a case-insensitive
+  raster suffix in `.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.bmp` (the Python
+  producer enforces this allowlist; `.svg`, `.tiff`, `.heic`/`.heif`, `.avif`
+  and extensionless paths are rejected, while phone-web's TS decoder
+  intentionally omits the suffix check on the forged wire). Max file size is
+  20 MiB (`INLINE_IMAGE_MAX_BYTES`). `label`, when present, is non-blank after
+  stripping, ≤128 UTF-16 units, and free of C0/C1 and bidi override/isolate
+  (`U+202A–U+202E`, `U+2066–U+2069`) controls; when omitted, viewers caption
+  the tile with the filename basename.
   `src` is a local path only — never a URL or a cwd-relative path.
 - **Placement `span` and `F` fallback.** The basis `text` (and the transcript row's
   `text`) is **byte-identical for every viewer** and always contains the Markdown
-  fallback `F` (`**<title>**` followed by `![alt](<src>)` lines) at the fence's
-  position. A viewer that negotiated `inline-ui-image-grid-v1` alongside
+  fallback `F` (`**<title>**` followed by `![alt](dest)` lines, where `dest` is
+  `src` without angle brackets when free of whitespace and `()<>`, else
+  `urllib.parse.quote(src, safe="/:@.-_~+")` so CommonMark and phone Markdown
+  both parse it) at the fence's position. A viewer that negotiated `inline-ui-image-grid-v1` alongside
   `inline-ui-v1` receives placements `{"offset":u,"payload":{...},"span":n}` in
   the `version:1` sidecar envelope (`inline_ui.messages[id]` on SSE/history
   carriers, `widgets` per message on per-row envelopes). `span` is the UTF-16
-  length of `F` at `offset`; a capable viewer renders the grid in place of the
-  exact half-open range `[offset, offset + span)` and keeps all prose around it.
+  length of the padded `F` block `"\n\n" + F + "\n\n"` at `offset` (the fallback
+  Markdown plus its two leading and two trailing newlines, which isolate `F` as
+  complete top-level Markdown blocks); a capable viewer renders the grid in
+  place of the exact half-open range `[offset, offset + span)` and keeps all
+  prose around it.
   Both ends of that range sit on line boundaries or string bounds. Older viewers
   (or rows whose overlay was rejected/dropped) simply render `F` in place from
   `text`; per-phone filtering never rewrites `text` or moves sibling widget
-  offsets.
+  offsets. An `image_grid` fence that fails validation produces **no**
+  placements and is never silently deleted from `text`: it emits salvaged `F`
+  Markdown from recoverable local `src` items (`/...` non-`//` or `~/...`, no
+  `..` or control/bidi characters, any suffix allowed in fallback) with an
+  optional `**title**` line, or preserves the literal fenced block verbatim
+  when no safe local `src` item exists.
 - **Per-phone opt-in (`inline_ui_image_grid=1`).** On
   `GET /api/sessions/{id}/events` (SSE) and `GET /api/sessions/{id}/history`,
   `inline_ui_image_grid=1` requests `image_grid` placements **and is honoured only

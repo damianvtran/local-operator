@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
+import shutil
+import sys
 import time
 import uuid
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager, suppress
+from contextlib import suppress
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -30,20 +33,24 @@ from local_operator.mobile.auth import COOKIE_NAME, sign_cookie
 from local_operator.mobile.daemon import (
     MobileDaemon,
     SessionEntry,
-    _inline_ui_frame,
     _dial,
+    _inline_ui_frame,
     build_app,
 )
 from local_operator.mobile.projection import durable_inline_ui, read_live_inline_ui
-from local_operator.mobile.types import SessionRecord, SessionProjection, TranscriptEntry
+from local_operator.mobile.types import (
+    SessionProjection,
+    SessionRecord,
+    TranscriptEntry,
+)
 from local_operator.session.inline_ui_text import (
     INLINE_UI_IMAGE_GRID_V1,
     INLINE_UI_V1,
     project_inline_ui,
 )
 from local_operator.session.retention import DESKTOP_MARKER_NAME
-from local_operator.session.runtime.serving import ServingSessionHandle
 from local_operator.session.runtime.server import RuntimeServer
+from local_operator.session.runtime.serving import ServingSessionHandle
 from local_operator.session.transcript import Transcript
 from local_operator.tools.search_guard import SCRATCHPAD_ENV
 from tests.e2e.harness import build_session, text_turn
@@ -130,11 +137,6 @@ def _client(app: Any) -> TestClient:
     return client
 
 
-import contextlib
-import shutil
-import sys
-
-
 @contextlib.contextmanager
 def _outside_dir():
     base = Path("/Users/Shared") if sys.platform == "darwin" else Path("/dev/shm")
@@ -180,7 +182,9 @@ def test_inline_image_bytes_headers_etag_304_and_overwrite(cfg_root: Path) -> No
         # OLD ETag must get the NEW bytes (200), never a stale 304 or stale 200 body.
         new_bytes = PNG + b"-version-2"
         pic.write_bytes(new_bytes)
-        stale_revalidate = client.get(url, params={"path": str(pic)}, headers={"If-None-Match": etag})
+        stale_revalidate = client.get(
+            url, params={"path": str(pic)}, headers={"If-None-Match": etag}
+        )
         assert stale_revalidate.status_code == 200
         assert stale_revalidate.content == new_bytes
         assert stale_revalidate.headers["etag"] != etag
@@ -214,7 +218,9 @@ def test_inline_image_decodes_percent_encoding_exactly_once(cfg_root: Path) -> N
         assert r3.status_code == 200 and r3.content == b"real-space"
 
 
-def test_inline_image_auth_missing_and_refusal_statuses(cfg_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_inline_image_auth_missing_and_refusal_statuses(
+    cfg_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     work = cfg_root.parent / "work"
     work.mkdir()
     svg = work / "vector.svg"
@@ -245,7 +251,8 @@ def test_inline_image_auth_missing_and_refusal_statuses(cfg_root: Path, monkeypa
             assert client.get(url, params={"path": ""}).status_code == 400
 
             unknown = client.get(
-                f"/api/sessions/{uuid.uuid4().hex[:12]}/inline-image", params={"path": str(work / "a.png")}
+                f"/api/sessions/{uuid.uuid4().hex[:12]}/inline-image",
+                params={"path": str(work / "a.png")},
             )
             assert unknown.status_code == 404 and unknown.json() == {"error": "image not found"}
 
@@ -274,7 +281,7 @@ def test_inline_image_auth_missing_and_refusal_statuses(cfg_root: Path, monkeypa
     )
     with _client(build_app(daemon)) as client:
         remote = client.get(
-            f"/api/sessions/peer-remote-session/inline-image", params={"path": "/tmp/a.png"}
+            "/api/sessions/peer-remote-session/inline-image", params={"path": "/tmp/a.png"}
         )
         assert remote.status_code == 404 and remote.json() == {"error": "image not found"}
 
@@ -324,9 +331,9 @@ def test_per_phone_projection_helpers_shapes_and_spans() -> None:
         capabilities=frozenset({INLINE_UI_V1, INLINE_UI_IMAGE_GRID_V1}),
     )
     text = proj["text"]
-    assert isinstance(text, str) and "![Before](</tmp/before shot.png>)" in text
+    assert isinstance(text, str) and "![Before](/tmp/before%20shot.png)" in text
 
-    rows = [SimpleNamespace(id="m1", kind="assistant", _inline_ui_source=src)]
+    rows = [TranscriptEntry(id="m1", kind="assistant", _inline_ui_source=src)]
     full = durable_inline_ui(rows, image_grid=True)
     plain = durable_inline_ui(rows, image_grid=False)
     assert set(full) == {"inline_ui"} and set(plain) == {"inline_ui"}
@@ -336,9 +343,11 @@ def test_per_phone_projection_helpers_shapes_and_spans() -> None:
     grid_items = [w for w in full_row["widgets"] if w["payload"]["type"] == "image_grid"]
     assert len(grid_items) == 1 and "span" in grid_items[0]
     w = grid_items[0]
-    assert _utf16_slice(text, w["offset"], w["offset"] + w["span"]).startswith("**Before & after**") or "**Before & after**" in _utf16_slice(text, w["offset"], w["offset"] + w["span"])
+    assert _utf16_slice(text, w["offset"], w["offset"] + w["span"]).startswith(
+        "**Before & after**"
+    ) or "**Before & after**" in _utf16_slice(text, w["offset"], w["offset"] + w["span"])
     f_span_text = _utf16_slice(text, w["offset"], w["offset"] + w["span"])
-    assert "![after & ü.png](</tmp/after & ü.png>)" in f_span_text
+    assert "![after & ü.png](/tmp/after%20%26%20%C3%BC.png)" in f_span_text
     assert "Mid" not in f_span_text and "Lead" not in f_span_text
     assert all(item["payload"]["type"] != "image_grid" for item in plain_row["widgets"])
     full_bar = [x for x in full_row["widgets"] if x["payload"]["type"] == "bar"][0]
@@ -355,16 +364,25 @@ def test_per_phone_projection_helpers_shapes_and_spans() -> None:
         model_label="m",
         transcript=[
             TranscriptEntry(
-                id="m1", kind="assistant", text=text, tool_call_id="", tool_name="",
-                tool_state="", summary="", intent="", diff_added=0, diff_removed=0,
-                elapsed_s=0, error="", details={}, final=True,
+                id="m1",
+                kind="assistant",
+                text=text,
+                tool_call_id="",
+                tool_name="",
+                tool_state="interrupted",
+                summary="",
+                intent="",
+                diff_added=0,
+                diff_removed=0,
+                elapsed_s=0,
+                error="",
+                details={},
+                final=True,
             )
         ],
     )
-    real_entry = SessionEntry.__new__(SessionEntry)
+    real_entry = SessionEntry(_make_record("s-live", "/tmp", pid=123))
     real_entry._projection = projection
-    real_entry._live_inline_ui = {}
-    real_entry.record = SimpleNamespace(session_id="s-live")
     real_entry.remember_inline_ui(
         read_live_inline_ui({"version": 1, "messages": full["inline_ui"]["messages"]})
     )
@@ -373,8 +391,11 @@ def test_per_phone_projection_helpers_shapes_and_spans() -> None:
     }
     live_capable = _inline_ui_frame(frame, real_entry, image_grid=True)
     live_plain = _inline_ui_frame(frame, real_entry, image_grid=False)
-    assert [w["payload"]["type"] for w in live_capable["inline_ui"]["messages"]["m1"]["widgets"]] == [
-        "image_grid", "bar",
+    assert [
+        w["payload"]["type"] for w in live_capable["inline_ui"]["messages"]["m1"]["widgets"]
+    ] == [
+        "image_grid",
+        "bar",
     ]
     assert live_plain["inline_ui"]["messages"]["m1"]["widgets"] == [full_bar]
     assert live_capable["transcript"] == live_plain["transcript"] == frame["transcript"]
@@ -382,11 +403,13 @@ def test_per_phone_projection_helpers_shapes_and_spans() -> None:
     # A grid-only row is omitted for a non-opted phone and present for an opted one.
     only_src = f"Only:\n\n{_fence(grid)}"
     only_proj = project_inline_ui(
-        only_src, streaming=False, source_version=1,
+        only_src,
+        streaming=False,
+        source_version=1,
         capabilities=frozenset({INLINE_UI_V1, INLINE_UI_IMAGE_GRID_V1}),
     )
     only_text = only_proj["text"]
-    only_row = SimpleNamespace(id="m2", kind="assistant", _inline_ui_source=only_src)
+    only_row = TranscriptEntry(id="m2", kind="assistant", _inline_ui_source=only_src)
     only_full = durable_inline_ui([only_row], image_grid=True)["inline_ui"]
     only_plain = durable_inline_ui([only_row], image_grid=False)["inline_ui"]
     assert only_full["messages"]["m2"] is not None
@@ -394,28 +417,45 @@ def test_per_phone_projection_helpers_shapes_and_spans() -> None:
     assert "**Before & after**" in only_full["messages"]["m2"]["text"]
 
     only_live_proj = SessionProjection(
-        session_id="s-live", pid=123, kind="daemon", conversation_name="t",
-        cwd="/tmp", model_label="m",
+        session_id="s-live",
+        pid=123,
+        kind="daemon",
+        conversation_name="t",
+        cwd="/tmp",
+        model_label="m",
         transcript=[
             TranscriptEntry(
-                id="m2", kind="assistant", text=only_text, tool_call_id="", tool_name="",
-                tool_state="", summary="", intent="", diff_added=0, diff_removed=0,
-                elapsed_s=0, error="", details={}, final=True,
+                id="m2",
+                kind="assistant",
+                text=only_text,
+                tool_call_id="",
+                tool_name="",
+                tool_state="interrupted",
+                summary="",
+                intent="",
+                diff_added=0,
+                diff_removed=0,
+                elapsed_s=0,
+                error="",
+                details={},
+                final=True,
             )
         ],
     )
-    only_live_entry = SessionEntry.__new__(SessionEntry)
+    only_live_entry = SessionEntry(_make_record("s-live", "/tmp", pid=123))
     only_live_entry._projection = only_live_proj
-    only_live_entry._live_inline_ui = {}
-    only_live_entry.record = SimpleNamespace(session_id="s-live")
     only_live_entry.remember_inline_ui(
         read_live_inline_ui({"version": 1, "messages": only_full["messages"]})
     )
     only_frame = {"transcript": [{"id": "m2", "kind": "assistant", "text": only_text}]}
     assert "inline_ui" not in _inline_ui_frame(only_frame, only_live_entry, image_grid=False)
-    assert only_live_entry and _inline_ui_frame(only_frame, only_live_entry, image_grid=True)[
-        "inline_ui"
-    ]["messages"]["m2"]["widgets"][0]["payload"]["type"] == "image_grid"
+    assert (
+        only_live_entry
+        and _inline_ui_frame(only_frame, only_live_entry, image_grid=True)["inline_ui"]["messages"][
+            "m2"
+        ]["widgets"][0]["payload"]["type"]
+        == "image_grid"
+    )
 
 
 @pytest.mark.asyncio
@@ -502,7 +542,9 @@ async def test_end_to_end_grid_stream_reaches_capable_phone_and_falls_back_for_v
 
                 # Drain each stream to its quiet final repaint; v1 and legacy
                 # streams must NEVER see an image_grid placement on ANY frame.
-                async def drain_to_quiet(view: Any, *, forbid_grid: bool, forbid_all: bool) -> dict[str, Any]:
+                async def drain_to_quiet(
+                    view: Any, *, forbid_grid: bool, forbid_all: bool
+                ) -> dict[str, Any]:
                     last: dict[str, Any] = {}
                     deadline = asyncio.get_running_loop().time() + 8.0
                     while True:
@@ -517,7 +559,9 @@ async def test_end_to_end_grid_stream_reaches_capable_phone_and_falls_back_for_v
                                 return last
                             continue
                         if forbid_all:
-                            assert "inline_ui" not in fr, f"legacy phone received inline_ui: {raw[:200]}"
+                            assert (
+                                "inline_ui" not in fr
+                            ), f"legacy phone received inline_ui: {raw[:200]}"
                         elif forbid_grid and fr.get("inline_ui"):
                             for row_env in fr["inline_ui"]["messages"].values():
                                 if row_env:
@@ -539,36 +583,57 @@ async def test_end_to_end_grid_stream_reaches_capable_phone_and_falls_back_for_v
                 )
 
                 assert grid_final["streaming"] is False and v1_final["streaming"] is False
-                assert grid_final["transcript"] == v1_final["transcript"] == plain_final["transcript"]
+                assert (
+                    grid_final["transcript"] == v1_final["transcript"] == plain_final["transcript"]
+                )
                 assert "inline_ui" not in plain_final
 
-                grid_rows = [
-                    r for r in grid_final["transcript"] if r["kind"] == "assistant"
-                ]
+                grid_rows = [r for r in grid_final["transcript"] if r["kind"] == "assistant"]
                 assert grid_rows, grid_final
-                row = next(r for r in grid_rows if r["id"] in grid_final.get("inline_ui", {}).get("messages", {}))
+                row = next(
+                    r
+                    for r in grid_rows
+                    if r["id"] in grid_final.get("inline_ui", {}).get("messages", {})
+                )
                 rid = row["id"]
-                assert "![Before](</tmp/before shot.png>)" in row["text"]  # F in row.text
+                assert "![Before](/tmp/before%20shot.png)" in row["text"]  # F in row.text
 
                 g_overlay = grid_final["inline_ui"]["messages"][rid]
-                assert g_overlay["text"] == row["text"] or g_overlay["text"].strip() == row["text"].strip()
+                assert (
+                    g_overlay["text"] == row["text"]
+                    or g_overlay["text"].strip() == row["text"].strip()
+                )
                 g_types = [w["payload"]["type"] for w in g_overlay["widgets"]]
                 assert g_types == ["image_grid", "bar"], g_overlay["widgets"]
-                g_widget = next(w for w in g_overlay["widgets"] if w["payload"]["type"] == "image_grid")
+                g_widget = next(
+                    w for w in g_overlay["widgets"] if w["payload"]["type"] == "image_grid"
+                )
                 assert "span" in g_widget and g_widget["span"] > 0
-                f_slice = _utf16_slice(g_overlay["text"], g_widget["offset"], g_widget["offset"] + g_widget["span"])
-                assert "**Before & after**" in f_slice and "![Before]" in f_slice and "Lead" not in f_slice
+                f_slice = _utf16_slice(
+                    g_overlay["text"], g_widget["offset"], g_widget["offset"] + g_widget["span"]
+                )
+                assert (
+                    "**Before & after**" in f_slice
+                    and "![Before]" in f_slice
+                    and "Lead" not in f_slice
+                )
 
                 v_overlay = v1_final["inline_ui"]["messages"][rid]
                 assert [w["payload"]["type"] for w in v_overlay["widgets"]] == ["bar"]
-                assert v_overlay["widgets"][0] == next(w for w in g_overlay["widgets"] if w["payload"]["type"] == "bar")
+                assert v_overlay["widgets"][0] == next(
+                    w for w in g_overlay["widgets"] if w["payload"]["type"] == "bar"
+                )
                 assert v_overlay["text"] == g_overlay["text"]
 
                 # Durable history HTTP: three query combinations.
-                hist_grid = (await client.get(url, params={"inline_ui": "1", "inline_ui_image_grid": "1"})).json()
+                hist_grid = (
+                    await client.get(url, params={"inline_ui": "1", "inline_ui_image_grid": "1"})
+                ).json()
                 hist_v1 = (await client.get(url, params={"inline_ui": "1"})).json()
                 hist_plain = (await client.get(url)).json()
-                hist_grid_only_flag = (await client.get(url, params={"inline_ui_image_grid": "1"})).json()
+                hist_grid_only_flag = (
+                    await client.get(url, params={"inline_ui_image_grid": "1"})
+                ).json()
                 assert "inline_ui" not in hist_plain and "inline_ui" not in hist_grid_only_flag
 
                 hg = hist_grid.pop("inline_ui")["messages"]
@@ -576,7 +641,7 @@ async def test_end_to_end_grid_stream_reaches_capable_phone_and_falls_back_for_v
                 assert hist_grid == hist_v1 == hist_plain
                 entries_by_id = {e["id"]: e for e in hist_plain["entries"]}
                 entry_text = entries_by_id[rid]["text"]
-                assert "![Before](</tmp/before shot.png>)" in entry_text
+                assert "![Before](/tmp/before%20shot.png)" in entry_text
                 assert hg[rid]["text"] == hv[rid]["text"] == entry_text
                 assert [w["payload"]["type"] for w in hg[rid]["widgets"]] == ["image_grid", "bar"]
                 assert [w["payload"]["type"] for w in hv[rid]["widgets"]] == ["bar"]
@@ -588,7 +653,9 @@ async def test_end_to_end_grid_stream_reaches_capable_phone_and_falls_back_for_v
                 entry._inline_ui_seeded = False
                 async with (
                     _sse_view(app, record.session_id, b"inline_ui=1") as v1_rejoin,
-                    _sse_view(app, record.session_id, b"inline_ui=1&inline_ui_image_grid=1") as grid_rejoin,
+                    _sse_view(
+                        app, record.session_id, b"inline_ui=1&inline_ui_image_grid=1"
+                    ) as grid_rejoin,
                 ):
                     v1_seed = (await _next_projection(v1_rejoin))[1]
                     grid_seed = (await _next_projection(grid_rejoin))[1]

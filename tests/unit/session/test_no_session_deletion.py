@@ -4156,6 +4156,11 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
     ),
     ("local_operator/tui/app.py::OperatorApp._unmount_prompt", "<path>.remove", "widget.remove()"),
     (
+        "local_operator/tui/widgets/image_grid_block.py::ImageGridBlock.refit_width",
+        "<path>.remove",
+        "widget.remove() on old Textual child widgets during reflow, never filesystem",
+    ),
+    (
         "local_operator/tui/widgets/subagent_panel.py::SubagentPanel._sync_rows",
         "<path>.remove",
         "widget.remove()",

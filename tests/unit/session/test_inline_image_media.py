@@ -55,12 +55,27 @@ def roots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]:
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.delenv(SCRATCHPAD_ENV, raising=False)
     monkeypatch.setattr("local_operator.paths.config_dir", lambda: cfg)
-    return {"home": home, "cfg": cfg, "work": work, "dir": session_dir, "pad": pad, "root": tmp_path}
+    return {
+        "home": home,
+        "cfg": cfg,
+        "work": work,
+        "dir": session_dir,
+        "pad": pad,
+        "root": tmp_path,
+    }
 
 
 def test_all_nine_raster_suffixes_and_case_insensitive(roots: dict[str, Path]) -> None:
     assert set(INLINE_IMAGE_TYPES) == {
-        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".heic", ".heif", ".avif",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".webp",
+        ".bmp",
+        ".heic",
+        ".heif",
+        ".avif",
     }
     assert not {".svg", ".html", ".xml", ".txt", ".mp4"} & set(INLINE_IMAGE_TYPES)
     for suffix, mime in INLINE_IMAGE_TYPES.items():
@@ -94,7 +109,6 @@ def test_home_tilde_and_own_scratchpad_allowed(roots: dict[str, Path]) -> None:
 
 def test_tmp_and_tempdir_roots_allowed(roots: dict[str, Path]) -> None:
     import tempfile
-
     import uuid
 
     for index, base in enumerate({Path(tempfile.gettempdir()), Path("/tmp"), Path("/var/tmp")}):
@@ -113,13 +127,19 @@ def test_outside_roots_and_other_session_scratchpad_refused(roots: dict[str, Pat
         # A file outside cwd (work), home (~) and system /tmp is refused regardless of cwd.
         outside = out_dir / "outside.png"
         outside.write_bytes(PNG)
-        assert resolve_inline_image(roots["dir"], str(outside), cwd=str(roots["work"])) == INLINE_IMAGE_MISSING
+        assert (
+            resolve_inline_image(roots["dir"], str(outside), cwd=str(roots["work"]))
+            == INLINE_IMAGE_MISSING
+        )
         assert resolve_inline_image(roots["dir"], str(outside), cwd="") == INLINE_IMAGE_MISSING
 
         # A symlink inside cwd pointing outside all allowed roots resolves outside roots.
         escaping = roots["work"] / "escape.png"
         escaping.symlink_to(outside)
-        assert resolve_inline_image(roots["dir"], str(escaping), cwd=str(roots["work"])) == INLINE_IMAGE_MISSING
+        assert (
+            resolve_inline_image(roots["dir"], str(escaping), cwd=str(roots["work"]))
+            == INLINE_IMAGE_MISSING
+        )
 
     # Another session's scratchpad OUTSIDE every root (not under /tmp here):
     with _outside_dir() as out_dir:
@@ -127,7 +147,10 @@ def test_outside_roots_and_other_session_scratchpad_refused(roots: dict[str, Pat
         other_pad.mkdir(parents=True)
         other_pic = other_pad / "other.png"
         other_pic.write_bytes(PNG)
-        assert resolve_inline_image(roots["dir"], str(other_pic), cwd=str(roots["work"])) == INLINE_IMAGE_MISSING
+        assert (
+            resolve_inline_image(roots["dir"], str(other_pic), cwd=str(roots["work"]))
+            == INLINE_IMAGE_MISSING
+        )
 
     # Inside /tmp (an allowed root) but under the session store's config dir or
     # ANOTHER session's scratchpad: refused by the sensitive-path denylist, whose
@@ -136,11 +159,17 @@ def test_outside_roots_and_other_session_scratchpad_refused(roots: dict[str, Pat
     other_cfg_pad.mkdir(parents=True)
     sibling_pic = other_cfg_pad / "sibling.png"
     sibling_pic.write_bytes(PNG)
-    assert resolve_inline_image(roots["dir"], str(sibling_pic), cwd=str(roots["work"])) == INLINE_IMAGE_MISSING
+    assert (
+        resolve_inline_image(roots["dir"], str(sibling_pic), cwd=str(roots["work"]))
+        == INLINE_IMAGE_MISSING
+    )
 
     cfg_pic = roots["cfg"] / "store.png"
     cfg_pic.write_bytes(PNG)
-    assert resolve_inline_image(roots["dir"], str(cfg_pic), cwd=str(roots["work"])) == INLINE_IMAGE_MISSING
+    assert (
+        resolve_inline_image(roots["dir"], str(cfg_pic), cwd=str(roots["work"]))
+        == INLINE_IMAGE_MISSING
+    )
 
 
 def test_symlinks_resolved_before_roots_and_suffix_checks(roots: dict[str, Path]) -> None:
@@ -149,7 +178,10 @@ def test_symlinks_resolved_before_roots_and_suffix_checks(roots: dict[str, Path]
         outside_target.write_bytes(PNG)
         escaping = roots["work"] / "escape2.png"
         escaping.symlink_to(outside_target)
-        assert resolve_inline_image(roots["dir"], str(escaping), cwd=str(roots["work"])) == INLINE_IMAGE_MISSING
+        assert (
+            resolve_inline_image(roots["dir"], str(escaping), cwd=str(roots["work"]))
+            == INLINE_IMAGE_MISSING
+        )
 
     # Link inside cwd pointing to an allowed ~ target with allowed suffix passes.
     home_target = roots["home"] / "real.png"
@@ -164,14 +196,20 @@ def test_symlinks_resolved_before_roots_and_suffix_checks(roots: dict[str, Path]
     txt_target.write_bytes(PNG)
     disguised = roots["work"] / "disguised.png"
     disguised.symlink_to(txt_target)
-    assert resolve_inline_image(roots["dir"], str(disguised), cwd=str(roots["work"])) == INLINE_IMAGE_MISSING
+    assert (
+        resolve_inline_image(roots["dir"], str(disguised), cwd=str(roots["work"]))
+        == INLINE_IMAGE_MISSING
+    )
 
     # Link named .svg targeting .png is refused on the written suffix.
     png_target = roots["work"] / "photo.png"
     png_target.write_bytes(PNG)
     svg_link = roots["work"] / "trick.svg"
     svg_link.symlink_to(png_target)
-    assert resolve_inline_image(roots["dir"], str(svg_link), cwd=str(roots["work"])) == INLINE_IMAGE_MISSING
+    assert (
+        resolve_inline_image(roots["dir"], str(svg_link), cwd=str(roots["work"]))
+        == INLINE_IMAGE_MISSING
+    )
 
 
 @pytest.mark.parametrize(
@@ -184,13 +222,19 @@ def test_denylist_applies_even_under_allowed_roots_and_scratchpad(
     folder = roots["pad"] if "pad" in name else roots["work"]
     path = folder / name
     path.write_bytes(PNG)
-    assert resolve_inline_image(roots["dir"], str(path), cwd=str(roots["work"])) == INLINE_IMAGE_MISSING
+    assert (
+        resolve_inline_image(roots["dir"], str(path), cwd=str(roots["work"]))
+        == INLINE_IMAGE_MISSING
+    )
 
     ssh_dir = roots["home"] / ".ssh"
     ssh_dir.mkdir(exist_ok=True)
     key_pic = ssh_dir / "id.png"
     key_pic.write_bytes(PNG)
-    assert resolve_inline_image(roots["dir"], str(key_pic), cwd=str(roots["work"])) == INLINE_IMAGE_MISSING
+    assert (
+        resolve_inline_image(roots["dir"], str(key_pic), cwd=str(roots["work"]))
+        == INLINE_IMAGE_MISSING
+    )
 
 
 @pytest.mark.parametrize(
@@ -235,12 +279,19 @@ def test_grammar_and_suffix_refusals(roots: dict[str, Path], src: str) -> None:
 
 def test_non_string_src_does_not_raise(roots: dict[str, Path]) -> None:
     for value in (None, 123, ["/tmp/a.png"], {"path": "/tmp/a.png"}):
-        assert resolve_inline_image(roots["dir"], value, cwd=str(roots["work"])) == INLINE_IMAGE_MISSING  # type: ignore[arg-type]
+        non_str: Any = value
+        assert (
+            resolve_inline_image(roots["dir"], non_str, cwd=str(roots["work"]))
+            == INLINE_IMAGE_MISSING
+        )
 
 
 def test_missing_zero_byte_directory_and_size_cap(roots: dict[str, Path]) -> None:
     work = roots["work"]
-    assert resolve_inline_image(roots["dir"], str(work / "absent.png"), cwd=str(work)) == INLINE_IMAGE_MISSING
+    assert (
+        resolve_inline_image(roots["dir"], str(work / "absent.png"), cwd=str(work))
+        == INLINE_IMAGE_MISSING
+    )
 
     empty = work / "empty.png"
     empty.write_bytes(b"")
@@ -253,7 +304,9 @@ def test_missing_zero_byte_directory_and_size_cap(roots: dict[str, Path]) -> Non
     oversized = work / "huge.png"
     with oversized.open("wb") as handle:
         handle.truncate(INLINE_IMAGE_MAX_BYTES + 1)
-    assert resolve_inline_image(roots["dir"], str(oversized), cwd=str(work)) == INLINE_IMAGE_TOO_LARGE
+    assert (
+        resolve_inline_image(roots["dir"], str(oversized), cwd=str(work)) == INLINE_IMAGE_TOO_LARGE
+    )
 
     exact = work / "exact.png"
     with exact.open("wb") as handle:

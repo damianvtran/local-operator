@@ -190,28 +190,18 @@ function plainReply(value: unknown): boolean {
 // Mirror session/inline_ui_text.py `_grid_src_text` and the cross-decoder fuzzed
 // parity contract exactly: `\uFEFF` (BOM) must be checked on the RAW string BEFORE
 // `.trim()` because JS trim strips BOM while Python's does not; JS `.length` is
-// already UTF-16 code units. Explicit BMP code-unit ranges match the Python and
-// desktop/mobile decoders (iterating UTF-16 code units here is identical to Python
-// code points over these BMP ranges).
+// already UTF-16 code units. `\p{C}` + `\P{Assigned}` under `/u` matches Python's
+// `unicodedata.category(ch).startswith("C")` per CODE POINT: lone surrogates (`Cs`)
+// and unassigned code points (`Cn`) fail while valid surrogate pairs (emoji, astral
+// CJK, category `So`/`Lo`) pass, and private use (`Co`, BMP or supplementary) fails.
 function gridSrc(value: unknown): string | null {
 	if (typeof value !== "string" || value.includes("\uFEFF")) return null;
 	const s = value.trim();
 	if (!s || s.length > 1024) return null;
 	if (!((s.startsWith("/") && !s.startsWith("//")) || s.startsWith("~/"))) return null;
 	if (s.split("/").includes("..")) return null;
-	for (let i = 0; i < s.length; i++) {
-		const code = s.charCodeAt(i);
-		if (
-			code < 0x20 ||
-			(code >= 0x7f && code <= 0x9f) ||
-			code === 0x3c || // <
-			code === 0x3e || // >
-			(code >= 0x200b && code <= 0x200f) ||
-			(code >= 0x202a && code <= 0x202e) ||
-			(code >= 0x2060 && code <= 0x206f) ||
-			(code >= 0xe000 && code <= 0xf8ff)
-		) return null;
-	}
+	if (s.includes("<") || s.includes(">")) return null;
+	if (/[\p{C}\P{Assigned}]/u.test(s)) return null;
 	return s;
 }
 

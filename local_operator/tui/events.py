@@ -73,9 +73,11 @@ from local_operator.harness.types import (
 )
 from local_operator.session.inline_ui_text import (
     INLINE_UI_V1,
-    extract_image_grids_overlay,
-    extract_terminal_image_grids,
+    InlineGridSegment,
+    extract_image_grid_segments_overlay,
+    extract_terminal_image_grid_segments,
     project_inline_ui,
+    terminal_inline_ui,
 )
 from local_operator.session.runtime.types import EVENT_MUTE_DROP_TYPES
 from local_operator.tui.widgets.transcript import NoticeKind
@@ -233,12 +235,20 @@ class TurnBoundaryEnd(SessionEvent):
 class AssistantDelta(SessionEvent):
     """Flushed, coalesced assistant text (full accumulated text)."""
 
-    def __init__(self, text: str, *, grids: tuple[dict[str, Any], ...] = ()) -> None:
+    def __init__(
+        self,
+        text: str,
+        *,
+        grids: tuple[dict[str, Any], ...] = (),
+        segments: tuple[InlineGridSegment, ...] = (),
+    ) -> None:
         super().__init__()
         self.text = text
         # Validated image_grid payloads lifted out of ``text`` (which carries
         # prose only, never fallback F links) in source/offset order.
         self.grids = grids
+        # Ordered prose/grid segments preserving interleaving around grids.
+        self.segments = segments
 
 
 class ReasoningDelta(SessionEvent):
@@ -327,6 +337,7 @@ class AssistantMessageEnd(SessionEvent):
         retract_inline_ui: bool = False,
         replies: tuple[dict[str, Any], ...] = (),
         grids: tuple[dict[str, Any], ...] = (),
+        segments: tuple[InlineGridSegment, ...] = (),
     ) -> None:
         super().__init__()
         self.text = text
@@ -342,6 +353,7 @@ class AssistantMessageEnd(SessionEvent):
         self.retract_inline_ui = retract_inline_ui
         self.replies = replies
         self.grids = grids
+        self.segments = segments
 
 
 class HistoryRowsSettled(SessionEvent):
@@ -744,6 +756,7 @@ class EventController:
         self._assistant_inline_ui: tuple[str, object] = ("", None)
         self._assistant_seen: str = ""
         self._assistant_grids_seen: tuple[dict[str, Any], ...] = ()
+        self._assistant_segments_seen: tuple[InlineGridSegment, ...] = ()
         #: The reasoning channel's buffer, flushed on the same 30 Hz tick as the
         #: assistant text and for the same reason: a reasoning model emits a
         #: fragment per token, and posting one session event per fragment would
@@ -853,6 +866,7 @@ class EventController:
             self._assistant_inline_ui = ("", None)
             self._assistant_seen = ""
             self._assistant_grids_seen = ()
+            self._assistant_segments_seen = ()
             # The reasoning buffer too. Not because it could have grown while
             # parked -- the drop above means no fragment reaches the handler --
             # but so a reveal cannot paint a stale partial phase inherited from
@@ -995,6 +1009,7 @@ class EventController:
         self._assistant_inline_ui = ("", None)
         self._assistant_seen = ""
         self._assistant_grids_seen = ()
+        self._assistant_segments_seen = ()
         # And the reasoning buffer: a new turn's first model call starts a new
         # thinking phase, and a fragment inherited from the previous turn would
         # be painted as this one's.
@@ -1185,6 +1200,7 @@ class EventController:
         self._assistant_inline_ui = ("", None)
         self._assistant_seen = ""
         self._assistant_grids_seen = ()
+        self._assistant_segments_seen = ()
         self._post(AssistantMessageStart())
 
     def _handle_reasoning_delta(self, event: AgentEvent) -> None:
@@ -1255,12 +1271,14 @@ class EventController:
         self._assistant_source_version = getattr(event.message, "_inline_ui_source_version", None)
         self._assistant_inline_ui = (message_id, envelope)
         replies: list[dict[str, Any]] = []
-        text, grids = self._assistant_display_with_grids(streaming=False, replies=replies)
+        text, grids, segments = self._assistant_segments(streaming=False, replies=replies)
+        next_segments: tuple[InlineGridSegment, ...] = segments
         if retract and not text.strip():
             grids = ()
+            next_segments = (("prose", text),) if text.strip() else ()
         # The final prose and action set must come from the *same* validated
         # lowering, including when a stale overlay was rejected.
-        self._flush_assistant(final_text=text, grids=grids)
+        self._flush_assistant(final_text=text, grids=grids, segments=next_segments)
         # The model has stopped thinking for this call: flush whatever reasoning
         # is still buffered and close the phase, BEFORE the assistant end event
         # so the app sees the reasoning complete before the answer's block
@@ -1288,6 +1306,7 @@ class EventController:
                     else ()
                 ),
                 grids=grids,
+                segments=next_segments,
             )
         )
         # Keep the context reading live THROUGH the turn, not just after it.
@@ -1567,46 +1586,76 @@ class EventController:
             self._flush_timer.stop()
             self._flush_timer = None
 
-    def _assistant_display_with_grids(
+    def _assistant_segments(
         self, *, streaming: bool, replies: list[dict[str, Any]] | None = None
-    ) -> tuple[str, tuple[dict[str, Any], ...]]:
-        # In-process events carry private source provenance. Attached events
-        # carry only prose plus the negotiated typed overlay, never raw JSON.
+    ) -> tuple[str, tuple[dict[str, Any], ...], tuple[InlineGridSegment, ...]]:
+        """Prose text, lifted grids, and ordered prose/grid segments together.
+
+        Non-grid lowering stays byte-identical to ``terminal_inline_ui`` /
+        ``terminal_inline_ui_overlay`` so existing consumers of ``text`` never
+        see changed trailing newlines when no image grid was lifted.
+        """
         if type(self._assistant_source_version) is int and self._assistant_source_version == 1:
-            text, grids = extract_terminal_image_grids(
+            segs = extract_terminal_image_grid_segments(
                 self._assistant_buffer, streaming=streaming, replies=replies
             )
-            return text, tuple(grids)
+            grids = tuple(s[1] for s in segs if s[0] == "grid" and isinstance(s[1], dict))
+            if grids:
+                text = "\n\n".join(s[1] for s in segs if s[0] == "prose" and isinstance(s[1], str))
+                return text, grids, tuple(segs)
+            text = terminal_inline_ui(self._assistant_buffer, streaming=streaming)
+            flat: tuple[InlineGridSegment, ...] = (("prose", text),) if text.strip() else ()
+            return text, (), flat
         message_id, overlay = self._assistant_inline_ui
-        text, grids = extract_image_grids_overlay(
+        segs = extract_image_grid_segments_overlay(
             self._assistant_buffer, message_id, overlay, replies=replies
         )
-        return text, tuple(grids)
+        grids = tuple(s[1] for s in segs if s[0] == "grid" and isinstance(s[1], dict))
+        if not grids:
+            text = segs[0][1] if segs and isinstance(segs[0][1], str) else ""
+            flat = (("prose", text),) if text else ()
+            return text, (), flat
+        text = "\n\n".join(s[1] for s in segs if s[0] == "prose" and isinstance(s[1], str))
+        return text, grids, tuple(segs)
 
     def _assistant_display_text(
         self, *, streaming: bool, replies: list[dict[str, Any]] | None = None
     ) -> str:
-        return self._assistant_display_with_grids(streaming=streaming, replies=replies)[0]
+        return self._assistant_segments(streaming=streaming, replies=replies)[0]
 
     def _flush_assistant(
         self,
         *,
         final_text: str | None = None,
         grids: tuple[dict[str, Any], ...] | None = None,
+        segments: tuple[InlineGridSegment, ...] | None = None,
     ) -> None:
         """Post the buffered assistant display. Grid-only updates also count."""
         if final_text is not None:
             text = final_text
             next_grids = () if grids is None else grids
+            if segments is None:
+                fallback_segs: list[InlineGridSegment] = [("prose", text)] if text else []
+                fallback_segs.extend(("grid", g) for g in next_grids)
+                next_segments: tuple[InlineGridSegment, ...] = tuple(fallback_segs)
+            else:
+                next_segments = segments
         else:
-            text, next_grids = self._assistant_display_with_grids(streaming=True)
+            text, next_grids, next_segments = self._assistant_segments(streaming=True)
             if grids is not None:
                 next_grids = grids
-        if text == self._assistant_seen and next_grids == self._assistant_grids_seen:
+            if segments is not None:
+                next_segments = segments
+        if (
+            text == self._assistant_seen
+            and next_grids == self._assistant_grids_seen
+            and next_segments == self._assistant_segments_seen
+        ):
             return
         self._assistant_seen = text
         self._assistant_grids_seen = next_grids
-        self._post(AssistantDelta(text, grids=next_grids))
+        self._assistant_segments_seen = next_segments
+        self._post(AssistantDelta(text, grids=next_grids, segments=next_segments))
 
     def _flush_reasoning(self) -> None:
         """Post the buffered reasoning text, guarded by equality.

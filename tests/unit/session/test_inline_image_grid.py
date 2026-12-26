@@ -4,17 +4,23 @@ from __future__ import annotations
 
 import copy
 import json
+from collections.abc import Sequence
+from typing import Any
 
 import pytest
 
 from local_operator.session.inline_ui import INSTRUCTIONS, inline_ui_image_grid_opt_in
 from local_operator.session.inline_ui_text import (
+    ALLOWED_GRID_EXTENSIONS,
     INLINE_UI_IMAGE_GRID_V1,
     INLINE_UI_PROVIDER_LOGIN_V1,
     INLINE_UI_V1,
+    InlineGridSegment,
     _utf16_length,
     _validate_widget,
+    extract_image_grid_segments_overlay,
     extract_image_grids_overlay,
+    extract_terminal_image_grid_segments,
     extract_terminal_image_grids,
     project_inline_ui,
     terminal_inline_ui,
@@ -22,7 +28,7 @@ from local_operator.session.inline_ui_text import (
 )
 
 
-def _src(images: list[dict[str, object]] | None = None, **extra: object) -> dict[str, object]:
+def _src(images: object = None, **extra: object) -> dict[str, object]:
     base: dict[str, object] = {
         "type": "image_grid",
         "title": "Before & after",
@@ -48,7 +54,8 @@ def test_capability_and_opt_in_names_are_exact() -> None:
     assert INLINE_UI_IMAGE_GRID_V1 == "inline-ui-image-grid-v1"
     assert inline_ui_image_grid_opt_in(True) == {"inline_ui_image_grid": True}
     assert inline_ui_image_grid_opt_in(1) == {"inline_ui_image_grid": True}
-    for off in (False, 0, "", None):
+    offs: list[Any] = [False, 0, "", None]
+    for off in offs:
         assert inline_ui_image_grid_opt_in(off) == {}
 
 
@@ -72,7 +79,7 @@ def test_image_grid_defaults_strips_top_level_and_keeps_original_title() -> None
         "columns": 2,
         "images": [{"src": "/tmp/my shot.png"}],  # no "label" key when omitted
     }
-    assert widget["terminal"] == "**Shots view**\n\n![my shot.png](</tmp/my shot.png>)"
+    assert widget["terminal"] == "**Shots view**\n\n![my shot.png](/tmp/my%20shot.png)"
 
 
 def test_image_grid_escapes_title_and_alt_markdown_and_uses_labels() -> None:
@@ -95,9 +102,9 @@ def test_image_grid_escapes_title_and_alt_markdown_and_uses_labels() -> None:
     assert widget["terminal"] == (
         r"**Q1 \*growth\* \[net\] \\ path**"
         "\n\n"
-        r"![1. Before \[draft\] \\ *](</tmp/before[1].png>)"
+        r"![1. Before \[draft\] \\ *](/tmp/before[1].png)"
         "\n\n"
-        r"![after.png](</tmp/sub/after.png>)"
+        r"![after.png](/tmp/sub/after.png)"
     )
 
 
@@ -107,7 +114,9 @@ def test_utf16_boundaries_and_16_item_bound() -> None:
         title="😀" * 128,  # 256 UTF-16 units, 128 code points
         images=[{"src": "/" + "😀" * 500 + ".png", "label": "😀" * 64}],  # src > 1024!
     )
-    ok["images"] = [{"src": "/" + "a" * 1018, "label": "😀" * 64}]  # 1 + 1018 = 1019 utf16 <= 1024
+    ok["images"] = [
+        {"src": "/" + "a" * 1014 + ".png", "label": "😀" * 64}
+    ]  # 1 + 1014 + 4 = 1019 utf16 <= 1024
     widget = _validate_widget(ok)
     assert widget is not None
 
@@ -174,7 +183,15 @@ def test_image_grid_rejects_invalid_structure(bad: dict[str, object]) -> None:
         "/tmp/a\ufeffb.png",  # BOM anywhere (JS trim parity)
         "/tmp/a.png\ufeff",
         "\ufeff/tmp/a.png",
-        "/tmp/" + "a" * 1024,  # 5 + 1024 = 1029 UTF-16 units > 1024
+        "/tmp/" + "a" * 1024,  # 5 + 1024 = 1029 UTF-16 units > 1024 (and no .png suffix)
+        "/tmp/no_extension",
+        "/tmp/diagram.svg",
+        "/tmp/scan.tiff",
+        "/tmp/scan.tif",
+        "/tmp/pic.heic",
+        "/tmp/pic.heif",
+        "/tmp/pic.avif",
+        "/tmp/notes.txt",
     ],
 )
 def test_image_grid_rejects_invalid_src(src: str) -> None:
@@ -197,6 +214,13 @@ def test_image_grid_rejects_invalid_src(src: str) -> None:
         "a\x85b",
         "x" * 129,
         "😀" * 65,
+        "Before \u202eeliF\u202c after",
+        "\u202abidi",
+        "\u202drtl",
+        "\u2066isolate",
+        "\u2067isolate",
+        "\u2068isolate",
+        "tail\u2069",
     ],
 )
 def test_image_grid_rejects_invalid_label(label: object) -> None:
@@ -227,25 +251,25 @@ def test_project_inline_ui_span_placement_is_capability_gated_and_basis_identica
     # Identical basis text for every viewer (durable journal basis is p_none).
     assert p_none["text"] == p_base["text"] == p_grid["text"]
     assert "lop-ui" not in p_grid["text"]
-    assert "![前 Before 🚀](</tmp/b 1.png>)" in p_grid["text"]
+    assert "![前 Before 🚀](/tmp/b%201.png)" in p_grid["text"]
 
     for p in (p_none, p_base):
         widgets = p.get("inline_ui", {}).get("widgets", [])
         assert all(w["payload"]["type"] != "image_grid" for w in widgets)
 
+    assert "inline_ui" in p_grid
     gwidgets = p_grid["inline_ui"]["widgets"]
     assert len(gwidgets) == 1
     place = gwidgets[0]
-    assert place["payload"] == _validate_widget(grid)["payload"]
-    span = place["span"]
+    expected = _validate_widget(grid)
+    assert expected is not None
+    assert place["payload"] == expected["payload"]
+    span = place.get("span")
     assert type(span) is int
-    assert span == _utf16_length(
-        "\n\n**Pair 😀**\n\n![前 Before 🚀](</tmp/b 1.png>)\n\n![a.png](</tmp/a.png>)\n\n"
-    )
+    expected_f = "\n\n**Pair 😀**\n\n![前 Before 🚀](/tmp/b%201.png)\n\n![a.png](/tmp/a.png)\n\n"
+    assert span == _utf16_length(expected_f)
     block = _u16_slice(p_grid["text"], place["offset"], place["offset"] + span)
-    assert block == (
-        "\n\n**Pair 😀**\n\n![前 Before 🚀](</tmp/b 1.png>)\n\n![a.png](</tmp/a.png>)\n\n"
-    )
+    assert block == expected_f
     assert block.strip() in p_grid["text"]
     # Offset sits on a line boundary and end of span sits on a line boundary.
     u16 = p_grid["text"].encode("utf-16-le")
@@ -269,6 +293,7 @@ def test_mixed_widgets_offsets_non_overlap_and_grid_only_filter_preserves_bar() 
     )
     # Rich viewers share byte-identical text whether or not image_grid is enabled.
     assert proj["text"] == proj_no_grid["text"]
+    assert "inline_ui" in proj
     widgets = proj["inline_ui"]["widgets"]
     kinds = [w["payload"]["type"] for w in widgets]
     assert kinds == ["image_grid", "bar", "provider-login"]
@@ -278,6 +303,7 @@ def test_mixed_widgets_offsets_non_overlap_and_grid_only_filter_preserves_bar() 
         span = w.get("span", 0)
         assert w["offset"] >= prev_end
         prev_end = w["offset"] + span
+    assert "inline_ui" in proj_no_grid
     no_grid_widgets = proj_no_grid["inline_ui"]["widgets"]
     assert [w for w in no_grid_widgets if w["payload"]["type"] == "bar"] == [
         w for w in widgets if w["payload"]["type"] == "bar"
@@ -400,3 +426,216 @@ def test_instructions_contains_parseable_valid_image_grid_example() -> None:
     assert grids, f"expected image_grid example in INSTRUCTIONS, got {found}"
     for g in grids:
         assert _validate_widget(g) is not None
+
+
+def test_allowed_grid_suffixes_subset_and_tui_decode(tmp_path: Any) -> None:
+    from PIL import Image as PILImage
+
+    from local_operator.session.media import INLINE_IMAGE_TYPES
+    from local_operator.tui.widgets.image_block import _decode
+    from local_operator.tui.widgets.image_grid_block import (
+        _RASTER_MIMES,
+        _load_local_image,
+    )
+
+    expected = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"})
+    assert ALLOWED_GRID_EXTENSIONS == expected
+    # Every producer-allowed suffix is servable by the mobile relay AND loadable
+    # and decodable by the TUI tile pipeline.
+    assert ALLOWED_GRID_EXTENSIONS <= set(INLINE_IMAGE_TYPES)
+    assert ALLOWED_GRID_EXTENSIONS <= set(_RASTER_MIMES)
+    for ext in sorted(expected):
+        fmt = {"jpg": "JPEG", "jpeg": "JPEG"}.get(ext[1:], ext[1:].upper())
+        p = tmp_path / f"tile{ext}"
+        PILImage.new("RGB", (32, 20), (120, 80, 40)).save(p, format=fmt)
+        # Case-insensitive acceptance on schema.
+        assert _validate_widget(_src(images=[{"src": str(p).upper()}])) is not None
+        b64, mime, w, h = _load_local_image(str(p))
+        assert b64 is not None and mime == INLINE_IMAGE_TYPES[ext] and (w, h) == (32, 20)
+        assert _decode(b64, mime) is not None
+    # Emoji filenames still pass Python's category-C parity with TS regex.
+    assert _validate_widget(_src(images=[{"src": "/tmp/😀.png"}])) is not None
+
+
+def test_fallback_f_destinations_parse_everywhere() -> None:
+    import re
+
+    from markdown_it import MarkdownIt
+
+    md = MarkdownIt()
+    phone_re = re.compile(r"!\[([^\]]*)\]\(([^)\s]+)\)")
+    for src, expected_dest in [
+        ("/tmp/a.png", "/tmp/a.png"),
+        ("/tmp/my shot.png", "/tmp/my%20shot.png"),
+        ("/tmp/pic(1).png", "/tmp/pic%281%29.png"),
+    ]:
+        w = _validate_widget(_src(images=[{"src": src, "label": "Before"}]))
+        assert w is not None
+        term = w["terminal"]
+        assert "<" not in term and ">" not in term
+        assert f"![Before]({expected_dest})" in term
+        m = phone_re.search(term)
+        assert m is not None and m.group(2) == expected_dest
+        tokens = md.parse(term)
+        imgs = [
+            child
+            for t in tokens
+            if t.type == "inline" and t.children
+            for child in t.children
+            if child.type == "image"
+        ]
+        assert len(imgs) == 1
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        _src(images=[{"src": f"/tmp/p{i}.png"} for i in range(17)]),
+        _src(images=[{"src": "/tmp/a.png", "caption": "Before"}, {"src": "/tmp/b.png"}]),
+        _src(images=[{"src": "shots/a.png"}, {"src": "/tmp/b.png"}]),
+        _src(images=[{"src": "/tmp/a.png", "label": "L" * 129}]),
+        _src(images=[{"src": "https://example.com/a.png"}, {"src": "/tmp/b.png"}]),
+        _src(columns=9, images=[{"src": "/tmp/odd.xyz", "label": "Odd"}]),
+        _src(title="Bad\nLabel" if False else "Bad title", images="not-a-list"),
+    ],
+)
+def test_invalid_image_grid_salvages_fallback_never_silently_dropped(
+    bad: dict[str, object],
+) -> None:
+    source = f"Here is the comparison.\n\n{_fence(bad)}\n\nTakeaway in prose.\n"
+    caps_none = frozenset()
+    caps_grid = frozenset({INLINE_UI_V1, INLINE_UI_IMAGE_GRID_V1})
+    p_none = project_inline_ui(source, streaming=False, source_version=1, capabilities=caps_none)
+    p_grid = project_inline_ui(source, streaming=False, source_version=1, capabilities=caps_grid)
+    # Capability-independent text with zero image_grid placements.
+    assert p_none["text"] == p_grid["text"]
+    assert "inline_ui" not in p_grid
+    text = p_grid["text"]
+    assert "Here is the comparison." in text and "Takeaway in prose." in text
+    assert text.index("Here is the comparison.") < text.index("Takeaway in prose.")
+
+    segs = extract_terminal_image_grid_segments(source, streaming=False)
+    assert all(kind == "prose" for kind, _ in segs)
+    joined_prose = "\n\n".join(
+        seg[1] for seg in segs if seg[0] == "prose" and isinstance(seg[1], str)
+    )
+    assert "Takeaway in prose." in joined_prose
+
+    if isinstance(bad["images"], str):
+        # Zero recoverable src items -> literal fenced block survives verbatim.
+        assert "```lop-ui" in text and "not-a-list" in text
+    else:
+        local_paths = [
+            item["src"]
+            for item in bad["images"]  # type: ignore[index]
+            if isinstance(item, dict)
+            and isinstance(item.get("src"), str)
+            and item["src"].startswith("/tmp/")
+        ]
+        assert local_paths
+        assert text.count("![") == len(local_paths)
+        assert joined_prose.count("![") == len(local_paths)
+        for p in local_paths:
+            assert p in text
+        # Over-length label in fallback is still single-line and capped.
+        assert "L" * 129 not in text
+
+
+def test_invalid_image_grid_pure_literal_when_no_safe_src() -> None:
+    bad = _fence(
+        {"type": "image_grid", "title": "Only URLs", "images": [{"src": "https://x/a.png"}]}
+    )
+    p = project_inline_ui(bad, streaming=False, source_version=1, capabilities=frozenset())
+    assert bad in p["text"] and "inline_ui" not in p
+    # Invalid non-grid charts keep historical drop behavior unchanged.
+    bar_bad = _fence({"type": "bar", "title": "B", "data": [["x", None]]})
+    pb = project_inline_ui(bar_bad, streaming=False, source_version=1, capabilities=frozenset())
+    assert pb == {"text": "\n"}
+
+
+def test_ordered_segment_extractors_terminal_and_overlay() -> None:
+    g1 = _src(title="G1", images=[{"src": "/tmp/g1.png"}])
+    g2 = _src(title="G2", images=[{"src": "/tmp/g2.png"}])
+    source = f"Alpha\n\n{_fence(g1)}\n\nMiddle\n\n{_fence(g2)}\n\nOmega"
+
+    def tag(segs: Sequence[InlineGridSegment]) -> list[str]:
+        out: list[str] = []
+        for seg in segs:
+            if seg[0] == "prose" and isinstance(seg[1], str):
+                out.append(f"prose:{seg[1]}")
+            elif isinstance(seg[1], dict):
+                out.append(f"grid:{seg[1]['title']}")
+        return out
+
+    expected = [
+        "prose:Alpha",
+        "grid:G1",
+        "prose:Middle",
+        "grid:G2",
+        "prose:Omega",
+    ]
+    assert tag(extract_terminal_image_grid_segments(source, streaming=False)) == expected
+
+    proj = project_inline_ui(
+        source,
+        streaming=False,
+        source_version=1,
+        capabilities=frozenset({INLINE_UI_V1, INLINE_UI_IMAGE_GRID_V1}),
+    )
+    assert "inline_ui" in proj
+    env = {
+        "version": 1,
+        "messages": {
+            "m1": {"version": 1, "text": proj["text"], "widgets": proj["inline_ui"]["widgets"]}
+        },
+    }
+    assert tag(extract_image_grid_segments_overlay(proj["text"], "m1", env)) == expected
+    # Flat compatibility wrappers stay consistent.
+    md, grids = extract_image_grids_overlay(proj["text"], "m1", env)
+    assert md == "Alpha\n\nMiddle\n\nOmega" and [g["title"] for g in grids] == ["G1", "G2"]
+
+    # Non-opted overlay: ONE prose segment with F intact and zero grids.
+    proj_no = project_inline_ui(
+        source, streaming=False, source_version=1, capabilities=frozenset({INLINE_UI_V1})
+    )
+    env_no = {
+        "version": 1,
+        "messages": {"m1": {"version": 1, "text": proj_no["text"], "widgets": []}},
+    }
+    segs_no = extract_image_grid_segments_overlay(proj_no["text"], "m1", env_no)
+    assert len(segs_no) == 1 and segs_no[0][0] == "prose" and segs_no[0][1] == proj_no["text"]
+    assert "![" in segs_no[0][1]
+
+    # Malformed span fails closed to one prose segment keeping F.
+    env_bad = copy.deepcopy(env)
+    env_bad["messages"]["m1"]["widgets"][0]["span"] = 10**7
+    segs_bad = extract_image_grid_segments_overlay(proj["text"], "m1", env_bad)
+    assert len(segs_bad) == 1 and segs_bad[0][0] == "prose" and "![" in segs_bad[0][1]
+
+    # Pure-grid and adjacent grids emit zero whitespace-only prose segments.
+    assert extract_terminal_image_grid_segments(_fence(g1), streaming=False)[0][0] == "grid"
+    assert len(extract_terminal_image_grid_segments(_fence(g1), streaming=False)) == 1
+    adj = extract_terminal_image_grid_segments(f"{_fence(g1)}\n{_fence(g2)}", streaming=False)
+    assert [k for k, _ in adj] == ["grid", "grid"]
+    # Leading code indentation on prose survives cleaning.
+    indented = extract_terminal_image_grid_segments(
+        f"Intro\n\n{_fence(g1)}\n\n    indented code\n", streaming=False
+    )
+    assert indented[-1] == ("prose", "    indented code")
+
+
+def test_every_guide_fenced_lop_ui_block_validates() -> None:
+    import re
+    from pathlib import Path
+
+    guide = (
+        Path(__file__).resolve().parents[3] / "local_operator" / "guides" / "inline-ui" / "GUIDE.md"
+    ).read_text(encoding="utf-8")
+    blocks = re.findall(r"```lop-ui\n(.*?)\n```", guide, flags=re.S)
+    assert blocks, "GUIDE.md must contain fenced lop-ui examples"
+    types = []
+    for raw in blocks:
+        widget = _validate_widget(json.loads(raw))
+        assert widget is not None, f"GUIDE.md example failed validation: {raw}"
+        types.append(widget["payload"]["type"])
+    assert "image_grid" in types and "table" in types

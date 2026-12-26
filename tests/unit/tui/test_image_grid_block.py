@@ -8,6 +8,8 @@ from typing import Any
 import pytest
 from PIL import Image as PILImage
 from PIL import ImageDraw
+from rich.text import Text
+from textual.content import Content
 
 from local_operator.harness.types import Message
 from local_operator.session.inline_ui_text import (
@@ -81,6 +83,7 @@ def _assert_row_alignment(gb: ImageGridBlock) -> list[list[ImageBlock]]:
         assert len({im.region.width for im in row_ims}) == 1
         cap_ys = set()
         for im in row_ims:
+            assert im.parent is not None
             caps = list(im.parent.query(".grid-caption"))
             assert len(caps) == 1
             cap = caps[0]
@@ -172,12 +175,19 @@ async def test_column_counts_and_narrow_clamping_and_resize(grid_images) -> None
         r4 = _assert_row_alignment(gb4)
         assert len(r4) == 1 and len(r4[0]) == 4
 
-        # Narrow 80 cols clamps columns 4 -> 2 without duplicating widgets.
+        # Narrow 80 cols keeps 3 columns (D7 threshold 22 cells/col); columns 4
+        # therefore lays out 3 + 1 without duplicating widgets, and narrows to 2
+        # on a ~52-col terminal.
         await pilot.resize_terminal(80, 56)
         for _ in range(5):
             await pilot.pause()
         r4_narrow = _assert_row_alignment(gb4)
-        assert len(r4_narrow) == 2 and all(len(r) == 2 for r in r4_narrow)
+        assert len(r4_narrow) == 2 and [len(r) for r in r4_narrow] == [3, 1]
+        await pilot.resize_terminal(52, 56)
+        for _ in range(5):
+            await pilot.pause()
+        r4_tiny = _assert_row_alignment(gb4)
+        assert len(r4_tiny) == 2 and all(len(r) == 2 for r in r4_tiny)
         await pilot.resize_terminal(120, 56)
         for _ in range(5):
             await pilot.pause()
@@ -215,8 +225,8 @@ async def test_labels_basenames_clamping_and_missing_or_nonraster_receipts(
     tmp_path: Path, grid_images
 ) -> None:
     missing = str(tmp_path / "does_not_exist.png")
-    svg = tmp_path / "vector.svg"
-    svg.write_text("<svg xmlns='http://www.w3.org/2000/svg'/>")
+    corrupt = tmp_path / "corrupt.png"
+    corrupt.write_bytes(b"this is not valid png bytes at all")
     long_label = (
         "Long label wrapping to two lines with clean ellipsis truncation in its tile caption box"
     )
@@ -224,7 +234,7 @@ async def test_labels_basenames_clamping_and_missing_or_nonraster_receipts(
         [
             {"src": missing, "label": "Missing file"},
             {"src": grid_images["a1.png"]},  # basename fallback
-            {"src": str(svg), "label": "SVG not allowed"},
+            {"src": str(corrupt), "label": "Corrupt image"},
             {"src": grid_images["b2.png"], "label": long_label},
         ],
         columns=2,
@@ -242,13 +252,19 @@ async def test_labels_basenames_clamping_and_missing_or_nonraster_receipts(
         assert ims[0]._pil is None and ims[2]._pil is None
         assert ims[1]._pil is not None and ims[3]._pil is not None
         caps = list(gb.query(".grid-caption"))
-        texts = [c.render().plain for c in caps]
-        assert "a1.png" in texts[1]
-        assert "SVG not allowed" in texts[2]
+        rendered: list[Content] = []
         for c in caps:
-            lines = c.render().plain.split("\n")
+            r = c.render()
+            assert isinstance(r, Content)
+            rendered.append(r)
+        texts = [r.plain for r in rendered]
+        assert "a1.png" in texts[1]
+        assert "Corrupt image" in texts[2]
+        for c, r in zip(caps, rendered, strict=True):
+            lines = r.plain.split("\n")
             assert 1 <= len([ln for ln in lines if ln]) <= 2
-            assert c.styles.height.value in (1, 2) if hasattr(c.styles.height, "value") else True
+            height = c.styles.height
+            assert height is not None and height.value in (1, 2)
     finally:
         await cm.__aexit__(None, None, None)
 
@@ -273,7 +289,17 @@ async def test_text_mode_renders_aligned_receipts(
         app._append_block(gb)
         for _ in range(5):
             await pilot.pause()
-        _assert_row_alignment(gb)
+        # D3: text mode never mounts tall blank ImageBlock boxes; it renders a
+        # compact 2-line-per-row text body with labels readable and no repetition.
+        assert gb.all_image_blocks() == []
+        assert gb.region.height <= 10
+        lines = []
+        for w in gb.query(".grid-text-line1"):
+            rendered = w.render()
+            assert isinstance(rendered, Content)
+            lines.append(rendered.plain.replace("\u2066", "").replace("\u2069", "").strip())
+        assert len(lines) == 2
+        assert "B" in lines[0] and "A" in lines[1]
     finally:
         await cm.__aexit__(None, None, None)
 
@@ -328,7 +354,9 @@ async def test_live_stream_and_message_end_mount_once_and_remove_fallback_links(
         for gb in app.query(ImageGridBlock):
             _assert_row_alignment(gb)
         for ab in app.query(AssistantBlock):
-            assert "![" not in ab._content.plain and "lop-ui" not in ab._content.plain
+            content = ab._content
+            assert isinstance(content, Text)
+            assert "![" not in content.plain and "lop-ui" not in content.plain
     finally:
         await cm.__aexit__(None, None, None)
 
@@ -357,6 +385,7 @@ async def test_replay_mounts_inprocess_and_attached_overlay_grids_once(grid_imag
         capabilities=frozenset({INLINE_UI_V1, INLINE_UI_IMAGE_GRID_V1}),
     )
     m_att = Message.assistant(proj["text"])
+    assert "inline_ui" in proj
     m_att._inline_ui_overlay = {
         "version": 1,
         "messages": {
@@ -377,9 +406,15 @@ async def test_replay_mounts_inprocess_and_attached_overlay_grids_once(grid_imag
         for gb in grids:
             assert gb.grid_payload["title"] == "ReplayGrid"
             _assert_row_alignment(gb)
-            caps = [c.render().plain for c in gb.query(".grid-caption")]
-            assert caps == ["Before", "After"], caps
+            caps = []
+            for c in gb.query(".grid-caption"):
+                r = c.render()
+                assert isinstance(r, Content)
+                caps.append(r.plain)
+            assert caps == ["\u2066Before\u2069", "\u2066After\u2069"], caps
         for ab in app.query(AssistantBlock):
-            assert "![" not in ab._content.plain and "lop-ui" not in ab._content.plain
+            content = ab._content
+            assert isinstance(content, Text)
+            assert "![" not in content.plain and "lop-ui" not in content.plain
     finally:
         await cm.__aexit__(None, None, None)
