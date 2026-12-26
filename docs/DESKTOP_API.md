@@ -2241,8 +2241,9 @@ never starts one, and answers from disk if it does not.
 HTTP shutdown/last-reader cleanup only disposes the viewer; it never stops work.
 
 **A brand-new local conversation's first prompt is queued inbox-first, not awaited
-across the bind.** When the bridge is local and not a peer row, `remote.is_cold` or
-`not remote.owner_reachable` or `remote.recovering` holds, the session is not
+across the bind.** When the bridge is local and not a peer row, `remote.is_cold`
+is strictly `True` (non-cold facades keep direct `admit_prompt` so `RuntimeRetiring`
+`409 runtime_retiring` and `TurnInFlight` semantics surface), the session is not
 explicitly stopped, the transcript is empty (absent or zero-byte plain file, no
 archive), there is NO `attachment.json` or `local-team-binding.json`/unbound `mesh.json` stamp (so no
 pending team/agent restore or authority re-authorization), and the request is an

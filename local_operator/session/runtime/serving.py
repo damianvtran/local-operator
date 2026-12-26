@@ -6801,8 +6801,13 @@ class ServingSessionHandle(SessionHandle):
         is not held out by ``_reserved_by_owner`` forever). Returns ``None``
         without touching ``command.admitted`` when spooling is unsafe or failed:
         audio bytes cannot ride ``InboxLine``, an explicit user stop must never
-        be woken, or the command is already durable/spooled.
+        be woken, or the command is already durable/spooled. Harness/judge
+        continuations are NEVER spooled as SOURCE_USER owner prompts: the judge
+        publishes ``waiting`` and re-arms at the next turn end with a fresh id.
         """
+        if command.harness_injected or command.goal_context is not None:
+            return None
+
         from local_operator.session.runtime.inbox import (
             SOURCE_USER,
             SPOOL_RECEIPT_PROMPT,
@@ -7114,7 +7119,13 @@ class ServingSessionHandle(SessionHandle):
                         raise
                     except Exception as exc:  # noqa: BLE001 — classified below
                         if not command.admitted.done() and _is_turn_in_flight_error(exc):
-                            if retries_left > 0 and not self._disposing and not command.interrupted:
+                            if (
+                                not command.harness_injected
+                                and command.goal_context is None
+                                and retries_left > 0
+                                and not self._disposing
+                                and not command.interrupted
+                            ):
                                 retries_left -= 1
                                 delay = min(
                                     _TURN_IN_FLIGHT_RETRY_BASE_S * (2**retry_step),

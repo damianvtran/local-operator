@@ -2632,11 +2632,12 @@ async def _queue_cold_first_prompt(
     disqualify an EMPTY, locally bound conversation. Scope exclusions are
     deliberate and shared with ``control_only_acquire`` via one predicate:
     non-empty follow-ups, ``attachment.json``/pre-binding sessions, ``steer``/
-    ``queue``/``both``/raw audio/on_screen, explicitly stopped sessions and peer
-    remotes keep direct admission (returning ``status: "admitted"`` once the
-    runtime owns the turn, or the busy queue's ``"queued"``).
+    ``queue``/``both``/raw audio/on_screen, explicitly stopped sessions, peer
+    remotes and NON-COLD facades (``is_cold is not True``) keep direct admission
+    (returning ``status: "admitted"`` once the runtime owns the turn, or the
+    busy queue's ``"queued"``).
 
-    A local cold / not-ready send writes the inbox row + owed-turn obligation
+    A local cold-facade send writes the inbox row + owed-turn obligation
     (``raise_reader=True`` as a backstop) and hands ONE extra bridge reference
     (acquired BEFORE the row is committed) to ``_hold_warm_for_queued_rows`` so
     ``bridge.warm()`` survives request release even when no SSE viewer is open.
@@ -2652,18 +2653,16 @@ async def _queue_cold_first_prompt(
     remote = getattr(bridge, "remote", None)
     if remote is None or getattr(bridge, "remote_row", None) is not None:
         return None
-    if not getattr(remote, "can_ever_bind", True):
+    if getattr(remote, "can_ever_bind", True) is False:
         return None
-    # Warm AND reachable AND not recovering: bind is already warm and fast, so
-    # direct admit_prompt (which preserves steer/TurnInFlight semantics on a
-    # live socket) is strictly better than a spool hop.
-    if (
-        getattr(remote, "owner_reachable", False)
-        and not getattr(remote, "is_cold", False)
-        and not getattr(remote, "recovering", False)
-    ):
+    # Cold queue applies ONLY to genuinely cold facades (strict bool ``True``).
+    # Non-cold facades have a bound/attached socket where direct admit_prompt is
+    # already fast and MUST preserve RuntimeRetiring (409 runtime_retiring) and
+    # TurnInFlight semantics — never spool behind a retiring owner's back. (Also
+    # never treat stub ``__getattr__`` callables for ``is_cold`` as truthy.)
+    if getattr(remote, "is_cold", None) is not True:
         return None
-    if await remote.session_was_stopped():
+    if (await remote.session_was_stopped()) is True:
         return None
 
     from local_operator.mobile.attach_client import find_runtime_record
