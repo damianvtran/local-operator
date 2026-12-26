@@ -390,9 +390,9 @@ def test_icon_source_ships_as_package_data_and_survives_slim_wheel() -> None:
     pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
     setuptools_cfg = pyproject["tool"]["setuptools"]
     patterns = setuptools_cfg["package-data"]["local_operator"]
-    assert any(PurePosixPath(rel_to_pkg).match(p) for p in patterns), (
-        f"{rel_to_pkg} is not matched by package-data local_operator globs: {patterns}"
-    )
+    assert any(
+        PurePosixPath(rel_to_pkg).match(p) for p in patterns
+    ), f"{rel_to_pkg} is not matched by package-data local_operator globs: {patterns}"
     excludes = setuptools_cfg.get("exclude-package-data", {})
     exclude_patterns = [*excludes.get("*", []), *excludes.get("local_operator", [])]
     assert not any(PurePosixPath(rel_to_pkg).match(p) for p in exclude_patterns)
@@ -463,9 +463,9 @@ def test_bootstrap_installs_policy_and_icon_from_slim_wheel_layout(
         helper_dest = tmp_path / "usr-local" / "operator-admin"
         policy_dest = tmp_path / "usr-share" / "policy.policy"
         icon_dest = tmp_path / "usr-share" / "icons" / "local-operator.png"
-        slim_pb.HELPER_PATH = helper_dest
-        slim_pb.POLICY_PATH = policy_dest
-        slim_pb.ICON_DEST = icon_dest
+        setattr(slim_pb, "HELPER_PATH", helper_dest)
+        setattr(slim_pb, "POLICY_PATH", policy_dest)
+        setattr(slim_pb, "ICON_DEST", icon_dest)
         script = slim_pb.build_bootstrap_script()
     finally:
         sys.modules.pop(spec.name, None)
