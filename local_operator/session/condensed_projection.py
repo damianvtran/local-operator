@@ -40,6 +40,7 @@ import re
 import unicodedata
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from typing import Any, Callable, Iterable, Literal, Mapping, Sequence
 
 # ---------------------------------------------------------------------------
@@ -121,7 +122,6 @@ _SENDER_FIELD_MAX_CHARS = 120
 SEGMENT_INTENT_MAX_CHARS = 120
 SEGMENT_MAX_INTENTS = 8
 _WHITESPACE_RUN = re.compile(r"\s+")
-_TRAILING_INTENT_PUNCT = re.compile(r"[\s.\u2026:]+$")
 _TRAILING_SEPARATORS = re.compile(r"[\\/]+$")
 _PATH_SEPARATOR = re.compile(r"[\\/]")
 _CONTROL_SEQUENCES = re.compile(
@@ -2214,14 +2214,48 @@ def normalize_intent(value: Any) -> str | None:
     stay small and deterministic. Returns ``None`` for non-strings or strings
     that become empty after normalization.
     """
-    cleaned = _sanitize_intent_value(value)
+    cleaned = _normalize_intent_text(value) if isinstance(value, str) else None
+    return cleaned
+
+
+@lru_cache(maxsize=8192)
+def _normalize_intent_text(text: str) -> str | None:
+    """Memoised body of :func:`normalize_intent` (pure in a ``str`` input).
+
+    Hydrating a long session's index replays every persisted condensed segment,
+    and each one re-normalises intents that were normalised before they were
+    written (59,845 calls measured on the 296k-row session). The sanitizer is
+    deterministic and its output is a short string, so a bounded cache turns the
+    repeat into a dict hit without changing any result.
+    """
+    cleaned = _sanitize_intent_value(text)
     if not cleaned:
         return None
-    cleaned = _TRAILING_INTENT_PUNCT.sub("", cleaned)
+    cleaned = _strip_trailing_intent_punct(cleaned)
     if len(cleaned) > SEGMENT_INTENT_MAX_CHARS:
         # Re-strip trailing whitespace/punctuation exposed by the character cap.
-        cleaned = _TRAILING_INTENT_PUNCT.sub("", cleaned[:SEGMENT_INTENT_MAX_CHARS])
+        cleaned = _strip_trailing_intent_punct(cleaned[:SEGMENT_INTENT_MAX_CHARS])
     return cleaned or None
+
+
+_TRAILING_INTENT_PUNCT_CHARS = ".\u2026:"
+
+
+def _strip_trailing_intent_punct(text: str) -> str:
+    """Drop trailing ``.``, ``…``, ``:`` and whitespace from an intent.
+
+    The sanitizer already collapses every whitespace run to one ASCII space, so
+    this is a character-strip from the end instead of a regex sub at the end of
+    every intent, which was 90k regex calls per long-session index hydration.
+    """
+    end = len(text)
+    while end:
+        char = text[end - 1]
+        if char in _TRAILING_INTENT_PUNCT_CHARS or char.isspace():
+            end -= 1
+            continue
+        break
+    return text[:end]
 
 
 def _dedupe_normalized_intents(raw_items: Iterable[Any]) -> tuple[str, ...]:
