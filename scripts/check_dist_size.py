@@ -21,8 +21,8 @@ JSON from PyPI and computes::
     cadence          = releases first uploaded in the last 30 days / 30   (per day)
     bytes_per_release = the wheels this release uploads: pure + macOS when both are
                        in the directory; with only the pure wheel (PR CI, and
-                       release-build before keyagent-macos), pure + (pure + 0.07 MiB
-                       for the key-agent helper the macOS wheel adds)
+                       release-build before keyagent-macos), pure + (pure + 0.35 MiB
+                       for the signed macOS bundles the macOS wheel adds)
     runway_days      = (PROJECT_CAP - used) / (bytes_per_release * cadence)
 
 Under :data:`RUNWAY_WARN_DAYS` (60) it prints a ``::warning::`` — the retention
@@ -44,21 +44,32 @@ headroom after legitimate code growth (#5808) — 766 B over the 23.39 line — 
 release budget still had ~0.5 MiB headroom (at 24.0 MiB pure then, the runway was
 ~61.9 days, above the 60-day warning).
 
-Re-derived 2026-12-25 to 25.0 MiB: four new shipped locale catalogue directories
-(``ar``, ``ko``, ``pt``, ``uk``) add 1,015,843 B (0.969 MiB compressed: ``ar``
-261,025 B, ``ko`` 247,628 B, ``pt`` 224,086 B, ``uk`` 283,104 B) plus ~0.07 MiB of lazy
-relay web bundles on top of a ~23.7 MiB ``main`` wheel, reaching 25,951,981 B
-(24.75 MiB) after ``slim_wheel.py`` (which already strips all removable build inputs
-and comments). Live PyPI measurement on 2026-12-25: 21,030,651,735 B remaining at
-8.17 releases/day (245 in 30 d). At that cadence a 24.75 MiB pure wheel (plus the
-macOS key-agent overhead) gives 49.5 days of runway, and even ``main`` without these
-locales (~23.71 MiB pure) gives ~51.7 days: the 60-day mark is already crossed on
-``main`` and serves as the retention warning signal (retention is the operator's
-decision, per AGENTS.md), while the 21-day hard fail (``RUNWAY_FAIL_DAYS``) is
-unchanged and keeps >28 days of headroom (~2.3x) at the new budget (49.5 days at the
-measured 24.75 MiB pure wheel, ~49.0 days at the 25.0 MiB ceiling). So:
+Re-derived 2026-12-25 to 25.0 MiB (superseded 2026-12-26; kept as dated history):
+four new shipped locale catalogue directories (``ar``, ``ko``, ``pt``, ``uk``) were
+estimated to add 1,015,843 B (0.969 MiB compressed: ``ar`` 261,025 B, ``ko`` 247,628 B,
+``pt`` 224,086 B, ``uk`` 283,104 B) plus ~0.07 MiB of lazy relay web bundles on top of
+a ~23.7 MiB ``main`` wheel, estimated at 25,951,981 B (24.75 MiB) after
+``slim_wheel.py`` (which already strips all removable build inputs and comments).
+Live PyPI measurement on 2026-12-25 was 21,030,651,735 B remaining at 8.17 releases/day
+(245 in 30 d), giving an estimated 49.5 days at that 24.75 MiB pure estimate (~49.0 days
+at the 25.0 MiB ceiling) and ~51.7 days for ``main`` without those locales (~23.71 MiB).
 
-* ``BUDGET`` (25.0 MiB) FAILS the build: a wheel that silently stopped being slimmed,
+Re-derived 2026-12-26 from 25.0 to 25.6 MiB: that 2026-12-25 estimate was overtaken by
+the real 0.133.0 build. Actual slim ``0.133.0`` pure wheel measured 26,075,947 B
+(24.87 MiB) and macOS wheel 26,436,981 B (25.21 MiB) on ``publish.yml`` run
+``51965472089`` (``v0.133.0`` on ``adb20dc1f8`` — tag unpublished to PyPI, left
+immutable); growth over ``0.132.55`` pure (24,765,608 B) is measured feature weight
+(4 new shipped locale catalogues + ``RECORD`` entries + relay bundles), which
+``slim_wheel.py`` already slims to the lossless floor. Live PyPI measurement on
+2026-12-26: 20,584,962,351 B remaining of ``PROJECT_CAP`` (11,627,292,369 B used of
+32,212,254,720 B / 30 GiB) at 8.47 releases/day (254 in 30 d). At the measured ``0.133.0`` wheel pair
+(26,075,947 + 26,436,981 = 52,512,928 B per release) runway is 46.3 days; at the new
+worst-case budget ceiling (25.6 MiB macOS + 25.2 MiB PR pure = 53,267,660 B per
+release) worst-case runway is 45.64 days (45.6 days — ~2.17x the unchanged 21-day
+``RUNWAY_FAIL_DAYS`` hard fail, with ~24.6 days of headroom). ``RUNWAY_WARN_DAYS``
+(60-day warning) and operator ownership of PyPI retention are unchanged. So:
+
+* ``BUDGET`` (25.6 MiB) FAILS the build: a wheel that silently stopped being slimmed,
   or picked up a stray large asset, fails here instead of on PyPI after a tag exists.
 * ``WARN_AT`` (21.5 MiB) prints a ``::warning::``: growth is creeping toward the line.
 
@@ -68,18 +79,22 @@ THE PR WHEEL IS LIGHTER THAN THE RELEASE WHEEL, so PR CI checks a tighter line.
 Since 2026-11-16 ``ci.yml``'s packaging-smoke wheel and ``release-gate.yml``'s wheel
 build the phone bundle before ``python -m build``, exactly as ``publish.yml`` does, so
 they carry the bundle and are slimmed to the release shape (``slim_wheel.py`` drops the
-web build inputs once ``dist/`` is present). The remaining gap is the key-agent helper
-(~0.07 MiB, macOS wheel only); before that change the PR wheel also lacked the bundle
-and the gap was ~0.37 MiB. Checked against the plain 25.0 MiB budget, the first red
-would come from ``publish.yml``'s ``keyagent-macos`` job — after the tag exists.
-``ci.yml`` and ``release-gate.yml`` therefore pass ``--budget-mib 24.89``: the 25.0 MiB
-release budget minus the ~0.07 MiB key-agent overhead minus a 0.04 MiB margin
-(25.0 - 0.07 - 0.04 = 24.89), so a jump goes red on the PR that causes it while
-staying under the release budget.
-Re-measure the overhead (and this margin) if the helper changes size materially.
-The overhead was re-measured 2026-12-24 on the PyPI files of 0.131.0, 0.132.0,
-0.132.1 and 0.132.2: the macOS wheel is 72,822-72,865 B (~0.0695 MiB) larger than the
-pure wheel, not ~0.16 MiB.
+web build inputs once ``dist/`` is present). What the macOS wheel adds on top today is
+~0.345 MiB (measured 360,968 B on PyPI 0.132.55 and 361,034 B on 0.133.0), not ~0.07 MiB:
+``packaging/macos/make_macos_wheel.py`` injects three signed native bundles (the
+``lop-keyagent.app`` helper app, the LaunchAgent ``Local Operator.lopruntime``
+launcher, and the ``_siginfo_native.so`` signal sensor). On 0.131.0-0.132.2, measured
+2026-12-24, only the single 72,822-72,865 B (~0.0695 MiB) helper differed and the old
+~0.37 MiB proxy gap had already narrowed to ~0.07 MiB. Assuming that 0.07 MiB on
+2026-12-26 set the PR line to ``24.89`` (``25.0 - 0.07 - 0.04``), which let the
+24.87 MiB ``0.133.0`` pure wheel pass PR CI with 23,109 B (~22.6 KiB) to spare
+(``int(24.89 * MiB)`` = 26,099,056 B) and then fail at 25.21 MiB in ``keyagent-macos``
+after tag ``v0.133.0`` existed. ``ci.yml`` and ``release-gate.yml`` therefore pass
+``--budget-mib 25.2``: the 25.6 MiB release budget minus the 0.35 MiB macOS bundle
+overhead (rounded up) minus a 0.05 MiB margin (25.6 - 0.35 - 0.05 = 25.2), so a PR
+whose pure wheel would push the macOS wheel over ``BUDGET`` goes red before any tag
+exists. Re-measure the overhead (and this margin) if the macOS bundles change size
+materially.
 
 ``--wheels-only`` asserts the directory holds nothing but wheels. ``release-build``
 runs it on the ``release-dists`` artifact and ``keyagent-macos`` on its macOS upload
@@ -93,7 +108,7 @@ Usage::
 
     check_dist_size.py dist/                  # every *.whl within budget
     check_dist_size.py --wheels-only dist/    # ... and nothing in dist/ but wheels
-    check_dist_size.py --budget-mib 24.89 dist/  # PR CI: release budget minus overhead and margin
+    check_dist_size.py --budget-mib 25.2 dist/  # PR CI: release budget minus overhead and margin
     check_dist_size.py --runway dist/            # release: fail under 21 days of runway
     check_dist_size.py --runway-warn-only dist/  # PR CI: warn only, never block
 """
@@ -118,18 +133,27 @@ PROJECT_CAP = 30 * 1024**3
 #: Hard ceiling per wheel, derived from PROJECT_CAP (module docstring). Read that
 #: derivation before moving it: the real fix for a wheel over budget is to find what
 #: grew, not to move the line.
-#: Re-derived 2026-12-25 (24.0 -> 25.0 MiB) for 4 new shipped locales (ar/ko/pt/uk):
-#: +1,015,843 B compressed catalogues (+~0.07 MiB lazy relay bundles), measured slim
-#: pure wheel 25,951,981 B (24.75 MiB).
-BUDGET = int(25.0 * MIB)
+#: Re-derived 2026-12-26 (25.0 -> 25.6 MiB): replaces the 2026-12-25 estimate of
+#: 24.75 MiB pure — actual slim 0.133.0 pure wheel measured 26,075,947 B (24.87 MiB)
+#: and macOS wheel 26,436,981 B (25.21 MiB) on publish.yml run 51965472089 (v0.133.0
+#: on adb20dc1f8 — tag unpublished to PyPI, left immutable). Growth over 0.132.55
+#: pure (24,765,608 B) is measured feature weight (4 new shipped locale catalogues
+#: + RECORD entries + relay bundles); slim_wheel.py already strips comments,
+#: minifies catalogues, and drops web build inputs. (Superseded 2026-12-25 estimate
+#: of 25,951,981 B / 24.75 MiB pure came in 123,966 B below the real build.)
+BUDGET = int(25.6 * MIB)
 
 #: Loud-warning threshold per wheel.
 WARN_AT = int(21.5 * MIB)
 
-#: What the macOS wheel adds to the pure one (the signed key-agent helper), used to
-#: estimate a release's bytes when only the pure wheel has been built. Measured on
-#: PyPI 0.131.0-0.132.2 (2026-12-24): 72,822-72,865 B (~0.0695 MiB), rounded to 0.07.
-KEYAGENT_OVERHEAD = int(0.07 * MIB)
+#: What the macOS wheel adds to the pure one (the three signed native bundles from
+#: packaging/macos/make_macos_wheel.py: lop-keyagent.app helper app + the LaunchAgent
+#: Local Operator.lopruntime launcher + _siginfo_native.so signal sensor), used to
+#: estimate a release's bytes when only the pure wheel has been built. Measured
+#: 360,968 B on published PyPI 0.132.55 (25,126,576 - 24,765,608) and 361,034 B on
+#: 0.133.0 (26,436,981 - 26,075,947), ~0.344 MiB, rounded up to 0.35 MiB. (Superseded
+#: 2026-12-24 measurement on 0.131.0-0.132.2: 72,822-72,865 B / ~0.07 MiB.)
+KEYAGENT_OVERHEAD = int(0.35 * MIB)
 
 PYPI_JSON_URL = "https://pypi.org/pypi/local-operator/json"
 PYPI_TIMEOUT_S = 20
@@ -187,7 +211,7 @@ def release_bytes(wheels: list[Path]) -> tuple[int, str]:
         return pure[0].stat().st_size + mac[0].stat().st_size, "pure + macOS wheels, measured"
     if pure:
         size = pure[0].stat().st_size
-        return 2 * size + KEYAGENT_OVERHEAD, "pure wheel x2 + 0.07 MiB key agent, estimated"
+        return 2 * size + KEYAGENT_OVERHEAD, "pure wheel x2 + 0.35 MiB macOS bundles, estimated"
     return sum(w.stat().st_size for w in wheels), "wheels present, measured"
 
 
@@ -263,7 +287,7 @@ def main(argv: list[str] | None = None) -> int:
         type=float,
         default=BUDGET / MIB,
         help="per-wheel ceiling in MiB (default: the release budget; PR CI passes a "
-        "tighter one because its wheel lacks the release-only assets)",
+        "tighter line: release budget minus macOS bundle overhead and a margin)",
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(

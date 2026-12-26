@@ -1609,7 +1609,7 @@ changes cut a release's bytes:
 --runway` reads `https://pypi.org/pypi/local-operator/json` and computes used
 bytes (all files, yanked too), cadence (releases first uploaded in the last 30
 days / 30), bytes per release (pure + macOS wheel; with only the pure wheel,
-pure x2 + 0.07 MiB) and `runway_days = (cap - used) / (bytes_per_release x
+pure x2 + 0.35 MiB) and `runway_days = (cap - used) / (bytes_per_release x
 cadence)`. Under **60 days** it warns: the retention decision goes to the
 operator then. Under **21 days** it fails `release-gate.yml` (before the tag) and
 `publish.yml` `release-build`. `ci.yml` `packaging-smoke-build` passes
@@ -1620,16 +1620,19 @@ outage or malformed JSON only warns.
 (19,249,689,996 B remaining, 6.43 releases/day) a 23.78 MiB wheel gives exactly
 60 days of linear runway. Re-derived on 2026-12-24 (22,457,916,926 B remaining,
 7.20 releases/day) the 60-day per-wheel size was 24.79 MiB; on 2026-12-25 `BUDGET`
-was raised to **25.0 MiB** (see measurement below), so a wheel over **25.0 MiB**
-fails and over **21.5 MiB** warns. `--wheels-only` runs on both artifacts `pypi-publish`
-downloads (in `release-build` and `keyagent-macos`); the publisher itself runs
-no repo code and only shell-checks for exactly two wheels. PR CI (`ci.yml`,
-`release-gate.yml`) passes `--budget-mib 24.89`. Since 2026-11-16 both build
-the phone bundle before `python -m build`, as `publish.yml` does, so the PR
-wheel is the release shape and the old ~0.37 MiB proxy gap (bundle plus
-helper) is now just the macOS key-agent helper (~0.07 MiB); the plain line
-would still first go red in the release's `keyagent-macos` job, after the tag
-exists.
+was raised to 25.0 MiB and on 2026-12-26 to **25.6 MiB** (see measurements below),
+so a wheel over **25.6 MiB** fails and over **21.5 MiB** warns. `--wheels-only` runs
+on both artifacts `pypi-publish` downloads (in `release-build` and `keyagent-macos`);
+the publisher itself runs no repo code and only shell-checks for exactly two wheels.
+PR CI (`ci.yml`, `release-gate.yml`) passes `--budget-mib 25.2`. Since 2026-11-16
+both build the phone bundle before `python -m build`, as `publish.yml` does, so the
+PR wheel is the release shape and the old ~0.37 MiB proxy gap (bundle plus helper)
+is now the macOS native bundles (~0.35 MiB allowance, `0.344` measured for the three
+signed native bundles: key agent helper app + LaunchAgent launcher +
+`_siginfo_native.so` signal sensor). A pure wheel under the plain release line can
+still push the macOS wheel over it and first go red in `keyagent-macos` after the tag
+exists, which is why PR CI checks `--budget-mib 25.2` (`25.6 - 0.35` macOS bundle
+overhead `- 0.05` margin) before a tag exists.
 
 **2026-12-24 measurement.** The 0.132.16 pure wheel was 24,525,990 B; the
 0.132.17 bump-head build was 24,526,958 B, +968 B of legitimate code growth
@@ -1650,6 +1653,29 @@ wheel (~51.7 days for `main` without these locales), above the 21-day hard
 release fail (~2.3x, >28 days of headroom). At this cadence the 60-day mark is
 already crossed on `main` and serves as the retention warning signal; retention
 remains the operator's decision.
+
+**2026-12-26 measurement.** `BUDGET` was re-derived `25.0 -> 25.6` MiB and PR
+`--budget-mib` `24.89 -> 25.2` (`25.6 - 0.35` measured macOS bundle overhead `- 0.05`
+margin), and `KEYAGENT_OVERHEAD` `0.07 -> 0.35` MiB; `WARN_AT` (`21.5` MiB) and
+`RUNWAY_FAIL_DAYS` (`21` days) are unchanged. Why: the actual `0.133.0` (`adb20dc1f8`,
+`publish.yml` run `51965472089`) slim pure wheel measured `26,075,947` B (`24.87` MiB,
+`+123,966` B over the `25,951,981` B estimate and `+1,310,339` B over `0.132.55` pure
+`24,765,608` B: `i18n/catalogues` added 980 files — 4 locales x 245 catalogues — for
+`+1,020,723` B compressed, `RECORD` grew `+40,530` B compressed / `+110,549` B
+uncompressed to `221,995` B compressed, and zip headers/central directory grew
+`+184,396` B), and the macOS wheel measured `26,436,981` B (`25.21` MiB — `+361,034` B
+/ `0.344` MiB over pure, matching `0.132.55`'s `+360,968` B (`25,126,576 - 24,765,608`
+B) on PyPI for the three signed native bundles). The old `24.89` PR line
+(`int(24.89 * MiB)` = `26,099,056` B) passed the pure wheel with `23,109` B
+(`~22.6` KiB) to spare, and the macOS wheel then failed the `25.0` MiB (`26,214,400` B)
+budget by `222,581` B in `keyagent-macos` after tag `v0.133.0` was cut (upload to PyPI
+skipped; `v0.133.0` tag left immutable). Live PyPI runway measured 2026-12-26:
+`20,584,962,351` B remaining (`11,627,292,369` B used of `32,212,254,720` B) at `8.47`
+releases/day (`254` in 30 d): **46.3 days** (`52,512,928` B/release) at real `0.133.0`
+wheel sizes and **45.64 days** (`45.6` days, `53,267,660` B/release at the `25.6` MiB
+macOS + `25.2` MiB PR pure ceilings) worst-case, `~2.17x` the 21-day hard fail with
+`~24.6` days of headroom. At this cadence the 60-day warning is crossed on `main` and
+remains a warning signal for the operator's retention decision.
 
 **Growth, measured.** The pure wheel grew 12.62 MiB (0.65.0, 10-01) to
 19.07 MiB (0.90.18, 10-27) unslimmed: ~0.25 MiB/day, ~0.18 MiB/day slim.

@@ -284,11 +284,42 @@ def test_size_guard_fails_over_budget(tmp_path: Path, capsys: pytest.CaptureFixt
 def test_a_tighter_budget_fails_what_the_release_budget_passes(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """PR CI's ``--budget-mib 24.89`` goes red before the release's 25.0 MiB would."""
-    _sized(tmp_path / "a-1.0-py3-none-any.whl", int(24.95 * SIZE["MIB"]))
+    """PR CI's --budget-mib 25.2 goes red before the release's 25.6 MiB would."""
+    _sized(tmp_path / "a-1.0-py3-none-any.whl", int(25.3 * SIZE["MIB"]))
     assert SIZE["main"]([str(tmp_path)]) == 0
-    assert SIZE["main"](["--budget-mib", "24.89", str(tmp_path)]) == 1
-    assert "over the 24.89 MiB budget" in capsys.readouterr().err
+    assert SIZE["main"](["--budget-mib", "25.2", str(tmp_path)]) == 1
+    assert "over the 25.2 MiB budget" in capsys.readouterr().err
+    _sized(tmp_path / "a-1.0-py3-none-any.whl", int(25.0 * SIZE["MIB"]))
+    assert SIZE["main"](["--budget-mib", "25.2", str(tmp_path)]) == 0
+    assert "over the" not in capsys.readouterr().err
+
+
+def test_keyagent_overhead_covers_measured_macos_bundles() -> None:
+    """The three signed macOS bundles measured 360,968-361,034 B (~0.344 MiB).
+
+    Pin the lower bound at 361,034 B so nobody drops the estimate back below the
+    measured 0.133.0 bundle payload, and cap it at the rounded 0.35 MiB allowance.
+    """
+    overhead = SIZE["KEYAGENT_OVERHEAD"]
+    assert int(0.35 * SIZE["MIB"]) >= overhead >= 361_034
+
+
+def test_v0133_0_pure_wheel_passes_the_pr_line_and_budget_cannot_exceed_release(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The real 0.133.0 pure size passes 25.2; 25.3 MiB fails PR but passes release."""
+    _sized(tmp_path / "local_operator-0.133.0-py3-none-any.whl", 26_075_947)
+    assert SIZE["main"](["--budget-mib", "25.2", str(tmp_path)]) == 0
+    assert "::error::" not in capsys.readouterr().err
+
+    _sized(tmp_path / "local_operator-0.133.0-py3-none-any.whl", int(25.3 * SIZE["MIB"]))
+    assert SIZE["main"]([str(tmp_path)]) == 0
+    assert "over the" not in capsys.readouterr().err
+    assert SIZE["main"](["--budget-mib", "25.2", str(tmp_path)]) == 1
+    assert "over the 25.2 MiB budget" in capsys.readouterr().err
+
+    with pytest.raises(SystemExit):
+        SIZE["main"](["--budget-mib", str(SIZE["BUDGET"] / SIZE["MIB"] + 0.1), str(tmp_path)])
 
 
 def test_the_budget_flag_cannot_raise_the_line(tmp_path: Path) -> None:
@@ -488,9 +519,55 @@ def test_the_cap_is_30_gib() -> None:
 def test_pure_only_estimates_the_macos_wheel(tmp_path: Path) -> None:
     pure = _sized(tmp_path / "a-1.0-py3-none-any.whl", 17 * SIZE["MIB"])
     size, how = SIZE["release_bytes"]([pure])
-    assert size == 2 * 17 * SIZE["MIB"] + int(0.07 * SIZE["MIB"]) and "estimated" in how
+    assert size == 2 * 17 * SIZE["MIB"] + SIZE["KEYAGENT_OVERHEAD"] and "estimated" in how
+    assert "pure wheel x2 + 0.35 MiB macOS bundles, estimated" == how
     mac = _sized(tmp_path / "a-1.0-py3-none-macosx_11_0_universal2.whl", 18 * SIZE["MIB"])
     assert SIZE["release_bytes"]([pure, mac])[0] == 35 * SIZE["MIB"]
+
+
+def test_measured_0_133_0_runway_passes_21_day_floor_offline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Real 2026-12-26 PyPI usage/cadence gives ~46 days runway on 0.133.0 wheels."""
+    pure = _sized(tmp_path / "a-1.0-py3-none-any.whl", 26_075_947)
+    mac = _sized(
+        tmp_path / "a-1.0-py3-none-macosx_11_0_universal2.whl", 26_436_981
+    )
+    stamp = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=1)).strftime(
+        "%Y-%m-%dT%H:%M:%S.%fZ"
+    )
+    # 11,627,292,369 B used across 254 recent releases (8.47/day) + 1 old release.
+    per_file = 11_627_292_369 // 255
+    releases: dict[str, list[dict[str, Any]]] = {
+        f"0.{n}.0": [
+            {
+                "size": per_file + (11_627_292_369 % 255 if n == 0 else 0),
+                "upload_time_iso_8601": stamp if n < 254 else "2026-10-01T00:00:00Z",
+            }
+        ]
+        for n in range(255)
+    }
+    monkeypatch.setitem(
+        SIZE["main"].__globals__, "fetch_pypi_json", lambda: {"releases": releases}
+    )
+    assert SIZE["main"](["--runway", str(tmp_path)]) == 0
+    out = capsys.readouterr().out
+    assert "52,512,928 B per release (pure + macOS wheels, measured)" in out
+    assert "46.3 days" in out
+
+    # Pure-only estimates pure x2 + KEYAGENT_OVERHEAD and also clears 21 days.
+    mac.unlink()
+    assert SIZE["main"](["--runway", str(tmp_path)]) == 0
+    assert "46.3 days" in capsys.readouterr().out
+
+    # Same wheels at 26 GiB used (4 GiB remaining) drop under 21 days and fail --runway.
+    for n in range(255):
+        releases[f"0.{n}.0"][0]["size"] = (26 * GIB) // 255
+    assert SIZE["main"](["--runway", str(tmp_path)]) == 1
+    assert "retention decision is the operator's" in capsys.readouterr().err
+    assert SIZE["main"](["--runway-warn-only", str(tmp_path)]) == 0
+    assert "::warning::PyPI runway is" in capsys.readouterr().out
+    assert pure.stat().st_size == 26_075_947
 
 
 def test_a_long_runway_passes_quietly(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -506,7 +583,7 @@ def test_a_long_runway_passes_quietly(tmp_path: Path, capsys: pytest.CaptureFixt
 def test_under_60_days_warns_but_passes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     wheel = _sized(tmp_path / "a-1.0-py3-none-any.whl", 17 * SIZE["MIB"])
     payload = _payload(used=20 * GIB, recent=180)
-    assert 21 < _days(payload, 34 * SIZE["MIB"] + int(0.07 * SIZE["MIB"])) < 60
+    assert 21 < _days(payload, 34 * SIZE["MIB"] + SIZE["KEYAGENT_OVERHEAD"]) < 60
     assert _runway([wheel], payload) == []
     assert "::warning::PyPI runway is" in capsys.readouterr().out
 
@@ -514,7 +591,7 @@ def test_under_60_days_warns_but_passes(tmp_path: Path, capsys: pytest.CaptureFi
 def test_under_21_days_fails_and_names_the_retention_owner(tmp_path: Path) -> None:
     wheel = _sized(tmp_path / "a-1.0-py3-none-any.whl", 17 * SIZE["MIB"])
     payload = _payload(used=27 * GIB, recent=180)
-    assert _days(payload, 34 * SIZE["MIB"] + int(0.07 * SIZE["MIB"])) < 21
+    assert _days(payload, 34 * SIZE["MIB"] + SIZE["KEYAGENT_OVERHEAD"]) < 21
     problems = _runway([wheel], payload)
     assert len(problems) == 1 and "retention decision is the operator's" in problems[0]
 
