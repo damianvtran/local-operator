@@ -3265,9 +3265,7 @@ def test_primed_title_stamps_catch_newly_appearing_titled_ids(tmp_path, monkeypa
     monkeypatch.setattr(feed, "_publish_status_changes", _noop_status)
 
     # Pass 1 (initial prime): ids already present must ONLY baseline.
-    monkeypatch.setattr(
-        feed, "_scan_registry_off_loop", lambda: ({}, {}, {}, {sid: (111, 10)})
-    )
+    monkeypatch.setattr(feed, "_scan_registry_off_loop", lambda: ({}, {}, {}, {sid: (111, 10)}))
     asyncio.run(feed._probe_status())
     assert feed._catalogue_invalidated is False
     assert feed._title_stamps == {sid: (111, 10)}

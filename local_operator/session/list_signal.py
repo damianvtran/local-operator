@@ -43,22 +43,27 @@ def session_list_epoch_path(config_root: Path) -> Path:
     return Path(config_root) / SESSION_LIST_EPOCH_RELATIVE
 
 
-def session_list_root_for_session(session_dir: Path) -> Path:
-    """Config root for ``<root>/sessions/<id>`` (best-effort for other layouts).
+def session_list_root_for_session(session_dir: Path) -> Path | None:
+    """Config root for ``<root>/sessions/<id>``, or ``None`` outside a session store.
 
-    For the standard ``sessions/`` parent this is ``Path(session_dir).parent.parent``
-    so it agrees with ``session_list_epoch_path(config_root)``. When a session
-    directory is not directly inside a ``sessions`` folder (bare test directories
-    or alternate layouts), its immediate parent is used rather than climbing two
-    levels above the caller's directory.
+    Only a directory directly inside ``sessions/`` maps to a store's
+    ``<root>/run/session_list_epoch`` (agreeing with
+    ``session_list_epoch_path(config_root)``). Other layouts — e.g. ``--train``
+    agent profiles under ``<root>/agents/<id>`` or bare directories under a
+    shared parent — return ``None`` so touching never creates a stray ``run/``
+    directory that no session-list feed watches (and that ``AgentRegistry``
+    would skip as a non-agent child on every scan).
     """
     parent = Path(session_dir).parent
-    return parent.parent if parent.name == "sessions" else parent
+    if parent.name != "sessions":
+        return None
+    return parent.parent
 
 
-def session_list_epoch_path_for_session(session_dir: Path) -> Path:
-    """Derive the doorbell stamp path from a session directory."""
-    return session_list_epoch_path(session_list_root_for_session(session_dir))
+def session_list_epoch_path_for_session(session_dir: Path) -> Path | None:
+    """Doorbell stamp path for a session directory, or ``None`` outside ``sessions/``."""
+    root = session_list_root_for_session(session_dir)
+    return None if root is None else session_list_epoch_path(root)
 
 
 def touch_session_list_epoch(config_root: Path) -> None:
@@ -79,5 +84,7 @@ def touch_session_list_epoch(config_root: Path) -> None:
 
 
 def touch_session_list_for_session(session_dir: Path) -> None:
-    """Ring the doorbell of the store holding ``session_dir`` (best-effort)."""
-    touch_session_list_epoch(session_list_root_for_session(session_dir))
+    """Ring the store's doorbell for ``<root>/sessions/<id>`` (best-effort, else no-op)."""
+    root = session_list_root_for_session(session_dir)
+    if root is not None:
+        touch_session_list_epoch(root)

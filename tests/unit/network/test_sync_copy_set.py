@@ -327,6 +327,13 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "maintenance sweeps; neither is a session directory entry and neither travels with "
         "session sync/move.",
     ),
+    "local_operator/session/list_signal.py": (
+        1,
+        "``SESSION_LIST_EPOCH_NAME`` ('session_list_epoch') names the host-local cross-process "
+        "list doorbell stamp under <config_dir>/run/, outside session directories. It is "
+        "per-host runtime state, never an entry of a session directory, and must never be "
+        "copied or synced with a session.",
+    ),
     "local_operator/team_bridge/rename_audit.py": (
         2,
         "``RENAME_AUDIT_FILENAME`` ('conversation_renames.jsonl') and "

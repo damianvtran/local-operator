@@ -1803,17 +1803,18 @@ CATALOG_SCAN_LIMIT = 200
 #: "## Lead check — round 1".
 SUBAGENT_LAYER_CAP = 40
 
-#: ``(transcript (mtime, size), title.json (mtime_ns, size) | None)`` — see
+#: ``(transcript (mtime, size), title.json (st_ino, st_mtime_ns, st_size) | None)`` — see
 #: :func:`_row_cache_key` for why ``title.json``'s stat is part of the key.
-_RowCacheKey = tuple[tuple[float, int], tuple[int, int] | None]
+_RowCacheKey = tuple[tuple[float, int], tuple[int, int, int] | None]
 
 #: ``session_dir -> (key, SessionRow)`` where ``key`` is ``_RowCacheKey``.
 #: A row's name comes from ``title.json`` when present (else its transcript
 #: opener) and its fork mark from the sidecar's mtime; ``title.json`` is
 #: rewritten by ``os.replace`` while ``write_session_title`` PRESERVES the
 #: directory mtime and never appends to the transcript, so ``title.json``'s
-#: ``(st_mtime_ns, st_size)`` is part of the key alongside the transcript's
-#: ``(mtime, size)`` (cost: one extra ``stat`` per candidate row passed in).
+#: ``(st_ino, st_mtime_ns, st_size)`` is part of the key alongside the
+#: transcript's ``(mtime, size)`` (cost: one extra ``stat`` per candidate row
+#: passed in — ``st_ino`` is read off that same ``stat`` result).
 #: Only the DURABLE fields are cached: `live_state`, `pending`, `wakes` and
 #: `unseen` are layered on afterwards by `decorate_rows`/attention on every
 #: poll, because caching a live fact would freeze the list.
@@ -2052,12 +2053,17 @@ def _row_cache_key(session_dir: Path) -> _RowCacheKey | None:
     ``write_session_title`` writes ``title.json`` by atomic ``os.replace`` and
     restores ``session_dir``'s mtime without appending to the transcript, so a
     rename on an idle chat leaves ``_row_stat_key`` unchanged. Including
-    ``title.json``'s ``(st_mtime_ns, st_size)`` (``None`` when absent/unreadable)
-    invalidates the cached name on every real title write. Costs at most ONE
-    extra ``stat`` per candidate row passed to ``cached_session_rows`` (bounded
-    by the page/candidate list, never an extra store-wide walk). ``None`` when
-    the transcript itself is unreadable, matching ``_row_stat_key``'s
-    do-not-cache rule.
+    ``title.json``'s ``(st_ino, st_mtime_ns, st_size)`` (``None`` when absent or
+    unreadable) invalidates the cached name on every real title write. ``st_ino``
+    is part of the key (matching ``_BIRTH_MEMO``/``_BINDING_MEMO``) because on a
+    coarse-mtime filesystem (Linux jiffies, network mounts) a same-byte-length
+    replacement inside one mtime tick keeps ``(st_mtime_ns, st_size)`` unchanged,
+    whereas ``atomic_write_text`` publishes a fresh temp inode so ``st_ino``
+    always differs. Read from the SAME single ``stat()`` result — ZERO extra
+    syscalls: still at most ONE extra ``stat`` per candidate row passed to
+    ``cached_session_rows`` (bounded by the page/candidate list, never an extra
+    store-wide walk). ``None`` when the transcript itself is unreadable,
+    matching ``_row_stat_key``'s do-not-cache rule.
     """
     transcript_key = _row_stat_key(session_dir)
     if transcript_key is None:
@@ -2067,7 +2073,7 @@ def _row_cache_key(session_dir: Path) -> _RowCacheKey | None:
     except OSError:
         title_key = None
     else:
-        title_key = (info.st_mtime_ns, info.st_size)
+        title_key = (info.st_ino, info.st_mtime_ns, info.st_size)
     return (transcript_key, title_key)
 
 

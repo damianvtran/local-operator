@@ -235,8 +235,9 @@ def test_touch_session_list_epoch_helpers_and_error_tolerance(tmp_path: Path) ->
     assert path == root / "run" / list_signal.SESSION_LIST_EPOCH_NAME
     assert list_signal.SESSION_LIST_EPOCH_NAME == "session_list_epoch"
     assert list_signal.session_list_epoch_path_for_session(root / "sessions" / "abc") == path
-    other = list_signal.session_list_epoch_path_for_session(tmp_path / "plain")
-    assert other.parent.name == "run"
+    assert list_signal.session_list_root_for_session(root / "sessions" / "abc") == root
+    assert list_signal.session_list_epoch_path_for_session(tmp_path / "plain") is None
+    assert list_signal.session_list_root_for_session(tmp_path / "plain") is None
 
     list_signal.touch_session_list_epoch(root)
     fp1 = _epoch_fp(root)
@@ -262,6 +263,40 @@ def test_touch_session_list_epoch_helpers_and_error_tolerance(tmp_path: Path) ->
         list_signal.touch_session_list_epoch(root)  # must swallow, never raise
     finally:
         monkeypatch.undo()
+
+
+def test_touch_session_list_for_session_ignores_non_sessions_layouts(tmp_path: Path) -> None:
+    from local_operator.session import list_signal
+
+    # ``--train`` named-agent layout: Transcript boot publishes created_at.json via
+    # ensure_session_created_at -> touch_session_list_for_session, which must NOT
+    # create <root>/agents/run/ or ring any unwatched stamp.
+    agent_dir = tmp_path / "agents" / "train-role"
+    agent_dir.mkdir(parents=True)
+    assert list_signal.session_list_root_for_session(agent_dir) is None
+    assert list_signal.session_list_epoch_path_for_session(agent_dir) is None
+
+    list_signal.touch_session_list_for_session(agent_dir)
+    assert not (tmp_path / "agents" / "run").exists()
+    assert not (tmp_path / "run").exists()
+
+    Transcript(agent_dir)
+    assert (agent_dir / CREATED_AT_NAME).exists()
+    assert not (tmp_path / "agents" / "run").exists(), "agent store must not grow run/"
+    assert not (tmp_path / "run").exists()
+
+    # A bare directory under a shared parent must not ring that shared parent's run/.
+    bare_dir = tmp_path / "bare-session"
+    bare_dir.mkdir()
+    list_signal.touch_session_list_for_session(bare_dir)
+    assert not (tmp_path / "run").exists()
+
+    # Positive control: <root>/sessions/<id> still rings <root>/run/session_list_epoch.
+    store_root = tmp_path / "store"
+    sdir = _session_dir(store_root, "real-session", transcript=False)
+    list_signal.touch_session_list_for_session(sdir)
+    assert _epoch_fp(store_root) is not None
+    assert not (store_root / "sessions" / "run").exists()
 
 
 def test_load_catalog_refreshes_title_from_row_cache_without_transcript_append(
@@ -291,6 +326,46 @@ def test_load_catalog_refreshes_title_from_row_cache_without_transcript_append(
     warm2 = {entry.id: entry for entry in load_catalog(root)}
     assert warm2["cafe1234abcd"].row.name == "Second Idle Rename Longer"
     assert (tpath.stat().st_mtime_ns, tpath.stat().st_size) == t_before
+
+
+def test_row_cache_key_and_load_catalog_see_same_size_replace_in_one_mtime_tick(
+    tmp_path: Path,
+) -> None:
+    """Coarse-mtime filesystems (Linux jiffies) can replace ``title.json`` with a
+    same-byte-length title inside one mtime tick; ``st_ino`` from the same stat()
+    disambiguates because ``atomic_write_text`` publishes a fresh temp inode."""
+    root = tmp_path
+    sdir = _session_dir(root, "cafe1234abcd", transcript=True)
+    ensure_session_created_at(sdir, 1_700_000_000.0)
+    title_path = sdir / resume.TITLE_SIDECAR_NAME
+
+    write_session_title(sdir, "AlphaA", user_set=True, past_names=[])
+    cold = {entry.id: entry for entry in load_catalog(root)}
+    assert cold["cafe1234abcd"].row.name == "AlphaA"
+
+    st1 = title_path.stat()
+    key1 = catalog._row_cache_key(sdir)
+    assert key1 is not None and key1[1] == (st1.st_ino, st1.st_mtime_ns, st1.st_size)
+
+    # Same-length replacement (6 ASCII chars, identical JSON shape and names count),
+    # then pin mtime_ns back to the old value to simulate one coarse clock tick.
+    write_session_title(sdir, "BravoB", user_set=True, past_names=[])
+    os.utime(title_path, ns=(st1.st_atime_ns, st1.st_mtime_ns))
+
+    st2 = title_path.stat()
+    assert st2.st_ino != st1.st_ino, "atomic replace must publish a fresh inode"
+    assert st2.st_size == st1.st_size, "fixture: replacement must be byte-identical in size"
+    assert st2.st_mtime_ns == st1.st_mtime_ns, "fixture: mtime_ns must be pinned identical"
+    assert resume.session_name(sdir) == "BravoB", "on-disk title is the new one"
+
+    # Unit assertion: _row_cache_key changes with inode alone.
+    key2 = catalog._row_cache_key(sdir)
+    assert key2 is not None and key2 != key1
+    assert key2[1] == (st2.st_ino, st2.st_mtime_ns, st2.st_size)
+
+    # End-to-end: load_catalog serves the new title, never the _ROW_CACHE stale one.
+    warm = {entry.id: entry for entry in load_catalog(root)}
+    assert warm["cafe1234abcd"].row.name == "BravoB"
 
 
 def test_row_cache_title_stat_cost_is_bounded_by_page_candidates(

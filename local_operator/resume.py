@@ -56,7 +56,6 @@ from local_operator.session import compression
 # module), so it costs this module's import budget nothing and the scan can read
 # it without a per-poll import.
 from local_operator.session.archived import archived_ids
-from local_operator.session.list_signal import touch_session_list_for_session
 
 #: Module level, not lazy, and deliberately so: this module sits on the CLI
 #: startup path, and ``session.errors`` is the one importable that costs
@@ -64,6 +63,7 @@ from local_operator.session.list_signal import touch_session_list_for_session
 #: imports no stdlib and no engine. Hiding the refusal behind a function-local
 #: import would make the type unreachable to a caller that wants to catch it.
 from local_operator.session.errors import SessionStoreUnavailable
+from local_operator.session.list_signal import touch_session_list_for_session
 from local_operator.session.runtime.types import reported_subagent_count
 from local_operator.session_lease import LEASE_NAME, _read_claim
 from local_operator.stat_cache import StatFileCache

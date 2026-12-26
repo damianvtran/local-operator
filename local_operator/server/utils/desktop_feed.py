@@ -2456,11 +2456,7 @@ class DesktopFeed:
             # extra ``os.stat`` per 1 s probe catches cold and live list changes
             # from other processes without walking the store.
             + "|"
-            + repr(
-                _fingerprint(
-                    session_list_epoch_path(Path(self.sessions_dir).parent)
-                )
-            )
+            + repr(_fingerprint(session_list_epoch_path(Path(self.sessions_dir).parent)))
         )
         return zlib.crc32(key.encode()) & 0x7FFFFFFF, names_tuple
 
