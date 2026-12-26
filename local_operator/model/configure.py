@@ -1881,7 +1881,7 @@ def _info_from_listing(
         # names `temperature`. Warmed here so the narrowing never has to reach
         # for the network on a paint path.
         _remember_listing_sampling_support(source, model_name, model)
-        return mapped
+        return _apply_openrouter_price_overrides(source, model_name, mapped)
     raise ValueError(f"Model not found from {source} models API: {model_name}")
 
 
@@ -2819,6 +2819,19 @@ def _aggregator_vendor_registry_fallback(model_id: str) -> ModelInfo | None:
     )
 
 
+def _apply_openrouter_price_overrides(provider: str, model_id: str, info: ModelInfo) -> ModelInfo:
+    # Apply verified OpenRouter live-billing overrides after catalogue/discovery
+    # lookups so upstream list prices (e.g. Anthropic's $0.20 cache-read quote
+    # vs OpenRouter's live $0.10 wire tariff) never clobber the true 0.04 ratio.
+    if provider != "openrouter":
+        return info
+    base_or_id = model_id.partition(":")[0].strip().casefold()
+    or_overrides = _OPENROUTER_PRICE_OVERRIDES.get(base_or_id)
+    if not or_overrides:
+        return info
+    return info.model_copy(update=or_overrides)
+
+
 def _registry_fallback(provider: str, model_id: str) -> ModelInfo:
     """What the registry can say about ``model_id``, or the best stand-in for it.
 
@@ -2871,12 +2884,7 @@ def _registry_fallback(provider: str, model_id: str) -> ModelInfo:
     if is_aggregator_placeholder or provider == "radient-key":
         vendor_fallback = _aggregator_vendor_registry_fallback(model_id)
         if vendor_fallback is not None:
-            if provider == "openrouter":
-                base_or_id = model_id.partition(":")[0].strip().casefold()
-                or_overrides = _OPENROUTER_PRICE_OVERRIDES.get(base_or_id)
-                if or_overrides:
-                    vendor_fallback = vendor_fallback.model_copy(update=or_overrides)
-            return vendor_fallback
+            return _apply_openrouter_price_overrides(provider, model_id, vendor_fallback)
         if info is not None:
             return info
 
@@ -3100,7 +3108,7 @@ def _resolve_model_info_body(provider: str, model_id: str, _base: Path | None) -
             "unknown" if info.supports_images is None else "stated",
             "unknown" if not _has_real_window(info) else "known",
         )
-    return info
+    return _apply_openrouter_price_overrides(canonical, model_id, info)
 
 
 def invalidate_model_info_cache() -> None:

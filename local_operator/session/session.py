@@ -1498,20 +1498,21 @@ def _git_repo_head_and_turn_committed_paths(
     *,
     turn_start_ns: int = 0,
     all_commits: bool = False,
-) -> tuple[bool, list[str]]:
-    """Return ``(has_head, committed_relpaths)`` for a repo lacking a pre-turn SHA.
+) -> tuple[bool, str | None, list[str]]:
+    """Return ``(has_head, pre_turn_base_sha, committed_relpaths)`` for an unsnapshotted repo.
 
     Checks ``git rev-parse --verify HEAD`` first so unborn repositories (zero
-    commits) return ``(False, [])``. When ``HEAD`` exists, queries files
-    committed during this turn (via ``--since=@<turn_start_s - 2>``, all
-    commits when ``all_commits=True`` for a repo observed unborn at turn start,
-    or ``-n 1`` when no ``turn_start_ns`` is available) in newest-first order.
+    commits) return ``(False, None, [])``. When ``HEAD`` exists, resolves the
+    exact pre-turn base commit SHA (if one existed before this turn) so diff-line
+    credential scoping never compares ``HEAD`` against ``HEAD``, and queries
+    files committed during this turn in newest-first order.
     """
     from local_operator.harness.artifact_integrity import _run_git_text
 
     head_sha = _run_git_text(repo_root, ("rev-parse", "--verify", "HEAD"), timeout_s=2.0)
     if head_sha is None or not head_sha.strip():
-        return False, []
+        return False, None, []
+    pre_turn_base_sha: str | None = None
     base_args = ("log", "--format=", "--name-only", "--diff-filter=d", "-z")
     if all_commits:
         git_args: tuple[str, ...] = (*base_args, "HEAD")
@@ -1520,11 +1521,19 @@ def _git_repo_head_and_turn_committed_paths(
         # (clamp to >= 1 because git approxidate treats `@0` as unset).
         since_s = max(1, int(turn_start_ns // 1_000_000_000) - 2)
         git_args = (*base_args, f"--since=@{since_s}", "HEAD")
+        raw_base = _run_git_text(
+            repo_root, ("rev-list", "-1", f"--before=@{since_s}", "HEAD"), timeout_s=2.0
+        )
+        if raw_base and raw_base.strip():
+            pre_turn_base_sha = raw_base.strip()
     else:
         git_args = (*base_args, "-n", "1", "HEAD")
+        raw_base = _run_git_text(repo_root, ("rev-parse", "--verify", "HEAD~1"), timeout_s=2.0)
+        if raw_base and raw_base.strip():
+            pre_turn_base_sha = raw_base.strip()
     log_raw = _run_git_text(repo_root, git_args, timeout_s=2.0)
     if not log_raw:
-        return True, []
+        return True, pre_turn_base_sha, []
     paths: list[str] = []
     seen: set[str] = set()
     for entry in log_raw.split("\0"):
@@ -1532,7 +1541,7 @@ def _git_repo_head_and_turn_committed_paths(
         if cleaned and cleaned not in seen:
             seen.add(cleaned)
             paths.append(cleaned)
-    return True, paths
+    return True, pre_turn_base_sha, paths
 
 
 def _scoped_budget_hit(budget: Any) -> bool:
@@ -1808,6 +1817,36 @@ def _run_step225_checks_sync(
             if norm_root is not None and norm_root not in subdir_heads:
                 subdir_heads[norm_root] = head_val
 
+    unchanged_baseline_paths: list[Path] = []
+    if baseline_stats:
+        for raw_p, raw_stat in baseline_stats.items():
+            if not (isinstance(raw_stat, tuple) and len(raw_stat) == 2):
+                continue
+            b_mtime, b_size = raw_stat
+            cand_p = Path(raw_p)
+            if not cand_p.is_absolute() and cwd is not None:
+                cand_p = cwd / cand_p
+            try:
+                st = cand_p.stat()
+            except OSError:
+                continue
+            if (st.st_mtime_ns, st.st_size) == (b_mtime, b_size):
+                unchanged_baseline_paths.append(cand_p)
+
+    normalized_git_backups: dict[str, Path] | None = None
+    if pre_mutation_backups:
+        normalized_git_backups = {}
+        for raw_k, raw_v in pre_mutation_backups.items():
+            if raw_v is None:
+                continue
+            key_p = Path(str(raw_k))
+            if not key_p.is_absolute() and cwd is not None:
+                key_p = cwd / key_p
+            try:
+                normalized_git_backups[os.path.realpath(str(key_p))] = Path(raw_v)
+            except OSError:
+                normalized_git_backups[str(key_p)] = Path(raw_v)
+
     for repo_root in repo_order:
         cand_rels = list(repo_candidates.get(repo_root, ()))
         if not has_git_write_activity and not cand_rels:
@@ -1824,17 +1863,18 @@ def _run_step225_checks_sync(
             effective_start_head = "HEAD"
         else:
             # No pre-turn commit SHA for this repo (e.g. newly initialized mid-turn
-            # or invoked without pre-tool snapshotting). Anchor diff at HEAD when
-            # HEAD exists and pass turn-committed relpaths so check_git_tracked_credentials
-            # never falls back to an alphabetical 64-file sweep over legacy files.
+            # or invoked without pre-tool snapshotting). Use the exact pre-turn base
+            # SHA when one existed (so diff-line scoping catches turn-committed edits
+            # without comparing HEAD against HEAD), else None (using unchanged
+            # baseline paths & pre-mutation backups to skip untouched files).
             observed_unborn = repo_root in subdir_heads and subdir_heads[repo_root] is None
-            has_head, turn_committed = _git_repo_head_and_turn_committed_paths(
+            has_head, pre_turn_base_sha, turn_committed = _git_repo_head_and_turn_committed_paths(
                 repo_root,
                 turn_start_ns=turn_start_ns,
                 all_commits=observed_unborn,
             )
             if has_head:
-                effective_start_head = "HEAD"
+                effective_start_head = pre_turn_base_sha
                 effective_candidates = list(dict.fromkeys([*turn_committed, *cand_rels]))
             else:
                 effective_start_head = None
@@ -1842,6 +1882,8 @@ def _run_step225_checks_sync(
             repo_root,
             git_start_head=effective_start_head,
             candidate_relpaths=effective_candidates,
+            unchanged_baseline_paths=unchanged_baseline_paths,
+            pre_mutation_backups=normalized_git_backups,
         )
         for finding in repo_findings:
             if getattr(finding, "blocking", False):
@@ -50925,11 +50967,20 @@ class Session:
                 if cache_ratio is not None:
                     prune_extra["cache_read_to_write_ratio"] = cache_ratio
             is_idle_sweep = (now_ms - last_ms) >= idle_flush_ms
-            prune_target = (
-                [msg for idx, msg in enumerate(swept) if idx not in warm_protected_dup_indices]
-                if (warm_protected_dup_indices and not is_idle_sweep)
-                else swept
-            )
+            if warm_protected_dup_indices and not is_idle_sweep:
+                prune_target: list[Message] = []
+                mapped_protected: set[int] = set()
+                for idx, msg in enumerate(swept):
+                    if idx in warm_protected_dup_indices:
+                        continue
+                    if idx in elided_only_anchor_indices:
+                        mapped_protected.add(len(prune_target))
+                    prune_target.append(msg)
+            else:
+                prune_target = swept
+                mapped_protected = set(elided_only_anchor_indices)
+            if flush and mapped_protected and _accepts_kwarg(prune_outputs, "protected_indices"):
+                prune_extra["protected_indices"] = mapped_protected
             try:
                 prune_outputs(prune_target, now_ms, last_ms, **prune_extra)
             except (ImportError, AttributeError):

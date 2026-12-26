@@ -81,6 +81,7 @@ from __future__ import annotations
 import base64
 import logging
 import math
+import re
 import struct
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -118,6 +119,10 @@ __all__ = [
     "CapturePartition",
     "MIN_PRUNE_TOKENS",
     "OPENAI_IMAGE_TOKEN_ESTIMATE",
+    "PIGGYBACK_STALE_TEXT_KEEP_RECENT_TURNS",
+    "PIGGYBACK_STALE_TEXT_MIN_CHARS",
+    "PIGGYBACK_STALE_TEXT_MIN_SAVED_CHARS",
+    "PIGGYBACK_STALE_TEXT_STUB_EDGE_CHARS",
     "PROVIDER_IMAGE_LIMIT_OPENAI",
     "SESSION_KEEP_RECENT_FRAMES",
     "STALE_FLUSH_ECONOMIC_LARGE_WINDOW_MAX_BREAKEVEN_TURNS",
@@ -126,6 +131,12 @@ __all__ = [
     "STALE_FLUSH_ECONOMIC_MAX_REWRITE_TOKENS",
     "STALE_FLUSH_ECONOMIC_MIN_FRAMES",
     "STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS",
+    "STALE_FLUSH_HIGH_CONTEXT_MAX_BREAKEVEN_TURNS",
+    "STALE_FLUSH_HIGH_CONTEXT_MAX_REWRITE_TOKENS",
+    "STALE_FLUSH_HIGH_CONTEXT_MIN_FRAMES",
+    "STALE_FLUSH_HIGH_CONTEXT_MIN_FREED_TOKENS",
+    "STALE_FLUSH_HIGH_CONTEXT_MIN_TOKENS",
+    "STALE_FLUSH_HIGH_CONTEXT_TOKEN_MIN_FRAMES",
     "STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_FRAMES",
     "STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_REQUEST_IMAGES",
     "STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_TEXT_BYTES",
@@ -427,15 +438,28 @@ STALE_FLUSH_ECONOMIC_HIGH_FREED_TOKENS = 50_000
 STALE_FLUSH_ECONOMIC_HIGH_FREED_MAX_REWRITE_TOKENS = 44_000
 STALE_FLUSH_ECONOMIC_HIGH_FREED_MAX_BREAKEVEN_TURNS = 12.0
 
-#: High-context (>=100k tokens) 2nd stale-frame economic flush tier on verified
-#: high-discount large-window routes. Unlocks a second mid-episode flush when a
-#: long visual run crosses 100k context with >=40 stale frames and >=45k freed
-#: image tokens, while staying inert on all <100k sessions.
+#: High-context (>=100k tokens) stale-frame economic flush tier on verified
+#: high-discount large-window routes. Unlocks a mid-episode flush when a long
+#: visual run crosses 100k context with >=45k freed image tokens (either >=40
+#: raw frames or >=12 high-token contact-sheet frames), while staying inert on
+#: all <100k sessions and capping surviving rewrite at 50k / 12-turn breakeven.
 STALE_FLUSH_HIGH_CONTEXT_MIN_TOKENS = 100_000
 STALE_FLUSH_HIGH_CONTEXT_MIN_FRAMES = 40
+STALE_FLUSH_HIGH_CONTEXT_TOKEN_MIN_FRAMES = 12
 STALE_FLUSH_HIGH_CONTEXT_MIN_FREED_TOKENS = 45_000
-STALE_FLUSH_HIGH_CONTEXT_MAX_REWRITE_TOKENS = 72_000
-STALE_FLUSH_HIGH_CONTEXT_MAX_BREAKEVEN_TURNS = 15.0
+STALE_FLUSH_HIGH_CONTEXT_MAX_REWRITE_TOKENS = 50_000
+STALE_FLUSH_HIGH_CONTEXT_MAX_BREAKEVEN_TURNS = 12.0
+
+#: Piggyback stale-text elision thresholds applied ONLY during an already-
+#: triggered ``flush=True`` sweep (zero mutation while warm, zero extra cache
+#: breaks). Preserves the newest 10 assistant turns verbatim and elides older
+#: >=1.5 KiB text-only tool results to a 200-char head/tail + metadata stub.
+PIGGYBACK_STALE_TEXT_KEEP_RECENT_TURNS = 10
+PIGGYBACK_STALE_TEXT_MIN_CHARS = 1_536
+PIGGYBACK_STALE_TEXT_STUB_EDGE_CHARS = 200
+PIGGYBACK_STALE_TEXT_MIN_SAVED_CHARS = 1_000
+_PIGGYBACK_SPILL_HANDLE_RE = re.compile(r"spill://[^\s)\]>\"']+")
+_PIGGYBACK_PROTECTED_TOOLS: frozenset[str] = frozenset({"skill", "todo", "no_reply"})
 
 #: Number of unpruned, unstamped ``read`` image messages in history at which
 #: excess tool-read image reclamation activates, preserving multi-page visual
@@ -1822,7 +1846,7 @@ def _stale_flush_diagnosis(
             else STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS
         )
         candidate_min_frames = (
-            min(econ_min_frames, STALE_FLUSH_HIGH_CONTEXT_MIN_FRAMES)
+            min(econ_min_frames, STALE_FLUSH_HIGH_CONTEXT_TOKEN_MIN_FRAMES)
             if is_large_high_discount
             else econ_min_frames
         )
@@ -1860,7 +1884,7 @@ def _stale_flush_diagnosis(
                 if surv_tok:
                     surviving_img_tokens_by_idx[idx] = surv_tok
             if freed_image_tokens >= STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS:
-                surviving_rewrite_tokens = 0
+                raw_surviving_tokens = 0
                 freed_read_text_tokens = 0
                 for idx in range(len(messages)):
                     msg_tokens = estimate_tokens(messages[idx])
@@ -1879,9 +1903,21 @@ def _stale_flush_diagnosis(
                         # ``SUPERSEDED_NOTICE`` (both images and text removed).
                         freed_read_text_tokens += text_tokens_here
                         continue
-                    surviving_rewrite_tokens += text_tokens_here + surviving_img_tokens_by_idx.get(
+                    raw_surviving_tokens += text_tokens_here + surviving_img_tokens_by_idx.get(
                         idx, 0
                     )
+                # Credit older text-only tool outputs that Pass (d) will elide
+                # on this exact flush=True rewrite (zero extra cache breaks),
+                # while keeping effective_ctx_tokens at the pre-flush context size.
+                piggyback_freed_text_tokens = sum(
+                    saved_tok
+                    for _pidx, _stub, saved_tok in _piggyback_stale_text_candidates(
+                        messages, excluded=read_indices, measure_tokens=True
+                    )
+                )
+                surviving_rewrite_tokens = max(
+                    0, raw_surviving_tokens - piggyback_freed_text_tokens
+                )
                 has_measured_ctx = (
                     isinstance(measured_conversation_tokens, int)
                     and not isinstance(measured_conversation_tokens, bool)
@@ -1891,25 +1927,29 @@ def _stale_flush_diagnosis(
                     assert isinstance(measured_conversation_tokens, int)
                     wire_surviving_floor = max(
                         0,
-                        measured_conversation_tokens - freed_image_tokens - freed_read_text_tokens,
+                        measured_conversation_tokens
+                        - freed_image_tokens
+                        - freed_read_text_tokens
+                        - piggyback_freed_text_tokens,
                     )
                     surviving_rewrite_tokens = max(surviving_rewrite_tokens, wire_surviving_floor)
                     effective_ctx_tokens = measured_conversation_tokens
                 else:
                     effective_ctx_tokens = (
-                        surviving_rewrite_tokens + freed_image_tokens + freed_read_text_tokens
+                        raw_surviving_tokens + freed_image_tokens + freed_read_text_tokens
                     )
                 is_high_context_tier = (
                     is_large_high_discount
                     and effective_ctx_tokens >= STALE_FLUSH_HIGH_CONTEXT_MIN_TOKENS
-                    and stale_images >= STALE_FLUSH_HIGH_CONTEXT_MIN_FRAMES
+                    and stale_images >= STALE_FLUSH_HIGH_CONTEXT_TOKEN_MIN_FRAMES
                     and freed_image_tokens >= STALE_FLUSH_HIGH_CONTEXT_MIN_FREED_TOKENS
                 )
                 if stale_images >= econ_min_frames or is_high_context_tier:
+                    total_freed_tokens = freed_image_tokens + piggyback_freed_text_tokens
                     write_to_read = 1.0 / cache_read_to_write_ratio
                     breakeven_turns = (
                         surviving_rewrite_tokens * write_to_read
-                    ) / freed_image_tokens
+                    ) / total_freed_tokens
                     effective_max_rewrite = STALE_FLUSH_ECONOMIC_MAX_REWRITE_TOKENS
                     effective_max_breakeven = econ_max_breakeven
                     if (
@@ -1934,13 +1974,16 @@ def _stale_flush_diagnosis(
                         breakeven_turns <= effective_max_breakeven
                         and surviving_rewrite_tokens <= effective_max_rewrite
                     ):
-                        return "stale_frames_economic", {
+                        diag_out: dict[str, int] = {
                             "stale_frames": stale_images,
                             "freed_image_tokens": freed_image_tokens,
                             "surviving_rewrite_tokens": surviving_rewrite_tokens,
                             "breakeven_turns_x100": int(round(breakeven_turns * 100)),
                             "earliest_victim": earliest_victim,
                         }
+                        if piggyback_freed_text_tokens > 0:
+                            diag_out["piggyback_freed_text_tokens"] = piggyback_freed_text_tokens
+                        return "stale_frames_economic", diag_out
     if stale_images:
         images = sum(
             1
@@ -2398,6 +2441,102 @@ def _superseded_invalid_arg_error_indices(messages: Sequence[Message]) -> list[i
     return resolved
 
 
+def _piggyback_stale_text_candidates(
+    messages: Sequence[Message],
+    *,
+    excluded: Collection[int] = (),
+    protected_indices: Collection[int] = (),
+    measure_tokens: bool = False,
+) -> list[tuple[int, str, int]]:
+    # Identify older (>=10 assistant turns behind), large (>=1.5 KiB), text-only
+    # tool outputs eligible for compact head/tail elision during an ALREADY-
+    # TRIGGERED flush=True rewrite. Pure: reads messages, mutates nothing.
+    n = len(messages)
+    if n == 0:
+        return []
+    excluded_set = set(excluded)
+    protected_set = set(protected_indices)
+    assistant_turns_after = [0] * n
+    seen_assistants = 0
+    for idx in range(n - 1, -1, -1):
+        assistant_turns_after[idx] = seen_assistants
+        if messages[idx].role == "assistant":
+            seen_assistants += 1
+
+    candidates: list[tuple[int, str, int]] = []
+    edge = PIGGYBACK_STALE_TEXT_STUB_EDGE_CHARS
+    for idx, msg in enumerate(messages):
+        if idx in excluded_set or idx in protected_set:
+            continue
+        if assistant_turns_after[idx] < PIGGYBACK_STALE_TEXT_KEEP_RECENT_TURNS:
+            continue
+        if msg.role != "tool" or not _is_prunable(msg) or _is_pruned(msg):
+            continue
+        if msg.tool_name in _PIGGYBACK_PROTECTED_TOOLS:
+            continue
+        if marker_exists([msg]):
+            continue
+        if not msg.content or any(not isinstance(block, TextContent) for block in msg.content):
+            continue
+        if _payload_of(msg).get(MEMORY_RECOVERY_KEY):
+            continue
+        details = _details_of(msg)
+        if any(
+            isinstance(details.get(k), str) and str(details.get(k)).startswith("memory://")
+            for k in ("path", "url")
+        ):
+            continue
+        original_text = "\n".join(
+            block.text for block in msg.content if isinstance(block, TextContent) and block.text
+        )
+        if len(original_text) < PIGGYBACK_STALE_TEXT_MIN_CHARS:
+            continue
+
+        spills: list[str] = []
+        for match in _PIGGYBACK_SPILL_HANDLE_RE.finditer(original_text):
+            handle = match.group(0).rstrip(".,;:")
+            if handle and handle not in spills:
+                spills.append(handle)
+                if len(spills) >= 3:
+                    break
+        meta_parts: list[str] = []
+        if msg.tool_name in ("read", "read_file"):
+            raw_path = details.get("path")
+            if isinstance(raw_path, str) and raw_path:
+                raw_range = details.get("range")
+                if isinstance(raw_range, str) and raw_range and raw_range != "full":
+                    meta_parts.append(f"path={raw_path} range={raw_range}")
+                else:
+                    meta_parts.append(f"path={raw_path}")
+        if spills:
+            meta_parts.append(f"spills={', '.join(spills)}")
+        meta_suffix = f"; {'; '.join(meta_parts)}" if meta_parts else ""
+        head = original_text[:edge].rstrip()
+        tail = original_text[-edge:].lstrip()
+        omitted = max(0, len(original_text) - len(head) - len(tail))
+        header = (
+            f"[{msg.tool_name or 'tool'} output elided during flush: "
+            f"omitted {omitted:,} chars{meta_suffix}]"
+        )
+        stub = f"{header}\n{head}\n[...]\n{tail}"
+        saved_chars = len(original_text) - len(stub)
+        if saved_chars < PIGGYBACK_STALE_TEXT_MIN_SAVED_CHARS:
+            continue
+        if measure_tokens:
+            orig_tok = estimate_tokens(msg)
+            stub_msg = Message(
+                role="tool",
+                tool_call_id=msg.tool_call_id,
+                tool_name=msg.tool_name,
+                content=[TextContent(text=stub)],
+            )
+            saved_tokens = max(0, orig_tok - estimate_tokens(stub_msg))
+        else:
+            saved_tokens = saved_chars // 4
+        candidates.append((idx, stub, saved_tokens))
+    return candidates
+
+
 def prune_tool_outputs(
     messages: Sequence[Message],
     now_ms: int,
@@ -2406,6 +2545,7 @@ def prune_tool_outputs(
     *,
     flush: bool = False,
     cache_read_to_write_ratio: float | None = None,
+    protected_indices: Collection[int] = (),
 ) -> tuple[list[Message], bool]:
     """Blank superseded and useless tool outputs in place.
 
@@ -2532,6 +2672,19 @@ def prune_tool_outputs(
                 if not oversized_supersede:
                     continue
             _blank(message, notice)
+            changed = True
+
+    # Pass (d): piggyback stale-text elision ONLY when a batch flush has
+    # already decided to rewrite the prefix (flush=True). Strictly zero
+    # mutation while warm (flush=False), so prompt caches stay byte-identical.
+    if flush:
+        piggyback = _piggyback_stale_text_candidates(
+            messages,
+            excluded=superseded_set | set(useless) | set(invalid_arg_errors),
+            protected_indices=protected_indices,
+        )
+        for idx, stub, _saved_tok in piggyback:
+            _blank(messages[idx], stub)
             changed = True
 
     return list(messages), changed

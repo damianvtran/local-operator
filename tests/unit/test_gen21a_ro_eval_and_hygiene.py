@@ -794,10 +794,10 @@ print("PY310_AUDITHOOK_OK")
 async def test_21b_output_limits_and_per_tool_image_default_edge(
     tmp_path: Path, _cleanup_ro_kernels: Any
 ) -> None:
-    assert builtin.EVAL_OUTPUT_LIMIT_CHARS == 4 * 1024
+    assert builtin.EVAL_OUTPUT_LIMIT_CHARS == 8 * 1024
     assert builtin.EVAL_ERROR_OUTPUT_LIMIT_CHARS == 6 * 1024
     assert builtin.TOOL_OUTPUT_LIMIT_CHARS == 8 * 1024
-    assert builtin.BASH_OUTPUT_LIMIT_CHARS == builtin.EXEC_OUTPUT_LIMIT_CHARS == 4 * 1024
+    assert builtin.BASH_OUTPUT_LIMIT_CHARS == builtin.EXEC_OUTPUT_LIMIT_CHARS == 8 * 1024
     assert eval_tool.EVAL_IMAGE_DEFAULT_EDGE == 896
     assert eval_tool.EVAL_IMAGE_BATCH_DEFAULT_EDGE == 896
     assert eval_tool.EVAL_IMAGE_TALL_DOC_EDGE == 1280

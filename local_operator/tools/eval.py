@@ -315,20 +315,20 @@ _PROTOCOL_FRAME_LIMIT = 32 * 1024 * 1024
 #: ``EVAL_IMAGE_BATCH_DEFAULT_EDGE`` (``896``) on multi-image calls
 #: (``2-4`` images), or ``EVAL_IMAGE_TALL_DOC_EDGE`` (``1280`` single /
 #: ``896`` batch) for tall portrait text pages (``height > width`` and
-#: ``height >= 1300``). When ``>= EVAL_IMAGE_CONTACT_SHEET_MIN_COUNT`` (2)
+#: ``height >= 1300``). When ``>= EVAL_IMAGE_CONTACT_SHEET_MIN_COUNT`` (3)
 #: images are queued in one cell without explicit ``max_edge``, up to
-#: ``EVAL_IMAGE_CONTACT_SHEET_MAX_TILES`` (6) are auto-tiled into ONE labeled
-#: 2-column contact sheet bounded to ``EVAL_IMAGE_CONTACT_SHEET_MAX_EDGE``
-#: (``1568``).
+#: ``EVAL_IMAGE_CONTACT_SHEET_MAX_TILES`` (6) are auto-tiled into ONE tight
+#: non-upscaling labeled contact sheet bounded to
+#: ``EVAL_IMAGE_CONTACT_SHEET_MAX_EDGE`` (``1280``).
 EVAL_IMAGE_MIN_EDGE = 256
 EVAL_IMAGE_DEFAULT_EDGE = 896
 EVAL_IMAGE_BATCH_DEFAULT_EDGE = 896
 EVAL_IMAGE_TALL_DOC_EDGE = 1280
 EVAL_IMAGE_TALL_DOC_BATCH_EDGE = 896
 EVAL_IMAGE_MAX_COUNT = 4
-EVAL_IMAGE_CONTACT_SHEET_MIN_COUNT = 2
+EVAL_IMAGE_CONTACT_SHEET_MIN_COUNT = 3
 EVAL_IMAGE_CONTACT_SHEET_MAX_TILES = 6
-EVAL_IMAGE_CONTACT_SHEET_MAX_EDGE = 1568
+EVAL_IMAGE_CONTACT_SHEET_MAX_EDGE = 1280
 EVAL_IMAGE_FULL_FRAME_MIN_SHORT_EDGE = 500
 EVAL_IMAGE_FULL_FRAME_MIN_LONG_EDGE = 900
 EVAL_IMAGE_ULTRA_HIGH_RES_EDGE = 1600
@@ -2655,8 +2655,9 @@ def _compose_eval_contact_sheet(
     max_edge: int = EVAL_IMAGE_CONTACT_SHEET_MAX_EDGE,
     max_pixels: int,
     png_compress_min_bytes: int,
+    individual_max_edge: int | None = EVAL_IMAGE_BATCH_DEFAULT_EDGE,
 ) -> tuple[bytes, str, tuple[int, int]] | None:
-    """Compose 2..6 decoded images into one 2-column labeled contact sheet."""
+    """Compose 3..6 decoded images into one tight labeled contact sheet."""
     # Backwards-compatible wrapper around :func:`local_operator.imaging.compose_contact_sheet`.
     from local_operator.imaging import compose_contact_sheet
 
@@ -2665,6 +2666,7 @@ def _compose_eval_contact_sheet(
         max_edge=max_edge,
         max_pixels=max_pixels,
         png_compress_min_bytes=png_compress_min_bytes,
+        individual_max_edge=individual_max_edge,
     )
 
 
@@ -2858,8 +2860,9 @@ def _process_eval_images(
             and max(w, h) >= EVAL_IMAGE_FULL_FRAME_MIN_LONG_EDGE
         )
 
-    # Auto-tile >=2 valid images only when no explicit max_edge was supplied,
-    # respecting explicit zoom/resolution requests.
+    # Auto-tile >=3 valid images only when no explicit max_edge was supplied,
+    # respecting explicit zoom/resolution requests and keeping 2-image before/after
+    # comparisons un-tiled to avoid zoom retries.
     can_auto_tile = (
         might_auto_tile
         and len(decoded_entries) >= EVAL_IMAGE_CONTACT_SHEET_MIN_COUNT
@@ -2877,6 +2880,7 @@ def _process_eval_images(
             max_edge=EVAL_IMAGE_CONTACT_SHEET_MAX_EDGE,
             max_pixels=IMAGE_MAX_PIXELS,
             png_compress_min_bytes=PNG_WIRE_COMPRESS_MIN_BYTES,
+            individual_max_edge=EVAL_IMAGE_BATCH_DEFAULT_EDGE,
         )
         if composed is not None:
             sheet_payload, sheet_mime, (sheet_w, sheet_h) = composed
@@ -4044,7 +4048,7 @@ def build_readonly_eval_tool(
             "os.environ['RO_SCRATCH_DIR']) or tempfile.gettempdir() (never "
             "'/tmp/...'). Subprocesses: argv list only (never shell=True). "
             "State survives across calls; show_image(source, caption='', "
-            "max_edge=...) renders visuals (>=2 auto-tile)."
+            "max_edge=...) renders visuals (>=3 auto-tile)."
         ),
         parameters=ReadonlyEvalParams.model_json_schema(),
         approval_tier="read",
@@ -4077,7 +4081,7 @@ def build_eval_tool(
             "return supported). Use for Python computation, data/XML transforms, and "
             "library checks — define helpers once and call them in concise follow-ups "
             "instead of writing temp scripts. display(value) renders user-only output; "
-            "show_image(source, caption='', max_edge=...) returns inline images (>=2 "
+            "show_image(source, caption='', max_edge=...) returns inline images (>=3 "
             "without max_edge auto-tile); foreground tool(name, **args) invokes another "
             "tool. Background kernels omit tool()/show_image()."
         ),
