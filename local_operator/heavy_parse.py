@@ -1,13 +1,14 @@
-"""Parse ``lop services heavy …`` without building the whole ``lop`` parser.
+"""Parse resident commands without building the whole ``lop`` parser.
 
-WHY ONE COMMAND GETS A SHORT CUT. Every other quick command exits; this one stays
+``serve`` rebuilds the parser on every reload, including each interpreter restart
+before the server can accept requests. ``services heavy`` stays
 resident while it queues and while its payload runs, often for hours and twenty at
 a time, so whatever its start-up loads is held that long. The full parser (every
 command's help, plus the modules those registrations import) is about 15 MB of it.
 
-WHY THE BEHAVIOUR CANNOT DRIFT. The heavy verbs are registered by the SAME
-function the full parser calls, and this parser only ever answers "parsed". Help,
-a usage error, a missing verb or any flag before ``services`` makes it decline
+Both commands use the SAME registrations as the full parser, and this parser
+only ever answers "parsed". Help, a usage error, a missing verb or any flag
+before the command makes it decline
 without printing, and the caller builds the full parser, which then produces the
 text and the exit code.
 """
@@ -50,13 +51,15 @@ class _SilentParser(LocalizedArgumentParser):
         raise _Declined
 
 
-def parse_heavy(
+def parse_quick(
     argv: Sequence[str],
     common_parser: Callable[[str | None], argparse.ArgumentParser],
     add_heavy: Callable[[Any, argparse.ArgumentParser, str | None], None],
+    add_serve: Callable[[Any, argparse.ArgumentParser, str | None], None],
 ) -> tuple[LocalizedArgumentParser, argparse.Namespace] | None:
-    """The parsed heavy command, or ``None`` when the full parser must answer."""
-    if tuple(argv[:2]) != _PATH:
+    """The parsed command, or ``None`` when the full parser must answer."""
+    serve = bool(argv) and argv[0] == "serve"
+    if not serve and tuple(argv[:2]) != _PATH:
         return None
     from local_operator.i18n.cli_help import help_locale as resolve_help_locale
 
@@ -65,7 +68,7 @@ def parse_heavy(
     parser = _SilentParser(parents=[common])
     # The full parser's top-level flags. This short path does not accept them
     # (any line that uses one is declined and answered by the full parser),
-    # but their defaults are part of the namespace the heavy dispatch reads,
+    # but their defaults are part of the namespace the dispatch reads,
     # so both parsers produce the same answer.
     parser.set_defaults(
         resume=None,
@@ -80,10 +83,13 @@ def parse_heavy(
     # ``Any``: the stubs tie ``parents`` to this parser's own class, but a parent
     # only lends its actions.
     commands: argparse._SubParsersAction[Any] = parser.add_subparsers(dest="subcommand")
-    services = commands.add_parser(_PATH[0], parents=[common])
-    add_heavy(services.add_subparsers(dest="services_command"), common, help_locale)
+    if serve:
+        add_serve(commands, common, help_locale)
+    else:
+        services = commands.add_parser(_PATH[0], parents=[common])
+        add_heavy(services.add_subparsers(dest="services_command"), common, help_locale)
     try:
         args = parser.parse_args(argv)
     except _Declined:
         return None
-    return (parser, args) if args.heavy_command else None
+    return (parser, args) if serve or args.heavy_command else None

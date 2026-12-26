@@ -123,8 +123,30 @@ _PARSED = [
 
 
 def _quick(argv: list[str]) -> argparse.Namespace | None:
-    parsed = heavy_parse.parse_heavy(argv, cli._common_parser, cli._add_services_heavy_parser)
+    parsed = heavy_parse.parse_quick(
+        argv, cli._common_parser, cli._add_services_heavy_parser, cli._add_serve_parser
+    )
     return parsed[1] if parsed is not None else None
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["serve"],
+        ["serve", "--host", "::1", "--port", "0", "--listener-fd", "7"],
+        ["serve", "--desktop-idle-update-fd", "4", "--debug"],
+        ["serve", "--reload"],
+        ["serve", "--install-service"],
+    ],
+    ids=" ".join,
+)
+def test_serve_restarts_skip_unrelated_commands(
+    argv: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reload must parse exactly as before without rebuilding every command."""
+    expected = cli.build_cli_parser().parse_args(argv)
+    monkeypatch.setattr(cli, "build_cli_parser", lambda: pytest.fail("rebuilt the full parser"))
+    assert vars(cli._parse_argv(argv)[1]) == vars(expected)
 
 
 @pytest.mark.parametrize("tail", _PARSED, ids=" ".join)
@@ -161,6 +183,11 @@ def test_the_short_parse_declines_options_it_would_read_by_abbreviation(
 @pytest.mark.parametrize(
     "argv",
     [
+        ["serve", "--help"],
+        ["serve", "--port", "invalid"],
+        ["serve", "--re"],
+        ["serve", "--model", "mock"],
+        ["--debug", "serve"],
         ["services", "heavy"],
         ["services", "heavy", "--help"],
         ["services", "heavy", "run", "--help"],
