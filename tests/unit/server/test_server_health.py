@@ -152,6 +152,36 @@ def fresh_identity_reader(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_identity_refresh_does_not_queue_behind_session_work(
+    test_app_client, monkeypatch, fresh_identity_reader
+):
+    """A responsive loop and disk must report the real build even under load."""
+    import asyncio
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from local_operator.server.utils.executors import ServerExecutors
+
+    executors = ServerExecutors(interactive_workers=1, background_workers=1, snapshot_workers=1)
+    monkeypatch.setattr(app.state, "executors", executors, raising=False)
+    monkeypatch.setattr(
+        fresh_identity_reader, "_read_install_identity_from_disk", lambda: ("9.9.9", "pipx")
+    )
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    with ThreadPoolExecutor(max_workers=1) as shared:
+        monkeypatch.setattr(loop, "_default_executor", shared)
+        try:
+            for pool in (shared, executors.interactive, executors.background, executors.snapshot):
+                pool.submit(release.wait, 5)
+            response = await test_app_client.get("/health")
+            assert response.json()["result"]["version"] == "9.9.9"
+        finally:
+            release.set()
+            executors.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_a_stuck_identity_read_does_not_stall_the_loop(
     test_app_client, monkeypatch, fresh_identity_reader
 ):

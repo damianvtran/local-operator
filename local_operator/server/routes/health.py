@@ -13,6 +13,11 @@ from fastapi import APIRouter, Request
 
 from local_operator.server import peer_check
 from local_operator.server.models.schemas import CRUDResponse, HealthCheckResponse
+from local_operator.server.utils.executors import (
+    ServerExecutors,
+    get_executors,
+    run_health,
+)
 
 router = APIRouter(tags=["Health"])
 
@@ -85,10 +90,9 @@ logger = logging.getLogger("local_operator.server.routes.health")
 #: inline read before it simply made the second probe wait. Joining one task
 #: keeps the properties that reader was chosen for and drops that regression:
 #:
-#: * AT MOST ONE READ THREAD. A new task (and its ``to_thread``) starts only
-#:   when the previous one is done, i.e. its thread has returned. A thread
-#:   cannot be cancelled, so a probe burst during a stall must not stack a
-#:   thread per request into the default executor.
+#: * AT MOST ONE READ THREAD. A new task starts only after the previous one
+#:   finishes. The lifespan reserves one worker so even the cold probe need
+#:   not wait for unrelated session I/O to clear the default executor.
 #: * BOUNDED WAIT, ONE DEADLINE PER READ. Every caller awaits
 #:   ``wait_for(shield(task))`` only until ``INSTALL_IDENTITY_READ_TIMEOUT_S``
 #:   after the read STARTED (:data:`_identity_read_started`), not a fresh
@@ -132,7 +136,9 @@ def _read_install_identity_from_disk() -> tuple[str, str]:
     return version, install_kind().value
 
 
-async def _refresh_install_identity(asked_at: float) -> tuple[str, str]:
+async def _refresh_install_identity(
+    asked_at: float, executors: ServerExecutors | None
+) -> tuple[str, str]:
     """The body of the shared read: one thread hop, then fill the cache.
 
     ``asked_at`` is the ``time.monotonic()`` of the probe that started the
@@ -141,7 +147,7 @@ async def _refresh_install_identity(asked_at: float) -> tuple[str, str]:
     here rather than by the waiters so a late answer still lands.
     """
     global _install_identity, _identity_read_failing
-    version, kind = await asyncio.to_thread(_read_install_identity_from_disk)
+    version, kind = await run_health(executors, _read_install_identity_from_disk)
     _install_identity = (asked_at, version, kind)
     if _identity_read_failing:
         _identity_read_failing = False
@@ -169,7 +175,7 @@ def _unanswered(why: str) -> None:
         logger.debug("/health install identity: read still unanswered (%s)", why)
 
 
-async def _read_install_identity() -> tuple[str, str]:
+async def _read_install_identity(executors: ServerExecutors | None) -> tuple[str, str]:
     """``(version, install_kind)``, re-read at most every ``INSTALL_IDENTITY_TTL_S``.
 
     A TTL hit does no read and no thread hop. On a miss the probe joins the
@@ -189,7 +195,7 @@ async def _read_install_identity() -> tuple[str, str]:
     # A task bound to another loop (a test harness that runs one loop per
     # test) cannot be awaited here; production serves on one loop.
     if task is None or task.done() or task.get_loop() is not loop:
-        task = loop.create_task(_refresh_install_identity(now))
+        task = loop.create_task(_refresh_install_identity(now, executors))
         task.add_done_callback(_consume_outcome)
         _identity_read = task
         _identity_read_started = loop.time()
@@ -278,7 +284,7 @@ async def health_check(request: Request) -> CRUDResponse[HealthCheckResponse]:
     Raises:
         HTTPException: If there's an error retrieving version information.
     """
-    version, kind = await _read_install_identity()
+    version, kind = await _read_install_identity(get_executors(request.app))
     from local_operator.server.reload import rolling_contract
 
     result = HealthCheckResponse(

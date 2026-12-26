@@ -2605,6 +2605,33 @@ def test_a_preexisting_status_is_not_replayed_to_a_new_connection(tmp_path):
     asyncio.run(feed.close())
 
 
+def test_list_and_feed_age_use_the_scan_verdict_without_reprobing(tmp_path, monkeypatch):
+    sid = "e7" * 6
+    _listable_session(tmp_path, sid)
+    _record_publish(tmp_path, sid, busy=True)
+    probes = []
+    real = registry.pid_alive
+
+    def counted(pid, **kwargs):
+        probes.append(pid)
+        return real(pid, **kwargs)
+
+    monkeypatch.setattr(registry, "pid_alive", counted)
+    row = load_catalog(tmp_path)[0].row
+    assert row.live_state == "busy" and row.heartbeat_age_s is not None
+    assert probes == [os.getpid()]  # the real scan, no second age probe
+
+    feed = _feed(tmp_path)
+    record = _record(sid, busy=True)
+    record.heartbeat_at = time.time() + 3600  # future stamps still clamp to zero
+    feed._records[sid] = (record, "live")
+    probes.clear()
+    projected = feed._row_for(sid)
+    assert projected is not None and projected.live_state == "busy"
+    assert projected.heartbeat_age_s == 0 and not probes
+    asyncio.run(feed.close())
+
+
 def test_a_stale_heartbeat_publishes_wedged_with_no_write(tmp_path):
     """The transition NO doorbell can see: an age crossing.
 

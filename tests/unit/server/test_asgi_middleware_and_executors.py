@@ -34,6 +34,7 @@ from local_operator.server.utils.executors import (
     ServerExecutors,
     get_executors,
     run_background,
+    run_health,
     run_interactive,
     run_snapshot,
 )
@@ -45,7 +46,7 @@ _CTX_VAR: contextvars.ContextVar[str] = contextvars.ContextVar("test_executors_c
 
 
 def _executor_threads() -> list[threading.Thread]:
-    prefixes = ("lop-io-fast", "lop-io-bg", "lop-io-snap")
+    prefixes = ("lop-io-fast", "lop-io-bg", "lop-io-snap", "lop-io-health")
     return [t for t in threading.enumerate() if t.name.startswith(prefixes) and t.is_alive()]
 
 
@@ -429,7 +430,10 @@ def test_lifespan_owns_executors_and_reaps_all_pool_threads_on_exit(
             assert isinstance(executors, ServerExecutors)
             portal = client.portal
             assert portal is not None
-            # Exercise all three lanes so threads actually spawn before teardown.
+            # Exercise all lanes so threads actually spawn before teardown.
+            assert portal.call(
+                run_health, executors, lambda: threading.current_thread().name
+            ).startswith("lop-io-health")
             assert portal.call(
                 run_interactive, app_module.app, lambda: threading.current_thread().name
             ).startswith("lop-io-fast")
@@ -596,6 +600,47 @@ async def test_boot_warmup_coordinator_respects_paint_holds_and_serializes_waves
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
         executors.shutdown(wait=True, cancel_futures=True)
+
+
+@pytest.mark.asyncio
+async def test_announced_desktop_yields_warmup_to_authenticated_sidebar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.compaction import tokens
+    from local_operator.notifications import items as inbox_items
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / ".local-operator"))
+    monkeypatch.setenv("LOCAL_OPERATOR_HOME", str(tmp_path))
+    monkeypatch.setenv("LOCAL_OPERATOR_NO_AIDA", "1")
+    monkeypatch.setattr(desktop_mod, "_SPAWN_BEARER", None)
+    monkeypatch.setattr(desktop_mod, "_CLAIMED", None)
+    monkeypatch.setenv(desktop_mod.TOKEN_ENV, TOKEN)
+    monkeypatch.setattr(app_module, "_BOOT_WAVE1_DELAY_S", 0.0)
+    monkeypatch.setattr(app_module, "_BOOT_PAINT_WAIT_CAP_S", 30.0)
+    warmed = threading.Event()
+    monkeypatch.setattr(inbox_items, "warm_shared_project_registry", lambda root: warmed.set())
+    monkeypatch.setattr(tokens, "warm_tokenizer", lambda: None)
+    app = app_module.app
+    with restored_app_state(app):
+        serve_registry.announce_address(app, "127.0.0.1", 59991)
+        async with (
+            app_module.lifespan(app),
+            AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://127.0.0.1:59991"
+            ) as client,
+        ):
+            head = "/v1/desktop/sessions?sort=activity&limit=50&with_counts=true"
+            layout = "/v1/desktop/sidebar-layout"
+            assert (await client.get("/health")).status_code == 200
+            assert (await client.get(layout)).status_code == 401
+            assert (await client.get(head)).status_code == 401
+            client.headers["Authorization"] = f"Bearer {TOKEN}"
+            assert (await client.get(layout)).status_code == 200
+            assert (await client.get(head + "&scope_kind=team&scope_name=team")).status_code == 200
+            assert not warmed.is_set() and not app.state.boot_sidebar_ready.is_set()
+            assert (await client.get(head)).status_code == 200
+            assert await asyncio.to_thread(warmed.wait, 5)
+        assert app.state.boot_sidebar_ready is None
 
 
 @pytest.mark.asyncio

@@ -3257,11 +3257,9 @@ class DesktopFeed:
             jobs_running = getattr(record, "jobs_running", None)
             subagents_running = getattr(record, "subagents_running", None)
             subagents_queued = getattr(record, "subagents_queued", None)
-            # The age from the same owner the list asks, and without the zombie
-            # probe for the same reason ``decorate_rows`` gives: the verdict has
-            # already been reached, so a ``ps`` fork here would buy nothing. It
-            # is one ``kill(pid, 0)``-class check per candidate.
-            age = registry.classify(record, check_zombie=False).heartbeat_age_s
+            # The worker already classified this record. Do not repeat even
+            # kill(pid, 0) here: this status loop runs on the event loop.
+            age = registry.heartbeat_age_s(record)
         entry = self._wake_index.get(session_id) or {}
         schedules = entry.get("schedules") or () if isinstance(entry, dict) else ()
         # The monitors PAIR, read from this feed's own index cache — the

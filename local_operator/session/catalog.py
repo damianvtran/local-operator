@@ -1729,7 +1729,7 @@ def decorate_rows(
         schedules = scheduled_rows(schedules)
         age: float | None = None
         if record_state is not None:
-            age = registry.classify(record_state[0], check_zombie=False).heartbeat_age_s
+            age = registry.heartbeat_age_s(record_state[0])
         updated.append(
             row._replace(
                 live_state=live_state,
@@ -2300,6 +2300,7 @@ def _ranked_candidates(
     include_archived: bool = False,
     include_temporary: bool = False,
     pinned_hidden_ids: Sequence[str] = (),
+    activity_order: bool = False,
 ) -> _Ranked:
     """:func:`_rank_candidates`, run once for all the callers waiting on the same ask.
 
@@ -2315,6 +2316,9 @@ def _ranked_candidates(
         "include_archived": include_archived,
         "include_temporary": include_temporary,
         "pinned_hidden_ids": tuple(pinned_hidden_ids),
+        # Activity candidates defer birth reads. Never hand those rows to a
+        # concurrent rank reader that needs birth to determine membership.
+        "activity_order": activity_order,
     }
     ranked, source, hidden, attention = _RANKINGS.run(
         (os.fspath(directory), *options.values()),
@@ -2337,6 +2341,7 @@ def _rank_candidates(
     include_archived: bool = False,
     include_temporary: bool = False,
     pinned_hidden_ids: Sequence[str] = (),
+    activity_order: bool = False,
 ) -> _Ranked:
     """Scan, decorate and rank: the catalogue's MIDDLE, and its only implementation.
 
@@ -2461,11 +2466,10 @@ def _rank_candidates(
                     label=label,
                 )
             )
-    # Creation time is the immutable ordering key (#800), so every construction
-    # site must stamp it. Rows left at the 0.0 default all tie and fall through
-    # to the session-id tie-break, which silently reverses newest-first order.
-    # EVERY candidate, before ranking: see `_BIRTH_MEMO` for why no cheaper
-    # bound is sound, and why a warm call pays one stat here instead of a read.
+    # Rank needs EVERY birth before the cut (#800, see _BIRTH_MEMO). Activity
+    # and the census use no birth at all: defer those sidecars to the actual
+    # page and extras. Still scan and decorate every candidate, since even an
+    # old row can be running, pinned, urgent or relevant to a badge.
     sessions_root = directory / "sessions"
     _prune_memo(_BIRTH_MEMO, sessions_root, {candidate[0] for candidate in candidates})
     rows = [
@@ -2473,7 +2477,7 @@ def _rank_candidates(
             session_id,
             mtime,
             "",
-            created_at=_memoized_birth(sessions_root, session_id),
+            created_at=0.0 if activity_order else _memoized_birth(sessions_root, session_id),
             # Stamped from the scan's own read so a row that never reaches
             # ``cached_session_rows`` below (nothing here guarantees every
             # candidate is hydrated) still states its archive state honestly.
@@ -2594,16 +2598,13 @@ def _rank_candidates(
     attention_by_id = {
         row.id: attention[identities[row.id]] for row in rows if identities[row.id] in attention
     }
-    ranked = list(
-        rank_entries(
-            [entry_for(row, attention.get(identities[row.id])) for row in rows]
-            # The ONE join point. Sub entries are concatenated here rather than
-            # being members of `rows`, so they never pass through the
-            # decoration and attention work above -- and this stays a single
-            # `rank_entries` call over a single list.
-            + subagent_entries
-        )
-    )
+    # Join subagents only after decoration and attention, then order once.
+    ranked = [entry_for(row, attention.get(identities[row.id])) for row in rows]
+    ranked.extend(subagent_entries)
+    if activity_order:
+        ranked.sort(key=lambda entry: entry.activity_key)
+    else:
+        ranked = list(rank_entries(ranked))
     return ranked, source, hidden, attention_by_id
 
 
@@ -2882,8 +2883,10 @@ def catalogue_page(
     ``next_cursor`` is non-null exactly when ``truncated`` is true, which is the
     invariant the route's model documents and its tests pin.
     """
+    activity_order = sort == CATALOGUE_SORT_ACTIVITY
     ranked, source, _hidden, attention_all = _ranked_candidates(
         directory,
+        activity_order=activity_order,
         include_archived=include_archived,
         include_temporary=include_temporary,
         pinned_hidden_ids=pinned_hidden_ids,
@@ -2926,17 +2929,13 @@ def catalogue_page(
     # resume and the mint below -- a resume predicate that disagreed with the
     # sort would skip or repeat rows at every page edge, which is why the key
     # function is ONE local rather than an expression restated per use.
-    order = CURSOR_ORDER_ACTIVITY if sort == CATALOGUE_SORT_ACTIVITY else CURSOR_ORDER_RANK
+    order = CURSOR_ORDER_ACTIVITY if activity_order else CURSOR_ORDER_RANK
 
     def key_of(
         entry: CatalogEntry,
     ) -> tuple[int, int, float, str] | tuple[int, float, str]:
         return entry.activity_key if order == CURSOR_ORDER_ACTIVITY else entry.rank
 
-    if order == CURSOR_ORDER_ACTIVITY:
-        # AFTER the scope filter, BEFORE the window: membership is
-        # order-independent, and slicing the requested order is the point.
-        ranked = sorted(ranked, key=key_of)
     position = decode_cursor(cursor) if cursor else None
     # A FOREIGN cursor is refused the same way an unreadable one is: the scope is
     # part of the token, so a page resumed with another scope's position would
@@ -3022,6 +3021,22 @@ def catalogue_page(
             entry
             for entry in ranked[limit:]
             if entry.id in wanted or entry.running or (entry.unseen and entry.human_kind == "error")
+        ]
+    if activity_order:
+        # The name cache is keyed by transcript and title, not birth. Refresh
+        # independently even on a name-cache hit or failed name hydration.
+        # Live-only, marker-only and subagent rows already have their birth.
+        sessions_root = directory / "sessions"
+        entries = [
+            (
+                replace(
+                    entry,
+                    row=entry.row._replace(created_at=_memoized_birth(sessions_root, entry.id)),
+                )
+                if entry.id in source and not entry.subagent
+                else entry
+            )
+            for entry in entries
         ]
     hydrated = _hydrate(directory, source, entries)
     page_attention = {
