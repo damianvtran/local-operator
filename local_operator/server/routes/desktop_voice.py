@@ -2128,8 +2128,9 @@ class _LiveStream:
         absolute deadline and armed watchdog stay bound while the cue is
         ``reconnecting``, so the utterance can still be admitted once the hub
         resumes and, when none can arrive, the turn deadline still ends it with
-        the visible ``turn_timeout`` outcome. A reconnect never extends the
-        deadline.
+        the visible ``turn_timeout`` outcome. The reconnect itself never extends
+        the deadline; a hub that replays ``status: verifying`` after the resume
+        starts the episode anew through ``begin_verifying_episode``.
         """
         async with self._send_lock:
             self._suppressed_listening = False
@@ -2138,10 +2139,7 @@ class _LiveStream:
                 # A repeated reconnect attempt keeps the carried turn (same
                 # generation, deadline and watchdog) untouched.
                 return
-            if (
-                self._client_state == "verifying"
-                and self._episode_gen not in self._closed_turns
-            ):
+            if self._client_state == "verifying" and self._episode_gen not in self._closed_turns:
                 self._carried_turn_gen = self._episode_gen
                 self._client_state = "reconnecting"
                 return
