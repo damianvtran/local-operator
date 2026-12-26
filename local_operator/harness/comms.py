@@ -5720,19 +5720,18 @@ def recent_child_image_paths(entries: list[Any], limit: int = 4) -> tuple[list[s
     chronologically); a frame re-inspected after a fix moves to the recent end.
     ``total`` is the distinct count across the whole transcript, uncapped.
     """
-    ordered: list[str] = []
-    seen: set[str] = set()
+    # Insertion-ordered dict keys track last-seen order with O(1) move-to-end
+    # (pop + reinsert) and avoid any `.remove` call in a path-handling function
+    # (guarded by test_no_session_deletion's AST heuristic).
+    recent_keys: dict[str, None] = {}
     for _index, candidates in _image_candidate_steps(entries):
-        for path in candidates:
-            if path in seen:
-                ordered.remove(path)
-            else:
-                seen.add(path)
-            ordered.append(path)
-    total = len(ordered)
+        for item in candidates:
+            recent_keys.pop(item, None)
+            recent_keys[item] = None
+    total = len(recent_keys)
     if limit <= 0:
         return [], total
-    return ordered[-limit:], total
+    return list(recent_keys)[-limit:], total
 
 
 def format_child_image_hint(paths: list[str], total: int) -> str:

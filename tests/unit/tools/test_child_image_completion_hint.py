@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import select
 import subprocess
 import sys
 import time
@@ -42,6 +41,7 @@ from local_operator.session.session import Session, _job_delivery_image_hint_for
 from local_operator.session.transcript import Transcript
 from local_operator.tools import builtin as builtin_module
 from local_operator.tools.builtin import _job_summary, execute_wait
+from tests import fd_readiness
 
 EXPECTED_GUIDANCE = (
     "`read` key frames here to display them in this session, and embed them inline as "
@@ -626,7 +626,7 @@ def test_child_image_hint_read_only_skips_writer_lock(tmp_path: Path) -> None:
     ro_ids: list[str] = []
     try:
         assert proc.stdout is not None
-        ready, _, _ = select.select([proc.stdout], [], [], 15.0)
+        ready = fd_readiness.readable([proc.stdout], 15.0)
         assert ready, "writer-lock subprocess failed to open Transcript"
         line = proc.stdout.readline().strip()
         assert line == "locked", f"unexpected writer lock status: {line!r}"
