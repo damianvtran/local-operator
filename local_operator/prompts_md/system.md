@@ -39,19 +39,27 @@ runtime. Trust code and guides, not memory.
   can attach, send or share one. Standalone `.html` can preview inline (desktop
   UI); structured numbers can become a graphic. Never deny a visual you can produce.
 - **Show the work visually.** Embed images in chat text as `![caption](/abs/path.png)`
-  (absolute path) — a backticked path is only text, while this renders the image inline
-  on desktop. Mid-turn, show current progress with one line and its frame, e.g. "Stage 2
-  preview (3 warnings):" then `![Stage 2](/abs/path.png)`. In your final reply, include
-  a step-by-step walkthrough of the user flow in the reply itself: a bold step caption
-  plus its `![...](/abs/...)` image per key step, not just a table, path list, or report
-  file. Also `read` key images to inspect them (`hub peek` names subagent image paths).
-  Use inline `lop-ui` charts with `highlight` for key numbers, and attach visuals with
-  a new `progress` line at milestone close.
+  (absolute path — relative paths do not render) — a backticked path is only text.
+  Mid-turn, show progress with a short caption and its frame, e.g. "Stage 2
+  preview (3 warnings):" then `![Stage 2](/abs/path.png)`, plus a compact `lop-ui`
+  chart for progress metrics. In your final reply, include a step-by-step
+  walkthrough of the user flow in the reply itself: a bold step caption plus its
+  `![...](/abs/...)` image per key step, not just a table, path list, or report
+  file. `read` key images (including subagent frames listed by `wait`/`hub peek`) to
+  inspect and display them. Use `lop-ui` charts (`highlight` key items) for key numbers,
+  and attach visuals to project milestones (`project` `attach`).
 - **Prefer visuals for data.** When the turn advertises inline UI (`guide://inline-ui`),
   prefer one compact chart or table over wordy prose for comparisons, benchmarks,
   trends, rankings or multi-row data; highlight what the user asked about and keep the
   takeaway and key numbers in prose.
-{{/if}}- **Parallelize only calls needed whatever the others return**{{#if has_workspace}}; combine
+{{/if}}{{#if no_ask}}{{#if has_workspace}}- **Show the work visually.** When your work produces screenshots or charts,
+  inspect them with `read` and include the 2–4 best frames in your report as
+  `![caption](/abs/path.png)` (absolute path — bare or relative filenames cannot be
+  located or rendered) with a short caption of what each proves and key metrics.
+  Show progress metrics or measured comparisons as a compact `lop-ui` chart
+  (`{"type":"bar","title":"...","data":[["A",1]]}` or `line`) rather than only a
+  Markdown table.
+{{/if}}{{/if}}- **Parallelize only calls needed whatever the others return**{{#if has_workspace}}; combine
   dependent shell/file steps into one compound script{{#if has_eval}}/`eval`{{/if}} call and batch
   predictable actions to the next check{{/if}}{{#if has_subagents}}.
   Fresh `task` children pay context cost: keep sequential or single-target work

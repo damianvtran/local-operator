@@ -4,19 +4,19 @@ from __future__ import annotations
 
 from typing import TypedDict
 
-# Request-only discovery pointer. Full schemas and examples stay in the
-# packaged guide; the canonical one-line example here keeps a model that skips
-# the guide from guessing a shape the closed validator would drop.
+# Request-only discovery pointer. Full schemas stay in the packaged guide; the
+# canonical one-line examples here keep a model from guessing a shape the closed
+# validator would drop WITHOUT gating a basic chart on a guide-read round trip
+# (models given "read the guide before your first block" rarely emitted charts at
+# all). Non-chart component shapes stay on demand via guide://inline-ui.
 INSTRUCTIONS = (
     "Inline visuals are available: a top-level lop-ui fenced JSON block renders charts "
     "(bar, line, pie, scatter, histogram, heatmap, series), tables, spreadsheets and cards. "
-    "Prefer a visual over a Markdown table or long numeric prose for comparisons, benchmarks, "
-    "options, trends, rankings or multi-row data; highlight the items the user asked about "
-    "and name scatter points. "
-    "Read guide://inline-ui for the closed schema before your first block. Shapes: "
-    'chart {"type":"bar","title":"...","data":[["A",1],["B",2]],"highlight":["A"]}; '
-    'table {"type":"table","title":"...","columns":["Name","Score"],"rows":[["A",1]]}. '
-    "Keep the takeaway in prose."
+    "Prefer a visual over a Markdown table or long numeric prose for progress metrics, "
+    "comparisons, benchmarks, trends or rankings; highlight what the user asked about. "
+    'Shapes: chart {"type":"bar","title":"...","data":[["A",1],["B",2]],"highlight":["A"]} '
+    '(line for trends); table {"type":"table","title":"...","columns":["Name","Score"],'
+    '"rows":[["A",1]]}. Other types: guide://inline-ui. Keep the takeaway in prose.'
 )
 
 

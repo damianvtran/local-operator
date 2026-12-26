@@ -6412,6 +6412,33 @@ def find_live_session(session_id: str) -> "Session | None":
 _HELD_JOB_POLL_S = 0.25
 
 
+async def _job_delivery_image_hint_for(subagent_comms: Any, job: Any) -> tuple[str, list[str]]:
+    """Best-effort ``(hint, paths)`` of recent child screenshots for delivery.
+
+    Module-level pure helper so ``Session._job_delivery_image_hint`` and tests
+    share one body without a ``Session`` instance. Reads ``subagent_comms``
+    directly rather than the session's lazy property (no comms side effects when
+    a host has none), runs disk parsing off-loop, and never raises.
+    """
+    if getattr(job, "type", "") != "task" or getattr(job, "status", "") != "completed":
+        return "", []
+    session_dir_of = getattr(subagent_comms, "session_dir_of", None)
+    if not callable(session_dir_of):
+        return "", []
+    job_id = str(getattr(job, "id", "") or "")
+    if not job_id:
+        return "", []
+    try:
+        session_dir = session_dir_of(job_id)
+        if not isinstance(session_dir, (str, Path)) or not str(session_dir).strip():
+            return "", []
+        from local_operator.harness.comms import child_image_hint_for_session_dir
+
+        return await asyncio.to_thread(child_image_hint_for_session_dir, session_dir)
+    except Exception:  # noqa: BLE001 — frame hints must never fail delivery
+        return "", []
+
+
 class Session:
     """The session facade. Satisfies ``SessionProtocol``."""
 
@@ -39988,7 +40015,10 @@ class Session:
             # Best-effort: a failed early write must not fail the settle path
             # or the pending delivery. The safe boundary retries before commit;
             # the turn-end fallback remains the recovery of last resort.
-            message = self._job_result_message(job_id, text, job)
+            image_hint, image_paths = await self._job_delivery_image_hint(job)
+            message = self._job_result_message(
+                job_id, text, job, image_hint=image_hint, image_paths=image_paths
+            )
             try:
                 await self._transcript.append_message(message)
             except Exception:  # noqa: BLE001 -- visibility must not fail the delivery
@@ -40102,25 +40132,54 @@ class Session:
             # exactly the report the marker exists for -- reusing the unmarked
             # object for it (the first cut did) wrote a row every surface reads
             # as delivered and none paints, losing the notice silently.
-            if messages is not None:
-                held = [
-                    (
-                        message
-                        if self._transcript.has_entry(message.id)
-                        else self._job_result_message(job_id, text, job, held=True)
+            # Read child transcripts ONLY for rows minted HERE. A row already on
+            # the transcript keeps the object (and hint) journaled at settle time,
+            # so re-reading its child transcript would discard the work.
+            reuse = (
+                [self._transcript.has_entry(message.id) for message in messages]
+                if messages is not None
+                else [False] * len(results)
+            )
+            pending_indices = [index for index, already in enumerate(reuse) if not already]
+            hints: dict[int, tuple[str, list[str]]] = {}
+            if pending_indices:
+                computed = await asyncio.gather(
+                    *(self._job_delivery_image_hint(results[index][2]) for index in pending_indices)
+                )
+                hints = dict(zip(pending_indices, computed, strict=True))
+            held: list[CustomMessage] = []
+            for index, (job_id, text, job) in enumerate(results):
+                if messages is not None and reuse[index]:
+                    held.append(messages[index])
+                    continue
+                image_hint, image_paths = hints[index]
+                held.append(
+                    self._job_result_message(
+                        job_id,
+                        text,
+                        job,
+                        held=True,
+                        image_hint=image_hint,
+                        image_paths=image_paths,
                     )
-                    for (job_id, text, job), message in zip(results, messages, strict=True)
-                ]
-            else:
-                held = [
-                    self._job_result_message(job_id, text, job, held=True)
-                    for job_id, text, job in results
-                ]
+                )
             await self._hold_job_results_for_next_turn(results, held)
             return
         if messages is None:
+            # Computed once per batch off the event loop, and ONLY when this arm
+            # mints delivery rows that attach it: callers passing ``messages``
+            # deliver those prebuilt rows untouched, so hint reads for them
+            # would be pure wasted I/O.
+            image_hints = await asyncio.gather(
+                *(self._job_delivery_image_hint(job) for _job_id, _text, job in results)
+            )
             messages = [
-                self._job_result_message(job_id, text, job) for job_id, text, job in results
+                self._job_result_message(
+                    job_id, text, job, image_hint=image_hint, image_paths=image_paths
+                )
+                for (job_id, text, job), (image_hint, image_paths) in zip(
+                    results, image_hints, strict=True
+                )
             ]
         self._spawn_background(self._prompt_messages(list(messages), opener="job_result"))
 
@@ -40727,9 +40786,26 @@ class Session:
         # follow-up refused to start while leaving.
         self._rearm_pending_body_followup()
 
+    async def _job_delivery_image_hint(self, job: Any) -> tuple[str, list[str]]:
+        """Best-effort ``(hint, paths)`` of recent child screenshots for delivery.
+
+        A manager that never called ``wait`` (the child finished mid-turn and
+        arrived via background delivery) otherwise gets only text and backticked
+        filenames, which it cannot render inline. Delegates to
+        :func:`_job_delivery_image_hint_for` with ``_subagent_comms`` read
+        directly rather than the lazy property.
+        """
+        return await _job_delivery_image_hint_for(getattr(self, "_subagent_comms", None), job)
+
     @staticmethod
     def _job_result_message(
-        job_id: str, text: str, job: Any, *, held: bool = False
+        job_id: str,
+        text: str,
+        job: Any,
+        *,
+        held: bool = False,
+        image_hint: str = "",
+        image_paths: list[str] | None = None,
     ) -> CustomMessage:
         """The model-facing row for one settled job's result.
 
@@ -40817,7 +40893,11 @@ class Session:
                 delivery += f"; WIP checkpoint: {ref} (resume with hub op='resume')"
             if summary:
                 delivery += "; result: " + " ".join(summary.split())
+        if image_hint and status == "completed" and getattr(job, "type", "") == "task":
+            delivery += f"\n{image_hint}"
         details: dict[str, Any] = {"job_id": job_id, "text": delivery}
+        if image_paths and status == "completed" and getattr(job, "type", "") == "task":
+            details["image_paths"] = list(image_paths)
         if held:
             details["held"] = True
         if getattr(job, "type", "") in ("video", "music"):

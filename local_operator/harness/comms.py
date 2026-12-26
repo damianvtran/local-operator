@@ -5607,26 +5607,24 @@ def _looks_like_image_file(path: str) -> bool:
     return Path(path).suffix.lower() in _IMAGE_PATH_SUFFIXES
 
 
-def _peek_image_paths(entries: list[Any], first: int, last: int) -> tuple[list[str], int]:
-    """Image file paths named by tool results in peek steps ``first..last``.
+def _image_candidate_steps(entries: list[Any]) -> list[tuple[int, list[str]]]:
+    """``(peek_step_index, raw_candidate_paths)`` per tool step naming images.
 
-    Derived generically from the transcript rows, not from a tool allowlist:
-    a tool result carrying an image block is paired by ``tool_call_id`` with
-    its assistant tool call for that call's ``path`` argument, and every
-    result text is scanned for an image caption (``Image <path> (...)`` or
-    ``... saved to <path> (...)``). A text-only result contributes a caption
-    path only when it names an image file extension, so a stray "saved to"
-    line in shell output stays out. Assistant rows are read from the whole
-    transcript (a window can start after the call that produced its result).
-    Returns the deduped paths in step order, capped at
-    :data:`PEEK_IMAGE_PATH_LIMIT`, plus the total distinct count.
+    ONE extraction path shared by ``_peek_image_paths`` (window slice) and
+    ``recent_child_image_paths`` (whole-transcript recency) so a parent's peek,
+    ``wait`` and completion delivery never disagree about which files count.
+    Step numbering matches ``is_peek_step_entry`` (non-step rows never advance
+    the index), and assistant ``path`` arguments pair with image-bearing tool
+    results by ``tool_call_id`` regardless of tool name.
     """
     call_paths: dict[str, str] = {}
-    ordered: list[str] = []
-    seen: set[str] = set()
+    steps: list[tuple[int, list[str]]] = []
     index = 0
     for entry in entries:
-        if not is_peek_step_entry(entry):
+        try:
+            if not is_peek_step_entry(entry):
+                continue
+        except Exception:  # odd rows never fail image lookup
             continue
         index += 1
         payload = getattr(entry, "payload", None)
@@ -5645,10 +5643,10 @@ def _peek_image_paths(entries: list[Any], first: int, last: int) -> tuple[list[s
                         path = args.get("path") if isinstance(args, dict) else None
                         if isinstance(call_id, str) and isinstance(path, str) and path.strip():
                             call_paths.setdefault(call_id, path.strip())
-                    except Exception:  # odd rows never fail a peek
+                    except Exception:  # odd rows never fail image lookup
                         continue
             continue
-        if role != "tool" or index < first or index > last:
+        if role != "tool":
             continue
         try:
             content = payload.get("content")
@@ -5669,14 +5667,137 @@ def _peek_image_paths(entries: list[Any], first: int, last: int) -> tuple[list[s
                         continue
                     if has_image or _looks_like_image_file(path):
                         candidates.append(path)
-            for path in candidates:
-                if path not in seen:
-                    seen.add(path)
-                    ordered.append(path)
-        except Exception:  # odd rows never fail a peek
+            if candidates:
+                steps.append((index, candidates))
+        except Exception:  # odd rows never fail image lookup
             continue
+    return steps
+
+
+def _peek_image_paths(entries: list[Any], first: int, last: int) -> tuple[list[str], int]:
+    """Image file paths named by tool results in peek steps ``first..last``.
+
+    Derived generically from the transcript rows, not from a tool allowlist:
+    a tool result carrying an image block is paired by ``tool_call_id`` with
+    its assistant tool call for that call's ``path`` argument, and every
+    result text is scanned for an image caption (``Image <path> (...)`` or
+    ``... saved to <path> (...)``). A text-only result contributes a caption
+    path only when it names an image file extension, so a stray "saved to"
+    line in shell output stays out. Assistant rows are read from the whole
+    transcript (a window can start after the call that produced its result).
+    Returns the deduped paths in step order, capped at
+    :data:`PEEK_IMAGE_PATH_LIMIT`, plus the total distinct count.
+    """
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for index, candidates in _image_candidate_steps(entries):
+        if index < first or index > last:
+            continue
+        for path in candidates:
+            if path not in seen:
+                seen.add(path)
+                ordered.append(path)
     total = len(ordered)
     return ordered[:PEEK_IMAGE_PATH_LIMIT], total
+
+
+#: Hard ceiling on ``format_child_image_hint`` output so 4 long absolute paths
+#: (or many omitted frames) can never blow up a ``wait`` or delivery payload.
+CHILD_IMAGE_HINT_MAX_CHARS = 600
+
+_CHILD_IMAGE_HINT_GUIDANCE = (
+    "`read` key frames here to display them in this session, and embed them inline as "
+    "`![caption](/abs/path.png)`."
+)
+
+
+def recent_child_image_paths(entries: list[Any], limit: int = 4) -> tuple[list[str], int]:
+    """Most recent ``limit`` distinct image paths across a child's WHOLE transcript.
+
+    A child's screenshots are often read early and followed by dozens of text-only
+    test/git steps, so a trailing-window scan misses them. Ordered by each path's
+    LAST appearance (oldest of the chosen N first, so the slice reads
+    chronologically); a frame re-inspected after a fix moves to the recent end.
+    ``total`` is the distinct count across the whole transcript, uncapped.
+    """
+    # Insertion-ordered dict keys track last-seen order with O(1) move-to-end
+    # (pop + reinsert) and avoid any `.remove` call in a path-handling function
+    # (guarded by test_no_session_deletion's AST heuristic).
+    recent_keys: dict[str, None] = {}
+    for _index, candidates in _image_candidate_steps(entries):
+        for item in candidates:
+            recent_keys.pop(item, None)
+            recent_keys[item] = None
+    total = len(recent_keys)
+    if limit <= 0:
+        return [], total
+    return list(recent_keys)[-limit:], total
+
+
+def format_child_image_hint(paths: list[str], total: int) -> str:
+    """Two-line, char-capped hint naming a child's recent image paths (or ``""``).
+
+    A parent only sees a subagent's text report via ``wait``/delivery, and a
+    backticked path cannot be displayed without knowing which files matter.
+    Keeping the tail of an ellipsized path preserves its filename.
+    """
+    clean: list[str] = []
+    for item in paths or ():
+        path = str(item).strip() if isinstance(item, str) else ""
+        if path and path not in clean:
+            clean.append(path)
+    if not clean:
+        return ""
+    total_count = max(int(total or 0), len(clean))
+    prefix = "subagent image frames: "
+    body_budget = CHILD_IMAGE_HINT_MAX_CHARS - len(_CHILD_IMAGE_HINT_GUIDANCE) - 1
+
+    def _line1(items: list[str]) -> str:
+        omitted = max(0, total_count - len(items))
+        suffix = f" (+{omitted} more)" if omitted > 0 else ""
+        return prefix + ", ".join(items) + suffix
+
+    shown: list[str] = []
+    for path in clean:
+        if len(_line1([*shown, path])) <= body_budget:
+            shown.append(path)
+            continue
+        for keep in (160, 100, 60, 32):
+            cand = f"…{path[-keep:]}" if len(path) > keep else path
+            if len(_line1([*shown, cand])) <= body_budget:
+                shown.append(cand)
+                break
+        break
+    if not shown:  # pragma: no cover — keep=32 always fits the budget
+        avail = max(8, body_budget - len(prefix) - 24)
+        shown = [f"…{clean[0][-avail:]}"]
+    return (_line1(shown) + "\n" + _CHILD_IMAGE_HINT_GUIDANCE)[:CHILD_IMAGE_HINT_MAX_CHARS]
+
+
+def child_image_hint_for_session_dir(
+    session_dir: str | Path | None, *, limit: int = 4
+) -> tuple[str, list[str]]:
+    """Synchronous ``(hint, paths)`` for a child transcript directory.
+
+    Runs off the event loop via ``asyncio.to_thread`` from ``wait`` and background
+    job delivery. Reads through a FRESH read-only ``Transcript`` (tolerant of a
+    half-written final line, with no writer lock, ``WRITER_LOCK_WAIT_S`` wait, or
+    ``restore_for_write``), guards missing directories so ``Transcript`` never
+    ``mkdir``s a vanished session, and never raises.
+    """
+    if session_dir is None:
+        return "", []
+    try:
+        directory = Path(session_dir)
+        if not directory.is_dir():
+            return "", []
+        from local_operator.session.transcript import Transcript
+
+        entries = Transcript(directory, read_only=True).entries()
+        paths, total = recent_child_image_paths(entries, limit=limit)
+        return format_child_image_hint(paths, total), paths
+    except Exception:  # noqa: BLE001 — frame hints never fail wait/delivery
+        return "", []
 
 
 def _call_line(call: Any) -> str:

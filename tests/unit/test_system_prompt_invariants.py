@@ -169,31 +169,82 @@ def test_written_html_and_charts_are_never_denied(queued: str) -> None:
 def test_user_visible_work_shows_its_images(queued: str) -> None:
     """Desktop renders Markdown ``![alt](abs)`` inline (absolute paths only;
     relative paths and remote URLs do not render, and backticked paths are plain
-    text). Pin the mid-turn progress-frame pattern and the final step-by-step
-    flow walkthrough embedded in the reply itself, plus ``read`` for inspection,
-    ``lop-ui`` charts for numbers, and milestone-close attachment."""
+    text). Pin the mid-turn progress-frame and progress-metric chart pattern and
+    the final step-by-step flow walkthrough embedded in the reply itself, plus
+    ``read`` for inspecting parent and subagent frames, ``lop-ui`` charts for
+    numbers, and project milestone attachment."""
     assert "Show the work visually." in queued
-    assert "`![caption](/abs/path.png)` (absolute path)" in queued
+    assert "`![caption](/abs/path.png)` (absolute path — relative paths do not render)" in queued
+    assert "a backticked path is only text" in queued
     assert (
-        "a backticked path is only text, while this renders the image inline on desktop" in queued
-    )
-    assert (
-        'Mid-turn, show current progress with one line and its frame, e.g. "Stage 2 '
-        'preview (3 warnings):" then `![Stage 2](/abs/path.png)`.'
+        'Mid-turn, show progress with a short caption and its frame, e.g. "Stage 2 '
+        'preview (3 warnings):" then `![Stage 2](/abs/path.png)`, plus a compact '
+        "`lop-ui` chart for progress metrics."
     ) in queued
     assert (
         "In your final reply, include a step-by-step walkthrough of the user flow "
         "in the reply itself: a bold step caption plus its `![...](/abs/...)` image "
         "per key step, not just a table, path list, or report file."
     ) in queued
-    assert "`read` key images to inspect them (`hub peek` names subagent image paths)" in queued
-    assert "Use inline `lop-ui` charts with `highlight` for key numbers" in queued
-    assert "attach visuals with a new `progress` line at milestone close." in queued
-    # Only the desktop-deliverables arm carries it (`has_desktop_deliverables`
-    # defaults to `has_workspace` in template rendering and is gated on
-    # `has_workspace and has_ask` in `build_system_blocks`).
+    assert (
+        "`read` key images (including subagent frames listed by `wait`/`hub peek`) "
+        "to inspect and display them."
+    ) in queued
+    assert "Use `lop-ui` charts (`highlight` key items) for key numbers" in queued
+    assert "attach visuals to project milestones (`project` `attach`)." in queued
+    # `has_desktop_deliverables` defaults to `has_workspace` in template rendering
+    # and is gated on `has_workspace and has_ask` in `build_system_blocks`. A
+    # session with neither workspace nor `ask` gets neither visual bullet and
+    # neither the desktop callout prose.
     without_desktop = _flat({**_FULL, "has_workspace": False, "has_ask": False})
+    assert "Deliverables surface themselves" not in without_desktop
     assert "Show the work visually." not in without_desktop
+
+
+def test_non_ask_workspace_sessions_report_visual_work() -> None:
+    """Subagents and non-`ask` `exec` runs (``no_ask`` + ``has_workspace``) never
+    render the desktop deliverables callout prose, so gating the visual bullet on
+    `has_desktop_deliverables` hid it from all of them. Their own arm teaches
+    `read` inspection, absolute-path ``![caption](/abs/path.png)`` report embeds,
+    and ``lop-ui`` progress-metric charts — without desktop-only callout prose."""
+    from local_operator.harness.types import AgentTool
+    from local_operator.prompts_api import CHANNEL_HUB, build_system_blocks
+
+    async def _never(*args: Any, **kwargs: Any) -> Any:  # pragma: no cover
+        raise AssertionError("tool execution is never invoked by prompt building")
+
+    tools = [
+        AgentTool(name=name, description="x", execute=_never)
+        for name in ("read", "bash", "glob", "grep", "edit", "write")
+    ]
+    # Production gate: build_system_blocks derives has_desktop_deliverables from
+    # has_workspace and has_ask and no_ask from ask membership.
+    head = build_system_blocks(
+        tools, "", "env", "2026-01-01", channel=CHANNEL_HUB, interactive=False
+    )[0]
+    text = " ".join(head.split())
+    assert text.count("Show the work visually.") == 1
+    assert "inspect them with `read` and include the 2–4 best frames in your report" in text
+    assert "`![caption](/abs/path.png)` (absolute path" in text
+    assert "bare or relative filenames cannot be located or rendered" in text
+    assert "key metrics" in text and "`lop-ui` chart" in text and "progress metrics" in text
+    assert "Deliverables surface themselves" not in text
+    assert "callouts under your answer" not in text
+    assert "Prefer visuals for data." not in text
+
+    # Same arm rendered directly from its template flags.
+    flat = _flat(
+        {
+            **_FULL,
+            "has_workspace": True,
+            "has_ask": False,
+            "no_ask": True,
+            "has_desktop_deliverables": False,
+        }
+    )
+    assert "Show the work visually." in flat
+    assert "`![caption](/abs/path.png)`" in flat and "`read`" in flat and "`lop-ui`" in flat
+    assert "Deliverables surface themselves" not in flat
 
 
 def test_peer_messaging_never_shells_out(queued: str) -> None:
