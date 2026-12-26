@@ -917,5 +917,7 @@
   "wire.settings.delivery_busy_default.choice.steer.description": "چلتے ٹول میں فوراً مداخلت",
   "wire.settings.delivery_busy_default.choice.steer.label": "ہدایت دیں",
   "wire.settings.delivery_busy_default.help": "ایجنٹ کے کام کے دوران Enter کیا کرتا ہے۔ “… کے طور پر بھیجیں” والی کلید اسے بدل دیتی ہے۔",
-  "wire.settings.delivery_busy_default.label": "مصروف ہونے پر ترسیل"
+  "wire.settings.delivery_busy_default.label": "مصروف ہونے پر ترسیل",
+  "wire.settings.operator_presence_window_s.label": "منظوری Touch ID وقفہ (s)",
+  "wire.settings.operator_presence_window_s.help": "ایک بار Touch ID کے بعد اس Mac کے تمام سیشنز میں زیادہ سے زیادہ 15 منٹ کے لیے بغیر دوبارہ Touch ID مانگے منظوریاں دی جا سکتی ہیں۔ ہر منظوری پر Touch ID لازم کرنے کے لیے قدر 0 پر سیٹ کریں۔ فون جوڑنے پر Touch ID ہمیشہ مانگا جاتا ہے۔"
 }
