@@ -81,6 +81,7 @@ describe("retainConfigStream", () => {
 			"relay.library",
 			"relay.notifications",
 			"relay.pairing",
+			"relay.roles",
 			"relay.session",
 			"relay.session.tags",
 			"relay.session_mentions",

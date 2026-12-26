@@ -23358,29 +23358,33 @@ class OperatorApp(App[None]):
 
     @classmethod
     def _agent_display_form(cls, name: str, label: str) -> str:
-        """The shared display rule's form for an agent name/label pair (D2).
+        """The TUI display form for an agent name/label pair (D2).
 
-        ONE reader for every surface in this app, so two of them cannot
-        disagree about how a profile reads -- the rule itself, and why each of
-        its cases exists, lives in
-        :func:`local_operator.display_labels.display_form`.
+        Unretitled built-in roles paint their localized label beside the raw
+        key; custom-retitled and non-built-in rows follow
+        :func:`local_operator.display_labels.display_form`. Only TUI paint
+        composes here -- the shared ``display_form`` itself also serves
+        model-facing callers and stays locale-neutral.
         """
-        from local_operator.display_labels import display_form
+        from local_operator.i18n.role_labels import (
+            LocalizedRoleText,
+            localized_role_form,
+        )
 
-        return display_form(name, label)
+        return LocalizedRoleText(localized_role_form(name, label), name, label)
 
     @classmethod
     def _agent_listing_form(cls, name: str, label: str) -> str:
         """The BOUNDED display form the listing family paints (N1).
 
-        ``display_labels.bounded_display_form`` caps the composed form so an
-        over-long custom label ellipsizes instead of wrapping the key onto a
-        second line; the local block and the wire's first slot both call it
-        here, so both terminals paint the same bytes.
+        ``bounded_form`` caps the composed form so an over-long label
+        ellipsizes instead of wrapping the key onto a second line; the local
+        block and the wire's first slot both call it here, so both terminals
+        paint the same bytes. Unretitled built-in roles localize their label.
         """
-        from local_operator.display_labels import bounded_display_form
+        from local_operator.i18n.role_labels import localized_role_listing_form
 
-        return bounded_display_form(name, label)
+        return localized_role_listing_form(name, label)
 
     def _agent_label_for(self, name: str) -> str:
         """The RAW stored label for an agent name, or "" when none is known.
@@ -23423,29 +23427,48 @@ class OperatorApp(App[None]):
         if not name:
             return ""
         from local_operator.display_labels import capped_display_form
+        from local_operator.i18n.role_labels import (
+            BUILTIN_ROLE_IDS,
+            capped_role_text,
+            is_unretitled_role_label,
+        )
 
         # The band's cell is FIXED (:data:`AGENT_PROFILE_CELLS`) and the band
-        # truncates rather than wraps, so a composed form past the cap falls
-        # back to the key it addresses by (design round 1, D2).
-        return capped_display_form(name, self._agent_label_for(name), cap=AGENT_PROFILE_CELLS)
+        # truncates rather than wraps, so a form past the cap falls back to the
+        # key it addresses by (design round 1, D2). Unretitled built-in roles
+        # paint their localized label alone; retitled/custom rows keep the
+        # shared rule.
+        label = self._agent_label_for(name)
+        if name in BUILTIN_ROLE_IDS and is_unretitled_role_label(name, label):
+            return capped_role_text(name, AGENT_PROFILE_CELLS)
+        return capped_display_form(name, label, cap=AGENT_PROFILE_CELLS)
 
     def _agent_role_display(self, role: str) -> str:
-        """A subagent's role KEY as the display form a dock row may paint.
+        """A subagent's role KEY as the localized paint string a dock row may paint.
 
-        Handed to the subagent dock and view as their role resolver so the
-        role column reads ``UX Reviewer`` beside a label rather than the raw
-        slug, with ONE rule shared with the listings (``display_form``). A
-        non-role spelling (``""``, the ``task`` default, a ``team:<name>``
-        launch prefix) has no registry or seed row and returns unchanged, so
-        the resolver is safe on every value the job carries.
+        Handed to the subagent dock and view as their role resolver. Built-in
+        role IDs localize at paint time with source-aware bidi isolation and
+        fall back to the raw key if over :data:`ROLE_CEILING`; custom strings
+        (specialist names, ``team:<name>`` prefixes, retitled labels) keep the
+        shared ``capped_display_form`` behaviour.
         """
         if not role:
             return role
+        if role == "task":
+            # The default delegation role is suppressed by SubagentView's title
+            # and SubagentPanel's rows only when it stays the literal "task";
+            # resolving it to "Task"/"Tâche" would print a noise word on every
+            # ordinary task(...). Keep tui.roles.task for other surfaces.
+            return role
         from local_operator.display_labels import capped_display_form
+        from local_operator.i18n.role_labels import BUILTIN_ROLE_IDS, capped_role_text
 
-        # Same rule as the band, at the dock's narrower :data:`ROLE_CEILING`: a
-        # form that does not fit the cell falls back to the key rather than
-        # truncating the label mid-word and losing the addressable string.
+        if role in BUILTIN_ROLE_IDS:
+            # Same rule as the band, at the dock's narrower :data:`ROLE_CEILING`:
+            # a label that does not fit the cell falls back to the key rather
+            # than truncating mid-word and losing the addressable string.
+            return capped_role_text(role, ROLE_CEILING)
+        # Same rule as the band: a custom form past the cap falls back to key.
         return capped_display_form(role, self._agent_label_for(role), cap=ROLE_CEILING)
 
     def _agent_list_block(self, rows: list[tuple[str, str, str, str]]) -> RichBlock:
@@ -51066,6 +51089,15 @@ class OperatorApp(App[None]):
         settings_view = self._settings_view
         if settings_view is not None:
             settings_view.set_teams(self._settings_team_rows())
+        # The status band caches its painted ``agent_profile`` string between
+        # ``_sync_agent_band`` calls; re-derive it so a built-in agent role
+        # label follows the move without waiting for a profile re-attach.
+        self._sync_agent_band()
+        # The subagent page's title also holds a role label resolved at ``show``
+        # time (``_agent_role_display``). Re-run the ledger refresh the 1 Hz poll
+        # already uses so an open page repaints now, without waiting a poll tick.
+        if getattr(self, "_subagent_view", None) is not None:
+            self._refresh_subagent_view()
         # /info owns painted Statics, not render-time lookups. Repaint the
         # existing presentation through this shared command/config-watch hook:
         # re-opening it would lose its snapshot/scroll and re-run costly probes.

@@ -53,6 +53,7 @@ from local_operator.info.copy import (
     info_duration,
     info_leaving,
     info_plural,
+    info_record_text,
     info_state,
 )
 from local_operator.info.copy import info_text as _i
@@ -1652,7 +1653,13 @@ def _agents_section(body: _Body, snapshot: InfoSnapshot | None, live: LiveState)
         glyph, ink = _SUBAGENT_MARKS.get(node.status, (NOTICE_GLYPHS["info"], "dim"))
         bits = [info_state(node.status)]
         if node.agent_role and node.agent_role != node.label:
-            bits.insert(0, node.agent_role)
+            # Built-in roles resolve with source provenance so ``InfoRow``
+            # stays semantic-plain and ``paint_info_row`` isolates RTL labels
+            # after fit; custom roles stay literal opaque strings.
+            from local_operator.i18n.role_labels import role_rendered
+
+            record = role_rendered(node.agent_role)
+            bits.insert(0, info_record_text(record) if record is not None else node.agent_role)
         prefix = _row_prefix(node.depth)
         row = InfoRow()
         row.append("  " + prefix, style=semantic_style("dim"))

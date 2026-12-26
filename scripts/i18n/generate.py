@@ -248,6 +248,10 @@ OWNED_SPA_NAMESPACES = (
     # The fork divider is shared with the TUI. Keep it separate so the audited
     # relay.transcript source and its locale receipts stay valid.
     "relay.fork_point",
+    # Built-in delegation role display labels on the subagent panel and agent
+    # header: owned so first paint paints localized labels without a lazy chunk
+    # fetch. Carried complete (13 keys) by all shipped locales in this change.
+    "relay.roles",
 )
 
 # WHY A COMMENT HEADER, NOT A MODULE DOCSTRING (2026-11-15): the header is for

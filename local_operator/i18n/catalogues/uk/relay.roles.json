@@ -1,0 +1,15 @@
+{
+  "relay.roles.aida": "Аїда",
+  "relay.roles.architect": "Архітектор",
+  "relay.roles.coder": "Програміст",
+  "relay.roles.copy_reviewer": "Рев’юер текстів",
+  "relay.roles.designer": "Дизайнер",
+  "relay.roles.librarian": "Librarian",
+  "relay.roles.manager": "Менеджер",
+  "relay.roles.qa_tester": "Тестувальник QA",
+  "relay.roles.reviewer": "Рев’юер коду",
+  "relay.roles.scout": "Дослідник",
+  "relay.roles.task": "Завдання",
+  "relay.roles.tui_designer": "Дизайнер TUI",
+  "relay.roles.ux_reviewer": "Рев’юер UX"
+}

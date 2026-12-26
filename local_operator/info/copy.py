@@ -16,7 +16,7 @@ from rich.text import Text
 
 from local_operator.i18n.duration_message import format_duration
 from local_operator.i18n.keys import tui_info as keys
-from local_operator.i18n.messages import Msg
+from local_operator.i18n.messages import Msg, RenderedMessage
 from local_operator.i18n.resolve import RTL_LOCALES
 from local_operator.i18n.text import tr_record
 from local_operator.tui.i18n_status import localized_display
@@ -130,6 +130,16 @@ def info_text(message: Msg) -> InfoText:
     if pending:
         parts.append(_Part("".join(pending), record.source_locale, tuple(literals)))
     return InfoText(tuple(parts))
+
+
+def info_record_text(record: RenderedMessage) -> InfoText:
+    """Wrap an already-resolved record from any namespace with its real source.
+
+    Callers with their own namespace resolver (such as built-in role labels)
+    keep ``InfoRow``'s semantic-plain-text rule: isolates enter only in
+    :func:`paint_info_row` after fit, never in ``row.plain``.
+    """
+    return InfoText((_Part(record.text, record.source_locale),))
 
 
 def info_duration(seconds: float) -> InfoText:

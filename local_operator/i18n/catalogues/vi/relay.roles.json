@@ -1,0 +1,15 @@
+{
+  "relay.roles.aida": "Aida",
+  "relay.roles.architect": "Kiến trúc sư",
+  "relay.roles.coder": "Lập trình viên",
+  "relay.roles.copy_reviewer": "Rà soát văn bản",
+  "relay.roles.designer": "Nhà thiết kế",
+  "relay.roles.librarian": "Thủ thư",
+  "relay.roles.manager": "Quản lý",
+  "relay.roles.qa_tester": "Kiểm thử QA",
+  "relay.roles.reviewer": "Rà soát mã",
+  "relay.roles.scout": "Nghiên cứu",
+  "relay.roles.task": "Tác vụ",
+  "relay.roles.tui_designer": "Nhà thiết kế TUI",
+  "relay.roles.ux_reviewer": "Rà soát UX"
+}

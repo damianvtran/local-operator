@@ -1,0 +1,15 @@
+{
+  "relay.roles.aida": "아이다",
+  "relay.roles.architect": "아키텍트",
+  "relay.roles.coder": "코더",
+  "relay.roles.copy_reviewer": "카피 리뷰어",
+  "relay.roles.designer": "디자이너",
+  "relay.roles.librarian": "Librarian",
+  "relay.roles.manager": "매니저",
+  "relay.roles.qa_tester": "QA 테스터",
+  "relay.roles.reviewer": "코드 리뷰어",
+  "relay.roles.scout": "탐색가",
+  "relay.roles.task": "작업",
+  "relay.roles.tui_designer": "TUI 디자이너",
+  "relay.roles.ux_reviewer": "UX 리뷰어"
+}

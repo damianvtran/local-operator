@@ -568,6 +568,23 @@ export const BUNDLED_LOCALE: Readonly<Record<string, Readonly<Record<string,
       "relay.pairing.withdrawn": "\u0110\u00e3 h\u1ee7y gh\u00e9p n\u1ed1i.",
     },
   },
+  "relay.roles": {
+    "vi": {
+      "relay.roles.aida": "Aida",
+      "relay.roles.architect": "Ki\u1ebfn tr\u00fac s\u01b0",
+      "relay.roles.coder": "L\u1eadp tr\u00ecnh vi\u00ean",
+      "relay.roles.copy_reviewer": "R\u00e0 so\u00e1t v\u0103n b\u1ea3n",
+      "relay.roles.designer": "Nh\u00e0 thi\u1ebft k\u1ebf",
+      "relay.roles.librarian": "Th\u1ee7 th\u01b0",
+      "relay.roles.manager": "Qu\u1ea3n l\u00fd",
+      "relay.roles.qa_tester": "Ki\u1ec3m th\u1eed QA",
+      "relay.roles.reviewer": "R\u00e0 so\u00e1t m\u00e3",
+      "relay.roles.scout": "Nghi\u00ean c\u1ee9u",
+      "relay.roles.task": "T\u00e1c v\u1ee5",
+      "relay.roles.tui_designer": "Nh\u00e0 thi\u1ebft k\u1ebf TUI",
+      "relay.roles.ux_reviewer": "R\u00e0 so\u00e1t UX",
+    },
+  },
   "relay.session": {
     "vi": {
       "relay.session.back_to_chats": "Quay l\u1ea1i c\u00e1c phi\u00ean",
