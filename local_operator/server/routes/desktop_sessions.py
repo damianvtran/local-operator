@@ -1882,6 +1882,29 @@ def host(request: Request) -> DesktopSessions:
     return pool
 
 
+#: ``request.state`` attribute carrying ONE request's owner-ACK budget for
+#: ``prompt``'s admission. Set — and always cleared — by
+#: ``desktop_voice._admit`` around a live voice admission only (the short
+#: ``_LIVE_OWNER_ACK_TIMEOUT_S`` budget); absent for every other route and
+#: request, which keep the generic ``attach_client.ACK_TIMEOUT_S`` (15 s).
+#: Live voice ran on the generic envelope once and a loaded host's ~17 s
+#: acknowledgement turned "Open Slack." into a 15.1 s stall before the inbox
+#: spool even answered ``queued`` (2026-12-25).
+ADMISSION_ACK_TIMEOUT_STATE_ATTR = "_admission_ack_timeout_s"
+
+
+def admission_ack_budget(request: Request) -> dict[str, float]:
+    """The per-request ``ack_timeout_s`` kwarg for ``admit_prompt``, or nothing.
+
+    Empty for every request without the override, so a default send spreads
+    nothing new into the admission call and its frame stays byte-identical.
+    """
+    timeout_s = getattr(request.state, ADMISSION_ACK_TIMEOUT_STATE_ATTR, None)
+    if timeout_s is None:
+        return {}
+    return {"ack_timeout_s": float(timeout_s)}
+
+
 def receipts(request: Request) -> DesktopReceipts:
     value = getattr(request.app.state, "desktop_receipts", None)
     if value is None:
@@ -5716,6 +5739,12 @@ async def prompt(session_id: str, body: Prompt, request: Request):
                             # from before the modes never sees the key.
                             delivery=body.delivery,
                             **inline_ui_opt_in(inline_ui),
+                            # Live voice's short owner-ACK budget: a per-request
+                            # override only ``desktop_voice._admit`` sets (and
+                            # always clears) around THIS admission. Absent for
+                            # every other caller, who keep the generic 15 s
+                            # ``attach_client.ACK_TIMEOUT_S``; never a frame key.
+                            **admission_ack_budget(request),
                         )
                         admitted = True
                         if isinstance(admission_outcome, dict):
