@@ -540,16 +540,20 @@ async def test_terminal_steer_rejection_releases_identity(tmp_path: Path) -> Non
 
 
 @pytest.mark.asyncio
-async def test_prompt_streaming_rejection_transfers_identity_to_steer(tmp_path: Path) -> None:
+async def test_refused_prompt_releases_identity_for_steer(tmp_path: Path) -> None:
+    """A NON-TurnInFlight refusal still fails immediately and releases the id so
+    the phone relay's same-id steer fallback can claim it. (TurnInFlight inside
+    the queue is retried then spooled durably by the drain instead — pinned in
+    test_prompt_admission_race.py and below.)"""
     handle, session = make_handle(directory=tmp_path / "sess")
 
     async def reject_prompt(  # noqa: ANN202
         text, images=None, *, message_id=None, admitted=None  # noqa: ANN001
     ):
-        raise RuntimeError("session is already streaming; use steer() to inject mid-turn")
+        raise RuntimeError("prompt refused: model busy elsewhere")
 
     session.prompt = reject_prompt  # type: ignore[method-assign]
-    with pytest.raises(RuntimeError, match="already streaming"):
+    with pytest.raises(RuntimeError, match="model busy elsewhere"):
         await handle.prompt("raced", command_id="fallback-id")
     assert await handle.steer("raced", command_id="fallback-id") == "steering queued"
     assert await handle.steer("raced", command_id="fallback-id") == "already admitted"
@@ -557,18 +561,21 @@ async def test_prompt_streaming_rejection_transfers_identity_to_steer(tmp_path: 
 
 
 @pytest.mark.asyncio
-async def test_a_refused_prompt_retried_as_a_prompt_is_really_admitted() -> None:
-    """QA on PR #1528, Q1-5: the retry of a refused id is RUN, never swallowed.
+async def test_a_turn_in_flight_race_is_retried_in_place_and_then_deduped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pre-durable ``TurnInFlight`` in the drain self-heals without losing id dedupe.
 
-    A prompt refused with ``TurnInFlight`` after the drain took it used to park
-    its id as ``prompt-transfer``. The desktop's receipt journal and the phone
-    retry a failed send with the SAME id as a PROMPT, and that retry answered
-    "already admitted" without queueing anything: the message reached no
-    transcript while the client was told it had. Here the retry must reach the
-    session a second time and its receipt must be the real admission.
+    Historically a queue ``TurnInFlight`` failed ``command.admitted`` (and parked
+    or released identity) so a client that timed out lost the prompt. The drain
+    now retries the SAME FIFO command in place and admits on the next attempt;
+    a subsequent same-id prompt is still answered ``already admitted`` by the
+    reservation/transcript index rather than appended twice.
     """
     from local_operator.session.errors import TURN_IN_FLIGHT, TurnInFlight
 
+    monkeypatch.setattr(serving_mod, "_TURN_IN_FLIGHT_RETRY_BASE_S", 0.0)
+    monkeypatch.setattr(serving_mod, "_TURN_IN_FLIGHT_RETRY_CAP_S", 0.0)
     handle, session = make_handle()
     delivered: list[str] = []
 
@@ -584,10 +591,8 @@ async def test_a_refused_prompt_retried_as_a_prompt_is_really_admitted() -> None
         admitted.set_result(None)
 
     session.prompt = refuse_then_admit  # type: ignore[method-assign]
-    with pytest.raises(TurnInFlight):
-        await handle.prompt("raced", command_id="retried-id")
     assert await handle.prompt("raced", command_id="retried-id") == "prompt admitted"
-    assert delivered == ["refused", "raced"], "the retry never reached the session"
+    assert delivered == ["refused", "raced"], "the drain did not retry the raced command"
     # And from then on the durable index answers, so a THIRD send is the dedupe.
     assert await handle.prompt("raced", command_id="retried-id") == "already admitted"
     assert delivered == ["refused", "raced"]
@@ -1368,6 +1373,65 @@ async def test_title_refresh_that_changes_nothing_keeps_the_name_and_the_latch()
     assert session._named == []
 
 
+def _standing_refresh_session(handle: Any, session: FakeSession, title: str) -> None:
+    session.conversation_name = title
+    session._name_state = ConversationName(text=title, user_set=bool(title))
+    session.conversation_name_state = session._name_state
+    session.history = lambda: [  # type: ignore[attr-defined]
+        SimpleNamespace(role="user", text="reconcile the ledger"),
+        SimpleNamespace(role="assistant", text="done"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_title_refresh_provider_failure_is_a_warning_receipt() -> None:
+    handle, session = make_handle()
+    _standing_refresh_session(handle, session, "Ledger reconciliation")
+
+    async def boom(system: str, prompt: str) -> str:
+        raise RuntimeError("429 rate limited")
+
+    session.complete_once = boom  # type: ignore[method-assign]
+    result = await handle._rename_slash(session, "refresh", _SlashResult)
+    assert result.style == "warning", result
+    assert "could not reach the model" in result.text
+    assert session.conversation_name == "Ledger reconciliation"
+
+
+@pytest.mark.asyncio
+async def test_title_refresh_nothing_yet_is_a_warning_and_unchanged_is_info() -> None:
+    handle, session = make_handle()
+    _standing_refresh_session(handle, session, "")
+    session.title_reply = "<title/>"
+    nothing_yet = await handle._rename_slash(session, "refresh", _SlashResult)
+    assert nothing_yet.style == "warning", nothing_yet
+
+    handle2, session2 = make_handle()
+    _standing_refresh_session(handle2, session2, "Ledger reconciliation")
+    session2.title_reply = "<title/>"
+    unchanged = await handle2._rename_slash(session2, "refresh", _SlashResult)
+    assert unchanged.style == "info", unchanged
+    assert unchanged.text == "title unchanged: Ledger reconciliation"
+
+
+@pytest.mark.asyncio
+async def test_title_refresh_human_rename_midflight_stays_info() -> None:
+    handle, session = make_handle()
+    _standing_refresh_session(handle, session, "Ledger reconciliation")
+
+    async def rename_during_call(system: str, prompt: str) -> str:
+        session.conversation_name = "Human chose this"
+        session._name_state = ConversationName(text="Human chose this", user_set=True)
+        session.conversation_name_state = session._name_state
+        return "<title>Billing importer rewrite</title>"
+
+    session.complete_once = rename_during_call  # type: ignore[method-assign]
+    result = await handle._rename_slash(session, "refresh", _SlashResult)
+    assert result.style == "info", result
+    assert session.conversation_name == "Human chose this"
+    assert session._name_state.user_set is True
+
+
 @pytest.mark.asyncio
 async def test_naming_worker_stores_a_title_once() -> None:
     """The first substantive prompt names an unnamed session; a low-signal
@@ -1402,7 +1466,13 @@ async def test_first_prompt_wears_a_provisional_title_before_the_model_answers()
     frame the prompt is accepted — matching the TUI band.
     """
     handle, session = make_handle()
-    session.title_reply = ""  # naming will fail; the stand-in must still land
+
+    async def rate_limited(system: str, prompt: str) -> str:
+        raise RuntimeError("429 rate limited")
+
+    # A failed call (429) raises; an empty string is an unparsed reply that
+    # takes the corrective cascade to Tier 3 instead of releasing the latch.
+    session.complete_once = rate_limited  # type: ignore[method-assign]
 
     handle._maybe_name_conversation("review what regressed in mobile titles")
     assert handle._fold.projection.conversation_name == "Review what regressed in mobile titles"
@@ -1468,7 +1538,11 @@ async def test_a_failed_name_retries_once_a_fallback_pins() -> None:
     from local_operator.harness.types import ModelChangeEvent
 
     handle, session = make_handle()
-    session.title_reply = ""
+
+    async def rate_limited(system: str, prompt: str) -> str:
+        raise RuntimeError("429 rate limited")
+
+    session.complete_once = rate_limited  # type: ignore[method-assign]
     handle.subscribe(lambda: None)
     handle._maybe_name_conversation("review what regressed in mobile titles")
     for _ in range(5):
@@ -1477,6 +1551,8 @@ async def test_a_failed_name_retries_once_a_fallback_pins() -> None:
     assert handle._pending_name_text
 
     session.title_reply = "<title>Mobile title sync</title>"
+    bound_complete = FakeSession.complete_once.__get__(session, FakeSession)
+    session.complete_once = bound_complete  # type: ignore[method-assign]
     # The real session updates effective_model BEFORE emitting; _refresh_state
     # then re-reads that label. A fake that only emits would have the fold
     # paint the fallback and the refresh clobber it back to the selection.
@@ -1632,6 +1708,298 @@ async def test_an_unusable_opener_arms_the_heal_with_an_empty_store() -> None:
     assert session._named == []
     assert handle._name_heal_text == opener, "the heal survives an empty fallback"
     assert len(session._complete_calls) == 2
+
+
+async def _pump(turns: int = 120) -> None:
+    for _ in range(turns):
+        await asyncio.sleep(0)
+
+
+def _quiet_turn_settled(handle: ServingSessionHandle) -> None:
+    handle._publish_busy_soon = lambda: None  # type: ignore[method-assign]
+    handle._schedule_completion_announce = lambda **_: None  # type: ignore[method-assign]
+    handle._on_turn_settled()
+
+
+@pytest.mark.asyncio
+async def test_prompt_door_names_human_opener_and_bus_rows_do_not() -> None:
+    from local_operator.harness.types import Message, MessageStartEvent
+
+    handle, session = make_handle()
+    session.title_reply = "<title>Steer durability gap</title>"
+
+    # Restored to base's single prompt() naming trigger: a bus MessageStartEvent
+    # alone never fires a concurrent model errand (which stole turn 1's stream).
+    session.emit(
+        MessageStartEvent(message=Message.user("reconcile the mobile steer durability gap"))
+    )
+    await _pump(20)
+    assert session._complete_calls == [], "bus row spent naming calls"
+    assert handle._name_requested is False
+
+    # Low-signal greetings on the prompt door are skipped before latching.
+    handle._maybe_name_conversation("thanks!")
+    await _pump(10)
+    assert session._complete_calls == [] and handle._name_requested is False
+
+    # handle.prompt (also used by _run_owner_prompt inbox drain) fires naming.
+    task = asyncio.create_task(handle.prompt("reconcile the mobile steer durability gap"))
+    await _pump(30)
+    assert session.conversation_name == "Steer durability gap"
+    assert any("mobile steer durability gap" in p for _, p in session._complete_calls)
+    session.prompt_release.set()
+    await asyncio.wait_for(task, timeout=5)
+
+
+@pytest.mark.asyncio
+async def test_prompt_trigger_stops_after_dispose_or_human_title() -> None:
+    handle, session = make_handle()
+    await handle.dispose()
+    handle._maybe_name_conversation("reconcile the mobile steer durability gap")
+    await _pump(10)
+    assert session._complete_calls == []
+
+    # An explicit user_set title suppresses both provisional and model naming.
+    handle2, session2 = make_handle()
+    state = ConversationName()
+    state.set("User chosen title", user_set=True)
+    session2.conversation_name_state = state  # type: ignore[attr-defined]
+    session2.conversation_name = "User chosen title"
+    handle2._maybe_name_conversation("a substantive opener that must not rename")
+    await _pump(10)
+    assert session2._complete_calls == []
+    assert handle2._fold.projection.conversation_name != "A substantive opener that must not rename"
+
+
+@pytest.mark.asyncio
+async def test_provisional_label_is_not_rewritten_or_stored_on_session() -> None:
+    handle, session = make_handle()
+
+    async def fail(system: str, prompt: str) -> str:
+        raise RuntimeError("429")
+
+    session.complete_once = fail  # type: ignore[method-assign]
+    handle._fold.set_state(conversation_name="Existing provisional")
+    handle._maybe_name_conversation("reconcile the quarterly billing ledger export")
+    await _pump(30)
+    assert handle._fold.projection.conversation_name == "Existing provisional"
+    assert session.conversation_name == "", "provisional stand-in never wrote session title"
+    assert session._named == []
+
+
+@pytest.mark.asyncio
+async def test_failed_first_name_retries_on_timer_and_stops_at_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(serving_mod, "_NAME_RETRY_DELAYS_S", (0.0, 0.0, 0.0))
+    handle, session = make_handle()
+    calls: list[str] = []
+
+    async def fail(system: str, prompt: str) -> str:
+        calls.append(prompt)
+        raise RuntimeError("429")
+
+    session.complete_once = fail  # type: ignore[method-assign]
+    handle._maybe_name_conversation("reconcile the quarterly ledger export")
+    await _pump(200)
+
+    assert len(calls) == 4, "initial + 3 retries, then hard stop"
+    assert handle._name_attempts == 4
+    assert handle._pending_name_text == ""
+    assert handle._name_requested is False
+    assert session.conversation_name == ""
+
+    # Exhausted budget stays closed to later prompts, turns and route edges.
+    handle._maybe_name_conversation("another completely different substantive request")
+    _quiet_turn_settled(handle)
+    await _pump(40)
+    assert len(calls) == 4
+
+
+@pytest.mark.asyncio
+async def test_turn_settled_and_timer_coalesce_without_overlap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(serving_mod, "_NAME_RETRY_DELAYS_S", (0.0, 0.0, 0.0))
+    handle, session = make_handle()
+    gates: list[asyncio.Future[None]] = []
+    starts = 0
+    active = 0
+    max_active = 0
+
+    async def gated(system: str, prompt: str) -> str:
+        nonlocal starts, active, max_active
+        starts += 1
+        active += 1
+        max_active = max(max_active, active)
+        fut = asyncio.get_running_loop().create_future()
+        gates.append(fut)
+        try:
+            await fut
+            raise RuntimeError("429")
+        finally:
+            active -= 1
+
+    session.complete_once = gated  # type: ignore[method-assign]
+    handle._maybe_name_conversation("reconcile the quarterly ledger export")
+    await _pump(10)
+    assert starts == 1
+
+    # Hammer turn-settled and direct timer-spend while attempt 1 is still blocked.
+    for _ in range(10):
+        _quiet_turn_settled(handle)
+        handle._spend_name_retry("first")
+        await _pump(3)
+    assert starts == 1, "concurrent trigger did not start an overlapping naming call"
+
+    for _ in range(60):
+        while gates:
+            gates.pop(0).set_result(None)
+        _quiet_turn_settled(handle)
+        await _pump(6)
+    assert max_active == 1
+    assert starts == 4
+    assert handle._pending_name_text == ""
+
+
+@pytest.mark.asyncio
+async def test_retry_timer_stays_out_of_is_busy_and_dispose_cancels_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(serving_mod, "_NAME_RETRY_DELAYS_S", (60.0, 20.0, 10.0))
+    handle, session = make_handle()
+
+    async def fail(system: str, prompt: str) -> str:
+        raise RuntimeError("429")
+
+    session.complete_once = fail  # type: ignore[method-assign]
+    handle._maybe_name_conversation("reconcile the quarterly ledger export")
+    await _pump(20)
+    timer = handle._name_retry_timer
+    assert timer is not None and not timer.done()
+    assert timer not in handle._background_tasks
+    assert handle.is_busy() is False, "sleeping naming retry must not hold runtime busy"
+
+    await handle.dispose()
+    await _pump(5)
+    assert handle._name_retry_timer is None
+    assert timer.done() or timer.cancelled()
+    before_calls = len(session._complete_calls)
+    _quiet_turn_settled(handle)
+    await _pump(20)
+    assert len(session._complete_calls) == before_calls
+
+
+@pytest.mark.asyncio
+async def test_auto_tag_exceptions_release_latch_and_retry(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(serving_mod, "_NAME_RETRY_DELAYS_S", (0.0, 0.0, 0.0))
+    handle, session = make_handle()
+    session.title_reply = "<title>Ledger export recovery</title>"
+    intent_calls = 0
+    contract_calls = 0
+
+    def fake_intent() -> Any:
+        nonlocal intent_calls
+        intent_calls += 1
+        if intent_calls == 1:
+            raise RuntimeError("intent sidecar boom")
+        return SimpleNamespace(root=tmp_path, session_id=session.session_id)
+
+    def fake_contract(root: Path) -> None:
+        nonlocal contract_calls
+        contract_calls += 1
+        if contract_calls == 1:
+            raise RuntimeError("tag registry boom")
+        return None
+
+    handle._auto_tag_intent = fake_intent  # type: ignore[method-assign]
+    monkeypatch.setattr(auto_tag, "live_contract", fake_contract)
+    handle._maybe_name_conversation("reconcile the quarterly ledger export")
+    await _pump(200)
+
+    assert intent_calls >= 3 and contract_calls >= 2
+    assert session.conversation_name == "Ledger export recovery"
+    assert handle._pending_name_text == ""
+
+
+@pytest.mark.asyncio
+async def test_heal_survives_429_and_upgrades_only_standing_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(serving_mod, "_NAME_HEAL_RETRY_DELAYS_S", (0.0, 0.0))
+    handle, session = make_handle()
+    opener = "recover the stale PR work"
+    session.title_replies = ["<first wrapped>", "<second wrapped>"]
+    handle._maybe_name_conversation(opener)
+    await _settle(handle)  # await worker only, before the 0-delay heal timer runs
+    fallback = fallback_from_opener(opener)
+    assert session.conversation_name == fallback
+    assert handle._name_heal_text == opener
+
+    # Heal attempt 1 429s; heal attempt 2 lands a clean title and replaces the fallback.
+    failures = {"left": 1}
+
+    async def flaky_heal(system: str, prompt: str) -> str:
+        if failures["left"] > 0:
+            failures["left"] -= 1
+            raise RuntimeError("429")
+        return "<title>Recovered fallback title</title>"
+
+    session.complete_once = flaky_heal  # type: ignore[method-assign]
+    handle._maybe_heal_name()
+    await _pump(200)
+    assert session.conversation_name == "Recovered fallback title"
+    assert handle._name_heal_text == ""
+    assert handle._name_heal_attempts == 2
+
+
+@pytest.mark.asyncio
+async def test_heal_budget_exhausts_and_never_clobbers_another_title(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(serving_mod, "_NAME_HEAL_RETRY_DELAYS_S", (0.0, 0.0))
+    handle, session = make_handle()
+    opener = "recover the stale PR work"
+    session.title_replies = ["<first wrapped>", "<second wrapped>"]
+    handle._maybe_name_conversation(opener)
+    await _settle(handle)  # fallback lands; timer is armed but has not fired yet
+    fallback = fallback_from_opener(opener)
+    assert session.conversation_name == fallback
+
+    calls = 0
+
+    async def fail_heal(system: str, prompt: str) -> str:
+        nonlocal calls
+        calls += 1
+        raise RuntimeError("429 persistent")
+
+    session.complete_once = fail_heal  # type: ignore[method-assign]
+    handle._maybe_heal_name()  # spend heal #1 now (cancels timer), timer drives #2
+    await _pump(150)
+    assert handle._name_heal_text == ""
+    assert handle._name_heal_attempts == 2
+    assert session.conversation_name == fallback
+    assert calls == 2, calls
+    _quiet_turn_settled(handle)
+    await _pump(40)
+    assert calls == 2, "exhausted heal budget never loops again"
+
+    # Another writer replacing the standing title also retires heal without a call.
+    monkeypatch.setattr(serving_mod, "_NAME_HEAL_RETRY_DELAYS_S", (60.0, 60.0))
+    handle2, session2 = make_handle()
+    session2.title_replies = ["<first wrapped>", "<second wrapped>"]
+    handle2._maybe_name_conversation(opener)
+    await _settle(handle2)
+    assert handle2._name_heal_text == opener
+    session2.set_conversation_name("A different generated title", user_set=False)
+    before = list(session2._complete_calls)
+    handle2._maybe_heal_name()
+    await _pump(10)
+    assert handle2._name_heal_text == ""
+    assert session2.conversation_name == "A different generated title"
+    assert session2._complete_calls == before
 
 
 @pytest.mark.asyncio
@@ -4556,6 +4924,8 @@ async def _settle(handle: ServingSessionHandle) -> None:
     """
     await asyncio.sleep(0)
     pending = list(handle._background_tasks)
+    if handle._name_task is not None and not handle._name_task.done():
+        pending.append(handle._name_task)
     if pending:
         await asyncio.gather(*pending)
 

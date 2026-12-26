@@ -23,6 +23,7 @@ file owns, so the prompt provably arrives while that turn holds the lock.
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 from collections.abc import AsyncIterator, Callable, Sequence
 from pathlib import Path
@@ -763,3 +764,253 @@ async def test_a_no_wait_prompt_during_compaction_waits_it_out(tmp_path: Path) -
         if session._turn_lock.locked():
             session._turn_lock.release()
         await handle.dispose()
+
+
+# -- pre-durable TurnInFlight recovery and dispose spool handoff --------------
+
+
+async def _idle_real_session(tmp_path: Path) -> tuple[Any, ServingSessionHandle, _GatedStream]:
+    stream = _GatedStream([text_turn(f"idle reply {i}") for i in range(12)])
+    stream.release.set()
+    stream.entered.set()
+    session = build_session(tmp_path / "sess", stream)
+    handle = ServingSessionHandle(
+        session, asyncio.get_running_loop(), cwd=str(tmp_path), install_gates=False
+    )
+    return session, handle, stream
+
+
+def _spool_guard(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[str]:
+    """Point owed-turn storage at tmp_path and stub launchd activation."""
+    config_dir = tmp_path / "cfg"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr("local_operator.paths.config_dir", lambda: config_dir)
+    raised: list[str] = []
+    monkeypatch.setattr(
+        "local_operator.wakes.spooled._raise_reader",
+        lambda _root, sid: raised.append(str(sid)),
+    )
+    return raised
+
+
+@pytest.mark.asyncio
+async def test_pre_durable_turn_in_flight_retries_without_failing_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A foreign turn grabbing the lock during expand_references must not lose
+    a prompt that already entered this handle's queue."""
+    from local_operator.session import errors as errors_mod
+    from local_operator.session.runtime import serving as serving_mod
+
+    monkeypatch.setattr(serving_mod, "_TURN_IN_FLIGHT_RETRY_BASE_S", 0.0)
+    monkeypatch.setattr(serving_mod, "_TURN_IN_FLIGHT_RETRY_CAP_S", 0.0)
+    session, handle, _stream = await _idle_real_session(tmp_path)
+    real_prompt = session.prompt
+    attempts = 0
+    failures_journalled: list[BaseException] = []
+
+    @functools.wraps(real_prompt)
+    async def flaky_prompt(text: str, images: Any = None, **kwargs: Any) -> Any:
+        nonlocal attempts
+        attempts += 1
+        # Simulate a wake/job grabbing _turn_lock while expand_references runs:
+        # raises BEFORE Session.prompt reaches its admission append point.
+        if attempts <= 2:
+            raise errors_mod.TurnInFlight("session is already streaming; use steer")
+        return await real_prompt(text, images, **kwargs)
+
+    monkeypatch.setattr(session, "prompt", flaky_prompt)
+    monkeypatch.setattr(
+        session, "journal_turn_failure", lambda exc: failures_journalled.append(exc)
+    )
+    try:
+        receipt = await asyncio.wait_for(
+            handle.prompt("recover the ledger", command_id="tif-retry-1"), timeout=15
+        )
+        await asyncio.wait_for(_idle(session, handle), 10)
+        assert receipt in ("prompt admitted", "already admitted"), receipt
+        assert attempts == 3, attempts
+        assert failures_journalled == []
+        assert _landed(tmp_path / "sess", "tif-retry-1")
+        assert _user_rows(tmp_path / "sess", "recover the ledger") == 1
+        assert not handle._prompt_queue
+    finally:
+        await handle.dispose()
+
+
+@pytest.mark.asyncio
+async def test_exhausted_turn_in_flight_spools_and_real_inbox_drain_delivers_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix B end-to-end: bounded retry exhaustion writes a durable SOURCE_USER
+    spool row, releases the reservation, returns SPOOL_RECEIPT_PROMPT, and the
+    real inbox drain delivers it EXACTLY ONCE (never starved, never twice)."""
+    from local_operator.session import errors as errors_mod
+    from local_operator.session.runtime import process as process_mod
+    from local_operator.session.runtime import serving as serving_mod
+    from local_operator.session.runtime.inbox import (
+        SOURCE_USER,
+        SPOOL_RECEIPT_PROMPT,
+        peek_inbox,
+    )
+    from local_operator.wakes.spooled import read_spooled_turn
+
+    monkeypatch.setattr(serving_mod, "_TURN_IN_FLIGHT_RETRIES", 2)
+    monkeypatch.setattr(serving_mod, "_TURN_IN_FLIGHT_RETRY_BASE_S", 0.0)
+    monkeypatch.setattr(serving_mod, "_TURN_IN_FLIGHT_RETRY_CAP_S", 0.0)
+    raised = _spool_guard(monkeypatch, tmp_path)
+    session, handle, _stream = await _idle_real_session(tmp_path)
+    directory = tmp_path / "sess"
+    real_prompt = session.prompt
+    failures_journalled: list[BaseException] = []
+
+    @functools.wraps(real_prompt)
+    async def always_busy(text: str, images: Any = None, **kwargs: Any) -> Any:
+        raise errors_mod.TurnInFlight("session is already streaming; use steer")
+
+    monkeypatch.setattr(session, "prompt", always_busy)
+    monkeypatch.setattr(
+        session, "journal_turn_failure", lambda exc: failures_journalled.append(exc)
+    )
+    try:
+        receipt = await asyncio.wait_for(
+            handle.prompt(
+                "voice note about overdue invoices",
+                command_id="spool-tif-1",
+                input_mode="dictated",
+            ),
+            timeout=15,
+        )
+        assert receipt == SPOOL_RECEIPT_PROMPT, receipt
+        assert not handle._prompt_queue, "command left in queue"
+        assert not handle._command_reservations.holds(
+            "spool-tif-1"
+        ), "reservation still held: _run_owner_prompt would _LeaveQueued forever"
+        assert failures_journalled == []
+        rows = peek_inbox(directory)
+        assert len(rows) == 1, rows
+        row = rows[0]
+        assert row.command_id == "spool-tif-1"
+        assert row.source == SOURCE_USER
+        assert row.input_mode == "dictated"
+        assert row.mode == "mailbox" and row.wake is True
+        assert raised == [directory.name]
+        cfg = tmp_path / "cfg"
+        assert read_spooled_turn(cfg, directory.name) is not None
+
+        # Restore the REAL Session.prompt and run the REAL inbox drain on this runtime.
+        monkeypatch.setattr(session, "prompt", real_prompt)
+        delivered = await asyncio.wait_for(
+            process_mod._drain_inbox_into(handle, live=False), timeout=15
+        )
+        assert delivered >= 1, delivered
+        await asyncio.wait_for(_idle(session, handle), 10)
+        assert peek_inbox(directory) == []
+        assert _landed(directory, "spool-tif-1")
+        assert _user_rows(directory, "voice note about overdue invoices") == 1
+
+        # A replayed inbox batch AND a client socket retry with the same id must both dedupe.
+        from local_operator.session.runtime.inbox import append_for_successor
+
+        append_for_successor(tmp_path / "cfg", directory, row, raise_reader=False)
+        await process_mod._drain_inbox_into(handle, live=False)
+        retry_receipt = await handle.prompt(
+            "voice note about overdue invoices", command_id="spool-tif-1"
+        )
+        assert retry_receipt == "already admitted", retry_receipt
+        assert _user_rows(directory, "voice note about overdue invoices") == 1
+    finally:
+        await handle.dispose()
+
+
+@pytest.mark.asyncio
+async def test_dispose_spools_queued_prompts_and_explicit_stop_never_wakes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix C: dispose hands undelivered queued prompts to the successor inbox
+    (command_id preserved, reservation released, FIFO kept) — EXCEPT when the
+    user explicitly stopped the session, where nothing may wake it."""
+    from local_operator.session.runtime.inbox import SPOOL_RECEIPT_PROMPT, peek_inbox
+
+    raised = _spool_guard(monkeypatch, tmp_path)
+
+    # Case A: non-user-stop dispose (e.g. build retirement) spools queued prompts.
+    session1, handle1, _ = await _idle_real_session(tmp_path / "one")
+    rejected1: list[str] = []
+    orig_reject1 = handle1._fold.note_prompt_rejected
+
+    def spy_reject1(reason: str) -> Any:
+        rejected1.append(reason)
+        return orig_reject1(reason)
+
+    monkeypatch.setattr(handle1._fold, "note_prompt_rejected", spy_reject1)
+    dir1 = tmp_path / "one" / "sess"
+    gate = asyncio.Event()
+
+    async def parked_lock() -> None:
+        await gate.wait()
+
+    monkeypatch.setattr(handle1, "_await_turn_lock_free", parked_lock)
+    first = asyncio.ensure_future(
+        handle1.prompt("first queued words", command_id="dispose-q1", input_mode="dictated")
+    )
+    for _ in range(20):
+        await asyncio.sleep(0)
+    second = asyncio.ensure_future(handle1.prompt("second queued words", command_id="dispose-q2"))
+    for _ in range(40):
+        await asyncio.sleep(0)
+        if len(handle1._prompt_queue) == 2:
+            break
+    assert len(handle1._prompt_queue) == 2, len(handle1._prompt_queue)
+
+    dispose_t = asyncio.ensure_future(handle1.dispose())
+    r1, r2 = await asyncio.wait_for(asyncio.gather(first, second), timeout=15)
+    await asyncio.wait_for(dispose_t, timeout=15)
+    assert r1 == SPOOL_RECEIPT_PROMPT and r2 == SPOOL_RECEIPT_PROMPT, (r1, r2)
+    rows1 = peek_inbox(dir1)
+    assert [r.command_id for r in rows1] == ["dispose-q1", "dispose-q2"], rows1
+    assert rows1[0].input_mode == "dictated"
+    assert all(r.wake for r in rows1)
+    assert not handle1._command_reservations.holds("dispose-q1")
+    assert not handle1._command_reservations.holds("dispose-q2")
+    assert raised == [dir1.name, dir1.name], raised
+    # MINOR-1: a dispose-SPOOLED prompt was accepted durably -> never paint
+    # "not sent: session closed before the prompt was admitted" on it.
+    assert rejected1 == [], rejected1
+
+    # Case B: explicit user session stop fails cleanly and never wakes.
+    raised.clear()
+    session2, handle2, _ = await _idle_real_session(tmp_path / "two")
+    rejected2: list[str] = []
+    orig_reject2 = handle2._fold.note_prompt_rejected
+
+    def spy_reject2(reason: str) -> Any:
+        rejected2.append(reason)
+        return orig_reject2(reason)
+
+    monkeypatch.setattr(handle2._fold, "note_prompt_rejected", spy_reject2)
+    dir2 = tmp_path / "two" / "sess"
+    gate2 = asyncio.Event()
+
+    async def parked_lock2() -> None:
+        await gate2.wait()
+
+    monkeypatch.setattr(handle2, "_await_turn_lock_free", parked_lock2)
+    task = asyncio.ensure_future(
+        handle2.prompt("do not wake a stopped session", command_id="stop-q1")
+    )
+    for _ in range(40):
+        await asyncio.sleep(0)
+        if handle2._prompt_queue:
+            break
+    assert handle2._prompt_queue
+    session2.note_session_stop()  # explicit user session stop
+    dispose2 = asyncio.ensure_future(handle2.dispose())
+    results = await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=15)
+    await asyncio.wait_for(dispose2, timeout=15)
+    assert isinstance(results[0], RuntimeError), results
+    assert peek_inbox(dir2) == [], "explicit user stop must not spool wake work"
+    assert raised == []
+    assert not handle2._command_reservations.holds("stop-q1")
+    # Unspooled + unadmitted prompts still get the honest rejection notice.
+    assert any("session closed" in reason for reason in rejected2), rejected2

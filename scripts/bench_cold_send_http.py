@@ -95,6 +95,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -238,7 +239,9 @@ def _runtime_children(daemon_pid: int) -> list[int]:
     return sorted(found)
 
 
-def _kill_runtime(config_dir: Path, session_id: str) -> None:
+def _kill_runtime(
+    config_dir: Path, session_id: str, *, owns: Callable[[int], bool] | None = None
+) -> None:
     """Kill the runtime this session spawned, so runs stay independent.
 
     A benchmark that leaves its runtimes resident measures the next run against
@@ -251,7 +254,7 @@ def _kill_runtime(config_dir: Path, session_id: str) -> None:
     except Exception:  # noqa: BLE001 — a missing record is nothing to clean up
         return
     pid = getattr(record, "pid", None)
-    if not isinstance(pid, int) or pid <= 0:
+    if type(pid) is not int or pid <= 1 or (owns and not owns(pid)):
         return
     try:
         os.kill(pid, 15)
@@ -263,6 +266,9 @@ def _kill_runtime(config_dir: Path, session_id: str) -> None:
         except OSError:
             return
         time.sleep(0.01)
+    # A registry row can outlive its process; never escalate on a reused PID.
+    if owns and not owns(pid):
+        return
     try:
         os.kill(pid, 9)
     except OSError:

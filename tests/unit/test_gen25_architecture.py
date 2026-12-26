@@ -916,7 +916,7 @@ async def test_pillar3_wall_300s_advisory_and_5622_uncapped_safety(
 
 
 def test_pillar4_clip_head_tail_long_json_retention_and_eval_limit() -> None:
-    assert builtin.EVAL_OUTPUT_LIMIT_CHARS == 4 * 1024
+    assert builtin.EVAL_OUTPUT_LIMIT_CHARS == 8 * 1024
     assert cv.UNIFIED_RO_EVAL_OUTPUT_LIMIT_CHARS == 8 * 1024
 
     wrapped = "--- stdout ---\n" + ("x" * 20_000) + "\n--- stderr ---\n(empty)"
@@ -1049,8 +1049,8 @@ def test_pillar4_pruning_high_context_2nd_flush_and_mcp_negative_enum_hint() -> 
     assert pruning.STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_FRAMES == 110
     assert pruning.STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_REQUEST_IMAGES == 125
 
-    # Build a >=100k context with 55 stale frames (~55k freed tokens) and ~55k surviving rewrite
-    # (>44k old ceiling, <=72k new high-context ceiling, breakeven ~10.0 <= 15.0).
+    # Build a >=100k context with 56 stale frames (~61.8k freed tokens) and ~48.2k surviving rewrite
+    # (>44k standard ceiling, <=50k Gen 30 high-context ceiling, breakeven ~7.8 <= 12.0).
     big_png_b64 = base64.b64encode(_make_png(1280, 720, (20, 40, 60))).decode("ascii")
     msgs: list[Message] = [Message.user("Long visual task")]
     for i in range(58):
@@ -1090,7 +1090,7 @@ def test_pillar4_pruning_high_context_2nd_flush_and_mcp_negative_enum_hint() -> 
         context_window=400_000,
         cache_read_to_write_ratio=0.10,
         model=openai_model,
-        measured_conversation_tokens=115_000,
+        measured_conversation_tokens=110_000,
     )
     assert reason == "stale_frames_economic"
     assert diag["surviving_rewrite_tokens"] > 44_000

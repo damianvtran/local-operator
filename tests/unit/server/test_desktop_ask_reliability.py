@@ -880,8 +880,12 @@ async def test_operator_signed_approval_and_ask_ops_bypass_parked_prompt_over_re
     records ``ask_lane`` from ``welcome['capabilities']``.
     """
     from local_operator.harness.approval import reset_operator_caps_for_tests
+    from local_operator.operator import trust
     from local_operator.paths import config_dir
 
+    # The installed system anchor outranks the staged test key even with an
+    # isolated HOME. Keep this synthetic client off the host's signing backend.
+    monkeypatch.setattr(trust, "_ANCHOR_ROOT_OVERRIDE", tmp_path / "operators")
     reset_operator_caps_for_tests()
     anchor = _install_test_operator_key(config_dir())
     handle = _ParkedTurnAskHandle()

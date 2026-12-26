@@ -752,3 +752,39 @@ def test_restoring_a_title_does_not_re_journal_it(tmp_path, monkeypatch):
 
     assert len(_name_entries(tmp_path)) == before
     recorder.close()
+
+
+@pytest.mark.asyncio
+async def test_sidecar_lands_even_when_transcript_append_fails(tmp_path, monkeypatch) -> None:
+    """An append_custom failure must never leave RAM-only title without title.json:
+    O(1) readers read the sidecar immediately, and dirty stays set for the flush retry."""
+    from local_operator.resume import stored_session_title
+
+    session = _session(tmp_path)
+    real_append = session._transcript.append_custom
+    calls = 0
+
+    async def failing_append(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        raise OSError("simulated transcript write failure")
+
+    monkeypatch.setattr(session._transcript, "append_custom", failing_append)
+    session.set_conversation_name("Sidecar Despite Outage", user_set=True)
+    # Wait for the scheduled background persist task to finish its bounded pass.
+    task = session._conversation_name_task
+    assert task is not None
+    await asyncio.wait_for(asyncio.shield(task), timeout=5)
+
+    assert calls >= 1
+    assert stored_session_title(tmp_path / "sess") == "Sidecar Despite Outage"
+    assert _name_entries(tmp_path) == [], "journal append failed as staged"
+    assert session._conversation_name_dirty is True, "journal entry still owed at flush"
+
+    # Recovery: once append works again, the existing dirty-flush path lands the entry.
+    monkeypatch.setattr(session._transcript, "append_custom", real_append)
+    await asyncio.wait_for(session._flush_conversation_name(), timeout=5)
+    assert session._conversation_name_dirty is False
+    assert [e["text"] for e in _name_entries(tmp_path)] == ["Sidecar Despite Outage"]
+    assert stored_session_title(tmp_path / "sess") == "Sidecar Despite Outage"
+    await session.dispose()

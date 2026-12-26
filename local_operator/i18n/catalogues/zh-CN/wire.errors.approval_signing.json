@@ -1,0 +1,8 @@
+{
+  "wire.errors.approval_signing.signer_unavailable_card": "此审批仍在等待处理：此电脑上的本地操作者密钥签名功能不可用（密钥辅助程序缺失、未通过验证或无法运行），因此未发送任何内容。请用lop update修复此安装或重新安装Local Operator，或从已配对的手机批准。“拒绝”在此处仍然可用。",
+  "wire.errors.approval_signing.signer_unavailable_command": "本会话的审批仍为ask：此电脑上的本地操作者密钥签名功能不可用（密钥辅助程序缺失、未通过验证或无法运行），因此未发送任何内容。请使用lop update或重新安装Local Operator修复此安装，或从已配对的手机放宽审批模式。/approvals ask在此处仍可收紧审批。",
+  "wire.errors.approval_signing.gesture_not_completed_card": "授权未完成（已取消或已超时）——未批准任何内容。请再次点击“批准”重试，或选择“拒绝”。",
+  "wire.errors.approval_signing.gesture_not_completed_command": "授权未完成（已取消或已超时）——命令未发送，没有任何更改。请再次运行该命令以重试。/approvals ask在此处仍可收紧审批。",
+  "wire.errors.approval_signing.challenge_unavailable_card": "此审批仍在等待处理：这台电脑未能从会话获取新的授权挑战随机数，因此未发送任何内容，也未批准任何内容。请再次尝试批准。“拒绝”在此处仍然可用。",
+  "wire.errors.approval_signing.challenge_unavailable_command": "本会话的审批仍为ask：这台电脑未能从会话获取新的授权挑战随机数，因此命令未发送，没有任何更改。请稍后再试该命令。/approvals ask在此处仍可收紧审批。"
+}

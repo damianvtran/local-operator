@@ -54,7 +54,7 @@ class _ScriptedOwner:
 
 
 async def _viewer(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owner: _ScriptedOwner
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owner: Any
 ) -> tuple[AttachedSession, list[Any]]:
     _seed_transcript(tmp_path, SESSION)
     viewer = await AttachedSession.cold(
@@ -351,3 +351,101 @@ async def test_a_vanished_record_that_was_not_retired_keeps_the_old_error(
     finally:
         await viewer.dispose()
         owner.cleanup()
+
+
+class _FixedLocateOwner:
+    """Owner seam whose engage outcome/exception and locate answer are fixed."""
+
+    placement = LOCAL_PLACEMENT
+
+    def __init__(
+        self, locate_answer: tuple[Any, Any], engage_error: BaseException | None = None
+    ) -> None:
+        self._locate = locate_answer
+        self._engage_error = engage_error
+
+    def locate(self) -> tuple[Any, Any]:
+        return self._locate
+
+    async def engage(self, **kwargs: Any) -> Any:
+        if self._engage_error is not None:
+            raise self._engage_error
+        return EngageOutcome(session_id=SESSION, detail="runtime ready")
+
+    def make_client(self, *args: Any, **kwargs: Any) -> Any:  # pragma: no cover
+        raise AssertionError("no client expected")
+
+
+@pytest.mark.asyncio
+async def test_engage_timeout_with_runtime_present_is_unresponsive_not_unreachable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.server.routes.desktop_sessions import _owner_busy
+    from local_operator.session.attached import RuntimeUnresponsiveError
+
+    owner = _FixedLocateOwner((SUCCESSOR, 4321), engage_error=TimeoutError("engage deadline"))
+    viewer, _ = await _viewer(tmp_path, monkeypatch, owner)
+    try:
+        with pytest.raises(RuntimeUnresponsiveError) as raised:
+            await viewer._bind_under_lock(foreground=True)
+        assert _owner_busy(raised.value)
+        assert raised.value.runtime_alive is True
+    finally:
+        await viewer.dispose()
+
+
+@pytest.mark.asyncio
+async def test_engage_timeout_with_no_runtime_or_pid_stays_unreachable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.server.routes.desktop_sessions import _owner_busy
+    from local_operator.session.attached import RuntimeUnresponsiveError
+
+    owner = _FixedLocateOwner((None, None), engage_error=TimeoutError("engage deadline"))
+    viewer, _ = await _viewer(tmp_path, monkeypatch, owner)
+    try:
+        with pytest.raises(ConnectionError) as raised:
+            await viewer._bind_under_lock(foreground=True)
+        assert not isinstance(raised.value, RuntimeUnresponsiveError)
+        assert not _owner_busy(raised.value)
+    finally:
+        await viewer.dispose()
+
+
+@pytest.mark.asyncio
+async def test_bind_retries_exhausted_with_live_record_queue_as_unresponsive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.session import attached as attached_mod
+    from local_operator.session.attached import RuntimeUnresponsiveError
+
+    monkeypatch.setattr(attached_mod, "_BIND_RETRY_ATTEMPTS", 2)
+    monkeypatch.setattr(attached_mod, "_BIND_RETRY_INITIAL_S", 0.0)
+    owner = _FixedLocateOwner((SUCCESSOR, 4321))
+    viewer, _ = await _viewer(tmp_path, monkeypatch, owner)
+
+    async def failing_bind(*_a: Any, **_k: Any) -> None:
+        raise TimeoutError("frontend sync timed out during boot")
+
+    monkeypatch.setattr(viewer, "_bind_to", failing_bind)
+    try:
+        with pytest.raises(RuntimeUnresponsiveError) as raised:
+            await viewer._bind_under_lock(foreground=True, deadline=None)
+        assert raised.value.__cause__ is not None
+    finally:
+        await viewer.dispose()
+
+    # Negative control: a refused socket (closed port) is never turned into a
+    # queueable busy timeout even when a stale record/pid is still on disk.
+    # Needs a FRESH viewer (the first one was disposed above).
+    viewer2, _ = await _viewer(tmp_path / "neg", monkeypatch, owner)
+
+    async def refused_bind(*_a: Any, **_k: Any) -> None:
+        raise ConnectionRefusedError("[Errno 61] Connect call failed")
+
+    monkeypatch.setattr(viewer2, "_bind_to", refused_bind)
+    try:
+        with pytest.raises(ConnectionRefusedError):
+            await viewer2._bind_under_lock(foreground=True, deadline=None)
+    finally:
+        await viewer2.dispose()

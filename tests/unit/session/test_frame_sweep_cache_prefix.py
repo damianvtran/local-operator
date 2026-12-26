@@ -2132,9 +2132,10 @@ async def test_session_economic_flush_defers_on_high_measured_wire_growth(tmp_pa
         )
         assert flushed is False
 
-        # Control: with low wire growth (184,800 - 10,800 = 174,000 -> 30,000 surviving,
-        # breakeven ~2.60 turns <= 14.0), the exact same history flushes cleanly!
-        session._last_usage = Usage(input_tokens=10, context_tokens=184_800)
+        # Control: with low wire growth (148,800 - 10,800 = 138,000 vs 108,000 freed ->
+        # 30,000 surviving <= 50,000 Gen 30 cap, breakeven ~3.47 turns <= 12.0), the exact
+        # same history flushes cleanly!
+        session._last_usage = Usage(input_tokens=10, context_tokens=148_800)
         flushed_control = await session._sweep_stale_outputs(
             compaction_api,
             CompactionSettings(),
@@ -2322,7 +2323,7 @@ async def test_offline_openrouter_gpt_6_2_sol_keeps_warm_cache_at_30_and_82_fram
             is True
         )
         # With high surviving wire growth (185k -> ~85.8k surviving after 93.5k freed,
-        # exceeding STALE_FLUSH_HIGH_CONTEXT_MAX_REWRITE_TOKENS=72k), 82 stale frames
+        # exceeding STALE_FLUSH_HIGH_CONTEXT_MAX_REWRITE_TOKENS=50k), 82 stale frames
         # MUST still defer until the hard ceiling (180 frames).
         session._last_usage = Usage(
             input_tokens=185_000,

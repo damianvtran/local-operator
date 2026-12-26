@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import ast
 import csv
+import difflib
 import hashlib
 import io
 import json
@@ -52,7 +53,7 @@ import urllib.parse
 import xml.etree.ElementTree as ET
 import zipfile
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -4238,7 +4239,6 @@ _NON_SUBTRACTABLE_INTEGRITY_CODES: frozenset[str] = frozenset(
         "OOXML_UNSAFE",
         "ARCHIVE_UNSAFE",
         "ZIP_BOMB",
-        "GIT_CREDENTIAL_LEAK",
     }
 )
 _NON_SUBTRACTABLE_INTEGRITY_SUFFIXES: tuple[str, ...] = (
@@ -7247,13 +7247,17 @@ def check_text_for_credential_leaks(
     *,
     max_bytes: int = DEFAULT_MAX_CREDENTIAL_FILE_BYTES,
     allow_env_file: bool = False,
+    only_lines: Collection[int] | None = None,
 ) -> list[IntegrityFinding]:
     """Scan ``content`` for high-confidence hardcoded credentials (zero secret echo).
 
     Reuses high-precision shapes from :mod:`local_operator.redaction_shapes` plus
     high-confidence key-assignment patterns while strictly excluding placeholders,
     test fixtures, and (unless ``allow_env_file=True`` for git-tracked ``.env``
-    files) ``.env``/``.env.*`` filenames. Never prints the raw secret value.
+    files) ``.env``/``.env.*`` filenames. When ``only_lines`` is provided, only
+    matches on those 1-indexed line numbers are reported so pre-existing baseline
+    credentials outside agent-added diff hunks do not trigger false positives.
+    Never prints the raw secret value.
     """
     path_obj = Path(path)
     path_str = str(path_obj)
@@ -7264,6 +7268,9 @@ def check_text_for_credential_leaks(
     if not content or "\x00" in content:
         return []
     if len(content) > max_bytes or len(content.encode("utf-8", errors="ignore")) > max_bytes:
+        return []
+    allowed_lines: frozenset[int] | None = frozenset(only_lines) if only_lines is not None else None
+    if allowed_lines is not None and not allowed_lines:
         return []
 
     lines = content.splitlines()
@@ -7290,6 +7297,8 @@ def check_text_for_credential_leaks(
                 if not raw_val:
                     continue
                 line_no = content.count("\n", 0, match.start()) + 1
+                if allowed_lines is not None and line_no not in allowed_lines:
+                    continue
                 if _is_placeholder_secret_value(raw_val, _line_text(line_no), label=shape.label):
                     continue
                 line_hits.setdefault(line_no, shape.label)
@@ -7300,6 +7309,8 @@ def check_text_for_credential_leaks(
             key_name = match.group("key").strip()
             raw_val = match.group("val")
             line_no = content.count("\n", 0, match.start()) + 1
+            if allowed_lines is not None and line_no not in allowed_lines:
+                continue
             if _is_placeholder_secret_value(raw_val, _line_text(line_no), label=key_name):
                 continue
             # Prefer explicit key name (e.g. WANDB_API_KEY) on the line when both match.
@@ -7402,11 +7413,77 @@ def _normalize_git_relpath(rel: str) -> str:
     return norm
 
 
+_GIT_DIFF_ADDED_HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
+_GIT_DIFF_DEVNULL_RE = re.compile(r"^--- /dev/null$", re.MULTILINE)
+_GIT_DIFF_BINARY_RE = re.compile(r"^(?:Binary files .+ differ|GIT binary patch)$", re.MULTILINE)
+_GIT_DIFF_MODE_ONLY_LINE_RE = re.compile(r"^(?:diff --git |old mode |new mode )")
+
+
+def _git_added_line_numbers(
+    git_root: Path, base_ref: str, rel: str, *, timeout_s: float = 2.0
+) -> set[int] | None:
+    # Compare base_ref directly to working tree (captures committed + staged +
+    # unstaged edits). Returns:
+    #   - None: git failed, newly created/tracked file (`--- /dev/null`), binary
+    #     or `-diff` diff (`Binary files ... differ`), or unrecognized non-empty
+    #     diff format -> scan all lines (fail-closed)
+    #   - set(): byte-identical to base_ref, mode-only change, or deleted-only
+    #     hunks -> 0 agent-added lines -> skip
+    #   - non-empty set[int]: exact 1-indexed added/modified lines in disk file
+    diff_text = _run_git_text(
+        git_root,
+        ("diff", "-U0", "--no-renames", "--no-ext-diff", "--no-textconv", base_ref, "--", rel),
+        timeout_s=timeout_s,
+    )
+    if diff_text is None:
+        return None
+    if not diff_text:
+        return set()
+    if (
+        _GIT_DIFF_DEVNULL_RE.search(diff_text) is not None
+        or _GIT_DIFF_BINARY_RE.search(diff_text) is not None
+    ):
+        return None
+    added: set[int] = set()
+    saw_hunk = False
+    for match in _GIT_DIFF_ADDED_HUNK_RE.finditer(diff_text):
+        saw_hunk = True
+        start = int(match.group(1))
+        count = 1 if match.group(2) is None else int(match.group(2))
+        if count > 0:
+            added.update(range(start, start + count))
+    if not saw_hunk:
+        # Fail closed on unrecognized non-empty diffs while still letting pure
+        # file-mode changes (`old mode`/`new mode` with identical bytes) skip.
+        non_empty_lines = [ln for ln in diff_text.splitlines() if ln]
+        if non_empty_lines and all(
+            _GIT_DIFF_MODE_ONLY_LINE_RE.match(ln) is not None for ln in non_empty_lines
+        ):
+            return set()
+        return None
+    return added
+
+
+def _backup_added_line_numbers(backup_text: str, post_text: str) -> set[int]:
+    # Fallback line-level hunk diff when no pre-turn git commit exists (e.g. fresh git init).
+    old_lines = backup_text.splitlines()
+    new_lines = post_text.splitlines()
+    added: set[int] = set()
+    for tag, _i1, _i2, j1, j2 in difflib.SequenceMatcher(
+        None, old_lines, new_lines, autojunk=False
+    ).get_opcodes():
+        if tag in ("replace", "insert"):
+            added.update(range(j1 + 1, j2 + 1))
+    return added
+
+
 def check_git_tracked_credentials(
     repo_root: Path,
     *,
     git_start_head: str | None = None,
     candidate_relpaths: Sequence[str] = (),
+    unchanged_baseline_paths: Collection[Path] = (),
+    pre_mutation_backups: Mapping[str, Path] | None = None,
     max_files: int = 64,
     max_file_bytes: int = DEFAULT_MAX_CREDENTIAL_FILE_BYTES,
     max_wall_ms: float = 150.0,
@@ -7416,9 +7493,14 @@ def check_git_tracked_credentials(
     Excludes ``.gitignore``-ignored and untracked ``.env`` files while STILL
     catching ``.env`` files that were force-staged (``git add -f .env``) or
     committed into git. When ``git_start_head`` is valid and ``git diff`` succeeds,
-    restricts scanning to modified/staged/committed/candidate files currently in the
-    git index (``git ls-files``) so pre-existing untouched tracked files are not
-    flagged. Bounded by ``max_files``, ``max_file_bytes``, and ``max_wall_ms``.
+    restricts scanning to agent-added/modified diff lines in modified/staged/
+    committed/candidate files currently in the git index (``git ls-files``) so
+    pre-existing untouched baseline files and unmodified pre-existing lines are
+    not flagged. When no pre-turn commit exists (e.g. fresh ``git init``), uses
+    ``unchanged_baseline_paths`` and ``pre_mutation_backups`` to avoid flagging
+    pre-existing workspace files while still scanning newly added files/hunks and
+    force-tracked ``.env`` files. Bounded by ``max_files``, ``max_file_bytes``,
+    and ``max_wall_ms``.
     """
     git_root = _locate_git_root(Path(repo_root))
     if git_root is None:
@@ -7440,15 +7522,31 @@ def check_git_tracked_credentials(
 
     diff_committed: list[str] = []
     diff_ok = False
-    if git_start_head and git_start_head.strip():
+    clean_start_head = git_start_head.strip() if git_start_head else ""
+    if clean_start_head:
         diff_raw = _run_git_text(
             git_root,
-            ("diff", "--name-only", "--diff-filter=d", "-z", f"{git_start_head.strip()}..HEAD"),
+            ("diff", "--name-only", "--diff-filter=d", "-z", f"{clean_start_head}..HEAD"),
             timeout_s=2.0,
         )
         if diff_raw is not None:
             diff_ok = True
             diff_committed = [p for p in diff_raw.split("\0") if p]
+
+    unchanged_realpaths: set[str] = set()
+    for base_p in unchanged_baseline_paths:
+        try:
+            unchanged_realpaths.add(os.path.realpath(str(base_p)))
+        except OSError:
+            unchanged_realpaths.add(str(base_p))
+
+    backup_map: dict[str, Path] = {}
+    if pre_mutation_backups:
+        for raw_k, raw_v in pre_mutation_backups.items():
+            try:
+                backup_map[os.path.realpath(str(raw_k))] = Path(raw_v)
+            except OSError:
+                backup_map[str(raw_k)] = Path(raw_v)
 
     # Start the file-scan wall budget AFTER the bounded git metadata queries so
     # subprocess fork latency on loaded hosts never starves scanning changed files.
@@ -7496,6 +7594,15 @@ def check_git_tracked_credentials(
         if rel_path.suffix.lower() in _NON_TEXT_CREDENTIAL_EXTENSIONS:
             continue
         disk_path = git_root / rel_path
+        is_env = _is_env_filename(rel_path.name)
+        disk_real: str | None = None
+        if not diff_ok and not is_env and unchanged_realpaths:
+            try:
+                disk_real = os.path.realpath(str(disk_path))
+            except OSError:
+                disk_real = str(disk_path)
+            if disk_real in unchanged_realpaths:
+                continue
         try:
             if is_link(disk_path) or not disk_path.is_file():
                 continue
@@ -7509,12 +7616,38 @@ def check_git_tracked_credentials(
         if b"\x00" in raw[:8192]:
             continue
         text = raw.decode("utf-8", errors="replace")
+        only_lines: set[int] | None = None
+        if diff_ok and clean_start_head:
+            only_lines = _git_added_line_numbers(git_root, clean_start_head, rel)
+            if only_lines is not None and not only_lines:
+                continue
+        elif not is_env and backup_map:
+            if disk_real is None:
+                try:
+                    disk_real = os.path.realpath(str(disk_path))
+                except OSError:
+                    disk_real = str(disk_path)
+            backup_path = backup_map.get(disk_real)
+            if backup_path is not None:
+                try:
+                    if not is_link(backup_path) and backup_path.is_file():
+                        b_st = backup_path.stat()
+                        if 0 <= b_st.st_size <= max_file_bytes:
+                            b_raw = backup_path.read_bytes()
+                            if b"\x00" not in b_raw[:8192]:
+                                backup_text = b_raw.decode("utf-8", errors="replace")
+                                only_lines = _backup_added_line_numbers(backup_text, text)
+                                if not only_lines:
+                                    continue
+                except OSError:
+                    only_lines = None
         findings.extend(
             check_text_for_credential_leaks(
                 rel_path,
                 text,
                 max_bytes=max_file_bytes,
                 allow_env_file=True,
+                only_lines=only_lines,
             )
         )
     return findings

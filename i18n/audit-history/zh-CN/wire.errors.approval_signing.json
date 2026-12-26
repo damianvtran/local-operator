@@ -1,0 +1,32 @@
+{
+  "schema": 1,
+  "locale": "zh-CN",
+  "namespace": "wire.errors.approval_signing",
+  "history_sha256": "88d6ebb60f9dd77289b6f19bb0bff62e1d93fad97b6a5c94a6683cfd28104bc9",
+  "entries": [
+    {
+      "locale": "zh-CN",
+      "namespace": "wire.errors.approval_signing",
+      "source_sha256": "db95a4e30bf3aad358e7af9232e4695e79e2155925dea595681a3489729fcf92",
+      "target_sha256": "d395e0ab3957c3a8c6441a902cda0f9df59089e5bb8135f5c6f17b8d91dc2e13",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-25",
+        "fallback": "none"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-25",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "fallback_used": false,
+        "session": "34e291551149"
+      },
+      "status": "passed",
+      "note": "PR #5907 independent audit @ea8d1e417fa7 (i18n-auditor, kimi-k3.2-flash): 6/6 pass, 0 unresolved blocker/major, 0 placeholders. sha256+HEAD verified; 请 head-of-clause rule, full-width punct, no CJK-Latin spaces, 授权挑战随机数, labels and commands OK."
+    }
+  ]
+}

@@ -201,11 +201,11 @@ _TEST_MODEL = ModelSpec(
 async def test_gen28_p1_lean_cold_verifier_budgets_and_adaptive_fail_confirm(
     tmp_path: Path,
 ) -> None:
-    # 1. Exact Gen 29 constant pins.
+    # 1. Exact Gen 30 constant pins.
     assert cv.COLD_VERIFIER_TARGET_EFFORT == "medium"
     assert cv.COLD_VERIFIER_MAX_INSPECTION_TURNS == 2
-    assert cv.COLD_VERIFIER_MAX_REQUESTS == 7
-    assert cv.MAX_BROWSER_INSPECT_BONUS_TURNS == 1
+    assert cv.COLD_VERIFIER_MAX_REQUESTS == 6
+    assert cv.MAX_BROWSER_INSPECT_BONUS_TURNS == 0
     assert cv.COLD_DELTA_RECHECK_MAX_REQUESTS == 4
 
     # 2. Deleted needs_complete_coverage PASS rejection gate; core gates preserved.

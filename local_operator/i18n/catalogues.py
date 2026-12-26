@@ -373,6 +373,15 @@ DEFERRED_NAMESPACES: dict[str, str] = {
         "Approval review refusal rendered in-process by session/errors.py; "
         "the runtime and HTTP responses carry finished text under a machine code"
     ),
+    # Local signer/gesture/challenge refusal copy is rendered by Python into
+    # plain exception text; no startup client resolves these keys. Keep its
+    # bytes out of the eager boot budget alongside wire.errors.approval.
+    "wire.errors.approval_signing": (
+        "Local signer, gesture and challenge refusals rendered in-process by "
+        "session/errors.py through render_resolved; exceptions and HTTP/socket "
+        "responses carry finished plain text under a machine code, never a "
+        "catalogue key (deferred alongside wire.errors.approval)"
+    ),
     # Deferred rather than raising the eager total ceiling (PR #5093, merge
     # gate run 48614010868): hi reached 78,269 B against 77,824 B, and this
     # namespace accounts for 1,955 B. The host renders both consent cards

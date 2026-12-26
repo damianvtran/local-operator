@@ -822,6 +822,12 @@ export type MessageParams = {
   "wire.errors.agents.validation_error": { "error": string };
   "wire.errors.agents.variable_not_found": { "variable_key": string; "agent_id": string };
   "wire.errors.approval.review_in_terminal": undefined;
+  "wire.errors.approval_signing.challenge_unavailable_card": undefined;
+  "wire.errors.approval_signing.challenge_unavailable_command": undefined;
+  "wire.errors.approval_signing.gesture_not_completed_card": undefined;
+  "wire.errors.approval_signing.gesture_not_completed_command": undefined;
+  "wire.errors.approval_signing.signer_unavailable_card": undefined;
+  "wire.errors.approval_signing.signer_unavailable_command": undefined;
   "wire.errors.auth.account_not_found": undefined;
   "wire.errors.auth.auth_refusal": { "error": string };
   "wire.errors.auth.credentials_missing": undefined;

@@ -898,7 +898,12 @@ def test_every_python_tree_scan_in_tests_unit_is_placed_or_reviewed() -> None:
 #: listing the test's own launchers (:938, :948, :982, :1017, :1035, :1056, :1081,
 #: :1091). Every path is under that test's tmp_path PlainInstall tree; none scans
 #: product code.
-_UNSEEN_WALKS = 536
+#: 536 -> 539 with PR #5907 (2026-12-26, operator key-agent carry-over): all
+#: three walks are in tests/unit/test_update_keyagent_carryover.py — :171
+#: rglob("*") snapshots a synthetic helper bundle built under tmp_path, and
+#: :343/:345 list generations_dir() / rglob(ATTEMPT_NAME) under an isolated
+#: tmp_path LOCAL_OPERATOR_CONFIG_DIR. None scans product code.
+_UNSEEN_WALKS = 539
 
 
 def test_the_unseen_walks_in_tests_unit_are_pinned() -> None:

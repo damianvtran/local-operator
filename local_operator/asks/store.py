@@ -2140,7 +2140,9 @@ def write_entry(
     fd, tmp = tempfile.mkstemp(dir=directory, prefix=f".{session_id}.", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(entry, handle, separators=(",", ":"), sort_keys=True)
+            # Encode the bounded projection in one pass, not one Python write
+            # per token on the session loop for every answer publication.
+            handle.write(json.dumps(entry, separators=(",", ":"), sort_keys=True))
         os.replace(tmp, path)
     except BaseException:
         try:

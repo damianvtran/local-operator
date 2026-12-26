@@ -1490,18 +1490,24 @@ class MessageAdmission(BaseModel):
     ``reportIncompatibleVariableOverride`` says so, and it is right), so the
     inheritance would advertise ``pending``/``failed`` on a route that awaits its
     acknowledgement to completion and can therefore answer neither — it returns
-    ``admitted``, ``queued`` (a busy owner's inbox) or raises the 503 ladder in
+    ``admitted``, ``queued`` (a busy owner's inbox, or a brand-new empty local
+    conversation with no pending team/agent attachment whose first prompt was
+    queued rather than held across its cold boot) or raises the 503 ladder in
     ``errors()``. A field type here is
     the API contract for the Electron implementers, so it states what this route
     can actually produce.
     """
 
-    #: ``queued`` is the busy owner's answer (``routes.desktop_sessions.
-    #: _queue_or_refuse``): the owner is alive but did not acknowledge inside
-    #: the control envelope, so the message was written to its inbox, which it
-    #: drains while running. Not in the transcript yet -- the renderer paints it
-    #: pending, never failed -- and a retry of the same request id replays this
-    #: receipt rather than queueing twice.
+    #: ``queued`` is the durable inbox answer, from one of two doors: a busy
+    #: owner that did not acknowledge inside the control envelope
+    #: (``routes.desktop_sessions._queue_or_refuse``), or a brand-new empty local
+    #: conversation with no pending team/agent attachment whose first prompt is
+    #: queued before its runtime boots (``_queue_cold_first_prompt``). Not in the
+    #: transcript yet -- the renderer
+    #: paints it pending, never failed -- and a retry of the same request id
+    #: replays this receipt rather than queueing twice. The cold-start door's
+    #: detail is "queued for the next runtime — it will run it", not the busy
+    #: owner's wording, because the session is not busy; it has no runtime yet.
     status: Literal["admitted", "queued"]
     duplicate: bool
     detail: str

@@ -90,6 +90,9 @@ class Server:
         self.root, self.tree = root, tree
         self.config_dir = root / ".local-operator"
         self.token = secrets.token_hex(32)
+        # Separate from the bearer (stripped on runtime spawn). A queued send
+        # can fork a detached owner even while the server is shutting down.
+        self.owner = secrets.token_hex(16)
         self.port = _free_port()
         self.base = f"http://127.0.0.1:{self.port}"
         self.proc: subprocess.Popen[bytes] | None = None
@@ -102,6 +105,7 @@ class Server:
             HOME=str(self.root),
             LOCAL_OPERATOR_CONFIG_DIR=str(self.config_dir),
             LOCAL_OPERATOR_DESKTOP_TOKEN=self.token,
+            LOCAL_OPERATOR_BENCH_OWNER=self.owner,
             PYTHONPATH=str(self.tree),
             # The REAL kill switch (``local_operator.tui.notify.ENV_DISABLE``).
             # The diagnosis copy set ``LOCAL_OPERATOR_NO_NOTIFY``, a name nothing
@@ -164,6 +168,7 @@ class Server:
                 self.proc.wait(10)
             except subprocess.TimeoutExpired:
                 os.killpg(self.proc.pid, signal.SIGKILL)
+                self.proc.wait(timeout=5)
 
 
 class Stream:

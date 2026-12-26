@@ -1923,20 +1923,29 @@ def perceptual_screens_similar(
     return False, mad
 
 
+#: Maximum allowed ``sheet_pixels / individual_wire_pixels`` ratio for a
+#: contact sheet; prevents tiny thumbnails or narrow grids from inflating total
+#: billed vision pixels relative to sending tiles individually.
+CONTACT_SHEET_MAX_AREA_RATIO = 0.85
+
+
 def compose_contact_sheet(
     tiles: Sequence[tuple[bytes, str, int, int]],
     *,
     max_edge: int = 1024,
     max_pixels: int = IMAGE_MAX_PIXELS,
     png_compress_min_bytes: int = PNG_WIRE_COMPRESS_MIN_BYTES,
+    individual_max_edge: int | None = None,
+    require_area_savings: bool = True,
 ) -> tuple[bytes, str, tuple[int, int]] | None:
-    """Compose 2..6 decoded images into one 2-column labeled contact sheet.
+    """Compose 2..6 decoded images into one tight, non-upscaling labeled contact sheet.
 
     Shared by ``tools/eval.py`` (``show_image`` batch tiling) and
     ``harness/loop.py`` (multi-image ``read`` batch auto-tiling). Runs off the
     event loop via ``asyncio.to_thread`` and returns ``(payload, wire_mime,
-    (width, height))`` or ``None`` if Pillow is unavailable or any tile fails
-    to decode.
+    (width, height))`` or ``None`` if Pillow is unavailable, any tile fails to
+    decode, or (when ``require_area_savings=True``) the sheet would not reduce
+    total billed pixel area below :data:`CONTACT_SHEET_MAX_AREA_RATIO`.
     """
     if not tiles:
         return None
@@ -1965,26 +1974,63 @@ def compose_contact_sheet(
                     img = opened.copy()
                 decoded.append((img, caption))
 
-        cols = 2
-        rows = (len(decoded) + cols - 1) // cols
-        pad = 10
-        header_h = 24
-        cell_w = max(160, (max_edge - pad * (cols + 1)) // cols)
-        cell_h = max(120, int(round(cell_w * 0.75)))
-        if rows >= 3:
-            cell_h = max(120, (max_edge - pad * (rows + 1) - rows * header_h) // rows)
+        n = len(decoded)
+        if n == 1:
+            cols, rows = 1, 1
+        elif n == 2:
+            cols, rows = 2, 1
+        elif n == 3:
+            # Avoid 2x2's 25% blank quadrant: use 1x3 for ultra-wide banners, 3x1 otherwise.
+            all_ultrawide = all(img.width / max(1, img.height) > 2.5 for img, _ in decoded)
+            cols, rows = (1, 3) if all_ultrawide else (3, 1)
+        elif n == 4:
+            cols, rows = 2, 2
+        elif n <= 6:
+            cols, rows = 3, 2
+        else:
+            cols = 3
+            rows = (n + cols - 1) // cols
+
+        pad = 8
+        header_h = 20
+        max_cell_w = max(64, (max_edge - pad * (cols + 1)) // cols)
+        max_tile_w = max(img.width for img, _ in decoded)
+        # Never expand the canvas wider than the widest source tile.
+        cell_w = max(1, min(max_cell_w, max_tile_w))
+        max_row_cell_h = max(64, (max_edge - pad * (rows + 1) - rows * header_h) // rows)
+
+        # Precompute exact non-upscaling resized dimensions per tile and tight per-row heights.
+        scaled_sizes: list[tuple[int, int]] = []
+        for img, _cap in decoded:
+            scale = min(cell_w / max(1, img.width), max_row_cell_h / max(1, img.height), 1.0)
+            scaled_sizes.append(
+                (max(1, int(round(img.width * scale))), max(1, int(round(img.height * scale))))
+            )
+        row_heights: list[int] = []
+        for r in range(rows):
+            row_slice = scaled_sizes[r * cols : (r + 1) * cols]
+            row_heights.append(max((h for _w, h in row_slice), default=64))
+
+        row_y_offsets: list[int] = []
+        y_cursor = pad
+        for rh in row_heights:
+            row_y_offsets.append(y_cursor)
+            y_cursor += rh + header_h + pad
 
         sheet_w = cols * cell_w + (cols + 1) * pad
-        sheet_h = rows * (cell_h + header_h) + (rows + 1) * pad
+        sheet_h = sum(rh + header_h for rh in row_heights) + (rows + 1) * pad
         sheet = Image.new("RGB", (sheet_w, sheet_h), (244, 246, 248))
         draw = ImageDraw.Draw(sheet)
         font = ImageFont.load_default()
+        max_label_chars = min(52, max(12, (cell_w - 12) // 6))
 
         for idx, (img, caption) in enumerate(decoded):
             r = idx // cols
             c = idx % cols
             x0 = pad + c * (cell_w + pad)
-            y0 = pad + r * (cell_h + header_h + pad)
+            y0 = row_y_offsets[r]
+            cell_h = row_heights[r]
+            new_w, new_h = scaled_sizes[idx]
             draw.rectangle(
                 [x0 - 1, y0 - 1, x0 + cell_w, y0 + header_h + cell_h],
                 fill=(255, 255, 255),
@@ -1996,13 +2042,10 @@ def compose_contact_sheet(
                 fill=(32, 39, 51),
             )
             label_text = f"[{idx + 1}] {caption}" if caption else f"[{idx + 1}]"
-            if len(label_text) > 52:
-                label_text = label_text[:49].rstrip() + "..."
-            draw.text((x0 + 6, y0 + 5), label_text, fill=(248, 250, 252), font=font)
+            if len(label_text) > max_label_chars:
+                label_text = label_text[: max(1, max_label_chars - 3)].rstrip() + "..."
+            draw.text((x0 + 6, y0 + 4), label_text, fill=(248, 250, 252), font=font)
 
-            scale = min(cell_w / max(1, img.width), cell_h / max(1, img.height), 1.0)
-            new_w = max(1, int(round(img.width * scale)))
-            new_h = max(1, int(round(img.height * scale)))
             resized = (
                 img.resize((new_w, new_h), Image.Resampling.LANCZOS)
                 if (new_w, new_h) != img.size
@@ -2020,6 +2063,20 @@ def compose_contact_sheet(
             )
 
         out_w, out_h = sheet.size
+        if require_area_savings:
+            orig_wire_px = 0
+            for img, _cap in decoded:
+                iw, ih = img.width, img.height
+                if individual_max_edge and max(iw, ih) > individual_max_edge:
+                    s = individual_max_edge / max(iw, ih)
+                    iw = max(1, int(round(iw * s)))
+                    ih = max(1, int(round(ih * s)))
+                orig_wire_px += iw * ih
+            if orig_wire_px > 0 and (out_w * out_h) >= int(
+                orig_wire_px * CONTACT_SHEET_MAX_AREA_RATIO
+            ):
+                return None
+
         buf = io.BytesIO()
         sheet.save(buf, format="PNG", optimize=True)
         payload = buf.getvalue()
