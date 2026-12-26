@@ -703,6 +703,13 @@ def _fair_due_order(
     advance the row.  Those go LAST, least-recently-attempted first, behind
     every row that has not been tried in this round.
 
+    Inside the untried ``fresh`` group, non-monitor rows (``"fresh"``) come before
+    monitor-origin rows (``"fresh-monitor"``), each oldest-first by eligibility.
+    Both still occupy the fresh side of the fresh/aged alternation: a monitor's
+    due time is its original schedule due (often hours or days old), which must
+    not let untried monitor probes cut ahead of a wake that just came due, while
+    monitors still lead ``young`` retries and ``tried`` rows.
+
     WHY (2026-12-19 incident, regression of the bounded dispatch from #5445):
     ordering was only ever oldest-first, and a live-owned session or a failing
     poison monitor never leaves the due set, so it stayed the OLDEST row and
@@ -718,20 +725,31 @@ def _fair_due_order(
     a slot on every sweep.
     """
     groups: dict[str, list[tuple[str, str, int]]] = {"fresh": [], "aged": [], "young": []}
+    monitor_fresh: set[tuple[str, int]] = set()
     tried: list[tuple[str, str, int]] = []
     for row in rows:
         key = (row[0], row[2])
         if attempted is not None and key in attempted:
             tried.append(row)
         else:
-            groups[lanes.get(key, "fresh")].append(row)
+            lane = lanes.get(key, "fresh")
+            if lane == "fresh-monitor":
+                monitor_fresh.add(key)
+                lane = "fresh"
+            groups[lane].append(row)
 
     def oldest(row: tuple[str, str, int]) -> tuple[int, int, str]:
         key = (row[0], row[2])
         return eligibility.get(key, row[2]), row[2], row[0]
 
-    for group in groups.values():
-        group.sort(key=oldest)
+    def fresh_rank(row: tuple[str, str, int]) -> tuple[bool, int, int, str]:
+        return ((row[0], row[2]) in monitor_fresh, *oldest(row))
+
+    # When ``monitor_fresh`` is empty every leading flag is False, so fresh-only
+    # and non-monitor-only input order is byte-for-byte what ``oldest`` gave.
+    groups["fresh"].sort(key=fresh_rank)
+    for name in ("aged", "young"):
+        groups[name].sort(key=oldest)
     ordered: list[tuple[str, str, int]] = []
     lane = "fresh" if dispatch_sequence % 2 == 0 else "aged"
     while groups["fresh"] or groups["aged"]:
@@ -950,7 +968,9 @@ def _due_sessions(
                 cwd = index_cwd if isinstance(index_cwd, str) else ""
             due.append((session_id, cwd, due_ms))
             # Monitor duty is durable in its own counters, never the wake ledger.
-            lanes[(session_id, due_ms)] = "fresh"
+            # Internal lane tag only (not persisted): keeps monitor rows in the
+            # fresh tier but after untried non-monitor fresh rows.
+            lanes[(session_id, due_ms)] = "fresh-monitor"
             eligibility[(session_id, due_ms)] = due_ms
             if origins is not None:
                 origins[session_id] = f"monitor:{monitor_id}"
@@ -2450,6 +2470,18 @@ class _RescueSweep:
         self._in_flight.clear()
 
 
+#: Hard ceiling on ``_Sweeper._attempted`` launch stamps. Stamps outside ``rows``
+#: are kept ONLY while the row is in flight (at most ``_MAX_CONCURRENT_ENGAGES``)
+#: or held in a producer's retry backoff for that session (at most one backing-off
+#: record per session per producer). Monitor and wake-ledger backoffs cap at 900 s
+#: (:data:`MONITOR_ENGAGE_BACKOFF_CAP_S`, ``deliveries.RETRY_CAP_S``; spooled turns
+#: walk to ``spooled.RETRY_CAP_S`` = 3600 s), so within any 900 s backoff window
+#: the distinct unadvanced occurrences a 2-slot sweeper can put into backoff is
+#: bounded by the machine's failing-session count (hundreds, not thousands) —
+#: 8192 has an order-of-magnitude margin over that and still bounds memory hard.
+_MAX_ATTEMPTED_STAMPS = 8192
+
+
 class _Sweeper:
     """Owns the in-flight engagements so the serve loop never waits on one.
 
@@ -2480,13 +2512,14 @@ class _Sweeper:
         self._monitor_sessions: set[str] = set()
         self._dispatch_sequence = 0
         #: ``(session_id, due_ms)`` -> launch stamp of a row this sweeper has
-        #: already launched and that is STILL due.  A row only stays due after
-        #: an attempt when the attempt did not advance it (live-owned session,
-        #: failing poison monitor, wedged lease), and such a row would
+        #: already launched and that is STILL due (including while retry
+        #: backoff holds it out of the current due list).  A row only stays due
+        #: after an attempt when the attempt did not advance it (live-owned
+        #: session, failing poison monitor, wedged lease), and such a row would
         #: otherwise remain the oldest due row and re-take a slot on every
         #: sweep.  See :func:`_fair_due_order`.  In memory on purpose: a
         #: restart just starts a new rotation, which still visits every row
-        #: within ceil(N / slots) sweeps.
+        #: within ceil(N / slots) sweeps.  Bounded by ``_MAX_ATTEMPTED_STAMPS``.
         self._attempted: dict[tuple[str, int], int] = {}
         self._attempt_stamp = 0
         self._last_sweep_deferred = False
@@ -2737,6 +2770,40 @@ class _Sweeper:
         self._monitor_sessions.clear()
         self.raise_if_failed()
 
+    def _backing_off_sessions(
+        self,
+        moment: int,
+        deliveries: Mapping[str, dict[str, Any]] | None,
+        spooled: Mapping[str, dict[str, Any]] | None,
+        triggers: Mapping[str, dict[str, Any]] | None,
+    ) -> set[str]:
+        """Sessions whose retry backoff is currently hiding a tried row from ``rows``.
+
+        Mirrors the backoff predicates in :func:`_due_sessions` (and
+        :func:`_due_monitor_rows`) at the same ``moment`` so a row skipped for
+        backoff keeps its ``_attempted`` stamp until it can actually rejoin.
+        """
+        from local_operator.wakes import triggers as trigger_mod
+        from local_operator.wakes.spooled import next_attempt_at_ms
+
+        sessions = {
+            session_id
+            for session_id, _due_ms in self._attempted
+            if _monitor_backoff.holds(session_id, moment)
+        }
+        for session_id, record in (deliveries or {}).items():
+            if isinstance(record, Mapping):
+                nxt = record.get("next_attempt_ms")
+                if isinstance(nxt, int) and not isinstance(nxt, bool) and nxt > moment:
+                    sessions.add(session_id)
+        for session_id, record in (spooled or {}).items():
+            if isinstance(record, Mapping) and next_attempt_at_ms(record) > moment:
+                sessions.add(session_id)
+        for session_id, record in (triggers or {}).items():
+            if isinstance(record, Mapping) and trigger_mod.next_attempt_at_ms(record) > moment:
+                sessions.add(session_id)
+        return sessions
+
     def sweep(
         self,
         config_dir: Path,
@@ -2768,14 +2835,20 @@ class _Sweeper:
             _dispatch_sequence=self._dispatch_sequence,
             _attempted=self._attempted,
         )
-        # Forget rows that left the due set (their schedule advanced, or they
-        # went into backoff) so the table is bounded by the CURRENT due set.
-        # In-flight keys are not in ``rows`` (they are excluded above) but must
-        # keep their stamp: when that attempt ends without advancing the row it
-        # has to rejoin the queue as already-tried, not as brand new.
+        # Forget rows that left the due set because they advanced, but KEEP
+        # stamps for rows absent only because retry backoff holds them out of
+        # ``rows`` (and for in-flight keys, excluded above). Dropping a stamp on
+        # backoff entry made the failed row rejoin on backoff expiry as brand-new
+        # untried work at the head of its lane instead of the ``tried`` tail. A
+        # stamp only affects ``_fair_due_order`` for a key present in ``rows``, so
+        # a retained key whose row advanced meanwhile cannot misclassify its next
+        # occurrence (which has a new due_ms) and is dropped once backoff clears.
         owed = {(session_id, due_ms) for session_id, _cwd, due_ms in rows}
         owed.update(self._in_flight)
-        for stale in [key for key in self._attempted if key not in owed]:
+        backing_off = self._backing_off_sessions(moment, deliveries, spooled, triggers)
+        for stale in [
+            key for key in self._attempted if key not in owed and key[0] not in backing_off
+        ]:
             del self._attempted[stale]
         for session_id, cwd, due_ms in rows:
             if len(self._in_flight) >= _MAX_CONCURRENT_ENGAGES:
@@ -2813,6 +2886,12 @@ class _Sweeper:
         # flipped on a loaded machine and the aged lane never led.
         if launched:
             self._dispatch_sequence += 1
+        if len(self._attempted) > _MAX_ATTEMPTED_STAMPS:
+            # Stamps strictly increase per launch: evict least-recent launches.
+            excess = len(self._attempted) - _MAX_ATTEMPTED_STAMPS
+            oldest_launched = sorted(self._attempted, key=self._attempted.__getitem__)
+            for stale in oldest_launched[:excess]:
+                del self._attempted[stale]
         return launched
 
 
