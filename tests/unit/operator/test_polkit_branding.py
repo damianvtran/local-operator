@@ -9,12 +9,15 @@ is executed for real under `/bin/sh` inside `tmp_path` with a fake `install` shi
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 import subprocess
 import sys
+import tomllib
 import xml.etree.ElementTree as ET
-from pathlib import Path
+import zipfile
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import pytest
@@ -366,6 +369,140 @@ def test_run_elevated_first_run_bootstrap_installs_branding_and_anchor_for_real(
     result2 = elevate.run_elevated(_install_command(staged2, target2, digest2), windows=False)
     assert result2.exit_code == 0 and len(second_calls) == 1
     assert second_calls[0][1] == str(helper_dest)
+
+
+def test_icon_source_ships_as_package_data_and_survives_slim_wheel() -> None:
+    """ICON_SOURCE must be real package-data that slim release wheels never drop.
+
+    Regression: pointing ICON_SOURCE under mobile/web/src/assets made PyPI wheels
+    lose the icon to slim_wheel while policy XML still declared `local-operator`.
+    """
+    pkg_root = Path(pb.__file__).resolve().parent.parent
+    icon_path = pb.ICON_SOURCE.resolve()
+    assert icon_path.is_file(), f"polkit icon missing on disk: {icon_path}"
+    rel_to_pkg = icon_path.relative_to(pkg_root).as_posix()
+    assert rel_to_pkg.startswith("mobile/static/")
+    assert not rel_to_pkg.startswith("mobile/web/")
+
+    # Prove pyproject.toml package-data globs actually cover ICON_SOURCE (and no
+    # exclude-package-data rule removes it again).
+    repo_root = Path(__file__).resolve().parents[3]
+    pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+    setuptools_cfg = pyproject["tool"]["setuptools"]
+    patterns = setuptools_cfg["package-data"]["local_operator"]
+    assert any(PurePosixPath(rel_to_pkg).match(p) for p in patterns), (
+        f"{rel_to_pkg} is not matched by package-data local_operator globs: {patterns}"
+    )
+    excludes = setuptools_cfg.get("exclude-package-data", {})
+    exclude_patterns = [*excludes.get("*", []), *excludes.get("local_operator", [])]
+    assert not any(PurePosixPath(rel_to_pkg).match(p) for p in exclude_patterns)
+
+    # Exercise slim_wheel's real drop rules with a built bundle present; include the
+    # old mobile/web/src path as a positive control proving the drop pass is active.
+    slim_path = repo_root / "scripts" / "slim_wheel.py"
+    slim_spec = importlib.util.spec_from_file_location("slim_wheel_polkit_test", slim_path)
+    assert slim_spec is not None and slim_spec.loader is not None
+    slim_mod = importlib.util.module_from_spec(slim_spec)
+    sys.modules[slim_spec.name] = slim_mod
+    try:
+        slim_spec.loader.exec_module(slim_mod)
+    finally:
+        sys.modules.pop(slim_spec.name, None)
+
+    arc_icon = f"local_operator/{rel_to_pkg}"
+    arc_old_icon = "local_operator/mobile/web/src/assets/brand-icon.png"
+    infos = [
+        zipfile.ZipInfo("local_operator/mobile/web/dist/index.html"),
+        zipfile.ZipInfo("local_operator/mobile/web/dist/assets/index.js"),
+        zipfile.ZipInfo(arc_old_icon),
+        zipfile.ZipInfo(arc_icon),
+    ]
+    dropped = {i.filename for i in slim_mod.web_inputs_to_drop(infos)}
+    assert arc_old_icon in dropped
+    assert arc_icon not in dropped
+
+
+def test_icon_source_matches_web_brand_and_is_128px_rgba_png() -> None:
+    """The shipped polkit PNG stays byte-identical to the web brand mark."""
+    pkg_root = Path(pb.__file__).resolve().parent.parent
+    web_icon = pkg_root / "mobile" / "web" / "src" / "assets" / "brand-icon.png"
+    assert web_icon.is_file()
+    data = pb.ICON_SOURCE.read_bytes()
+    assert data == web_icon.read_bytes()
+    assert data.startswith(b"\x89PNG\r\n\x1a\n")
+    # IHDR: width (16:20), height (20:24), bit depth (24), colour type (25; 6 = RGBA).
+    assert int.from_bytes(data[16:20], "big") == 128
+    assert int.from_bytes(data[20:24], "big") == 128
+    assert data[25] == 6
+    assert len(data) > 10_000
+
+
+def test_bootstrap_installs_policy_and_icon_from_slim_wheel_layout(
+    tmp_path: Path, unprivileged_install_shim: Path
+) -> None:
+    """Run the real bootstrap shell from a package copy with NO mobile/web/ tree."""
+    slim_pkg = tmp_path / "slim-site" / "local_operator"
+    slim_module_path = slim_pkg / "operator" / "polkit_branding.py"
+    slim_module_path.parent.mkdir(parents=True)
+    slim_module_path.write_bytes(Path(pb.__file__).read_bytes())
+    slim_icon = slim_pkg / "mobile" / "static" / "brand-icon.png"
+    slim_icon.parent.mkdir(parents=True)
+    slim_icon.write_bytes(pb.ICON_SOURCE.read_bytes())
+    # mobile/web/ is intentionally ABSENT, as in an installed slim wheel.
+    assert not (slim_pkg / "mobile" / "web").exists()
+
+    spec = importlib.util.spec_from_file_location("polkit_branding_slim_wheel", slim_module_path)
+    assert spec is not None and spec.loader is not None
+    slim_pb = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = slim_pb
+    try:
+        spec.loader.exec_module(slim_pb)
+        assert slim_pb.ICON_SOURCE.resolve() == slim_icon.resolve()
+        assert slim_pb.ICON_SOURCE.is_file()
+
+        helper_dest = tmp_path / "usr-local" / "operator-admin"
+        policy_dest = tmp_path / "usr-share" / "policy.policy"
+        icon_dest = tmp_path / "usr-share" / "icons" / "local-operator.png"
+        slim_pb.HELPER_PATH = helper_dest
+        slim_pb.POLICY_PATH = policy_dest
+        slim_pb.ICON_DEST = icon_dest
+        script = slim_pb.build_bootstrap_script()
+    finally:
+        sys.modules.pop(spec.name, None)
+
+    assert "# Install icon branding payload best-effort." in script
+
+    staged = tmp_path / "staged.json"
+    staged.write_bytes(b"slim wheel anchor bytes")
+    digest = hashlib.sha256(staged.read_bytes()).hexdigest()
+    target = tmp_path / "anchor root" / "operator.json"
+    # Same `sh -c <script> lop-anchor-install ...` tail run by pkexec, with the
+    # unprivileged `install` shim dropping `-o root -g <group>`.
+    result = subprocess.run(
+        [
+            "sh",
+            "-c",
+            script,
+            "lop-anchor-install",
+            str(staged),
+            str(target),
+            digest,
+            "root",
+            trust.EXPECT_ABSENT,
+        ],
+        env={**os.environ, "PATH": f"{unprivileged_install_shim}:{os.environ.get('PATH', '')}"},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert helper_dest.is_file()
+    assert policy_dest.is_file()
+    assert ET.fromstring(policy_dest.read_text(encoding="utf-8")) is not None
+    assert icon_dest.is_file()
+    icon_written = icon_dest.read_bytes()
+    assert icon_written.startswith(b"\x89PNG\r\n\x1a\n") and len(icon_written) > 10_000
+    assert icon_written == slim_icon.read_bytes()
+    assert target.read_bytes() == b"slim wheel anchor bytes"
 
 
 def test_run_elevated_fallback_shapes_and_non_pkexec_unchanged(
