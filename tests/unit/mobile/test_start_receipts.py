@@ -633,6 +633,31 @@ def test_legacy_callers_keep_the_shipped_response_and_never_touch_the_store(tmp_
     assert not r.receipts_path.exists()
 
 
+def test_warm_is_gated_empty_and_never_a_creation(tmp_path, monkeypatch):
+    from local_operator.session.runtime import standby
+
+    r = rig(tmp_path, monkeypatch)
+    hints = []
+    monkeypatch.setattr(r.daemon._standby, "hint", lambda: hints.append(True))
+    url = "/api/sessions/warm"
+    assert r.client.post(url, json={}).status_code == 200  # disabled in the suite
+    monkeypatch.setattr(standby, "disabled", lambda: False)
+    anonymous = TestClient(build_app(r.daemon))
+    assert anonymous.post(url, json={}).status_code == 401
+    assert r.client.post(url, json={}, headers={"Origin": "http://evil.example"}).status_code == 403
+    for raw in (b"", b"[]", b"null", b"{", b'{"session_id":"fixture"}', b'{"draft":"x"}'):
+        assert r.client.post(url, content=raw).status_code == 400
+    assert r.client.post(url, content=iter([b"{", b" " * 100, b"}"])).status_code == 413
+    assert not hints
+    assert r.client.get("/api/sessions").json()["capabilities"]["session_start"]["prewarm"]
+    assert r.client.post(url, json={}).json() == {"ok": True}
+    r.daemon.dial_registrants = False
+    assert "prewarm" not in r.client.get("/api/sessions").json()["capabilities"]["session_start"]
+    assert r.client.post(url, json={}).status_code == 200
+    assert hints == [True]
+    assert not r.calls and not r.receipts_path.exists() and not r.daemon.table.entries
+
+
 def test_capability_is_advertised_only_on_an_authenticated_listing(tmp_path, monkeypatch):
     r = rig(tmp_path, monkeypatch)
     payload = r.client.get("/api/sessions").json()

@@ -15,8 +15,9 @@ import { WorkingLine } from "../components/working-line";
 import { DetailRequestCoordinator } from "../detail-loader";
 import { cn } from "../lib/cn";
 import { formatEffort } from "../lib/format";
+import { roleLabel } from "../lib/role-label";
 import { navigate, navigateUp } from "../router";
-import { projectionRevealEpoch } from "../store";
+import { messageRuntime, projectionRevealEpoch, useLocaleSnapshot } from "../store";
 import type {
 	SessionProjection,
 	SubagentDetail,
@@ -288,7 +289,7 @@ function ConversationTail({
 	);
 }
 
-function AgentHeader({
+export function AgentHeader({
 	detail,
 	identity,
 	parentPath,
@@ -307,9 +308,13 @@ function AgentHeader({
 	agentsButtonRef?: RefObject<HTMLButtonElement | null>;
 	fallbackSubtitle?: string;
 }) {
+	// Subscribe to locale moves so the role subtitle repaints on a live switch.
+	useLocaleSnapshot();
 	const shown: HeaderIdentity | null = detail
 		? { label: detail.label, agent: detail.agent, effort: detail.effort, status: detail.status }
 		: identity ?? null;
+	const roleLabelText = shown ? roleLabel(messageRuntime.t, shown.agent) : "";
+	const roleEffortSuffix = shown?.effort ? ` · ${formatEffort(shown.effort)}` : "";
 	return (
 		<header className="flex min-h-[52px] items-center gap-1 bg-surface px-1 pt-[max(env(safe-area-inset-top),0.25rem)]">
 			<button
@@ -322,13 +327,18 @@ function AgentHeader({
 			</button>
 			<div className="min-w-0 flex-1">
 				<p dir={contentDir(shown?.label || "Agent")} className="truncate text-body-sm font-medium">{shown?.label || "Agent"}</p>
-				<p dir={contentDir(shown
-						? `${shown.agent}${shown.effort ? ` · ${formatEffort(shown.effort)}` : ""}`
-						: fallbackSubtitle)} className="truncate text-meta text-ink-dim">
-					{shown
-						? `${shown.agent}${shown.effort ? ` · ${formatEffort(shown.effort)}` : ""}`
-						: fallbackSubtitle}
-				</p>
+				{shown ? (
+					<p
+						dir={contentDir(roleLabelText)}
+						className="truncate text-meta text-ink-dim"
+					>
+						<bdi>{roleLabelText}</bdi>{roleEffortSuffix}
+					</p>
+				) : (
+					<p dir={contentDir(fallbackSubtitle)} className="truncate text-meta text-ink-dim">
+						{fallbackSubtitle}
+					</p>
+				)}
 			</div>
 			{shown ? (
 				<span className={cn("max-w-20 shrink truncate text-meta", agentStatusClass(shown.status))}>

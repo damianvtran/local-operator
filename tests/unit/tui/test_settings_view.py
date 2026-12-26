@@ -992,6 +992,54 @@ async def test_teams_and_agents_panes_render_including_empty_state() -> None:
 
 
 @pytest.mark.asyncio
+async def test_agents_pane_keeps_arabic_role_isolates_balanced_at_narrow_widths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Settings agents pane truncates `relocalized_agent_display(name)` to
+    `room - 2` cells (settings_view.py); `RLI…PDI` pairs must never be sliced open."""
+    from local_operator.i18n import text
+    from local_operator.i18n.role_labels import BUILTIN_ROLE_IDS
+
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    previous = text.active_locale()
+    try:
+        async with app.run_test(size=(120, 32)) as pilot:
+            await pilot.pause()
+            app._open_settings_view()
+            view = app.query_one(SettingsView)
+            rows = [
+                (OperatorApp._agent_display_form(r, ""), "facts", "summary")
+                for r in BUILTIN_ROLE_IDS
+            ]
+            view.load(teams=[], agents=rows, providers=[])
+            view.action_pane(1)
+            for loc in ("ar", "ur"):
+                text.set_active_locale(loc)
+                for narrow in (31, 24, 16, 10, 5, 2):
+                    monkeypatch.setattr(view, "_pane_width", lambda n=narrow: n)
+                    view._paint_pane()
+                    _assert_pane_lines_balanced(view.rendered_pane())
+            text.set_active_locale("en")
+            view._paint_pane()
+            pane_en = view.rendered_pane()
+            assert not any(c in pane_en for c in "\u2066\u2067\u2068\u2069")
+    finally:
+        text.set_active_locale(previous)
+
+
+def _assert_pane_lines_balanced(pane: str) -> None:
+    for line in pane.splitlines():
+        depth = 0
+        for ch in line:
+            if ch in "\u2066\u2067\u2068":
+                depth += 1
+            elif ch == "\u2069":
+                depth -= 1
+            assert depth >= 0, f"unmatched PDI in {line!r}"
+        assert depth == 0, f"unclosed isolate in {line!r}"
+
+
+@pytest.mark.asyncio
 async def test_pane_sheds_on_a_narrow_terminal() -> None:
     """Two columns in 78 cells leaves neither readable, so the pane is HIDDEN
     and the list takes the body. The ←→ hint goes with it: a lit hint whose key

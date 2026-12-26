@@ -16,6 +16,7 @@ import base64
 import gzip
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -260,6 +261,73 @@ def test_windows_install_command_is_elevated_and_hardens_the_dacl(
     assert "Add-Type" not in script, "Add-Type compiles through the user's writable %TEMP%"
     assert f"$expected='{digest}'" in script, "the elevated step re-checks the digest"
     assert "if($actual -ne $expected)" in script
+
+
+def _lop_open_masks(script: str) -> dict[str, tuple[str, int]]:
+    """``$var=LopOpen <path> <hexmask> ...`` assignments keyed by lower-cased var name.
+
+    PowerShell variables are case-insensitive, and ``int(tok, 16)`` accepts the
+    ``0x`` prefix while raising loudly on a non-hex mask token.
+    """
+    found = re.findall(r"^\$(\w+)=LopOpen\s+(\S+)\s+(\S+)", script, re.MULTILINE)
+    assert found, "no LopOpen handle assignments found in the elevated script"
+    return {var.lower(): (path, int(mask, 16)) for var, path, mask in found}
+
+
+def test_windows_install_opens_existing_anchor_with_file_read_data(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#5952: hashing the pre-existing anchor needs FILE_READ_DATA; $hv stays SD-only."""
+    monkeypatch.setattr(trust, "_on_windows", lambda: True)
+    monkeypatch.setattr(trust, "_system_windows_directory", lambda: _WINDIR)
+    target = Path("C:/ProgramData/local-operator/operators/alice.json")
+    command = trust.install_commands(Path("C:/s/anchor.json"), target, "ab" * 32, "cd" * 32)
+    script = _inner_script(command)
+
+    masks = _lop_open_masks(script)
+    assert masks["old"][0] == "$target" and masks["old"][1] == 0x20081
+    old_mask = masks["old"][1]
+    assert old_mask & 0x1, "FILE_READ_DATA (hashing through a read FileStream)"
+    assert old_mask & 0x20000, "READ_CONTROL"
+    assert old_mask & 0x80, "FILE_READ_ATTRIBUTES"
+    # $hv runs after MoveFileExW and only feeds LopSd/LopVerify (GetSecurityInfo).
+    assert masks["hv"][0] == "$target"
+    assert masks["hv"][1] == 0x20080
+    assert not masks["hv"][1] & (0x1 | 0x80000000)
+
+
+def test_every_windows_file_stream_opens_its_handle_with_matching_access(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Structural guard for #5952: a FileStream's FileAccess must fit its LopOpen mask."""
+    monkeypatch.setattr(trust, "_on_windows", lambda: True)
+    monkeypatch.setattr(trust, "_system_windows_directory", lambda: _WINDIR)
+    target = Path("C:/ProgramData/local-operator/operators/alice.json")
+    script = _inner_script(trust.install_commands(Path("C:/s/anchor.json"), target, "ab" * 32))
+
+    handles = _lop_open_masks(script)
+    stream_pattern = re.compile(
+        r"\[IO\.FileStream\]::new\(\s*\[Microsoft\.Win32\.SafeHandles\.SafeFileHandle\]"
+        r"::new\(\s*\$(\w+)\s*,[^)]*\)\s*,\s*\[IO\.FileAccess\]::(ReadWrite|Read|Write)\s*\)"
+    )
+    streams = stream_pattern.findall(script)
+    total_fs = script.count("[IO.FileStream]::new(")
+    assert streams and len(streams) == total_fs, (streams, total_fs)
+
+    for var, access in streams:
+        entry = handles.get(var.lower())
+        assert entry is not None, f"FileStream wraps ${var}, which no LopOpen assignment opens"
+        mask = entry[1]
+        if access in ("Read", "ReadWrite"):
+            assert mask & (0x1 | 0x80000000), (
+                f"${var} opened with {mask:#x} but read through FileStream "
+                "(needs FILE_READ_DATA or GENERIC_READ)"
+            )
+        if access in ("Write", "ReadWrite"):
+            assert mask & (0x2 | 0x40000000), (
+                f"${var} opened with {mask:#x} but written through FileStream "
+                "(needs FILE_WRITE_DATA or GENERIC_WRITE)"
+            )
 
 
 @pytest.mark.parametrize(

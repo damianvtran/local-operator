@@ -1,0 +1,15 @@
+{
+  "tui.roles.aida": "Aida",
+  "tui.roles.architect": "आर्किटेक्ट",
+  "tui.roles.coder": "कोडर",
+  "tui.roles.copy_reviewer": "सामग्री समीक्षक",
+  "tui.roles.designer": "डिज़ाइनर",
+  "tui.roles.librarian": "लाइब्रेरियन",
+  "tui.roles.manager": "मैनेजर",
+  "tui.roles.qa_tester": "QA टेस्टर",
+  "tui.roles.reviewer": "कोड समीक्षक",
+  "tui.roles.scout": "अन्वेषक",
+  "tui.roles.task": "कार्य",
+  "tui.roles.tui_designer": "TUI डिज़ाइनर",
+  "tui.roles.ux_reviewer": "UX समीक्षक"
+}

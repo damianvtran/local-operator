@@ -151,13 +151,14 @@ WHAT IT IS NOT — THE OPERATOR'S CONSTRAINTS, AND HOW EACH IS HELD
     is the client here, so it cannot tell a real warmer from an impostor. There is
     no code-identity check available either (both are the same interpreter), and
     privilege separation would be a redesign. So the count is capped: an ``flock``
-    slot per root, kernel-released on death, holding TWO slots at most for the
+    slot per root, kernel-released on death, holding TWO supervised slots at most for the
     whole machine — the daemon's (a singleton, and the desktop surface must not
     lose its spare to whichever TUI started first) and one shared by every other
     console. Each holder keeps at most :data:`DAEMON_SPARE_DEPTH` /
     :data:`TUI_SPARE_DEPTH` private spares. A console that cannot take its slot
     retries at :data:`SLOT_RETRY_S` and spawns cold until it wins; that is the
     trade, and it is what turns ~20 spares at ~136 MB each into two slots' worth.
+    The phone relay separately leases one transient slot only on demand.
 
     A CONSEQUENCE FOR THE CONSTRAINTS ABOVE: the desktop app's ``lop serve``
     daemon keeps its own spares, and every TUI on the root shares the other
@@ -232,6 +233,9 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -441,7 +445,7 @@ def disabled() -> bool:
     its inheritance rules would hand the console's descriptor to any child it
     starts. Windows therefore keeps the cold spawn.
     """
-    if os.name != "posix":
+    if os.name != "posix" or not hasattr(socket, "send_fds"):
         return True
     # THE SESSION HOST ROUTE SWITCHES WARMING OFF, and this is the one place that
     # does it because ``disabled()`` is consulted by every entry point
@@ -1021,7 +1025,7 @@ def ensure_warm(root: Path, interpreter: str, slot: str | None = None) -> None:
         logger.debug("could not warm a standby for %s", root, exc_info=True)
 
 
-def _take_slot(root: Path, slot: str) -> bool:
+def _take_slot(root: Path, slot: str, *, exclusive: bool = False) -> bool:
     """Claim this root's ``slot`` for this process, or report that it is taken.
 
     ONE ADOPTABLE SPARE IS NOT POSSIBLE, WHICH IS WHY THIS IS A CAP INSTEAD
@@ -1059,7 +1063,7 @@ def _take_slot(root: Path, slot: str) -> bool:
     key = (str(root), slot)
     with _SLOT_LOCK:
         if key in _SLOTS:
-            return True
+            return not exclusive
         try:
             import fcntl
 
@@ -1158,7 +1162,15 @@ def _spawn_standby(
     console_end, child_end = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     child_fd = child_end.fileno()
     env = dict(os.environ)
-    for key in CONTRACT_KEYS + ("LOP_RUNTIME_ADOPT_SESSION",):
+    # A spare is not a session. Keep the relay password and inherited session
+    # attribution out of its exec image (ps -E survives the adoption env swap).
+    for key in CONTRACT_KEYS + (
+        "LOP_RUNTIME_ADOPT_SESSION",
+        "LOP_RUNTIME_GOAL_WAKE_DUE",
+        "LOP_MOBILE_PASSWORD",
+        "LOCAL_OPERATOR_SESSION_ID",
+        "LOCAL_OPERATOR_SCRATCHPAD",
+    ):
         env.pop(key, None)
     # A warm BECOMES a session runtime, and adoption cannot repair the `ps -E` view of
     # its launch environment (``_apply_environment``), so the desktop plane's bearer is
@@ -1168,6 +1180,11 @@ def _spawn_standby(
     from local_operator.agent_shell import without_daemon_bearer
 
     without_daemon_bearer(env)
+    # The wake sweep reads the exec-time environment, not the one installed
+    # at adoption. A relay descended from a wake is not its supervisor.
+    from local_operator.wakes.owned_runtimes import stamp_child_env
+
+    stamp_child_env(env)
     # Pinned, because the child resolves its root from the environment and a
     # warmer's own environment is the only one it should serve. Safe to pin: the
     # config dir is read at call time, not by the warm, and adoption replaces
@@ -1247,9 +1264,179 @@ class AdoptedRuntime:
     def poll(self) -> "int | None":
         return self._proc.poll()
 
+    def wait(self) -> int:
+        return self._proc.wait()
+
     @property
     def returncode(self) -> "int | None":
         return self._proc.returncode
+
+
+# A phone hint buys at most one spare per root, never a supervisor. A dedicated
+# slot matters: the desktop and TUI hold theirs for their entire lifetimes, and
+# the channel (and hence the power to adopt) cannot be shared across processes.
+_PHONE_SLOT = "phone"
+_PHONE_IDLE_S = 120.0
+_PHONE_RETRY_S = 10.0
+# One warm interpreter (~130–200 MiB per memory_guard) plus import headroom,
+# ABOVE the configured foreground floor. Recheck on Send: pressure can change.
+_PHONE_RESERVE_MB = 256
+_ON_DEMAND: ContextVar[OnDemandStandby | None] = ContextVar("on_demand_standby", default=None)
+
+
+class OnDemandStandby:
+    """One speculative interpreter for a relay. No session, lease or refill.
+
+    The worker owns the child through expiry or failure. Only a successful
+    exchange transfers it to the ordinary spawn watcher. Neither the request
+    loop nor a real spawn waits for the fork, imports, or retirement.
+    """
+
+    def __init__(self) -> None:
+        self._worker: threading.Thread | None = None
+        self._next_hint = 0.0
+        self._done = threading.Event()
+        self._closed = False
+        self._lock = threading.Lock()
+        self._ready: _Standby | None = None
+
+    def hint(self) -> None:
+        """Off-loop. Coalesce bursts even when the last fork failed."""
+        with self._lock:
+            if self._closed or _now() < self._next_hint:
+                return
+            if self._worker and self._worker.is_alive():
+                return
+            self._next_hint = _now() + _PHONE_RETRY_S
+            self._done.clear()
+            self._worker = threading.Thread(target=self._run, daemon=True, name="phone-standby")
+            try:
+                self._worker.start()
+            except RuntimeError:
+                self._worker = None
+                logger.debug("could not schedule phone standby", exc_info=True)
+
+    def close(self) -> None:
+        """Off-loop at relay shutdown. Never retires a committed runtime."""
+        with self._lock:
+            self._closed = True
+            self._done.set()
+        if self._worker:
+            self._worker.join()
+
+    def _run(self) -> None:
+        from local_operator.paths import config_dir
+
+        root = config_dir()
+        if disabled() or not _take_slot(root, _PHONE_SLOT, exclusive=True):
+            return
+        warm = None
+        try:
+            from local_operator import memory_guard
+
+            admission = memory_guard.admission_check("a phone standby")
+            headroom = (admission.available_mb or 0) + (admission.swap_free_mb or 0)
+            # Unlike a real start, speculation can skip an unknown sample.
+            if not admission.admitted or (
+                admission.floor_mb and headroom < admission.floor_mb + _PHONE_RESERVE_MB
+            ):
+                return
+            if self._done.is_set():
+                return
+            warm = _spawn_standby(root, sys.executable, _PHONE_SLOT, idle_s=_PHONE_IDLE_S)
+            # Only publish READY. A short socket timeout also makes shutdown
+            # interruptible while imports run; no executor thread is held.
+            warm.sock.settimeout(SUPERVISOR_TICK_S)
+            while not self._done.is_set() and _now() - warm.spawned_at < WARM_DEADLINE_S:
+                try:
+                    if warm.sock.recv(1) != _READY:
+                        return
+                    break
+                except TimeoutError:
+                    continue
+            else:
+                return
+            with self._lock:
+                if self._done.is_set():
+                    return
+                self._ready = warm
+            expires = _now() + _PHONE_IDLE_S
+            while not self._done.wait(min(1.0, max(0.0, expires - _now()))):
+                if _now() >= expires or not warm.alive():
+                    break
+        except Exception:  # noqa: BLE001 — never fail a start for a missed hint
+            logger.debug("phone standby unavailable", exc_info=True)
+        finally:
+            with self._lock:
+                self._ready = None
+            if warm is not None:
+                warm.close()
+                if not warm.adopted:
+                    _retire(warm)
+                    warm.proc.wait()
+            _release_slot(root, _PHONE_SLOT)
+
+    def _reclaim(self) -> bool:
+        """Withdraw a ready or still-importing child after a foreground refusal."""
+        with self._lock:
+            worker = self._worker
+            if worker is None or not worker.is_alive():
+                return False
+            self._ready = None
+            self._done.set()
+        # Only a refused start waits, and only for retirement, never for READY.
+        # A stuck fork must not hold the request indefinitely. The fresh admission
+        # sample, NOT an assumption about how much we freed, decides the retry.
+        worker.join(timeout=ADOPT_TIMEOUT_S)
+        return True
+
+    @contextmanager
+    def for_engage(self) -> Iterator[None]:
+        """Only this phone prompt's to_thread spawn may take the relay spare."""
+        token = _ON_DEMAND.set(self)
+        try:
+            yield
+        finally:
+            _ON_DEMAND.reset(token)
+
+    def adoption_possible(self) -> bool:
+        return self._ready is not None and not disabled()
+
+    def try_adopt(
+        self,
+        root: Path,
+        interpreter: str,
+        env: dict[str, str],
+        capture: Path | None,
+        cap_fd: int | None,
+    ) -> AdoptedRuntime | None:
+        if not self.adoption_possible() or not self._lock.acquire(blocking=False):
+            return None
+        try:
+            warm = self._ready
+            if self._closed or warm is None or warm.root != root:
+                return None
+            self._ready = None
+            try:
+                # Only a READY child gets this short round trip. A stale or torn
+                # spare retires on the worker, never ahead of the cold fallback.
+                reply = _exchange_adoption(warm, interpreter, env, capture, cap_fd, 0.25)
+                if isinstance(reply, dict) and reply.get("ok"):
+                    warm.adopted = True
+                    return AdoptedRuntime(warm.proc, capture)
+            except (OSError, ValueError):
+                logger.debug("phone standby declined; spawning cold", exc_info=True)
+            finally:
+                self._done.set()
+            return None
+        finally:
+            self._lock.release()
+
+
+def reclaim_on_pressure() -> bool:
+    """Only the phone prompt's own spare, never a supervised or adopted runtime."""
+    demand = _ON_DEMAND.get()
+    return demand is not None and demand._reclaim()
 
 
 def adoption_possible() -> bool:
@@ -1266,6 +1453,8 @@ def adoption_possible() -> bool:
     same moment (invariant P) — which is the only side effect and is the same one
     :func:`try_adopt` would have caused a moment later.
     """
+    if demand := _ON_DEMAND.get():
+        return demand.adoption_possible()
     if disabled():
         return False
     with _LOCK:
@@ -1274,6 +1463,42 @@ def adoption_possible() -> bool:
         if _ready(warm):
             return True
     return False
+
+
+def _exchange_adoption(
+    warm: _Standby,
+    interpreter: str,
+    env: dict[str, str],
+    capture: Path | None,
+    cap_fd: int | None,
+    timeout: float,
+) -> Any:
+    """One exchange on an exclusively held READY channel, never a wait for warming."""
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        cwd = ""
+    request = {
+        "op": "adopt",
+        "root": str(warm.root),
+        "interpreter": str(interpreter),
+        "env": dict(env),
+        "cwd": cwd,
+        "capture": str(capture) if capture else "",
+        "has_cap_fd": cap_fd is not None,
+    }
+    warm.sock.settimeout(timeout)
+    # ONE MESSAGE: the frame and the capability descriptor together,
+    # so the child's first read gets the length prefix and the fd in
+    # the same ``recvmsg`` (see :func:`_recv_request`). A separate
+    # marker byte would be indistinguishable from the start of that
+    # prefix.
+    body = json.dumps(request).encode("utf-8")
+    payload = len(body).to_bytes(4, "big") + body
+    if not hasattr(socket, "send_fds"):
+        return None  # no descriptor transport: fall back to the ordinary cold spawn
+    socket.send_fds(warm.sock, [payload], [cap_fd] if cap_fd is not None else [])
+    return _recv(warm.sock)
 
 
 def try_adopt(
@@ -1316,6 +1541,8 @@ def try_adopt(
     or a wedged one that misses :data:`ADOPT_TIMEOUT_S` all answer ``None``, and
     the caller does exactly what it did before this module existed.
     """
+    if demand := _ON_DEMAND.get():
+        return demand.try_adopt(root, interpreter, env, capture, cap_fd)
     if disabled():
         return None
     with _LOCK:
@@ -1358,34 +1585,7 @@ def try_adopt(
             if not _ready_locked(warm):
                 continue
             try:
-                cwd = os.getcwd()
-            except OSError:
-                cwd = ""
-            request = {
-                "op": "adopt",
-                "root": str(root),
-                "interpreter": str(interpreter),
-                "env": dict(env),
-                "cwd": cwd,
-                "capture": str(capture),
-                "has_cap_fd": cap_fd is not None,
-            }
-            try:
-                # The request sets its own deadline (ADOPT_TIMEOUT_S): the reply
-                # is a real round trip to a process that may be mid-warm.
-                warm.sock.settimeout(ADOPT_TIMEOUT_S)
-                # ONE MESSAGE: the frame and the capability descriptor together,
-                # so the child's first read gets the length prefix and the fd in
-                # the same ``recvmsg`` (see :func:`_recv_request`). A separate
-                # marker byte would be indistinguishable from the start of that
-                # prefix.
-                body = json.dumps(request).encode("utf-8")
-                payload = len(body).to_bytes(4, "big") + body
-                if cap_fd is not None:
-                    socket.send_fds(warm.sock, [payload], [cap_fd])
-                else:
-                    socket.send_fds(warm.sock, [payload], [])
-                reply = _recv(warm.sock)
+                reply = _exchange_adoption(warm, interpreter, env, capture, cap_fd, ADOPT_TIMEOUT_S)
                 if isinstance(reply, dict) and reply.get("ok"):
                     # THE FLAG IS SET INSIDE THE LOCK, at the instant the winner
                     # is known (B1): every later reader — this thread's own

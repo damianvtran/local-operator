@@ -2138,6 +2138,10 @@ class ServingSessionHandle(SessionHandle):
                 await self._record_gate_timeout(tool_name, description, waited_s=timeout_s or 0.0)
                 return False
             finally:
+                # A steer can withdraw the visible card during the inbox raise,
+                # before wait_for can propagate cancellation to its future.
+                # cancel() leaves an answer that already landed untouched.
+                future.cancel()
                 self._pending_futures.pop(request_id, None)
                 # An Auto switch may already have withdrawn this card. Its
                 # delayed cleanup must not erase a surviving sibling's claim.

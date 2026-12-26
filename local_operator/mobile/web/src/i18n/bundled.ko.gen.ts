@@ -568,6 +568,23 @@ export const BUNDLED_LOCALE: Readonly<Record<string, Readonly<Record<string,
       "relay.pairing.withdrawn": "\ud398\uc5b4\ub9c1\uc744 \ucde8\uc18c\ud588\uc5b4\uc694.",
     },
   },
+  "relay.roles": {
+    "ko": {
+      "relay.roles.aida": "\uc544\uc774\ub2e4",
+      "relay.roles.architect": "\uc544\ud0a4\ud14d\ud2b8",
+      "relay.roles.coder": "\ucf54\ub354",
+      "relay.roles.copy_reviewer": "\uce74\ud53c \ub9ac\ubdf0\uc5b4",
+      "relay.roles.designer": "\ub514\uc790\uc774\ub108",
+      "relay.roles.librarian": "Librarian",
+      "relay.roles.manager": "\ub9e4\ub2c8\uc800",
+      "relay.roles.qa_tester": "QA \ud14c\uc2a4\ud130",
+      "relay.roles.reviewer": "\ucf54\ub4dc \ub9ac\ubdf0\uc5b4",
+      "relay.roles.scout": "\ud0d0\uc0c9\uac00",
+      "relay.roles.task": "\uc791\uc5c5",
+      "relay.roles.tui_designer": "TUI \ub514\uc790\uc774\ub108",
+      "relay.roles.ux_reviewer": "UX \ub9ac\ubdf0\uc5b4",
+    },
+  },
   "relay.session": {
     "ko": {
       "relay.session.back_to_chats": "\uc138\uc158\uc73c\ub85c \ub3cc\uc544\uac00\uae30",

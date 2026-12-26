@@ -47,6 +47,7 @@ import secrets
 import socket
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -142,7 +143,7 @@ from local_operator.session.creation import session_created_at
 from local_operator.session.inline_ui_text import INLINE_UI_IMAGE_GRID_V1, INLINE_UI_V1
 from local_operator.session.media import SUPPLEMENT_FILE_TYPES as _SUPPLEMENT_FILE_TYPES
 from local_operator.session.media import SUPPLEMENT_JOB as _SUPPLEMENT_JOB
-from local_operator.session.runtime import registry
+from local_operator.session.runtime import registry, standby
 from local_operator.session.runtime.types import ENGAGED_ENV, reported_subagent_count
 
 try:
@@ -6222,6 +6223,8 @@ def _spawn_watched_runtime(
     loop: asyncio.AbstractEventLoop,
     exited: asyncio.Future[int],
     argv: list[str],
+    *,
+    spare: standby.OnDemandStandby,
     **kwargs: Any,
 ) -> Any:
     """Spawn a phone-started runtime disclaimed, and park ONE thread on its exit.
@@ -6244,8 +6247,14 @@ def _spawn_watched_runtime(
     is still pending, so a finished start's cancelled future, or a closed loop,
     cannot make the reaper raise.
     """
+    from local_operator.paths import config_dir
+
+    # Unlike a prompt continuation, explicit Start/Resume has no operator
+    # handoff and uses detached stdio. Keep both facts identical on adoption.
+    process = spare.try_adopt(config_dir(), sys.executable, kwargs["env"], None, None)
     try:
-        process = spawn_disclaimed(argv, **kwargs)
+        if process is None:
+            process = spawn_disclaimed(argv, **kwargs)
     except DeadBootstrapError as exc:
         # Legacy start/resume can forward the exception text to the phone.
         from local_operator.session.runtime.launch import RuntimeStartupError
@@ -6405,6 +6414,7 @@ class MobileDaemon:
         #: runtime's watch count without a teardown or a redial.
         self._phone_view_graces: dict[str, asyncio.TimerHandle] = {}
         self._session_starts: dict[str, asyncio.Task[int]] = {}
+        self._standby = standby.OnDemandStandby()
         #: In-flight wakes for a signed ask answer (``wake_for_ask_answer``).
         self._answer_wakes: dict[str, asyncio.Task[None]] = {}
         # The daemon's display-settings subscription (see
@@ -8237,6 +8247,9 @@ class MobileDaemon:
                 PHONE_HANDOFF_S, self.release_phone_view, session_id
             )
 
+    def can_prewarm(self) -> bool:
+        return self.dial_registrants and not standby.disabled()
+
     async def spawn_session(
         self,
         cwd: str,
@@ -8479,6 +8492,7 @@ class MobileDaemon:
                 # drift from ``session/runtime/launch.py``'s without anything failing.
                 RUNTIME_MODULE,
             ],
+            spare=self._standby,
             executable=executable,
             env=env,
             # Detached stdio: the child speaks through its record and socket;
@@ -9531,7 +9545,10 @@ def build_app(daemon: MobileDaemon):
                 },
                 # Authenticated build support, not a claim that receipt storage
                 # is writable right now. Typed refusals preserve the same key.
-                "session_start": dict(START_CAPABILITY),
+                "session_start": {
+                    **START_CAPABILITY,
+                    **({"prewarm": True} if daemon.can_prewarm() else {}),
+                },
                 # DELTA RESUME (delta-sync Phase 2, docs/mobile.md "Delta
                 # resume"). RELAY capabilities like ``session_tags``: an older
                 # daemon lacks the keys, and on it ``?after=`` is IGNORED (it
@@ -10864,8 +10881,16 @@ def build_app(daemon: MobileDaemon):
             return JSONResponse({"error": "invalid_checklist"}, status_code=422)
         except KeyError:
             return JSONResponse({"error": "unknown_message"}, status_code=404)
-        except checklist.Conflict:
-            return JSONResponse({"error": "checklist_conflict"}, status_code=409)
+        except checklist.Conflict as exc:
+            return JSONResponse(
+                {
+                    "error": "checklist_conflict",
+                    "reason": exc.reason,
+                    "source": exc.source,
+                    "revision": exc.revision,
+                },
+                status_code=409,
+            )
         except (OSError, compression.ArchiveError):
             return JSONResponse({"error": "checklist_unavailable"}, status_code=503)
         return JSONResponse(state.model_dump(), headers={"Cache-Control": "no-store"})
@@ -12643,15 +12668,16 @@ def build_app(daemon: MobileDaemon):
                 async def _deliver_prompt(on_constructing: Callable[[], None]) -> str:
                     # ADR 0009: a phone prompt that wakes a cold conversation
                     # keeps the phone's origin (``PromptErrand.origin``).
-                    client, detail = await continue_command(
-                        config_dir(),
-                        command,
-                        origin="mobile",
-                        # The BOOT deadline, decoupled from the 15 s ack: the
-                        # request no longer waits on it (see ``_prompt_wake``).
-                        deadline_s=PROMPT_WAKE_DEADLINE_S,
-                        on_constructing=on_constructing,
-                    )
+                    with daemon._standby.for_engage():
+                        client, detail = await continue_command(
+                            config_dir(),
+                            command,
+                            origin="mobile",
+                            # The BOOT deadline, decoupled from the 15 s ack: the
+                            # request no longer waits on it (see ``_prompt_wake``).
+                            deadline_s=PROMPT_WAKE_DEADLINE_S,
+                            on_constructing=on_constructing,
+                        )
                     client.close()
                     return detail
 
@@ -13696,6 +13722,25 @@ def build_app(daemon: MobileDaemon):
             {"error": code, "code": code, "session_id": session_id},
             status_code=_mark_refusal_status(code),
         )
+
+    async def api_warm_session(request: Request) -> Response:
+        """A hint only. No session ID, draft, receipt or wake before Send."""
+        denied = gate(request)
+        if denied is not None:
+            return denied
+        raw = bytearray()
+        async for chunk in request.stream():
+            if len(raw) + len(chunk) > 64:
+                return JSONResponse({"error": "request too large"}, status_code=413)
+            raw.extend(chunk)
+        try:
+            if json.loads(raw) != {}:
+                raise ValueError
+        except ValueError:
+            return JSONResponse({"error": "expected an empty JSON object"}, status_code=400)
+        if daemon.can_prewarm():
+            await asyncio.to_thread(daemon._standby.hint)
+        return JSONResponse({"ok": True})
 
     async def api_start_session(request: Request) -> Response:
         """Start a daemon-owned session in ``cwd`` and register it through
@@ -16569,6 +16614,7 @@ def build_app(daemon: MobileDaemon):
         # the opaque handle, so the cold-tap case -- the conversation is no
         # longer unread -- needs one route to name its session again.
         Route("/api/push/conversation/{handle:str}", api_push_conversation),
+        Route("/api/sessions/warm", api_warm_session, methods=["POST"]),
         Route("/api/sessions/start", api_start_session, methods=["POST"]),
         Route(
             "/api/sessions/{session_id:str}/directory",
@@ -16906,6 +16952,7 @@ def build_app(daemon: MobileDaemon):
                 from local_operator.session.cleanup import stop_temporary_sweeper
 
                 stop_temporary_sweeper()
+            await asyncio.to_thread(daemon._standby.close)
             await daemon.close_phone_views()
 
     from starlette.middleware import Middleware
