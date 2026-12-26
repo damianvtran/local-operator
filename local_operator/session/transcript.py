@@ -7981,9 +7981,9 @@ def fold_transcript_file_lines(
                 newest_prune = line_idx
                 target = entry.payload.get("target")
                 if target:
-                    prunes[str(target)] = entry.payload.get(
-                        "replacement", str(entry.payload.get("notice", ""))
-                    )
+                    key = str(target)
+                    value = entry.payload.get("replacement", str(entry.payload.get("notice", "")))
+                    prunes[key] = _merge_prune_value(prunes.get(key), value)
             elif entry.type == ENTRY_CUSTOM:
                 custom_type = entry.payload.get("custom_type")
                 if isinstance(custom_type, str) and custom_type in _COLLAPSIBLE_CUSTOM_TYPES:
@@ -8110,6 +8110,34 @@ def _compaction_marker(entry: TranscriptEntry) -> CustomMessage:
     )
 
 
+def _merge_prune_value(
+    prev: str | dict[str, Any] | None,
+    nxt: str | dict[str, Any],
+) -> str | dict[str, Any]:
+    """Merge sequential prune replacements targeting the same message.
+
+    When both ``prev`` and ``nxt`` are ``tool_calls_arguments`` maps, combine
+    their per-call-id argument dicts (later wins per call id) so disjoint
+    sequential prunes on the same assistant message keep earlier compacted call
+    ids instead of overwriting them. All other prune shapes remain last-wins.
+    """
+    if (
+        isinstance(prev, dict)
+        and isinstance(nxt, dict)
+        and prev.get("kind") == "tool_calls_arguments"
+        and nxt.get("kind") == "tool_calls_arguments"
+        and isinstance(prev.get("tool_calls_arguments"), dict)
+        and isinstance(nxt.get("tool_calls_arguments"), dict)
+    ):
+        merged = dict(nxt)
+        merged["tool_calls_arguments"] = {
+            **prev["tool_calls_arguments"],
+            **nxt["tool_calls_arguments"],
+        }
+        return merged
+    return nxt
+
+
 def collect_prunes(entries: Sequence[TranscriptEntry]) -> dict[str, str | dict[str, Any]]:
     """Map pruned message id -> notice, over the WHOLE journal.
 
@@ -8121,13 +8149,17 @@ def collect_prunes(entries: Sequence[TranscriptEntry]) -> dict[str, str | dict[s
     dead weight, which is a privacy and a size regression at once. The scan is
     a ``type ==`` test over already-parsed objects, so it costs no rehydration.
     """
-    return {
-        str(entry.payload.get("target")): entry.payload.get(
-            "replacement", str(entry.payload.get("notice", ""))
-        )
-        for entry in entries
-        if entry.type == ENTRY_PRUNE and entry.payload.get("target")
-    }
+    prunes: dict[str, str | dict[str, Any]] = {}
+    for entry in entries:
+        if entry.type != ENTRY_PRUNE:
+            continue
+        target = entry.payload.get("target")
+        if not target:
+            continue
+        key = str(target)
+        value = entry.payload.get("replacement", str(entry.payload.get("notice", "")))
+        prunes[key] = _merge_prune_value(prunes.get(key), value)
+    return prunes
 
 
 def usages_since_newest_shrink(entries: Sequence[TranscriptEntry]) -> list[dict[str, Any]]:
@@ -9106,9 +9138,13 @@ def replay_entries(
 
     prunes = collect_prunes(entries)
     if extra_prunes:
-        # Prefix prunes are older than every resident prune, and collect_prunes
-        # is last-wins in append order, so they go underneath.
-        prunes = {**extra_prunes, **prunes}
+        # Prefix prunes are older than every resident prune; merge resident
+        # values over prefix values so sequential tool_calls_arguments prunes
+        # combine disjoint call ids instead of overwriting earlier ones.
+        merged_prunes: dict[str, str | dict[str, Any]] = dict(extra_prunes)
+        for key, value in prunes.items():
+            merged_prunes[key] = _merge_prune_value(merged_prunes.get(key), value)
+        prunes = merged_prunes
     kept: list[AgentMessage] = []
     for entry in entries[start:]:
         if entry.type != ENTRY_MESSAGE:

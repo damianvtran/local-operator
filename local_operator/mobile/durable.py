@@ -74,6 +74,7 @@ from local_operator.session.transcript import (
     _compaction_marker,
     _entry_to_message,
     _journal_injection_ids,
+    _merge_prune_value,
     _read_resolved_transcript_page,
     custom_type_proven_absent,
     find_row_for_custom_type,
@@ -183,6 +184,21 @@ def _prune_value(entry: TranscriptEntry) -> _JournalPrune:
     if isinstance(replacement, dict):
         return replacement
     return str(entry.payload.get("notice", ""))
+
+
+def _collect_durable_prunes(entries: Sequence[TranscriptEntry]) -> dict[str, _JournalPrune]:
+    # Accumulate prunes in append order, merging disjoint tool_calls_arguments
+    # maps targeting the same assistant message instead of overwriting earlier ones.
+    prunes: dict[str, _JournalPrune] = {}
+    for entry in entries:
+        if entry.type != ENTRY_PRUNE:
+            continue
+        target = entry.payload.get("target")
+        if not target:
+            continue
+        key = str(target)
+        prunes[key] = _merge_prune_value(prunes.get(key), _prune_value(entry))
+    return prunes
 
 
 @dataclass
@@ -459,12 +475,13 @@ class DurableFoldCache:
                 target = entry.payload.get("target")
                 if not target:
                     continue
-                notice = _prune_value(entry)
-                state.prunes[str(target)] = notice
+                key = str(target)
+                notice = _merge_prune_value(state.prunes.get(key), _prune_value(entry))
+                state.prunes[key] = notice
                 # Blank the cached message the live session already blanked, so
                 # the render rebuilt below matches a fresh replay byte for byte.
                 for message in state.history:
-                    if message.id == str(target) and isinstance(message, Message):
+                    if message.id == key and isinstance(message, Message):
                         _apply_prune_to(message, notice)
                         break
                 rebuild_render = True
@@ -665,11 +682,7 @@ class DurableFoldCache:
         state.capped_transcript = None
         state.roster_fingerprint = None
         state.roster_rows = None
-        state.prunes = {
-            str(entry.payload.get("target")): _prune_value(entry)
-            for entry in entries
-            if entry.type == ENTRY_PRUNE and entry.payload.get("target")
-        }
+        state.prunes = _collect_durable_prunes(entries)
         state.latest_customs = latest_customs
         supplements: dict[str, dict[str, Any]] = {}
         for entry in entries:
@@ -773,11 +786,7 @@ def _replay_with_prefix(
         if boundary > 0 or not at_bof:
             keep_start_id = entries[boundary].id
 
-    prunes = {
-        str(entry.payload.get("target")): _prune_value(entry)
-        for entry in entries
-        if entry.type == ENTRY_PRUNE and entry.payload.get("target")
-    }
+    prunes = _collect_durable_prunes(entries)
     out: list[AgentMessage] = list(prefix)
     for entry in entries[start:]:
         if entry.type != ENTRY_MESSAGE:
@@ -1287,15 +1296,17 @@ def _remember_journal_prune(
 ) -> None:
     target = entry.payload.get("target")
     if target:
+        key = str(target)
         replacement = entry.payload.get("replacement")
         # Always preserve structured tool_calls_arguments replacements even on
         # verify=False scans so legacy cursor paging never blanks assistant prose.
         if isinstance(replacement, dict) and (
             verify or replacement.get("kind") == "tool_calls_arguments"
         ):
-            prunes[str(target)] = replacement
+            value: _JournalPrune = replacement
         else:
-            prunes[str(target)] = str(entry.payload.get("notice", ""))
+            value = str(entry.payload.get("notice", ""))
+        prunes[key] = _merge_prune_value(prunes.get(key), value)
 
 
 def _read_journal_prunes(

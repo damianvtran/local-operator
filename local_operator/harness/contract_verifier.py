@@ -509,7 +509,9 @@ _UNVERIFIED_INFERENCE_ADMISSION_RE = re.compile(
     r"store|source|map|diagram|blueprint)"
     r"|\b(?:verdict|finding|failure|conclusion|claim|check)\s+"
     r"(?:rests?|relies?|relying|is\s+based|based)\s+on\s+"
-    r"(?:the\s+)?(?:[\w-]+\s+){0,4}(?:alone|only)\b"
+    r"(?:the\s+)?(?:(?:seat|item|row|element)\s+)?"
+    r"(?:ids?|numbers?|labels?|names?|codes?|strings?|titles?|headers?|"
+    r"numbering|naming|heuristics?|assumptions?|inference)\s+(?:alone|only)\b"
     r"|\bwithout\s+(?:checking|verifying|inspecting|viewing|loading|opening|accessing)\s+"
     r"(?:the\s+)?(?:actual\s+|live\s+|venue\s+|source\s+)?(?:seat\s+)?"
     r"(?:map|layout|diagram|backend|api|database|store)\b"
@@ -522,15 +524,24 @@ _API_FAILED_LOCAL_VIEW_ONLY_API_RE = re.compile(
     re.IGNORECASE,
 )
 _LOCAL_TIMEZONE_UI_ONLY_CAVEAT_RE = re.compile(
-    r"\b(?:could\s+only\s+check\b|only\s+checked\b.*?\b(?:view|ui|screenshot)\b|"
-    r"time\s*zone|local\s+time|\b(?:HK|UTC|PST|PDT|EST|EDT|CST|CDT|GMT|BST|CET|JST)\s+time\b)",
+    r"(?:"
+    r"\btime\s*zone\b"
+    r"|\blocal\s+time\b"
+    r"|\butc\s+offset\b"
+    r"|\btimezone\s+shift\b"
+    r"|\b(?:HK|UTC|GMT|PST|PDT|EST|EDT|CST|CDT|BST|CET|JST|IST|AEST)\s+time\b"
+    r"|\bbrowser\s+(?:is|was)\s+in\s+\w+\s+time\b"
+    r")",
     re.IGNORECASE,
 )
-# Hard deterministic disk/parse/crash defects that are NEVER "inference alone"
-# (prevents false downgrade if a defect cites a real FileNotFoundError/corrupt file).
+# Hard deterministic disk/parse/runtime/test/HTTP defects that are NEVER
+# "inference alone" (prevents false downgrade when a defect cites a concrete
+# FileNotFoundError, exception/traceback, non-zero exit code, HTTP 5xx, or test failure).
 _HARD_ARTIFACT_ERROR_RE = re.compile(
     r"\b(?:FileNotFoundError|No\s+such\s+file|does\s+not\s+exist|"
     r"Syntax\s*Error|BadZipFile|JSONDecodeError|XMLSyntaxError|ParseError|"
+    r"AssertionError|Traceback|RuntimeError|TypeError|ValueError|KeyError|AttributeError|"
+    r"exit[_\s]?code\s*[=:]\s*[1-9]\d*|HTTP\s+5\d\d|FAILED\s+\S+\.py|"
     r"corrupt(?:ed)?|0\s+bytes|empty\s+file|zero[\s-]byte)\b",
     re.IGNORECASE,
 )
@@ -597,17 +608,22 @@ def _summary_matches_unverified_inference(
         return False
     sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", summary) if s.strip()]
     has_api_fail = _API_FAILED_LOCAL_VIEW_ONLY_API_RE.search(summary) is not None
+    has_local_tz_caveat = _LOCAL_TIMEZONE_UI_ONLY_CAVEAT_RE.search(summary) is not None
     for sent in sentences:
-        sent_low = sent.lower()
+        sent_tokens = set(re.findall(r"[a-z0-9]{4,}", sent.lower()))
+        if not (defect_tokens & sent_tokens):
+            continue
         if _UNVERIFIED_INFERENCE_ADMISSION_RE.search(sent) is not None:
-            if any(tok in sent_low for tok in defect_tokens):
-                return True
-        if has_api_fail and (
-            _LOCAL_TIMEZONE_UI_ONLY_CAVEAT_RE.search(sent) is not None
-            or _API_FAILED_LOCAL_VIEW_ONLY_API_RE.search(sent) is not None
+            return True
+        if (
+            has_api_fail
+            and has_local_tz_caveat
+            and (
+                _LOCAL_TIMEZONE_UI_ONLY_CAVEAT_RE.search(sent) is not None
+                or _API_FAILED_LOCAL_VIEW_ONLY_API_RE.search(sent) is not None
+            )
         ):
-            if any(tok in sent_low for tok in defect_tokens):
-                return True
+            return True
     return False
 
 
@@ -3176,7 +3192,7 @@ async def _run_single_verifier_child(
         0,
         (int(max_requests) - reserved_verdict_slots) - base_inspection_turns,
     )
-    # Cap setup-error recovery to at most 1 turn so Wave 1 (max_extra=2) reserves
+    # Cap setup-error recovery to at most 1 turn so Wave 1 (max_extra=3) reserves
     # room for up to 1 recovery + adaptive FAIL-confirmation / Turn-2+ truncation
     # bonus turns without eroding reserved_verdict_slots, and Round 2 (max_extra=1)
     # preserves 1 recovery.

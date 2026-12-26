@@ -627,6 +627,123 @@ async def test_gen31_p2_unverified_inference_gate_repair_rules_and_3x3_preflight
         )
         is True
     )
+    # 6. Wave-1 MAJOR adversarial repros (zero false downgrades while preserving positive controls):
+    # 6a. Multi-defect: unrelated seat-map admission on Defect 1 + API 404 on Defect 2 without
+    #     timezone caveat must NEVER downgrade Defect 2!
+    mixed_no_tz_summary = (
+        "I could not check this against the venue seat map, so the verdict rests on the seat IDs "
+        "alone. Direct API access failed with 404 on the orders endpoint and 0 orders appeared."
+    )
+    assert (
+        cv._is_incomplete_inspection_defect(
+            actual="0 orders rendered",
+            observed_evidence="Orders tab shows 0 orders",
+            summary=mixed_no_tz_summary,
+            check_name="orders_missing",
+            target_path="orders",
+            total_defects=2,
+        )
+        is False
+    )
+    assert (
+        cv._is_incomplete_inspection_defect(
+            actual="Seats B12 and B14 appear non-adjacent",
+            observed_evidence="seat_ids=['B12', 'B14']",
+            summary=mixed_no_tz_summary,
+            check_name="seat_adjacency",
+            target_path="venue",
+            total_defects=2,
+        )
+        is True
+    )
+    # 6b. Whole-token matching: 'rest' must NOT match 'rests' and 'base' must NOT match 'based'!
+    assert (
+        cv._is_incomplete_inspection_defect(
+            actual="Status 500 returned by endpoint",
+            observed_evidence="observed status=400",
+            summary=(
+                "I could not check this against the venue seat map, so the verdict rests on "
+                "the seat IDs alone. Endpoint response failed."
+            ),
+            check_name="rest_endpoint_status",
+            target_path="rest",
+            total_defects=2,
+        )
+        is False
+    )
+    assert (
+        cv._is_incomplete_inspection_defect(
+            actual="Base price 120 != 100",
+            observed_evidence="observed price=120",
+            summary=(
+                "The seat finding is based on the seat labels alone without checking the map. "
+                "Pricing table showed 120."
+            ),
+            check_name="base_price_mismatch",
+            target_path="base",
+            total_defects=2,
+        )
+        is False
+    )
+    # 6c. Bare 'could only check ... UI' + API 404 WITHOUT timezone/local-time caveat -> False!
+    assert (
+        cv._is_incomplete_inspection_defect(
+            actual="0 orders rendered on Orders page",
+            observed_evidence="Orders page displayed 0 rows",
+            summary=(
+                "Direct API access failed with 404. I could only check the Orders page in the UI, "
+                "which showed 0 orders."
+            ),
+            check_name="orders_empty",
+            total_defects=1,
+        )
+        is False
+    )
+    # 6d. Scoped 'based on ... alone' + expanded _HARD_ARTIFACT_ERROR_RE: concrete test/runtime
+    #     failures NEVER downgrade even when paired with 'based on test stdout alone'!
+    assert (
+        cv._is_incomplete_inspection_defect(
+            actual="AssertionError: expected 5 got 3",
+            observed_evidence="FAILED tests/test_calc.py::test_sum (exit_code=1)",
+            summary="Failure is based on test stdout alone.",
+            check_name="pytest_suite",
+            total_defects=1,
+        )
+        is False
+    )
+    assert (
+        cv._is_incomplete_inspection_defect(
+            actual="output mismatch 3 != 5",
+            observed_evidence="stdout printed 3",
+            summary="Failure is based on test stdout alone.",
+            check_name="stdout_check",
+            total_defects=1,
+        )
+        is False
+    )
+    for hard_err in (
+        "Traceback (most recent call last): RuntimeError: boom",
+        "TypeError: bad operand",
+        "ValueError: invalid literal",
+        "KeyError: 'total'",
+        "AttributeError: missing attr",
+        "HTTP 502 Bad Gateway",
+        "exit code: 2",
+        "FAILED tests/test_mod.py::test_x",
+    ):
+        assert (
+            cv._is_incomplete_inspection_defect(
+                actual=hard_err,
+                observed_evidence=hard_err,
+                summary=(
+                    "I could not check this against the venue seat map, so the verdict rests on "
+                    "the seat IDs alone."
+                ),
+                check_name="hard_err_check",
+                total_defects=1,
+            )
+            is False
+        )
 
     # End-to-end validate_unified_submission downgrades single-defect unverified inference to PASS.
     payload_unv = cv._UnifiedVerdictPayload(
@@ -1419,6 +1536,131 @@ async def test_gen31_p3_min_index_pass_d_e_wire_serialization_transcript_replay_
     assert after_asst.tool_calls[0].arguments == compacted_stub
     assert after_asst.usage is not None and after_asst.usage.usd_cost == 0.04
 
+    # 7. Wave-1 MINOR #3: Sequential disjoint tool_calls_arguments prunes on the SAME assistant
+    #    message MUST merge both c1 and c2 (preserving untouched c3) across Transcript replay,
+    #    streaming fold_transcript_file_lines, compact_file, AND Mobile Relay durable paths!
+    tr_merge_dir = tmp_path / "tr_p3_merge_disjoint"
+    tr_merge = Transcript(tr_merge_dir)
+    multi_call_asst = Message(
+        role="assistant",
+        content=[TextContent(text="Multi-call assistant prose stays intact!")],
+        tool_calls=[
+            ToolCall(
+                id="c1",
+                name="mcp__desktop_actions",
+                arguments={"actions": big_actions},
+                raw_arguments=json.dumps({"actions": big_actions}),
+            ),
+            ToolCall(
+                id="c2",
+                name="eval",
+                arguments={"code": big_code},
+                raw_arguments=json.dumps({"code": big_code}),
+            ),
+            ToolCall(
+                id="c3",
+                name="bash",
+                arguments={"command": "echo keep"},
+                raw_arguments='{"command": "echo keep"}',
+            ),
+        ],
+        usage=Usage(input_tokens=2_000, output_tokens=80, context_tokens=2_000, usd_cost=0.03),
+    )
+    await tr_merge.append_message(Message.user("Run multi-call turn"))
+    await tr_merge.append_message(multi_call_asst)
+    # Warm Mobile DurableFoldCache before both prunes to exercise incremental _apply_tail merging.
+    mob_merge_tail = mobile_durable.DurableFoldCache()
+    mob_merge_tail.load(tr_merge_dir)
+
+    stub_c1 = {"_elided": "[c1 actions elided]"}
+    stub_c2 = {"code": "# [c2 eval elided]"}
+    await tr_merge.append_prune(multi_call_asst.id, "", tool_calls_arguments={"c1": stub_c1})
+    # Load after first prune so second prune arrives on a separate _apply_tail call!
+    mob_merge_tail.load(tr_merge_dir)
+    await tr_merge.append_prune(multi_call_asst.id, "", tool_calls_arguments={"c2": stub_c2})
+
+    def _assert_both_merged(msg: Message) -> None:
+        assert msg.text == "Multi-call assistant prose stays intact!"
+        by_id = {tc.id: tc for tc in msg.tool_calls}
+        assert by_id["c1"].arguments == stub_c1 and by_id["c1"].raw_arguments is None
+        assert by_id["c2"].arguments == stub_c2 and by_id["c2"].raw_arguments is None
+        assert by_id["c3"].arguments == {"command": "echo keep"}
+
+    # 7a. Fresh Transcript.build_llm_history()
+    tr_merge_reload = Transcript(tr_merge_dir)
+    _assert_both_merged(
+        next(
+            m
+            for m in tr_merge_reload.build_llm_history()
+            if isinstance(m, Message) and m.id == multi_call_asst.id
+        )
+    )
+    # 7b. Mobile Relay _replay_with_prefix()
+    merge_entries = [
+        e
+        for ln in (tr_merge_dir / "transcript.jsonl").read_text(encoding="utf-8").splitlines()
+        if (e := TranscriptEntry.from_json(ln)) is not None
+    ]
+    mob_merge_hist, _, _ = mobile_durable._replay_with_prefix(merge_entries)
+    _assert_both_merged(
+        next(m for m in mob_merge_hist if isinstance(m, Message) and m.id == multi_call_asst.id)
+    )
+    # 7c. Mobile Relay incremental _apply_tail + state.prunes merge
+    mob_tail_state = mob_merge_tail.load(tr_merge_dir)
+    _assert_both_merged(
+        next(
+            m
+            for m in mob_tail_state.history
+            if isinstance(m, Message) and m.id == multi_call_asst.id
+        )
+    )
+    tail_prune = mob_tail_state.prunes[multi_call_asst.id]
+    assert isinstance(tail_prune, dict)
+    assert tail_prune["tool_calls_arguments"] == {
+        "c1": stub_c1,
+        "c2": stub_c2,
+    }
+    # 7d. Mobile Relay cold _rebuild + _journal_prunes (verify=False)
+    mob_cold_state = mobile_durable.DurableFoldCache().load(tr_merge_dir)
+    _assert_both_merged(
+        next(
+            m
+            for m in mob_cold_state.history
+            if isinstance(m, Message) and m.id == multi_call_asst.id
+        )
+    )
+    jp_merge = mobile_durable._journal_prunes(tr_merge_dir, fallback={})
+    jp_merge_val = jp_merge[multi_call_asst.id]
+    assert isinstance(jp_merge_val, dict)
+    assert jp_merge_val["tool_calls_arguments"] == {"c1": stub_c1, "c2": stub_c2}
+    # 7e. Streaming fold_transcript_file_lines()
+    needs_merge_fold, merge_fold_iter = fold_transcript_file_lines(
+        tr_merge_dir / "transcript.jsonl"
+    )
+    assert needs_merge_fold is True and merge_fold_iter is not None
+    merged_fold_entries = [
+        e
+        for ln in b"".join(merge_fold_iter).decode("utf-8").splitlines()
+        if (e := TranscriptEntry.from_json(ln)) is not None
+    ]
+    merged_asst_entry = next(e for e in merged_fold_entries if e.id == multi_call_asst.id)
+    folded_calls_by_id = {tc["id"]: tc for tc in merged_asst_entry.payload["tool_calls"]}
+    assert folded_calls_by_id["c1"]["arguments"] == stub_c1
+    assert folded_calls_by_id["c2"]["arguments"] == stub_c2
+    assert folded_calls_by_id["c3"]["arguments"] == {"command": "echo keep"}
+    # 7f. Transcript.compact_file() preserves BOTH c1 and c2 + prose + usage!
+    reclaimed_merge = await tr_merge_reload.compact_file(min_reclaim_bytes=1)
+    assert reclaimed_merge > 0
+    assert tr_merge_reload.lost_money_rows() is False
+    tr_merge_after = Transcript(tr_merge_dir)
+    after_merge_msg = next(
+        m
+        for m in tr_merge_after.build_llm_history()
+        if isinstance(m, Message) and m.id == multi_call_asst.id
+    )
+    _assert_both_merged(after_merge_msg)
+    assert after_merge_msg.usage is not None and after_merge_msg.usage.usd_cost == 0.03
+
 
 # ---------------------------------------------------------------------------
 # Pillar 4: Scripted-GUI misfire elimination, batch re-arm, OCR install re-arm,
@@ -1590,6 +1832,50 @@ async def test_gen31_p4_advisories_misfire_elimination_rearm_and_5622_isolation(
     assert rearm_3 == [loop_mod.GUI_PRESERVING_BATCH_HINT_PROMPT]
     assert tr_batch.gui_preserving_batch_fires == 3
 
+    # Wave-1 MINOR #1: 4 trailing shots on T5-T8 followed by 36 clean turns -> MUST NOT re-arm
+    # on clean T44; re-arms cleanly only when a trailing shot actually occurs at/after T44!
+    tr_stale = loop_mod._RuntimeAdvisoryTracker("Edit app cleanly")
+    assert tr_stale.collect_prompts(
+        calls=[gui_trailing],
+        results=[_ok("gt", gui_trailing.name)],
+        tools=[gui_t],
+        model=vision_model,
+        gui_preserving_batch_hint=True,
+    ) == [loop_mod.GUI_PRESERVING_BATCH_HINT_PROMPT]
+    for _ in range(4):
+        assert (
+            tr_stale.collect_prompts(
+                calls=[gui_trailing],
+                results=[_ok("gt", gui_trailing.name)],
+                tools=[gui_t],
+                model=vision_model,
+                gui_preserving_batch_hint=True,
+            )
+            == []
+        )
+    # 36 clean GUI turns (total 40 turns since fire #1, 4 trailing shots already banked) -> silent!
+    for _ in range(36):
+        assert (
+            tr_stale.collect_prompts(
+                calls=[gui_clean],
+                results=[_ok("gc", gui_clean.name)],
+                tools=[gui_t],
+                model=vision_model,
+                gui_preserving_batch_hint=True,
+            )
+            == []
+        )
+    assert tr_stale.gui_preserving_batch_fires == 1
+    # Next trailing shot at turn 41 (>=40) DOES re-arm cleanly!
+    assert tr_stale.collect_prompts(
+        calls=[gui_trailing],
+        results=[_ok("gt", gui_trailing.name)],
+        tools=[gui_t],
+        model=vision_model,
+        gui_preserving_batch_hint=True,
+    ) == [loop_mod.GUI_PRESERVING_BATCH_HINT_PROMPT]
+    assert tr_stale.gui_preserving_batch_fires == 2
+
     # 3. P4_OCR_ADVISORY: re-arms ONCE on explicit apt-get download/pip install after probe!
     tr_ocr = loop_mod._RuntimeAdvisoryTracker("Read booking receipt")
     probe_ocr = ToolCall(
@@ -1660,6 +1946,20 @@ async def test_gen31_p4_advisories_misfire_elimination_rearm_and_5622_isolation(
     assert loop_mod._is_non_mutating_status_poll_cmd("sleep 44 && ps -p 123") is True
     assert loop_mod._is_non_mutating_status_poll_cmd("sleep 60 && ps -p 123") is False
     assert loop_mod._is_non_mutating_status_poll_cmd("cat app.py") is False
+    # Wave-1 MINOR #2: reject in-place sed mutations (-i / --in-place / bundled short flags)
+    # while preserving read-only sed formatting pipelines.
+    for mutating_sed in (
+        "sed -i 's/a/b/' foo.txt && ls foo.txt",
+        "sed -Ei 's/a/b/' foo.txt && tail log",
+        "sed -ni 's/a/b/' foo.txt && tail log",
+        "sed -ri 's/a/b/' foo.txt && tail log",
+        "sed -i.bak 's/a/b/' foo.txt && ls foo.txt",
+        "sed --in-place 's/a/b/' foo.txt && ls foo.txt",
+        "sed --in-place=.bak 's/a/b/' foo.txt && ls foo.txt",
+    ):
+        assert loop_mod._is_non_mutating_status_poll_cmd(mutating_sed) is False
+    assert loop_mod._is_non_mutating_status_poll_cmd("sed -n '1,20p' log | tail -5") is True
+    assert loop_mod._is_non_mutating_status_poll_cmd("sed -e 's/foo/bar/i' log | tail -5") is True
 
     tr_poll = loop_mod._RuntimeAdvisoryTracker("Monitor training")
     poll_c = ToolCall(

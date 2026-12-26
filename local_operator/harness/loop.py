@@ -3029,10 +3029,35 @@ def _is_pure_passive_wait_shell_cmd(cmd: str) -> bool:
     return saw_sleep
 
 
+def _is_in_place_sed_argv(argv: Sequence[str]) -> bool:
+    """Return True if a ``sed`` segment requests in-place file mutation (``-i``/``--in-place``)."""
+    skip_next = False
+    for tok in argv[1:]:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok == "--":
+            break
+        if tok in ("-e", "-f"):
+            skip_next = True
+            continue
+        if tok == "-i" or tok == "--in-place" or tok.startswith("--in-place="):
+            return True
+        if tok.startswith("-") and not tok.startswith("--") and len(tok) > 1:
+            # Reject short-flag bundles containing -i (e.g. -ni, -Ei, -ri, -i.bak);
+            # stop scanning once -e/-f begins an inline script/file optarg.
+            for ch in tok[1:]:
+                if ch == "i":
+                    return True
+                if ch in ("e", "f"):
+                    break
+    return False
+
+
 def _is_non_mutating_status_poll_cmd(cmd: str) -> bool:
     # Return True iff cmd only runs read-only status/log/PID polling commands
     # with >=1 active status head (ps/pgrep/pidof/tail/ls/stat/jobs/nvidia-smi/
-    # kill -0) and total explicit sleep duration < 30s.
+    # kill -0) and total explicit sleep duration < 45s (RAPID_POLL_MAX_SLEEP_S).
     segments = _split_safe_readonly_shell_segments(cmd)
     if not segments:
         return False
@@ -3047,6 +3072,9 @@ def _is_non_mutating_status_poll_cmd(cmd: str) -> bool:
             if not _is_signal_zero_kill_argv(seg):
                 return False
             saw_active_head = True
+        elif head == "sed":
+            if _is_in_place_sed_argv(seg):
+                return False
         elif head not in _RAPID_POLL_ALLOWED_HEADS:
             return False
         elif head in _RAPID_POLL_ACTIVE_HEADS:
@@ -3276,10 +3304,14 @@ class _RuntimeAdvisoryTracker:
             gui_driving_calls = _collect_gui_driving_calls(calls, results)
             if gui_driving_calls:
                 self.gui_turns_since_batch_hint += 1
-                if any(_gui_call_action_stats(gcall)[1] for gcall in gui_driving_calls):
+                turn_has_trailing_shot = any(
+                    _gui_call_action_stats(gcall)[1] for gcall in gui_driving_calls
+                )
+                if turn_has_trailing_shot:
                     self.trailing_shots_since_batch_hint += 1
                 if (
-                    self.gui_turns_since_batch_hint >= GUI_PRESERVING_BATCH_REARM_GUI_TURNS
+                    turn_has_trailing_shot
+                    and self.gui_turns_since_batch_hint >= GUI_PRESERVING_BATCH_REARM_GUI_TURNS
                     and self.trailing_shots_since_batch_hint
                     >= GUI_REDUNDANT_TRAILING_SCREENSHOT_THRESHOLD
                 ):
