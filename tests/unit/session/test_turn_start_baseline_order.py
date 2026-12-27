@@ -20,19 +20,12 @@ stays zero-I/O.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from local_operator.harness.types import (
-    AgentTool,
-    ChatRequest,
-    StreamEndEvent,
-    StreamEvent,
-    StreamTextDelta,
-)
+from local_operator.harness.types import AgentTool
 from tests.e2e.harness import ScriptedStream, build_session, text_turn
 
 
@@ -43,19 +36,12 @@ def _workspace_tool() -> AgentTool:
     return AgentTool(name="bash", parameters={"type": "object", "properties": {}}, execute=execute)
 
 
-class _ProbeStream(ScriptedStream):
-    """ScriptedStream that records nothing extra; kept for clarity of intent."""
-
-    def __call__(self, request: ChatRequest, signal: Any = None) -> AsyncIterator[StreamEvent]:
-        return super().__call__(request, signal)
-
-
 @pytest.mark.asyncio
 async def test_turn_start_baseline_is_captured_after_the_admitted_append(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The owner-ACK (admitted future) resolves before the verification scan."""
-    stream = _ProbeStream([text_turn("ok") for _ in range(6)])
+    stream = ScriptedStream([text_turn("ok") for _ in range(6)])
     session = build_session(tmp_path / "sess", stream, tools=[_workspace_tool()], cwd=tmp_path)
     session.set_completion_verification("on")
     try:
@@ -102,7 +88,7 @@ async def test_armed_baseline_is_captured_once_per_pipeline(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Consuming the arm makes the deferred capture idempotent within a turn."""
-    stream = _ProbeStream([text_turn("ok") for _ in range(4)])
+    stream = ScriptedStream([text_turn("ok") for _ in range(4)])
     session = build_session(tmp_path / "sess", stream, tools=[_workspace_tool()], cwd=tmp_path)
     session.set_completion_verification("on")
     try:
@@ -130,7 +116,7 @@ async def test_completion_verification_off_arms_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """``off`` stays zero-I/O: no baseline scan is armed or captured."""
-    stream = _ProbeStream([text_turn("ok") for _ in range(4)])
+    stream = ScriptedStream([text_turn("ok") for _ in range(4)])
     session = build_session(tmp_path / "sess", stream, tools=[_workspace_tool()], cwd=tmp_path)
     try:
         called: list[int] = []
@@ -155,7 +141,7 @@ async def test_deferred_capture_failure_never_fails_the_turn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A raising baseline capture fails closed without breaking admission."""
-    stream = _ProbeStream([text_turn("answer")] + [text_turn("ok") for _ in range(4)])
+    stream = ScriptedStream([text_turn("answer")] + [text_turn("ok") for _ in range(4)])
     session = build_session(tmp_path / "sess", stream, tools=[_workspace_tool()], cwd=tmp_path)
     session.set_completion_verification("on")
     try:

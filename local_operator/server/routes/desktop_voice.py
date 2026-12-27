@@ -1675,7 +1675,7 @@ _LIVE_INSUFFICIENT_AUDIO_MIN_BYTES = (
 _LIVE_INSUFFICIENT_AUDIO_TIMEOUT_S = 8.0
 #: Outer safety cap for one live voice turn admission. Backstop only: live
 #: voice now asks the owner for its acknowledgement inside
-#: ``_LIVE_OWNER_ACK_TIMEOUT_S`` (2 s), so a busy owner's ``OwnerAckTimeout``
+#: ``_LIVE_OWNER_ACK_TIMEOUT_S`` (0.5 s), so a busy owner's ``OwnerAckTimeout``
 #: reaches ``desktop_sessions.prompt``'s durable inbox spooling
 #: (``_queue_or_refuse``) long before this cap. It still strictly exceeds
 #: ``attach_client.ACK_TIMEOUT_S`` (15 s) for any path that keeps the generic

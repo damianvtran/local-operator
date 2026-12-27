@@ -43111,7 +43111,9 @@ class Session:
             self._turn_start_ns = time.time_ns()
             self._turn_start_monotonic = time.monotonic()
 
-    async def _capture_turn_start_verification_baseline(self, initial: list["Message"]) -> None:
+    async def _capture_turn_start_verification_baseline(
+        self, initial: Sequence[AgentMessage]
+    ) -> None:
         """Capture the armed turn-start baseline off-loop, AFTER the append.
 
         Consumes the arm, so the continuation ``_run_turn`` calls inside the
@@ -43120,7 +43122,7 @@ class Session:
         ``_turn_passive_discovery_allowed`` at its reset value and the gate
         closes for the turn.
         """
-        if not getattr(self, "_turn_baseline_armed", False):
+        if not self._turn_baseline_armed:
             return
         self._turn_baseline_armed = False
         try:

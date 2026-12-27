@@ -659,12 +659,18 @@ async def test_watcher_delivers_a_spooled_row_within_the_poll_bound(tmp_path: Pa
     import time
 
     directory = tmp_path / "sess"
-    stream = ScriptedStream([text_turn("settled") for _ in range(4)])
+    stream = ScriptedStream([text_turn("settled") for _ in range(8)])
     session = build_session(directory, stream)
     handle = ServingSessionHandle(session, asyncio.get_running_loop(), cwd=str(tmp_path))
     stop = asyncio.Event()
-    watcher = asyncio.create_task(child_mod._watch_live_inbox(handle, stop))
+    watcher: asyncio.Task[None] | None = None
     try:
+        # Warm the turn path BEFORE the timed window: the first _run_turn of a
+        # fresh interpreter pays one-time lazy imports (guard.work_friction is
+        # ~1.2 s), and a cold measurement would time those, not the poll.
+        assert await asyncio.wait_for(handle.prompt("warm up", command_id="poll-warm"), 60)
+        await asyncio.wait_for(_idle(session, handle), 30)
+        watcher = asyncio.create_task(child_mod._watch_live_inbox(handle, stop))
         # Let the watcher finish its first pass and enter the poll sleep, so the
         # measurement is of the sleep interval and not of that first pass.
         await asyncio.sleep(0.05)
@@ -679,9 +685,10 @@ async def test_watcher_delivers_a_spooled_row_within_the_poll_bound(tmp_path: Pa
             f"spooled row took {elapsed:.2f}s to land; LIVE_INBOX_POLL_S="
             f"{child_mod.LIVE_INBOX_POLL_S} must stay well under a second"
         )
-        await asyncio.wait_for(_idle(session, handle), 10)
+        await asyncio.wait_for(_idle(session, handle), 30)
         assert _user_rows(directory, "wake up") == 1
     finally:
         stop.set()
-        await asyncio.wait_for(watcher, 5)
+        if watcher is not None:
+            await asyncio.wait_for(watcher, 5)
         await handle.dispose()

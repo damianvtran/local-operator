@@ -2472,7 +2472,7 @@ class AttachClient:
         ``deadline_s`` is the caller's own budget for THIS acknowledgement and
         is never a frame field: the waiter raises :class:`OwnerAckTimeout` when
         it expires. Defaults to the shared ``ACK_TIMEOUT_S`` (15 s), so a
-        caller with a shorter honest window (live voice admission's 2 s —
+        caller with a shorter honest window (live voice admission's 0.5 s —
         after which the route's inbox spool answers ``queued``) can pass its
         own without changing the wire.
         """

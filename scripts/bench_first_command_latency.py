@@ -6,9 +6,9 @@ Measured live 2026-12-27 12:07 (first live-voice Option+Space command of the
 day; host load 41-78 on 14 cores):
 
     22.613  desktop voice_flow "verifying" (speech end)
-    24.761  "voice live: admission 2.04s ... status=queued"  <- 2.0 s owner-ACK budget expired
-    24.766  working_applied ; 24.831 first_hud               <- first visible reaction, 2.2 s after speech end
-    27.458  runtime transcript attention_started + user row <- the owner's durable ACK, 4.8 s after dispatch
+    24.761  "voice live: admission 2.04s ... status=queued"  <- 2.0 s budget expired
+    24.766  working_applied ; 24.831 first_hud         <- first reaction, 2.2 s after speech end
+    27.458  attention_started + user row              <- owner's durable ACK, 4.8 s late
     31.368  first assistant text
 
 ``desktop_voice._admit_live`` sends ``transcript.admitted`` — the frame the
@@ -110,7 +110,9 @@ async def _measure_ack_latency(
             return None
 
         session._run_turn_pipeline = before_pipeline  # type: ignore[method-assign]
-        session._capture_turn_start_verification_baseline = noop_capture  # type: ignore[method-assign]
+        session._capture_turn_start_verification_baseline = (  # type: ignore[method-assign]
+            noop_capture
+        )
 
     handle = ServingSessionHandle(session, asyncio.get_running_loop(), cwd=str(config_dir))
     latencies: list[float] = []
@@ -138,15 +140,14 @@ def _summary(values: list[float]) -> dict[str, Any]:
 
 
 async def _amain(args: argparse.Namespace) -> int:
-    from local_operator.server.routes import desktop_voice
-    from local_operator.session.runtime import process as child_mod
-
     # Warm the process the way a long-lived runtime already is: the first
     # prompt of a FRESH interpreter would otherwise include one-time imports
     # (``local_operator.guard.work_friction`` measured 1.2 s) that have nothing
     # to do with the ordering under test.
     import local_operator.guard.work_friction  # noqa: F401
     import local_operator.harness.rows  # noqa: F401
+    from local_operator.server.routes import desktop_voice
+    from local_operator.session.runtime import process as child_mod
 
     cwd = Path(args.cwd).expanduser().resolve()
     report: dict[str, Any] = {
@@ -178,7 +179,9 @@ async def _amain(args: argparse.Namespace) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
-    parser.add_argument("--cwd", default=str(Path.home()), help="workspace cwd for the baseline walk")
+    parser.add_argument(
+        "--cwd", default=str(Path.home()), help="workspace cwd for the baseline walk"
+    )
     parser.add_argument("--probes", type=int, default=3)
     parser.add_argument("--mode", choices=("after", "before", "both"), default="both")
     return asyncio.run(_amain(parser.parse_args()))
