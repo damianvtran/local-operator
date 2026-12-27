@@ -1011,11 +1011,19 @@ revoked proof still answers the ask. The relay's 403 for a revoked or unconfirme
 2. **Would it count here?** The session projection carries
    `ask_proof: {"counts": bool, "reason": string}` whenever it carries asks, for a running
    or a stopped session. Show it before the person sends. Absent with asks present means
-   the session's runtime predates this. **It is a forecast about the computer; the reply
-   is what happened.** `counts: true` can still be followed by `counted: false`: a phone
-   that was revoked is not described by it, a running session keeps trusting the operator
-   key it started with after a new one is installed, and the block is only refreshed with
-   the next projection.
+   the session's runtime predates this. `GET /api/asks` rows also carry `ask_proof`
+   (`{"counts": bool, "reason": string}`), computed once per request from this computer's
+   current operator anchor. It is additive, and reading it wakes or dials no runtime and
+   mints no challenge, so a cross-session ask sheet gets a per-row forecast without
+   opening projection streams. Older daemons omit it on `/api/asks` rows: read an omitted
+   block as unknown (`runtime_unsupported` when no matching session projection `ask_proof`
+   block is available either), never as `counts: true`. **It is a forecast about the
+   computer; the reply is what happened.** `counts: true` can still be followed by
+   `counted: false`: a phone that was revoked is not described by it, a running session
+   keeps trusting the operator key it started with after a new one is installed (so a
+   running row's aggregate `ask_proof`, read from the anchor installed now, can differ
+   from its session projection's), and a projection block is only refreshed with the next
+   projection.
 3. **Get a challenge.** `POST /api/sessions/{id}/operator/challenge` with
    `{"action": "answer", "request_id": "<ask_id>"}` answers `{"challenge", "expires_s": 30}`.
    It is single use and bound to that ask. **A stopped session is woken first**, so allow

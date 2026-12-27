@@ -4689,7 +4689,9 @@ _SIGNATURE_FIELDS = ("operator_sig", "operator_key_id", "operator_cert")
 
 
 def _ask_proof_here() -> dict[str, Any]:
-    """The ``ask_proof`` block for a stopped conversation: this computer's own answer.
+    """The ``ask_proof`` block from this computer's anchor (stopped row or ``/api/asks`` row).
+
+    Computed off a runtime, from the anchor a session would load.
 
     The function a runtime publishes from, over the anchor one would load, so the block
     does not change meaning when the conversation wakes. ``load_anchor`` can raise on a
@@ -13289,6 +13291,14 @@ def build_app(daemon: MobileDaemon):
         partial (directory unlistable or an entry unreadable), so clients that
         reconcile ``ask:`` banners against this list never read a failed or
         partial scan as proof that the missing asks closed.
+
+        Each row also carries ``ask_proof`` (``_ask_proof_here()``), the same
+        forecast a stopped projection publishes, computed ONCE per request from
+        this computer's current operator anchor. Index-backed like the rest of
+        the route: computing it dials or wakes no runtime and mints no
+        ``operator_challenge``. It is still only a forecast — the answer
+        reply's ``answer_proof`` is what happened. Older daemons omit it, which
+        clients read as unknown, never as ``counts: true``.
         """
         denied = gate(request)
         if denied is not None:
@@ -13327,9 +13337,15 @@ def build_app(daemon: MobileDaemon):
         rows, asks_truncated = await asyncio.to_thread(_load_asks)
         # PER-ROW LIVENESS (design round 1, D1/D4 = UX U1/U3/U4). Read on the
         # loop from this process's dial table after the off-loop index/durability pass.
+        # ``ask_proof`` is this computer's own anchor forecast for cross-session
+        # ask sheets (which hold no session projection to read it from). Read it
+        # ONCE per request — never per row, never by dialling/waking a runtime —
+        # and hand each row its own dict so no caller can mutate a sibling's block.
+        proof = _ask_proof_here()
         for row in rows:
             session_id = str(row.get("session_id") or "")
             row["runtime_live"] = _session_is_live(daemon, session_id)
+            row["ask_proof"] = dict(proof)
         return _etag_json_response(request, {"asks": rows, "asks_truncated": asks_truncated})
 
     async def api_notifications(request: Request) -> Response:
