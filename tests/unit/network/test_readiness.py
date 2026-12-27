@@ -183,6 +183,236 @@ def test_operator_row_is_unknown_when_the_answer_lacked_the_section() -> None:
     assert "did not carry this check" in row["detail"]
 
 
+# The two public anchor keys of the operator report (2026-12-26): the Mac's
+# installed anchor was replaced (new Secure Enclave key) while the node still
+# pinned the old file-only one. ``spki_fp`` is derived, not secret.
+_OLD_ANCHOR_KEY_ID = "94a6a6c1110d773b208d122b8cb3fb1f"
+_OLD_ANCHOR_FP = "94A6-A6C1-110D-773B"
+_NEW_ANCHOR_KEY_ID = "780519de825b9f51252ac37af716ea81"
+_NEW_ANCHOR_FP = "7805-19DE-825B-9F51"
+
+
+def _local_anchor(monkeypatch: pytest.MonkeyPatch, key_id: str, spki_fp: str) -> None:
+    """Pin THIS device's anchor identity — a seam, never the host's real anchor."""
+    monkeypatch.setattr(
+        readiness, "local_anchor_identity", lambda: {"key_id": key_id, "spki_fp": spki_fp}
+    )
+
+
+def test_operator_anchor_key_mismatch_refuses_the_ok_claim(monkeypatch) -> None:
+    """The reported defect: this device's key rotated, the peer pins the old one."""
+    _local_anchor(monkeypatch, _NEW_ANCHOR_KEY_ID, _NEW_ANCHOR_FP)
+    row = readiness.operator_row(
+        _member(),
+        _facts(
+            operator={
+                "level": "operator-presence",
+                "reason": "ok",
+                "verify_only": True,
+                "anchor_key_id": _OLD_ANCHOR_KEY_ID,
+                "anchor_spki_fp": _OLD_ANCHOR_FP,
+            }
+        ),
+        peer_label="lop-remote-node-2",
+    )
+    assert row["ok"] is False, row
+    assert row["code"] == readiness.CODE_ANCHOR_KEY_MISMATCH
+    assert row["capability"] == readiness.CAPABILITY_OPERATOR_AUTHORITY
+    assert row["source"] == readiness.SOURCE_PEER
+    assert _OLD_ANCHOR_FP in row["detail"] and _NEW_ANCHOR_FP in row["detail"], row["detail"]
+    assert "refused there" in row["detail"], row["detail"]
+    remedy = " ".join(row["remedies"])
+    assert "lop-remote-node-2" in remedy and "again" in remedy, remedy
+    # §2.9: a product action, never a terminal command.
+    assert "`" not in remedy and "lop " not in remedy, remedy
+
+
+def test_operator_anchor_mismatch_derives_a_missing_fingerprint_from_its_key_id(
+    monkeypatch,
+) -> None:
+    """Only the key id travelled: the short display is derived from it, exactly."""
+    _local_anchor(monkeypatch, _NEW_ANCHOR_KEY_ID, "")
+    row = readiness.operator_row(
+        _member(),
+        _facts(
+            operator={
+                "level": "operator-presence",
+                "verify_only": True,
+                "anchor_key_id": _OLD_ANCHOR_KEY_ID,
+            }
+        ),
+        peer_label="cloud-node-1",
+    )
+    assert row["code"] == readiness.CODE_ANCHOR_KEY_MISMATCH, row
+    assert _OLD_ANCHOR_FP in row["detail"] and _NEW_ANCHOR_FP in row["detail"], row["detail"]
+
+
+def test_operator_anchor_mismatch_read_from_the_node_names_this_machines_stale_anchor(
+    monkeypatch,
+) -> None:
+    """The signer is the peer here, so the anchor to re-install is THIS device's."""
+    _local_anchor(monkeypatch, _OLD_ANCHOR_KEY_ID, _OLD_ANCHOR_FP)
+    row = readiness.operator_row(
+        _member(),
+        _facts(
+            operator={
+                "level": "operator-presence",
+                "reason": "ok",
+                "anchor_key_id": _NEW_ANCHOR_KEY_ID,
+                "anchor_spki_fp": _NEW_ANCHOR_FP,
+            }
+        ),
+        peer_label="damians-mac",
+    )
+    assert row["ok"] is False and row["code"] == readiness.CODE_ANCHOR_KEY_MISMATCH, row
+    assert _OLD_ANCHOR_FP in row["detail"] and _NEW_ANCHOR_FP in row["detail"], row["detail"]
+    remedy = " ".join(row["remedies"])
+    assert "this machine" in remedy and "damians-mac" in remedy, remedy
+    assert "`" not in remedy and "lop " not in remedy, remedy
+
+
+def test_operator_anchor_key_match_keeps_the_ok_row(monkeypatch) -> None:
+    _local_anchor(monkeypatch, _NEW_ANCHOR_KEY_ID, _NEW_ANCHOR_FP)
+    row = readiness.operator_row(
+        _member(),
+        _facts(
+            operator={
+                "level": "operator-presence",
+                "reason": "ok",
+                "verify_only": True,
+                "anchor_key_id": _NEW_ANCHOR_KEY_ID,
+                "anchor_spki_fp": _NEW_ANCHOR_FP,
+            }
+        ),
+        peer_label="cloud-node-1",
+    )
+    assert row["ok"] is True and "code" not in row, row
+    assert row["detail"] == (
+        "operator authority is installed on cloud-node-1: approvals for offloaded "
+        "work can be signed from your devices"
+    )
+
+
+def test_operator_peer_without_an_anchor_key_id_reads_as_before(monkeypatch) -> None:
+    """An older peer omits the key id: "not knowable", never a mismatch."""
+    _local_anchor(monkeypatch, _NEW_ANCHOR_KEY_ID, _NEW_ANCHOR_FP)
+    row = readiness.operator_row(
+        _member(),
+        _facts(operator={"level": "operator-presence", "reason": "ok", "verify_only": True}),
+        peer_label="cloud-node-1",
+    )
+    assert row["ok"] is True and "code" not in row, row
+    assert row["detail"] == (
+        "operator authority is installed on cloud-node-1: approvals for offloaded "
+        "work can be signed from your devices"
+    )
+
+
+def test_operator_unknown_local_anchor_reads_as_before(monkeypatch) -> None:
+    """No readable anchor here: the comparison is not knowable, so unchanged."""
+    _local_anchor(monkeypatch, "", "")
+    row = readiness.operator_row(
+        _member(),
+        _facts(
+            operator={
+                "level": "operator-presence",
+                "reason": "ok",
+                "verify_only": True,
+                "anchor_key_id": _OLD_ANCHOR_KEY_ID,
+                "anchor_spki_fp": _OLD_ANCHOR_FP,
+            }
+        ),
+        peer_label="cloud-node-1",
+    )
+    assert row["ok"] is True and "code" not in row, row
+
+
+def test_operator_anchor_mismatch_does_not_mask_an_uninstalled_peer(monkeypatch) -> None:
+    """A staged-only anchor already fails with its own code — unchanged."""
+    _local_anchor(monkeypatch, _NEW_ANCHOR_KEY_ID, _NEW_ANCHOR_FP)
+    row = readiness.operator_row(
+        _member(),
+        _facts(
+            operator={
+                "level": "spawn-capability-only",
+                "reason": "no anchor is installed",
+                "anchor_installed": True,
+                "anchor_key_id": _OLD_ANCHOR_KEY_ID,
+            }
+        ),
+        peer_label="cloud-node-1",
+    )
+    assert row["ok"] is False and row["code"] == readiness.CODE_NOT_INSTALLED, row
+
+
+def test_local_anchor_identity_reads_the_onboarding_trio(monkeypatch) -> None:
+    from local_operator.network import approvals
+
+    monkeypatch.setattr(
+        approvals,
+        "local_anchor_trio",
+        lambda *a, **k: {
+            "key_id": _NEW_ANCHOR_KEY_ID,
+            "spki_fp": _NEW_ANCHOR_FP,
+            "statement_digest": "d" * 64,
+            "spki": b"public",
+        },
+    )
+    assert readiness.local_anchor_identity() == {
+        "key_id": _NEW_ANCHOR_KEY_ID,
+        "spki_fp": _NEW_ANCHOR_FP,
+    }
+
+
+def test_local_anchor_identity_is_empty_without_an_anchor_and_never_raises(monkeypatch) -> None:
+    from local_operator.network import approvals
+
+    monkeypatch.setattr(approvals, "local_anchor_trio", lambda *a, **k: None)
+    assert readiness.local_anchor_identity() == {"key_id": "", "spki_fp": ""}
+
+    def _unreadable(*a: Any, **k: Any) -> Any:
+        raise OSError("anchor unreadable")
+
+    monkeypatch.setattr(approvals, "local_anchor_trio", _unreadable)
+    assert readiness.local_anchor_identity() == {"key_id": "", "spki_fp": ""}
+
+
+def test_operator_fact_carries_this_devices_anchor_key_id(monkeypatch) -> None:
+    from local_operator import operator as operator_mod
+
+    _local_anchor(monkeypatch, _NEW_ANCHOR_KEY_ID, _NEW_ANCHOR_FP)
+    monkeypatch.setattr(
+        operator_mod,
+        "operator_authority_report",
+        lambda: {
+            "level": "operator-presence",
+            "reason": "ok",
+            "anchor_installed": True,
+            "anchor_root_owned": True,
+            "presence": True,
+        },
+    )
+    monkeypatch.setattr(readiness, "_can_sign_here", lambda *a, **k: True)
+    fact = readiness.operator_fact()
+    assert fact["anchor_key_id"] == _NEW_ANCHOR_KEY_ID
+    assert fact["anchor_spki_fp"] == _NEW_ANCHOR_FP
+    assert fact["level"] == "operator-presence" and fact["verify_only"] is False
+
+
+def test_operator_fact_without_a_local_anchor_sends_empty_strings(monkeypatch) -> None:
+    from local_operator import operator as operator_mod
+
+    _local_anchor(monkeypatch, "", "")
+    monkeypatch.setattr(
+        operator_mod,
+        "operator_authority_report",
+        lambda: {"level": "spawn-capability-only", "reason": "no anchor is installed"},
+    )
+    fact = readiness.operator_fact()
+    assert fact["anchor_key_id"] == "" and fact["anchor_spki_fp"] == ""
+    assert fact["verify_only"] is False
+
+
 # ---------------------------------------------------------------------------
 # (c) git identity — the file read, git's own precedence
 # ---------------------------------------------------------------------------
