@@ -8,9 +8,11 @@ import pytest
 from rich.cells import cell_len
 from textual.app import App, ComposeResult
 from textual.containers import Container
+from textual.widgets import Static
 
 from local_operator.providers.spend_run_rate import SpendRunRate
 from local_operator.providers.usage import UsageAmount, UsageLimit, UsageReport
+from local_operator.tui import theme as theme_mod
 from local_operator.tui.widgets.usage_panel import (
     UsagePanel,
     binding_limit,
@@ -668,3 +670,307 @@ def test_d2_generic_key_spend_anchor_and_d6_indent() -> None:
     assert drow.rstrip().endswith("…")
     # Segment boundary respected: never cuts inside "this month".
     assert "this m…" not in drow and "this we…" not in drow
+
+
+# ---------------------------------------------------------------------------
+# MAJOR 1 (D1 incomplete) regressions: informative detail reachability, fairness,
+# zero blank spacer competition, and atomic run-rate/meter windowing
+# ---------------------------------------------------------------------------
+
+
+class _CssDockApp(App[None]):
+    """CSS-mounted ``UsagePanel`` above a docked composer bar (real layout path)."""
+
+    def __init__(self, dock_height: int = 1) -> None:
+        super().__init__()
+        self.CSS = f"""
+        #usage-host {{ height: auto; max-height: 100%; }}
+        #fake-dock {{
+            dock: bottom;
+            height: {dock_height};
+            background: $lo-sunken;
+            color: $lo-ink-muted;
+        }}
+        Screen {{ background: $lo-sunken; }}
+        """
+
+    def get_css_variables(self) -> dict[str, str]:
+        m = theme_mod.tcss_variable_map(theme_mod.current_theme())
+        m.setdefault("lo-ink-muted", theme_mod.semantic_color("muted"))
+        m.setdefault("lo-ink", theme_mod.semantic_color("fg"))
+        m.setdefault("lo-ink-dim", theme_mod.semantic_color("dim"))
+        return {**m, **super().get_css_variables()}
+
+    def compose(self) -> ComposeResult:
+        with Container(id="usage-host"):
+            yield UsagePanel()
+        yield Static("❯ Ask anything", id="fake-dock")
+
+
+def _major1_fixtures(locale: str, now_ms: int) -> dict[str, list[UsageReport]]:
+    """Reviewer 3-report, designer 4-report (same money), and 2-row narrow lanes."""
+    rr_or = SpendRunRate(412.18, 12365.40, "key", "openrouter_counter", 5.0, now_ms)
+    rr_acct = SpendRunRate(44.29, 1328.75, "account", "radient_spend_series", 5.0, now_ms)
+    or_rep = UsageReport(
+        provider="openrouter",
+        fetched_at=now_ms,
+        limits=[
+            UsageLimit(
+                id="openrouter:balance",
+                label="Credits balance",
+                amount=UsageAmount(remaining=1250.82, unit="usd"),
+                window="lifetime",
+                detail="$100.50 purchased",
+            ),
+            UsageLimit(
+                id="openrouter:spend",
+                label="Key spend",
+                amount=UsageAmount(used=9187.69, unit="usd"),
+                window="lifetime",
+                detail=(
+                    "$382.94 aujourd’hui · $1097.60 cette semaine · $2176.01 ce mois-ci"
+                    if locale == "fr"
+                    else "$382.94 today · $1097.60 this week · $2176.01 this month"
+                ),
+            ),
+            UsageLimit(
+                id="openrouter:total-spend",
+                label="Total spend",
+                amount=UsageAmount(used=42399.18, unit="usd"),
+                window="lifetime",
+            ),
+        ],
+        spend_run_rate=rr_or,
+    )
+    rad_oauth = UsageReport(
+        provider="radient",
+        fetched_at=now_ms,
+        limits=[
+            UsageLimit(
+                id="radient:balance",
+                label="Credit balance (USD)",
+                amount=UsageAmount(remaining=150.0, unit="usd"),
+                window="lifetime",
+            ),
+            UsageLimit(
+                id="radient:user-spend",
+                label="Your spend",
+                amount=UsageAmount(used=1328.75, unit="usd"),
+                window="30d",
+                detail="$44.29 last 24h · $304.80 last 7d · $1328.75 last 30d",
+            ),
+        ],
+        spend_run_rate=rr_acct,
+    )
+    openai_funded = UsageReport(
+        provider="openai",
+        fetched_at=now_ms,
+        limits=[
+            UsageLimit(
+                id="openai:5h",
+                label="5 hour",
+                amount=UsageAmount(used_fraction=0.22, unit="percent"),
+                window="5h",
+            ),
+            UsageLimit(
+                id="openai:7d",
+                label="7 day",
+                amount=UsageAmount(used_fraction=0.41, unit="percent"),
+                window="7d",
+            ),
+            UsageLimit(
+                id="openai:credits",
+                label="Extra credits",
+                amount=UsageAmount(remaining=26.4, unit="credits"),
+                window="lifetime",
+                detail=(
+                    "~1 240–3 890 messages locaux · ~310–970 tâches cloud"
+                    if locale == "fr"
+                    else "~1,240–3,890 local messages · ~310–970 cloud tasks"
+                ),
+                detail_hint="hint",
+            ),
+        ],
+    )
+    rev3 = [or_rep, rad_oauth, openai_funded]
+
+    rad_key = UsageReport(
+        provider="radient",
+        fetched_at=now_ms,
+        limits=[
+            UsageLimit(
+                id="radient:key-spend",
+                label="Key spend",
+                amount=UsageAmount(used=123.45, unit="usd"),
+                window="30d",
+                detail="$4.50 last 24h · $30.10 last 7d · $45.00 last 30d",
+            ),
+        ],
+    )
+    # Designer 4-report: OpenRouter key spend ($382.94 today…), Radient key spend,
+    # Radient OAuth account detail, and OpenAI funded estimate.
+    des4 = [or_rep, rad_key, rad_oauth, openai_funded]
+
+    from dataclasses import replace
+
+    rr_hi = SpendRunRate(12345.67, 370370.10, "key", "openrouter_counter", 5.0, now_ms)
+    rr_hi_acct = SpendRunRate(23456.78, 703703.40, "account", "radient_spend_series", 5.0, now_ms)
+    rev3_2row = [
+        replace(or_rep, spend_run_rate=rr_hi),
+        replace(rad_oauth, spend_run_rate=rr_hi_acct),
+        openai_funded,
+    ]
+    return {"rev3": rev3, "des4": des4, "rev3_2row": rev3_2row}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fixture_name", ["rev3", "des4", "rev3_2row"])
+@pytest.mark.parametrize("size", [(80, 30), (64, 28), (120, 36)])
+@pytest.mark.parametrize("locale", ["en", "fr"])
+async def test_d1_detail_groups_reachable_fairly_and_d2_never_detaches(
+    fixture_name: str,
+    size: tuple[int, int],
+    locale: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every non-truncated detail on every present meter is reached across 0..max_offset
+    while 0 run-rate detachment, 0 detail orphans, 0 over-budget and 0 blank-ahead-of-detail
+    violations hold at every integer offset on a CSS-mounted ``UsagePanel``."""
+    import time
+
+    import local_operator.tui.widgets.usage_panel as up
+    from local_operator.i18n.text import set_active_locale
+
+    set_active_locale(locale)
+    monkeypatch.setattr(up, "is_dark_theme", lambda: True, raising=False)
+    now_ms = int(time.time() * 1000)
+    reports = _major1_fixtures(locale, now_ms)[fixture_name]
+    try:
+        app = _CssDockApp(dock_height=1)
+        async with app.run_test(size=size) as pilot:
+            await pilot.pause()
+            panel = app.query_one(UsagePanel)
+            panel.set_clock(now_ms)
+            panel.show_reports(reports, now_ms=now_ms)
+            await pilot.pause()
+
+            budget = panel._body_budget()
+            body = panel._body()
+            width = panel._body_content_width()
+            max_off = panel._max_offset()
+
+            non_trunc_details = [
+                (d, body.lines[d].plain.rstrip())
+                for d in sorted(body.details)
+                if body.lines[d].plain.strip() and not body.lines[d].plain.rstrip().endswith("…")
+            ]
+            assert non_trunc_details, (fixture_name, size, locale, "expected non-truncated details")
+
+            # Specific named details from each brief fixture that fit width must be present
+            # in the body's detail inventory and (if non-truncated) reached below.
+            required_nontrunc_substrings = ["last 24h"]
+            if fixture_name in ("rev3", "rev3_2row"):
+                required_nontrunc_substrings.append(
+                    "messages locaux" if locale == "fr" else "local messages"
+                )
+            else:
+                required_nontrunc_substrings.append("$4.50 last 24h")
+            # ``today`` detail is 66 cells wide: whole at 80x30/120x36, legitimately
+            # segment-truncated at 64x28 (whose non-truncated details are asserted below).
+            today_token = "aujourd’hui" if locale == "fr" else "today"
+            assert any(today_token in body.lines[d].plain for d in body.details)
+            if size[0] >= 80:
+                required_nontrunc_substrings.append(today_token)
+            # Specific named details from each brief fixture that fit width must
+            # exist non-truncated in the body's detail inventory (and are checked
+            # for reachability over 0..max_offset below).
+            for sub in required_nontrunc_substrings:
+                assert any(
+                    sub in body.lines[d].plain and not body.lines[d].plain.rstrip().endswith("…")
+                    for d in body.details
+                ), (sub, [body.lines[d].plain for d in body.details])
+
+            seen_offsets: dict[int, set[int]] = {d: set() for d, _ in non_trunc_details}
+            seen_render: set[int] = set()
+
+            # Real key scrolling must stay inside [0, max_offset] without exceptions.
+            panel.focus()
+            await pilot.press("end", "up", "pagedown", "home", "down", "down")
+            assert 0 <= panel._offset <= panel._max_offset()
+
+            for off in range(max_off + 1):
+                panel._offset = off
+                panel._repaint()
+                window, _ = panel._window_rows(body, budget)
+                comp = panel.render_lines_for_test()
+                _ = panel._compose_rows()
+                painted = list(panel._window_content_rows)
+                assert [body.lines[i].plain for i in painted] == [w.plain for w in window]
+                assert len(painted) <= budget, (off, len(painted), budget)
+                pset = set(painted)
+
+                # No decorative blank spacers when details are still unpainted and
+                # window has informative units: air never consumes room ahead of details.
+                assert all(
+                    body.lines[i].plain.strip() for i in painted
+                ), f"blank row painted at off {off}: {[body.lines[i].plain for i in painted]}"
+
+                first_row, _ = panel._body_region(budget)
+                comp_body = comp[first_row : first_row + len(painted)]
+                for d, plain in non_trunc_details:
+                    if any(row_s[:width].rstrip() == plain for row_s in comp_body):
+                        seen_render.add(d)
+
+                for pos, bidx in enumerate(painted):
+                    if bidx in body.details:
+                        assert (
+                            pos > 0 and painted[pos - 1] == bidx - 1
+                        ), f"orphan detail {bidx} at off {off}: {painted}"
+                        if bidx in seen_offsets:
+                            seen_offsets[bidx].add(off)
+
+                # D2: every painted run-rate lane has its exact anchor meter above it in
+                # this window, with ONLY its own detail/lane rows between them.
+                for lane in body.lanes:
+                    if lane not in pset:
+                        continue
+                    assert painted.index(lane) > 0, (off, "lane painted as first window row")
+                    meter = lane - 1
+                    while meter >= 0 and (
+                        meter in body.lanes
+                        or meter in body.details
+                        or not body.lines[meter].plain.strip()
+                    ):
+                        meter -= 1
+                    assert (
+                        meter >= 0 and meter in pset
+                    ), f"detached lane {lane} at off {off}: meter {meter} not in {painted}"
+                    assert painted.index(meter) < painted.index(lane)
+                    between = [p for p in painted if meter < p < lane]
+                    assert all(
+                        b in body.details or b in body.lanes for b in between
+                    ), f"foreign row between meter {meter} and lane {lane}: {between}"
+
+            assert not panel.region.overlaps(app.query_one("#fake-dock").region)
+            # Every non-truncated detail string is reachable at >=1 offset (both in
+            # body window indices and in the actually rendered panel rows).
+            missing = [d for d, _ in non_trunc_details if not seen_offsets[d]]
+            missing_render = [d for d, _ in non_trunc_details if d not in seen_render]
+            assert not missing and not missing_render, (
+                f"unreachable non-truncated details ({fixture_name} {size} {locale}): "
+                f"body={missing} render={missing_render}"
+            )
+            # Every present detail group is reachable at >=1 offset as well.
+            seen_all_details: set[int] = set()
+            for off in range(max_off + 1):
+                rows_idx, _ = panel._window_indices(body, budget, off)
+                seen_all_details.update(i for i in rows_idx if i in body.details)
+            assert set(body.details) <= seen_all_details, (body.details, sorted(seen_all_details))
+            # max_offset must never be 0 when a detail group would be unreachable at offset 0.
+            win0, _ = panel._window_rows(body, budget)
+            win0_idxs, _ = panel._window_indices(body, budget, 0)
+            win0_details = set(win0_idxs) & set(body.details)
+            if max_off == 0:
+                assert all(d in win0_details for d, _ in non_trunc_details)
+    finally:
+        set_active_locale("en")

@@ -4566,6 +4566,14 @@ class ProviderController:
             # console session cookie. Kept out of `oauth_creds` because that is
             # the raw OAuth row, already read for its `access` field.
             extra_creds=extra_creds,
+            # Per-key opaque ref of the served stored API-key row (None for
+            # OAuth and env credentials) so local metered ledger spend is
+            # filtered to this key rather than summed across all keys.
+            account_ref=(
+                access.account_ref
+                if access is not None and getattr(access, "kind", None) != "oauth"
+                else None
+            ),
             **recovery,
         )
         if report is not None and not report.identity and access is not None:

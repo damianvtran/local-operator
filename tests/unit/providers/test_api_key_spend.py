@@ -85,6 +85,7 @@ def _write_calls(
                 priced=True,
                 billing_basis=str(r.get("billing_basis", BASIS_BILLED)),
                 cost_source="provider_reported",
+                account_ref=r.get("account_ref"),
             )
         )
     store = AnalyticsStore(db_path=db_path)
@@ -108,6 +109,7 @@ def _steady_billed_rows(
     hours: int = 48,
     hourly_usd: float = 4.0,
     billing_basis: str = BASIS_BILLED,
+    account_ref: str | None = None,
 ) -> list[dict[str, Any]]:
     micro = int(round(hourly_usd * 1_000_000))
     # Offset 1 minute inside each hour bucket so ms-level clock jitter between
@@ -121,6 +123,7 @@ def _steady_billed_rows(
             "cost_micro": micro,
             "cost_known": True,
             "billing_basis": billing_basis,
+            **({"account_ref": account_ref} if account_ref is not None else {}),
         }
         for h in range(hours)
     ]
@@ -467,6 +470,7 @@ def test_zai_fetch_report_coding_plan_vs_payg(tmp_path: Path) -> None:
                 "cost_micro": 100_000,
                 "cost_known": False,
                 "billing_basis": BASIS_SUBSCRIPTION,
+                "account_ref": "ref-zai-payg",
             }
             for h in range(30)
         ],
@@ -488,7 +492,7 @@ def test_zai_fetch_report_coding_plan_vs_payg(tmp_path: Path) -> None:
     async def run_coding_plan() -> UsageReport | None:
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             return await fetch_metered_api_key_report(
-                "zai", client=client, secret="test-key", t_ref_ms=T_REF
+                "zai", client=client, secret="test-key", account_ref="ref-zai-payg", t_ref_ms=T_REF
             )
 
     # Patch default_db_path for fetch_metered_api_key_report's internal helper.
@@ -510,7 +514,11 @@ def test_zai_fetch_report_coding_plan_vs_payg(tmp_path: Path) -> None:
         async def run_payg() -> UsageReport | None:
             async with httpx.AsyncClient(transport=httpx.MockTransport(payg_handler)) as client:
                 return await fetch_metered_api_key_report(
-                    "zai", client=client, secret="test-key", t_ref_ms=T_REF
+                    "zai",
+                    client=client,
+                    secret="test-key",
+                    account_ref="ref-zai-payg",
+                    t_ref_ms=T_REF,
                 )
 
         payg_rep = asyncio.run(run_payg())
@@ -555,11 +563,14 @@ async def test_fetch_usage_openai_pure_api_key_reports_ledger_spend(ledger_env: 
     now_ms = int(time.time() * 1000)
     _write_calls(
         ledger_env,
-        _steady_billed_rows("openai", now_ms, hours=30, hourly_usd=3.0),
+        _steady_billed_rows("openai", now_ms, hours=30, hourly_usd=3.0, account_ref="ref-key-a"),
     )
     async with httpx.AsyncClient() as client:
         rep = await usage_mod.fetch_usage(
-            client, "openai", api_key=os.environ.get("LOP_TEST_FIXTURE_KEY", "fixture-test-key")
+            client,
+            "openai",
+            api_key=os.environ.get("LOP_TEST_FIXTURE_KEY", "fixture-test-key"),
+            account_ref="ref-key-a",
         )
     assert rep is not None and rep.provider == "openai"
     assert [lim.id for lim in rep.limits] == ["openai:key-spend"]
@@ -601,25 +612,37 @@ async def test_fetch_usage_openai_oauth_only_never_gets_api_key_spend(ledger_env
 @pytest.mark.asyncio
 async def test_fetch_usage_oauth_plus_api_key_spend_augments_and_dedupes(ledger_env: Path) -> None:
     now_ms = int(time.time() * 1000)
-    _write_calls(ledger_env, _steady_billed_rows("openai", now_ms, hours=30, hourly_usd=4.0))
+    _write_calls(
+        ledger_env,
+        _steady_billed_rows("openai", now_ms, hours=30, hourly_usd=4.0, account_ref="ref-key-a"),
+    )
     async with _oauth_client() as client:
         rep = await usage_mod.fetch_usage(
             client,
             "openai",
             access_token=os.environ.get("LOP_TEST_FIXTURE_TOKEN", "fixture-test-token"),
+            account_ref="ref-key-a",
         )
         assert rep is not None
         ids = [lim.id for lim in rep.limits]
         assert "openai:credits" in ids and "openai:key-spend" in ids
         assert rep.spend_run_rate is not None and rep.spend_run_rate.scope == "key"
         # Idempotent augmentation: never appends a duplicate row or overwrites rate.
-        same = await usage_mod._augment_oauth_report_with_api_key_spend(rep, "openai")
+        same = await usage_mod._augment_oauth_report_with_api_key_spend(
+            rep, "openai", account_ref="ref-key-a"
+        )
         assert sum(1 for lim in same.limits if lim.id == "openai:key-spend") == 1
         # Native non-None spend_run_rate is never overwritten.
         native_rate = SpendRunRate(1.0, 30.0, "account", "native", 2.0, rep.fetched_at)
         rep.spend_run_rate = native_rate
-        again = await usage_mod._augment_oauth_report_with_api_key_spend(rep, "openai")
+        again = await usage_mod._augment_oauth_report_with_api_key_spend(
+            rep, "openai", account_ref="ref-key-a"
+        )
         assert again.spend_run_rate == native_rate
+        # Unscoped OAuth augmentation must NOT attach an unfiltered pool ledger sum.
+        plain = UsageReport(provider="openai", limits=[], fetched_at=now_ms)
+        plain_after = await usage_mod._augment_oauth_report_with_api_key_spend(plain, "openai")
+        assert plain_after.spend_run_rate is None and plain_after.limits == []
 
 
 @pytest.mark.asyncio
@@ -703,13 +726,21 @@ async def test_fetch_usage_generic_metered_providers_and_vertex_access_token(
     now_ms = int(time.time() * 1000)
     rows = []
     for prov in ("mistral", "together", "bedrock", "groq"):
-        rows.extend(_steady_billed_rows(prov, now_ms, hours=28, hourly_usd=2.0))
-    rows.extend(_steady_billed_rows("google-vertex", now_ms, hours=28, hourly_usd=5.0))
+        rows.extend(
+            _steady_billed_rows(prov, now_ms, hours=28, hourly_usd=2.0, account_ref=f"ref-{prov}")
+        )
+    rows.extend(
+        _steady_billed_rows(
+            "google-vertex", now_ms, hours=28, hourly_usd=5.0, account_ref="ref-google-vertex"
+        )
+    )
     _write_calls(ledger_env, rows)
 
     async with httpx.AsyncClient() as client:
         for prov in ("mistral", "together", "bedrock", "groq"):
-            rep = await usage_mod.fetch_usage(client, prov, api_key=f"key-for-{prov}")
+            rep = await usage_mod.fetch_usage(
+                client, prov, api_key=f"key-for-{prov}", account_id=f"ref-{prov}"
+            )
             assert rep is not None, prov
             assert [lim.id for lim in rep.limits] == [f"{prov}:key-spend"]
             assert rep.spend_run_rate is not None and rep.spend_run_rate.basis == "api_ledger"
@@ -720,6 +751,7 @@ async def test_fetch_usage_generic_metered_providers_and_vertex_access_token(
             client,
             "google-vertex",
             access_token=os.environ.get("LOP_TEST_FIXTURE_TOKEN", "fixture-test-token"),
+            account_id="ref-google-vertex",
         )
         assert vrep is not None
         assert [lim.id for lim in vrep.limits] == ["google-vertex:key-spend"]
@@ -1013,3 +1045,247 @@ def test_radient_api_key_present_unverified_keeps_resend_action() -> None:
     )
     assert verdict.state == "unverified", verdict.state
     assert "resend_verification" in [a.id for a in verdict.actions]
+
+
+# ---------------------------------------------------------------------------
+# MAJOR 2 regressions: multi-key ledger scoping by verified per-key identity
+# ---------------------------------------------------------------------------
+
+
+class _FakeKeyAuthStore:
+    """Minimal AuthStore surface used by ``resolve_metered_key_scope``."""
+
+    def __init__(self, rows: list[Any], *, shared_ref: str | None = None) -> None:
+        self._rows = rows
+        self._shared_ref = shared_ref
+
+    def list_credentials(self, provider: str | None = None) -> list[Any]:
+        return [r for r in self._rows if provider is None or r.provider == provider]
+
+    def _row_matches_key(self, row: Any, api_key: str) -> bool:
+        return row.data.get("key") == api_key
+
+    def _account_ref_for_row(self, row: Any) -> str | None:
+        if self._shared_ref is not None:
+            return self._shared_ref
+        return row.data.get("_ref")
+
+
+def _stored_api_key_row(row_id: int, secret: str, ref: str | None, account_id: str | None = None):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        id=row_id,
+        provider="openai",
+        credential_type="api_key",
+        data={"key": secret, "_ref": ref, **({"account_id": account_id} if account_id else {})},
+    )
+
+
+def _seed_two_keys_plus_null(ledger_env: Path, now_ms: int) -> None:
+    _write_calls(
+        ledger_env,
+        _steady_billed_rows("openai", now_ms, hours=48, hourly_usd=2.0, account_ref="acctref_key_A")
+        + _steady_billed_rows(
+            "openai", now_ms, hours=48, hourly_usd=40.0, account_ref="acctref_key_B"
+        )
+        + _steady_billed_rows("openai", now_ms, hours=48, hourly_usd=100.0, account_ref=None),
+    )
+
+
+@pytest.mark.asyncio
+async def test_multi_key_account_id_and_explicit_ref_isolate_single_key(
+    ledger_env: Path,
+) -> None:
+    """(a) Key A ($2/h) must show $48/day, never the $1008/day pool sum of A+B."""
+    now_ms = int(time.time() * 1000)
+    _seed_two_keys_plus_null(ledger_env, now_ms)
+
+    async with httpx.AsyncClient() as client:
+        a_rep = await usage_mod.fetch_usage(
+            client, "openai", api_key="sk-key-A", account_id="acctref_key_A"
+        )
+        b_rep = await usage_mod.fetch_usage(
+            client, "openai", api_key="sk-key-B", account_id="acctref_key_B"
+        )
+        a_direct = await fetch_metered_api_key_report(
+            "openai", account_id="acctref_key_A", secret="sk-key-A", t_ref_ms=now_ms
+        )
+    for rep in (a_rep, a_direct):
+        assert rep is not None
+        assert [lim.id for lim in rep.limits] == ["openai:key-spend"]
+        assert rep.limits[0].label == "API key spend"
+        assert rep.spend_run_rate is not None and rep.spend_run_rate.scope == "key"
+        assert math.isclose(rep.spend_run_rate.daily_usd, 48.0, rel_tol=0.05)
+        # A 30d sum = 48h * $2 = $96 (not $2016 A+B sum and not including NULL $100/h rows).
+        assert math.isclose(rep.limits[0].amount.used or 0.0, 96.0, abs_tol=1e-6)
+        assert "$1,008" not in rep.limits[0].detail and "$960" not in rep.limits[0].detail
+    assert b_rep is not None and b_rep.spend_run_rate is not None
+    assert math.isclose(b_rep.spend_run_rate.daily_usd, 960.0, rel_tol=0.05)
+    assert b_rep.spend_run_rate.scope == "key"
+    assert math.isclose(b_rep.limits[0].amount.used or 0.0, 1920.0, abs_tol=1e-6)
+
+
+@pytest.mark.asyncio
+async def test_secret_resolves_stored_per_key_account_ref_and_ignores_null_and_other_key(
+    ledger_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Secret resolves stored key row ref; NULL/other keys never summed."""
+    now_ms = int(time.time() * 1000)
+    _seed_two_keys_plus_null(ledger_env, now_ms)
+    store = _FakeKeyAuthStore(
+        [
+            _stored_api_key_row(11, "sk-key-A", "acctref_key_A"),
+            _stored_api_key_row(12, "sk-key-B", "acctref_key_B"),
+        ]
+    )
+    import local_operator.providers.auth_store as auth_mod
+
+    monkeypatch.setattr(auth_mod, "shared_auth_store", lambda *a, **k: store)
+
+    async with httpx.AsyncClient():
+        # account_id deliberately points at B: secret's stored row identity must win.
+        a_only_secret = await fetch_metered_api_key_report(
+            "openai", secret="sk-key-A", t_ref_ms=now_ms
+        )
+        b_only_secret = await fetch_metered_api_key_report(
+            "openai", secret="sk-key-B", t_ref_ms=now_ms
+        )
+    assert a_only_secret is not None and a_only_secret.spend_run_rate is not None
+    assert math.isclose(a_only_secret.spend_run_rate.daily_usd, 48.0, rel_tol=0.05)
+    # NULL $100/h ($2400/day) and B $40/h ($960/day) are excluded from A's totals.
+    assert (
+        "$960" not in a_only_secret.limits[0].detail
+        and "$1,008" not in a_only_secret.limits[0].detail
+    )
+    assert b_only_secret is not None and b_only_secret.spend_run_rate is not None
+    assert math.isclose(b_only_secret.spend_run_rate.daily_usd, 960.0, rel_tol=0.05)
+
+    # Vendor account_id on ONE stored row resolves that key's row ref too.
+    store._rows = [
+        _stored_api_key_row(11, "sk-key-A", "acctref_key_A", account_id="org-one-key"),
+        _stored_api_key_row(12, "sk-key-B", "acctref_key_B", account_id="org-other"),
+    ]
+    by_vendor_acct = await fetch_metered_api_key_report(
+        "openai", account_id="org-one-key", secret="", t_ref_ms=now_ms
+    )
+    assert by_vendor_acct is not None and by_vendor_acct.spend_run_rate is not None
+    assert math.isclose(by_vendor_acct.spend_run_rate.daily_usd, 48.0, rel_tol=0.05)
+
+
+@pytest.mark.asyncio
+async def test_unattributed_and_nonmatching_identity_never_produce_scope_key(
+    ledger_env: Path,
+) -> None:
+    """(b) ``account_ref=None`` / other-key rows never sum into a ``scope='key'`` figure."""
+    now_ms = int(time.time() * 1000)
+    _seed_two_keys_plus_null(ledger_env, now_ms)
+
+    # No identity supplied (env/override key not in AuthStore): suppress, never pool sum as key.
+    unscoped = await fetch_metered_api_key_report("openai", secret="env-unstored", t_ref_ms=now_ms)
+    assert unscoped is None
+    direct_ledger = read_metered_ledger_spend(
+        ("openai",), now_ms, db_path=ledger_env, account_ref="nonexistent-ref", scope="key"
+    )
+    assert direct_ledger is None
+
+    # Explicit key A ref present, but ledger holds ONLY NULL-ref rows -> None (no NULL fallback).
+    db_null_only = ledger_env.parent / "null_only.db"
+    _write_calls(db_null_only, _steady_billed_rows("openai", now_ms, hours=48, hourly_usd=5.0))
+    only_null = await fetch_metered_api_key_report(
+        "openai", account_ref="refA", t_ref_ms=now_ms, db_path=db_null_only
+    )
+    assert only_null is None
+
+
+@pytest.mark.asyncio
+async def test_shared_account_ref_across_multiple_keys_never_claims_scope_key(
+    ledger_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """(c) ``account_ref`` shared by multiple keys must not be labelled ``scope='key'``."""
+    now_ms = int(time.time() * 1000)
+    _write_calls(
+        ledger_env,
+        _steady_billed_rows("openai", now_ms, hours=48, hourly_usd=2.0, account_ref="shared-ref")
+        + _steady_billed_rows(
+            "openai", now_ms, hours=48, hourly_usd=40.0, account_ref="shared-ref"
+        ),
+    )
+    store = _FakeKeyAuthStore(
+        [
+            _stored_api_key_row(11, "sk-key-A", "shared-ref"),
+            _stored_api_key_row(12, "sk-key-B", "shared-ref"),
+        ],
+        shared_ref="shared-ref",
+    )
+    import local_operator.providers.auth_store as auth_mod
+
+    monkeypatch.setattr(auth_mod, "shared_auth_store", lambda *a, **k: store)
+
+    via_secret = await fetch_metered_api_key_report("openai", secret="sk-key-A", t_ref_ms=now_ms)
+    via_explicit = await fetch_metered_api_key_report(
+        "openai", account_ref="shared-ref", t_ref_ms=now_ms
+    )
+    assert via_secret is None and via_explicit is None
+
+    # Vendor account_id shared by two stored keys is likewise never a single-key claim.
+    store2 = _FakeKeyAuthStore(
+        [
+            _stored_api_key_row(11, "sk-key-A", "refA", account_id="org-shared"),
+            _stored_api_key_row(12, "sk-key-B", "refB", account_id="org-shared"),
+        ]
+    )
+    monkeypatch.setattr(auth_mod, "shared_auth_store", lambda *a, **k: store2)
+    via_vendor_acct = await fetch_metered_api_key_report(
+        "openai", account_id="org-shared", t_ref_ms=now_ms
+    )
+    assert via_vendor_acct is None
+
+
+@pytest.mark.asyncio
+async def test_oauth_subscription_rows_and_native_key_spend_untouched(
+    ledger_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """(d) No run rate on subscription rows; native key spend never clobbered."""
+    now_ms = int(time.time() * 1000)
+    _write_calls(
+        ledger_env,
+        _steady_billed_rows(
+            "openai",
+            now_ms,
+            hours=48,
+            hourly_usd=500.0,
+            billing_basis=BASIS_SUBSCRIPTION,
+            account_ref="acctref_key_A",
+        ),
+    )
+    sub_only = await fetch_metered_api_key_report(
+        "openai", account_ref="acctref_key_A", secret="sk-key-A", t_ref_ms=now_ms
+    )
+    assert sub_only is None
+
+    # Native OpenRouter API-key report keeps exact native scope/counter and is never clobbered.
+    native_or = UsageReport(
+        provider="openrouter",
+        fetched_at=now_ms,
+        limits=[
+            UsageLimit(
+                id="openrouter:spend",
+                label="Key spend",
+                amount=UsageAmount(used=9187.69, unit="usd"),
+            )
+        ],
+        spend_run_rate=SpendRunRate(412.18, 12365.4, "key", "openrouter_counter", 5.0, now_ms),
+    )
+
+    async def fake_or(client: httpx.AsyncClient, secret: str) -> UsageReport:
+        return native_or
+
+    monkeypatch.setattr(usage_mod, "fetch_openrouter", fake_or)
+    async with httpx.AsyncClient() as client:
+        got = await usage_mod.fetch_usage(
+            client, "openrouter", api_key="sk-or-key", account_ref="acctref_key_A"
+        )
+    assert got is native_or
+    assert got.spend_run_rate is not None and got.spend_run_rate.basis == "openrouter_counter"
+    assert [lim.id for lim in got.limits] == ["openrouter:spend"]

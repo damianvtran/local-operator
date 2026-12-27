@@ -187,12 +187,146 @@ def _token_priced_micro(
     return int(round(dollars * 1_000_000))
 
 
+def _is_shared_or_nonkey_ref(
+    ref: str, rows: Sequence[Any], ref_row_ids: dict[str, set[int]]
+) -> bool:
+    """Whether ``ref`` is shared by multiple stored rows or is an OAuth account ref.
+
+    Row-derived API-key ``account_ref``s hash ``(store_uid, credential_id, created_at)``
+    so one stored key row owns its ref; OAuth refs hash ``(org_id or account_id)``
+    and are account-level. Tests/dual-writes can still stamp a shared ref.
+    """
+    ids = ref_row_ids.get(ref, set())
+    if len(ids) > 1:
+        return True
+    if len(ids) == 1:
+        for row in rows:
+            if int(getattr(row, "id", 0) or 0) in ids:
+                return getattr(row, "credential_type", "api_key") != "api_key"
+    return False
+
+
+def resolve_metered_key_scope(
+    storage_id: str,
+    *,
+    account_id: str | None = None,
+    secret: str = "",
+    account_ref: str | None = None,
+    auth_store: Any = None,
+) -> tuple[tuple[str, ...] | None, str]:
+    """Resolve ``(account_ref filters, scope)`` for a metered ledger read.
+
+    Scope is ``"key"`` ONLY when ``refs`` isolates one single-key ``account_ref``
+    and SQL can filter ``calls.account_ref`` to it. ``(None, "account")`` means no
+    stamped key identity could be established: callers must NOT render an
+    unfiltered pool or ``account_ref IS NULL`` sum as ``scope="key"``. A tuple
+    with ``scope == "account"`` groups multiple/shared refs whose sum belongs to
+    an account/shared group rather than one API key.
+
+    ``calls.account_ref`` semantics (``account_provenance.account_ref``):
+    * stored API-key row: per-credential-row digest -> unique per stored key;
+    * OAuth row with IdP identity: digest of ``(org_id or account_id)`` -> shared
+      account/org id, never a single API key;
+    * env/override credentials and legacy rows: ``NULL`` (never matches ``=``).
+    """
+    explicit_ref = account_ref.strip() if isinstance(account_ref, str) else ""
+    aid = account_id.strip() if isinstance(account_id, str) else ""
+    sec = secret if isinstance(secret, str) else ""
+
+    rows: list[Any] = []
+    store = auth_store
+    try:
+        if store is None:
+            from local_operator.providers.auth_store import shared_auth_store
+
+            store = shared_auth_store()
+        if store is not None:
+            rows = list(store.list_credentials(storage_id) or [])
+    except Exception:  # noqa: BLE001 — identity lookup must never break usage reporting
+        rows = []
+
+    ref_row_ids: dict[str, set[int]] = {}
+    row_ref: dict[int, str | None] = {}
+    for r in rows:
+        try:
+            ref = store._account_ref_for_row(r) if store is not None else None
+        except Exception:  # noqa: BLE001 — malformed row skips ref attribution
+            ref = None
+        ref = ref if isinstance(ref, str) and ref else None
+        rid = int(getattr(r, "id", 0) or 0)
+        row_ref[rid] = ref
+        if ref:
+            ref_row_ids.setdefault(ref, set()).add(rid)
+
+    def _ref_scope(ref: str) -> str:
+        return "account" if _is_shared_or_nonkey_ref(ref, rows, ref_row_ids) else "key"
+
+    def _refs_for_ids(ids: set[int]) -> list[str]:
+        out: list[str] = []
+        for i in sorted(ids):
+            ref = row_ref.get(i)
+            if ref is not None and ref not in out:
+                out.append(ref)
+        return out
+
+    if explicit_ref:
+        return (explicit_ref,), _ref_scope(explicit_ref)
+
+    if sec and store is not None:
+        matched: list[Any] = []
+        for r in rows:
+            try:
+                if store._row_matches_key(r, sec):
+                    matched.append(r)
+            except Exception:  # noqa: BLE001 — skip unmatchable row
+                continue
+        if matched:
+            m_ids = {int(getattr(r, "id", 0) or 0) for r in matched}
+            m_refs = _refs_for_ids(m_ids)
+            if (
+                len(m_ids) == 1
+                and len(m_refs) == 1
+                and getattr(matched[0], "credential_type", "") == "api_key"
+                and len(ref_row_ids.get(m_refs[0], ())) <= 1
+            ):
+                return (m_refs[0],), "key"
+            if m_refs:
+                return tuple(m_refs), "account"
+            return None, "account"
+
+    if aid:
+        by_acct: list[Any] = []
+        for r in rows:
+            data = getattr(r, "data", None)
+            if (
+                isinstance(data, dict)
+                and data.get("account_id")
+                and str(data.get("account_id")) == aid
+            ):
+                by_acct.append(r)
+        if by_acct:
+            a_ids = {int(getattr(r, "id", 0) or 0) for r in by_acct}
+            a_refs = _refs_for_ids(a_ids)
+            if len(a_ids) > 1 or any(_ref_scope(ref) != "key" for ref in a_refs):
+                return (tuple(a_refs) if a_refs else None), "account"
+            if len(a_refs) == 1:
+                return (a_refs[0],), "key"
+            return None, "account"
+        # ``account_id`` not a stored vendor account id: accept it as a ledger
+        # ``account_ref`` identifier (callers such as tests pass the stamped ref).
+        return (aid,), _ref_scope(aid)
+
+    return None, "account"
+
+
 def read_metered_ledger_spend(
     provider_slugs: Sequence[str],
     t_ref_ms: int | float,
     *,
     db_path: Path | str | None = None,
     allow_plan_label_for_priced: bool = False,
+    account_ref: str | Sequence[str] | None = None,
+    scope: str = "key",
 ) -> MeteredLedgerSpend | None:
     """Read trailing metered spend + run rate from ``calls``, read-only.
 
@@ -208,8 +342,27 @@ def read_metered_ledger_spend(
     ``subscription_api_equivalent`` because ``zai`` is in ``PLAN_ONLY_PROVIDER_IDS``.
     When enabled, token-priced ``zai`` rows are priced from token counts via model
     rates; when False, strictly ``billing_basis='billed'`` rows are admitted.
+
+    ``account_ref`` (a single ref or sequence of refs) restricts the SQL query to
+    rows stamped with those exact non-null ``calls.account_ref`` values — rows
+    with ``NULL`` or another key's ``account_ref`` never match. ``scope`` labels
+    the resulting ``SpendRunRate`` (``"key"`` only when ``account_ref`` isolates a
+    single key; ``"account"`` for account-level groups).
     """
     try:
+        refs: list[str] = []
+        raw_ref = account_ref
+        if isinstance(raw_ref, str):
+            raw_refs: Sequence[str] = (raw_ref,)
+        elif raw_ref is None:
+            raw_refs = ()
+        else:
+            raw_refs = raw_ref
+        for item in raw_refs:
+            text_ref = str(item or "").strip()
+            if text_ref and text_ref not in refs:
+                refs.append(text_ref)
+        run_scope = scope if scope in ("key", "account") else "key"
         if isinstance(provider_slugs, str):
             raw_slugs: Sequence[str] = (provider_slugs,)
         else:
@@ -246,15 +399,21 @@ def read_metered_ledger_spend(
         else:
             basis_sql = "AND billing_basis = ?"
             basis_params = [BASIS_BILLED]
+        ref_sql = ""
+        ref_params: list[Any] = []
+        if refs:
+            ref_placeholders = ", ".join("?" for _ in refs)
+            ref_sql = f" AND account_ref IN ({ref_placeholders})"
+            ref_params = list(refs)
         sql = (
             "SELECT provider, model_id, ts_ms, cost_micro, cost_known, billing_basis, "
             "input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, "
             "cache_write_1h_tokens, openai_service_tier, openai_long_context "
             "FROM calls "
             f"WHERE ts_ms >= ? AND ts_ms < ? AND provider IN ({placeholders}) "
-            f"{basis_sql}"
+            f"{basis_sql}{ref_sql}"
         )
-        params: list[Any] = [lo_ms, t_ref_int, *slugs, *basis_params]
+        params: list[Any] = [lo_ms, t_ref_int, *slugs, *basis_params, *ref_params]
 
         conn: sqlite3.Connection | None = None
         try:
@@ -343,7 +502,7 @@ def read_metered_ledger_spend(
             SpendRunRate(
                 daily_usd=est["daily_usd"],
                 monthly_usd=est["monthly_usd"],
-                scope="key",
+                scope=run_scope,
                 basis=BASIS_API_LEDGER,
                 sample_days=est["sample_days"],
                 as_of_ms=t_ref_int,

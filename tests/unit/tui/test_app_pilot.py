@@ -6529,30 +6529,48 @@ async def test_a_failed_fetch_is_reported_inside_the_panel() -> None:
 @pytest.mark.asyncio
 async def test_all_three_usage_surfaces_agree_for_an_api_key_only_install(monkeypatch) -> None:
     """`/provider`'s "report quota" list, bare `/usage`'s targets and
-    `/usage <provider>`'s up-front warning are three surfaces answering one
-    question, and they used to give three answers: with only `ANTHROPIC_API_KEY`
-    set, `/provider` advertised anthropic, bare `/usage` rendered "no usage data",
-    and `/usage anthropic` correctly said it needs a login."""
+    `/usage <provider>`'s up-front refusal/open decision must give ONE answer.
+
+    With only `ANTHROPIC_API_KEY` set, `anthropic` now HAS a usable usage route:
+    generic metered API-key spend/run-rate reporting means `usage_kinds("anthropic")`
+    is `(True, True)` (`usage_supported("anthropic")` is True), so `/provider` and
+    bare `/usage` advertise it and `/usage anthropic` opens the usage panel rather
+    than refusing with a `/login` demand. The invariant is three-surface agreement
+    in BOTH directions — never advertise what `/usage` refuses, and never refuse
+    what both lists advertise — which the negative controls below still guard."""
     from local_operator.providers.controller import (
         ControllerAuthStore,
         ProviderController,
     )
+    from local_operator.providers.usage import usage_kinds, usage_supported
+    from local_operator.tui.widgets.usage_panel import UsagePanel
     from tests.unit.providers.test_controller import _USAGE_ENV_VARS, FakeAuthStore
 
     for name in _USAGE_ENV_VARS:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+    assert usage_supported("anthropic") is True
+    assert usage_kinds("anthropic") == (True, True)
+
+    # Premise for the OAuth-only negative control: it HAS an endpoint, but no
+    # API-key route and no credential/login in this fixture.
+    oauth_only = "google-ai-ultra"
+    assert usage_supported(oauth_only) is True
+    assert usage_kinds(oauth_only) == (True, False)
+
+    # Premise for the no-endpoint negative control: a known provider with no
+    # quota/usage endpoint at all.
+    no_endpoint = "ollama"
+    assert usage_supported(no_endpoint) is False
+    assert usage_kinds(no_endpoint) == (False, False)
+
     controller = ProviderController(
         cast(ControllerAuthStore, FakeAuthStore()), login_callbacks=None
     )
+    assert not controller.is_usable(oauth_only)
+    assert not controller.has_any_credential(oauth_only)
     app = OperatorApp(lambda: _factory(FakeSession()), provider_controller=controller)
 
-    # Surface 1: `/provider` must not advertise what `/usage` cannot deliver.
-    assert app._provider_usage_state() == []
-    # Surface 2: the bare `/usage` target list is the same list.
-    assert controller.usage_reportable_providers() == []
-    # Surface 3: `/usage anthropic` refuses up front, with the actionable reason.
-    #
     # Run under `run_test` rather than with an injected notice callback: the
     # REFUSING branches go through `_system_notice`, so they keep the boot
     # composition a rejected command never earned the right to collapse (see
@@ -6560,16 +6578,68 @@ async def test_all_three_usage_surfaces_agree_for_an_api_key_only_install(monkey
     # `notice` parameter.
     async with app.run_test(size=(100, 30)) as pilot:
         await pilot.pause()
+        panel = app.query_one(UsagePanel)
+        assert panel.is_open is False
+
+        def _notices() -> list[tuple[str, str]]:
+            return [
+                (block._text, block._token)
+                for block in app.query_one(TranscriptView).blocks()
+                if isinstance(block, NoticeBlock)
+            ]
+
+        # Negative controls FIRST, while the panel is still closed, so
+        # `panel.is_open is False` proves `_cmd_usage` never reached
+        # `_open_usage_panel`. Run them before `anthropic` opens the panel.
+
+        # 1. OAuth-only provider, no login: all three surfaces refuse it.
+        assert controller.can_report_usage(oauth_only) is False
+        assert oauth_only not in controller.usage_reportable_providers()
+        assert oauth_only not in app._provider_usage_state()
+        app._cmd_usage(oauth_only, app._notice)
+        await pilot.pause()
+        oauth_refusal = (f"{oauth_only} needs an OAuth login before it can report usage", "warning")
+        assert oauth_refusal in _notices()
+        assert app.query_one(WelcomeView).display is True
+        assert panel.is_open is False
+
+        # 2. Provider with no usage endpoint: all three surfaces refuse it.
+        assert controller.can_report_usage(no_endpoint) is False
+        assert no_endpoint not in controller.usage_reportable_providers()
+        assert no_endpoint not in app._provider_usage_state()
+        before_no_ep = len(_notices())
+        app._cmd_usage(no_endpoint, app._notice)
+        await pilot.pause()
+        assert (f"{no_endpoint} publishes no usage or quota endpoint", "warning") in _notices()[
+            before_no_ep:
+        ]
+        assert app.query_one(WelcomeView).display is True
+        assert panel.is_open is False
+
+        # Positive case: `anthropic` with ONLY an API key is reportable on all
+        # three surfaces.
+        # Surface 1 (`/provider`) and Surface 2 (bare `/usage` targets) agree,
+        # and both include `anthropic`.
+        reportable = controller.usage_reportable_providers()
+        assert app._provider_usage_state() == reportable
+        assert "anthropic" in app._provider_usage_state()
+        assert "anthropic" in reportable
+
+        # Surface 3: `/usage anthropic` opens `UsagePanel` targeting `anthropic`
+        # instead of refusing. (`start_fetch` sets `panel.target`, so asserting
+        # both `is_open` and `target` fails if `_cmd_usage` returned early.)
+        before_anthropic = _notices()
         app._cmd_usage("anthropic", app._notice)
         await pilot.pause()
-        notices = [
-            (block._text, block._token)
-            for block in app.query_one(TranscriptView).blocks()
-            if isinstance(block, NoticeBlock)
-        ]
-        welcome_kept = app.query_one(WelcomeView).display
-    assert notices == [("anthropic reports usage only after /login anthropic", "warning")]
-    assert welcome_kept is True
+        await pilot.pause()
+        assert panel.is_open is True
+        assert panel.target == "anthropic"
+        after_texts = [text for text, _ in _notices()]
+        assert "anthropic reports usage only after /login anthropic" not in after_texts
+        assert not any(
+            text.endswith("before it can report usage") and text.startswith("anthropic ")
+            for text in [t for t, _ in _notices()[len(before_anthropic) :]]
+        )
 
 
 @pytest.mark.asyncio

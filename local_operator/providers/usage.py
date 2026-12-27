@@ -3597,6 +3597,8 @@ async def _safe_metered_ledger_spend(
     *,
     allow_plan_label_for_priced: bool = False,
     db_path: Any = None,
+    account_ref: Any = None,
+    scope: str = "key",
 ) -> Any:
     """Off-loop, never-raising read of local metered ledger spend."""
     from local_operator.providers.api_key_spend import (
@@ -3611,6 +3613,8 @@ async def _safe_metered_ledger_spend(
             t_ref_ms,
             db_path=db_path,
             allow_plan_label_for_priced=allow_plan_label_for_priced,
+            account_ref=account_ref,
+            scope=scope,
         )
     except Exception:  # noqa: BLE001 — ledger failure must never break usage reporting
         logger.debug("metered ledger read failed for %s", storage_id, exc_info=True)
@@ -3622,16 +3626,36 @@ async def _augment_oauth_report_with_api_key_spend(
     storage_id: str,
     *,
     t_ref_ms: int | None = None,
+    account_ref: str | None = None,
+    account_id: str | None = None,
+    secret: str = "",
 ) -> UsageReport:
     """Attach local ``billed`` metered spend to an OAuth/quota report in place.
 
-    Strictly ``billing_basis='billed'`` rows: a pure subscription user whose
-    ledger holds only ``subscription_api_equivalent`` rows gets ``None`` from
-    the ledger read and keeps an unchanged report (no new rows, no rate).
-    Native non-None ``report.spend_run_rate`` is never overwritten.
+    Strictly ``billing_basis='billed'`` rows scoped to one verified per-key
+    ``account_ref``: a pure subscription user (or a pool/unattributed sum whose
+    ``account_ref`` is NULL or shared across multiple keys) never gets a
+    ``scope='key'`` single-key run rate or an ``API key spend`` row. Native
+    non-None ``report.spend_run_rate`` and native spend rows are never overwritten.
     """
+    from local_operator.providers.api_key_spend import resolve_metered_key_scope
+
+    refs, run_scope = resolve_metered_key_scope(
+        storage_id,
+        account_id=account_id,
+        secret=secret,
+        account_ref=account_ref,
+    )
+    if refs is None or run_scope != "key":
+        return report
     ref = int(t_ref_ms) if t_ref_ms is not None else (report.fetched_at or int(time.time() * 1000))
-    ledger = await _safe_metered_ledger_spend(storage_id, ref, allow_plan_label_for_priced=False)
+    ledger = await _safe_metered_ledger_spend(
+        storage_id,
+        ref,
+        allow_plan_label_for_priced=False,
+        account_ref=refs,
+        scope=run_scope,
+    )
     if ledger is None:
         return report
     row_id = f"{storage_id}:key-spend"
@@ -3648,6 +3672,7 @@ async def fetch_metered_api_key_report(
     *,
     client: httpx.AsyncClient | None = None,
     secret: str = "",
+    account_ref: str | None = None,
     allow_plan_label_for_priced: bool | None = None,
     t_ref_ms: int | None = None,
     db_path: Any = None,
@@ -3655,11 +3680,13 @@ async def fetch_metered_api_key_report(
     """Usage report for metered API-key spend observed in lop's local ledger.
 
     Never requires a specific key prefix and never puts ``secret`` in the report
-    (or logs it); ``secret`` is used only as credential presence / for Z.AI's
-    coding-plan probe. Returns ``None`` when the ledger holds no qualifying
-    metered spend so providers the user never spent on never show a ``$0.00``
-    card. When spend exists but the observed span is under 24h, the spend row
-    renders immediately with ``spend_run_rate=None`` until enough history exists.
+    (or logs it). ``account_ref`` (or the stored credential row matched by
+    ``secret`` / ``account_id``) scopes ledger rows to this key's ``account_ref``
+    only: rows with ``account_ref=None`` or another key's ref are never summed
+    into a ``scope='key'`` figure, and when per-key identity cannot be isolated
+    the fallback suppresses rather than mislabelling a multi-key pool sum as
+    ``API key spend``. Returns ``None`` when no qualifying spend exists or the
+    observed span is under 24h (spend row still renders with ``spend_run_rate=None``).
 
     Z.AI special case: ``zai`` is in ``PLAN_ONLY_PROVIDER_IDS``, so local rows
     from a pay-as-you-go key are stamped ``subscription_api_equivalent``. Only
@@ -3667,11 +3694,22 @@ async def fetch_metered_api_key_report(
     for ``secret`` (or the caller explicitly passes
     ``allow_plan_label_for_priced=True``) do we admit token-priced Z.AI rows.
     """
-    from local_operator.providers.api_key_spend import canonical_storage_provider
+    from local_operator.providers.api_key_spend import (
+        canonical_storage_provider,
+        resolve_metered_key_scope,
+    )
     from local_operator.providers.registry import LOCAL_BILLING_PROVIDER_IDS
 
     storage_id = canonical_storage_provider(provider_id)
     if not storage_id or storage_id in LOCAL_BILLING_PROVIDER_IDS:
+        return None
+    refs, run_scope = resolve_metered_key_scope(
+        storage_id,
+        account_id=account_id,
+        secret=secret,
+        account_ref=account_ref,
+    )
+    if refs is None or run_scope != "key":
         return None
     t_ref_int = int(t_ref_ms) if t_ref_ms is not None else int(time.time() * 1000)
 
@@ -3691,7 +3729,10 @@ async def fetch_metered_api_key_report(
             # Coding plan subscription: never attach subscription allowance
             # token prices as cash burn; only genuine `billed` spend complements.
             return await _augment_oauth_report_with_api_key_spend(
-                plan_report, storage_id, t_ref_ms=t_ref_int
+                plan_report,
+                storage_id,
+                t_ref_ms=t_ref_int,
+                account_ref=refs[0],
             )
         allow_priced_plan = True
 
@@ -3700,6 +3741,8 @@ async def fetch_metered_api_key_report(
         t_ref_int,
         allow_plan_label_for_priced=allow_priced_plan,
         db_path=db_path,
+        account_ref=refs,
+        scope=run_scope,
     )
     if ledger is None:
         return None
@@ -3721,6 +3764,7 @@ async def fetch_usage(
     extra_creds: dict[str, Any] | None = None,
     *,
     renew_openai: RenewBearer | None = None,
+    account_ref: str | None = None,
 ) -> UsageReport | None:
     """Dispatch a provider id to whichever fetcher its credentials can reach.
 
@@ -3814,7 +3858,10 @@ async def fetch_usage(
         if report is None or oauth_kind in _NATIVE_SPEND_FETCHER_KINDS:
             return report
         return await _augment_oauth_report_with_api_key_spend(
-            report, storage_id, t_ref_ms=report.fetched_at
+            report,
+            storage_id,
+            t_ref_ms=report.fetched_at,
+            account_ref=account_ref,
         )
 
     if api_kind == "metered-api-spend":
@@ -3827,6 +3874,7 @@ async def fetch_usage(
                 account_id,
                 client=client,
                 secret=api_key or access_token or "",
+                account_ref=account_ref,
             )
     elif api_key and api_kind is not None:
         if storage_id == "zai" and api_kind == "zai-quota":
@@ -3835,6 +3883,7 @@ async def fetch_usage(
                 account_id,
                 client=client,
                 secret=api_key,
+                account_ref=account_ref,
                 allow_plan_label_for_priced=None,
             )
         # Native API-key routes (OpenRouter, Radient spend, DeepSeek/Moonshot
@@ -3851,7 +3900,9 @@ async def fetch_usage(
         and storage_id not in LOCAL_BILLING_PROVIDER_IDS
         and provider not in PASSIVE_USAGE_PROVIDERS
     ):
-        return await fetch_metered_api_key_report(storage_id, account_id)
+        return await fetch_metered_api_key_report(
+            storage_id, account_id, account_ref=account_ref, secret=api_key or ""
+        )
     return None
 
 
