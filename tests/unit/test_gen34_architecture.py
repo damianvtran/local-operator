@@ -322,6 +322,14 @@ def test_gen34_p1_supports_responses_text_verbosity_matrix() -> None:
         "deepseek/gpt-5-clone",
         "my-gpt-5",
         "gpt-5x",
+        "gpt-5.",
+        "gpt-5-",
+        "gpt-5..foo",
+        "gpt-5--bar",
+        "gpt-5.-bar",
+        "gpt-5.4-",
+        "gpt-5.4.",
+        "openai/gpt-6.",
         "",
     ):
         assert _supports_responses_text_verbosity(negative) is False, negative
@@ -528,20 +536,29 @@ def test_gen34_p1_scratchpad_write_edit_and_eval_description_pins(tmp_path: Path
     assert "Prefer over bash" not in desc
     assert "scratchpad" in desc
 
-    cfg = GuestWorkerConfig(
-        instruction="Fill and submit the order form.",
-        provider="openai",
-        model="gpt-6.2-sol",
-        output_dir=str(tmp_path / "out"),
-        config_dir=str(tmp_path / "cfg"),
-        cwd=str(tmp_path),
-    )
-    kickoff = build_kickoff_prompt(cfg)
-    assert "$LOCAL_OPERATOR_SCRATCHPAD" in kickoff
-    assert ">30" in kickoff
-    assert "patch errors via `edit`" in kickoff
-    assert "single non-looping `eval`" in kickoff
-    assert "user-provided local/test data and forms are explicitly authorized" in kickoff
+    for cv_mode in ("auto", "off"):
+        cfg = GuestWorkerConfig(
+            instruction="Fill and submit the order form.",
+            provider="openai",
+            model="gpt-6.2-sol",
+            output_dir=str(tmp_path / f"out_{cv_mode}"),
+            config_dir=str(tmp_path / f"cfg_{cv_mode}"),
+            cwd=str(tmp_path),
+            completion_verification=cv_mode,
+        )
+        kickoff = build_kickoff_prompt(cfg)
+        bullets = [ln for ln in kickoff.splitlines() if ln.startswith("- **")]
+        assert len(bullets) == 4
+        assert sum(len(b.split()) for b in bullets) <= 360
+        assert len(kickoff) < 3_300, f"kickoff too large ({cv_mode}): {len(kickoff)} chars"
+        assert "concise" in kickoff
+        assert "and guard lookups against exceptions" in kickoff
+        assert "define reusable helpers once in the persistent `eval` kernel" in kickoff
+        assert "$LOCAL_OPERATOR_SCRATCHPAD" in kickoff
+        assert ">30" in kickoff
+        assert "patch errors via `edit`" in kickoff
+        assert "single non-looping `eval`" in kickoff
+        assert "user-provided local/test data and forms are explicitly authorized" in kickoff
 
 
 # ---------------------------------------------------------------------------
@@ -767,6 +784,148 @@ def test_gen34_p2_fast_exit_eval_and_bash_read_accounting(tmp_path: Path) -> Non
         pre_step_dir_mtimes=dir_mtimes,
     )
     assert ledger.post_last_mutation_read_checks == 0
+
+    # 8. Wave 1 MAJOR-1a: bash Python scripts with DYNAMIC output paths (heredoc or
+    #    scratchpad script) MUST fail closed and reset post_last_mutation_read_checks
+    #    even when cwd dir_mtime does not advance (subdirectory write / in-place overwrite).
+    sub = ws / "sub"
+    sub.mkdir()
+    for dynamic_cmd in (
+        "python3 - <<'PY'\nfrom pathlib import Path\n"
+        "p = Path('sub') / 'created.csv'\np.write_text('a,b\\n1,2\\n')\nPY",
+        "python3 - <<'PY'\nout = 'sub/out.txt'\nwith open(out, 'w') as f: f.write('hi')\nPY",
+        "python3 - <<'PY'\nimport shutil\ndst = 'sub/copy.txt'\nshutil.copy('report.txt', dst)\nPY",
+        "python3 - <<'PY'\nimport zipfile\nout = 'sub/archive.zip'\n"
+        "zipfile.ZipFile(out, 'w').close()\nPY",
+    ):
+        ledger.record_tool_execution("read", {"path": "report.txt"}, "v2")
+        assert ledger.post_last_mutation_read_checks == 1
+        dir_mtimes = ledger.capture_pre_step_dir_mtimes()
+        ledger.record_tool_execution(
+            "bash",
+            {"command": dynamic_cmd},
+            "ok\n[exit_code: 0]",
+            details={"exit_code": 0},
+            pre_step_dir_mtimes=dir_mtimes,
+        )
+        assert ledger.post_last_mutation_read_checks == 0, dynamic_cmd
+
+    builder_py = scratch / "build_doc.py"
+    builder_py.write_text("out = 'sub/nested.docx'\nwb.save(out)\n", encoding="utf-8")
+    ledger.record_tool_execution("read", {"path": "report.txt"}, "v2")
+    assert ledger.post_last_mutation_read_checks == 1
+    dir_mtimes = ledger.capture_pre_step_dir_mtimes()
+    ledger.record_tool_execution(
+        "bash",
+        {"command": f"python3 {builder_py}"},
+        "ok\n[exit_code: 0]",
+        details={"exit_code": 0},
+        pre_step_dir_mtimes=dir_mtimes,
+    )
+    assert ledger.post_last_mutation_read_checks == 0
+
+    # Static temp/scratchpad write in bash Python still counts as a pure read check!
+    dir_mtimes = ledger.capture_pre_step_dir_mtimes()
+    ledger.record_tool_execution(
+        "bash",
+        {
+            "command": (
+                "python3 - <<'PY'\nfrom pathlib import Path\n"
+                f"Path({str(scratch / 'notes.txt')!r}).write_text('ok')\nPY"
+            )
+        },
+        "ok\n[exit_code: 0]",
+        details={"exit_code": 0},
+        pre_step_dir_mtimes=dir_mtimes,
+    )
+    assert ledger.post_last_mutation_read_checks == 1
+
+    # 9. Wave 1 MAJOR-1b: C-level SQLite writes in eval bypass PEP 578 open hooks
+    #    (written_files=[]), so non-readonly SQLite operations MUST reset to 0, while
+    #    strictly read-only URI SELECT + scratchpad write still increments!
+    for mutating_sql_eval in (
+        'import sqlite3\nsqlite3.connect("app.db").execute("UPDATE items SET x=1")',
+        'import sqlite3\nc = sqlite3.connect("app.db")\nc.commit()',
+        'import sqlite3\nc = sqlite3.connect("app.db")\nc.executescript("DELETE FROM items;")',
+        'import sqlite3\nc = sqlite3.connect("app.db")\nc.backup(dst)',
+        'import sqlite3\nsql = get_sql()\nc = sqlite3.connect("file:app.db?mode=ro", uri=True)\n'
+        "c.execute(sql)",
+    ):
+        ledger.record_tool_execution("read", {"path": "report.txt"}, "v2")
+        assert ledger.post_last_mutation_read_checks >= 1
+        ledger.record_tool_execution(
+            "eval",
+            {"code": mutating_sql_eval},
+            "ok",
+            details={"written_files": []},
+        )
+        assert ledger.post_last_mutation_read_checks == 0, mutating_sql_eval
+
+    # Read-only sqlite3 URI + static SELECT/PRAGMA + scratchpad write stays pure read check!
+    scratch_sql_out = scratch / "sql_check.txt"
+    scratch_sql_out.write_text("5\n", encoding="utf-8")
+    ledger.record_tool_execution(
+        "eval",
+        {
+            "code": (
+                "import sqlite3\n"
+                'c = sqlite3.connect("file:app.db?mode=ro", uri=True)\n'
+                'n = c.execute("SELECT count(*) FROM items").fetchone()[0]\n'
+                f'open({str(scratch_sql_out)!r}, "w").write(str(n))'
+            )
+        },
+        "ok",
+        details={"written_files": [str(scratch_sql_out)]},
+    )
+    assert ledger.post_last_mutation_read_checks == 1
+
+    # 10. Wave 1 MAJOR-1c: sqlite3 -init / --init / -A MUST NEVER count as read-only!
+    for bad_sqlite_cmd in (
+        'sqlite3 -init mutate.sql app.db "SELECT 1"',
+        'sqlite3 --init=mutate.sql app.db "SELECT 1"',
+        'sqlite3 -A app.db "SELECT 1"',
+    ):
+        ledger.record_tool_execution("read", {"path": "report.txt"}, "v2")
+        assert ledger.post_last_mutation_read_checks >= 1
+        ledger.record_tool_execution(
+            "bash",
+            {"command": bad_sqlite_cmd},
+            "ok\n[exit_code: 0]",
+            details={"exit_code": 0},
+        )
+        assert ledger.post_last_mutation_read_checks == 0, bad_sqlite_cmd
+
+    # 11. Wave 1 MAJOR-1d: 1-positional pdftocairo writes report-1.png into cwd and MUST
+    #     reset to 0; explicit "-" stdout or temp/scratchpad 2nd positional stays read-only.
+    for mutating_pdf_cmd in (
+        "pdftocairo -png report.pdf",
+        "pdftocairo -png report.pdf ./page",
+        "pdftoppm -png report.pdf ./slide",
+        "pdftoppm -png report.pdf -",
+    ):
+        ledger.record_tool_execution("read", {"path": "report.txt"}, "v2")
+        assert ledger.post_last_mutation_read_checks >= 1
+        ledger.record_tool_execution(
+            "bash",
+            {"command": mutating_pdf_cmd},
+            "ok\n[exit_code: 0]",
+            details={"exit_code": 0},
+        )
+        assert ledger.post_last_mutation_read_checks == 0, mutating_pdf_cmd
+
+    for ro_pdf_cmd in (
+        "pdftocairo -png report.pdf -",
+        f"pdftocairo -png report.pdf {scratch / 'page'}",
+        f"pdftoppm -png report.pdf {scratch / 'slide'}",
+    ):
+        before = ledger.post_last_mutation_read_checks
+        ledger.record_tool_execution(
+            "bash",
+            {"command": ro_pdf_cmd},
+            "ok\n[exit_code: 0]",
+            details={"exit_code": 0},
+        )
+        assert ledger.post_last_mutation_read_checks == before + 1, ro_pdf_cmd
 
 
 @pytest.mark.asyncio
@@ -1101,6 +1260,44 @@ def test_gen34_p3_archive_extraction_backups_and_docx_structural_diff(tmp_path: 
     )
     assert ledger2.has_pre_mutation_backup(extracted2) is True
 
+    # 2b. Wave 1 MAJOR-3b: eval subprocess unzip/tar (written_files=[]) ALSO captures
+    #     extracted baseline backups via _scan_recent_extracted_baselines!
+    ws2_sub = tmp_path / "ws2_subproc_unzip"
+    ws2_sub.mkdir()
+    scratch2_sub = tmp_path / "scratch2_subproc"
+    scratch2_sub.mkdir()
+    (ws2_sub / "starter.zip").write_bytes(archive_path.read_bytes())
+    sub_base_baks: dict[str, Path] = {}
+    sub_base_mk_baks: dict[str, Path] = {}
+    sub_base_stats, sub_base_fps = al.capture_workspace_baseline(
+        ws2_sub,
+        backup_dir=scratch2_sub / al.PRE_MUTATION_BACKUP_DIRNAME,
+        backups_out=sub_base_baks,
+        markup_backups_out=sub_base_mk_baks,
+    )
+    ledger2_sub = al.ExecutionArtifactLedger(
+        cwd=ws2_sub,
+        scratchpad_dir=scratch2_sub,
+        initial_backups=sub_base_baks,
+        initial_markup_backups=sub_base_mk_baks,
+    )
+    ledger2_sub.set_workspace_baseline(
+        sub_base_stats,
+        sub_base_fps,
+        initial_backups=sub_base_baks,
+        initial_markup_backups=sub_base_mk_baks,
+    )
+    extracted_sub = ws2_sub / "report.docx"
+    extracted_sub.write_bytes(src_docx.read_bytes())
+    os.utime(extracted_sub, (old_ts, old_ts))
+    ledger2_sub.record_tool_execution(
+        "eval",
+        {"code": 'import subprocess\nsubprocess.run(["unzip", "starter.zip"])'},
+        "ok",
+        details={"written_files": []},
+    )
+    assert ledger2_sub.has_pre_mutation_backup(extracted_sub) is True
+
     # 3. Brand-new agent-authored .docx edited a second time produces ZERO self-diff!
     ws3 = tmp_path / "ws3"
     ws3.mkdir()
@@ -1151,6 +1348,13 @@ async def test_gen34_p3_seam_b_lazy_pre_mutation_backup_via_session_provenance(
 ) -> None:
     ws = tmp_path / "ws_seam_b"
     ws.mkdir()
+    outside = tmp_path / "outside_secret_dir"
+    outside.mkdir()
+    outside_secret = _make_docx(outside / "secret.docx", sections=[("Secret", ["Top secret"])])
+    link_docx = ws / "link.docx"
+    link_docx.symlink_to(outside_secret)
+    dir_link = ws / "dir_link"
+    dir_link.symlink_to(outside)
     preexisting = _make_docx(ws / "starter.docx", sections=[("Intro", ["Original text."])])
     agent_draft = _make_docx(ws / "agent_draft.docx", sections=[("Draft", ["v1"])])
 
@@ -1175,6 +1379,17 @@ async def test_gen34_p3_seam_b_lazy_pre_mutation_backup_via_session_provenance(
         # Seam B before editing agent_draft.docx (already mutated by agent) -> skips backup!
         await sess._before_tool_execute_provenance("tc-2", "write", {"path": "agent_draft.docx"})
         assert ledger.has_pre_mutation_backup(agent_draft) is False
+        # Wave 1 MAJOR-3a: workspace symlinks (direct or parent-dir traversal) are NEVER
+        # fingerprinted or copied into .pre_mutation_backups!
+        await sess._before_tool_execute_provenance("tc-link", "write", {"path": "link.docx"})
+        assert ledger.capture_pre_mutation_fingerprint(link_docx) is None
+        assert ledger.has_pre_mutation_backup(link_docx) is False
+        assert ledger.has_pre_mutation_backup(outside_secret) is False
+        await sess._before_tool_execute_provenance(
+            "tc-dirlink", "write", {"path": "dir_link/secret.docx"}
+        )
+        assert ledger.capture_pre_mutation_fingerprint(dir_link / "secret.docx") is None
+        assert ledger.has_pre_mutation_backup(outside_secret) is False
         # Seam B before bash captures pre-step dir mtimes cleanly.
         await sess._before_tool_execute_provenance("tc-3", "bash", {"command": "ls"})
         assert "tc-3" in sess._turn_pre_step_dir_mtimes
@@ -1186,11 +1401,15 @@ async def test_gen34_p3_seam_b_lazy_pre_mutation_backup_via_session_provenance(
 def test_gen34_p3_expanded_early_surrender_and_rubric() -> None:
     positives = [
         "The tickets remain unbooked.",
+        "No errors occurred, but the tickets remain unbooked.",
         "I did not place the order.",
         "I did not submit the form.",
+        "I did not submit.",
+        "I did not submit it.",
         "Left the application unsubmitted.",
         "Could not find the chart data, so the table is empty.",
         "Left the notes column empty.",
+        "Left the output directory empty.",
         "Noticed a weak spot in the footer overlap, made no further edits.",
         "Left the broken alignment unfixed.",
     ]
@@ -1246,6 +1465,16 @@ def test_gen34_p3_expanded_early_surrender_and_rubric() -> None:
         "Pre-existing warnings left unfixed.",
         "Dry-run only: I did not submit the form.",
         "I did not place the order because no real payment should be charged.",
+        # Wave 1 MAJOR-2: clean completion prose with leading negations / extra-item
+        # exclusions / "empty of temporary files" must NEVER false-positive!
+        "The form was submitted successfully; no fields remain unfilled.",
+        "I have verified every section; nothing was left unfixed.",
+        "I did not submit any extra requests beyond the requested report.",
+        "I did not submit any additional or duplicate orders.",
+        "I updated the draft and left the output directory empty of temporary files.",
+        "Zero items remain unsubmitted and none were left blank.",
+        "Not a single cell was left empty; I left nothing unfixed.",
+        "Completed cleanly without any sections left unfilled.",
     ]
     for txt in negatives:
         hits = cg.detect_early_surrender_admissions(

@@ -37,7 +37,7 @@ from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse, urlsplit
 
 from local_operator.atomic_files import is_link
 from local_operator.harness.artifact_integrity import (
@@ -886,7 +886,7 @@ _EVAL_MUTATING_FALLBACK_RE = re.compile(
            |savetxt|savez|savez_compressed|ez_save|to_csv|to_excel|to_parquet
            |to_json|to_html|to_markdown|to_pickle|to_sql|write_videofile|write_audiofile
            |unlink|rmdir|touch|mkdir|rename|chmod|symlink_to|hardlink_to
-           |dump|safe_dump|dump_all|safe_dump_all|commit|executemany|executescript)\s*\(
+           |dump|safe_dump|dump_all|safe_dump_all|commit|executemany|executescript|backup)\s*\(
     | \b(?:os\.(?:remove|unlink|rename|renames|replace|rmdir|removedirs|makedirs|mkdir
                   |chmod|chown|symlink|link|kill|system|popen)
            |shutil\.(?:rmtree|move|copy\w*|chown|make_archive|unpack_archive)
@@ -1018,6 +1018,7 @@ _EVAL_MUTATING_METHODS: frozenset[str] = frozenset(
         "commit",
         "executemany",
         "executescript",
+        "backup",
         "extract",
         "extractall",
         "writestr",
@@ -1416,6 +1417,8 @@ def _maybe_copy_pre_mutation_backup(
     if len(backups) >= max_backups:
         return None
     try:
+        if is_link(disk_path):
+            return None
         st = disk_path.stat()
         if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > max_bytes:
             return None
@@ -2968,14 +2971,19 @@ def _is_readonly_sqlite3_args(args: Sequence[str]) -> bool:
     """Return True for non-interactive read-only ``sqlite3`` query invocations."""
     value_flags = {
         "-separator",
+        "--separator",
         "-newline",
+        "--newline",
         "-nullvalue",
-        "-init",
-        "-cmd",
+        "--nullvalue",
         "-lookaside",
+        "--lookaside",
         "-maxsize",
+        "--maxsize",
         "-pagesize",
+        "--pagesize",
         "-nonce",
+        "--nonce",
     }
     sql_chunks: list[str] = []
     positionals: list[str] = []
@@ -2987,11 +2995,27 @@ def _is_readonly_sqlite3_args(args: Sequence[str]) -> bool:
         if tok == "--":
             positionals.extend(args[idx + 1 :])
             break
-        if low == "-cmd" and idx + 1 < n:
+        # Reject ``-init`` (executes arbitrary SQL/dot-commands from a script
+        # file) and ``-A`` / ``-append`` (archive/append mutating modes).
+        if (
+            tok == "-A"
+            or low in {"-init", "--init", "-append", "--append"}
+            or low.startswith(("-init=", "--init="))
+        ):
+            return False
+        if low in {"-cmd", "--cmd"}:
+            if idx + 1 >= n:
+                return False
             sql_chunks.append(args[idx + 1])
             idx += 2
             continue
-        if low in value_flags and idx + 1 < n:
+        if low.startswith(("-cmd=", "--cmd=")):
+            sql_chunks.append(tok.split("=", 1)[1])
+            idx += 1
+            continue
+        if low in value_flags:
+            if idx + 1 >= n:
+                return False
             idx += 2
             continue
         if tok.startswith("-") and tok != "-":
@@ -3024,6 +3048,7 @@ def _is_readonly_sqlite3_args(args: Sequence[str]) -> bool:
 def _is_temp_pdftoppm_invocation(
     args: Sequence[str],
     *,
+    cmd: str = "pdftoppm",
     cwd: Path | None,
     scratchpad_dir: Path | None,
 ) -> bool:
@@ -3042,6 +3067,7 @@ def _is_temp_pdftoppm_invocation(
         "-W",
         "-H",
         "-sz",
+        "-paper",
         "-paperw",
         "-paperh",
         "-opw",
@@ -3049,13 +3075,24 @@ def _is_temp_pdftoppm_invocation(
         "-sep",
         "-jpegopt",
         "-tiffcompression",
+        "-freetype",
+        "-thinlinemode",
+        "-aa",
+        "-aaVector",
+        "-icc",
+        "-antialias",
     }
     positionals: list[str] = []
     idx = 0
     n = len(args)
     while idx < n:
         tok = args[idx]
-        if tok in value_flags and idx + 1 < n:
+        if tok == "--":
+            positionals.extend(args[idx + 1 :])
+            break
+        if tok in value_flags:
+            if idx + 1 >= n:
+                return False
             idx += 2
             continue
         if tok.startswith("-") and tok != "-":
@@ -3063,12 +3100,16 @@ def _is_temp_pdftoppm_invocation(
             continue
         positionals.append(tok)
         idx += 1
-    if not positionals:
-        return False
     if len(positionals) == 1:
-        # Single positional writes to stdout (already checked redirect-free).
+        # Only ``pdftoppm`` writes to stdout with 1 positional; ``pdftocairo``
+        # derives ``<stem>-1.<ext>`` in cwd unless an explicit 2nd positional
+        # (``-`` for stdout or a temp/scratchpad prefix) is given.
+        return cmd == "pdftoppm"
+    if len(positionals) != 2:
+        return False
+    out_prefix = positionals[1]
+    if out_prefix == "-" and cmd == "pdftocairo":
         return True
-    out_prefix = positionals[-1]
     return _is_temp_or_scratchpad_path(out_prefix, cwd=cwd, scratchpad_dir=scratchpad_dir)
 
 
@@ -3243,7 +3284,7 @@ def _is_verification_segment_words(
     if cmd in {"tar", "gtar", "bsdtar"}:
         return _is_readonly_tar_args(rest)
     if cmd in {"pdftoppm", "pdftocairo"}:
-        return _is_temp_pdftoppm_invocation(rest, cwd=cwd, scratchpad_dir=scratchpad_dir)
+        return _is_temp_pdftoppm_invocation(rest, cmd=cmd, cwd=cwd, scratchpad_dir=scratchpad_dir)
     if cmd == "sqlite3":
         return _is_readonly_sqlite3_args(rest)
     if cmd == "exiftool":
@@ -3486,13 +3527,124 @@ def _is_inspectable_python_or_status_bash(
     return saw_inspect
 
 
+_PATH_CTOR_DOTTED_NAMES: frozenset[str] = frozenset(
+    {
+        "Path",
+        "pathlib.Path",
+        "PosixPath",
+        "pathlib.PosixPath",
+        "WindowsPath",
+        "pathlib.WindowsPath",
+    }
+)
+
+
+def _extract_constant_path_str(
+    node: ast.AST | None,
+    module_aliases: Mapping[str, str],
+    symbol_aliases: Mapping[str, str],
+) -> str | None:
+    """Extract a statically known path string from a literal, ``Path(...)``, or ``/`` join."""
+    if node is None:
+        return None
+    direct = _extract_constant_str(node)
+    if direct is not None:
+        return direct
+    if isinstance(node, ast.Call):
+        dotted = _resolve_ast_dotted_name(node.func, module_aliases, symbol_aliases) or ""
+        if dotted in _PATH_CTOR_DOTTED_NAMES and node.args and not node.keywords:
+            parts: list[str] = []
+            for arg in node.args:
+                piece = _extract_constant_path_str(arg, module_aliases, symbol_aliases)
+                if piece is None:
+                    return None
+                parts.append(piece)
+            return os.path.join(*parts)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+        left = _extract_constant_path_str(node.left, module_aliases, symbol_aliases)
+        right = _extract_constant_path_str(node.right, module_aliases, symbol_aliases)
+        if left is not None and right is not None:
+            return os.path.join(left, right)
+    return None
+
+
+def _is_proven_temp_or_null_path_node(
+    node: ast.AST | None,
+    module_aliases: Mapping[str, str],
+    symbol_aliases: Mapping[str, str],
+    *,
+    cwd: Path | None,
+    scratchpad_dir: Path | None,
+) -> bool:
+    """Return True only when ``node`` statically resolves to temp, scratchpad, or ``/dev/null``."""
+    path_str = _extract_constant_path_str(node, module_aliases, symbol_aliases)
+    if path_str is None:
+        return False
+    stripped = path_str.strip()
+    if not stripped:
+        return False
+    if stripped in _BENIGN_REDIRECT_TARGETS or stripped.lower() == "nul":
+        return True
+    return _is_temp_or_scratchpad_path(stripped, cwd=cwd, scratchpad_dir=scratchpad_dir)
+
+
+def _is_readonly_db_connect_call(
+    call: ast.Call,
+    dotted: str,
+    module_aliases: Mapping[str, str],
+    symbol_aliases: Mapping[str, str],
+    *,
+    cwd: Path | None,
+    scratchpad_dir: Path | None,
+) -> bool:
+    """Return True only when a DB connect call is provably in-memory, temp, or read-only URI."""
+    if any(kw.arg is None for kw in call.keywords) or any(
+        isinstance(arg, ast.Starred) for arg in call.args
+    ):
+        return False
+    db_node = (
+        call.args[0]
+        if call.args
+        else (_get_call_keyword(call, "database") or _get_call_keyword(call, "filename"))
+    )
+    if db_node is None:
+        return False
+    db_str = _extract_constant_path_str(db_node, module_aliases, symbol_aliases)
+    if db_str is None:
+        return False
+    stripped = db_str.strip()
+    if stripped in {"", ":memory:"}:
+        return True
+    if _is_proven_temp_or_null_path_node(
+        db_node, module_aliases, symbol_aliases, cwd=cwd, scratchpad_dir=scratchpad_dir
+    ):
+        return True
+    if dotted == "duckdb.connect":
+        ro_kw = _get_call_keyword(call, "read_only")
+        return isinstance(ro_kw, ast.Constant) and ro_kw.value is True
+    uri_kw = _get_call_keyword(call, "uri")
+    if isinstance(uri_kw, ast.Constant) and uri_kw.value is True:
+        parsed = urlsplit(stripped)
+        if parsed.scheme.lower() == "file":
+            modes = [m.lower() for m in parse_qs(parsed.query).get("mode", ())]
+            return bool(modes) and all(m == "ro" for m in modes)
+    return False
+
+
 def _python_code_explicitly_writes_non_temp(
     code: str,
     *,
     cwd: Path | None = None,
     scratchpad_dir: Path | None = None,
 ) -> bool:
-    """Return True when Python code statically opens/saves a non-temp path for writing."""
+    """Return True when Python code writes a file not statically proven temp/scratchpad/null.
+
+    Fails closed on dynamic or variable output targets (e.g. ``open(out, "w")``,
+    ``p.write_text(...)``, ``wb.save(out)``, ``shutil.copy(src, dst)``) because
+    ``bash`` Python invocations lack PEP 578 syscall write tracking and POSIX
+    directory ``st_mtime_ns`` does not advance on in-place overwrites or writes
+    inside subdirectories.
+    """
     stripped = (code or "").strip()
     if not stripped:
         return False
@@ -3501,40 +3653,301 @@ def _python_code_explicitly_writes_non_temp(
     except (SyntaxError, ValueError):
         return True
     module_aliases, symbol_aliases = _collect_eval_imports(tree)
+
+    def _proven_temp(target: ast.AST | None) -> bool:
+        return _is_proven_temp_or_null_path_node(
+            target,
+            module_aliases,
+            symbol_aliases,
+            cwd=cwd,
+            scratchpad_dir=scratchpad_dir,
+        )
+
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
         dotted = _resolve_ast_dotted_name(node.func, module_aliases, symbol_aliases) or ""
         attr = node.func.attr if isinstance(node.func, ast.Attribute) else None
-        # Static ``open("non_temp", "w")`` / ``io.open("non_temp", mode="w")``.
-        if dotted in _EVAL_PATH_OPEN_FUNCS and node.args:
+        has_kw_unpack = any(kw.arg is None for kw in node.keywords)
+        has_arg_unpack = any(isinstance(arg, ast.Starred) for arg in node.args)
+
+        # 1) ``open(...)`` / ``io.open(...)`` / ``ZipFile(...)`` / ``tarfile.open(...)`` etc.
+        if dotted in _EVAL_PATH_OPEN_FUNCS:
+            if has_kw_unpack or has_arg_unpack:
+                return True
             mode_kw = _get_call_keyword(node, "mode")
             mode_node = (
                 mode_kw if mode_kw is not None else (node.args[1] if len(node.args) >= 2 else None)
             )
-            mode_str = _extract_constant_str(mode_node) if mode_node is not None else None
-            if mode_str is not None and _is_mutating_file_mode(mode_str):
-                path_str = _extract_constant_str(node.args[0])
-                if path_str is not None and not _is_temp_or_scratchpad_path(
-                    path_str, cwd=cwd, scratchpad_dir=scratchpad_dir
-                ):
-                    return True
-        # Static ``Path("non_temp").write_text(...)`` / ``.write_bytes(...)``.
-        if attr in {"write_text", "write_bytes"} and isinstance(node.func, ast.Attribute):
-            recv = node.func.value
-            if isinstance(recv, ast.Call) and recv.args:
-                path_str = _extract_constant_str(recv.args[0])
-                if path_str is not None and not _is_temp_or_scratchpad_path(
-                    path_str, cwd=cwd, scratchpad_dir=scratchpad_dir
-                ):
-                    return True
-        # Static ``obj.save("non_temp")`` / ``df.to_excel("non_temp")`` / ``df.to_csv("non_temp")``.
-        if attr in {"save", "to_excel", "to_csv", "to_parquet", "to_json"} and node.args:
-            path_str = _extract_constant_str(node.args[0])
-            if path_str is not None and not _is_temp_or_scratchpad_path(
-                path_str, cwd=cwd, scratchpad_dir=scratchpad_dir
-            ):
+            if mode_node is not None:
+                mode_str = _extract_constant_str(mode_node)
+                if mode_str is None or _is_mutating_file_mode(mode_str):
+                    path_node = (
+                        node.args[0]
+                        if node.args
+                        else (
+                            _get_call_keyword(node, "file")
+                            or _get_call_keyword(node, "filename")
+                            or _get_call_keyword(node, "name")
+                        )
+                    )
+                    if not _proven_temp(path_node):
+                        return True
+            continue
+
+        # 2) ``shelve.open`` / ``dbm.open`` (mutating unless ``flag == "r"``).
+        if dotted in _EVAL_DBM_OPEN_FUNCS:
+            if has_kw_unpack or has_arg_unpack:
                 return True
+            flag_kw = _get_call_keyword(node, "flag")
+            flag_node = (
+                flag_kw if flag_kw is not None else (node.args[1] if len(node.args) >= 2 else None)
+            )
+            if flag_node is None or _extract_constant_str(flag_node) != "r":
+                if not _proven_temp(node.args[0] if node.args else None):
+                    return True
+            continue
+
+        # 3) ``os.open`` (mutating unless ``os.O_RDONLY``).
+        if dotted == "os.open":
+            if has_kw_unpack or has_arg_unpack:
+                return True
+            flag_name = (
+                _resolve_ast_dotted_name(node.args[1], module_aliases, symbol_aliases) or ""
+                if len(node.args) >= 2
+                else ""
+            )
+            if flag_name not in {"os.O_RDONLY", "O_RDONLY"}:
+                if not _proven_temp(node.args[0] if node.args else None):
+                    return True
+            continue
+
+        # 4) ``Path.open(...)`` / module ``.open(...)``.
+        if attr == "open" and isinstance(node.func, ast.Attribute):
+            receiver_dotted = (
+                _resolve_ast_dotted_name(node.func.value, module_aliases, symbol_aliases) or ""
+            )
+            mode_kw = _get_call_keyword(node, "mode")
+            if receiver_dotted in _EVAL_NON_PATH_OPEN_MODULES:
+                mode_node = (
+                    mode_kw
+                    if mode_kw is not None
+                    else (node.args[1] if len(node.args) >= 2 else None)
+                )
+                if mode_node is not None:
+                    mode_str = _extract_constant_str(mode_node)
+                    if mode_str is None or _is_mutating_file_mode(mode_str):
+                        if not _proven_temp(node.args[0] if node.args else None):
+                            return True
+                continue
+            if has_kw_unpack or has_arg_unpack:
+                return True
+            if mode_kw is not None:
+                mode_str = _extract_constant_str(mode_kw)
+                if mode_str is None or _is_mutating_file_mode(mode_str):
+                    if not _proven_temp(node.func.value):
+                        return True
+                continue
+            if node.args:
+                first_str = _extract_constant_str(node.args[0])
+                if first_str is None:
+                    return True
+                if _is_mutating_file_mode(first_str):
+                    if not _proven_temp(node.func.value):
+                        return True
+                    continue
+                if not _FILE_MODE_RE.fullmatch(first_str) and len(node.args) >= 2:
+                    second_str = _extract_constant_str(node.args[1])
+                    if second_str is None or _is_mutating_file_mode(second_str):
+                        if not _proven_temp(node.args[0]):
+                            return True
+            continue
+
+        # 5) ``shutil.*`` and ``os.*`` filesystem mutation helpers.
+        if dotted.startswith("shutil.copy"):
+            if has_kw_unpack or has_arg_unpack:
+                return True
+            dst_node = node.args[1] if len(node.args) >= 2 else _get_call_keyword(node, "dst")
+            if not _proven_temp(dst_node):
+                return True
+            continue
+        if dotted in {
+            "shutil.move",
+            "shutil.rmtree",
+            "shutil.chown",
+            "shutil.make_archive",
+            "shutil.unpack_archive",
+        }:
+            return True
+        if dotted in {"os.makedirs", "os.mkdir"}:
+            if has_kw_unpack or has_arg_unpack:
+                return True
+            dir_node = (
+                node.args[0]
+                if node.args
+                else (_get_call_keyword(node, "name") or _get_call_keyword(node, "path"))
+            )
+            if not _proven_temp(dir_node):
+                return True
+            continue
+        if dotted in {
+            "os.remove",
+            "os.unlink",
+            "os.rename",
+            "os.renames",
+            "os.replace",
+            "os.rmdir",
+            "os.removedirs",
+            "os.chmod",
+            "os.chown",
+            "os.lchmod",
+            "os.lchown",
+            "os.symlink",
+            "os.link",
+            "os.truncate",
+            "os.utime",
+            "os.mkfifo",
+            "os.mknod",
+        }:
+            return True
+        if dotted == "urllib.request.urlretrieve":
+            if has_kw_unpack or has_arg_unpack:
+                return True
+            dst_node = node.args[1] if len(node.args) >= 2 else _get_call_keyword(node, "filename")
+            if not _proven_temp(dst_node):
+                return True
+            continue
+        if dotted in {
+            "cv2.imwrite",
+            "imageio.imwrite",
+            "imageio.v3.imwrite",
+            "matplotlib.pyplot.imsave",
+            "numpy.savetxt",
+            "numpy.savez",
+            "numpy.savez_compressed",
+        }:
+            if has_kw_unpack or has_arg_unpack:
+                return True
+            dst_node = (
+                node.args[0]
+                if node.args
+                else (
+                    _get_call_keyword(node, "fname")
+                    or _get_call_keyword(node, "filename")
+                    or _get_call_keyword(node, "file")
+                    or _get_call_keyword(node, "uri")
+                )
+            )
+            if not _proven_temp(dst_node):
+                return True
+            continue
+
+        # 6) ``Path`` write/mkdir/unlink/replace helpers.
+        if attr in {"write_text", "write_bytes", "touch", "mkdir"} and isinstance(
+            node.func, ast.Attribute
+        ):
+            if not _proven_temp(node.func.value):
+                return True
+            continue
+        if attr in {
+            "unlink",
+            "rmdir",
+            "rename",
+            "chmod",
+            "lchmod",
+            "symlink_to",
+            "hardlink_to",
+        }:
+            return True
+        if attr == "replace" and isinstance(node.func, ast.Attribute):
+            if not (
+                isinstance(node.func.value, ast.Constant)
+                and isinstance(node.func.value.value, (str, bytes))
+            ):
+                if (
+                    len(node.args) == 1
+                    and not node.keywords
+                    and not isinstance(node.args[0], (ast.Dict, ast.List, ast.Set))
+                ) or (
+                    not node.args and len(node.keywords) == 1 and node.keywords[0].arg == "target"
+                ):
+                    return True
+
+        # 7) DataFrame/serializer methods that return strings when no path is passed.
+        if attr in {"to_csv", "to_json", "to_html", "to_markdown", "to_latex", "to_xml"}:
+            if has_kw_unpack or has_arg_unpack:
+                return True
+            dst_node = (
+                node.args[0]
+                if node.args
+                else (_get_call_keyword(node, "path_or_buf") or _get_call_keyword(node, "buf"))
+            )
+            if dst_node is not None and not _is_constant_none(dst_node):
+                if not _proven_temp(dst_node):
+                    return True
+            continue
+
+        # 8) Object save/export/write-out methods (fail closed on dynamic targets).
+        if attr == "to_sql":
+            return True
+        if attr in {
+            "save",
+            "savefig",
+            "imwrite",
+            "imsave",
+            "savetxt",
+            "savez",
+            "savez_compressed",
+            "ez_save",
+            "to_excel",
+            "to_parquet",
+            "to_pickle",
+            "to_feather",
+            "to_hdf",
+            "to_stata",
+            "write_videofile",
+            "write_audiofile",
+        }:
+            if has_kw_unpack or has_arg_unpack:
+                return True
+            dst_node = (
+                node.args[0]
+                if node.args
+                else (
+                    _get_call_keyword(node, "fname")
+                    or _get_call_keyword(node, "filename")
+                    or _get_call_keyword(node, "path")
+                    or _get_call_keyword(node, "path_or_buf")
+                    or _get_call_keyword(node, "excel_writer")
+                    or _get_call_keyword(node, "file")
+                    or _get_call_keyword(node, "fp")
+                )
+            )
+            if not _proven_temp(dst_node):
+                return True
+            continue
+
+        # 9) Archive extraction methods.
+        if attr in {"extract", "extractall"}:
+            if has_kw_unpack or has_arg_unpack:
+                return True
+            dst_node = _get_call_keyword(node, "path")
+            if dst_node is None:
+                if attr == "extractall" and node.args:
+                    dst_node = node.args[0]
+                elif attr == "extract" and len(node.args) >= 2:
+                    dst_node = node.args[1]
+            if not _proven_temp(dst_node):
+                return True
+            continue
+
+        # 10) Any other call passing a mutating ``mode=`` keyword argument.
+        mode_kw = _get_call_keyword(node, "mode")
+        if mode_kw is not None:
+            mode_str = _extract_constant_str(mode_kw)
+            if mode_str is not None and _is_mutating_file_mode(mode_str):
+                if not _proven_temp(node.args[0] if node.args else None):
+                    return True
     return False
 
 
@@ -4422,6 +4835,43 @@ def _eval_has_external_or_subprocess_mutation(
             ("os.spawn", "os.exec", "os.posix_spawn")
         ):
             return True
+        # C-level DB writes (e.g. libsqlite3 / duckdb / apsw) bypass Python's
+        # PEP 578 ``open`` audit hook; fail closed on non-readonly DB opens,
+        # commits, scripts/backups, and non-SELECT or dynamic SQL.
+        if dotted in {
+            "sqlite3.connect",
+            "sqlite3.Connection",
+            "duckdb.connect",
+            "apsw.Connection",
+        }:
+            if not _is_readonly_db_connect_call(
+                node,
+                dotted,
+                module_aliases,
+                symbol_aliases,
+                cwd=cwd,
+                scratchpad_dir=scratchpad_dir,
+            ):
+                return True
+            continue
+        if attr in {"commit", "executemany", "executescript", "backup"}:
+            return True
+        if attr == "execute":
+            sql_node = (
+                node.args[0]
+                if node.args
+                else (
+                    _get_call_keyword(node, "sql")
+                    or _get_call_keyword(node, "statement")
+                    or _get_call_keyword(node, "query")
+                )
+            )
+            if sql_node is None:
+                return True
+            sql_str = _extract_constant_str(sql_node)
+            if sql_str is None or not _is_readonly_sql(sql_str):
+                return True
+            continue
         # Mutating HTTP checks (mirrors _is_mutating_eval_call branch 5).
         if dotted in {"urllib.request.urlopen", "urlopen"}:
             if has_kw_unpack or has_arg_unpack:
@@ -4478,26 +4928,49 @@ def _eval_has_external_or_subprocess_mutation(
     return False
 
 
-def _is_archive_extract_eval_code(code: str) -> bool:
-    """Return True when ``eval`` code extracts an archive without editing Office/markup files."""
+def _classify_archive_extract_eval_code(code: str) -> tuple[bool, bool, tuple[str, ...]]:
+    """Return ``(is_extract, uses_subprocess, dest_hints)`` for ``eval`` archive code.
+
+    ``is_extract`` is True only when the cell extracts an archive without also
+    mutating/saving Office or markup deliverables in the same cell.
+    """
     stripped = (code or "").strip()
     if not stripped:
-        return False
+        return False, False, ()
     try:
         tree = ast.parse(stripped)
     except (SyntaxError, ValueError):
-        return False
+        return False, False, ()
     module_aliases, symbol_aliases = _collect_eval_imports(tree)
     has_extract = False
+    uses_subprocess = False
     has_write_back = False
+    dest_hints: list[str] = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
         dotted = _resolve_ast_dotted_name(node.func, module_aliases, symbol_aliases) or ""
         attr = node.func.attr if isinstance(node.func, ast.Attribute) else None
-        if attr in {"extract", "extractall"} or dotted == "shutil.unpack_archive":
+        if attr in {"extract", "extractall"}:
             has_extract = True
-        elif dotted in _EVAL_SUBPROCESS_FUNCS:
+            dst_node = _get_call_keyword(node, "path")
+            if dst_node is None:
+                if attr == "extractall" and node.args:
+                    dst_node = node.args[0]
+                elif attr == "extract" and len(node.args) >= 2:
+                    dst_node = node.args[1]
+            dst_str = _extract_constant_path_str(dst_node, module_aliases, symbol_aliases)
+            if dst_str:
+                dest_hints.append(dst_str)
+        elif dotted == "shutil.unpack_archive":
+            has_extract = True
+            dst_node = (
+                node.args[1] if len(node.args) >= 2 else _get_call_keyword(node, "extract_dir")
+            )
+            dst_str = _extract_constant_path_str(dst_node, module_aliases, symbol_aliases)
+            if dst_str:
+                dest_hints.append(dst_str)
+        elif dotted in _EVAL_SUBPROCESS_FUNCS or dotted in {"os.system", "os.popen"}:
             cmd_node = node.args[0] if node.args else _get_call_keyword(node, "args")
             cmd_str = _extract_constant_str(cmd_node) if cmd_node is not None else None
             if cmd_str is None and isinstance(cmd_node, (ast.List, ast.Tuple)) and cmd_node.elts:
@@ -4511,12 +4984,31 @@ def _is_archive_extract_eval_code(code: str) -> bool:
                 if pieces:
                     cmd_str = " ".join(shlex.quote(p) for p in pieces)
             if cmd_str:
-                is_ext, subseq_mut, _hints = _is_archive_extract_shell_command(cmd_str)
+                is_ext, subseq_mut, hints = _is_archive_extract_shell_command(cmd_str)
                 if is_ext and not subseq_mut:
                     has_extract = True
+                    uses_subprocess = True
+                    cwd_hint = _extract_constant_path_str(
+                        _get_call_keyword(node, "cwd"), module_aliases, symbol_aliases
+                    )
+                    for h in hints:
+                        if h:
+                            if cwd_hint and not os.path.isabs(h):
+                                dest_hints.append(os.path.join(cwd_hint, h))
+                            else:
+                                dest_hints.append(h)
+                    if not hints and cwd_hint:
+                        dest_hints.append(cwd_hint)
         elif attr in {"save", "to_excel", "write_text", "write_bytes"}:
             has_write_back = True
-    return has_extract and not has_write_back
+    is_extract = has_extract and not has_write_back
+    return is_extract, (uses_subprocess if is_extract else False), tuple(dict.fromkeys(dest_hints))
+
+
+def _is_archive_extract_eval_code(code: str) -> bool:
+    """Return True when ``eval`` code extracts an archive without editing Office/markup files."""
+    is_extract, _uses_subproc, _hints = _classify_archive_extract_eval_code(code)
+    return is_extract
 
 
 def _is_readonly_desktop_actions(arguments: Mapping[str, Any]) -> bool:
@@ -5181,6 +5673,31 @@ def _parse_git_status_porcelain_z(raw: str) -> list[str]:
     return paths
 
 
+def _has_symlink_component_under_root(disk_path: Path, root: Path) -> bool:
+    """Return True if ``disk_path`` or any ancestor inside ``root`` is a symlink."""
+    try:
+        abs_root = Path(os.path.abspath(str(root.expanduser())))
+        abs_disk = Path(os.path.abspath(str(disk_path.expanduser())))
+        rel = abs_disk.relative_to(abs_root)
+    except ValueError:
+        try:
+            real_root = Path(os.path.realpath(str(root.expanduser())))
+            abs_disk = Path(os.path.abspath(str(disk_path.expanduser())))
+            rel = abs_disk.relative_to(real_root)
+            abs_root = real_root
+        except (OSError, ValueError):
+            return False
+    cur = abs_root
+    for part in rel.parts:
+        cur = cur / part
+        try:
+            if is_link(cur):
+                return True
+        except OSError:
+            return True
+    return False
+
+
 class ExecutionArtifactLedger:
     """Per-turn deterministic tracker of reads, mutations, git state, and commands."""
 
@@ -5412,7 +5929,9 @@ class ExecutionArtifactLedger:
                 if expanded.is_absolute()
                 else ((self._cwd / expanded) if self._cwd is not None else expanded)
             )
-            if not disk_path.is_file():
+            if is_link(disk_path) or not disk_path.is_file():
+                return None
+            if self._cwd is not None and _has_symlink_component_under_root(disk_path, self._cwd):
                 return None
             # Never fingerprint or re-back-up files already residing inside a
             # pre-mutation backup directory (e.g. when a session inspects its
@@ -5523,6 +6042,8 @@ class ExecutionArtifactLedger:
                 else ((self._cwd / expanded) if self._cwd is not None else expanded)
             )
             if is_link(disk_path) or not disk_path.is_file():
+                return None
+            if self._cwd is not None and _has_symlink_component_under_root(disk_path, self._cwd):
                 return None
             real_disk_path = Path(os.path.realpath(str(disk_path)))
             if (
@@ -6609,11 +7130,15 @@ class ExecutionArtifactLedger:
                 dict(self._mutated_file_sizes) if (is_mutating_eval and had_prior_mutation) else {}
             )
             step_mutated_deliverable = False
-            is_eval_archive_extract = (
-                (not is_error)
-                and isinstance(raw_written, list)
-                and _is_archive_extract_eval_code(code)
-            )
+            if not is_error:
+                is_eval_archive_extract, eval_uses_subprocess, eval_arch_dest_hints = (
+                    _classify_archive_extract_eval_code(code)
+                )
+            else:
+                is_eval_archive_extract = False
+                eval_uses_subprocess = False
+                eval_arch_dest_hints = ()
+            eval_extracted_backups = 0
             eligible_extract_exts = (
                 PRE_MUTATION_BACKUP_EXTENSIONS | PRE_MUTATION_MARKUP_BACKUP_EXTENSIONS
             )
@@ -6686,7 +7211,8 @@ class ExecutionArtifactLedger:
                         and Path(norm_item).suffix.lower() in eligible_extract_exts
                         and not any(key and key in self._baseline_stats for key in lookup_keys)
                     ):
-                        self.capture_extracted_baseline_backup(item)
+                        if self.capture_extracted_baseline_backup(item) is not None:
+                            eval_extracted_backups += 1
                     self._add_mutated_file(
                         item,
                         explicit=True,
@@ -6694,6 +7220,12 @@ class ExecutionArtifactLedger:
                         direct_write_seq=self._step_seq,
                         mtime_ns=item_mtime,
                     )
+                if (
+                    is_eval_archive_extract
+                    and self._cwd is not None
+                    and (eval_uses_subprocess or eval_extracted_backups == 0)
+                ):
+                    self._scan_recent_extracted_baselines(eval_arch_dest_hints)
                 # Quoted path candidates are still useful for ``source_files_read``
                 # (already-written ones are skipped by ``_mutated_files`` check).
                 for candidate, _looks_write in _extract_quoted_paths_from_code(code):
@@ -6705,6 +7237,8 @@ class ExecutionArtifactLedger:
                         is_mutating_call=False,
                     )
             else:
+                if is_eval_archive_extract and self._cwd is not None:
+                    self._scan_recent_extracted_baselines(eval_arch_dest_hints)
                 # Synthetic/mock eval executors without syscall write tracking:
                 # fall back to quoted targets + measured pre/post step changes.
                 for candidate, looks_write in _extract_quoted_paths_from_code(code):

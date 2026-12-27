@@ -24,7 +24,7 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -2987,16 +2987,30 @@ _EARLY_SURRENDER_SENTENCE_SCOPE_EXEMPTION_RE = re.compile(
     r"\b(?:pre-?existing|unrelated|out[- ]of[- ]scope)\b",
     re.IGNORECASE,
 )
+_EARLY_SURRENDER_CLAUSE_SPLIT_RE = re.compile(
+    r"[;:,—]|\b(?:but|however|though|although|yet|while|whereas)\b",
+    re.IGNORECASE,
+)
+_EARLY_SURRENDER_LEADING_NEGATION_RE = re.compile(
+    r"\b(?:no|none|nothing|zero|neither|not\s+a\s+single|without\s+any)\b",
+    re.IGNORECASE,
+)
+_EARLY_SURRENDER_LEFT_HEAD_RE = re.compile(r"^(?:left|leaving)\b", re.IGNORECASE)
 _EARLY_SURRENDER_UNCOMPLETED_ACTION_RE = re.compile(
     r"\b(?:"
     r"remain(?:s|ed|ing)?\s+"
     r"(?:unbooked|unsubmitted|unplaced|uncompleted|unpurchased|unpaid|unsent|unfilled)"
     r"|(?:i|we)\s+(?:did\s+not|didn't|have\s+not|haven't)\s+(?:actually\s+)?"
-    r"(?:place|submit|complete|finalize|confirm|send|book|purchase)\s+"
-    r"(?:the|an?|any|this|that)\s+"
+    r"(?:place|submit(?:ted)?|complete[d]?|finalize[d]?|confirm(?:ed)?|send|sent|"
+    r"book(?:ed)?|purchase[d]?)\s+"
+    r"(?:the|an?|any|this|that|my|our)\s+"
+    r"(?:(?:final|requested|completed|filled|updated|order|booking|checkout|"
+    r"payment|registration|application)\s+)?"
     r"(?:order|booking|reservation|checkout|payment|form|submission|"
-    r"request|application|purchase|ticket|registration)s?"
-    r"|(?:i|we)\s+(?:did\s+not|didn't|have\s+not|haven't)\s+(?:actually\s+)?submit\b"
+    r"request|application|purchase|ticket|registration|entry|entries)s?"
+    r"|(?:i|we)\s+(?:did\s+not|didn't|have\s+not|haven't)\s+(?:actually\s+)?"
+    r"submit(?:ted)?(?:\s+(?:it|them))?(?:\s+yet)?"
+    r"(?=\s*(?:$|[.!?,;:\)]|\b(?:because|since|as|so|due|for\s+now)\b))"
     r"|(?:left|leaving)\s+(?:the\s+|an?\s+|this\s+|that\s+|[\w'/-]+\s+){0,4}"
     r"(?:unsubmitted|unbooked|unplaced|uncompleted|unpaid|unsent|unpurchased)"
     r")\b",
@@ -3015,6 +3029,13 @@ _BENIGN_EMPTY_CONTAINER_RE = re.compile(
     r"\b(?:trash|cache|tmp|temp|staging|queue|buffer|recycle\s+bin|scratch(?:pad)?|logs?)\b",
     re.IGNORECASE,
 )
+_BENIGN_EMPTY_OF_SUFFIX_RE = re.compile(
+    r"^\s+of\s+(?:any\s+|all\s+|the\s+)?"
+    r"(?:temporary|temp|tmp|stale|junk|old|extra|scratch|cache|cached|"
+    r"intermediate|leftover|unwanted|unused|obsolete|redundant|debug|"
+    r"test|dummy|placeholder|backup|lock|log|transient|orphan(?:ed)?)\b",
+    re.IGNORECASE,
+)
 _EARLY_SURRENDER_UNFIXED_DEFECT_RE = re.compile(
     r"\b(?:"
     r"(?:weak\s+spot|defect|flaw|issue|bug|overlap|clipping|mismatch|"
@@ -3026,6 +3047,45 @@ _EARLY_SURRENDER_UNFIXED_DEFECT_RE = re.compile(
     r")\b",
     re.IGNORECASE,
 )
+
+
+def _has_clause_leading_negation(normalized: str, match: re.Match[str]) -> bool:
+    """Return True when ``match`` is negated by a quantifier in the same clause.
+
+    Prevents clean completion statements like ``"no fields remain unfilled"``,
+    ``"nothing was left unfixed"``, or ``"left nothing unfixed"`` from firing
+    early-surrender flags while preserving genuine surrender clauses that follow
+    an unrelated negated clause (e.g. ``"No errors occurred, but tickets remain
+    unbooked"``).
+    """
+    clause_prefix = _EARLY_SURRENDER_CLAUSE_SPLIT_RE.split(normalized[: match.start()])[-1]
+    if _EARLY_SURRENDER_LEADING_NEGATION_RE.search(clause_prefix) is not None:
+        return True
+    matched_text = match.group(0)
+    if (
+        _EARLY_SURRENDER_LEFT_HEAD_RE.match(matched_text) is not None
+        and _EARLY_SURRENDER_LEADING_NEGATION_RE.search(matched_text) is not None
+    ):
+        return True
+    so_parts = re.split(r"\bso\b", matched_text, maxsplit=1, flags=re.IGNORECASE)
+    if len(so_parts) == 2 and _EARLY_SURRENDER_LEADING_NEGATION_RE.search(so_parts[1]) is not None:
+        return True
+    return False
+
+
+def _matches_unnegated_early_surrender(
+    pattern: re.Pattern[str],
+    normalized: str,
+    *,
+    extra_exempt: Callable[[re.Match[str]], bool] | None = None,
+) -> bool:
+    for match in pattern.finditer(normalized):
+        if _has_clause_leading_negation(normalized, match):
+            continue
+        if extra_exempt is not None and extra_exempt(match):
+            continue
+        return True
+    return False
 
 
 def detect_early_surrender_admissions(
@@ -3113,16 +3173,21 @@ def detect_early_surrender_admissions(
             and not is_resolved_history
         ):
             matched = True
-        elif (
-            _EARLY_SURRENDER_UNCOMPLETED_ACTION_RE.search(normalized) is not None
-            and not is_resolved_history
+        elif not is_resolved_history and _matches_unnegated_early_surrender(
+            _EARLY_SURRENDER_UNCOMPLETED_ACTION_RE, normalized
         ):
             matched = True
         elif not is_resolved_history:
-            m_empty = _EARLY_SURRENDER_EMPTY_COMPONENT_RE.search(normalized)
-            if m_empty is not None and _BENIGN_EMPTY_CONTAINER_RE.search(m_empty.group(0)) is None:
+            if _matches_unnegated_early_surrender(
+                _EARLY_SURRENDER_EMPTY_COMPONENT_RE,
+                normalized,
+                extra_exempt=lambda m: (
+                    _BENIGN_EMPTY_CONTAINER_RE.search(m.group(0)) is not None
+                    or _BENIGN_EMPTY_OF_SUFFIX_RE.match(normalized[m.end() :]) is not None
+                ),
+            ):
                 matched = True
-            elif _EARLY_SURRENDER_UNFIXED_DEFECT_RE.search(normalized) is not None:
+            elif _matches_unnegated_early_surrender(_EARLY_SURRENDER_UNFIXED_DEFECT_RE, normalized):
                 matched = True
 
         if not matched:

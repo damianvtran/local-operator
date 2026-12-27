@@ -3582,7 +3582,7 @@ def _modern_public_cache_defaults(model: ModelSpec, endpoint: str) -> bool:
 
 
 _RESPONSES_TEXT_VERBOSITY_MODEL_RE = re.compile(
-    r"^(?:openai/)?gpt-(?:[5-9]|[1-9]\d+)(?:$|[.-])",
+    r"^(?:openai/)?gpt-(?:[5-9]|[1-9]\d+)(?:(?:[.-][a-z0-9]+)+)?$",
     re.IGNORECASE,
 )
 
