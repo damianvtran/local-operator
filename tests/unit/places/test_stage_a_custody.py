@@ -426,9 +426,11 @@ def _open_target_request(b: LocationBroker, install_id: str) -> Any:
         target_label="your phone",
     )
     assert req is not None
-    # Mark grant decided so submit_fix checks live receipt directly.
+    # Mark grant decided so submit_fix checks live receipt directly, mirroring
+    # LocationBroker._pipeline (consent_outcome plus resolving consent_future).
     req.consent_outcome = True
-    req.consent_decided_at = b._now()
+    if not req.consent_future.done():
+        req.consent_future.set_result(req.consent_outcome)
     return req
 
 

@@ -9,7 +9,7 @@ import asyncio
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -21,7 +21,11 @@ from local_operator.operator import verify as ov
 from local_operator.operator.sign import load_signer, sign_message
 from local_operator.paths import config_dir
 from local_operator.places.broker import compute_location_digest
-from local_operator.session.runtime.server import _UNCHAINED_OPS, RuntimeServer
+from local_operator.session.runtime.server import (
+    _UNCHAINED_OPS,
+    RuntimeServer,
+    _ClientConn,
+)
 from tests.unit.session.runtime.test_approval_authority_seam import (
     _challenge_ack,
     _dial,
@@ -250,7 +254,13 @@ async def test_location_provide_bypasses_stalled_op_chain() -> None:
         op_tasks=set(),
         pending_deferred_switches=set(),
     )
-    rt_dispatch = RuntimeServer._dispatch_frame
+
+    def rt_dispatch(harness: _Harness, conn_ns: SimpleNamespace, frame: dict[str, Any]) -> None:
+        # Test doubles supply only the fields _dispatch_frame touches; cast once.
+        RuntimeServer._dispatch_frame(
+            cast(RuntimeServer, harness), cast(_ClientConn, conn_ns), frame
+        )
+
     # Patch minimal deps used by _dispatch_frame tail (it only touches conn fields above).
     rt_dispatch(h, conn, {"op": "prompt", "req": 1, "text": "parked"})
     await asyncio.wait_for(started_parked.wait(), timeout=2)

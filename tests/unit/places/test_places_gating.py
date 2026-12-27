@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 
 from local_operator.guides.discovery import discover_guides, guides_available
+from local_operator.harness.types import ToolContext
 from local_operator.places.availability import places_radient_available
 from local_operator.session_factory import (
     _filter_recommendations_for_tools,
@@ -26,7 +27,7 @@ from local_operator.tools.deferral import DEFERRED_TOOLS, render_deferred_tools_
 from local_operator.tools.registry import DEFAULT_TOOL_NAMES, create_tools
 
 
-def _tool_names(context: object) -> frozenset[str]:
+def _tool_names(context: ToolContext) -> frozenset[str]:
     return frozenset(t.name for t in create_tools(context))
 
 
