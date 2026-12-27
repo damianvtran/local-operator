@@ -194,7 +194,7 @@
   },
   "episodes_archive": {
     "path": "benchmarks/osworld_2_1/v2.1/matched-offline82/episodes.jsonl",
-    "sha256": "4eb4367e4cced7be25a91891c83fa1110c9b2809e6281261e878c99a64c7c4bd",
+    "sha256": "f9ba6e35d8e9506cf51d3f13ffcd87c130afd1441de692064aedc14e2aeb1060",
     "total_rows": 408,
     "total_matched_pairs": 204,
     "pooling_policy": "Zero cross-generation pooling and zero cross-split pooling. offline82_confirm_b1 (Sonnet 5.5, 82/82 pairs), dev20_canary (dual-model 20/20 pairs each), and offline82_confirm_b1_provider_403_truncated (GPT-6.2 Sol Block 1 truncated by upstream OpenAI/OpenRouter HTTP 403) are always analyzed and reported separately.",
@@ -461,7 +461,7 @@
     "web_fixture_task_count": 37
   },
   "rate_cards_usd_per_1m_tokens": {
-    "source": "Exact OpenRouter metered per-request billing verified across all 15,406 / 15,406 priced HTTP 200 requests across all 4 Gen 35 waves (max per-request absolute residual = 1.11e-16, IEEE-754 machine epsilon; 0 rate-card fallback requests).",
+    "source": "Exact OpenRouter metered per-request billing verified across all 15,406 / 15,406 priced requests (15,405 accepted HTTP 200 calls plus 1 drained wall-timeout call on g35dev20-sol62 task_048 Codex) across all 4 Gen 35 waves (max per-request absolute residual = 1.11e-16, IEEE-754 machine epsilon; 0 rate-card fallback requests).",
     "currency": "USD",
     "token_accounting_note": "Anthropic Messages API reports input_tokens excluding cached/cache_write tokens; OpenAI Responses API via OpenRouter reports input_tokens inclusive of cached_input_tokens + cache_write_5m_tokens. episodes.jsonl normalizes fresh_input_tokens to exclude cached/cache_write on both families so total_input_tokens = fresh + cached + cw5m + cw1h.",
     "claude-sonnet-5-5": {
@@ -495,7 +495,7 @@
     }
   },
   "separate_non_agent_costs": {
-    "note": "Reported strictly separately from agent model-token wire spend ($252.8701 across all 4 Gen 35 waves) per PROTOCOL.md section 3.",
+    "note": "Reported strictly separately from agent model-token wire spend ($252.8700 across all 4 Gen 35 waves) per PROTOCOL.md section 3.",
     "aws_ec2_on_demand_rate_usd_per_hour_m5_2xlarge_us_east_1": 0.384,
     "worker_episode_elapsed_hours_exact_all_4_waves": 61.22,
     "worker_episode_elapsed_usd_est": 23.51,

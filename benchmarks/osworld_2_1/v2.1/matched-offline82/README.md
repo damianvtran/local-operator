@@ -1,5 +1,8 @@
 # OSWorld 2.1 Offline-82 (Gen 35 — `local-operator 0.134.10`): Same-Model Matched Evaluation & Replicable Archive
 
+![Figure 1 — OSWorld 2.1 Gen 35 combined Cost & Performance frontier: local-operator 0.134.10 vs. Claude Code 2.1.337 & Codex CLI 0.174.0.](figures/fig1_cost_vs_performance_hero.svg)
+*Figure 1 (Lead). Combined Cost × Performance frontier for strict binary completion (`A`, with iso-`$/pass` curves) and mean partial score (`B`), pooled wire spend ratio `R` with exact Student-t Fieller 95% CIs and significance stars (`C`), and cost per strict binary pass (`D`).*
+
 **At a glance — Headline Verdict (`local-operator 0.134.10` commit `3ebe46ae7fe` vs. Claude Code `2.1.337` & Codex CLI `0.174.0`, `408` frozen Gen 35 episodes across 4 waves, official judge/user-sim `anthropic/claude-sonnet-4.6`):**
 
 - **Full `offline-82` Claude Sonnet 5.5 (`confirm82g35b1-sonnet55`, `82/82` pairs = `164` episodes, `41/41` counterbalanced, `100.0%` `Claude Platform on AWS`):**
@@ -16,10 +19,7 @@ Every number and vector figure below is deterministically regenerated from sanit
 
 ---
 
-## 1. Lead & Supporting Publication Figures (Deterministic Vector SVGs)
-
-![Figure 1 — OSWorld 2.1 Gen 35 combined Cost & Performance frontier: local-operator 0.134.10 vs. Claude Code 2.1.337 & Codex CLI 0.174.0.](figures/fig1_cost_vs_performance_hero.svg)
-*Figure 1 (Lead). Combined Cost × Performance frontier for strict binary completion (`A`, with iso-`$/pass` curves) and mean partial score (`B`), pooled wire spend ratio `R` with exact Student-t Fieller 95% CIs and significance stars (`C`), and cost per strict binary pass (`D`).*
+## 1. Supporting Publication Figures (Deterministic Vector SVGs)
 
 ![Figure 2 — Paired episode wire cost scatter, exact OpenRouter billing decomposition, and normalized offline-82 Sonnet 5.5 runtime efficiency.](figures/fig2_paired_cost_and_efficiency.svg)
 *Figure 2. Log-log matched-pair episode wire cost scatter on `offline-82` Sonnet 5.5 (`A`, all `82/82` pairs from `$0.05`) and companion `dev20` + pre-403 Sol subsets (`B`), exact OpenRouter billing composition (`C`), and `offline-82` efficiency profile relative to Claude Code `2.1.337` (`D`).*
@@ -56,22 +56,22 @@ Notice the symmetric counterbalancing check: `lop`-first (`R = 0.7070×`, `p = 0
 | *Cross-model `g35dev20`‡ (secondary)* | `40 / 20` | **14/40 (35.0%)** vs. 8/40 (20.0%) · **+15.00 pp** `[+2.50, +30.00]` (`0.108 ns`) | `7 / 7 / 1 / 25` | **78.53%** vs. 66.02% · **+12.51 pp** `[+4.56, +20.79]` (**`0.0085 **`** / **`0.0135 *`**) | **$30.20** vs. $41.95 · **`0.7199×`** (`-28.0%`) `[0.618, 0.838]` | **`0.00107 **`** / **`0.00102 **`** | **29/40 (72.5%)** | **$2.16** vs. $5.24 (`-58.9%`) |
 | **`confirm82g35b1-sol62` Pre-403 Clean†** | `27 / 27` | 11/27 (40.7%) vs. 12/27 (44.4%) · −3.70 pp `[-22.22, +14.81]` (`1.000 ns`) | `8 / 3 / 4 / 12` | 65.31% vs. 74.67% · −9.37 pp `[-25.60, +6.46]` (`0.276` / `0.265 ns`) | **$11.77** vs. $16.08 · **`0.7323×`** (`-26.8%`) `[0.614, 0.845]` | **`9.0e-5 ***`** / **`4.3e-4 ***`** | **22/27 (81.5%)** | **$1.07** vs. $1.34 (`-20.1%`) |
 | **`confirm82g35b1-sol62` Pre-403 Unexp†** | `21 / 21` | 8/21 (38.1%) vs. 8/21 (38.1%) · +0.00 pp `[-23.81, +23.81]` (`1.000 ns`) | `5 / 3 / 3 / 10` | 61.16% vs. 69.39% · −8.23 pp `[-27.59, +11.62]` (`0.440` / `0.385 ns`) | **$8.70** vs. $12.44 · **`0.6993×`** (`-30.1%`) `[0.551, 0.839]` | **`3.8e-4 ***`** / **`6.1e-4 ***`** | **17/21 (81.0%)** | **$1.09** vs. $1.55 (`-30.1%`) |
-| `confirm82g35b1-sol62` All-82 ITT *(incl. 403s)* | `82 / 82` | 12/82 (14.6%) vs. 12/82 (14.6%) · +0.00 pp (`1.000 ns`) | `8 / 4 / 4 / 66` | 26.21% vs. 27.87% · −1.66 pp (`0.676` / `0.681 ns`) | **$16.10** vs. $20.79 · **`0.7743×`** (`-22.6%`) `[0.580, 0.999]` | **`0.0478 *`** / **`0.0112 *`** | `27/82` *(45 tied `$0`)* | **$1.34** vs. $1.73 (`-22.6%`) |
+| `confirm82g35b1-sol62` All-82 ITT *(incl. 403s)* | `82 / 82` | 12/82 (14.6%) vs. 12/82 (14.6%) · +0.00 pp (`1.000 ns`) | `8 / 4 / 4 / 66` | 26.21% vs. 27.87% · −1.66 pp (`0.676` / `0.681 ns`) | **$16.10** vs. $20.79 · **`0.7743×`** (`-22.6%`) `[0.580, 0.999]` | **`0.0478 *`** / **`0.0112 *`** | `27/82` *(44 tied `$0`)* | **$1.34** vs. $1.73 (`-22.6%`) |
 
 ---
 
 ## 3. Exact OpenRouter Billing Decomposition & Gen 35 Mechanics
 
-All **`15,406 / 15,406`** priced HTTP 200 API calls across all 4 frozen Gen 35 waves reconcile to OpenRouter `provider_reported_usd` with **max per-request absolute residual `1.11e-16` (IEEE-754 machine epsilon; zero rate-card fallbacks)** at `$2.00` fresh input, `$0.10` cache read, `$2.50` 5m cache write, `$4.00` 1h cache write, and `$10.00` output per 1M tokens (plus exact per-request `>272,000` input-token long-context pricing on `openai/gpt-6.2-sol`: `$4.00 / $0.20 / $5.00 / $8.00 / $15.00` per 1M tokens). All **`10,265 / 10,265`** priced Sonnet 5.5 requests (`7,935` in `offline-82` + `2,330` in `dev20`) were served `100.0%` by **`Claude Platform on AWS`**.
+All **`15,406 / 15,406`** priced API calls (`15,405` accepted HTTP 200 calls plus `1` drained wall-timeout call on `g35dev20-sol62` `task_048` Codex) across all 4 frozen Gen 35 waves reconcile to OpenRouter `provider_reported_usd` with **max per-request absolute residual `1.11e-16` (IEEE-754 machine epsilon; zero rate-card fallbacks)** at `$2.00` fresh input, `$0.10` cache read, `$2.50` 5m cache write, `$4.00` 1h cache write, and `$10.00` output per 1M tokens (plus exact per-request `>272,000` input-token long-context pricing on `openai/gpt-6.2-sol`: `$4.00 / $0.20 / $5.00 / $8.00 / $15.00` per 1M tokens). All **`10,265 / 10,265`** priced Sonnet 5.5 requests (`7,935` in `offline-82` + `2,330` in `dev20`) were served `100.0%` by **`Claude Platform on AWS`**.
 
 | Arm | Total Wire USD | Fresh Input | Cache Read (`%` share) | 5m Cache Write | Output + Thinking | Accepted Reqs (`ok`) | True Prefix Wipes (USD) | Wall Hours | Gen 35 WEV Fast-Exit / Cold CV |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`offline-82` Sonnet · `lop 0.134.10`** (`82`) | **$59.25** | **$0.02** | **$20.43** (`96.78%`) | **$17.00** | **$21.80** | **3,708** | `4` (**$0.25**) | **13.76 h** | `82/82` WEV (`13` fast-exit) · **`0` cold CV** |
-| **`offline-82` Sonnet · Claude Code `2.1.337`** (`82`) | $84.59 | $0.03 | $36.90 (`97.63%`) | $22.40 | $25.26 | 4,227 | `4` ($1.11) | 17.81 h | — |
-| **`dev20` Sonnet · `lop 0.134.10`** (`20`) | **$14.49** | **$0.004** | **$4.70** (`96.60%`) | **$4.53** | **$5.26** | **1,006** | `0` (**$0.00**) | **4.29 h** | `20/20` WEV (`2` fast-exit) · **`0` cold CV** |
-| **`dev20` Sonnet · Claude Code `2.1.337`** (`20`) | $24.12 | $0.008 | $11.97 (`98.08%`) | $5.70 | $6.44 | 1,324 | `0` ($0.00) | 5.74 h | — |
-| **`dev20` Sol · `lop 0.134.10`** (`20`) | **$15.71** | **$0.07** | **$5.92** (`96.26%`) | **$5.02** | $4.70 | **1,155** | `1` ($0.06) | 4.29 h | `19/20` WEV (`3` fast-exit) · **`0` cold CV** |
-| **`dev20` Sol · Codex CLI `0.174.0`** (`20`) | $17.83 | $0.27 | $9.02 (`96.95%`) | $5.10 | **$3.43** | 1,245 | `0` ($0.00) | **4.08 h** | — |
+| **`offline-82` Sonnet · `lop 0.134.10`** (`82`) | **$59.25** | **$0.016** | **$20.43** (`96.78%`) | **$17.00** | **$21.80** | **3,708** | `4` (**$0.25**) | **13.76 h** | `82/82` WEV (`13` fast-exit) · **`0` cold CV** |
+| **`offline-82` Sonnet · Claude Code `2.1.337`** (`82`) | $84.59 | $0.027 | $36.90 (`97.63%`) | $22.40 | $25.26 | 4,227 | `4` ($1.11) | 17.81 h | — |
+| **`dev20` Sonnet · `lop 0.134.10`** (`20`) | **$14.49** | **$0.004** | **$5.03** (`96.77%`) | **$4.20** | **$5.26** | **1,006** | `0` (**$0.00**) | **4.29 h** | `20/20` WEV (`2` fast-exit) · **`0` cold CV** |
+| **`dev20` Sonnet · Claude Code `2.1.337`** (`20`) | $24.12 | $0.006 | $11.82 (`98.05%`) | $5.86 | $6.44 | 1,324 | `0` ($0.00) | 5.74 h | — |
+| **`dev20` Sol · `lop 0.134.10`** (`20`) | **$15.71** | **$0.007** | **$5.82** (`96.56%`) | **$5.18** | $4.69 | **1,155** | `3` ($0.23) | 4.29 h | `19/20` WEV (`3` fast-exit) · **`0` cold CV** |
+| **`dev20` Sol · Codex CLI `0.174.0`** (`20`) | $17.83 | $0.067 | $9.04 (`97.68%`) | $5.29 | **$3.43** | 1,245 | `0` ($0.00) | **4.08 h** | — |
 
 - **Why Gen 35 cut Sonnet 5.5 `offline-82` spend by `−30.0%` and wall time by `−22.7%`:**
   - **Smaller live context & cache-preserving warm evidence verification (WEV):** Replacing cold verifier calls (`$0.00` cold CV spend across all `408` episodes) with in-session warm-cache evidence verification (`82/82` episodes, `13/82` clean fast-exits), adaptive output/context compaction, and `$0` local CAD/slide preflight cut cache-read spend by **`−44.6%`** (`$20.43` vs. `$36.90`), 5m cache-write spend by **`−24.1%`** (`$17.00` vs. `$22.40`), output/thinking spend by **`−13.7%`** (`$21.80` vs. `$25.26`), and accepted API calls by **`−12.3%`** (`3,708` vs. `4,227`).
@@ -131,10 +131,10 @@ python run_interleaved_pair_osworld21.py \
 | `g35dev20-sol62` | `dev20` Canary | `gpt-6.2-sol` / `codex` | `osworld21-g35-dev20-sol62-20261227` | `10 / 10` | `10` | `2026-12-27T10:37:00Z .. 12:52:36Z` | `8.36 h` | `$33.54` |
 
 - **Separate non-agent costs (per [`PROTOCOL.md §3`](PROTOCOL.md)):**
-  - **AWS EC2 compute (`m5.2xlarge` `us-east-1`, `$0.384/h` on-demand):** `61.21 h` exact worker episode elapsed time (`$23.51`), or `81.61 h` (`$31.34`) adding a conservative `+3 min/episode` boot/teardown buffer across all `408` episodes; plus controller (`~7.82 h`) and GitLab fixture (`~7.57 h`) = `$5.91` -> **estimated total EC2 compute upper bound `~$37.25`** (plus minor ephemeral EBS gp3 volume-hours, `~$1.50`).
+  - **AWS EC2 compute (`m5.2xlarge` `us-east-1`, `$0.384/h` on-demand):** `61.22 h` exact worker episode elapsed time (`$23.51`), or `81.62 h` (`$31.34`) adding a conservative `+3 min/episode` boot/teardown buffer across all `408` episodes; plus controller (`~7.82 h`) and GitLab fixture (`~7.57 h`) = `$5.91` -> **estimated total EC2 compute upper bound `~$37.25`** (plus minor ephemeral EBS gp3 volume-hours, `~$1.50`).
   - **Direct judge & user-simulator (`anthropic/claude-sonnet-4.6`):** Invoked directly by upstream `OSWorld-V2` outside the per-episode agent `wire_meter` proxy (`~$2–$5` typical spend across these 4 waves, not itemized inside `episodes.jsonl`).
 - **Wire request & exception audit across all `15,752` HTTP calls:**
-  - `15,406` priced HTTP 200 calls (`100.0%` `provider_reported`, `0` unknown-cost accepted calls, `0` rate-card fallbacks, `0` HTTP 400s, `0` spend-cap refusals).
+  - `15,406` priced calls (`15,405` accepted HTTP 200 calls + `1` drained wall-timeout call on `g35dev20-sol62` `task_048` Codex; `100.0%` `provider_reported`, `0` unknown-cost accepted calls, `0` rate-card fallbacks, `0` HTTP 400s, `0` spend-cap refusals).
   - `344` upstream OpenAI/OpenRouter `HTTP 403` ToS refusals on `confirm82g35b1-sol62` starting `2026-12-27T14:54:04Z` (`$0.00`).
   - `2` transient non-priced failures on `confirm82g35b1-sonnet55` (`task_102` `lop` `seq=17` `incomplete_sse_stream`, excluded in `strict-parity`; `task_005` `claude_code` `seq=10` `HTTP 502` Bad Gateway, cleanly retried).
   - `5` upstream evaluator exceptions across `408` episodes (`task_025` unreadable PDF fields on Claude Code in `offline-82`; `task_040` `Unsupported formula function: INDEX` on both arms in `offline-82` Sonnet and `offline-82` Sol) — all `5` ran to full execution with exact `provider_reported` USD recovered from `wire_ledger.jsonl` and scored strictly `0.0` in ITT.
