@@ -947,7 +947,9 @@ async def test_courier_push_loop_exits_without_socket_and_pushes_when_present(
         assert push_calls[0]["key"] == runtime._location_courier_key
         assert len(push_calls[0]["key"]) == 32
         assert push_calls[0]["session_id"] == str(live.record.session_id)
-        assert Path(push_calls[0]["config_dir"]) == Path(runtime._config_root)
+        rroot = runtime._config_root
+        assert rroot is not None
+        assert Path(push_calls[0]["config_dir"]) == rroot
     finally:
         if dm is not None:
             await dm.close_location_courier_bootstrap()
