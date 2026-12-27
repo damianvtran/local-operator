@@ -1549,7 +1549,21 @@ def live_feature_flags() -> dict[str, Any]:
     from local_operator.references import at_references_enabled
     from local_operator.remote_compute import is_enabled as remote_compute_enabled
 
+    try:
+        from local_operator.team_bridge.hold_release import batch_writer_ready
+
+        hold_batch_release = batch_writer_ready()
+    except Exception:  # noqa: BLE001 — a capability probe must never break feature flags
+        hold_batch_release = False
+
     return {
+        # HELD-MESSAGE BATCH RELEASE: live runtime fact, deliberately a NEW
+        # disjoint key rather than overriding static `team_bridge_hold_release`
+        # (= 1), because static and live halves are disjoint by contract
+        # (`test_remote_compute.py` pins disjointness). Present only while a
+        # batch write can produce proofs a live connector (or a new connector
+        # from this install) can verify — never cached, re-read per call.
+        **({"team_bridge_hold_batch_release": 1} if hold_batch_release else {}),
         # LOCAL OPERATOR COMMUNITY (RFC v2.4 §7.2): the `/v1/desktop/community/*`
         # member door. CONDITIONAL, a live fact like ``remote_compute``: the
         # routes answer `community_disabled` while ``LOCAL_OPERATOR_COMMUNITY``

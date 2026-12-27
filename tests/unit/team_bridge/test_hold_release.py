@@ -2975,25 +2975,28 @@ def test_re_recording_a_local_terminal_is_a_typed_refusal_not_an_integrity_error
     assert _local_terminals(config_dir) == [audit]
 
 
-def test_batch_reader_prerequisite_exposes_tokens_but_no_writer(api, monkeypatch) -> None:
+def test_batch_reader_prerequisite_exposes_tokens_and_ready_writer_gate(api, monkeypatch) -> None:
     from local_operator.server.features import feature_flags
     from local_operator.team_bridge.connector import reap
 
     root, store, owner, call = api
     _screen(root, owner, Runner(NEW_WORK))
-    # A config left over from a development build cannot activate the writer.
+    # A leftover manual switch key from the unshipped proposal is inert: the
+    # writer gate is live receiver readiness, not a config opt-in.
     config = root / "config.yml"
     values = json.loads(config.read_text())
     values["values"]["team_bridge"]["hold_release_batch"] = True
     config.write_text(json.dumps(values))
 
     def unexpected_probe(*args, **kwargs):
-        pytest.fail("held reader consulted process state")
+        pytest.fail("held readiness gate consulted process state without a record")
 
     monkeypatch.setattr(reap, "_read_process", unexpected_probe)
     monkeypatch.setattr(reap, "_lock_holder_pids", unexpected_probe)
     assert feature_flags()["team_bridge_hold_release"] == 1
-    assert call("POST", "/v1/desktop/team-bridge/holds/batch", json={}).status_code == 404
+    assert feature_flags()["team_bridge_hold_batch_release"] == 1
+    # The batch route now exists; malformed bodies refuse cleanly with 422.
+    assert call("POST", "/v1/desktop/team-bridge/holds/batch", json={}).status_code == 422
 
     def read_token() -> str:
         response = call(
@@ -3060,8 +3063,11 @@ def test_batch_reader_verifies_only_exact_members_and_leaves_v1_intact(api) -> N
     marker = hr.BATCH_REF_PREFIX + batch_id
     with store._connect() as conn:
         # The released product has no writer. Seed prior-format records only in this fixture.
+        # Name the legacy columns explicitly so `batch_window_cert` takes its
+        # schema default '' (proving unmigrated-proof fixtures still verify).
         conn.execute(
-            "INSERT INTO owner_release_batches VALUES (?,?,?,?,?)",
+            "INSERT INTO owner_release_batches (owner_key, creator_generation, batch_id, "
+            "batch_manifest, batch_signature) VALUES (?,?,?,?,?)",
             (*batch_args, batch_id, manifest, signature),
         )
         store._insert_owner_release(

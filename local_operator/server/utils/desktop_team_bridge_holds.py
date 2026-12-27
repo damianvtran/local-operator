@@ -33,8 +33,12 @@ import json
 import logging
 import re
 import time
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, Mapping, NoReturn, Sequence
+
+if TYPE_CHECKING:
+    from local_operator.operator.verify import WindowGrant
 
 from local_operator.team_bridge import hold_release as hr
 from local_operator.team_bridge.screening import HOLD_CODES
@@ -48,6 +52,7 @@ from local_operator.team_bridge.types import (
     CONVERSATION_FEED_KIND,
     CONVERSATION_FEED_TYPE,
     CONVERSATION_ID_PATTERN,
+    is_account_id,
     is_conversation_message_id,
     parse_conversation_ref_value,
 )
@@ -173,6 +178,7 @@ def _conversation_rows(store: Store, owner: Any) -> dict[str, dict[str, Any]]:
             continue
         rows[bare] = {
             "message_id": bare,
+            "stored_key": stored,
             "conversation_id": conversation_id
             or (prior["conversation_id"] if prior is not None else ""),
             "seq": seq if seq is not None else (prior["seq"] if prior is not None else None),
@@ -326,9 +332,15 @@ def list_holds(config_dir: Path, owner: Any, *, now: float | None = None) -> dic
                     release is None and decision_bound and (can_deliver or can_discard)
                 ),
                 # Additive read field, never an approval or a replacement for the body hash.
+                # Exposed on EVERY undecided actionable item (Discard-only holds such as
+                # expired Deliver windows or write-once conflicts included), not only
+                # Deliver-window holds, so batch Dismiss-all can freeze the exact token.
                 "decision_token": (
                     hr.batch_decision_token(decision)
-                    if eligible and release is None and decision_bound and decision is not None
+                    if (can_discard or can_deliver)
+                    and release is None
+                    and decision_bound
+                    and decision is not None
                     else None
                 ),
                 # Present only where Discard is open and undecided: lets the
@@ -534,7 +546,93 @@ def decide(
         if existing["word"] != word:
             raise HoldRefused(409, "already_decided")
         return _receipt(existing)
-    rows = _conversation_rows(store, owner)
+    release_row, decision, _stored_key, _held_at, reason = _prepare_release(
+        config_dir,
+        store,
+        owner,
+        _conversation_rows(store, owner),
+        message_id=message_id,
+        conversation_id=conversation_id,
+        body_sha256=body_sha256,
+        hold_receipt=hold_receipt,
+        word=word,
+        account_id=account_id,
+        now=now,
+    )
+    try:
+        signature, key_id = hr.sign_release(config_dir, hr.payload_for_row(release_row))
+    except hr.ReleaseSigningUnavailable as exc:
+        # The one trace a failed click leaves: without it a refused Deliver or
+        # Discard is invisible in the logs. Closed codes only (content law).
+        # WARNING: the desktop sets no LOG_LEVEL, so its serve root drops INFO.
+        hr.log_release(
+            f"signing_unavailable word={word} reason={exc.reason}", level=logging.WARNING
+        )
+        raise HoldRefused(409, "release_signing_unavailable") from None
+    release_row.update(signature=signature, key_id=key_id)
+    try:
+        if reason is not None:
+            row = store.record_owner_release_local_terminal(
+                owner,
+                release_row,
+                outcome=OWNER_RELEASE_LOCAL_TERMINAL,
+                reason=reason,
+                deliver_until=float(decision["created_at"]) + hr.DELIVER_WINDOW_S,
+                now=now,
+            )
+        else:
+            row = store.record_owner_release(owner, release_row)
+    except StoreRefused as failure:
+        if failure.code == "already_decided":
+            raise HoldRefused(409, "already_decided") from None
+        if failure.code == "snapshot_stale":
+            # #4570 security S-1: a re-drive replaced the decision row while
+            # this word was being signed; the renderer re-reads it.
+            raise HoldRefused(409, "snapshot_stale") from None
+        raise HoldRefused(409, "state_unavailable") from None
+    if reason is not None:
+        # Closed words only, like every release line; nothing for the
+        # connector to pick up, so the hold's backoff is left alone.
+        hr.log_release(f"recorded word={word} outcome={OWNER_RELEASE_LOCAL_TERMINAL}")
+        return _receipt(row)
+    hr.log_release(f"recorded word={word}")
+    # The next connector pass picks it up: unpark and make ONLY this message's
+    # hold(s) due now rather than waking every sibling hold under the same code
+    # (DESIGN §9.5; avoids waking unrelated parked review holds).
+    try:
+        store.make_message_hold_due(
+            owner, message_id, conversation_id=conversation_id, now=time.time()
+        )
+    except StoreRefused:
+        pass
+    return _receipt(row)
+
+
+def _prepare_release(
+    config_dir: Path,
+    store: Store,
+    owner: Any,
+    rows: dict[str, dict[str, Any]],
+    *,
+    message_id: str,
+    conversation_id: str,
+    body_sha256: str | None,
+    hold_receipt: str | None,
+    word: str,
+    account_id: str,
+    now: float,
+) -> tuple[dict[str, Any], dict[str, Any], str, float, str | None]:
+    """Shared pre-sign policy and release-row builder for single and batch paths.
+
+    Runs every eligibility, conversation, body/receipt binding, Deliver window
+    and reviewability check BEFORE any signer is touched. Returns
+    ``(release_row, decision, stored_key, held_at, local_terminal_reason)`` where
+    ``release_row`` includes ``owner_key`` and ``creator_generation`` so
+    ``hr.payload_for_row(release_row)`` is byte-identical to the stored row's
+    payload, and ``local_terminal_reason`` is the closed local-terminal audit
+    reason (or ``None`` for an ordinary connector-settled release).
+    """
+
     held = rows.get(message_id)
     decision = store.work_scope_decision(owner, message_id)
     if (
@@ -592,63 +690,13 @@ def decide(
         # predicate ``list_holds.can_discard`` / ``can_deliver`` just read): a
         # button the list offered never 409s on unchanged store state.
         raise HoldRefused(409, "hold_not_releasable")
-    message = hr.release_payload(
-        owner_key=_owner_key(owner),
-        generation=int(owner.enrollment_generation),
-        conversation_id=conversation_id,
-        message_id=message_id,
-        body_sha256=str(decision["body_sha256"]),
-        envelope_digest=str(decision["envelope_digest"]),
-        hold_code=str(decision["hold_code"]),
-        screener_provider=str(decision["screener_provider"]),
-        screener_model=str(decision["screener_model"]),
-        template_sha256=str(decision["template_sha256"]),
-        categories=hr.decoded_categories(decision),
-        screener_verdict=str(decision.get("screener_verdict") or ""),
-        screener_hop=-1 if decision.get("screener_hop") is None else int(decision["screener_hop"]),
-        screener_preferred=bool(decision.get("screener_preferred")),
-        word=word,
-        decided_at=now,
-    )
-    # THE LOCAL TERMINAL (follow-on to PR #4358). A receipt-bound Discard means
-    # the renderer sent a hold receipt instead of a body hash: no body was
-    # presented, so no hub confirmation of the record was obtained. That is the
-    # ONLY signal. This server does not verify that the hub failed to serve the
-    # body; any renderer holding the desktop bearer may choose the receipt
-    # binding (#4371 security review S-1). That is safe because it is the
-    # owner's own signed Discard, past the window, still honoured at the hub if
-    # the envelope is ever served again. Past the EXISTING Deliver window
-    # nothing else can ever settle such a row,
-    # because the connector consumes a Discard only from an envelope the hub
-    # serves. So that one case settles HERE, locally and atomically with an
-    # audit row, instead of sitting ``pending`` forever. Deliberately narrow:
-    # no new absence threshold (the decision time plus ``DELIVER_WINDOW_S`` is
-    # the whole test), never a body-bound Discard (a presented body hash takes
-    # the ordinary connector path), never inferred
-    # from a missing record or a 404, and no hub call, delivery or sender
-    # notice. Every owner/generation/decision/conversation check above runs
-    # first, and the row is still signed like any Discard.
-    #
-    # The second local terminal: a Discard on a ``LOCAL_DISCARD_HOLD_CODES``
-    # hold (a write-once conflict), in or out of the window and whatever its
-    # binding. The connector could never apply it (write-once refuses a reject
-    # over the committed allow), so queueing it would be a word nothing
-    # settles; it is recorded under its own audit ``reason``.
-    deliver_until = float(decision["created_at"]) + hr.DELIVER_WINDOW_S
-    local_code = word == "discard" and str(decision["hold_code"]) in hr.LOCAL_DISCARD_HOLD_CODES
-    settle_locally = word == "discard" and (
-        local_code or (hold_receipt is not None and now > deliver_until)
-    )
-    try:
-        signature, key_id = hr.sign_release(config_dir, message)
-    except hr.ReleaseSigningUnavailable as exc:
-        # The one trace a failed click leaves: without it a refused Deliver or
-        # Discard is invisible in the logs. Closed codes only (content law).
-        # WARNING: the desktop sets no LOG_LEVEL, so its serve root drops INFO.
-        hr.log_release(
-            f"signing_unavailable word={word} reason={exc.reason}", level=logging.WARNING
-        )
-        raise HoldRefused(409, "release_signing_unavailable") from None
+    # THE LOCAL TERMINAL (follow-on to PR #4358). A receipt-bound Discard past
+    # the Deliver window (no body on screen, no hub confirmation obtained) and
+    # a Discard on a ``LOCAL_DISCARD_HOLD_CODES`` hold (a write-once conflict)
+    # settle locally with an audit row instead of sitting ``pending`` forever.
+    # Deliberately narrow: exact existing Deliver deadline, never inferred from
+    # a missing record or a 404, and never for a Deliver.
+    local_reason = _local_terminal_reason(word, decision, hold_receipt is not None, now)
     release_row = {
         "message_id": message_id,
         "conversation_id": conversation_id,
@@ -662,8 +710,8 @@ def decide(
         "word": word,
         "decided_at": now,
         "account_id": account_id,
-        "key_id": key_id,
-        "signature": signature,
+        "owner_key": _owner_key(owner),
+        "creator_generation": int(owner.enrollment_generation),
         "surface": "desktop",
         "screener_verdict": str(decision.get("screener_verdict") or ""),
         "screener_hop": (
@@ -671,50 +719,396 @@ def decide(
         ),
         "screener_preferred": 1 if decision.get("screener_preferred") else 0,
     }
-    try:
-        if settle_locally:
-            row = store.record_owner_release_local_terminal(
-                owner,
-                release_row,
-                outcome=OWNER_RELEASE_LOCAL_TERMINAL,
-                # A persisted audit word (``owner_release_local_terminals.reason``,
-                # shipped in #4371), so it is kept as written. Read it as "no hub
-                # confirmation was obtained", never "the hub was verified to have
-                # failed" (S-1 above).
-                reason=(
-                    "write_once_conflict_committed_allow"
-                    if local_code
-                    else "hub_unconfirmed_after_deliver_window"
-                ),
-                deliver_until=deliver_until,
-                now=now,
+    return release_row, decision, str(held["stored_key"]), float(held["created_at"]), local_reason
+
+
+def _local_terminal_reason(
+    word: str, decision: Mapping[str, Any], has_receipt: bool, now: float
+) -> str | None:
+    """ONE local-terminal audit-reason predicate for single and batch paths."""
+
+    if word != "discard":
+        return None
+    deliver_until = float(decision["created_at"]) + hr.DELIVER_WINDOW_S
+    if str(decision["hold_code"]) in hr.LOCAL_DISCARD_HOLD_CODES:
+        return "write_once_conflict_committed_allow"
+    if has_receipt and now > deliver_until:
+        return "hub_unconfirmed_after_deliver_window"
+    return None
+
+
+# -- exact frozen batch release (one signature per selection, shared window) --
+
+
+@dataclass(frozen=True)
+class PreparedBatch:
+    """A validated frozen selection ready to sign once, then commit atomically.
+
+    ``selection`` holds canonical ``(message_id, conversation_id, kind, binding,
+    decision_token)`` 5-tuples in ascending ``message_id`` order (so ``batch_id``
+    depends ONLY on these fields and is unchanged when ``decided_at`` is stamped
+    post-grant). ``sign_prepared_batch`` returns a rebound copy whose rows and
+    ``manifest`` carry a single ``decided_at`` read AFTER the window grant was
+    resolved/minted, so ``issued_at <= decided_at <= not_after`` holds with 0 slack.
+    """
+
+    batch_id: str
+    word: str
+    account_id: str
+    manifest: str
+    policy_epoch: int
+    selection: list[tuple[str, str, str, str, str]]
+    # ``(release_row, decision_snapshot, stored_key, held_at, local_reason)``
+    # in strictly ascending ``message_id`` order, parallel to ``selection``.
+    selected: list[tuple[dict[str, Any], dict[str, Any], str, float, str | None]]
+
+
+def _validate_batch_grammar(word: str, account_id: str, items: Any) -> None:
+    """Refuse malformed batch grammar with ``invalid_request`` BEFORE any store/signer work."""
+
+    allowed_keys = {
+        "message_id",
+        "conversation_id",
+        "decision_token",
+        "body_sha256",
+        "hold_receipt",
+    }
+    if (
+        word not in hr.WORDS
+        or not isinstance(account_id, str)
+        or not is_account_id(account_id)
+        or not isinstance(items, Sequence)
+        or isinstance(items, (str, bytes))
+        or not 1 <= len(items) <= hr.BATCH_MAX
+    ):
+        raise HoldRefused(422, "invalid_request")
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, Mapping) or not set(item) <= allowed_keys:
+            raise HoldRefused(422, "invalid_request")
+        message_id = item.get("message_id")
+        conversation_id = item.get("conversation_id")
+        token = item.get("decision_token")
+        body_sha256 = item.get("body_sha256")
+        hold_receipt = item.get("hold_receipt")
+        if (
+            not isinstance(message_id, str)
+            or not is_conversation_message_id(message_id)
+            or message_id in seen
+            or not isinstance(conversation_id, str)
+            or re.fullmatch(CONVERSATION_ID_PATTERN, conversation_id) is None
+            or not isinstance(token, str)
+            or re.fullmatch(r"decision-v1:[0-9a-f]{64}", token) is None
+            or (body_sha256 is None) == (hold_receipt is None)
+            or (word == "deliver" and hold_receipt is not None)
+        ):
+            raise HoldRefused(422, "invalid_request")
+        for value in (body_sha256, hold_receipt):
+            if value is not None and (
+                not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None
+            ):
+                raise HoldRefused(422, "invalid_request")
+        seen.add(message_id)
+
+
+def prepare_batch(
+    config_dir: Path,
+    owner: Any,
+    *,
+    word: str,
+    account_id: str,
+    items: Sequence[Mapping[str, Any]],
+) -> PreparedBatch | dict[str, Any]:
+    """Validate and freeze an exact selection, or return a verified committed retry.
+
+    Never signs and never prompts: every refusal is raised BEFORE signing, and
+    the returned ``dict`` is ONLY the exact committed-retry fast path (same
+    ``batch_id`` already stored with all member rows present and verifying).
+    """
+
+    if not hr.batch_writer_ready(config_dir):
+        raise HoldRefused(409, "state_unavailable")
+    _validate_batch_grammar(word, account_id, items)
+    if not hr.any_enabled(config_dir):
+        raise HoldRefused(409, "hold_release_off")
+
+    owner_key = _owner_key(owner)
+    generation = int(owner.enrollment_generation)
+    # 5-tuples matching `_batch_member_payload`'s `(*entry[:4], entry[5])`:
+    # (message_id, conversation_id, kind, binding, decision_token). Sorting by
+    # message_id yields the strict ascending order `_batch_member_payload`
+    # requires of manifest entries.
+    selection: list[tuple[str, str, str, str, str]] = []
+    for item in items:
+        kind = "body_sha256" if item.get("body_sha256") is not None else "hold_receipt"
+        selection.append(
+            (
+                str(item["message_id"]),
+                str(item["conversation_id"]),
+                kind,
+                str(item[kind]),
+                str(item["decision_token"]),
             )
-        else:
-            row = store.record_owner_release(owner, release_row)
-    except StoreRefused as failure:
-        if failure.code == "already_decided":
-            raise HoldRefused(409, "already_decided") from None
-        if failure.code == "snapshot_stale":
-            # #4570 security S-1: a re-drive replaced the decision row while
-            # this word was being signed; the renderer re-reads it.
-            raise HoldRefused(409, "snapshot_stale") from None
-        raise HoldRefused(409, "state_unavailable") from None
-    if settle_locally:
-        # Closed words only, like every release line; nothing for the
-        # connector to pick up, so the hold's backoff is left alone.
-        hr.log_release(f"recorded word={word} outcome={OWNER_RELEASE_LOCAL_TERMINAL}")
-        return _receipt(row)
-    hr.log_release(f"recorded word={word}")
-    # The next connector pass picks it up: unpark and make ONLY this message's
-    # hold(s) due now rather than waking every sibling hold under the same code
-    # (DESIGN §9.5; avoids waking unrelated parked review holds).
-    try:
-        store.make_message_hold_due(
-            owner, message_id, conversation_id=conversation_id, now=time.time()
         )
-    except StoreRefused:
-        pass
-    return _receipt(row)
+    selection.sort(key=lambda entry: entry[0])
+    batch_id = hr.batch_selection_id(owner_key, generation, word, selection)
+    marker = hr.BATCH_REF_PREFIX + batch_id
+    store = Store(config_dir)
+    spki, _key_id = hr.anchor_spki(config_dir)
+    sorted_ids = [entry[0] for entry in selection]
+
+    if store.has_owner_release_batch(owner, batch_id):
+        committed: list[dict[str, Any]] = []
+        for mid in sorted_ids:
+            existing_row = store.owner_release(owner, mid)
+            if (
+                existing_row is None
+                or spki is None
+                or existing_row.get("signature") != marker
+                or not hr.verify_row(existing_row, spki)
+            ):
+                raise HoldRefused(409, "state_unavailable")
+            committed.append(existing_row)
+        return {
+            "batch_id": batch_id,
+            "receipts": [_receipt(row) for row in committed],
+        }
+
+    # Any overlap outside an exact committed retry refuses BEFORE prompting.
+    for mid in sorted_ids:
+        if store.owner_release(owner, mid) is not None:
+            raise HoldRefused(409, "already_decided")
+    if spki is None:
+        # No operator anchor: refuse BEFORE any window mint could raise a Touch ID
+        # gesture for a batch nothing could verify on consume.
+        raise HoldRefused(409, "release_signing_unavailable")
+
+    policy = store.current_screening_policy(owner)
+    policy_epoch: int | None = int(policy["epoch"]) if policy is not None else None
+    holds_by_id = _conversation_rows(store, owner)
+    now = time.time()
+    selected: list[tuple[dict[str, Any], dict[str, Any], str, float, str | None]] = []
+    entries: list[list[str]] = []
+    for message_id, conversation_id, kind, binding, token in selection:
+        if store.edit_supersession(owner, message_id) is not None:
+            raise HoldRefused(409, hr.HOLD_SUPERSEDED)
+        release_row, decision, stored_key, held_at, local_reason = _prepare_release(
+            config_dir,
+            store,
+            owner,
+            holds_by_id,
+            message_id=message_id,
+            conversation_id=conversation_id,
+            body_sha256=binding if kind == "body_sha256" else None,
+            hold_receipt=binding if kind == "hold_receipt" else None,
+            word=word,
+            account_id=account_id,
+            now=now,
+        )
+        current_token = hr.batch_decision_token(decision)
+        if not hmac.compare_digest(current_token, token):
+            raise HoldRefused(409, "snapshot_stale")
+        if policy_epoch is None:
+            policy_epoch = int(decision["policy_epoch"])
+        selected.append((release_row, decision, stored_key, held_at, local_reason))
+        entries.append(
+            [
+                message_id,
+                conversation_id,
+                kind,
+                binding,
+                hashlib.sha256(hr.payload_for_row(release_row)).hexdigest(),
+                current_token,
+            ]
+        )
+
+    manifest = json.dumps(entries, separators=(",", ":"))
+    # Pre-sign self-check against the connector's own decision predicate so an
+    # incompatible row never reaches the prompt only to fail at consume time.
+    for release_row, decision, *_rest in selected:
+        candidate = {**release_row, "signature": marker, "batch_manifest": manifest}
+        if not hr.release_matches_decision(candidate, decision):
+            raise HoldRefused(409, "snapshot_stale")
+
+    return PreparedBatch(
+        batch_id=batch_id,
+        word=word,
+        account_id=account_id,
+        manifest=manifest,
+        policy_epoch=policy_epoch if policy_epoch is not None else 0,
+        selection=selection,
+        selected=selected,
+    )
+
+
+#: Minimum remaining window lifetime (seconds) for building + signing a batch
+#: after ``ensure_window_grant`` returns; below this, re-resolve once.
+_BATCH_NOT_AFTER_MARGIN_S = 5.0
+
+
+def _ensure_batch_window(config_dir: Path) -> tuple[str, WindowGrant] | None:
+    from local_operator.operator.keychain import KeyBackendError
+    from local_operator.operator.sign import ensure_window_grant
+
+    try:
+        return ensure_window_grant(config_root=Path(config_dir), purpose="decide")
+    except KeyBackendError:
+        raise hr.ReleaseSigningUnavailable("backend_unavailable") from None
+
+
+def sign_prepared_batch(
+    config_dir: Path, owner: Any, batch: PreparedBatch
+) -> tuple[PreparedBatch, str, str, str]:
+    """Resolve the window FIRST, stamp ``decided_at`` AFTER, then sign manifest ONCE.
+
+    Returns ``(rebound_batch, sig_hex, key_id, window_cert)``. All refusals that
+    can run without signing already ran in ``prepare_batch`` (and the exact
+    committed-retry fast path returned before this function is ever called).
+    Here, on a Secure Enclave window host, ``ensure_window_grant`` reuses a warm
+    shared grant with 0 main-key prompts or mints it cold with ONE main-key Touch
+    ID. ``now`` is read strictly AFTER the grant exists, so ``decided_at`` is
+    inside ``[grant.issued_at, grant.not_after]`` with zero slack — immune to
+    pre-mint scheduling/lock delays and to a concurrent approval minting the
+    shared window first. Non-window hosts (``window_s=0`` / non-SE / ``file-only``)
+    sign on the main key with ``window_cert == ""``.
+    """
+
+    try:
+        window = _ensure_batch_window(config_dir)
+        now = time.time()
+        if window is not None:
+            grant = window[1]
+            if not (
+                float(grant.issued_at) <= now <= float(grant.not_after) - _BATCH_NOT_AFTER_MARGIN_S
+            ):
+                # Re-resolve once (cold re-mint only when the cached grant is
+                # expired / below margin); bounded to one retry, never a loop.
+                window = _ensure_batch_window(config_dir)
+                now = time.time()
+            if window is not None:
+                grant = window[1]
+                if not (float(grant.issued_at) <= now <= float(grant.not_after)):
+                    raise hr.ReleaseSigningUnavailable("backend_unavailable")
+
+        # Rebind `decided_at` and local-terminal reason (which tests `now` against
+        # deliver_until) with the SINGLE post-grant timestamp for the whole batch.
+        entries: list[list[str]] = []
+        rebound_selected: list[tuple[dict[str, Any], dict[str, Any], str, float, str | None]] = []
+        for (message_id, conversation_id, kind, binding, token), (
+            row,
+            decision,
+            stored_key,
+            held_at,
+            _old_reason,
+        ) in zip(batch.selection, batch.selected):
+            reason = _local_terminal_reason(batch.word, decision, kind == "hold_receipt", now)
+            rebound_row = {**row, "decided_at": now}
+            rebound_selected.append((rebound_row, decision, stored_key, held_at, reason))
+            entries.append(
+                [
+                    message_id,
+                    conversation_id,
+                    kind,
+                    binding,
+                    hashlib.sha256(hr.payload_for_row(rebound_row)).hexdigest(),
+                    token,
+                ]
+            )
+        manifest = json.dumps(entries, separators=(",", ":"))
+        rebound = replace(batch, manifest=manifest, selected=rebound_selected)
+
+        payload = hr.batch_payload(
+            _owner_key(owner),
+            int(owner.enrollment_generation),
+            batch.account_id,
+            batch.word,
+            manifest,
+        )
+        sig_hex, key_id, window_cert = hr.sign_batch_release(config_dir, payload, window=window)
+        return rebound, sig_hex, key_id, window_cert
+    except hr.ReleaseSigningUnavailable as exc:
+        hr.log_release(
+            f"signing_unavailable word={batch.word} reason={exc.reason}", level=logging.WARNING
+        )
+        raise HoldRefused(409, "release_signing_unavailable") from None
+
+
+def _refuse_store(failure: StoreRefused) -> NoReturn:
+    code = failure.code
+    if code == "stale_generation":
+        code = "snapshot_stale"
+    elif code not in {
+        "already_decided",
+        "snapshot_stale",
+        "hold_release_off",
+        "deliver_expired",
+        "hold_not_releasable",
+        "hold_superseded",
+    }:
+        code = "state_unavailable"
+    raise HoldRefused(409, code) from None
+
+
+def commit_batch(
+    config_dir: Path,
+    owner: Any,
+    batch: PreparedBatch,
+    signature: str,
+    key_id: str,
+    window_cert: str,
+) -> dict[str, Any]:
+    """Commit the signed proof and every member row atomically, or none."""
+
+    marker = hr.BATCH_REF_PREFIX + batch.batch_id
+    selected: list[tuple[dict[str, Any], dict[str, Any], str, float, str | None]] = [
+        ({**row, "signature": marker, "key_id": key_id}, snapshot, stored_key, held_at, reason)
+        for row, snapshot, stored_key, held_at, reason in batch.selected
+    ]
+    try:
+        written = Store(config_dir).record_owner_release_batch(
+            owner,
+            batch_id=batch.batch_id,
+            manifest=batch.manifest,
+            signature=signature,
+            batch_window_cert=window_cert,
+            selected=selected,
+            policy_epoch=batch.policy_epoch,
+        )
+    except StoreRefused as failure:
+        _refuse_store(failure)
+    store = Store(config_dir)
+    written_ids = {str(r["message_id"]) for r in written}
+    for row, _snapshot, _stored_key, _held_at, reason in selected:
+        if reason is None and str(row["message_id"]) in written_ids:
+            try:
+                store.make_message_hold_due(
+                    owner,
+                    str(row["message_id"]),
+                    conversation_id=str(row["conversation_id"]),
+                    now=time.time(),
+                )
+            except StoreRefused:
+                pass
+    hr.log_release(f"recorded_batch word={batch.word}")
+    ordered = sorted(written, key=lambda r: str(r["message_id"]))
+    return {"batch_id": batch.batch_id, "receipts": [_receipt(row) for row in ordered]}
+
+
+def decide_batch(
+    config_dir: Path,
+    owner: Any,
+    *,
+    word: str,
+    account_id: str,
+    items: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Synchronous prepare → sign → commit convenience wrapper around the batch engine."""
+
+    prepared = prepare_batch(config_dir, owner, word=word, account_id=account_id, items=items)
+    if isinstance(prepared, dict):
+        return prepared
+    rebound, signature, key_id, window_cert = sign_prepared_batch(config_dir, owner, prepared)
+    return commit_batch(config_dir, owner, rebound, signature, key_id, window_cert)
 
 
 def _owner_key(owner: Any) -> str:

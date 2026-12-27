@@ -482,6 +482,48 @@ def read_window_grant(token: object) -> tuple[WindowGrant, bytes] | None:
     )
 
 
+def read_verified_window_grant(
+    token: object,
+    *,
+    anchor_spki: bytes,
+    max_ttl_s: int = PRESENCE_WINDOW_S,
+) -> tuple[WindowGrant, bytes] | None:
+    """``(grant, exact decoded payload bytes)`` when the anchor signed a valid grant.
+
+    Checks token grammar/size, ``WINDOW_DOMAIN``, anchor binding and
+    ``0 < ttl <= min(max_ttl_s, PRESENCE_WINDOW_S)``, then verifies the anchor's
+    signature over the EXACT decoded payload bytes (the ``verify_device_cert``
+    rule). Deliberately does NOT check ``now``: a deferred consumer (such as the
+    Team Bridge connector consuming a release signed inside the window) can run
+    after ``not_after`` and bind the action's own signed timestamp instead.
+    Never raises on untrusted input.
+    """
+    try:
+        if not isinstance(max_ttl_s, int) or isinstance(max_ttl_s, bool) or max_ttl_s <= 0:
+            return None
+        if not isinstance(token, str) or not token or len(token) > MAX_WINDOW_CERT_BYTES:
+            return None
+        if not isinstance(anchor_spki, bytes) or not anchor_spki or token.count(".") != 1:
+            return None
+        payload = _unb64(token.partition(".")[0])
+        if payload is None or not payload.startswith(WINDOW_DOMAIN):
+            return None
+        parsed = read_window_grant(token)
+        if parsed is None:
+            return None
+        grant, signature = parsed
+        if grant.anchor_key_id != key_id_for(anchor_spki):
+            return None
+        ttl = grant.not_after - grant.issued_at
+        if ttl <= 0 or ttl > min(max_ttl_s, PRESENCE_WINDOW_S):
+            return None
+        if not verify_signature(spki=anchor_spki, message=payload, signature=signature):
+            return None
+        return grant, payload
+    except Exception:  # noqa: BLE001 — untrusted token material never raises here
+        return None
+
+
 def verify_window_grant(
     token: object,
     *,
@@ -506,27 +548,12 @@ def verify_window_grant(
         return None
     if isinstance(now, bool) or not isinstance(now, (int, float)):
         return None
-    if not isinstance(token, str) or not token or len(token) > MAX_WINDOW_CERT_BYTES:
+    verified = read_verified_window_grant(
+        token, anchor_spki=anchor_spki, max_ttl_s=min(window_s, PRESENCE_WINDOW_S)
+    )
+    if verified is None:
         return None
-    if not isinstance(anchor_spki, bytes) or token.count(".") != 1:
-        return None
-    payload_b64 = token.partition(".")[0]
-    payload = _unb64(payload_b64)
-    if payload is None or not payload.startswith(WINDOW_DOMAIN):
-        return None
-    parsed = read_window_grant(token)
-    if parsed is None:
-        return None
-    grant, signature = parsed
-    if grant.anchor_key_id != key_id_for(anchor_spki):
-        return None
-    ttl = grant.not_after - grant.issued_at
-    if ttl <= 0 or ttl > min(window_s, PRESENCE_WINDOW_S):
-        return None
-    # Verify over the EXACT decoded payload bytes from the token (the
-    # ``verify_device_cert`` rule), after strict key/type checks above.
-    if not verify_signature(spki=anchor_spki, message=payload, signature=signature):
-        return None
+    grant = verified[0]
     if grant.issued_at > now or now > grant.not_after:
         return None
     return grant.spki

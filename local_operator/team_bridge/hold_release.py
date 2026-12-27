@@ -76,11 +76,15 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import re
 import struct
 import time
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Mapping, Sequence
+
+if TYPE_CHECKING:
+    from local_operator.operator.verify import WindowGrant
 
 from local_operator.team_bridge.model_boundary import SCREENING_EVALUATED_MODELS
 from local_operator.team_bridge.types import (
@@ -1046,26 +1050,73 @@ def _batch_member_payload(row: Mapping[str, Any]) -> bytes | None:
 
 
 def verify_row(row: Mapping[str, Any] | None, spki: bytes | None) -> bool:
-    """Cryptographically re-verify a stored release (never a ``verified`` column)."""
+    """Cryptographically re-verify a stored release (never a ``verified`` column).
+
+    A batch row's ``batch_window_cert`` (when non-empty) delegates the batch
+    signature to a non-presence window key via an anchor-signed ``WindowGrant``.
+    Verification is offline of ``now`` for the grant's wall-clock expiry — the
+    connector consumes asynchronously, possibly after the 15-minute window
+    closed — and instead binds ``decided_at`` (covered by the member's payload
+    digest inside the signed manifest) to the grant's ``[issued_at, not_after]``
+    lifetime with ZERO slack on either end. The writer guarantees this by
+    resolving/minting the grant BEFORE reading ``decided_at``. v1 rows and
+    main-key-signed batches verify identically to before.
+    """
 
     if not row or spki is None:
         return False
     from local_operator.operator.verify import key_id_for, verify_signature
 
-    if str(row.get("key_id") or "") != key_id_for(spki):
-        return False
-    try:
-        if is_batch_release(row):
-            payload = _batch_member_payload(row)
-            if payload is None:
-                return False
-            signature = bytes.fromhex(str(row.get("batch_signature") or ""))
-        else:
+    if not is_batch_release(row):
+        # Legacy v1 branch: byte-for-byte unchanged.
+        if str(row.get("key_id") or "") != key_id_for(spki):
+            return False
+        try:
             payload = payload_for_row(row)
             signature = bytes.fromhex(str(row.get("signature") or ""))
+        except (KeyError, ValueError, TypeError, OverflowError, RecursionError):
+            return False
+        return verify_signature(spki=spki, message=payload, signature=signature)
+
+    try:
+        payload = _batch_member_payload(row)
+        if payload is None:
+            return False
+        signature = bytes.fromhex(str(row.get("batch_signature") or ""))
+        raw_cert = row.get("batch_window_cert", "")
+        if raw_cert is None:
+            raw_cert = ""
+        if not isinstance(raw_cert, str):
+            return False
+        if not raw_cert:
+            # Direct main-key batch (non-SE host, file-only key, or window_s=0).
+            if str(row.get("key_id") or "") != key_id_for(spki):
+                return False
+            return verify_signature(spki=spki, message=payload, signature=signature)
+
+        from local_operator.operator.verify import read_verified_window_grant
+
+        verified = read_verified_window_grant(raw_cert, anchor_spki=spki)
+        if verified is None:
+            return False
+        grant, _grant_payload = verified
+        if str(row.get("key_id") or "") != key_id_for(grant.spki):
+            return False
+        decided_at = float(row["decided_at"])
+        if not math.isfinite(decided_at):
+            return False
+        # Zero slack on BOTH ends: the writer resolves the window grant BEFORE
+        # reading ``decided_at = time.time()`` (float clock read after
+        # ``issued_at``'s ``int(time.time())`` floor, and >=5s before ``not_after``
+        # or the grant is re-resolved), so every genuine row satisfies this
+        # strict interval without any truncation tolerance. ``decided_at`` is
+        # cryptographically bound because it enters ``payload_for_row`` ->
+        # member digest -> signed manifest.
+        if not (grant.issued_at <= decided_at <= grant.not_after):
+            return False
+        return verify_signature(spki=grant.spki, message=payload, signature=signature)
     except (KeyError, ValueError, TypeError, OverflowError, RecursionError):
         return False
-    return verify_signature(spki=spki, message=payload, signature=signature)
 
 
 def key_protection(config_dir: Path | str) -> str:
@@ -1129,6 +1180,125 @@ def sign_release(config_dir: Path | str, message: bytes) -> tuple[str, str]:
     finally:
         signer.close()
     return signed.sig, signed.key_id
+
+
+def sign_batch_release(
+    config_dir: Path | str,
+    message: bytes,
+    *,
+    window: tuple[str, WindowGrant] | None = None,
+) -> tuple[str, str, str]:
+    """Sign one batch manifest once: ``(signature_hex, signer_key_id, window_cert)``.
+
+    When ``window=(token, grant)`` (already resolved by ``ensure_window_grant``
+    BEFORE ``decided_at`` was read and the manifest built), signs with the
+    non-presence window key directly via ``sign_window_grant_message`` — NEVER
+    touching the main key again. If that window key cannot sign (purged/wedged
+    helper), falls back to ``sign_windowed_message`` which re-mints under lock
+    and returns the fresh ``window_cert``.
+
+    When ``window is None``, signs via ``sign_windowed_message`` (main-key path
+    when the caller resolved no window — ``window_s=0`` / non-SE / ``file-only``
+    — returning ``window_cert == ""``; direct callers without a pre-resolved
+    grant also get normal warm/cold window behavior).
+
+    Raises :class:`ReleaseSigningUnavailable` with a closed reason only; raw
+    backend errors (which can carry paths) never escape to callers.
+    """
+
+    from local_operator.operator.keychain import KeyBackendError
+    from local_operator.operator.sign import (
+        sign_window_grant_message,
+        sign_windowed_message,
+    )
+    from local_operator.operator.verify import key_id_for
+
+    root = Path(config_dir)
+    # Same pre-key-load anchor gate as ``sign_release``: never prompt for a
+    # gesture whose signature could not verify on consume.
+    spki = anchor_spki(root)[0]
+    if spki is None:
+        raise ReleaseSigningUnavailable("no_anchor")
+    try:
+        if window is not None:
+            token, grant = window
+            try:
+                signed = sign_window_grant_message(message=message, token=token, grant=grant)
+            except KeyBackendError:
+                # Non-presence window key lost/wedged: re-mint under lock via
+                # the shared window path rather than losing the click.
+                signed = sign_windowed_message(message=message, config_root=root, purpose="decide")
+        else:
+            signed = sign_windowed_message(message=message, config_root=root, purpose="decide")
+    except KeyBackendError as exc:
+        raise ReleaseSigningUnavailable("backend_unavailable") from exc
+    # Defense in depth against a mid-sign anchor swap: the anchor that must
+    # verify on consume has to be the same point before and after signing.
+    after_spki = anchor_spki(root)[0]
+    if after_spki is None or after_spki != spki:
+        raise ReleaseSigningUnavailable("backend_unavailable")
+    if not signed.window_cert and signed.key_id != key_id_for(spki):
+        raise ReleaseSigningUnavailable("backend_unavailable")
+    return signed.sig, signed.key_id, signed.window_cert
+
+
+#: Reader floor for batch proofs: ``batch-v1:`` reader shipped in v0.118.26.
+_READER_MIN_VERSION = (0, 118, 26)
+# Strict three-part release version only: pre-releases like ``0.118.26rc1`` sort
+# BEFORE ``0.118.26`` and must not pass a ``>= 0.118.26`` floor on a live receiver.
+_BATCH_VERSION_RE = re.compile(r"^\s*(\d+)\.(\d+)\.(\d+)\s*$")
+
+
+def batch_writer_ready(config_dir: Path | str | None = None) -> bool:
+    """Whether this install may write batch proofs without a legacy reader live.
+
+    A batch member's ``signature`` is a ``batch-v1:`` reference, not a v1 hex
+    signature. A connector binary older than v0.118.26 does not verify batch
+    manifests and could ignore a queued Discard or mishandle a batch row. So:
+
+    * When a connector runtime record names a PROVEN LIVE receiver for this
+      config dir (``_receiver_alive`` is ``True``), require its recorded version
+      to parse as clean three-part ``X.Y.Z`` >= ``0.118.26`` (pre-releases such
+      as ``0.118.26rc1`` are refused). Unparseable or older → ``False``.
+    * When no proven live receiver holds the store (record readable with dead
+      pid or unproven liveness), a new connector started by THIS install is
+      reader-capable → ``True``.
+    * When NO record file exists → ``True``; when a record file EXISTS but is
+      corrupt/unreadable/unparseable, return ``False`` (a live receiver may be
+      running and its build could not be proven).
+
+    Never raises. On an internal error, returns ``False`` when a runtime record
+    file exists and ``True`` when none exists.
+    """
+
+    from local_operator.paths import config_dir as default_config_dir
+
+    root = Path(config_dir) if config_dir is not None else Path(default_config_dir())
+    try:
+        from local_operator.team_bridge.connector import runtime_record
+
+        record_file = runtime_record.record_path(root)
+        record = runtime_record._read(record_file)
+        if record is None:
+            return not record_file.exists()
+        pid = record.get("pid")
+        if not isinstance(pid, int) or isinstance(pid, bool):
+            return False
+        if runtime_record._receiver_alive(pid, root) is not True:
+            return True
+        version = record.get("version")
+        match = _BATCH_VERSION_RE.match(version) if isinstance(version, str) else None
+        if match is None:
+            return False
+        parsed = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+        return parsed >= _READER_MIN_VERSION
+    except Exception:  # noqa: BLE001 — readiness is a live probe; fail safe, never raise
+        try:
+            from local_operator.team_bridge.connector import runtime_record
+
+            return not runtime_record.record_path(root).exists()
+        except Exception:  # noqa: BLE001
+            return False
 
 
 def decoded_categories(row: Mapping[str, Any]) -> list[str]:

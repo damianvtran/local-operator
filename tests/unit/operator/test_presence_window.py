@@ -2140,3 +2140,170 @@ def test_main_touch_id_reason_renders_en_and_survives_catalogue_failure(
 
     monkeypatch.setattr(msg_mod, "render_resolved", boom)
     assert keychain._main_touch_id_reason() is None
+
+
+# ---------------------------------------------------------------------------
+# 10. sign_windowed_message (shared window for pre-framed domain bytes)
+# ---------------------------------------------------------------------------
+
+
+def test_sign_windowed_message_cold_then_warm_and_main_key_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = _SeWindowRig(
+        tmp_path, monkeypatch, config_values={"operator": {"presence_window_s": 900}}
+    )
+    payload = b"lop-bridge-release-batch-v1\x00custom-domain-payload"
+
+    cold = sign.sign_windowed_message(message=payload, config_root=tmp_path, purpose="decide")
+    assert cold.window_cert and cold.key_id == rig.window.key_id
+    assert len(rig.main_calls) == 1 and len(rig.window_calls) == 1
+    # Main key signed ONLY the WindowGrant, while window key signed our exact bytes.
+    assert rig.main_calls[0]["message"] != payload
+    assert rig.window_calls[0]["message"] == payload
+    parsed = read_window_grant(cold.window_cert)
+    assert parsed is not None
+    assert rig.main_calls[0]["message"] == parsed[0].payload()
+
+    warm = sign.sign_windowed_message(message=payload + b"2", config_root=tmp_path)
+    assert warm.window_cert == cold.window_cert and warm.key_id == rig.window.key_id
+    assert len(rig.main_calls) == 1  # 0 new Touch ID
+    assert rig.window_calls[-1]["message"] == payload + b"2"
+
+    # window_s=0 explicitly: bypass cached warm grant and sign on main key directly.
+    direct = sign.sign_windowed_message(
+        message=payload, config_root=tmp_path, purpose="decide", window_s=0
+    )
+    assert direct.window_cert == "" and direct.key_id == rig.main.key_id
+    assert rig.main_calls[-1]["message"] == payload  # exact raw bytes, no challenge frame
+
+
+def _site_decide_request_id() -> str:
+    from local_operator.browser_bridge.site_approval import SITE_QUESTION_PREFIX
+
+    return f"card1#{SITE_QUESTION_PREFIX}abc"
+
+
+@pytest.mark.parametrize(
+    ("purpose", "request_id", "message"),
+    [
+        ("site", "", b"m"),
+        ("unknown", "", b"m"),
+        ("decide", _site_decide_request_id(), b"m"),
+        ("answer", "ask#q#w", b"m"),
+        ("decide", "", b""),
+    ],
+)
+def test_sign_windowed_message_refuses_non_window_targets_without_signing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, purpose: str, request_id: str, message: bytes
+) -> None:
+    rig = _SeWindowRig(
+        tmp_path, monkeypatch, config_values={"operator": {"presence_window_s": 900}}
+    )
+    with pytest.raises(keychain.KeyBackendError):
+        sign.sign_windowed_message(
+            message=message,
+            config_root=tmp_path,
+            purpose=purpose,
+            request_id=request_id,
+        )
+    assert rig.main_calls == [] and rig.window_calls == []
+
+
+# ---------------------------------------------------------------------------
+# ensure_window_grant + sign_window_grant_message (shared _resolve_window_token)
+# ---------------------------------------------------------------------------
+
+
+def test_ensure_window_grant_cold_once_then_warm_and_explicit_window_sign(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.operator import verify as verify_mod
+
+    rig = _SeWindowRig(
+        tmp_path, monkeypatch, config_values={"operator": {"presence_window_s": 900}}
+    )
+    resolved = sign.ensure_window_grant(config_root=tmp_path, purpose="decide")
+    assert resolved is not None
+    token, grant = resolved
+    # Cold resolve pays ONE main-key Touch ID on the grant, ZERO window signs yet.
+    assert len(rig.main_calls) == 1 and rig.window_calls == []
+    assert rig.main_calls[0]["message"] == grant.payload()
+    parsed = verify_mod.read_window_grant(token)
+    assert parsed is not None and parsed[0] == grant
+
+    payload = b"window grant message " + b"x" * 32
+    signed = sign.sign_window_grant_message(message=payload, token=token, grant=grant)
+    assert signed.window_cert == token and signed.key_id == rig.window.key_id
+    assert rig.window_calls[-1]["message"] == payload
+    assert len(rig.main_calls) == 1  # still only the cold grant's main-key sign
+    assert verify_mod.verify_signature(
+        spki=rig.window.spki, message=payload, signature=bytes.fromhex(signed.sig)
+    )
+
+    # Subsequent ensure_window_grant on warm cache returns the SAME token/grant, 0 main signs.
+    warm = sign.ensure_window_grant(config_root=tmp_path, purpose="decide")
+    assert warm == (token, grant) and len(rig.main_calls) == 1
+
+
+def test_ensure_window_grant_returns_none_for_non_window_configs(tmp_path: Path, monkeypatch):
+    # window_s=0
+    rig = _SeWindowRig(
+        tmp_path / "w0", monkeypatch, config_values={"operator": {"presence_window_s": 0}}
+    )
+    assert sign.ensure_window_grant(config_root=rig.root, purpose="decide") is None
+    assert rig.main_calls == []
+
+    # Non-SE anchor
+    rig2 = _SeWindowRig(
+        tmp_path / "nse",
+        monkeypatch,
+        anchor_backend="file-only",
+        anchor_presence=False,
+        config_values={"operator": {"presence_window_s": 900}},
+    )
+    assert sign.ensure_window_grant(config_root=rig2.root, purpose="decide") is None
+    assert rig2.main_calls == []
+
+    # Non-darwin platform
+    rig3 = _SeWindowRig(
+        tmp_path / "linux", monkeypatch, config_values={"operator": {"presence_window_s": 900}}
+    )
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert sign.ensure_window_grant(config_root=rig3.root, purpose="decide") is None
+    assert rig3.main_calls == []
+
+
+@pytest.mark.parametrize(
+    ("purpose", "request_id"),
+    [
+        ("site", ""),
+        ("unknown", ""),
+        ("decide", _site_decide_request_id()),
+        ("answer", "ask#q#w"),
+    ],
+)
+def test_ensure_window_grant_refuses_non_window_purposes_without_signing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, purpose: str, request_id: str
+) -> None:
+    rig = _SeWindowRig(
+        tmp_path, monkeypatch, config_values={"operator": {"presence_window_s": 900}}
+    )
+    with pytest.raises(keychain.KeyBackendError):
+        sign.ensure_window_grant(config_root=tmp_path, purpose=purpose, request_id=request_id)
+    assert rig.main_calls == [] and rig.window_calls == []
+
+
+def test_sign_window_grant_message_never_touches_main_key_on_window_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = _SeWindowRig(
+        tmp_path, monkeypatch, config_values={"operator": {"presence_window_s": 900}}
+    )
+    resolved = sign.ensure_window_grant(config_root=tmp_path, purpose="decide")
+    assert resolved is not None
+    token, grant = resolved
+    rig.window_sign_once_error = True
+    with pytest.raises(keychain.KeyBackendError):
+        sign.sign_window_grant_message(message=b"payload", token=token, grant=grant)
+    assert len(rig.main_calls) == 1  # only the original cold grant mint, 0 new main signs
