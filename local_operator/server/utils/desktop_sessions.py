@@ -33,7 +33,7 @@ from collections.abc import (
 )
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, BinaryIO, Final, Literal, cast
+from typing import TYPE_CHECKING, Any, BinaryIO, Final, Literal, TypeVar, cast
 
 from anyio import CancelScope
 from fastapi import HTTPException
@@ -986,9 +986,13 @@ def _log_abandoned_frame_read(task: asyncio.Future[Any]) -> None:
         )
 
 
-def _open_io_lane(
-    method: Callable[..., Awaitable[Any]],
-) -> Callable[..., Awaitable[Any]]:
+# Bound to the wrapped method's signature so decorators keep the coroutine
+# return type visible to callers (a plain ``Callable[..., Awaitable[Any]]``
+# erases it and makes every ``await bridge.history(...)`` a type error).
+_F = TypeVar("_F", bound=Callable[..., Awaitable[Any]])
+
+
+def _open_io_lane(method: _F) -> _F:
     """Lend this bridge's snapshot lane to every ``open_io.offload`` inside a page read.
 
     WHY. ``DesktopSessions.session`` binds the lane only across ``acquire`` and
@@ -1017,7 +1021,7 @@ def _open_io_lane(
         with open_io.use_worker(worker):
             return await method(self, *args, **kwargs)
 
-    return on_lane
+    return cast(_F, on_lane)
 
 
 async def _bounded_frame_read(
