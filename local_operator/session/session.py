@@ -19773,6 +19773,7 @@ class Session:
         auth_device_id: str | None = None,
         cert_device_id: str | None = None,
         sig_verified: bool = False,
+        transport_verified: bool = False,
     ) -> dict[str, Any]:
         """Consume one validated fix into the session broker (session loop)."""
         from local_operator.places.broker import LocationSubmitError
@@ -19788,6 +19789,7 @@ class Session:
                     auth_device_id=auth_device_id,
                     cert_device_id=cert_device_id,
                     sig_verified=sig_verified,
+                    transport_verified=transport_verified,
                 )
 
             return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(_hop(), broker_loop))
@@ -19805,6 +19807,7 @@ class Session:
                 auth_device_id=auth_device_id,
                 cert_device_id=cert_device_id,
                 sig_verified=bool(sig_verified),
+                transport_verified=bool(transport_verified),
                 session_id=clean_sid,
                 os_reduced_accuracy=bool(frame.get("os_reduced_accuracy") or False),
             )
@@ -19829,6 +19832,8 @@ class Session:
         *,
         reason: str = "cancelled",
         by_device_id: str | None = None,
+        by_transport_verified: bool = False,
+        by_local_operator: bool = False,
     ) -> dict[str, Any]:
         broker = self._ensure_location_broker()
         cur_loop = asyncio.get_running_loop()
@@ -19837,14 +19842,22 @@ class Session:
 
             async def _hop_cancel() -> dict[str, Any]:
                 return await self.cancel_location_request(
-                    request_id, reason=reason, by_device_id=by_device_id
+                    request_id,
+                    reason=reason,
+                    by_device_id=by_device_id,
+                    by_transport_verified=by_transport_verified,
+                    by_local_operator=by_local_operator,
                 )
 
             return await asyncio.wrap_future(
                 asyncio.run_coroutine_threadsafe(_hop_cancel(), broker_loop)
             )
         return broker.cancel_request(
-            str(request_id or ""), reason=str(reason or "cancelled"), by_device_id=by_device_id
+            str(request_id or ""),
+            reason=str(reason or "cancelled"),
+            by_device_id=by_device_id,
+            by_transport_verified=by_transport_verified,
+            by_local_operator=by_local_operator,
         )
 
     async def _hydrate_deferred_images(

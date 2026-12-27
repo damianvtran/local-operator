@@ -3225,6 +3225,10 @@ class _ClientConn:
     #: holds no capability for this runtime — which is the fail-closed state.
     operator_nonce: str = ""
     operator_salt: str = ""
+    #: Set True ONLY after this connection presents a valid ``operator_cap``
+    #: request proof. Never derived from ``client`` or ``conn.kind`` (a
+    #: ``control_key``-only socket can self-select ``kind == 'daemon'``).
+    daemon_location_authority: bool = False
     #: G6 relay proof material (mesh-origin-stamp §3.1). The owner's relay offers
     #: ``relay_nonce`` in its auth frame; this runtime mints ``relay_salt`` per
     #: connection and returns it in the welcome, and the relay then proves itself
@@ -8169,10 +8173,12 @@ class RuntimeServer:
 
         Admitted callers:
         - This runtime's spawn-capability proof (``operator_cap``), e.g. trusted
-          local desktop/bridge host that spawned this runtime.
-        - The daemon connection kind (``conn.kind == "daemon"``); daemon forwards
-          ``relay_auth_device_id`` ONLY after verifying ``X-Lop-Device`` +
-          ``X-Lop-Device-Key`` itself.
+          local desktop/bridge host or the daemon courier running in that spawner
+          process (``operator_cap`` is memory-only and never in the run record).
+          Proving it once also binds ``conn.daemon_location_authority`` for the
+          life of this authenticated connection.
+        - Never ``conn.kind == "daemon"`` alone: ``kind`` is self-asserted by any
+          socket holding the on-disk ``control_key``.
         - ``location_provide`` carrying a verified hardware-key/operator
           signature on this exact frame and fix digest. Records the verified
           ``(request_id, operator_sig)`` pair in RAM (consumed once by
@@ -8186,7 +8192,10 @@ class RuntimeServer:
             client_nonce=conn.operator_nonce,
             server_salt=conn.operator_salt,
         )
-        if capability or conn.kind == "daemon":
+        if capability:
+            conn.daemon_location_authority = True
+            return True
+        if getattr(conn, "daemon_location_authority", False):
             return True
         op = frame.get("op")
         if op == "location_provide" and frame.get("operator_sig") is not None:
@@ -10819,16 +10828,37 @@ class RuntimeServer:
         # dispatch. `relay_auth_device_id` survives ONLY from the daemon socket
         # kind (which derives it from verified X-Lop-Device + X-Lop-Device-Key);
         # `local_device_id` is never a verified transport fact on any socket.
+        # ``relay_auth_device_id`` and verified flags survive ONLY when this
+        # socket proved ``operator_cap`` (now or earlier on this connection).
+        # ``conn.kind`` is self-selected from the on-disk ``control_key``.
+        _cap_ok = request_proof_ok(
+            supplied=frame.get("operator_cap"),
+            held=self._operator_cap,
+            client_nonce=conn.operator_nonce,
+            server_salt=conn.operator_salt,
+        )
+        if _cap_ok:
+            conn.daemon_location_authority = True
+        _loc_transport_ok = bool(_cap_ok or getattr(conn, "daemon_location_authority", False))
         _untrusted_loc_keys = (
             "local_device_id",
             "local_authority",
             "transport_device_id",
             "location_device_id",
+            "transport_verified",
+            "by_transport_verified",
+            "by_local_operator",
+            "loc_transport_verified",
+            "loc_local_operator",
         )
-        if conn.kind != "daemon":
+        if not _loc_transport_ok:
             _untrusted_loc_keys = _untrusted_loc_keys + ("relay_auth_device_id",)
         if any(k in frame for k in _untrusted_loc_keys):
             frame = {k: v for k, v in frame.items() if k not in _untrusted_loc_keys}
+        if _accepts_kw(self._dispatch, "loc_transport_verified"):
+            kwargs["loc_transport_verified"] = _loc_transport_ok
+        if _accepts_kw(self._dispatch, "loc_local_operator"):
+            kwargs["loc_local_operator"] = bool(_cap_ok)
         return await self._dispatch(op, frame, **kwargs)
 
     async def _dispatch(
@@ -10838,6 +10868,8 @@ class RuntimeServer:
         authority: _ConnectionAuthority = _LOCAL_AUTHORITY,
         *,
         deliver: Callable[[str], None] | None = None,
+        loc_transport_verified: bool = False,
+        loc_local_operator: bool = False,
     ) -> str | AckDetail | ProfileActionReply:
         """Run one control op and return its receipt.
 
@@ -11352,6 +11384,15 @@ class RuntimeServer:
             # verified identity. NEVER read `local_device_id` from caller frame.
             raw_dev = frame.get("relay_auth_device_id")
             auth_dev = raw_dev if isinstance(raw_dev, str) and raw_dev else None
+            if is_local_http and auth_dev is None and loc_local_operator:
+                # A `location_provide_local` frame that proved `operator_cap`
+                # names the local desktop user; broker still enforces that the
+                # prompt's `target_device_id` equals this host's device id (so
+                # a phone-targeted prompt is never satisfied by it).
+                from local_operator.paths import config_dir as _loc_cd
+                from local_operator.places.consent import local_host_device_id as _lhid
+
+                auth_dev = _lhid(_loc_cd())
             # `operator_cert` is trusted ONLY when this frame's `operator_sig`
             # was verified by `_location_authority_admitted` (consumable pair).
             sig_verified = False
@@ -11372,12 +11413,15 @@ class RuntimeServer:
                 except Exception:  # noqa: BLE001 — cert chain already gated in signature check
                     cert_dev = None
             call_kw: dict[str, Any] = {}
+            _auth_ok = loc_transport_verified or (is_local_http and bool(loc_local_operator))
             if _accepts_kw(submit, "auth_device_id"):
-                call_kw["auth_device_id"] = auth_dev
+                call_kw["auth_device_id"] = auth_dev if _auth_ok else None
             if _accepts_kw(submit, "cert_device_id"):
                 call_kw["cert_device_id"] = cert_dev
             if _accepts_kw(submit, "sig_verified"):
                 call_kw["sig_verified"] = sig_verified
+            if _accepts_kw(submit, "transport_verified"):
+                call_kw["transport_verified"] = bool(_auth_ok)
             out = await cast(Any, submit)(frame, **call_kw)
             out_d: dict[str, Any] = dict(out) if isinstance(out, dict) else {}
             out_d.pop("attention", None)
@@ -11420,9 +11464,14 @@ class RuntimeServer:
                 ckw["reason"] = str(
                     frame.get("reason") or frame.get("cancel_reason") or "cancelled"
                 )
-            _cd_dev = frame.get("relay_auth_device_id")
+            _cd_dev = frame.get("relay_auth_device_id") if loc_transport_verified else None
             if isinstance(_cd_dev, str) and _cd_dev.strip() and _accepts_kw(cancel, "by_device_id"):
                 ckw["by_device_id"] = _cd_dev.strip()
+            _has_cd_dev = isinstance(ckw.get("by_device_id"), str)
+            if _accepts_kw(cancel, "by_transport_verified"):
+                ckw["by_transport_verified"] = bool(loc_transport_verified and _has_cd_dev)
+            if _accepts_kw(cancel, "by_local_operator"):
+                ckw["by_local_operator"] = bool(loc_local_operator and not _has_cd_dev)
             out = await cast(Any, cancel)(str(frame.get("request_id") or ""), **ckw)
             out_d = dict(out) if isinstance(out, dict) else {"ok": True, "status": "cancelled"}
             out_d.pop("attention", None)

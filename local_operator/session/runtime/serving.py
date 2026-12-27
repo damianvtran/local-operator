@@ -9169,6 +9169,7 @@ class ServingSessionHandle(SessionHandle):
         auth_device_id: str | None = None,
         cert_device_id: str | None = None,
         sig_verified: bool = False,
+        transport_verified: bool = False,
     ) -> dict[str, Any]:
         submit = getattr(self._session, "submit_location_fix", None)
         if not callable(submit):
@@ -9183,16 +9184,29 @@ class ServingSessionHandle(SessionHandle):
             auth_device_id=auth_device_id,
             cert_device_id=cert_device_id,
             sig_verified=sig_verified,
+            transport_verified=transport_verified,
         )
 
     @_on_session_loop
     async def cancel_location_request(
-        self, request_id: str, *, reason: str = "cancelled", by_device_id: str | None = None
+        self,
+        request_id: str,
+        *,
+        reason: str = "cancelled",
+        by_device_id: str | None = None,
+        by_transport_verified: bool = False,
+        by_local_operator: bool = False,
     ) -> dict[str, Any]:
         cancel = getattr(self._session, "cancel_location_request", None)
         if not callable(cancel):
             return {"ok": True, "status": "cancelled"}
-        return await cast(Any, cancel)(request_id, reason=reason, by_device_id=by_device_id)
+        return await cast(Any, cancel)(
+            request_id,
+            reason=reason,
+            by_device_id=by_device_id,
+            by_transport_verified=by_transport_verified,
+            by_local_operator=by_local_operator,
+        )
 
     def note_answer_surface(self, ask_id: str | None, surface: str) -> Callable[[], None] | None:
         """ADR 0009 R10: record which surface answered, before the answer lands.

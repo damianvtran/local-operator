@@ -450,6 +450,7 @@ async def test_broker_submit_refusal_matrix_r2_3(cfg: Path) -> None:
                 recorded_at_ms=int(time.time() * 1000) + 5,
                 source="ios_corelocation",
                 auth_device_id="spoofed-other-device",
+                transport_verified=True,
             )
         assert e_mis.value.code == "target_mismatch"
         assert e_mis.value.http_status == 403
@@ -466,6 +467,7 @@ async def test_broker_submit_refusal_matrix_r2_3(cfg: Path) -> None:
             recorded_at_ms=int(time.time() * 1000) + 5,
             source="ios_corelocation",
             auth_device_id="phone-target",
+            transport_verified=True,
             session_id=b.session_id,
         )
         assert ok.get("ok") is True
@@ -487,6 +489,7 @@ async def test_broker_submit_refusal_matrix_r2_3(cfg: Path) -> None:
                 recorded_at_ms=int(time.time() * 1000) + 5,
                 source="ios_corelocation",
                 auth_device_id="phone-target",
+                transport_verified=True,
             )
         assert e_nonce.value.code == "nonce_mismatch"
         assert e_nonce.value.http_status == 403
@@ -503,6 +506,7 @@ async def test_broker_submit_refusal_matrix_r2_3(cfg: Path) -> None:
                 recorded_at_ms=int(time.time() * 1000) + 5,
                 source="ios_corelocation",
                 auth_device_id="phone-target",
+                transport_verified=True,
             )
         assert e_again.value.http_status == 409
     finally:
@@ -522,6 +526,7 @@ async def test_broker_submit_refusal_matrix_r2_3(cfg: Path) -> None:
                 recorded_at_ms=int(time.time() * 1000) + 5,
                 source="ios_corelocation",
                 auth_device_id="phone-target",
+                transport_verified=True,
             )
         assert e_inv.value.code == "invalid_fix"
         assert e_inv.value.http_status == 422
@@ -544,6 +549,7 @@ async def test_broker_submit_refusal_matrix_r2_3(cfg: Path) -> None:
                 recorded_at_ms=int(time.time() * 1000) + 5,
                 source="ios_corelocation",
                 auth_device_id="phone-target",
+                transport_verified=True,
             )
         assert e_con.value.code == "consent_revoked"
         assert e_con.value.http_status == 403

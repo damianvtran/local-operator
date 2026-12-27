@@ -127,9 +127,12 @@ Real `status` values emitted by `tool.py` (use `details.status` for card copy):
 - `invalid_input` — local or backend 400 validation failure (`state` `"error"`, `is_error=True`).
 - `insufficient_credit` — Radient 402 / `insufficient_credit` (`state` `"error"`, `is_error=True`,
   message points to `console.radienthq.com` billing top-up).
-- `permission_denied` — HTTP 403 scope errors (`maps_oauth_scope_required`, `insufficient_scope`,
+- `permission_denied` — HTTP 403 OAuth scope errors (`maps_oauth_scope_required`, `insufficient_scope`,
   `invalid_scope`): `state` `"error"`, `is_error=True`, `details.error_code` keeps raw upstream
   code; message tells user to run `lop login radient` or use a Radient Pass API key.
+- `os_permission_denied` — OS location permission denied / turned off for Local Operator in
+  system settings (and local `os_denied` cancel reason; `permission_denied` above is the distinct
+  Radient OAuth scope code). Both slugs can appear in `details.status`; handle both.
 - `rate_limited` — HTTP 429 after at most one short cooldown retry (`is_error=True`).
 - `upstream_error` — upstream 5xx, timeout, unreachable or unreadable response (`state` `"error"`,
   `is_error=True`).
@@ -190,42 +193,28 @@ not advance (never fabricates `$0.00` billed).
 
 ## 6. Settings and CLI revocation surface (`lop permissions location ...`)
 
-- Desktop Settings UI: **Settings → Privacy → Location privacy** (controls `privacy.location_access`
-  `ask|allow|deny`, `privacy.location_precision` `coarse|balanced|precise`,
-  `privacy.location_ip_fallback` bool; network_approx toggle posts `{"scope": "network_approx",
-  "enabled": bool}` to `serve_post_consent` — `device_gps` via HTTP returns 4xx `person_only_required`,
-  and `device_id` in body returns `422 invalid_fields`).
-- CLI (Stage B `local_operator/cli.py`, exact flags):
-  - `lop permissions location status` (non-interactive): prints `privacy.location_access`,
-    `privacy.location_precision`, `privacy.location_ip_fallback`, `consent_epoch` and remembered
-    devices (`device_id`, `device_label`, `granted_surface`, scopes, revoked state, `last_denied_at`).
-  - `lop permissions location grant` (interactive TTY ONLY — refuse when `not sys.stdin.isatty()`):
-    prompt `getpass.getpass("Type YES to remember location sharing on this device: ")`; only exact
-    `YES` calls `consent.grant_local_device_tty(config_dir, surface="cli")` (mints local host
-    `device_gps` receipt and lifts `privacy.location_access` `"deny"` to `"ask"`).
-  - `lop permissions location revoke` (non-interactive, NO confirmation prompt): `--device <id>`
-    revokes that receipt device_id (default local host device); `--all` revokes all device
-    receipts leaving `privacy.location_access` unchanged unless `--block-all` is also passed
-    (sets `privacy.location_access = "deny"`).
-  - `lop permissions location network-approx on|off`: `on` requires interactive TTY confirmation
-    and calls `consent.set_local_network_approx_confirmed(config_dir, True, surface="cli")`
-    (grants `network_approx` scope on local receipt and sets `privacy.location_ip_fallback`
-    true); `off` is non-interactive and calls `set_local_network_approx_confirmed(config_dir,
-    False, surface="cli")` (removes `network_approx` from local receipt and clears the flag when
-    no other live receipt still holds it).
-
-### `consent.py` non-interactive read/revoke helpers (safe for Stage B TUI/CLI reads & revokes)
-- `consent.full_redacted_summary` (in `http_api.py`): `full_redacted_summary(config_dir, *,
-  this_device_id=None, active_prompt=None)` and `consent.redacted_summary(config_dir, *,
-  this_device_id=None)` return redacted dicts (`devices` rows carry `device_id`, `device_label`,
-  `granted_surface`, `scopes`, `revoked`, `revoked_at`, `granted_at`, `last_denied_at`,
-  `consent_epoch`, settings fields). Never print coordinates (receipts hold none).
-- `consent.revoke_device(config_dir, device_id)` revokes one receipt row (accepts `"web:<id>"`
-  keys too); `consent.revoke_all(config_dir, *, block_all=False)` revokes every row and with
-  `block_all=True` sets `privacy.location_access="deny"`.
-- NEVER call `consent.record_grant` from CLI/TUI/HTTP directly: non-TTY callers cannot mint
-  `device_gps` receipts. Only interactive TTY `lop permissions location grant` uses
-  `consent.grant_local_device_tty(config_dir, surface="cli")` (enforces TTY check itself).
+- Desktop Settings UI: **Settings → Location privacy** section (mobile: **Settings → Location**;
+  controls `privacy.location_access` `ask|allow|deny` on the `Location access` row,
+  `privacy.location_precision` `coarse|balanced|precise`, and the `Approximate network area`
+  toggle for `privacy.location_ip_fallback`). HTTP consent endpoint accepts
+  `network_approx` only (`device_gps` via HTTP returns `person_only_required`).
+- CLI (`lop permissions location ...`, implemented in `permissions_cli.py`):
+  - `lop permissions location status` (and bare `lop permissions location`; non-interactive):
+    prints `privacy.location_access`, `privacy.location_precision`, `privacy.location_ip_fallback`,
+    `consent_epoch` and remembered devices (`device_id`, `device_label`, `granted_surface`,
+    scopes, revoked state, `granted_at`, `revoked_at`, `last_denied_at`). Never prints coordinates.
+  - `lop permissions location grant` (interactive TTY ONLY — exits 2 when `not sys.stdin.isatty()`):
+    prompts `Type YES to remember location sharing on this device: ` via `getpass`; only exact
+    `YES` writes the local host `device_gps` receipt (and lifts `privacy.location_access` `"deny"`
+    to `"ask"`); any other input cancels with exit 1 and writes nothing.
+  - `lop permissions location revoke` (non-interactive, NO confirmation prompt): mutually
+    exclusive `--device <id>` (default: local host device id) and `--all`; `--block-all` revokes
+    all device receipts and sets `privacy.location_access = "deny"` (works alone or with `--all`).
+    Plain `--all` revokes all receipts without setting `"deny"`. Exit 0.
+  - `lop permissions location network-approx on|off`: `on` requires interactive TTY and `y`/`yes`
+    confirmation (exits 2 non-TTY with no change, exit 1 if declined) and enables the local
+    `network_approx` scope and `privacy.location_ip_fallback`; `off` is non-interactive and
+    disables both on this host (exit 0).
 
 ## 7. `places` availability and deferred tools
 

@@ -1509,16 +1509,19 @@ class LocationBroker:
         auth_device_id: str | None = None,
         cert_device_id: str | None = None,
         sig_verified: bool = False,
+        transport_verified: bool = False,
         session_id: str | None = None,
     ) -> dict[str, Any]:
         """Submit a GPS fix for a prompt. Raises ``LocationSubmitError`` on refusal.
 
         Target binding is STRICT: the prompt's non-empty ``target_device_id``
-        must match a cryptographically/transport-verified caller device id
-        (``auth_device_id`` from an authenticated daemon connection's proved
-        peer/operator device, or ``cert_device_id`` from a verified hardware-key
-        signature on the fix). A local loopback socket with NO verified device
-        identity can NEVER satisfy a phone prompt — it gets 403 ``target_mismatch``.
+        must match a cryptographically/transport-verified caller device id:
+        ``auth_device_id`` counts ONLY when ``transport_verified=True`` (set by
+        server code after verifying daemon transport / local operator authority
+        or an authenticated HTTP device-key header — NEVER from caller JSON),
+        or ``cert_device_id`` from a verified hardware-key signature when
+        ``sig_verified=True``. A bare ``auth_device_id`` with default
+        ``transport_verified=False`` is rejected with 403 ``target_mismatch``.
         Caller-supplied ``local_device_id`` / unverified ``relay_auth_device_id``
         are NEVER accepted here. There is no ``local_authority`` bypass.
         """
@@ -1537,7 +1540,7 @@ class LocationBroker:
         # 1. Target identity FIRST (non-destructive on mismatch so a wrong device
         #    can never grief the real target's open prompt).
         verified_ids: set[str] = set()
-        if isinstance(auth_device_id, str) and auth_device_id.strip():
+        if transport_verified and isinstance(auth_device_id, str) and auth_device_id.strip():
             verified_ids.add(auth_device_id.strip())
         if sig_verified and isinstance(cert_device_id, str) and cert_device_id.strip():
             verified_ids.add(cert_device_id.strip())
@@ -1652,12 +1655,21 @@ class LocationBroker:
         request_id: str,
         reason: str = "cancelled",
         by_device_id: str | None = None,
+        *,
+        by_transport_verified: bool = False,
+        by_local_operator: bool = False,
     ) -> dict[str, Any]:
         """Idempotent cancel. Cancelling a prompt NEVER writes sticky denial.
 
-        ``by_device_id`` non-empty = verified phone ``install_id`` from daemon:
-        only prompts targeted to THAT phone may be cancelled (a sibling phone
-        gets non-destructive ``ignored``). ``None`` = local desktop/Settings.
+        Caller authority is explicit and fail-closed:
+        - ``by_device_id`` counts as a phone ``install_id`` ONLY when
+          ``by_transport_verified=True`` (server-verified daemon/HTTP transport);
+          only prompts targeted to THAT phone may be cancelled (a sibling phone
+          gets non-destructive ``ignored``).
+        - ``by_local_operator=True`` (validated local spawn-capability proof or
+          local desktop HTTP authority) cancels as the local desktop user.
+        - Any call with neither verified source is ignored non-destructively and
+          NEVER records denial suppression or settles the prompt.
         """
         req = self._requests.get(str(request_id or ""))
         clean_reason = str(reason or "cancelled").strip() or "cancelled"
@@ -1668,10 +1680,17 @@ class LocationBroker:
         if req.settled:
             return {"ok": True, "status": "ignored", "state": req.state}
 
-        if isinstance(by_device_id, str) and by_device_id.strip():
+        verified_dev = (
+            by_device_id.strip()
+            if (by_transport_verified and isinstance(by_device_id, str) and by_device_id.strip())
+            else None
+        )
+        if verified_dev is not None:
             tid = str(req.target_device_id or "").strip()
-            if tid != by_device_id.strip():
+            if tid != verified_dev:
                 return {"ok": True, "status": "ignored", "reason": "not_target_device"}
+        elif not by_local_operator:
+            return {"ok": True, "status": "ignored", "reason": "unverified_caller"}
 
         if clean_reason in ("declined", "user_declined"):
             # Explicit user refusal on the phone: record non-sticky per-turn +

@@ -3788,12 +3788,15 @@ def _operator_request_proof(entry: SessionEntry, op: str, fields: dict[str, Any]
     what an older runtime served — and every connection whose runtime never
     proved it holds the same capability.
     """
-    if op == "location_provide":
-        # P6 §15.3/§C.3: the daemon is a COURIER for location proofs, never a
-        # signer. Attaching the daemon's local spawn capability here would admit
-        # an unsigned HTTP caller's GPS under the daemon's machine authority;
-        # `location_provide` is admitted only by a verified device signature.
-        return None
+    # P6 §15.3/§C.3 + S-2a: the daemon is a COURIER for location proofs, never a
+    # device signer. It attaches `operator_cap` here ONLY to authenticate its
+    # courier transport identity (`relay_auth_device_id`, which `_forward_location_command`
+    # and `api_location_provide_http` stamp ONLY after `_verify_location_key_sync`
+    # verified `X-Lop-Device` + `X-Lop-Device-Key`). On the runtime, `operator_cap`
+    # never sets `sig_verified` or `cert_device_id` — it proves custody of the
+    # transport-verified `auth_device_id` and binds `conn.daemon_location_authority`
+    # so a same-uid `control_key`-only socket (no `operator_cap`) cannot self-select
+    # `client='daemon'` and forge or cancel a phone's prompt.
     if not entry.authority_bearing or entry.operator_cap is None:
         return None
     if frame_authority({"op": op, **fields}) != "authority-increasing":
@@ -10611,7 +10614,9 @@ def build_app(daemon: MobileDaemon):
 
         sess = find_live_session(sid)
         if sess is not None:
-            out = await sess.submit_location_fix(dict(clean), auth_device_id=dev)
+            out = await sess.submit_location_fix(
+                dict(clean), auth_device_id=dev, transport_verified=True
+            )
             return fix_result_response(out)
 
         entry = _entry_for_session(daemon, sid)
@@ -10662,7 +10667,9 @@ def build_app(daemon: MobileDaemon):
 
         sess = find_live_session(sid)
         if sess is not None:
-            out = await sess.cancel_location_request(rid, reason=reason, by_device_id=dev)
+            out = await sess.cancel_location_request(
+                rid, reason=reason, by_device_id=dev, by_transport_verified=True
+            )
             if isinstance(out, dict):
                 out.setdefault("ok", True)
                 return JSONResponse(out)

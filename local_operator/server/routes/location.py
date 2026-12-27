@@ -170,7 +170,9 @@ async def _deliver_local_fix(request: Request, session_id: str, clean: dict[str,
         cand = raw_bid.strip()
         if re.fullmatch(r"[A-Za-z0-9_-]{8,64}", cand):
             browser_id = cand
-    out = await sess.submit_location_fix(dict(clean), auth_device_id=browser_id)
+    out = await sess.submit_location_fix(
+        dict(clean), auth_device_id=browser_id, transport_verified=browser_id is not None
+    )
     return fix_result_response(out)
 
 
@@ -209,7 +211,7 @@ async def _run_cancel(session_id: str, request_id: str, reason: str) -> Response
     sess = find_live_session(session_id)
     if sess is not None:
         try:
-            await sess.cancel_location_request(request_id, reason=reason)
+            await sess.cancel_location_request(request_id, reason=reason, by_local_operator=True)
         except Exception:  # noqa: BLE001 — cancel is idempotent and never fails caller
             pass
     return JSONResponse({"ok": True, "status": "cancelled"})

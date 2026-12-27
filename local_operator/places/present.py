@@ -806,11 +806,13 @@ def build_places_stub_details(details: Any, content: Any = None) -> dict[str, An
     cost_usd = src.get("cost_usd")
     if cost_usd is None and isinstance(src.get("cost"), dict):
         cost_usd = src["cost"].get("amount_usd")
-    try:
-        cost_val = round(float(cost_usd), 6) if cost_usd is not None else 0.0
-    except (TypeError, ValueError):
-        cost_val = 0.0
-    return {
+    cost_val: float | None = None
+    if cost_usd is not None:
+        try:
+            cost_val = round(float(cost_usd), 6)
+        except (TypeError, ValueError):
+            cost_val = None
+    out: dict[str, Any] = {
         "kind": "places_card",
         "version": 1,
         "state": "stub",
@@ -820,10 +822,15 @@ def build_places_stub_details(details: Any, content: Any = None) -> dict[str, An
         "card_stub": True,
         "place_ids": ids,
         "count": len(ids),
-        "cost_usd": cost_val,
         "attribution": ATTRIBUTION_BRAND,
         "tts_safe": False,
     }
+    # Emit cost_usd ONLY when the earlier turn carried a real cost value; when
+    # omitted, UI's `finiteNumber(undefined)` yields null so PlacesCard paints
+    # NO `Cost $0` line (verified on UI origin/main places-card-model.ts:871–887).
+    if cost_val is not None:
+        out["cost_usd"] = cost_val
+    return out
 
 
 def places_stub_model_text(stub_details: dict[str, Any]) -> str:

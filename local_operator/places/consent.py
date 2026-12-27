@@ -194,7 +194,7 @@ def _empty_entry() -> dict[str, Any]:
         "last_denied_at": None,
         "last_denied_turn_seq": None,
         "revocation_instructions": (
-            "Settings -> Privacy -> Location privacy -> Revoke, "
+            "Settings -> Location privacy -> Location access: Deny (mobile Settings > Location), "
             "or `lop permissions location revoke`"
         ),
     }

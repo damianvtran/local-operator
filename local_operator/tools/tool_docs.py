@@ -141,7 +141,8 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             "injects a `location_response` continuation with an opaque `handle` "
             "(`near='handle:...'`) once ready.\n"
             "- Location settings (`privacy.location_*`) are operator-only "
-            "(`Settings > Privacy > Location access` / `lop config edit`); never try to write "
+            "(`Settings > Privacy > Location privacy` -> `Location access` / "
+            "`lop config edit`); never try to write "
             "them or edit receipt files via shell. Results are visual only (`tts_safe=false`): "
             "never read Google place details aloud."
         )

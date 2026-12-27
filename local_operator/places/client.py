@@ -34,6 +34,10 @@ from local_operator.places.cost import (
 
 logger = logging.getLogger(__name__)
 
+#: Hard cap on a static-map PNG body (8 MiB) so an oversize upstream body is
+#: refused cleanly instead of materialising unbounded memory.
+STATICMAP_MAX_BYTES = 8 * 1024 * 1024
+
 ROUTE_MAP = {
     "nearby": "/v1/maps/places/nearby",
     "search": "/v1/maps/places/search",
@@ -295,10 +299,28 @@ class MapsClient:
                 if 200 <= status < 300:
                     _forget_credit_refusals(base_url)
                     if want_bytes:
-                        if not ctype.startswith("image/png") or len(resp.content) <= 0:
+                        # Refuse declared oversize via Content-Length before
+                        # touching the body, then bound the buffered length.
+                        raw_len = resp.headers.get("content-length")
+                        if raw_len is not None:
+                            try:
+                                if int(raw_len) > STATICMAP_MAX_BYTES:
+                                    raise MapsUpstreamError(
+                                        "Static map response exceeded size limit."
+                                    )
+                            except ValueError:
+                                pass
+                        body = resp.content
+                        if (
+                            not ctype.startswith("image/png")
+                            or len(body) <= 0
+                            or len(body) > STATICMAP_MAX_BYTES
+                        ):
+                            if len(body) > STATICMAP_MAX_BYTES:
+                                raise MapsUpstreamError("Static map response exceeded size limit.")
                             raise MapsUpstreamError("Static map response was not an image.")
                         return (
-                            resp.content,
+                            body,
                             dict(resp.headers.items()),
                             staticmap_cost_from_headers(resp.headers),
                         )

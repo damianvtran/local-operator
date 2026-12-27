@@ -32,6 +32,7 @@ CONSTRAINTS, each from an incident or a measurement:
 from __future__ import annotations
 
 import argparse
+import getpass
 import logging
 import os
 import re
@@ -414,9 +415,128 @@ def _setup() -> int:
     return 0
 
 
+def _location(args: argparse.Namespace) -> int:
+    """Dispatch ``lop permissions location`` (consent.py contract, never HTTP/socket)."""
+    # Imported lazily so `lop permissions --help` never pays for config/consent
+    # imports and so `LOCAL_OPERATOR_CONFIG_DIR` is resolved at call time.
+    from local_operator.paths import config_dir as _config_dir
+    from local_operator.places import consent as _consent
+
+    cd = _config_dir()
+    sub = getattr(args, "location_command", None) or "status"
+
+    if sub == "status":
+        host_id = _consent.local_host_device_id(cd)
+        summary = _consent.redacted_summary(cd, this_device_id=host_id)
+        # Redacted summary contains no coordinates; print only consent metadata.
+        print(
+            f"privacy.location_access={summary.get('privacy_location_access')}"
+        )  # i18n: ignore location CLI diagnostic output
+        print(
+            f"privacy.location_precision={summary.get('privacy_location_precision')}"
+        )  # i18n: ignore location CLI diagnostic output
+        print(
+            f"privacy.location_ip_fallback={summary.get('privacy_location_ip_fallback')}"
+        )  # i18n: ignore location CLI diagnostic output
+        print(
+            f"consent_epoch={summary.get('consent_epoch')}"
+        )  # i18n: ignore location CLI diagnostic output
+        print(f"this_device_id={host_id}")  # i18n: ignore location CLI diagnostic output
+        devices = summary.get("devices") or []
+        if not devices:
+            print("devices: (none remembered)")  # i18n: ignore location CLI diagnostic output
+        for d in devices:
+            if not isinstance(d, dict):
+                continue
+            print(  # i18n: ignore location CLI diagnostic output
+                "device: "
+                f"device_id={d.get('device_id')} "
+                f"device_label={d.get('device_label')!r} "
+                f"granted_surface={d.get('granted_surface')} "
+                f"scopes={list(d.get('scopes') or [])} "
+                f"revoked={d.get('revoked')} "
+                f"granted_at={d.get('granted_at')} "
+                f"revoked_at={d.get('revoked_at')} "
+                f"last_denied_at={d.get('last_denied_at')}"
+            )
+        return 0
+
+    if sub == "grant":
+        if not sys.stdin.isatty():
+            print(  # i18n: ignore location CLI diagnostic output
+                "location grant requires an interactive terminal; refusing non-TTY call",
+                file=sys.stderr,
+            )
+            return 2
+        typed = getpass.getpass(
+            "Type YES to remember location sharing on this device: "
+        )  # i18n: ignore CLI prompt
+        if typed != "YES":
+            print(
+                "location grant cancelled; no receipt written"
+            )  # i18n: ignore location CLI diagnostic output
+            return 1
+        _consent.grant_local_device_tty(cd, surface="cli")
+        print(
+            "remembered location sharing on this device (device_gps)"
+        )  # i18n: ignore location CLI diagnostic output
+        return 0
+
+    if sub == "revoke":
+        block_all = bool(getattr(args, "block_all", False))
+        all_flag = bool(getattr(args, "all", False))
+        dev = getattr(args, "device", None)
+        if all_flag or block_all:
+            out = _consent.revoke_all(cd, block_all=block_all)
+            target_desc = (
+                "all devices (block_all=True)" if block_all else "all devices"
+            )  # i18n: ignore location CLI copy (help parity with wizard)
+        else:
+            target = str(dev or "").strip() or _consent.local_host_device_id(cd)
+            out = _consent.revoke_device(cd, target)
+            target_desc = target
+        epoch = out.get("consent_epoch") if isinstance(out, dict) else None
+        print(
+            f"revoked location consent for {target_desc} (consent_epoch={epoch})"
+        )  # i18n: ignore location CLI diagnostic output
+        return 0
+
+    if sub == "network-approx":
+        state = getattr(args, "network_state", None)
+        if state == "on":
+            if not sys.stdin.isatty():
+                print(  # i18n: ignore location CLI diagnostic output
+                    "network-approx on requires an interactive terminal; refusing non-TTY call",
+                    file=sys.stderr,
+                )
+                return 2
+            ok = _ask(  # i18n: ignore CLI prompt
+                "Enable approximate network area from this device's network IP? [y/N]: "
+            )
+            if not ok:
+                print("network-approx unchanged")  # i18n: ignore location CLI diagnostic output
+                return 1
+            _consent.set_local_network_approx_confirmed(cd, True, surface="cli")
+            print("approximate network area enabled")  # i18n: ignore location CLI diagnostic output
+            return 0
+        if state == "off":
+            _consent.set_local_network_approx_confirmed(cd, False, surface="cli")
+            print(
+                "approximate network area disabled"
+            )  # i18n: ignore location CLI diagnostic output
+            return 0
+
+    print(
+        f"unknown location permissions subcommand: {sub!r}", file=sys.stderr
+    )  # i18n: ignore location CLI copy (help parity with wizard)
+    return 2
+
+
 def permissions_command(args: argparse.Namespace) -> int:
-    """Dispatch ``lop permissions <status|setup|wizard>``; bare ``permissions`` is ``status``."""
+    """Dispatch ``lop permissions <status|setup|wizard|location>``; bare is ``status``."""
     action = getattr(args, "permissions_command", None) or "status"
+    if action == "location":
+        return _location(args)
     if action == "setup":
         return _setup()
     if action == "wizard":
@@ -437,6 +557,54 @@ def register(subparsers: "argparse._SubParsersAction[Any]", help_locale: str | N
         help="Open the native Local Operator Computer drag-to-Settings permissions wizard",
     )
     wizard_parser.add_argument("--path", default=None, help="Override staged companion path")
+
+    loc_parser = actions.add_parser(
+        "location",
+        # i18n: ignore location CLI help (matches existing wizard help style)
+        help="Inspect or manage remembered location consent on this device",
+    )
+    loc_sub = loc_parser.add_subparsers(dest="location_command")
+    loc_sub.add_parser(
+        "status",
+        # i18n: ignore location CLI help
+        help="Show location settings and remembered devices (never coordinates)",
+    )
+    loc_sub.add_parser(
+        "grant",
+        # i18n: ignore location CLI help
+        help="Interactively (TTY only, typing YES) remember location sharing on this device",
+    )
+    rev = loc_sub.add_parser(
+        "revoke",
+        # i18n: ignore location CLI help
+        help="Revoke remembered location consent (default: this device)",
+    )
+    group = rev.add_mutually_exclusive_group()
+    group.add_argument(
+        "--device",
+        default=None,
+        metavar="ID",
+        # i18n: ignore location CLI help
+        help="Revoke one device id",
+    )
+    group.add_argument(
+        "--all",
+        action="store_true",
+        # i18n: ignore location CLI help
+        help="Revoke every device's location receipt",
+    )
+    rev.add_argument(
+        "--block-all",
+        action="store_true",
+        # i18n: ignore location CLI help
+        help="Revoke all location receipts and set Location access to Deny",
+    )
+    net = loc_sub.add_parser(
+        "network-approx",
+        # i18n: ignore location CLI help
+        help="Turn approximate network area on (TTY confirm) or off",
+    )
+    net.add_argument("network_state", choices=("on", "off"), metavar="on|off")
 
 
 __all__ = ["permissions_command", "register"]
