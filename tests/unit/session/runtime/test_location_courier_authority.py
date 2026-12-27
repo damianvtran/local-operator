@@ -26,6 +26,14 @@ from typing import Any
 
 import pytest
 
+from local_operator.harness.approval import (
+    mint_operator_cap,
+    operator_nonce,
+    request_proof,
+    reset_operator_caps_for_tests,
+)
+from local_operator.mobile.attach_client import AttachClient
+from local_operator.network.types import INNER_OP_CAPABILITY
 from local_operator.paths import config_dir
 from local_operator.places import consent as consent_mod
 from local_operator.session.runtime import courier_auth
@@ -953,4 +961,180 @@ async def test_courier_push_loop_exits_without_socket_and_pushes_when_present(
     finally:
         if dm is not None:
             await dm.close_location_courier_bootstrap()
+        await live.close(tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_local_location_ops_prompt_row_and_inner_authority_real_broker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Relay ``prompt`` rows never loosen inner ``_local`` authority on a real broker.
+
+    A bare ``attach`` socket (``conn.kind == "attach"``, no ``operator_cap``,
+    ``daemon_location_authority=False``) is refused ``operator_authority_required``
+    for ``location_provide_local`` / ``location_cancel_local`` even when it
+    presents a valid courier HMAC proof (which never admits ``*_local``), while
+    the prompt stays unsettled, the socket stays open, and a legitimate
+    ``operator_cap`` proof on that same socket then succeeds.
+    """
+    assert INNER_OP_CAPABILITY["location_provide_local"] == "prompt"
+    assert INNER_OP_CAPABILITY["location_cancel_local"] == "prompt"
+
+    # ``attach_client.location_provide_local`` must strip caller-supplied
+    # ``operator_cap``/``op``/``req`` before forwarding over any transport.
+    ac = object.__new__(AttachClient)
+    captured: list[tuple[str, dict[str, Any]]] = []
+
+    async def fake_request_frame(op: str, **kw: Any) -> dict[str, Any]:
+        captured.append((op, dict(kw)))
+        return {"ok": True}
+
+    ac._request_frame = fake_request_frame  # type: ignore[method-assign]
+    stripped = await ac.location_provide_local(
+        {
+            "op": "location_provide",
+            "req": 4242,
+            "operator_cap": "attacker-supplied-proof",
+            "request_id": "req-strip",
+            **_fix_fields(),
+        }
+    )
+    assert stripped == {"ok": True}
+    assert len(captured) == 1
+    sent_op, sent_kw = captured[0]
+    assert sent_op == "location_provide_local"
+    assert "operator_cap" not in sent_kw and "op" not in sent_kw and "req" not in sent_kw
+    assert sent_kw["request_id"] == "req-strip"
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    (tmp_path / "home").mkdir(exist_ok=True)
+    reset_operator_caps_for_tests()
+    cap = mint_operator_cap()
+    live = await _serve(tmp_path, operator_cap=cap, operator_anchor=None)
+    root_cd = config_dir()
+    host_id = consent_mod.local_host_device_id(root_cd)
+    consent_mod.grant_local_device_tty(root_cd, surface="cli")
+    broker = _make_broker(root_cd, session_id=live.record.session_id)
+    _wire_broker(live, broker)
+
+    def _local_prompt() -> Any:
+        req, _ = broker._get_or_create_request(
+            mode="local",
+            target_surface="desktop",
+            target_device_id=host_id,
+            target_label="This Mac",
+        )
+        assert req is not None
+        req.consent_outcome = True
+        if not req.consent_future.done():
+            req.consent_future.set_result(True)
+        return req
+
+    nonce_u = operator_nonce()
+    r, w, wel = await _dial_capture_welcome(
+        live.record.control_port,
+        {
+            "key": live.record.control_key,
+            "client": "attach",
+            "operator_nonce": nonce_u,
+        },
+    )
+    try:
+        rt = live.runtime
+        salt_u = str(wel.get("operator_salt") or "")
+        assert salt_u
+        # ``w`` is the client-side StreamWriter; the server's ``_clients`` holds
+        # server-side writers. ``nonce_u`` is a unique 32-byte random per socket.
+        conns = [c for c in rt._clients.values() if c.operator_nonce == nonce_u]
+        assert len(conns) == 1
+        cconn = conns[0]
+        assert cconn.kind == "attach"
+        assert cconn.daemon_location_authority is False
+
+        req1 = _local_prompt()
+        wrong_cap = request_proof(b"\x00" * 32, client_nonce=nonce_u, server_salt=salt_u)
+        base_prov: dict[str, Any] = {
+            "op": "location_provide_local",
+            "request_id": req1.request_id,
+            "nonce": req1.nonce,
+            **_fix_fields(),
+            "local_device_id": host_id,
+        }
+        courier_local = _sign_for(rt, wel, base_prov, "location_provide_local")
+        # Valid courier HMAC minted for non-local ``location_provide`` on THIS
+        # connection's courier nonce — still inadmissible on a ``*_local`` op.
+        nonlocal_frame = {**base_prov, "op": "location_provide"}
+        courier_nonlocal = _sign_for(rt, wel, nonlocal_frame, "location_provide")
+
+        prov_variants: list[dict[str, Any]] = [
+            dict(base_prov),
+            {**base_prov, "courier_proof": courier_local},
+            {**base_prov, "courier_proof": courier_nonlocal},
+            {**base_prov, "operator_cap": wrong_cap},
+        ]
+        for idx, extra in enumerate(prov_variants):
+            rep = await _rpc(r, w, 8100 + idx, extra)
+            assert rep.get("op") == "error", rep
+            assert rep.get("error_code") == "operator_authority_required", rep
+            assert req1.settled is False and not req1.fix_future.done()
+            assert cconn.daemon_location_authority is False
+
+        for idx, (op, payload) in enumerate(
+            (
+                ("location_cancel_local", {"reason": "cancelled"}),
+                (
+                    "location_cancel_local",
+                    {"reason": "cancelled", "courier_proof": courier_local},
+                ),
+            )
+        ):
+            rep_c = await _rpc(
+                r,
+                w,
+                8200 + idx,
+                {"op": op, "request_id": req1.request_id, **payload},
+            )
+            assert rep_c.get("op") == "error", rep_c
+            assert rep_c.get("error_code") == "operator_authority_required", rep_c
+            assert req1.settled is False and not req1.fix_future.done()
+        assert req1.state not in ("completed", "denied")
+
+        # Direct inner gate unit checks on this real unproven ``_ClientConn``.
+        for op in ("location_provide_local", "location_cancel_local"):
+            base: dict[str, Any] = {"op": op, "request_id": req1.request_id}
+            if op == "location_provide_local":
+                base.update(_fix_fields())
+            signed = {**base, "courier_proof": _sign_for(rt, wel, base, op)}
+            assert rt._location_courier_ok(signed, cconn, op) is False
+            assert rt._location_authority_admitted(signed, cconn) is False
+            assert rt._authority_admitted(signed, cconn) is False
+            assert cconn.daemon_location_authority is False
+
+        # Legitimate ``operator_cap`` proof on THIS SAME still-open socket
+        # succeeds for both local provide and local user cancel.
+        proof_u = request_proof(cap, client_nonce=nonce_u, server_salt=salt_u)
+        rep_ok = await _rpc(r, w, 8300, {**base_prov, "operator_cap": proof_u})
+        assert rep_ok.get("op") == "ack" and rep_ok.get("ok") is True, rep_ok
+        assert req1.fix_future.done()
+        assert req1.fix_future.result().get("lat") == base_prov["lat"]
+
+        req2 = _local_prompt()
+        rep_ok_c = await _rpc(
+            r,
+            w,
+            8301,
+            {
+                "op": "location_cancel_local",
+                "request_id": req2.request_id,
+                "reason": "cancelled",
+                "operator_cap": proof_u,
+            },
+        )
+        assert rep_ok_c.get("ok") is True, rep_ok_c
+        assert req2.settled is True
+        assert consent_mod.read_location_access_setting(root_cd) != "deny"
+    finally:
+        w.close()
+        await broker.aclose()
         await live.close(tmp_path)

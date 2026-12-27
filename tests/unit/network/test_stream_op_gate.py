@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import ast
 import pathlib
+import time
 import uuid
 from typing import Any
 
@@ -467,6 +468,155 @@ def test_a_drive_member_cannot_archive_or_delete_through_the_slash_seam(
                 client, {"op": "slash_result", "req": 20, "command": "rename", "args": ""}
             )
             assert allowed is not None and allowed.get("op") == "result", allowed
+        finally:
+            client.close()
+    finally:
+        _stop_real(served)
+
+
+def test_read_member_is_refused_local_location_ops_on_prompt_capability(
+    peer_pair: Devices, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``location_provide_local`` / ``location_cancel_local`` ride the ``prompt`` row.
+
+    A missing row refuses ``unknown_op`` and closes the stream, and ``_DELIBERATELY_
+    UNGRANTABLE`` is for signing material only — these two answer or cancel a
+    permission prompt, the same act as ``approval_answer``. Pin the rows by name
+    and drive them over two REAL relays from a ``role="read"`` member, asserting
+    the outer gate refuses on ``'prompt'`` before any frame reaches the handle.
+    """
+    assert types.INNER_OP_CAPABILITY["location_provide_local"] == "prompt"
+    assert types.INNER_OP_CAPABILITY["location_cancel_local"] == "prompt"
+    assert "location_provide_local" not in _DELIBERATELY_UNGRANTABLE
+    assert "location_cancel_local" not in _DELIBERATELY_UNGRANTABLE
+
+    server_a, server_b, host_a, port_a = peer_pair
+    record, _host, _port = _pair(peer_pair, monkeypatch, role="read")
+    _seed(server_a.root, SESSION)
+    served = _serve(monkeypatch, server_a.root)
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(server_b.root))
+    try:
+        _warm(server_a.root, SESSION)
+        _viewer(server_b)
+        _dial_to(server_b, record, host_a, port_a)
+
+        # One stream per op: an outer-gate refusal closes that stream by design.
+        for req, op in enumerate(("location_provide_local", "location_cancel_local"), start=10):
+            client = _StreamClient(server_b.root)
+            try:
+                assert client.open_stream(server_a.identity.device_id, SESSION)["op"] == "ack"
+                assert client.recv() is not None  # the owner's welcome
+                _settle(client)
+                before = list(served[SESSION].handle.calls)
+                refusal = _refusal_for(
+                    client,
+                    {
+                        "op": op,
+                        "req": req,
+                        "command_id": str(uuid.uuid4()),
+                        "request_id": f"outer-read-{op}",
+                        "reason": "cancelled",
+                    },
+                )
+                assert refusal is not None, f"a read member's {op!r} was carried"
+                assert repr("prompt") in str(refusal["message"]), (op, refusal)
+                assert served[SESSION].handle.calls == before, f"{op!r} reached the runtime handle"
+            finally:
+                client.close()
+    finally:
+        _stop_all(served)
+
+
+def test_drive_member_passes_relay_row_but_inner_runtime_refuses_local_location_ops(
+    peer_pair: Devices, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``prompt`` at the relay seam is NOT location-fix authority at the runtime.
+
+    A ``role="drive"`` member holds ``prompt``, so the outer ``net_stream`` gate
+    delivers both ``*_local`` frames onto the owner's real runtime socket (dialed
+    by the relay as ``client="attach"`` with no ``operator_cap``). The inner
+    runtime's ``_location_authority_admitted`` must refuse each with
+    ``operator_authority_required``, touch neither the broker submit nor cancel
+    sink, and keep BOTH the runtime socket and the mesh stream open.
+    """
+    server_a, server_b, host_a, port_a = peer_pair
+    record, _host, _port = _pair(peer_pair, monkeypatch, role="drive")
+    _seed(server_a.root, SESSION)
+    served = _serve_real_sessions(monkeypatch, server_a.root)
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(server_b.root))
+    try:
+        _warm(server_a.root, SESSION)
+        _viewer(server_b)
+        _dial_to(server_b, record, host_a, port_a)
+
+        client = _StreamClient(server_b.root)
+        try:
+            assert client.open_stream(server_a.identity.device_id, SESSION)["op"] == "ack"
+            assert client.recv() is not None  # the owner's welcome
+
+            deadline = time.monotonic() + 10.0
+            while SESSION not in served and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert SESSION in served, "the owner never booted its real session runtime"
+            entry = served[SESSION]
+
+            sink_calls: list[tuple[Any, ...]] = []
+
+            async def spy_submit(frame: dict[str, Any], **kw: Any) -> dict[str, Any]:
+                sink_calls.append(("submit", dict(frame)))
+                return {"ok": True, "status": "accepted"}
+
+            async def spy_cancel(request_id: str, **kw: Any) -> dict[str, Any]:
+                sink_calls.append(("cancel", request_id, dict(kw)))
+                return {"ok": True, "status": "cancelled"}
+
+            monkeypatch.setattr(entry.handle, "submit_location_fix", spy_submit, raising=False)
+            monkeypatch.setattr(entry.handle, "cancel_location_request", spy_cancel, raising=False)
+
+            _settle(client)
+            for req, op, extra in (
+                (
+                    10,
+                    "location_provide_local",
+                    {
+                        "nonce": "loc-nonce-drive",
+                        "lat": 43.65,
+                        "lng": -79.38,
+                        "accuracy_m": 8.0,
+                        "recorded_at_ms": int(time.time() * 1000),
+                        "source": "mac_helper",
+                    },
+                ),
+                (11, "location_cancel_local", {"reason": "cancelled"}),
+            ):
+                reply = _reply_for(
+                    client,
+                    {"op": op, "req": req, "request_id": f"inner-drive-{op}", **extra},
+                )
+                assert reply is not None, f"the runtime never answered {op!r}"
+                assert reply.get("op") == "error", (op, reply)
+                assert reply.get("error_code") == "operator_authority_required", (
+                    op,
+                    reply,
+                )
+                # Inner runtime refusal, NOT an outer relay capability refusal.
+                assert "mesh_refusal_code" not in reply, (op, reply)
+
+            assert sink_calls == [], sink_calls
+
+            # Inner socket(s) on the owner's runtime are unproven ``attach`` conns.
+            async def _conn_states() -> list[tuple[str, bool]]:
+                return [
+                    (c.kind, bool(c.daemon_location_authority))
+                    for c in entry.runtime._clients.values()
+                ]
+
+            states = entry.on_session_loop(_conn_states())
+            assert any(kind == "attach" for kind, _ in states), states
+            assert all(not latched for _kind, latched in states), states
+
+            # The mesh stream itself survived both inner authority refusals.
+            assert _reply_for(client, {"op": "ping", "req": 30}) is not None
         finally:
             client.close()
     finally:
