@@ -29,6 +29,7 @@ from local_operator.session.attached import READ_ATTACH_BUDGET_S
 from local_operator.session.frontend_state import (
     FrontendSessionState,
     FrontendSync,
+    FrontendUpdate,
     sync_wire_payload,
 )
 from tests.unit.session.test_ownerless_read import (
@@ -85,6 +86,74 @@ async def _assert_stream_survives(viewer: Any, owner: _FakeOwner) -> None:
     assert client.connected, "a live connection was torn down over its own in-order delta"
     assert not viewer._recovering
     assert store.state.sequence == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["quiet", "delta", "cancel", "refused"])
+async def test_desktop_warm_publishes_only_the_finished_rollover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    """The opening stream is already listening. There may never be a next delta."""
+    await _seed(tmp_path)
+    owner = _FakeOwner(SESSION, tmp_path)
+    await owner.start()
+    _publish_live(tmp_path, owner)
+    viewer = await _cold_viewer(tmp_path)
+    loading, resume = asyncio.Event(), asyncio.Event()
+    load = viewer._load_frontend_history
+    rollovers: list[tuple[FrontendUpdate, bool, bool]] = []
+
+    async def hold_history(sync: FrontendSync) -> None:
+        loading.set()
+        await resume.wait()
+        if outcome == "refused":
+            raise ValueError("invalid history")
+        await load(sync)
+
+    def observe(update: FrontendUpdate) -> None:
+        if "session_id" in update.changes:
+            rollovers.append((update, viewer.is_cold, viewer.verified_at is not None))
+
+    monkeypatch.setattr(viewer, "_load_frontend_history", hold_history)
+    unsubscribe = viewer.subscribe_frontend_updates(observe)
+    warm = asyncio.create_task(viewer.warm_runtime())
+    try:
+        await _until(lambda: viewer._client is not None and bool(owner._writers), why="no dial")
+        await _send(owner, _sync(1))
+        await _until(loading.is_set, why="sync never reached history")
+        assert viewer.is_cold
+        if outcome == "cancel":
+            warm.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await warm
+            assert viewer.is_cold and not rollovers
+            return
+        if outcome == "delta":
+            delta = _delta(2)
+            delta["data"]["changes"] = {"active_duration_s": 12.5}
+            await _send(owner, delta)
+            await _until(lambda: viewer.frontend_state.sequence == 2, why="delta not applied")
+        store = viewer._frontend_store
+        assert store is not None
+        current = store.state_reference()
+        resume.set()
+        await warm
+        if outcome == "refused":
+            assert viewer.is_cold and not rollovers
+            return
+        ((update, cold, verified),) = rollovers
+        assert not cold and verified
+        assert update.sequence == (2 if outcome == "delta" else 1)
+        assert update.changes["active_duration_s"] == (12.5 if outcome == "delta" else 0.0)
+        assert store.state_reference() is current, "a rollover must not reinstall the snapshot"
+        if outcome == "delta":
+            await _assert_stream_survives(viewer, owner)
+    finally:
+        warm.cancel()
+        await asyncio.gather(warm, return_exceptions=True)
+        unsubscribe()
+        await viewer.dispose()
+        await owner.stop()
 
 
 @pytest.mark.asyncio

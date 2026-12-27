@@ -6287,15 +6287,12 @@ class AttachedSession:
                 return
             if self._disposed:
                 raise ConnectionError("viewer disposed while synchronizing")
-            # A READ publishes its rollover AFTER ``_finish_sync``, the ordering
-            # ``_await_late_sync`` already keeps and for its reason: the desktop
-            # bridge no longer waits for a read's attach before painting
-            # (``READ_FIRST_FRAME_GRACE_S``), so a stream is usually open when
-            # this sync lands, and a rollover published from
-            # ``_install_frontend`` would carry ``cold: true`` — the facade has
-            # not finished syncing at that instant — over a now-live owner.
-            # Every other caller keeps its historical ordering.
-            self._install_frontend(frontend.snapshot, publish=not retain_unsynced)
+            # A watch can warm a desktop stream that already painted cold, just
+            # like a read that outlived its first frame. Publish its one rollover
+            # AFTER _finish_sync: at install the bridge still sees cold, and a
+            # quiet owner may send nothing else until the next attention tick.
+            defer_rollover = retain_unsynced or self._surface == "desktop"
+            self._install_frontend(frontend.snapshot, publish=not defer_rollover)
             await self._load_frontend_history(frontend)
             if self._disposed:
                 raise ConnectionError("viewer disposed while synchronizing")
@@ -6303,7 +6300,7 @@ class AttachedSession:
             self._deliberate_stop = False
             self._stopped_announced = False
             self._runtime_ready.set()
-            if retain_unsynced:
+            if defer_rollover:
                 store = self._frontend_store
                 assert store is not None, "_install_frontend just installed the store"
                 # The CURRENT state, never ``frontend.snapshot`` again: see
@@ -6425,9 +6422,8 @@ class AttachedSession:
             # PUBLISHED LAST, AND THAT ORDER IS THE CONTRACT. This frame IS the
             # renderer's signal that the viewer is live, so it must not go out
             # while the facade would still report itself cold: ``_finish_sync``
-            # is what clears ``is_cold``, and publishing from
-            # ``_install_frontend`` (the ordinary bind's shape) would announce a
-            # rollover to a live state that does not exist yet.
+            # is what clears ``is_cold``, and publishing from ``_install_frontend``
+            # would announce a rollover to a live state that does not exist yet.
             store = self._frontend_store
             assert store is not None, "_install_frontend just installed the store"
             self._publish_read_rollover(store)
@@ -6438,7 +6434,7 @@ class AttachedSession:
 
     @staticmethod
     def _publish_read_rollover(store: FrontendStateStore) -> None:
-        """Publish a read's rollover from the store's CURRENT state.
+        """Publish a deferred rollover from the store's CURRENT state.
 
         WHY NOT THE SYNC'S SNAPSHOT (the Aida incident, 2026-11-09): both read
         installs (``_bind_to`` with ``retain_unsynced`` and the late-landing
@@ -6459,7 +6455,7 @@ class AttachedSession:
         out of order can be applied: the install itself, the buffer replay and
         ``apply_update``'s exact ``+1`` check are unchanged.
         """
-        store.replace_and_notify(store.state)
+        store.notify_current_snapshot()
 
     async def _settle_landed_sync(
         self, pending_sync: asyncio.Future[FrontendSync]

@@ -8640,6 +8640,28 @@ class FrontendStateStore:
         frozen = self._freeze_for_install(state)
         subscribers = self._install(frozen)
         self._rebuild_derived(state)
+        self._fan_out_snapshot(state, subscribers, started, cpu_started)
+
+    def notify_current_snapshot(self) -> None:
+        """Finish a deferred viewer rollover without cloning or reinstalling state.
+
+        The owner may have advanced during history load. Capture the immutable
+        state and its audience together, then serialize outside the join lock.
+        Reinstalling even the current state would reset the follower's caches.
+        """
+        started, cpu_started = time.perf_counter(), _process_cpu_s()
+        with self._publish_lock:
+            state, subscribers = self._state, list(self._subscribers)
+        if subscribers:
+            self._fan_out_snapshot(state, subscribers, started, cpu_started)
+
+    def _fan_out_snapshot(
+        self,
+        state: FrontendSessionState,
+        subscribers: list[Callable[[FrontendUpdate], None]],
+        started: float,
+        cpu_started: float,
+    ) -> None:
         update = FrontendUpdate(
             epoch=state.epoch,
             sequence=state.sequence,
