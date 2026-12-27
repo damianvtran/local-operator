@@ -49,9 +49,24 @@ from tests.unit.session.test_scoped_request_budgets import ForkableBudgetStream
 
 @pytest.fixture(autouse=True)
 def _route_step235_to_legacy_warm_fork_auditor(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Gen 21B replaced live Step 2.35 with ``_contract_verification_continuation``;
-    route Step 2.35 to the preserved legacy ``_post_mutation_verify_continuation``
-    in this module so warm-fork evidence-auditor tests keep full regression coverage."""
+    """Gen 21B/33 replaced live Step 2.35 with ``_contract_verification_continuation``
+    and ``_warm_evidence_verify_continuation``; route Step 2.35 to the preserved legacy
+    ``_post_mutation_verify_continuation`` in this module so warm-fork evidence-auditor
+    tests keep full regression coverage."""
+
+    async def _skip_warm_evidence_verify(_self: Any) -> list[Any]:
+        return []
+
+    monkeypatch.setattr(
+        Session,
+        "_can_run_warm_evidence_verify",
+        lambda _self: False,
+    )
+    monkeypatch.setattr(
+        Session,
+        "_warm_evidence_verify_continuation",
+        _skip_warm_evidence_verify,
+    )
     monkeypatch.setattr(
         Session,
         "_contract_verification_continuation",

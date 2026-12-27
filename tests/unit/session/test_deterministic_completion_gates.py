@@ -117,12 +117,12 @@ def _sheet_xml(rows_xml: str) -> str:
     )
 
 
-def _valid_chart_xml() -> str:
+def _valid_chart_xml(sheet: str = "Sheet1") -> str:
     return (
         '<?xml version="1.0" encoding="UTF-8"?>'
         '<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">'
         "<c:chart><c:plotArea><c:barChart><c:ser>"
-        "<c:val><c:numRef><c:f>Sheet1!$B$2:$B$3</c:f>"
+        f"<c:val><c:numRef><c:f>{sheet}!$B$2:$B$3</c:f>"
         '<c:numCache><c:ptCount val="2"/>'
         '<c:pt idx="0"><c:v>10</c:v></c:pt><c:pt idx="1"><c:v>20</c:v></c:pt>'
         "</c:numCache></c:numRef></c:val>"
@@ -874,7 +874,7 @@ async def test_step230_visual_gate_deliverable_chart_xlsx_and_suppression_modes(
             _make_xlsx(
                 chart_xl,
                 sheets=[("KPI", _sheet_xml(ok_rows))],
-                charts={"xl/charts/chart1.xml": _valid_chart_xml()},
+                charts={"xl/charts/chart1.xml": _valid_chart_xml("KPI")},
             )
         else:
             _make_xlsx(plain_xl, sheets=[("Data", _sheet_xml(ok_rows))])
@@ -3140,9 +3140,9 @@ async def test_gen15_step275_warm_adversarial_verify_gating_nudge_and_mode_off(
         tools=_make_workspace_tools(ws),
         cwd=ws,
     )
-    s_det.set_completion_verification("auto", strategy="deterministic")
+    s_det.set_completion_verification("auto", strategy="cold_critic")
     try:
-        await s_det.prompt("Update notes.txt under deterministic strategy.")
+        await s_det.prompt("Update notes.txt under cold_critic strategy.")
     finally:
         await s_det.dispose()
 
@@ -3784,7 +3784,7 @@ async def test_gen15_step225_multiline_git_scripts_and_post_commit_eviction(
     sess_c = _make_session(
         tmp_path / "sess_ml_c", _ScopedTreeStream(reply_c), tools=tools, cwd=home_ws
     )
-    sess_c.set_completion_verification("auto")
+    sess_c.set_completion_verification("auto", strategy="cold_critic")
     try:
         await sess_c.prompt("Commit repoC then generate 10 slide notes.")
     finally:
@@ -3957,7 +3957,7 @@ async def test_gen16_det_default_skips_25_275_and_verified_blocks_25_after_275(
         cwd=ws1,
     )
     assert s_det.completion_verification_strategy == "deterministic"
-    s_det.set_completion_verification("auto")
+    s_det.set_completion_verification("auto", strategy="cold_critic")
     s_det._turn_start_monotonic = time.monotonic() - 120.0
     try:
         await s_det.prompt("Write 12 summary files.")
@@ -3966,7 +3966,7 @@ async def test_gen16_det_default_skips_25_275_and_verified_blocks_25_after_275(
 
     assert step1 == 14
     tel1 = s_det.completion_verification_telemetry
-    assert tel1["strategy"] == "deterministic"
+    assert tel1["strategy"] == "cold_critic"
     assert tel1["contract_verifier_ran"] is True
     assert tel1["contract_verifier_verdict"] == "PASS"
     assert tel1["contract_repair_triggered"] is False
@@ -3975,6 +3975,43 @@ async def test_gen16_det_default_skips_25_275_and_verified_blocks_25_after_275(
     assert tel1["self_confession_fix_requests"] == 0
     assert tel1["warm_verify_triggered"] is False
     assert tel1["warm_verify_requests"] == 0
+
+    # Part 1b (Gen 33): default strategy="deterministic" runs Step 2.35 Warm
+    # Evidence-Grounded Verify (zero cold child, skips Step 2.5 self-confession).
+    ws1b = tmp_path / "ws_det_warm_ev"
+    ws1b.mkdir()
+    step1b = 0
+
+    def reply1b(_req: ChatRequest) -> list[Any]:
+        nonlocal step1b
+        step1b += 1
+        if step1b == 1:
+            return _usage_tool_turn(
+                "write", {"path": "file_1.txt", "content": "ok=1\n"}, call_id="wev-w1"
+            )
+        if 2 <= step1b <= 4:
+            return _usage_tool_turn("read", {"path": "file_1.txt"}, call_id=f"wev-r{step1b}")
+        return _usage_text_turn("Done and verified cleanly.")
+
+    s_det_warm = _make_session(
+        tmp_path / "sess_det_warm_ev",
+        _ScopedTreeStream(reply1b),
+        tools=_make_workspace_tools(ws1b),
+        cwd=ws1b,
+    )
+    assert s_det_warm.completion_verification_strategy == "deterministic"
+    s_det_warm.set_completion_verification("auto")
+    try:
+        await s_det_warm.prompt("Write file_1.txt and verify it.")
+    finally:
+        await s_det_warm.dispose()
+
+    tel1b = s_det_warm.completion_verification_telemetry
+    assert tel1b["strategy"] == "deterministic"
+    assert tel1b["warm_evidence_verify_ran"] is True
+    assert tel1b["warm_evidence_verify_fast_exit"] is True
+    assert tel1b["contract_verifier_ran"] is False
+    assert tel1b["self_confession_fix_triggered"] is False
 
     # Part 2: opt-in strategy="verified" -> Step 2.75 finishes with a closing caveat ->
     # Step 2.5 MUST NOT re-fire after Step 2.75!
@@ -4339,7 +4376,7 @@ async def test_gen16_step230_ctrl_s_external_mtime_bump_does_not_false_trigger(
             _make_xlsx(
                 xlsx_path,
                 sheets=[("Summary", _sheet_xml(cached_rows))],
-                charts={"xl/charts/chart1.xml": _valid_chart_xml()},
+                charts={"xl/charts/chart1.xml": _valid_chart_xml("Summary")},
             )
         return ToolResult(
             tool_call_id=tool_call_id, tool_name="bash", content=[TextContent(text="ok")]
@@ -4740,13 +4777,13 @@ async def test_gen16_1_step230_exact_disk_mtime_guard_ctrl_s_then_python_verify_
                 _make_xlsx(
                     xlsx_path,
                     sheets=[("Summary", _sheet_xml(cached_rows))],
-                    charts={"xl/charts/chart1.xml": _valid_chart_xml()},
+                    charts={"xl/charts/chart1.xml": _valid_chart_xml("Summary")},
                 )
             elif "rewrite_model.py" in cmd:
                 _make_xlsx(
                     xlsx_path,
                     sheets=[("Summary", _sheet_xml(cached_rows))],
-                    charts={"xl/charts/chart1.xml": _valid_chart_xml()},
+                    charts={"xl/charts/chart1.xml": _valid_chart_xml("Summary")},
                 )
                 # Guarantee st_mtime_ns strictly > last_image_inspection_ns even on coarse FS.
                 future_ns = time.time_ns() + 2_000_000_000

@@ -6675,6 +6675,16 @@ class TestMatchedEvaluationHooks:
         )
         assert parsed_det.completion_verification_strategy == "deterministic"
 
+        parsed_cold = parser.parse_args(
+            [
+                "--config",
+                str(tmp_path / "c.json"),
+                "--completion-verification-strategy",
+                "cold_critic",
+            ]
+        )
+        assert parsed_cold.completion_verification_strategy == "cold_critic"
+
         parsed = parser.parse_args(
             [
                 "--config",
@@ -7638,7 +7648,7 @@ class TestMatchedEvaluationHooks:
         # backwards-compatible Gen 19B/20 telemetry forwarding alongside Gen 21B.
         monkeypatch.setattr(
             real_session,
-            "_contract_verification_continuation",
+            "_warm_evidence_verify_continuation",
             real_session._post_mutation_verify_continuation,
         )
 

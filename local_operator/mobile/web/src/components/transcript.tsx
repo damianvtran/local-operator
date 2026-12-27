@@ -555,7 +555,7 @@ function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = 
 					{/* entry.id is durable from the first streamed frame. Withhold messageId only
 					    for frame-cap-truncated prefixes (text_complete === false) whose whole-message
 					    candidate indices are not authoritative yet. */}
-					<AssistantContent rowId={entry.id} messageId={entry.text_complete !== false ? entry.id : undefined} streaming={!entry.final} text={entry.text} overlay={overlay} live={liveText} askChips={askChips} sessionChips={sessionChips} />
+					<AssistantContent rowId={entry.id} messageId={entry.text_complete !== false ? entry.id : undefined} streaming={!entry.final} text={entry.text} overlay={overlay} live={liveText} askChips={askChips} sessionChips={sessionChips} sessionId={pid} />
 					{entry.final && !!entry.images?.length && (
 						<div className="flex flex-wrap gap-1.5 pt-2">
 							{entry.images.map((img) => (

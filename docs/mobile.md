@@ -768,6 +768,98 @@ exactly as the owner's own phone would read it.
   `audio/*` (else 404). Responses carry `no-store`, `nosniff` and a sandbox CSP;
   non-image files add `Content-Disposition: attachment`.
 
+#### Labeled image grids (`image_grid`) — placements, fallback and `/inline-image`
+
+`image_grid` is an inline UI widget for comparing or scanning 2+ local raster
+images together (before/after pairs, galleries, multi-step captures) inside an
+assistant message marked with `source_version == 1`.
+
+- **Payload.** `{"type":"image_grid","title":string,"columns":int,"images":[...]}`.
+  `title` is non-blank and ≤256 UTF-16 units. `columns` is an integer 1–4 (default
+  `2` when omitted; `bool`, floats and strings are refused). `images` has 1–16
+  items of exactly `{src, label?}` (no other keys — a typo like `caption` fails
+  closed). `src` is a local absolute `/...` (never `//`) or `~/...` path, stripped,
+  ≤1024 UTF-16 units (checked after `.strip()`, with raw `U+FEFF` BOM rejected
+  before stripping), with no `..` path segment and no `<`/`>` or Unicode category
+  `C` (`Cc`/`Cf`/`Co`/`Cn`/`Cs`: control, format, private-use, unassigned or
+  surrogate code points) characters, and `src` must have a case-insensitive
+  raster suffix in `.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.bmp` (the Python
+  producer enforces this allowlist; `.svg`, `.tiff`, `.heic`/`.heif`, `.avif`
+  and extensionless paths are rejected, while phone-web's TS decoder
+  intentionally omits the suffix check on the forged wire). Max file size is
+  20 MiB (`INLINE_IMAGE_MAX_BYTES`). `label`, when present, is non-blank after
+  stripping, ≤128 UTF-16 units, and free of C0/C1 and bidi override/isolate
+  (`U+202A–U+202E`, `U+2066–U+2069`) controls; when omitted, viewers caption
+  the tile with the filename basename.
+  `src` is a local path only — never a URL or a cwd-relative path.
+- **Placement `span` and `F` fallback.** The basis `text` (and the transcript row's
+  `text`) is **byte-identical for every viewer** and always contains the Markdown
+  fallback `F` (`**<title>**` followed by `![alt](dest)` lines, where `dest` is
+  `src` without angle brackets when free of whitespace and `()<>`, else
+  `urllib.parse.quote(src, safe="/:@.-_~+")` so CommonMark and phone Markdown
+  both parse it) at the fence's position. A viewer that negotiated `inline-ui-image-grid-v1` alongside
+  `inline-ui-v1` receives placements `{"offset":u,"payload":{...},"span":n}` in
+  the `version:1` sidecar envelope (`inline_ui.messages[id]` on SSE/history
+  carriers, `widgets` per message on per-row envelopes). `span` is the UTF-16
+  length of the padded `F` block `"\n\n" + F + "\n\n"` at `offset` (the fallback
+  Markdown plus its two leading and two trailing newlines, which isolate `F` as
+  complete top-level Markdown blocks); a capable viewer renders the grid in
+  place of the exact half-open range `[offset, offset + span)` and keeps all
+  prose around it.
+  Both ends of that range sit on line boundaries or string bounds. Older viewers
+  (or rows whose overlay was rejected/dropped) simply render `F` in place from
+  `text`; per-phone filtering never rewrites `text` or moves sibling widget
+  offsets. An `image_grid` fence that fails validation produces **no**
+  placements and is never silently deleted from `text`: it emits salvaged `F`
+  Markdown from recoverable local `src` items (`/...` non-`//` or `~/...`, no
+  `..` or control/bidi characters, any suffix allowed in fallback) with an
+  optional `**title**` line, or preserves the literal fenced block verbatim
+  when no safe local `src` item exists.
+- **Per-phone opt-in (`inline_ui_image_grid=1`).** On
+  `GET /api/sessions/{id}/events` (SSE) and `GET /api/sessions/{id}/history`,
+  `inline_ui_image_grid=1` requests `image_grid` placements **and is honoured only
+  when `inline_ui=1` is also present**. A request without both gets
+  `image_grid` placements filtered out of the `inline_ui` envelope while
+  non-grid placements (charts, tables, replies) stay intact at their offsets and
+  `text` (envelope basis and row `text`) keeps `F`. Phones never have to parse
+  `image_grid` unless they asked for both parameters.
+- **`GET /api/sessions/{id}/inline-image?path=<url-encoded path>`.** Serves one
+  local raster's bytes for an `image_grid` tile on a **local** conversation on
+  this relay (a live local session or a durable local user session).
+  - **Auth and query.** Requires the relay's session cookie (`gate`); anonymous
+    calls get `401` JSON `{error:"authentication required"}`. `path` is
+    percent-encoded **once** (e.g. `encodeURIComponent(src)` / `URLSearchParams`);
+    the server uses Starlette's already-decoded query value directly and never
+    unquotes a second time. Missing or empty `path` is `400` JSON
+    `{error:"path required"}`. Peer-hosted mesh sessions (`remote_row`) are **not**
+    proxied — a mesh-remote `path` fetch is an explicit non-goal and returns `404`.
+  - **Path policy (`session/media.resolve_inline_image`).** Runs off the event
+    loop. The written path must satisfy the `src` grammar above; after
+    `expanduser` and `realpath` (symlinks resolved **before** root comparison), the
+    resolved path must lie inside at least one allowed root: the session's live
+    `cwd` (or its durable recorded cwd for an ended session), the user's home
+    (`~`), the session's own scratchpad (`<session dir>/scratchpad`),
+    `tempfile.gettempdir()`, `/tmp`, or `/var/tmp`. Both the written suffix and the
+    resolved target suffix must be in the 9-entry raster suffix allowlist
+    (`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.bmp`, `.heic`, `.heif`, `.avif` —
+    **no `.svg`, `.html`, `+xml`, text or video**), and the `Content-Type` comes
+    from that table alone. `supplements.denylist.is_sensitive_for_supplements`
+    must allow the path (credential/config rules apply; only this session's own
+    scratchpad root carve-out applies, never another session's). The file must be
+    an existing regular non-empty file of at most **20 MiB**.
+  - **Response headers and status codes.** `200` returns the exact bytes with
+    `Content-Type` from `INLINE_IMAGE_TYPES`, `ETag: "<sha256 hex>"` (the sha256 of
+    the served bytes), `Cache-Control: private, no-cache` (always revalidate via
+    ETag — an agent overwriting `after.png` must never be masked by a cached
+    image), `X-Content-Type-Options: nosniff`, and
+    `Content-Security-Policy: default-src 'none'; sandbox`. A matching
+    `If-None-Match` (weak comparison, via `_weak_etag_matches`) returns `304` with
+    an empty body and the same headers. Error statuses are JSON: `400` (missing
+    or empty `path`), `401` (unauthenticated), `404` (`{error:"image not found"}`
+    for unknown/peer-remote session, outside-roots path, denylisted path, bad
+    suffix, non-regular/missing/zero-byte file), and `413` (`{error:"image too
+    large"}` for a file over 20 MiB).
+
 ### Delta resume — forward history and skip-unchanged seeds
 
 A phone returning from the background already holds a cached copy of the list

@@ -810,7 +810,7 @@ async def test_e2e_h1_real_ro_eval_catches_defect_warm_repair_fixes_and_round2_p
         cwd=str(ws),
         system_blocks_provider=lambda: ["stable", "env"],
     )
-    sess.set_completion_verification("auto", strategy="deterministic")
+    sess.set_completion_verification("auto", strategy="cold_critic")
     sess.set_completion_verification_context(remaining_wall_s_provider=lambda: 600.0)
     orig_install = sess.install_scoped_request_budget
 
@@ -957,7 +957,7 @@ async def test_e2e_round2_residual_followup_max_one_and_empirical_disproof(
         cwd=str(ws_a),
         system_blocks_provider=lambda: ["stable", "env"],
     )
-    sess_a.set_completion_verification("auto", strategy="deterministic")
+    sess_a.set_completion_verification("auto", strategy="cold_critic")
     sess_a.set_completion_verification_context(remaining_wall_s_provider=lambda: 600.0)
     orig_a = sess_a.install_scoped_request_budget
     monkeypatch.setattr(
@@ -1047,7 +1047,7 @@ async def test_e2e_round2_residual_followup_max_one_and_empirical_disproof(
         cwd=str(ws_b),
         system_blocks_provider=lambda: ["stable", "env"],
     )
-    sess_b.set_completion_verification("auto", strategy="deterministic")
+    sess_b.set_completion_verification("auto", strategy="cold_critic")
     orig_b = sess_b.install_scoped_request_budget
     monkeypatch.setattr(
         sess_b, "install_scoped_request_budget", lambda b: (budgets_b.append(b), orig_b(b))[1]
@@ -1200,7 +1200,7 @@ async def test_e2e_h2_parallel_visual_crop_forwarding_browser_tool_and_pass_zero
         system_blocks_provider=lambda: ["stable", "env"],
     )
     monkeypatch.setattr(sess, "_can_run_warm_prefix_verifier", lambda: False)
-    sess.set_completion_verification("auto", strategy="deterministic")
+    sess.set_completion_verification("auto", strategy="cold_critic")
     try:
         await sess.prompt("Create chart.png from data.txt.")
     finally:
@@ -1363,7 +1363,7 @@ async def test_trigger_gate_boundaries_clean_pass_and_step245_fallback(
             cwd=str(target_ws),
             system_blocks_provider=lambda: ["stable", "env"],
         )
-        s.set_completion_verification("auto", strategy="deterministic")
+        s.set_completion_verification("auto", strategy="cold_critic")
         try:
             await s.prompt("Do quick task.")
         finally:
@@ -1406,7 +1406,7 @@ async def test_trigger_gate_boundaries_clean_pass_and_step245_fallback(
         cwd=str(ws),
         system_blocks_provider=lambda: ["stable", "env"],
     )
-    s_pass.set_completion_verification("auto", strategy="deterministic")
+    s_pass.set_completion_verification("auto", strategy="cold_critic")
     try:
         await s_pass.prompt("Write clean.txt.")
     finally:
@@ -1517,7 +1517,7 @@ async def test_guest_worker_forwards_all_23_contract_verifier_telemetry_keys(
         cwd=str(ws),
         system_blocks_provider=lambda: ["stable", "env"],
     )
-    real_session.set_completion_verification("auto", strategy="deterministic")
+    real_session.set_completion_verification("auto", strategy="cold_critic")
 
     @asynccontextmanager
     async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
@@ -1538,7 +1538,7 @@ async def test_guest_worker_forwards_all_23_contract_verifier_telemetry_keys(
         cwd=str(ws),
         max_usd=5.0,
         completion_verification="auto",
-        completion_verification_strategy="deterministic",
+        completion_verification_strategy="cold_critic",
         verifier_rounds=0,
         warm_audit_rounds=0,
     )
@@ -1663,7 +1663,7 @@ async def test_needs_visual_audit_predicates_mcp_only_skip_dispose_cleanup_and_b
         cwd=str(tmp_path),
         system_blocks_provider=lambda: ["stable", "env"],
     )
-    s_mcp.set_completion_verification("auto", strategy="deterministic")
+    s_mcp.set_completion_verification("auto", strategy="cold_critic")
     try:
         assert await s_mcp._contract_verification_continuation() == []
     finally:
@@ -1736,7 +1736,7 @@ async def test_needs_visual_audit_predicates_mcp_only_skip_dispose_cleanup_and_b
             cwd=str(ws),
             system_blocks_provider=lambda: ["stable", "env"],
         )
-        sess.set_completion_verification("auto", strategy="deterministic")
+        sess.set_completion_verification("auto", strategy="cold_critic")
         monkeypatch.setattr(sess, "_completion_turn_ended_cleanly", lambda: True)
         try:
             ledger = sess._ensure_turn_artifact_ledger()
@@ -1885,7 +1885,7 @@ async def test_step235_blocks_step230_and_step225_chaining_after_repair_recheck_
         cwd=str(ws),
         system_blocks_provider=lambda: ["stable", "env"],
     )
-    sess_a.set_completion_verification("auto", strategy="deterministic")
+    sess_a.set_completion_verification("auto", strategy="cold_critic")
     monkeypatch.setattr(sess_a, "_completion_turn_ended_cleanly", lambda: True)
     try:
         ledger_a = sess_a._ensure_turn_artifact_ledger()
@@ -1923,7 +1923,7 @@ async def test_step235_blocks_step230_and_step225_chaining_after_repair_recheck_
             cwd=str(ws),
             system_blocks_provider=lambda: ["stable", "env"],
         )
-        sess_b.set_completion_verification("auto", strategy="deterministic")
+        sess_b.set_completion_verification("auto", strategy="cold_critic")
         monkeypatch.setattr(sess_b, "_completion_turn_ended_cleanly", lambda: True)
         try:
             ledger_b = sess_b._ensure_turn_artifact_ledger()
@@ -2071,7 +2071,7 @@ async def test_repair_readonly_gui_tool_preserves_empirical_disproof_escape_valv
         cwd=str(ws),
         system_blocks_provider=lambda: ["stable", "env"],
     )
-    sess.set_completion_verification("auto", strategy="deterministic")
+    sess.set_completion_verification("auto", strategy="cold_critic")
     monkeypatch.setattr(sess, "_completion_turn_ended_cleanly", lambda: True)
     try:
         ledger = sess._ensure_turn_artifact_ledger()
@@ -2145,7 +2145,7 @@ async def test_round2_recheck_timeout_fails_open_without_followup(
         cwd=str(ws),
         system_blocks_provider=lambda: ["stable", "env"],
     )
-    sess.set_completion_verification("auto", strategy="deterministic")
+    sess.set_completion_verification("auto", strategy="cold_critic")
     monkeypatch.setattr(sess, "_completion_turn_ended_cleanly", lambda: True)
     try:
         ledger = sess._ensure_turn_artifact_ledger()

@@ -290,6 +290,14 @@ AUTHORITY_CAUSE_NO_SCREENER = "no_screener"
 HOLD_CLOCK_REVIEW = "review"
 HOLD_CLOCK_OWNER_ACTION = "owner_action"
 
+#: Bounded automatic re-screen of an unscreened ``screening_failed`` hold: at
+#: most TWO automatic model dispatches per message EVER (slot 1 on first wake,
+#: slot 2 at least ``SCREENING_AUTO_RESCREEN_GAP_S`` later), durable in
+#: ``screening_hold_clocks`` across restarts so a backlog never hot-loops.
+SCREENING_AUTO_RESCREEN_GAP_S = 600.0
+HOLD_CLOCK_AUTO_RESCREEN_1 = "screening_auto_rescreen_1"
+HOLD_CLOCK_AUTO_RESCREEN_2 = "screening_auto_rescreen_2"
+
 
 def channel_name_key(name: str) -> str:
     """The comparison form of a room name: trimmed, ``str.lower()``-folded.
@@ -1099,20 +1107,32 @@ def _ensure_last_success_table(conn: sqlite3.Connection) -> None:
     The breaker row is DELETED on success, so it cannot answer "did anything
     screen since this message's hold began?". One row per account scope:
     ``success_at`` — the last provider response to ANY screen or to the
-    content-free route canary; ``canary_failed_at`` — the last time that canary
-    ALSO failed after a message's whole chain did. An outage is corroborated
-    only by a canary failure with no success since (``screening`` reads both):
+    content-free route canary (drives ``_route_canary``'s freshness window and
+    breaker reset, PR #5947); ``message_success_at`` — the last provider response
+    to a REAL message dispatch (never a canary ping: a canary proves the canary
+    prompt got an answer, not that a message screen succeeded); and
+    ``canary_failed_at`` — the last time that canary ALSO failed after a
+    message's whole chain did. An outage is corroborated only by a canary
+    failure with no real message success since (``screening`` reads both):
     the canary carries no sender bytes, so a crafted message cannot fake it.
     Additive and authority-free: a lost row means "no evidence", which never
-    corroborates an outage — the hold then ends in the Discard-only
-    ``screening_failed`` (or, for a Deliver already given, stays pending);
-    nothing is ever delivered on it.
+    corroborates an outage — the hold stays held (offered for owner Deliver via
+    re-screen or Discard); nothing is delivered without a verdict or a signed
+    release.
     """
 
     conn.execute(
         "CREATE TABLE IF NOT EXISTS screening_route_evidence ("
-        "account_scope TEXT PRIMARY KEY, success_at REAL, canary_failed_at REAL)"
+        "account_scope TEXT PRIMARY KEY, success_at REAL, canary_failed_at REAL, "
+        "message_success_at REAL)"
     )
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(screening_route_evidence)")}
+    if "message_success_at" not in columns:
+        # Additive and nullable: a pre-upgrade row reads NULL ("no real message
+        # screen evidenced yet"), never treated as a success. Runs only on the
+        # write path (``record_screening_success`` / ``record_canary_failure``),
+        # never on a read-only connection.
+        conn.execute("ALTER TABLE screening_route_evidence ADD COLUMN message_success_at REAL")
 
 
 def _ensure_unusable_pass_table(conn: sqlite3.Connection) -> None:
@@ -1838,6 +1858,19 @@ OWNER_PRINCIPAL_SHA256 = hashlib.sha256(
     b"local-operator team-bridge owner-principal v1"
 ).hexdigest()
 
+#: The non-model local receipt for a server-verified integration sender on this
+#: machine's ``team_bridge.allowed_integration_senders`` list (same non-model
+#: sentinel pattern as ``OWNER_PRINCIPAL_*``, kept DISTINCT so it is never read
+#: as ``is_owner_principal`` and never enters model answer/receipt caches). Its
+#: authority in ``receipt_authority`` is the caller's ``allowlisted_integration``
+#: flag — derived ONLY from the message's validated envelope against the live
+#: allowlist, never from the row or a display label — and ``verdict == 'allow'``.
+INTEGRATION_ALLOWLIST_MODEL = "allowed_integration_sender"
+INTEGRATION_ALLOWLIST_PROMPT_VERSION = "integration-allowlist-v1"
+INTEGRATION_ALLOWLIST_SHA256 = hashlib.sha256(
+    b"local-operator team-bridge integration-allowlist v1"
+).hexdigest()
+
 
 def is_owner_principal(
     owner: OwnerSnapshot,
@@ -1928,6 +1961,7 @@ def receipt_authority(
     release: Mapping[str, Any] | None = None,
     principal: tuple[str, str] | tuple[str, str, str, bool] | None = None,
     epoch_bound: bool = True,
+    allowlisted_integration: bool = False,
 ) -> tuple[dict[str, Any] | None, str | None, str]:
     """The PURE authority checks a stored receipt must pass (S-RSA-3).
 
@@ -2009,6 +2043,15 @@ def receipt_authority(
             )
         if not (principal_ok and receipt.get("verdict") == "allow"):
             return None, RECEIPT_CORRUPT, "owner-principal receipt for a non-owner sender"
+        if policy.get("revision") != receipt.get("admission_revision"):
+            return None, RECEIPT_STALE, ""
+    elif receipt.get("template_sha256") == INTEGRATION_ALLOWLIST_SHA256:
+        # Like ``OWNER_PRINCIPAL``, the authority is re-derived by the caller
+        # from THIS message's validated envelope against the live config
+        # allowlist (``is_allowlisted_integration_sender``) — never from the
+        # row. Default False fails closed on any caller that did not check.
+        if not (allowlisted_integration and receipt.get("verdict") == "allow"):
+            return None, RECEIPT_CORRUPT, "integration-allowlist receipt for non-allowlisted sender"
         if policy.get("revision") != receipt.get("admission_revision"):
             return None, RECEIPT_STALE, ""
     elif receipt.get("template_sha256") == _owner_release_sha256():
@@ -8901,6 +8944,7 @@ class Store:
         *,
         body_sha256: str,
         envelope_digest: str,
+        allowlisted_integration: bool = False,
     ) -> dict[str, Any] | None:
         """The committed receipt a ``write_once_conflict`` may be answered with, or ``None``.
 
@@ -8915,7 +8959,10 @@ class Store:
 
         Also required: the same body and envelope (sender, type, request
         block); an ``allow`` from a PREFERRED screener (an unsent fallback allow
-        is provisional and is re-screened, never revived here); and, when the
+        is provisional and is re-screened, never revived here); a local
+        integration-allowlist sentinel additionally requires
+        ``allowlisted_integration=True`` (computed by the caller from the live
+        allowlist on the validated envelope; default False fails closed); and, when the
         privacy pass is on or the policy was minted with it, a FINAL privacy
         allow for this message, envelope, revision and the CURRENT control
         generation (the same proof :meth:`_require_privacy_proof` demands of a
@@ -8945,6 +8992,40 @@ class Store:
                     or receipt_row.get("envelope_digest") != envelope_digest
                 ):
                     return None
+                if receipt_row.get("template_sha256") == INTEGRATION_ALLOWLIST_SHA256:
+                    # Local non-model allow proof class: its authority exists
+                    # ONLY while the app is still on the live integration
+                    # allowlist. ``allowlisted_integration`` defaults False
+                    # (fail closed for callers without a validated live
+                    # envelope); on revocation (False) return None so a stale
+                    # sentinel ``allow`` never overrides a fresh model verdict.
+                    # Also resolve only an intact, current-revision ``allow``
+                    # for this exact body and envelope.
+                    if not allowlisted_integration:
+                        return None
+                    if (
+                        receipt_row.get("verdict") != "allow"
+                        or receipt_row.get("admission_revision") != policy["revision"]
+                        or _receipt_int(receipt_row.get("creator_generation"), -1)
+                        != owner.enrollment_generation
+                    ):
+                        return None
+                    sentinel_cats, _cat_note = receipt_integrity(receipt_row)
+                    if sentinel_cats is None:
+                        return None
+                    return {
+                        "verdict": "allow",
+                        "model": receipt_row.get("model"),
+                        "prompt_version": receipt_row.get("prompt_version"),
+                        "template_sha256": receipt_row.get("template_sha256"),
+                        "body_sha256": receipt_row.get("body_sha256"),
+                        "categories": sentinel_cats,
+                        "envelope_digest": receipt_row.get("envelope_digest"),
+                        "admission_revision": receipt_row.get("admission_revision"),
+                        "policy_epoch": receipt_row.get("policy_epoch"),
+                        "creator_generation": receipt_row.get("creator_generation"),
+                        "screener_preferred": False,
+                    }
                 decoded, _damage, _note = receipt_authority(
                     owner, dict(policy), receipt_row, epoch_bound=False
                 )
@@ -10837,6 +10918,28 @@ class Store:
             or receipt.model not in serving
         ):
             return None
+        if existing["template_sha256"] == INTEGRATION_ALLOWLIST_SHA256:
+            # Local non-model allow head: never pass it to ``receipt_authority``
+            # with default ``allowlisted_integration=False`` (that labels it
+            # CORRUPT damage, which blocks supersession). Its own integrity is
+            # checked here; while the app is allowlisted the admission gate's
+            # idempotent replay keeps it stable, and once removed a live,
+            # current, preferred model ``allow`` for the SAME body and envelope
+            # supersedes it cleanly (ALLOW -> ALLOW only; never a reject or a
+            # non-preferred/non-current pass).
+            sentinel_cats, _cat_note = receipt_integrity(dict(existing))
+            if (
+                existing["verdict"] != "allow"
+                or sentinel_cats != []
+                or receipt.verdict != "allow"
+                or receipt.categories
+                or receipt.screener_preferred is not True
+                or receipt.template_sha256 != policy_row.get("template_sha256")
+                or fresh_revision != policy_row.get("revision")
+                or int(policy_row.get("epoch") or -1) != int(expected_epoch)
+            ):
+                return None
+            return "supersede"
         decoded, damage, _note = receipt_authority(
             owner, policy_row, dict(existing), epoch_bound=False
         )
@@ -11703,10 +11806,127 @@ class Store:
         except (sqlite3.Error, StoreRefused):
             return
 
-    def screening_route_evidence(self, owner: OwnerSnapshot) -> dict[str, float | None]:
-        """``{"success_at", "canary_failed_at"}`` for this account (S-6/S-9); read-only."""
+    def screening_auto_rescreen_due(
+        self, owner: OwnerSnapshot, message_id: str, *, now: float | None = None
+    ) -> bool:
+        """Read-only: is an automatic re-screen slot currently due for ``message_id``?
 
-        empty: dict[str, float | None] = {"success_at": None, "canary_failed_at": None}
+        Same due predicate as :meth:`claim_screening_auto_rescreen` WITHOUT
+        inserting anything: slot 1 absent, OR (``now - slot1.first_at >=
+        SCREENING_AUTO_RESCREEN_GAP_S`` and slot 2 absent). Keyed by the BARE
+        ``message_id`` (``screening_hold_message_id``), matching ``note_aged_hold``
+        and ``_clear_unusable_passes``'s bare-id clock cleanup.
+        """
+
+        bare = screening_hold_message_id(str(message_id))
+        if not bare:
+            return False
+        when = time.time() if now is None else float(now)
+        try:
+            with self._connect_readonly() as conn:
+                if conn is None:
+                    return False
+                exists = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                    "AND name = 'screening_hold_clocks'"
+                ).fetchone()
+                if exists is None:
+                    # Table not created on this store yet: no slot was ever
+                    # claimed, so slot 1 IS absent -> an auto-rescreen is due.
+                    return True
+                rows = conn.execute(
+                    "SELECT clock, first_at FROM screening_hold_clocks "
+                    "WHERE owner_key = ? AND message_id = ? AND clock IN (?, ?)",
+                    (
+                        _owner_key(owner),
+                        bare,
+                        HOLD_CLOCK_AUTO_RESCREEN_1,
+                        HOLD_CLOCK_AUTO_RESCREEN_2,
+                    ),
+                ).fetchall()
+        except sqlite3.Error:
+            return False
+        return self._auto_rescreen_due_rows(rows, when)
+
+    @staticmethod
+    def _auto_rescreen_due_rows(rows: Sequence[sqlite3.Row], now: float) -> bool:
+        stamps: dict[str, float] = {}
+        for row in rows:
+            try:
+                stamps[str(row["clock"])] = float(row["first_at"])
+            except (TypeError, ValueError):
+                return False  # unreadable stamp: fail closed, never hot-loop
+        first = stamps.get(HOLD_CLOCK_AUTO_RESCREEN_1)
+        if first is None:
+            return True
+        if not math.isfinite(first):
+            return False
+        if HOLD_CLOCK_AUTO_RESCREEN_2 in stamps:
+            return False
+        return now - first >= SCREENING_AUTO_RESCREEN_GAP_S
+
+    def claim_screening_auto_rescreen(
+        self, owner: OwnerSnapshot, message_id: str, *, now: float | None = None
+    ) -> bool:
+        """Atomically claim ONE of at most two automatic re-screen slots, or False.
+
+        Single ``BEGIN IMMEDIATE`` transaction, live-owner fenced. Slot 1 is
+        inserted (``first_at = now``) when absent; slot 2 is inserted only when
+        absent AND ``now - slot1.first_at >= SCREENING_AUTO_RESCREEN_GAP_S``.
+        At most two automatic dispatches per message lifetime, at least 10 min
+        apart, durable across restarts. Busy/store refusal answers ``False``
+        safely (never raises).
+        """
+
+        bare = screening_hold_message_id(str(message_id))
+        if not bare:
+            return False
+        when = time.time() if now is None else float(now)
+        try:
+            with self._connect() as conn:
+                self._init(conn)
+                self._begin_write(conn)
+                self._require_live(conn, owner)
+                _ensure_aged_hold_table(conn)
+                rows = conn.execute(
+                    "SELECT clock, first_at FROM screening_hold_clocks "
+                    "WHERE owner_key = ? AND message_id = ? AND clock IN (?, ?)",
+                    (
+                        _owner_key(owner),
+                        bare,
+                        HOLD_CLOCK_AUTO_RESCREEN_1,
+                        HOLD_CLOCK_AUTO_RESCREEN_2,
+                    ),
+                ).fetchall()
+                if not self._auto_rescreen_due_rows(rows, when):
+                    return False
+                slot = (
+                    HOLD_CLOCK_AUTO_RESCREEN_1
+                    if HOLD_CLOCK_AUTO_RESCREEN_1 not in {str(r["clock"]) for r in rows}
+                    else HOLD_CLOCK_AUTO_RESCREEN_2
+                )
+                conn.execute(
+                    "INSERT INTO screening_hold_clocks "
+                    "(owner_key, message_id, clock, first_at) VALUES (?, ?, ?, ?)",
+                    (_owner_key(owner), bare, slot, when),
+                )
+                return True
+        except (sqlite3.Error, StoreRefused):
+            return False
+
+    def screening_route_evidence(self, owner: OwnerSnapshot) -> dict[str, float | None]:
+        """``success_at``, ``message_success_at``, ``canary_failed_at`` (read-only).
+
+        Probes columns on the read-only handle so a store an older binary has
+        not migrated yet still reports ``success_at``/``canary_failed_at`` (for
+        ``_route_canary`` freshness) while ``message_success_at`` reads ``None``.
+        """
+
+        empty: dict[str, float | None] = {
+            "success_at": None,
+            "canary_failed_at": None,
+            "message_success_at": None,
+        }
         try:
             with self._connect_readonly() as conn:
                 if conn is None:
@@ -11717,9 +11937,13 @@ class Store:
                 ).fetchone()
                 if exists is None:
                     return empty
+                columns = {
+                    r[1] for r in conn.execute("PRAGMA table_info(screening_route_evidence)")
+                }
+                extra = "message_success_at" if "message_success_at" in columns else "NULL"
                 row = conn.execute(
-                    "SELECT success_at, canary_failed_at FROM screening_route_evidence "
-                    "WHERE account_scope = ?",
+                    f"SELECT success_at, canary_failed_at, {extra} "  # fixed literals only
+                    "FROM screening_route_evidence WHERE account_scope = ?",
                     (self._account_scope(owner),),
                 ).fetchone()
         except sqlite3.Error:
@@ -11734,7 +11958,11 @@ class Store:
                 return None
             return number if math.isfinite(number) else None
 
-        return {"success_at": _finite(row[0]), "canary_failed_at": _finite(row[1])}
+        return {
+            "success_at": _finite(row[0]),
+            "canary_failed_at": _finite(row[1]),
+            "message_success_at": _finite(row[2]),
+        }
 
     def record_canary_failure(self, owner: OwnerSnapshot) -> None:
         """The content-free route canary failed too (S-9): outage evidence. Best effort."""
@@ -12359,11 +12587,16 @@ class Store:
             )
             return open_until
 
-    def record_screening_success(self, owner: OwnerSnapshot) -> None:
+    def record_screening_success(self, owner: OwnerSnapshot, *, canary: bool = False) -> None:
         """A provider success clears the account breaker and stamps the success.
 
-        The stamp (S-6) is what tells an outage from a message-specific failure:
-        see :func:`_ensure_last_success_table`.
+        ``canary=False`` (default, every real message dispatch response and
+        answered stream refusal) stamps BOTH ``success_at`` and
+        ``message_success_at``. ``canary=True`` (ONLY ``_route_canary``) stamps
+        ONLY ``success_at`` — preserving the #5947 canary freshness window and
+        breaker reset without claiming a message screen succeeded. The stamp
+        (S-6) is what tells an outage from a message-specific failure: see
+        :func:`_ensure_last_success_table`.
         """
 
         with self._connect() as conn:
@@ -12373,11 +12606,23 @@ class Store:
             scope = self._account_scope(owner)
             conn.execute("DELETE FROM screening_breaker WHERE account_scope = ?", (scope,))
             _ensure_last_success_table(conn)
-            conn.execute(
-                "INSERT INTO screening_route_evidence (account_scope, success_at) VALUES (?, ?) "
-                "ON CONFLICT(account_scope) DO UPDATE SET success_at = excluded.success_at",
-                (scope, time.time()),
-            )
+            now = time.time()
+            if canary:
+                conn.execute(
+                    "INSERT INTO screening_route_evidence (account_scope, success_at) "
+                    "VALUES (?, ?) ON CONFLICT(account_scope) DO UPDATE SET "
+                    "success_at = excluded.success_at",
+                    (scope, now),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO screening_route_evidence "
+                    "(account_scope, success_at, message_success_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(account_scope) DO UPDATE SET "
+                    "success_at = excluded.success_at, "
+                    "message_success_at = excluded.message_success_at",
+                    (scope, now, now),
+                )
 
     def screening_breaker_state(self, owner: OwnerSnapshot) -> dict[str, Any] | None:
         """Current breaker row (contentless: counts, timestamps, last class).
@@ -14371,6 +14616,14 @@ class Store:
         committed_categories, _damage_note = receipt_integrity(dict(existing))
         if committed_categories != []:
             return False
+        if existing["template_sha256"] == INTEGRATION_ALLOWLIST_SHA256:
+            # Intact local non-model allow head for these exact body bytes: a
+            # verified owner Deliver (re-checked in ``_owner_deliver_supersedes``
+            # in this same write transaction) may supersede it just like a stale
+            # screener allow. Never call ``receipt_authority`` here with default
+            # ``allowlisted_integration=False`` (that misreads the sentinel as
+            # CORRUPT and would wedge ``write_once_conflict_deliverable``).
+            return True
         policy = conn.execute(
             "SELECT * FROM screening_policy WHERE owner_key = ?", (key,)
         ).fetchone()
@@ -14528,6 +14781,26 @@ class Store:
             ).fetchone()
             if policy is None or int(policy["epoch"]) != int(expected_epoch):
                 raise StoreRefused("policy_stale", "accepted policy changed before the release")
+            if receipt.template_sha256 == INTEGRATION_ALLOWLIST_SHA256:
+                # Mid-pass TOCTOU linearization (Wave 1 M1): step 5b consumed
+                # owner releases BEFORE the allowlist gate ran, but a signed
+                # Discard can be committed between that read and this write.
+                # Inside this ``BEGIN IMMEDIATE`` transaction the discard read
+                # and the receipt/hold mutations below linearize against
+                # ``holds.decide``. Scoped to the allowlist sentinel ONLY (owner
+                # principal and signed-release callers keep prior semantics);
+                # fail closed on ANY discard row, verified or not — step 5b on
+                # the next pass verifies and settles its outcome.
+                self._ensure_work_scope_tables(conn)
+                discard = conn.execute(
+                    "SELECT 1 FROM owner_releases WHERE owner_key = ? "
+                    "AND message_id = ? AND word = 'discard' LIMIT 1",
+                    (key, message_id),
+                ).fetchone()
+                if discard is not None:
+                    raise StoreRefused(
+                        "owner_discard", "owner discard signed before allowlist commit"
+                    )
             self._ensure_receipt_rendered_template_column(conn)
             existing = conn.execute(
                 "SELECT * FROM screening_receipts WHERE owner_key = ? AND message_id = ?",

@@ -404,6 +404,36 @@ AssistantBlock {
     color: $lo-fg;
 }
 
+/* Labeled image grids: title and captions wear theme tokens only; tile and row
+ * heights/widths are pinned inline by ImageGridBlock/ImageBlock so captions stay
+ * aligned beneath every tile even for mixed aspects or unavailable receipts. */
+ImageGridBlock {
+    layout: vertical;
+    width: 1fr;
+    background: $lo-bg;
+    padding-left: 2;
+}
+
+ImageGridBlock .grid-row {
+    layout: horizontal;
+}
+
+ImageGridBlock .grid-tile {
+    layout: vertical;
+}
+
+ImageGridBlock .grid-title {
+    color: $lo-fg;
+    text-style: bold;
+    background: $lo-bg;
+}
+
+ImageGridBlock .grid-caption {
+    color: $lo-muted;
+    background: $lo-bg;
+    overflow-y: hidden;
+}
+
 /* DRAG-SELECTION band (TUI-021). The one place a background is allowed to mean
  * nothing about the content under it — it marks a RANGE, and the range moves.
  *

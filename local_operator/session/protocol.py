@@ -821,7 +821,7 @@ class ViewerSessionProtocol(SessionProtocol, Protocol):
     paint path.
 
     It is deliberately not used for dispatch, and the reason is measured rather
-    than stylistic. This protocol carries 168 public members and a POSITIVE
+    than stylistic. This protocol carries 169 public members and a POSITIVE
     ``isinstance`` walks every one of them; measured on an arm64 host, CPython
     3.12.13, min-of-seven over 2,000 iterations:
 
@@ -934,7 +934,8 @@ class ViewerSessionProtocol(SessionProtocol, Protocol):
     contract so the desktop bridge checks the authenticated owner's negotiated
     provider-login capability through a declared member rather than an
     undeclared duck-probe, 168 once the bridge needed ``owner_stream_live`` and
-    ``set_owner_view_callback`` to serve a peer's content by its live stream), so
+    ``set_owner_view_callback`` to serve a peer's content by its live stream, 169
+    once ``inline_ui_image_grid_capable`` joined for labeled image grids), so
     recompute it
     rather
     than adjusting it by the size of your own change.
@@ -1198,6 +1199,11 @@ class ViewerSessionProtocol(SessionProtocol, Protocol):
     @property
     def inline_ui_provider_login_capable(self) -> bool:
         """Whether the attached client negotiated base and provider-login inline UI."""
+        ...
+
+    @property
+    def inline_ui_image_grid_capable(self) -> bool:
+        """Whether the attached client negotiated base and image-grid inline UI."""
         ...
 
     # --- the runtime on the other end -------------------------------------

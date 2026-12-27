@@ -577,6 +577,7 @@ class TuiSessionHandle(SessionHandle):
         display_window=False,
         inline_ui_sidecars: bool = False,
         inline_ui_provider_login: bool = False,
+        inline_ui_image_grid: bool = False,
     ):  # type: ignore[no-untyped-def]
         """Capture snapshot+subscription atomically on Textual's owner loop.
 
@@ -603,6 +604,8 @@ class TuiSessionHandle(SessionHandle):
             options["inline_ui_sidecars"] = True
         if inline_ui_provider_login:
             options["inline_ui_provider_login"] = True
+        if inline_ui_image_grid:
+            options["inline_ui_image_grid"] = True
         return await self._on_app(
             lambda: self._session().subscribe_frontend(on_update, **options),
             budget=None,
@@ -618,10 +621,13 @@ class TuiSessionHandle(SessionHandle):
         *,
         inline_ui_sidecars: bool = False,
         inline_ui_provider_login: bool = False,
+        inline_ui_image_grid: bool = False,
     ) -> dict[str, Any]:
         options = {"inline_ui_sidecars": True} if inline_ui_sidecars else {}
         if inline_ui_provider_login:
             options["inline_ui_provider_login"] = True
+        if inline_ui_image_grid:
+            options["inline_ui_image_grid"] = True
         return await self._on_app(lambda: self._session().history_page(before, anchor, **options))
 
     def subscribe_events(
@@ -630,6 +636,7 @@ class TuiSessionHandle(SessionHandle):
         *,
         inline_ui_sidecars: bool = False,
         inline_ui_provider_login: bool = False,
+        inline_ui_image_grid: bool = False,
     ) -> Callable[[], None]:
         """Feed serialized AgentEvents to the registrant's v4 relay.
 
@@ -644,13 +651,16 @@ class TuiSessionHandle(SessionHandle):
         )
 
         provider_login = inline_ui_sidecars and inline_ui_provider_login
+        image_grid = inline_ui_sidecars and inline_ui_image_grid
         self._on_event = on_event
         self._inline_ui_sidecars = inline_ui_sidecars
         self._inline_ui_provider_login = provider_login
         # Marked output must remain safe on an old attached viewer. Sanitize
         # at the same owner-loop seam as the serving handle even without a
         # sidecar consumer; the runtime filters sidecars per connection.
-        projection = InlineUiEvents(sidecars=inline_ui_sidecars, provider_login=provider_login)
+        projection = InlineUiEvents(
+            sidecars=inline_ui_sidecars, provider_login=provider_login, image_grid=image_grid
+        )
 
         def handler(event: Any) -> None:
             try:
@@ -666,6 +676,7 @@ class TuiSessionHandle(SessionHandle):
                         projection.dump(event),
                         session_id=getattr(self._session(), "session_id", None),
                         provider_login=provider_login,
+                        image_grid=image_grid,
                     )
                 )
             except Exception:  # noqa: BLE001 — relay is additive, never a gate

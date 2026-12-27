@@ -46,8 +46,11 @@ runtime. Trust code and guides, not memory.
   walkthrough of the user flow in the reply itself: a bold step caption plus its
   `![...](/abs/...)` image per key step, not just a table, path list, or report
   file. `read` key images (including subagent frames listed by `wait`/`hub peek`) to
-  inspect and display them. Use `lop-ui` charts (`highlight` key items) for key numbers,
-  and attach visuals to project milestones (`project` `attach`).
+  inspect and display them. For 2+ related screenshots or before/after comparisons,
+  prefer ONE `lop-ui` `image_grid` (`columns` 1–4, 1–16 `src`+`label` items: absolute
+  png/jpg/jpeg/webp/gif/bmp paths, short `label`) over full-width embeds. Use `lop-ui`
+  charts (`highlight` key items) for key numbers, and attach visuals to project
+  milestones (`project` `attach`).
 - **Prefer visuals for data.** When the turn advertises inline UI (`guide://inline-ui`),
   prefer one compact chart or table over wordy prose for comparisons, benchmarks,
   trends, rankings or multi-row data; highlight what the user asked about and keep the
@@ -58,7 +61,8 @@ runtime. Trust code and guides, not memory.
   located or rendered) with a short caption of what each proves and key metrics.
   Show progress metrics or measured comparisons as a compact `lop-ui` chart
   (`{"type":"bar","title":"...","data":[["A",1]]}` or `line`) rather than only a
-  Markdown table.
+  Markdown table; multi-frame comparisons can use a labeled `lop-ui` `image_grid`
+  (`columns: 2`) when inline UI is available.
 {{/if}}{{/if}}- **Parallelize only calls needed whatever the others return**{{#if has_workspace}}; combine
   dependent shell/file steps into one compound script{{#if has_eval}}/`eval`{{/if}} call and batch
   predictable actions to the next check{{/if}}{{#if has_subagents}}.

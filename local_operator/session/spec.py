@@ -155,6 +155,7 @@ _COMPLETION_VERIFICATION_MODES: tuple[str, ...] = ("off", "auto", "on")
 _COMPLETION_VERIFICATION_STRATEGIES: tuple[str, ...] = (
     "verified",
     "deterministic",
+    "cold_critic",
     "finisher",
     "critic",
 )
@@ -645,14 +646,16 @@ class SessionSpec:
     completion_verification: Literal["off", "auto", "on"] = "off"
     #: Completion verification strategy: ``"deterministic"`` (default —
     #: zero-cost machine-verified Step 2.25 integrity + structural preservation
-    #: + orphan-rename + git credential gate and Step 2.30 visual inspection
-    #: gate only, skipping prose Step 2.5, Step 2.75, and Step 3),
-    #: ``"verified"`` (opt-in Steps 2.25/2.30/2.5 + gated Step 2.75 warm
-    #: adversarial verification), ``"finisher"`` (opt-in Independent Finisher),
-    #: or ``"critic"`` (opt-in Critic v5).
-    completion_verification_strategy: Literal["verified", "deterministic", "finisher", "critic"] = (
-        "deterministic"
-    )
+    #: + orphan-rename + git credential gate, Step 2.30 visual inspection
+    #: fallback, Step 2.35 warm evidence-grounded adversarial verification, and
+    #: Step 2.45 incomplete-action / early-surrender fallback),
+    #: ``"cold_critic"`` (opt-in blind cold adversarial verifier child + Round-2
+    #: delta recheck), ``"verified"`` (opt-in Steps 2.25/2.30/2.5 + gated Step
+    #: 2.75 warm adversarial verification), ``"finisher"`` (opt-in Independent
+    #: Finisher), or ``"critic"`` (opt-in Critic v5).
+    completion_verification_strategy: Literal[
+        "verified", "deterministic", "cold_critic", "finisher", "critic"
+    ] = "deterministic"
     #: Reasoning effort passed to the fresh-context completion verifier child
     #: (defaults to ``"adaptive"``: ``"medium"`` on simple turns, escalating to
     #: inherit the parent model's effort on complex/recovered turns; explicit

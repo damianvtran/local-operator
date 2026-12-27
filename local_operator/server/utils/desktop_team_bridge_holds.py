@@ -252,10 +252,21 @@ def list_holds(config_dir: Path, owner: Any, *, now: float | None = None) -> dic
             release = None
             eligible = False
             deliver_until = None
-        # EVERY eligible hold can be discarded (operator report 2026-11-24):
-        # a write-once conflict's Discard settles locally in ``decide``
-        # (``hold_release.LOCAL_DISCARD_HOLD_CODES``) instead of being refused.
-        can_discard = eligible
+        # EVERY discard_reviewable hold can be discarded (operator report
+        # 2026-11-24): a write-once conflict's Discard settles locally in
+        # ``decide`` (``hold_release.LOCAL_DISCARD_HOLD_CODES``) instead of
+        # being refused. Uses ONE predicate with ``decide`` so a Discard button
+        # is never offered and then refused with ``hold_not_releasable``.
+        can_discard = bool(
+            eligible
+            and hr.discard_reviewable(
+                store,
+                owner,
+                bare,
+                decision,
+                str(decision.get("hold_code") or "") if decision else "",
+            )
+        )
         conversation_id = row["conversation_id"] or (
             str(decision.get("conversation_id") or "") if decision else ""
         )
@@ -263,8 +274,9 @@ def list_holds(config_dir: Path, owner: Any, *, now: float | None = None) -> dic
             eligible
             and deliver_until is not None
             and now <= deliver_until
-            # Discard-only rows: S-13's code, and a conflict whose current
-            # pass rejected (#4546 S-2; ``hold_release.deliver_refused``).
+            # Deliver refused only for a conflict whose current pass rejected
+            # (#4546 S-2; ``hold_release.deliver_refused``). ``screening_failed``
+            # offers Deliver, which re-screens once via S-8 before delivering.
             and decision is not None
             and not hr.deliver_refused(decision)
         )
@@ -554,19 +566,31 @@ def decide(
     if word == "deliver" and now > float(decision["created_at"]) + hr.DELIVER_WINDOW_S:
         raise HoldRefused(409, "deliver_expired")
     if word == "deliver" and hr.deliver_refused(decision):
-        # PR #4212 round 3 (S-13): every screener failed on THIS message while
-        # others screened; nothing read it, so only Discard is offered. #4546
-        # S-2: a conflict whose current pass rejected is Discard-only too.
+        # Deliver is refused only where ``deliver_refused`` says so (#4546 S-2:
+        # a conflict whose current pass rejected). ``screening_failed`` allows
+        # Deliver, which the connector re-screens once via S-8 before delivering.
         raise HoldRefused(409, "hold_not_releasable")
-    if not hr.owner_reviewable(
-        store,
-        owner,
-        message_id,
-        str(decision.get("hold_code") or ""),
-        body_sha256=str(decision["body_sha256"]),
-    ):
-        # The committed receipt is no longer one a Deliver can commit over
-        # (a reject, an owner-release head, damage): nothing to sign.
+    reviewable_ok = (
+        hr.discard_reviewable(
+            store,
+            owner,
+            message_id,
+            decision,
+            str(decision.get("hold_code") or ""),
+        )
+        if word == "discard"
+        else hr.owner_reviewable(
+            store,
+            owner,
+            message_id,
+            str(decision.get("hold_code") or ""),
+            body_sha256=str(decision["body_sha256"]),
+        )
+    )
+    if not reviewable_ok:
+        # The committed receipt / decision row is no longer reviewable (same
+        # predicate ``list_holds.can_discard`` / ``can_deliver`` just read): a
+        # button the list offered never 409s on unchanged store state.
         raise HoldRefused(409, "hold_not_releasable")
     message = hr.release_payload(
         owner_key=_owner_key(owner),

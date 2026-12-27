@@ -140,7 +140,7 @@ from local_operator.mobile.types import (
 )
 from local_operator.network.types import MeshRefusal
 from local_operator.session.creation import session_created_at
-from local_operator.session.inline_ui_text import INLINE_UI_V1
+from local_operator.session.inline_ui_text import INLINE_UI_IMAGE_GRID_V1, INLINE_UI_V1
 from local_operator.session.media import SUPPLEMENT_FILE_TYPES as _SUPPLEMENT_FILE_TYPES
 from local_operator.session.media import SUPPLEMENT_JOB as _SUPPLEMENT_JOB
 from local_operator.session.runtime import registry, standby
@@ -1186,7 +1186,12 @@ class SessionEntry:
                 )
                 return {}
             return read_live_inline_ui(
-                durable_inline_ui(row for row in state.render if row.id in needed).get("inline_ui")
+                durable_inline_ui(
+                    (row for row in state.render if row.id in needed),
+                    # The cache is shared across phones: store the grid superset
+                    # and filter per HTTP subscriber at SSE emission.
+                    image_grid=True,
+                ).get("inline_ui")
             )
 
         messages = await asyncio.to_thread(recover)
@@ -4156,6 +4161,12 @@ async def _dial(daemon: "MobileDaemon", entry: SessionEntry) -> None:
         if inline_ui:
             # This is a local viewer declaration, not phone/HTTP negotiation.
             auth["inline_ui"] = True
+            if INLINE_UI_IMAGE_GRID_V1 in record.capabilities:
+                # Ask the local owner for image_grid placements (with `span`) in
+                # `op == "inline_ui"` frames. The runtime independently checks
+                # INLINE_UI_IMAGE_GRID_V1 on the owner's record before honouring
+                # this key, and phone HTTP subscribers are filtered per request.
+                auth["inline_ui_image_grid"] = True
         if entry.operator_nonce:
             # A nonce, never the capability: see ``harness/approval._proof``.
             auth["operator_nonce"] = entry.operator_nonce
@@ -5403,7 +5414,12 @@ class _UnavailablePage(list[Any]):
 
 
 def _history_response(
-    page: list[Any], has_more: bool, *, inline_ui: bool = False, journal: bool = False
+    page: list[Any],
+    has_more: bool,
+    *,
+    inline_ui: bool = False,
+    inline_ui_image_grid: bool = False,
+    journal: bool = False,
 ) -> dict[str, Any]:
     """The wire body for one history page, with the honest emptiness beside it.
 
@@ -5425,7 +5441,7 @@ def _history_response(
     if inline_ui:
         from local_operator.mobile.projection import durable_inline_ui
 
-        body.update(durable_inline_ui(page))
+        body.update(durable_inline_ui(page, image_grid=inline_ui_image_grid))
     return body
 
 
@@ -5988,9 +6004,14 @@ def _range_window(header: str, size: int) -> tuple[int, int] | Literal["unsatisf
     return (size - length, size - 1)
 
 
-def _inline_ui_frame(frame: dict[str, Any], entry: SessionEntry) -> dict[str, Any]:
+def _inline_ui_frame(
+    frame: dict[str, Any], entry: SessionEntry, *, image_grid: bool = False
+) -> dict[str, Any]:
     from local_operator.mobile.projection import base_inline_ui_envelope
-    from local_operator.session.runtime.inline_ui_egress import _MAX_SIDECAR_BYTES
+    from local_operator.session.runtime.inline_ui_egress import (
+        _MAX_SIDECAR_BYTES,
+        filter_image_grid,
+    )
 
     messages = entry.live_inline_ui()
     if not messages:
@@ -6009,8 +6030,13 @@ def _inline_ui_frame(frame: dict[str, Any], entry: SessionEntry) -> dict[str, An
         if row["text"].strip() != messages[row_id]["text"].strip():
             continue
         filtered = base_inline_ui_envelope({"version": 1, "messages": {row_id: messages[row_id]}})
+        filtered = (
+            filter_image_grid({"inline_ui": filtered}, capable=image_grid).get("inline_ui") or {}
+        )
         row_envelope = filtered.get("messages", {}).get(row_id)
-        if not isinstance(row_envelope, dict):
+        if not isinstance(row_envelope, dict) or not row_envelope.get("widgets"):
+            # A row whose only placement was image_grid on a non-opted phone
+            # renders its ordinary `text` (which already carries `F`).
             continue
         size = len(json.dumps({row_id: row_envelope}, separators=(",", ":"))) - 2
         size += bool(visible)  # comma between entries
@@ -9935,6 +9961,7 @@ def build_app(daemon: MobileDaemon):
         # cancellation parked on ``http.response.start`` never starts the
         # iterator and so never runs its ``finally``.
         inline_ui = request.query_params.get("inline_ui") == "1"
+        image_grid = inline_ui and request.query_params.get("inline_ui_image_grid") == "1"
         queue = _InlineUiProjectionQueue() if inline_ui else _LatestProjectionQueue()
 
         def release() -> None:
@@ -10045,7 +10072,7 @@ def build_app(daemon: MobileDaemon):
                     frame = _projection_frame(projection)
                     if inline_ui:
                         if live is not None and live.projection is projection:
-                            frame = _inline_ui_frame(frame, live)
+                            frame = _inline_ui_frame(frame, live, image_grid=image_grid)
                         else:
                             from local_operator.mobile.projection import (
                                 durable_inline_ui,
@@ -10054,7 +10081,8 @@ def build_app(daemon: MobileDaemon):
                             visible = {row["id"] for row in frame["transcript"]}
                             frame.update(
                                 durable_inline_ui(
-                                    row for row in projection.transcript if row.id in visible
+                                    (row for row in projection.transcript if row.id in visible),
+                                    image_grid=image_grid,
                                 )
                             )
                     await _refresh_temporary()
@@ -10088,7 +10116,7 @@ def build_app(daemon: MobileDaemon):
                         pid = frame.get("pid")
                         owner = daemon.table.entries.get(pid) if isinstance(pid, int) else None
                         if owner is not None and owner.record.session_id == session_id:
-                            frame = _inline_ui_frame(frame, owner)
+                            frame = _inline_ui_frame(frame, owner, image_grid=image_grid)
                     await _refresh_temporary()
                     prepared_live = local_client_frame(frame)
                     yield _projection_delta_or_live_event(
@@ -11376,6 +11404,7 @@ def build_app(daemon: MobileDaemon):
                 page,
                 has_more,
                 inline_ui=request.query_params.get("inline_ui") == "1",
+                inline_ui_image_grid=request.query_params.get("inline_ui_image_grid") == "1",
                 journal=journal,
             ),
         )
@@ -11598,6 +11627,83 @@ def build_app(daemon: MobileDaemon):
         return Response(
             content=data,
             media_type=mime_type,
+            headers=headers,
+        )
+
+    async def api_session_inline_image(request: Request) -> Response:
+        """One local `image_grid` `src` raster's bytes, resolved by session policy.
+
+        `image_grid` placements carry local absolute/`~` paths rather than
+        transcript attachment refs. `session/media.resolve_inline_image` owns
+        the whole policy (allowed roots after symlink resolution, suffix
+        allowlist, sensitive-path denylist, 20 MiB cap); this route adds the
+        session gate, local-owner scope and ETag revalidation. Peer-hosted mesh
+        sessions are a non-goal and answer 404 rather than proxying a path.
+        """
+        denied = gate(request)
+        if denied is not None:
+            return denied
+        from local_operator.session.media import (
+            INLINE_IMAGE_MISSING,
+            INLINE_IMAGE_TOO_LARGE,
+            resolve_inline_image,
+        )
+
+        # Starlette already percent-decodes query params once; never unquote again
+        # (a literal `%20` in a filename must survive as `%20`).
+        raw_path = request.query_params.get("path")
+        if raw_path is None or raw_path == "":
+            return JSONResponse({"error": "path required"}, status_code=400)
+        session_id = str(request.path_params["session_id"])
+
+        try:
+            owner_row = await remote_row(session_id)
+        except (RemoteSessionError, MeshRefusal):
+            return JSONResponse({"error": "image not found"}, status_code=404)
+        if owner_row is not None:
+            return JSONResponse({"error": "image not found"}, status_code=404)
+
+        def load() -> Any:
+            entry = _entry_for_session(daemon, session_id)
+            durable_dir = _durable_user_session_dir(session_id, root=relay_root)
+            if durable_dir is not None:
+                directory = durable_dir
+            elif (
+                entry is not None
+                and session_id not in ("", ".", "..")
+                and Path(session_id).name == session_id
+            ):
+                # A live local session whose transcript is not materialised yet
+                # still has a well-known session directory for its scratchpad.
+                directory = relay_root / "sessions" / session_id
+            else:
+                return INLINE_IMAGE_MISSING
+            cwd = str(getattr(entry.record, "cwd", "") or "") if entry is not None else ""
+            if not cwd:
+                cwd = _durable_identity(directory).cwd
+            return resolve_inline_image(directory, raw_path, cwd=cwd)
+
+        resolved = await asyncio.to_thread(load)
+        if isinstance(resolved, str):
+            if resolved == INLINE_IMAGE_TOO_LARGE:
+                return JSONResponse({"error": "image too large"}, status_code=413)
+            return JSONResponse({"error": "image not found"}, status_code=404)
+
+        data = resolved.data or b""
+        etag = f'"{hashlib.sha256(data).hexdigest()}"'
+        # Agents overwrite files like `after.png` in place: never cache for a day.
+        # Revalidate every load with ETag so unchanged bytes still cost only a 304.
+        headers = {
+            "ETag": etag,
+            "Cache-Control": "private, no-cache",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+        }
+        if _weak_etag_matches(request.headers.get("if-none-match", ""), etag):
+            return Response(status_code=304, headers=headers)
+        return Response(
+            content=data,
+            media_type=resolved.mime,
             headers=headers,
         )
 
@@ -16612,6 +16718,11 @@ def build_app(daemon: MobileDaemon):
             methods=["POST"],
         ),
         Route("/api/sessions/{session_id:str}/image", api_session_image),
+        Route(
+            "/api/sessions/{session_id:str}/inline-image",
+            api_session_inline_image,
+            methods=["GET"],
+        ),
         Route("/api/sessions/{session_id:str}/attachment", api_session_attachment),
         Route(
             "/api/sessions/{session_id:str}/bridge-cards/{entry_id:str}/body",

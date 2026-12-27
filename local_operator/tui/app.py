@@ -224,6 +224,7 @@ from local_operator.session.goal_loop import (
 )
 
 # Shared loop semantics stay import-light for detached owners.
+from local_operator.session.inline_ui_text import InlineGridSegment
 from local_operator.session.mcp_status import RestoredMcpStartupOutcome
 from local_operator.session.protocol import SessionProtocol, ViewerSessionProtocol
 from local_operator.session.runtime.types import (
@@ -500,6 +501,7 @@ from local_operator.tui.widgets.harness_import_view import (
 )
 from local_operator.tui.widgets.hub_links_panel import HubLinksPanel
 from local_operator.tui.widgets.image_block import ImageBlock
+from local_operator.tui.widgets.image_grid_block import ImageGridBlock
 from local_operator.tui.widgets.inline_replies import InlineReplies, ReplySheet
 from local_operator.tui.widgets.keys_legend import KeysLegend, KeysLegendDismissed
 from local_operator.tui.widgets.library_view import (
@@ -5722,6 +5724,7 @@ class OperatorApp(App[None]):
         #: site that resets ``_turn_open`` resets this too.
         self._turn_notified = False
         self._streaming_block: AssistantBlock | None = None
+        self._streaming_segment_blocks: list[Any] = []
         #: The live reasoning phase's block, mounted on the first reasoning
         #: fragment and retired when the answer starts (see
         #: ``widgets/reasoning.py``). One per model call: a tool-loop turn can
@@ -10901,9 +10904,7 @@ class OperatorApp(App[None]):
                 # Clear any stale parked live blocks before re-attaching the
                 # active streaming projection so returning to a streaming turn
                 # never double-mounts two live blocks.
-                if self._streaming_block is not None:
-                    self._transcript_view().remove_block(self._streaming_block)
-                    self._streaming_block = None
+                self._clear_streaming_segments()
                 if self._working_block is not None:
                     self._transcript_view().remove_block(self._working_block)
                     self._working_block = None
@@ -33834,6 +33835,7 @@ class OperatorApp(App[None]):
         self._stop_all_listing = None
         self._stop_all_armed_at = None
         self._streaming_block = None
+        self._streaming_segment_blocks = []
         # The reasoning phase goes with the streaming block and for the same
         # reason: `clear_blocks` has just removed the widget, so keeping the
         # reference would leave `retire()`'s claim that "the OWNER removes the
@@ -67030,6 +67032,9 @@ class OperatorApp(App[None]):
         no state of its own before it has text, so there is nothing to hold.
         """
         self._streaming_block = None
+        # Prior message's prose/grid segments are settled transcript companions
+        # and stay mounted; only forget the active streaming tracking list.
+        self._streaming_segment_blocks = []
 
     def _ensure_streaming_block(self, text: str) -> AssistantBlock:
         """The block for the message being streamed, with ``text`` applied.
@@ -67055,6 +67060,144 @@ class OperatorApp(App[None]):
             return block
         block.update_text(text)
         return block
+
+    def _clear_streaming_segments(self) -> None:
+        """Unmount every widget belonging to the active streaming message."""
+        view = self._transcript_view()
+        candidates = list(self._streaming_segment_blocks)
+        if self._streaming_block is not None and self._streaming_block not in candidates:
+            candidates.append(self._streaming_block)
+        for widget in candidates:
+            view.remove_block(widget)
+        self._streaming_block = None
+        self._streaming_segment_blocks = []
+
+    def _message_inline_segments(self, message: Any) -> list[InlineGridSegment]:
+        raw = getattr(message, "segments", ()) or ()
+        out: list[InlineGridSegment] = []
+        for item in raw:
+            if isinstance(item, tuple) and len(item) == 2 and item[0] in ("prose", "grid"):
+                kind, value = item
+                if kind == "prose" and isinstance(value, str):
+                    out.append(("prose", value))
+                elif kind == "grid" and isinstance(value, dict):
+                    out.append(("grid", value))
+        if out:
+            return out
+        # Compatibility for synthetic producers that only pass text + grids.
+        legacy: list[InlineGridSegment] = []
+        if isinstance(message.text, str) and message.text.strip():
+            legacy.append(("prose", message.text))
+        for g in getattr(message, "grids", ()) or ():
+            if isinstance(g, dict):
+                legacy.append(("grid", g))
+        return legacy
+
+    @staticmethod
+    def _segment_prefix_len(tracked: list[Any], desired: list[InlineGridSegment]) -> int:
+        limit = min(len(tracked), len(desired))
+        for i in range(limit):
+            kind, value = desired[i]
+            widget = tracked[i]
+            if kind == "prose":
+                if not isinstance(widget, AssistantBlock):
+                    return i
+            elif not isinstance(widget, ImageGridBlock) or widget.grid_payload != value:
+                return i
+        return limit
+
+    def _reconcile_streaming_segments(
+        self, segments: list[InlineGridSegment]
+    ) -> list[ImageGridBlock]:
+        """Mount/update the active message's ordered prose and grid segments.
+
+        A prose run AFTER a closed grid always mounts into its own trailing
+        ``AssistantBlock`` below that grid — the pre-grid ``AssistantBlock``
+        above it is never mutated with post-grid text. Unchanged topology
+        updates prose texts in place and touches zero grid widgets, so a grid
+        mounts ONCE while its surrounding prose streams.
+        """
+        prev_block = self._streaming_block
+        desired: list[InlineGridSegment] = []
+        for kind, value in segments:
+            if kind == "grid" and isinstance(value, dict):
+                desired.append(("grid", value))
+            elif kind == "prose" and isinstance(value, str) and value.strip():
+                desired.append(("prose", value))
+
+        view = self._transcript_view()
+        view_blocks = view.blocks()
+        tracked = [w for w in self._streaming_segment_blocks if w in view_blocks]
+        if (
+            not self._streaming_segment_blocks
+            and not tracked
+            and self._streaming_block in view_blocks
+        ):
+            tracked = [self._streaming_block]
+
+        keep = self._segment_prefix_len(tracked, desired)
+        if keep == len(tracked) == len(desired):
+            for i, item in enumerate(desired):
+                if item[0] == "prose" and isinstance(item[1], str):
+                    block = tracked[i]
+                    if block.text() != item[1]:
+                        block.update_text(item[1])
+            self._streaming_segment_blocks = list(tracked)
+            prose_blocks = [w for w in tracked if isinstance(w, AssistantBlock)]
+            self._streaming_block = prose_blocks[-1] if prose_blocks else None
+            # Mirror _ensure_streaming_block's mount-only refresh: re-derive the working
+            # band when the streaming block reference changes (None->block, block->None),
+            # never on every 30 Hz text delta of the same block.
+            if self._streaming_block is not prev_block:
+                self._refresh_working_activity()
+            return [w for w in tracked if isinstance(w, ImageGridBlock)]
+
+        for stale in tracked[keep:]:
+            view.remove_block(stale)
+        result: list[Any] = list(tracked[:keep])
+        for i, item in enumerate(desired[:keep]):
+            if item[0] == "prose" and isinstance(item[1], str) and result[i].text() != item[1]:
+                result[i].update_text(item[1])
+
+        after: Any | None = result[-1] if result and result[-1] in view.blocks() else None
+        fold_width = view.size.width or 80
+        for item in desired[keep:]:
+            kind, value = item
+            if kind == "prose" and isinstance(value, str):
+                block = AssistantBlock()
+                # Apply text BEFORE mounting: the quiet-group fold reads visible
+                # prose at mount time (see `_ensure_streaming_block`).
+                block.update_text(value)
+                widget: Any = block
+            elif kind == "grid" and isinstance(value, dict):
+                try:
+                    widget = ImageGridBlock(value, fold_width=fold_width)
+                except Exception:
+                    logger.debug("image grid block construction failed", exc_info=True)
+                    continue
+            else:
+                continue
+            if after is not None:
+                self._insert_after(after, widget)
+            else:
+                self._append_block(widget)
+            after = widget
+            result.append(widget)
+
+        anchor_id = result[0].navigation_anchor_id if result else ""
+        if anchor_id:
+            for index, widget in enumerate(result):
+                widget.navigation_anchor_id = anchor_id
+                widget.navigation_anchor_part = index
+        self._streaming_segment_blocks = result
+        prose_blocks = [w for w in result if isinstance(w, AssistantBlock)]
+        self._streaming_block = prose_blocks[-1] if prose_blocks else None
+        # Mirror _ensure_streaming_block's mount-only refresh: re-derive the working
+        # band when the streaming block reference changes (None->block, block->None),
+        # never on every 30 Hz text delta of the same block.
+        if self._streaming_block is not prev_block:
+            self._refresh_working_activity()
+        return [w for w in result if isinstance(w, ImageGridBlock)]
 
     def _ensure_reasoning_block(self) -> ReasoningBlock:
         """The block for the reasoning being streamed, mounted on first use.
@@ -67131,122 +67274,85 @@ class OperatorApp(App[None]):
         self._retire_reasoning_block()
 
     def on_assistant_delta(self, message: AssistantDelta) -> None:
-        # Empty deltas are not text: flushing one would mount a block that then
-        # sits blank until real content lands, which is the hole this avoids.
-        if not message.text:
+        segs = self._message_inline_segments(message)
+        # Empty deltas without grids are not text: flushing one would mount a
+        # blank block. A completed image_grid mounts even with no prose yet.
+        if not segs and not message.text.strip():
             return
-        # The answer has started, so the thinking is over: retire the reasoning
-        # phase before the assistant block mounts, so the two rows are ordered
-        # thinking-then-answer in the transcript even when both updates land in
-        # the same frame.
         self._retire_reasoning_block()
-        self._ensure_streaming_block(message.text)
+        self._reconcile_streaming_segments(segs)
 
     def on_assistant_message_end(self, message: AssistantMessageEnd) -> None:
         # A tool-only call ends its message with no prose at all, so this is the
         # path that retires a reasoning phase for a turn that reasoned and then
         # called a tool. Idempotent: a `reasoning_end` already retired it.
         self._retire_reasoning_block()
+        view = self._transcript_view()
         if message.retract_inline_ui and not message.text.strip():
-            block, self._streaming_block = self._streaming_block, None
-            if block is not None:
-                self._transcript_view().remove_block(block)
+            self._clear_streaming_segments()
             self._refresh_working_activity()
             return
-        # An empty authoritative text is not an instruction to erase what
-        # streamed. Adopting it unconditionally destroyed the prose the deltas
-        # had already painted and left an empty block mounted in its place; the
-        # controller only falls back to its own buffer when the text is None, so
-        # a provider or abort path reporting "" reaches here. Keep whatever the
-        # block has, and mount nothing when nothing streamed.
-        if not message.text:
-            block = self._streaming_block
-            self._streaming_block = None
-            if block is not None:
-                # MARKED before it is frozen: this branch is reached when the
-                # turn produced no authoritative text — an abort, or a provider
-                # that stopped mid-sentence — so whatever streamed is a
-                # TRUNCATED message, not a short complete one. `finalize_text`
-                # only freezes the block, and `is_finalized` therefore answers
-                # "immutable", not "the model finished". Consumers that
-                # reproduce the message away from the frame (`/copy`) need the
-                # second question, and conflating the two handed a user a half
-                # sentence indistinguishable from a whole answer.
-                block.mark_truncated()
-                # The same classification the mounted-prose branch below makes,
-                # read from this event's OWN two fields rather than inherited
-                # from it: a block survives this branch, so its rail is decided
-                # here too. A truncated PROGRESS message under a following tool
-                # call is still progress — the turn goes on and the answer is
-                # still coming — so it is un-railed like any other narration,
-                # while a truncated ANSWER (no calls follow it) keeps the rail
-                # that says this is all the turn produced.
-                if is_intermediate_narration(
-                    stop_reason=message.stop_reason,
-                    has_tool_calls=message.has_tool_calls,
-                ):
-                    block.mark_narration()
-                block.finalize_text()
-            self._refresh_working_activity()
-            return
-        # TUI-020: adopt the authoritative text carried by the event — applied
-        # by the ensure call, which folds it into the MOUNT as well (the order
-        # the quiet-group fold's reading of the row requires).
-        block = self._ensure_streaming_block(message.text)
         # ONE classification for this event, made BEFORE anything renders and
         # read by both consumers below: the rail mark, and `display.narration`'s
-        # removal further down. Two separate reads of the same two fields is how
-        # a frame comes to show a message whose rail and whose existence
-        # disagree — this repo has paid for one predicate in two places already
-        # (`narration.py`).
+        # removal further down (`narration.py` single-predicate rule).
         narration = is_intermediate_narration(
             stop_reason=message.stop_reason,
             has_tool_calls=message.has_tool_calls,
         )
-        block.completion_anchor_id = message.message_id
-        block.navigation_anchor_id = message.message_id
-        # MARKED before `finalize_text()`, which is what commits the rows AND
-        # what raises the block's settled flag — and only a settled block can
-        # carry the rail at all (`AssistantBlock._rail_cols`). So a message that
-        # finalized into tool calls takes no rail, and this event is the first
-        # moment the outcome is known: mark it any later and the settling paint
-        # would already have railed a progress sentence.
-        #
-        # The streaming window above carries no rail either, and that is by
-        # design rather than by this mark: a block that has not settled paints no
-        # bar. The mark is still load-bearing — it decides the SETTLED frame — but
-        # it is not what keeps the rail off the streaming one.
-        if narration:
-            block.mark_narration()
-        block.finalize_text()
+        if not message.text:
+            # An empty authoritative text is not an instruction to erase what
+            # streamed: keep the mounted segment blocks (reconciling only if
+            # the event still carries explicit grids/segments to keep).
+            if self._message_inline_segments(message):
+                self._reconcile_streaming_segments(self._message_inline_segments(message))
+            tracked = [
+                w
+                for w in (
+                    self._streaming_segment_blocks
+                    or ([self._streaming_block] if self._streaming_block is not None else [])
+                )
+                if w in view.blocks()
+            ]
+            self._streaming_block = None
+            self._streaming_segment_blocks = []
+            for widget in tracked:
+                if isinstance(widget, AssistantBlock):
+                    # MARKED before frozen: this turn ended early (abort or
+                    # provider cut), so `/copy` distinguishes truncated rows.
+                    widget.mark_truncated()
+                    if narration:
+                        widget.mark_narration()
+                    widget.finalize_text()
+            self._refresh_working_activity()
+            return
+        segs = self._message_inline_segments(message)
+        self._reconcile_streaming_segments(segs)
+        tracked = [w for w in self._streaming_segment_blocks if w in view.blocks()]
+        prose_blocks = [w for w in tracked if isinstance(w, AssistantBlock)]
+        last_prose = prose_blocks[-1] if prose_blocks else None
+        for index, widget in enumerate(tracked):
+            if message.message_id:
+                widget.navigation_anchor_id = message.message_id
+                widget.navigation_anchor_part = index
+            if isinstance(widget, AssistantBlock):
+                if widget is last_prose:
+                    # Unique completion anchor on the final prose run only.
+                    widget.completion_anchor_id = message.message_id
+                if narration:
+                    # MARKED before `finalize_text()` (which sets _settled and
+                    # commits rows) so narration rails stay off on first paint.
+                    widget.mark_narration()
+                widget.finalize_text()
         self._streaming_block = None
-        # `display.narration` OFF: this call finalized into TOOL CALLS, so the
-        # prose it streamed was mid-turn narration, not the answer. Remove it
-        # so the settled transcript reads `user -> tools -> answer`.
-        #
-        # Removal happens HERE and not before the mount because the streaming
-        # window cannot know the outcome: while deltas arrive nothing knows
-        # whether this call ends in tools or in the answer, so narration streams
-        # live and is dropped one event later.
-        #
-        # AFTER `finalize_text()` deliberately — a block left unfinalized could
-        # be repainted by a late delta after it has left the tree, and a
-        # finalized-then-removed block is the same shape `remove_block`'s
-        # existing caller (lifting the boot hint) already produces. Removing a
-        # block WHOLE does not violate the FINALIZED-BLOCK protocol, which
-        # governs mutation of a block's committed rows, not its existence.
-        #
-        # The WorkingBlock needs no guarding: it is SPACING_TRANSIENT, and
-        # `remove_block` already skips transient blocks when it re-decides the
-        # gap on whatever fell into the removed block's place.
+        self._streaming_segment_blocks = []
+        # `display.narration` OFF and this call finalized into tool calls:
+        # drop its prose runs after freeze, leaving settled grids in place.
         if self._narration_hidden() and narration:
-            self._transcript_view().remove_block(block)
-        elif message.replies and not narration:
-            block.replies = tuple(ReplySheet(payload) for payload in message.replies)
+            for prose in prose_blocks:
+                view.remove_block(prose)
+        elif message.replies and not narration and last_prose is not None:
+            last_prose.replies = tuple(ReplySheet(payload) for payload in message.replies)
             self._sync_inline_replies()
-        # The prose is settled, so "responding…" is over: whatever the turn does
-        # next — another model call, a tool batch — the line must stop claiming
-        # text is still arriving.
         self._refresh_working_activity()
 
     def on_history_rows_settled(self, message: HistoryRowsSettled) -> None:
@@ -67279,6 +67385,7 @@ class OperatorApp(App[None]):
             self._reset_supplement_state()
             self._ask_gate_settled_calls = {}
             self._streaming_block = None
+            self._streaming_segment_blocks = []
             self._working_block = None
             # The reasoning block is cleared here for the reason
             # `_on_transcript_cleared` records: `clear_blocks` has removed the
@@ -69773,7 +69880,7 @@ def _is_viewer(session: Any) -> TypeGuard[ViewerSessionProtocol]:
 
     **Why a predicate and not ``isinstance(session, ViewerSessionProtocol)``.**
     The obvious conversion is the honest-looking one and it costs three orders
-    of magnitude (~10^3x): that protocol is ``runtime_checkable`` with 168
+    of magnitude (~10^3x): that protocol is ``runtime_checkable`` with 169
     public members, and a positive ``isinstance`` walks every one of them.
     (The figure is RECOMPUTED with ``len(typing._get_protocol_attrs(...))`` at
     the time of measurement rather than adjusted by the size of one's own

@@ -81,6 +81,7 @@ from local_operator.operator.keychain import KeyBackendError
 from local_operator.operator.sign import effect_copy, sign_challenge
 from local_operator.paths import config_dir
 from local_operator.session.inline_ui_text import (
+    INLINE_UI_IMAGE_GRID_V1,
     INLINE_UI_PROVIDER_LOGIN_V1,
     INLINE_UI_V1,
 )
@@ -1309,12 +1310,15 @@ class AttachClient:
         inline_ui: bool = False,
         inline_ui_provider_login: bool = False,
         suppress_projections: bool = False,
+        inline_ui_image_grid: bool = False,
     ) -> None:
         self._surface = surface
         self._wants_inline_ui = inline_ui
         self._inline_ui_supported = False
         self._wants_inline_ui_provider_login = inline_ui_provider_login
         self._inline_ui_provider_login_supported = False
+        self._wants_inline_ui_image_grid = inline_ui_image_grid
+        self._inline_ui_image_grid_supported = False
         self._suppress_projections = bool(suppress_projections)
         #: ADR 0009: ``"mobile"`` when this client carries the PHONE's human
         #: input (declared by the mobile daemon only), else ``""``. Sent as the
@@ -1502,6 +1506,11 @@ class AttachClient:
             and self._inline_ui_supported
             and self._inline_ui_provider_login_supported
         )
+
+    @property
+    def inline_ui_image_grid_capable(self) -> bool:
+        """Connected viewer AND selected owner AND base inline UI negotiation."""
+        return self.connected and self._inline_ui_supported and self._inline_ui_image_grid_supported
 
     @property
     def supports_activity(self) -> bool:
@@ -1710,6 +1719,15 @@ class AttachClient:
         )
         if self._inline_ui_provider_login_supported:
             auth["inline_ui_provider_login"] = True
+        # Literal key assignment for test_dial_allowlist's AST guard; omitted
+        # unless viewer intent, base inline UI and owner capability all hold.
+        self._inline_ui_image_grid_supported = (
+            self._inline_ui_supported
+            and self._wants_inline_ui_image_grid
+            and INLINE_UI_IMAGE_GRID_V1 in record.capabilities
+        )
+        if self._inline_ui_image_grid_supported:
+            auth["inline_ui_image_grid"] = True
         if self._origin == "mobile":
             # ADR 0009. Additive: an owner from before the key ignores it, and
             # the mesh relay's ``AUTH_FIELDS`` never forwards it, so only a dial

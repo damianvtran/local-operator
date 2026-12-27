@@ -701,7 +701,8 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             "`+N more`) plus a `read` hint line; `read` one of those paths in "
             "your own session to show the image to the user: `read` shows it in "
             "this session's tool trace; embed `![caption](/abs/path.png)` "
-            "(absolute path) in reply text to also show it inline on desktop."
+            "(absolute path) in reply text to also show it inline on desktop; "
+            "group 2+ frames in one `lop-ui` `image_grid` when inline UI is offered."
         ),
     ),
     # -- network ------------------------------------------------------------
@@ -1665,7 +1666,7 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ),
             ToolDocOp(
                 op="command",
-                blurb="One NL command; fast vision plans bounded steps.",
+                blurb="Multi-step goal: fast vision plans + runs steps.",
                 fields=("command", "app_id", "max_steps", "return_screenshot"),
             ),
             ToolDocOp(
@@ -1739,9 +1740,9 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             '- wait/wait_until: {"kind":"wait","duration_ms":250} | '
             '{"kind":"wait_until","until":"ax_change"|"window_title"|"element_present"'
             '|"visual_change"|"motion_stop"}\n'
-            "command: the fast vision tier plans each step from a window screenshot (done or "
-            "1-4 actions, 0..1 coords) executed via act/batch policy; stops on "
-            "done/failure/policy/max_steps/~25s; needs a fast vision model.\n"
+            "command: default for a multi-step goal in one app (no prior observe): fast vision "
+            "screenshots each step and plans done or 1-6 actions (0..1 coords) run via act/batch "
+            "policy; stops on done/failure/policy/max_steps/~40s; needs a fast vision model.\n"
             "Rules: Never bypass browser denials. Foreground auto-acquires lease; "
             "cursor_scope='desktop' crosses apps. hover/mouse_down/mouse_up default "
             "settle='none'. Background needs background_ax (AX press/set_value & waits). "
