@@ -902,7 +902,7 @@ def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
                 "standalone screenshot on Turn 1."
             ),
             (  # i18n: ignore model-facing prompt
-                "- **Exact specs, structure & visuals:** Sweep open tabs/messages/files "
+                "- **Sources, structure & visuals:** Sweep open tabs/messages/files "
                 "and re-check live channels for updates. Verify values/citations "
                 "against primary sources with zero unrequested exclusions/filters/edits, "
                 "judge checklist/review items atomically by literal wording, and "
