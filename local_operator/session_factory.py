@@ -2220,17 +2220,21 @@ DEFAULT_CLASSIFICATION_TIMEOUT_MS = 1500
 DEFAULT_CLASSIFICATION_WAIT_MS = 50
 
 #: ``values.classification.teamAutoAttach`` — on an eligible new chat's opening
-#: prompt, attach System 1's picked team from the background watcher riding the
-#: SAME classification task, before model call #1's system blocks finish.
-#: False falls back to PR #5963's passive ``team:`` advisory lines. Default ON in
-#: config; bare ``_KnowledgeHooks`` default False so seam-only tests stay advisory.
+#: prompt, wait for System 1's team pick inside the knowledge-block gather and
+#: attach it synchronously BEFORE model call #1's system blocks freeze, so
+#: ``<team>`` lands in model call #1's own ``request.system_blocks`` (never a
+#: mid-stream swap). False (or ``teamAutoAttachTimeoutMs: 0``) is suggestion-only
+#: advisory mode (stock ``waitMs`` wait, ``team:`` advisory lines while eligible).
+#: Default ON in config; bare ``_KnowledgeHooks`` default False so seam-only
+#: tests keep pure advisory behaviour.
 DEFAULT_CLASSIFICATION_TEAM_AUTO_ATTACH = True
 
-#: ``values.classification.teamAutoAttachTimeoutMs`` — how long the BACKGROUND
-#: watcher waits for the classification answer before giving up on auto-attach.
-#: Never awaited by the turn and never cancels the shielded classification call:
-#: a late skill/guide answer keeps its normal delivery. ``0`` disables waiting.
-DEFAULT_CLASSIFICATION_TEAM_AUTO_ATTACH_TIMEOUT_MS = 1200
+#: ``values.classification.teamAutoAttachTimeoutMs`` — max pre-model-call wait for
+#: opening auto-attach inside ``_select_knowledge_block``'s gather (fast answers
+#: return immediately). A timeout shields (never cancels) the classification call
+#: so late skill/guide/team advice still harvests normally. ``0`` (and negative
+#: ints, which clamp to ``0``) disables auto-attach → advisory mode.
+DEFAULT_CLASSIFICATION_TEAM_AUTO_ATTACH_TIMEOUT_MS = 1000
 _MAX_CLASSIFICATION_TEAM_AUTO_ATTACH_TIMEOUT_MS = 10_000
 
 #: Hard ceiling on ``team`` candidates sent to System 1 even when the operator's
@@ -2239,10 +2243,6 @@ _MAX_CLASSIFICATION_TEAM_AUTO_ATTACH_TIMEOUT_MS = 10_000
 #: opening call on 12–20-team registries. Skills/guides/MCP/tools are uncapped by
 #: this constant and still governed solely by ``maxCandidates``.
 _TEAM_SHORTLIST_CAP = 6
-
-#: Bounded dedupe window of opening ``task_id``s that already have an auto-attach
-#: watcher, so re-renders of the same opening task never spawn a second watcher.
-_CLASSIFICATION_TEAM_WATCHED_TASK_IDS_CAP = 16
 
 #: How many background classification calls may be outstanding before the oldest is
 #: abandoned. A session that keeps sending messages into a vendor that never answers
@@ -2345,20 +2345,22 @@ class _KnowledgeHooks:
     #: dataclass default is False (not the config default True) so bare hooks in
     #: seam-only tests that bind no ``Session`` keep pure advisory behaviour.
     classification_team_auto_attach: bool = False
-    #: ``values.classification.teamAutoAttachTimeoutMs`` in SECONDS — the BACKGROUND
-    #: watcher's budget only, never the turn's ``classification_wait_s`` wait.
+    #: ``values.classification.teamAutoAttachTimeoutMs`` in SECONDS — bounds the
+    #: opening turn's pre-model-call wait for auto-attach inside the knowledge-block
+    #: gather. ``0`` disables auto-attach (advisory mode, stock ``wait_s`` wait).
     classification_team_auto_attach_timeout_s: float = (
         DEFAULT_CLASSIFICATION_TEAM_AUTO_ATTACH_TIMEOUT_MS / 1000.0
     )
+    #: At-most-once latch per SESSION: set True the moment an opening fresh
+    #: classification task arms its pre-call auto-attach wait, so later renders of
+    #: the opening task (or later turns) never repeat an extended wait or a second
+    #: auto-attach attempt.
+    classification_team_auto_attach_attempted: bool = False
     #: Bound by ``Session._refresh_tool_roster`` to
     #: ``Session._auto_attach_team_from_classification``: synchronous, loop-thread,
-    #: never raises. Only the background watcher invokes it.
+    #: never raises. Invoked by ``_classification_recommendation`` before it
+    #: returns on an in-budget opening team pick.
     team_auto_attach: Callable[[str, str], bool] | None = None
-    #: Live background auto-attach watcher tasks (discarded on done, cancelled on
-    #: session dispose alongside ``classification_outstanding``).
-    classification_team_auto_attach_watchers: set[asyncio.Task[None]] = field(default_factory=set)
-    #: Last 16 opening ``task_id``s a watcher was started for (dedupe on re-render).
-    classification_team_auto_attach_watched_task_ids: list[str] = field(default_factory=list)
     #: The session-management tools THIS session actually holds, as roster rows
     #: for the ``tool`` kind (see :func:`_tool_roster_rows`). WRITTEN BY THE
     #: SESSION, not here: the factory's construction-time context lacks the
@@ -3026,8 +3028,8 @@ def _attach_classification(
         )
         # ``teamAutoAttach`` follows ``auto``'s ``strict_bool`` reading (never
         # ``bool("false")``); ``teamAutoAttachTimeoutMs`` allows an explicit ``0``
-        # ("do not wait"), which ``setting_int`` maps to its default, so it has
-        # its own clamping reader below.
+        # ("no auto-attach, advisory mode"), which ``setting_int`` maps to its
+        # default, so it has its own clamping reader below.
         from local_operator.settings_io import strict_bool
 
         hooks.classification_team_auto_attach = strict_bool(
@@ -3045,10 +3047,11 @@ def _attach_classification(
 def _team_auto_attach_timeout_ms(section: Mapping[str, Any]) -> int:
     """``values.classification.teamAutoAttachTimeoutMs`` clamped to 0..10000 ms.
 
-    ``0`` is meaningful here (disables waiting so auto-attach never fires, without
+    ``0`` is meaningful here (disables auto-attach → advisory mode, without
     raising), so ``setting_int`` — which treats ``0`` as "use the default" — is
-    deliberately not used. Booleans, negative strings and unreadable values fall
-    back to ``DEFAULT_CLASSIFICATION_TEAM_AUTO_ATTACH_TIMEOUT_MS``.
+    deliberately not used. Negative integers clamp to ``0`` via ``max(0, value)``;
+    booleans, negative strings and unreadable values fall back to
+    ``DEFAULT_CLASSIFICATION_TEAM_AUTO_ATTACH_TIMEOUT_MS`` (1000 ms).
     """
     raw = section.get("teamAutoAttachTimeoutMs")
     value: int | None = None
@@ -4146,94 +4149,6 @@ def _harvest_classification(hooks: _KnowledgeHooks, *, task_id: str | None = Non
     return arrived_in_turn
 
 
-def _maybe_start_team_auto_attach_watcher(
-    hooks: _KnowledgeHooks,
-    task: Any,
-    query: str,
-    *,
-    task_id: str | None,
-) -> None:
-    """Attach a background watcher to the ALREADY-STARTED classification ``task``.
-
-    Never launches a second ``recommend_resources`` call and never delays the
-    turn: the watcher awaits ``asyncio.shield(task)`` on its own timeout budget.
-    Deduped by ``task_id`` (bounded to the last 16) so a re-render of the same
-    opening task never starts a second watcher.
-    """
-    if not query or not hooks.classification_team_auto_attach:
-        return
-    if hooks.team_auto_attach is None:
-        return
-    if not _probe_team_suggestions_eligible(hooks.team_suggestions_eligible):
-        return
-    watched = hooks.classification_team_auto_attach_watched_task_ids
-    if task_id is not None:
-        if task_id in watched:
-            return
-        # An earlier render of this exact task already has a classification call
-        # in flight: that task's lifecycle owns the opening window, never spawn
-        # a second watcher racing alongside it for the same ``task_id``.
-        if any(
-            outstanding.task is not task and outstanding.task_id == task_id
-            for outstanding in hooks.classification_outstanding
-        ):
-            return
-        watched.append(task_id)
-        del watched[:-_CLASSIFICATION_TEAM_WATCHED_TASK_IDS_CAP]
-    watcher = asyncio.get_running_loop().create_task(
-        _team_auto_attach_watcher(
-            hooks, task, query, timeout_s=hooks.classification_team_auto_attach_timeout_s
-        )
-    )
-    hooks.classification_team_auto_attach_watchers.add(watcher)
-    watcher.add_done_callback(hooks.classification_team_auto_attach_watchers.discard)
-
-
-async def _team_auto_attach_watcher(
-    hooks: _KnowledgeHooks,
-    task: Any,
-    query: str,
-    *,
-    timeout_s: float,
-) -> None:
-    """Await ``task`` shielded up to ``timeout_s`` and, on a team pick, attach it.
-
-    Timeout is NOT failure and never cancels ``task`` — late skill/guide answers
-    keep their existing harvest/delivery path. Runs and calls ``team_auto_attach``
-    synchronously on the session loop thread (``attach_team`` mutates prompt and
-    binding state in place and must never run on a worker thread).
-    """
-    try:
-        if timeout_s <= 0:
-            return
-        try:
-            recommendation = await asyncio.wait_for(asyncio.shield(task), timeout=timeout_s)
-        except asyncio.TimeoutError:
-            return
-        if recommendation is None or getattr(recommendation, "skipped", None):
-            return
-        team_name = ""
-        for resource in getattr(recommendation, "resources", ()) or ():
-            if getattr(resource, "kind", None) == "team":
-                team_name = str(getattr(resource, "name", "") or "").strip()
-                break
-        if not team_name:
-            return
-        attach = hooks.team_auto_attach
-        if attach is None or not hooks.classification_team_auto_attach:
-            return
-        try:
-            attach(team_name, query)
-        except Exception:  # noqa: BLE001 — attach callback never breaks the loop
-            logger.warning("team auto-attach callback failed; continuing unteamed", exc_info=True)
-    except asyncio.CancelledError:
-        # Watcher cancelled (session dispose) or shielded ``task`` cancelled by a
-        # turn abort / prune. End this watcher only; never touch ``task`` here.
-        raise
-    except Exception:  # noqa: BLE001 — a background watcher must never raise
-        logger.warning("classification: team auto-attach watcher failed", exc_info=True)
-
-
 async def _classification_recommendation(
     hooks: _KnowledgeHooks, query: str, *, task_id: str | None = None
 ) -> Any | None:
@@ -4267,6 +4182,16 @@ async def _classification_recommendation(
     A cancelled WAIT is deliberately not a cancelled call: "this turn has waited
     enough" and "throw that work away" are different statements, and only the
     second is a user's cancel.
+
+    On a fresh opening task only, when ``classification_team_auto_attach`` is on
+    with ``classification_team_auto_attach_timeout_s > 0`` (default 1000 ms) and
+    ``team_suggestions_eligible`` holds, the pre-call wait is widened to at least
+    ``classification_team_auto_attach_timeout_s`` ONCE per session. An in-budget
+    team pick is attached synchronously right here — before this coroutine
+    returns to ``_select_knowledge_block``'s gather and before model call #1's
+    ``system_blocks`` freeze. ``teamAutoAttachTimeoutMs: 0`` or
+    ``teamAutoAttach: false`` keeps the stock ``wait_s`` wait and pure advisory
+    ``team:`` lines.
     """
     service = hooks.classifier
     if service is None:
@@ -4365,12 +4290,36 @@ async def _classification_recommendation(
         return await _recommend()
 
     wait_s = _classification_wait_s(hooks, service)
+    # Pre-model-call bounded auto-attach (PR #5963 round-2 MAJOR-1/MAJOR-2): this
+    # coroutine runs INSIDE ``_select_knowledge_block``'s ``asyncio.gather`` and
+    # ``_make_system_blocks_provider`` reads ``goal_state.team_brief`` and freezes
+    # ``request.system_blocks`` ONLY AFTER the gather returns. Attaching here,
+    # before returning, puts ``<team>`` in model call #1's own system blocks on a
+    # single-call turn too — never a mid-stream ``[session-state]`` swap. On a
+    # budget miss the shielded task stays in ``classification_outstanding`` and
+    # its late ``team:`` lines still render while ``team_suggestions_eligible``
+    # holds (``_is_recommendation_eligible``), so no team pick is ever dropped.
+    auto_attach_attempt = bool(
+        hooks.classification_team_auto_attach
+        and hooks.classification_team_auto_attach_timeout_s > 0
+        and not hooks.classification_team_auto_attach_attempted
+        and hooks.team_auto_attach is not None
+        and _probe_team_suggestions_eligible(hooks.team_suggestions_eligible)
+    )
+    if auto_attach_attempt:
+        # Arm at-most-once immediately: a later render of this same opening task
+        # must never pay a second extended pre-call wait or attach attempt.
+        hooks.classification_team_auto_attach_attempted = True
+    effective_wait_s = (
+        max(wait_s, hooks.classification_team_auto_attach_timeout_s)
+        if auto_attach_attempt
+        else wait_s
+    )
     task = asyncio.create_task(_probe_then_call())
     hooks.classification_outstanding.append(_OutstandingClassification(task, task_id))
     _prune_outstanding(hooks)
-    _maybe_start_team_auto_attach_watcher(hooks, task, query, task_id=task_id)
     try:
-        recommendation = await asyncio.wait_for(asyncio.shield(task), timeout=wait_s)
+        recommendation = await asyncio.wait_for(asyncio.shield(task), timeout=effective_wait_s)
     except asyncio.TimeoutError:
         # NOT a failure and NOT an empty answer: whatever the budgeted task is doing —
         # asking a vendor, or still resolving the credentials that decide whether there is
@@ -4382,7 +4331,7 @@ async def _classification_recommendation(
         logger.info(
             "classification: no recommendation within %.0f ms; the turn continues without "
             "one (a late answer is only useful on a later step of the same task); elapsed_ms=%.0f",
-            wait_s * 1000,
+            effective_wait_s * 1000,
             (loop.time() - admitted) * 1000,
         )
         return None
@@ -4409,6 +4358,33 @@ async def _classification_recommendation(
         for outstanding in hooks.classification_outstanding
         if outstanding.task is not task
     ]
+    if (
+        auto_attach_attempt
+        and recommendation is not None
+        and recommendation is not _NO_PROVIDER
+        and not getattr(recommendation, "skipped", None)
+    ):
+        team_name = ""
+        for resource in getattr(recommendation, "resources", ()) or ():
+            if getattr(resource, "kind", None) == "team":
+                name = str(getattr(resource, "name", "") or "").strip()
+                if name:
+                    team_name = name
+                    break
+        if team_name and hooks.team_auto_attach is not None:
+            # Synchronous on the loop, BEFORE this function returns to the gather
+            # so ``attach_team`` updates ``goal_state.team_brief`` and the speaker
+            # before model call #1's system blocks are snapshotted. Never raises
+            # into classification. Still return ``recommendation`` unchanged so
+            # skill/guide rows render and ``_is_recommendation_eligible`` decides
+            # the ``team:`` line (suppressed iff attached, rendered if declined).
+            try:
+                hooks.team_auto_attach(team_name, query)
+            except Exception:  # noqa: BLE001 — attach callback never breaks classification
+                logger.warning(
+                    "classification: team auto-attach callback failed; continuing",
+                    exc_info=True,
+                )
     return recommendation
 
 
@@ -5109,23 +5085,6 @@ def _select_accepts_eligible(select_fn: Any) -> bool:
     return any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values())
 
 
-def _prompt_recommendation_resources(hooks: _KnowledgeHooks, recommendation: Any) -> Iterable[Any]:
-    """Resources from ``recommendation`` eligible to render in prompt text.
-
-    Single filter used by every ``session_factory`` prompt-rendering path (all
-    immediate and harvested/pending answers flow through ``_classification_block``).
-    In ``teamAutoAttach`` mode ``team:`` advisory lines are omitted: a hit already
-    attached the team (``<team>`` brief carries it), and a miss's passive line was
-    measured ignored by models anyway — spending prompt tokens on it buys nothing.
-    Request-building eligibility is NOT filtered here so System 1 still gets
-    ``team`` candidates and the ``recommend_team`` question.
-    """
-    resources = getattr(recommendation, "resources", ()) or ()
-    if not hooks.classification_team_auto_attach:
-        return resources
-    return [row for row in resources if str(getattr(row, "kind", "") or "") != "team"]
-
-
 def _classification_block(
     hooks: _KnowledgeHooks,
     recommendation: Any,
@@ -5178,7 +5137,7 @@ def _classification_block(
     body: list[str] = []
     inline_ui_ok = _resolve_inline_ui_eligible(hooks)
     tool_names = hooks.tool_names
-    for resource in _prompt_recommendation_resources(hooks, recommendation):
+    for resource in getattr(recommendation, "resources", ()) or ():
         url = str(getattr(resource, "resource_url", "") or "")
         if not url or url in rendered or url in urls:
             continue
@@ -8588,11 +8547,6 @@ def attach_classification_dispose(session: Session, hooks: "_KnowledgeHooks | No
                 call.task.cancel()
         hooks.classification_outstanding.clear()
         hooks.classification_pending.clear()
-        for watcher in list(hooks.classification_team_auto_attach_watchers):
-            if not watcher.done():
-                watcher.cancel()
-        hooks.classification_team_auto_attach_watchers.clear()
-        hooks.classification_team_auto_attach_watched_task_ids.clear()
         # ``getattr`` rather than a typed call, matching ``attach_auth_dispose`` and
         # ``attach_stream_dispose``: a host's own classifier need not publish
         # an ``aclose``, and a seam without one simply owns no resource this harness

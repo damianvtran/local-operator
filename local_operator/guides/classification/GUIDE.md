@@ -48,8 +48,8 @@ the CLI spells it `classification.<key>`, which is what `lop config list` prints
 | `maxStateChars` | `6000` | cap on the serialized state |
 | `maxCandidates` | `12` | candidates sent per kind (`team` candidates are also capped at `6`) |
 | `maxRecommendations` | `3` | resources added per message |
-| `teamAutoAttach` | `true` | on a new chat's opening prompt, auto-attach System 1's team pick in the background (`false` = advisory `team:` lines only) |
-| `teamAutoAttachTimeoutMs` | `1200` | how long the background auto-attach watcher waits (`0` disables auto-attach waiting; clamped `0`–`10000`) |
+| `teamAutoAttach` | `true` | on a new unteamed chat's opening prompt, auto-attach System 1's team pick synchronously before model call #1 within `teamAutoAttachTimeoutMs` (`false` = suggestion-only advisory `team:` lines) |
+| `teamAutoAttachTimeoutMs` | `1000` | max pre-model-call wait for opening auto-attach inside the parallel knowledge-block gather (`0` or a negative integer disables auto-attach → advisory mode; clamped `0`–`10000`) |
 
 Nothing this layer does is drawn into the chat: a suggestion changes the prompt, not
 the transcript. The `notice` key is retired — it gated a one-line message in the chat
@@ -74,25 +74,49 @@ by `maxCandidates` when lower) are sent to System 1 in that same single request.
 Each team row is a single-line summary built from registry metadata only (never
 hydrated brief files).
 
-Two modes are controlled by `teamAutoAttach`:
+Modes are controlled by `teamAutoAttach` and `teamAutoAttachTimeoutMs`:
 
-- **`teamAutoAttach: true` (default — opening auto-attach).** A background watcher
-  rides the **same** classification task the turn already launched — never a
-  second vendor call and never extra turn latency (the turn still waits at most
-  `waitMs`). If System 1 picks a team within `teamAutoAttachTimeoutMs` (default
-  1200 ms) and the session is still on its opening turn — turn lock held, not
-  aborted or disposed, no assistant reply emitted yet, latest user query still
-  matching, and every eligibility gate above still true — Local Operator attaches
-  that exact team (`registry.get_team_by_name`) synchronously on the event loop,
-  so `<team>` brief lands in model call #1's system prompt. The watcher shields
-  the classification call: a watcher timeout never cancels it, and late
-  skill/guide answers still deliver on later steps as usual. Setting
-  `teamAutoAttachTimeoutMs: 0` disables auto-attach waiting (auto-attach never
-  fires, without error). In this mode `team:` advisory lines are omitted from
-  `<resource_recommendations>` on both immediate and late/pending deliveries — a
-  hit already carries `<team>`, and a passive line was measured ignored by models.
-- **`teamAutoAttach: false` (advisory mode).** Team candidates render in
-  `<resource_recommendations>` as token lines like `project:`, with an explicit
+- **`teamAutoAttach: true` and `teamAutoAttachTimeoutMs > 0` (default — opening pre-model-call auto-attach).**
+  On the first eligible opening operator prompt, the single System 1 classification
+  call — which already runs in the parallel `asyncio.gather` inside knowledge-block
+  selection alongside skill/index lookup, never a second vendor call or extra round-trip —
+  gets up to `teamAutoAttachTimeoutMs` (default 1000 ms) of pre-model-call wait instead
+  of `waitMs`. A fast answer returns immediately: the turn never sleeps out the full
+  budget. If System 1 returns a non-skipped answer in budget with a `team` pick, Local
+  Operator re-checks all opening guards (turn lock held and `_operator_turn_open`, not
+  disposed or aborted, **`_steering_queue` empty** so no queued operator steer is
+  overridden, `_team_suggestions_eligible()` still true, no assistant reply yet, and
+  latest real user text matching the admitted query) and resolves
+  `registry.get_team_by_name` (exact match), calling `attach_team` synchronously on the
+  event loop **before the classification leg returns to the gather**. Because model
+  call #1's `system_blocks` are built and frozen only after that gather finishes, `<team>`
+  brief and the team manager speaker are in **model call #1's own `request.system_blocks`**
+  — 0 tool calls, no mid-stream persona swap, never only a `[session-state]` delta, and
+  never persisted on a 1-call turn that the model never saw.
+
+  This pre-call wait and attach attempt happen **at most once per session** (re-renders of
+  the opening task never pay a second extended wait). A budget timeout never cancels the
+  shielded classification call: it keeps running for normal late harvest of skills,
+  guides, and `team:` lines, while turn 1 continues unteamed.
+
+  **`team:` advisory lines are suppressed only when a team is actually attached** (or
+  another suggestion gate turns false, such as an explicit detach/decline, a later user
+  message, or loss of `team` self-control eligibility). They are never stripped merely
+  because `teamAutoAttach` is true: if auto-attach missed its budget, did not fire, was
+  declined by the guards, or arrived on the Vertex-hints detached route, a `team:` line
+  still renders normally on current or later renders while the session remains unteamed
+  and eligible — zero silent drops and zero timeout dead zone.
+
+  Opting out: set `teamAutoAttach: false` or `teamAutoAttachTimeoutMs: 0` for advisory
+  mode; say "do not attach a team" (or similar) in the prompt (System 1 respects explicit
+  opt-out, and a steer queued before classification resolves also blocks auto-attach);
+  or detach afterwards via `team(op='detach')` or `/team clear` (which suppresses further
+  team suggestions for the rest of that session).
+
+- **`teamAutoAttach: false` or `teamAutoAttachTimeoutMs: 0` (suggestion-only advisory mode).**
+  Auto-attach never runs and there is **zero extra pre-call wait**: the foreground waits
+  only the stock `waitMs` (default 50 ms). Team candidates render in
+  `<resource_recommendations>` while the session is unteamed and eligible, with an explicit
   attach hint:
 
   ```
@@ -102,12 +126,16 @@ Two modes are controlled by `teamAutoAttach`:
   In advisory mode classification **never** attaches a team. The agent decides
   whether to call `team(op='attach', name='<name>')`, and can ignore the hint
   whenever the user asked not to use a team. Eligibility is re-checked at render
-  time on every model step, so attaching (or detaching) a team mid-turn suppresses
-  a late-arriving team line.
+  time on every model step, so attaching a team suppresses a late-arriving `team:`
+  line (and detaching again keeps suggestions off for that session).
 
-In both modes, if a failed auto-attach occurs it is rolled back best-effort and
-never retried on that session. In the state budget ladder `team` drops after
-`project` and `tool` and before `mcp`, `guide` and `skill`. When no team is
+For `teamAutoAttachTimeoutMs`, integer values are clamped to `0`–`10000` ms (negative
+integers clamp to `0`, which selects advisory mode); booleans and non-digit strings fall
+back to the `1000` ms default. `teamAutoAttach` uses `strict_bool` parsing. If an attempted
+auto-attach raises partway through `attach_team`, it is rolled back best-effort
+(`attach_team(None)`), marked `_team_ever_attached` so it is never retried on that
+session, and logged at warning without failing the turn. In the state budget ladder `team`
+drops after `project` and `tool` and before `mcp`, `guide` and `skill`. When no team is
 suggested — or the layer is off, times out, or finds nothing — degradation is
 byte-identical: the prompt is exactly what it was before.
 

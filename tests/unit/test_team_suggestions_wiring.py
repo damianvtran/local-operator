@@ -385,7 +385,7 @@ def test_team_summary_collapses_adversarial_newlines_end_to_end(tmp_path: Path) 
 
 
 # ---------------------------------------------------------------------------
-# teamAutoAttach: shortlist cap, prompt-line suppression, background watcher
+# teamAutoAttach: shortlist cap, eligibility-gated lines, pre-model-call attach
 # ---------------------------------------------------------------------------
 
 
@@ -444,9 +444,7 @@ class _SeamClassifier:
 
 
 async def _settle_hooks(hooks: Any, *, cancel: bool = False) -> None:
-    tasks = [call.task for call in hooks.classification_outstanding] + list(
-        hooks.classification_team_auto_attach_watchers
-    )
+    tasks = [call.task for call in hooks.classification_outstanding]
     if cancel:
         for task in tasks:
             if not task.done():
@@ -540,74 +538,131 @@ def test_team_shortlist_cap_preserves_non_team_order_and_tuple_identity() -> Non
 
 
 @pytest.mark.asyncio
-async def test_prompt_omits_team_lines_in_auto_mode_immediate_and_late() -> None:
+@pytest.mark.parametrize("auto_attach_flag", [True, False])
+@pytest.mark.parametrize("timeout_s", [1.0, 0.0])
+async def test_classification_block_team_line_gated_only_by_live_eligibility(
+    auto_attach_flag: bool, timeout_s: float
+) -> None:
+    """MAJOR-2 unit proof: `teamAutoAttach` never strips `team:` lines by itself.
+
+    Attached (or otherwise ineligible) omits `team:` while keeping non-team rows;
+    unteamed & eligible renders `team:` regardless of `teamAutoAttach` or timeout.
+    """
+    state = {"eligible": True}
+    hooks = _hooks(None, eligible=lambda: state["eligible"])
+    hooks.classification_team_auto_attach = auto_attach_flag
+    hooks.classification_team_auto_attach_timeout_s = timeout_s
+    hooks.classification_team_auto_attach_attempted = True
     rec = Recommendation(resources=(_lop_team_row(), _skill_row()))
 
-    # Immediate answer (inside waitMs): auto mode omits team line, keeps skill line.
-    hooks = _hooks(None)
-    hooks.index = cast(Any, _SlowIndex())
-    hooks.classifier = _SeamClassifier(rec, delay=0.0)
-    hooks.classification_wait_s = 0.5
+    eligible_block = session_factory._classification_block(
+        hooks, rec, picked=(), catalogue="", limit=10, query="build feature"
+    )
+    assert "- team:lopdev" in eligible_block
+    assert "skill://minerva-deploy" in eligible_block
+
+    state["eligible"] = False
+    ineligible_block = session_factory._classification_block(
+        hooks, rec, picked=(), catalogue="", limit=10, query="build feature"
+    )
+    assert "team:lopdev" not in ineligible_block
+    assert "skill://minerva-deploy" in ineligible_block
+
+
+@pytest.mark.asyncio
+async def test_immediate_and_late_team_lines_track_attachment_and_decline() -> None:
+    rec = Recommendation(resources=(_lop_team_row(), _skill_row()))
+
+    # 1) Auto-attach succeeds -> probe flips False (team attached) -> `team:` line
+    # is naturally omitted on the immediate render while skill line still renders.
+    state = {"attached": False}
+    hooks = _hooks(None, eligible=lambda: not state["attached"])
+    hooks.index = cast(Any, _SlowIndex(delay=0.0))
+    hooks.classifier = _SeamClassifier(rec, delay=0.02)
+    hooks.classification_wait_s = 0.005
     hooks.classification_team_auto_attach = True
+    hooks.classification_team_auto_attach_timeout_s = 1.0
+
+    def _attach_ok(name: str, query: str) -> bool:
+        state["attached"] = True
+        return True
+
+    hooks.team_auto_attach = _attach_ok
     immediate = await session_factory._select_knowledge_block(hooks, "build feature", task_id="t1")
+    assert state["attached"] is True
     assert "skill://minerva-deploy" in immediate
     assert "team:lopdev" not in immediate
 
-    # Default (bare hooks / auto False): immediate advisory team line unchanged.
-    advisory = _hooks(None)
-    advisory.index = cast(Any, _SlowIndex())
-    advisory.classifier = _SeamClassifier(rec, delay=0.0)
-    advisory.classification_wait_s = 0.5
-    assert advisory.classification_team_auto_attach is False
-    advisory_immediate = await session_factory._select_knowledge_block(
-        advisory, "build feature", task_id="t1"
+    # 2) Auto-attach attempted but DECLINED by Session guards -> session is still
+    # unteamed and eligible, so the very same answer's `team:` line still renders!
+    declined = _hooks(None, eligible=lambda: True)
+    declined.index = cast(Any, _SlowIndex(delay=0.0))
+    declined.classifier = _SeamClassifier(rec, delay=0.02)
+    declined.classification_wait_s = 0.005
+    declined.classification_team_auto_attach = True
+    declined.classification_team_auto_attach_timeout_s = 1.0
+    declined.team_auto_attach = lambda name, query: False
+    declined_block = await session_factory._select_knowledge_block(
+        declined, "build feature", task_id="t1"
     )
-    assert "- team:lopdev" in advisory_immediate
+    assert declined.classification_team_auto_attach_attempted is True
+    assert "- team:lopdev" in declined_block
+    assert "skill://minerva-deploy" in declined_block
 
-    # Late/pending answer (after waitMs): auto mode still omits team line on the
-    # harvested delivery path even when the session probe stays True.
-    late_hooks = _hooks(None, eligible=lambda: True)
-    late_hooks.index = cast(Any, _SlowIndex())
-    late_hooks.classifier = _SeamClassifier(rec, delay=0.08)
+    # 3) Budget miss (timeout before vendor answers): turn 1 stays unteamed, late
+    # harvested answer renders BOTH `team:` and skill lines while still eligible,
+    # and omits `team:` once a team is attached.
+    late_state = {"eligible": True}
+    late_hooks = _hooks(None, eligible=lambda: late_state["eligible"])
+    late_hooks.index = cast(Any, _SlowIndex(delay=0.0))
+    late_hooks.classifier = _SeamClassifier(rec, delay=0.12)
     late_hooks.classification_wait_s = 0.01
     late_hooks.classification_team_auto_attach = True
+    late_hooks.classification_team_auto_attach_timeout_s = 0.04
+    late_calls: list[str] = []
+    late_hooks.team_auto_attach = lambda name, query: bool(late_calls.append(name))
+
     first = await session_factory._select_knowledge_block(late_hooks, "build feature", task_id="t9")
     assert "team:lopdev" not in first and "minerva-deploy" not in first
-    await late_hooks.classification_outstanding[0].task
+    assert late_hooks.classification_team_auto_attach_attempted is True
+    outstanding = late_hooks.classification_outstanding
+    assert len(outstanding) == 1 and not outstanding[0].task.done()
+    assert not outstanding[0].task.cancelled(), "budget timeout must shield (not cancel) the call"
+    await asyncio.wait_for(outstanding[0].task, timeout=2.0)
+    assert late_calls == [], "budget miss must never attach after the window closed"
+
     late = await session_factory._select_knowledge_block(
         late_hooks, "", task_id="t9", compaction_id="c2"
     )
     assert "skill://minerva-deploy" in late
-    assert "team:lopdev" not in late
+    assert "- team:lopdev" in late
 
-    advisory_late_hooks = _hooks(None, eligible=lambda: True)
-    advisory_late_hooks.index = cast(Any, _SlowIndex())
-    advisory_late_hooks.classifier = _SeamClassifier(rec, delay=0.08)
-    advisory_late_hooks.classification_wait_s = 0.01
-    await session_factory._select_knowledge_block(
-        advisory_late_hooks, "build feature", task_id="t9"
+    # Explicit harvest helper also carries the late answer, and once attached the
+    # eligibility probe suppresses the team line while keeping non-team advice.
+    assert session_factory._harvest_classification(late_hooks, task_id="t9") is False
+    late_state["eligible"] = False
+    attached_block = session_factory._classification_block(
+        late_hooks, rec, picked=(), catalogue="", limit=10, query="build feature"
     )
-    await advisory_late_hooks.classification_outstanding[0].task
-    advisory_late = await session_factory._select_knowledge_block(
-        advisory_late_hooks, "", task_id="t9", compaction_id="c2"
-    )
-    assert "- team:lopdev" in advisory_late
+    assert "team:lopdev" not in attached_block and "skill://minerva-deploy" in attached_block
 
 
 @pytest.mark.parametrize(
     ("overrides", "expected_enabled", "expected_timeout_s"),
     [
-        ({}, True, 1.2),
-        ({"teamAutoAttach": False}, False, 1.2),
-        ({"teamAutoAttach": "false"}, False, 1.2),
-        ({"teamAutoAttach": "no"}, False, 1.2),
-        ({"teamAutoAttach": True}, True, 1.2),
+        ({}, True, 1.0),
+        ({"teamAutoAttach": False}, False, 1.0),
+        ({"teamAutoAttach": "false"}, False, 1.0),
+        ({"teamAutoAttach": "no"}, False, 1.0),
+        ({"teamAutoAttach": True}, True, 1.0),
         ({"teamAutoAttachTimeoutMs": 0}, True, 0.0),
+        ({"teamAutoAttachTimeoutMs": "0"}, True, 0.0),
         ({"teamAutoAttachTimeoutMs": 50000}, True, 10.0),
         ({"teamAutoAttachTimeoutMs": -50}, True, 0.0),
+        ({"teamAutoAttachTimeoutMs": "-50"}, True, 1.0),
         ({"teamAutoAttachTimeoutMs": "2500"}, True, 2.5),
-        ({"teamAutoAttachTimeoutMs": True}, True, 1.2),
-        ({"teamAutoAttachTimeoutMs": "nope"}, True, 1.2),
+        ({"teamAutoAttachTimeoutMs": True}, True, 1.0),
+        ({"teamAutoAttachTimeoutMs": "nope"}, True, 1.0),
         ({"teamAutoAttach": False, "teamAutoAttachTimeoutMs": 0}, False, 0.0),
     ],
 )
@@ -620,7 +675,8 @@ def test_team_auto_attach_config_parsing(
     bare = session_factory._KnowledgeHooks()
     assert bare.classification_team_auto_attach is False
     assert bare.team_auto_attach is None
-    assert bare.classification_team_auto_attach_timeout_s == pytest.approx(1.2)
+    assert bare.classification_team_auto_attach_timeout_s == pytest.approx(1.0)
+    assert bare.classification_team_auto_attach_attempted is False
 
     manager = ConfigManager(tmp_path)
     manager.set_config_value("classification", {"auto": True, **overrides})
@@ -631,7 +687,8 @@ def test_team_auto_attach_config_parsing(
     assert hooks.classifier is not None
     assert hooks.classification_team_auto_attach is expected_enabled
     assert hooks.classification_team_auto_attach_timeout_s == pytest.approx(expected_timeout_s)
-    # Foreground turn wait budget is never widened by auto-attach settings.
+    assert hooks.classification_team_auto_attach_attempted is False
+    # Configured foreground turn wait budget (`wait_s`) is never mutated in place.
     assert hooks.classification_wait_s == pytest.approx(0.05)
 
 
@@ -645,53 +702,44 @@ def test_team_auto_attach_not_set_when_classification_off(tmp_path: Path) -> Non
 
 
 @pytest.mark.asyncio
-async def test_watcher_attaches_early_without_extra_turn_wait_or_second_call() -> None:
+async def test_pre_call_auto_attach_attaches_synchronously_inside_gather() -> None:
+    """Attach runs on the loop BEFORE `_select_knowledge_block` returns — no slow index needed."""
     registry = SimpleNamespace(list_teams=lambda: [_no_brief_touch_team("lopdev", "Ship features")])
     hooks = _hooks(registry)
-
-    calls: list[tuple[str, str, int]] = []
-    attach_done = asyncio.Event()
-
-    class _BlocksUntilAttachedIndex:
-        skills: list[Any] = []
-
-        async def select(self, query: str, **kwargs: Any) -> list[Any]:
-            # Deterministic stand-in for the live embedder (~1.7 s) outliving
-            # classification (~0.5 s): system-block selection cannot finish until
-            # attach has happened. A 2 s ceiling turns any regression into a
-            # loud failure rather than a flake.
-            await asyncio.wait_for(attach_done.wait(), timeout=2.0)
-            return []
+    attached = False
 
     def _attach(team_name: str, admitted_query: str) -> bool:
+        nonlocal attached
+        attached = True
         calls.append((team_name, admitted_query, threading.get_ident()))
-        attach_done.set()
         return True
 
-    hooks.index = cast(Any, _BlocksUntilAttachedIndex())
+    calls: list[tuple[str, str, int]] = []
+    hooks.index = cast(Any, _SlowIndex(delay=0.0))  # fast embedder, like default LocalEmbedder
     hooks.classifier = _SeamClassifier(
         Recommendation(resources=(_lop_team_row(), _skill_row())), delay=0.05
     )
     hooks.classification_team_auto_attach = True
     hooks.classification_wait_s = 0.01
-    hooks.classification_team_auto_attach_timeout_s = 1.5
+    hooks.classification_team_auto_attach_timeout_s = 30.0  # fast answer must NOT sleep this
     hooks.team_auto_attach = _attach
+    # Probe reads live attachment state exactly like Session._team_suggestions_eligible.
+    hooks.team_suggestions_eligible = lambda: not attached
 
-    loop = asyncio.get_running_loop()
-    start = loop.time()
-    block = await session_factory._select_knowledge_block(
-        hooks, "build a local-operator feature", task_id="task-1"
+    # 2s backstop guards against a regression that sleeps the 30s auto-attach budget.
+    block = await asyncio.wait_for(
+        session_factory._select_knowledge_block(
+            hooks, "build a local-operator feature", task_id="task-1"
+        ),
+        timeout=2.0,
     )
-    elapsed = loop.time() - start
-
-    # Attach happened DURING index selection (before it returned) with no turn
-    # wait beyond selection and exactly ONE classification call on the loop.
-    assert elapsed < 2.0
-    assert len(classifier_requests(hooks)) == 1
     assert calls == [("lopdev", "build a local-operator feature", threading.get_ident())]
+    assert len(classifier_requests(hooks)) == 1, "one shared classification call, never two"
+    assert hooks.classification_team_auto_attach_attempted is True
+    assert hooks.classification_outstanding == []
+    # Attached before block rendered: team line naturally gated off, skill line kept.
     assert "team:lopdev" not in block
-    await asyncio.sleep(0)
-    assert hooks.classification_team_auto_attach_watchers == set()
+    assert "skill://minerva-deploy" in block
 
 
 def classifier_requests(hooks: Any) -> list[Any]:
@@ -699,164 +747,146 @@ def classifier_requests(hooks: Any) -> list[Any]:
 
 
 @pytest.mark.asyncio
-async def test_watcher_foreground_wait_stays_wait_ms_and_timeout_shields_call() -> None:
+async def test_pre_call_auto_attach_timeout_shields_call_and_harvests_team_and_skill() -> None:
+    """Budget miss leaves task running; late answer renders `team:` while unteamed."""
     registry = SimpleNamespace(list_teams=lambda: [_no_brief_touch_team("lopdev", "Ship features")])
     hooks = _hooks(registry)
+    release_vendor = asyncio.Event()
+
+    class _GatedClassifier:
+        timeout_s = 2.0
+
+        def __init__(self) -> None:
+            self.requests: list[Any] = []
+
+        async def recommend_resources(self, request: Any) -> Recommendation:
+            self.requests.append(request)
+            await release_vendor.wait()
+            return Recommendation(resources=(_lop_team_row(), _skill_row()))
+
     hooks.index = cast(Any, _SlowIndex(delay=0.0))
-    hooks.classifier = _SeamClassifier(
-        Recommendation(resources=(_lop_team_row(), _skill_row())), delay=0.15
-    )
+    hooks.classifier = _GatedClassifier()
     hooks.classification_team_auto_attach = True
-    hooks.classification_wait_s = 0.02
+    hooks.classification_wait_s = 0.01
     hooks.classification_team_auto_attach_timeout_s = 0.05
     calls: list[str] = []
     hooks.team_auto_attach = lambda name, query: bool(calls.append(name))
 
-    loop = asyncio.get_running_loop()
-    start = loop.time()
-    await session_factory._select_knowledge_block(hooks, "build feature", task_id="t1")
-    elapsed = loop.time() - start
-    assert elapsed < 0.1, f"turn waited {elapsed:.3f}s, expected ~waitMs (20 ms)"
-
-    call_task = hooks.classification_outstanding[0].task
-    # Watcher's 50 ms budget expires first: classification task must keep running.
-    await asyncio.sleep(0.06)
-    assert not call_task.done() and not call_task.cancelled()
-    assert calls == []
-
-    # Once the answer lands at 150 ms, the expired watcher never attaches late...
-    await asyncio.sleep(0.15)
-    assert call_task.done() and not call_task.cancelled()
-    assert calls == []
-
-    # ...but the late skill answer still delivers normally (minus team: in auto mode).
-    late = await session_factory._select_knowledge_block(
-        hooks, "", task_id="t1", compaction_id="c2"
-    )
-    assert "skill://minerva-deploy" in late
-    assert "team:lopdev" not in late
-
-
-@pytest.mark.asyncio
-async def test_watcher_dedupes_task_id_and_bounds_watched_history() -> None:
-    registry = SimpleNamespace(list_teams=lambda: [_no_brief_touch_team("lopdev", "Ship features")])
-    hooks = _hooks(registry)
-    hooks.classifier = _SeamClassifier(Recommendation(resources=(_lop_team_row(),)), delay=0.05)
-    hooks.classification_team_auto_attach = True
-    hooks.classification_wait_s = 0.005
-    hooks.classification_team_auto_attach_timeout_s = 1.0
-    calls: list[str] = []
-    hooks.team_auto_attach = lambda name, query: bool(calls.append(name))
-
-    # Two direct renders of the same task_id: watcher starts only once.
-    await asyncio.gather(
-        session_factory._classification_recommendation(hooks, "q", task_id="same-task"),
-        session_factory._classification_recommendation(hooks, "q", task_id="same-task"),
-    )
-    await asyncio.sleep(0.1)
-    assert calls == ["lopdev"]
-    assert hooks.classification_team_auto_attach_watched_task_ids == ["same-task"]
-
-    async def _quick() -> Recommendation:
-        return Recommendation()
-
-    done_task = asyncio.create_task(_quick())
-    await done_task
-    hooks.classification_team_auto_attach_watched_task_ids.clear()
-    # Stub watcher coroutine creation cost: only bookkeeping is under test.
-    spawned: list[Any] = []
-
-    async def _noop(*args: Any, **kwargs: Any) -> None:
-        return None
-
-    real_create = asyncio.get_running_loop().create_task
-
-    def _tracking_create(coro: Any) -> Any:
-        t = real_create(coro)
-        spawned.append(t)
-        return t
-
-    loop = asyncio.get_running_loop()
-    loop.create_task = _tracking_create  # type: ignore[method-assign]
     try:
-        for i in range(20):
-            session_factory._maybe_start_team_auto_attach_watcher(
-                hooks, done_task, "q", task_id=f"task-{i}"
-            )
-        session_factory._maybe_start_team_auto_attach_watcher(
-            hooks, done_task, "q", task_id="task-19"
+        first = await asyncio.wait_for(
+            session_factory._select_knowledge_block(hooks, "build feature", task_id="t1"),
+            timeout=2.0,
         )
+        assert "team:lopdev" not in first and "minerva-deploy" not in first
+        assert len(hooks.classification_outstanding) == 1
+        call_task = hooks.classification_outstanding[0].task
+        assert not call_task.done() and not call_task.cancelled()
+        assert calls == []
+
+        # Vendor answers AFTER the auto-attach window closed: shielded task finishes,
+        # no auto-attach fires late, and late harvest delivers BOTH lines unteamed.
+        release_vendor.set()
+        await asyncio.wait_for(call_task, timeout=2.0)
+        assert not call_task.cancelled() and calls == []
+        late = await session_factory._select_knowledge_block(
+            hooks, "", task_id="t1", compaction_id="c2"
+        )
+        assert "skill://minerva-deploy" in late
+        assert "- team:lopdev" in late
+        assert calls == []
     finally:
-        loop.create_task = real_create  # type: ignore[method-assign]
-    await asyncio.gather(*spawned, return_exceptions=True)
-    assert hooks.classification_team_auto_attach_watched_task_ids == [
-        f"task-{i}" for i in range(4, 20)
-    ]
+        release_vendor.set()
+        await _settle_hooks(hooks, cancel=True)
 
 
 @pytest.mark.asyncio
-async def test_watcher_not_started_twice_when_task_id_already_outstanding() -> None:
-    registry = SimpleNamespace(list_teams=lambda: [_no_brief_touch_team("lopdev", "Ship features")])
-    hooks = _hooks(registry)
-    hooks.classification_team_auto_attach = True
-    hooks.classification_team_auto_attach_timeout_s = 0.5
+async def test_pre_call_auto_attach_attempts_at_most_once_per_session() -> None:
+    hooks = _hooks(None, eligible=lambda: True)
     calls: list[str] = []
-    hooks.team_auto_attach = lambda name, query: bool(calls.append(name))
+    second_started = asyncio.Event()
+    release_second = asyncio.Event()
 
-    gate = asyncio.Event()
+    class _TwoStepClassifier:
+        timeout_s = 10.0
 
-    async def _pending() -> Recommendation:
-        await gate.wait()
-        return Recommendation(resources=(_lop_team_row(),))
+        async def recommend_resources(self, request: Any) -> Recommendation:
+            user_message = request.user_message
+            if user_message == "first prompt":
+                return Recommendation(resources=(_lop_team_row(), _skill_row()))
+            second_started.set()
+            await release_second.wait()
+            return Recommendation(resources=(_lop_team_row(), _skill_row()))
 
-    first = asyncio.create_task(_pending())
-    hooks.classification_outstanding.append(
-        session_factory._OutstandingClassification(first, "task-x")
-    )
-    second = asyncio.create_task(_pending())
+    hooks.classifier = _TwoStepClassifier()
+    hooks.classification_team_auto_attach = True
+    hooks.classification_wait_s = 0.02
+    hooks.classification_team_auto_attach_timeout_s = 10.0
+    hooks.team_auto_attach = lambda name, query: (calls.append(query) or True)
+
     try:
-        session_factory._maybe_start_team_auto_attach_watcher(hooks, second, "q", task_id="task-x")
-        await asyncio.sleep(0.01)
-        assert hooks.classification_team_auto_attach_watched_task_ids == []
-        assert hooks.classification_team_auto_attach_watchers == set()
+        first = await asyncio.wait_for(
+            session_factory._classification_recommendation(
+                hooks, "first prompt", task_id="same-task"
+            ),
+            timeout=2.0,
+        )
+        assert first is not None
+        assert calls == ["first prompt"]
+        assert hooks.classification_team_auto_attach_attempted is True
+
+        # Second call (re-render / new task) must NOT pay the 10 s auto-attach budget
+        # and must NOT call `team_auto_attach` again: it returns None at `wait_s`
+        # while the classifier is still parked on `release_second`.
+        second = await asyncio.wait_for(
+            session_factory._classification_recommendation(
+                hooks, "second prompt", task_id="task-2"
+            ),
+            timeout=2.0,
+        )
+        assert second is None
+        assert second_started.is_set()
+        assert calls == ["first prompt"]
     finally:
-        gate.set()
-        await asyncio.gather(first, second, return_exceptions=True)
+        release_second.set()
+        await _settle_hooks(hooks, cancel=True)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "mode",
+    ("mode", "expects_attach", "expects_team_line"),
     [
-        "disabled-flag",
-        "probe-missing",
-        "probe-false",
-        "probe-raises",
-        "no-attach-hook",
-        "empty-query",
-        "skipped-timeout",
-        "skipped-error",
-        "no-team-pick",
-        "classifier-raises",
-        "zero-timeout",
+        ("disabled-flag", False, True),
+        ("zero-timeout", False, True),
+        ("probe-missing", False, False),
+        ("probe-false", False, False),
+        ("probe-raises", False, False),
+        ("no-attach-hook", False, True),
+        ("already-attempted", False, True),
+        ("positive-control", True, False),
     ],
 )
-async def test_watcher_never_attaches_on_ineligible_or_failed_inputs(mode: str) -> None:
-    registry = SimpleNamespace(list_teams=lambda: [_no_brief_touch_team("lopdev", "Ship features")])
-    hooks = _hooks(registry, eligible=lambda: True)
+async def test_pre_call_auto_attach_only_fires_when_enabled_eligible_and_unattempted(
+    mode: str, expects_attach: bool, expects_team_line: bool
+) -> None:
+    hooks = _hooks(None, eligible=lambda: True)
     hooks.index = cast(Any, _SlowIndex(delay=0.0))
-    rec = Recommendation(resources=(_lop_team_row(),))
-    classifier = _SeamClassifier(rec, delay=0.01)
-    hooks.classifier = classifier
+    rec = Recommendation(resources=(_lop_team_row(), _skill_row()))
+    hooks.classifier = _SeamClassifier(rec, delay=0.0)
     hooks.classification_team_auto_attach = True
-    hooks.classification_wait_s = 0.002
+    hooks.classification_wait_s = 0.5
     hooks.classification_team_auto_attach_timeout_s = 1.0
     calls: list[str] = []
-    hooks.team_auto_attach = lambda name, query: bool(calls.append(name))
 
-    query = "build feature"
+    def _attach(name: str, query: str) -> bool:
+        calls.append(name)
+        return True
+
+    hooks.team_auto_attach = _attach
+
     if mode == "disabled-flag":
         hooks.classification_team_auto_attach = False
+    elif mode == "zero-timeout":
+        hooks.classification_team_auto_attach_timeout_s = 0.0
     elif mode == "probe-missing":
         hooks.team_suggestions_eligible = None
     elif mode == "probe-false":
@@ -869,69 +899,225 @@ async def test_watcher_never_attaches_on_ineligible_or_failed_inputs(mode: str) 
         hooks.team_suggestions_eligible = _boom
     elif mode == "no-attach-hook":
         hooks.team_auto_attach = None
-    elif mode == "empty-query":
-        query = "   "
-    elif mode == "skipped-timeout":
-        hooks.classifier = _SeamClassifier(
-            Recommendation(resources=(_lop_team_row(),), skipped="timeout"), delay=0.01
-        )
-    elif mode == "skipped-error":
-        hooks.classifier = _SeamClassifier(
-            Recommendation(resources=(_lop_team_row(),), skipped="error"), delay=0.01
-        )
-    elif mode == "no-team-pick":
-        hooks.classifier = _SeamClassifier(Recommendation(resources=(_skill_row(),)), delay=0.01)
-    elif mode == "classifier-raises":
-        hooks.classifier = _SeamClassifier(exc=RuntimeError("vendor exploded"), delay=0.01)
-    elif mode == "zero-timeout":
-        hooks.classification_team_auto_attach_timeout_s = 0.0
-        hooks.classifier = _SeamClassifier(rec, delay=0.0)
+    elif mode == "already-attempted":
+        hooks.classification_team_auto_attach_attempted = True
+
+    if expects_attach:
+        # Simulate a real Session attach flipping `_team_suggestions_eligible` off.
+        hooks.team_suggestions_eligible = lambda: not calls
+
+    block = await asyncio.wait_for(
+        session_factory._select_knowledge_block(hooks, "build feature", task_id="t1"),
+        timeout=2.0,
+    )
+    assert calls == (["lopdev"] if expects_attach else [])
+    assert ("- team:lopdev" in block) is expects_team_line
+    assert "skill://minerva-deploy" in block
+    if mode in ("disabled-flag", "zero-timeout", "no-attach-hook", "already-attempted"):
+        # `attempted` only latches when an auto-attach attempt is actually armed.
+        assert hooks.classification_team_auto_attach_attempted is (mode == "already-attempted")
+
+
+@pytest.mark.asyncio
+async def test_zero_timeout_uses_stock_wait_ms_without_extended_wait() -> None:
+    """`teamAutoAttach=True, teamAutoAttachTimeoutMs=0` never extends foreground `wait_s`."""
+    vendor_started = asyncio.Event()
+    release_vendor = asyncio.Event()
+
+    class _ParkedClassifier:
+        timeout_s = 5.0
+
+        def __init__(self) -> None:
+            self.requests: list[Any] = []
+
+        async def recommend_resources(self, request: Any) -> Recommendation:
+            self.requests.append(request)
+            vendor_started.set()
+            await release_vendor.wait()
+            return Recommendation(resources=(_lop_team_row(),))
+
+    hooks = _hooks(None, eligible=lambda: True)
+    hooks.index = cast(Any, _SlowIndex(delay=0.0))
+    hooks.classifier = _ParkedClassifier()
+    hooks.classification_team_auto_attach = True
+    hooks.classification_team_auto_attach_timeout_s = 0.0
+    hooks.classification_wait_s = 0.02
+    calls: list[str] = []
+    hooks.team_auto_attach = lambda name, query: bool(calls.append(name))
 
     try:
-        if mode == "empty-query":
-            await session_factory._classification_recommendation(hooks, "", task_id="t1")
-        else:
-            await session_factory._select_knowledge_block(hooks, query, task_id="t1")
-        await asyncio.sleep(0.08)
-        assert calls == [], f"mode {mode} unexpectedly attached {calls}"
+        # If timeout_s=0 mistakenly armed an extended wait, vendor would never
+        # answer and the outer 2s backstop (or 5s classifier timeout) would fail.
+        result = await asyncio.wait_for(
+            session_factory._classification_recommendation(hooks, "build feature", task_id="t1"),
+            timeout=2.0,
+        )
+        assert result is None
+        assert vendor_started.is_set()
+        assert hooks.classification_team_auto_attach_attempted is False
+        assert calls == []
+        assert hooks.classification_wait_s == pytest.approx(0.02)
     finally:
+        release_vendor.set()
         await _settle_hooks(hooks, cancel=True)
 
 
 @pytest.mark.asyncio
-async def test_watcher_skips_peer_query_and_contains_callback_faults() -> None:
-    registry = SimpleNamespace(list_teams=lambda: [_no_brief_touch_team("lopdev", "Ship features")])
-    hooks = _hooks(registry)
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "skipped-timeout",
+        "skipped-error",
+        "no-team-pick",
+        "classifier-raises",
+        "blank-first-team-picks-next",
+        "raising-callback",
+    ],
+)
+async def test_pre_call_auto_attach_handles_skipped_blank_and_faulting_cases(mode: str) -> None:
+    hooks = _hooks(None, eligible=lambda: True)
+    hooks.index = cast(Any, _SlowIndex(delay=0.0))
+    rec = Recommendation(resources=(_lop_team_row(), _skill_row()))
+    hooks.classifier = _SeamClassifier(rec, delay=0.0)
+    hooks.classification_team_auto_attach = True
+    hooks.classification_wait_s = 0.5
+    hooks.classification_team_auto_attach_timeout_s = 1.0
+    calls: list[str] = []
+
+    def _attach(name: str, query: str) -> bool:
+        calls.append(name)
+        if mode == "raising-callback":
+            raise RuntimeError("callback boom")
+        return True
+
+    hooks.team_auto_attach = _attach
+
+    if mode == "skipped-timeout":
+        hooks.classifier = _SeamClassifier(
+            Recommendation(resources=(_lop_team_row(),), skipped="timeout"), delay=0.0
+        )
+    elif mode == "skipped-error":
+        hooks.classifier = _SeamClassifier(
+            Recommendation(resources=(_lop_team_row(),), skipped="error"), delay=0.0
+        )
+    elif mode == "no-team-pick":
+        hooks.classifier = _SeamClassifier(Recommendation(resources=(_skill_row(),)), delay=0.0)
+    elif mode == "classifier-raises":
+        hooks.classifier = _SeamClassifier(exc=RuntimeError("vendor exploded"), delay=0.0)
+    elif mode == "blank-first-team-picks-next":
+        blank_team = Candidate(
+            kind="team", name="   ", description="blank", resource_url="team:blank"
+        )
+        hooks.classifier = _SeamClassifier(
+            Recommendation(resources=(blank_team, _lop_team_row(), _skill_row())), delay=0.0
+        )
+
+    block = await asyncio.wait_for(
+        session_factory._select_knowledge_block(hooks, "build feature", task_id="t1"),
+        timeout=2.0,
+    )
+    if mode in ("skipped-timeout", "skipped-error", "no-team-pick", "classifier-raises"):
+        assert calls == []
+    if mode in ("no-team-pick", "classifier-raises"):
+        assert "- team:lopdev" not in block
+        if mode == "no-team-pick":
+            assert "skill://minerva-deploy" in block
+    elif mode == "blank-first-team-picks-next":
+        assert calls == ["lopdev"]
+    elif mode == "raising-callback":
+        # Callback raised before attaching -> still unteamed & eligible, so the
+        # advisory team line and skill line BOTH render (zero silent drops).
+        assert calls == ["lopdev"]
+        assert "- team:lopdev" in block and "skill://minerva-deploy" in block
+
+
+@pytest.mark.asyncio
+async def test_peer_only_render_never_attempts_team_auto_attach() -> None:
+    hooks = _hooks(None, eligible=lambda: True)
     hooks.index = cast(Any, _SlowIndex())
     hooks.classifier = _SeamClassifier(Recommendation(resources=(_lop_team_row(),)), delay=0.0)
     hooks.classification_team_auto_attach = True
     hooks.classification_wait_s = 0.2
+    hooks.classification_team_auto_attach_timeout_s = 1.0
     calls: list[str] = []
     hooks.team_auto_attach = lambda name, query: bool(calls.append(name))
 
-    # Peer advice is a separate local owner: opening auto-attach never fires for it.
     await session_factory._select_knowledge_block(
         hooks, "operator text", task_id="t-peer", peer_query="peer body"
     )
-    await asyncio.sleep(0.02)
     assert calls == []
-    assert hooks.classification_team_auto_attach_watched_task_ids == []
+    assert classifier_requests(hooks) == []
+    assert hooks.classification_team_auto_attach_attempted is False
 
-    # A raising callback is contained inside the watcher and never propagates.
-    def _bad_attach(name: str, query: str) -> bool:
-        calls.append(name)
-        raise RuntimeError("callback boom")
 
-    hooks2 = _hooks(registry)
-    hooks2.index = cast(Any, _SlowIndex())
-    hooks2.classifier = _SeamClassifier(Recommendation(resources=(_lop_team_row(),)), delay=0.0)
-    hooks2.classification_team_auto_attach = True
-    hooks2.classification_wait_s = 0.002
-    hooks2.team_auto_attach = _bad_attach
-    try:
-        await session_factory._select_knowledge_block(hooks2, "build feature", task_id="t2")
-        await asyncio.sleep(0.02)
-        assert calls == ["lopdev"]
-        assert hooks2.classification_team_auto_attach_watchers == set()
-    finally:
-        await _settle_hooks(hooks2, cancel=True)
+@pytest.mark.asyncio
+async def test_vertex_detached_no_provider_late_team_pick_renders_advisory() -> None:
+    """MAJOR-2 vertex branch: `_NO_PROVIDER` primary + detached Vertex team pick.
+
+    Auto-attach never fires from `_NO_PROVIDER`, the detached Vertex task is
+    harvested on a later render while unteamed, and its `team:` line is NOT stripped.
+    """
+    rec = Recommendation(resources=(_lop_team_row(), _skill_row()))
+    vertex_answered = asyncio.Event()
+
+    class _VertexClassifier:
+        timeout_s = 2.0
+        vertex_hint_enabled = True
+
+        def __init__(self) -> None:
+            self.calls: list[tuple[Any, bool]] = []
+
+        async def provider_available(self) -> bool:
+            return False
+
+        async def recommend_resources(
+            self, request: Any, *, automatic: bool = False, deadline: Any = None
+        ) -> Recommendation:
+            self.calls.append((request, automatic))
+            if automatic:
+                await asyncio.sleep(0.05)
+                vertex_answered.set()
+            return rec
+
+    service = _VertexClassifier()
+    state = {"eligible": True}
+    registry = SimpleNamespace(list_teams=lambda: [_no_brief_touch_team("lopdev", "Ship features")])
+    hooks = _hooks(registry, eligible=lambda: state["eligible"])
+    hooks.index = cast(Any, _SlowIndex(delay=0.0))
+    hooks.classifier = service
+    hooks.classification_team_auto_attach = True
+    hooks.classification_wait_s = 0.01
+    hooks.classification_team_auto_attach_timeout_s = 1.0
+    calls: list[str] = []
+    hooks.team_auto_attach = lambda name, query: bool(calls.append(name))
+
+    first = await asyncio.wait_for(
+        session_factory._select_knowledge_block(hooks, "build feature", task_id="t-v"),
+        timeout=2.0,
+    )
+    assert "team:lopdev" not in first
+    assert calls == [], "_NO_PROVIDER sentinel must never trigger auto-attach"
+    assert hooks.classification_team_auto_attach_attempted is True
+
+    await asyncio.wait_for(vertex_answered.wait(), timeout=2.0)
+    detached_tasks = [call.task for call in hooks.classification_outstanding]
+    assert detached_tasks, "detached Vertex task must remain in classification_outstanding"
+    await asyncio.wait_for(asyncio.gather(*detached_tasks), timeout=2.0)
+
+    # Same-task late render (what model call #2 runs) harvests the detached answer.
+    late = await session_factory._select_knowledge_block(
+        hooks, "", task_id="t-v", compaction_id="c2"
+    )
+    assert "- team:lopdev" in late, "detached Vertex team pick must not be silently dropped"
+    assert "skill://minerva-deploy" in late
+    assert calls == []
+
+    # Vendor actually received team candidates + question on the spent call, and
+    # once a team IS attached the late line is suppressed while skill remains.
+    vertex_requests = [req for req, automatic in service.calls if automatic]
+    assert vertex_requests and any(r.kind == "team" for r in vertex_requests[0].candidates)
+    state["eligible"] = False
+    after_attach = session_factory._classification_block(
+        hooks, rec, picked=(), catalogue="", limit=10, query="build feature"
+    )
+    assert "team:lopdev" not in after_attach and "skill://minerva-deploy" in after_attach

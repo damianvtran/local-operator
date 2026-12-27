@@ -625,8 +625,23 @@ with defaults pinned by `DEFAULT_CLASSIFICATION_TEAM_AUTO_ATTACH` and
 | `maxStateChars` | int | `6000` | hard cap on the serialized state |
 | `maxCandidates` | int | `12` | candidates sent per kind, chosen by local relevance when the catalogue is larger (`team` rows additionally capped at 6 after shortlist) |
 | `maxRecommendations` | int | `3` | recommendations injected per message |
-| `teamAutoAttach` | bool | `true` | opening-prompt background auto-attach of System 1's team pick (rides the same classification task, `<team>` brief in model call #1, no `team:` advisory lines); `false` = PR #5963 advisory `team:` lines only |
-| `teamAutoAttachTimeoutMs` | int | `1200` | background watcher budget for `teamAutoAttach`, clamped `0`..`10000` (`0` disables auto-attach waiting); turn's foreground wait stays `waitMs` and watcher timeout shields (never cancels) the classification call |
+| `teamAutoAttach` | bool | `true` | opening-prompt pre-model-call auto-attach of System 1's team pick, awaited and attached synchronously inside the knowledge-block gather before model call #1's `system_blocks` freeze (at most once per session); `false` = suggestion-only advisory `team:` lines with stock `waitMs` wait |
+| `teamAutoAttachTimeoutMs` | int | `1000` | max pre-model-call wait for opening auto-attach inside the gather, clamped `0`..`10000` (negative integers clamp to `0`; `0` disables auto-attach → advisory mode); a shielded timeout never cancels the classification call |
+
+`teamAutoAttach` never runs a background watcher and never attaches mid-stream. The opening
+classification leg inside `_select_knowledge_block`'s `asyncio.gather` waits up to
+`max(waitMs, teamAutoAttachTimeoutMs)` (fast answers return immediately), calls
+`Session._auto_attach_team_from_classification` synchronously on the loop on an in-budget
+non-skipped team pick (re-checking turn lock/`_operator_turn_open`, not disposed/aborted,
+`_steering_queue` empty, `_team_suggestions_eligible()`, no assistant message yet, and
+matching latest user query), and returns before `_make_system_blocks_provider` snapshots
+`goal_state.team_brief` — so `<team>` is in model call #1's own `request.system_blocks` and
+partial failures roll back via `attach_team(None)` with `_team_ever_attached = True`. The
+attempt latch (`classification_team_auto_attach_attempted`) fires at most once per session.
+`team:` advisory lines are omitted only when `_is_recommendation_eligible` finds
+`team_suggestions_eligible()` false (e.g. a team IS attached) — never stripped by the static
+`teamAutoAttach` flag — so budget misses, declined attaches, late harvests, and the
+Vertex-hints detached route all still render `team:` lines while unteamed and eligible.
 
 `values.effort.auto` is the precedent for the SHAPE (`model/effort_classifier.py:17-23`); its
 "off, because an upgrade must never silently change behaviour or spend" rule was followed until

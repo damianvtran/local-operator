@@ -14130,16 +14130,27 @@ class Session:
     def _auto_attach_team_from_classification(self, team_name: str, admitted_query: str) -> bool:
         """Attach System 1's team pick on turn 1 before model call #1, or decline.
 
-        Synchronous on the loop thread (called by ``session_factory``'s background
-        watcher) and NEVER raises. Every guard is re-checked here at the moment of
-        mutation rather than trusting the classification's arrival-time snapshot:
-        between the vendor answering and this callback running, the turn could have
-        finished, aborted, been superseded by a steer, or already emitted an
-        assistant message — and a team attached after that would rewrite a persona
-        mid-reply instead of landing in model call #1's system blocks.
+        Called synchronously on the session loop thread from ``session_factory``'s
+        opening classification leg BEFORE ``_select_knowledge_block`` finishes its
+        gather and BEFORE model call #1's ``system_blocks`` freeze, so
+        ``attach_team`` updates ``goal_state.team_brief`` and the team manager
+        speaker in time to land in model call #1's own ``request.system_blocks``.
+        NEVER raises; rolls back best-effort (``attach_team(None)`` plus arming
+        ``_team_ever_attached`` so it never retries) if ``attach_team`` fails
+        partway. Every guard is re-checked here at mutation time rather than
+        trusting the classification's arrival-time snapshot: pending queued
+        steers (not yet in ``_context.messages``), a closed/non-operator turn,
+        a turn past opening eligibility, an assistant reply, or a superseding
+        user query all decline.
         """
         try:
             if self._disposed or self._abort_requested:
+                return False
+            # A queued steer (e.g. "do not attach a team") sits in ``_steering_queue``
+            # until the loop drains it after model call #1, so it is invisible to
+            # ``_context.messages`` / ``_user_messages`` here. Any pending steer
+            # means newer operator input has not been read yet: do not attach.
+            if self._steering_queue is not None and not self._steering_queue.empty():
                 return False
             # ``_turn_lock`` is held across ``prompt()`` and ``_operator_turn_open``
             # spans lock-acquire to the turn's ``finally`` for operator prompts
@@ -14202,7 +14213,7 @@ class Session:
                 getattr(team, "name", "") or clean,
             )
             return True
-        except Exception:  # noqa: BLE001 — this hook must never raise into the watcher
+        except Exception:  # noqa: BLE001 — this hook must never raise into classification
             return False
 
     def _team_control(self, action: str, *, name: str | None = None) -> dict[str, Any]:
