@@ -1,0 +1,38 @@
+{
+  "schema": 1,
+  "locale": "hi",
+  "namespace": "providers.openai",
+  "history_sha256": "eccbb1f5a74c50825e221409b713596b04bd8181fb65286aa3439ab454ba93e3",
+  "entries": [
+    {
+      "locale": "hi",
+      "namespace": "providers.openai",
+      "source_sha256": "2613fe8ae68f08cb348b6b3b152642df035a5620fba2f1bfc5a4537ddf52371b",
+      "target_sha256": "49d67bf83f2e66203629cc39bd9260801750eba010533669829ac2c02c9a9c12",
+      "context_sha256": "4cb84801a77b42003a07080ed87a91dff3cdbfb97124c92afa34373ce7eb68d4",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-26"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-26",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "Independent audit of full hi/providers.openai (5 keys). 0 BLOCKER/MAJOR; placeholders, estimate-not-quota meaning & range order verified. '~', en dash (no '/') & ', number' kept.",
+      "head": "f8b2ae4b47efd2121336fd5b1b15d0928529b9a6",
+      "keys_reviewed": [
+        "providers.openai.usage.credits_estimate_hint",
+        "providers.openai.usage.est_cloud_one",
+        "providers.openai.usage.est_cloud_range",
+        "providers.openai.usage.est_local_one",
+        "providers.openai.usage.est_local_range"
+      ]
+    }
+  ]
+}
