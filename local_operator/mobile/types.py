@@ -295,8 +295,8 @@ CHILD_OPS: tuple[str, ...] = (
     "child_status",
 )
 
-#: Same image count as continuation-command.ts. The binary route replaces
-#: the old wire encoding, not the number of photos in a composer message.
+#: Inline composer limit (continuation-command.ts). The native binary
+#: upload route has a separate selection limit in image_uploads.py.
 COMPOSER_MAX_IMAGES = 8
 
 #: Attachment ceilings for ``child_input`` (§3.3). Shape-level: the byte bound

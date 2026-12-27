@@ -369,20 +369,30 @@ async def test_photo_continuations_through_current_owners(
         async with _connected_owner(handle, kind) as (client, _, server):
             for index, op in enumerate(("prompt", "steer")):
                 command = COMMAND[:-1] + str(index)
-                raw = _photo(seed=index)
+                # A full native library selection must survive both the chunk
+                # and manifest gates, then arrive in selection order exactly once.
+                photos = [_photo(seed=index * 10 + i) for i in range(10)]
                 mark = session.turns_settled
-                assert (await _chunk(client, raw, command=command)).status_code == 200
-                response = await _send(client, [raw], op=op, command_id=command)
+                for i, photo in enumerate(photos):
+                    chunk = await _chunk(client, photo, index=i, command=command)
+                    assert chunk.status_code == 200, chunk.text
+                response = await _send(client, photos, op=op, command_id=command)
                 assert response.status_code == 200, response.text
                 assert IMAGE_REFS_CAPABILITY in server.record.capabilities
                 assert response.json()["delivered_as"] == op
                 await session.wait_turn_settled(mark)
                 assert session.has_admitted_command(command)
+                replay = await _send(client, photos, op=op, command_id=command)
+                assert replay.json()["detail"] == "already admitted"
+                conflict = await _send(client, photos, op=op, command_id=command, text="changed")
+                assert conflict.status_code == 422
+                assert conflict.json()["error"] == "image_command_conflict"
                 assert len(app.requests) == index + 1
-                (image,) = [
-                    b for b in app.requests[-1].messages[-1].content if isinstance(b, ImageContent)
-                ]
-                assert base64.b64decode(image.data) == raw
+                assert [
+                    base64.b64decode(b.data)
+                    for b in app.requests[-1].messages[-1].content
+                    if isinstance(b, ImageContent)
+                ] == photos
     finally:
         if serving is not None:
             await serving.dispose()
@@ -618,6 +628,10 @@ def test_malformed_and_incomplete_uploads_never_dispatch(
         assert _chunk(client, raw, sha256="f" * 64).status_code == 422
         assert _chunk(client, raw, sha256="F" * 64).status_code == 422
         assert _chunk(client, raw, index=-1).status_code == 422
+        excess = _chunk(client, raw, index=10)
+        assert excess.status_code == 422 and excess.json()["error"] == "invalid_image_chunk"
+        manifest = _send(client, [raw] * 11)
+        assert manifest.status_code == 422 and manifest.json()["error"] == "invalid_image_uploads"
         assert _chunk(client, raw, offset=1).status_code == 422
         assert _chunk(client, raw, total=len(raw) + 1).status_code == 422
         assert _chunk(client, raw, total=len(raw) - 1).status_code == 413
