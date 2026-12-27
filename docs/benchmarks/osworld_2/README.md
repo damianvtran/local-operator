@@ -16,8 +16,8 @@ The [OSWorld 2.1 benchmark catalog](../../../benchmarks/osworld_2_1/README.md) i
 
 ### Same-model matched evaluation (Gen 35 — `local-operator 0.134.10`, `408` episodes)
 
-![Figure 1 — OSWorld 2.1 Gen 35 combined Cost & Performance frontier: local-operator 0.134.10 vs. Claude Code 2.1.337 & Codex CLI 0.174.0.](../../../benchmarks/osworld_2_1/v2.1/matched-offline82/figures/fig1_cost_vs_performance_hero.svg)
-*Lead figure: Combined Cost × Performance frontier (`A–B`, upper-left = better and cheaper), pooled wire spend ratio `R` with 95% Fieller CIs and significance stars (`C`), and cost per strict binary pass `$/pass` (`D`).*
+![Figure 1 — OSWorld 2.1 Gen 35 same-model head-to-head grouped bar charts comparing local-operator 0.134.10 vs. Claude Code 2.1.337 (Claude Sonnet 5.5) and Codex CLI 0.174.0 (GPT-6.2 Sol) with 95% CIs and paired permutation significance brackets.](../../../benchmarks/osworld_2_1/v2.1/matched-offline82/figures/fig1_headline_bars.svg)
+*Lead figure: Same-model head-to-head grouped bar charts (`local-operator` vs. Claude Code on Sonnet 5.5 and vs. Codex CLI on GPT-6.2 Sol) with 95% CIs and paired `cPerm` significance brackets on Primary `offline-82` (`Row 1`) and Complete Dual-Model `Dev20` (`Row 2`).*
 
 Evaluated on `osworld-v2.1` with official judge and user-simulator **`anthropic/claude-sonnet-4.6`** using frozen wheel **`local-operator 0.134.10`** (`3ebe46ae7fe`, SHA-256 `ef474f48...`, secondary native-product tier alongside identical pinned `desktop_mcp` — not an official XLANG leaderboard submission):
 
@@ -28,11 +28,15 @@ Evaluated on `osworld-v2.1` with official judge and user-simulator **`anthropic/
 [Full Gen 35 report, parameters & credential-free replay](../../../benchmarks/osworld_2_1/v2.1/matched-offline82/README.md) · [Protocol](../../../benchmarks/osworld_2_1/v2.1/matched-offline82/PROTOCOL.md) · [Run identity & parameters](../../../benchmarks/osworld_2_1/v2.1/matched-offline82/run_identity.json) · [Checksums](../../../benchmarks/osworld_2_1/v2.1/matched-offline82/SHA256SUMS)
 
 <details>
-<summary>Supporting Gen 35 figures: paired cost scatter, billing components, runtime efficiency, accuracy cohorts and 408-episode audit</summary>
+<summary>Supporting Gen 35 figures: Cost × Performance frontier matrix, spend ratios, $/pass, paired cost scatter, billing components, runtime efficiency, accuracy cohorts and 408-episode audit</summary>
 
-![Figure 2 — Paired episode wire cost scatter, exact OpenRouter billing decomposition, and normalized offline-82 Sonnet 5.5 efficiency profile.](../../../benchmarks/osworld_2_1/v2.1/matched-offline82/figures/fig2_paired_cost_and_efficiency.svg)
+![Figure 2 — Combined Cost × Performance frontier matrix showing paired Peer CLI to local-operator shift arrows for strict binary completion (A) and mean partial score (B).](../../../benchmarks/osworld_2_1/v2.1/matched-offline82/figures/fig2_cost_vs_performance_frontier.svg)
 
-![Figure 3 — Cohort accuracy forest plots, 82-task partial-score delta waterfall, and complete 408-episode execution integrity audit.](../../../benchmarks/osworld_2_1/v2.1/matched-offline82/figures/fig3_accuracy_cohorts_and_waterfalls.svg)
+![Figure 3 — Pooled wire spend ratio R forest plot with 95% Fieller CIs (A) and cost per strict binary pass $/pass (B).](../../../benchmarks/osworld_2_1/v2.1/matched-offline82/figures/fig3_spend_ratio_and_cost_per_pass.svg)
+
+![Figure 4 — Paired episode wire cost scatter, exact OpenRouter billing decomposition, and normalized offline-82 Sonnet 5.5 efficiency profile.](../../../benchmarks/osworld_2_1/v2.1/matched-offline82/figures/fig4_paired_cost_and_efficiency.svg)
+
+![Figure 5 — Cohort accuracy forest plots, 82-task partial-score delta waterfall, and complete 408-episode execution integrity audit.](../../../benchmarks/osworld_2_1/v2.1/matched-offline82/figures/fig5_accuracy_cohorts_and_waterfalls.svg)
 
 </details>
 

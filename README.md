@@ -99,6 +99,7 @@ local models, first-run details) · [why Local Operator](docs/guide/overview.md)
 [Always on](#always-on) ·
 [Phone access](#phone-access) ·
 [Subscriptions and providers](#subscriptions-and-providers) ·
+[Benchmarks](#benchmarks) ·
 [Terminal UI](#terminal-ui) ·
 [Safety](#safety-model)
 
@@ -273,6 +274,32 @@ large contexts, and lazily loaded skills and MCP tools.
 More → [subscriptions and failover](docs/guide/subscriptions.md) ·
 [providers](docs/guide/providers.md) · [cache efficiency](docs/guide/cache-efficiency.md) ·
 [Radient](docs/guide/radient.md)
+
+## Benchmarks
+
+Running the same frontier models under a matched setup, Local Operator cuts
+provider spend while matching or beating the first-party CLIs. In a
+pre-registered same-model [OSWorld 2.1 evaluation](benchmarks/osworld_2_1/README.md)
+(`408` episodes on `local-operator 0.134.10`, official `claude-sonnet-4.6`
+judge, exact OpenRouter metered USD), Local Operator cut full `offline-82`
+Claude Sonnet 5.5 wire cost by **`−30.0%`** (`$59.25` vs. `$84.59`,
+`p = 1.0e-5 ***`; **`−27.0%`** on strictly blinded `unexposed-62`,
+`p = 0.00175 **`) and wall time by **`−22.7%`** (`p = 0.0086 **`) while
+finishing ahead on strict binary (`39.0%` vs. `37.8%`, `ns`) and mean partial
+score (`72.7%` vs. `69.8%`, `ns`) — **`−32.1%`** lower cost per solved task
+(`$1.85` vs. `$2.73`). In the complete `Dev20` dual-model canary (`20/20`
+pairs per model), Local Operator led both Claude Code (Sonnet 5.5: `+15.0 pp`
+binary, `+8.8 pp` partial, `−39.9%` cost `p = 0.0018 **`) and Codex CLI
+(GPT-6.2 Sol: `+15.0 pp` binary, `+16.2 pp` partial, `−11.9%` cost `ns`;
+`−26.8%` cost `p = 9.0e-5 ***` across the `27` pre-block `offline-82` Sol pairs
+prior to an upstream OpenAI HTTP 403 block).
+
+![OSWorld 2.1 Gen 35 same-model head-to-head comparison: local-operator 0.134.10 vs. Claude Code 2.1.337 (Claude Sonnet 5.5) and Codex CLI 0.174.0 (GPT-6.2 Sol) across Mean Wire Cost per Task, Strict Binary Completion, and Mean Partial Score with 95% CIs and paired permutation significance brackets.](benchmarks/osworld_2_1/v2.1/matched-offline82/figures/fig1_headline_bars.svg)
+*Same-model OSWorld 2.1 comparison (`local-operator 0.134.10` vs. Claude Code `2.1.337` and Codex CLI `0.174.0`): wire cost, strict binary completion, and mean partial score with arm-level 95% CIs and paired `cPerm` p-values.*
+
+More → [OSWorld 2.1 results, frontier matrix & credential-free replay](benchmarks/osworld_2_1/README.md) ·
+[automation pipeline benchmark (`0.4864×` cost vs. Claude Code)](benchmarks/automation_pipeline/README.md) ·
+[benchmark catalog](benchmarks/README.md)
 
 ## Terminal UI
 

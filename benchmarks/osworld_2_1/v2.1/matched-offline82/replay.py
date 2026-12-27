@@ -25,8 +25,9 @@ Verifies every contract requirement in ``PROTOCOL.md`` and ``run_identity.json``
     exact Student-t paired Fieller 95% CIs on pooled ratio R = sum(lop)/sum(peer),
     exact McNemar tests, exact/tie-corrected Wilcoxon signed-rank tests, Manski
     worst/best bounds, and counterbalanced order checks.
-  - Renders 3 deterministic vector SVG publication figures into ``figures/``
-    leading with the combined Cost x Performance Hero Figure.
+  - Renders 5 deterministic vector SVG publication figures into ``figures/``
+    leading with head-to-head grouped bar charts (Figure 1) and the redesigned
+    Cost x Performance frontier matrix (Figure 2).
 
 Run from the repository root with zero credentials (pinned environment)::
 
@@ -43,14 +44,13 @@ import json
 import math
 from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import matplotlib.pyplot as plt
-import matplotlib.ticker as mticker
 import numpy as np
-from matplotlib.figure import Figure
-from matplotlib.lines import Line2D
-from matplotlib.patches import FancyArrowPatch, Patch
+
+if TYPE_CHECKING:
+    from matplotlib.axes import Axes
+    from matplotlib.figure import Figure
 
 SEED = 20261227
 N_BOOT = 10_000
@@ -846,14 +846,24 @@ def compute_summary(
     }
 
 
+def _mpl() -> tuple[Any, Any, Any, Any, Any]:
+    import matplotlib.pyplot as plt
+    import matplotlib.ticker as mticker
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import FancyArrowPatch, Patch
+
+    return plt, mticker, Line2D, FancyArrowPatch, Patch
+
+
 def _configure_mpl() -> None:
+    plt, _, _, _, _ = _mpl()
     plt.rcParams.update(
         {
             "font.family": "DejaVu Sans",
-            "font.size": 9.5,
-            "axes.titlesize": 11.0,
+            "font.size": 9.8,
+            "axes.titlesize": 11.2,
             "axes.titleweight": "bold",
-            "axes.labelsize": 9.5,
+            "axes.labelsize": 9.8,
             "axes.edgecolor": "#CBD5E1",
             "axes.linewidth": 0.9,
             "xtick.color": "#334155",
@@ -869,6 +879,7 @@ def _configure_mpl() -> None:
 
 
 def _save_fig(fig: Figure, out_svg: Path, also_png: bool, png_dir: Path | None) -> None:
+    plt, _, _, _, _ = _mpl()
     out_svg.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_svg, format="svg", metadata={"Date": None, "Creator": "local-operator-replay"})
     if also_png:
@@ -879,7 +890,7 @@ def _save_fig(fig: Figure, out_svg: Path, also_png: bool, png_dir: Path | None) 
 
 
 def _clip_bottom_spine(
-    ax: plt.Axes, data_min: float, data_max: float, label: str, y_off: float = -0.115
+    ax: Axes, data_min: float, data_max: float, label: str, y_off: float = -0.115
 ) -> None:
     """Clip bottom spine to plotted tick range and center xlabel under it."""
     ax.spines["bottom"].set_bounds(data_min, data_max)
@@ -889,33 +900,774 @@ def _clip_bottom_spine(
     ax.xaxis.set_label_coords(mid_frac, y_off)
 
 
-def build_fig1_hero(
+def build_fig1_headline_bars(
     summary: dict[str, Any],
     episodes: list[dict[str, Any]],
     out_svg: Path,
     also_png: bool,
     png_dir: Path | None,
 ) -> None:
-    """Figure 1 (LEAD HERO): Combined Cost x Performance Frontier & Paired Advantage."""
-    fig = plt.figure(figsize=(16.6, 11.4), dpi=150)
-    gs_top = fig.add_gridspec(
+    """Figure 1 (LEAD HERO): Simple Head-to-Head Grouped Bar Charts with 95% CIs & Stars."""
+    plt, mticker, Line2D, _, Patch = _mpl()
+    fig = plt.figure(figsize=(16.4, 10.8), dpi=150)
+
+    gs_r1 = fig.add_gridspec(
+        1,
+        3,
+        left=0.058,
+        right=0.980,
+        top=0.805,
+        bottom=0.535,
+        wspace=0.22,
+    )
+    gs_r2 = fig.add_gridspec(
+        1,
+        3,
+        left=0.058,
+        right=0.980,
+        top=0.392,
+        bottom=0.125,
+        wspace=0.22,
+    )
+
+    s82 = summary["primary_offline82_sonnet55"]["all82_itt"]
+    sol_pre = summary["truncated_offline82_sol62_pre403"]["pre403_clean_scored"]
+    d20_son = summary["dev20_dual_model_canary"]["sonnet55"]
+    d20_sol = summary["dev20_dual_model_canary"]["sol62"]
+    d20_x = summary["dev20_dual_model_canary"]["secondary_cross_model_pooled"]
+
+    total_priced = sum(int(e["priced_requests"]) for e in episodes)
+    sha_short = summary["local_operator_commit"][:11]
+    save_pct_82 = abs(float(s82["cost"]["pct_change"]))
+
+    fig.suptitle(
+        f"OSWorld 2.1 (Gen 35): Same-Model Head-to-Head Comparison "
+        f"({save_pct_82:.0f}% Lower Cost at Matched-to-Higher Accuracy)",
+        fontsize=15.0,
+        fontweight="bold",
+        color=C_SLATE,
+        y=0.968,
+    )
+    fig.text(
+        0.5,
+        0.933,
+        f"local-operator {summary['local_operator_version']} ({sha_short}) "
+        f"vs. Claude Code 2.1.337 (Claude Sonnet 5.5) & Codex CLI 0.174.0 (GPT-6.2 Sol)  |  "
+        f"Judge/Sim: claude-sonnet-4.6  |  {total_priced:,} priced calls",
+        ha="center",
+        fontsize=9.8,
+        color=C_MUTED,
+    )
+
+    legend_handles = [
+        Patch(
+            facecolor=C_LOP,
+            edgecolor="#FFFFFF",
+            linewidth=0.8,
+            label=f"local-operator {summary['local_operator_version']}",
+        ),
+        Patch(
+            facecolor=C_PEER,
+            edgecolor="#FFFFFF",
+            linewidth=0.8,
+            label="First-party CLI peer (Claude Code 2.1.337 / Codex CLI 0.174.0)",
+        ),
+        Patch(
+            facecolor="#64748B",
+            edgecolor="#FFFFFF",
+            hatch="///",
+            linewidth=0.9,
+            label=f"Truncated pre-403 subset† (GPT-6.2 Sol offline-82, n={sol_pre['n_pairs']})",
+        ),
+    ]
+    fig.legend(
+        handles=legend_handles,
+        loc="upper center",
+        bbox_to_anchor=(0.5, 0.908),
+        ncol=3,
+        frameon=True,
+        facecolor="#F8FAFC",
+        edgecolor="#CBD5E1",
+        fontsize=9.0,
+        columnspacing=1.5,
+        handletextpad=0.6,
+    )
+
+    # Row section headers and subtle visual divider between Row 1 and Row 2
+    fig.text(
+        0.058,
+        0.840,
+        f"Row 1 — Primary Offline-82 Evaluation   |   "
+        f"Claude Sonnet 5.5 (n={s82['n_pairs']}/{s82['n_pairs']} complete pairs)  &  "
+        f"GPT-6.2 Sol† (n={sol_pre['n_pairs']} clean pre-403 pairs)",
+        ha="left",
+        va="center",
+        fontsize=10.3,
+        fontweight="bold",
+        color=C_SLATE,
+        bbox=dict(
+            boxstyle="round,pad=0.30",
+            facecolor="#F1F5F9",
+            edgecolor="#CBD5E1",
+            linewidth=0.9,
+        ),
+    )
+    fig.add_artist(
+        Line2D(
+            [0.045, 0.985],
+            [0.462, 0.462],
+            transform=fig.transFigure,
+            color="#CBD5E1",
+            linestyle="-",
+            linewidth=1.0,
+        )
+    )
+    fig.text(
+        0.058,
+        0.428,
+        f"Row 2 — Complete Dual-Model Dev20 Canary "
+        f"(n={d20_son['n_pairs']}/{d20_son['n_pairs']} matched pairs on both models)   |   "
+        f"Separate exposed-20 cohort (never pooled with offline-82)",
+        ha="left",
+        va="center",
+        fontsize=10.3,
+        fontweight="bold",
+        color="#5B21B6",
+        bbox=dict(
+            boxstyle="round,pad=0.30",
+            facecolor="#F5F3FF",
+            edgecolor="#DDD6FE",
+            linewidth=0.9,
+        ),
+    )
+
+    def _draw_grouped_panel(
+        ax: Axes,
+        groups: list[tuple[str, dict[str, Any], bool]],
+        metric: str,
+        title: str,
+        ylabel: str,
+        ylim_hi: float,
+        yticks: list[float] | None = None,
+    ) -> None:
+        xc = np.array([0.0, 1.18])
+        bw = 0.36
+        off = 0.20
+
+        ax.grid(axis="y", linestyle="--", linewidth=0.6, color=C_GRID, zorder=0)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+
+        for gi, (xlbl, st, is_trunc) in enumerate(groups):
+            x_lop = xc[gi] - off
+            x_peer = xc[gi] + off
+
+            if metric == "cost":
+                v_lop = float(st["cost"]["lop_mean_usd"])
+                v_peer = float(st["cost"]["peer_mean_usd"])
+                ci_lop = st["cost"]["lop_mean_usd_ci95"]
+                ci_peer = st["cost"]["peer_mean_usd_ci95"]
+                p_val = float(st["cost"]["cluster_perm_delta_p"])
+                pct = float(st["cost"]["pct_change"])
+                lop_txt = f"${v_lop:.2f}"
+                peer_txt = f"${v_peer:.2f}"
+                dag = "†" if is_trunc else ""
+                delta_line = f"{pct:+.1f}%{dag}"
+                favors_lop = pct < 0.0
+                label_pad = ylim_hi * 0.022
+                bracket_gap = ylim_hi * 0.095
+                tick_drop = ylim_hi * 0.028
+                txt_gap = ylim_hi * 0.018
+            elif metric == "binary":
+                v_lop = 100.0 * float(st["binary"]["lop_rate"])
+                v_peer = 100.0 * float(st["binary"]["peer_rate"])
+                ci_lop = [100.0 * float(v) for v in st["binary"]["lop_ci95"]]
+                ci_peer = [100.0 * float(v) for v in st["binary"]["peer_ci95"]]
+                p_val = float(st["binary"]["cluster_perm_p"])
+                dpp = float(st["binary"]["delta_pp"])
+                n_p = int(st["n_pairs"])
+                lop_txt = f"{v_lop:.1f}%\n({st['binary']['lop_passes']}/{n_p})"
+                peer_txt = f"{v_peer:.1f}%\n({st['binary']['peer_passes']}/{n_p})"
+                dag = "†" if is_trunc else ""
+                delta_line = f"{dpp:+.1f} pp{dag}"
+                favors_lop = dpp > 0.0
+                label_pad = ylim_hi * 0.022
+                bracket_gap = ylim_hi * 0.165
+                tick_drop = ylim_hi * 0.026
+                txt_gap = ylim_hi * 0.016
+            else:
+                v_lop = 100.0 * float(st["partial"]["lop_mean"])
+                v_peer = 100.0 * float(st["partial"]["peer_mean"])
+                ci_lop = [100.0 * float(v) for v in st["partial"]["lop_ci95"]]
+                ci_peer = [100.0 * float(v) for v in st["partial"]["peer_ci95"]]
+                p_val = float(st["partial"]["cluster_perm_p"])
+                dpp = float(st["partial"]["delta_pp"])
+                lop_txt = f"{v_lop:.1f}%"
+                peer_txt = f"{v_peer:.1f}%"
+                dag = "†" if is_trunc else ""
+                delta_line = f"{dpp:+.1f} pp{dag}"
+                favors_lop = dpp > 0.0
+                label_pad = ylim_hi * 0.020
+                bracket_gap = ylim_hi * 0.088
+                tick_drop = ylim_hi * 0.025
+                txt_gap = ylim_hi * 0.016
+
+            hatch = "///" if is_trunc else None
+            ax.bar(
+                x_lop,
+                v_lop,
+                width=bw,
+                color=C_LOP,
+                edgecolor="#FFFFFF",
+                linewidth=0.9,
+                hatch=hatch,
+                zorder=3,
+            )
+            ax.bar(
+                x_peer,
+                v_peer,
+                width=bw,
+                color=C_PEER,
+                edgecolor="#FFFFFF",
+                linewidth=0.9,
+                hatch=hatch,
+                zorder=3,
+            )
+
+            ax.errorbar(
+                [x_lop, x_peer],
+                [v_lop, v_peer],
+                yerr=[
+                    [max(0.0, v_lop - ci_lop[0]), max(0.0, v_peer - ci_peer[0])],
+                    [max(0.0, ci_lop[1] - v_lop), max(0.0, ci_peer[1] - v_peer)],
+                ],
+                fmt="none",
+                ecolor="#1E293B",
+                elinewidth=1.55,
+                capsize=4.2,
+                capthick=1.35,
+                zorder=4,
+            )
+
+            ax.text(
+                x_lop,
+                ci_lop[1] + label_pad,
+                lop_txt,
+                ha="center",
+                va="bottom",
+                fontsize=8.6 if metric == "binary" else 9.0,
+                fontweight="bold",
+                color=C_LOP,
+                zorder=5,
+            )
+            ax.text(
+                x_peer,
+                ci_peer[1] + label_pad,
+                peer_txt,
+                ha="center",
+                va="bottom",
+                fontsize=8.6 if metric == "binary" else 9.0,
+                fontweight="normal",
+                color=C_PEER_TXT,
+                zorder=5,
+            )
+
+            stars = sig_stars(p_val)
+            is_sig_win = (stars != "ns") and favors_lop
+            if is_sig_win:
+                b_col = C_TEAL if is_trunc else C_WIN
+                b_fw = "bold"
+                b_lw = 1.65
+            else:
+                b_col = C_MUTED
+                b_fw = "normal"
+                b_lw = 1.15
+
+            y_br = max(ci_lop[1], ci_peer[1]) + bracket_gap
+            ax.plot(
+                [x_lop, x_lop, x_peer, x_peer],
+                [y_br - tick_drop, y_br, y_br, y_br - tick_drop],
+                color=b_col,
+                linewidth=b_lw,
+                zorder=5,
+            )
+            br_label = f"{delta_line}\np={fmt_p(p_val)} ({stars})"
+            ax.text(
+                xc[gi],
+                y_br + txt_gap,
+                br_label,
+                ha="center",
+                va="bottom",
+                fontsize=8.7,
+                fontweight=b_fw,
+                color=b_col,
+                linespacing=1.18,
+                zorder=6,
+            )
+
+        ax.set_xticks(xc)
+        ax.set_xticklabels([g[0] for g in groups], fontsize=8.3, color=C_SLATE)
+        ax.set_xlim(-0.56, 1.74)
+        ax.set_ylim(0.0, ylim_hi)
+        if yticks is not None:
+            ax.set_yticks(yticks)
+        if metric == "cost":
+            ax.yaxis.set_major_formatter(mticker.FormatStrFormatter("$%.2f"))
+        else:
+            ax.yaxis.set_major_formatter(mticker.FormatStrFormatter("%.0f%%"))
+        ax.set_title(title, pad=8, fontsize=10.8, color=C_SLATE)
+        ax.set_ylabel(ylabel, labelpad=5, fontsize=9.2)
+
+    r1_groups = [
+        (f"Claude Sonnet 5.5 (n={s82['n_pairs']})\nlocal-operator vs. Claude Code", s82, False),
+        (f"GPT-6.2 Sol† (n={sol_pre['n_pairs']})\nlocal-operator vs. Codex CLI", sol_pre, True),
+    ]
+    r2_groups = [
+        (
+            f"Claude Sonnet 5.5 (n={d20_son['n_pairs']})\nlocal-operator vs. Claude Code",
+            d20_son,
+            False,
+        ),
+        (f"GPT-6.2 Sol (n={d20_sol['n_pairs']})\nlocal-operator vs. Codex CLI", d20_sol, False),
+    ]
+
+    # Row 1 panels
+    _draw_grouped_panel(
+        fig.add_subplot(gs_r1[0, 0]),
+        r1_groups,
+        "cost",
+        "A1. Mean Wire Cost / Task (Lower Is Better)",
+        "Wire Cost per Task (USD)",
+        ylim_hi=1.82,
+        yticks=[0.0, 0.4, 0.8, 1.2, 1.6],
+    )
+    _draw_grouped_panel(
+        fig.add_subplot(gs_r1[0, 1]),
+        r1_groups,
+        "binary",
+        "B1. Strict Binary Completion (Higher Is Better)",
+        "Exact 1.0 Pass Rate (%)",
+        ylim_hi=100.0,
+        yticks=[0, 20, 40, 60, 80],
+    )
+    _draw_grouped_panel(
+        fig.add_subplot(gs_r1[0, 2]),
+        r1_groups,
+        "partial",
+        "C1. Mean Partial Score (Higher Is Better)",
+        "Mean Partial Score (%)",
+        ylim_hi=124.0,
+        yticks=[0, 25, 50, 75, 100],
+    )
+
+    # Row 2 panels
+    _draw_grouped_panel(
+        fig.add_subplot(gs_r2[0, 0]),
+        r2_groups,
+        "cost",
+        "A2. Mean Wire Cost / Task (Lower Is Better)",
+        "Wire Cost per Task (USD)",
+        ylim_hi=2.24,
+        yticks=[0.0, 0.5, 1.0, 1.5, 2.0],
+    )
+    _draw_grouped_panel(
+        fig.add_subplot(gs_r2[0, 1]),
+        r2_groups,
+        "binary",
+        "B2. Strict Binary Completion (Higher Is Better)",
+        "Exact 1.0 Pass Rate (%)",
+        ylim_hi=98.0,
+        yticks=[0, 20, 40, 60, 80],
+    )
+    _draw_grouped_panel(
+        fig.add_subplot(gs_r2[0, 2]),
+        r2_groups,
+        "partial",
+        "C2. Mean Partial Score (Higher Is Better)",
+        "Mean Partial Score (%)",
+        ylim_hi=132.0,
+        yticks=[0, 25, 50, 75, 100],
+    )
+
+    x_cost_pct = d20_x["cost"]["pct_change"]
+    x_cost_p = d20_x["cost"]["cluster_perm_delta_p"]
+    x_part_d = d20_x["partial"]["delta_pp"]
+    x_part_p = d20_x["partial"]["cluster_perm_p"]
+    fig.text(
+        0.5,
+        0.012,
+        "Error bars: arm-level 95% CIs (Wilson for binary; 10k seeded bootstrap for cost & "
+        "partial). Brackets show within-task paired two-sided 100k permutation p-values "
+        "(cPerm; * p < 0.05, ** p < 0.01, *** p < 0.001, ns ≥ 0.05).\n"
+        "Paired cost savings are highly significant even when arm CIs overlap due to "
+        "between-task variance. †GPT-6.2 Sol offline-82 halted after "
+        f"{sol_pre['n_pairs']} clean pairs by upstream OpenAI/OpenRouter HTTP 403 "
+        "(hatched bars; early-finishing subset).\n"
+        f"Secondary cross-model Dev20 pooling ({d20_x['n_pairs']} pairs / "
+        f"{d20_x['n_task_clusters']} unique task clusters, never pooled with offline-82): "
+        f"Cost {x_cost_pct:+.1f}% (p={fmt_p(x_cost_p)} {sig_stars(x_cost_p)}), "
+        f"Mean Partial {x_part_d:+.1f} pp (p={fmt_p(x_part_p)} {sig_stars(x_part_p)}).",
+        ha="center",
+        fontsize=7.9,
+        color=C_MUTED,
+        linespacing=1.28,
+    )
+    _save_fig(fig, out_svg, also_png, png_dir)
+
+
+def build_fig2_frontier(
+    summary: dict[str, Any],
+    episodes: list[dict[str, Any]],
+    out_svg: Path,
+    also_png: bool,
+    png_dir: Path | None,
+) -> None:
+    """Figure 2: Redesigned, Ultra-Legible 1x2 Combined Cost x Performance Frontier Matrix."""
+    plt, mticker, Line2D, FancyArrowPatch, _ = _mpl()
+    fig = plt.figure(figsize=(16.0, 7.8), dpi=150)
+    gs = fig.add_gridspec(
         1,
         2,
-        left=0.065,
-        right=0.975,
-        top=0.805,
-        bottom=0.495,
-        wspace=0.17,
+        left=0.068,
+        right=0.978,
+        top=0.765,
+        bottom=0.175,
+        wspace=0.16,
     )
-    gs_bot = fig.add_gridspec(
+
+    s82 = summary["primary_offline82_sonnet55"]["all82_itt"]
+    sol_pre = summary["truncated_offline82_sol62_pre403"]["pre403_clean_scored"]
+    d20_son = summary["dev20_dual_model_canary"]["sonnet55"]
+    d20_sol = summary["dev20_dual_model_canary"]["sol62"]
+    save_pct_82 = abs(float(s82["cost"]["pct_change"]))
+    total_priced = sum(int(e["priced_requests"]) for e in episodes)
+
+    fig.suptitle(
+        f"OSWorld 2.1 (Gen 35): Combined Cost × Performance Frontier "
+        f"({save_pct_82:.0f}% Lower Cost at Matched-to-Higher Accuracy)",
+        fontsize=14.8,
+        fontweight="bold",
+        color=C_SLATE,
+        y=0.958,
+    )
+    fig.text(
+        0.5,
+        0.910,
+        "Each arrow traces the exact paired move from Peer CLI (○ open circle) → "
+        f"local-operator {summary['local_operator_version']} (● filled circle) "
+        f"on identical tasks  |  All three complete waves move up-left  |  "
+        f"{total_priced:,} metered calls",
+        ha="center",
+        fontsize=9.6,
+        color=C_MUTED,
+    )
+
+    def _draw_frontier(
+        ax: Axes, metric: str, title: str, ylabel: str, ylim: tuple[float, float]
+    ) -> None:
+        ax.set_xlim(0.44, 1.72)
+        ax.set_ylim(*ylim)
+        ax.grid(True, linestyle="--", linewidth=0.65, color=C_GRID, alpha=0.9, zorder=0)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+
+        ax.text(
+            0.024,
+            0.962,
+            "↖  BETTER & CHEAPER",
+            transform=ax.transAxes,
+            fontsize=9.2,
+            fontweight="bold",
+            color=C_WIN,
+            va="top",
+            ha="left",
+            bbox=dict(
+                boxstyle="round,pad=0.32",
+                facecolor=C_WIN_BG,
+                edgecolor="#A7F3D0",
+                linewidth=1.0,
+            ),
+            zorder=6,
+        )
+
+        # Unified encoding: 1 color per series; open circle = Peer CLI, filled circle = lop
+        series = [
+            (f"Primary offline-82 · Sonnet 5.5 (n={s82['n_pairs']})", s82, True, C_LOP),
+            (f"Dev20 Canary · Sonnet 5.5 (n={d20_son['n_pairs']})", d20_son, False, C_EXP),
+            (f"Dev20 Canary · GPT-6.2 Sol (n={d20_sol['n_pairs']})", d20_sol, False, C_TEAL),
+        ]
+
+        for lbl, st, is_primary, col in series:
+            lx = float(st["cost"]["lop_mean_usd"])
+            px = float(st["cost"]["peer_mean_usd"])
+            lx_ci = st["cost"]["lop_mean_usd_ci95"]
+            px_ci = st["cost"]["peer_mean_usd_ci95"]
+            if metric == "binary":
+                ly = 100.0 * float(st["binary"]["lop_rate"])
+                py = 100.0 * float(st["binary"]["peer_rate"])
+                ly_ci = [100.0 * float(v) for v in st["binary"]["lop_ci95"]]
+                py_ci = [100.0 * float(v) for v in st["binary"]["peer_ci95"]]
+                acc_p = float(st["binary"]["cluster_perm_p"])
+                acc_st = sig_stars(acc_p)
+                acc_tag = f" {acc_st}" if acc_st != "ns" else " (ns)"
+                delta_str = f"Binary {st['binary']['delta_pp']:+.1f} pp{acc_tag}"
+            else:
+                ly = 100.0 * float(st["partial"]["lop_mean"])
+                py = 100.0 * float(st["partial"]["peer_mean"])
+                ly_ci = [100.0 * float(v) for v in st["partial"]["lop_ci95"]]
+                py_ci = [100.0 * float(v) for v in st["partial"]["peer_ci95"]]
+                acc_p = float(st["partial"]["cluster_perm_p"])
+                acc_st = sig_stars(acc_p)
+                acc_tag = f" {acc_st}" if acc_st != "ns" else " (ns)"
+                delta_str = f"Partial {st['partial']['delta_pp']:+.1f} pp{acc_tag}"
+
+            # Translucent matching-color 95% CI crosshairs keep the trajectories dominant
+            lw_ci = 1.65 if is_primary else 1.15
+            alpha_ci = 0.36 if is_primary else 0.24
+            ms_peer = 11.2 if is_primary else 9.0
+            ms_lop = 12.2 if is_primary else 9.8
+
+            ax.errorbar(
+                px,
+                py,
+                xerr=[[max(0.0, px - px_ci[0])], [max(0.0, px_ci[1] - px)]],
+                yerr=[[max(0.0, py - py_ci[0])], [max(0.0, py_ci[1] - py)]],
+                fmt="none",
+                ecolor=col,
+                elinewidth=lw_ci,
+                capsize=3.0,
+                alpha=alpha_ci,
+                zorder=2,
+            )
+            ax.errorbar(
+                lx,
+                ly,
+                xerr=[[max(0.0, lx - lx_ci[0])], [max(0.0, lx_ci[1] - lx)]],
+                yerr=[[max(0.0, ly - ly_ci[0])], [max(0.0, ly_ci[1] - ly)]],
+                fmt="none",
+                ecolor=col,
+                elinewidth=lw_ci,
+                capsize=3.0,
+                alpha=alpha_ci,
+                zorder=2,
+            )
+
+            arrow = FancyArrowPatch(
+                (px, py),
+                (lx, ly),
+                arrowstyle="-|>,head_length=8.5,head_width=4.8",
+                color=col,
+                linewidth=3.1 if is_primary else 2.2,
+                linestyle="-" if is_primary else "--",
+                shrinkA=8.5,
+                shrinkB=9.5,
+                zorder=4,
+            )
+            ax.add_patch(arrow)
+
+            # Open white-filled marker = Peer CLI
+            ax.plot(
+                px,
+                py,
+                marker="o",
+                markersize=ms_peer,
+                markerfacecolor="#FFFFFF",
+                markeredgecolor=col,
+                markeredgewidth=2.5 if is_primary else 2.1,
+                zorder=5,
+            )
+            # Solid filled marker = local-operator
+            ax.plot(
+                lx,
+                ly,
+                marker="o",
+                markersize=ms_lop,
+                markerfacecolor=col,
+                markeredgecolor="#FFFFFF",
+                markeredgewidth=1.6,
+                zorder=6,
+            )
+
+            cost_pct = float(st["cost"]["pct_change"])
+            c_stars = sig_stars(float(st["cost"]["cluster_perm_delta_p"]))
+            star_txt = f" {c_stars}" if c_stars != "ns" else " (ns)"
+            tag = f"{lbl}\nCost {cost_pct:+.1f}%{star_txt}  |  {delta_str}"
+
+            # Clean open-corner callouts with short non-crossing pointers
+            if is_primary:
+                if metric == "binary":
+                    anchor_xy = (0.95, 38.2)
+                    ann_x, ann_y = 1.43, 52.5
+                else:
+                    anchor_xy = (0.95, 70.7)
+                    ann_x, ann_y = 1.44, 84.5
+            elif "Sonnet" in lbl:
+                if metric == "binary":
+                    anchor_xy = (1.03, 20.5)
+                    ann_x, ann_y = 0.72, 6.2
+                else:
+                    anchor_xy = (1.10, 67.8)
+                    ann_x, ann_y = 1.44, 48.0
+            else:
+                if metric == "binary":
+                    anchor_xy = (0.79, 41.2)
+                    ann_x, ann_y = 1.18, 67.5
+                else:
+                    anchor_xy = (0.79, 83.2)
+                    ann_x, ann_y = 1.22, 97.5
+
+            ax.annotate(
+                tag,
+                xy=anchor_xy,
+                xytext=(ann_x, ann_y),
+                fontsize=9.1 if is_primary else 8.7,
+                fontweight="bold" if is_primary else "normal",
+                color=C_SLATE,
+                ha="center",
+                va="center",
+                linespacing=1.28,
+                bbox=dict(
+                    boxstyle="round,pad=0.38",
+                    facecolor="#FFFFFF",
+                    edgecolor=col,
+                    linewidth=1.55 if is_primary else 1.1,
+                    alpha=0.98,
+                ),
+                arrowprops=dict(arrowstyle="-", color=col, lw=1.15, alpha=0.8),
+                zorder=7,
+            )
+
+        ax.set_title(title, pad=10, fontsize=11.8, color=C_SLATE)
+        ax.set_xlabel(
+            "Mean Wire Cost per Task (USD, exact OpenRouter metered; lower is better)",
+            labelpad=7,
+            fontsize=9.8,
+        )
+        ax.set_ylabel(ylabel, labelpad=7, fontsize=9.8)
+        ax.xaxis.set_major_formatter(mticker.FormatStrFormatter("$%.2f"))
+        ax.yaxis.set_major_formatter(mticker.FormatStrFormatter("%.0f%%"))
+
+    _draw_frontier(
+        fig.add_subplot(gs[0, 0]),
+        "binary",
+        "A. Cost vs. Strict Binary Completion (exact 1.0)",
+        "Strict Binary Completion (%)",
+        (0.0, 74.0),
+    )
+    _draw_frontier(
+        fig.add_subplot(gs[0, 1]),
+        "partial",
+        "B. Cost vs. Mean Partial Checkpoint Score",
+        "Mean Partial Score (%)",
+        (42.0, 104.0),
+    )
+
+    legend_handles = [
+        Line2D(
+            [0],
+            [0],
+            marker="o",
+            color="w",
+            markerfacecolor="#FFFFFF",
+            markeredgecolor=C_SLATE,
+            markeredgewidth=2.2,
+            markersize=9.0,
+            label="Peer CLI: Claude Code / Codex (open circle)",
+        ),
+        Line2D(
+            [0],
+            [0],
+            marker="o",
+            color="w",
+            markerfacecolor=C_SLATE,
+            markeredgecolor="#FFFFFF",
+            markeredgewidth=1.4,
+            markersize=9.6,
+            label=f"local-operator {summary['local_operator_version']} (filled circle)",
+        ),
+        Line2D(
+            [0, 1],
+            [0, 0],
+            color=C_SLATE,
+            lw=2.2,
+            marker=">",
+            markersize=6.5,
+            markevery=[1],
+            label="Arrow: Peer → local-operator paired shift",
+        ),
+        Line2D(
+            [0],
+            [0],
+            color=C_LOP,
+            lw=3.0,
+            linestyle="-",
+            label=f"Primary offline-82 · Sonnet 5.5 (n={s82['n_pairs']})",
+        ),
+        Line2D(
+            [0],
+            [0],
+            color=C_EXP,
+            lw=2.2,
+            linestyle="--",
+            label=f"Dev20 Canary · Sonnet 5.5 (n={d20_son['n_pairs']})",
+        ),
+        Line2D(
+            [0],
+            [0],
+            color=C_TEAL,
+            lw=2.2,
+            linestyle="--",
+            label=f"Dev20 Canary · GPT-6.2 Sol (n={d20_sol['n_pairs']})",
+        ),
+    ]
+    fig.legend(
+        handles=legend_handles,
+        loc="upper center",
+        bbox_to_anchor=(0.5, 0.880),
+        ncol=3,
+        frameon=True,
+        facecolor="#F8FAFC",
+        edgecolor="#CBD5E1",
+        fontsize=8.9,
+        columnspacing=1.5,
+        handletextpad=0.6,
+    )
+
+    fig.text(
+        0.5,
+        0.025,
+        "Translucent crosshairs show arm-level 95% CIs (Wilson for binary; 10k seeded bootstrap "
+        "for cost & partial). Callout tags report paired two-sided 100k permutation significance "
+        "(* p < 0.05, ** p < 0.01, *** p < 0.001, ns ≥ 0.05).\n"
+        f"Complete cohorts only: truncated GPT-6.2 Sol offline-82 Pre-403† "
+        f"(n={sol_pre['n_pairs']} pairs before OpenAI/OpenRouter HTTP 403) "
+        "is shown separately in Figures 1 and 3.",
+        ha="center",
+        fontsize=8.3,
+        color=C_MUTED,
+        linespacing=1.32,
+    )
+    _save_fig(fig, out_svg, also_png, png_dir)
+
+
+def build_fig3_spend_ratio_and_cpp(
+    summary: dict[str, Any],
+    out_svg: Path,
+    also_png: bool,
+    png_dir: Path | None,
+) -> None:
+    """Figure 3: Pooled Wire Spend Ratio R Forest Plot & Cost per Solved Binary Pass."""
+    plt, mticker, _, _, _ = _mpl()
+    fig = plt.figure(figsize=(16.4, 6.2), dpi=150)
+    gs = fig.add_gridspec(
         1,
         2,
         width_ratios=[1.15, 0.95],
         left=0.195,
-        right=0.975,
-        top=0.395,
-        bottom=0.105,
-        wspace=0.48,
+        right=0.978,
+        top=0.805,
+        bottom=0.200,
+        wspace=0.47,
     )
 
     s82 = summary["primary_offline82_sonnet55"]["all82_itt"]
@@ -927,323 +1679,25 @@ def build_fig1_hero(
     sol_pre = summary["truncated_offline82_sol62_pre403"]["pre403_clean_scored"]
     sol_pre_u = summary["truncated_offline82_sol62_pre403"]["pre403_unexposed_scored"]
 
-    total_priced = sum(int(e["priced_requests"]) for e in episodes)
-    save_pct_82 = abs(float(s82["cost"]["pct_change"]))
-
     fig.suptitle(
-        f"OSWorld 2.1 (Gen 35): Combined Cost & Performance Frontier "
-        f"({save_pct_82:.0f}% Lower Cost at Matched-to-Higher Accuracy)",
+        "OSWorld 2.1 (Gen 35): Pooled Wire Spend Ratios (R) & Cost per Strict Binary Pass ($/Pass)",
         fontsize=14.6,
         fontweight="bold",
         color=C_SLATE,
-        y=0.968,
+        y=0.955,
     )
-    sha_short = summary["local_operator_commit"][:11]
     fig.text(
         0.5,
-        0.930,
-        f"local-operator {summary['local_operator_version']} ({sha_short}) "
-        f"vs. Claude Code 2.1.337 & Codex CLI 0.174.0  |  "
-        f"Judge/Sim: claude-sonnet-4.6  |  "
-        f"Metered USD ({total_priced:,}/{total_priced:,} priced calls)",
+        0.898,
+        "Exact Student-t paired Fieller 95% CIs on R = sum(lop) / sum(peer) across all cohorts "
+        "(including strictly blinded unexposed-62 & pre-403 Sol†)  |  Two-sided cPerm & cWilc",
         ha="center",
-        fontsize=9.6,
+        fontsize=9.5,
         color=C_MUTED,
     )
 
-    # ---- Helper for Frontier Panels A & B ----
-    def _draw_frontier(
-        ax: plt.Axes, metric: str, title: str, ylabel: str, ylim: tuple[float, float]
-    ) -> None:
-        ax.set_xlim(0.45, 1.68)
-        ax.set_ylim(*ylim)
-        ax.grid(True, linestyle="--", linewidth=0.6, color=C_GRID, alpha=0.9, zorder=0)
-        ax.spines["top"].set_visible(False)
-        ax.spines["right"].set_visible(False)
-
-        ax.text(
-            0.022,
-            0.962,
-            "↖  BETTER & CHEAPER",
-            transform=ax.transAxes,
-            fontsize=8.4,
-            fontweight="bold",
-            color=C_WIN,
-            va="top",
-            ha="left",
-            bbox=dict(
-                boxstyle="round,pad=0.28",
-                facecolor=C_WIN_BG,
-                edgecolor="#A7F3D0",
-                linewidth=0.9,
-            ),
-            zorder=5,
-        )
-
-        # Iso-$/pass reference contours for Panel A only
-        if metric == "binary":
-            xs = np.linspace(0.45, 1.68, 220)
-            for usd_per_pass, lbl_x, y_shift, va_align in [
-                (1.5, 0.56, -1.3, "top"),
-                (2.0, 0.56, -1.3, "top"),
-                (3.0, 1.60, 0.9, "bottom"),
-                (5.0, 1.56, -1.3, "top"),
-            ]:
-                ys = 100.0 * (xs / usd_per_pass)
-                mask = (ys >= ylim[0]) & (ys <= ylim[1])
-                if np.any(mask):
-                    ax.plot(
-                        xs[mask],
-                        ys[mask],
-                        linestyle=":",
-                        linewidth=0.85,
-                        color="#94A3B8",
-                        alpha=0.75,
-                        zorder=1,
-                    )
-                    lbl_y = 100.0 * (lbl_x / usd_per_pass)
-                    if ylim[0] + 2 < lbl_y < ylim[1] - 2:
-                        ax.text(
-                            lbl_x,
-                            lbl_y + y_shift,
-                            f"${usd_per_pass:.2f}/pass",
-                            fontsize=7.6,
-                            color="#64748B",
-                            rotation=24 if usd_per_pass <= 2.0 else 13,
-                            ha="center",
-                            va=va_align,
-                            zorder=1,
-                        )
-
-        series = [
-            ("Primary offline-82\nSonnet 5.5 (n=82)", s82, True, C_WIN),
-            ("Dev20 Canary\nSonnet 5.5 (n=20)", d20_son, False, C_EXP),
-            ("Dev20 Canary\nGPT-6.2 Sol (n=20)", d20_sol, False, C_TEAL),
-        ]
-
-        for lbl, st, is_primary, vec_col in series:
-            lx = st["cost"]["lop_mean_usd"]
-            px = st["cost"]["peer_mean_usd"]
-            lx_ci = st["cost"]["lop_mean_usd_ci95"]
-            px_ci = st["cost"]["peer_mean_usd_ci95"]
-            if metric == "binary":
-                ly = 100.0 * st["binary"]["lop_rate"]
-                py = 100.0 * st["binary"]["peer_rate"]
-                ly_ci = [100.0 * v for v in st["binary"]["lop_ci95"]]
-                py_ci = [100.0 * v for v in st["binary"]["peer_ci95"]]
-                acc_p = st["binary"]["cluster_perm_p"]
-                acc_st = sig_stars(acc_p)
-                acc_tag = f" {acc_st}" if acc_st != "ns" else " (ns)"
-                delta_str = f"{st['binary']['delta_pp']:+.1f} pp{acc_tag}"
-            else:
-                ly = 100.0 * st["partial"]["lop_mean"]
-                py = 100.0 * st["partial"]["peer_mean"]
-                ly_ci = [100.0 * v for v in st["partial"]["lop_ci95"]]
-                py_ci = [100.0 * v for v in st["partial"]["peer_ci95"]]
-                acc_p = st["partial"]["cluster_perm_p"]
-                acc_st = sig_stars(acc_p)
-                acc_tag = f" {acc_st}" if acc_st != "ns" else " (ns)"
-                delta_str = f"{st['partial']['delta_pp']:+.1f} pp{acc_tag}"
-
-            lw_ci = 1.6 if is_primary else 1.0
-            alpha_ci = 0.72 if is_primary else 0.42
-            ms = 11.0 if is_primary else 8.4
-
-            ax.errorbar(
-                px,
-                py,
-                xerr=[[max(0.0, px - px_ci[0])], [max(0.0, px_ci[1] - px)]],
-                yerr=[[max(0.0, py - py_ci[0])], [max(0.0, py_ci[1] - py)]],
-                fmt="none",
-                ecolor=C_PEER,
-                elinewidth=lw_ci,
-                capsize=2.8,
-                alpha=alpha_ci,
-                zorder=2,
-            )
-            ax.errorbar(
-                lx,
-                ly,
-                xerr=[[max(0.0, lx - lx_ci[0])], [max(0.0, lx_ci[1] - lx)]],
-                yerr=[[max(0.0, ly - ly_ci[0])], [max(0.0, ly_ci[1] - ly)]],
-                fmt="none",
-                ecolor=C_LOP,
-                elinewidth=lw_ci,
-                capsize=2.8,
-                alpha=alpha_ci,
-                zorder=2,
-            )
-
-            arrow = FancyArrowPatch(
-                (px, py),
-                (lx, ly),
-                arrowstyle="-|>,head_length=7.5,head_width=4.2",
-                color=vec_col,
-                linewidth=2.6 if is_primary else 1.8,
-                linestyle="-" if is_primary else "--",
-                shrinkA=7.0,
-                shrinkB=8.0,
-                zorder=4,
-            )
-            ax.add_patch(arrow)
-
-            ax.plot(
-                px,
-                py,
-                marker="o" if is_primary else "s",
-                markersize=ms - 1.5,
-                color=C_PEER,
-                markeredgecolor="#FFFFFF",
-                markeredgewidth=1.2,
-                zorder=5,
-            )
-            ax.plot(
-                lx,
-                ly,
-                marker="D" if is_primary else "^",
-                markersize=ms,
-                color=C_LOP,
-                markeredgecolor="#FFFFFF",
-                markeredgewidth=1.3,
-                zorder=6,
-            )
-
-            cost_pct = st["cost"]["pct_change"]
-            c_stars = sig_stars(st["cost"]["cluster_perm_delta_p"])
-            star_txt = f" {c_stars}" if c_stars != "ns" else " (ns)"
-            tag = f"{lbl}\nCost {cost_pct:+.1f}%{star_txt}  |  {delta_str}"
-
-            # Place callouts strictly outside the CI-whisker & arrow envelope
-            # with non-crossing leader anchors.
-            if is_primary:
-                if metric == "binary":
-                    anchor_xy = (0.95, 38.2)
-                    ann_x, ann_y = 1.43, 47.0
-                else:
-                    anchor_xy = (0.96, 70.6)
-                    ann_x, ann_y = 1.44, 86.2
-            elif "Sonnet" in lbl:
-                if metric == "binary":
-                    anchor_xy = (0.88, 25.0)
-                    ann_x, ann_y = 0.65, 5.8
-                else:
-                    anchor_xy = (1.08, 68.1)
-                    ann_x, ann_y = 1.45, 47.2
-            else:
-                if metric == "binary":
-                    anchor_xy = (0.795, 41.2)
-                    ann_x, ann_y = 1.15, 62.0
-                else:
-                    anchor_xy = (0.795, 83.2)
-                    ann_x, ann_y = 1.18, 94.8
-
-            ax.annotate(
-                tag,
-                xy=anchor_xy,
-                xytext=(ann_x, ann_y),
-                fontsize=8.2 if is_primary else 7.8,
-                fontweight="bold" if is_primary else "normal",
-                color=C_SLATE,
-                ha="center",
-                va="center",
-                bbox=dict(
-                    boxstyle="round,pad=0.32",
-                    facecolor="#FFFFFF",
-                    edgecolor=vec_col,
-                    linewidth=1.35 if is_primary else 0.95,
-                    alpha=0.97,
-                ),
-                arrowprops=dict(arrowstyle="-", color=vec_col, lw=0.95, alpha=0.72),
-                zorder=7,
-            )
-
-        ax.set_title(title, pad=10, color=C_SLATE)
-        ax.set_xlabel(
-            "Mean Wire Cost per Task (USD, exact OpenRouter metered; lower is better)",
-            labelpad=6,
-        )
-        ax.set_ylabel(ylabel, labelpad=6)
-        ax.xaxis.set_major_formatter(mticker.FormatStrFormatter("$%.2f"))
-        ax.yaxis.set_major_formatter(mticker.FormatStrFormatter("%.0f%%"))
-
-    ax_a = fig.add_subplot(gs_top[0, 0])
-    _draw_frontier(
-        ax_a,
-        "binary",
-        "A. Cost vs. Strict Binary Completion (exact 1.0)",
-        "Strict Binary Completion (%)",
-        (0.0, 68.0),
-    )
-
-    ax_b = fig.add_subplot(gs_top[0, 1])
-    _draw_frontier(
-        ax_b,
-        "partial",
-        "B. Cost vs. Mean Partial Checkpoint Score",
-        "Mean Partial Score (%)",
-        (42.0, 99.5),
-    )
-
-    legend_handles = [
-        Line2D(
-            [0],
-            [0],
-            marker="D",
-            color="w",
-            markerfacecolor=C_LOP,
-            markersize=8.5,
-            label="local-operator 0.134.10 (offline-82 primary)",
-        ),
-        Line2D(
-            [0],
-            [0],
-            marker="o",
-            color="w",
-            markerfacecolor=C_PEER,
-            markersize=8.0,
-            label="Claude Code 2.1.337 (offline-82 primary)",
-        ),
-        Line2D(
-            [0],
-            [0],
-            marker="^",
-            color="w",
-            markerfacecolor=C_LOP,
-            markersize=8.0,
-            label="local-operator 0.134.10 (dev20 canary)",
-        ),
-        Line2D(
-            [0],
-            [0],
-            marker="s",
-            color="w",
-            markerfacecolor=C_PEER,
-            markersize=7.5,
-            label="Peer CLI: Claude Code / Codex (dev20)",
-        ),
-        Line2D(
-            [0],
-            [0],
-            color=C_WIN,
-            lw=2.3,
-            label="Paired shift (Peer → local-operator; solid=offline-82, dashed=dev20)",
-        ),
-    ]
-    fig.legend(
-        handles=legend_handles,
-        loc="upper center",
-        bbox_to_anchor=(0.5, 0.905),
-        ncol=3,
-        frameon=True,
-        facecolor="#F8FAFC",
-        edgecolor="#CBD5E1",
-        fontsize=8.3,
-        columnspacing=1.3,
-        handletextpad=0.5,
-    )
-
-    # ---- Panel C (Bottom-Left): Pooled Wire Spend Ratio R Forest Plot ----
-    ax_c = fig.add_subplot(gs_bot[0, 0])
+    # ---- Panel A: Pooled Wire Spend Ratio R Forest Plot ----
+    ax_a = fig.add_subplot(gs[0, 0])
     forest_rows = [
         (f"Sonnet 5.5 · offline-82 ITT ({s82['n_pairs']}p)", s82, C_WIN, True),
         (f"Sonnet 5.5 · offline-82 Scored ({s80['n_pairs']}p)", s80, C_WIN, True),
@@ -1257,63 +1711,66 @@ def build_fig1_hero(
     n_rows = len(forest_rows)
     y_pos = np.arange(n_rows)[::-1]
 
-    ax_c.axvspan(0.42, 1.0, color=C_WIN_BG, alpha=0.55, zorder=0)
-    ax_c.axvline(1.0, color="#64748B", linestyle="--", linewidth=1.1, zorder=1)
-    ax_c.axhline(3.5, color="#CBD5E1", linestyle=":", linewidth=0.9, zorder=1)
-    ax_c.axhline(1.5, color="#CBD5E1", linestyle=":", linewidth=0.9, zorder=1)
-    ax_c.grid(axis="x", linestyle="--", linewidth=0.6, color=C_GRID, zorder=0)
+    ax_a.axvspan(0.42, 1.0, color=C_WIN_BG, alpha=0.55, zorder=0)
+    ax_a.axvline(1.0, color="#64748B", linestyle="--", linewidth=1.1, zorder=1)
+    ax_a.axhline(3.5, color="#CBD5E1", linestyle=":", linewidth=0.9, zorder=1)
+    ax_a.axhline(1.5, color="#CBD5E1", linestyle=":", linewidth=0.9, zorder=1)
+    ax_a.grid(axis="x", linestyle="--", linewidth=0.6, color=C_GRID, zorder=0)
 
-    for idx, (label, st, col, is_bold) in enumerate(forest_rows):
+    for idx, (_label, st, col, is_bold) in enumerate(forest_rows):
         y = y_pos[idx]
-        r = st["cost"]["ratio_of_sums"]
+        r = float(st["cost"]["ratio_of_sums"])
         lo, hi = st["cost"]["fieller_ci95"]
-        p_perm = st["cost"]["cluster_perm_delta_p"]
-        p_wilc = st["cost"]["cluster_wilcoxon_p"]
+        p_perm = float(st["cost"]["cluster_perm_delta_p"])
+        p_wilc = float(st["cost"]["cluster_wilcoxon_p"])
         st_p = sig_stars(p_perm)
         st_w = sig_stars(p_wilc)
 
-        ax_c.errorbar(
+        ax_a.errorbar(
             r,
             y,
             xerr=[[r - lo], [hi - r]],
             fmt="o",
             color=col,
-            markersize=7.0 if is_bold else 6.0,
-            elinewidth=2.0 if is_bold else 1.5,
-            capsize=3.0,
+            markersize=7.4 if is_bold else 6.4,
+            elinewidth=2.1 if is_bold else 1.6,
+            capsize=3.2,
             zorder=4,
         )
-        pct = st["cost"]["pct_change"]
+        pct = float(st["cost"]["pct_change"])
         stat_str = (
             f"{r:.3f}× ({pct:+.1f}%) | " f"P={fmt_p(p_perm)} ({st_p}) · W={fmt_p(p_wilc)} ({st_w})"
         )
-        ax_c.text(
+        ax_a.text(
             1.13,
             y,
             stat_str,
             va="center",
             ha="left",
-            fontsize=8.0,
+            fontsize=8.4,
             fontweight="bold" if (st_p != "ns" or st_w != "ns") else "normal",
             color=C_WIN if (r < 1.0 and st_p != "ns") else C_MUTED,
         )
 
-    ax_c.set_yticks(y_pos)
-    ax_c.set_yticklabels([r[0] for r in forest_rows], fontsize=8.4)
-    ax_c.set_xlim(0.42, 2.04)
-    ax_c.set_xticks([0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1])
-    ax_c.set_xticklabels(["0.5×", "0.6×", "0.7×", "0.8×", "0.9×", "1.0×", "1.1×"])
-    ax_c.set_ylim(-0.65, n_rows - 0.35)
-    ax_c.spines["top"].set_visible(False)
-    ax_c.spines["right"].set_visible(False)
-    ax_c.set_title("C. Pooled Wire Spend Ratio R = sum(lop) / sum(peer) (95% Fieller CI)", pad=9)
+    ax_a.set_yticks(y_pos)
+    ax_a.set_yticklabels([r[0] for r in forest_rows], fontsize=8.8)
+    ax_a.set_xlim(0.42, 2.08)
+    ax_a.set_xticks([0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1])
+    ax_a.set_xticklabels(["0.5×", "0.6×", "0.7×", "0.8×", "0.9×", "1.0×", "1.1×"])
+    ax_a.set_ylim(-0.65, n_rows - 0.35)
+    ax_a.spines["top"].set_visible(False)
+    ax_a.spines["right"].set_visible(False)
+    ax_a.set_title("A. Pooled Wire Spend Ratio R = sum(lop) / sum(peer) (95% Fieller CI)", pad=10)
     _clip_bottom_spine(
-        ax_c, 0.42, 1.12, "Spend Ratio R (< 1.0× = local-operator cheaper; P=cPerm, W=cWilc)"
+        ax_a,
+        0.42,
+        1.12,
+        "Spend Ratio R (< 1.0× = local-operator cheaper; P=cPerm, W=cWilc)",
+        y_off=-0.145,
     )
 
-    # ---- Panel D (Bottom-Right): Cost per Solved Binary Pass ($/pass) ----
-    ax_d = fig.add_subplot(gs_bot[0, 1])
-    # Tuple: (label, stats, use_sig_emerald_badge)
+    # ---- Panel B: Cost per Solved Binary Pass ($/pass) ----
+    ax_b = fig.add_subplot(gs[0, 1])
     eff_rows = [
         (f"Sonnet 5.5 · offline-82 ITT ({s82['n_pairs']}p)", s82, True),
         (f"Sonnet 5.5 · Unexposed-62 ({u62['n_pairs']}p)", u62, True),
@@ -1325,17 +1782,16 @@ def build_fig1_hero(
     ye = np.arange(n_eff)[::-1]
     h = 0.34
 
-    ax_d.grid(axis="x", linestyle="--", linewidth=0.6, color=C_GRID, zorder=0)
-    # Group dividers matching Panel C (offline-82 primary / Pre-403† / dev20 canary)
-    ax_d.axhline(2.5, color="#CBD5E1", linestyle=":", linewidth=0.9, zorder=1)
-    ax_d.axhline(1.5, color="#CBD5E1", linestyle=":", linewidth=0.9, zorder=1)
+    ax_b.grid(axis="x", linestyle="--", linewidth=0.6, color=C_GRID, zorder=0)
+    ax_b.axhline(2.5, color="#CBD5E1", linestyle=":", linewidth=0.9, zorder=1)
+    ax_b.axhline(1.5, color="#CBD5E1", linestyle=":", linewidth=0.9, zorder=1)
 
-    for idx, (label, st, is_sig_win) in enumerate(eff_rows):
+    for idx, (_label, st, is_sig_win) in enumerate(eff_rows):
         y = ye[idx]
-        ul = st["cost"]["usd_per_solved_lop"]
-        up = st["cost"]["usd_per_solved_peer"]
+        ul = float(st["cost"]["usd_per_solved_lop"])
+        up = float(st["cost"]["usd_per_solved_peer"])
         pct = 100.0 * (ul / up - 1.0)
-        ax_d.barh(
+        ax_b.barh(
             y + h / 2,
             ul,
             height=h,
@@ -1343,9 +1799,9 @@ def build_fig1_hero(
             edgecolor="#FFFFFF",
             linewidth=0.6,
             zorder=3,
-            label="local-operator 0.134.10" if idx == 0 else None,
+            label=f"local-operator {summary['local_operator_version']}" if idx == 0 else None,
         )
-        ax_d.barh(
+        ax_b.barh(
             y - h / 2,
             up,
             height=h,
@@ -1356,82 +1812,86 @@ def build_fig1_hero(
             label="Peer CLI (Claude Code / Codex)" if idx == 0 else None,
         )
 
-        ax_d.text(
+        ax_b.text(
             ul + 0.14,
             y + h / 2,
             f"${ul:.2f}",
             va="center",
             ha="left",
-            fontsize=8.3,
+            fontsize=8.7,
             fontweight="bold",
             color=C_LOP,
         )
-        ax_d.text(
+        ax_b.text(
             up + 0.14,
             y - h / 2,
             f"${up:.2f}",
             va="center",
             ha="left",
-            fontsize=8.3,
+            fontsize=8.7,
             color=C_PEER_TXT,
         )
         badge_x = max(ul, up) + 1.25
-        ax_d.text(
+        ax_b.text(
             badge_x,
             y,
             f"{pct:+.1f}%",
             va="center",
             ha="left",
-            fontsize=8.2,
+            fontsize=8.6,
             fontweight="bold" if is_sig_win else "normal",
             color=C_WIN if is_sig_win else C_MUTED,
             bbox=dict(
-                boxstyle="round,pad=0.22",
+                boxstyle="round,pad=0.24",
                 facecolor=C_WIN_BG if is_sig_win else C_NEUTRAL_BG,
                 edgecolor="#A7F3D0" if is_sig_win else "#CBD5E1",
-                linewidth=0.8,
+                linewidth=0.85,
             ),
         )
 
-    ax_d.set_yticks(ye)
-    ax_d.set_yticklabels([r[0] for r in eff_rows], fontsize=8.4)
-    ax_d.set_xlim(0.0, 10.9)
-    ax_d.xaxis.set_major_formatter(mticker.FormatStrFormatter("$%.0f"))
-    ax_d.set_ylim(-0.6, n_eff - 0.35)
-    ax_d.spines["top"].set_visible(False)
-    ax_d.spines["right"].set_visible(False)
-    ax_d.set_title("D. Cost per Strict Binary Pass ($/Solved; Lower Is Better)", pad=9)
-    ax_d.set_xlabel("Wire Spend per Exact 1.0 Binary Pass (USD)", labelpad=6)
-    ax_d.legend(
-        loc="upper right", frameon=True, facecolor="#F8FAFC", edgecolor="#CBD5E1", fontsize=8.1
+    ax_b.set_yticks(ye)
+    ax_b.set_yticklabels([r[0] for r in eff_rows], fontsize=8.8)
+    ax_b.set_xlim(0.0, 10.9)
+    ax_b.xaxis.set_major_formatter(mticker.FormatStrFormatter("$%.0f"))
+    ax_b.set_ylim(-0.6, n_eff - 0.35)
+    ax_b.spines["top"].set_visible(False)
+    ax_b.spines["right"].set_visible(False)
+    ax_b.set_title("B. Cost per Strict Binary Pass ($/Solved; Lower Is Better)", pad=10)
+    ax_b.set_xlabel("Wire Spend per Exact 1.0 Binary Pass (USD)", labelpad=6)
+    ax_b.legend(
+        loc="upper right",
+        frameon=True,
+        framealpha=1.0,
+        facecolor="#F8FAFC",
+        edgecolor="#CBD5E1",
+        fontsize=8.5,
     )
 
     fig.text(
         0.5,
-        0.020,
-        "Error bars: 95% Wilson (binary) & 10k seeded bootstrap (partial, cost) in A–B; "
-        "exact Student-t paired Fieller 95% CIs in C. "
-        "Stars: * p < 0.05, ** p < 0.01, *** p < 0.001, ns ≥ 0.05 "
-        "(two-sided; P = 100k paired permutation, W = Wilcoxon signed-rank).\n"
-        "Panel D badges: emerald = cohort with statistically significant cost savings; "
-        "slate = truncated† or ns cohort. "
-        "†GPT-6.2 Sol Block 1 halted after 27 clean pairs by OpenAI/OpenRouter HTTP 403 "
-        "at 2026-12-27T14:54:04Z (never pooled with Sonnet 5.5 or dev20).",
+        0.028,
+        "Stars: * p < 0.05, ** p < 0.01, *** p < 0.001, ns ≥ 0.05 (two-sided; P = 100k paired "
+        "permutation, W = Wilcoxon signed-rank). Panel B badges: emerald = non-truncated cohort "
+        "with statistically significant cost savings; slate = truncated† or ns cohort.\n"
+        f"†GPT-6.2 Sol Block 1 halted after {sol_pre['n_pairs']} clean pairs by OpenAI/OpenRouter "
+        "HTTP 403 at 2026-12-27T14:54:04Z (never pooled with Sonnet 5.5 or dev20).",
         ha="center",
-        fontsize=7.9,
+        fontsize=8.1,
         color=C_MUTED,
+        linespacing=1.32,
     )
     _save_fig(fig, out_svg, also_png, png_dir)
 
 
-def build_fig2_cost_efficiency(
+def build_fig4_cost_efficiency(
     summary: dict[str, Any],
     pairs_by_wave: dict[str, list[dict[str, Any]]],
     out_svg: Path,
     also_png: bool,
     png_dir: Path | None,
 ) -> None:
-    """Figure 2: Paired Episode Wire Cost Scatter, Exact Billing Components & Runtime Efficiency."""
+    """Figure 4: Paired Episode Wire Cost Scatter, Exact Billing Components & Runtime Efficiency."""
+    plt, mticker, _, _, Patch = _mpl()
     fig = plt.figure(figsize=(16.0, 10.8), dpi=150)
     gs_top = fig.add_gridspec(
         1,
@@ -1544,7 +2004,9 @@ def build_fig2_cost_efficiency(
         pad=9,
     )
     ax_a.set_xlabel("Claude Code 2.1.337 Episode Cost (USD, log scale)")
-    ax_a.set_ylabel("local-operator 0.134.10 Episode Cost (USD, log scale)")
+    ax_a.set_ylabel(
+        f"local-operator {summary['local_operator_version']} Episode Cost (USD, log scale)"
+    )
     ax_a.legend(
         loc="upper left", frameon=True, facecolor="#FFFFFF", edgecolor="#CBD5E1", fontsize=8.0
     )
@@ -1652,7 +2114,9 @@ def build_fig2_cost_efficiency(
         pad=9,
     )
     ax_b.set_xlabel("Peer CLI Episode Cost (USD, log scale)")
-    ax_b.set_ylabel("local-operator 0.134.10 Episode Cost (USD, log scale)")
+    ax_b.set_ylabel(
+        f"local-operator {summary['local_operator_version']} Episode Cost (USD, log scale)"
+    )
     ax_b.legend(
         loc="upper left", frameon=True, facecolor="#FFFFFF", edgecolor="#CBD5E1", fontsize=7.9
     )
@@ -1698,12 +2162,13 @@ def build_fig2_cost_efficiency(
         ("dev20\nSol lop", d20_sol_st["components"]["lop"]),
         ("dev20\nCodex CLI", d20_sol_st["components"]["peer"]),
     ]
+    max_fresh_usd = max(float(b[1]["fresh_input_usd"]) for b in bar_specs)
     x_pos = np.array([0.0, 0.85, 2.2, 3.05, 4.4, 5.25])
     comp_defs = [
         ("cache_read_usd", "Cache Read ($0.10/M)", "#3B82F6"),
         ("cache_write_usd", "5m Cache Write ($2.50/M)", "#F59E0B"),
         ("output_usd", "Output + Thinking ($10/M)", "#047857"),
-        ("fresh_input_usd", "Fresh Input ($2/M; ≤$0.07/arm)", "#6366F1"),
+        ("fresh_input_usd", f"Fresh Input ($2/M; ≤${max_fresh_usd:.2f}/arm)", "#6366F1"),
     ]
     bottoms = np.zeros(len(bar_specs))
     for key, clbl, col in comp_defs:
@@ -1745,7 +2210,12 @@ def build_fig2_cost_efficiency(
     )
     ax_c.set_ylabel("Total Metered Wire Spend (USD)")
     ax_c.legend(
-        loc="upper right", frameon=True, facecolor="#F8FAFC", edgecolor="#CBD5E1", fontsize=7.9
+        loc="upper right",
+        frameon=True,
+        framealpha=1.0,
+        facecolor="#F8FAFC",
+        edgecolor="#CBD5E1",
+        fontsize=7.9,
     )
 
     # ---- Panel D: Runtime Efficiency Profile on offline-82 Sonnet 5.5 ----
@@ -1758,7 +2228,6 @@ def build_fig2_cost_efficiency(
     wt_p_str = fmt_p(wt["cluster_perm_p"])
     wt_st = sig_stars(wt["cluster_perm_p"])
     cost_st = sig_stars(s82["cost"]["cluster_perm_delta_p"])
-    # Tuple: (label, ratio, raw_str, is_stat_sig_primary)
     metrics = [
         (
             "Cache Read USD",
@@ -1808,7 +2277,7 @@ def build_fig2_cost_efficiency(
     ax_d.axvspan(0, 100.0, color=C_WIN_BG, alpha=0.45, zorder=0)
     ax_d.grid(axis="x", linestyle="--", linewidth=0.6, color=C_GRID, zorder=0)
 
-    for idx, (mlbl, ratio, raw_str, is_sig) in enumerate(metrics):
+    for idx, (_mlbl, ratio, raw_str, is_sig) in enumerate(metrics):
         y = ym[idx]
         pct_of_peer = 100.0 * ratio
         save_pct = pct_of_peer - 100.0
@@ -1853,20 +2322,25 @@ def build_fig2_cost_efficiency(
         loc="upper center",
         ncol=2,
         frameon=True,
+        framealpha=1.0,
         facecolor="#F8FAFC",
         edgecolor="#CBD5E1",
         fontsize=7.6,
     )
     _clip_bottom_spine(
-        ax_d, 0.0, 100.0, "local-operator 0.134.10 as % of Claude Code (Lower Is Better)"
+        ax_d,
+        0.0,
+        100.0,
+        f"local-operator {summary['local_operator_version']} as % of Claude Code (Lower Is Better)",
     )
 
     fig.text(
         0.5,
         0.022,
-        "Panel A plots all 82/82 counterbalanced pairs of confirm82g35b1-sonnet55 "
-        "(zero clipped pairs). Panel C verifies exact per-component OpenRouter billing "
-        "(offline-82 fresh input $0.016 vs $0.027; zero rate-card fallbacks).\n"
+        f"Panel A plots all {s82['n_pairs']}/{s82['n_pairs']} counterbalanced pairs of "
+        "confirm82g35b1-sonnet55 (zero clipped pairs). Panel C verifies exact per-component "
+        f"OpenRouter billing (offline-82 fresh input ${lc['fresh_input_usd']:.3f} vs "
+        f"${pc['fresh_input_usd']:.3f}; zero rate-card fallbacks).\n"
         "†GPT-6.2 Sol Block 1 pre-403 subset truncated by upstream OpenAI/OpenRouter "
         "HTTP 403 ToS block at 2026-12-27T14:54:04Z.",
         ha="center",
@@ -1876,7 +2350,7 @@ def build_fig2_cost_efficiency(
     _save_fig(fig, out_svg, also_png, png_dir)
 
 
-def build_fig3_accuracy_and_audit(
+def build_fig5_accuracy_and_audit(
     summary: dict[str, Any],
     pairs_by_wave: dict[str, list[dict[str, Any]]],
     episodes: list[dict[str, Any]],
@@ -1884,7 +2358,8 @@ def build_fig3_accuracy_and_audit(
     also_png: bool,
     png_dir: Path | None,
 ) -> None:
-    """Figure 3: Accuracy Forest Plots, 82-Task Partial Waterfall & 408-Episode Audit."""
+    """Figure 5: Accuracy Forest Plots, 82-Task Partial Waterfall & 408-Episode Audit."""
+    plt, mticker, Line2D, _, Patch = _mpl()
     fig = plt.figure(figsize=(16.6, 11.4), dpi=150)
     gs_top = fig.add_gridspec(
         1,
@@ -1959,7 +2434,7 @@ def build_fig3_accuracy_and_audit(
     ax_a.axhline(0.5, color="#CBD5E1", linestyle=":", linewidth=0.9, zorder=1)
     ax_a.grid(axis="x", linestyle="--", linewidth=0.6, color=C_GRID, zorder=0)
 
-    for idx, (lbl, st, col) in enumerate(acc_rows):
+    for idx, (_lbl, st, col) in enumerate(acc_rows):
         y = yr[idx]
         b = st["binary"]
         d = b["delta_pp"]
@@ -2006,12 +2481,12 @@ def build_fig3_accuracy_and_audit(
     # ---- Panel B: Paired Mean Partial Δ Forest Plot ----
     ax_b = fig.add_subplot(gs_top[0, 1])
     ax_b.axvline(0.0, color="#64748B", linestyle="--", linewidth=1.1, zorder=1)
-    ax_b.axvspan(0.0, 38.0, color=C_WIN_BG, alpha=0.35, zorder=0)
+    ax_b.axvspan(0.0, 36.0, color=C_WIN_BG, alpha=0.35, zorder=0)
     ax_b.axhline(3.5, color="#CBD5E1", linestyle=":", linewidth=0.9, zorder=1)
     ax_b.axhline(0.5, color="#CBD5E1", linestyle=":", linewidth=0.9, zorder=1)
     ax_b.grid(axis="x", linestyle="--", linewidth=0.6, color=C_GRID, zorder=0)
 
-    for idx, (lbl, st, col) in enumerate(acc_rows):
+    for idx, (_lbl, st, col) in enumerate(acc_rows):
         y = yr[idx]
         pt = st["partial"]
         d = pt["delta_pp"]
@@ -2074,7 +2549,7 @@ def build_fig3_accuracy_and_audit(
         key=lambda x: x[0],
         reverse=True,
     )
-    for i, (d, exp, unsc, _tid) in enumerate(deltas):
+    for i, (d, exp, _unsc, _tid) in enumerate(deltas):
         if d > 0.01:
             col = C_EXP if exp else C_LOP
             hatch = "///" if exp else None
@@ -2225,6 +2700,7 @@ def build_fig3_accuracy_and_audit(
         bbox_to_anchor=(0.48, -0.22),
         ncol=2,
         frameon=True,
+        framealpha=1.0,
         facecolor="#F8FAFC",
         edgecolor="#CBD5E1",
         fontsize=7.7,
@@ -2305,30 +2781,43 @@ def main() -> None:
 
     _configure_mpl()
     args.fig_dir.mkdir(parents=True, exist_ok=True)
-    build_fig1_hero(
+    build_fig1_headline_bars(
         summary,
         episodes,
-        args.fig_dir / "fig1_cost_vs_performance_hero.svg",
+        args.fig_dir / "fig1_headline_bars.svg",
         args.also_png,
         args.png_dir,
     )
-    build_fig2_cost_efficiency(
+    build_fig2_frontier(
         summary,
-        pairs_by_wave,
-        args.fig_dir / "fig2_paired_cost_and_efficiency.svg",
+        episodes,
+        args.fig_dir / "fig2_cost_vs_performance_frontier.svg",
         args.also_png,
         args.png_dir,
     )
-    build_fig3_accuracy_and_audit(
+    build_fig3_spend_ratio_and_cpp(
+        summary,
+        args.fig_dir / "fig3_spend_ratio_and_cost_per_pass.svg",
+        args.also_png,
+        args.png_dir,
+    )
+    build_fig4_cost_efficiency(
+        summary,
+        pairs_by_wave,
+        args.fig_dir / "fig4_paired_cost_and_efficiency.svg",
+        args.also_png,
+        args.png_dir,
+    )
+    build_fig5_accuracy_and_audit(
         summary,
         pairs_by_wave,
         episodes,
-        args.fig_dir / "fig3_accuracy_cohorts_and_waterfalls.svg",
+        args.fig_dir / "fig5_accuracy_cohorts_and_waterfalls.svg",
         args.also_png,
         args.png_dir,
     )
 
-    print(f"Wrote {args.out_json} and 3 deterministic SVGs into {args.fig_dir}")
+    print(f"Wrote {args.out_json} and 5 deterministic SVGs into {args.fig_dir}")
 
 
 if __name__ == "__main__":

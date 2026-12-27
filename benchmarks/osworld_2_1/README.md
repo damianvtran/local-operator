@@ -2,8 +2,11 @@
 
 ## Same-model matched evaluation (Gen 35 — `local-operator 0.134.10`, December 2026)
 
-![Figure 1 — OSWorld 2.1 Gen 35 combined Cost & Performance frontier: local-operator 0.134.10 vs. Claude Code 2.1.337 & Codex CLI 0.174.0 showing −30.0% wire cost (p=1.0e-5 ***) at matched-to-higher accuracy (+1.2 pp binary ns, +2.9 pp partial ns; −32.1% $/pass) on offline-82 Sonnet 5.5, −27.0% cost (p=0.0017 **) on strictly blinded unexposed-62, −26.8% cost (p=9.0e-5 ***) on the pre-403 Sol subset, and +15.0 pp binary / +8.8 to +16.2 pp partial on both models in the dev20 canary.](v2.1/matched-offline82/figures/fig1_cost_vs_performance_hero.svg)
-*Lead figure: Combined Cost × Performance frontier (`A–B`, upper-left = better and cheaper), pooled wire spend ratios `R` with exact Student-t Fieller 95% CIs and significance stars (`C`), and cost per solved binary pass `$/pass` (`D`).*
+![Figure 1 — OSWorld 2.1 Gen 35 same-model head-to-head grouped bar charts with 95% CIs and paired permutation significance brackets comparing local-operator 0.134.10 vs. Claude Code 2.1.337 (Claude Sonnet 5.5) and Codex CLI 0.174.0 (GPT-6.2 Sol) across Mean Wire Cost per Task, Strict Binary Completion, and Mean Partial Score on Primary offline-82 and Complete Dual-Model Dev20.](v2.1/matched-offline82/figures/fig1_headline_bars.svg)
+*Figure 1 (Lead). Same-model head-to-head comparison across Claude Sonnet 5.5 (`local-operator` vs. Claude Code `2.1.337`) and GPT-6.2 Sol (`local-operator` vs. Codex CLI `0.174.0`) with arm-level 95% CIs and two-sided 100k paired permutation (`cPerm`) significance brackets on Primary `offline-82` (`Row 1`) and Complete Dual-Model `Dev20` (`Row 2`, separate `exposed-20` cohort).*
+
+![Figure 2 — OSWorld 2.1 Gen 35 combined Cost × Performance frontier matrix: paired shift trajectories from Peer CLI (open circle) to local-operator 0.134.10 (filled circle) for strict binary completion (A) and mean partial checkpoint score (B), showing all three complete waves moving up-left toward lower cost and higher accuracy.](v2.1/matched-offline82/figures/fig2_cost_vs_performance_frontier.svg)
+*Figure 2. Combined Cost × Performance frontier matrix (`A`: strict binary completion; `B`: mean partial checkpoint score; upper-left = better and cheaper). Open circles show Peer CLI (`Claude Code` / `Codex CLI`), filled circles show `local-operator 0.134.10`, and each arrow traces the exact paired shift on identical tasks.*
 
 In a pre-registered same-model matched evaluation on `osworld-v2.1` using the official **`anthropic/claude-sonnet-4.6`** judge and user-simulator (`408` total episodes across four frozen Gen 35 waves on **`local-operator 0.134.10`**, commit `3ebe46ae7fe`, wheel SHA-256 `ef474f48...`; secondary native-product tier alongside identical pinned `desktop_mcp` — not an official XLANG leaderboard submission):
 
@@ -37,11 +40,14 @@ Strict completion requires an exact evaluator score of `1.0` (`0.99999` is score
 
 ### Supporting Figures (Deterministic Vector SVGs from `replay.py`)
 
-![Figure 2 — Paired episode wire cost scatter on log-log axes ($0.05–$10.00), exact OpenRouter billing component decomposition showing all 4 categories lower on offline-82, and normalized runtime efficiency profile (−44.6% cache read, −32.1% $/pass, −30.0% wire USD ***, −22.7% wall time **).](v2.1/matched-offline82/figures/fig2_paired_cost_and_efficiency.svg)
-*Paired episode wire cost scatters (`A–B`), exact OpenRouter billing composition (`C`), and `offline-82` Sonnet 5.5 efficiency profile relative to Claude Code `2.1.337` (`D`).*
+![Figure 3 — Pooled wire spend ratio R = sum(lop)/sum(peer) forest plot with exact Student-t paired Fieller 95% CIs and cPerm/cWilc significance across all 8 cohorts (A), and wire spend per solved exact 1.0 binary pass across 5 cohorts (B).](v2.1/matched-offline82/figures/fig3_spend_ratio_and_cost_per_pass.svg)
+*Figure 3. Pooled wire spend ratios `R` with exact Student-t Fieller 95% CIs and significance stars (`A`), and cost per solved strict binary pass `$/pass` (`B`).*
 
-![Figure 3 — Paired strict binary and mean partial delta forest plots across all cohorts, 82-task partial-score delta waterfall on offline-82 Sonnet 5.5, and complete 408-episode execution status audit showing 0 local-operator wall timeouts across all 204 lop episodes.](v2.1/matched-offline82/figures/fig3_accuracy_cohorts_and_waterfalls.svg)
-*Accuracy cohort forest plots (`A–B`), 82-task paired partial-score waterfall (`C`), and complete `408`-episode execution status & integrity audit (`D`).*
+![Figure 4 — Paired episode wire cost scatter on log-log axes ($0.05–$10.00), exact OpenRouter billing component decomposition showing all 4 categories lower on offline-82, and normalized runtime efficiency profile (−44.6% cache read, −32.1% $/pass, −30.0% wire USD ***, −22.7% wall time **).](v2.1/matched-offline82/figures/fig4_paired_cost_and_efficiency.svg)
+*Figure 4. Paired episode wire cost scatters (`A–B`), exact OpenRouter billing composition (`C`), and `offline-82` Sonnet 5.5 efficiency profile relative to Claude Code `2.1.337` (`D`).*
+
+![Figure 5 — Paired strict binary and mean partial delta forest plots across all cohorts, 82-task partial-score delta waterfall on offline-82 Sonnet 5.5, and complete 408-episode execution status audit showing 0 local-operator wall timeouts across all 204 lop episodes.](v2.1/matched-offline82/figures/fig5_accuracy_cohorts_and_waterfalls.svg)
+*Figure 5. Accuracy cohort forest plots (`A–B`), 82-task paired partial-score waterfall (`C`), and complete `408`-episode execution status & integrity audit (`D`).*
 
 ### Run Metadata & Replicability Quick Reference
 
