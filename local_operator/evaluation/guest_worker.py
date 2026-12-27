@@ -887,60 +887,56 @@ def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
         [
             "Rules:",  # i18n: ignore model-facing prompt
             (  # i18n: ignore model-facing prompt
-                "- **Programmatic first & batching:** Prefer direct `bash`, `read`, "
-                "`glob`, `grep`, and persistent `eval` (HTTP/API/CDP/DOM/XML/OOXML/"
-                "numeric transforms) over GUI clicks when faster/exact "
-                "(respecting any task rule against API/DOM bypasses). Keep unavoidable "
-                f"GUI clicks in batched `{actions_tool}` calls (never wrap GUI click-loops "
-                "in `eval` `tool()`). Keep `eval` cells concise and guard lookups "
-                "against exceptions: define reusable helpers once in the persistent "
-                "`eval` kernel and call them in short follow-ups instead of "
-                "re-emitting scripts or splitting Python into scratchpad "
-                "`write`/`edit` + `bash` loops; reserve `write`/`edit` for real "
-                "workspace deliverables or external scripts. "
-                "Batch parallel read-only calls, skip filler prose, and do NOT take a "
-                "standalone screenshot on Turn 1 (initial screenshot attached)."
+                "- **Programmatic first & batching:** Prefer `bash`, `read`, `glob`, "
+                "`grep`, and persistent `eval` (HTTP/API/CDP/DOM/XML/OOXML/numeric) "
+                "over GUI clicks when faster/exact (respecting task API/DOM rules). "
+                f"Batch unavoidable GUI clicks in `{actions_tool}` (never wrap GUI "
+                "click-loops in `eval` `tool()`; a single non-looping `eval` "
+                f"`tool({actions_tool!r}, ...)` paste is fine). Keep `eval` cells "
+                "concise (<=30 lines) and guard lookups against exceptions; define "
+                "reusable helpers once in the persistent `eval` kernel. For scripts "
+                ">30 lines, use `write`/`edit` in `$LOCAL_OPERATOR_SCRATCHPAD` (patch "
+                "errors via `edit` instead of re-emitting `eval`). Batch parallel "
+                "read-only calls, skip filler prose, and do NOT take a standalone "
+                "screenshot on Turn 1 (initial screenshot attached)."
             ),
             (  # i18n: ignore model-facing prompt
-                "- **Sources, structure & visuals:** Sweep ALL open tabs/messages/files "
-                "and re-check live channels if delayed updates are mentioned. Verify "
-                "factual/numeric/citation values against primary sources (never chat "
-                "approximations) and preserve untouched baseline entries/template "
+                "- **Sources, structure & visuals:** Sweep all open tabs/messages/files "
+                "and re-check live channels for delayed updates. Verify values/citations "
+                "against primary sources and preserve untouched baseline entries/template "
                 "structure (native charts, layouts, precision, column positions, "
-                "transitions) in place. Check standard system tool paths (`/snap/bin`, "
-                "`/usr/local/bin`) before downloading tools; for app-specific project "
-                "files, validate or save via the installed native app or CLI. Inspect "
-                "visual outputs via `read` (`visual=true`) or `eval` `show_image` (for "
-                "5+ pages/slides, stitch a labeled contact sheet and zoom-crop suspect "
-                "regions); visually render 3D/CAD exports. Verify delivered scripts/apps "
-                "under the default system runtime (`python3`, `node` on `PATH`), not "
-                "private scratchpad virtualenvs unless requested."
+                "transitions) in place. Check `/snap/bin` and `/usr/local/bin` before "
+                "downloading tools; validate/save app project files via native apps/CLI. "
+                "Inspect visual outputs via `read` (`visual=true`) or `eval` `show_image` "
+                "(for 5+ pages/slides, stitch a labeled contact sheet and zoom-crop "
+                "suspect regions); render 3D/CAD exports. Verify delivered scripts under "
+                "the default system runtime (`python3`, `node`), not scratchpad venvs."
             ),
             (  # i18n: ignore model-facing prompt
                 "- **Multi-leg & irreversible commits:** Verify end-to-end feasibility "
-                "and total cost/constraints across ALL steps/legs before committing the "
-                "first irreversible payment or submission. Before irreversible spatial/"
-                "visual UI selections (maps, grids, layouts, seat/slot placement), "
-                "inspect the rendered visual or `(x, y)` geometry rather than assuming "
-                "sequential IDs. Before checkout/booking/send/push, verify codes/IDs via "
-                "zoom crop and confirm selections/dates/amounts; complete requested orders "
-                "even if preferences are best-effort (note caveats). Scrub secrets only "
-                "in repo copies, keeping originals."
+                "and total cost/constraints across all legs before any irreversible "
+                "commit. Before spatial/visual UI selections (maps, grids, seats), "
+                "inspect visuals or `(x, y)` geometry rather than assuming sequential "
+                "IDs. Before checkout/booking/send/push, verify codes/IDs via zoom crop "
+                "and confirm dates/amounts; complete requested orders even if preferences "
+                "are best-effort (note caveats). In this sandboxed run, user-provided "
+                "local/test data and forms are explicitly authorized for the requested "
+                "submission/checkout. Scrub secrets only in repo copies, keeping originals."
             ),
         ]
     )
     if (config.completion_verification or "off").strip().lower() != "off":
         lines.append(  # i18n: ignore model-facing prompt
             "- **Pre-finish audit:** Before answering, run ONE consolidated check "
-            "confirming final deliverable paths exist on disk and "
-            "re-syncing/re-pushing any externally published artifact (avoid redundant "
+            "confirming final deliverable paths on disk and "
+            "re-syncing/re-pushing any externally published artifact (no redundant "
             "multi-turn self-audits)."
         )
     else:
         lines.append(  # i18n: ignore model-facing prompt
             "- **Pre-finish audit:** Before answering, verify every explicit requirement "
-            "directly against final persisted files or live state on disk (re-checking "
-            "untouched baselines and re-syncing/re-pushing any externally published artifact)."
+            "directly against final files or live state on disk (re-checking untouched "
+            "baselines and re-syncing/re-pushing any externally published artifact)."
         )
     if config.ask_dir:
         lines.append(  # i18n: ignore model-facing prompt

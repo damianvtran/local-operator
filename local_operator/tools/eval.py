@@ -4418,11 +4418,11 @@ def build_eval_tool(
         description=(
             "Run Python in a persistent session kernel (variables, imports, and helpers "
             "persist across calls; top-level await & trailing expr return). Use for Python "
-            "computation, data/XML transforms, and checks — write terse cells: reuse "
-            "state/imports, omit comments/re-imports/temp scripts, print compact summaries. "
-            "display(v) is user-only; show_image(src, caption='', max_edge=...) returns "
-            "images (>=3 without max_edge auto-tile); foreground tool(name, **args) calls "
-            "tools. Background omits tool()/show_image()."
+            "computation, data/XML transforms, and checks — terse cells (<=30 lines; "
+            "write/edit >30-line scripts in scratchpad), reuse state, print compact "
+            "summaries. display(v) is user-only; show_image(src, caption='', "
+            "max_edge=...) returns images (>=3 without max_edge auto-tile); foreground "
+            "tool(name, **args) calls tools. Background omits tool()/show_image()."
         ),
         parameters=EvalParams.model_json_schema(),
         approval_tier="exec",

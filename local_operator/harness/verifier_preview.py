@@ -1982,6 +1982,7 @@ class HostPreflightArtifact:
     render_error: str | None = None
     metadata_summary: str = ""
     validation_findings: tuple[dict[str, Any], ...] = ()
+    preview_warnings: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1997,6 +1998,111 @@ class HostPreflightBundle:
     hard_preflight_failures: tuple[str, ...]
     artifacts: tuple[HostPreflightArtifact, ...] = ()
     render_error_count: int = 0
+    preview_warnings: tuple[str, ...] = ()
+
+
+_PPTX_3D_SCAN_MEMBER_RE = re.compile(
+    r"^ppt/(?:slides/slide\d+|slideLayouts/slideLayout\d+|slideMasters/slideMaster\d+)\.xml$",
+    re.IGNORECASE,
+)
+_PPTX_3D_BYTE_NEEDLES: tuple[bytes, ...] = (b"scene3d", b"sp3d", b"model3d", b"morph")
+_PPTX_3D_MEDIA_EXTS: tuple[str, ...] = (".glb", ".gltf", ".3mf")
+
+
+def _xml_ns_and_local(tag: str) -> tuple[str, str]:
+    if tag.startswith("{") and "}" in tag:
+        ns, local = tag[1:].split("}", 1)
+        return ns.lower(), local.lower()
+    return "", tag.lower()
+
+
+def detect_presentation_3d_or_morph_xml(path: Path) -> tuple[str, ...]:
+    """Return non-empty feature tags when a presentation uses native 3D or Morph XML.
+
+    Pure-stdlib, zip-bomb-safe, strictly fail-open ``$0`` check used to attach a
+    non-blocking 2D-flattening caveat to headless office raster previews so an
+    agent does not overwrite valid native 3D/transition XML with raster images.
+    """
+    suffix = path.suffix.lower()
+    if suffix not in {".pptx", ".pptm", ".odp"}:
+        return ()
+    try:
+        if path.is_symlink() or not path.is_file():
+            return ()
+        st = path.stat()
+        if st.st_size <= 0 or st.st_size > MAX_PREVIEW_FILE_BYTES:
+            return ()
+    except OSError:
+        return ()
+
+    from local_operator.harness.artifact_integrity import (
+        XmlReadBudget,
+        _lookup_member,
+        _validate_zip_archive,
+        safe_parse_xml_bytes,
+        safe_read_zip_member,
+    )
+
+    features: list[str] = []
+
+    def _add(label: str) -> None:
+        if label not in features:
+            features.append(label)
+
+    budget = XmlReadBudget(max_total_bytes=4 * 1024 * 1024)
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            member_map = _validate_zip_archive(zf)
+            if suffix in {".pptx", ".pptm"}:
+                xml_infos: list[zipfile.ZipInfo] = []
+                for info in member_map.values():
+                    norm_name = info.filename.replace("\\", "/").lstrip("/")
+                    low_name = norm_name.lower()
+                    if low_name.startswith("ppt/model3d/") or (
+                        low_name.startswith("ppt/media/") and low_name.endswith(_PPTX_3D_MEDIA_EXTS)
+                    ):
+                        _add("3D model")
+                    elif _PPTX_3D_SCAN_MEMBER_RE.match(norm_name):
+                        xml_infos.append(info)
+                for info in xml_infos[:100]:
+                    raw = safe_read_zip_member(zf, info, budget=budget)
+                    raw_low = raw.lower()
+                    if not any(needle in raw_low for needle in _PPTX_3D_BYTE_NEEDLES):
+                        continue
+                    root = safe_parse_xml_bytes(raw, context=info.filename)
+                    # Walk with ancestor context so <p159:morph> inside <p:transition>
+                    # or <mc:Choice> is recognized reliably without false positives.
+                    stack: list[tuple[ET.Element, bool]] = [(root, False)]
+                    while stack:
+                        elem, in_transition_ctx = stack.pop()
+                        ns, local = _xml_ns_and_local(elem.tag)
+                        if local in {"scene3d", "sp3d", "model3d"}:
+                            _add("native 3D XML (<a:scene3d>/<a:sp3d>)")
+                        elif local == "morph" and (
+                            "2015/09/main" in ns or "p159" in ns or in_transition_ctx
+                        ):
+                            _add("Morph transition XML (<p159:morph>)")
+                        child_ctx = in_transition_ctx or local in {"transition", "choice"}
+                        for child in elem:
+                            stack.append((child, child_ctx))
+            elif suffix == ".odp":
+                for xml_name in ("content.xml", "styles.xml"):
+                    info = _lookup_member(member_map, xml_name)
+                    if info is None:
+                        continue
+                    raw = safe_read_zip_member(zf, info, budget=budget)
+                    if b"dr3d" not in raw.lower():
+                        continue
+                    root = safe_parse_xml_bytes(raw, context=xml_name)
+                    for elem in root.iter():
+                        ns, local = _xml_ns_and_local(elem.tag)
+                        if "dr3d" in ns or (local in {"scene", "extrude", "rotate"} and "3d" in ns):
+                            _add("native 3D scene XML (dr3d)")
+                            break
+    except Exception:  # noqa: BLE001 — non-blocking preview caveat is strictly fail-open
+        return tuple(features)
+
+    return tuple(features)
 
 
 def _classify_preflight_kind(
@@ -3059,6 +3165,7 @@ def _preflight_render_one(
     kind = _classify_preflight_kind(suffix)
     art_dir = renders_root / slug
     hard_failures: list[str] = []
+    preview_warnings_out: list[str] = []
     inline_candidates: list[tuple[ImageContent, str]] = []
     findings_out = list(integrity_findings)
     meta_parts: list[str] = []
@@ -3177,6 +3284,22 @@ def _preflight_render_one(
                         sheet_paths, inline_candidates = _build_preflight_page_sheets(
                             saved_pages, art_dir=art_dir, display_path=display_path
                         )
+                        if suffix in (".pptx", ".pptm", ".odp"):
+                            features_3d = detect_presentation_3d_or_morph_xml(src)
+                            if features_3d:
+                                meta_parts.append(
+                                    "2D-flattened preview (" + ", ".join(features_3d) + ")"
+                                )
+                                preview_warnings_out.append(
+                                    f"{display_path}: contains {' + '.join(features_3d)}; "
+                                    "headless preview is 2D-flattened for layout checking only — "
+                                    "do NOT replace native 3D or transition XML with flattened "
+                                    "raster images to match the preview."
+                                )
+                                inline_candidates = [
+                                    (img, f"{lbl} [2D-flattened preview]")
+                                    for img, lbl in inline_candidates
+                                ]
 
             if suffix in (".xlsx", ".xlsm") and st.st_size <= MAX_PREVIEW_FILE_BYTES:
                 run_recalc = (
@@ -3401,6 +3524,7 @@ def _preflight_render_one(
         render_error=render_error,
         metadata_summary="; ".join(p for p in meta_parts if p)[:240],
         validation_findings=tuple(findings_out),
+        preview_warnings=tuple(preview_warnings_out),
     )
     return artifact, hard_failures, inline_candidates
 
@@ -4268,11 +4392,21 @@ async def pre_capture_verifier_artifacts(
             seen_hard.add(cleaned)
             dedup_hard.append(cleaned)
 
+    dedup_preview_warnings: list[str] = []
+    seen_pw: set[str] = set()
+    for art in artifacts:
+        for pw in art.preview_warnings:
+            cleaned_pw = scrub_secrets(pw, secrets)
+            if cleaned_pw and cleaned_pw not in seen_pw:
+                seen_pw.add(cleaned_pw)
+                dedup_preview_warnings.append(cleaned_pw)
+
     manifest_path: Path | None = verify_dir / "preflight_manifest.json"
     manifest_payload = {
         "schema_version": 1,
         "artifacts": [asdict(a) for a in artifacts],
         "hard_preflight_failures": dedup_hard,
+        "preview_warnings": dedup_preview_warnings,
         "browser_snapshot_path": str(browser_snapshot_path) if browser_snapshot_path else None,
         "active_processes": active_procs,
         "pre_mutation_backups": {
@@ -4315,6 +4449,10 @@ async def pre_capture_verifier_artifacts(
     if initial_labels:
         attached = ", ".join(f"[{i}] {lbl}" for i, lbl in enumerate(initial_labels, start=1))
         digest_lines.append(f"Attached Turn-1 visual sheet(s): {attached}")
+    if dedup_preview_warnings:
+        digest_lines.append("Visual preview caveat(s) (non-blocking — layout only):")
+        for pw in dedup_preview_warnings[:4]:
+            digest_lines.append(f"  * {pw[:220]}")
     if browser_summary:
         digest_lines.append(browser_summary)
     if dedup_hard:
@@ -4339,4 +4477,5 @@ async def pre_capture_verifier_artifacts(
         hard_preflight_failures=tuple(dedup_hard),
         artifacts=tuple(artifacts),
         render_error_count=render_error_count,
+        preview_warnings=tuple(dedup_preview_warnings),
     )

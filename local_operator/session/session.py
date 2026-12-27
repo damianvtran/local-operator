@@ -8986,6 +8986,7 @@ class Session:
         self._turn_baseline_stats: dict[str, tuple[int, int]] = {}
         self._turn_baseline_complete: bool = False
         self._turn_pre_step_file_stats: dict[str, dict[str, tuple[int, int] | None]] = {}
+        self._turn_pre_step_dir_mtimes: dict[str, dict[str, int]] = {}
         self._turn_prompt_paths: tuple[str, ...] = ()
         self._turn_passive_discovery_allowed: bool | None = None
         self._turn_initial_fingerprints: dict[str, Any] = {}
@@ -43016,6 +43017,7 @@ class Session:
         self._turn_baseline_stats = {}
         self._turn_baseline_complete = False
         self._turn_pre_step_file_stats = {}
+        self._turn_pre_step_dir_mtimes = {}
         self._turn_prompt_paths = ()
         self._turn_passive_discovery_allowed = None
         self._turn_initial_fingerprints = {}
@@ -43297,17 +43299,20 @@ class Session:
         try:
             norm_tool = (tool_name or "").strip().lower()
             is_exec_tool = norm_tool in ("bash", "shell", "eval")
+            is_write_tool = norm_tool in ("write", "write_file", "edit", "edit_file")
             is_gui_tool = norm_tool in ("browser", "computer") or norm_tool.startswith(
                 ("mcp__desktop_", "desktop_")
             )
-            if not (is_exec_tool or is_gui_tool):
+            if not (is_exec_tool or is_write_tool or is_gui_tool):
                 return
             if self._completion_verification_mode == "off" or not self._cwd:
                 return
             if self._parent_session_id or self._side_conversation:
                 return
-            if tool_call_id not in self._turn_pre_step_file_stats and (
-                len(self._turn_pre_step_file_stats) >= 64
+            if (
+                not is_write_tool
+                and tool_call_id not in self._turn_pre_step_file_stats
+                and len(self._turn_pre_step_file_stats) >= 64
             ):
                 return
             from local_operator.harness import artifact_ledger as al_mod
@@ -43340,20 +43345,59 @@ class Session:
                 code = arg_map.get("code") or arg_map.get("script") or arg_map.get("expression")
                 if isinstance(code, str) and code.strip():
                     raw_candidates = [p for p, _w in al_mod._extract_quoted_paths_from_code(code)]
-            if self._turn_prompt_paths:
+            elif is_write_tool:
+                raw_target = arg_map.get("path") or arg_map.get("file_path")
+                if isinstance(raw_target, str) and raw_target.strip():
+                    raw_candidates = [raw_target.strip()]
+            if not is_write_tool and self._turn_prompt_paths:
                 seen_candidates = set(raw_candidates)
                 for prompt_path in self._turn_prompt_paths:
                     if prompt_path not in seen_candidates:
                         seen_candidates.add(prompt_path)
                         raw_candidates.append(prompt_path)
-            stats_map: dict[str, tuple[int, int] | None] = {}
-            if raw_candidates:
-                stats_map = await asyncio.to_thread(
-                    al_mod.capture_pre_step_path_stats,
-                    raw_candidates,
-                    self._cwd,
-                )
-            self._turn_pre_step_file_stats[tool_call_id] = stats_map
+
+            ledger = (
+                self._ensure_turn_artifact_ledger() if (is_exec_tool or is_write_tool) else None
+            )
+            backup_exts = (
+                al_mod.PRE_MUTATION_BACKUP_EXTENSIONS | al_mod.PRE_MUTATION_MARKUP_BACKUP_EXTENSIONS
+            )
+            cwd_path = Path(self._cwd)
+            raw_scratchpad = self._scratchpad_dir()
+            scratchpad_path = Path(raw_scratchpad) if raw_scratchpad else None
+
+            def _capture_sync() -> tuple[dict[str, tuple[int, int] | None], dict[str, int]]:
+                stats: dict[str, tuple[int, int] | None] = {}
+                dir_mtimes: dict[str, int] = {}
+                if not is_write_tool and raw_candidates:
+                    stats = al_mod.capture_pre_step_path_stats(raw_candidates, self._cwd)
+                if ledger is not None:
+                    if is_exec_tool:
+                        dir_mtimes = ledger.capture_pre_step_dir_mtimes()
+                    # Lazy pre-mutation backup for untouched non-agent-authored
+                    # Office/markup baselines referenced by bash/eval/write/edit.
+                    for cand in raw_candidates[:12]:
+                        if Path(cand).suffix.lower() not in backup_exts:
+                            continue
+                        if al_mod._is_temp_or_scratchpad_path(
+                            cand, cwd=cwd_path, scratchpad_dir=scratchpad_path
+                        ):
+                            continue
+                        if ledger.is_tracked_mutated_path(cand) or ledger.has_pre_mutation_backup(
+                            cand
+                        ):
+                            continue
+                        ledger.capture_pre_mutation_fingerprint(cand)
+                return stats, dir_mtimes
+
+            stats_map, dir_mtimes_map = await asyncio.to_thread(_capture_sync)
+            if not is_write_tool:
+                self._turn_pre_step_file_stats[tool_call_id] = stats_map
+            if is_exec_tool and (
+                tool_call_id in self._turn_pre_step_dir_mtimes
+                or len(self._turn_pre_step_dir_mtimes) < 64
+            ):
+                self._turn_pre_step_dir_mtimes[tool_call_id] = dir_mtimes_map
         except Exception:  # noqa: BLE001 — provenance capture must never fail a tool
             logger.debug("pre-step file stat capture failed", exc_info=True)
 
@@ -43403,6 +43447,9 @@ class Session:
         pre_step_stats = (
             self._turn_pre_step_file_stats.pop(tool_call_id, None) if tool_call_id else None
         )
+        pre_step_dir_mtimes = (
+            self._turn_pre_step_dir_mtimes.pop(tool_call_id, None) if tool_call_id else None
+        )
         try:
             ledger = self._ensure_turn_artifact_ledger()
             mcp_read_only = False
@@ -43429,6 +43476,7 @@ class Session:
                 details=details,
                 has_image_content=has_image_content,
                 pre_step_stats=pre_step_stats,
+                pre_step_dir_mtimes=pre_step_dir_mtimes,
                 prompt_paths=self._turn_prompt_paths,
                 mcp_read_only=mcp_read_only,
             )
@@ -47409,6 +47457,7 @@ class Session:
         attached_images: list[ImageContent] = []
         attached_image_labels: list[str] = []
         preflight_hard_failures: list[str] = []
+        preflight_preview_warnings: list[str] = []
         used_fallback_screen = False
         can_send_imgs = self._can_send_verifier_images()
         visual_already_audited = bool(
@@ -47444,6 +47493,7 @@ class Session:
                 attached_images = list(preflight.initial_images)
                 attached_image_labels = list(preflight.initial_image_labels)
                 preflight_hard_failures = list(preflight.hard_preflight_failures)
+                preflight_preview_warnings = list(getattr(preflight, "preview_warnings", ()) or ())
             except Exception:  # noqa: BLE001 — visual pre-render fails open
                 logger.debug("Warm evidence visual pre-render failed", exc_info=True)
             finally:
@@ -47538,7 +47588,6 @@ class Session:
             and not preflight_hard_failures
             and not flagged_admissions
             and not uninspected_visual
-            and not used_fallback_screen
         )
 
         # Install counting-only (uncapped #5622) or enforced (capped) 10-req budget.
@@ -47573,6 +47622,7 @@ class Session:
             open_browser_tabs=open_browser_tabs,
             flagged_admissions=flagged_admissions,
             attached_image_labels=attached_image_labels,
+            preview_warnings=preflight_preview_warnings,
             used_fallback_screen=used_fallback_screen,
             allow_zero_tool_fast_exit=allow_fast_exit,
             no_ask=no_ask,
@@ -52056,15 +52106,21 @@ class Session:
         rest = args[1:]
         return await asyncio.to_thread(lambda: func(snapshot, *rest))
 
-    def _should_suppress_economic_stale_flush(self) -> bool:
+    def _should_suppress_economic_stale_flush(
+        self,
+        *,
+        cache_ratio: float | None = None,
+    ) -> bool:
         """Return True when an optional economic stale flush cannot amortize its rewrite.
 
         Suppresses ONLY optional ``"stale_frames_economic"`` flushes during
         bounded completion/verification/repair gates or late in capped runs
-        (``<240s`` wall or ``<$0.60`` USD). Hard safety ceilings (``stale_frames``,
-        ``request_images``, ``wire_bytes``, ``text_bytes``) are NEVER suppressed,
-        and uncapped ``#5622`` sessions (``rem_wall is None`` / ``rem_usd is None``)
-        remain completely unaffected during normal work.
+        (``<240s`` wall by default, ``<360s`` wall on verified ``>=20:1``
+        high-discount caches with ``cache_ratio <= 0.05``, or ``<$0.60`` USD).
+        Hard safety ceilings (``stale_frames``, ``request_images``,
+        ``wire_bytes``, ``text_bytes``) are NEVER suppressed, and uncapped
+        ``#5622`` sessions (``rem_wall is None`` / ``rem_usd is None``) remain
+        completely unaffected during normal work.
         """
         if (
             self._turn_in_warm_evidence_verify
@@ -52079,8 +52135,28 @@ class Session:
         ):
             return True
         rem_wall = self._remaining_wall_s()
-        if rem_wall is not None and math.isfinite(rem_wall) and rem_wall < 240.0:
-            return True
+        if rem_wall is not None and math.isfinite(rem_wall):
+            from local_operator.compaction.pruning import (
+                _STALE_FLUSH_RATIO_EPSILON,
+                STALE_FLUSH_LATE_SUPPRESS_WALL_S,
+                STALE_FLUSH_ULTRA_HIGH_DISCOUNT_LATE_SUPPRESS_WALL_S,
+                STALE_FLUSH_ULTRA_HIGH_DISCOUNT_RATIO,
+            )
+
+            is_ultra_high_discount = (
+                cache_ratio is not None
+                and math.isfinite(cache_ratio)
+                and 0.0
+                < cache_ratio
+                <= STALE_FLUSH_ULTRA_HIGH_DISCOUNT_RATIO + _STALE_FLUSH_RATIO_EPSILON
+            )
+            wall_floor_s = (
+                STALE_FLUSH_ULTRA_HIGH_DISCOUNT_LATE_SUPPRESS_WALL_S
+                if is_ultra_high_discount
+                else STALE_FLUSH_LATE_SUPPRESS_WALL_S
+            )
+            if rem_wall < wall_floor_s:
+                return True
         rem_usd = self._remaining_usd()
         if rem_usd is not None and math.isfinite(rem_usd) and rem_usd < 0.60:
             return True
@@ -52093,6 +52169,7 @@ class Session:
         llm_history: list[Message],
         *,
         only_if_due: bool = False,
+        allow_economic_flush_suppress: bool = True,
     ) -> bool:
         """Run the in-place prune sweeps over ``llm_history`` and journal them.
 
@@ -52413,13 +52490,14 @@ class Session:
                         **due_kwargs,
                     )
                 )
-            if (
-                only_if_due
-                and flush
-                and reason == "stale_frames_economic"
-                and self._should_suppress_economic_stale_flush()
-            ):
-                flush = False
+            if allow_economic_flush_suppress and flush and reason == "stale_frames_economic":
+                if cache_ratio is None:
+                    ratio_lookup_sup: Any = getattr(self, "_stale_flush_cache_ratio", None)
+                    if callable(ratio_lookup_sup):
+                        ratio_awaitable_sup: Any = ratio_lookup_sup()
+                        cache_ratio = await ratio_awaitable_sup
+                if self._should_suppress_economic_stale_flush(cache_ratio=cache_ratio):
+                    flush = False
             if flush and logger.isEnabledFor(logging.DEBUG):
                 logger.debug(
                     "stale batch flush due: reason=%s cache_ratio=%s ceilings=%s",
@@ -53394,7 +53472,12 @@ class Session:
 
         # (1) Prune before deciding: blanked outputs shrink the estimate and
         # may avoid a compaction pass entirely. Mutates messages in place.
-        await self._sweep_stale_outputs(compaction_api, settings, llm_history)
+        await self._sweep_stale_outputs(
+            compaction_api,
+            settings,
+            llm_history,
+            allow_economic_flush_suppress=respect_threshold,
+        )
 
         # (2) Trigger math: prefer the provider's ground-truth context size.
         provider_reported = (

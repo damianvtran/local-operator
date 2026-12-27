@@ -3553,18 +3553,44 @@ def _check_mlt_integrity(
             if not any(k in pl_props for k in _MLT_TRACK_TYPE_PROPS):
                 schema_issues.append(f"playlist '{pid}' missing video/audio track-type property")
 
-        # Flag ANY <producer> or <chain> declaring out="..." without in="..."
-        # (including color/generator/synthetic producers — valid marked MLT
-        # projects require explicit in="..." whenever out="..." is set).
+        # Flag <producer> declaring out="..." without in="..." (valid marked MLT
+        # projects require explicit in="..." on <producer> elements). Do NOT flag
+        # omitted in="..." on <chain> (native MLT 7+ serializers default omitted
+        # <chain> in-point to 0), but still require valid non-negative out="..."
+        # and reject malformed/negative in/out or in >= out when in IS present.
         for elem in root.iter():
             tag = _local_name(elem.tag)
-            if tag not in ("producer", "chain"):
-                continue
-            raw_out = (elem.attrib.get("out") or "").strip()
-            raw_in = (elem.attrib.get("in") or "").strip()
-            if raw_out and not raw_in:
-                prod_id = (elem.attrib.get("id") or "unknown").strip()
-                schema_issues.append(f"{tag} '{prod_id}' declares out='{raw_out}' without in='...'")
+            if tag == "producer":
+                raw_out = (elem.attrib.get("out") or "").strip()
+                raw_in = (elem.attrib.get("in") or "").strip()
+                if raw_out and not raw_in:
+                    prod_id = (elem.attrib.get("id") or "unknown").strip()
+                    schema_issues.append(
+                        f"{tag} '{prod_id}' declares out='{raw_out}' without in='...'"
+                    )
+            elif tag == "chain":
+                chain_id = (elem.attrib.get("id") or "unknown").strip()
+                raw_out = (elem.attrib.get("out") or "").strip()
+                raw_in = (elem.attrib.get("in") or "").strip()
+                out_parsed = _parse_mlt_timecode(raw_out) if raw_out else None
+                in_parsed = _parse_mlt_timecode(raw_in) if raw_in else None
+                if not raw_out:
+                    schema_issues.append(f"chain '{chain_id}' missing required out='...'")
+                elif out_parsed is None or out_parsed[0] == "invalid" or out_parsed[1] < 0:
+                    schema_issues.append(f"chain '{chain_id}' declares invalid out='{raw_out}'")
+                if raw_in:
+                    if in_parsed is None or in_parsed[0] == "invalid" or in_parsed[1] < 0:
+                        schema_issues.append(f"chain '{chain_id}' declares invalid in='{raw_in}'")
+                    elif (
+                        out_parsed is not None
+                        and out_parsed[0] != "invalid"
+                        and in_parsed[0] == out_parsed[0]
+                        and in_parsed[1] >= out_parsed[1]
+                    ):
+                        schema_issues.append(
+                            f"chain '{chain_id}' has non-positive bounds "
+                            f"(in='{raw_in}' >= out='{raw_out}')"
+                        )
 
         if schema_issues:
             shown_schema = "; ".join(schema_issues[:MAX_FINDING_SAMPLES])
@@ -3585,8 +3611,9 @@ def _check_mlt_integrity(
                     ),
                     remediation_hint=(
                         "Preserve standard MLT video/audio track metadata properties on every "
-                        "non-background timeline <playlist> track and declare explicit "
-                        'in="..." alongside out="..." bounds on every <producer>/<chain> element.'
+                        'non-background timeline <playlist> track, declare explicit in="..." '
+                        'alongside out="..." on <producer> elements, and declare valid out="..." '
+                        "bounds (with in < out when in is set) on every <chain> element."
                     ),
                     blocking=True,
                     affected_count=len(schema_issues),
@@ -8432,7 +8459,7 @@ _STRUCTURAL_DIFF_MAX_XLSX_ANCHOR_COLS = 20
 _STRUCTURAL_DIFF_MAX_LABEL_SAMPLES = 8
 _STRUCTURAL_DIFF_MAX_MARKUP_BYTES = 2 * 1024 * 1024
 _STRUCTURAL_DIFF_SUPPORTED_EXTS: frozenset[str] = frozenset(
-    {".xlsx", ".xlsm", ".tex", ".md", ".pptx", ".odp"}
+    {".xlsx", ".xlsm", ".tex", ".md", ".pptx", ".odp", ".docx"}
 )
 
 _TEX_SECTION_HEADING_RE = re.compile(r"\\((?:sub){0,2}section)\*?\s*(?:\[[^\]]*\])?\s*\{([^{}]*)\}")
@@ -9040,6 +9067,228 @@ def _diff_odp_structure(pre_path: Path, post_path: Path) -> list[str]:
     return deltas
 
 
+_DOCX_ITEM_LABEL_RE = re.compile(r"^([A-Za-z0-9][^\n:]{1,47}?)\s*:")
+_DOCX_URL_SCHEME_LABELS: frozenset[str] = frozenset({"http", "https", "ftp", "mailto"})
+
+
+@dataclass(frozen=True)
+class _DocxStructuralSnapshot:
+    sections: tuple[tuple[str, str], ...]
+    item_labels: tuple[str, ...]
+    tables: tuple[tuple[int, tuple[str, ...]], ...]
+    image_count: int
+    unembedded_media: tuple[str, ...]
+
+
+def _extract_docx_structural_snapshot(path: Path) -> _DocxStructuralSnapshot | None:
+    """Extract a bounded, zip-bomb-safe structural snapshot from a ``.docx`` file."""
+    budget = XmlReadBudget()
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            member_map = _validate_zip_archive(zf)
+            doc_info = _lookup_member(member_map, "word/document.xml")
+            if doc_info is None:
+                return None
+            doc_root = safe_parse_xml_bytes(
+                safe_read_zip_member(zf, doc_info, budget=budget),
+                context="word/document.xml",
+            )
+
+            sections: list[tuple[str, str]] = []
+            current_heading: str | None = None
+            current_body_parts: list[str] = []
+            item_labels: list[str] = []
+            seen_labels: set[str] = set()
+            tables: list[tuple[int, tuple[str, ...]]] = []
+
+            def _flush_section() -> None:
+                if current_heading is None or len(sections) >= 64:
+                    return
+                norm_body = " ".join(" ".join(current_body_parts).split())
+                body_hash = hashlib.sha256(norm_body.encode("utf-8", errors="replace")).hexdigest()[
+                    :16
+                ]
+                sections.append((current_heading, body_hash))
+
+            body = next((c for c in doc_root if _local_name(c.tag) == "body"), None)
+            if body is not None:
+                for child in body:
+                    local = _local_name(child.tag)
+                    if local == "p":
+                        text = _extract_docx_paragraph_text(child)
+                        if _docx_heading_level(child) > 0:
+                            _flush_section()
+                            cleaned_heading = " ".join(text.split())[:80] if text else ""
+                            current_heading = cleaned_heading or None
+                            current_body_parts = []
+                        elif text:
+                            if current_heading is not None:
+                                current_body_parts.append(text)
+                            if len(item_labels) < 128:
+                                m = _DOCX_ITEM_LABEL_RE.match(text)
+                                if m is not None:
+                                    raw_label = " ".join((m.group(1) or "").split()).strip(" *`_")
+                                    low_label = raw_label.lower()
+                                    if (
+                                        2 <= len(raw_label) <= 48
+                                        and low_label not in _DOCX_URL_SCHEME_LABELS
+                                        and not low_label.startswith(
+                                            ("http://", "https://", "ftp://", "mailto:")
+                                        )
+                                        and raw_label not in seen_labels
+                                    ):
+                                        seen_labels.add(raw_label)
+                                        item_labels.append(raw_label)
+                    elif local == "tbl":
+                        rows = _extract_docx_table(child)
+                        if len(tables) < 16:
+                            header_row = (
+                                tuple(" ".join(cell.split())[:60] for cell in rows[0][:12])
+                                if rows
+                                else ()
+                            )
+                            tables.append((len(rows), header_row))
+                        if current_heading is not None and rows:
+                            for row in rows:
+                                for cell in row:
+                                    if cell:
+                                        current_body_parts.append(cell)
+            _flush_section()
+
+            xml_blips = sum(1 for elem in doc_root.iter() if _local_name(elem.tag) == "blip")
+            doc_rels = _parse_rels(zf, member_map, "word/document.xml", budget)
+            rel_images = sum(
+                1
+                for rel in doc_rels
+                if not rel.external
+                and (
+                    rel.rel_type.lower().endswith("/image")
+                    or rel.resolved_target.lower().startswith("word/media/")
+                )
+            )
+            unembedded_media = tuple(
+                rel.target
+                for rel in doc_rels
+                if rel.external and rel.rel_type.lower().endswith("/image")
+            )
+    except Exception:  # noqa: BLE001 — structural diff is strictly fail-open
+        return None
+
+    return _DocxStructuralSnapshot(
+        sections=tuple(sections),
+        item_labels=tuple(item_labels),
+        tables=tuple(tables),
+        image_count=max(xml_blips, rel_images),
+        unembedded_media=unembedded_media,
+    )
+
+
+def _diff_docx_structure(pre_path: Path, post_path: Path) -> list[str]:
+    """Compare pre- vs post-mutation ``.docx`` headings, sections, labels, tables, and media."""
+    pre = _extract_docx_structural_snapshot(pre_path)
+    post = _extract_docx_structural_snapshot(post_path)
+    if pre is None or post is None:
+        return []
+
+    deltas: list[str] = []
+
+    pre_titles = [t for t, _h in pre.sections]
+    post_titles = [t for t, _h in post.sections]
+    pre_title_set = set(pre_titles)
+    post_title_set = set(post_titles)
+
+    deleted_headings = [t for t in pre_titles if t not in post_title_set]
+    added_headings = [t for t in post_titles if t not in pre_title_set]
+    if deleted_headings:
+        deltas.append(f"deleted headings: {deleted_headings[:6]}")
+    if added_headings:
+        deltas.append(f"added headings: {added_headings[:6]}")
+
+    pre_hashes: dict[str, list[str]] = {}
+    for title, sec_hash in pre.sections:
+        pre_hashes.setdefault(title, []).append(sec_hash)
+    post_hashes: dict[str, list[str]] = {}
+    for title, sec_hash in post.sections:
+        post_hashes.setdefault(title, []).append(sec_hash)
+
+    retained: list[str] = []
+    seen_retained: set[str] = set()
+    modified: list[str] = []
+    for title in pre_titles:
+        if title in post_title_set and title not in seen_retained:
+            seen_retained.add(title)
+            retained.append(title)
+            if pre_hashes.get(title) != post_hashes.get(title):
+                modified.append(title)
+    if modified:
+        extra = f" (+{len(modified) - 6} more)" if len(modified) > 6 else ""
+        deltas.append(
+            f"modified sections ({len(modified)}/{len(retained)}): "
+            f"[{', '.join(repr(t) for t in modified[:6])}{extra}]"
+        )
+
+    if pre.item_labels:
+        post_label_set = set(post.item_labels)
+        pre_label_set = set(pre.item_labels)
+        removed_labels = [lbl for lbl in pre.item_labels if lbl not in post_label_set]
+        added_pool = [lbl for lbl in post.item_labels if lbl not in pre_label_set]
+        renamed_pairs: list[str] = []
+        truly_removed: list[str] = []
+        for old_lbl in removed_labels:
+            matches = difflib.get_close_matches(old_lbl, added_pool, n=1, cutoff=0.55)
+            if matches:
+                new_lbl = matches[0]
+                del added_pool[added_pool.index(new_lbl)]
+                renamed_pairs.append(f"{old_lbl!r}->{new_lbl!r}")
+            else:
+                truly_removed.append(old_lbl)
+        if renamed_pairs:
+            extra = (
+                f" (+{len(renamed_pairs) - _STRUCTURAL_DIFF_MAX_LABEL_SAMPLES} more)"
+                if len(renamed_pairs) > _STRUCTURAL_DIFF_MAX_LABEL_SAMPLES
+                else ""
+            )
+            deltas.append(
+                "renamed item labels: "
+                + ", ".join(renamed_pairs[:_STRUCTURAL_DIFF_MAX_LABEL_SAMPLES])
+                + extra
+            )
+        if truly_removed:
+            extra = (
+                f" (+{len(truly_removed) - _STRUCTURAL_DIFF_MAX_LABEL_SAMPLES} more)"
+                if len(truly_removed) > _STRUCTURAL_DIFF_MAX_LABEL_SAMPLES
+                else ""
+            )
+            deltas.append(
+                "removed item labels: "
+                + str(truly_removed[:_STRUCTURAL_DIFF_MAX_LABEL_SAMPLES])
+                + extra
+            )
+
+    if len(pre.tables) != len(post.tables):
+        deltas.append(f"tables {len(pre.tables)}->{len(post.tables)}")
+    table_header_changes: list[str] = []
+    for idx in range(min(len(pre.tables), len(post.tables))):
+        _pre_rows, pre_hdr = pre.tables[idx]
+        _post_rows, post_hdr = post.tables[idx]
+        if pre_hdr != post_hdr:
+            table_header_changes.append(
+                f"table {idx + 1} headers changed: {list(pre_hdr[:6])}->{list(post_hdr[:6])}"
+            )
+    if table_header_changes:
+        extra = f" (+{len(table_header_changes) - 4} more)" if len(table_header_changes) > 4 else ""
+        deltas.append("; ".join(table_header_changes[:4]) + extra)
+
+    if post.image_count < pre.image_count:
+        deltas.append(f"embedded images {pre.image_count}->{post.image_count}")
+    pre_unemb = set(pre.unembedded_media)
+    added_unemb = [u for u in post.unembedded_media if u not in pre_unemb]
+    if added_unemb:
+        deltas.append(f"added unembedded media links: {len(added_unemb)}")
+
+    return deltas
+
+
 _SIBLING_REVISION_SUFFIX_RE = re.compile(
     r"(?:[_\-\s.]+(?:v\d+|rev\d*|r\d+|copy|new|old|orig|original|backup|bak|"
     r"draft|final|updated|edited|revised|fixed|clean|mod|modified|out|output))+$",
@@ -9253,6 +9502,8 @@ def build_structural_preservation_diff(
                 deltas = _diff_pptx_structure(backup_path, orig_path)
             elif suffix == ".odp":
                 deltas = _diff_odp_structure(backup_path, orig_path)
+            elif suffix == ".docx":
+                deltas = _diff_docx_structure(backup_path, orig_path)
             else:
                 deltas = []
         except Exception:  # noqa: BLE001 — structural diff is strictly fail-open
