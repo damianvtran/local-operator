@@ -1911,6 +1911,14 @@ def _scan_index(
     ``include_orphans``, ``unreadable``) still run FRESH on every call against
     the caller's own ``now``, so no caller is served a verdict older than its
     own request.
+
+    The listing is trusted at DIRECTORY granularity, which is what every
+    writer moves: ``write_entry`` stages a file and ``os.replace``s it, a
+    removal unlinks, and both stamp ``asks/`` itself. An entry edited IN PLACE
+    (same inode, no replace) leaves the directory's timestamp alone, so these
+    aggregate readers keep the old body until the directory next changes;
+    disk stays authoritative per file for the single-entry readers
+    (:func:`read_entry`, :func:`get_entry`), which stat the file itself.
     """
     root = Path(config_dir)
     directory = asks_dir(root)
@@ -1971,21 +1979,36 @@ def _scan_index(
 #    published by ``write_entry`` (staged write + ``os.replace``) or removed by
 #    an unlink, and both move that directory timestamp, so a later call whose
 #    own ``os.stat`` sees the same signature reuses the entries with no scandir
-#    and no per-file stats. Filesystem timestamps can be coarse (Linux jiffies),
-#    so a directory whose timestamp is within ``_DIR_MEMO_QUIET_NS`` of the scan
-#    is "racy" and is rescanned until it has been quiet: a change made after the
-#    recorded stat is then guaranteed to carry a newer timestamp than it.
+#    and no per-file stats -- except for an entry rewritten IN PLACE (same
+#    inode, no replace), which never touches a directory timestamp at all and
+#    is therefore not observed here; the file-stat readers own that case.
+#    Filesystem clocks differ in granularity (see ``_quiet_window_ns``), so a
+#    directory whose timestamp is within its own clock's quiet window of the
+#    scan is "racy" and is rescanned until it has been quiet: a change made
+#    after the recorded stat is then guaranteed to carry a newer timestamp.
 # 2. SINGLE-FLIGHT WITH A FOLLOW-UP. Concurrent scans of the same directory
 #    share one run: the first caller scans, every caller that arrives while a
 #    run is under way waits for it and shares the NEXT run (the ``SharedReads``
 #    pattern of ``server/utils/shared_reads.py``), so each caller's state comes
 #    from a directory stat taken after it asked -- a check of its own.
 
+#: One clock second in nanoseconds: the tick of the coarsest filesystem clock
+#: still in common use (FAT is two of these).
+_SECOND_NS = 1_000_000_000
 #: How long the asks directory must have been quiet before its signature is
-#: trusted to mean "unchanged since that scan". Wider than the coarsest
-#: filesystem timestamp granularity (Linux jiffies, <= 10 ms), so a change made
-#: after the recorded stat always carries a newer timestamp.
+#: trusted to mean "unchanged since that scan", when its own timestamps carry
+#: sub-second precision (APFS and tmpfs: ns; ext4: jiffies, <= 10 ms).
 _DIR_MEMO_QUIET_NS = 100_000_000
+#: The same window for a directory whose timestamps land on EXACT seconds: its
+#: clock may be that coarse (HFS+, sshfs, vboxsf, NFSv3, older FUSE) or two
+#: seconds (FAT). One clock tick is the least that works. Timestamps are
+#: stored truncated to the tick, so with ``stamp < scan_started - window`` and
+#: ``window >= tick`` any write at or after the scan truncates to a tick
+#: STRICTLY GREATER than the recorded stamp: its signature differs and the memo
+#: misses. A window narrower than the tick (100 ms on a 1 s clock) breaks that
+#: -- a write in the same second keeps the signature, and the old listing would
+#: be served until some later write happened to land in another second.
+_DIR_MEMO_COARSE_QUIET_NS = 2 * _SECOND_NS
 
 _ScanResult = tuple[tuple[tuple[str, Mapping[str, Any]], ...], frozenset[str]]
 _EMPTY_SCAN: _ScanResult = ((), frozenset())
@@ -2069,6 +2092,22 @@ def _memoized_scan(directory_str: str) -> _ScanResult | None:
     return (memo.entries, memo.skipped)
 
 
+def _quiet_window_ns(info: os.stat_result) -> int:
+    """The quiet window a directory's own timestamp granularity requires.
+
+    Filesystem clocks differ by orders of magnitude: nanoseconds (APFS,
+    tmpfs), jiffies (ext4), a whole second (HFS+, sshfs, vboxsf, NFSv3, older
+    FUSE) or two (FAT). A timestamp that lands on an exact second is the mark
+    of the coarse class -- a fine clock hits one with probability ~1e-9 -- so
+    the window widens to cover the coarsest tick accepted; a sub-second
+    timestamp proves a finer clock and keeps the short window. Why the window
+    must be at least one tick: ``_DIR_MEMO_COARSE_QUIET_NS``.
+    """
+    if info.st_mtime_ns % _SECOND_NS == 0 or info.st_ctime_ns % _SECOND_NS == 0:
+        return _DIR_MEMO_COARSE_QUIET_NS
+    return _DIR_MEMO_QUIET_NS
+
+
 def _scan_directory_now(directory_str: str) -> _ScanResult:
     """One raw scan: stat-before-read memo check, scandir only on a miss."""
     scan_started_ns = time.time_ns()
@@ -2099,21 +2138,50 @@ def _scan_directory_now(directory_str: str) -> _ScanResult:
         # A partial scan is not memoized: the failures keep being retried.
         _INDEX_MEMOS.pop(directory_str, None)
         return (entries, frozenset(skipped))
-    quiet = max(info.st_mtime_ns, info.st_ctime_ns) < scan_started_ns - _DIR_MEMO_QUIET_NS
+    quiet = max(info.st_mtime_ns, info.st_ctime_ns) < scan_started_ns - _quiet_window_ns(info)
     _remember_memo(directory_str, _DirMemo(sig, quiet, entries, frozenset()))
     return (entries, frozenset())
 
 
-def _raise_scan_error(error: BaseException) -> NoReturn:
+def _clone_scan_error(error: BaseException) -> BaseException:
+    """One waiter's own copy of a failed scan's exception.
+
+    Waiters must never raise the SAME exception object: every ``raise`` stamps
+    that object's ``__traceback__``, and concurrent raises would race on it.
+    An ``OSError`` keeps errno, strerror and both filenames (``filename2`` was
+    dropped by the earlier clone); anything else is rebuilt from its args, and
+    a class that cannot be rebuilt that way is wrapped rather than shared.
+    """
+    clone: BaseException
     if isinstance(error, OSError) and error.errno is not None:
-        # Each waiter gets its own exception: sharing one object across threads
-        # would let them race on its __traceback__.
-        raise type(error)(error.errno, error.strerror, error.filename) from None
-    raise error
+        clone = type(error)(error.errno, error.strerror, error.filename, None, error.filename2)
+    else:
+        try:
+            clone = type(error)(*error.args)
+        except Exception:  # noqa: BLE001 -- a class we cannot rebuild is wrapped
+            clone = RuntimeError(f"{type(error).__name__}: {error}")
+    clone.__cause__ = error.__cause__
+    return clone
+
+
+def _raise_scan_error(error: BaseException) -> NoReturn:
+    raise _clone_scan_error(error)
 
 
 def _scan_asks_directory(directory_str: str) -> _ScanResult:
-    """Raw scan of ``asks/``, memoized and shared across concurrent callers."""
+    """Raw scan of ``asks/``, memoized and shared across concurrent callers.
+
+    The listing is trusted at DIRECTORY granularity (see ``_scan_index``): an
+    entry rewritten in place -- same inode, no ``os.replace`` -- leaves the
+    directory's timestamp alone and is not observed here; the per-entry
+    readers stat the file itself and stay authoritative for it.
+
+    NOT RE-ENTRANT. A loader that called back into :func:`index_asks` from
+    inside the scan would find this flight in ``_RUNNING_SCANS``, queue behind
+    it and wait on a ``done`` only this same thread sets after the loader
+    returns -- a deadlock. Nothing ``_parse_entry_file`` calls reads the
+    index; keep it that way.
+    """
     hit = _memoized_scan(directory_str)
     if hit is not None:
         return hit

@@ -80,12 +80,12 @@ def open_asks(
         row
         for row in rows
         if ask_store.is_outstanding(row.get("status"))
-        and _owner_present_or_gone(config_dir, row, sessions_root)
+        and _owner_present_or_gone(row, sessions_root, config_dir)
     ]
 
 
 def _owner_present_or_gone(
-    config_dir: Path | str, row: Mapping[str, Any], sessions_root: str | None = None
+    row: Mapping[str, Any], sessions_root: str, config_dir: Path | str
 ) -> bool:
     """Keep an ask whose conversation is here, or PROVABLY deleted; drop the rest.
 
@@ -100,11 +100,7 @@ def _owner_present_or_gone(
     hidden exactly as before: it is not this device's question to show, and
     "deleted" would be false. The verdict is the shared ``session_gone``.
     """
-    from local_operator.asks import store as ask_store
-
     session_id = str(row.get("session_id") or "")
-    if sessions_root is None:
-        sessions_root = os.path.join(os.fspath(config_dir), ask_store.SESSIONS_DIRNAME)
     # ``session_id`` is an index filename stem, never a path with a separator.
     if os.path.isdir(os.path.join(sessions_root, session_id)):
         return True

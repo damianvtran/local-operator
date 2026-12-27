@@ -8,7 +8,7 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -329,7 +329,9 @@ def test_a_warm_hit_never_takes_the_cache_lock(tmp_path: Path) -> None:
             return self.inner.__exit__(*exc)
 
     proxy = CountingLock(cache._lock)
-    cache._lock = proxy
+    # The lock attribute is typed as the concrete lock class; the proxy is a
+    # duck-typed stand-in for it, hence the cast.
+    cache._lock = cast(Any, proxy)
     try:
         for _ in range(5):
             hit = cache.get_or_load(target, load, copy_fn=clone_json)

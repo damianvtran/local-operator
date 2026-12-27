@@ -17,6 +17,7 @@ stat cache's one lock. These tests pin what fixes it:
 from __future__ import annotations
 
 import errno
+import os
 import shutil
 import threading
 import time
@@ -132,29 +133,91 @@ def test_an_unchanged_directory_is_not_rescanned_and_changes_invalidate(
 def test_a_just_written_directory_is_not_trusted_until_quiet(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Racy-clean guard: coarse filesystem timestamps cannot hide a fresh write.
+    """Racy-clean guard: a directory inside the quiet window is rescanned.
 
-    With the real quiet window, a directory written moments ago is never
-    trusted from the memo -- on a coarse clock a write landing in the same
-    tick would keep the signature -- so polls rescan until the directory has
-    been quiet long enough for a later change to carry a newer timestamp.
+    The window is driven in PHASES, never by sleeping, so the test does not
+    depend on wall-clock time under load. While the directory's own timestamp
+    is inside the window its listing is not trusted -- on a coarse clock a
+    write landing in the same tick would keep the signature -- so polls
+    rescan; once outside it the unchanged directory is memoized.
     """
     _build(tmp_path, count=3)
     calls = _count_scans(monkeypatch)
+    # Phase 1: the directory's stamp is inside the window -> never memoized.
+    monkeypatch.setattr(store, "_DIR_MEMO_QUIET_NS", 3_600_000_000_000)
+    monkeypatch.setattr(store, "_DIR_MEMO_COARSE_QUIET_NS", 3_600_000_000_000)
     assert len(store.index_asks(tmp_path)) == 3
     assert len(store.index_asks(tmp_path)) == 3
     assert len(calls) == 2, "a just-changed directory must be rescanned"
-    time.sleep(store._DIR_MEMO_QUIET_NS / 1e9 + 0.05)
+    # Phase 2: the window has elapsed -> the unchanged directory is memoized.
+    monkeypatch.setattr(store, "_DIR_MEMO_QUIET_NS", 0)
+    monkeypatch.setattr(store, "_DIR_MEMO_COARSE_QUIET_NS", 0)
     assert len(store.index_asks(tmp_path)) == 3
     assert len(store.index_asks(tmp_path)) == 3
     assert len(calls) == 3, "once quiet, the unchanged directory is memoized"
 
 
+class _CoarseClock:
+    """A stat result whose mtime/ctime tick once a second, as HFS+ reports them."""
+
+    __slots__ = ("_info", "st_ctime_ns", "st_dev", "st_ino", "st_mtime_ns")
+
+    def __init__(self, info: os.stat_result) -> None:
+        self._info = info
+        self.st_dev = info.st_dev
+        self.st_ino = info.st_ino
+        self.st_mtime_ns = info.st_mtime_ns // 1_000_000_000 * 1_000_000_000
+        self.st_ctime_ns = info.st_ctime_ns // 1_000_000_000 * 1_000_000_000
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._info, name)
+
+
+def test_a_whole_second_directory_clock_is_not_trusted_within_its_tick(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Coarse-clock guard: the quiet window must span at least one clock tick.
+
+    Filesystems with whole-second timestamps (HFS+, sshfs, vboxsf, NFSv3, older
+    FUSE) can land a write in the same tick as the signature the memo recorded.
+    With a 100 ms window the directory looked quiet and the new entry never
+    appeared (reviewer probe); with a window at least one tick wide the
+    directory is never trusted on the tick it was read, so the write is seen.
+    """
+    _build(tmp_path, count=3)
+    directory_str = os.fspath(store.asks_dir(tmp_path))
+    real_stat = os.stat
+
+    def coarse(path: Any, *args: Any, **kwargs: Any) -> Any:
+        info = real_stat(path, *args, **kwargs)
+        if os.fspath(path) == directory_str:
+            return _CoarseClock(info)
+        return info
+
+    monkeypatch.setattr(os, "stat", coarse)
+    # The whole-second stamp is what marks the directory's clock as coarse.
+    assert store._quiet_window_ns(coarse(directory_str)) == store._DIR_MEMO_COARSE_QUIET_NS
+    calls = _count_scans(monkeypatch)
+    assert len(store.index_asks(tmp_path)) == 3
+    assert len(store.index_asks(tmp_path)) == 3
+    assert len(calls) == 2, "a whole-second clock is never trusted within its tick"
+    # A write in the same second leaves the coarse signature unchanged: the
+    # memo must not hide it while the directory has not been quiet.
+    _entry(tmp_path, "session-late", ["a-late-0"])
+    shown = {row["session_id"] for row in store.index_asks(tmp_path)}
+    assert "session-late" in shown
+    assert len(calls) == 3
+
+
 def test_a_quiet_directory_is_memoized_with_the_real_quiet_window(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Short but non-zero windows, so the real elapsed-time path is exercised
+    # without depending on the host filesystem's clock granularity.
+    monkeypatch.setattr(store, "_DIR_MEMO_QUIET_NS", 50_000_000)
+    monkeypatch.setattr(store, "_DIR_MEMO_COARSE_QUIET_NS", 50_000_000)
     _build(tmp_path, count=3)
-    time.sleep(store._DIR_MEMO_QUIET_NS / 1e9 + 0.05)
+    time.sleep(0.1)
     calls = _count_scans(monkeypatch)
     assert len(store.index_asks(tmp_path)) == 3
     for _ in range(3):
@@ -250,18 +313,30 @@ def test_the_session_check_runs_fresh_even_on_a_memo_hit(
     assert len(calls) == 1, "the memo still served the listing; checks ran fresh"
 
 
+def _denied(directory: str) -> BaseException:
+    return PermissionError(
+        errno.EACCES, "denied", directory, None, os.path.join(directory, "x.json")
+    )
+
+
+def _corrupt(directory: str) -> BaseException:
+    return ValueError("unparseable entry")
+
+
+@pytest.mark.parametrize("make_error", [_denied, _corrupt], ids=["oserror", "non-oserror"])
 def test_a_failing_scan_reaches_every_waiter_and_leaves_no_flight(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make_error: Any
 ) -> None:
     _build(tmp_path, count=3)
     cache = store._dir_cache()
     started = threading.Event()
     release = threading.Event()
+    directory = str(tmp_path / "asks")
 
     def failing(*args: Any, **kwargs: Any) -> Any:
         started.set()
         assert release.wait(15)
-        raise PermissionError(errno.EACCES, "denied", str(tmp_path / "asks"))
+        raise make_error(directory)
 
     monkeypatch.setattr(cache, "scan_entries", failing)
     outcomes: list[BaseException] = []
@@ -288,6 +363,11 @@ def test_a_failing_scan_reaches_every_waiter_and_leaves_no_flight(
     second.join(30)
 
     assert len(outcomes) == 2
-    assert all(isinstance(exc, OSError) for exc in outcomes)
+    assert type(outcomes[0]) is type(outcomes[1])
     assert len({id(exc) for exc in outcomes}) == 2, "waiters must not share one exception"
+    if isinstance(outcomes[0], OSError):
+        oserrors = [exc for exc in outcomes if isinstance(exc, OSError)]
+        assert [exc.errno for exc in oserrors] == [errno.EACCES, errno.EACCES]
+        assert {exc.filename for exc in oserrors} == {directory}
+        assert {exc.filename2 for exc in oserrors} == {os.path.join(directory, "x.json")}
     assert store._RUNNING_SCANS == {} and store._QUEUED_SCANS == {}, "no stale flight remains"
