@@ -2043,8 +2043,20 @@ async def invoke_reflex_model(
     # reasoning_efforts, and supports_prompt_cache reflect the catalog (avoids
     # sending temperature=0.0 to models that reject sampling params, and keeps
     # adaptive thinking off when tier.reasoning_effort is None).
+    #
+    # ... in a worker thread. ``build_model_spec`` resolves the model's metadata
+    # through ``resolve_model_info``, which is SYNCHRONOUS and may fetch the
+    # provider listing and the price catalogues (measured 0.85 s warm-cache and
+    # 2.6 s cold on this host, up to the listing timeout). The reflex lane runs
+    # as a task beside the turn's own admission, so resolving inline stalled the
+    # whole event loop — the live Option+Space turn spent 1.7 s between
+    # ``attention_started`` and its user row while this call sat in the loop,
+    # with the metadata log lines for the tier candidates interleaved in that
+    # window. ``asyncio.to_thread`` keeps the loop free; the await only delays
+    # this reflex candidate, which nothing else waits on.
+    model_spec = await asyncio.to_thread(tier.to_model_spec)
     request = ChatRequest(
-        model=tier.to_model_spec(),
+        model=model_spec,
         system_blocks=[REFLEX_SYSTEM_PROMPT],
         messages=[Message.user(build_reflex_user_prompt(utterance, snapshot, directive=directive))],
         tools=[],

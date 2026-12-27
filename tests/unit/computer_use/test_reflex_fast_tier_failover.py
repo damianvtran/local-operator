@@ -47,6 +47,30 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return root
 
 
+@pytest.fixture(autouse=True)
+def _cheap_tier_specs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fictional tier ids must not hit the metadata resolver (network) per call.
+
+    ``TierTarget.to_model_spec`` resolves model metadata, and ``claude-fast`` /
+    ``gpt-fast`` are test-only ids the registry cannot describe: every call
+    went out to the provider listing and price catalogues. The reflex lane now
+    awaits that resolution in a worker thread instead of blocking the loop
+    (``invoke_reflex_model``), so the 5 s turn budget these tests allow was
+    spent on metadata fetches and the lane never reached its candidate. The
+    failover ordering under test needs no metadata.
+    """
+    from local_operator.harness.types import ModelSpec
+
+    def _spec(self: TierTarget) -> ModelSpec:
+        return ModelSpec(
+            provider=self.provider,
+            model_id=self.model_id,
+            reasoning_effort=self.reasoning_effort,
+        )
+
+    monkeypatch.setattr(TierTarget, "to_model_spec", _spec)
+
+
 class _ScriptedDesktopCache:
     def __init__(self, snap: FrontmostContextSnapshot) -> None:
         self.snap = snap
