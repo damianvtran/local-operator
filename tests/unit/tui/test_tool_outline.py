@@ -568,3 +568,113 @@ def test_a_wide_script_summary_drops_kinds_instead_of_ellipsizing() -> None:
     assert cell_len(rendered) <= 34, rendered
     assert "read" not in rendered and "grep" not in rendered, rendered
     assert rendered.endswith("✗ 3项失败"), rendered
+
+
+# --- the completion gate's verification segment -----------------------------
+
+from local_operator.tui.tool_outline import (  # noqa: E402
+    MUTATING_TOOLS,
+    VerificationMark,
+)
+
+
+def _gate_turn(rows: list[OutlineRow], marks: list[VerificationMark], live_from=None):
+    return outline_of(rows, live_from, marks=marks).turns[0]
+
+
+def test_a_gate_marker_splits_the_answer_from_the_hosts_check() -> None:
+    rows = [
+        user("u"),
+        tool("t1"),
+        tool("t2"),
+        tool("t3"),
+        prose("a", "prose_final"),
+        tool("v1", "read"),
+        prose("n", "prose_narration"),
+        tool("v2", "edit"),
+        prose("b", "prose_final"),
+    ]
+    turn = _gate_turn(rows, [VerificationMark("g1", "a")])
+
+    assert turn.final_id == "a", "the answer is the last prose_final BEFORE the gate"
+    assert dump(turn) == [("run", "tf:run:t1", "t1", "t2", "t3")], "nodes stop at the answer"
+    verification = turn.verification
+    assert verification is not None
+    assert verification.key == "g1" and verification.after == "a"
+    assert [row.id for row in verification.rows] == ["v1", "n", "v2", "b"]
+    assert verification.state == "verified", "the gate closed with a summary"
+    assert verification.facts.count == 2
+    assert verification.edits == 1, "the successful write/edit calls are the edits clause"
+    assert set(verification.coverable) == {"v1", "n", "v2", "b"}
+    assert turn.facts.count == 3, "the turn's own facts exclude the segment"
+
+
+def test_a_verification_without_a_closing_summary_is_stopped() -> None:
+    rows = [
+        user("u"),
+        prose("a", "prose_final"),
+        tool("v1", "read"),
+        prose("n", "prose_narration"),
+        user("u2"),
+        prose("a2", "prose_final"),
+    ]
+    turn = _gate_turn(rows, [VerificationMark("g1", "a")])
+
+    assert turn.verification is not None
+    assert turn.verification.state == "stopped"
+    assert turn.verification.by_user is True, "the operator's own row follows the segment"
+
+
+def test_a_live_turn_stays_live_however_far_the_gate_got() -> None:
+    rows = [user("u"), prose("a", "prose_final"), tool("v1", "read"), prose("x", "prose_final")]
+    turn = _gate_turn(rows, [VerificationMark("g1", "a")], live_from="x")
+    assert turn.live is True
+    assert turn.verification is not None and turn.verification.state == "live"
+
+
+def test_a_second_gate_step_in_one_turn_stays_one_segment() -> None:
+    rows = [
+        user("u"),
+        prose("a", "prose_final"),
+        tool("v1", "read"),
+        prose("b", "prose_final"),
+        tool("v2", "grep"),
+        prose("c", "prose_final"),
+    ]
+    turn = _gate_turn(
+        rows, [VerificationMark("g1", "a"), VerificationMark("g2", "b")]
+    )
+
+    assert turn.verification is not None
+    assert turn.verification.key == "g1", "the first injection names the one segment"
+    assert [row.id for row in turn.verification.rows] == ["v1", "b", "v2", "c"]
+    assert turn.final_id == "a"
+
+
+def test_a_marker_whose_anchor_is_above_the_page_is_ignored() -> None:
+    """A page seam: the marker has nothing to anchor on, so the turn is as before."""
+    rows = [prose("a", "prose_final"), tool("v1", "read"), prose("b", "prose_final")]
+    turn = _gate_turn(rows, [VerificationMark("g1", "missing")])
+
+    assert turn.verification is None
+    assert turn.final_id == "b", "no segment, so the old answer rule stands"
+
+
+def test_a_marker_on_the_answer_with_no_gate_rows_yet_is_an_empty_live_segment() -> None:
+    rows = [user("u"), prose("a", "prose_final"), prose("w", "other_visible")]
+    turn = _gate_turn(rows, [VerificationMark("g1", "a")], live_from="w")
+
+    assert turn.verification is not None
+    assert turn.verification.state == "live"
+    assert [row.id for row in turn.verification.rows] == ["w"]
+    assert turn.final_id == "a"
+
+
+def test_the_mutating_tool_set_is_the_tool_cards_own_mutate_category() -> None:
+    """``MUTATING_TOOLS`` is the write/edit slice of the card's category map."""
+    from local_operator.tui.widgets import tool_card
+
+    mutate = {
+        name for name, key in tool_card._TOOL_CATEGORY.items() if key == "tool.row.name_mutate"
+    }
+    assert mutate == set(MUTATING_TOOLS)

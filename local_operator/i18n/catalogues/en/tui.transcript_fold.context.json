@@ -89,6 +89,35 @@
     "role": "fold bar name",
     "tone": "terse ledger label"
   },
+  "tui.transcript_fold.verify_by_you": {
+    "note": "The verify bar's opening clause when the host's post-answer verification was STOPPED BY THE OPERATOR (they steered or moved on before it closed). Reads as `by you · 2 actions · shell`; the word is the whole point of the clause — it says who ended the check, so the reader does not read the missing summary as a failure.",
+    "role": "verify bar closure clause",
+    "maxCells": 10,
+    "tone": "terse attribution"
+  },
+  "tui.transcript_fold.verify_done": {
+    "note": "The verify bar's name column once the host's post-answer verification closed with a summary. One word, no glyph: the row's own state is settled. Sits in the name column where a turn bar reads `turn`.",
+    "role": "verify bar name (settled)",
+    "maxCells": 12,
+    "tone": "terse state"
+  },
+  "tui.transcript_fold.verify_edits": {
+    "note": "ICU plural (Latin numerals): how many successful file-mutating calls (write, edit) the host's post-answer verification made. A clause on the verify bar's summary, after the kinds and before the failure tally; the clause is absent for zero edits, so `0 edits` is never painted.",
+    "role": "verify bar edits clause",
+    "tone": "terse count"
+  },
+  "tui.transcript_fold.verify_live": {
+    "note": "The verify bar's name column while the host's post-answer verification is still running. Ellipsis is part of the value (it is the live marker, like `working…`); the live clock at the right edge ticks beside it. One word where a turn bar reads `turn`.",
+    "role": "verify bar name (live)",
+    "maxCells": 12,
+    "tone": "terse state, in progress"
+  },
+  "tui.transcript_fold.verify_stopped": {
+    "note": "The verify bar's name column when the host's post-answer verification ended WITHOUT a closing summary (stopped, steered away, aborted). Never an alarm colour: the turns it stands for may be perfectly answered; only the check is incomplete.",
+    "role": "verify bar name (stopped)",
+    "maxCells": 12,
+    "tone": "terse state, neutral"
+  },
   "tui.transcript_fold.work": {
     "note": "The name column of the bar that folds a run of three or more back-to-back tool calls. Lower case, one word; it names the WORK, not any one tool, because the summary beside it lists the tools.",
     "role": "fold bar name",

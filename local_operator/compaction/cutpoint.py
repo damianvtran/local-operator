@@ -108,6 +108,50 @@ PreservedTurn = dict[str, "str | int"]
 #: instead of inferring it from what it currently looks like.
 RENDERED_INJECTION_KEY = "harness_injected"
 
+#: ``provider_payload`` key beside :data:`RENDERED_INJECTION_KEY` naming the
+#: HOST-RUN GATE a continuation belongs to (a short family token, see
+#: :data:`COMPLETION_GATE_INJECTION_KIND`). It exists so a surface can ask
+#: "was this row injected by the completion gate?" structurally — from a
+#: persisted field, not from a prompt text that drifts with every wording
+#: change (``harness.rows.is_completion_gate_injection``).
+#:
+#: Absent on every producer that is not a gate (a steer ping, an owed reply, a
+#: todo/project continuation, compaction chrome): those rows keep the single
+#: :data:`RENDERED_INJECTION_KEY` stamp and stay "injected, unknown family",
+#: which is what the reader has always answered for them.
+#:
+#: A sibling ``provider_payload`` key costs no schema change: the payload is
+#: persisted verbatim (``session.transcript.encode_message_payload`` dumps
+#: ``provider_payload`` as-is), the same way :data:`OPERATOR_ANSWER_KEY`,
+#: :data:`CARRIED_TIER_KEY` and :data:`RESUME_CARD_KEY` ride it.
+INJECTION_KIND_KEY = "harness_injection_kind"
+
+#: The completion gate's family token — the whole host-run pre-finish
+#: verification suite (artifact integrity, visual inspection, post-mutation
+#: verify, contract verification, the warm evidence-grounded verification,
+#: skipped-verification, self-confession, warm adversarial, completion
+#: verification). ONE value for every step: the reader
+#: (``harness.rows.is_completion_gate_injection``) treats the family as one
+#: segment, so a turn that triggered several steps still reads as one
+#: verification run instead of three.
+COMPLETION_GATE_INJECTION_KIND = "completion_gate"
+
+
+def injection_payload(kind: str | None = None) -> dict[str, object]:
+    """The ``provider_payload`` for a harness-injected user row.
+
+    One builder rather than a dict literal per producer: the injection stamp and
+    the family token must travel together, and a site that hand-writes the dict
+    is a site that can forget ``kind`` and silently drop out of its segment.
+
+    ``kind`` is a family token (e.g. :data:`COMPLETION_GATE_INJECTION_KIND`);
+    ``None`` keeps the plain stamp for a producer that belongs to no gate.
+    """
+    payload: dict[str, object] = {RENDERED_INJECTION_KEY: True}
+    if kind:
+        payload[INJECTION_KIND_KEY] = kind
+    return payload
+
 #: ``provider_payload`` key beside :data:`RENDERED_INJECTION_KEY` on the ONE
 #: injected row whose body carries the operator's own words: a queued ask's
 #: answer (``ask_response``). Its value is the LIST of operator-typed answer

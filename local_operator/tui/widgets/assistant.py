@@ -575,7 +575,14 @@ class AssistantBlock(TranscriptBlock):
         #: from the layout mode and the ``is_narration`` classification the
         #: block already carries — never from a second rule here.
         self._fold_muted: bool = False
-
+        #: Host-run TRACE prose: a message inside a completion-gate verification
+        #: segment. It is not the operator's answer even when it settled with no
+        #: tool call, so it paints muted without the answer's rail — the rail is
+        #: the answer's mark, and a second one below the first is what made the
+        #: gate's closing paragraph read as a second final answer. Distinct from
+        #: ``_narration``: narration is HIDDEN when ``display.narration`` is off,
+        #: and the gate's closing summary must never be hidden by that setting.
+        self._fold_trace: bool = False
     def update_text(self, text: str) -> None:
         """Apply ``text`` as the accumulated message content.
 
@@ -704,7 +711,7 @@ class AssistantBlock(TranscriptBlock):
         :func:`rail_rows` makes about resolving colour at paint time — it is
         what makes a mid-session flip apply to mounted blocks for free.
         """
-        if self._narration or not self._settled:
+        if self._narration or self._fold_trace or not self._settled:
             return 0
         return RAIL_COLS if settings_get("display.rail", DEFAULT_RAIL) else 0
 
@@ -1315,6 +1322,24 @@ class AssistantBlock(TranscriptBlock):
         if muted == self._fold_muted:
             return
         self._fold_muted = muted
+        self._rebuild_for_ink()
+
+    def set_fold_trace(self, trace: bool) -> None:
+        """Mark this message as completion-gate trace prose (no answer rail).
+
+        Called by :class:`~local_operator.tui.tool_fold.ToolFoldLayer` for every
+        prose row of a verification segment. The rail belongs to the answer;
+        a railed paragraph below the answer is what the operator read as a
+        SECOND final answer. Rebuilds in place like :meth:`set_fold_muted`,
+        because the rail is geometry baked into the applied rows.
+        """
+        if trace == self._fold_trace:
+            return
+        self._fold_trace = trace
+        self._rebuild_for_ink()
+
+    def _rebuild_for_ink(self) -> None:
+        """Re-flatten after an ink/rail flag moved (nothing before the first text)."""
         if not self._full_text:
             return
         was_finalized = self._finalized

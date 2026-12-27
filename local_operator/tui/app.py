@@ -38063,7 +38063,7 @@ class OperatorApp(App[None]):
             return
         if not session.outcome_is_synchronous and bool(getattr(session, "is_streaming", False)):
             return
-        self._status.update(streaming=False, failed=failed)
+        self._status.update(streaming=False, failed=failed, verifying=False)
 
     def _post_turn_abandoned(self, *, aborted: bool, error: str | None) -> None:
         """Offer the fallback retirement for the turn this worker just left.
@@ -66935,12 +66935,34 @@ class OperatorApp(App[None]):
         # fires for an owner on an older build (or a differently-shaped host),
         # which is exactly the case a per-surface decision exists to survive.
         if message.injected or is_harness_chrome(message.prompt):
+            if getattr(message, "completion_gate", False):
+                # The completion gate's post-answer prompt: never painted, but
+                # its marker is what opens the verification segment the fold
+                # collapses. Recorded on the view (the same call replay makes),
+                # so the live outline and a replay derive the identical bars.
+                self._note_verification_marker(message.message_id)
             return
+        # A real prompt (a steer included) ends any verification segment the
+        # completion gate had open: the band is back to the operator's turn.
+        self._status.update(verifying=False)
         block = UserBlock(message.prompt, message.image_count)
         block.navigation_anchor_id = message.message_id
         self._append_block(block)
         self._append_image_blocks(list(message.images))
         self._refresh_fork_point(message.message_id)
+
+    def _note_verification_marker(self, key: str) -> None:
+        """Record a completion-gate injection: the view's marker, the band's word.
+
+        The injected row is never painted (the harness wrote it, not the
+        operator), but two surfaces need to know the host's check started: the
+        transcript view, so the fold can collapse the segment under its verify
+        bar, and the status band, whose caption is "verifying" while the check
+        runs instead of the generic "working".
+        """
+        if key:
+            self._transcript_view().note_verification_marker(key)
+        self._status.update(verifying=True)
 
     @staticmethod
     def _echo_message_id(prompt: Callable[..., Any]) -> str:

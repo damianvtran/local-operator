@@ -70,6 +70,8 @@ from local_operator.tui.tool_outline import (
     Run,
     ToolFacts,
     Turn,
+    Verification,
+    VerificationMark,
     failure_restatements,
     outline_of,
 )
@@ -151,10 +153,17 @@ class _BarPlan:
     children: tuple[str, ...]
     #: The turn produced no answer, so its failure tally is an alarm.
     noanswer: bool
+    #: The completion-gate segment a ``verify`` bar stands for, else None.
+    #: When it is set the bar's own words come from it (state, edits, closure)
+    #: and when ``covered`` is empty the bar seats AFTER ``anchor`` — the gate
+    #: has not produced a row yet (the model is still thinking), and there is
+    #: no row to stand before.
+    verification: Verification | None = None
+    seat_after: bool = False
 
     @property
     def depth(self) -> int:
-        return {"turn": 0, "run": 1, "sub": 2}[self.kind]
+        return {"turn": 0, "verify": 0, "run": 1, "sub": 2}[self.kind]
 
 
 @dataclass(frozen=True)
@@ -182,6 +191,14 @@ class _FootPlan:
     #: tuple: hiding one and painting the other under the foot stated the same
     #: event three times on a resumed window.
     hides: tuple[str, ...]
+
+
+def _row_id_of(block: TranscriptBlock | None) -> str:
+    """The outline row id an anchor block stands for, or ``""`` when it has none."""
+    if block is None:
+        return ""
+    row = outline_row_of(block)
+    return row.id if row is not None else ""
 
 
 def _turn_row_ids(turn: Turn) -> list[str]:
@@ -261,6 +278,10 @@ class ToolFoldLayer:
         #: decided by the container.
         self._gaps_dirty = False
         self._scheduled = False
+        #: Row ids inside a completion-gate verification segment on the last
+        #: derive: its prose paints in the step ink and carries no rail (the
+        #: segment is host-run provenance, not the answer).
+        self._verify_rows: frozenset[str] = frozenset()
 
     # -- the dirty seam -------------------------------------------------------
 
@@ -639,7 +660,23 @@ class ToolFoldLayer:
             candidate = outline_row_of(live_block)
             if candidate is not None and candidate.id in by_id:
                 live_id = candidate.id
-        outline = outline_of(rows, live_id)
+        # The completion-gate injections the view saw, anchored on the row each
+        # one followed. A mark whose anchor is not among the rows this derive
+        # holds (a page seam above the loaded window) is dropped here, which is
+        # the fail-open direction: the turn then folds exactly as it always did.
+        marks = [
+            VerificationMark(mark_key, anchor_id)
+            for mark_key, anchor_block in self._verification_marks()
+            for anchor_id in [_row_id_of(anchor_block)]
+            if anchor_id in by_id
+        ]
+        outline = outline_of(rows, live_id, marks=marks)
+        self._verify_rows = frozenset(
+            row.id
+            for turn in outline.turns
+            if turn.verification is not None
+            for row in turn.verification.rows
+        )
         plans, pinned, bar_turn, feet = self._plans_of(outline, rows, by_id)
         self._pinned = pinned
         self._rows = by_id
@@ -650,6 +687,9 @@ class ToolFoldLayer:
                 self._row_turn[row_id] = turn.key
             if turn.final_id is not None:
                 self._row_turn[turn.final_id] = turn.key
+            if turn.verification is not None:
+                for row in turn.verification.rows:
+                    self._row_turn[row.id] = turn.key
         self._failed = tuple(row.id for row in rows if row.kind == "tool" and row.state == "error")
         self._row_order = [row.id for row in rows]
         self._id_of = {id(block): row_id for row_id, block in by_id.items()}
@@ -711,6 +751,13 @@ class ToolFoldLayer:
                 depths[row_id] = sub_pin.get(row_id, 2)
         self._row_depth = depths
         self._reconcile(plans, feet)
+
+    def _verification_marks(self) -> tuple[tuple[str, TranscriptBlock | None], ...]:
+        """The completion-gate markers the view recorded, in arrival order."""
+        getter = getattr(self._view, "verification_marks", None)
+        if not callable(getter):
+            return ()
+        return tuple(getter())
 
     def _receipt_members(self, blocks: list[TranscriptBlock]) -> set[int]:
         """The blocks a receipt bar stands for: their tools fold with it."""
@@ -830,6 +877,40 @@ class ToolFoldLayer:
                 add_in_turn(turn_bar)
 
             flat = turn_bar is not None and turn.flat
+            # THE COMPLETION GATE'S POST-ANSWER WORK gets its own bar, as a
+            # top-level sibling of the turn bar (never its child: the turn bar
+            # covers the work BEFORE the answer, this covers the host's check
+            # AFTER it). One bar per turn: the segment runs to the turn's end,
+            # so a second gate step lands inside the same plan. No run/sub bars
+            # exist inside it — `turn.nodes` stops at the answer, so the segment
+            # rows never became nodes.
+            verification = turn.verification
+            if verification is not None:
+                verify_covered = tuple(
+                    row_id
+                    for row_id in verification.coverable
+                    if row_id not in exempt and row_id not in pinned
+                )
+                add_in_turn(
+                    _BarPlan(
+                        key=f"tf:verify:{verification.key}",
+                        kind="verify",
+                        tool_name="",
+                        facts=verification.facts,
+                        covered=verify_covered,
+                        covered_bars=(),
+                        # With no covered row yet (the model is still thinking)
+                        # the bar seats AFTER the row the gate followed — that
+                        # row already exists and the bar says "verify…", ticking.
+                        anchor=verify_covered[0] if verify_covered else verification.after,
+                        default_open=False,
+                        parent=None,
+                        children=(),
+                        noanswer=False,
+                        verification=verification,
+                        seat_after=not verify_covered,
+                    )
+                )
             # The newest RUN of a live turn stays open. Positions are not enough
             # to say which one that is: the working line is a loose node AFTER
             # the run it reports on, so "the last node" is that marker and never
@@ -1114,9 +1195,15 @@ class ToolFoldLayer:
                 noanswer=plan.noanswer,
                 live=live[0],
                 live_summary=live[1],
+                verification=plan.verification,
             )
             if created:
-                self._view.mount(bar, before=self._bar_mount_seat(plan, anchor))
+                seat = (
+                    self._after_seat(anchor)
+                    if plan.seat_after
+                    else self._bar_mount_seat(plan, anchor)
+                )
+                self._view.mount(bar, before=seat)
                 self._gaps_dirty = True
             open_state = self._resolved_open(plan)
             bar.set_open(open_state)
@@ -1151,10 +1238,13 @@ class ToolFoldLayer:
         response's layout B drops that word — four identical cells on every run
         bar of a skimmable step list say nothing, and the prototype has no label
         there. A turn bar always names the turn, and a sub bar names its tool
-        through the row's own display name.
+        through the row's own display name. A VERIFY bar's name column is its
+        own state word, which the widget resolves per build from the segment.
         """
         if plan.kind == "turn":
             return _fold_t(tui_transcript_fold.turn())
+        if plan.kind == "verify":
+            return ""
         if plan.kind == "run":
             if self._view.display_mode == "by-turn":
                 return _fold_t(tui_transcript_fold.work())
@@ -1186,6 +1276,20 @@ class ToolFoldLayer:
                 seat, seat_index = bar, index
         return seat if seat is not None else anchor
 
+    def _after_seat(self, anchor: TranscriptBlock) -> TranscriptBlock | None:
+        """The seat just BELOW ``anchor`` (a verify bar with nothing covered yet).
+
+        Returns the next mounted block after the anchor, or ``None`` for the
+        tail: the gate's first row has not landed, and the bar paints where that
+        row will go.
+        """
+        blocks = self._view.blocks()
+        try:
+            index = blocks.index(anchor)
+        except ValueError:
+            return None
+        return blocks[index + 1] if index + 1 < len(blocks) else None
+
     def _apply_depths(self) -> None:
         """Give every ledger row the inset the step it belongs to earned.
 
@@ -1209,13 +1313,21 @@ class ToolFoldLayer:
                 block.set_fold_depth(self._row_depth.get(row_id, 0))
 
     def _apply_ink(self) -> None:
-        """Mute a turn's remarks in By response; the answer keeps text ink."""
+        """Mute a turn's remarks in By response; the answer keeps text ink.
+
+        A completion-gate verification segment is muted in EVERY layout: it is
+        host-run provenance that followed the answer, never the answer itself.
+        Its prose also drops the answer's rail (`set_fold_trace`), so it reads
+        as trace ink rather than as a second final answer.
+        """
         from local_operator.tui.widgets.assistant import AssistantBlock
 
         muted = self._view.display_mode == "by-response"
-        for block in self._rows.values():
+        for row_id, block in self._rows.items():
             if isinstance(block, AssistantBlock):
-                block.set_fold_muted(muted and block.is_narration())
+                trace = row_id in self._verify_rows
+                block.set_fold_muted((muted and block.is_narration()) or trace)
+                block.set_fold_trace(trace)
 
     def _reconcile_feet(self, feet: list[_FootPlan]) -> None:
         """Mount, restate and retire the By-response foot lines."""

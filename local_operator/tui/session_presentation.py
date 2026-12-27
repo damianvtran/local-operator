@@ -1208,6 +1208,7 @@ def project_settled_rows(
         gate_timeout_notice,
         held_delivery_notice,
         is_ask_gate_divert_message,
+        is_completion_gate_injection,
         is_harness_chrome,
         is_harness_notice_row,
         is_hidden_tool_call,
@@ -2093,6 +2094,16 @@ def project_settled_rows(
                 # (stamped, or carried forward in a compaction block without a
                 # stamp). See ``harness/rows.py`` for the one decision.
                 if is_harness_notice_row(message):
+                    # The completion gate's post-answer prompt is never a row
+                    # here either — but a resumed turn must fold the host's
+                    # check the way the live one did, so the marker (the id of
+                    # the injected row, anchored on the row it followed) goes to
+                    # the view: the same call the live `on_user_message_start`
+                    # makes, which is what keeps the two projections identical.
+                    if is_completion_gate_injection(message):
+                        self._transcript_view().note_verification_marker(
+                            str(getattr(message, "id", "") or "")
+                        )
                     continue
                 # A `$skill` invocation persists as its EXPANDED payload,
                 # because that is what the model was sent. Replaying it

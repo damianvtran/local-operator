@@ -86,6 +86,7 @@ from local_operator.compaction.carry import (
     render_carried_tier,
 )
 from local_operator.compaction.cutpoint import (
+    COMPLETION_GATE_INJECTION_KIND,
     ELISION_GENUINE_COUNT_KEY,
     ELISION_INJECTION_COUNT_KEY,
     PRESERVED_TURN_ELISION_ID,
@@ -93,6 +94,7 @@ from local_operator.compaction.cutpoint import (
     RENDERED_INJECTION_KEY,
     is_preserved_replay,
     is_resume_card,
+    injection_payload,
 )
 from local_operator.compaction.marker import (
     COMPACTION_MARKER_TYPE,
@@ -45283,7 +45285,7 @@ class Session:
         return [
             Message.user(
                 prompt_text,
-                provider_payload={RENDERED_INJECTION_KEY: True},
+                provider_payload=injection_payload(COMPLETION_GATE_INJECTION_KIND),
             )
         ]
 
@@ -45725,7 +45727,7 @@ class Session:
         return [
             Message.user(
                 prompt_text,
-                provider_payload={RENDERED_INJECTION_KEY: True},
+                provider_payload=injection_payload(COMPLETION_GATE_INJECTION_KIND),
             )
         ]
 
@@ -45832,7 +45834,7 @@ class Session:
                         self._turn_post_mutation_verify_targets,
                         secrets=self._verification_secrets(),
                     ),
-                    provider_payload={RENDERED_INJECTION_KEY: True},
+                    provider_payload=injection_payload(COMPLETION_GATE_INJECTION_KIND),
                 )
             ]
 
@@ -46289,7 +46291,7 @@ class Session:
         return [
             Message.user(
                 handoff_text,
-                provider_payload={RENDERED_INJECTION_KEY: True},
+                provider_payload=injection_payload(COMPLETION_GATE_INJECTION_KIND),
             )
         ]
 
@@ -46731,7 +46733,9 @@ class Session:
                             return [
                                 Message.user(
                                     followup_text,
-                                    provider_payload={RENDERED_INJECTION_KEY: True},
+                                    provider_payload=injection_payload(
+                                        COMPLETION_GATE_INJECTION_KIND
+                                    ),
                                 )
                             ]
                         self._cleanup_turn_contract_verify_dir()
@@ -46853,7 +46857,7 @@ class Session:
                     Message(
                         role="user",
                         content=content_blocks,
-                        provider_payload={RENDERED_INJECTION_KEY: True},
+                        provider_payload=injection_payload(COMPLETION_GATE_INJECTION_KIND),
                     )
                 ]
 
@@ -46896,7 +46900,7 @@ class Session:
             return [
                 Message.user(
                     nudge_text,
-                    provider_payload={RENDERED_INJECTION_KEY: True},
+                    provider_payload=injection_payload(COMPLETION_GATE_INJECTION_KIND),
                 )
             ]
 
@@ -47374,7 +47378,7 @@ class Session:
             Message.user(
                 outcome.handoff_text,
                 images=repair_images or None,
-                provider_payload={RENDERED_INJECTION_KEY: True},
+                provider_payload=injection_payload(COMPLETION_GATE_INJECTION_KIND),
             )
         ]
 
@@ -47439,7 +47443,7 @@ class Session:
                                 has_structural_diff=has_diff,
                                 has_flagged_admissions=has_adm,
                             ),
-                            provider_payload={RENDERED_INJECTION_KEY: True},
+                            provider_payload=injection_payload(COMPLETION_GATE_INJECTION_KIND),
                         )
                     ]
 
@@ -47896,7 +47900,7 @@ class Session:
             Message.user(
                 prompt_text,
                 images=attached_images or None,
-                provider_payload={RENDERED_INJECTION_KEY: True},
+                provider_payload=injection_payload(COMPLETION_GATE_INJECTION_KIND),
             )
         ]
 
@@ -48004,7 +48008,7 @@ class Session:
         return [
             Message.user(
                 build_skipped_verification_prompt(scrubbed_admissions, no_ask=True),
-                provider_payload={RENDERED_INJECTION_KEY: True},
+                provider_payload=injection_payload(COMPLETION_GATE_INJECTION_KIND),
             )
         ]
 
@@ -48108,7 +48112,7 @@ class Session:
         return [
             Message.user(
                 build_skipped_verification_prompt(scrubbed_snippets),
-                provider_payload={RENDERED_INJECTION_KEY: True},
+                provider_payload=injection_payload(COMPLETION_GATE_INJECTION_KIND),
             )
         ]
 
@@ -48198,7 +48202,7 @@ class Session:
         return [
             Message.user(
                 build_self_confession_fix_prompt(scrubbed_snippets),
-                provider_payload={RENDERED_INJECTION_KEY: True},
+                provider_payload=injection_payload(COMPLETION_GATE_INJECTION_KIND),
             )
         ]
 
@@ -48258,7 +48262,7 @@ class Session:
                 return [
                     Message.user(
                         build_warm_audit_tool_nudge_prompt(has_visual_surface=has_visual),
-                        provider_payload={RENDERED_INJECTION_KEY: True},
+                        provider_payload=injection_payload(COMPLETION_GATE_INJECTION_KIND),
                     )
                 ]
 
@@ -48351,7 +48355,7 @@ class Session:
         return [
             Message.user(
                 build_warm_adversarial_verify_prompt(),
-                provider_payload={RENDERED_INJECTION_KEY: True},
+                provider_payload=injection_payload(COMPLETION_GATE_INJECTION_KIND),
             )
         ]
 
@@ -48707,7 +48711,7 @@ class Session:
                 return [
                     Message.user(
                         challenge_text,
-                        provider_payload={RENDERED_INJECTION_KEY: True},
+                        provider_payload=injection_payload(COMPLETION_GATE_INJECTION_KIND),
                     )
                 ]
 
@@ -48999,7 +49003,7 @@ class Session:
             return [
                 Message.user(
                     unverified_challenge_text,
-                    provider_payload={RENDERED_INJECTION_KEY: True},
+                    provider_payload=injection_payload(COMPLETION_GATE_INJECTION_KIND),
                 )
             ]
 
@@ -49038,7 +49042,7 @@ class Session:
             Message.user(
                 challenge_text,
                 images=repair_images or None,
-                provider_payload={RENDERED_INJECTION_KEY: True},
+                provider_payload=injection_payload(COMPLETION_GATE_INJECTION_KIND),
             )
         ]
 
