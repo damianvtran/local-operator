@@ -9,7 +9,7 @@ import os
 import sqlite3
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -1290,3 +1290,240 @@ async def test_oauth_subscription_rows_and_native_key_spend_untouched(
     assert got is not None
     assert got.spend_run_rate is not None and got.spend_run_rate.basis == "openrouter_counter"
     assert [lim.id for lim in got.limits] == ["openrouter:spend"]
+
+
+# ---------------------------------------------------------------------------
+# Controller ``_fetch_one`` -> ``fetch_usage`` ``account_ref`` call contract
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_fetch_one_omits_account_ref_kwarg_when_unresolved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pre-PR ``fetch_usage`` stubs (no ``account_ref`` param) are never broken.
+
+    ``_fetch_provider`` catches per-account exceptions into empty results, so an
+    unconditional ``account_ref=None`` kwarg used to raise TypeError inside the
+    stubs and surface as silent ``[]`` usage rather than a visible failure.
+    """
+    from types import SimpleNamespace
+
+    from local_operator.providers import controller as controller_mod
+    from local_operator.providers.auth_store import OAuthAccess
+    from local_operator.providers.usage_cache import UsageCacheStore
+
+    calls: list[dict[str, Any]] = []
+
+    async def strict_fetch(
+        client: httpx.AsyncClient,
+        provider: str,
+        *,
+        api_key: str | None,
+        access_token: str | None,
+        account_id: str | None,
+        oauth_creds: dict[str, Any] | None = None,
+        extra_creds: dict[str, Any] | None = None,
+    ) -> UsageReport:
+        calls.append(
+            {
+                "api_key": api_key,
+                "access_token": access_token,
+                "account_id": account_id,
+                "oauth_creds": oauth_creds,
+                "extra_creds": extra_creds,
+            }
+        )
+        return UsageReport(provider=provider, limits=[])
+
+    class _EnvStore:
+        async def get_api_key(self, provider: str) -> str | None:
+            return "sk-env-key"
+
+    monkeypatch.setattr(controller_mod, "fetch_usage", strict_fetch)
+    cache = UsageCacheStore(tmp_path / "usage_cache.db")
+    ctrl = controller_mod.ProviderController(
+        cast(Any, _EnvStore()), login_callbacks=None, usage_cache=cache
+    )
+    try:
+        async with httpx.AsyncClient() as client:
+            # 1. access=None (API-key cascade / env route).
+            r1 = await ctrl._fetch_one(client, "openrouter", access=None)
+            # 2. OAuth row carrying its own account_ref (must NOT leak into key spend).
+            r2 = await ctrl._fetch_one(
+                client,
+                "openrouter",
+                access=OAuthAccess(
+                    access_token="oauth-tok",
+                    credential_id=1,
+                    kind="oauth",
+                    account_id="acct-1",
+                    account_ref="oauth-row-ref",
+                ),
+            )
+            # 3. Non-OAuth access with account_ref=None.
+            r3 = await ctrl._fetch_one(
+                client,
+                "openrouter",
+                access=OAuthAccess(
+                    access_token="sk-api", credential_id=2, kind="api_key", account_ref=None
+                ),
+            )
+            # 4. Non-OAuth test double lacking the account_ref attribute entirely.
+            r4 = await ctrl._fetch_one(
+                client,
+                "openrouter",
+                access=cast(
+                    Any,
+                    SimpleNamespace(kind="api_key", access_token="sk-ns", account_id=None),
+                ),
+            )
+    finally:
+        cache.close()
+
+    assert all(r is not None for r in (r1, r2, r3, r4))
+    assert len(calls) == 4
+    pre_pr_keys = {
+        "api_key",
+        "access_token",
+        "account_id",
+        "oauth_creds",
+        "extra_creds",
+    }
+    for call in calls:
+        assert set(call) == pre_pr_keys
+        assert "account_ref" not in call
+    assert calls[0]["api_key"] == "sk-env-key"
+    assert calls[1]["access_token"] == "oauth-tok" and calls[1]["api_key"] is None
+    assert calls[2]["api_key"] == "sk-api"
+    assert calls[3]["api_key"] == "sk-ns"
+
+
+@pytest.mark.asyncio
+async def test_fetch_one_forwards_resolved_api_key_account_ref(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A real non-None stored API-key ``account_ref`` reaches ``fetch_usage``."""
+    from local_operator.providers import controller as controller_mod
+    from local_operator.providers.auth_store import OAuthAccess
+    from local_operator.providers.usage_cache import UsageCacheStore
+
+    calls: list[dict[str, Any]] = []
+
+    async def recording_fetch(
+        client: httpx.AsyncClient,
+        provider: str,
+        *,
+        api_key: str | None = None,
+        access_token: str | None = None,
+        account_id: str | None = None,
+        oauth_creds: dict[str, Any] | None = None,
+        extra_creds: dict[str, Any] | None = None,
+        account_ref: str | None = None,
+    ) -> UsageReport:
+        calls.append(dict(locals()))
+        return UsageReport(provider=provider, limits=[])
+
+    monkeypatch.setattr(controller_mod, "fetch_usage", recording_fetch)
+    cache = UsageCacheStore(tmp_path / "usage_cache.db")
+    ctrl = controller_mod.ProviderController(
+        cast(Any, object()), login_callbacks=None, usage_cache=cache
+    )
+    try:
+        async with httpx.AsyncClient() as client:
+            for key_secret, ref, cred_id in (
+                ("sk-key-A", "acctref_key_A", 11),
+                ("sk-key-B", "acctref_key_B", 12),
+            ):
+                rep = await ctrl._fetch_one(
+                    client,
+                    "openai",
+                    access=OAuthAccess(
+                        access_token=key_secret,
+                        credential_id=cred_id,
+                        kind="api_key",
+                        account_ref=ref,
+                    ),
+                )
+                assert rep is not None
+    finally:
+        cache.close()
+
+    assert [(c["api_key"], c["account_ref"]) for c in calls] == [
+        ("sk-key-A", "acctref_key_A"),
+        ("sk-key-B", "acctref_key_B"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_fetch_one_real_fetch_usage_isolates_multi_key_ledger_spend(
+    ledger_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End-to-end ``_fetch_one`` -> real ``fetch_usage``: Key A never sees Key B.
+
+    Covers both threading modes: explicit ``access.account_ref`` on a stored
+    API-key access, and the ``access=None`` route (``account_ref`` omitted from
+    kwargs) where ``fetch_usage`` resolves the per-key ref from ``secret``.
+    """
+    import local_operator.providers.auth_store as auth_mod
+    from local_operator.providers import controller as controller_mod
+    from local_operator.providers.auth_store import OAuthAccess
+    from local_operator.providers.usage_cache import UsageCacheStore
+
+    now_ms = int(time.time() * 1000)
+    _seed_two_keys_plus_null(ledger_env, now_ms)
+    store = _FakeKeyAuthStore(
+        [
+            _stored_api_key_row(11, "sk-key-A", "acctref_key_A"),
+            _stored_api_key_row(12, "sk-key-B", "acctref_key_B"),
+        ]
+    )
+    monkeypatch.setattr(auth_mod, "shared_auth_store", lambda *a, **k: store)
+
+    class _CascadeStore:
+        async def get_api_key(self, provider: str) -> str | None:
+            return "sk-key-B"
+
+    cache = UsageCacheStore(tmp_path / "usage_cache.db")
+    ctrl = controller_mod.ProviderController(
+        cast(Any, _CascadeStore()), login_callbacks=None, usage_cache=cache
+    )
+    try:
+        async with httpx.AsyncClient() as client:
+            rep_a = await ctrl._fetch_one(
+                client,
+                "openai",
+                access=OAuthAccess(
+                    access_token="sk-key-A",
+                    credential_id=11,
+                    kind="api_key",
+                    account_ref="acctref_key_A",
+                ),
+            )
+            # Same key resolved via secret on the access=None route needs a store
+            # returning Key A's secret rather than Key B's.
+            rep_a_cascade = await ctrl._fetch_one(
+                client,
+                "openai",
+                access=OAuthAccess(
+                    access_token="sk-key-A",
+                    credential_id=11,
+                    kind="api_key",
+                    account_ref=None,
+                ),
+            )
+            rep_b_default_route = await ctrl._fetch_one(client, "openai", access=None)
+    finally:
+        cache.close()
+
+    assert rep_a is not None and rep_a.spend_run_rate is not None
+    assert rep_a.spend_run_rate.scope == "key"
+    assert math.isclose(rep_a.spend_run_rate.daily_usd, 48.0, rel_tol=0.05)
+
+    assert rep_a_cascade is not None and rep_a_cascade.spend_run_rate is not None
+    assert rep_a_cascade.spend_run_rate.scope == "key"
+    assert math.isclose(rep_a_cascade.spend_run_rate.daily_usd, 48.0, rel_tol=0.05)
+
+    assert rep_b_default_route is not None and rep_b_default_route.spend_run_rate is not None
+    assert rep_b_default_route.spend_run_rate.scope == "key"
+    assert math.isclose(rep_b_default_route.spend_run_rate.daily_usd, 960.0, rel_tol=0.05)
