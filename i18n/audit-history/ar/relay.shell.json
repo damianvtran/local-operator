@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ar",
   "namespace": "relay.shell",
-  "history_sha256": "7c9734c4a49fa22389db0d6a08ffffa020e00aa871330f86ce3ec69c6b61601c",
+  "history_sha256": "71f0779aa307675252e58dd05bbb627bbbc0eda98f663ef334623f2b417a7464",
   "entries": [
     {
       "locale": "ar",
@@ -129,6 +129,34 @@
         "relay.shell.usage.window_month",
         "relay.shell.usage.window_unknown",
         "relay.shell.usage.window_week"
+      ]
+    },
+    {
+      "locale": "ar",
+      "namespace": "relay.shell",
+      "source_sha256": "4dd31e570020d2db97fba3d4edab162cc04c7460e4e3deabcb4f335d842775a9",
+      "target_sha256": "2c0a10c7af0918290ca32510f0b563c50c41147c2e0fe1448d10104250316498",
+      "context_sha256": "6447d139112d85cc1caecca6ea588fc3b21dd3d10bccb86f8e81a353545d770b",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-26"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-26",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "Independent audit of 3 new usage keys in ar/relay.shell (0 BLOCKER/MAJOR). API & lop Latin kept, metered/on-computer/local-only & provider-vs-token-rate meaning exact, detail aria-label idiomatic; consistent with run-rate scope keys.",
+      "head": "ed81a7ec473f2a3d57c721cacabdc35977012545",
+      "keys_reviewed": [
+        "relay.shell.usage.api_key_spend",
+        "relay.shell.usage.api_key_spend_hint",
+        "relay.shell.usage.detail_hint_label"
       ]
     }
   ]

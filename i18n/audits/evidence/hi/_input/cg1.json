@@ -379,6 +379,27 @@
   ],
   "wire.settings.hub_defaults.model_default.note": [
    "core-fix/hi/changes.jsonl"
+  ],
+  "tui.usage.daily_run_rate": [
+   "i18n/audit-history/hi/tui.usage.json"
+  ],
+  "tui.usage.monthly_run_rate": [
+   "i18n/audit-history/hi/tui.usage.json"
+  ],
+  "tui.usage.run_rate_per_day_amount": [
+   "i18n/audit-history/hi/tui.usage.json"
+  ],
+  "tui.usage.run_rate_per_month_amount": [
+   "i18n/audit-history/hi/tui.usage.json"
+  ],
+  "tui.usage.run_rate_scope_account": [
+   "i18n/audit-history/hi/tui.usage.json"
+  ],
+  "tui.usage.run_rate_scope_key": [
+   "i18n/audit-history/hi/tui.usage.json"
+  ],
+  "tui.usage.run_rate_scope_own": [
+   "i18n/audit-history/hi/tui.usage.json"
   ]
  },
  "namespaces": {
@@ -1584,8 +1605,10 @@
    "tui.small.wake_panel.wakes_title": "f65eefbe77875a4f11e3b4afb30ab9f5520096f22bcc0f8e156ba93a1ca6b6c7"
   },
   "tui.usage": {
+   "tui.usage.daily_run_rate": "de391edc3cf0f4bf190b9f50ab4d5ba1eda9b286d857e3f64d41b44090943729",
    "tui.usage.exhausted": "e7cb8ad556cc384f50ea4964d43c607b4a07b252722aa8f175848d3e7855befe",
    "tui.usage.fetching": "1fba7d7b786ea4628b2fd91af1fa13c06c16b2115ec02428e86791a1c8702bc0",
+   "tui.usage.monthly_run_rate": "095aa856042da86b3af9debc4de060628dd52ca6ac658523be28077297fb25bd",
    "tui.usage.near_limit": "b96d57544a6f64ede42980b8be914c4065217050f0aeee617c5f4329cf6db8b1",
    "tui.usage.no_windows": "f663f54b50ff332de05dbd7a4f7607fcb9dcfdd1ed5a760c03991de2b6f34b7a",
    "tui.usage.not_reported": "0a45db58c4159f1474c395539e1f04356b5b926e5b95a72528cc9d839dd13f9b",
@@ -1598,32 +1621,37 @@
    "tui.usage.refresh_failed": "69c831ac6857048ceb1839235d566ca94ed116d4b14f0b64de6631357a71589c",
    "tui.usage.refreshing": "e425d31f4144f4d14303615dd30278ca6833a33ec6f20376e8722337b31ce1a7",
    "tui.usage.reported_balance": "c10d6acc9987d8d419e2a4364b2e13ffb6ade55908f3aef50b9c489efbc94bf1",
+   "tui.usage.resets.accept": "2f3f5f096123825c80bca1162a5a759a2acbba0ce7ed2244b67603e70a3b04cf",
+   "tui.usage.resets.already": "26ab3305fe63dfd9ac74d78388bdf0841567885533735547c09812c26b5db07a",
+   "tui.usage.resets.badge": "6ba5e505f31799d698b441f169e3e7e5843ff01827ed0e51700c42a737cd92eb",
+   "tui.usage.resets.busy": "0f0065a5dd12faf71af2af21316a357f331c526e56af64921b7bb2149107c4ff",
+   "tui.usage.resets.cancel": "f27d3081d92b3999dcd44963f5a66defe49ce57120968e71800f4f3a2e230052",
+   "tui.usage.resets.changed": "29d8615b50f24249ba59a7c305e7ecbc9185d9dfe2e4b3a22e9ed7a0e361bb26",
+   "tui.usage.resets.choose": "0f01196ce9334e4758906cb52dbcc8a46e3f769231327b1bf5500a32590370eb",
+   "tui.usage.resets.choose_title": "a7705104338e4731f9b741ae2aafe082198d2d0a69d6bcac1b715174c4fcaa3c",
+   "tui.usage.resets.confirm_detail": "f01047be862145ca2a0cf8ff59b254d706f41dd1ac0d2386ce805f4aa7286ad9",
+   "tui.usage.resets.confirm_title": "aa047460b7db6807391419d5f155a29a892c34ec7734d900804c4d423de2d0e7",
+   "tui.usage.resets.confirm_title_account": "73462c4126e10a3f2bee94226056dfe0d6706455b9094f5efb6800af669a227f",
+   "tui.usage.resets.dismiss": "ef9cca4a55ee043090d3e9cdd265290e84d656e43f00e9de974299ebe5f85755",
+   "tui.usage.resets.done": "ce053c1a643b31bde70e53f76e5b846d2edcf7418af3703fe4c26918e491918c",
+   "tui.usage.resets.failed": "f0cc9114d0612c77a3b2f8c2077fb0d735cea3b0344478707a18048d0fe8510d",
+   "tui.usage.resets.hint": "4930c87773579740e307c0503eb14ca7860df962ebcacfe9044fe3980a7f8c7f",
+   "tui.usage.resets.more": "de65864f5ab1da0cd90390703e0c085d8f3b3078daf581b14f4ed4a666c4affb",
+   "tui.usage.resets.no_credit": "35e4abcf52088f9393676b3fe577698bbd99a40ba1fe708889baad559814664e",
+   "tui.usage.resets.nothing": "c739569154f740ebff128497e55434710eb05dea26188b975be79c770515be2c",
+   "tui.usage.resets.recheck": "9b91b46046b0ed148c454405ff272b80ba976e9a6d54c13f1a030812aaa2ee09",
    "tui.usage.resets_in": "07e1bdc08b1221018db827d31874bece5b598f7a8d9ff00dc2ffd9febd43c276",
+   "tui.usage.run_rate_per_day_amount": "9c7e7dc5d15c4903cda16f4299a3ef09d566eb81bfc069f9ed8f6f88926a894d",
+   "tui.usage.run_rate_per_month_amount": "1379df693e0ac74b17abfe43c08c568056b8dc01fdcc4797ebb2bd7c46f08d98",
+   "tui.usage.run_rate_scope_account": "8123185d22144cf7bf004d2a1e610ea8cadb2f7d75d777f8f105b32b9952f67f",
+   "tui.usage.run_rate_scope_key": "6a966da256e056fda9517f4d6578ce026a1ebc1b905a1eb76475114103f59421",
+   "tui.usage.run_rate_scope_own": "bd52e003476cddb9292ec63e54f11decae38950eef63a3ac50b9f420f866087b",
    "tui.usage.showing_prefix": "ff307f88763aa999687101110f6f6077b9e3a00971f2dff3168c06af70cb58c8",
    "tui.usage.sign_in_expired": "8bd797d4e90de6f74a24e5e97748da33bccd2b5df5c994641491eb52f005f8ad",
    "tui.usage.stale": "48a6931ed5308b6eeaf6cce04a6e2410d823eaed9c175d2c76a27206e84cee54",
    "tui.usage.title": "a2ced67bbb9ba71926b6dd5e87ada54c5cca81593ad7ec3fd4089029c548628e",
    "tui.usage.unavailable": "c1a301834e8a7a796b42405e603c72a5157b7bbc2ba595514ed34857e73f653b",
-   "tui.usage.windows_count": "ba0230c001c2d8cdaf1db4d5b28eb527853ea1aeaa63d27752cbce9b8a68e73d",
-   "tui.usage.resets.badge": "6ba5e505f31799d698b441f169e3e7e5843ff01827ed0e51700c42a737cd92eb",
-   "tui.usage.resets.hint": "4930c87773579740e307c0503eb14ca7860df962ebcacfe9044fe3980a7f8c7f",
-   "tui.usage.resets.choose": "0f01196ce9334e4758906cb52dbcc8a46e3f769231327b1bf5500a32590370eb",
-   "tui.usage.resets.accept": "2f3f5f096123825c80bca1162a5a759a2acbba0ce7ed2244b67603e70a3b04cf",
-   "tui.usage.resets.cancel": "f27d3081d92b3999dcd44963f5a66defe49ce57120968e71800f4f3a2e230052",
-   "tui.usage.resets.choose_title": "a7705104338e4731f9b741ae2aafe082198d2d0a69d6bcac1b715174c4fcaa3c",
-   "tui.usage.resets.more": "de65864f5ab1da0cd90390703e0c085d8f3b3078daf581b14f4ed4a666c4affb",
-   "tui.usage.resets.confirm_title": "aa047460b7db6807391419d5f155a29a892c34ec7734d900804c4d423de2d0e7",
-   "tui.usage.resets.confirm_detail": "f01047be862145ca2a0cf8ff59b254d706f41dd1ac0d2386ce805f4aa7286ad9",
-   "tui.usage.resets.busy": "0f0065a5dd12faf71af2af21316a357f331c526e56af64921b7bb2149107c4ff",
-   "tui.usage.resets.done": "ce053c1a643b31bde70e53f76e5b846d2edcf7418af3703fe4c26918e491918c",
-   "tui.usage.resets.nothing": "c739569154f740ebff128497e55434710eb05dea26188b975be79c770515be2c",
-   "tui.usage.resets.no_credit": "35e4abcf52088f9393676b3fe577698bbd99a40ba1fe708889baad559814664e",
-   "tui.usage.resets.already": "26ab3305fe63dfd9ac74d78388bdf0841567885533735547c09812c26b5db07a",
-   "tui.usage.resets.failed": "f0cc9114d0612c77a3b2f8c2077fb0d735cea3b0344478707a18048d0fe8510d",
-   "tui.usage.resets.confirm_title_account": "73462c4126e10a3f2bee94226056dfe0d6706455b9094f5efb6800af669a227f",
-   "tui.usage.resets.dismiss": "ef9cca4a55ee043090d3e9cdd265290e84d656e43f00e9de974299ebe5f85755",
-   "tui.usage.resets.recheck": "9b91b46046b0ed148c454405ff272b80ba976e9a6d54c13f1a030812aaa2ee09",
-   "tui.usage.resets.changed": "29d8615b50f24249ba59a7c305e7ecbc9185d9dfe2e4b3a22e9ed7a0e361bb26"
+   "tui.usage.windows_count": "ba0230c001c2d8cdaf1db4d5b28eb527853ea1aeaa63d27752cbce9b8a68e73d"
   },
   "wire.aida_cadence": {
    "wire.aida_cadence.interval_hours.help": "4d7edcd9b65f9ce0856b4e85c8d7ad530dcbe09350b7555e31727403dd864a90",
@@ -1806,5 +1834,5 @@
    "wire.tunnel_setup.unavailable": "f9f5721ce4a371745ab80dd7648aa4c5cb862b290d231e7890c4b601ea9d0bf9"
   }
  },
- "manifest_sha256": "929fb407175c724ba122fa504559cb7f6979da1137ab126dd7bb9712da337947"
+ "manifest_sha256": "e80767aa1c324b2832768ecb155481d258e1780f8e638a8115ac57f00374f24f"
 }

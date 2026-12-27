@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "uk",
   "namespace": "relay.shell",
-  "history_sha256": "0052b18d053fbe3fd73e6387b8303d49385819c42070cd1968268245c01e9a2d",
+  "history_sha256": "42da22f784ca7254f758e52b8f2463cfd6fc0fe9e920a5ef6a1fe3136545f58e",
   "entries": [
     {
       "locale": "uk",
@@ -129,6 +129,34 @@
         "relay.shell.usage.window_month",
         "relay.shell.usage.window_unknown",
         "relay.shell.usage.window_week"
+      ]
+    },
+    {
+      "locale": "uk",
+      "namespace": "relay.shell",
+      "source_sha256": "4dd31e570020d2db97fba3d4edab162cc04c7460e4e3deabcb4f335d842775a9",
+      "target_sha256": "89ed2626fdfd9d0c5941cb3ecbfe2e38493b75e4ebeb7f4f55eae6b6a243a994",
+      "context_sha256": "6447d139112d85cc1caecca6ea588fc3b21dd3d10bccb86f8e81a353545d770b",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-26"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-26",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "Independent audit of 3 new usage keys in uk/relay.shell (0 BLOCKER/MAJOR). API & lop Latin kept, metered/on-computer/local-only & provider-vs-token-rate meaning exact, detail aria-label idiomatic; consistent with run-rate scope keys.",
+      "head": "ed81a7ec473f2a3d57c721cacabdc35977012545",
+      "keys_reviewed": [
+        "relay.shell.usage.api_key_spend",
+        "relay.shell.usage.api_key_spend_hint",
+        "relay.shell.usage.detail_hint_label"
       ]
     }
   ]

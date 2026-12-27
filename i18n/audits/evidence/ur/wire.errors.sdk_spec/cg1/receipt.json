@@ -8,7 +8,7 @@
   "hashes": {
     "audit.log": "907d3470ba101bfb3754507c011ff2dfdc572065735a067fd3c0563f40fc88aa",
     "findings.json": "34194521e76fdc93b230cd203d02718dea9d67d4fa36e27cbb0003d9b4e91988",
-    "record.json": "777d98b153206242404cf4dc305d27f7df45bcc19fdbae10ba999e9d397184dc",
+    "record.json": "edc0d2e9881b3188289c446a3e6c8e42fa16299cad36ba79c026abcdd9ffeed1",
     "report.md": "8211bc4b0b64862d29de8988b39bc73f1034596f76a9becdfe0d434a1359ad87"
   }
 }

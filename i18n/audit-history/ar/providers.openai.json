@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ar",
   "namespace": "providers.openai",
-  "history_sha256": "ccfc96464974550a03ecba5fbab6b4706c5a6ca21b7d84752bcbddd98b909acd",
+  "history_sha256": "bc47a7e466ace6998ba0e29870b5a8a57726b12e66aa97468eeb7dc1bedc220d",
   "entries": [
     {
       "locale": "ar",
@@ -32,6 +32,32 @@
         "providers.openai.usage.est_cloud_range",
         "providers.openai.usage.est_local_one",
         "providers.openai.usage.est_local_range"
+      ]
+    },
+    {
+      "locale": "ar",
+      "namespace": "providers.openai",
+      "source_sha256": "d84f212251c7c5087c8ba8482de60e2216d82bf04c3de88249bcebc13301a926",
+      "target_sha256": "501daf72b2202d3297e65c96777cb18625d8fc056423cc37f5dbbe47cc57c596",
+      "context_sha256": "7c4c7999d154dc38d685b3bd07d9ff9fe104d6265d364568f58ead7e1e8633bf",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-26"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-26",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "Independent audit of 1 new key extra_credits in ar/providers.openai (0 BLOCKER/MAJOR). Paid overage credit term matches credits_estimate_hint & credit_balance (not plan quota); concise label, consistent across usage card.",
+      "head": "ed81a7ec473f2a3d57c721cacabdc35977012545",
+      "keys_reviewed": [
+        "providers.openai.usage.extra_credits"
       ]
     }
   ]
